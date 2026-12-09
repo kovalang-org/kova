@@ -722,7 +722,8 @@ def plan(cfg, support):
         'case-classes': (True, 'case inventory'),
         'cases': (True, 'ordinary pass, executable cases'),
         'cases-diagnostics': (True, 'ordinary pass, diagnostic-only cases, CC=gcc'),
-        'checking-heap': (True, 'default heap cases and executable cases changed since ' + cfg['base'][:12]),
+        'checking-heap': (True, f'cases matching {", ".join(cfg.get("heap_filter", ()))} and executable cases changed since '
+                          + cfg['base'][:12]),
         'difftest': (True, 'seeds 0..127 against the recorded results'),
         'test-slow': (support.test_slow,
                       ('Debug slow units' if support.test_slow else 'build.zig defines no test-slow')),
@@ -734,9 +735,10 @@ def plan(cfg, support):
             return False, 'not triggered'
         return True, f'{what}; ' + '; '.join(lanes[lane])
 
-    rows['sanitized-runtime'] = triggered('sanitized-runtime', 'deduplicated, ' + (
-        'default sanitizer cases, host-only, sanitizer-only and executable cases' if full else
-        'default sanitizer cases and executable cases') + ' changed since ' + cfg['base'][:12])
+    sanitized = ', '.join(cfg.get('sanitized_filter', ()))
+    rows['sanitized-runtime'] = triggered('sanitized-runtime', f'deduplicated, cases matching {sanitized}' + (
+        ', host-only, sanitizer-only and executable cases' if full else ' and executable cases')
+        + ' changed since ' + cfg['base'][:12])
     rows['written-static'] = triggered('written-static', 'program actions of executable cases')
     probes = probe_plan(cfg, support)
     rows['native-probes'] = (True, 'flags: ' + (' '.join(probes[0]) or 'none, every probe') + '; ' +
@@ -982,10 +984,13 @@ def configure(tier, only, changed, previous, *, branch=False):
     tls_suites = 'tls-suites' in lanes if not only or only == target_cases().IN_PLACE_LANE else only == 'tls-suites'
     if only:
         lanes.setdefault(only, ['--only ' + only])
+    # A case mode's lane adds the routed cases of a route that leaves that mode to main; full, every such route's.
+    routed = routing().main_cases(changed, full=full)
     config = dict(base=changed.base, tier=tier, branch=branch, full=full, only=only, slowest=10,
                   lanes=lanes, python=routing().python_suites(changed, full=full),
-                  heap_filter=DEFAULT_SCOPE.split(','),
-                  sanitized_filter=[*DEFAULT_SCOPE.split(','), 'channels_crawler_runs'],
+                  heap_filter=[*DEFAULT_SCOPE.split(','), *routed.get('checked-heap', ())],
+                  sanitized_filter=[*DEFAULT_SCOPE.split(','), 'channels_crawler_runs',
+                                    *routed.get('sanitized-runtime', ())],
                   tls_suites=tls_suites,
                   ownership_fuzz=4 if full else 1, value_fuzz_start=value_fuzz_start(datetime.date.today()))
     if previous.is_file():

@@ -24,14 +24,14 @@ def setUpModule():
     unittest.enterModuleContext(patch.dict('os.environ', KOVA_REMOTE_HOST='mac'))
 
 
-def config(tier, base='b' * 40):
-    return configure(tier, None, Diff(PATHS, base=base), Path('/missing.jsonl'))
+def config(tier, base='b' * 40, paths=PATHS):
+    return configure(tier, None, Diff(paths, base=base), Path('/missing.jsonl'))
 
 
-def main_run(main, base='b' * 40, **verdicts):
+def main_run(main, base='b' * 40, paths=PATHS, **verdicts):
     """A whole main run's plan and REPORT.md in `main`: each planned lane passes unless `verdicts`
     (lane with underscores: verdict, None for no row) says otherwise."""
-    cfg = config('main', base)
+    cfg = config('main', base, paths)
     main.mkdir(parents=True)
     (main / 'plan.json').write_text(json.dumps({'version': PLAN_VERSION, 'candidate': SHA, 'options': cfg}))
     g = Gate(main, cfg, SHA)
@@ -57,8 +57,9 @@ class Reuse(unittest.TestCase):
     def test_an_equal_plan_that_passed_in_main_is_reused(self):
         main_run(self.main)
         taken = reuse(config('full'), SUPPORT, self.main)
+        # checking-heap: full adds the runtime's routed cases, main only after a runtime change (below).
         self.assertEqual(set(taken['lanes']), {'zig-fmt', 'debug-units', 'kova-check', 'cases', 'cases-diagnostics',
-                                               'checking-heap', 'difftest', 'test-slow', 'check-docs', 'core', 'linux-arm64'})
+                                               'difftest', 'test-slow', 'check-docs', 'core', 'linux-arm64'})
         self.assertEqual(set(taken['lanes'].values()), {2.0})
         self.assertEqual((taken['directory'], taken['receipts']), (str(self.main), str(
             next(self.main.glob('runs/run-*')).relative_to(self.main))))
@@ -72,6 +73,10 @@ class Reuse(unittest.TestCase):
         self.assertIn('difftest', reused)
         for lane in ('native-probes', 'value-fuzz'):
             self.assertNotIn(lane, reused)
+
+    def test_a_main_that_ran_the_runtime_s_routed_cases_lends_its_checking_heap(self):
+        main_run(self.main, paths=(*PATHS, 'lib/runtime/io.c'))
+        self.assertIn('checking-heap', self.reused())
 
     def test_a_failed_skipped_or_missing_lane_runs(self):
         main_run(self.main, core='FAIL', difftest=None, check_docs='incomplete', test_slow='skip')
@@ -105,7 +110,7 @@ class Reuse(unittest.TestCase):
         for lane in ('kova-check', 'debug-units', 'cases', 'cases-diagnostics', 'case-classes', 'case-containment',
                      'threaded-fixture', 'release-build'):
             self.assertNotIn(lane, reused)
-        self.assertEqual(reused, {'zig-fmt', 'checking-heap', 'difftest', 'test-slow', 'check-docs', 'core', 'linux-arm64'})
+        self.assertEqual(reused, {'zig-fmt', 'difftest', 'test-slow', 'check-docs', 'core', 'linux-arm64'})
 
     def test_batch_takes_main_verdicts_receipts_and_kept_outputs(self):
         main_run(self.main)
@@ -179,7 +184,7 @@ class DryRun(unittest.TestCase):
         lines = outputs['full']
         self.assertIn('  reuse core                reused from main cccccccccccc (2 CPU-s)', lines)
         self.assertIn('  run   release-build       ReleaseSafe -Dverify-lowered=true kova and case runner', lines)
-        self.assertEqual(lines[-1], '  reused: 11 lanes passed in main cccccccccccc, 22 CPU-s of its run')
+        self.assertEqual(lines[-1], '  reused: 10 lanes passed in main cccccccccccc, 20 CPU-s of its run')
         for argv in ('main', 'full --only core'):
             self.assertFalse([line for line in outputs[argv] if 'reuse' in line], argv)
 

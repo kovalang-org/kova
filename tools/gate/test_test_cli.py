@@ -118,6 +118,10 @@ class Routing(unittest.TestCase):
                 with self.subTest(route=route.why, check=check):
                     lane = re.search(r"main's (\S+) lane", t.HAND[check][1])[1]
                     self.assertIn(lane, {*t.GATE_ALWAYS, *route.gate})
+                    if check in t.ROUTED_MODES:  # the lane adds the route's routed cases (main_cases)
+                        self.assertTrue(route.cases or route.case_globs)
+                        # full adds them unexpanded, whatever changed
+                        self.assertFalse([name for name in route.cases if '\\' in name])
 
     def test_gate_lanes_name_their_reasons_and_full_takes_all(self):
         lanes = t.gate_lanes(Diff(('src/opt/a.zig', 'src/opt/b.zig', 'docs.md')))
@@ -299,7 +303,7 @@ class Fast(unittest.TestCase):
         planned, notes = steps(Diff(('tests/cases/programs/hello/runs.txt', 'tests/cases/tooling/err_x/a.kova', 'lib/runtime/io.c',
                                      os_kova), {os_kova: ['export fn f() {']}), filters=['tasks'])
         self.assertEqual(list(planned), ['runtime-layout', 'runtime-conformance', 'units', 'build', 'std-check', 'cases', 'checked-heap',
-                                         'sanitized-runtime', 'linux-arm64', 'api', 'core'])
+                                         'linux-arm64', 'api', 'core'])
         expected = doc_snapshot_cases(t.case_paths(t.ROOT)) | {
             'c_library', 'cabi', 'err_internals', 'err_module_names', 'err_x', 'export', 'hello', 'tasks',
         }
@@ -313,8 +317,9 @@ class Fast(unittest.TestCase):
         self.assertEqual(units(['Build Summary: 5/5 steps succeeded; 544/545 tests passed (1 skipped)']), [])
         self.assertTrue(units(['Build Summary: 5/5 steps succeeded; 543/545 tests passed (1 skipped)']))
         self.assertEqual([note.split(':')[1] for note in notes],
-                         [' the documentation examples', ' linux-arm64 over every case',
-                          ' written-static over the routed cases', ' the Zig unit tests a runtime change could reach'])
+                         [' the documentation examples', ' linux-arm64 over every case', ' checked-heap over the routed cases',
+                          ' sanitized-runtime over the routed cases', ' written-static over the routed cases',
+                          ' the Zig unit tests a runtime change could reach'])
 
     def test_updates_only_explicitly_filtered_cases(self):
         planned, _ = steps(Diff(('tests/cases/programs/hello/runs.txt',)),
@@ -398,9 +403,15 @@ class Fast(unittest.TestCase):
                 self.assertNotIn('probes', planned)  # main's runtime-probes lane runs them
                 self.assertLessEqual({'runtime-probes', 'sanitized-runtime', 'written-static'},
                                      t.gate_lanes(Diff((path,))).keys())
-                # The routed C ABI cases: main's checking-heap and sanitized-runtime lanes don't run them, its
+                # The routed C ABI cases' modes are main's: its checking-heap and sanitized-runtime lanes add them, its
                 # written-static lane runs every executable case.
-                self.assertEqual([mode for mode in t.SUPPLEMENTAL if mode in planned], ['checked-heap', 'sanitized-runtime'])
+                self.assertFalse(set(t.SUPPLEMENTAL) & set(planned))
+                self.assertEqual(t.main_cases(Diff((path,))),
+                                 {'checked-heap': sorted(t.C_ABI), 'sanitized-runtime': sorted(t.C_ABI)})
+                self.assertIn("not run: checked-heap over the routed cases: main's checking-heap lane runs them; "
+                              '--only checked-heap runs it here', notes)
+                self.assertIn("not run: sanitized-runtime over the routed cases: main's sanitized-runtime lane runs "
+                              'them; --only sanitized-runtime runs it here', notes)
                 self.assertIn("not run: written-static over the routed cases: main's written-static lane runs every "
                               'executable case; --only written-static runs it here', notes)
                 self.assertEqual(list(steps(Diff((path,)), only='written-static')[0]), ['build', 'written-static'])
@@ -558,9 +569,9 @@ class Fast(unittest.TestCase):
                 (path / 'expected.txt').write_text('error[x]\n' if name.startswith('err_') else 'pass  main.test.kova "test"\n')
             diff = Diff(('lib/runtime/io.c', 'src/lower/a.zig', 'tests/cases/programs/touched/main.kova'))
             with patch.object(t, 'case_paths', return_value=paths):
-                # written-static by hand: main's lane runs every executable case.
+                # The runtime's modes by hand: main's lanes run them; the case change still runs checked-heap.
                 planned, _ = steps(diff, filters=['routed', 'err_'], scratch=root)
-                self.assertEqual([mode for mode in t.SUPPLEMENTAL if mode in planned], ['checked-heap', 'sanitized-runtime'])
+                self.assertEqual([mode for mode in t.SUPPLEMENTAL if mode in planned], ['checked-heap'])
                 for mode in t.SUPPLEMENTAL:
                     planned, _ = steps(diff, filters=['routed', 'err_'], only=mode, scratch=root)
                     self.assertIn(f'--mode={mode}', planned[mode].argv)
@@ -642,7 +653,10 @@ class MacPlan(unittest.TestCase):
         planned, notes = steps(diff)
         self.assertTrue({'sanitized-runtime', 'heavy-queue', 'core', 'cli-smoke'}.isdisjoint(planned))
         self.assertIn("not run: sanitized-runtime: macos-arm64's lane has no such pass; main runs it on x86-64 Linux",
-                      notes)
+                      steps(diff, only='sanitized-runtime')[1])
+        # Left to main by the runtime change: no --only here runs it.
+        self.assertIn("not run: sanitized-runtime over the routed cases: main's sanitized-runtime lane runs them; "
+                      "macos-arm64's lane has no such pass", notes)
         for name in ('core', 'cli-smoke', 'heavy-queue'):
             self.assertIn(f'not run: {name}: {t.X86_LINUX_STEPS[name]}; main checks it', notes)
         self.assertIn(f'not run: py-gate, py-tools: {t.X86_LINUX_STEPS["python"]}; main checks it', notes)
@@ -948,6 +962,19 @@ class GatePlan(unittest.TestCase):
             cfg = configure(tier, only, Diff(()), Path('/missing.jsonl'))
             rows = plan(cfg, Support(test_slow=True, probe_tier=True))
             self.assertEqual({lane for lane, (run, _) in rows.items() if run}, wanted)
+
+    def test_a_runtime_change_adds_its_routed_cases_to_the_modes_it_leaves_to_main(self):
+        cfg = configure('main', None, Diff(('lib/runtime/io.c',)), Path('/missing.jsonl'))
+        rows = plan(cfg, Support(test_slow=True, probe_tier=True))
+        for lane in ('checking-heap', 'sanitized-runtime'):
+            self.assertTrue(rows[lane][0], lane)
+            self.assertIn(', '.join(sorted(t.C_ABI)), rows[lane][1])
+        self.assertEqual(cfg['heap_filter'][-3:], sorted(t.C_ABI))
+        self.assertEqual(cfg['sanitized_filter'][-3:], sorted(t.C_ABI))
+        self.assertNotIn('cabi', configure('main', None, Diff(('src/opt/a.zig',)), Path('/missing.jsonl'))['heap_filter'])
+        # full runs them whatever changed: its lanes don't wait for a runtime change in their range.
+        cfg = configure('full', None, Diff(('src/opt/a.zig',)), Path('/missing.jsonl'))
+        self.assertEqual((cfg['heap_filter'][-3:], cfg['sanitized_filter'][-3:]), (sorted(t.C_ABI), sorted(t.C_ABI)))
 
     def test_python_tests_add_the_routed_bench_suite(self):
         bench = Diff(('bench/bench.py',))

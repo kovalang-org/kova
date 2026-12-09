@@ -8,14 +8,14 @@
          cases the change didn't touch, sweeps a corpus or hunts for bugs the change didn't aim at; the
          scheduled runs cover those (`main` every 30 minutes, `full` nightly, on GitHub-hosted runners):
          kova check of every case (main's kova-check lane), linux-arm64 beyond the changed cases (main's
-         linux-arm64 lane; a change to the lane's own tooling runs a sample), written-static over a
-         runtime change's routed cases (main's written-static lane), the documentation examples after a
-         compiler change (main's check-docs lane), every Zig unit after a runtime change (main's debug-units
-         lane), the self-checking programs but after a change to their generator (main's value-fuzz lane),
-         the differential, the fuzzers and the native probes. fast notes each one the change routes, and
-         --only STEP runs it by hand. A commit that adds to fast or widens a step states the step's measured
-         cost and what it catches that the scheduled runs would catch too late (tools/gate/README.md,
-         "Working-tree checks"). It runs on a Mac too, its cases as the macOS lane's passes; what checks
+         linux-arm64 lane; a change to the lane's own tooling runs a sample), checked-heap, sanitized-runtime
+         and written-static over a runtime change's routed cases (main's checking-heap, sanitized-runtime and
+         written-static lanes), the documentation examples after a compiler change (main's check-docs
+         lane), every Zig unit after a runtime change (main's debug-units lane), the self-checking programs
+         but after a change to their generator (main's value-fuzz lane), the differential, the fuzzers and
+         the native probes. fast notes each one the change routes, and --only STEP runs it by hand. A commit
+         that adds to fast or widens a step states the step's measured cost and what it catches that the
+         scheduled runs would catch too late (tools/gate/README.md, "Working-tree checks"). It runs on a Mac too, its cases as the macOS lane's passes; what checks
          x86-64 Linux alone says it didn't run.
   main   Whole-corpus checks and diff-routed lanes on a commit of main.
   full   Every lane on a commit of main.
@@ -77,8 +77,9 @@ import time
 #           (HAND says where); fast notes each, and runs it with --only STEP: 'docs' (check_docs.py: every
 #           documentation example, with the changed compiler), 'check sample' (kova check of
 #           target_cases.sample over every subject), 'linux-arm64' (above), 'linux-arm64 corpus' (the lane over
-#           every case), 'written-static' (over the routed cases), 'units' (every Zig unit test, after a runtime
-#           change, whose own suite is runtime-conformance)
+#           every case), 'checked-heap', 'sanitized-runtime', 'written-static' (over the routed cases; main's lanes
+#           of the first two add them: main_cases), 'units' (every Zig unit test, after a runtime change, whose own
+#           suite is runtime-conformance)
 #   python  `fast`, and the batch's python-tests beside GATE_PYTHON: folders of Python unit tests
 #   gate    main: lanes beyond the always-on checks (GATE_ALWAYS)
 C_ABI = ('c_library', 'export', 'cabi')
@@ -182,8 +183,8 @@ ROUTES = (
     # Compile the runtime as C with warnings as errors: tty-fatal covers the C library
     # and program layouts, epoll-shared covers epoll with and without sanitizers.
     Route('runtime', r'lib/runtime/', cases=C_ABI, gate=RUNTIME_LANES,
-          fast=frozenset({'checked-heap', 'sanitized-runtime', 'runtime-layout', 'runtime-conformance'}),
-          hand=frozenset({'written-static', 'units'})),
+          fast=frozenset({'runtime-layout', 'runtime-conformance'}),
+          hand=frozenset({'checked-heap', 'sanitized-runtime', 'written-static', 'units'})),
     Route('value walks', r'src/(?:core/(?:clone|display|drop|translate|values|walk)|checker/(?:format|operators))\.zig$',
           gate=frozenset({'runtime-probes'})),
     Route('link or std I/O', r'(?:src/native/(?:static_)?link|lib/std/(?:net|io|fs|task|process)\b)', gate=RUNTIME_LANES),
@@ -207,6 +208,8 @@ GATE_TRIGGERED = ('native-probes', 'sanitized-runtime', 'written-static', 'runti
 FULL_ONLY = ('native-accept', 'release-units', 'hand-probes', 'matrix', 'release-compile',
              'core-acceptance', 'core-lox', 'facts', 'facts-probes', 'facts-matrix', 'facts-value', 'linux-arm64-16k')
 SUPPLEMENTAL = ('checked-heap', 'sanitized-runtime', 'written-static')
+# The case modes whose main lane runs a fixed set: a route that leaves one to main has the lane add its routed cases.
+ROUTED_MODES = frozenset({'checked-heap', 'sanitized-runtime'})
 FAST_ONLY = ('units', 'cases', 'difftest', 'value-fuzz', 'probes', 'check', 'docs', 'private-refs',
              'host-lint', 'runtime-layout', 'runtime-conformance', 'std-c-names', 'heap-names', 'heavy-queue',
              'zig-fmt', 'std-check', 'core', 'cli-smoke',
@@ -308,7 +311,10 @@ HAND = {
     **dict.fromkeys(('linux-arm64', 'linux-arm64 corpus'), (
         'linux-arm64 over every case', "main's linux-arm64 lane runs every case on arm64 Linux", 'linux-arm64',
         'a sample under qemu (every case after a change to how arm64 programs are built or judged)')),
-    # main's checking-heap and sanitized-runtime lanes don't run the routed cases: fast runs those two modes.
+    # main's lanes of these two modes add the routed cases of a route that names them here (main_cases).
+    'checked-heap': ('checked-heap over the routed cases', "main's checking-heap lane runs them", 'checked-heap', 'it'),
+    'sanitized-runtime': ('sanitized-runtime over the routed cases', "main's sanitized-runtime lane runs them",
+                          'sanitized-runtime', 'it'),
     'written-static': ('written-static over the routed cases', "main's written-static lane runs every executable case",
                        'written-static', 'it'),
     'units': ('the Zig unit tests a runtime change could reach', "main's debug-units lane runs every one", 'units',
@@ -381,6 +387,23 @@ def gate_lanes(changed, *, full=False):
     return lanes
 
 
+def routed_cases(route, hits=None):
+    """The case-name filters `route` adds for the paths `hits` it matched; without `hits`, its fixed ones."""
+    return [*(route.cases if hits is None else (m.expand(template) for template in route.cases for m in hits)),
+            *(path.parent.name for pattern in route.case_globs
+              for path in (ROOT / 'tests/cases').glob(pattern) if path.is_file())]
+
+
+def main_cases(changed, *, full=False):
+    """The case-name filters main's lane of a case mode adds: the routed cases of each route that leaves that
+    mode to main (its `hand`), keyed by the mode; with `full`, every such route's, whatever changed."""
+    modes = {}
+    for route, hits in ([(route, None) for route in ROUTES] if full else matches(changed)):
+        for mode in route.hand & ROUTED_MODES:
+            modes.setdefault(mode, set()).update(routed_cases(route, hits))
+    return {mode: sorted(names) for mode, names in modes.items()}
+
+
 def python_suites(changed, *, full=False):
     """The routes' Python unit-test folders, each with why; with `full`, every one."""
     if full:
@@ -438,14 +461,10 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
     routes = matches(changed)
     cases, touched, probes, extra, hand = list(filters), set(), [], {}, {}
     for route, hits in routes:
-        for template in route.cases:
-            names = [m.expand(template) for m in hits]
-            if route.why == 'case':
-                touched.update(names)
-            else:
-                cases.extend(names)
-        cases.extend(path.parent.name for pattern in route.case_globs
-                     for path in (ROOT / 'tests/cases').glob(pattern) if path.is_file())
+        if route.why == 'case':
+            touched.update(routed_cases(route, hits))
+        else:
+            cases.extend(routed_cases(route, hits))
         for template in route.probes:
             probes += [m.expand(template) for m in hits]
         for check in route.fast:
@@ -457,9 +476,12 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
     probes = sorted(p for p in set(probes) if routable_probe(p))
     heavy = queued('test')
     steps = []
-    # In HAND's order: a route's checks are a set.
-    notes = list(dict.fromkeys(f'not run: {what}: {where}; --only {step} runs {here} here'
-                               for check, (what, where, step, here) in HAND.items() if check in hand and only is None))
+    # In HAND's order: a route's checks are a set. A case mode this machine's lane lacks can't run here at all.
+    lacks = {mode: HOST_PASSES['cases'].target for mode in SUPPLEMENTAL if HOST_PASSES and mode not in HOST_PASSES}
+    notes = list(dict.fromkeys(
+        f'not run: {what}: {where}; ' + (f"{lacks[step]}'s lane has no such pass" if step in lacks
+                                         else f'--only {step} runs {here} here')
+        for check, (what, where, step, here) in HAND.items() if check in hand and only is None))
 
     def add(name, why, argv=None, run=None, cwd=ROOT, passing=(0,), prepare=None, validate=None, env=None):
         if only in (None, name) or (name == 'build' and only in (
