@@ -1,6 +1,6 @@
 # Third-party notices
 
-Kova is licensed under Apache-2.0 WITH LLVM-exception ([LICENSE](LICENSE)). The parts below come from other projects and keep their own licences. Each licence text is in the tree beside the code it covers; this file is the index.
+Kova is licensed under Apache-2.0 WITH LLVM-exception ([LICENSE](LICENSE)). The parts below come from other projects and keep their own licences. In the repository each licence text is beside the code it covers, and a release carries them all under `licenses/` ([In a release](#in-a-release)); this file is the index.
 
 ## In the repository
 
@@ -19,11 +19,26 @@ Kova is licensed under Apache-2.0 WITH LLVM-exception ([LICENSE](LICENSE)). The 
 
 `kova` is built with Zig 0.17.1, and the build takes these from Zig's installation rather than from this repository:
 
-- Zig's standard library, compiled into `kova`, and compiler-rt: MIT, © Zig contributors.
+- Zig's standard library and compiler-rt, compiled into `kova`, and Zig's parts of the C library: MIT, © Zig contributors.
+- On Linux, glibc's start-up files, linked into `kova` and the shared libraries of its runtime, which load beside the system's glibc: LGPL-2.1-or-later, with an exception that allows linking them into any program.
 - musl's C library and headers, linked into the static programs `kova` writes for Linux: MIT, © Rich Felker et al.
-- The Linux kernel's user-space API headers, read by `c.h` when building for Linux: GPL-2.0 WITH Linux-syscall-note, which allows programs to include them without the GPL applying to the program.
+- The Linux kernel's user-space API headers, read by `c.h` when building for Linux: mostly GPL-2.0 WITH Linux-syscall-note, which allows programs to include them without the GPL applying to the program; a few are under LGPL-2.1 (or LGPL-2.0 or later), MIT or BSD-3-Clause instead or as well, or offer another licence as an alternative, as each file's `SPDX-License-Identifier` line says. Zig carries the headers without the kernel's licence texts: they are in [tools/release/licenses/linux/](tools/release/licenses/linux/), from Linux 6.12.
 
-Their licence texts are those in Zig's distribution. A release of `kova` ships them beside the binary.
+## In a release
+
+A release archive, `kova-<platform>.tar.gz`, unpacks to `kova`, its runtime `kova-runtime/`, Kova's `LICENSE`, this file and `licenses/`, which holds the text of every licence below, each in a directory of its own:
+
+| Part | Where in the archive | Licence texts in `licenses/` |
+| --- | --- | --- |
+| Zig's standard library, compiler-rt and C library parts | `kova`; `kova-runtime/<arch>-linux-musl/libcompiler_rt.a` and `libzigc.a` | `zig/LICENSE` |
+| Aro and its builtin C headers | `kova` | `zig/LICENSE`, the licence Aro ships under in Zig |
+| glibc's start-up files (Linux archives) | `kova`; the `.so` files of `kova-runtime/` | `glibc/LICENSES`, `linux/LGPL-2.1` |
+| musl's C library, start file and headers | `kova-runtime/<arch>-linux-musl/libc.a` and `crt1.o`; `kova-runtime/include/` | `musl/COPYRIGHT` |
+| Linux's user-space API headers | `kova-runtime/include/` | `linux/`: `COPYING`, `GPL-2.0`, `Linux-syscall-note`, `LGPL-2.1`, `MIT`, `BSD-3-Clause` |
+| mimalloc | `kova-runtime/<arch>-linux-musl/libkova-heap.a`; the runtime libraries and archives for macOS | `mimalloc/LICENSE` |
+| HACL\*, fiat-crypto, BearSSL, mlkem-native, musl's `libm`, Monocypher | compiled into `std`'s C: `libkova-std.a` and `kova-runtime/std/`; as source in `kova`, which compiles them for a program with C | `hacl/`, `fiat-crypto/`, `bearssl/`, `mlkem-native/`, `musl/COPYRIGHT`, `monocypher/` |
+
+`kova` and `kova-runtime/` also carry Kova's own compiler, runtime and standard library, under [LICENSE](LICENSE). The Linux `kova` loads the system's glibc and the macOS one the system's `libSystem`; neither is in the archive.
 
 ## In the programs `kova` builds
 

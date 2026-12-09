@@ -87,7 +87,7 @@ pub const usage =
     \\  run   [flags] [path] [-- args…] build and run a program
     \\  build [flags] [path]            write build outputs under kova-out/
     \\  doc   [flags] [name]            read guides and API docs (see `kova doc --help`)
-    \\  version                        print the compiler version (also `--version`)
+    \\  version                        print the version and commit of the compiler (also `--version`)
     \\
     \\A path defaults to the working directory. For check, test, run and build, Kova
     \\finds the nearest `kova.toml` from that path up. A `.kova` file outside `src/`

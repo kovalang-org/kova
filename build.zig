@@ -80,6 +80,7 @@ pub fn build(b: *std.Build) !void {
     // Where `std`'s bodies are, so a build reads those it checks alone (`src/std_index.zig`).
     kova.root_module.addAnonymousImport("std_index", .{ .root_source_file = index.addOutputFileArg("std-index.bin") });
     b.installArtifact(kova);
+    installCommit(b, kova);
     try precompileSupport(b, target, c_modules.items, cache_options);
     try crossSupport(b, c_modules.items);
 
@@ -313,6 +314,27 @@ pub fn build(b: *std.Build) !void {
         suites_step.dependOn(&run_suite.step);
     };
     if (!known) suites_step.dependOn(&b.addFail(b.fmt("-Dsuite={s} names no TLS suite: wycheproof, x509, limbo, openssl, bogo, fuzz, live", .{suite.?})).step);
+}
+
+/// `kova-runtime/commit`, which `kova version` prints (`src/main.zig`, `sourceCommit`): the
+/// commit being built and, on a second line, `modified` when tracked files differ from it;
+/// empty where the build root isn't the top of a Git checkout. A file beside the compiler
+/// rather than a build option, so that a commit, which changes no source, doesn't rebuild `kova`.
+/// Read once `kova` has compiled: a failed compile, which leaves the last `kova` installed, then
+/// leaves its commit too.
+fn installCommit(b: *std.Build, kova: *std.Build.Step.Compile) void {
+    if (b.graph.host.result.os.tag == .windows) return;
+    const git = b.addSystemCommand(&.{
+        "sh", "-c",
+        \\top=$(git rev-parse --show-prefix 2>/dev/null) && [ -z "$top" ] || exit 0
+        \\git rev-parse HEAD 2>/dev/null && { git diff --quiet HEAD -- 2>/dev/null || echo modified; } || true
+        ,
+    });
+    git.setName("read the commit");
+    git.setCwd(b.path("."));
+    git.has_side_effects = true;
+    git.step.dependOn(&kova.step);
+    b.getInstallStep().dependOn(&b.addInstallBinFile(git.captureStdOut(.{}), "kova-runtime/commit").step);
 }
 
 /// The paths of `std`'s source files under `lib/std`, as `list.kova` and `http/body.kova`, sorted:

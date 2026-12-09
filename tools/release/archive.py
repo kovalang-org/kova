@@ -1,0 +1,160 @@
+"""Build the release archives of `kova`, one per platform.
+
+    python3 tools/release/archive.py [--out DIR] [--optimize MODE] [PLATFORM ...]
+
+PLATFORM is linux-x86_64, linux-arm64 or macos-arm64; all three by default, each cross-built from any host
+by the pinned Zig on the PATH. Each archive, `DIR/kova-<platform>.tar.gz` (default DIR: `dist`), unpacks to
+one directory, `kova-<platform>/`:
+
+    kova                    the compiler
+    kova-runtime/           what it links and loads programs with, as `zig build` installs it
+    LICENSE                 Kova's licence
+    THIRD_PARTY_NOTICES.md  the parts from other projects, and which licence text covers each
+    licenses/               those texts, verbatim
+
+`DIR/SHA256SUMS` lists every archive in DIR. Entries are sorted, owned by root and timestamped with the
+commit's time, so an archive's bytes depend only on the sources, the toolchain and where they are: the
+debug info in `kova` names the directories of the checkout, of Zig and of Zig's cache (the CI runner's,
+in a release; a build elsewhere names its own, the user's home included).
+
+An optimised build of the compiler takes several GB of memory and minutes of every core: the release
+workflow runs this. `--optimize Debug` builds a Linux archive in about a minute, to check its layout.
+"""
+
+import argparse
+import gzip
+import hashlib
+import io
+import os
+import re
+import subprocess
+import sys
+import tarfile
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+
+# The Zig target each archive's `kova` is built for. Linux: GNU's C library, dynamically linked, from 2.34
+# on, the oldest the in-memory runtime libraries `kova` loads support (`build.zig`, `gnuTarget`): `kova`
+# loads them into its own process, which a static `kova` can't. macOS: from 14.4, as the runtime.
+PLATFORMS = {
+    'linux-x86_64': 'x86_64-linux-gnu.2.34',
+    'linux-arm64': 'aarch64-linux-gnu.2.34',
+    'macos-arm64': 'aarch64-macos.14.4',
+}
+
+# Safety checks stay on in the compiler: a bug in it then stops with a message and a stack trace
+# instead of building a wrong program. Their cost, against ReleaseFast on one 4-vCPU x86-64 runner: a
+# generated 100,000-line program's development build 0.94 s instead of 0.80, its release build 3.1 s
+# instead of 2.2, `kova` 78 MiB instead of 103 (its archive 28 MiB instead of 33).
+OPTIMIZE = 'ReleaseSafe'
+
+# Each licence text the archive's parts need (THIRD_PARTY_NOTICES.md says which part each covers):
+# its path in the archive's `licenses/`, its source (`zig:` = in the Zig installation), and the platforms
+# whose archive holds the part (None: all).
+LICENSES = [
+    ('zig/LICENSE', 'zig:LICENSE', None),
+    ('glibc/LICENSES', 'zig:lib/libc/glibc/LICENSES', ('linux-x86_64', 'linux-arm64')),
+    ('musl/COPYRIGHT', 'zig:lib/libc/musl/COPYRIGHT', None),
+    ('mimalloc/LICENSE', 'vendor/mimalloc/LICENSE', None),
+    ('hacl/LICENSE.txt', 'lib/std/crypto/hacl/LICENSE.txt', None),
+    ('hacl/LICENSE', 'lib/std/crypto/hacl/LICENSE', None),
+    ('fiat-crypto/LICENSE-MIT', 'lib/std/crypto/fiat/LICENSE-MIT', None),
+    ('fiat-crypto/LICENSE-APACHE', 'lib/std/crypto/fiat/LICENSE-APACHE', None),
+    ('fiat-crypto/LICENSE-BSD-1', 'lib/std/crypto/fiat/LICENSE-BSD-1', None),
+    ('bearssl/LICENSE.txt', 'lib/std/crypto/bearssl/LICENSE.txt', None),
+    ('mlkem-native/LICENSE', 'lib/std/crypto/mlkem/LICENSE', None),
+    ('monocypher/LICENCE.md', 'lib/std/password_kdf/monocypher/LICENCE.md', None),
+    # The Linux kernel's own texts (`COPYING` and `LICENSES/`, v6.12) for its user-space API headers in
+    # `kova-runtime/include/`, which Zig doesn't carry.
+    *((f'linux/{name}', f'tools/release/licenses/linux/{name}', None)
+      for name in ('COPYING', 'GPL-2.0', 'Linux-syscall-note', 'LGPL-2.1', 'MIT', 'BSD-3-Clause')),
+]
+
+
+def zig_root():
+    """The pinned Zig installation's top directory, which holds its `LICENSE` and `lib/`."""
+    text = subprocess.run(['zig', 'env'], check=True, capture_output=True, text=True).stdout
+    return Path(re.search(r'\.lib_dir = "([^"]+)"', text)[1]).parent
+
+
+def commit_time():
+    run = subprocess.run(['git', 'log', '-1', '--format=%ct'], cwd=ROOT, capture_output=True, text=True)
+    return int(run.stdout) if run.returncode == 0 and run.stdout.strip() else 0
+
+
+def build(platform, optimize, prefix):
+    subprocess.run(['zig', 'build', 'install', f'-Dtarget={PLATFORMS[platform]}', '-Dcpu=baseline',
+                    f'-Doptimize={optimize}', '--prefix', str(prefix), '--summary', 'none'], cwd=ROOT, check=True)
+
+
+def files(platform, prefix, zig):
+    """Each file of the archive: its path under the top directory, and where it comes from."""
+    bin_dir = prefix / 'bin'
+    for path in sorted(bin_dir.rglob('*')):
+        if path.is_symlink() or not (path.is_file() or path.is_dir()):
+            sys.exit(f'{path}: only files and directories go in an archive')
+        if path.is_file():
+            yield path.relative_to(bin_dir).as_posix(), path
+    yield 'LICENSE', ROOT / 'LICENSE'
+    yield 'THIRD_PARTY_NOTICES.md', ROOT / 'THIRD_PARTY_NOTICES.md'
+    for name, source, platforms in LICENSES:
+        if platforms is None or platform in platforms:
+            yield f'licenses/{name}', zig / source.removeprefix('zig:') if source.startswith('zig:') else ROOT / source
+
+
+def write(archive, top, entries, mtime):
+    """A gzipped tar of `entries` under `top/`, the same bytes for the same inputs."""
+    names = {name: source for name, source in entries}
+    dirs = {top} | {f'{top}/{parent}' for name in names for parent in map(str, Path(name).parents) if parent != '.'}
+
+    def info(name, mode, size=0, kind=tarfile.REGTYPE):
+        entry = tarfile.TarInfo(name)
+        entry.mode, entry.size, entry.type, entry.mtime = mode, size, kind, mtime
+        entry.uid = entry.gid = 0
+        entry.uname = entry.gname = 'root'
+        return entry
+
+    with open(archive, 'wb') as raw, gzip.GzipFile(filename='', mode='wb', fileobj=raw, mtime=0) as packed, \
+            tarfile.open(fileobj=packed, mode='w', format=tarfile.PAX_FORMAT) as tar:
+        for name in sorted(dirs | {f'{top}/{n}' for n in names}):
+            if name in dirs:
+                tar.addfile(info(name, 0o755, kind=tarfile.DIRTYPE))
+                continue
+            source = names[name.removeprefix(top + '/')]
+            data = source.read_bytes()
+            tar.addfile(info(name, 0o755 if os.access(source, os.X_OK) else 0o644, len(data)), io.BytesIO(data))
+
+
+def sums(out):
+    lines = [f'{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}\n' for p in sorted(out.glob('kova-*.tar.gz'))]
+    (out / 'SHA256SUMS').write_text(''.join(lines))
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    p.add_argument('platforms', nargs='*', metavar='PLATFORM', help=', '.join(PLATFORMS))
+    p.add_argument('--out', type=Path, default=ROOT / 'dist')
+    p.add_argument('--optimize', default=OPTIMIZE, choices=('Debug', 'ReleaseSafe', 'ReleaseFast', 'ReleaseSmall'))
+    args = p.parse_args()
+    if unknown := set(args.platforms) - PLATFORMS.keys():
+        p.error(f'no platform {", ".join(sorted(unknown))}: {", ".join(PLATFORMS)}')
+    args.out.mkdir(parents=True, exist_ok=True)
+    zig, mtime = zig_root(), commit_time()
+    for platform in args.platforms or PLATFORMS:
+        with tempfile.TemporaryDirectory(prefix='kova-release-') as scratch:
+            prefix = Path(scratch)
+            build(platform, args.optimize, prefix)
+            top = f'kova-{platform}'
+            entries = list(files(platform, prefix, zig))
+            archive = args.out / f'{top}.tar.gz'
+            write(archive, top, entries, mtime)
+            commit = (prefix / 'bin/kova-runtime/commit').read_text().split() or ['(none)']
+            print(f'{archive.name}: {archive.stat().st_size / 2**20:.1f} MiB, {len(entries)} files, '
+                  f'kova {(prefix / "bin/kova").stat().st_size / 2**20:.1f} MiB, commit {" ".join(commit)}')
+    sums(args.out)
+
+
+if __name__ == '__main__':
+    main()

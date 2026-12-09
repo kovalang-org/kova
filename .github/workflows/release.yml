@@ -1,0 +1,120 @@
+# Releases Kova when a push to main changes build.zig.zon's `.version` (tools/release/version.sh decides):
+# the archives of every platform are built on one Linux runner (tools/release/archive.py), each is checked on
+# a runner of its platform with nothing else installed (tools/release/check.sh), then tag v<version> and its
+# GitHub Release are made on the commit built, with the archives and SHA256SUMS. A failed run publishes
+# nothing: run it again by hand. A run by hand publishes only on main with `publish` ticked; otherwise it
+# makes a draft release, which makes no tag.
+name: release
+
+on:
+  push:
+    branches: [main]
+    paths: [build.zig.zon]
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: publish the release (on main only); unticked, the run makes a draft
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash  # with pipefail: a failed version.sh fails its step, not just tee
+
+concurrency:
+  group: release-${{ github.ref }}
+
+jobs:
+  version:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      release: ${{ steps.version.outputs.release }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: version
+        env:
+          BEFORE: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.event.before || '' }}
+        run: sh tools/release/version.sh "$BEFORE" | tee -a "$GITHUB_OUTPUT"
+
+  build:
+    needs: version
+    if: needs.version.outputs.release == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Zig, by its pinned SHA-256
+        run: python3 tools/gate/workflow.py zig "$RUNNER_TEMP/toolchains"
+      - run: python3 tools/release/archive.py --out dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: archives
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true  # a rerun of the job replaces them
+
+  check:
+    needs: [version, build]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: linux-x86_64, runner: ubuntu-24.04 }
+          - { platform: linux-arm64, runner: ubuntu-24.04-arm }
+          - { platform: macos-arm64, runner: macos-15 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    env:
+      ARCHIVE: dist/kova-${{ matrix.platform }}.tar.gz
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            tools/release
+            tests/cases/programs
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: archives
+          path: dist
+      - name: Check the archive in a fresh Ubuntu 22.04 container
+        if: runner.os == 'Linux'
+        run: |
+          docker run --rm -v "$PWD:/w:ro" -w /w ubuntu:22.04 \
+            sh tools/release/check.sh "$ARCHIVE" "kova $VERSION (commit $(echo "$GITHUB_SHA" | cut -c1-12))" bare
+      - name: Check the archive
+        if: runner.os == 'macOS'
+        run: sh tools/release/check.sh "$ARCHIVE" "kova $VERSION (commit $(echo "$GITHUB_SHA" | cut -c1-12))"
+
+  publish:
+    needs: [version, check]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: archives
+          path: dist
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.version.outputs.version }}
+          PUBLISH: ${{ github.ref == 'refs/heads/main' && (github.event_name == 'push' || inputs.publish) }}
+        # gh uploads to a draft and publishes it, which makes the tag, only once every asset is up; a failed
+        # upload deletes the draft.
+        run: |
+          draft=--draft
+          [ "$PUBLISH" != true ] || draft=
+          gh release create "v$VERSION" dist/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" $draft \
+            --title "Kova $VERSION" \
+            --notes "Unpack the archive of your platform and run \`kova\` from the directory it makes; the README's \"Try it\" shows the line for each. SHA256SUMS lists each archive's SHA-256."

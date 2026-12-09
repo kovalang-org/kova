@@ -281,6 +281,21 @@ fn keepsStdout(args: []const [:0]const u8) bool {
     return false;
 }
 
+/// The commit `kova` was built from, which the install writes beside it, `kova-runtime/commit`
+/// (`build.zig`, `installCommit`): its first 12 hex digits, and whether tracked files differed
+/// from it. Null where the file is missing or empty, as in a build outside a Git checkout.
+fn sourceCommit(arena: Allocator, io: Io) ?struct { sha: []const u8, modified: bool } {
+    const exe = std.process.executablePathAlloc(io, arena) catch return null;
+    const path = std.fs.path.join(arena, &.{ std.fs.path.dirname(exe) orelse return null, "kova-runtime", "commit" }) catch return null;
+    const text = Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(256)) catch return null;
+    var words = std.mem.tokenizeAny(u8, text, " \n");
+    const sha = words.next() orelse return null;
+    if (sha.len < 12) return null;
+    for (sha) |ch| if (!std.ascii.isHex(ch)) return null;
+    const next = words.next() orelse "";
+    return .{ .sha = sha[0..12], .modified = std.mem.eql(u8, next, "modified") };
+}
+
 fn isCheckBatch(args: []const [:0]const u8) bool {
     return args.len >= 3 and std.mem.eql(u8, args[1], "check") and std.mem.eql(u8, args[2], "--internal-check-batch");
 }
@@ -337,7 +352,9 @@ pub fn run(arena: Allocator, io: Io, env: *std.process.Environ.Map, out: *Io.Wri
     if (cmd == .add) return @import("driver/add.zig").run(arena, io, env, out, err_out, opts.dependency.?);
     if (cmd == .doc) return driver_doc.run(arena, io, env, out, err_out, opts, try Io.Dir.cwd().realPathFileAlloc(io, ".", arena));
     if (cmd == .version) {
-        try out.writeAll("kova " ++ @import("build_options").version ++ "\n");
+        try out.writeAll("kova " ++ @import("build_options").version);
+        if (sourceCommit(arena, io)) |c| try out.print(" (commit {s}{s})", .{ c.sha, if (c.modified) ", modified" else "" });
+        try out.writeAll("\n");
         return 0;
     }
     const host_target = @import("host/target.zig").target;

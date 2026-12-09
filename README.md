@@ -4,7 +4,7 @@
 
 > Kova is experimental. The syntax and the standard library change without notice. It runs on x86-64 and arm64 Linux and on macOS with Apple silicon. See [Status](#status).
 
-> **This README is a draft.** Every part that isn't final is marked **Placeholder**, with what will replace it: the build comparison, the runtime figures and the install instructions.
+> **This README is a draft.** Every part that isn't final is marked **Placeholder**, with what will replace it: the build comparison, the runtime figures and the install links, which work once the first release is published.
 
 ## Why another language
 
@@ -88,7 +88,29 @@ There are no hidden values: no implicit globals, no default arguments, no except
 
 ## Try it
 
-> **Placeholder: install instructions.** Release archives aren't published yet. This section will show one download line for each platform: x86-64 Linux, arm64 Linux and macOS on Apple silicon. Until then, build from source with Zig 0.17.1: `zig build` at the repository root writes `zig-out/bin/kova`.
+> **Placeholder: no release is published yet,** so the links below don't work until the first one is. Until then, build from source with Zig 0.17.1: `zig build` at the repository root writes `zig-out/bin/kova`.
+
+Each line downloads the release for one platform and unpacks it into `kova-<platform>/` in the current directory:
+
+```sh
+# Linux on x86-64
+curl -fsSL https://github.com/kovalang-org/kova/releases/latest/download/kova-linux-x86_64.tar.gz | tar xz
+# Linux on arm64
+curl -fsSL https://github.com/kovalang-org/kova/releases/latest/download/kova-linux-arm64.tar.gz | tar xz
+# macOS on Apple silicon
+curl -fsSL https://github.com/kovalang-org/kova/releases/latest/download/kova-macos-arm64.tar.gz | tar xz
+```
+
+Put that directory on your `PATH`, then make a package and run it:
+
+```console
+$ export PATH="$PWD/kova-linux-x86_64:$PATH"
+$ kova init hello && cd hello && kova run
+initialized package hello
+Hello, Kova!
+```
+
+Programs in Kova alone need nothing else installed: no Zig, no C compiler. Linux needs glibc 2.34 or later (Ubuntu 22.04, Debian 12, RHEL 9 and later), macOS version 14.4 or later. The macOS build isn't notarized yet: download it with `curl` as above, not with a browser, whose downloads macOS refuses to run until they are.
 
 Then point your agent at `kova doc`. It prints the language overview, the list of guides and how to look up any standard library function. That's all an agent needs to start.
 

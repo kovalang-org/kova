@@ -34,10 +34,12 @@ kova test  [flags] [path]             select, list or run tests
 kova run   [flags] [path] [-- args…]   check, build temporarily, then run the program
 kova build [flags] [path] [--out-dir=DIR]  check, then write a program or C library
 kova doc   [flags] [name]             read language guides and API docs
-kova version                         print the compiler version (also --version)
+kova version                         print the version and commit of the compiler (also --version)
 ```
 
 `kova --help`, `kova -h` and `kova help` print usage on stdout and exit 0. To ask for a command's usage, put the command after any of these forms (`kova help test`), or put `--help` or `-h` after the command (`kova test --help`). `build` and `doc` have usage of their own: `kova build --help` lists the platforms this machine builds for. With no command, an unknown command or a missing required argument, Kova prints usage on stderr and exits 2. Other usage errors print one line with a correction, not the usage page.
+
+`kova version` prints the release and the commit the compiler was built from, as `kova 0.1.0 (commit 1a2b3c4d5e6f)`, with `, modified` after the commit when it was built from sources with uncommitted changes. A bug report names both.
 
 ## Init
 

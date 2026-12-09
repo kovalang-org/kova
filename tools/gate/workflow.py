@@ -4,6 +4,7 @@ around tools/test.py, which plans, runs and judges it.
 
   tools/gate/workflow.py judged         whether another run already judged this commit with a whole `main`
   tools/gate/workflow.py setup DIR      the host's packages and user manager; Zig and Go, by pinned SHA-256, in DIR
+  tools/gate/workflow.py zig DIR        Zig alone, as setup installs it (the release workflow's build)
   tools/gate/workflow.py report OUT     the job summary, and the artifact's files in OUT
 
 `judged` (a scheduled `main`): GitHub's API through GITHUB_TOKEN lists this workflow's newest 100 runs on
@@ -114,6 +115,16 @@ def setup(directory):
     output('GITHUB_ENV', f'DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/{uid}/bus')
 
     directory = Path(directory)
+    zig(directory)
+    go = directory / f'go-{GO}'
+    if not fetch(f'https://go.dev/dl/go{GO}.linux-amd64.tar.gz', GO_SHA256, go):
+        raise SystemExit(f'workflow.py: go {GO} did not download')
+    output('GITHUB_PATH', str(go / 'bin'))
+    return 0
+
+
+def zig(directory):
+    directory = Path(directory)
     name = f'zig-x86_64-linux-{ZIG}.tar.xz'
     try:
         with urllib.request.urlopen(ZIG_MIRRORS, timeout=30) as response:
@@ -122,19 +133,15 @@ def setup(directory):
         print(f'{ZIG_MIRRORS}: {error}', file=sys.stderr)
         mirrors = []
     random.shuffle(mirrors)
-    zig = directory / f'zig-{ZIG}'
+    home = directory / f'zig-{ZIG}'
     for base in [*mirrors, f'https://ziglang.org/download/{ZIG}']:
-        if fetch(f'{base}/{name}?source=kova-ci', ZIG_LINUX_X64_SHA256, zig):
+        if fetch(f'{base}/{name}?source=kova-ci', ZIG_LINUX_X64_SHA256, home):
             print(f'zig {ZIG}: {base}')
             break
-        shutil.rmtree(zig, ignore_errors=True)
+        shutil.rmtree(home, ignore_errors=True)
     else:
         raise SystemExit(f'workflow.py: no source served {name}')
-    go = directory / f'go-{GO}'
-    if not fetch(f'https://go.dev/dl/go{GO}.linux-amd64.tar.gz', GO_SHA256, go):
-        raise SystemExit(f'workflow.py: go {GO} did not download')
-    output('GITHUB_PATH', str(go / 'bin'))
-    output('GITHUB_PATH', str(zig))
+    output('GITHUB_PATH', str(home))
     return 0
 
 
@@ -194,8 +201,8 @@ def report(out):
 def main(argv):
     if argv[:1] == ['judged'] and len(argv) == 1:
         return judged()
-    if argv[:1] in (['setup'], ['report']) and len(argv) == 2:
-        return {'setup': setup, 'report': report}[argv[0]](argv[1])
+    if argv[:1] in (['setup'], ['zig'], ['report']) and len(argv) == 2:
+        return {'setup': setup, 'zig': zig, 'report': report}[argv[0]](argv[1])
     raise SystemExit(__doc__)
 
 
