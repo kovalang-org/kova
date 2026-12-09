@@ -12,7 +12,7 @@ times the runtime rows' live lanes (Kova dev and release, hand-written C by the 
 build rows' cold and edit builds, and prints the receipt on standard output. `report` re-renders OUT/REPORT.md.
 
 Timing is a smoke test: a few readings per lane under whatever load the host has, with the load recorded. No
-bench mode, CPU pinning, resctrl, perf counters or pinned hash seeds; the frozen Clang and matched C lanes need the
+bench mode, CPU pinning, resctrl, perf counters or pinned hash seeds; the Kova via C and matched C lanes need the
 x86-64 capture. Ratios are compared with the x86-64 receipt (bench/results/latest.json.gz): Kova release, C, Go and
 Rust from it; Kova dev runtime from a baseline pair receipt of the same revision (--x86-dev), whose numbers the
 receipt keeps.
@@ -55,7 +55,7 @@ REFERENCES = {'c': 'C', 'go': 'Go', 'rust': 'Rust'}
 # Where a user-level Go or Rust install lives when a non-login shell's PATH lacks it.
 EXTRA_PATH = ('~/.cargo/bin', '~/go/bin', '/opt/homebrew/bin', '/usr/local/go/bin')
 NOT_MEASURED = ('bench mode (CPU isolation, frequency cap, cache and bandwidth partitioning)', 'CPU pinning',
-                'perf counters', 'pinned hash seeds', 'frozen Clang -O2 and matched C lanes (x86-64 capture)',
+                'perf counters', 'pinned hash seeds', 'Kova via C and matched C lanes (x86-64 capture)',
                 'Lox full inputs and the larger LOC trees (left out of the default x86-64 run too)')
 
 
@@ -286,7 +286,7 @@ def measure(args):
                        git=sp.run(['git', 'rev-parse', 'HEAD'], cwd=ROOT, capture_output=True, text=True).stdout.strip()
                        or None, host=host_info(), reps=args.reps, kova=dict(sha256=inputs.digest(kova)),
                        load_start=load(), uptime_start=sp.check_output(['uptime'], text=True).strip(),
-                       not_measured=list(NOT_MEASURED), c_flags={n: c_flags(n) for n in inputs.HANDWRITTEN},
+                       c_flags={n: c_flags(n) for n in inputs.HANDWRITTEN},
                        runtime={}, build={})
         say(f'load {receipt["load_start"]}')
         packages = {}
@@ -503,7 +503,7 @@ def render(receipt):
              f'A smoke test, not a scoreboard run: median of {receipt["reps"]} readings per runtime lane, lanes rotated per '
              'round, one cold and one edit reading per build, under whatever else the host was running. CPU is user plus '
              'system time and RSS the peak resident set, both from `wait4`. Not measured here: '
-             + '; '.join(receipt['not_measured']) + '.', '',
+             + '; '.join(NOT_MEASURED) + '.', '',
              'Kova is built ReleaseFast from the commit. Hand-written C is the host\'s clang -O2 with the x86-64 flags less '
              '`-march=x86-64`; Go and Rust use their default target (the target\'s baseline). Ratios are Kova divided by '
              'the reference; lower is better.', '',
@@ -551,11 +551,11 @@ def render(receipt):
     lines += ['## Build cost', '',
               'One cold build (empty caches: Go builds its standard library) and one edit build (a one-line change) per '
               'tier and lane. Kova dev compares with `go build -gcflags=-N -l` and a Cargo debug build, release with '
-              '`go build` and `cargo build --release`. Here, Clang is the hand-written C port\'s compile and link; on '
-              'x86-64 it is the frozen Clang -O2 replay of the captured C build, a different program. RSS is the '
-              'largest process\'s peak.', '',
-              table('Workload,Tier,Cache,Kova CPU ms,Kova RSS MiB,CPU / Clang,CPU / Go,CPU / Rust,'
-                    'x86-64 Kova CPU ms,x86-64 Kova RSS MiB,x86-64 / Clang,x86-64 / Go,x86-64 / Rust', rows), '']
+              '`go build` and `cargo build --release`. Here, C is the hand-written C port\'s Clang `-O2` compile and '
+              'link; on x86-64 the reference is Kova via C, a replay of the captured Clang build of the C that '
+              'Kova\'s earlier back end emitted: a different program. RSS is the largest process\'s peak.', '',
+              table('Workload,Tier,Cache,Kova CPU ms,Kova RSS MiB,CPU / C,CPU / Go,CPU / Rust,'
+                    'x86-64 Kova CPU ms,x86-64 Kova RSS MiB,x86-64 / Kova via C,x86-64 / Go,x86-64 / Rust', rows), '']
     failures = [(f'`{key}`', lane, msg) for key, result in receipt['runtime'].items()
                 for lane, msg in result.get('errors', {}).items()]
     failures += [(f'`{name}` build', f'{lane} {tier} {cache}', r['error']) for name, result in receipt['build'].items()

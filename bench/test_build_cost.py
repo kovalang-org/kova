@@ -197,7 +197,7 @@ class BuildCostTest(unittest.TestCase):
                 cost.inputs.logged(argv, root / 'compile.log', cwd=folder)
             with self.assertRaisesRegex(ValueError, r'(?s)`\S+ build --release \S+/input` exited 1;.*1 error$'):
                 paired_runs.compile_copy(root / 'copy', str(kova), root / 'pkg', env={}, release=True)
-            # Frozen Clang's worker: its build printed to the job's log, from inside the sandbox.
+            # The Kova via C replay's worker: its build printed to the job's log, from inside the sandbox.
             worker = ['sh', '-c', 'echo "error: no such file" >&2; echo \'{"error": "`clang` exited 1"}\'']
             error = cost.run_job(dict(sandbox=worker, cwd=folder, env={}), root / 'clang.log', False)['error']
             self.assertEqual(error, f'`clang` exited 1; see {root / "clang.log"}\n    error: no such file')
@@ -255,7 +255,7 @@ class BuildCostTest(unittest.TestCase):
         rows['map']['source_changed'] = 'source changed since capture: main.kova (why)'
         labelled, labelled_notes = cost.report(data, past)
         self.assertEqual(labelled['map'][:2], ['### map build', rows['map']['source_changed']])
-        self.assertIn('| map (source changed since capture) | cold | 0.225× | pass |', '\n'.join(labelled_notes))
+        self.assertIn('| map (source edited after its Kova via C capture) | cold | 0.225× | pass |', '\n'.join(labelled_notes))
         del rows['map']['source_changed']
         summary = '\n'.join(notes)
         self.assertIn('| map | cold | 0.225× | pass |', summary)

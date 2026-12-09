@@ -1,4 +1,4 @@
-"""Run and account for build commands, including inside frozen Clang's sandbox."""
+"""Run and account for build commands, including inside the Kova via C replay's sandbox."""
 
 from contextlib import nullcontext
 import json

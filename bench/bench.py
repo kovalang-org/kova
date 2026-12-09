@@ -31,7 +31,7 @@ ENV = {'PATH': os.environ['PATH'], 'LC_ALL': 'C', 'TZ': 'UTC',
        'GOMAXPROCS': '1'}
 SCRIPT = [sys.executable, '-B', str(Path(__file__).resolve())]
 NOISY, NOISY_FULL = .05, .03  # spread flagged; --full repeats a row over its limit
-DRIFT = .10  # Clang live / cached CPU beyond this is flagged
+DRIFT = .10  # Kova via C live / cached CPU beyond this is flagged
 RUN_TIMEOUT = 300  # s per program run; the longest full input takes about 35 s
 
 
@@ -87,7 +87,7 @@ def runtime_references(name, rows, conf, tools, manifest, cache):
     """Key the cacheable reference lanes, so a --full run's can be adopted; read them from the cache.
 
     Host state (contention, memory, frequency) moves every lane of a row by a shared factor, up to 3x between
-    sessions, and Kova-heap lanes apart from glibc ones. So frozen Clang, the score denominator, always runs
+    sessions, and Kova-heap lanes apart from glibc ones. So Kova via C, the score denominator, always runs
     live, and its cached runs gauge that drift; matched C shares the native lane's heap and is never cached.
     """
     refs = dict(keys={}, cached={}, live={}, drift={})
@@ -123,7 +123,7 @@ def runtime_references(name, rows, conf, tools, manifest, cache):
 
 
 def cached_builds(rows, tools, cache):
-    """Key the Clang, Go and Rust build lanes; with a cache, move matching ones from live to cached."""
+    """Key the Kova via C, Go and Rust build lanes; with a cache, move matching ones from live to cached."""
     for name, row in rows.items():
         row['keys'] = {lane: references.build_key(lane, tools, spec) for lane, spec in row['lanes'].items()
                        if lane in references.BUILD_TOOL}
@@ -383,7 +383,8 @@ def diff(previous, data, key, lanes):
         prior = median_metric(old, lane, previous['config']['reps'], metric)
         value = median_metric(data['results'][key], lane, data['config']['reps'], metric)
         return f'{(value / prior - 1):+.2%}' if value is not None and prior else '—'
-    return [(key, lane, *(change(lane, m) for m in ('cpu_us', 'max_rss_kib', 'cycles:u'))) for lane in lanes]
+    return [(key, inputs.lane_name(lane), *(change(lane, m) for m in ('cpu_us', 'max_rss_kib', 'cycles:u')))
+            for lane in lanes]
 
 
 def report(data, previous):
@@ -397,10 +398,10 @@ def report(data, previous):
         action = prep['rows'][key]
         pkg = prep['packages'][action['package']]
         errors = {**pkg['errors'], **r['errors']}
-        failures.extend((key, lane, msg) for lane, msg in errors.items())
+        failures.extend((key, inputs.lane_name(lane), msg) for lane, msg in errors.items())
         if not pkg['lanes']:
             # Nothing was built (e.g. the source differs from the frozen capture): no row to compare cached lanes to.
-            reason = '; '.join(f'{lane}: {msg}' for lane, msg in errors.items()) or 'no lane prepared'
+            reason = '; '.join(f'{inputs.lane_name(lane)}: {msg}' for lane, msg in errors.items()) or 'no lane prepared'
             headline.extend([f'### {key}', f'refused: {reason}',
                              *build_tables.pop(action['package'], [])])
             continue
@@ -411,25 +412,25 @@ def report(data, previous):
             return ratio(median_of(series.get('native'), metric), median_of(series[lane], metric)) if lane != 'native' else '—'
         head_rows = []
         omitted = {**pkg['excluded'], **r['excluded']}
-        excluded.extend((key, lane, msg) for lane, msg in omitted.items())
-        noisy.extend(f'{key} {lane}' for lane in flagged(r, limit))
+        excluded.extend((key, inputs.lane_name(lane), msg) for lane, msg in omitted.items())
+        noisy.extend(f'{key} {inputs.lane_name(lane)}' for lane in flagged(r, limit))
         anchor = pkg['drift'].get(key)
         if cached and anchor and (now := median_of(series.get('clang'), 'cpu_us')):
             shift = now / median_of(anchor['samples'], 'cpu_us')
             drift.append((key, f'**{shift:.3f}×**' if abs(shift - 1) > DRIFT else f'{shift:.3f}×', anchor['date'][:10]))
         elif cached and not conf['smoke']:
-            drift.append((key, f'**unknown**: no {"live" if anchor else "cached"} Clang run',
+            drift.append((key, f'**unknown**: no {"live" if anchor else "cached"} Kova via C run',
                           anchor['date'][:10] if anchor else '—'))
         for lane, samples in series.items():
             if lane in omitted:
                 continue
             if lane in cached:
                 dates.add(cached[lane]['date'][:10])
-                label = f'{lane} (cached {cached[lane]["date"][:10]})'
+                label = f'{inputs.lane_name(lane)} (cached {cached[lane]["date"][:10]})'
                 spreads = [max(spread(values(samples, e)) for e in EVENTS[:2])] if samples else []
                 check, first = None, samples[0]
             else:
-                label = lane
+                label = inputs.lane_name(lane)
                 spreads = [max(x.values()) for s in r.get('spread', []) if (x := s.get(lane))]
                 check = r['checks'].get(lane)
                 first = samples[0] if samples else check
@@ -446,7 +447,8 @@ def report(data, previous):
                             cell([s['walk_ns_per_item'] for s in samples if 'walk_ns_per_item' in s])))
             if 'static' in (binary := pkg['lanes'].get(lane, {})):
                 c = spills.Counts(**binary['static'])
-                static.append((key, lane, binary['compile'].get('instructions:u', '—'), binary['bytes'], binary['code_bytes'],
+                static.append((key, inputs.lane_name(lane), binary['compile'].get('instructions:u', '—'),
+                               binary['bytes'], binary['code_bytes'],
                                *c.cells(), c.frame))
         headline.extend([f'### {key}', *filter(None, [pkg.get('source_changed')]),
                          table('Lane,Oracle,n,Threads seen,CPU ms,CPU ratio,Peak RSS KiB,RSS ratio,'
@@ -465,10 +467,10 @@ def report(data, previous):
             pairs.append((key, signs, cpu))
         differences.extend(diff(previous, data, key, pkg['lanes']))
     for name, pkg in prep['packages'].items():
-        live.extend((name, 'runtime', lane, reason) for lane, reason in pkg['live'].items())
+        live.extend((name, 'runtime', inputs.lane_name(lane), reason) for lane, reason in pkg['live'].items())
     for name, row in prep['build_rows'].items():
         dates.update(entry['date'][:10] for entry in row['cached'].values())
-        live.extend((name, 'build', lane, reason) for lane, reason in row['live'].items())
+        live.extend((name, 'build', inputs.lane_name(lane), reason) for lane, reason in row['live'].items())
     rounds = (f"{conf['reps']} rounds" + (f", repeated over {NOISY_FULL:.0%} spread" if conf['full'] else '')
               if results and not conf['smoke'] else '')
     builds = f"{conf['build_reps']} build round(s)" if data.get('build_results') and not conf['smoke'] else ''
@@ -480,7 +482,7 @@ def report(data, previous):
         *([f"Lanes marked cached are read from `bench/results/latest.json.gz` (measured {', '.join(sorted(dates))}); "
            'ratios set this run\'s native medians against them.'] if dates else []),
         *([] if conf['smoke'] else memory_report(list(chunks(data)), conf.get('bench_mode', 'auto'))),
-        *(['## Host drift: Clang CPU, live / cached',
+        *(['## Host drift: Kova via C CPU, live / cached',
            f'Cached lanes were measured on the host as it was then. Beyond ±{DRIFT:.0%} (bold), read their ratios as '
            'off by about that factor, or rerun with `--full`.',
            table('Action,Drift,Cached', drift)] if drift else []),

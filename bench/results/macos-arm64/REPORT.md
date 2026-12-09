@@ -6,7 +6,7 @@ Tools: Apple clang version 21.0.0; go version go1.27.3 darwin/arm64; rustc 1.99.
 
 Load average (1, 5, 15 min): [3.24, 5.58, 4.01] at start, [5.5, 4.76, 3.95] at end.
 
-A smoke test, not a scoreboard run: median of 3 readings per runtime lane, lanes rotated per round, one cold and one edit reading per build, under whatever else the host was running. CPU is user plus system time and RSS the peak resident set, both from `wait4`. Not measured here: bench mode (CPU isolation, frequency cap, cache and bandwidth partitioning); CPU pinning; perf counters; pinned hash seeds; frozen Clang -O2 and matched C lanes (x86-64 capture); Lox full inputs and the larger LOC trees (left out of the default x86-64 run too).
+A smoke test, not a scoreboard run: median of 3 readings per runtime lane, lanes rotated per round, one cold and one edit reading per build, under whatever else the host was running. CPU is user plus system time and RSS the peak resident set, both from `wait4`. Not measured here: bench mode (CPU isolation, frequency cap, cache and bandwidth partitioning); CPU pinning; perf counters; pinned hash seeds; Kova via C and matched C lanes (x86-64 capture); Lox full inputs and the larger LOC trees (left out of the default x86-64 run too).
 
 Kova is built ReleaseFast from the commit. Hand-written C is the host's clang -O2 with the x86-64 flags less `-march=x86-64`; Go and Rust use their default target (the target's baseline). Ratios are Kova divided by the reference; lower is better.
 
@@ -187,9 +187,9 @@ CPU is per run, except Lox zoo batch: per operation, as its work varies with spe
 
 ## Build cost
 
-One cold build (empty caches: Go builds its standard library) and one edit build (a one-line change) per tier and lane. Kova dev compares with `go build -gcflags=-N -l` and a Cargo debug build, release with `go build` and `cargo build --release`. Here, Clang is the hand-written C port's compile and link; on x86-64 it is the frozen Clang -O2 replay of the captured C build, a different program. RSS is the largest process's peak.
+One cold build (empty caches: Go builds its standard library) and one edit build (a one-line change) per tier and lane. Kova dev compares with `go build -gcflags=-N -l` and a Cargo debug build, release with `go build` and `cargo build --release`. Here, C is the hand-written C port's Clang `-O2` compile and link; on x86-64 the reference is Kova via C, a replay of the captured Clang build of the C that Kova's earlier back end emitted: a different program. RSS is the largest process's peak.
 
-| Workload | Tier | Cache | Kova CPU ms | Kova RSS MiB | CPU / Clang | CPU / Go | CPU / Rust | x86-64 Kova CPU ms | x86-64 Kova RSS MiB | x86-64 / Clang | x86-64 / Go | x86-64 / Rust |
+| Workload | Tier | Cache | Kova CPU ms | Kova RSS MiB | CPU / C | CPU / Go | CPU / Rust | x86-64 Kova CPU ms | x86-64 Kova RSS MiB | x86-64 / Kova via C | x86-64 / Go | x86-64 / Rust |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | `sort` | dev | cold | 12.7 | 30.3 | — | 0.002× | 0.043× | 25.4 | 41.8 | — | 0.003× | 0.132× |
 | `sort` | dev | edit | 9.9 | 26.6 | — | 0.057× | 0.038× | 18.9 | 30.6 | — | 0.124× | 0.156× |

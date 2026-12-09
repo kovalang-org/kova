@@ -11,7 +11,7 @@ def sample(lane, cpu, rss=1024):
 
 def receipt(runtime, x86_runtime):
     return dict(date='2026-01-01T00:00:00+00:00', git='0' * 40, reps=1, load_start=[1, 1, 1], load_end=[1, 1, 1],
-                not_measured=['perf counters'], runtime=runtime, build={},
+                runtime=runtime, build={},
                 host=dict(target='linux-aarch64', cpu='cpu', cpus=1, memory_gib=1, os='os', kernel='k', page_size=4096),
                 x86=dict(source=dict(receipt='r', date='2026-01-01', git='1' * 40, host='x86'), runtime=x86_runtime,
                          build={}))

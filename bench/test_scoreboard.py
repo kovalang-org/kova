@@ -358,8 +358,9 @@ class ScoreboardTest(unittest.TestCase):
         usage.update({'cycles:u': 100, 'instructions:u': 90, 'branch-misses:u': 0})
         native = dict(usage, lane='native', round=0, series=0, work=1)
         clang = dict(native, lane='clang', cpu_us=4000, max_rss_kib=400, wall_ns=3_000_000)
-        r = dict(samples=[native, clang], spread=[{'native': {'cycles:u': .06, 'instructions:u': 0}}], errors={},
-                 excluded={}, checks={'clang': {'peak_threads_observed': 4}})
+        spread = {'native': {'cycles:u': .06, 'instructions:u': 0}, 'clang': {'cycles:u': .07, 'instructions:u': 0}}
+        r = dict(samples=[native, clang], spread=[spread], errors={}, excluded={},
+                 checks={'clang': {'peak_threads_observed': 4}})
         go = {k: v * 2 for k, v in native.items() if k in references.RUNTIME_FIELDS}
         prep = dict(git='abc', rows={'r': {'package': 'p', 'kind': 'quiet'}}, build_rows={},
                     packages={'p': dict(errors={}, excluded={}, lanes={'native': {}, 'clang': {}},
@@ -369,18 +370,18 @@ class ScoreboardTest(unittest.TestCase):
                                                          samples=[dict(clang, cpu_us=2000)])})})
         conf = dict(reps=1, build_reps=1, full=False, smoke=False)
         report = board.report(dict(config=conf, prepare=prep, results={'r': r}, mode='shared'), None)
-        self.assertIn('| clang | pass | 1 | 4 | 4.000 [4.000, 4.000] | 1.500× | '
+        self.assertIn('| Kova via C | pass | 1 | 4 | 4.000 [4.000, 4.000] | 1.500× | '
                       '400.000 [400.000, 400.000] | 0.500× | 0.003 [0.003, 0.003] | 3.000× |', report)
         self.assertIn('| go (cached 2026-12-01) | pass | 1 | — | 12.000 [12.000, 12.000] | 0.500× |', report)
         self.assertIn('| p | runtime | rust | key changed: toolchain |', report)
-        self.assertIn('Spread over 5% (flagged): r native.', report)
+        self.assertIn('Spread over 5% (flagged): r native, r Kova via C.', report)
         self.assertIn('| r | **2.000×** | 2026-12-01 |', report)
         self.assertIn('**6.0%**', report)
-        # A row with cached lanes and no cached Clang run says its drift is unknown; one without cached lanes
+        # A row with cached lanes and no cached Kova via C run says its drift is unknown; one without cached lanes
         # has no drift row.
         prep['packages']['p']['drift'] = {}
         report = board.report(dict(config=conf, prepare=prep, results={'r': r}, mode='shared'), None)
-        self.assertIn('| r | **unknown**: no cached Clang run | — |', report)
+        self.assertIn('| r | **unknown**: no cached Kova via C run | — |', report)
         prep['packages']['p'].update(cached={}, drift={'r': dict(date='2026-12-01', samples=[clang])})
         report = board.report(dict(config=conf, prepare=prep, results={'r': r}, mode='shared'), None)
         self.assertNotIn('Host drift', report)
@@ -399,13 +400,13 @@ class ScoreboardTest(unittest.TestCase):
         self.assertIn(f'### loc\n\nrefused: source: {refused}\n\n### n', report)
         self.assertIn(f'| loc | source | {refused} |', report)
         self.assertIn('| n | native | build failed |', report)
-        self.assertIn('| clang | pass | 1 | 4 | 4.000 [4.000, 4.000] | — |', report)
+        self.assertIn('| Kova via C | pass | 1 | 4 | 4.000 [4.000, 4.000] | — |', report)
         self.assertIn('### r', report)
         # An allowed drift runs and labels the row beside its ratios.
         prep['packages']['p']['source_changed'] = 'source changed since capture: src/main.kova (why)'
         report = board.report(dict(config=conf, prepare=prep, results={'r': r}, mode='shared'), None)
         self.assertIn('### r\n\nsource changed since capture: src/main.kova (why)\n\n| Lane |', report)
-        self.assertIn('| r (source changed since capture) | native |', report)
+        self.assertIn('| r (source edited after its Kova via C capture) | native |', report)
         # Host memory per row series: a fragmented chunk is flagged near the top; smoke has no section.
         start = dict(time=0, free_2m={'Normal': 0}, compact_stall=0, compact_fail=0, thp_fault_alloc=0,
                      thp_fault_fallback=0)

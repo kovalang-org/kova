@@ -98,7 +98,7 @@ def prepare(out, conf, sources, manifest):
             if (toolchain(clang['tools']['cc'], env) != clang['toolchain'] or
                     sp.check_output([clang['tools']['objcopy'], '--version'], env=env, text=True)
                     != clang['objcopy_version']):
-                raise ValueError('frozen Clang or objcopy toolchain differs')
+                raise ValueError('the captured Clang or objcopy toolchain differs')
         except (OSError, ValueError, sp.SubprocessError) as e:
             clang_error = str(e)
     for name, (src, graph, actions, source_error, changed) in sources.items():
@@ -434,7 +434,7 @@ def report(data, previous):
     for name, tiers in results.items():
         row = prep[name]
         rows = []
-        failures.extend((name, lane, msg) for lane, msg in row['errors'].items())
+        failures.extend((name, inputs.lane_name(lane), msg) for lane, msg in row['errors'].items())
         for tier, widths in tiers.items():
             for width, rounds in widths.items():
                 k = int(width)
@@ -443,11 +443,11 @@ def report(data, previous):
                         failures.append((name, f'{tier} K={k}', r['error']))
                     for lane, obs in r.get('compile', {}).items():
                         if 'error' in obs:
-                            failures.append((name, f'{lane} compile instructions', obs['error']))
+                            failures.append((name, f'{inputs.lane_name(lane)} compile instructions', obs['error']))
                         else:
-                            compile_.append((name, lane, obs['instructions:u']))
-                    failures.extend((name, f'{s["lane"]} {tier} {s["cache"]} K={k} round {s["round"]}', s['error'])
-                                    for s in r['samples'] if 'error' in s)
+                            compile_.append((name, inputs.lane_name(lane), obs['instructions:u']))
+                    failures.extend((name, f'{inputs.lane_name(s["lane"])} {tier} {s["cache"]} K={k} round {s["round"]}',
+                                     s['error']) for s in r['samples'] if 'error' in s)
                 cached = {lane: entry for lane, entry in row.get('cached', {}).items()
                           if k == 1 and tier in entry['results']}
                 for cache in ('cold', 'edit'):
@@ -461,11 +461,12 @@ def report(data, previous):
                                  zip(METRICS, (1000, 1024, 1024, 1e9), strict=True)]
                         ratios = [ratio(median_metric(samples('native'), m), median_metric(series, m))
                                   if lane != 'native' else '—' for m in METRICS[:2]]
-                        label = f'{lane} (cached {cached[lane]["date"][:10]})' if lane in cached else lane
-                        rows.append((label, tier if lane != 'clang' else 'Clang -O2', cache, k, len(series),
+                        label = inputs.lane_name(lane) + (f' (cached {cached[lane]["date"][:10]})'
+                                                          if lane in cached else '')
+                        rows.append((label, tier, cache, k, len(series),
                                      stats[0], ratios[0], stats[1], ratios[1], *stats[2:]))
                         if previous and lane not in cached:
-                            comparisons.append((name, lane, tier, cache, k,
+                            comparisons.append((name, inputs.lane_name(lane), tier, cache, k,
                                                 *build_diff(previous, data, name, tier, width, lane, cache, series)))
                     if tier != 'release' or k != 1 or smoke:
                         continue
@@ -477,7 +478,7 @@ def report(data, previous):
                         verdict = 'not measured' if cpu is None or not clang else 'pass' if 4 * cpu <= clang else 'over budget'
                         budget.append((inputs.marked(name, row.get('source_changed')), cache, ratio(cpu, clang), verdict))
         alias = ', '.join(f'`{key}`' for key in row['actions'])
-        omitted = '; '.join(f'{lane}: {reason}' for lane, reason in row['excluded'].items())
+        omitted = '; '.join(f'{inputs.lane_name(lane)}: {reason}' for lane, reason in row['excluded'].items())
         sections[name] = [f'### {name} build', *([f'Shared by {alias}.'] if alias else []),
                          *filter(None, [row.get('source_changed')]),
                          table('Lane,Tier,Cache,K,n,CPU ms,CPU ratio,Group peak MiB,Peak ratio,Max process RSS MiB,Wall s', rows),
@@ -492,9 +493,11 @@ def report(data, previous):
     return sections, [
             *(['## Release compile instrument', 'Separate cold builds, without spill recording; not on the build-cost clock.',
                table('Workload,Lane,Compile instructions:u', compile_)] if compile_ else []),
-            *(['## Release compile budget', 'Pass means native CPU ≤ ¼ of the frozen Clang -O2 compile/link CPU, before rounding. '
-               'The edit rebuilds the app translation unit and relinks; no C emitter is on the Clang clock.',
-               table('Workload,Cache,Kova / Clang CPU,Verdict', budget)] if budget else []),
+            *(['## Release compile budget',
+               'Pass means native CPU ≤ ¼ of Kova via C\'s, before rounding: its captured Clang `-O2` compile and link '
+               'steps, replayed. The edit rebuilds the app translation unit and relinks; the earlier back end\'s C '
+               'emission is not on its clock.',
+               table('Workload,Cache,Kova / Kova via C CPU,Verdict', budget)] if budget else []),
             *(['## Build scaling', 'Serial release CPU at 100k must not exceed either linear projection '
                '(10× 10k and 3⅓× 30k). This tests the generated series, not arbitrary source.',
                table('Cache,100k / 10k,100k / 30k,Verdict', linear)] if linear else []),

@@ -85,7 +85,7 @@ class ReferencesTest(unittest.TestCase):
                     build_results={'map': {'dev': {'1': native}, 'release': {'1': native}}},
                     prepare=dict(tools={}, build_rows={'map': row}))
         tables, notes = cost.report(data, {})
-        self.assertIn('| clang (cached 2026-12-01) | Clang -O2 | cold | 1 | 1 | 0.500 [0.500, 0.500] | 0.200× |',
+        self.assertIn('| Kova via C (cached 2026-12-01) | release | cold | 1 | 1 | 0.500 [0.500, 0.500] | 0.200× |',
                       '\n'.join(tables['map']))
         self.assertIn('| map | cold | 0.200× | pass |', '\n'.join(notes))
 

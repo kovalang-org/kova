@@ -253,7 +253,13 @@ def require_frozen_source(m, graph, source):
 
 def marked(name, changed):
     """A summary-table cell for a row whose ratios rest on an allowed source change (require_frozen_source's label)."""
-    return f'{name} (source changed since capture)' if changed else name
+    return f'{name} (source edited after its Kova via C capture)' if changed else name
+
+
+def lane_name(lane):
+    """A lane as reports name it. The frozen reference's key, `clang`, would read as C: it is Kova's own programs,
+    compiled to C by Kova's earlier back end and then by Clang."""
+    return 'Kova via C' if lane == 'clang' else lane
 
 
 def runtime(kova):
