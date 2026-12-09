@@ -23,7 +23,7 @@ pub const call_rows = [_]habits.Row{
     .{ .module = "std::ptr", .names = &.{ "view", "slice", "from_raw_parts", "as_slice", "deref", "get" }, .handler = view },
 };
 
-pub const value_rows = [_]habits.ValueRow{pointerMethod};
+pub const value_rows = [_]habits.ValueRow{.{ .handler = pointerMethod }};
 
 /// `ptr::addr_of(x)`, `ptr::addr_of_mut(x)` and the like: `ptr::of(x)`, with `mut` where it
 /// was written or the name says so.

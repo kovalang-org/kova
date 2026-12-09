@@ -560,7 +560,7 @@ fn asciiCall(c: *Checker, s: habits.Shape) habits.Error!bool {
     return true;
 }
 
-pub const value_rows = [_]habits.ValueRow{asciiOf};
+pub const value_rows = [_]habits.ValueRow{.{ .handler = asciiOf }};
 
 /// Rust's byte predicates and Rust or Python's test of a whole string or byte slice.
 fn asciiOf(c: *Checker, e: *const ast.Expr, t: Type) habits.Error!bool {

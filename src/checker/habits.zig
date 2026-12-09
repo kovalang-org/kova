@@ -17,9 +17,14 @@
 //!   local; `os::exit(1)`, on a name that is no module; `fs::read(path)`, of a module without it.
 //! - `method`: a function a type lacks, called on the type or on a value of it: `xs.size()`.
 //! - `value`: a function called on a value, which its type lacks, before the type's own are
-//!   looked up: `n.wrapping_add(1)`, `io.sleep(d)`, `a.swap(b)`.
+//!   looked up: `n.wrapping_add(1)`, `io.sleep(d)`, `a.swap(b)`; a row marked `found` sees
+//!   one the type has too, as `h.digest("hex")`.
 //! - `args`: a call of a function of `std` given what another language passes it:
 //!   `std::Stop.on(io)`.
+//!
+//! A call that names a function, as `T.name(…)` of a struct or an enum with a function
+//! `name` the call reaches, or `x.name(…)` on a value of one, reaches neither `call` nor
+//! `value` but its `found` rows: a correct program's calls pay one lookup for them.
 //!
 //! A habit that is the shape of a statement, not a call, has no hook: its function is called
 //! where the checker checks that statement, as `strings.padLoop` from a range loop.
@@ -300,16 +305,33 @@ pub fn method(c: *Checker, m: Method) Error!bool {
     return false;
 }
 
-/// A row of `value`: reports `x.name(args)`, `e`, on a value of type `t`, which lacks
-/// `name`, or returns false.
-pub const ValueRow = *const fn (c: *Checker, e: *const ast.Expr, t: Type) Error!bool;
+/// A row of `value`.
+pub const ValueRow = struct {
+    /// Reports `x.name(args)`, `e`, on a value of type `t`, which lacks `name`, or returns
+    /// false.
+    handler: *const fn (c: *Checker, e: *const ast.Expr, t: Type) Error!bool,
+    /// Tried also where the type has a function `name` the call reaches: a habit written
+    /// with one, given what another language passes it, as Node's `h.digest("hex")`.
+    found: bool = false,
+};
 
 const value_rows = math.value_rows ++ byte_order.value_rows ++ paths.value_rows ++ paths.disk_value_rows ++ encodings.value_rows ++ utf8.value_rows ++ strings.value_rows ++ io.value_rows ++ pointers.value_rows ++ concurrency.value_rows ++ containers.value_rows ++ basics.value_rows;
 
+/// The rows of `value` marked `found`, in their order.
+const found_value_rows = rows: {
+    var found: []const ValueRow = &.{};
+    for (value_rows) |row| if (row.found) {
+        found = found ++ .{row};
+    };
+    break :rows found[0..found.len].*;
+};
+
 /// Reports `e`, `x.name(args)` on a value of type `t`, when it is a habit. Returns whether it
-/// did.
-pub fn value(c: *Checker, e: *const ast.Expr, t: Type) Error!bool {
-    for (value_rows) |row| if (try row(c, e, t)) return true;
+/// did. `found`: `t` has a function by the name that the call reaches, so only the rows
+/// marked `found` are tried; a correct call pays for no other.
+pub fn value(c: *Checker, e: *const ast.Expr, t: Type, found: bool) Error!bool {
+    const rows: []const ValueRow = if (found) &found_value_rows else value_rows;
+    for (rows) |row| if (try row.handler(c, e, t)) return true;
     return false;
 }
 

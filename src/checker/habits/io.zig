@@ -145,7 +145,7 @@ pub const method_rows = [_]habits.MethodRow{
     .{ .handler = streamMethodHabit },
 };
 
-pub const value_rows = [_]habits.ValueRow{capability};
+pub const value_rows = [_]habits.ValueRow{.{ .handler = capability }};
 
 pub const args_rows = [_]habits.ArgsRow{
     .{ .functions = &.{ "fs::FileReader.open", "fs::FileWriter.open", "fs::RandomAccessFile.open" }, .handler = randomOpenArgs },

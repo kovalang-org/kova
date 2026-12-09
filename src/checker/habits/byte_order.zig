@@ -134,7 +134,7 @@ fn swap(c: *Checker, e: *const ast.Expr, at: u32, name: []const u8, t: Type, arg
     return c.report(at, "byte-order-habit", message, try c.print("with `{s}` of type `{s}`, write `{s}`", .{ x, ty, replacement }));
 }
 
-pub const value_rows: []const habits.ValueRow = &.{valueCall};
+pub const value_rows: []const habits.ValueRow = &.{.{ .handler = valueCall }};
 
 fn valueCall(c: *Checker, e: *const ast.Expr, t: Type) habits.Error!bool {
     const call = e.kind.method_call;

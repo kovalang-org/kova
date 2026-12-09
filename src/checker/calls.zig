@@ -1845,6 +1845,18 @@ fn primitiveTypeCall(c: *Checker, e: *const ast.Expr, t: Type) !ResolvedMethod {
     return .{ .builtin = if (t == .string) try c.stringTypeCall(e) else if (t.isLanes()) try c.lanesTypeCall(e, t) else try c.numberTypeCall(e, t) };
 }
 
+/// Whether type `written`, as `Pair<u32, u8>`, a struct or an enum this file names, has a
+/// function `name` this body reaches, as resolving the type would find; false where that
+/// takes resolving it: a type parameter, an alias.
+fn typeHasFunction(c: *Checker, written: []const u8, name: []const u8) bool {
+    const base = written[0 .. std.mem.indexOfScalar(u8, written, '<') orelse written.len];
+    for (@import("written_types.zig").typeScope(c)) |p| if (std.mem.eql(u8, p.name, base)) return false;
+    const s = c.table.findType(c.file, base) orelse return false;
+    if (c.table.types()[s].alias != null) return false;
+    const i = c.table.findAttached(s, name) orelse return false;
+    return c.reaches(i);
+}
+
 fn methodCallAs(c: *Checker, e: *const ast.Expr, want: ?Type) !ResolvedMethod {
     if (c.groupNamed(e.kind.method_call.object)) |k| {
         try c.noWaitAll(e, k);
@@ -1864,11 +1876,12 @@ fn methodCallAs(c: *Checker, e: *const ast.Expr, want: ?Type) !ResolvedMethod {
     if (try habits.encodings.bufferString(c, e) or try habits.utf8.chain(c, e)) return .{};
     if (try @import("habits/net.zig").httpHeaderChain(c, e)) return .{};
     if (try habits.byte_order.dataView(c, e, want)) return .{};
-    if (habits.Shape.dot(c, e)) |dot| {
+    // `T.name(…)` of a type that has the function names one: no habit's.
+    if (!(on_type and typeHasFunction(c, object.kind.name, name))) if (habits.Shape.dot(c, e)) |dot| {
         var shape = dot;
         shape.want = want;
         if (try habits.call(c, shape)) return .{};
-    }
+    };
     // `std::String` is reported as the type is resolved, then checked as `String`.
     if (on_type and std.mem.eql(u8, object.kind.name, "std::String")) return .{ .builtin = try c.stringTypeCall(e) };
     if (on_type and std.mem.eql(u8, object.kind.name, "String") and !c.namesType("String")) return primitiveTypeCall(c, e, .string);
@@ -1979,12 +1992,16 @@ fn methodOnValue(c: *Checker, e: *const ast.Expr, value: *C.Expr, form: bool, wa
         whole = receiver;
         receiver = v;
     }
-    const has_member = if (receiver.type.namedIndex()) |s|
-        c.table.findAttached(s, name) != null or c.table.types()[s].field(name) != null or c.ifaceFunction(receiver.type, name)
+    const named = receiver.type.namedIndex();
+    const attached = if (named) |s| c.table.findAttached(s, name) else null;
+    const has_member = if (named) |s|
+        attached != null or c.table.types()[s].field(name) != null or c.ifaceFunction(receiver.type, name)
     else
         false;
     if (!has_member and try c.operatorCall(e, value.type, null)) return .{};
-    if (try habits.value(c, e, receiver.type)) return .{};
+    // A function the type has, which the call reaches, is no habit but for the rows that
+    // catch one given another language's arguments.
+    if (try habits.value(c, e, receiver.type, if (attached) |i| c.reaches(i) else false)) return .{};
     // `r.on_full(args)`, where `on_full` is a field that holds a C function pointer.
     if (receiver.type.namedIndex()) |s| if (c.table.types()[s].field(name)) |k| {
         const ft = c.table.types()[s].fields[k].type;

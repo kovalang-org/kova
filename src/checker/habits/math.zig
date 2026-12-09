@@ -174,7 +174,7 @@ fn vectorMagnitude(c: *Checker, at: u32, object: *const ast.Expr, e: *const ast.
     return true;
 }
 
-pub const value_rows = [_]habits.ValueRow{ toBits, roundTiesEven, numberMethod };
+pub const value_rows = [_]habits.ValueRow{ .{ .handler = toBits }, .{ .handler = roundTiesEven }, .{ .handler = numberMethod } };
 
 pub const args_rows = [_]habits.ArgsRow{
     .{ .functions = &.{ "math::pow", "math::log", "math::max", "math::min", "math::round" }, .handler = mathArgs },

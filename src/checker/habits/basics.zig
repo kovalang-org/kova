@@ -47,7 +47,7 @@ pub const call_rows = [_]habits.Row{
     .{ .qualifiers = &.{""}, .handler = constant },
 };
 
-pub const value_rows = [_]habits.ValueRow{ swapOn, wrapping, rustInt };
+pub const value_rows = [_]habits.ValueRow{ .{ .handler = swapOn }, .{ .handler = wrapping }, .{ .handler = rustInt } };
 
 pub const method_rows = [_]habits.MethodRow{
     .{ .handler = dropMethod },

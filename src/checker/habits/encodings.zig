@@ -179,7 +179,7 @@ fn byteArg(e: *const ast.Expr, c: *Checker, t: Type) bool {
     return kind != .borrow_mut and kind != .give and (t == .string or byteRun(c, t));
 }
 
-pub const value_rows = [_]habits.ValueRow{hexMethod};
+pub const value_rows = [_]habits.ValueRow{ .{ .handler = hexMethod }, .{ .handler = digestText, .found = true } };
 
 fn hexMethod(c: *Checker, e: *const ast.Expr, t: Type) habits.Error!bool {
     if (c.src.in_std) return false;
@@ -192,6 +192,15 @@ fn hexMethod(c: *Checker, e: *const ast.Expr, t: Type) habits.Error!bool {
         try report(c, e, m.name.start, try c.print("`{s}` has no function `{s}`", .{ receiver, name }), .{ .codec = codec, .mode = .encode }, receiver);
         return true;
     }
+    return false;
+}
+
+/// Python's `h.hexdigest()` and Node's `h.digest("hex")` on a value whose `digest()` gives
+/// bytes: Node's is that function given an argument, so the row is tried on a found one.
+fn digestText(c: *Checker, e: *const ast.Expr, t: Type) habits.Error!bool {
+    if (c.src.in_std) return false;
+    const m = e.kind.method_call;
+    const name = m.name.text;
     const hexdigest = m.args.len == 0 and std.mem.eql(u8, name, "hexdigest");
     const digest_hex = m.args.len == 1 and std.mem.eql(u8, name, "digest") and literalCodec(m.args[0]) == .hex;
     if (!hexdigest and !digest_hex) return false;

@@ -209,7 +209,7 @@ fn fromShape(c: *Checker, e: *const ast.Expr) ?habits.Shape {
     return s;
 }
 
-pub const value_rows = [_]habits.ValueRow{method};
+pub const value_rows = [_]habits.ValueRow{.{ .handler = method }};
 
 fn method(c: *Checker, e: *const ast.Expr, t: C.Type) habits.Error!bool {
     if (c.src.in_std or !byteRun(c, t)) return false;

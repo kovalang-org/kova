@@ -29,7 +29,7 @@ pub const call_rows = [_]habits.Row{
     .{ .qualifiers = &.{ "filepath", "os.path", "Path", "PathBuf" }, .handler = pathCall },
 };
 
-pub const value_rows = [_]habits.ValueRow{pathOf};
+pub const value_rows = [_]habits.ValueRow{.{ .handler = pathOf }};
 
 pub const args_rows = [_]habits.ArgsRow{
     .{ .functions = &.{"String.starts_with"}, .handler = prefixTest },
@@ -321,7 +321,7 @@ pub const disk_call_rows = [_]habits.Row{
 };
 
 /// The rows of `value` for the disk's answers.
-pub const disk_value_rows = [_]habits.ValueRow{diskOf};
+pub const disk_value_rows = [_]habits.ValueRow{.{ .handler = diskOf }};
 
 /// The text of the capability `io` among `a`'s arguments, if one is.
 fn ioOf(c: *Checker, texts: []const []const u8, types: []const Type) ?[]const u8 {

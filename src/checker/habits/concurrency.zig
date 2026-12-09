@@ -40,7 +40,7 @@ pub const method_rows = [_]habits.MethodRow{
     .{ .handler = thenMethod },
 };
 
-pub const value_rows = [_]habits.ValueRow{then};
+pub const value_rows = [_]habits.ValueRow{.{ .handler = then }};
 
 pub const args_rows = [_]habits.ArgsRow{
     .{ .functions = &.{ "std::Channel<T>.new", "std::Sender<T>.send", "std::Receiver<T>.receive" }, .handler = channelArgs },

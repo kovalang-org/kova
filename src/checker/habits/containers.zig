@@ -139,7 +139,7 @@ pub const call_rows = [_]habits.Row{
     .{ .module = "std::ptr", .names = &.{"copy"}, .handler = copyCall },
 };
 
-pub const value_rows = [_]habits.ValueRow{copyFrom};
+pub const value_rows = [_]habits.ValueRow{.{ .handler = copyFrom }};
 
 /// What a copy of items over a run is, for the message of another language's.
 const copy_form = "the items of a list, an array or a slice are copied over a run of another's with `=`, for plain data";
