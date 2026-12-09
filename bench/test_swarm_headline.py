@@ -1,0 +1,424 @@
+"""The worktree swarm's headline run: the cells its preset plans, the full matrix's plan and admission unchanged, the
+headline's admission that records instead of waiting, the page rendered from a small receipt, and the receipt stored
+without machine-local paths."""
+
+import argparse
+import contextlib
+import gzip
+import io
+import json
+import os
+from pathlib import Path
+import re
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+sys.path.append(str(Path(__file__).resolve().parent / 'build_compare'))
+import ape  # noqa: E402
+import swarm  # noqa: E402
+from swarm import FULL, LANES, PROGRAMS, WIDTHS, options, plan  # noqa: E402
+import swarm_report  # noqa: E402
+from swarm_report import MIB, S, page, sig, strip, times  # noqa: E402
+from results_summary import read_receipt  # noqa: E402
+
+REAL = ape.NAME
+BENCH = Path(__file__).resolve().parent
+
+
+def parsed(**given):
+    """What main() parses: every flag it leaves to the preset as None."""
+    args = argparse.Namespace(smoke=False, headline=False, loop=None, lanes=None, sizes=None, widths=None,
+                              rounds=None, tests_per_unit=None, shared_k=False)
+    for name, value in given.items():
+        setattr(args, name, value)
+    return options(args)
+
+
+def old_plan(args):
+    """The cells the full matrix ran before the headline existed, in its order: its loops, verbatim."""
+    out = []
+    for rep in range(1 if args.smoke else args.rounds):
+        order = args.lanes[rep % len(args.lanes):] + args.lanes[:rep % len(args.lanes)]
+        cells = []
+        for size in args.sizes:
+            for k in args.widths:
+                for lane in order:
+                    if size == 'hello' and lane != 'kova':
+                        continue
+                    if lane == 'rust-shared' and k > 1 and not args.shared_k:
+                        continue
+                    cells.append((size, k, lane))
+        out.append(cells)
+    return out
+
+
+class PlanTest(unittest.TestCase):
+    def test_headline_preset(self):
+        for smoke in False, True:
+            args = parsed(headline=True, smoke=smoke)
+            self.assertEqual((args.loop, args.tests_per_unit, args.rounds), ('test', 10, 1))
+            default = ['kova', 'go', 'rust']
+            self.assertEqual(plan(args), [[*(('50k', 1, lane) for lane in default),
+                                           *(('50k', 4, lane) for lane in default),
+                                           *(('50k', 16, lane) for lane in default), ('50k', 16, 'go-trimpath'),
+                                           *((REAL, 16, lane) for lane in default)]])
+        # Shared Cargo build directories at K > 1 only when asked for, as in the full run.
+        self.assertIn(('50k', 16, 'rust-shared'), plan(parsed(headline=True, shared_k=True))[0])
+
+    def test_flags_override_the_headline_preset(self):
+        args = parsed(headline=True, smoke=True, sizes=['1k', REAL], widths=[1, 2])
+        self.assertEqual(plan(args), [[('1k', 1, 'kova'), ('1k', 1, 'go'), ('1k', 1, 'rust'), ('1k', 2, 'kova'),
+                                       ('1k', 2, 'go'), ('1k', 2, 'rust'), ('1k', 2, 'go-trimpath'),
+                                       (REAL, 2, 'kova'), (REAL, 2, 'go'), (REAL, 2, 'rust')]])
+        args = parsed(headline=True, lanes=['kova', 'go-trimpath'], loop='build', rounds=2)
+        self.assertEqual((args.loop, args.rounds, args.tests_per_unit), ('build', 2, 10))
+        self.assertEqual([cells[:2] for cells in plan(args)], [[('50k', 1, 'kova'), ('50k', 4, 'kova')]] * 2)
+        with self.assertRaisesRegex(SystemExit, 'one size'):
+            parsed(headline=True, sizes=['1k', '10k'])
+
+    def test_full_plan_is_unchanged(self):
+        args = parsed()
+        self.assertEqual((args.loop, args.tests_per_unit, args.rounds, args.sizes, args.widths, args.lanes),
+                         ('build', 1, 3, ['hello', '1k', '10k', '50k'], list(WIDTHS), list(LANES)))
+        self.assertEqual(sum(map(len, plan(args))), 3 * (5 + 3 * (5 * 4 + 1)))
+        for given in ({}, dict(smoke=True), dict(shared_k=True), dict(loop='test', sizes=[REAL], widths=[1, 8, 16]),
+                      dict(sizes=['10k'], widths=[1, 8], lanes=['rust-shared', 'go', 'kova'], rounds=5)):
+            with self.subTest(given=given):
+                args = parsed(**given)
+                self.assertEqual(plan(args), old_plan(args))
+        self.assertEqual(FULL['sizes'], [size for size in PROGRAMS if size != REAL])
+
+
+class FakeWatch:
+    """heavy.sh's admission watch: `holders()` answers from a script of replies, then from `after`."""
+
+    def __init__(self, replies, after=()):
+        self.replies, self.after = list(replies), list(after)
+
+    def holders(self):
+        return self.replies.pop(0) if self.replies else list(self.after)
+
+    def events(self):
+        return []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        pass
+
+
+class AdmissionTest(unittest.TestCase):
+    def matrix(self, watch, loads, usable=12, host=12, env=(), **given):
+        """Run a 1k, K=1 matrix of Kova alone with every measured step replaced, the process allowed `usable` of the
+        host's `host` CPUs; the cells run and the sleeps."""
+        args = parsed(sizes=['1k'], widths=[1], lanes=['kova'], **given)
+        ran, slept = [], []
+
+        def cell(root, lane, size, k, seed, *rest):
+            ran.append((size, k, lane, seed))
+            return dict(lane=lane, size=size, k=k, seed=seed, failures=[])
+
+        env = {**{name: value for name, value in os.environ.items() if not name.startswith('KOVA_HEAVY_')},
+               **dict(env)}
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(swarm, 'AdmissionWatch', lambda gate: watch), \
+                mock.patch.object(swarm, 'capture', lambda *argv: 'btrfs' if argv[0] == 'stat' else '0' * 40), \
+                mock.patch.object(swarm, 'cell', cell), mock.patch.object(swarm.run, 'warm'), \
+                mock.patch.object(swarm.os, 'sched_getaffinity', lambda pid: set(range(usable))), \
+                mock.patch.object(swarm.os, 'cpu_count', lambda: host), \
+                mock.patch.object(swarm.os, 'getloadavg', lambda: (loads.pop(0) if loads else 0.5, 0, 0)), \
+                mock.patch.object(swarm.time, 'sleep', slept.append), contextlib.redirect_stderr(io.StringIO()):
+            args.out, args.kova, args.gate = Path(tmp) / 'out', '/nonexistent/kova', None
+            swarm.run_matrix(args)
+            receipt = json.loads((args.out / 'receipt.json').read_text())
+        return ran, slept, receipt
+
+    def test_the_full_run_waits_for_an_idle_host_and_reruns_a_cell_a_holder_saw(self):
+        # Round 1: busy, then a holder, then idle; its cell sees a holder after it, so it reruns with a new seed.
+        watch = FakeWatch([['holding cases pid=1'], [], [], ['holding cases pid=2'], [], []])
+        ran, slept, receipt = self.matrix(watch, [2.0], rounds=1)
+        self.assertEqual(len(slept), 2)
+        self.assertEqual([seed for *_, seed in ran], [1 + 8 * 16 * 1 + 0, 1 + 8 * 16 * 1 + 1])
+        self.assertEqual((len(receipt['cells']), len(receipt['discarded'])), (1, 1))
+
+    def test_the_headline_refuses_to_start_beside_a_holder(self):
+        with self.assertRaisesRegex(ValueError, 'holding build pid=9'):
+            self.matrix(FakeWatch([['holding build pid=9']]), [], headline=True)
+
+    def test_the_headline_runs_on_every_cpu_of_any_host(self):
+        # 8 or 32 CPUs: a result, with the count in the receipt; fewer CPUs than the host has, or a heavy.sh job: a
+        # reason. The full run still wants exactly 12.
+        for n in 8, 32:
+            _, _, receipt = self.matrix(FakeWatch([]), [], usable=n, host=n, headline=True)
+            self.assertEqual(len(receipt['machine']['cpus']), n)
+        with self.assertRaisesRegex(ValueError, 'every logical CPU of the host: this process may use 10 of 12'):
+            self.matrix(FakeWatch([]), [], usable=10, headline=True)
+        with self.assertRaisesRegex(ValueError, 'not as a tools/heavy.sh job'):
+            self.matrix(FakeWatch([]), [], env=dict(KOVA_HEAVY_TOKEN='1'), headline=True)
+        with self.assertRaisesRegex(ValueError, 'all 12 logical CPUs'):
+            self.matrix(FakeWatch([]), [], usable=32, host=32, rounds=1)
+
+    def test_the_headline_records_instead_of_waiting(self):
+        # No holder at the start; one appears during the cell and the load is high: the cell is kept, once.
+        watch = FakeWatch([[], [], ['holding cases pid=3']])
+        ran, slept, receipt = self.matrix(watch, [40.0, 40.0], headline=True)
+        self.assertEqual((len(ran), slept, receipt['discarded']), (1, [], []))
+        [kept] = receipt['cells']
+        self.assertEqual((kept['load_before'][0], kept['holders_after']), (40.0, ['holding cases pid=3']))
+        self.assertTrue(receipt['headline'])
+
+
+def ops(scale, kinds):
+    """A task's development loop: each build takes 2 s, its check none, each test command 3 s, CPU half the wall,
+    all times `scale`."""
+    def op(name, edit, kind, wall):
+        return dict(op=name, edit=edit, kind=kind, wall_ns=int(wall * scale * S), user_us=int(wall * scale * 5e5),
+                    sys_us=0, max_rss_kib=1, retries=0)
+    out = [op('worktree', None, None, 1)]
+    for edit, kind in enumerate(['first', *kinds]):
+        out += [op('build', edit, kind, 2), op('check', edit, kind, 0), op('test', edit, kind, 3)]
+    return out
+
+
+KINDS = ['leaf'] * 12 + ['core'] * 4 + ['signature'] * 4
+SCALE = {'kova': 1, 'go': 2, 'rust': 3, 'go-trimpath': 1.5}
+
+
+def usage(blocks):
+    return dict(bytes=blocks, blocks=blocks)
+
+
+def fixture_cell(lane, size, k, other=0, holders=(), tests=None):
+    scale = SCALE[lane]
+    task = ops(scale, KINDS)
+    if tests:
+        for o in task:
+            if o['op'] == 'test':
+                o.update(tests_run=tests, tests=100)
+    wall = sum(o['wall_ns'] for o in task)
+    machine = None if lane == 'rust' else usage(10 * MIB)
+    grown = None if lane == 'rust' else usage(int((10 + 10 * scale) * MIB))
+    return dict(
+        lane=lane, size=size, k=k, seed=1, loop='test', round=0, failures=[], setup={},
+        dev=dict(tasks=[dict(end_ns=wall, ops=task)] * k, wall_ns=wall, peak_bytes=int(100 * scale * MIB),
+                 process_peak_bytes=int(50 * scale * MIB), other_cpu_us=int(other * wall / 1000 * 12),
+                 host_cpus=12),
+        release=dict(tasks=[dict(end_ns=S, ops=[dict(op='release', edit=None, kind=None, wall_ns=int(4 * scale * S),
+                                                     user_us=int(2e6 * scale), sys_us=0, max_rss_kib=1, retries=0)])] * k,
+                     wall_ns=int(4 * scale * S), peak_bytes=MIB, process_peak_bytes=MIB, other_cpu_us=0,
+                     host_cpus=12),
+        disk=dict(repo=dict(sources=usage(MIB), tool=usage(MIB)),
+                  machine=dict(start=machine, setup=machine, dev=grown, release=grown),
+                  worktrees=[dict(dev=dict(sources=usage(MIB), tool=usage(int(scale * MIB))),
+                                  release=dict(sources=usage(MIB), tool=usage(int(scale * MIB))))] * k),
+        load_before=[1.25, 1, 1], load_after=[3.5, 1, 1], holders_before=[], holders_after=list(holders),
+        holding_events=[], cell_s=60)
+
+
+def fixture(real=False):
+    """A headline receipt at 50k: the default lanes at K=1, 4 and 16, Go `-trimpath` at 16 with a ticket holder
+    after it, Kova at K=4 beside other work, Go at K=4 failed, Rust's shared build directory absent; with `real`,
+    ape at K=16 too."""
+    cells = [fixture_cell(lane, '50k', k, other=.25 if (lane, k) == ('kova', 4) else 0)
+             for k in (1, 4, 16) for lane in ('kova', 'go', 'rust')]
+    cells.append(fixture_cell('go-trimpath', '50k', 16, holders=['holding cases pid=7']))
+    step = dict(failed="['go', 'test', './...'] exited 1 in /run/r0-50k-k4-go-0/wt02; see log", task=2,
+                step=dict(op='test', edit=7, kind='leaf'), log='dev/task02.log')
+    failed = dict(failed='failed steps: 1', failures=[step])
+    go4 = next(c for c in cells if (c['lane'], c['k']) == ('go', 4))
+    go4.update(dev=failed, release=failed, failures=[dict(step, phase='dev')], logs='failed/r0-50k-k4-go-0')
+    del go4['disk']
+    data = dict(smoke=False, headline=True, date='2026-12-10', duration_s=1860, loop='test', tests_per_unit=10,
+                lines={'50k': dict(kova=51000, go=52000, rust=52500)}, tests={'50k': 501}, lanes=list(LANES),
+                sizes=['50k'], widths=[1, 4, 16], cells=cells, discarded=[],
+                machine=dict(cpu='Example CPU', cpus=list(range(12)), kernel='7.0.0', filesystem='btrfs',
+                             mem_total='MemTotal:       31904428 kB'),
+                tools=dict(zig='0.17.1', go='go version go1.26.10 linux/amd64', rustc='rustc 1.98.0 (abc)\nmore',
+                           cargo='cargo 1.98.0 (def)', git='git version 2.56.0', kova='/opt/k/bin/kova',
+                           kova_sha256='f' * 64, kova_revision=['1234567890abcdef', 'ReleaseFast'],
+                           repo_head='abcdef1234567890'))
+    if real:
+        data['sizes'].append(REAL)
+        data['cells'] += [fixture_cell(lane, REAL, 16, tests=70 + i) for i, lane in enumerate(('kova', 'go', 'rust'))]
+        data[REAL] = dict(lines={lang: dict(program=3000, tests=4000) for lang in ('go', 'rust', 'kova')},
+                          tests=dict(go=101, rust=102, kova=102),
+                          oracle={lane: dict(dev='pass', release='pass') for lane in ('kova', 'go', 'rust')})
+    return data
+
+
+class PageTest(unittest.TestCase):
+    def test_numbers_carry_three_significant_figures_and_ratios_two(self):
+        self.assertEqual([sig(x) for x in (1218, 148.4, .06789, 0, 12)], ['1,220', '148', '0.0679', '0', '12.0'])
+        self.assertEqual([times(2, 1), times(1.28, 1), times(65.4, 1), times(1, 0)], ['2.0×', '1.3×', '65×', '—'])
+
+    def test_page_from_a_receipt_with_a_failed_cell_a_marked_cell_an_absent_lane_and_no_real_program(self):
+        text = page(fixture())
+        # The headline: wall to last task is 1 s + 21 × 5 s times the lane's scale; CPU half of it, 16 tasks.
+        self.assertIn('| Kova | 106 | 543 | 848 | 100 | 50.0 | 2.00 | 10.0 |', text)
+        self.assertIn('| Go `-trimpath` (tuned) † | 159 · 1.5× | 362 · 0.67× | 1,270 · 1.5× |', text)
+        self.assertIn('Not run in this cell: Rust shared build dir: worktrees sharing one Cargo build directory', text)
+        self.assertIn('**Date:** 2026-12-10 · **Benchmark checkout:** `abcdef123456` · **Compiler:** `123456789` '
+                      '(ReleaseFast) · **Host:** Example CPU, 12 logical CPUs · **Run time:** 31 minutes.', text)
+        # The widths: the failed cell's row says so and has no numbers; the cell beside other work is marked.
+        self.assertIn('## 1, 4 and 16 tasks at once', text)
+        self.assertIn('| 4 | Go (a command failed in 1 of 1 rounds) | — | — | — |', text)
+        self.assertIn('| 4 | Kova † | 106 | 212 | 50.0 |', text)
+        self.assertIn('| 16 | Rust | 318 · 3.0× | 2,540 · 3.0× | 150 · 3.0× |', text)
+        # Steps at K=16, wall / CPU: a build with its check, a test command, tasks summed from their own steps.
+        self.assertIn('| Step | Kova | Go | Rust | Go `-trimpath` (tuned) |', text)
+        self.assertIn('| Add the worktree (`git worktree add`) | 1.00 / 0.500 | 2.00 / 1.00 |', text)
+        self.assertIn('| Core-signature edit: tests | 3.00 / 1.50 | 6.00 / 3.00 | 9.00 / 4.50 | 4.50 / 2.25 |', text)
+        self.assertIn('| Release build at the end | 4.00 / 2.00 |', text)
+        self.assertIn('| Task of 5 edits | 31.0 / 15.5 |', text)
+        self.assertIn('| Task of 20 edits | 106 / 53.0 |', text)
+        # Disk: 16 worktrees of 2 MiB and 10 MiB of cache growth; default Cargo keeps no machine-level state.
+        self.assertIn('| Kova | 2.00 | 10.0 | 42.0 |', text)
+        self.assertIn('| Rust | 4.00 · 2.0× | none | 64.0 · 1.5× |', text)
+        self.assertIn('Not in this receipt: the run measured the generated program only.', text)
+        self.assertIn('The load peaked at 3.5, after Kova 50k at K=1;', text)
+        self.assertIn('at 16 tasks the lanes ran in this order: Kova, Go, Rust, Go `-trimpath`.', text)
+        self.assertIn('Marked: Kova 50k at K=4: other processes used 25.0% of the host\'s CPU time during its '
+                      'development loop; Go `-trimpath` 50k at K=16: a job held a `heavy.sh` ticket (holding cases '
+                      'pid=7).', text)
+        self.assertIn('**Note:** 2 of 10 cells ran beside other work', text)
+        self.assertIn('## Failed steps', text)
+        self.assertIn('| Go | 50k | 4 | 1 | dev | 2 | test, edit 7 (leaf) |', text)
+        self.assertIn('Toolchains: go version go1.26.10 linux/amd64; rustc 1.98.0 (abc); cargo 1.98.0 (def); '
+                      'Zig 0.17.1; git version 2.56.0.', text)
+        self.assertNotIn('Untimed check', text)
+        # One round: no ranges, no long decimals.
+        self.assertIsNone(re.search(r'\[\d|\d\.\d{4}', text))
+
+    def test_each_column_is_defined_under_the_first_table_and_the_objections_are_on_the_page(self):
+        text = page(fixture())
+        first = text.split('## 16 tasks at once')[1].split('## 1, 4 and 16 tasks at once')[0]
+        for column in 'Wall to last task', 'Tasks/hour', 'Total CPU', 'Group peak', 'Group peak process memory', \
+                'Disk per worktree', 'Machine-level disk':
+            self.assertIn(f'**{column}**', first)
+        self.assertIn('Ratios are lane / Kova', first)
+        for said in ('The Rust program is one crate', 'which favours Rust', 'sccache can\'t cache', '`go vet`',
+                     'a new worktree\'s first test run replays what the main checkout passed', 'determinism only',
+                     'not matched optimisation', 'The authors of Kova wrote this benchmark'):
+            self.assertIn(said, first)
+        build = fixture()
+        build['loop'] = 'build'
+        for c in build['cells']:
+            for phase in 'dev', 'release':
+                for t in c[phase].get('tasks', ()):
+                    t['ops'] = [o for o in t['ops'] if o['op'] != 'test']
+        self.assertNotIn('determinism only', page(build))
+        self.assertNotIn('First test run', page(build))
+
+    def test_one_cell_of_any_receipt_lists_kova_first(self):
+        data = fixture()
+        data['lanes'] = ['rust', 'go-trimpath', 'go', 'kova', 'rust-shared']
+        text = swarm_report.headline(data, '50k', 16)
+        lanes = [line.split(' |')[0] for line in text.splitlines() if line.startswith('| ') and '---' not in line]
+        self.assertEqual(lanes[1:], ['| Kova', '| Go', '| Rust', '| Go `-trimpath` (tuned)'])
+
+    def test_page_with_the_real_program(self):
+        text = page(fixture(real=True))
+        section = text.split('## A real program: ape, at K=16')[1].split('## How it was measured')[0]
+        self.assertIn('most of the test time is git, the same work in every language', section)
+        self.assertIn('| Kova | 106 | 543 | 848 |', section)
+        self.assertIn('| Go | 16 | 71 [71, 71] of 100 |', section)
+        self.assertNotIn('Not in this receipt', text)
+
+    def test_a_smoke_says_so_and_only_a_headline_receipt_renders(self):
+        data = fixture()
+        data['smoke'] = True
+        self.assertIn('**Untimed check (`--smoke`):**', page(data))
+        self.assertIn('Admission: none, an untimed check.', page(data))
+        data['headline'] = False
+        with self.assertRaisesRegex(SystemExit, 'not a --headline receipt'):
+            page(data)
+
+    def test_command_line_forms(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'receipt.json'
+            path.write_text(json.dumps(fixture()))
+            for argv in (['--headline', str(path)], [str(path), '--headline']):
+                out = io.StringIO()
+                with mock.patch.object(sys, 'argv', ['swarm_report.py', *argv]), contextlib.redirect_stdout(out):
+                    swarm_report.main()
+                self.assertEqual(out.getvalue(), page(fixture()))
+            out = io.StringIO()
+            with mock.patch.object(sys, 'argv', ['swarm_report.py', str(path), '--headline', '50k', '1']), \
+                    contextlib.redirect_stdout(out):
+                swarm_report.main()
+            self.assertIn('1 tasks at once on one repository of 51,000 lines of Kova', out.getvalue())
+
+
+class StoreTest(unittest.TestCase):
+    def test_stored_receipt_has_no_machine_local_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp) / 'headline'
+            run.mkdir()
+            data = fixture()
+            data['tools']['kova'] = kova = f'{Path.home()}/kova-base/abc/bin/kova'
+            checkout = str(Path(__file__).resolve().parents[1])
+            data['cells'][0].update(logs='failed/r0', failures=[dict(
+                failed=f"['{kova}', 'test', '.'] exited 1 in {run}/r0/wt01; see {run}/r0/dev/task01.log "
+                f'({checkout}/x, {Path.home()}/y)', task=1, step=dict(op='test', edit=3, kind='core'),
+                log='dev/task01.log', phase='dev')])
+            (run / 'receipt.json').write_text(json.dumps(data))
+            dest = Path(tmp) / 'swarm-headline.json.gz'
+            with mock.patch.object(sys, 'argv', ['swarm_report.py', str(run / 'receipt.json'), '--store', str(dest)]):
+                swarm_report.main()
+            stored = read_receipt(dest)
+            first = dest.read_bytes()
+            with mock.patch.object(sys, 'argv', ['swarm_report.py', str(run / 'receipt.json'), '--store', str(dest)]):
+                swarm_report.main()
+            self.assertEqual(dest.read_bytes(), first)  # the same receipt stores the same bytes
+        self.assertEqual(stored['cells'][0]['failures'][0]['failed'],
+                         "['kova', 'test', '.'] exited 1 in <run>/r0/wt01; see <run>/r0/dev/task01.log "
+                         '(<checkout>/x, ~/y)')
+        self.assertEqual(stored['tools']['kova'], 'kova')
+        self.assertNotIn(str(Path.home()), json.dumps(stored))
+        self.assertEqual(page(stored), page(strip(data, run)))
+
+    def test_published_page_matches_its_receipt(self):
+        path = BENCH / 'results/swarm-headline.json.gz'
+        if not path.exists():
+            self.skipTest('no published worktree-swarm headline receipt')
+        data = read_receipt(path)
+        self.assertEqual(page(data), (BENCH / 'results/SWARM-HEADLINE.md').read_text())
+        self.assertNotIn(str(Path.home()), json.dumps(data))
+        self.assertEqual(data, strip(data, Path(tempfile.gettempdir()) / 'nonexistent'))
+
+
+class OthersTest(unittest.TestCase):
+    def test_other_processes_are_the_top_level_groups_less_the_scope(self):
+        """Every process's CPU time is the top-level control groups' sum, read from the counters the scope's comes
+        from; the root's own counters (where the kernel's threads are charged) are left out."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'cpu.stat').write_text('usage_usec 999999\n')
+            for name, usec in ('system.slice', 1000), ('user.slice', 2500), ('init.scope', 7):
+                (root / name).mkdir()
+                (root / name / 'cpu.stat').write_text(f'usage_usec {usec}\nuser_usec 1\nsystem_usec 2\n')
+            (root / 'cgroup.procs').write_text('')
+            with mock.patch.object(swarm, 'CGROUP', root):
+                self.assertEqual(swarm.processes_us(), 3507)
+            self.assertEqual(swarm.scope_us(root / 'user.slice'), 2500)
+        self.assertGreater(swarm.processes_us(), 0)  # this host's own groups
+        self.assertEqual(swarm_report.others(dict(other_cpu_us=6 * 10**6, wall_ns=10 * S, host_cpus=12)), .05)
+        self.assertIsNone(swarm_report.others(dict(wall_ns=S)))
+
+    def test_the_page_states_the_mark_on_the_hosts_cpus(self):
+        data = fixture()
+        for c in data['cells']:
+            for phase in 'dev', 'release':
+                c[phase]['host_cpus'] = 32
+        data['machine']['cpus'] = list(range(32))
+        text = page(data)
+        self.assertIn('the run starts only with all 32 logical CPUs of the host', text)
+        self.assertIn('more than 5% of the host\'s CPU time (1.6 of a CPU on average, on 32)', text)
+        self.assertIn('A mark says that the cell shared the host, not how much its numbers moved', text)
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -3,16 +3,19 @@
 real program (ape) gets a section of its own after the generated program's."""
 
 import argparse
+import gzip
 import json
 import math
 from pathlib import Path
 from statistics import median
 import sys
+import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from common import cell, ratio, table  # noqa: E402
 from ape import NAME  # noqa: E402
-from swarm import SAMPLE_PERIOD  # noqa: E402
+from swarm import DEFAULT_LANES, LANES, SAMPLE_PERIOD  # noqa: E402
+from results_summary import read_receipt  # noqa: E402
 
 LANG_NAMES = {'go': 'Go', 'rust': 'Rust', 'kova': 'Kova'}
 NAMES = {'kova': 'Kova', 'go': 'Go', 'rust': 'Rust', 'go-trimpath': 'Go `-trimpath`',
@@ -169,10 +172,61 @@ def disk(data, size):
                  'Machine-level growth MiB,Main checkout output MiB', rows)
 
 
-def versus(lane, s, base, key, f=median):
+def versus(lane, s, base, key, f=median, how=ratio):
     if lane == 'kova' or base is None or not s[key] or not base[key]:
         return ''
-    return ' · ' + ratio(f(s[key]), f(base[key]))
+    return ' · ' + how(f(s[key]), f(base[key]))
+
+
+def ordered(data):
+    """The receipt's lanes, Kova's first, the tuned ones last."""
+    return [lane for lane in LANES if lane in data['lanes']]
+
+
+def figures(data, size, k, fmt=num, rate=lambda v: f'{median(v):,.0f}' if v else '—', how=ratio,
+            mark=lambda lane: ''):
+    """One cell, a row per lane that ran in it, with ratios against Kova: the numbers a summary quotes. Also the
+    lanes that didn't run in it, and a line per lane whose worktree adds were retried."""
+    cells = group(data['cells'])
+    base = stats(cells[('kova', size, k)]) if ('kova', size, k) in cells else None
+    rows, absent, notes = [], [], ''
+    for lane in ordered(data):
+        if (lane, size, k) not in cells:
+            absent.append(lane)
+            continue
+        s, n = stats(cells[(lane, size, k)]), len(cells[(lane, size, k)])
+
+        def vs(key):
+            return versus(lane, s, base, key, how=how)
+
+        # Default Cargo keeps a project's compiled code in its worktree only: no machine-level state to grow.
+        none = lane == 'rust' and s['worktree']
+        notes += retried(NAMES[lane] + TUNED.get(lane, ''), s)
+        rows.append([NAMES[lane] + TUNED.get(lane, '') + mark(lane) + unfinished(s, n),
+                     fmt(s['wall'], S) + vs('wall'), rate(s['rate']) + vs('rate'), fmt(s['cpu'], S) + vs('cpu'),
+                     fmt(s['peak'], MIB) + vs('peak'), fmt(s['proc'], MIB) + vs('proc'),
+                     fmt(s['worktree'], MIB) + vs('worktree'), fmt(s['machine'], MIB) + vs('machine') if not none
+                     else 'none'])
+    return rows, absent, notes
+
+
+COLUMNS = (
+    'Wall, tasks per hour (K × 3,600 / wall), CPU and the two group peaks of memory (all K together) cover the '
+    'development loop, not the release builds. Group peak is the most memory charged to the tasks at once: '
+    'their processes\' memory, the kernel\'s on their behalf and the page cache of the files they read and '
+    'write, which the kernel could drop under pressure. Group peak process memory is the part the processes '
+    'hold themselves: their heaps and stacks, their in-memory files and shared memory (Kova sends each program '
+    'or test it runs to a helper in an in-memory file) and the kernel\'s stacks and page tables for them, '
+    'without the page cache of files on disk or the kernel\'s other memory; it is read every '
+    f'{SAMPLE_PERIOD * 1000:g} ms, so it is a lower bound: a spike between two reads is missed. Disk is '
+    'allocated bytes when the tasks end: one worktree with its sources and every build\'s output (both profiles for '
+    'Rust, both tiers for Kova; Go\'s release build replaces its binary), and what the K tasks added to the cache '
+    'each tool keeps outside the worktree (Go keeps its compiled packages there; default Cargo keeps none).')
+RATIOS = ('Ratios are lane / Kova: above 1× costs more than Kova, except tasks per hour, where below 1× finishes '
+          'fewer.')
+FIGURES = ('Lane,Wall to last task s,Tasks/hour,Total CPU s,Group peak MiB,Group peak process memory MiB,'
+           'Disk per worktree MiB,Machine-level disk MiB')
+SHARED = 'worktrees sharing one Cargo build directory get each other\'s binaries, so it runs at K=1 only'
 
 
 def headline(data, size, k):
@@ -182,25 +236,9 @@ def headline(data, size, k):
     cells = group(data['cells'])
     if ('kova', size, k) not in cells:
         raise SystemExit(f'no Kova cell at {size}, K={k}')
-    base = stats(cells[('kova', size, k)])
-    rows, absent, notes = [], [], ''
-    for lane in data['lanes']:
-        if (lane, size, k) not in cells:
-            if size != 'hello':
-                absent.append(NAMES[lane] + (': worktrees sharing one Cargo build directory get each other\'s '
-                                             'binaries, so it runs at K=1 only' if lane == 'rust-shared' else ''))
-            continue
-        s, n = stats(cells[(lane, size, k)]), len(cells[(lane, size, k)])
-        # Default Cargo keeps a project's compiled code in its worktree only: no machine-level state to grow.
-        none = lane == 'rust' and s['worktree']
-        notes += retried(NAMES[lane] + TUNED.get(lane, ''), s)
-        rows.append([NAMES[lane] + TUNED.get(lane, '') + unfinished(s, n),
-                     num(s['wall'], S) + versus(lane, s, base, 'wall'),
-                     (f'{median(s["rate"]):,.0f}' if s['rate'] else '—') + versus(lane, s, base, 'rate'),
-                     num(s['cpu'], S) + versus(lane, s, base, 'cpu'), num(s['peak'], MIB) + versus(lane, s, base, 'peak'),
-                     num(s['proc'], MIB) + versus(lane, s, base, 'proc'),
-                     num(s['worktree'], MIB) + versus(lane, s, base, 'worktree'),
-                     num(s['machine'], MIB) + versus(lane, s, base, 'machine') if not none else 'none'])
+    rows, missing, notes = figures(data, size, k)
+    absent = [] if size == 'hello' else [NAMES[lane] + (f': {SHARED}' if lane == 'rust-shared' else '')
+                                          for lane in missing]
     lines = data['lines'][size]
     rounds = len(cells[('kova', size, k)])
     test = data['loop'] == 'test'
@@ -211,25 +249,12 @@ def headline(data, size, k):
         f'{lines["rust"]:,} of Rust){tests}, standard library only. A task adds a git worktree, builds, then makes '
         f'20 edits, each followed by {"a build and the tests" if test else "a build"}, and ends with a release '
         f'build. Go and Rust run with their defaults; rows marked tuned change one setting a Go or Rust user might. '
-        f'Wall, tasks per hour (K × 3,600 / wall), CPU and the two group peaks of memory (all K together) cover the '
-        f'development loop, not the release builds. Group peak is the most memory charged to the tasks at once: '
-        f'their processes\' memory, the kernel\'s on their behalf and the page cache of the files they read and '
-        f'write, which the kernel could drop under pressure. Group peak process memory is the part the processes '
-        f'hold themselves: their heaps and stacks, their in-memory files and shared memory (Kova sends each program '
-        f'or test it runs to a helper in an in-memory file) and the kernel\'s stacks and page tables for them, '
-        f'without the page cache of files on disk or the kernel\'s other memory; it is read every '
-        f'{SAMPLE_PERIOD * 1000:g} ms, so it is a lower bound: a spike between two reads is missed. Disk is '
-        f'allocated bytes when the tasks end: one worktree with its sources and every build\'s output (both profiles for Rust, both '
-        f'tiers for Kova; Go\'s release build replaces its binary), and what the K tasks added to the cache each tool '
-        f'keeps outside the worktree (Go keeps its compiled packages there; default Cargo keeps none). Median of '
-        f'{rounds} round{"s" if rounds > 1 else ""}. Ratios are lane / Kova: above 1× costs more than Kova, except '
-        f'tasks per hour, where below 1× finishes fewer. '
+        f'{COLUMNS} Median of {rounds} round{"s" if rounds > 1 else ""}. {RATIOS} '
         f'{machine["cpu"]}, {len(machine["cpus"])} logical CPUs; {tools["go"]}; '
         f'{tools["rustc"].splitlines()[0]}; Kova repository at {tools["repo_head"][:12]}. Full tables and fairness notes: '
         f'[build comparison](bench/build_compare/REPORT.md).')
     note = ''.join(f'\n\nNot run in this cell: {a}.' for a in absent)
-    return caption + '\n\n' + table('Lane,Wall to last task s,Tasks/hour,Total CPU s,Group peak MiB,'
-                                     'Group peak process memory MiB,Disk per worktree MiB,Machine-level disk MiB', rows) + notes + note
+    return caption + '\n\n' + table(FIGURES, rows) + notes + note
 
 
 def edits(data, sizes, k=1):
@@ -270,13 +295,13 @@ def floor(data):
 KINDS = ('first', 'leaf', 'core', 'signature')
 
 
-def ran(data):
+def ran(data, widths=None):
     """Tests that ran per test command of the development loop, by what came before it, per lane and K: `go test`
     replays a package's passing result when its inputs are unchanged, `kova test` a passing test that takes no real
     `Io` and whose code is unchanged, `cargo test` nothing."""
     cells = group(data['cells'])
     rows = []
-    for k in data['widths']:
+    for k in widths or data['widths']:
         for lane in data['lanes']:
             rounds = [c for c in cells.get((lane, NAME, k), []) if 'failed' not in c['dev']]
             if not rounds:
@@ -314,33 +339,39 @@ def split(data):
     return table('Lane,K,Build,Build the tests only,Then the test command,Tests run', rows)
 
 
-def real(data):
-    """The section for ape: what it is, its size, the end-to-end check, then the generated program's tables."""
+def about_real(data):
+    """What ape is, its size, its edits and the end-to-end check, in one paragraph."""
     info = data[NAME]
     lines = ', '.join(f'{LANG_NAMES[lang]} {n["program"]:,} and {n["tests"]:,} ({info["tests"][lang]} tests)'
                       for lang, n in info['lines'].items())
     oracle = '; '.join(f'{NAMES[lane]}: development {result["dev"]}, release {result["release"]}'
                        for lane, result in info['oracle'].items())
     red = [NAMES[lane] for lane, result in info['oracle'].items() if 'fail' in result.values()]
-    dev, release = lifecycle(data, NAME)
     return (
-        f'## The real program: ape\n\n'
         f'ape, a command-line task board kept as Markdown files in a git repository (github.com/AaronCQL/ape, MIT): '
         f'the Go original and its Rust and Kova ports, standard library only. Lines of program and of unit tests '
         f'(nonblank, noncomment): {lines}. Each task makes 20 edits, the same in every language: 12 to messages '
         f'of the board module\'s `Build`, which only the commands use, 4 to messages of the `task` module, which the '
         f'board and the commands use, and 4 that add or remove a parameter of `task`\'s ID list function with every '
         f'caller; each edit updates the unit test that checks it. The original\'s end-to-end suite against each '
-        f'lane\'s unedited builds: {oracle}.'
-        + (f' Not timed, failing it: {", ".join(red)}.' if red else '') + '\n\n'
+        f'lane\'s unedited builds: {oracle}.' + (f' Not timed, failing it: {", ".join(red)}.' if red else ''))
+
+
+REPLAYS = ('Each tool\'s default replays passing tests its own way, so the lanes\' test commands run different numbers '
+           'of tests: `go test` replays a package whose test binary and inputs are unchanged, `kova test` a test that '
+           'takes no real `Io` and whose code is unchanged, `cargo test` none. Kova\'s replays and those of Go with '
+           '`-trimpath` are machine-wide, so a new worktree replays what the main checkout passed.')
+
+
+def real(data):
+    """The section for ape: what it is, its size, the end-to-end check, then the generated program's tables."""
+    dev, release = lifecycle(data, NAME)
+    return (
+        f'## The real program: ape\n\n{about_real(data)}\n\n'
         f'### ape: development loop\n\n{dev}\n\n### ape: release build at the end\n\n{release}\n\n'
         f'### ape: disk at the end of the tasks (allocated MiB)\n\n{disk(data, NAME)}\n\n'
         f'### ape: builds by edit kind at K=1 (median wall s / CPU s)\n\n{edits(data, [NAME])}\n\n'
-        f'### ape: tests run per test command (median [min, max] of all)\n\n'
-        f'Each tool\'s default replays passing tests its own way, so the lanes\' test commands run different numbers '
-        f'of tests: `go test` replays a package whose test binary and inputs are unchanged, `kova test` a test that '
-        f'takes no real `Io` and whose code is unchanged, `cargo test` none. Kova\'s replays and those of Go with '
-        f'`-trimpath` are machine-wide, so a new worktree replays what the main checkout passed.\n\n{ran(data)}\n\n'
+        f'### ape: tests run per test command (median [min, max] of all)\n\n{REPLAYS}\n\n{ran(data)}\n\n'
         f'### ape: the test command, its tests built apart (median wall s / CPU s)\n\n'
         f'Measured after the tasks, off the clock, in one worktree per cell: three more edits, each followed by the '
         f'build, the command that builds the tests without running them (`go test -run=^$ ./...`, '
@@ -348,14 +379,379 @@ def real(data):
         f'mostly running the tests. For Kova it is the whole command.\n\n{split(data)}\n')
 
 
+# The page for a headline receipt (swarm.py --headline): one round, so no ranges, and no more digits than one
+# reading carries.
+# A cell is marked when the host's other processes used more than this share of its CPU time meanwhile. On the
+# 12-CPU host it was written on, a desktop session's own processes and services read 1–2% over 10 s windows; one
+# process that keeps one CPU busy reads 8%.
+OTHERS = .05
+PUBLISHED = Path(__file__).resolve().parent.parent / 'results/swarm-headline.json.gz'
+
+
+def sig(x, n=3):
+    """x to n significant figures, with thousands separators."""
+    if not x:
+        return '0'
+    digits = n - 1 - math.floor(math.log10(abs(x)))
+    return f'{round(x, digits):,.{max(digits, 0)}f}'
+
+
+def three(values, unit=1):
+    return sig(median(values) / unit) if values else '—'
+
+
+def times(a, b):
+    return f'{sig(a / b, 2)}×' if a is not None and b else '—'
+
+
+def pair(walls, cpus):
+    """Median wall s / median CPU s of some steps."""
+    return f'{sig(median(walls) / S)} / {sig(median(cpus) / S)}' if walls else '—'
+
+
+def others(phase):
+    """The share of the host's CPU time that processes outside the cell used while the phase ran, or None."""
+    if 'other_cpu_us' not in phase:
+        return None
+    return phase['other_cpu_us'] * 1000 / (phase['wall_ns'] * phase['host_cpus'])
+
+
+def marks(data):
+    """lane, size, k -> why the cell ran beside other work: a heavy.sh ticket holder before, during or after it, or
+    processes outside it using more than OTHERS of the host's CPU time during its development loop or release builds."""
+    out = {}
+    for c in data['cells']:
+        why = []
+        holders = sorted({*c.get('holders_before', ()), *c.get('holders_after', ())})
+        if holders or c.get('holding_events'):
+            why.append('a job held a `heavy.sh` ticket' + (f' ({"; ".join(holders)})' if holders else ''))
+        for phase, name in ('dev', 'development loop'), ('release', 'release builds'):
+            share = others(c[phase])
+            if share is not None and share > OTHERS:
+                why.append(f'other processes used {share:.1%} of the host\'s CPU time during its {name}')
+        if why:
+            out.setdefault((c['lane'], c['size'], c['k']), []).extend(why)
+    return out
+
+
+def widths(data, size, marked):
+    """Wall, CPU and process memory of the default lanes at each width, ratios against Kova at the same width."""
+    cells = group(data['cells'])
+    rows = []
+    for k in sorted(data['widths']):
+        base = stats(cells[('kova', size, k)]) if ('kova', size, k) in cells else None
+        for lane in DEFAULT_LANES:
+            if (lane, size, k) not in cells:
+                continue
+            s, n = stats(cells[(lane, size, k)]), len(cells[(lane, size, k)])
+            rows.append([k, NAMES[lane] + (' †' if (lane, size, k) in marked else '') + unfinished(s, n),
+                         *(three(s[key], unit) + versus(lane, s, base, key, how=times)
+                           for key, unit in (('wall', S), ('cpu', S), ('proc', MIB)))])
+    return table('Tasks at once,Lane,Wall to last task s,Total CPU s,Group peak process memory MiB', rows)
+
+
+EDITS = (5, 10, 20)
+
+
+def phases(data, size, k):
+    """Median wall s / CPU s of each step of a task at width k, per lane, and of tasks of 5, 10 and 20 edits summed
+    from each task's own steps. A build counts with the run of its binary that checks it."""
+    cells = group(data['cells'])
+    lanes = [lane for lane in ordered(data) if (lane, size, k) in cells]
+    test = data['loop'] == 'test'
+    rows = {}
+    for lane in lanes:
+        steps, tasks, release = {}, [], []
+        for c in cells[(lane, size, k)]:
+            if 'failed' not in c['dev']:
+                for t in c['dev']['tasks']:
+                    total = {}
+                    for o in t['ops']:
+                        role = {'check': 'build'}.get(o['op'], o['op'])
+                        cost = total.setdefault((o['edit'], o['kind'], role), [0, 0])
+                        cost[0] += o['wall_ns']
+                        cost[1] += (o['user_us'] + o['sys_us']) * 1000
+                    tasks.append(total)
+                    for key, cost in total.items():
+                        steps.setdefault(key[1:], []).append(cost)
+            if 'failed' not in c['release']:
+                release += [[sum(o['wall_ns'] for o in t['ops']), sum(o['user_us'] + o['sys_us'] for o in t['ops'])
+                             * 1000] for t in c['release']['tasks']]
+
+        def cell(costs):
+            return pair([w for w, _ in costs], [c for _, c in costs])
+
+        out = [cell(steps.get((None, 'worktree'), [])), cell(steps.get(('first', 'build'), []))]
+        out += [cell(steps.get(('first', 'test'), []))] if test else []
+        for kind in KINDS[1:]:
+            out += [cell(steps.get((kind, 'build'), []))] + ([cell(steps.get((kind, 'test'), []))] if test else [])
+        out.append(cell(release))
+        for n in EDITS:
+            out.append(cell([[sum(v[i] for (edit, _, _), v in t.items() if edit is None or edit <= n)
+                              for i in (0, 1)] for t in tasks]))
+        rows[lane] = out
+    labels = ['Add the worktree (`git worktree add`)', 'First build in the new worktree',
+              *(['First test run'] if test else [])]
+    for kind, what in ('leaf', 'Leaf-body edit'), ('core', 'Core-body edit'), ('signature', 'Core-signature edit'):
+        labels += [f'{what}: build'] + ([f'{what}: tests'] if test else [])
+    labels += ['Release build at the end', *(f'Task of {n} edits' for n in EDITS)]
+    return table('Step,' + ','.join(NAMES[lane] + TUNED.get(lane, '') for lane in lanes),
+                 [[label, *(rows[lane][i] for lane in lanes)] for i, label in enumerate(labels)])
+
+
+def disk_totals(data, size, k):
+    """Per worktree at the tasks' end, what the K tasks added outside the worktrees, and the two together."""
+    cells = group(data['cells'])
+    rows, base = [], None
+    for lane in ordered(data):
+        measured = [c for c in cells.get((lane, size, k), []) if 'disk' in c and 'failed' not in c['release']]
+        if not measured:
+            continue
+        s = stats(measured)
+        s['total'] = [sum(stats([c])['worktree']) + sum(stats([c])['machine']) for c in measured]
+        base = s if lane == 'kova' else base
+
+        def vs(key):
+            return three(s[key], MIB) + versus(lane, s, base, key, how=times)
+
+        rows.append([NAMES[lane] + TUNED.get(lane, ''), vs('worktree'), vs('machine') if s['machine'] else 'none',
+                     vs('total')])
+    return table(f'Lane,Per worktree MiB,Added outside the worktrees by {k} tasks MiB,Total for {k} tasks MiB', rows)
+
+
+def toolchains(tools):
+    return '; '.join([tools['go'], tools['rustc'].splitlines()[0], tools['cargo'], f'Zig {tools["zig"]}', tools['git']])
+
+
+def page_columns(test):
+    """What each column of the page's lane tables counts, said under the first of them."""
+    step = 'the build and tests' if test else 'the build'
+    return '\n'.join([
+        f'- **Wall to last task**: seconds from the moment the K tasks start together until the last of them has run '
+        f'{step} after its 20th edit. **Tasks/hour**: K × 3,600 / that wall.',
+        '- **Total CPU**: user and system seconds of every command of the K tasks together, with their child '
+        'processes: each `git worktree add`, build, run of the new binary to check its output'
+        + (' and test command.' if test else '.'),
+        '- **Group peak**: the most memory charged to the K tasks at once: their processes\' memory, the kernel\'s on '
+        'their behalf and the page cache of the files they read and write, which the kernel could drop under '
+        'pressure. **Group peak process memory**: the part the processes hold themselves (heaps and stacks, '
+        'in-memory files and shared memory, the kernel\'s stacks and page tables for them; Kova sends each program '
+        'or test it runs to a helper in an in-memory file), without the page cache of files on disk; read every '
+        f'{SAMPLE_PERIOD * 1000:g} ms, so it is a lower bound: a spike between two reads is missed.',
+        '- **Disk per worktree**: allocated bytes of one worktree when its task ends, after the release build: its '
+        'sources and every build\'s output (both profiles for Rust, both tiers for Kova; Go\'s release build replaces '
+        'its binary). **Machine-level disk**: what the K tasks added to the cache each tool keeps outside the '
+        'worktrees (Kova\'s cache directory, Go\'s `GOCACHE`, where Go keeps its compiled packages; default Cargo '
+        'keeps none).',
+        '- Wall, tasks per hour, CPU and memory cover the development loop; the release build at each task\'s end is '
+        'timed apart, in the step table below.',
+        '- Ratios are lane / Kova: above 1× costs more than Kova, except tasks per hour, where below 1× finishes '
+        'fewer.'])
+
+
+def caveats(test):
+    """What the comparison leaves out or chooses that a Go or Rust user would object to, each with whom it favours."""
+    return '\n'.join([
+        '- **One crate, no dependencies.** The Rust program is one crate: every edit recompiles it (incrementally) '
+        'for `cargo build`' + (' and again as its test harness for `cargo test`' if test else '') + '. A 50k-line '
+        'Rust project is often a workspace of crates, which rebuilds and relinks less per edit, so this layout can '
+        'favour Kova. The Go program has one package per module, each compiled, cached and tested on its own. No '
+        'version has dependencies, only its standard library: a real Rust project compiles its crates again in every '
+        'worktree that has its own `target/`, so the Rust lane\'s first build and disk here are a lower bound, which '
+        'favours Rust.',
+        '- **Each tool as installed.** `cargo build --offline` uses Cargo\'s dev profile (unoptimised, with debug info, '
+        'incremental) and the release build `cargo build --offline --release`; Go has one optimised build mode, used '
+        'for both; Kova runs `kova build` and `kova build --release`. Nothing else is changed outside the rows marked '
+        'tuned: no other linker, no build-cache wrapper. sccache can\'t cache a crate that links an executable, or an '
+        'incremental build, so it would save nothing here. `go build` stamps version-control information, running '
+        'git' + ('; `go test` runs part of `go vet` before the tests' if test else '') + '; these count.',
+        *(['- **Each tool replays passing tests its own way, by default.** `go test` replays a package whose test '
+           'binary and inputs are unchanged, keyed by its directory, so a new worktree runs every test again. `kova '
+           'test` replays a test that takes no `Io` while the code it reaches compiles to the same bytes, across the '
+           'machine: a new worktree\'s first test run replays what the main checkout passed, and an edit reruns only '
+           'the tests that reach the code it changed. These tests take no `Io`, so that holds for all of them. '
+           '`cargo test` replays nothing. Go with `-trimpath` (tuned) shares its replays across worktrees.',
+           '- **The tests check determinism only.** Each calls one module\'s function twice on its own input and '
+           'compares; running one takes microseconds, so the test loop prices building and starting the tests (or '
+           'replaying them), not running them.'] if test else []),
+        '- **Tuned rows.** Go `-trimpath` drops the package directory from Go\'s cache keys, so worktrees share '
+        'compiled packages. Rust with a shared build directory points every worktree at one Cargo build directory; '
+        'with more than one task at once, worktrees then get each other\'s binaries, so it runs at K=1 only, not in '
+        'this run unless asked for.',
+        '- **Release builds are each tool\'s default, not matched optimisation.** Rust\'s runs LLVM\'s optimiser, '
+        'Kova\'s its own back end, and Go\'s one mode is its development build. How fast the programs they produce run '
+        'is not compared here.',
+        '- **The authors of Kova wrote this benchmark**: the generator of the three programs, the harness and this '
+        'page, all in the repository with the commands to rerun it.'])
+
+
+def page(data):
+    """The headline page: everything a reader with no other context needs, from one headline receipt."""
+    if not data.get('headline'):
+        raise SystemExit('not a --headline receipt; give SIZE K for one cell of any receipt')
+    generated = [s for s in data['sizes'] if s != NAME]
+    if len(generated) != 1:
+        raise SystemExit('a headline page shows one size of the generated program')
+    size = generated[0]
+    cells = group(data['cells'])
+    k = max(data['widths'])
+    if ('kova', size, k) not in cells:
+        raise SystemExit(f'no Kova cell at {size}, K={k}')
+    marked = marks(data)
+    rounds = max(c['round'] for c in data['cells']) + 1
+    test = data['loop'] == 'test'
+    machine, tools = data['machine'], data['tools']
+    lines = data['lines'][size]
+    stamp = tools.get('kova_revision')
+    compiler = f'`{stamp[0][:9]}` ({stamp[1]})' if stamp else f'unstamped build (SHA-256 `{tools["kova_sha256"][:12]}`)'
+    minutes = f' · **Run time:** {sig(data["duration_s"] / 60, 2)} minutes' if 'duration_s' in data else ''
+    parts = [
+        '# Many agents on one repository: Kova, Go and Rust',
+        f'**Date:** {data.get("date", "—")} · **Benchmark checkout:** `{tools["repo_head"][:12]}` · **Compiler:** '
+        f'{compiler} · **Host:** {machine["cpu"]}, {len(machine["cpus"])} logical CPUs{minutes}.',
+        f'K agents work on one git repository at once, each on its own task in its own worktree. A task adds a git '
+        f'worktree of the repository, whose main checkout is already built; builds the program'
+        f'{" and runs its tests" if test else ""}; makes 20 edits, each followed by a build'
+        f'{" and the tests" if test else ""}; and ends with one release build. The program is generated, the same '
+        f'in each language: {lines["kova"]:,} lines of Kova ({lines["go"]:,} of Go, {lines["rust"]:,} of Rust)'
+        + (f' and {data["tests"][size]:,} tests' if test else '') + ', standard library only. Each task\'s 20 edits '
+        'are 12 to bodies of leaf modules, 4 to bodies of the core module every module imports and 4 that change a '
+        'core function\'s signature with its callers, shuffled per task; every lane gets the same tasks. Go and Rust '
+        'run their default commands (`go build`, `go test ./...`, `cargo build`, `cargo test`); a row marked tuned '
+        'changes one setting a Go or Rust user might.']
+    if data['smoke']:
+        parts.append('**Untimed check (`--smoke`):** the tasks ran beside other work, without the timed run\'s '
+                     'checks; these numbers are not results.')
+    if marked:
+        parts.append(f'**Note:** {len(marked)} of {len(cells)} cells ran beside other work, marked † below; see '
+                     '[How it was measured](#how-it-was-measured).')
+    if failed := failures(data):
+        parts.append('**Note:** a command failed in some cells; their rows say so, the phase is left out of the '
+                     'numbers, and the failed steps are listed at the end.')
+
+    def mark(lane, at=size):
+        return ' †' if (lane, at, k) in marked else ''
+
+    rows, missing, notes = figures(data, size, k, three, three, times, mark)
+    absent = ''.join(f'\n\nNot run in this cell: {NAMES[lane]}: {SHARED}.' for lane in missing if lane == 'rust-shared')
+    ks = [str(w) for w in sorted(data['widths'])]
+    parts += [f'## {k} tasks at once', f'Every lane, {k} tasks at once on the generated program; ratios against Kova.',
+              table(FIGURES, rows) + notes + absent, page_columns(test), '## What a Go or Rust user would point out',
+              caveats(test),
+              f'## {" and ".join([", ".join(ks[:-1]), ks[-1]] if len(ks) > 1 else ks)} tasks at once',
+              'The default lanes at each width; ratios against Kova at the same width.',
+              widths(data, size, marked),
+              f'## What one task costs, step by step, at K={k}',
+              f'Median wall seconds / CPU seconds of each step, over the {k} tasks, with {k} tasks running at once. A '
+              'build includes running the new binary once to check its output. The release build is timed apart, '
+              f'after the {k} development loops. A task of 5, 10 or 20 edits sums each task\'s own recorded steps, '
+              'from adding its worktree through its first build' + (' and test run' if test else '') + ' to its 5th, '
+              '10th or 20th edit, then takes the median over the tasks; the kinds of edit are shuffled '
+              'per task, so its first edits mix them differently. It leaves out the release build: add that row for '
+              'one. Go builds one way, so its release build finds the development binary up to date.',
+              phases(data, size, k),
+              f'## Disk at K={k}',
+              f'Allocated MiB when the tasks end. Per worktree: its sources and every build\'s output (both profiles '
+              f'for Rust, both tiers for Kova; Go\'s release build replaces its binary). Outside the worktrees: what '
+              f'the {k} tasks added to the cache each tool keeps across projects (Go keeps its compiled packages '
+              f'there; default Cargo keeps none). The total is {k} worktrees and that.',
+              disk_totals(data, size, k),
+              f'## A real program: ape, at K={k}']
+    if (NAME in data['sizes']) and ('kova', NAME, k) in cells:
+        rows, missing, notes = figures(data, NAME, k, three, three, times, lambda lane: mark(lane, NAME))
+        red = [NAMES[lane] for lane in missing if lane in data[NAME]['oracle']]
+        parts += [about_real(data) + ' Most of its unit tests create git repositories and run git, as the program '
+                  'does for every write: most of the test time is git, the same work in every language.',
+                  table(FIGURES, rows) + notes
+                  + (f'\n\nNot run in this cell: {", ".join(red)}, failing the end-to-end suite.' if red else ''),
+                  f'Tests each test command ran, median [min, max] over the {k} tasks. {REPLAYS}',
+                  ran(data, [k])]
+    else:
+        parts.append('Not in this receipt: the run measured the generated program only.')
+    loads = [(c['load_before'][0], 'before', c) for c in data['cells']] + [(c['load_after'][0], 'after', c)
+                                                                         for c in data['cells']]
+    top, when, at = max(loads, key=lambda x: x[0])
+    cpus = len(machine['cpus'])
+    # The share is of every CPU of the host; a timed headline runs on all of them.
+    host = next((c[phase]['host_cpus'] for c in data['cells'] for phase in ('dev', 'release')
+                 if 'host_cpus' in c[phase]), cpus)
+    parts += ['## How it was measured', '\n'.join([
+        '- ' + ('1 round: each cell ran once, so the page has no spread to show, and a gap of a few percent between '
+                'two lanes, or between this run and another, may not survive a rerun. ' if rounds == 1 else
+                f'{rounds} rounds: each cell ran {rounds} times, and each value is the median. ')
+        + 'Values are rounded to three significant figures and ratios to two. Cells ran one at a time; at '
+        f'{k} tasks the lanes ran in this order: '
+        + ', '.join(NAMES[c['lane']] for c in data['cells'] if (c['size'], c['k'], c['round']) == (size, k, 0)) + '.',
+        f'- Host: {machine["cpu"]}, {len(machine["cpus"])} logical CPUs available to the tasks; '
+        f'{int(machine["mem_total"].split()[1]) / 1024**2:.1f} GiB of memory; Linux {machine["kernel"]}; worktrees '
+        f'on {machine["filesystem"]}. Each cell\'s tasks run in a fresh systemd scope that may not swap.',
+        f'- Toolchains: {toolchains(tools)}. Kova: compiler {compiler}, built with Zig {tools["zig"]}, at benchmark '
+        f'checkout `{tools["repo_head"][:12]}`.',
+        '- Admission: ' + ('none, an untimed check. ' if data['smoke'] else
+                           f'the run starts only with all {cpus} logical CPUs of the host, the worktrees on a '
+                           'disk-backed filesystem and no job of the repository\'s `tools/heavy.sh` queue holding a '
+                           'ticket; then it runs each cell once and keeps it, without waiting for an idle host. ')
+        + 'It records the 1-minute load average and the ticket holders before and after each cell, and how much CPU '
+        f'time the host\'s other processes used while the cell ran. The load peaked at {top:.1f}, {when} '
+        f'{NAMES[at["lane"]]} {at["size"]} at K={at["k"]}; the benchmark\'s own tasks count in it, so it reads high '
+        'for minutes after a wide cell, and it marks nothing.',
+        '- † marks a cell that ran beside other work: a job held a `heavy.sh` ticket before, during or after it, or '
+        f'processes outside the cell used more than {OTHERS:.0%} of the host\'s CPU time ({OTHERS * host:.2g} of a CPU '
+        f'on average, on {host}) during its development loop or its release builds. That share is every process\'s '
+        'CPU time less the cell\'s, both from the counters of the control groups systemd keeps; the kernel\'s own '
+        'threads are left out, since much of their work then (writing back and compressing the files the tasks '
+        'write) is the cell\'s. On a 12-CPU desktop host, the desktop session\'s own processes and services used '
+        '1–2% in 10 s readings. A mark says that the cell '
+        'shared the host, not how much its numbers moved; a cell without one can still have shared memory bandwidth, '
+        'caches or the disk with work that used little CPU. '
+        + ('Marked: ' + '; '.join(f'{NAMES[lane]} {sz} at K={kk}: {", ".join(why)}'
+                                  for (lane, sz, kk), why in marked.items()) + '.' if marked else 'No cell is marked.'),
+        '- Fairness notes and the method in full: [build comparison](../build_compare/REPORT.md#worktree-swarm-lifecycle-'
+        'fairness-notes); how to rerun: [README](../build_compare/README.md#headline-run).'])]
+    if failed:
+        parts += ['## Failed steps', 'Logs are kept in the run\'s output directory.', failed]
+    return '\n\n'.join(parts) + '\n'
+
+
+def strip(data, out):
+    """The receipt with machine-local paths replaced: the run's output directory by `<run>`, the compiler by `kova`,
+    this checkout by `<checkout>` and the home directory by `~`. Refuses one that still names a path in the home or a
+    temporary directory."""
+    root = Path(__file__).resolve().parents[2]
+    text = json.dumps(data)
+    for before, after in ((str(out), '<run>'), (data['tools'].get('kova', ''), 'kova'), (str(root), '<checkout>'),
+                          (str(Path.home()), '~')):
+        if before:
+            text = text.replace(json.dumps(before)[1:-1], after)
+    for local in str(Path.home()), '/var' + '/tmp', tempfile.gettempdir():
+        if local + '/' in text:
+            raise SystemExit(f'a path under {local} is left in the receipt')
+    return json.loads(text)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('receipt', type=Path)
-    parser.add_argument('--headline', nargs=2, metavar=('SIZE', 'K'))
+    parser.add_argument('receipt', type=Path, nargs='?')
+    parser.add_argument('--headline', nargs='*', metavar='SIZE K',
+                        help='alone: the page for a --headline receipt; SIZE K: one cell of any receipt')
+    parser.add_argument('--store', type=Path, metavar='DEST',
+                        help=f'write the receipt, machine-local paths replaced, to DEST (gzipped), such as '
+                        f'{PUBLISHED.relative_to(PUBLISHED.parents[2])}')
     args = parser.parse_args()
-    data = json.loads(args.receipt.read_text())
+    if args.receipt is None and args.headline:  # `--headline RECEIPT`
+        args.receipt = Path(args.headline.pop(0))
+    if args.receipt is None or args.headline is not None and len(args.headline) not in (0, 2):
+        parser.error('give a receipt, and --headline alone or with SIZE K')
+    data = read_receipt(args.receipt)
+    if args.store:
+        with args.store.open('wb') as raw, gzip.GzipFile(fileobj=raw, mode='wb', mtime=0) as f:
+            f.write((json.dumps(strip(data, args.receipt.resolve().parent), indent=1) + '\n').encode())
+        return
     if args.headline:
         print(headline(data, args.headline[0], int(args.headline[1])))
+        return
+    if args.headline is not None:
+        print(page(data), end='')
         return
     print(f'Loop: {data["loop"]}; rounds per cell: {len(data["cells"]) and max(c["round"] for c in data["cells"]) + 1}. '
           f'Group peak process memory is read every {SAMPLE_PERIOD * 1000:g} ms, so it is a lower bound; what each '

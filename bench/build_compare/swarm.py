@@ -22,9 +22,17 @@ import run
 from run import CGROUP, LIBC, AdmissionWatch, capture, dump
 
 LANES = ('kova', 'go', 'rust', 'go-trimpath', 'rust-shared')
+DEFAULT_LANES = LANES[:3]  # each tool as installed; the others change one setting (tuned)
 PROGRAMS = (*SIZES, ape.NAME)  # the generated program's sizes, and the real program
 WIDTHS = (1, 4, 8, 16, 32)
 LOOPS = ('build', 'test')
+# What a run measures unless a flag says otherwise. The full matrix is every lane at every width, size and round. The
+# headline is what the project README quotes: one round of the test loop; the generated program at every width with
+# the default lanes and at the widest with the tuned ones too, and the real program at the widest, default lanes.
+FULL = dict(loop='build', tests_per_unit=1, rounds=3, sizes=['hello', '1k', '10k', '50k'], widths=list(WIDTHS),
+            lanes=list(LANES))
+HEADLINE = dict(loop='test', tests_per_unit=10, rounds=1, sizes=['50k', ape.NAME], widths=[1, 4, 16],
+                lanes=list(LANES))
 BIN = run.BIN
 MEMORY_MAX = '18G'
 # Seconds between reads of a scope's memory.stat (REPORT.md quotes it). A read costs the worker tens of µs of CPU.
@@ -199,8 +207,24 @@ def sample(stat, stop, peaks):
             return
 
 
+def scope_us(cgroup):
+    """CPU time the processes of a control group and its descendants have used, in µs."""
+    return int(next(line.split()[1] for line in (cgroup / 'cpu.stat').read_text().splitlines()
+                    if line.startswith('usage_usec ')))
+
+
+def processes_us():
+    """CPU time every process of the host has used, in µs: the sum over the top-level control groups, where systemd
+    puts every process. The kernel's own threads stay in the root group and are left out: much of their work during a
+    cell is the cell's (on btrfs with compression, writing back a GiB the tasks wrote costs the kernel's threads 2–5
+    CPU seconds), and the scope isn't charged for it. Read from the same counters as the scope's, so the difference
+    of the two is exact."""
+    return sum(scope_us(group) for group in CGROUP.iterdir() if (group / 'cpu.stat').is_file())
+
+
 def worker(plan_path):
-    """Inside a fresh scope: start every task at one barrier, then report each task and the group."""
+    """Inside a fresh scope: start every task at one barrier, then report each task and the group, and how much CPU
+    time the host's other processes used meanwhile (`other_cpu_us`: every process's CPU time less the scope's)."""
     config = json.loads(plan_path.read_text())
     if LIBC.prctl(36, 1, 0, 0, 0):  # PR_SET_CHILD_SUBREAPER
         raise OSError('cannot become a child subreaper')
@@ -214,13 +238,14 @@ def worker(plan_path):
                          'leave the sampled peak')
     cpus = sorted(os.sched_getaffinity(0))
     smoke = config['smoke']
-    if not smoke and (cpus != config['cpus'] or len(cpus) != 12):
-        raise ValueError(f'need all 12 logical CPUs: {cpus}')
+    if not smoke and cpus != config['cpus']:  # the run checked config['cpus'] before its first cell
+        raise ValueError(f'the scope runs on CPUs {cpus}, not on the run\'s {config["cpus"]}')
     tasks = config['tasks']
-    start = None
+    start, busy = None, {}
 
     def start_batch():
         nonlocal start
+        busy['start'] = processes_us() - scope_us(cgroup)
         start = time.monotonic_ns()
 
     barrier = Barrier(len(tasks), action=start_batch)
@@ -243,6 +268,7 @@ def worker(plan_path):
         try:
             with ThreadPoolExecutor(max_workers=len(tasks)) as pool:
                 futures = [pool.submit(go, i, spec) for i, spec in enumerate(tasks)]
+            busy['end'] = processes_us() - scope_us(cgroup)
         finally:
             stop.set()
     sampler.result()  # a failed read fails the scope rather than leaving a partial peak
@@ -279,7 +305,8 @@ def worker(plan_path):
     peak = int((cgroup / 'memory.peak').read_text())
     print(json.dumps(dict(cpus=cpus, cgroup=group, tasks=results, peak_bytes=peak,
                           process_peak_bytes=peaks.pop('total'), process_part_peak_bytes=peaks,
-                          wall_ns=max(r['end_ns'] for r in results))))
+                          wall_ns=max(r['end_ns'] for r in results), other_cpu_us=busy['end'] - busy['start'],
+                          host_cpus=os.cpu_count())))
 
 
 def scope(path, tasks, env, smoke, cpus):
@@ -495,6 +522,14 @@ def cell(root, lane, size, k, seed, loop, env, args, cpus, states):
     return result
 
 
+def kova_build(kova):
+    """The compiler's commit and build mode when it is a shared optimised install (tools/kova_at.py), else None."""
+    try:
+        return (Path(kova).parents[1] / 'REVISION').read_text().split('\n')[:2]
+    except OSError:
+        return None
+
+
 def keep_logs(root, dest):
     """Copy a cell's logs and plans (not its worktrees) to dest."""
     for path in [*root.glob('*.log'), *root.glob('dev/*'), *root.glob('release/*')]:
@@ -502,9 +537,49 @@ def keep_logs(root, dest):
         shutil.copy2(path, dest / path.relative_to(root))
 
 
+def plan(args):
+    """Each round's cells in the order they run: (size, K, lane). Every round rotates the lane order by one. A lane
+    whose real-program build fails the end-to-end suite is left out when the run finds it, not here."""
+    rounds = []
+    widest = max(args.widths)
+    for rep in range(1 if args.smoke else args.rounds):
+        order = args.lanes[rep % len(args.lanes):] + args.lanes[:rep % len(args.lanes)]
+        cells = []
+        for size in args.sizes:
+            for k in args.widths:
+                for lane in order:
+                    if size == 'hello' and lane != 'kova':
+                        continue
+                    if args.headline and (k < widest or size == ape.NAME) and lane not in DEFAULT_LANES:
+                        continue  # the headline runs the tuned lanes at its one widest cell of the generated program
+                    if args.headline and size == ape.NAME and k < widest:
+                        continue
+                    if lane == 'rust-shared' and k > 1 and not args.shared_k:
+                        # Concurrent worktrees sharing one build directory get each other's binaries (REPORT.md).
+                        continue
+                    cells.append((size, k, lane))
+        rounds.append(cells)
+    return rounds
+
+
 def run_matrix(args):
+    """The full run polices admission: before each round it waits for an idle host, and it discards and reruns a
+    cell during which a gate holder appeared. The headline records instead: it refuses to start beside a gate holder,
+    then runs each cell once and keeps it, with the load and holders before and after it. A smoke does neither."""
     cpus = sorted(os.sched_getaffinity(0))
-    if not args.smoke:
+    watch = AdmissionWatch(args.gate)
+    police = not args.smoke and not args.headline
+    if args.headline and not args.smoke:
+        # Any number of CPUs, all of them: the page names the count, and the lanes are compared within one run.
+        if 'KOVA_HEAVY_TOKEN' in os.environ or 'KOVA_HEAVY_QUIET' in os.environ:
+            raise ValueError('the headline runs directly, not as a tools/heavy.sh job')
+        if len(cpus) != os.cpu_count():
+            raise ValueError(f'the headline needs every logical CPU of the host: this process may use {len(cpus)} of '
+                             f'{os.cpu_count()}; run it outside any slice or command that limits its CPUs')
+        if holders := watch.holders():
+            raise ValueError('a tools/heavy.sh job holds a ticket; start the headline when none does:\n'
+                             + '\n'.join(holders))
+    elif not args.smoke:
         if len(cpus) != 12 or 'KOVA_HEAVY_TOKEN' in os.environ or 'KOVA_HEAVY_QUIET' in os.environ:
             raise ValueError('timing requires a direct session on all 12 logical CPUs')
     if args.out.exists():
@@ -514,6 +589,7 @@ def run_matrix(args):
     if not args.smoke and filesystem == 'tmpfs':
         # Files there stay in memory: a large cell's worktrees would fill its memory limit.
         raise ValueError('output must be on a disk-backed filesystem, not tmpfs')
+    began = time.monotonic()
     env = dict(os.environ, **ape.GIT_ENV, GOCACHE=str(args.out / 'go-cache'), XDG_CACHE_HOME=str(args.out / 'xdg-cache'))
     os.environ.setdefault('XDG_RUNTIME_DIR', f'/run/user/{os.getuid()}')
     os.environ.setdefault('DBUS_SESSION_BUS_ADDRESS', 'unix:path=' + os.environ['XDG_RUNTIME_DIR'] + '/bus')
@@ -528,67 +604,64 @@ def run_matrix(args):
     tools = dict(zip(('zig', 'go', 'rustc', 'cargo', 'git'),
                      (capture('zig', 'version'), capture('go', 'version'), capture('rustc', '-Vv'),
                       capture('cargo', '-V'), capture('git', '--version'))))
-    tools.update(kova_sha256=capture('sha256sum', args.kova).split()[0],
-                 repo_head=capture('git', '-C', run.ROOT, 'rev-parse', 'HEAD'))
-    receipt = dict(smoke=args.smoke, lines=counts, tests_per_unit=args.tests_per_unit, tests=tests, machine=machine,
+    tools.update(kova=args.kova, kova_sha256=capture('sha256sum', args.kova).split()[0],
+                 kova_revision=kova_build(args.kova), repo_head=capture('git', '-C', run.ROOT, 'rev-parse', 'HEAD'))
+    receipt = dict(smoke=args.smoke, headline=args.headline, date=time.strftime('%Y-%m-%d', time.gmtime()),
+                   lines=counts, tests_per_unit=args.tests_per_unit, tests=tests, machine=machine,
                    tools=tools, loop=args.loop,
                    lanes=args.lanes, sizes=args.sizes, widths=args.widths, cells=[], discarded=[])
+    rounds = plan(args)
     if ape.NAME in args.sizes:
+        planned = {lane for cells in rounds for size, _, lane in cells if size == ape.NAME}
+        lanes = [lane for lane in args.lanes if lane in planned]
         receipt[ape.NAME] = dict(lines={lang: ape.size(lang, ape.Program().sources(lang)) for lang in ape.LANGS},
                               tests={lang: ape.test_count(lang, ape.Program().sources(lang)) for lang in ape.LANGS},
-                              oracle=oracle(args.out, args.lanes, env, args.kova))
+                              oracle=oracle(args.out, lanes, env, args.kova))
         dump(args.out / 'receipt.json', receipt)
     run.warm(args.out, env, args.kova)
     states = States(args.tests_per_unit)
-    watch = AdmissionWatch(args.gate)
-    if not args.smoke:
+    if police:
         capture(args.gate, 'status')
-    for rep in range(1 if args.smoke else args.rounds):
-        if not args.smoke:
+    for rep, cells in enumerate(rounds):
+        if police:
             while (load := os.getloadavg())[0] >= 1.5 or watch.holders():
                 print(f'waiting for idle host: load {load[0]:.2f}', file=sys.stderr, flush=True)
                 time.sleep(15)
-        order = args.lanes[rep % len(args.lanes):] + args.lanes[:rep % len(args.lanes)]
-        for size in args.sizes:
-            for k in args.widths:
-                for lane in order:
-                    if size == 'hello' and lane != 'kova':
-                        continue
-                    if size == ape.NAME and 'fail' in receipt[ape.NAME]['oracle'][lane].values():
-                        continue  # red: its binary fails the original's end-to-end suite
-                    if lane == 'rust-shared' and k > 1 and not args.shared_k:
-                        # Concurrent worktrees sharing one build directory get each other's binaries (REPORT.md).
-                        continue
-                    for retry in range(16):
-                        # Every lane of a cell gets one program and the same edits; a retry gets a fresh program.
-                        seed = ((rep * 8 + PROGRAMS.index(size)) * 8 + args.widths.index(k)) * 16 + retry + 1
-                        root = args.out / f'r{rep}-{size}-k{k}-{lane}-{retry}'
-                        root.mkdir()
-                        print(f'round {rep + 1}: {args.loop} {size} K={k} {lane}', file=sys.stderr, flush=True)
-                        with watch:
-                            before = dict(load=os.getloadavg(), holders=watch.holders())
-                            result = cell(root, lane, size, k, seed, args.loop, env, args, cpus, states)
-                            result.update(round=rep, load_before=before['load'], holders_before=before['holders'],
-                                          load_after=os.getloadavg(), holders_after=watch.holders(),
-                                          holding_events=watch.events())
-                        if result['failures']:
-                            # A failed cell is kept with its logs, never retried for failing (a holder discards it
-                            # as it would any cell).
-                            result['logs'] = f'failed/{root.name}'
-                            keep_logs(root, args.out / result['logs'])
-                            print(f'failed: {result["failures"][0]["failed"]}; logs in {args.out / result["logs"]}',
-                                  file=sys.stderr, flush=True)
-                        shutil.rmtree(root)
-                        if args.smoke or not (result['holders_before'] or result['holders_after']
-                                              or result['holding_events']):
-                            receipt['cells'].append(result)
-                            break
-                        print(f'discarding: holders {result["holders_after"]} {result["holding_events"]}',
-                              file=sys.stderr, flush=True)
-                        receipt['discarded'].append({n: v for n, v in result.items() if n not in ('dev', 'release')})
-                    else:
-                        raise ValueError('16 discarded attempts in a row')
-                    dump(args.out / 'receipt.json', receipt)
+        for size, k, lane in cells:
+            if size == ape.NAME and 'fail' in receipt[ape.NAME]['oracle'][lane].values():
+                continue  # red: its binary fails the original's end-to-end suite
+            for retry in range(16):
+                # Every lane of a cell gets one program and the same edits; a retry gets a fresh program.
+                seed = ((rep * 8 + PROGRAMS.index(size)) * 8 + args.widths.index(k)) * 16 + retry + 1
+                root = args.out / f'r{rep}-{size}-k{k}-{lane}-{retry}'
+                root.mkdir()
+                print(f'round {rep + 1}: {args.loop} {size} K={k} {lane}', file=sys.stderr, flush=True)
+                with watch:
+                    before = dict(load=os.getloadavg(), holders=watch.holders())
+                    started = time.monotonic()
+                    result = cell(root, lane, size, k, seed, args.loop, env, args, cpus, states)
+                    result.update(round=rep, load_before=before['load'], holders_before=before['holders'],
+                                  load_after=os.getloadavg(), holders_after=watch.holders(),
+                                  holding_events=watch.events(), cell_s=round(time.monotonic() - started, 1))
+                if result['failures']:
+                    # A failed cell is kept with its logs, never retried for failing (a holder discards it in the
+                    # full run, as it would any cell).
+                    result['logs'] = f'failed/{root.name}'
+                    keep_logs(root, args.out / result['logs'])
+                    print(f'failed: {result["failures"][0]["failed"]}; logs in {args.out / result["logs"]}',
+                          file=sys.stderr, flush=True)
+                shutil.rmtree(root)
+                if not police or not (result['holders_before'] or result['holders_after']
+                                      or result['holding_events']):
+                    receipt['cells'].append(result)
+                    break
+                print(f'discarding: holders {result["holders_after"]} {result["holding_events"]}',
+                      file=sys.stderr, flush=True)
+                receipt['discarded'].append({n: v for n, v in result.items() if n not in ('dev', 'release')})
+            else:
+                raise ValueError('16 discarded attempts in a row')
+            receipt['duration_s'] = round(time.monotonic() - began)
+            dump(args.out / 'receipt.json', receipt)
     red = [f'{lane} fails the end-to-end suite' for lane, tiers in receipt.get(ape.NAME, {}).get('oracle', {}).items()
            if 'fail' in tiers.values()]
     failed = [f'{c["lane"]} {c["size"]} K={c["k"]} round {c["round"] + 1}: {c["failures"][0]["failed"]} (logs: '
@@ -606,16 +679,32 @@ def main():
     parser.add_argument('--kova', required=True, type=lambda s: str(Path(s).resolve()))
     parser.add_argument('--gate', type=Path, default=run.ROOT / 'tools/heavy.sh', help='heavy.sh to observe')
     parser.add_argument('--smoke', action='store_true', help='one round, checksums only; use the gate test class')
-    parser.add_argument('--loop', choices=LOOPS, default='build')
-    parser.add_argument('--lanes', nargs='+', choices=LANES, default=list(LANES))
-    parser.add_argument('--sizes', nargs='+', choices=PROGRAMS, default=['hello', '1k', '10k', '50k'],
+    parser.add_argument('--headline', action='store_true',
+                        help='the cells the project README quotes, once, in the test loop with 10 tests per unit: '
+                        '50k at K=1 and 4 (kova, go, rust) and 16 (every lane), and ape at K=16 (kova, go, rust); '
+                        'records the load and gate holders instead of waiting for an idle host; flags given '
+                        'override the preset')
+    parser.add_argument('--loop', choices=LOOPS)
+    parser.add_argument('--lanes', nargs='+', choices=LANES)
+    parser.add_argument('--sizes', nargs='+', choices=PROGRAMS,
                         help='sizes of the generated program, or ape, the real program')
-    parser.add_argument('--widths', nargs='+', type=int, default=list(WIDTHS))
-    parser.add_argument('--rounds', type=int, default=3)
-    parser.add_argument('--tests-per-unit', type=int, default=1, metavar='N',
+    parser.add_argument('--widths', nargs='+', type=int)
+    parser.add_argument('--rounds', type=int)
+    parser.add_argument('--tests-per-unit', type=int, metavar='N',
                         help='tests per unit; above 1, main also gets one test that calls every unit')
     parser.add_argument('--shared-k', action='store_true', help='also run rust-shared with K > 1 (fails its check)')
-    run_matrix(parser.parse_args())
+    run_matrix(options(parser.parse_args()))
+
+
+def options(args):
+    """Fill what no flag gave from the run's preset: the headline's with --headline, else the full matrix's."""
+    for name, value in (HEADLINE if args.headline else FULL).items():
+        if getattr(args, name) is None:
+            setattr(args, name, value)
+    if args.headline and len([size for size in args.sizes if size != ape.NAME]) > 1:
+        raise SystemExit('--headline measures one size of the generated program: give --sizes one size, with or '
+                         'without ape; the full run (without --headline) measures several')
+    return args
 
 
 if __name__ == '__main__':
