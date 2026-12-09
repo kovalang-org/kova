@@ -4,6 +4,9 @@
 // `pipe`, and a thread of its own, `kova_signal_main`,
 // reads it and requests every stop that lists it, so no request runs in a handler, which a
 // thread whose cancel it interrupted halfway would wait on for ever (`kova_stop_cancelled`).
+// That thread blocks every signal from its start, so the handler never runs on the thread that
+// waits for what it writes: ThreadSanitizer before LLVM 19 runs a handler that interrupts a
+// `read` only once the `read` returns, which would then be never.
 // Those stops let go of every signal they list, and a signal no stop holds any more gets
 // back what it did before the first `on` held it, so a second ends the process. A stop of a
 // simulated world, `made` its `id`, holds nothing of the OS: `testing::signal` requests it
@@ -234,6 +237,7 @@ static int kova_signals_request(int b, uint64_t world, const void *proc, struct 
 // holds any more, a second that came before the first let go, does what it did before.
 static void *kova_signal_main(void *unused) {
     (void)unused;
+    kova_sys_thread_name("kova-signals");
     for (;;) {
         uint8_t number;
         const ssize_t n = read(kova_signals.pipe[0], &number, 1);
@@ -267,8 +271,15 @@ __attribute__((unused)) KOVA_RT void *kova_os_stop_on(void *world, uint64_t held
         pthread_attr_t attr;
         pthread_attr_init(&attr);
         pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+        // It starts with this thread's mask: every signal, which it keeps blocked (glibc keeps
+        // its own two deliverable). A fault on it, a bug of the runtime's, still ends the
+        // process, by the fault's default action: Linux unblocks a fault it can't deliver.
+        sigset_t all, mine;
+        sigfillset(&all);
+        pthread_sigmask(SIG_SETMASK, &all, &mine);
         pthread_t id;
         const int e = kova_program_thread_create(&id, &attr, kova_signal_main, NULL);
+        pthread_sigmask(SIG_SETMASK, &mine, NULL);
         pthread_attr_destroy(&attr);
         if (e != 0) kova_panic("the system can't start the thread signals arrive on", at);
         kova_signals.started = true;

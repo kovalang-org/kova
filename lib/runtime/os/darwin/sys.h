@@ -114,6 +114,10 @@ KOVA_SYS size_t kova_sys_affinity_count(pid_t tid) {
     return 0;
 }
 
+KOVA_SYS void kova_sys_thread_name(const char *name) {
+    pthread_setname_np(name);
+}
+
 #ifdef KOVA_SYS_OWN_HEAP
 KOVA_SYS size_t kova_sys_usable_size(void *p) {
     return kova__mi_usable_size(p);

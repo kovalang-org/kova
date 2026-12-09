@@ -78,6 +78,9 @@ KOVA_SYS int kova_sys_thread_try_join(pthread_t id);
 // How many CPUs the thread numbered `tid` may run on (0 for the calling thread), or 0 where the
 // system can't tell: its affinity, not a share of CPU time a container grants.
 KOVA_SYS size_t kova_sys_affinity_count(pid_t tid);
+// Names the calling thread, as `ps` and debuggers show it: at most 15 bytes. Linux:
+// `PR_SET_NAME`. macOS: `pthread_setname_np`.
+KOVA_SYS void kova_sys_thread_name(const char *name);
 
 // ── Memory ──────────────────────────────────────────────────────────────────────────────────
 // `KOVA_SYS_MAP_STACK`: the `mmap` flags, beside anonymous and private, of a thread's

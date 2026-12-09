@@ -54,6 +54,10 @@ KOVA_SYS int kova_sys_thread_try_join(pthread_t id) {
     return pthread_tryjoin_np(id, NULL);
 }
 
+KOVA_SYS void kova_sys_thread_name(const char *name) {
+    prctl(PR_SET_NAME, name, 0, 0, 0);
+}
+
 // The thread's allowed CPUs. A small mask covers the common case; EINVAL means it needs more
 // space, even when the allowed set itself is small and sparse.
 KOVA_SYS inline size_t kova_sys_affinity_count(pid_t tid) {
