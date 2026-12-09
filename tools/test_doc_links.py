@@ -51,7 +51,7 @@ class DocLinksTest(unittest.TestCase):
             "[bad anchor](target.md#typo)\n"
             "[fake anchor](target.md#fake) [code anchor](target.md#example)\n"
             "[missing parent](absent/../target.md) [not a directory](target.md/)\n"
-            "`native/old+impl.zig` and `../src/deleted.zig`\n"
+            "`native/old+impl.zig` and `../src/deleted.zig`, `tests/cases/SUBJECT/NAME` but `tests/SUBJECT_x/gone/`\n"
             "[lines](../src/native/new.zig#L2-L3)\n\n"
             "[def]:\n  missing.md\n\n"
             "<a href='target.md#missing'>HTML link</a>\n"
@@ -64,6 +64,7 @@ class DocLinksTest(unittest.TestCase):
             (4, "missing path", "target.md/"),
             (5, "missing path", "native/old+impl.zig"),
             (5, "missing path", "../src/deleted.zig"),
+            (5, "missing path", "tests/SUBJECT_x/gone/"),
             (6, "missing anchor", "../src/native/new.zig#L2-L3"),
             (8, "missing path", "missing.md"),
             (11, "missing anchor", "target.md#missing"),

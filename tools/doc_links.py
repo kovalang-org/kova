@@ -19,6 +19,8 @@ SRC_PREFIX = r"(?:native|opt|checker|emit)/"
 PATH_PREFIX = re.compile(rf"(?:/|(?:\.\.?/)*)(?:{REPO_PREFIX}|{SRC_PREFIX})")
 # Commands, templates, globs and paths under shell variables aren't literal paths.
 CODE_PATH = re.compile(r"[\w./@+%'-]+(?::\d+(?::\d+)?)?")
+# Nor is a path with a part in capitals, as `tests/cases/SUBJECT/NAME`: the part stands for a name.
+PLACEHOLDER = re.compile(r"(?:^|/)[A-Z][A-Z0-9_]*(?:/|:|$)")
 CODE = re.compile(r"(?<![\\`])(`+)(?!`)(.*?)(?<!`)\1(?!`)", re.DOTALL)
 HEADING = re.compile(r"^ {0,3}(#{1,6})(?:[ \t]+(.*)|$)")
 SETEXT = re.compile(r" {0,3}(=+|-+)[ \t]*")
@@ -255,7 +257,8 @@ def findings(root, doc):
             end += 1
         block = "\n".join(lines[index:end])
         refs = [(m.start(), dest, True) for m in CODE.finditer(block)
-                if PATH_PREFIX.match(dest := m[2].strip()) and CODE_PATH.fullmatch(dest)]
+                if PATH_PREFIX.match(dest := m[2].strip()) and CODE_PATH.fullmatch(dest)
+                and not PLACEHOLDER.search(dest)]
         refs.extend((pos, dest, False) for pos, _, _, dest in inline_links(block))
         prose = without_code(block)
         for ref in DEFINITION.finditer(prose):
