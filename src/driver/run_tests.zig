@@ -184,7 +184,7 @@ pub fn runWithCore(arena: Allocator, io: Io, env: *std.process.Environ.Map, out:
     // Oracle images, execution reports and execution controls must exercise the runner.
     const cache = if (!fresh and !release and runtime == .plain and seed == null and timeout == null and
         !test_fragments and receipt == null and core.code == .hosted and core.code.hosted.entries == null)
-        test_cache.Cache.open(arena, io, env, module.tests, core.code.hosted.fragments, graph, backend) catch null
+        test_cache.Cache.open(arena, io, env, module.tests, graph, backend) catch null
     else
         null;
     defer if (cache) |c_pass| c_pass.close();
@@ -196,7 +196,14 @@ pub fn runWithCore(arena: Allocator, io: Io, env: *std.process.Environ.Map, out:
         // A replay keeps a simulated test's seed, and any test's under `--seed=N`.
         const replay_seed = if (t.io == .simulated or seed != null) test_seed else null;
         var capability = try testIo(arena, dir, t);
-        const key = if (cache) |c_pass| c_pass.key(t, i, test_seed, &capability) else null;
+        const entry: ?@import("../native/image.zig").Ref = switch (core.code) {
+            .hosted => |image| if (image.entries) |refs| refs[i] else .{ .fragment = i, .symbol = 0 },
+            .system, .written => null,
+        };
+        // What an in-memory test's helper is sent where the selection's references can be
+        // trusted; else it is sent the whole selection, and there is no cache.
+        const part = if (shipper) |*s| s.imageOf(entry.?) else null;
+        const key = if (cache) |c_pass| c_pass.key(t, part.?, test_seed, &capability) else null;
         if (key) |k| {
             if (cache.?.has(k)) {
                 try out.print("cached  {s} \"{s}\"\n", .{ t.file, t.name });
@@ -223,8 +230,7 @@ pub fn runWithCore(arena: Allocator, io: Io, env: *std.process.Environ.Map, out:
             }
             const image = core.code.hosted;
             core.built.* = true;
-            const entry: @import("../native/image.zig").Ref = if (image.entries) |refs| refs[i] else .{ .fragment = i, .symbol = 0 };
-            const program: native_target.Program = .{ .target = image.machine, .image = if (shipper) |*s| s.imageOf(entry) else .{ .fragments = image.fragments, .entry = entry } };
+            const program: native_target.Program = .{ .target = image.machine, .image = if (part) |p| p.image else .{ .fragments = image.fragments, .entry = entry.? } };
             const hosted = @import("../host/hosted.zig");
             const runtime_file = if (key != null) cache.?.runtime_file else null;
             const result = hosted.launchTest(arena, io, program, if (release) .release else .dev, runtime == .checked_heap, .{

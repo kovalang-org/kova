@@ -137,11 +137,13 @@ verdicts(run('--internal-checked-heap'), **cold)
 
 # Listing cannot write passes, and matching a cached name never runs an unselected test.
 select = ('src/number/number.test.kova', '--name=sibling')
-assert run('--list', *select) == 'src/number/number.test.kova: sibling\n'
-verdicts(run(*select), sibling='pass')
+listed = dict(XDG_CACHE_HOME=str(work / 'listed'))
+assert run('--list', *select, **listed) == 'src/number/number.test.kova: sibling\n'
+verdicts(run(*select, **listed), sibling='pass')
+# A narrowed selection sends a test what the whole package sends it, so it reuses its pass.
 verdicts(run(*select), sibling='cached')
 assert not run(select[0], '--name=plain', status=1)
-verdicts(run('cmd/show'), command='pass')
+verdicts(run('cmd/show'), command='cached')
 verdicts(run('cmd/show/main.test.kova', '--name=command'), command='cached')
 
 # A missing tree was cacheable. An empty directory, changed bytes and a dangling link are not.
@@ -160,10 +162,37 @@ verdicts(run(), **(warm | {'world': 'pass'}))
 fixtures.unlink()
 verdicts(run(), **warm)
 
-# One reached body changes the whole emitted image. No result from that image is a hit yet.
-answer.write_text(answer.read_text().replace('42', '43'))
-verdicts(run(status=1), **(cold | {'plain': 'FAIL'}))
-verdicts(run(status=1), **(warm | {'plain': 'FAIL'}))
+# A pass is keyed by what its test is sent: an edit reruns the tests that reach it, and no other.
+answer.write_text(answer.read_text().replace('42', '6 * 7'))
+verdicts(run(), **(warm | {'plain': 'pass'}))
+verdicts(run(), **warm)
+# An added test, even one whose file sorts first, leaves the others' passes alone.
+added = put('app/src/added.test.kova', 'test "added" {}\n')
+verdicts(run(), **(warm | {'added': 'pass'}))
+verdicts(run(), **(warm | {'added': 'cached'}))
+added.unlink()
+verdicts(run(), **warm)
+# A copy of the package elsewhere is sent the same bytes.
+shutil.copytree(work / 'app', work / 'copy')
+verdicts(run(cwd='copy'), **warm)
+shutil.rmtree(work / 'copy')
+answer.write_text(answer.read_text().replace('6 * 7', '43'))
+for _ in range(2):
+    verdicts(run(status=1), **(warm | {'plain': 'FAIL'}))
+
+# A test sent a function of `std`'s C always runs; one beside it that isn't sent one is cached.
+put('stdc/kova.toml', 'name = "stdc"\nversion = "0.1.0"\n')
+put('stdc/src/stdc.test.kova', '''import std::math
+import std::testing
+
+test "sine" {
+    testing::expect_eq(math::sin(0.0), 0.0)
+}
+
+test "beside" {}
+''')
+verdicts(run(cwd='stdc'), sine='pass', beside='pass')
+verdicts(run(cwd='stdc'), sine='pass', beside='cached')
 
 # Local dependencies are read in place; their emitted code must invalidate a pass.
 put('consumer/kova.toml', 'name = "consumer"\nversion = "0.1.0"\n\n[deps]\nsupplier = { path = "../supplier" }\n')
@@ -344,4 +373,83 @@ with subprocess.Popen([install, 'test', 'sequence.test.kova'], cwd=started.paren
         if child.poll() is None:
             child.kill()
 
-print('test passes: cache hits, live inputs, selection, edits, overrides, corruption and concurrent publication')
+
+# A host-dependent call keeps every test that can reach it running, even where it prints nothing:
+# through a chain of calls, a function value, an interface's table or a spawned task. A test
+# beside them that can't reach it reuses its pass, and renaming that test runs it again.
+put('reach/kova.toml', 'name = "reach"\nversion = "0.1.0"\n')
+reach = put('reach/src/reach.test.kova', '''import std
+import std::testing
+
+fn report(n: u32) u32 {
+    if n == 12345 {
+        debug_print("never")
+    }
+    return n
+}
+
+fn middle(n: u32) u32 {
+    return report(n)
+}
+
+fn outer(n: u32) u32 {
+    return middle(n)
+}
+
+test "chain" {
+    testing::expect_eq(outer(3), 3)
+}
+
+fn apply(f: fn(u32) u32, n: u32) u32 {
+    return f(n)
+}
+
+fn same(n: u32) u32 {
+    return n
+}
+
+test "function value" {
+    testing::expect_eq(apply(report, 4), 4)
+}
+
+interface Step {
+    fn (s: Self).run(n: u32) u32
+}
+
+struct Quiet implements Step {
+    k: u32,
+}
+
+fn (q: Quiet).run(n: u32) u32 {
+    return report(n) + q.k
+}
+
+fn step(s: Step, n: u32) u32 {
+    return s.run(n)
+}
+
+test "interface" {
+    testing::expect_eq(step(Quiet{ k: 1 }, 5), 6)
+}
+
+test "task" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let total: u32
+    taskgroup (io) {
+        total = spawn report(6)
+    }
+    testing::expect_eq(total, 6)
+}
+
+test "beside" {
+    testing::expect_eq(apply(same, 7), 7)
+}
+''')
+reached = dict.fromkeys(('chain', 'function value', 'interface', 'task'), 'pass')
+verdicts(run(cwd='reach'), **reached, beside='pass')
+verdicts(run(cwd='reach'), **reached, beside='cached')
+reach.write_text(reach.read_text().replace('test "beside"', 'test "renamed"'))
+verdicts(run(cwd='reach'), **reached, renamed='pass')
+verdicts(run(cwd='reach'), **reached, renamed='cached')
+
+print('test passes: cache hits, live inputs, selection, edits by reach, std C, host effects by reach, renames, overrides, corruption and concurrent publication')

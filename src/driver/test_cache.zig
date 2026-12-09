@@ -1,44 +1,54 @@
 //! A pass cache, not a build cache. The driver always checks and emits the selected image.
+//! A test's key is what its helper is sent and runs: the fragments it reaches as sent, its
+//! entry and launch options, the runtime's file and the limits the helper inherits.
 const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
-const image = @import("../native/image.zig");
 const wire = @import("../native/wire.zig");
 const build = @import("../precompiled.zig");
 const store = @import("../store.zig");
 const Test = @import("../checked.zig").Test;
 const Blake3 = std.crypto.hash.Blake3;
-const Graph = @import("test_reach.zig").Graph;
+const reach = @import("test_reach.zig");
 
 pub const Cache = struct {
     store: store.Store,
     base: store.KeyBuilder,
-    blocked: []const bool,
+    graph: reach.Graph,
+    /// Per fragment of the selection: whether it names a host-dependent function of the
+    /// runtime or a function of `std`'s C, so a test sent it always runs.
+    uncacheable: []const bool,
+    /// Per fragment of the selection: the hash of its bytes as sent (`wire.writeFragment`),
+    /// once a test sent it is keyed.
+    digests: []?store.Key,
     runtime_path: []const u8,
     runtime_file: Io.File,
     runtime_stat: Io.File.Stat,
 
-    /// `graph`: the references between `fragments`, null where they can't be trusted.
-    pub fn open(a: Allocator, io: Io, env: *const std.process.Environ.Map, tests: []const Test, fragments: []const image.Fragment, graph: ?Graph, backend: build.IoBackend) !?Cache {
+    /// `graph`: the references between the selection's fragments, null where they can't be
+    /// trusted, and every test is sent the whole selection and runs.
+    pub fn open(a: Allocator, io: Io, env: *const std.process.Environ.Map, tests: []const Test, graph: ?reach.Graph, backend: build.IoBackend) !?Cache {
         if (std.mem.eql(u8, env.get("KOVA_TEST_FRESH") orelse "", "1")) return null;
-        // A loader/allocator override can change what the hosted image executes.
+        // A loader/allocator override can change what the hosted image executes, and so can
+        // the runtime's internal fault injection.
         var vars = env.iterator();
         while (vars.next()) |entry| {
             const name = entry.key_ptr.*;
             if (std.mem.startsWith(u8, name, "LD_") or std.mem.startsWith(u8, name, "DYLD_") or std.mem.startsWith(u8, name, "MIMALLOC_") or
-                std.mem.startsWith(u8, name, "MALLOC_") or std.mem.eql(u8, name, "GLIBC_TUNABLES")) return null;
+                std.mem.startsWith(u8, name, "MALLOC_") or std.mem.eql(u8, name, "GLIBC_TUNABLES") or std.mem.startsWith(u8, name, "KOVA_INTERNAL_")) return null;
         }
         for (tests) |t| {
             if (t.io != .real) break;
         } else return null;
-        // A function of `std`'s C runs a library whose file the key doesn't hash, as it
-        // hashes the runtime's.
         const g = graph orelse return null;
-        if (g.std_c) return null;
-        const blocked = try blockedFragments(a, g);
-        for (tests, 0..) |t, i| {
-            if (t.io != .real and !blocked[i]) break;
-        } else return null;
+        // A function of `std`'s C runs a library whose file the key doesn't hash, as it hashes
+        // the runtime's: a test sent a fragment that names one always runs.
+        const uncacheable = try a.dupe(bool, g.std_c);
+        for (uncacheable, 0..) |*u, i| {
+            for (g.runtimeOf(i)) |name| u.* = u.* or hostDependent(name);
+        }
+        const digests = try a.alloc(?store.Key, g.fragments.len);
+        @memset(digests, null);
 
         const cache = store.Store.open(io, env) orelse return null;
         var opened = false;
@@ -57,7 +67,7 @@ pub const Cache = struct {
         const len = try reader.interface.streamRemaining(&bytes.writer);
         try bytes.writer.flush();
         if (len != stat.size or !sameFile(stat, try file.stat(io))) return null;
-        var base = store.KeyBuilder.init(@import("cache_options").compiler, "test pass", "1");
+        var base = store.KeyBuilder.init(@import("cache_options").compiler, "test pass", "2");
         // The helper inherits these limits. For example, finite recursion can pass
         // on a large stack and panic on a small one without any change to the image.
         for (try @import("../host/process.zig").inheritedLimits()) |limit| {
@@ -67,14 +77,8 @@ pub const Cache = struct {
         }
         base.add(@tagName(backend));
         base.add(&digest(&bytes.hasher));
-        // All compiled fragments, including data and bindings, as the child receives them.
-        // A fixed dummy entry lets us hash once; the actual entry is in the per-test key.
-        bytes.hasher = .init(.{});
-        try wire.writeImage(&bytes.writer, .{ .fragments = fragments, .entry = .{ .fragment = 0, .symbol = 0 } });
-        try bytes.writer.flush();
-        base.add(&digest(&bytes.hasher));
         opened = true;
-        return .{ .store = cache, .base = base, .blocked = blocked, .runtime_path = path, .runtime_file = file, .runtime_stat = stat };
+        return .{ .store = cache, .base = base, .graph = g, .uncacheable = uncacheable, .digests = digests, .runtime_path = path, .runtime_file = file, .runtime_stat = stat };
     }
 
     pub fn close(c: Cache) void {
@@ -87,9 +91,10 @@ pub const Cache = struct {
         return sameFile(c.runtime_stat, stat);
     }
 
-    pub fn key(c: Cache, test_case: Test, ordinal: usize, seed: u64, cap: *wire.TestIo) ?store.Key {
-        if (c.blocked[ordinal] or cap.* == .real or !c.current()) return null;
-        const identity = test_case.identity orelse return null;
+    /// The key of `test_case`'s run, sent `part` with `seed` and `cap`; null where it must run.
+    pub fn key(c: Cache, test_case: Test, part: reach.Part, seed: u64, cap: *wire.TestIo) ?store.Key {
+        if (cap.* == .real or !c.current()) return null;
+        for (part.selection) |i| if (c.uncacheable[i]) return null;
         switch (cap.*) {
             .real => return null,
             .none => {},
@@ -104,17 +109,35 @@ pub const Cache = struct {
             },
         }
         var b = c.base;
-        b.add(identity);
-        b.add(test_case.file);
-        b.add(test_case.name);
-        b.add(@tagName(test_case.io));
-        var numbers: [16]u8 = undefined;
-        std.mem.writeInt(u64, numbers[0..8], ordinal, .little);
-        std.mem.writeInt(u64, numbers[8..16], seed, .little);
-        b.add(&numbers);
+        // The launch options (`wire.Test`): the capability, whose fixtures' path is pinned
+        // empty above, the seed, and whether a panic note is asked for, whose path the child
+        // only writes to. The backend is in `base`; the runtime is the development one, with
+        // no checking heap, or the run has no cache. Then what decides the verdict: the start
+        // of the panic message expected.
+        b.add(@tagName(cap.*));
+        var seed_bytes: [8]u8 = undefined;
+        std.mem.writeInt(u64, &seed_bytes, seed, .little);
+        b.add(&seed_bytes);
         b.add(if (test_case.panics != null) "expected panic" else "normal return");
         if (test_case.panics) |p| b.add(p.text);
+        // The image as sent (`wire.writeImage`): its head, then its fragments in order, each
+        // by the hash of its bytes, so a fragment shared by many tests is hashed once.
+        var head_bytes: [64]u8 = undefined;
+        var head: Io.Writer = .fixed(&head_bytes);
+        wire.writeImageHead(&head, part.image) catch return null;
+        b.add(head.buffered());
+        for (part.selection) |i| b.add(&(c.digestOf(i) orelse return null));
         return b.finish();
+    }
+
+    fn digestOf(c: Cache, fragment: usize) ?store.Key {
+        if (c.digests[fragment]) |d| return d;
+        var buf: [8192]u8 = undefined;
+        var bytes: Io.Writer.Hashing(Blake3) = .init(&buf);
+        wire.writeFragment(&bytes.writer, c.graph.fragments[fragment]) catch return null;
+        bytes.writer.flush() catch return null;
+        c.digests[fragment] = digest(&bytes.hasher);
+        return c.digests[fragment];
     }
 
     pub fn has(c: Cache, k: store.Key) bool {
@@ -157,31 +180,30 @@ fn sameFile(x: Io.File.Stat, y: Io.File.Stat) bool {
         x.ctime.nanoseconds == y.ctime.nanoseconds and x.mtime.nanoseconds == y.mtime.nanoseconds;
 }
 
-/// Propagate effects back through the same named references the loader resolves, including
-/// relocations in data (function values, task recipes). A whole fragment is an upper bound
-/// on reach.
-fn blockedFragments(a: Allocator, graph: Graph) ![]const bool {
-    const n = graph.fragments.len;
-    const callers = try a.alloc(std.ArrayList(usize), n);
-    @memset(callers, .empty);
-    const blocked = try a.alloc(bool, n);
-    @memset(blocked, false);
-    var pending: std.ArrayList(usize) = .empty;
-    for (0..n) |i| {
-        for (graph.calleesOf(i)) |callee| try callers[callee].append(a, i);
-        for (graph.runtimeOf(i)) |name| if (!blocked[i] and hostDependent(name)) {
-            try pending.append(a, i);
-            blocked[i] = true;
-        };
-    }
-    while (pending.pop()) |callee| for (callers[callee].items) |i| {
-        if (blocked[i]) continue;
-        try pending.append(a, i);
-        blocked[i] = true;
+// Every field of a test's launch request is in its key, fixed by the cache's eligibility, or
+// per-launch plumbing that doesn't change what runs (the lifeline's `parent` and `guard`, the
+// panic note's path): a new field must be placed among them (`Cache.key`). The image is keyed
+// through `wire`'s own writers, its head and each fragment, so a byte added to what they send
+// is in the key; a field of `Image` they don't send must be placed too.
+comptime {
+    const fields = struct {
+        fn are(T: type, names: []const []const u8) bool {
+            const got = std.meta.fieldNames(T);
+            if (got.len != names.len) return false;
+            for (got, names) |x, y| if (!std.mem.eql(u8, x, y)) return false;
+            return true;
+        }
     };
-    return blocked;
+    std.debug.assert(fields.are(wire.Request, &.{ "image", "mode", "checked_heap", "entry" }));
+    std.debug.assert(fields.are(@import("../native/image.zig").Image, &.{ "fragments", "entry" }));
+    std.debug.assert(fields.are(@FieldType(@FieldType(wire.Request, "entry"), "test_case"), &.{ "parent", "guard", "launch" }));
+    std.debug.assert(fields.are(wire.Test, &.{ "note", "seed", "capability", "backend" }));
+    std.debug.assert(fields.are(wire.TestIo, &.{ "none", "real", "simulated" }));
+    std.debug.assert(fields.are(@FieldType(wire.TestIo, "simulated"), &.{"testdata"}));
 }
 
+/// A runtime function whose result depends on the host: a test sent a fragment that names
+/// one always runs.
 fn hostDependent(name: []const u8) bool {
     for ([_][]const u8{
         "kova_native_debug_ref",

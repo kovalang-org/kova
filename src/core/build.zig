@@ -158,7 +158,7 @@ pub fn bodies(a: A, p: *const plan.Plan, sink: anytype) !void {
             try g.effect(.{ .call = .{ .callee = entry, .args = args, .site = loc } });
             g.end(.{ .ret = null });
             if (p.hostedTests()) {
-                try ctx.body(sink, &g, try plan.testName(a, i), .test_entry);
+                try ctx.body(sink, &g, plan.testName(p, i), .test_entry);
             } else {
                 try ctx.body(sink, &g, try @import("../native/symbols.zig").writtenTest(a, i), .link_visible);
             }

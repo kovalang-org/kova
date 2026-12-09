@@ -73,7 +73,9 @@ pub fn compile(a: A, io: Io, env: *std.process.Environ.Map, stderr: *Io.Writer, 
             else
                 .{ .global = .{ .name = link.name, .range = def.range } };
             if (link.visibility == .test_entry) {
-                const index = try std.fmt.parseInt(usize, link.name.spelling[1..], 10);
+                const index = for (0..tests.len) |t| {
+                    if (image.NameContext.eql(.{}, plan.testName(p, t), link.name)) break t;
+                } else return error.UnexpectedLLVMDefinition;
                 tests[index] = .{ .fragment = 0, .symbol = i };
                 found_tests += 1;
             }

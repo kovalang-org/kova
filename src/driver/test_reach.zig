@@ -17,10 +17,10 @@ pub const Graph = struct {
     /// `i`'s fixups name.
     runtime_starts: []const u32,
     runtime: []const [:0]const u8,
-    /// Whether a fragment names a function of `std`'s C. Its library is a leaf of the walk, as
+    /// Whether fragment `i` names a function of `std`'s C. Its library is a leaf of the walk, as
     /// the runtime is: the helper opens it only for a test whose fragments name it, and it has
     /// no initialiser to run on opening.
-    std_c: bool,
+    std_c: []const bool,
 
     /// Null where reach can't be trusted, and a test is sent the whole image: a name defined
     /// twice, which the loader refuses in a whole image but not in a part holding one of
@@ -43,7 +43,8 @@ pub const Graph = struct {
         const runtime_starts = try a.alloc(u32, fragments.len + 1);
         var callees: std.ArrayList(u32) = .empty;
         var runtime: std.ArrayList([:0]const u8) = .empty;
-        var std_c = false;
+        const std_c = try a.alloc(bool, fragments.len);
+        @memset(std_c, false);
         // The fragment that last listed each callee, so each is listed once per caller.
         const listed_by = try a.alloc(u32, fragments.len);
         defer a.free(listed_by);
@@ -63,7 +64,7 @@ pub const Graph = struct {
                 } else if (std.mem.eql(u8, name.scope, "runtime")) {
                     try runtime.append(a, name.spelling);
                 } else if (std.mem.startsWith(u8, name.scope, symbols.std_c_prefix)) {
-                    std_c = true;
+                    std_c[i] = true;
                 } else if (!external(name)) return null;
             }
         }
@@ -110,7 +111,14 @@ pub fn unsent(a: Allocator, part: image.Image) !?image.Name {
     return null;
 }
 
-/// Builds each test's image in buffers sized for the whole selection, once: the image it
+/// What one test's helper is sent: `image`, whose fragment `k` is the selection's fragment
+/// `selection[k]`.
+pub const Part = struct {
+    image: image.Image,
+    selection: []const u32,
+};
+
+/// Builds each test's image in buffers sized for the whole selection, once: the part it
 /// returns is valid until its next call.
 pub const Shipper = struct {
     graph: Graph,
@@ -127,7 +135,7 @@ pub const Shipper = struct {
 
     /// The fragments `entry` reaches, its own included, in the selection's order, with
     /// `entry` renumbered into them.
-    pub fn imageOf(s: *Shipper, entry: image.Ref) image.Image {
+    pub fn imageOf(s: *Shipper, entry: image.Ref) Part {
         var n: usize = 1;
         s.order[0] = @intCast(entry.fragment);
         s.reached[entry.fragment] = true;
@@ -146,7 +154,7 @@ pub const Shipper = struct {
             shipped.* = s.graph.fragments[fragment];
             if (fragment == entry.fragment) at = i;
         }
-        return .{ .fragments = s.shipped[0..n], .entry = .{ .fragment = at, .symbol = entry.symbol } };
+        return .{ .image = .{ .fragments = s.shipped[0..n], .entry = .{ .fragment = at, .symbol = entry.symbol } }, .selection = order };
     }
 };
 
@@ -187,20 +195,22 @@ test "a test is sent what its entry reaches through code and data, in order, and
     try std.testing.expectEqualStrings("kova_f", graph.runtimeOf(3)[0]);
     var shipper: Shipper = try .init(arena, graph);
     const first = shipper.imageOf(.{ .fragment = 0, .symbol = 0 });
-    try std.testing.expectEqual(3, first.fragments.len);
-    try std.testing.expectEqual(fragments[2].symbols.ptr, first.fragments[1].symbols.ptr);
-    try std.testing.expectEqual(image.Ref{ .fragment = 0, .symbol = 0 }, first.entry);
+    try std.testing.expectEqual(3, first.image.fragments.len);
+    try std.testing.expectEqual(fragments[2].symbols.ptr, first.image.fragments[1].symbols.ptr);
+    try std.testing.expectEqual(image.Ref{ .fragment = 0, .symbol = 0 }, first.image.entry);
+    try std.testing.expectEqualSlices(u32, &.{ 0, 2, 3 }, first.selection);
     const second = shipper.imageOf(.{ .fragment = 1, .symbol = 0 });
-    try std.testing.expectEqual(2, second.fragments.len);
-    try std.testing.expectEqual(fragments[4].symbols.ptr, second.fragments[1].symbols.ptr);
-    try std.testing.expectEqual(image.Ref{ .fragment = 0, .symbol = 0 }, second.entry);
+    try std.testing.expectEqual(2, second.image.fragments.len);
+    try std.testing.expectEqual(fragments[4].symbols.ptr, second.image.fragments[1].symbols.ptr);
+    try std.testing.expectEqual(image.Ref{ .fragment = 0, .symbol = 0 }, second.image.entry);
+    try std.testing.expectEqualSlices(u32, &.{ 1, 4 }, second.selection);
 
-    try std.testing.expect(!graph.std_c);
+    try std.testing.expectEqual(null, std.mem.indexOfScalar(bool, graph.std_c, true));
 
     // A function of `std`'s C is a leaf, as the runtime's are.
     const math: image.Fragment = .{ .sections = sections, .symbols = &.{ F.define("x"), .{ .linkage = .{ .imported = .{ .scope = "std-c:math", .spelling = "sin" } } } }, .fixups = &.{at} };
     const with_math = (try Graph.init(arena, &.{ math, fragments[4] })).?;
-    try std.testing.expect(with_math.std_c);
+    try std.testing.expectEqualSlices(bool, &.{ true, false }, with_math.std_c);
     try std.testing.expectEqual(0, with_math.calleesOf(0).len);
     // A name defined twice, or one of a scope the helper doesn't bind: the whole image.
     try std.testing.expectEqual(null, try Graph.init(arena, &.{ fragments[4], fragments[4] }));
@@ -211,7 +221,7 @@ test "a test is sent what its entry reaches through code and data, in order, and
     // refused, never run, and the name it left out is found.
     const part: image.Image = .{ .fragments = &.{ fragments[0], fragments[2] }, .entry = .{ .fragment = 0, .symbol = 0 } };
     try std.testing.expectEqualStrings("d", (try unsent(a, part)).?.spelling);
-    try std.testing.expectEqual(null, try unsent(a, second));
+    try std.testing.expectEqual(null, try unsent(a, second.image));
     try std.testing.expectEqual(null, try unsent(a, .{ .fragments = &.{math}, .entry = .{ .fragment = 0, .symbol = 0 } }));
     const host = machine orelse return;
     const Mapping = struct {
@@ -232,7 +242,7 @@ test "a test is sent what its entry reaches through code and data, in order, and
             return if (std.mem.eql(u8, name.scope, "runtime")) .{ .ordinary = 0x1000 } else error.Unsupported;
         }
     };
-    (try load.load(Mapping, a, second, .{ .lookup = Runtime.lookup }, host.relocator())).close();
+    (try load.load(Mapping, a, second.image, .{ .lookup = Runtime.lookup }, host.relocator())).close();
     try std.testing.expectError(error.Unsupported, load.load(Mapping, a, part, .{ .lookup = Runtime.lookup }, host.relocator()));
 }
 

@@ -104,10 +104,15 @@ pub fn write(w: *Writer, req: Request) !void {
 /// Exact image bytes sent to the loader, without per-launch arguments such as
 /// the PID or panic note path. Relocation takes place in the child.
 pub fn writeImage(w: *Writer, input: image.Image) !void {
+    try writeImageHead(w, input);
+    for (input.fragments) |f| try writeFragment(w, f);
+}
+
+/// What `writeImage` writes before the fragments: the entry and how many fragments follow.
+pub fn writeImageHead(w: *Writer, input: image.Image) !void {
     try putCount(w, input.entry.fragment);
     try putCount(w, input.entry.symbol);
     try putCount(w, input.fragments.len);
-    for (input.fragments) |f| try writeFragment(w, f);
 }
 
 /// A fragment's sections, symbols and fixups; not `local_code` nor `inlined_digests`, which

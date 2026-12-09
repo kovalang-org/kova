@@ -490,6 +490,13 @@ pub const Plan = struct {
         });
     }
 
+    /// The spelling of requested `function`'s name: its identity where it has one, so a name
+    /// made from it, ended by it, stays the same when code is added elsewhere, as a function's
+    /// index doesn't (a test's is the module's function count plus its ordinal).
+    pub fn linkSpelling(p: *const Plan, function: u32) [:0]const u8 {
+        return p.entries.items[@backingInt(p.index.get(function).?)].name.spelling;
+    }
+
     pub fn keyBase(p: *const Plan) usize {
         return p.entries.items.len + p.cleanupCount();
     }
@@ -1379,8 +1386,11 @@ pub fn scanTests(a: std.mem.Allocator, module: C.Module, convention: abi.Convent
     return p;
 }
 
-pub fn testName(a: std.mem.Allocator, ordinal: usize) !image.Name {
-    return .{ .scope = "core test", .spelling = try std.fmt.allocPrintSentinel(a, "t{d}", .{ordinal}, 0) };
+/// The name of test `ordinal`'s hosted root: its body's, in a scope of its own. Not its
+/// ordinal, which every test added before it would change, with the bytes its process is sent
+/// and so its cached pass (`driver/test_cache.zig`).
+pub fn testName(p: *const Plan, ordinal: usize) image.Name {
+    return .{ .scope = "core test", .spelling = p.linkSpelling(p.roots[ordinal]) };
 }
 
 pub fn scanLibrary(a: std.mem.Allocator, module: C.Module, convention: abi.Convention, admitted_link: bool, checked_heap: bool, sanitizer: G.Sanitizer, optimise: Opt.Config) !Plan {
@@ -3092,9 +3102,9 @@ const Scan = struct {
         var names: [4]image.Name = undefined;
         for (std.enums.values(Task.Callback), &names) |role, *name| {
             name.* = .{ .scope = "core task", .spelling = if (s.lexical_entry) |entry|
-                try std.fmt.allocPrintSentinel(p.a, "f{d}.c{d}.{d}.{s}", .{ s.function, @backingInt(entry), @backingInt(id), @tagName(role) }, 0)
+                try std.fmt.allocPrintSentinel(p.a, "c{d}.{d}.{s}.{s}", .{ @backingInt(entry), @backingInt(id), @tagName(role), p.linkSpelling(s.function) }, 0)
             else
-                try std.fmt.allocPrintSentinel(p.a, "f{d}.{d}.{s}", .{ s.function, @backingInt(id), @tagName(role) }, 0) };
+                try std.fmt.allocPrintSentinel(p.a, "{d}.{s}.{s}", .{ @backingInt(id), @tagName(role), p.linkSpelling(s.function) }, 0) };
         }
         try p.task_index.put(p.a, .{ .function = s.function, .lexical = s.lexical_entry, .site = id }, p.tasks.items.len);
         try p.tasks.append(p.a, .{ .parent = s.function, .body = facts, .lexical = s.lexical_entry, .occurrence = record, .worker = input.call.func, .args = args, .result = result, .error_tag = error_tag, .publication = publication, .bytes = bytes, .names = names });
@@ -3196,9 +3206,9 @@ const Scan = struct {
             const job: G.Outline = @fromBackingInt(@intCast(p.passes.items.len));
             try p.pass_index.put(p.a, .{ .function = s.function, .lexical = s.lexical_entry, .site = id }, job);
             const spelling = if (s.lexical_entry) |c|
-                try std.fmt.allocPrintSentinel(p.a, "p{d}_c{d}_{d}", .{ s.function, @backingInt(c), @backingInt(id) }, 0)
+                try std.fmt.allocPrintSentinel(p.a, "c{d}_{d}_{s}", .{ @backingInt(c), @backingInt(id), p.linkSpelling(s.function) }, 0)
             else
-                try std.fmt.allocPrintSentinel(p.a, "p{d}_{d}", .{ s.function, @backingInt(id) }, 0);
+                try std.fmt.allocPrintSentinel(p.a, "{d}_{s}", .{ @backingInt(id), p.linkSpelling(s.function) }, 0);
             try p.passes.append(p.a, .{
                 .function = s.function,
                 .lexical = s.lexical_entry,
