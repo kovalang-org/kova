@@ -21,7 +21,8 @@ aliases: [test, testing, unit-test, assert, expect, mock, fake, stub, simulation
 - Tests live in `*.test.kova` files beside the code. A `test` block in any other file is `test-placement`.
 - A test file belongs to its module and sees private declarations. Ordinary files can't refer to anything declared in a test file.
 - Test names are unique within a module (`duplicate-test`).
-- Each test that executes runs in its own process. A standalone `example.test.kova` runs with `kova test example.test.kova`.
+- Each test that executes runs in its own process, several at once, up to the CPUs `kova` may use (on Linux, `taskset` lowers it). Results are printed in file and source order whichever test ends first. A standalone `example.test.kova` runs with `kova test example.test.kova`.
+- Tests that take `std::Io` run at the same time as each other. Give each test its own temporary directory (`fs::mkdtemp(io)`) and its own port (`net::Listener.open("127.0.0.1:0", io)`, then `listener.port()`), never a fixed path or port: two tests that share one fail only on some runs.
 
 At the package root, `kova test` runs every test, including those under `cmd/`. Pass a directory under `src/` or a non-test `.kova` file there to select the module and its descendants. Pass `cmd/` to select all command tests, or `cmd/<name>/` or a non-test `.kova` file there for one program. A `.test.kova` path selects tests in just that file. From inside a module or command, the working directory is already that selection.
 

@@ -190,7 +190,7 @@ const helper = @import("helper.zig");
 const lifeline = @import("../lifeline.zig");
 const crash_note = @import("../crash_note.zig");
 
-pub fn launchTest(a: std.mem.Allocator, io: std.Io, input: image.Image, mode: @import("../../precompiled.zig").Runtime, checked_heap: bool, test_case: wire.Test, timeout: ?u32, runtime_file: ?std.Io.File) !std.process.RunResult {
+pub fn launchTest(a: std.mem.Allocator, io: std.Io, input: image.Image, mode: @import("../../precompiled.zig").Runtime, checked_heap: bool, test_case: wire.Test, timeout: ?u32, runtime_file: ?std.Io.File, started: *posix.pid_t) !std.process.RunResult {
     // The helper opens the runtime by its path: a dynamic library is opened by path.
     _ = runtime_file;
     var capture: TestCapture = .{};
@@ -204,13 +204,13 @@ pub fn launchTest(a: std.mem.Allocator, io: std.Io, input: image.Image, mode: @i
             .guard = line.guard,
             .launch = test_case,
         } },
-    }, &capture, timeout);
+    }, &capture, timeout, started);
     try temp.checkInterrupted();
     return .{ .term = term, .stdout = capture.stdout, .stderr = capture.stderr };
 }
 
 pub fn launchProgram(a: std.mem.Allocator, io: std.Io, input: image.Image, entry: wire.Program, mode: @import("../../precompiled.zig").Runtime, checked_heap: bool) !std.process.Child.Term {
-    return launchExec(a, io, .{ .image = input, .mode = mode, .checked_heap = checked_heap, .entry = .{ .program = entry } }, null, null);
+    return launchExec(a, io, .{ .image = input, .mode = mode, .checked_heap = checked_heap, .entry = .{ .program = entry } }, null, null, null);
 }
 
 const TestCapture = struct {
@@ -249,7 +249,7 @@ fn pipe() ![2]posix.fd_t {
     return fds;
 }
 
-fn launchExec(a: std.mem.Allocator, io: std.Io, req: wire.Request, capture: ?*TestCapture, timeout: ?u32) !std.process.Child.Term {
+fn launchExec(a: std.mem.Allocator, io: std.Io, req: wire.Request, capture: ?*TestCapture, timeout: ?u32, started: ?*posix.pid_t) !std.process.Child.Term {
     try temp.checkInterrupted();
     const fd = try privateFile();
     defer closeFd(fd);
@@ -328,6 +328,7 @@ fn launchExec(a: std.mem.Allocator, io: std.Io, req: wire.Request, capture: ?*Te
             return error.NativeSpawn;
         break :spawn pid;
     };
+    if (started) |p| p.* = pid;
     var child: std.process.Child = .{
         .id = pid,
         .thread_handle = {},

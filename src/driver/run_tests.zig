@@ -25,6 +25,7 @@ const test_replay = @import("test_replay.zig");
 const test_cache = @import("test_cache.zig");
 const test_reach = @import("test_reach.zig");
 const TestIo = @import("../native/wire.zig").TestIo;
+const Pid = @import("../host/process.zig").Pid;
 
 /// The seed of the test named `name`, its hashing's and its simulated world's: 64-bit FNV-1a
 /// of the name, so it stays the same from run to run, and a cached pass stays valid.
@@ -74,7 +75,8 @@ const debug_mark = 0x1e;
 
 /// `runner`: the words of the command that runs an executable for another target here, as
 /// `qemu-aarch64-static`; none for the host's.
-fn runWrittenTest(a: Allocator, io: Io, exe: []const u8, runner: []const []const u8, index: []const u8, seed: u64, cap: TestIo, note: ?[:0]const u8, timeout: ?u32) !std.process.RunResult {
+/// `started`: the test's process, once it has one.
+fn runWrittenTest(a: Allocator, io: Io, exe: []const u8, runner: []const []const u8, index: []const u8, seed: u64, cap: TestIo, note: ?[:0]const u8, timeout: ?u32, started: *Pid) !std.process.RunResult {
     const seed_arg = try std.fmt.allocPrint(a, "{d}", .{seed});
     const args = [_][]const u8{ exe, index, seed_arg, note orelse "", if (cap == .simulated) cap.simulated.testdata else "" };
     const argv = args[0..if (cap == .simulated) 5 else if (note != null) 4 else 3];
@@ -86,6 +88,7 @@ fn runWrittenTest(a: Allocator, io: Io, exe: []const u8, runner: []const []const
         .test_timeout = timeout,
         .inherit = if (line) |l| l.file() else null,
         .program = true,
+        .started = started,
     });
 }
 
@@ -130,7 +133,123 @@ pub const RootResult = enum { not_started, timed_out, pass, expected_panic, fail
 
 const Outcome = union(enum) {
     timed_out,
-    ran: struct { result: std.process.RunResult, fragments: usize },
+    /// `crash`: where it crashed, on macOS, if a signal ended it (`crash_note`).
+    ran: struct { result: std.process.RunResult, fragments: usize, crash: []const u8 },
+    /// A reach that missed a fragment: the helper refused this name, which it wasn't sent.
+    unsent: @import("../native/image.zig").Name,
+};
+
+/// How a test of a run is launched, and whether it runs.
+const Job = struct {
+    seed: u64,
+    capability: TestIo,
+    /// Where the test writes its panic's message, if it expects one.
+    note: ?[:0]const u8,
+    /// Its pass's key, where a pass can be reused.
+    key: ?@import("../store.zig").Key = null,
+    cached: bool = false,
+};
+
+/// How a test ended, which a worker writes before `done` and the report reads after.
+const Ran = struct {
+    outcome: Runner.Error!Outcome = undefined,
+    done: Io.Event = .unset,
+};
+
+/// How many tests run at once: as many as the CPUs this process may use, as the C
+/// compiles of a build do (`objects.zig`), since each test is a process of its own. One at a
+/// time under a time limit: a timed test's watch reaps every process this one adopts
+/// (`temp.TestWatch`), which would end another test's.
+fn workerCount(tests: usize, timeout: ?u32) usize {
+    if (tests == 0) return 0;
+    if (timeout != null) return 1;
+    return @min(tests, std.Thread.getCpuCount() catch 1);
+}
+
+/// Runs a selection's tests that can't reuse a pass, several at once, each in a process of
+/// its own, so no test sees another's state: the report reads them in the selection's order
+/// (`Ran.done`), and its output doesn't depend on which ends first.
+const Runner = struct {
+    io: Io,
+    core: CoreTests,
+    /// The fragments of the written or system-linked image, which every test runs.
+    written: ?usize,
+    native_exe: []const u8,
+    release: bool,
+    runtime: NativeRuntime,
+    backend: @import("../precompiled.zig").IoBackend,
+    timeout: ?u32,
+    /// The runtime a test whose pass can be reused is run with (`test_cache.Cache`).
+    runtime_file: ?Io.File,
+    jobs: []const Job,
+    ran: []Ran,
+    /// The jobs to run, by index, in the order they start.
+    order: []const usize,
+    next: std.atomic.Value(usize) = .init(0),
+    /// Set when the report ends early: no more tests start, and those running are ended.
+    stop: std.atomic.Value(bool) = .init(false),
+    workers: []Worker,
+
+    const Worker = struct {
+        /// What its tests' results are made in, read by the report until the run ends.
+        arena: std.heap.ArenaAllocator,
+        /// What an in-memory test is sent, where the selection's references can be trusted.
+        shipper: ?test_reach.Shipper,
+    };
+
+    const Error = @typeInfo(@typeInfo(@TypeOf(one)).@"fn".return_type.?).error_union.error_set;
+
+    fn work(r: *Runner, w: *Worker) void {
+        while (!r.stop.load(.monotonic)) {
+            const k = r.next.fetchAdd(1, .monotonic);
+            if (k >= r.order.len) return;
+            const i = r.order[k];
+            r.ran[i].outcome = r.one(w, i);
+            r.ran[i].done.set(r.io);
+        }
+    }
+
+    fn one(r: *Runner, w: *Worker, i: usize) !Outcome {
+        const a = w.arena.allocator();
+        const job = r.jobs[i];
+        const index = try std.fmt.allocPrint(a, "{d}", .{i});
+        const crashes = crash_note.mark();
+        var pid: Pid = 0;
+        if (r.written) |fragments| {
+            const result = runWrittenTest(a, r.io, r.native_exe, r.core.runner, index, job.seed, job.capability, job.note, r.timeout, &pid) catch |err| switch (err) {
+                error.Timeout => return .timed_out,
+                else => return err,
+            };
+            return finished(a, result, fragments, pid, crashes);
+        }
+        const image = r.core.code.hosted;
+        const entry: @import("../native/image.zig").Ref = if (image.entries) |refs| refs[i] else .{ .fragment = i, .symbol = 0 };
+        // What an in-memory test's helper is sent where the selection's references can be
+        // trusted; else it is sent the whole selection, and there is no cache.
+        const part = if (w.shipper) |*s| s.imageOf(entry) else null;
+        const program: native_target.Program = .{ .target = image.machine, .image = if (part) |p| p.image else .{ .fragments = image.fragments, .entry = entry } };
+        const hosted = @import("../host/hosted.zig");
+        const result = hosted.launchTest(a, r.io, program, if (r.release) .release else .dev, r.runtime == .checked_heap, .{
+            .note = job.note,
+            .seed = job.seed,
+            .capability = job.capability,
+            .backend = r.backend,
+        }, r.timeout, if (job.key != null) r.runtime_file else null, &pid) catch |err| switch (err) {
+            error.Timeout => return .timed_out,
+            // A reach that missed a fragment: the helper refused a name it wasn't sent.
+            error.Unsupported => return .{ .unsent = (if (part != null) try test_reach.unsent(a, program.image) else null) orelse return err },
+            else => return err,
+        };
+        return finished(a, result, image.fragments.len, pid, crashes);
+    }
+
+    /// What the test on process `pid` ran to, with the crash noted on it since `crashes`
+    /// (`crash_note.mark`), read as it ends: notes are kept only until a few more tests crash.
+    fn finished(a: Allocator, result: std.process.RunResult, fragments: usize, pid: Pid, crashes: u64) !Outcome {
+        var crash: Io.Writer.Allocating = .init(a);
+        if (result.term == .signal) try crash_note.writeSince(&crash.writer, crashes, pid, "      ");
+        return .{ .ran = .{ .result = result, .fragments = fragments, .crash = crash.written() } };
+    }
 };
 
 pub const SelectionSummary = struct { total: usize, path: []const u8 };
@@ -139,7 +258,6 @@ pub fn runWithCore(arena: Allocator, io: Io, env: *std.process.Environ.Map, out:
     const tmp = try tempDir(arena, io, env);
     defer tmp.deinit(io, out);
     const tmp_path = if (std.fs.path.isAbsolute(tmp.path)) tmp.path else try Io.Dir.cwd().realPathFileAlloc(io, tmp.path, arena);
-    const panic_path = try std.fmt.allocPrintSentinel(arena, "{s}/panic", .{tmp_path}, 0);
     const native_exe = try std.fs.path.join(arena, &.{ tmp_path, "tests" });
     std.debug.assert((runtime == .sanitized or usesProgramC(module, c)) == (core.code == .system));
     core.built.* = false;
@@ -180,7 +298,6 @@ pub fn runWithCore(arena: Allocator, io: Io, env: *std.process.Environ.Map, out:
     const backend = eligibility.runtimeBackend();
     // What each in-memory test reaches, from one walk of the selection's references.
     const graph = if (core.code == .hosted and module.tests.len != 0) try test_reach.Graph.init(arena, core.code.hosted.fragments) else null;
-    var shipper = if (graph) |g| try test_reach.Shipper.init(arena, g) else null;
     // Oracle images, execution reports and execution controls must exercise the runner.
     const cache = if (!fresh and !release and runtime == .plain and seed == null and timeout == null and
         !test_fragments and receipt == null and core.code == .hosted and core.code.hosted.entries == null)
@@ -188,72 +305,68 @@ pub fn runWithCore(arena: Allocator, io: Io, env: *std.process.Environ.Map, out:
     else
         null;
     defer if (cache) |c_pass| c_pass.close();
+    // Each test's launch, and whether a pass of it is reused, before any runs.
+    const jobs = try arena.alloc(Job, module.tests.len);
+    var to_run: std.ArrayList(usize) = .empty;
+    {
+        var shipper = if (cache != null) try test_reach.Shipper.init(arena, graph.?) else null;
+        for (module.tests, jobs, 0..) |t, *job, i| {
+            const test_seed = seed orelse nameSeed(t.name);
+            job.* = .{ .seed = test_seed, .capability = try testIo(arena, dir, t), .note = if (t.panics != null) try std.fmt.allocPrintSentinel(arena, "{s}/panic-{d}", .{ tmp_path, i }, 0) else null };
+            if (cache) |c_pass| {
+                job.key = c_pass.key(t, shipper.?.imageOf(.{ .fragment = i, .symbol = 0 }), test_seed, &job.capability);
+                if (job.key) |k| job.cached = c_pass.has(k);
+            }
+            if (!job.cached) try to_run.append(arena, i);
+        }
+    }
+    if (core.code == .hosted and module.tests.len != 0) core.built.* = true;
+    const ran = try arena.alloc(Ran, module.tests.len);
+    @memset(ran, .{});
+    var runner: Runner = .{
+        .io = io,
+        .core = core,
+        .written = written,
+        .native_exe = native_exe,
+        .release = release,
+        .runtime = runtime,
+        .backend = backend,
+        .timeout = timeout,
+        .runtime_file = if (cache) |c_pass| c_pass.runtime_file else null,
+        .jobs = jobs,
+        .ran = ran,
+        .order = to_run.items,
+        .workers = try arena.alloc(Runner.Worker, workerCount(to_run.items.len, timeout)),
+    };
+    for (runner.workers) |*w| w.* = .{ .arena = .init(arena_backing.allocator), .shipper = if (graph) |g| try test_reach.Shipper.init(arena, g) else null };
+    defer for (runner.workers) |*w| w.arena.deinit();
+    var group: Io.Group = .init;
+    // A report that ends early, on an error, leaves the tests not yet started unstarted and
+    // ends those running, which no one reads (`Child.kill`, as a cancelled wait leaves it):
+    // the run ends as it would have at that test, had they run one at a time.
+    defer {
+        runner.stop.store(true, .monotonic);
+        group.cancel(io);
+    }
+    for (runner.workers) |*w| group.concurrent(io, Runner.work, .{ &runner, w }) catch group.async(io, Runner.work, .{ &runner, w });
     var native_fragments: usize = 0;
     var passed: usize = 0;
     var cached: usize = 0;
-    for (module.tests, 0..) |t, i| {
-        const test_seed = seed orelse nameSeed(t.name);
-        // A replay keeps a simulated test's seed, and any test's under `--seed=N`.
-        const replay_seed = if (t.io == .simulated or seed != null) test_seed else null;
-        var capability = try testIo(arena, dir, t);
-        const entry: ?@import("../native/image.zig").Ref = switch (core.code) {
-            .hosted => |image| if (image.entries) |refs| refs[i] else .{ .fragment = i, .symbol = 0 },
-            .system, .written => null,
-        };
-        // What an in-memory test's helper is sent where the selection's references can be
-        // trusted; else it is sent the whole selection, and there is no cache.
-        const part = if (shipper) |*s| s.imageOf(entry.?) else null;
-        const key = if (cache) |c_pass| c_pass.key(t, part.?, test_seed, &capability) else null;
-        if (key) |k| {
-            if (cache.?.has(k)) {
-                try out.print("cached  {s} \"{s}\"\n", .{ t.file, t.name });
-                cached += 1;
-                passed += 1;
-                core.built.* = true;
-                continue;
-            }
+    for (module.tests, jobs, ran, 0..) |t, job, *ended, i| {
+        if (job.cached) {
+            try out.print("cached  {s} \"{s}\"\n", .{ t.file, t.name });
+            cached += 1;
+            passed += 1;
+            continue;
         }
-        if (t.panics != null) Io.Dir.cwd().deleteFile(io, panic_path) catch |err| switch (err) {
-            error.FileNotFound => {},
-            else => |e| return io_failure.fail(.{ .temp = panic_path }, e),
-        };
-        const note = if (t.panics != null) panic_path else null;
-        const index = try std.fmt.allocPrint(arena, "{d}", .{i});
-        const crashes = crash_note.mark();
-        const native: Outcome = native_entry: {
-            if (written) |fragments| {
-                const result = runWrittenTest(arena, io, native_exe, core.runner, index, test_seed, capability, note, timeout) catch |err| switch (err) {
-                    error.Timeout => break :native_entry .timed_out,
-                    else => return err,
-                };
-                break :native_entry .{ .ran = .{ .result = result, .fragments = fragments } };
-            }
-            const image = core.code.hosted;
-            core.built.* = true;
-            const program: native_target.Program = .{ .target = image.machine, .image = if (part) |p| p.image else .{ .fragments = image.fragments, .entry = entry.? } };
-            const hosted = @import("../host/hosted.zig");
-            const runtime_file = if (key != null) cache.?.runtime_file else null;
-            const result = hosted.launchTest(arena, io, program, if (release) .release else .dev, runtime == .checked_heap, .{
-                .note = note,
-                .seed = test_seed,
-                .capability = capability,
-                .backend = backend,
-            }, timeout, runtime_file) catch |err| switch (err) {
-                error.Timeout => break :native_entry .timed_out,
-                error.Unsupported => {
-                    // A reach that missed a fragment: the helper refused a name it wasn't sent.
-                    const name = (if (shipper != null) try test_reach.unsent(arena, program.image) else null) orelse return err;
-                    try out.print("error: kova sent test \"{s}\" no definition of `{s}` ({s}), which its code names, so the test didn't run; this is a bug in kova: report it with this message\n", .{ t.name, name.spelling, name.scope });
-                    return 1;
-                },
-                else => return err,
-            };
-            break :native_entry .{ .ran = .{ .result = result, .fragments = image.fragments.len } };
-        };
+        // A replay keeps a simulated test's seed, and any test's under `--seed=N`.
+        const replay_seed = if (t.io == .simulated or seed != null) job.seed else null;
+        ended.done.waitUncancelable(io);
+        const native = try ended.outcome;
         const result = switch (native) {
-            .ran => |r| ran: {
+            .ran => |r| result: {
                 if (test_fragments) native_fragments = r.fragments;
-                break :ran r.result;
+                break :result r.result;
             },
             .timed_out => {
                 if (receipt) |rows| rows[i] = .timed_out;
@@ -261,8 +374,12 @@ pub fn runWithCore(arena: Allocator, io: Io, env: *std.process.Environ.Map, out:
                 try test_replay.write(arena, out, invocation, t.file, t.name, replay_seed, t.io == .simulated);
                 continue;
             },
+            .unsent => |name| {
+                try out.print("error: kova sent test \"{s}\" no definition of `{s}` ({s}), which its code names, so the test didn't run; this is a bug in kova: report it with this message\n", .{ t.name, name.spelling, name.scope });
+                return 1;
+            },
         };
-        const panicked = if (note) |path| Io.Dir.cwd().readFileAlloc(io, path, arena, .unlimited) catch |err| switch (err) {
+        const panicked = if (job.note) |path| Io.Dir.cwd().readFileAlloc(io, path, arena, .unlimited) catch |err| switch (err) {
             error.FileNotFound => null,
             else => |e| return io_failure.fail(.{ .temp = path }, e),
         } else null;
@@ -279,7 +396,7 @@ pub fn runWithCore(arena: Allocator, io: Io, env: *std.process.Environ.Map, out:
                 printed = true;
                 try out.print("      {s}\n", .{line[1..]});
             };
-            if (key) |k| {
+            if (job.key) |k| {
                 if (!printed and test_cache.reusablePanic(panicked)) cache.?.remember(k);
             }
             continue;
@@ -305,7 +422,7 @@ pub fn runWithCore(arena: Allocator, io: Io, env: *std.process.Environ.Map, out:
             else => try out.writeAll("      stopped\n"),
         };
         // Where it crashed, on macOS, where no crash report is written.
-        if (result.term == .signal) try crash_note.writeSince(out, crashes, "      ");
+        try out.writeAll(native.ran.crash);
         try test_replay.write(arena, out, invocation, t.file, t.name, replay_seed, t.io == .simulated);
     }
     const total = module.tests.len;

@@ -70,7 +70,7 @@ const wire = @import("../../native/wire.zig");
 const helper = @import("helper.zig");
 const lifeline = @import("../lifeline.zig");
 
-pub fn launchTest(a: std.mem.Allocator, io: std.Io, input: image.Image, mode: @import("../../precompiled.zig").Runtime, checked_heap: bool, test_case: wire.Test, timeout: ?u32, runtime_file: ?std.Io.File) !std.process.RunResult {
+pub fn launchTest(a: std.mem.Allocator, io: std.Io, input: image.Image, mode: @import("../../precompiled.zig").Runtime, checked_heap: bool, test_case: wire.Test, timeout: ?u32, runtime_file: ?std.Io.File, started: *posix.pid_t) !std.process.RunResult {
     var capture: TestCapture = .{};
     const line = try lifeline.ofThisProcess(io);
     const term = try launchExec(a, io, .{
@@ -82,13 +82,13 @@ pub fn launchTest(a: std.mem.Allocator, io: std.Io, input: image.Image, mode: @i
             .guard = line.guard,
             .launch = test_case,
         } },
-    }, &capture, timeout, runtime_file);
+    }, &capture, timeout, runtime_file, started);
     try temp.checkInterrupted();
     return .{ .term = term, .stdout = capture.stdout, .stderr = capture.stderr };
 }
 
 pub fn launchProgram(a: std.mem.Allocator, io: std.Io, input: image.Image, entry: wire.Program, mode: @import("../../precompiled.zig").Runtime, checked_heap: bool) !std.process.Child.Term {
-    return launchExec(a, io, .{ .image = input, .mode = mode, .checked_heap = checked_heap, .entry = .{ .program = entry } }, null, null, null);
+    return launchExec(a, io, .{ .image = input, .mode = mode, .checked_heap = checked_heap, .entry = .{ .program = entry } }, null, null, null, null);
 }
 
 // glibc's <spawn.h> ABI, used only on the hosted GNU/Linux target. No
@@ -125,7 +125,7 @@ const TestCapture = struct {
     }
 };
 
-fn launchExec(a: std.mem.Allocator, io: std.Io, req: wire.Request, capture: ?*TestCapture, timeout: ?u32, runtime_file: ?std.Io.File) !std.process.Child.Term {
+fn launchExec(a: std.mem.Allocator, io: std.Io, req: wire.Request, capture: ?*TestCapture, timeout: ?u32, runtime_file: ?std.Io.File, started: ?*posix.pid_t) !std.process.Child.Term {
     try temp.checkInterrupted();
     const fd = try Capture.memfd("kova-image", linux.MFD.ALLOW_SEALING);
     defer _ = linux.close(fd);
@@ -198,6 +198,7 @@ fn launchExec(a: std.mem.Allocator, io: std.Io, req: wire.Request, capture: ?*Te
             return error.NativeSpawn;
         break :spawn pid;
     };
+    if (started) |p| p.* = pid;
     var child: std.process.Child = .{
         .id = pid,
         .thread_handle = {},

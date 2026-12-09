@@ -27,10 +27,11 @@ pub const Test = @import("../native/wire.zig").Test;
 /// caller's handling compiles on every host.
 const LaunchTestError = error{ Unsupported, Timeout } || if (native_target != null) @typeInfo(@typeInfo(@TypeOf(platform.launchTest)).@"fn".return_type.?).error_union.error_set else error{};
 
-pub fn launchTest(a: Allocator, io: std.Io, program: target.Program, mode: @import("../precompiled.zig").Runtime, checked_heap: bool, test_case: Test, timeout: ?u32, runtime_file: ?std.Io.File) LaunchTestError!std.process.RunResult {
+/// `started`: the test's process, once it has one.
+pub fn launchTest(a: Allocator, io: std.Io, program: target.Program, mode: @import("../precompiled.zig").Runtime, checked_heap: bool, test_case: Test, timeout: ?u32, runtime_file: ?std.Io.File, started: *std.posix.pid_t) LaunchTestError!std.process.RunResult {
     const machine = native_target orelse return error.Unsupported;
     if (!program.target.eql(machine)) return error.Unsupported;
-    return platform.launchTest(a, io, program.image, mode, checked_heap, test_case, timeout, runtime_file);
+    return platform.launchTest(a, io, program.image, mode, checked_heap, test_case, timeout, runtime_file, started);
 }
 
 pub fn launchProgram(a: Allocator, io: std.Io, program: target.Program, entry: @import("../native/wire.zig").Program, mode: @import("../precompiled.zig").Runtime, checked_heap: bool) !std.process.Child.Term {

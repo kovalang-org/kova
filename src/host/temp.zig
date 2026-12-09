@@ -274,12 +274,15 @@ pub const RunOptions = struct {
     /// case runner. It leads a process group then, which gets `INT` as with
     /// `signals`.
     session: bool = false,
-    /// Per-child deadline for the serial test driver, not the case runner's clock.
+    /// Per-child deadline for the test driver, which then runs one test at a time; not the
+    /// case runner's clock.
     test_timeout: ?u32 = null,
     /// A descriptor the child gets besides its standard streams (`Lifeline.file`).
     inherit: ?Io.File = null,
     /// Observe a Linux child before it execs its command, then leave it waitable.
     observe: ?Observe = null,
+    /// Where the child's process ID is written once it starts.
+    started: ?*std.posix.pid_t = null,
 };
 
 /// `std.process.run`, with no limit on the output and the child tracked (see `track`).
@@ -323,6 +326,7 @@ pub fn run(arena: Allocator, io: Io, options: RunOptions) !std.process.RunResult
         break :child try std.process.spawn(io, .{ .argv = argv, .cwd = options.cwd, .environ_map = environ_map, .stdin = if (options.stdin) |f| .{ .file = f } else .ignore, .stdout = stdout, .stderr = .pipe, .pgid = if (group) 0 else null, .inherit_files = if (options.inherit) |*f| f[0..1] else &.{} });
     };
     defer child.kill(io);
+    if (options.started) |pid| pid.* = child.id.?;
     var observe: ?Io.Future(void) = null;
     if (options.observe) |o| {
         observe = io.concurrent(Observe.run, .{ o, child.id.? }) catch {
@@ -394,7 +398,8 @@ pub fn adoptCaseChildren() !void {
         return error.CaseSubreaper;
 }
 
-/// The serial test driver adopts only one test's descendants at a time. Watch
+/// Under a deadline the test driver runs one test at a time (`run_tests.workerCount`), so it
+/// adopts only that test's descendants. Watch
 /// the leader independently of capture: an orphan may be holding a capture pipe
 /// open even after the leader exits. Leave the leader waitable, both to pin its
 /// PID during cleanup and to preserve its exit status for Child.wait. macOS has no

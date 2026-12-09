@@ -5,7 +5,7 @@
 //! crash report is written; it hands each here (`take`) before letting the process go on to
 //! exit, while its memory and threads can still be read. `abort()`, which ends every panic, is
 //! noted by no one: its message is on standard error. A caller that sees a child die by a
-//! signal writes what was noted since it started the child (`mark`, `writeSince`). Code an
+//! signal writes what was noted on it since it started it (`mark`, `writeSince`). Code an
 //! image loaded in memory holds is named by the image this process sent (`watch`).
 const std = @import("std");
 const builtin = @import("builtin");
@@ -13,13 +13,16 @@ const image = @import("../native/image.zig");
 const Placement = @import("../native/load.zig").Placement;
 const elf_names = @import("../native/elf_names.zig");
 
-/// The notes kept: the last few, each cut at its size.
-const kept = 4;
+/// The notes kept: the last few, each cut at its size; more than a test run's tests that
+/// crash at once on most machines, each read as its test ends (`run_tests.Runner`).
+const kept = 16;
 const note_size = 3 << 10;
 
 var lock: std.atomic.Mutex = .unlocked;
 var notes: [kept][note_size]u8 = undefined;
 var lens: [kept]usize = @splat(0);
+/// The process each note is on.
+var pids: [kept]c_int = @splat(0);
 /// How many notes were taken; note `i` is `notes[i % kept]` while `i + kept > count`.
 var count: u64 = 0;
 
@@ -66,8 +69,9 @@ pub fn mark() u64 {
     return count;
 }
 
-/// Writes the notes taken since `from` (`mark`), each line after `indent`.
-pub fn writeSince(w: *std.Io.Writer, from: u64, indent: []const u8) std.Io.Writer.Error!void {
+/// Writes the notes on process `pid` taken since `from` (`mark`), each line after `indent`:
+/// not those on another process that crashed meanwhile, as a test running beside it.
+pub fn writeSince(w: *std.Io.Writer, from: u64, pid: std.posix.pid_t, indent: []const u8) std.Io.Writer.Error!void {
     var text: [kept][note_size]u8 = undefined;
     var len: [kept]usize = undefined;
     var n: usize = 0;
@@ -77,6 +81,7 @@ pub fn writeSince(w: *std.Io.Writer, from: u64, indent: []const u8) std.Io.Write
         var i = @max(from, count -| kept);
         while (i < count) : (i += 1) {
             const slot = i % kept;
+            if (pids[slot] != pid) continue;
             @memcpy(text[n][0..lens[slot]], notes[slot][0..lens[slot]]);
             len[n] = lens[slot];
             n += 1;
@@ -143,24 +148,25 @@ pub fn take(message: *const anyopaque) void {
     if (first >> 24 & 0xff == @backingInt(std.posix.SIG.ABRT)) return;
     var buffer: [note_size]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buffer);
+    var pid: c_int = -1;
+    _ = mach.pid_for_task(r.task, &pid);
     {
         hold(&loaded_lock);
         defer loaded_lock.unlock();
-        describe(&w, r, exception, first) catch {};
+        describe(&w, r, pid, exception, first) catch {};
     }
     hold(&lock);
     defer lock.unlock();
     const slot: usize = @intCast(count % kept);
     @memcpy(notes[slot][0..w.end], w.buffered());
     lens[slot] = w.end;
+    pids[slot] = pid;
     count += 1;
 }
 
 const exception_names = [_][]const u8{ "no exception (sent by kill or raise)", "EXC_BAD_ACCESS", "EXC_BAD_INSTRUCTION", "EXC_ARITHMETIC", "EXC_EMULATION", "EXC_SOFTWARE", "EXC_BREAKPOINT", "EXC_SYSCALL", "EXC_MACH_SYSCALL", "EXC_RPC_ALERT", "EXC_CRASH", "EXC_RESOURCE", "EXC_GUARD", "EXC_CORPSE_NOTIFY" };
 
-fn describe(w: *std.Io.Writer, r: *const Raise, exception: u4, first: u64) !void {
-    var pid: c_int = -1;
-    _ = mach.pid_for_task(r.task, &pid);
+fn describe(w: *std.Io.Writer, r: *const Raise, pid: c_int, exception: u4, first: u64) !void {
     var name: [64]u8 = @splat(0);
     _ = mach.proc_name(pid, &name, name.len);
     const signal: u8 = @truncate(first >> 24);

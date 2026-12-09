@@ -31,3 +31,16 @@ class NativeAcceptTest(unittest.TestCase):
                 suite.action(module, 'run', output='hello\n', args=['--help', 'two words'])
             self.assertEqual(suite.verdicts, ['pass'])
             self.assertEqual(record.call_args.kwargs['invocations'][0]['stderr'], banner)
+
+    def test_execs_strace_split_are_read_whole_where_they_started(self):
+        root = Path('/tmp/accept')
+        entry = root / 'bin/kova'
+        helper = '"/proc/self/exe", ["kova:exec-helper", "--internal-native-helper", "0", "3", "4"], 0x1 /* 6 vars */'
+        trace = [f'1 execve("{entry}", ["{entry}", "test"], 0x1 /* 6 vars */) = 0',
+                 f'3 execve({helper} <unfinished ...>',
+                 f'2 execve({helper}) = 0',
+                 '3 <... execve resumed>)           = 0']
+        self.assertEqual(native.exec_routes(trace, entry, root / 'work', 'demo', None), ['fileless', 'fileless'])
+        failed = trace[:3] + ['3 <... execve resumed>) = -1 ENOENT (No such file or directory)']
+        with self.assertRaisesRegex(ValueError, 'unexpected exec attempt'):
+            native.exec_routes(failed, entry, root / 'work', 'demo', None)

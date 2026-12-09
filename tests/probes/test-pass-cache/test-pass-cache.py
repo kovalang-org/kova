@@ -354,7 +354,9 @@ with runtime.open('ab') as dso:
     dso.write(b'\x00')  # A different installed file, still loadable.
 verdicts(run('sequence.test.kova', cwd='runtime', exe=install), **{'wait for parent': 'pass', 'plain': 'pass'})
 
-# The first child has mapped the runtime; the second must not use its old receipt.
+# A run decides which passes it reuses before any test starts, while the runtime is the one they
+# were taken with; the first child has mapped it. Removed meanwhile, it ends no test of that run,
+# and the next run, which can't find it, reuses no pass and fails.
 resume.unlink()
 started = work / 'runtime/started'
 started.unlink()
@@ -368,10 +370,15 @@ with subprocess.Popen([install, 'test', 'sequence.test.kova'], cwd=started.paren
         runtime.unlink()
         resume.touch()
         out, err = child.communicate(timeout=15)
-        assert child.returncode != 0 and 'NativeRuntimeMissing' in out + err and not has_test_rows(out, 'cached'), (out, err)
+        assert child.returncode == 0, (out, err)
+        verdicts(out, **{'wait for parent': 'pass', 'plain': 'cached'})
     finally:
         if child.poll() is None:
             child.kill()
+gone = subprocess.run([install, 'test', 'sequence.test.kova'], cwd=started.parent, env=env, text=True,
+                      capture_output=True, timeout=30)
+assert gone.returncode != 0 and 'NativeRuntimeMissing' in gone.stdout + gone.stderr, gone
+assert not has_test_rows(gone.stdout, 'cached'), gone
 
 
 # A host-dependent call keeps every test that can reach it running, even where it prints nothing:

@@ -88,11 +88,28 @@ def run_traced(tracer, argv, env, cwd, trace, interrupt=None):
         return (proc.returncode, out.read().decode(errors='replace'), err.read().decode(errors='replace'))
 
 
+def joined(trace):
+    """The trace's lines, each call that strace split in two, as processes that exec at once
+    (`kova test`'s tests) make it, joined again where it started: `PID call( <unfinished ...>`
+    and `PID <... call resumed>) = 0`."""
+    lines, pending = [], {}
+    for line in trace:
+        pid, _, rest = line.partition(' ')
+        if rest.endswith(' <unfinished ...>'):
+            pending[pid] = len(lines)
+            lines.append(line.removesuffix(' <unfinished ...>'))
+        elif rest.startswith('<... ') and ' resumed>' in rest and pid in pending:
+            lines[pending.pop(pid)] += rest.partition(' resumed>')[2]
+        else:
+            lines.append(line)
+    return lines
+
+
 def exec_routes(trace, entry, tmp, name, shell):
     """Fail closed: an unrecognized exec (even a failed or opaque one) is not proof."""
     routes = []
     self_path = str(entry) if entry.parent == tmp.parent else None
-    for line in trace:
+    for line in joined(trace):
         if 'execve' not in line:  # strace may also report process exits
             continue
         match = EXEC.fullmatch(line)
