@@ -115,6 +115,29 @@ class Check(unittest.TestCase):
         self.assertEqual(self.check(report), (0, 'target cases: linux-arm64: 3 passed (0 beyond the ratchet), '
                                                  '0 not yet, 0 failed (0 known), 0 not run\n'))
 
+    def test_removed_cases_alone_fail_naming_a_command_that_drops_them_from_every_ratchet(self):
+        macos = self.root / 'tests/targets/macos-arm64.txt'
+        macos.write_text(tc.format_ratchet('macos-arm64', tc.Ratchet({'b', 'old'}, {'gone': 'why'}, {'c': 'why'})))
+        status, text = self.check(rows(a='pass', c='fail'), qemu=True)
+        self.assertEqual(status, 1)
+        # No --filter: one that names only removed cases selects nothing, so `fast` records nothing.
+        self.assertIn('names case(s) that no longer exist: old; drop them: python3 tools/target_cases.py drop-removed',
+                      text)
+        out = io.StringIO()
+        with patch('sys.stdout', out):
+            self.assertEqual(tc.main(['drop-removed']), 0)
+        self.assertEqual(tc.read_ratchet('linux-arm64'), tc.Ratchet({'a'}, {'c': 'why'}))
+        self.assertEqual(tc.read_ratchet('macos-arm64'), tc.Ratchet({'b'}, {}, {'c': 'why'}))
+        self.assertEqual(self.check(rows(a='pass', c='fail'), qemu=True), (
+            0, 'target cases: linux-arm64: 1 passed (0 beyond the ratchet), 0 not yet, 1 failed (1 known), 0 not run\n'))
+        self.assertIn('target ratchet: linux-arm64: dropped 1 removed case(s)\n  - old\n'
+                      'target ratchet: macos-arm64: dropped 2 removed case(s)\n  - gone\n  - old\n', out.getvalue())
+        self.assertNotIn('macos-arm64-written', out.getvalue())
+        self.assertFalse((self.root / 'tests/targets/macos-arm64-written.txt').exists())  # nothing to drop: untouched
+        out = io.StringIO()
+        tc.drop_removed(out)
+        self.assertEqual(out.getvalue(), 'target ratchet: no ratchet names a removed case\n')
+
     def test_a_report_cut_off_mid_row_fails_in_one_line(self):
         whole = ''.join(json.dumps(row) + '\n' for row in rows(a='pass', b='pass').values())
         for cut in (whole[:-10], whole + '{"case": "c"}\n', whole + '[1]\n'):

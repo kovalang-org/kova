@@ -4,6 +4,7 @@
   tools/target_cases.py check RATCHET REPORT [--qemu] [--record] [--new-ok]
   tools/target_cases.py remote LANE REPORT [--filter=A,B | --sample] [--tls] [--record] [--first]
   tools/target_cases.py native TARGET [--filter=A,B | --sample] [--jobs N] [--tls]
+  tools/target_cases.py drop-removed
 
 A target lane runs every case for TARGET in each of its passes, the case runner's flags NATIVE
 gives it. For linux-arm64, `--mode=written-static --target=TARGET`: each case's programs (its
@@ -27,7 +28,8 @@ doesn't pass, when a case it doesn't name as failing fails, or when a case passe
 name as passing; a report cut off mid-row (its writer stopped) fails it in one line. A `qemu`
 line is a pass on the target's machine and, for a report whose programs ran under qemu-user
 (`--qemu`), a known failure. `--record` adds new passes (a known failure that
-passes moves up) and drops names of cases that no longer exist; nothing else removes a name, so a
+passes moves up) and drops names of cases that no longer exist; `drop-removed` drops those alone, from every
+ratchet, with no lane run (the tree says which they are); nothing else removes a name, so a
 case that stops passing is fixed or taken out by an edit a reviewer sees. A target with a lane
 under qemu-user (TARGETS) records only there, where a pass holds on both runners, and a case that
 passes only on its machine gets its `qemu` line by hand; `test.py fast` runs that lane over a
@@ -155,6 +157,11 @@ class Ratchet:
 
     def names(self):
         return self.passing | self.failing.keys() | self.qemu.keys()
+
+    def within(self, names):
+        """Its lines for the cases of `names` alone."""
+        return Ratchet(self.passing & names, {n: why for n, why in self.failing.items() if n in names},
+                       {n: why for n, why in self.qemu.items() if n in names})
 
     def on(self, qemu):
         """What a lane holds: under qemu-user a `qemu` line is a known failure, on the target's machine a pass."""
@@ -458,29 +465,48 @@ def check(target, report, *, qemu=False, record=False, new_ok=False, scope=None,
     path = ratchet_path(target).relative_to(ROOT)
     if record:
         if new or stale:
-            kept = Ratchet((ratchet.passing | set(new)) & existing,
-                           {n: why for n, why in ratchet.failing.items() if n in existing and n not in new},
-                           {n: why for n, why in ratchet.qemu.items() if n in existing and n not in new})
+            kept = Ratchet(ratchet.passing | set(new), {n: why for n, why in ratchet.failing.items() if n not in new},
+                           {n: why for n, why in ratchet.qemu.items() if n not in new}).within(existing)
             path = ratchet_path(target)
             path.parent.mkdir(exist_ok=True)
             path.write_text(format_ratchet(target, kept))
         print(f'target ratchet: {target}: recorded {len(new)} case(s), dropped {len(stale)} removed case(s)'
               + ''.join(f'\n  + {name}' for name in new) + ''.join(f'\n  - {name}' for name in stale), file=out)
         return int(bool(problems))
-    fix = record_command(target, new or stale)
     if new:
         verb = 'note' if new_ok else 'FAIL'
         native = '' if qemu or target not in TARGETS else (
             ', or as `qemu NAME: why` by hand those that don\'t pass under qemu-user')
         print(f'{verb}: {len(new)} case(s) pass on {target} that {path} doesn\'t name as passing: '
-              f'{", ".join(new)}; record them: {fix}{native}', file=out)
+              f'{", ".join(new)}; record them: {record_command(target, new)}{native}', file=out)
     # A target with no lane under qemu-user records only on its machine, which `fast` doesn't reach: a case removed
-    # or renamed there is noted, not failed (it can't hide a regression), until its lane records or a hand drops it.
+    # or renamed there is noted, not failed (it can't hide a regression), until its lane records or `drop-removed` runs.
     stale_ok = new_ok and target not in TARGETS
     if stale:
         print(f'{"note" if stale_ok else "FAIL"}: {path} names case(s) that no longer exist: {", ".join(stale)}; '
-              f'drop them: {fix}', file=out)
+              f'drop them: {DROP_COMMAND}', file=out)
     return int(bool(problems or (stale and not stale_ok) or (new and not new_ok)))
+
+
+# Which names are stale is a fact of the tree, not of a run: no lane, and no filter that would have to select a case
+# that is gone.
+DROP_COMMAND = 'python3 tools/target_cases.py drop-removed'
+
+
+def drop_removed(out=None):
+    """Take the names of cases that no longer exist out of every ratchet, saying which."""
+    existing = corpus()
+    dropped = False
+    for target in RATCHETS:
+        ratchet = read_ratchet(target)
+        if stale := sorted(ratchet.names() - existing):
+            ratchet_path(target).write_text(format_ratchet(target, ratchet.within(existing)))
+            print(f'target ratchet: {target}: dropped {len(stale)} removed case(s)'
+                  + ''.join(f'\n  - {name}' for name in stale), file=out)
+            dropped = True
+    if not dropped:
+        print('target ratchet: no ratchet names a removed case', file=out)
+    return 0
 
 
 # The lanes on a target's own machine, through remote_run.py.
@@ -850,6 +876,7 @@ def main(argv=None):
     r.add_argument('--filter', type=filter_words, metavar='A,B', help='the cases and probes to run: ' + FILTER_HELP)
     r.add_argument('--first', action='store_true', help="queue on the Mac ahead of runs without it (the committed "
                                                         "tiers' lanes)")
+    sub.add_parser('drop-removed', help='take the names of cases that no longer exist out of every ratchet')
     n = sub.add_parser('native', help="the lane's side on the target's machine")
     n.add_argument('target', choices=NATIVE)
     n.add_argument('--filter', type=filter_words, metavar='A,B')
@@ -860,6 +887,8 @@ def main(argv=None):
                                                                    f'cases, {TARGET_SAMPLE_PER_SUBJECT} a subject; '
                                                                    'the rest whole')
     args = p.parse_args(argv)
+    if args.command == 'drop-removed':
+        return drop_removed()
     if args.command != 'check' and args.sample and args.filter:
         p.error('--sample and --filter: one or the other')
     if args.command != 'native' and args.record and not recordable(RATCHETS[args.target].target if args.command == 'check'
