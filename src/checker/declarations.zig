@@ -2635,7 +2635,6 @@ pub fn checkBody(
     takeOverFixes(&c);
     try @import("operators.zig").completeNeverNullFixes(&c, errors);
     try c.warnUnused();
-    try c.calendarElapsed();
     try @import("habits/digests.zig").check(&c, stmts, errors);
     try @import("habits/strings.zig").textBuilders(&c, stmts, errors);
     // What the checks after the last statement reported, or wrote again, too.

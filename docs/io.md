@@ -105,7 +105,7 @@ test "rows" (sim: testing::World) {
 ## Time
 
 - `time::now(io) std::Timestamp`: calendar time, UTC. `time::monotonic(io) std::Instant`: steady clock, measure with it. `time::sleep(d, io) !std::IoError`. Sleeps and deadlines use the monotonic clock.
-- Elapsed time from `time::now` (`time::now(io) - start` with `start` a `let` bound to `time::now(...)`) is `calendar-elapsed`. Mixing the two clocks in one `-` or comparison is `operand-type`.
+- `time::now(io) - start` is the span on the calendar clock: it jumps by whatever the clock was set by inside it (clock sync, a user, `sim.set_now`). Mixing the two clocks in one `-` or comparison is `operand-type`.
 - `std::Duration`: signed nanoseconds, plain data. Literals `100ns`, `10us`, `250ms`, `5s`, `2min`, `1h`; no day unit (`1d` is `bad-literal`: write `24h`). Formats as its literal (`1500ms`); usable in a `const`; overflow panics. Multiply by an integer with `d * 2` and by a fraction with `d.scaled(1.5)`, which truncates toward zero to a whole nanosecond.
 
 | Expression | Gives |

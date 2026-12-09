@@ -1566,8 +1566,6 @@ pub const Checker = struct {
 
     // checker/habits/time.zig
     pub const deadlineFix = @import("checker/habits/time.zig").deadlineFix;
-    pub const calendarElapsed = @import("checker/habits/time.zig").calendarElapsed;
-    pub const calendarSpan = @import("checker/habits/time.zig").calendarSpan;
     pub const refusedSignals = @import("checker/habits/time.zig").refusedSignals;
 
     // checker/loops.zig
@@ -1885,7 +1883,6 @@ pub const Checker = struct {
         anon: @import("checker/functions.zig").LocalState = .{},
         held: @import("checker/held.zig").LocalState = .{},
         unfinished: @import("checker/habits/io.zig").LocalState = .{},
-        clock: @import("checker/habits/time.zig").LocalState = .{},
 
         pub fn uses(l: LocalDecl) u32 {
             return l.reads + l.writes + l.moves;

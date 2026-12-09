@@ -760,7 +760,6 @@ fn anonFunction(c: *Checker, call: *const ast.Expr, arg: *const ast.Expr, t: Typ
     inner.outlivesFixes();
     try @import("operators.zig").completeNeverNullFixes(&inner, body_errors);
     try inner.warnUnused();
-    try inner.calendarElapsed();
     try @import("habits/digests.zig").check(&inner, a.body.stmts, body_errors);
     try c.calls.appendSlice(c.arena, inner.calls.items);
     try c.types.appendSlice(c.arena, inner.types.items);

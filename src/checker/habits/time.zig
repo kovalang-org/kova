@@ -2,7 +2,6 @@
 
 const std = @import("std");
 const ast = @import("../../ast.zig");
-const diag = @import("../../diag.zig");
 const C = @import("../../checked.zig");
 const Type = C.Type;
 const Checker = @import("../../checker.zig").Checker;
@@ -192,97 +191,6 @@ const Clock = enum {
         return null;
     }
 };
-
-/// What the clock check knows of a local (see `calendarElapsed`).
-pub const LocalState = struct {
-    /// Of a `let` bound to `time::now(…)`: each span measured from it on the calendar
-    /// clock checked in the body, `time::now(…) - it` or `it - time::now(…)`.
-    elapsed: []const Elapsed = &.{},
-};
-
-/// A span measured from a local on the calendar clock: where its `-` is, the span of the
-/// whole subtraction, and in it the offsets of the `now` of `time::now(…)` and of the
-/// local's name.
-const Elapsed = struct { op: u32, start: u32, end: u32, now: u32, name: u32 };
-
-/// Notes `e`, `l - r`, two `std::Timestamp`s, `lhs` and `rhs` checked, where one side is
-/// `time::now(…)` and the other a `let` of the body bound to `time::now(…)`: Go's habit of
-/// measuring a span with `time.Now()` (design/effects.md, Clocks). Its error waits for the
-/// end of the body (`calendarElapsed`), which knows the local's every use.
-pub fn calendarSpan(c: *Checker, e: *const ast.Expr, op_start: u32, l: *const ast.Expr, r: *const ast.Expr, lhs: *const C.Expr, rhs: *const C.Expr) !void {
-    const sides = [2]*const ast.Expr{ l, r };
-    const checked = [2]*const C.Expr{ lhs, rhs };
-    for (0..2) |k| {
-        const now = nowCall(c, sides[k], checked[k]) orelse continue;
-        const x = sides[1 - k].stripParens();
-        if (x.kind != .name) continue;
-        const i = c.findLocal(c.source(x)) orelse continue;
-        const local = &c.locals.items[i];
-        // A start from another body, a parameter or a capture, isn't known to be one.
-        if (local.mutable or local.param or local.anon.capture) continue;
-        const b = local.bound orelse continue;
-        _ = nowCall(c, b.decl.value orelse continue, b.value) orelse continue;
-        local.clock.elapsed = try std.mem.concat(c.arena, Elapsed, &.{ local.clock.elapsed, &.{.{ .op = op_start, .start = e.start, .end = e.end, .now = now, .name = x.start }} });
-        return;
-    }
-}
-
-/// Of `e`, checked `v`: where `time::now(…)`, the calendar's clock read, writes `now`.
-fn nowCall(c: *Checker, e: *const ast.Expr, v: *const C.Expr) ?u32 {
-    const x = e.stripParens();
-    if (x.kind != .path_call or v.kind != .call or v.kind.call.through != null) return null;
-    if (v.kind.call.func != c.stdFn("std::time", "now") orelse return null) return null;
-    return x.kind.path_call.name.start;
-}
-
-/// Reports each span `calendarSpan` noted, once the body is checked: a span measured on
-/// the calendar clock, which jumps when it is set, so the span may be wrong or negative.
-/// Where every use of the start is such a span, the fix reads the monotonic clock at both
-/// ends; else the start is a moment the body needs too, and the fix reads one more.
-pub fn calendarElapsed(c: *Checker) !void {
-    for (c.locals.items) |l| {
-        if (l.clock.elapsed.len == 0 or l.anon.capture) continue;
-        const decl = l.bound.?.decl;
-        const read = decl.value.?.stripParens();
-        const line = c.src.lineCol(decl.start).line;
-        var pieces: std.ArrayList(diag.Piece) = .empty;
-        try pieces.append(c.arena, rename(read.kind.path_call.name.start));
-        if (decl.type_name) |t| try pieces.append(c.arena, .{ .start = t.start, .end = t.start + @as(u32, @intCast(t.text.len)), .text = "std::Instant" });
-        for (l.clock.elapsed) |x| try pieces.append(c.arena, rename(x.now));
-        const monotonic = try edited(c, read.start, read.end, pieces.items);
-        const exact = l.reads == l.clock.elapsed.len and l.writes == 0 and l.moves == 0;
-        for (l.clock.elapsed) |x| {
-            const written = c.src.text[x.start..x.end];
-            const message = try c.print("`{s}` measures a span on the calendar clock, which jumps when it is set, by clock sync or by hand, so the span may be wrong or negative: `{s}` is read from `time::now` on line {d}", .{ written, l.name, line });
-            if (exact) {
-                // The edit reads the monotonic clock at every end: the fix names each.
-                var others: std.ArrayList(u8) = .empty;
-                for (l.clock.elapsed) |y| if (y.op != x.op) try others.print(c.arena, ", `{s}` on line {d}", .{ try edited(c, y.start, y.end, pieces.items), c.src.lineCol(y.op).line });
-                const fix = try c.print("measure with the monotonic clock: write `{s}`{s}, and `{s}` on line {d}", .{ try edited(c, x.start, x.end, pieces.items), others.items, try edited(c, decl.start, l.decl_end, pieces.items), line });
-                try c.reportFix(x.op, "calendar-elapsed", message, .{ .text = fix, .edit = pieces.items });
-            } else {
-                // A name no local of the body has, so the line the fix adds shadows none.
-                const timer = for (c.locals.items) |o| {
-                    if (std.mem.eql(u8, o.name, "timer")) break "stopwatch";
-                } else "timer";
-                const measured = try edited(c, x.start, x.end, &.{ rename(x.now), .{ .start = x.name, .end = x.name + @as(u32, @intCast(l.name.len)), .text = timer } });
-                try c.report(x.op, "calendar-elapsed", message, try c.print("measure with the monotonic clock: `{s}` is used as a moment too, so keep it, read `let {s} = {s}` beside it on line {d}, and write `{s}`", .{ l.name, timer, monotonic, line, measured }));
-            }
-        }
-    }
-}
-
-/// The piece of an edit that writes `monotonic` in place of the `now` at `at`.
-fn rename(at: u32) diag.Piece {
-    return .{ .start = at, .end = at + 3, .text = "monotonic" };
-}
-
-/// The source from `start` to `end` with the pieces of `edit` inside it applied.
-fn edited(c: *Checker, start: u32, end: u32, edit: []const diag.Piece) ![]const u8 {
-    var inside: std.ArrayList(diag.Piece) = .empty;
-    for (edit) |p| if (p.start >= start and p.end <= end) try inside.append(c.arena, .{ .start = p.start - start, .end = p.end - start, .text = p.text });
-    return diag.applyEdit(c.arena, c.src.text[start..end], inside.items);
-}
 
 /// The unit of Unix time a function named `name` counts, as Go's `time.Unix(s, ns)` and
 /// `time.UnixMilli(ms)`; null for another name.

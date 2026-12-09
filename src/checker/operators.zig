@@ -2681,12 +2681,7 @@ pub fn binary(c: *Checker, e: *const ast.Expr, op: ast.BinOp, op_start: u32, l: 
         if (c.in_constant) if (try constSpanBinary(c, op, op_start, lv, rv)) |v| return v;
         if (try timeScaleError(c, op.symbol(), op, op_start, l, r, lv.type, rv.type)) return c.err_expr;
         if (!op.isComparison()) if (ast.Operator.fromBinary(op)) |kind| {
-            if (try declared.expression(c, kind, op_start, &.{ l, r }, &.{ lv, rv }, null)) |v| {
-                if (v.type != .err and op == .sub and lv.type == rv.type and c.isStdType(lv.type, "std::Timestamp")) {
-                    try c.calendarSpan(e, op_start, l, r, lv, rv);
-                }
-                return v;
-            }
+            if (try declared.expression(c, kind, op_start, &.{ l, r }, &.{ lv, rv }, null)) |v| return v;
         };
     };
     // Vectors and masks work lane by lane (`checker/vectors.zig`).
