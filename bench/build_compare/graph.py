@@ -70,7 +70,7 @@ fn step_@i@(seed: u64) u64 {
         let next: u64 = @q@Operation.Add{ amount: row.value }.apply(prior)
         sums->put(row.key, next)
     }
-    var score: u64 = 0
+    var score: u64 = seed
     for key in 0..<8 {
         let value: u64 = sums.get(u64(key)) ?? 0
         let mixed: u64 = @q@Operation.Mix{ bits: u64(key) }.apply(value)
@@ -144,7 +144,7 @@ func step@i@(seed uint64) uint64 {
         next := (@q@Operation{Kind: @q@Add, Payload: row.Value}).Apply(prior)
         sums[row.Key] = next
     }
-    var score uint64
+    score := seed
     for key := range uint64(8) {
         value := sums[key]
         mixed := (@q@Operation{Kind: @q@Mix, Payload: key}).Apply(value)
@@ -210,7 +210,7 @@ fn step_@i@(seed: u64) -> u64 {
         let next = Operation::Add(row.value).apply(prior);
         sums.insert(row.key, next);
     }
-    let mut score = 0;
+    let mut score = seed;
     for key in 0..8 {
         let value = sums.get(&key).copied().unwrap_or(0);
         let mixed = Operation::Mix(key).apply(value);
@@ -363,7 +363,10 @@ class Graph:
                 for key in range(16):
                     state = ((state + step.offset) * step.factor) & MASK
                     bins[state & 7] += state ^ key
-                score = sum((value & MASK) ^ key ^ self.mix for key, value in enumerate(bins)) & MASK
+                # The score starts from the step's input. The 16 states are the input times odd factors plus
+                # constants, so their sum alone multiplies the input by a multiple of 16 and drops its top bits:
+                # after about a dozen steps the result no longer depends on an earlier step or an edit to it.
+                score = (score + sum((value & MASK) ^ key ^ self.mix for key, value in enumerate(bins))) & MASK
             if u.layer == 1:
                 score ^= self.tune.value
                 if self.tune.bias is not None:
@@ -379,11 +382,12 @@ class Graph:
         return out
 
     def task_edits(self, seed):
-        """The 20 programs an agent task passes through, in order: (kind, graph) per edit."""
+        """The 20 programs an agent task passes through, in order: (kind, graph) per edit. Each prints a checksum other
+        than the one before, so a stale binary fails the output check."""
         rng = random.Random(seed)
         kinds = list(EDITS)
         rng.shuffle(kinds)
-        graph, out, core = self, [], rng.randrange(2)
+        graph, out, core, checksum = self, [], rng.randrange(2), self.checksum()
         for kind in kinds:
             delta = rng.randrange(1, 1 << 20)
             if not graph.units:
@@ -402,6 +406,9 @@ class Graph:
                     steps = list(u.steps)
                     steps[i] = replace(steps[i], offset=steps[i].offset + delta)
                     graph = graph.with_unit(replace(u, steps=tuple(steps)))
+            if (after := graph.checksum()) == checksum:
+                raise ValueError(f'task seed {seed}: edit {len(out) + 1} ({kind}) leaves the checksum {checksum}')
+            checksum = after
             out.append((kind, graph))
         return out
 
