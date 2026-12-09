@@ -72,28 +72,34 @@ fn take(dir: String, timeout: std::Duration, io: std::Io) !std::IoError {
     }
 }
 
-fn hold_briefly(dir: String, io: std::Io) !std::IoError {
-    hold try acquire(dir, 0s, io) {
+// Holds the lock for 100 ms; gives when it had taken it.
+fn hold_briefly(dir: String, io: std::Io) std::Instant!std::IoError {
+    hold try acquire(dir, 10s, io) {
+        let taken: std::Instant = time::monotonic(io)
         try time::sleep(100ms, io)
+        return taken
     }
 }
 
-fn wait_for(dir: String, io: std::Io) std::Duration!std::IoError {
-    try time::sleep(20ms, io)  // the holder first
-    let start: std::Instant = time::monotonic(io)
+// Once another process finds the lock held, takes it; gives when it had.
+fn wait_for(dir: String, io: std::Io) std::Instant!std::IoError {
+    for try try_other(dir, "0", io) == 0 {
+        try time::sleep(1ms, io)
+    }
     try take(dir, 10s, io)
-    return time::monotonic(io) - start
+    return time::monotonic(io)
 }
 
 // A waiter gets the lock once the holder releases it within the timeout.
 test "TestAcquireWaits" (io: std::Io) {
     let dir: String = try ape_dir(io)
-    let waited: std::Duration
+    let taken: std::Instant
+    let got: std::Instant
     taskgroup (io) {
-        try spawn hold_briefly(dir, io)
-        waited = try spawn wait_for(dir, io)
+        taken = try spawn hold_briefly(dir, io)
+        got = try spawn wait_for(dir, io)
     }
-    testing::expect(waited >= 60ms)
+    testing::expect(got - taken >= 80ms)
     try fs::remove_tree(dir, io)
 }
 
@@ -110,8 +116,9 @@ test "TestAcquireNoGitDir" (io: std::Io) {
     }
 }
 
-// A holder in another process: flock holding the lock while `sh` prints "locked" and reads its
-// standard input to the end.
+// A holder in another process: `sh` opens the lock file, `flock` takes the lock on it, and the
+// shell prints "locked" and becomes `cat`, which reads its standard input to the end. The lock
+// is the one process's, which leaves no other behind when it is killed.
 struct Holder {
     child: process::Child,
     stdin: ?fs::FileWriter,
@@ -121,8 +128,8 @@ fn start_holder(dir: String, io: std::Io) Holder!std::IoError {
     let input = try process::Pipe.open(io)
     let output = try process::Pipe.open(io)
     let cmd = process::Command.new(
-        "flock",
-        ["-o", lock_path(dir), "sh", "-c", "echo locked; cat >/dev/null"],
+        "sh",
+        ["-c", "exec 9>>\"$0\" && flock 9 && echo locked && exec cat >/dev/null", lock_path(dir)],
     )
     let child = try process::Child.open(
         cmd,

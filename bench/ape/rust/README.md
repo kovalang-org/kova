@@ -32,7 +32,7 @@ cargo clippy --offline --all-targets
 
 From this directory, or from anywhere with `--manifest-path bench/ape/rust/Cargo.toml`: there is no Cargo configuration file, and the tests need no environment variables. `cargo test` builds and links one test binary (the unit tests are `#[cfg(test)]` modules in the one crate; there are no `tests/` integration tests and no doc tests) and runs its tests on parallel threads; `--test-threads=1` gives the same result. The tests run `git`, which must be on `PATH`; every git they start, theirs and the program's, gets a fixed environment (`testutil::GIT_ENV`: no user or system configuration, a fixed identity), so the user's git configuration doesn't reach them.
 
-The original's end-to-end suite is the reference for behaviour and passes unmodified against this binary. From a checkout of the original at the commit above:
+The original's end-to-end suite is the reference for behaviour and passes unmodified against this binary. From [the original](../go/README.md) in `../go/`, or a checkout of it at the commit above:
 
 ```
 APE_BIN=<absolute path to target/debug/ape> go test -count=1 ./e2e/
@@ -45,7 +45,7 @@ Lines that are neither blank nor comments, program and tests counted apart; Go's
 | | program | tests |
 | --- | --- | --- |
 | Go original | 2,910 (25 files) | 3,700 (15 files) |
-| Rust port | 3,298 (25 files) | 5,094 (16 files) |
+| Rust port | 3,303 (25 files) | 5,094 (16 files) |
 
 Counted with `grep -hvE '^\s*(//|$)' FILES | wc -l`. Go: program = the `*.go` files outside `e2e/` that aren't `*_test.go`; tests = the `*_test.go` files outside `e2e/`. Rust: tests = `src/**/*_test.rs` and `src/testutil.rs`; program = the rest of `src/`, which includes what is compiled for tests only there: the test modules' declarations (`#[cfg(test)] mod …;`), the two functions only the tests call and `gitx`'s line for the tests' environment.
 
@@ -60,7 +60,7 @@ Behaviour, byte for byte, is the same for everything the program says itself: ou
 - Quoted values in messages (Go's `%q`) come from a `quote` function in `task` that follows `strconv.Quote`. For non-ASCII characters, what counts as printable is what `str::escape_debug` leaves alone instead of Go's `strconv.IsPrint`. Across all of Unicode they differ in two ways: characters assigned after Go's Unicode tables (15.0) print as themselves in Rust and are escaped by Go, and a few default-ignorable characters (variation selectors, Hangul fillers) are escaped by Rust and not by Go.
 - Task numbers are `u64` but, as in the original, stop at 2^63 − 1 (Go's `int`).
 - The Rust runtime ignores SIGPIPE, and restoring it needs `unsafe` or an unstable compiler flag. So writing to a closed pipe is an error rather than death by the signal: the board prints `ape: Broken pipe (os error 32)` and exits 1, and the other commands finish and exit 0, where Go dies of SIGPIPE. Other failed writes behave as in the original: the board reports them, and every other output ignores them.
-- The lock is a guard value released when dropped (`File::try_lock`), not a release function; `lock::acquire` returns `Ok(None)` on timeout where Go returns `ErrTimeout`, and `locate`'s `ErrNotFound` is a `NotFound` error type.
+- The lock is a guard value released when dropped (`File::try_lock`; dropping it unlocks, then closes the file, as the release function does), not a release function; `lock::acquire` returns `Ok(None)` on timeout where Go returns `ErrTimeout`, and `locate`'s `ErrNotFound` is a `NotFound` error type.
 - Errors are one boxed `std::error::Error` type (`crate::Error`), Go's `error`; the command's own failures are `commands::Error`, found by downcasting as Go finds them with `errors.As`.
 - `set`'s test hook, a package variable in Go (`setRead`), is a callback argument of `set_task`, which `set` calls with a no-op. `locate::find` reads `$APE_DIR` and hands it to `find_from`, which the tests call with the value (or none) instead of setting the variable.
 - `main` takes the working directory as Go's `os.Getwd` does: `$PWD` when it names the current directory, so a path through a symlink keeps its name.

@@ -1,6 +1,6 @@
 """The worktree-swarm report renders a receipt's memory columns, old receipts without sampled process memory
-included, and its retried worktree adds; the sampler keeps the peak of the parts' sum and of each part; a worktree
-add is retried a bounded number of times."""
+included, its retried worktree adds and its failed steps; the sampler keeps the peak of the parts' sum and of each
+part; a worktree add is retried a bounded number of times; a failed step names itself and stops a task."""
 
 from pathlib import Path
 import sys
@@ -12,7 +12,7 @@ from unittest import mock
 sys.path.append(str(Path(__file__).resolve().parent / 'build_compare'))
 import swarm  # noqa: E402
 from swarm import PROCESS, WORKTREE_TRIES, sample, task  # noqa: E402
-from swarm_report import MIB, S, headline, lifecycle  # noqa: E402
+from swarm_report import MIB, S, failures, headline, lifecycle  # noqa: E402
 
 
 def phase(op, peak, process, retries=None):
@@ -79,6 +79,34 @@ class SwarmReportTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'exited 7'):
                 task([op], {}, tmp / 'log')
             self.assertEqual((tmp / 'log').read_text().count("exit 7"), WORKTREE_TRIES)
+
+    def test_a_failed_step_is_named_and_a_stopped_task_ends(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            ok = dict(op='test', argv=['true'], cwd=tmp, edit=3, kind='core')
+            bad = dict(ok, argv=['false'], edit=4, kind='leaf')
+            with self.assertRaisesRegex(ValueError, 'exited 1') as caught:
+                task([ok, bad, ok], {}, tmp / 'log')
+            self.assertEqual(caught.exception.step, dict(op='test', edit=4, kind='leaf'))
+            self.assertEqual((tmp / 'log').read_text().count('$ '), 2)
+            stop = Event()
+            self.assertEqual(len(task([ok], {}, tmp / 'log', stop)), 1)
+            stop.set()
+            self.assertIsNone(task([ok], {}, tmp / 'log', stop))
+
+    def test_failed_steps_get_a_table_and_the_row_says_so(self):
+        data = receipt(dict(kova=40, rust=50))
+        step = dict(failed="['cargo', 'test'] exited 101 in /x; see /x/dev/task01.log", task=1,
+                    step=dict(op='test', edit=7, kind='core'), log='dev/task01.log')
+        data['cells'][1].update(dev=dict(failed='a command failed in 1 of 1 tasks', failures=[step]),
+                                failures=[dict(step, phase='dev')], logs='failed/r0-1k-k1-rust-0')
+        data['cells'][1]['release'] = data['cells'][1]['dev']
+        self.assertIn("| Rust | 1k | 1 | 1 | dev | 1 | test, edit 7 (core) | ['cargo', 'test'] exited 101 in /x; "
+                      'see /x/dev/task01.log | failed/r0-1k-k1-rust-0/dev/task01.log |', failures(data))
+        dev, release = lifecycle(data, '1k')
+        for table in dev, release, headline(data, '1k', 1):
+            self.assertIn('| Rust (a command failed in 1 of 1 rounds) |', table)
+        self.assertEqual(failures(receipt(dict(kova=40, rust=50))), '')
 
     def test_sampler_keeps_the_highest_sum_of_one_read_and_each_part(self):
         peaks, stop = dict.fromkeys(('total', *PROCESS), 0), Event()

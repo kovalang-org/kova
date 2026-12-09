@@ -109,7 +109,12 @@ class PrivateReferences(unittest.TestCase):
         self.write(port + 'framework/text.md', f'{note}\n{leak}\n')
         self.write('bench/ap' + 'e/kova/src/framework/framework.kova', f'{note}\n{leak}\n')
         self.write(port + 'README.md', note)
+        # The original is skipped whole, its process words included; its README is ours.
+        original = 'bench/ap' + 'e/go/'
+        self.write(original + 'internal/board/build.go', f'{note}\n{leak}\n// the ' + 'orchestr' + 'ator\n')
+        self.write(original + 'README.md', note)
         self.assertEqual(sorted(refs.scan(self.root)), [
+            (original + 'README.md', 1, 'task ID', note[4:]),
             (port + 'README.md', 1, 'task ID', note[4:]), (port + 'src/task.rs', 2, 'absolute path', leak[:6])])
 
     def test_vendored_notes_patches_and_marked_edits_are_ours(self):

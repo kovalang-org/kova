@@ -38,7 +38,7 @@ Most tests run real git in temporary directories (removed when a test passes): t
 
 `kova test` runs 102 tests. A test that takes the real `std::Io` always runs; the others can reuse a pass, which is keyed by the code each test reaches: on an unchanged rerun 30 of the 102 show `cached` and the 72 that run git, files or processes run again.
 
-The original's end-to-end suite is the reference for behaviour and passes unmodified against both builds. From a checkout of the original at the commit above:
+The original's end-to-end suite is the reference for behaviour and passes unmodified against both builds. From [the original](../go/README.md) in `../go/`, or a checkout of it at the commit above:
 
 ```
 APE_BIN=<absolute path to kova-out/release/ape> go test -count=1 ./e2e/
@@ -51,7 +51,7 @@ Lines that are neither blank nor comments, program and tests counted apart; Go's
 | | program | tests |
 | --- | --- | --- |
 | Go original | 2,910 (25 files) | 3,700 (15 files) |
-| Kova port | 3,674 (25 files) | 4,090 (16 files) |
+| Kova port | 3,674 (25 files) | 4,094 (16 files) |
 
 Counted with `grep -hvE '^\s*(//|$)' FILES | wc -l`. Go: program = the `*.go` files outside `e2e/` that aren't `*_test.go`; tests = the `*_test.go` files outside `e2e/`. Kova: tests = `src/**/*.test.kova`; program = the other `src/**/*.kova` files, less the 255 such lines of the five embedded Markdown files in `src/framework/framework.kova`, which the original and the Rust port keep in `.md` files outside their count.
 
@@ -83,7 +83,7 @@ Each Go unit test has a Kova test of the same name (`test "TestInitClaudeMD"`), 
 
 - Environment: a Kova test can't set variables in its own process, so git's isolation is the caller's (above), checked by each test that runs git. A commit date is set on the test's own git command; `TestFindEnv` passes `$APE_DIR`'s value to `find`. `TestIgnoresRepoEnv` sets `GIT_DIR` and its relatives in a simulated world and checks, with a fake `git` installed there, that none reaches the child and the rest do; the original runs real git with them set.
 - `TestParsePath`: only its first half, a bad file name; the second, a relative path made absolute after `t.Chdir`, has no equivalent (Kova has no `chdir`, and `parse` reads no directory).
-- `TestAcquire`: the second taker is another task of the same process (a task that holds a `fs::Lock` and opens it again panics rather than time out). The original sets the umask to 022 and wants mode 0o644; a test can't set its umask, so this one wants 0o644 less the umask it reads off a new file. `TestAcquireWaits` has its holder in another task too. `TestCrossProcess` runs `flock(1)` where the original runs its own test binary as the helper process; both take the same `flock(2)` lock.
+- `TestAcquire`: the second taker is another task of the same process (a task that holds a `fs::Lock` and opens it again panics rather than time out). The original sets the umask to 022 and wants mode 0o644; a test can't set its umask, so this one wants 0o644 less the umask it reads off a new file. `TestAcquireWaits` has its holder in another task too, and its waiter starts once `flock(1)` finds the lock held: the original takes the lock before it starts the waiter. `TestCrossProcess` runs `flock(1)` where the original runs its own test binary as the helper process; both take the same `flock(2)` lock. Its holder is a shell that takes the lock with `flock(1)` on a descriptor of its own and then becomes `cat`, so killing it leaves no process behind.
 - `TestWriteAtomic`, `TestWriteAtomicFails`, `TestLoad` and `TestLoadUnreadable` run in a simulated world, whose umask is the usual 022; the original sets the umask itself.
 - `TestCollect` sets a file's modification time with `touch(1)`: std has no call for it.
 - `TestRenderGolden` has no `-update` flag; a changed golden file is written by hand from the failure's output.

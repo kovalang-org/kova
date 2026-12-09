@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """The worktree-swarm lifecycle: K agent tasks at once, each a git worktree of one built repo, a first build, 20
-edits each followed by a rebuild (and, in the test loop, the test command), then one release build."""
+edits each followed by a rebuild (and, in the test loop, the test command), then one release build. The program is
+generated in one of its sizes, or is ape, a real program in its three versions (ape.py)."""
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -9,16 +10,19 @@ import os
 from pathlib import Path
 import random
 import shutil
+import signal
 import subprocess as sp
 import sys
 from threading import Barrier, Event
 import time
 
+import ape
 from graph import SIZES, Graph, source_lines
 import run
 from run import CGROUP, LIBC, AdmissionWatch, capture, dump
 
 LANES = ('kova', 'go', 'rust', 'go-trimpath', 'rust-shared')
+PROGRAMS = (*SIZES, ape.NAME)  # the generated program's sizes, and the real program
 WIDTHS = (1, 4, 8, 16, 32)
 LOOPS = ('build', 'test')
 BIN = run.BIN
@@ -67,16 +71,20 @@ def usage(root, tracked=frozenset()):
     return out
 
 
-def commands(lane):
+def commands(lane, binary=BIN):
+    """Each tool's default commands. `split` is the separate step that splits the test command (ape's cells): a
+    command that builds the tests without running any, before the test command; Kova's test command has none."""
     lang = language(lane)
     if lang == 'kova':
         return dict(build=['@kova@', 'build', '.'], release=['@kova@', 'build', '--release', '.'],
-                    test=['@kova@', 'test', '.'], exe=f'kova-out/dev/{BIN}', release_exe=f'kova-out/release/{BIN}')
+                    test=['@kova@', 'test', '.'], split=None,
+                    exe=f'kova-out/dev/{binary}', release_exe=f'kova-out/release/{binary}')
     if lang == 'go':
         return dict(build=['go', 'build'], release=['go', 'build'], test=['go', 'test', './...'],
-                    exe=BIN, release_exe=BIN)
+                    split=['go', 'test', '-run=^$', './...'], exe=binary, release_exe=binary)
     return dict(build=['cargo', 'build', '--offline'], release=['cargo', 'build', '--offline', '--release'],
-                test=['cargo', 'test', '--offline'], exe=f'target/debug/{BIN}', release_exe=f'target/release/{BIN}')
+                test=['cargo', 'test', '--offline'], split=['cargo', 'test', '--offline', '--no-run'],
+                exe=f'target/debug/{binary}', release_exe=f'target/release/{binary}')
 
 
 def account(argv, cwd, env, log, capture_stdout=False):
@@ -87,7 +95,8 @@ def account(argv, cwd, env, log, capture_stdout=False):
         p = sp.Popen(argv, cwd=cwd, env=env, stdout=sp.PIPE if capture_stdout else out, stderr=out, stdin=sp.DEVNULL)
         stdout = p.stdout.read() if capture_stdout else b''
         _, status, usage = os.wait4(p.pid, 0)
-    wall = time.monotonic_ns() - start
+        wall = time.monotonic_ns() - start
+        out.write(stdout)
     code = os.waitstatus_to_exitcode(status)
     record = dict(wall_ns=wall, user_us=round(usage.ru_utime * 1e6), sys_us=round(usage.ru_stime * 1e6),
                   max_rss_kib=usage.ru_maxrss)
@@ -120,29 +129,58 @@ def add_worktree(op, env, log, tries=WORKTREE_TRIES):
         time.sleep(random.uniform(.5, 1) * WORKTREE_BACKOFF * 2 ** retry)
 
 
-def task(spec, env, log):
-    """One agent's task: a list of operations run in order. Returns one record per timed operation."""
+def task(spec, env, log, stop=None):
+    """One agent's task: a list of operations run in order. Returns one record per timed operation, or None if
+    `stop` was set (another task of the cell failed) before the task ended. A failed operation raises its ValueError
+    with `step` naming it."""
     records = []
     for op in spec:
-        if 'copy' in op:
-            for src, dst in op['copy']:
-                Path(dst).write_bytes(Path(src).read_bytes())
-            continue
-        if op['op'] == 'worktree':
-            rec = add_worktree(op, env, log)
-        else:
-            stdout, rec = account(op['argv'], op['cwd'], env, log)
-        rec.setdefault('retries', 0)
-        rec.update(op=op['op'], edit=op.get('edit'), kind=op.get('kind'))
-        records.append(rec)
-        if 'exe' in op:
-            exe = Path(op['cwd']) / op['exe']
-            stdout, check = account([exe], op['cwd'], env, log, capture_stdout=True)
-            if stdout != f'{op["checksum"]}\n'.encode():
-                raise ValueError(f'{exe}: expected {op["checksum"]}, got {stdout!r}; see {log}')
-            check.update(op='check', edit=op.get('edit'), kind=op.get('kind'), retries=0)
-            records.append(check)
+        if stop is not None and stop.is_set():
+            return None
+        try:
+            records += operation(op, env, log)
+        except ValueError as error:
+            error.step = dict(op=op['op'], edit=op.get('edit'), kind=op.get('kind'))
+            raise
     return records
+
+
+def operation(op, env, log):
+    """One operation of a task: its records, none for an edit (a copy, off the clock)."""
+    records = []
+    if 'copy' in op:
+        for src, dst in op['copy']:
+            Path(dst).write_bytes(Path(src).read_bytes())
+        return records
+    exe = Path(op['cwd']) / op['exe'] if 'exe' in op else None
+    before = stamp(exe) if op.get('fresh') else None
+    if op['op'] == 'worktree':
+        stdout, rec = b'', add_worktree(op, env, log)
+    else:
+        stdout, rec = account(op['argv'], op['cwd'], env, log, capture_stdout='count' in op)
+    rec.setdefault('retries', 0)
+    rec.update(op=op['op'], edit=op.get('edit'), kind=op.get('kind'))
+    if 'count' in op:
+        rec['tests_run'], rec['tests'] = ape.tests_run(op['count']['lang'], stdout.decode(), op['count']['packages'])
+    records.append(rec)
+    if exe:
+        if op.get('fresh') and stamp(exe) == before:
+            raise ValueError(f'{exe}: the build left the executable as it was; see {log}')
+        stdout, check = account([exe, *op.get('args', ())], op['cwd'], env, log, capture_stdout=True)
+        if stdout != op['stdout'].encode():
+            raise ValueError(f'{exe}: expected {op["stdout"]!r}, got {stdout!r}; see {log}')
+        check.update(op='check', edit=op.get('edit'), kind=op.get('kind'), retries=0)
+        records.append(check)
+    return records
+
+
+def stamp(path):
+    """What changes when a build writes the file: None if there is none."""
+    try:
+        st = path.stat()
+    except FileNotFoundError:
+        return None
+    return st.st_ino, st.st_mtime_ns, st.st_size
 
 
 def sample(stat, stop, peaks):
@@ -186,10 +224,17 @@ def worker(plan_path):
         start = time.monotonic_ns()
 
     barrier = Barrier(len(tasks), action=start_batch)
+    halt = Event()  # a task failed: the others stop at their next operation
 
     def go(i, spec):
         barrier.wait()
-        records = task(spec, config['env'], plan_path.parent / f'task{i:02}.log')
+        log = plan_path.parent / f'task{i:02}.log'
+        try:
+            records = task(spec, config['env'], log, halt)
+        except ValueError as error:
+            halt.set()
+            return dict(failed=str(error), task=i, step=getattr(error, 'step', None),
+                        log=f'{plan_path.parent.name}/{log.name}')
         return dict(end_ns=time.monotonic_ns() - start, ops=records)
 
     peaks, stop = dict.fromkeys(('total', *PROCESS), 0), Event()
@@ -207,12 +252,30 @@ def worker(plan_path):
         print(json.dumps(dict(failed=f'out of memory: {events["oom_kill"]} processes killed', cgroup=group)))
         return
     results = [f.result() for f in futures]
+    failures = [r for r in results if 'failed' in r]
     try:
         os.waitpid(-1, os.WNOHANG)
     except ChildProcessError:
         pass
     else:
-        raise ValueError('a command left an unwaited descendant; process-tree CPU is incomplete')
+        failures += [dict(failed='a command left an unwaited descendant; process-tree CPU is incomplete', task=None,
+                          step=dict(op='descendants', edit=None, kind=None), log=None)]
+    if failures:
+        # Not a result: the cell is reported failed, with each failed step and its task's log. What a command left
+        # running is stopped, so it doesn't run into the next cell.
+        for pid in map(int, (cgroup / 'cgroup.procs').read_text().split()):
+            if pid != os.getpid():
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+        while True:
+            try:
+                os.waitpid(-1, 0)
+            except ChildProcessError:
+                break
+        print(json.dumps(dict(failed=f'failed steps: {len(failures)}', failures=failures, cgroup=group)))
+        return
     peak = int((cgroup / 'memory.peak').read_text())
     print(json.dumps(dict(cpus=cpus, cgroup=group, tasks=results, peak_bytes=peak,
                           process_peak_bytes=peaks.pop('total'), process_part_peak_bytes=peaks,
@@ -243,26 +306,103 @@ def write_tree(root, files):
 
 
 class States:
-    """Each task's 20 programs and their checksums, shared by every lane of a cell."""
+    """Each task's 20 programs and what their binary prints, shared by every lane of a cell. The generated program
+    prints its checksum, which every edit changes; ape's check runs `ape version`, and its unit tests check the
+    edits."""
 
     def __init__(self, tests):
         self.cache = {}
         self.tests = tests
+        self.ape = ape.Program()
 
     def get(self, size, seed, t):
+        """(program, what its first build prints, [(kind, program, what it prints)] per edit)."""
         key = size, seed, t
+        if size == ape.NAME:
+            if key not in self.cache:
+                self.cache[key] = [(kind, p, ape.VERSION_OUTPUT) for kind, p in self.ape.edits(seed * 64 + t)]
+            return self.ape, ape.VERSION_OUTPUT, self.cache[key]
         graph = Graph.seeded(size, seed, self.tests)
         if key not in self.cache:
             edits = graph.task_edits(seed * 64 + t)
-            self.cache[key] = (graph.checksum(), [(kind, g, g.checksum()) for kind, g in edits])
+            self.cache[key] = (f'{graph.checksum()}\n', [(kind, g, f'{g.checksum()}\n') for kind, g in edits])
         return graph, *self.cache[key]
+
+
+def lane_commands(lane, size, kova):
+    return {name: [kova if a == '@kova@' else a for a in argv] if isinstance(argv, list) else argv
+            for name, argv in commands(lane, ape.NAME if size == ape.NAME else BIN).items()}
+
+
+def tuned(lane, env, root):
+    """The one setting a tuned lane changes."""
+    if lane == 'go-trimpath':
+        return dict(env, GOFLAGS='-trimpath')
+    if lane == 'rust-shared':
+        return dict(env, CARGO_BUILD_BUILD_DIR=str(root / 'rust-build'))
+    return env
+
+
+def oracle(out, lanes, env, kova):
+    """Off the clock, before any cell: the original's end-to-end suite against each lane's build of ape as written,
+    development and release. A lane whose binary fails it is not timed."""
+    root = out / 'oracle'
+    suite = root / 'suite'
+    write_tree(suite, ape.tracked('go'))
+    env = dict(env, GOCACHE=str(root / 'go-cache'), XDG_CACHE_HOME=str(root / 'xdg-cache'))
+    results = {}
+    for lane in lanes:
+        cmd = lane_commands(lane, ape.NAME, kova)
+        repo = root / lane
+        write_tree(repo, ape.Program().sources(language(lane)))
+        lane_env = tuned(lane, env, repo)
+        results[lane] = {}
+        for tier, build, exe in ('dev', cmd['build'], cmd['exe']), ('release', cmd['release'], cmd['release_exe']):
+            with (root / f'{lane}-{tier}.log').open('w') as log:
+                ok = (sp.run(build, cwd=repo, env=lane_env, stdout=log, stderr=log).returncode == 0
+                      and sp.run(['go', 'test', '-count=1', './e2e/'], cwd=suite, stdout=log, stderr=log,
+                                 env=dict(lane_env, APE_BIN=str(repo / exe))).returncode == 0)
+            results[lane][tier] = 'pass' if ok else 'fail'
+            print(f'end-to-end suite, {lane} {tier}: {results[lane][tier]}', file=sys.stderr, flush=True)
+    return results
+
+
+def split(root, cmd, env, wt, program, seed, lang, packages):
+    """Off the clock, after the release builds, in the first task's worktree: three more edits, one of each kind,
+    each followed by the build, the command that builds the tests without running any (none for Kova), then the
+    test command. What the test command costs after the first is mostly running the tests."""
+    log, out, before = root / 'split.log', [], program
+    for kind, p in program.edits(f'{seed}-split', ('leaf', 'core', 'signature')):
+        old = before.sources(lang)
+        write_tree(wt, {name: text for name, text in p.sources(lang).items() if old[name] != text})
+        rec = dict(kind=kind, build=account(cmd['build'], wt, env, log)[1])
+        if cmd['split']:
+            rec['tests_build'] = account(cmd['split'], wt, env, log)[1]
+        stdout, rec['test'] = account(cmd['test'], wt, env, log, capture_stdout=True)
+        rec['test']['tests_run'], rec['test']['tests'] = ape.tests_run(lang, stdout.decode(), packages)
+        out.append(rec)
+        before = p
+    return out
+
+
+def failure(op, error, log):
+    """A step outside the tasks that failed (the main checkout's build or tests, the split step), in the form the
+    worker reports a failed task in; `log` is relative to the cell's directory."""
+    return dict(failed=f'{op} failed', failures=[dict(failed=str(error), task=None, step=dict(op=op, edit=None,
+                                                                                            kind=None), log=log)])
+
+
+def phase_failures(phase, record):
+    """The failed steps of one phase (none for a phase killed for running out of memory: that is a result)."""
+    return [dict(f, phase=phase) for f in record.get('failures', ())]
 
 
 def cell(root, lane, size, k, seed, loop, env, args, cpus, states):
     """One lane × size × K: build the repo's main checkout off the clock, then K tasks at once, then K releases."""
-    cmd = {name: [args.kova if a == '@kova@' else a for a in argv] if isinstance(argv, list) else argv
-           for name, argv in commands(lane).items()}
+    cmd = lane_commands(lane, size, args.kova)
     lang = language(lane)
+    real = size == ape.NAME
+    check_args = ['version'] if real else []
     # A lane with a warmed cache starts from its own copy, so what the cache grows by is this cell's. Temporary
     # files go to the cell's scratch too: on the worktrees' filesystem, charged to the group like every other file.
     if MACHINE[lane] in WARMED:
@@ -275,13 +415,11 @@ def cell(root, lane, size, k, seed, loop, env, args, cpus, states):
         return usage(machine)['tool'] if machine else None  # the lane keeps none
 
     disk = dict(machine=dict(start=machine_usage()))
-    if lane == 'go-trimpath':
-        env['GOFLAGS'] = '-trimpath'
-    if lane == 'rust-shared':
-        env['CARGO_BUILD_BUILD_DIR'] = str(root / 'rust-build')
+    env = tuned(lane, env, root)
     repo = root / 'repo'
-    graph, checksum, _ = states.get(size, seed, 0)
-    sources = graph.sources(lang)
+    program, _, _ = states.get(size, seed, 0)
+    sources = program.sources(lang)
+    count = dict(count=dict(lang=lang, packages=ape.go_tests(sources) if lang == 'go' else None)) if real else {}
     tracked = frozenset(sources)
     write_tree(repo, sources)
     log = root / 'setup.log'
@@ -289,9 +427,14 @@ def cell(root, lane, size, k, seed, loop, env, args, cpus, states):
     sp.run([*GIT, 'add', '-A'], cwd=repo, check=True)
     sp.run([*GIT, 'commit', '-q', '-m', 'program'], cwd=repo, check=True, env=dict(env, GIT_AUTHOR_DATE='2026-01-01T00:00:00Z', GIT_COMMITTER_DATE='2026-01-01T00:00:00Z'))
     setup = {}
-    _, setup['build'] = account(cmd['build'], repo, env, log)
-    if loop == 'test':
-        _, setup['test'] = account(cmd['test'], repo, env, log)
+    try:
+        _, setup['build'] = account(cmd['build'], repo, env, log)
+        if loop == 'test':
+            _, setup['test'] = account(cmd['test'], repo, env, log)
+    except ValueError as error:
+        failed = failure('setup', error, log.name)
+        return dict(lane=lane, size=size, k=k, seed=seed, loop=loop, setup=setup, dev=failed, release=failed,
+                    failures=phase_failures('setup', failed))
     disk.update(repo=usage(repo, tracked))
     disk['machine']['setup'] = machine_usage()
     expected = {}
@@ -301,11 +444,11 @@ def cell(root, lane, size, k, seed, loop, env, args, cpus, states):
         wt = root / f'wt{t:02}'
         ops = [dict(op='worktree', argv=[*GIT, 'worktree', 'add', '-q', '-B', f'task{t:02}', str(wt)], cwd=str(repo))]
 
-        def rebuild(edit, kind, checksum):
-            ops.append(dict(op='build', argv=cmd['build'], cwd=str(wt), exe=cmd['exe'], checksum=checksum,
-                            edit=edit, kind=kind))
+        def rebuild(edit, kind, stdout):
+            ops.append(dict(op='build', argv=cmd['build'], cwd=str(wt), exe=cmd['exe'], args=check_args,
+                            stdout=stdout, fresh=True, edit=edit, kind=kind))
             if loop == 'test':
-                ops.append(dict(op='test', argv=cmd['test'], cwd=str(wt), edit=edit, kind=kind))
+                ops.append(dict(op='test', argv=cmd['test'], cwd=str(wt), edit=edit, kind=kind, **count))
 
         rebuild(0, 'first', first)
         before = sources
@@ -318,28 +461,45 @@ def cell(root, lane, size, k, seed, loop, env, args, cpus, states):
             ops.append(dict(op='edit', copy=[[str(stage / name), str(wt / name)] for name in changed]))
             rebuild(n, kind, c)
             before = after
-        expected[wt] = before, edits[-1][2]
+        expected[wt] = before, edits[-1][2], edits[-1][1]
         tasks.append(ops)
     (root / 'dev').mkdir()
     os.sync()  # the main checkout's build is written back before the clock starts, not during a lane's loop
     dev = scope(root / 'dev', tasks, env, args.smoke, cpus)
     if 'failed' in dev:
-        return dict(lane=lane, size=size, k=k, seed=seed, loop=loop, setup=setup, dev=dev, release=dev)
+        return dict(lane=lane, size=size, k=k, seed=seed, loop=loop, setup=setup, dev=dev, release=dev,
+                    failures=phase_failures('dev', dev))
     disk['machine']['dev'] = machine_usage()
     disk['worktrees'] = [dict(dev=usage(wt, tracked)) for wt in expected]
-    for wt, (files, _) in expected.items():
+    for wt, (files, _, _) in expected.items():
         for name, text in files.items():
             if (wt / name).read_text() != text:
                 raise ValueError(f'build rewrote source: {wt / name}')
     (root / 'release').mkdir()
     os.sync()
     release = scope(root / 'release', [[dict(op='release', argv=cmd['release'], cwd=str(wt), exe=cmd['release_exe'],
-                                              checksum=c)] for wt, (_, c) in expected.items()], env, args.smoke, cpus)
+                                              args=check_args, stdout=c)] for wt, (_, c, _) in expected.items()],
+                    env, args.smoke, cpus)
+    result = dict(lane=lane, size=size, k=k, seed=seed, loop=loop, setup=setup, dev=dev, release=release, disk=disk,
+                  failures=phase_failures('release', release))
     if 'failed' not in release:
         disk['machine']['release'] = machine_usage()
         for record, wt in zip(disk['worktrees'], expected):
             record['release'] = usage(wt, tracked)
-    return dict(lane=lane, size=size, k=k, seed=seed, loop=loop, setup=setup, dev=dev, release=release, disk=disk)
+        if real and loop == 'test':
+            wt, (_, _, last) = next(iter(expected.items()))
+            try:
+                result['split'] = split(root, cmd, env, wt, last, seed, lang, count['count']['packages'])
+            except ValueError as error:
+                result['failures'] += phase_failures('split', failure('split', error, 'split.log'))
+    return result
+
+
+def keep_logs(root, dest):
+    """Copy a cell's logs and plans (not its worktrees) to dest."""
+    for path in [*root.glob('*.log'), *root.glob('dev/*'), *root.glob('release/*')]:
+        (dest / path.relative_to(root)).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(path, dest / path.relative_to(root))
 
 
 def run_matrix(args):
@@ -354,12 +514,13 @@ def run_matrix(args):
     if not args.smoke and filesystem == 'tmpfs':
         # Files there stay in memory: a large cell's worktrees would fill its memory limit.
         raise ValueError('output must be on a disk-backed filesystem, not tmpfs')
-    env = dict(os.environ, GOCACHE=str(args.out / 'go-cache'), XDG_CACHE_HOME=str(args.out / 'xdg-cache'))
+    env = dict(os.environ, **ape.GIT_ENV, GOCACHE=str(args.out / 'go-cache'), XDG_CACHE_HOME=str(args.out / 'xdg-cache'))
     os.environ.setdefault('XDG_RUNTIME_DIR', f'/run/user/{os.getuid()}')
     os.environ.setdefault('DBUS_SESSION_BUS_ADDRESS', 'unix:path=' + os.environ['XDG_RUNTIME_DIR'] + '/bus')
+    generated = [size for size in args.sizes if size != ape.NAME]
     counts = {size: {lang: source_lines(Graph.seeded(size, 1611, args.tests_per_unit).sources(lang))
-                     for lang in ('kova', 'go', 'rust')} for size in args.sizes}
-    tests = {size: Graph.seeded(size, 1611, args.tests_per_unit).test_count for size in args.sizes}
+                     for lang in ('kova', 'go', 'rust')} for size in generated}
+    tests = {size: Graph.seeded(size, 1611, args.tests_per_unit).test_count for size in generated}
     machine = dict(cpus=cpus, cpu=next(line.partition(':')[2].strip() for line in
                                        Path('/proc/cpuinfo').read_text().splitlines() if line.startswith('model name')),
                    kernel=os.uname().release, mem_total=Path('/proc/meminfo').read_text().splitlines()[0],
@@ -372,6 +533,11 @@ def run_matrix(args):
     receipt = dict(smoke=args.smoke, lines=counts, tests_per_unit=args.tests_per_unit, tests=tests, machine=machine,
                    tools=tools, loop=args.loop,
                    lanes=args.lanes, sizes=args.sizes, widths=args.widths, cells=[], discarded=[])
+    if ape.NAME in args.sizes:
+        receipt[ape.NAME] = dict(lines={lang: ape.size(lang, ape.Program().sources(lang)) for lang in ape.LANGS},
+                              tests={lang: ape.test_count(lang, ape.Program().sources(lang)) for lang in ape.LANGS},
+                              oracle=oracle(args.out, args.lanes, env, args.kova))
+        dump(args.out / 'receipt.json', receipt)
     run.warm(args.out, env, args.kova)
     states = States(args.tests_per_unit)
     watch = AdmissionWatch(args.gate)
@@ -388,12 +554,14 @@ def run_matrix(args):
                 for lane in order:
                     if size == 'hello' and lane != 'kova':
                         continue
+                    if size == ape.NAME and 'fail' in receipt[ape.NAME]['oracle'][lane].values():
+                        continue  # red: its binary fails the original's end-to-end suite
                     if lane == 'rust-shared' and k > 1 and not args.shared_k:
                         # Concurrent worktrees sharing one build directory get each other's binaries (REPORT.md).
                         continue
                     for retry in range(16):
                         # Every lane of a cell gets one program and the same edits; a retry gets a fresh program.
-                        seed = ((rep * 8 + list(SIZES).index(size)) * 8 + args.widths.index(k)) * 16 + retry + 1
+                        seed = ((rep * 8 + PROGRAMS.index(size)) * 8 + args.widths.index(k)) * 16 + retry + 1
                         root = args.out / f'r{rep}-{size}-k{k}-{lane}-{retry}'
                         root.mkdir()
                         print(f'round {rep + 1}: {args.loop} {size} K={k} {lane}', file=sys.stderr, flush=True)
@@ -403,6 +571,13 @@ def run_matrix(args):
                             result.update(round=rep, load_before=before['load'], holders_before=before['holders'],
                                           load_after=os.getloadavg(), holders_after=watch.holders(),
                                           holding_events=watch.events())
+                        if result['failures']:
+                            # A failed cell is kept with its logs, never retried for failing (a holder discards it
+                            # as it would any cell).
+                            result['logs'] = f'failed/{root.name}'
+                            keep_logs(root, args.out / result['logs'])
+                            print(f'failed: {result["failures"][0]["failed"]}; logs in {args.out / result["logs"]}',
+                                  file=sys.stderr, flush=True)
                         shutil.rmtree(root)
                         if args.smoke or not (result['holders_before'] or result['holders_after']
                                               or result['holding_events']):
@@ -414,6 +589,12 @@ def run_matrix(args):
                     else:
                         raise ValueError('16 discarded attempts in a row')
                     dump(args.out / 'receipt.json', receipt)
+    red = [f'{lane} fails the end-to-end suite' for lane, tiers in receipt.get(ape.NAME, {}).get('oracle', {}).items()
+           if 'fail' in tiers.values()]
+    failed = [f'{c["lane"]} {c["size"]} K={c["k"]} round {c["round"] + 1}: {c["failures"][0]["failed"]} (logs: '
+              f'{args.out / c["logs"]})' for c in receipt['cells'] if c['failures']]
+    if red or failed:
+        raise SystemExit('\n'.join(['the receipt is complete, but:', *red, *failed]))
 
 
 def main():
@@ -427,7 +608,8 @@ def main():
     parser.add_argument('--smoke', action='store_true', help='one round, checksums only; use the gate test class')
     parser.add_argument('--loop', choices=LOOPS, default='build')
     parser.add_argument('--lanes', nargs='+', choices=LANES, default=list(LANES))
-    parser.add_argument('--sizes', nargs='+', choices=list(SIZES), default=['hello', '1k', '10k', '50k'])
+    parser.add_argument('--sizes', nargs='+', choices=PROGRAMS, default=['hello', '1k', '10k', '50k'],
+                        help='sizes of the generated program, or ape, the real program')
     parser.add_argument('--widths', nargs='+', type=int, default=list(WIDTHS))
     parser.add_argument('--rounds', type=int, default=3)
     parser.add_argument('--tests-per-unit', type=int, default=1, metavar='N',

@@ -13,9 +13,16 @@ mod lock_test;
 /// POLL is how often acquire retries a held lock.
 const POLL: Duration = Duration::from_millis(2);
 
-/// Lock holds the ape lock; dropping it releases it (closing the file drops the flock).
+/// Lock holds the ape lock; dropping it releases it as the original's release function does: unlock, then close
+/// the file. Closing alone leaves the flock held while a child process forked meanwhile still has the descriptor.
 pub struct Lock {
-    _file: File,
+    file: File,
+}
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
 }
 
 /// acquire takes an exclusive flock on <ape_dir>/.git/ape.lock, waiting up to timeout. It returns None if the lock
@@ -31,7 +38,7 @@ pub fn acquire(ape_dir: &Path, timeout: Duration) -> io::Result<Option<Lock>> {
     let deadline = Instant::now() + timeout;
     loop {
         match file.try_lock() {
-            Ok(()) => return Ok(Some(Lock { _file: file })),
+            Ok(()) => return Ok(Some(Lock { file })),
             Err(TryLockError::WouldBlock) => {}
             Err(TryLockError::Error(err)) if err.kind() == ErrorKind::Interrupted => continue,
             Err(TryLockError::Error(err)) => return Err(err),

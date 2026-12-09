@@ -50,6 +50,6 @@ Not part of `kova` or of the programs it builds:
 
 - `bench/lox/`: Lox interpreters in the design of [Crafting Interpreters](https://craftinginterpreters.com): MIT, [bench/lox/LICENSE](bench/lox/LICENSE).
 - `bench/mandelbrot/`, `bench/nbody/`, `bench/spectralnorm/`, `bench/trees/`: ports of [Computer Language Benchmarks Game](https://benchmarksgame-team.pages.debian.net/benchmarksgame/) programs: BSD-3-Clause, the `LICENSE` in each directory.
-- `bench/ape/`: ports of [ape](https://github.com/AaronCQL/ape), a task-board tool, with its embedded text (`framework/`) and test data copied unchanged: MIT, the `LICENSE` in each port's directory.
+- `bench/ape/`: [ape](https://github.com/AaronCQL/ape), a task-board tool: the original's Go source (`go/`) and ports of it, with its embedded text (`framework/`) and test data copied unchanged: MIT, the `LICENSE` in each directory.
 - `bench/raytrace/`: the final scene of [Ray Tracing in One Weekend](https://raytracing.github.io): CC0-1.0.
 - Test vectors from [Project Wycheproof](https://github.com/C2SP/wycheproof) (Apache-2.0) and public root certificates (such as ISRG Root X2) appear in tests. The TLS conformance suites the tools fetch (BoringSSL's, x509-limbo, Wycheproof) are downloaded when run, not kept here.
