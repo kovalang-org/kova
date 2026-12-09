@@ -145,6 +145,8 @@ ROUTES = (
           fast=frozenset({'heap-names', 'runtime-conformance'})),
     Route('host isolation', r'(?:src/.*\.zig|tools/host_lint\.py)$', fast=frozenset({'host-lint'})),
     Route('tools', r'(?:tools|tests/probes)/.*\.py$', python=GATE_PYTHON),
+    # Which jobs a run of one lane starts: tools/gate/test_workflow.py checks it against the lanes' machines.
+    Route('CI workflow', r'\.github/workflows/tests\.yml$', python=('tools/gate',)),
     # The host queue's own test (about 15 s, mostly waiting): fast's tools/gate suite leaves it to this route.
     Route('host queue', r'tools/(?:heavy\.sh|gate/(?:check|test)_heavy\.py)$', fast=frozenset({'heavy-queue'})),
     Route('probe tools and fixtures', r'tests/probes/', python=('tests/probes',)),
@@ -1175,10 +1177,10 @@ def integrated(args):
     if not (args.dry_run or main_checkout()):
         raise ValueError(REFUSED)
     # A machine runs what it can (batch.not_here): x86-64 Linux every lane but the target lanes it has no route to;
-    # a target's own machine its lane alone, as the whole tier's.
+    # a target's own machine its lane alone, as the whole tier's. A lane it leaves to another machine fails here, so
+    # that the exit code alone never reads as a pass; CI starts a lane only on its machine (tests.yml).
     if only and (why := batch.not_here(only)):
-        print(f'test.py: {only}: {why}: nothing to run')
-        return 0
+        raise ValueError(f'{only}: {why}: nothing to run')
     if not (only or X86_LINUX):
         if not IN_PLACE_LANE:
             raise ValueError(f'{tier} runs on x86-64 Linux or on a target lane\'s own machine, not on {host_target()}')

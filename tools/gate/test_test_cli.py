@@ -138,6 +138,8 @@ class Routing(unittest.TestCase):
         self.assertEqual(t.python_suites(Diff(('src/opt/a.zig', 'README.md'))), {})
         self.assertEqual(t.python_suites(Diff(('tests/probes/static-io/probe.sh',))),
                          {'tests/probes': ['probe tools and fixtures (tests/probes/static-io/probe.sh)']})
+        self.assertEqual(t.python_suites(Diff(('.github/workflows/tests.yml',))),
+                         {'tools/gate': ['CI workflow (.github/workflows/tests.yml)']})
         self.assertEqual(t.python_suites(Diff(('tools/soundness/fuzz.py',))),
                          {'tools/soundness': ['soundness tools (tools/soundness/fuzz.py)'],
                           **{f: ['tools (tools/soundness/fuzz.py)'] for f in t.GATE_PYTHON}})
@@ -1549,9 +1551,9 @@ class IntegratedRun(unittest.TestCase):
             self.assertEqual(t.main(['full']), 0)
             self.assertEqual(engine.call_args.args[1]['only'], 'linux-arm64')
             self.assertTrue((self.root / 'full/tip-linux-arm64/result').is_file())
-            self.assertEqual(t.main(['main', '--only', 'cases']), 0)
-            self.assertIn('test.py: cases: not run here: it needs x86-64 Linux, not linux-arm64: nothing to run',
-                          self.out.getvalue())
+            with self.assertRaisesRegex(ValueError, '^cases: not run here: it needs x86-64 Linux, not linux-arm64: '
+                                                    'nothing to run$'):
+                t.main(['main', '--only', 'cases'])
             self.assertEqual(engine.call_count, 1)
         # Another machine but x86-64 Linux, with no lane of its own: nothing to run.
         with (patch.multiple(t, X86_LINUX=False, IN_PLACE_LANE=None, host_target=lambda: 'linux-arm64'),
@@ -1563,8 +1565,9 @@ class IntegratedRun(unittest.TestCase):
         with (patch.multiple(tc, IN_PLACE_LANE=None), patch.dict('os.environ', KOVA_REMOTE_HOST=''),
               patch.object(t.batch, 'execute', side_effect=self.run_engine) as engine):
             for lane in ('macos-arm64', 'linux-arm64-16k'):
-                self.assertEqual(t.main(['full', '--only', lane]), 0)
-                self.assertIn(f'test.py: {lane}: not run here: no route to the Mac', self.out.getvalue())
+                for dry_run in ([], ['--dry-run']):
+                    with self.assertRaisesRegex(ValueError, f'^{lane}: not run here: no route to the Mac'):
+                        t.main(['full', '--only', lane, *dry_run])
                 self.assertFalse((self.root / f'full/tip-{lane}').exists())  # nothing run: no receipt, no result
             self.assertEqual(t.main(['main']), 0)
             self.assertIsNone(engine.call_args.args[1]['only'])

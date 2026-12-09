@@ -1,14 +1,42 @@
-"""The workflow's side of a hosted run: a branch checked as main, and the job summary."""
+"""The workflow's side of a hosted run: the jobs a run starts, a branch checked as main, and the job summary."""
 
 import json
 from pathlib import Path
+import re
 import subprocess
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
+import batch
 import workflow
 from workflow import keep, red_lanes, summary
+
+# Each runner tests.yml names, as the machine batch.not_here asks about: its target and page size.
+RUNNERS = {'ubuntu-24.04': ('linux-x86_64', 4096), 'ubuntu-24.04-arm': ('linux-arm64', 4096),
+           'macos-26': ('macos-arm64', 16384)}
+JOB_NAMES = {'ubuntu-24.04': 'x86-64 Linux', 'ubuntu-24.04-arm': 'arm64 Linux', 'macos-26': 'arm64 macOS'}
+
+
+def matrix_rule():
+    """tests.yml's matrix rule as (test of `only`, runners) terms, the first that holds wins, and its job-name lookup.
+    A term of another shape fails: the rule stays in one this test reads."""
+    text = (workflow.ROOT / '.github/workflows/tests.yml').read_text()
+    names = re.search(r"^ +\$\{\{ fromJSON\('(\{.*\})'\)\[matrix\.runner\] \}\}$", text, re.M)
+    rule = re.search(r'^ +runner: >-\n +\$\{\{ fromJSON\((.*?)\) \}\}$', text, re.M | re.S)
+    assert names and rule, 'tests.yml: no job-name lookup or matrix rule'
+    runners = r"'(\[[^']*\])'"
+    shapes = {rf"startsWith\(inputs\.only, '([^']+)'\) && {runners}": lambda m: lambda only: only.startswith(m[1]),
+              rf"inputs\.only == '([^']+)' && {runners}": lambda m: lambda only: only == m[1],
+              rf'inputs\.only && {runners}': lambda m: bool,
+              runners: lambda m: lambda only: True}
+    terms = []
+    for term in (' '.join(t.split()) for t in rule[1].split('||')):
+        found = [(m, make) for shape, make in shapes.items() if (m := re.fullmatch(shape, term))]
+        assert found, f'tests.yml: a matrix term of a shape this test does not read: {term}'
+        m, make = found[0]
+        terms.append((make(m), json.loads(m[m.re.groups])))  # the runners: the last group
+    return terms, json.loads(names[1])
 
 
 class AsMain(unittest.TestCase):
@@ -59,6 +87,42 @@ class Setup(unittest.TestCase):
               self.assertRaisesRegex(SystemExit, 'no job of this workflow runs linux-arm64-16k')):
             workflow.setup('/missing')
         run.assert_not_called()
+
+
+class Matrix(unittest.TestCase):
+    """tests.yml starts a run of one lane on every machine that runs it (batch.not_here), and only there: a lane on a
+    job whose machine leaves it to another fails there, but one machine left out would pass with its share unrun."""
+
+    def started(self, only):
+        return next(runners for holds, runners in matrix_rule()[0] if holds(only))
+
+    def machines(self, lane):
+        tc, runs = batch.target_cases(), set()
+        for runner, (target, pages) in RUNNERS.items():
+            with (patch.multiple(tc, host_target=lambda target=target: target,
+                                 IN_PLACE_LANE=tc.in_place_lane(target, pages)),
+                  patch.dict('os.environ', KOVA_REMOTE_HOST='')):
+                if batch.not_here(lane) is None:
+                    runs.add(runner)
+        return runs
+
+    def test_a_whole_run_starts_every_job_under_its_name(self):
+        terms, names = matrix_rule()
+        self.assertEqual(names, JOB_NAMES)  # release.yml's gate and the run's page show these
+        self.assertEqual(self.started(''), list(RUNNERS))  # no `only`, by dispatch or release.yml's call
+        self.assertLessEqual({runner for _, runners in terms for runner in runners}, set(names))
+
+    def test_a_lane_starts_the_jobs_whose_machines_run_it(self):
+        for lane in dict.fromkeys(batch.available_lanes('main') + batch.available_lanes('full')):
+            with self.subTest(lane):
+                started, machines = self.started(lane), self.machines(lane)
+                self.assertEqual(len(started), len(set(started)))
+                if machines:
+                    self.assertEqual(set(started), machines)
+                else:  # setup refuses it on the job it starts
+                    self.assertIn(lane, workflow.NO_JOB)
+                    self.assertTrue(started)
+        self.assertTrue(self.started('no-such-lane'))  # where test.py refuses it
 
 
 class Summary(unittest.TestCase):

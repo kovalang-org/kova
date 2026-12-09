@@ -7,8 +7,8 @@ around tools/test.py, which plans, runs and judges it.
   tools/gate/workflow.py zig DIR        Zig alone, as setup installs it (the release workflow's build)
   tools/gate/workflow.py report OUT     the job summary, and the artifact's files in OUT
 
-`setup` refuses a run of a lane alone (ONLY) that no job's machine runs (NO_JOB), which every job would find
-not run there and pass with nothing run. Then, on the machine's platform (PLATFORMS): the packages the run needs
+`setup` refuses a run of a lane alone (ONLY) that no job's machine runs (NO_JOB) before it installs anything,
+naming the command that runs it. Then, on the machine's platform (PLATFORMS): the packages the run needs
 that the image lacks, on Linux from apt, on macOS from Homebrew (GNU time and timeout, which preflight's TIME and
 TIMEOUT name there); on Linux an AppArmor profile that lets bwrap make the user namespace of the build-cost replays' sandbox (bench/frozen/replay.py), which
 Ubuntu 24.04 refuses a program without one (`kernel.apparmor_restrict_unprivileged_userns`), checked by running
