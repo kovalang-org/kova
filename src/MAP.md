@@ -253,6 +253,7 @@ See [README](README.md) for the pipeline and entry points.
 - [`std_units.zig`](driver/std_units.zig) — Embed std sources and load the modules reached by a build.
 - [`target.zig`](driver/target.zig) — Resolve a command's path before reading any sources.
 - [`test_cache.zig`](driver/test_cache.zig) — A pass cache, not a build cache.
+- [`test_reach.zig`](driver/test_reach.zig) — What an in-memory test's helper is sent: the fragments its entry reaches through the named references the loader binds (`native/load.zig`), data relocations included, and nothing else.
 - [`test_replay.zig`](driver/test_replay.zig) — Render a test invocation for replay in a POSIX shell.
 - [`test_selection.zig`](driver/test_selection.zig) — Discover test names without checking their bodies, and select the inputs of a partial test build.
 

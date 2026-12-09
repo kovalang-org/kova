@@ -8,6 +8,7 @@ const build = @import("../precompiled.zig");
 const store = @import("../store.zig");
 const Test = @import("../checked.zig").Test;
 const Blake3 = std.crypto.hash.Blake3;
+const Graph = @import("test_reach.zig").Graph;
 
 pub const Cache = struct {
     store: store.Store,
@@ -17,7 +18,8 @@ pub const Cache = struct {
     runtime_file: Io.File,
     runtime_stat: Io.File.Stat,
 
-    pub fn open(a: Allocator, io: Io, env: *const std.process.Environ.Map, tests: []const Test, fragments: []const image.Fragment, backend: build.IoBackend) !?Cache {
+    /// `graph`: the references between `fragments`, null where they can't be trusted.
+    pub fn open(a: Allocator, io: Io, env: *const std.process.Environ.Map, tests: []const Test, fragments: []const image.Fragment, graph: ?Graph, backend: build.IoBackend) !?Cache {
         if (std.mem.eql(u8, env.get("KOVA_TEST_FRESH") orelse "", "1")) return null;
         // A loader/allocator override can change what the hosted image executes.
         var vars = env.iterator();
@@ -29,7 +31,11 @@ pub const Cache = struct {
         for (tests) |t| {
             if (t.io != .real) break;
         } else return null;
-        const blocked = (try blockedFragments(a, fragments)) orelse return null;
+        // A function of `std`'s C runs a library whose file the key doesn't hash, as it
+        // hashes the runtime's.
+        const g = graph orelse return null;
+        if (g.std_c) return null;
+        const blocked = try blockedFragments(a, g);
         for (tests, 0..) |t, i| {
             if (t.io != .real and !blocked[i]) break;
         } else return null;
@@ -153,38 +159,21 @@ fn sameFile(x: Io.File.Stat, y: Io.File.Stat) bool {
 
 /// Propagate effects back through the same named references the loader resolves, including
 /// relocations in data (function values, task recipes). A whole fragment is an upper bound
-/// on reach. Foreign DSOs disqualify the whole image: the loader can run their constructors
-/// before entering even a test that doesn't call them.
-fn blockedFragments(a: Allocator, fragments: []const image.Fragment) !?[]const bool {
-    var names: image.NameMap(usize) = .empty;
-    for (fragments, 0..) |f, i| for (f.symbols) |symbol| {
-        const name = switch (symbol.linkage) {
-            .global, .exported => |d| d.name,
-            .local, .imported => continue,
-        };
-        const gop = try names.getOrPut(a, name);
-        if (gop.found_existing) return null;
-        gop.value_ptr.* = i;
-    };
-    const callers = try a.alloc(std.ArrayList(usize), fragments.len);
+/// on reach.
+fn blockedFragments(a: Allocator, graph: Graph) ![]const bool {
+    const n = graph.fragments.len;
+    const callers = try a.alloc(std.ArrayList(usize), n);
     @memset(callers, .empty);
-    const blocked = try a.alloc(bool, fragments.len);
+    const blocked = try a.alloc(bool, n);
     @memset(blocked, false);
     var pending: std.ArrayList(usize) = .empty;
-    for (fragments, 0..) |f, i| for (f.fixups) |fixup| {
-        const name = switch (f.symbols[fixup.symbol].linkage) {
-            .imported => |n| n,
-            else => continue,
+    for (0..n) |i| {
+        for (graph.calleesOf(i)) |callee| try callers[callee].append(a, i);
+        for (graph.runtimeOf(i)) |name| if (!blocked[i] and hostDependent(name)) {
+            try pending.append(a, i);
+            blocked[i] = true;
         };
-        if (names.get(name)) |callee| {
-            if (callee != i) try callers[callee].append(a, i);
-        } else if (std.mem.eql(u8, name.scope, "runtime")) {
-            if (!blocked[i] and hostDependent(name.spelling)) {
-                try pending.append(a, i);
-                blocked[i] = true;
-            }
-        } else if (!std.mem.eql(u8, name.scope, "platform")) return null;
-    };
+    }
     while (pending.pop()) |callee| for (callers[callee].items) |i| {
         if (blocked[i]) continue;
         try pending.append(a, i);

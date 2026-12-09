@@ -23,6 +23,7 @@ const usesProgramC = @import("native_build.zig").usesProgramC;
 const tempDir = @import("package_io.zig").tempDir;
 const test_replay = @import("test_replay.zig");
 const test_cache = @import("test_cache.zig");
+const test_reach = @import("test_reach.zig");
 const TestIo = @import("../native/wire.zig").TestIo;
 
 /// The seed of the test named `name`, its hashing's and its simulated world's: 64-bit FNV-1a
@@ -177,10 +178,13 @@ pub fn runWithCore(arena: Allocator, io: Io, env: *std.process.Environ.Map, out:
     };
     try eligibility.note(out);
     const backend = eligibility.runtimeBackend();
+    // What each in-memory test reaches, from one walk of the selection's references.
+    const graph = if (core.code == .hosted and module.tests.len != 0) try test_reach.Graph.init(arena, core.code.hosted.fragments) else null;
+    var shipper = if (graph) |g| try test_reach.Shipper.init(arena, g) else null;
     // Oracle images, execution reports and execution controls must exercise the runner.
     const cache = if (!fresh and !release and runtime == .plain and seed == null and timeout == null and
         !test_fragments and receipt == null and core.code == .hosted and core.code.hosted.entries == null)
-        test_cache.Cache.open(arena, io, env, module.tests, core.code.hosted.fragments, backend) catch null
+        test_cache.Cache.open(arena, io, env, module.tests, core.code.hosted.fragments, graph, backend) catch null
     else
         null;
     defer if (cache) |c_pass| c_pass.close();
@@ -219,7 +223,8 @@ pub fn runWithCore(arena: Allocator, io: Io, env: *std.process.Environ.Map, out:
             }
             const image = core.code.hosted;
             core.built.* = true;
-            const program: native_target.Program = .{ .target = image.machine, .image = .{ .fragments = image.fragments, .entry = if (image.entries) |refs| refs[i] else .{ .fragment = i, .symbol = 0 } } };
+            const entry: @import("../native/image.zig").Ref = if (image.entries) |refs| refs[i] else .{ .fragment = i, .symbol = 0 };
+            const program: native_target.Program = .{ .target = image.machine, .image = if (shipper) |*s| s.imageOf(entry) else .{ .fragments = image.fragments, .entry = entry } };
             const hosted = @import("../host/hosted.zig");
             const runtime_file = if (key != null) cache.?.runtime_file else null;
             const result = hosted.launchTest(arena, io, program, if (release) .release else .dev, runtime == .checked_heap, .{
@@ -229,6 +234,12 @@ pub fn runWithCore(arena: Allocator, io: Io, env: *std.process.Environ.Map, out:
                 .backend = backend,
             }, timeout, runtime_file) catch |err| switch (err) {
                 error.Timeout => break :native_entry .timed_out,
+                error.Unsupported => {
+                    // A reach that missed a fragment: the helper refused a name it wasn't sent.
+                    const name = (if (shipper != null) try test_reach.unsent(arena, program.image) else null) orelse return err;
+                    try out.print("error: kova sent test \"{s}\" no definition of `{s}` ({s}), which its code names, so the test didn't run; this is a bug in kova: report it with this message\n", .{ t.name, name.spelling, name.scope });
+                    return 1;
+                },
                 else => return err,
             };
             break :native_entry .{ .ran = .{ .result = result, .fragments = image.fragments.len } };
@@ -463,4 +474,5 @@ test {
     _ = @import("../native/machine.zig");
     _ = @import("../native/system_cc.zig");
     _ = @import("../host/hosted.zig");
+    _ = test_reach;
 }
