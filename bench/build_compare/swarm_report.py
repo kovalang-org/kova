@@ -12,7 +12,7 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from common import cell, ratio, table  # noqa: E402
+from common import cell as spread, ratio, table  # noqa: E402
 from ape import NAME  # noqa: E402
 from swarm import DEFAULT_LANES, LANES, SAMPLE_PERIOD  # noqa: E402
 from results_summary import read_receipt  # noqa: E402
@@ -94,6 +94,11 @@ def retried(name, s, k=None):
 
 def num(values, unit, f=median):
     return f'{f(values) / unit:,.3f}' if values else '—'
+
+
+def cell(values, unit=1):
+    """Median [min, max] of the rounds' values; one round's value alone."""
+    return spread(values, unit) if len(values) > 1 else num(values, unit)
 
 
 def lost(phase):
@@ -288,7 +293,8 @@ def edits(data, sizes, k=1):
                 row.append(f'{median(o["wall_ns"] for o in found) / S:.3f} / '
                            f'{median((o["user_us"] + o["sys_us"]) for o in found) / 1e6:.3f}' if found else '—')
             rows.append(row)
-    return table(f'Lane,Size,First {STEP[data["loop"]]},Leaf body edit,Core body edit,Core signature edit', rows)
+    return table(f'Lane,Size,First {STEP[data["loop"]]},Leaf body edit,Core body edit,Core signature edit',
+                 rows) if rows else ''  # no cell at width k
 
 
 def floor(data):
@@ -305,7 +311,8 @@ def floor(data):
                 continue
             t = median(cpus) / k
             rows.append([size, k, f'{h / S:.3f}', f'{t / S:.3f}', f'{100 * h / t:.0f}%', f'{(t - h) / S:.3f}'])
-    return table('Size,K,Hello task CPU s,Task CPU s,Floor share,Grows with the program s', rows)
+    return table('Size,K,Hello task CPU s,Task CPU s,Floor share,Grows with the program s',
+                 rows) if rows else ''  # no hello cell
 
 
 KINDS = ('first', 'leaf', 'core', 'signature')
@@ -386,7 +393,8 @@ def real(data):
         f'## The real program: ape\n\n{about_real(data)}\n\n'
         f'### ape: development loop\n\n{dev}\n\n### ape: release build at the end\n\n{release}\n\n'
         f'### ape: disk at the end of the tasks (allocated MiB)\n\n{disk(data, NAME)}\n\n'
-        f'### ape: {STEPS[data["loop"]]} by edit kind at K=1 (median wall s / CPU s)\n\n{edits(data, [NAME])}\n\n'
+        + (f'### ape: {STEPS[data["loop"]]} by edit kind at K=1 (median wall s / CPU s)\n\n{kinds}\n\n'
+           if (kinds := edits(data, [NAME])) else '') +
         f'### ape: tests run per test command (median [min, max] of all)\n\n{REPLAYS}\n\n{ran(data)}\n\n'
         f'### ape: the test command, its tests built apart (median wall s / CPU s)\n\n'
         f'Measured after the tasks, off the clock, in one worktree per cell: three more edits, each followed by the '
@@ -532,6 +540,56 @@ def disk_totals(data, size, k):
     return table(f'Lane,Per worktree MiB,Added outside the worktrees by {k} tasks MiB,Total for {k} tasks MiB', rows)
 
 
+def day(data):
+    """The local date the run started: receipts keep its time with the UTC offset, as the runtime benchmarks do."""
+    return data.get('date', '—')[:10]
+
+
+def kova(tools):
+    stamp = tools.get('kova_revision')
+    return f'`{stamp[0][:9]}` ({stamp[1]})' if stamp else f'unstamped build (SHA-256 `{tools["kova_sha256"][:12]}`)'
+
+
+def host_cpus(data):
+    """The host's logical CPUs, all of them, as the cells recorded it; the tasks' own count in older receipts."""
+    return next((c[phase]['host_cpus'] for c in data['cells'] for phase in ('dev', 'release')
+                 if 'host_cpus' in c[phase]), len(data['machine']['cpus']))
+
+
+def conditions(data):
+    """The run behind a receipt's tables, in one paragraph: when, which compiler and toolchains, on what host, and
+    whether any cell shared the host."""
+    machine, tools = data['machine'], data['tools']
+    cpus, host = len(machine['cpus']), host_cpus(data)
+    rounds = max((c['round'] for c in data['cells']), default=0) + 1
+    shares = [s for c in data['cells'] for phase in ('dev', 'release') if (s := others(c[phase])) is not None]
+    marked = marks(data)
+    if marked:
+        shared = 'Ran beside other work: ' + '; '.join(f'{NAMES[lane]} {size} at K={k}: {", ".join(why)}'
+                                                      for (lane, size, k), why in marked.items()) + '.'
+    else:
+        shared = ('No cell ran beside other work: no `tools/heavy.sh` ticket holder before, during or after any cell'
+                  + (f', and the host\'s other processes used at most {max(shares):.1%} of its CPU time during any '
+                     f'cell\'s development loop or release builds (a cell is marked above {OTHERS:.0%})'
+                     if shares else '') + '.')
+    return ' '.join([
+        f'Run started {day(data)}'
+        + (f', {sig(data["duration_s"] / 60, 2)} minutes' if 'duration_s' in data else '')
+        + ('; a headline run (`--headline`)' if data.get('headline') else '')
+        + ('; an untimed check (`--smoke`): these numbers are not results' if data['smoke'] else '') + '.',
+        f'{STEP[data["loop"]].capitalize()} after each edit; {rounds} round{"s" if rounds > 1 else ""} per cell'
+        + (', so values are single readings without a spread' if rounds == 1 else '') + '.',
+        f'Kova compiler {kova(tools)}, built with Zig {tools["zig"]}, at benchmark checkout '
+        f'`{tools["repo_head"][:12]}`. Toolchains: {toolchains(tools)}.',
+        f'Host: {machine["cpu"]}, '
+        + (f'every one of its {host} logical CPUs' if cpus == host else f'{cpus} of its {host} logical CPUs')
+        + f' available to the tasks; {int(machine["mem_total"].split()[1]) / 1024**2:.1f} GiB of memory; Linux '
+        f'{machine["kernel"]}'
+        + (f'; worktrees on {machine["filesystem"]}' if 'filesystem' in machine else '')  # older receipts lack it
+        + '. Cells ran one at a time.',
+        shared])
+
+
 def toolchains(tools):
     return '; '.join([tools['go'], tools['rustc'].splitlines()[0], tools['cargo'], f'Zig {tools["zig"]}', tools['git']])
 
@@ -623,12 +681,11 @@ def page(data):
     test = data['loop'] == 'test'
     machine, tools = data['machine'], data['tools']
     lines = data['lines'][size]
-    stamp = tools.get('kova_revision')
-    compiler = f'`{stamp[0][:9]}` ({stamp[1]})' if stamp else f'unstamped build (SHA-256 `{tools["kova_sha256"][:12]}`)'
+    compiler = kova(tools)
     minutes = f' · **Run time:** {sig(data["duration_s"] / 60, 2)} minutes' if 'duration_s' in data else ''
     parts = [
         '# Many agents on one repository: Kova, Go and Rust',
-        f'**Date:** {data.get("date", "—")} · **Benchmark checkout:** `{tools["repo_head"][:12]}` · **Compiler:** '
+        f'**Date:** {day(data)} · **Benchmark checkout:** `{tools["repo_head"][:12]}` · **Compiler:** '
         f'{compiler} · **Host:** {machine["cpu"]}, {len(machine["cpus"])} logical CPUs{minutes}.',
         f'K agents work on one git repository at once, each on its own task in its own worktree. A task adds a git '
         f'worktree of the repository, whose main checkout is already built; '
@@ -700,8 +757,7 @@ def page(data):
     top, when, at = max(loads, key=lambda x: x[0])
     cpus = len(machine['cpus'])
     # The share is of every CPU of the host; a timed headline runs on all of them.
-    host = next((c[phase]['host_cpus'] for c in data['cells'] for phase in ('dev', 'release')
-                 if 'host_cpus' in c[phase]), cpus)
+    host = host_cpus(data)
     parts += ['## How it was measured', '\n'.join([
         '- ' + ('1 round: each cell ran once, so the page has no spread to show, and a gap of a few percent between '
                 'two lanes, or between this run and another, may not survive a rerun. ' if rounds == 1 else
@@ -756,6 +812,28 @@ def strip(data, out):
     return json.loads(text)
 
 
+def tables(data):
+    """Every table of a receipt, after a paragraph on how the run ran: what REPORT.md shows."""
+    out = [f'{conditions(data)} Group peak process memory is read every {SAMPLE_PERIOD * 1000:g} ms, so it is a '
+           'lower bound; what each memory column counts: the fairness notes.\n']
+    if failed := failures(data):
+        out.append(f'### Failed steps\n\n{failed}\n')
+    generated = [size for size in data['sizes'] if size != NAME]
+    for size in generated:
+        if size == 'hello':
+            continue
+        dev, release = lifecycle(data, size)
+        out.append(f'### {size}: development loop\n\n{dev}\n\n### {size}: release build at the end\n\n{release}\n\n'
+                   f'### {size}: disk at the end of the tasks (allocated MiB)\n\n{disk(data, size)}\n')
+    if kinds := edits(data, generated):
+        out.append(f'### {STEPS[data["loop"]].capitalize()} by edit kind at K=1 (median wall s / CPU s)\n\n{kinds}\n')
+    if kova_floor := floor(data):
+        out.append(f'### Kova floor per task\n\n{kova_floor}\n')
+    if NAME in data['sizes']:
+        out.append(real(data))
+    return '\n'.join(out) + '\n'
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('receipt', type=Path, nargs='?')
@@ -780,24 +858,7 @@ def main():
     if args.headline is not None:
         print(page(data), end='')
         return
-    print(f'Loop: {data["loop"]}; rounds per cell: {len(data["cells"]) and max(c["round"] for c in data["cells"]) + 1}. '
-          f'Group peak process memory is read every {SAMPLE_PERIOD * 1000:g} ms, so it is a lower bound; what each '
-          f'memory column counts: the fairness notes.\n')
-    if failed := failures(data):
-        print(f'### Failed steps\n\n{failed}\n')
-    generated = [size for size in data['sizes'] if size != NAME]
-    for size in generated:
-        if size == 'hello':
-            continue
-        dev, release = lifecycle(data, size)
-        print(f'### {size}: development loop\n\n{dev}\n\n### {size}: release build at the end\n\n{release}\n\n'
-              f'### {size}: disk at the end of the tasks (allocated MiB)\n\n{disk(data, size)}\n')
-    if generated:
-        print(f'### {STEPS[data["loop"]].capitalize()} by edit kind at K=1 (median wall s / CPU s)\n\n'
-              f'{edits(data, generated)}\n')
-        print(f'### Kova floor per task\n\n{floor(data)}\n')
-    if NAME in data['sizes']:
-        print(real(data))
+    print(tables(data), end='')
 
 
 if __name__ == '__main__':

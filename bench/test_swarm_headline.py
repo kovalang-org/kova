@@ -232,7 +232,7 @@ def fixture(real=False, loop='test'):
     go4 = next(c for c in cells if (c['lane'], c['k']) == ('go', 4))
     go4.update(dev=failed, release=failed, failures=[dict(step, phase='dev')], logs='failed/r0-50k-k4-go-0')
     del go4['disk']
-    data = dict(smoke=False, headline=True, date='2026-12-10', duration_s=1860, loop=loop, tests_per_unit=10,
+    data = dict(smoke=False, headline=True, date='2026-12-10T02:42:07+08:00', duration_s=1860, loop=loop, tests_per_unit=10,
                 lines={'50k': dict(kova=51000, go=52000, rust=52500)}, tests={'50k': 501}, lanes=list(LANES),
                 sizes=['50k'], widths=[1, 4, 16], cells=cells, discarded=[],
                 machine=dict(cpu='Example CPU', cpus=list(range(12)), kernel='7.0.0', filesystem='btrfs',
@@ -353,6 +353,43 @@ class PageTest(unittest.TestCase):
                 swarm_report.main()
             self.assertIn('1 tasks at once on one repository of 51,000 lines of Kova', out.getvalue())
 
+    def test_the_full_tables_of_a_headline_receipt_say_how_it_ran_and_leave_out_empty_tables(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'receipt.json'
+            path.write_text(json.dumps(fixture(real=True)))
+            out = io.StringIO()
+            with mock.patch.object(sys, 'argv', ['swarm_report.py', str(path)]), contextlib.redirect_stdout(out):
+                swarm_report.main()
+        text = out.getvalue()
+        # The local date the run started, as the page gives it.
+        self.assertTrue(text.startswith('Run started 2026-12-10, 31 minutes; a headline run (`--headline`). Test run '
+                                        'after each edit; 1 round per cell, so values are single readings'), text[:200])
+        self.assertIn('Kova compiler `123456789` (ReleaseFast), built with Zig 0.17.1, at benchmark checkout '
+                      '`abcdef123456`.', text)
+        self.assertIn('Host: Example CPU, every one of its 12 logical CPUs available to the tasks;', text)
+        self.assertIn('worktrees on btrfs.', text)
+        self.assertIn('Ran beside other work: Kova 50k at K=4: other processes used 25.0%', text)
+        # One round: no spread in the lane tables; no table for what the run didn't measure.
+        dev = text.split('### 50k: development loop')[1].split('### 50k: release')[0]
+        self.assertNotIn(' [', dev)
+        self.assertIn('### Test runs by edit kind at K=1', text)
+        self.assertNotIn('Kova floor per task', text)  # no hello cell
+        self.assertNotIn('ape: test runs by edit kind', text)  # ape at K=16 only
+        quiet = fixture()
+        quiet['cells'] = [c for c in quiet['cells'] if not (c['lane'], c['k']) in (('kova', 4), ('go-trimpath', 16))]
+        self.assertIn('No cell ran beside other work: no `tools/heavy.sh` ticket holder before, during or after any '
+                      'cell, and the host\'s other processes used at most 0.0% of its CPU time',
+                      swarm_report.conditions(quiet))
+        # An older receipt: its UTC date alone, no filesystem, no other processes' CPU time.
+        old = fixture()
+        old['date'] = '2026-12-09'
+        del old['machine']['filesystem']
+        for c in old['cells']:
+            for phase in c['dev'], c['release']:
+                phase.pop('other_cpu_us', None)
+        self.assertIn('Run started 2026-12-09,', swarm_report.tables(old))
+        self.assertIn('Linux 7.0.0. Cells ran one at a time.', swarm_report.tables(old))
+
 
 class StoreTest(unittest.TestCase):
     def test_stored_receipt_has_no_machine_local_paths(self):
@@ -388,6 +425,9 @@ class StoreTest(unittest.TestCase):
             self.skipTest('no published worktree-swarm headline receipt')
         data = read_receipt(path)
         self.assertEqual(page(data), (BENCH / 'results/SWARM-HEADLINE.md').read_text())
+        # REPORT.md's lifecycle results are the same receipt's tables.
+        self.assertTrue('\n\n' + swarm_report.tables(data) in (BENCH / 'build_compare/REPORT.md').read_text(),
+                        'rerender REPORT.md\'s lifecycle results: swarm_report.py ' + str(path))
         self.assertNotIn(str(Path.home()), json.dumps(data))
         self.assertEqual(data, strip(data, Path(tempfile.gettempdir()) / 'nonexistent'))
 

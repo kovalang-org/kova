@@ -6,6 +6,7 @@ one of its sizes, or is ape, a real program in its three versions (ape.py)."""
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
 import json
 import os
 from pathlib import Path
@@ -593,6 +594,8 @@ def run_matrix(args):
         # Files there stay in memory: a large cell's worktrees would fill its memory limit.
         raise ValueError('output must be on a disk-backed filesystem, not tmpfs')
     began = time.monotonic()
+    # The run's start in local time with its UTC offset, as the runtime benchmarks keep theirs; pages show its date.
+    date = datetime.now().astimezone().isoformat(timespec='seconds')
     env = dict(os.environ, **ape.GIT_ENV, GOCACHE=str(args.out / 'go-cache'), XDG_CACHE_HOME=str(args.out / 'xdg-cache'))
     os.environ.setdefault('XDG_RUNTIME_DIR', f'/run/user/{os.getuid()}')
     os.environ.setdefault('DBUS_SESSION_BUS_ADDRESS', 'unix:path=' + os.environ['XDG_RUNTIME_DIR'] + '/bus')
@@ -609,9 +612,8 @@ def run_matrix(args):
                       capture('cargo', '-V'), capture('git', '--version'))))
     tools.update(kova=args.kova, kova_sha256=capture('sha256sum', args.kova).split()[0],
                  kova_revision=kova_build(args.kova), repo_head=capture('git', '-C', run.ROOT, 'rev-parse', 'HEAD'))
-    receipt = dict(smoke=args.smoke, headline=args.headline, date=time.strftime('%Y-%m-%d', time.gmtime()),
-                   lines=counts, tests_per_unit=args.tests_per_unit, tests=tests, machine=machine,
-                   tools=tools, loop=args.loop,
+    receipt = dict(smoke=args.smoke, headline=args.headline, date=date, lines=counts,
+                   tests_per_unit=args.tests_per_unit, tests=tests, machine=machine, tools=tools, loop=args.loop,
                    lanes=args.lanes, sizes=args.sizes, widths=args.widths, cells=[], discarded=[])
     rounds = plan(args)
     if ape.NAME in args.sizes:

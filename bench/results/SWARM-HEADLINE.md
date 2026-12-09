@@ -1,6 +1,6 @@
 # Many agents on one repository: Kova, Go and Rust
 
-**Date:** 2026-12-09 · **Benchmark checkout:** `2f58852fa23e` · **Compiler:** `2f58852fa` (ReleaseFast) · **Host:** AMD Ryzen 5 8600G w/ Radeon 760M Graphics, 12 logical CPUs · **Run time:** 47 minutes.
+**Date:** 2026-12-10 · **Benchmark checkout:** `2f58852fa23e` · **Compiler:** `2f58852fa` (ReleaseFast) · **Host:** AMD Ryzen 5 8600G w/ Radeon 760M Graphics, 12 logical CPUs · **Run time:** 47 minutes.
 
 K agents work on one git repository at once, each on its own task in its own worktree. A task adds a git worktree of the repository, whose main checkout is already built; runs the program's tests; makes 20 edits, each followed by the tests alone, with no build; and ends with one release build, its only build of an executable. The program is generated, the same in each language: 51,449 lines of Kova (52,658 of Go, 52,046 of Rust) and 501 tests, standard library only. Each task's 20 edits are 12 to bodies of leaf modules, 4 to bodies of the core module every module imports and 4 that change a core function's signature with its callers, shuffled per task; every lane gets the same tasks. Go and Rust run their default commands (`go test ./...`, `cargo test`, then `go build`, `cargo build --release`); a row marked tuned changes one setting a Go or Rust user might.
 

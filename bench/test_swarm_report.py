@@ -51,13 +51,13 @@ class SwarmReportTest(unittest.TestCase):
         dev, release = lifecycle(data, '1k')
         for table in dev, release:
             self.assertIn('| Group peak MiB | Group peak process memory MiB |', table)
-            self.assertIn('| 300.000 [300.000, 300.000] · 3.000× | 50.000 [50.000, 50.000] · 1.250× |', table)
+            self.assertIn('| 300.000 · 3.000× | 50.000 · 1.250× |', table)  # one round: no spread
 
     def test_receipt_without_process_peak_renders_a_dash(self):
         data = receipt(dict(kova=None, rust=None))
         self.assertIn('| 300.000 · 3.000× | — |', headline(data, '1k', 1))
         for table in lifecycle(data, '1k'):
-            self.assertIn('| 300.000 [300.000, 300.000] · 3.000× | — |', table)
+            self.assertIn('| 300.000 · 3.000× | — |', table)
 
     def test_retried_worktree_adds_get_a_line_under_the_table(self):
         line = 'Rust at K=1: 1 of 1 worktree adds retried (2 retries), on the task\'s clock.'

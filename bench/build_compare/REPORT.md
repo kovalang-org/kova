@@ -1,8 +1,12 @@
-# Build cost: Case A, ~10k lines
+# Build cost: Kova, Go and Rust
 
-Phase 1 only. A generated app with 10 units and 404 live steps: payload operations, records, lists, maps, loops and a printed checksum. Same step graph and seed-specific constants in each language. Source lines (nonblank, noncomment; manifests excluded): **Kova 9,982 · Go 10,034 · Rust 9,950**.
+Two comparisons. The first, Case A, builds a ~10k-line program K times at once: its method, results and fairness notes come first. The second, the worktree-swarm lifecycle, runs K development tasks at once, each in its own git worktree of one repository: its fairness notes follow, then [its results](#worktree-swarm-lifecycle-results).
 
-## Method
+## Case A, ~10k lines
+
+A generated app with 10 units and 404 live steps: payload operations, records, lists, maps, loops and a printed checksum. Same step graph and seed-specific constants in each language. Source lines (nonblank, noncomment; manifests excluded): **Kova 9,982 · Go 10,034 · Rust 9,950**.
+
+### Method
 
 - AMD Ryzen 5 8600G (6 physical cores, 12 logical CPUs), 30.4 GiB RAM, Linux `7.2.13-100.fc43.x86_64`. All 12 logical CPUs available to every timed build. No affinity pin or CPU quota below 12.
 - Kova compiler source `a500e451c8882658aea7dc34ab5f9d140dfa0c05`, built with Zig **0.17.1** at `ReleaseSafe` (compiler binary SHA-256 `fa8f3ff01c5aa50d8d977e429b769afd328a43b944881ac7e308716a871da0a5`). Go **1.26.10-X:nodwarf5** `linux/amd64`. Rust **1.98.0** (`88d9e12ae`, LLVM 22.1.8), Cargo **1.98.0** (`797e8a9bc`).
@@ -11,7 +15,7 @@ Phase 1 only. A generated app with 10 units and 404 live steps: payload operatio
 - Default `kova build .` / `kova build --release .`, `go build` in both tiers, and `cargo build --offline` / `cargo build --offline --release`. No job-count overrides, forced optimisation levels or caching wrappers. A barrier starts each batch; wall runs to the last build. CPU sums process-tree user + system (`wait4`). Group peak is the new cgroup's `memory.peak` (includes charged page cache and the small worker); max RSS is the highest single-process peak, not the sum. RSS can exceed group peak when resident file pages are charged outside the scope. Staging, scope startup, cache warmup, and checksum execution are off the clock.
 - No stock gate class provides all-core exclusion. With the host idle and owner approval, the timed session runs directly, **not admitted by `heavy.sh`**. Each round runs both widths and tiers, rotating lane order between rounds. Before every round, `heavy.sh status` must show no holders and 1-minute load must be below 1.5. The runner records load before/after and watches the gate directory for even short-lived holding tickets; a holder invalidates the round. This is observation, not exclusion (`test` jobs and ungated activity do not issue tickets).
 
-## Results
+### Results
 
 Five accepted rounds, zero discards; 1,020 checksum checks across 170 distinct project seeds. One-minute load before → after: 1.19 → 83.19, 1.20 → 82.98, 1.28 → 85.52, 1.21 → 109.34, 1.17 → 77.02. The bursts themselves drive up runnable load; the runner waits for it to decay between rounds. [Raw receipt](receipt.json) has all samples and load averages.
 
@@ -35,7 +39,7 @@ Median [min, max]; ratios are lane / Kova for the same width, tier and phase. CP
 - Go is faster by wall time than Kova for a single release cold build (0.199 s vs 0.590 s), but spends more CPU (1.255 s vs 0.577 s). At K=16, Kova has the lower cold release wall and CPU.
 - Even with warm std, Go's cold package builds are substantially more expensive than its edits. Go beats Kova on edit group peak at both widths, and on release edit wall and CPU at both widths. Rust dev's edit is close to Kova at K=1. Kova edit costs look like cold costs in this workload; Rust release also barely changes.
 
-## Fairness notes
+### Fairness notes
 
 - **Build tiers are the shipping defaults, not equal optimisation budgets.** Go has one optimised build: this asks it to optimise against Kova dev and Rust dev, which can favour the latter two in build cost, not in output runtime performance. Rust release uses LLVM's normal release pipeline; Kova release uses its native optimiser/linker. These numbers do not hold runtime speed, checks, debug info or binary size constant, and do not establish which compiler would win at matched output quality. Kova's cheaper release pipeline can favour it in a comparison with Rust release. The installed Go uses `nodwarf5` (older DWARF format); the effect on Go's build costs is unmeasured.
 - **Unit boundaries differ on purpose.** Go's 10 packages compile/cache independently; Rust's 10 modules form one crate; Kova's 10 modules use its own compiler and shared store. Not changing the edited unit's public surface still lets Go reuse cached packages at edit time, which favours Go against a Rust crate rebuild. Rust dev keeps Cargo's default incremental state. Any sharing of std/builtins/generic helpers is the toolchain's own; the app bodies and Go package inputs are distinct, not cloned cache hits.
@@ -45,7 +49,7 @@ Median [min, max]; ratios are lane / Kova for the same width, tier and phase. CP
 
 ## Worktree-swarm lifecycle: fairness notes
 
-The lifecycle (`swarm.py`, described in the [README](README.md)) is not yet timed; these notes cover its harness. `swarm_report.py` renders its tables, `--headline SIZE K` one cell's summary, and `--headline` the page of a [headline run](README.md#headline-run).
+The lifecycle (`swarm.py`, described in the [README](README.md)) has [results](#worktree-swarm-lifecycle-results) from its headline run, after these notes and the real program's. `swarm_report.py` renders its tables, `--headline SIZE K` one cell's summary, and `--headline` the page of a [headline run](README.md#headline-run).
 
 - **A std-only program is Cargo's lightest case.** There are no crates to compile, so a new worktree's `target/` holds only the program. A real Rust project compiles its dependencies again in every worktree with its own `target/`, in time and disk; the default Rust lane's first build and worktree disk here are a lower bound. Go's module and build caches are machine-wide, so a real Go project's dependencies would mostly be cache hits after the first worktree.
 - **The Rust program is one crate.** Each module of the Go program is a package that compiles, caches and tests on its own; the Rust program's modules form one crate, so every edit recompiles that crate (incrementally): for `cargo build` in the build loop, as its test harness for `cargo test` in the test loop. A Rust project of 50k lines is often split into a workspace of crates, which would rebuild and relink less per edit; this layout can favour Kova against Rust, more at larger sizes.
@@ -62,7 +66,7 @@ The lifecycle (`swarm.py`, described in the [README](README.md)) is not yet time
 
 ## Worktree-swarm lifecycle on a real program: fairness notes
 
-The lifecycle also runs on ape, a real program (`--sizes ape`), in a section of its own after the generated program's; the headline stays the generated program's. ape is a command-line task board kept as Markdown files in a git repository ([the original](https://github.com/AaronCQL/ape), MIT). Not yet timed.
+The lifecycle also runs on ape, a real program (`--sizes ape`), in a section of its own after the generated program's; the headline stays the generated program's. ape is a command-line task board kept as Markdown files in a git repository ([the original](https://github.com/AaronCQL/ape), MIT). Its results follow the generated program's in [the results](#worktree-swarm-lifecycle-results).
 
 - **One original, two ports by this benchmark's authors.** The [Go version](../../bench/ape/go/README.md) is the original's source at one commit, unchanged. The [Rust](../../bench/ape/rust/README.md) and [Kova](../../bench/ape/kova/README.md) versions are ports of it, written for this comparison by the authors of Kova and of this benchmark. All three use their standard library only. Equivalence is checked two ways: every Go unit test has a test of the same name in each port (snake_case in Rust) with the same cases and assertions, and the original's end-to-end suite, unmodified, runs once per run before any cell, off the clock, against each lane's unedited development and release builds; a lane whose binary fails it is reported red and not timed. Each port's README lists where its behaviour or tests differ.
 - **Program size.** Lines that are neither blank nor comments, program and unit tests apart, the end-to-end suite in neither: Go 2,910 and 3,700 (101 tests), Rust 3,303 and 5,094 (102), Kova 3,674 and 4,094 (102). Rust's extra test is the helper process of a locking test; Kova's checks its embedded text against the original's files. Each formatter wraps at 100 columns where `gofmt` doesn't wrap, which spreads the ports over more lines. The report prints these counts.
@@ -76,5 +80,114 @@ The lifecycle also runs on ape, a real program (`--sizes ape`), in a section of 
 - **One environment for every lane.** The Kova tests can't set their own process environment, which git inherits, and refuse to run git without exactly `GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 XDG_CONFIG_HOME=/dev/null` and a fixed author and committer name and email; the Go and Rust tests set the same in their own process or on each git command. The harness exports these seven variables in every lane of every program, and turns off git's automatic maintenance (`maintenance.auto=false`, through `GIT_CONFIG_COUNT`): after a commit, git otherwise starts a detached maintenance process that no measured command waits for, so its CPU would count in no lane; the harness refuses a command that leaves such a process, and ape's tests commit in every language alike. With `XDG_CONFIG_HOME` pointing nowhere, git reads no user configuration and Go no per-user settings file (`go env -w`), so each toolchain's defaults apply, and Go writes none of the telemetry counters it keeps there by default (its `local` mode), which spares each Go command a little work it does on a default install. The generated program's lanes run with the same environment; its tests run no git, so there the variables reach only the git that `go build` runs to stamp version information, and Go's telemetry. The tests' temporary repositories go to the cell's scratch directory (`TMPDIR`), on the worktrees' disk, in every lane.
 - **A failed test fails its cell; it is never retried.** Some of ape's tests race commits against git on purpose and give the race 15 s to settle, as the original does; under heavy load a test can run out of it. A test command that fails, like any command that fails or prints the wrong output, stops the cell's other tasks; the cell goes into the receipt as failed, with the failed step and its logs, and the run goes on with the other cells. The report lists every failed step and marks the rows of a cell that has one, whose phase is left out of the numbers: a failure is reported, not hidden by a retry that passes. This holds for the generated program too.
 - **The same program in every cell.** Unlike the generated program, ape's source is the same in every cell and round; only the edits' seeded values differ. Every cell still starts from its own copy of the warmed caches, which never saw ape, and the end-to-end check builds with caches of its own.
+
+## Worktree-swarm lifecycle: results
+
+From the [headline run](README.md#headline-run): its stored receipt, [`swarm-headline.json.gz`](../results/swarm-headline.json.gz), rendered by `swarm_report.py ../results/swarm-headline.json.gz`. Its page for readers, [SWARM-HEADLINE.md](../results/SWARM-HEADLINE.md), gives the same numbers to three significant figures, with each step of a task at K=16. The cells: the test loop (each lane's test command alone after each edit) on the 50k program with 10 tests per unit, Kova, Go and Rust at K=1, 4 and 16 and Go `-trimpath` at K=16; and ape at K=16 in the default lanes. Rust with a shared build directory runs at K=1 only (fairness notes above) and a headline run has the tuned lanes at K=16 only, so it is not in this run; the other sizes, widths and the build loop are the full run's. Ratios are lane / Kova at the same width.
+
+Run started 2026-12-10, 47 minutes; a headline run (`--headline`). Test run after each edit; 1 round per cell, so values are single readings without a spread. Kova compiler `2f58852fa` (ReleaseFast), built with Zig 0.17.1, at benchmark checkout `2f58852fa23e`. Toolchains: go version go1.26.10-X:nodwarf5 linux/amd64; rustc 1.98.0 (88d9e12ae 2026-08-18); cargo 1.98.0 (797e8a9bc 2026-08-05); Zig 0.17.1; git version 2.56.0. Host: AMD Ryzen 5 8600G w/ Radeon 760M Graphics, every one of its 12 logical CPUs available to the tasks; 30.4 GiB of memory; Linux 7.2.13-100.fc43.x86_64; worktrees on btrfs. Cells ran one at a time. No cell ran beside other work: no `tools/heavy.sh` ticket holder before, during or after any cell, and the host's other processes used at most 0.4% of its CPU time during any cell's development loop or release builds (a cell is marked above 5%). Group peak process memory is read every 5 ms, so it is a lower bound; what each memory column counts: the fairness notes.
+
+### 50k: development loop
+
+| Lane | K | Task wall s (median) | Task wall s (p95) | Wall to last s | Total CPU s | Group peak MiB | Group peak process memory MiB | Tasks/hour | First test run s (median) | Edit test run s (median) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Kova | 1 | 9.172 | 9.172 | 9.172 | 11.747 | 256.234 | 245.516 | 392 | 0.397 | 0.432 |
+| Go | 1 | 24.848 · 2.709× | 24.848 | 24.848 | 254.699 · 21.683× | 757.574 · 2.957× | 351.816 · 1.433× | 145 | 2.064 | 0.677 |
+| Rust | 1 | 18.046 · 1.967× | 18.046 | 18.046 | 33.850 · 2.882× | 396.770 · 1.548× | 333.301 · 1.358× | 199 | 2.961 | 0.741 |
+| Kova | 4 | 10.071 | 10.103 | 10.103 | 49.978 | 924.727 | 906.715 | 1,425 | 0.412 | 0.475 |
+| Go | 4 | 92.613 · 9.196× | 93.504 | 93.504 | 1,077.653 · 21.562× | 2,596.355 · 2.808× | 990.078 · 1.092× | 154 | 8.482 | 3.490 |
+| Rust | 4 | 23.245 · 2.308× | 23.401 | 23.401 | 153.372 · 3.069× | 1,465.734 · 1.585× | 1,277.055 · 1.408× | 615 | 4.083 | 0.942 |
+| Kova | 16 | 24.260 | 24.819 | 24.819 | 290.254 | 2,711.504 | 2,662.371 | 2,321 | 0.842 | 1.148 |
+| Go | 16 | 397.699 · 16.393× | 403.813 | 403.813 | 4,618.369 · 15.911× | 9,276.328 · 3.421× | 4,756.914 · 1.787× | 143 | 37.303 | 15.312 |
+| Rust | 16 | 66.389 · 2.737× | 67.356 | 67.356 | 775.139 · 2.671× | 5,420.816 · 1.999× | 4,853.430 · 1.823× | 855 | 12.073 | 2.723 |
+| Go `-trimpath` | 16 | 361.143 · 14.886× | 366.773 | 366.773 | 4,200.654 · 14.472× | 9,060.430 · 3.341× | 3,616.066 · 1.358× | 157 | 0.542 | 15.219 |
+
+### 50k: release build at the end
+
+| Lane | K | Wall to last s | Total CPU s | Group peak MiB | Group peak process memory MiB | Build wall s (median) |
+| --- | --- | --- | --- | --- | --- | --- |
+| Kova | 1 | 0.867 | 0.857 | 225.133 | 218.383 | 0.864 |
+| Go | 1 | 0.133 | 0.236 · 0.275× | 64.031 · 0.284× | 56.117 · 0.257× | 0.129 |
+| Rust | 1 | 11.525 | 81.591 · 95.204× | 978.457 · 4.346× | 975.645 · 4.468× | 11.522 |
+| Kova | 4 | 0.981 | 3.773 | 784.227 | 776.824 | 0.973 |
+| Go | 4 | 0.163 | 0.990 · 0.262× | 204.449 · 0.261× | 179.414 · 0.231× | 0.153 |
+| Rust | 4 | 35.408 | 389.032 · 103.118× | 3,479.328 · 4.437× | 3,473.109 · 4.471× | 35.376 |
+| Kova | 16 | 2.196 | 24.094 | 3,032.203 | 3,013.832 | 1.994 |
+| Go | 16 | 0.468 | 5.067 · 0.210× | 618.449 · 0.204× | 595.602 · 0.198× | 0.434 |
+| Rust | 16 | 138.460 | 1,632.134 · 67.740× | 10,695.895 · 3.527× | 10,675.430 · 3.542× | 137.846 |
+| Go `-trimpath` | 16 | 0.480 | 5.023 · 0.208× | 637.207 · 0.210× | 608.328 · 0.202× | 0.431 |
+
+### 50k: disk at the end of the tasks (allocated MiB)
+
+| Lane | K | Sources per worktree MiB | Tool output per worktree MiB | Worktree MiB | Machine-level growth MiB | Main checkout output MiB |
+| --- | --- | --- | --- | --- | --- | --- |
+| Kova | 1 | 2.160 | 4.855 | 7.016 | 0.441 | 4.984 |
+| Go | 1 | 1.969 | 5.008 | 6.977 · 0.994× | 403.594 · 914.336× | 5.008 |
+| Rust | 1 | 1.773 | 136.297 | 138.070 · 19.680× | — | 145.797 |
+| Kova | 4 | 2.160 | 4.855 | 7.016 | 0.605 | 4.984 |
+| Go | 4 | 1.969 | 5.008 | 6.977 · 0.994× | 1,615.039 · 2667.419× | 5.008 |
+| Rust | 4 | 1.773 | 136.285 | 138.059 · 19.679× | — | 145.797 |
+| Kova | 16 | 2.160 | 4.855 | 7.016 | 1.250 | 4.984 |
+| Go | 16 | 1.969 | 5.012 | 6.980 · 0.995× | 6,460.387 · 5168.309× | 5.012 |
+| Rust | 16 | 1.773 | 136.287 | 138.061 · 19.679× | — | 145.797 |
+| Go `-trimpath` | 16 | 1.969 | 5.008 | 6.977 · 0.994× | 5,728.008 · 4582.406× | 5.008 |
+
+### Test runs by edit kind at K=1 (median wall s / CPU s)
+
+| Lane | Size | First test run | Leaf body edit | Core body edit | Core signature edit |
+| --- | --- | --- | --- | --- | --- |
+| Kova | 50k | 0.397 / 0.395 | 0.432 / 0.452 | 0.455 / 0.863 | 0.440 / 0.606 |
+| Go | 50k | 2.064 / 22.157 | 0.567 / 5.299 | 2.014 / 21.585 | 2.073 / 22.200 |
+| Rust | 50k | 2.961 / 5.618 | 0.739 / 1.337 | 0.735 / 1.334 | 0.815 / 1.717 |
+
+## The real program: ape
+
+ape, a command-line task board kept as Markdown files in a git repository (github.com/AaronCQL/ape, MIT): the Go original and its Rust and Kova ports, standard library only. Lines of program and of unit tests (nonblank, noncomment): Go 2,910 and 3,700 (101 tests), Rust 3,303 and 5,094 (102 tests), Kova 3,566 and 4,088 (102 tests). Each task makes 20 edits, the same in every language: 12 to messages of the board module's `Build`, which only the commands use, 4 to messages of the `task` module, which the board and the commands use, and 4 that add or remove a parameter of `task`'s ID list function with every caller; each edit updates the unit test that checks it. The original's end-to-end suite against each lane's unedited builds: Kova: development pass, release pass; Go: development pass, release pass; Rust: development pass, release pass.
+
+### ape: development loop
+
+| Lane | K | Task wall s (median) | Task wall s (p95) | Wall to last s | Total CPU s | Group peak MiB | Group peak process memory MiB | Tasks/hour | First test run s (median) | Edit test run s (median) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Kova | 16 | 486.853 | 488.118 | 488.118 | 2,966.417 | 1,879.664 | 1,758.695 | 118 | 24.861 | 23.091 |
+| Go | 16 | 412.199 · 0.847× | 412.354 | 412.354 | 3,161.107 · 1.066× | 4,240.289 · 2.256× | 2,534.055 · 1.441× | 140 | 30.670 | 19.066 |
+| Rust | 16 | 527.741 · 1.084× | 528.825 | 528.825 | 3,280.608 · 1.106× | 3,590.250 · 1.910× | 2,868.598 · 1.631× | 109 | 31.349 | 24.863 |
+
+Kova at K=16: 1 of 16 worktree adds retried (1 retry), on the task's clock.
+
+### ape: release build at the end
+
+| Lane | K | Wall to last s | Total CPU s | Group peak MiB | Group peak process memory MiB | Build wall s (median) |
+| --- | --- | --- | --- | --- | --- | --- |
+| Kova | 16 | 0.520 | 5.305 | 978.766 | 967.512 | 0.444 |
+| Go | 16 | 0.408 | 4.327 · 0.816× | 627.441 · 0.641× | 604.359 · 0.625× | 0.371 |
+| Rust | 16 | 10.279 | 120.352 · 22.685× | 2,623.742 · 2.681× | 2,610.273 · 2.698× | 9.805 |
+
+### ape: disk at the end of the tasks (allocated MiB)
+
+| Lane | K | Sources per worktree MiB | Tool output per worktree MiB | Worktree MiB | Machine-level growth MiB | Main checkout output MiB |
+| --- | --- | --- | --- | --- | --- | --- |
+| Kova | 16 | 0.441 | 1.004 | 1.445 | 0.754 | 1.531 |
+| Go | 16 | 0.391 | 3.523 | 3.914 · 2.708× | 2,103.633 · 2790.311× | 3.523 |
+| Rust | 16 | 0.465 | 92.453 | 92.918 · 64.289× | — | 107.512 |
+
+### ape: tests run per test command (median [min, max] of all)
+
+Each tool's default replays passing tests its own way, so the lanes' test commands run different numbers of tests: `go test` replays a package whose test binary and inputs are unchanged, `kova test` a test that takes no real `Io` and whose code is unchanged, `cargo test` none. Kova's replays and those of Go with `-trimpath` are machine-wide, so a new worktree replays what the main checkout passed.
+
+| Lane | K | First run in the worktree | After a leaf edit | After a core edit | After a signature edit |
+| --- | --- | --- | --- | --- | --- |
+| Kova | 16 | 72 [72, 72] of 102 | 78 [78, 78] of 102 | 75 [75, 81] of 102 | 78 [72, 79] of 102 |
+| Go | 16 | 101 [101, 101] of 101 | 60 [60, 60] of 101 | 73 [73, 73] of 101 | 73 [61, 73] of 101 |
+| Rust | 16 | 102 [102, 102] of 102 | 102 [102, 102] of 102 | 102 [102, 102] of 102 | 102 [102, 102] of 102 |
+
+### ape: the test command, its tests built apart (median wall s / CPU s)
+
+Measured after the tasks, off the clock, in one worktree per cell: three more edits, each followed by the build, the command that builds the tests without running them (`go test -run=^$ ./...`, `cargo test --offline --no-run`; `kova test` has none) and then the test command, whose cost is then mostly running the tests. For Kova it is the whole command.
+
+| Lane | K | Build | Build the tests only | Then the test command | Tests run |
+| --- | --- | --- | --- | --- | --- |
+| Kova | 16 | 0.118 / 0.110 | none: one command builds and runs | 2.026 / 6.053 | 78 of 102 |
+| Go | 16 | 0.261 / 0.607 | 0.350 / 1.796 | 4.129 / 5.118 | 73 of 101 |
+| Rust | 16 | 0.271 / 0.408 | 0.400 / 0.621 | 2.065 / 6.075 | 102 of 102 |
 
 [Rerun instructions](README.md).
