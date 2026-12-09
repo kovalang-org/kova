@@ -3,9 +3,9 @@
 #include <assert.h>
 
 // Keep socket and stop lifetimes in the shared runtime.
-ENTRY(os_net_listen);
+ENTRY(native_os_net_listen);
 ENTRY(os_net_port);
-ENTRY(os_net_connect);
+ENTRY(native_os_net_connect);
 ENTRY(os_net_accept);
 ENTRY(os_net_drop);
 ENTRY(os_net_watch);
@@ -15,26 +15,25 @@ ENTRY(os_net_http_idle);
 ENTRY(os_stop_new);
 ENTRY(os_stop_requested);
 ENTRY(os_stop_drop);
+ENTRY(native_os_net_redirect_address);
+ENTRY(native_os_net_read);
+ENTRY(native_os_net_write_ref);
+ENTRY(native_os_net_write_counted_ref);
+ENTRY(native_os_net_write_unanswered_ref);
 #define NET(name) rt_os_net_##name
+#define NATIVE(name) rt_native_os_net_##name
 #define STOP(name) rt_os_stop_##name
 
-struct bytes { const uint8_t *items; size_t count; };
-struct mut_bytes { uint8_t *items; size_t count; };
-bool kova_native_os_net_redirect_address(const kova_string *, const char *);
-int64_t kova_native_os_net_read(void *, void *, void *, const struct mut_bytes *, const char *);
-uint8_t kova_native_os_net_write_ref(void *, void *, void *, const struct bytes *, const char *);
-uint8_t kova_native_os_net_write_counted_ref(void *, void *, void *, const struct bytes *, size_t *, const char *);
-uint8_t kova_native_os_net_write_unanswered_ref(void *, void *, void *, const struct bytes *, size_t *, const char *);
-#define REDIRECT(a) kova_native_os_net_redirect_address(&(a), SITE)
+#define REDIRECT(a) NATIVE(redirect_address)(&(a), SITE)
 #define READ(socket, stop, ptr, len) \
-    kova_native_os_net_read(NULL, stop, socket, &(struct mut_bytes){ ptr, len }, SITE)
-#define WRITE(socket, ptr, len) kova_native_os_net_write_ref(NULL, NULL, socket, &(struct bytes){ ptr, len }, SITE)
+    NATIVE(read)(NULL, stop, socket, &(struct kova_native_mut_bytes){ ptr, len }, SITE)
+#define WRITE(socket, ptr, len) NATIVE(write_ref)(NULL, NULL, socket, &(struct kova_native_bytes){ ptr, len }, SITE)
 #define WRITE_OUT(name, socket, stop, b, sent) \
-    kova_native_os_net_write_##name##_ref(NULL, stop, socket, &(struct bytes){ &b, 1 }, &sent, SITE)
+    NATIVE(write_##name##_ref)(NULL, stop, socket, &(struct kova_native_bytes){ &b, 1 }, &sent, SITE)
 
 int main(void) {
     void *listener = NULL, *client = NULL, *server = NULL;
-    assert(NET(listen)(NULL, NULL, KOVA_STRING("127.0.0.1:0", 11), &listener, SITE) == 0);
+    assert(NATIVE(listen)(NULL, NULL, &KOVA_STRING("127.0.0.1:0", 11), &listener, SITE) == 0);
     char address[32];
     const int n = snprintf(address, sizeof address, "127.0.0.1:%u", (unsigned)NET(port)(listener, SITE));
     assert(n > 0 && (size_t)n < sizeof address);
@@ -42,7 +41,7 @@ int main(void) {
     const kova_string malformed = KOVA_STRING("[localhost]:80", 14);
     assert(REDIRECT(addr));
     assert(!REDIRECT(malformed));
-    assert(NET(connect)(NULL, NULL, addr, &client, SITE) == 0);
+    assert(NATIVE(connect)(NULL, NULL, &addr, &client, SITE) == 0);
     assert(NET(accept)(NULL, NULL, &listener, &server, SITE) == 0);
     NET(drop)(listener, 0, SITE);
 

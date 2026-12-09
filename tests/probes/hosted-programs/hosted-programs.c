@@ -3,16 +3,14 @@
 #include <assert.h>
 
 #define S(text) ((kova_string){(const uint8_t *)(text), sizeof(text) - 1, 0})
-struct kova_native_strings { const kova_string *items; size_t count; };
-extern uint8_t kova_native_os_process_find_ref(void *, const kova_string *, const struct kova_native_strings *,
-                                               const struct kova_native_strings *, kova_string *, const char *);
+ENTRY(native_os_process_find_ref);
 
 static uint8_t find(kova_string name, kova_string path, kova_string *out) {
     // Clear the inherited environment, set a nonmatching PATH, then replace it.
     const kova_string steps[] = {S("*"), S("+PATH"), S("+PATH")};
     const kova_string values[] = {S(""), S("/kova-no-such-bridge-dir"), path};
-    return kova_native_os_process_find_ref(NULL, &name, &(struct kova_native_strings){steps, 3},
-                                          &(struct kova_native_strings){values, 3}, out, "hosted-programs");
+    return rt_native_os_process_find_ref(NULL, &name, &(struct kova_native_strings){steps, 3},
+                                         &(struct kova_native_strings){values, 3}, out, "hosted-programs");
 }
 
 int main(void) {
