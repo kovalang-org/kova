@@ -10,7 +10,7 @@ from pathlib import Path
 import shutil
 import subprocess as sp
 import sys
-from threading import Barrier
+from threading import Barrier, Event
 import time
 
 from graph import SIZES, Graph, source_lines
@@ -22,6 +22,12 @@ WIDTHS = (1, 4, 8, 16, 32)
 LOOPS = ('build', 'test')
 BIN = run.BIN
 MEMORY_MAX = '18G'
+# Seconds between reads of a scope's memory.stat (REPORT.md quotes it). A read costs the worker tens of µs of CPU.
+SAMPLE_PERIOD = .005
+# The memory.stat fields whose sum is a scope's process memory: anonymous memory, shared memory and in-memory files
+# (Kova sends each program or test it runs to its helper in a sealed memory file), and the kernel's stacks and page
+# tables for the processes. Not the page cache of files on disk, nor the kernel's other memory (slab, sockets).
+PROCESS = ('anon', 'shmem', 'kernel_stack', 'pagetables')
 GIT = ['git', '-c', 'user.name=bench', '-c', 'user.email=bench@example.org', '-c', 'init.defaultBranch=main',
        '-c', 'core.hooksPath=/dev/null']
 
@@ -105,6 +111,22 @@ def task(spec, env, log):
     return records
 
 
+def sample(stat, stop, peaks):
+    """Until `stop` is set, read the scope's `memory.stat` every SAMPLE_PERIOD and keep in `peaks` the highest sum
+    of the PROCESS fields seen in one read (`total`) and each field's own highest value. A spike between two reads is
+    missed, so each is a lower bound of the true peak (the kernel's per-CPU counters may also lag by a few MiB). Runs
+    as a thread of the worker, not of any timed command: `account` takes each command's CPU from wait4, which counts
+    that child and its descendants only."""
+    while True:
+        values = dict(line.split() for line in stat.read_text().splitlines())
+        parts = {name: int(values[name]) for name in PROCESS}
+        peaks['total'] = max(peaks['total'], sum(parts.values()))
+        for name, value in parts.items():
+            peaks[name] = max(peaks[name], value)
+        if stop.wait(SAMPLE_PERIOD):
+            return
+
+
 def worker(plan_path):
     """Inside a fresh scope: start every task at one barrier, then report each task and the group."""
     config = json.loads(plan_path.read_text())
@@ -114,6 +136,10 @@ def worker(plan_path):
     cgroup = CGROUP / group.lstrip('/')
     if not cgroup.name.endswith('.scope'):
         raise ValueError(f'expected a fresh scope, got {group}')
+    swap = (cgroup / 'memory.swap.max').read_text().strip()
+    if swap != '0':  # set by MemorySwapMax=0; zswap takes swap space too
+        raise ValueError(f'the scope may swap (memory.swap.max is {swap}, not 0): process memory swapped out would '
+                         'leave the sampled peak')
     cpus = sorted(os.sched_getaffinity(0))
     smoke = config['smoke']
     if not smoke and (cpus != config['cpus'] or len(cpus) != 12):
@@ -132,8 +158,15 @@ def worker(plan_path):
         records = task(spec, config['env'], plan_path.parent / f'task{i:02}.log')
         return dict(end_ns=time.monotonic_ns() - start, ops=records)
 
-    with ThreadPoolExecutor(max_workers=len(tasks)) as pool:
-        futures = [pool.submit(go, i, spec) for i, spec in enumerate(tasks)]
+    peaks, stop = dict.fromkeys(('total', *PROCESS), 0), Event()
+    with ThreadPoolExecutor(max_workers=1) as watch:
+        sampler = watch.submit(sample, cgroup / 'memory.stat', stop, peaks)
+        try:
+            with ThreadPoolExecutor(max_workers=len(tasks)) as pool:
+                futures = [pool.submit(go, i, spec) for i, spec in enumerate(tasks)]
+        finally:
+            stop.set()
+    sampler.result()  # a failed read fails the scope rather than leaving a partial peak
     events = dict(line.split() for line in (cgroup / 'memory.events').read_text().splitlines())
     if int(events['oom_kill']):
         # A tool killed for memory fails in its own way (cargo exits 101): the scope's count says why.
@@ -148,6 +181,7 @@ def worker(plan_path):
         raise ValueError('a command left an unwaited descendant; process-tree CPU is incomplete')
     peak = int((cgroup / 'memory.peak').read_text())
     print(json.dumps(dict(cpus=cpus, cgroup=group, tasks=results, peak_bytes=peak,
+                          process_peak_bytes=peaks.pop('total'), process_part_peak_bytes=peaks,
                           wall_ns=max(r['end_ns'] for r in results))))
 
 

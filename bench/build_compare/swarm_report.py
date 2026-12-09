@@ -10,6 +10,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from common import cell, ratio, table  # noqa: E402
+from swarm import SAMPLE_PERIOD  # noqa: E402
 
 NAMES = {'kova': 'Kova', 'go': 'Go', 'rust': 'Rust', 'go-trimpath': 'Go `-trimpath`',
          'rust-shared': 'Rust shared build dir'}
@@ -51,6 +52,8 @@ def stats(rounds):
         task=[t['end_ns'] for c in dev for t in c['dev']['tasks']], wall=[c['dev']['wall_ns'] for c in dev],
         cpu=[cpu([o for t in c['dev']['tasks'] for o in t['ops']]) for c in dev],
         peak=[c['dev']['peak_bytes'] for c in dev],
+        # Receipts from before process memory was sampled have none.
+        proc=[c['dev']['process_peak_bytes'] for c in dev if 'process_peak_bytes' in c['dev']],
         rate=[k * 3600 * S / c['dev']['wall_ns'] for c in dev],
         first=[o['wall_ns'] for c in dev for o in ops(c, 'dev', 'build', False)],
         edit=[o['wall_ns'] for c in dev for o in ops(c, 'dev', 'build', True)],
@@ -58,6 +61,7 @@ def stats(rounds):
         rwall=[c['release']['wall_ns'] for c in done],
         rcpu=[cpu([o for t in c['release']['tasks'] for o in t['ops'] if o['op'] == 'release']) for c in done],
         rpeak=[c['release']['peak_bytes'] for c in done],
+        rproc=[c['release']['process_peak_bytes'] for c in done if 'process_peak_bytes' in c['release']],
         rbuild=[o['wall_ns'] for c in done for o in ops(c, 'release', 'release')],
         # Disk, allocated bytes: each worktree at the task's end (after its release build), split into sources and
         # what the tool wrote; the machine-level state's growth over the K tasks; the built main checkout's output.
@@ -95,14 +99,18 @@ def lifecycle(data, size):
 
             rows.append([NAMES[lane] + killed(s['killed'][0], n), k, num(s['task'], S) + vs('task'),
                          num(s['task'], S, p95), cell(s['wall'], S), cell(s['cpu'], S) + vs('cpu'),
-                         cell(s['peak'], MIB) + vs('peak'), f'{median(s["rate"]):,.0f}' if s['rate'] else '—', num(s['first'], S),
+                         cell(s['peak'], MIB) + vs('peak'), cell(s['proc'], MIB) + vs('proc'),
+                         f'{median(s["rate"]):,.0f}' if s['rate'] else '—', num(s['first'], S),
                          num(s['edit'], S), *([num(s['test'], S)] if test else [])])
             release.append([NAMES[lane] + killed(s['killed'][1], n), k, cell(s['rwall'], S),
-                            cell(s['rcpu'], S) + vs('rcpu'), cell(s['rpeak'], MIB) + vs('rpeak'), num(s['rbuild'], S)])
-    head = ('Lane,K,Task wall s (median),Task wall s (p95),Wall to last s,Total CPU s,Group peak MiB,Tasks/hour,'
-            'First build s (median),Edit build s (median)' + (',Test s (median)' if test else ''))
+                            cell(s['rcpu'], S) + vs('rcpu'), cell(s['rpeak'], MIB) + vs('rpeak'),
+                            cell(s['rproc'], MIB) + vs('rproc'), num(s['rbuild'], S)])
+    head = ('Lane,K,Task wall s (median),Task wall s (p95),Wall to last s,Total CPU s,Group peak MiB,'
+            'Group peak process memory MiB,Tasks/hour,First build s (median),Edit build s (median)'
+            + (',Test s (median)' if test else ''))
     return (table(head, rows),
-            table('Lane,K,Wall to last s,Total CPU s,Group peak MiB,Build wall s (median)', release))
+            table('Lane,K,Wall to last s,Total CPU s,Group peak MiB,Group peak process memory MiB,'
+                  'Build wall s (median)', release))
 
 
 def disk(data, size):
@@ -147,6 +155,7 @@ def headline(data, size, k):
                      num(s['wall'], S) + versus(lane, s, base, 'wall'),
                      (f'{median(s["rate"]):,.0f}' if s['rate'] else '—') + versus(lane, s, base, 'rate'),
                      num(s['cpu'], S) + versus(lane, s, base, 'cpu'), num(s['peak'], MIB) + versus(lane, s, base, 'peak'),
+                     num(s['proc'], MIB) + versus(lane, s, base, 'proc'),
                      num(s['worktree'], MIB) + versus(lane, s, base, 'worktree'),
                      num(s['machine'], MIB) + versus(lane, s, base, 'machine') if not none else 'none'])
     lines = data['lines'][size]
@@ -159,9 +168,15 @@ def headline(data, size, k):
         f'{lines["rust"]:,} of Rust){tests}, standard library only. A task adds a git worktree, builds, then makes '
         f'20 edits, each followed by {"a build and the tests" if test else "a build"}, and ends with a release '
         f'build. Go and Rust run with their defaults; rows marked tuned change one setting a Go or Rust user might. '
-        f'Wall, tasks per hour (K × 3,600 / wall), CPU and group peak memory (all K together, the page cache of '
-        f'the files they write included) cover the development loop, not the release builds. Disk is allocated bytes '
-        f'when the tasks end: one worktree with its sources and every build\'s output (both profiles for Rust, both '
+        f'Wall, tasks per hour (K × 3,600 / wall), CPU and the two group peaks of memory (all K together) cover the '
+        f'development loop, not the release builds. Group peak is the most memory charged to the tasks at once: '
+        f'their processes\' memory, the kernel\'s on their behalf and the page cache of the files they read and '
+        f'write, which the kernel could drop under pressure. Group peak process memory is the part the processes '
+        f'hold themselves: their heaps and stacks, their in-memory files and shared memory (Kova sends each program '
+        f'or test it runs to a helper in an in-memory file) and the kernel\'s stacks and page tables for them, '
+        f'without the page cache of files on disk or the kernel\'s other memory; it is read every '
+        f'{SAMPLE_PERIOD * 1000:g} ms, so it is a lower bound: a spike between two reads is missed. Disk is '
+        f'allocated bytes when the tasks end: one worktree with its sources and every build\'s output (both profiles for Rust, both '
         f'tiers for Kova; Go\'s release build replaces its binary), and what the K tasks added to the cache each tool '
         f'keeps outside the worktree (Go keeps its compiled packages there; default Cargo keeps none). Median of '
         f'{rounds} round{"s" if rounds > 1 else ""}. Ratios are lane / Kova: above 1× costs more than Kova, except '
@@ -171,7 +186,7 @@ def headline(data, size, k):
         f'[build comparison](bench/build_compare/REPORT.md).')
     note = ''.join(f'\n\nNot run in this cell: {a}.' for a in absent)
     return caption + '\n\n' + table('Lane,Wall to last task s,Tasks/hour,Total CPU s,Group peak MiB,'
-                                     'Disk per worktree MiB,Machine-level disk MiB', rows) + note
+                                     'Group peak process memory MiB,Disk per worktree MiB,Machine-level disk MiB', rows) + note
 
 
 def edits(data, k=1):
@@ -218,7 +233,9 @@ def main():
     if args.headline:
         print(headline(data, args.headline[0], int(args.headline[1])))
         return
-    print(f'Loop: {data["loop"]}; rounds per cell: {len(data["cells"]) and max(c["round"] for c in data["cells"]) + 1}\n')
+    print(f'Loop: {data["loop"]}; rounds per cell: {len(data["cells"]) and max(c["round"] for c in data["cells"]) + 1}. '
+          f'Group peak process memory is read every {SAMPLE_PERIOD * 1000:g} ms, so it is a lower bound; what each '
+          f'memory column counts: the fairness notes.\n')
     for size in data['sizes']:
         if size == 'hello':
             continue
