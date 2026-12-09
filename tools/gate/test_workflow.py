@@ -2,6 +2,7 @@
 
 import json
 from pathlib import Path
+import subprocess
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -38,6 +39,57 @@ class Judged(unittest.TestCase):
                   patch.object(workflow, 'api', side_effect=urllib.error.URLError('down'))):
                 self.assertEqual(workflow.judged(), 0)
             self.assertEqual(out.read_text(), 'skip=false\n')
+
+    def test_only_runs_of_main_are_asked(self):
+        with TemporaryDirectory(prefix='kova-gate-tests.', dir='/var/tmp') as tmp:
+            env = {'GITHUB_REPOSITORY': 'o/r', 'GITHUB_SHA': 'c' * 40, 'WORKFLOW': 'tests.yml', 'JOB': 'x86-64 Linux',
+                   'GITHUB_RUN_ID': '9', 'GITHUB_OUTPUT': str(Path(tmp) / 'output')}
+            with (patch.dict('os.environ', env), patch('builtins.print'),
+                  patch.object(workflow, 'api', return_value={'workflow_runs': []}) as api):
+                workflow.judged()
+            self.assertIn('branch=main&', api.call_args.args[0])
+
+
+class AsMain(unittest.TestCase):
+    def setUp(self):
+        tmp = self.enterContext(TemporaryDirectory(prefix='kova-gate-tests.', dir='/var/tmp'))
+        self.root = Path(tmp)
+        self.git('init', '--quiet', '--initial-branch=main')
+        self.git('commit', '--quiet', '--allow-empty', '-m', 'one')
+        self.first = self.git('rev-parse', 'HEAD')
+        self.git('switch', '--quiet', '-c', 'fix')
+        self.git('commit', '--quiet', '--allow-empty', '-m', 'two')
+
+    def git(self, *argv):
+        return subprocess.run(['git', '-c', 'user.name=t', '-c', 'user.email=t@t', *argv], cwd=self.root,
+                              check=True, capture_output=True, text=True).stdout.strip()
+
+    def as_main(self, env):
+        with patch.dict('os.environ', env, clear=True):
+            workflow.as_main(self.root)
+
+    def test_a_job_on_another_branch_checks_its_commit_as_main(self):
+        self.as_main({'GITHUB_ACTIONS': 'true', 'GITHUB_REF': 'refs/heads/main'})
+        self.assertEqual(self.git('rev-parse', 'main'), self.first)
+        self.git('branch', '--delete', '--force', 'main')  # as a job's checkout of `fix` has no main
+        self.as_main({'GITHUB_ACTIONS': 'true', 'GITHUB_REF': 'refs/heads/fix'})
+        self.assertEqual(self.git('rev-parse', 'main'), self.git('rev-parse', 'HEAD'))
+
+    def test_never_moves_a_main_nor_runs_outside_a_job(self):
+        detached = ['switch', '--quiet', '--detach', 'main']
+        for env, checkout in [({'GITHUB_ACTIONS': 'true', 'GITHUB_REF': 'refs/heads/fix'}, []),
+                              ({'GITHUB_ACTIONS': 'true', 'GITHUB_REF': 'refs/tags/v1'}, detached),
+                              ({'GITHUB_REF': 'refs/heads/fix'}, []),
+                              ({'GITHUB_ACTIONS': 'true', 'GITHUB_REF': ''}, []),
+                              ({'GITHUB_REF': 'refs/heads/main'}, []),
+                              ({}, [])]:
+            with self.subTest(env=env, checkout=checkout):
+                if checkout:
+                    self.git(*checkout)
+                    self.git('commit', '--quiet', '--allow-empty', '-m', 'three')
+                with self.assertRaises(SystemExit):
+                    self.as_main(env)
+                self.assertEqual(self.git('rev-parse', 'main'), self.first)
 
 
 class Summary(unittest.TestCase):

@@ -3,17 +3,17 @@
 around tools/test.py, which plans, runs and judges it.
 
   tools/gate/workflow.py judged         whether another run's job already judged this commit with a whole `main`
-  tools/gate/workflow.py setup DIR      the host's packages (and on Linux its user manager); Zig and Go in DIR
+  tools/gate/workflow.py setup DIR      the host's packages (and on Linux its user manager); Zig and Go in DIR;
+                                        on another branch, its commit as main (in a GitHub Actions job only)
   tools/gate/workflow.py zig DIR        Zig alone, as setup installs it (the release workflow's build)
   tools/gate/workflow.py report OUT     the job summary, and the artifact's files in OUT
 
-`judged` (a scheduled `main`): GitHub's API through GITHUB_TOKEN lists this workflow's newest 100 runs on
-GITHUB_SHA; another run titled `main` (a whole `main`, not `--only` or `--at`) whose job named JOB (this one's, as
-`x86-64 Linux`) ended its Run step passed or failed judged it, so this job ends at once. A job that was cancelled
-or ended this way judged nothing. On a tip unchanged for about two days the judging run falls out of those 100, and
-one more `main` runs. An API error is a warning and the run goes on: a redundant run costs less than a commit never
-judged. Writes `skip=true` or `skip=false` to
-GITHUB_OUTPUT.
+`judged` (a scheduled `main`): GitHub's API through GITHUB_TOKEN lists this workflow's newest 100 runs on GITHUB_SHA
+on main (a run on another branch judges nothing of main's); another run titled `main` (a whole `main`, not `--only`
+or `--at`) whose job named JOB (this one's, as `x86-64 Linux`) ended its Run step passed or failed judged it, so
+this job ends at once. A job that was cancelled or ended this way judged nothing. On a tip unchanged for about two
+days the judging run falls out of those 100, and one more `main` runs. An API error is a warning and the run goes
+on: a redundant run costs less than a commit never judged. Writes `skip=true` or `skip=false` to GITHUB_OUTPUT.
 
 `setup`, on the machine's platform (PLATFORMS): the packages the run needs that the image lacks, on Linux from apt,
 on macOS from Homebrew (GNU time and timeout, which preflight's TIME and TIMEOUT name there); on Linux an AppArmor
@@ -22,7 +22,10 @@ Ubuntu 24.04 refuses a program without one (`kernel.apparmor_restrict_unprivileg
 bwrap, and a lingering user manager, so that `systemd-run --user --scope` can delegate the cgroup the case runner
 needs (its variables written to GITHUB_ENV); Zig from the community mirrors in random order, as ziglang.org asks of
 automated downloads, and from ziglang.org if none serves it; Go from go.dev, for the TLS suites. Each archive is
-checked against its pinned SHA-256 before it is unpacked. Writes the bin folders to GITHUB_PATH.
+checked against its pinned SHA-256 before it is unpacked. Writes the bin folders to GITHUB_PATH. On a ref other than
+main (GITHUB_REF), first makes the checkout's `main` at the commit checked out: test.py checks commits of main with
+main's tools, so a run on another branch checks that branch as if it were main. It runs only in a GitHub Actions job
+(GITHUB_ACTIONS) and never moves a `main` the checkout already has, so it can't move a developer's.
 
 `report`: the run's receipt folder is the one folder under `<git common dir>/kova-test/<tier>/` (a hosted runner
 starts with none). Appends REPORT.md's lane table and the sections of the lanes that didn't pass to
@@ -103,7 +106,8 @@ def judged_by(runs, jobs, this_run, name):
 def judged():
     repo, sha, workflow = os.environ['GITHUB_REPOSITORY'], os.environ['GITHUB_SHA'], os.environ['WORKFLOW']
     try:
-        runs = api(f'/repos/{repo}/actions/workflows/{workflow}/runs?head_sha={sha}&per_page=100')['workflow_runs']
+        runs = api(f'/repos/{repo}/actions/workflows/{workflow}/runs?head_sha={sha}&branch=main&per_page=100')
+        runs = runs['workflow_runs']
         by = judged_by(runs, lambda run: api(f'/repos/{repo}/actions/runs/{run}/jobs?per_page=100')['jobs'],
                        int(os.environ['GITHUB_RUN_ID']), os.environ['JOB'])
     except (OSError, ValueError, KeyError, TypeError) as error:  # urllib's errors are OSErrors
@@ -128,7 +132,25 @@ def fetch(url, sha256, into):
         return True
 
 
+def as_main(root=ROOT):
+    """In a GitHub Actions job on a ref other than main, the checkout's `main` made at the commit checked out.
+
+    Refuses anywhere but in a job. It only creates `main`, never moves one: the job's fresh checkout of another ref
+    has none (actions/checkout makes only the branch it checks out), and a checkout that has one is not such."""
+    ref = os.environ.get('GITHUB_REF', '')
+    if os.environ.get('GITHUB_ACTIONS') != 'true' or not ref:
+        raise SystemExit('workflow.py: setup prepares a GitHub Actions job (GITHUB_ACTIONS=true, GITHUB_REF set), '
+                         'never another machine')
+    if ref == 'refs/heads/main':
+        return
+    made = subprocess.run(['git', 'branch', 'main', 'HEAD'], cwd=root, capture_output=True, text=True)
+    if made.returncode:
+        raise SystemExit(f'workflow.py: a run on {ref} checks its commit as main, but `main` was not made there '
+                         f'(it is never moved): {made.stderr.strip()}')
+
+
 def setup(directory):
+    as_main()
     if sys.platform == 'darwin':
         subprocess.run(['brew', 'install', '--quiet', *BREW], check=True,
                        env=dict(os.environ, HOMEBREW_NO_AUTO_UPDATE='1', HOMEBREW_NO_INSTALL_UPGRADE='1',
