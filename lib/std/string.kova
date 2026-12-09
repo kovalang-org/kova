@@ -6,6 +6,7 @@ import std
 import std::ascii
 import std::math
 import std::os
+import std::ptr
 
 // A position is a byte offset, and every part searched for is a `String` of one byte or
 // more: an empty one panics, naming the function. A one-byte
@@ -214,31 +215,44 @@ pub iterator (s: String).split(sep: String) String in s {
     }
 }
 
-// Splits a string on ASCII whitespace (as `trim` reads it), yielding only nonempty words.
+// Splits a string at whitespace, as `trim` reads it, yielding the runs between, each nonempty.
 pub iterator (s: String).words() String in s {
+    // A byte of text costs one look-up and one test, as Go's `Fields` reads its own table:
+    // two compares per byte, a space's and 0xC2's, took a quarter longer on ASCII text.
+    let table: []u8 = SPACE_CLASS[..<256]
+    let class: Ptr<u8> = ptr::of(table[0])
     var start: usize = 0
     for i, b in s.bytes() {
-        // No per-byte call to ascii::is_space: reject most bytes with one comparison.
-        // The only separators are space and the five bytes from tab through CR. Two tests,
-        // not one `||`: an iterator body gets no opt/ pass, so a joined test costs a bool per byte.
-        if b > ' ' {
+        // A byte is below 256, the table's length.
+        let c: u8 = ptr::item(class, usize(b))
+        if c == 0 {
             continue
         }
-        if b != ' ' && (b < '\t' || b > '\r') {
-            continue
+        let n: usize
+        if c == 1 {
+            n = 1
+        } else {
+            n = wide_space(s, i)
+            if n == 0 {
+                continue
+            }
         }
         if start != i {
             yield s[start..<i]
         }
-        start = i + 1
+        start = i + n
     }
     if start < s.len() {
         yield s[start..]
     }
 }
 
-// A view of `s` without the whitespace at either end: a space, `\t`, `\n`, `\r`, `\v` and
-// `\f`, as C's `isspace`.
+// A view of `s` without the whitespace at either end: Unicode's White_Space, the 25
+// characters Go's `strings.TrimSpace` and Rust's `trim` take. Those are a space, `\t`, `\n`,
+// `\v`, `\f`, `\r`, U+0085, the no-break space U+00A0, U+1680, U+2000 to U+200A, U+2028,
+// U+2029, U+202F, U+205F and U+3000. Bytes that aren't valid UTF-8 are text, and no
+// character is split. A format that names its own, as HTTP's space and tab, tests its bytes
+// itself, as `ascii::is_space(b)` or `b == ' '` does.
 pub fn (s: String).trim() String in s {
     return s.trim_start().trim_end()
 }
@@ -246,8 +260,25 @@ pub fn (s: String).trim() String in s {
 // A view of `s` without the whitespace at its start, as `trim` reads it.
 pub fn (s: String).trim_start() String in s {
     var first: usize = 0
-    for first < s.len() && ascii::is_space(s[first]) {
-        first += 1
+    // Tests nested and apart as in `words`: fewer than `ascii::is_space` makes.
+    for first < s.len() {
+        let b: u8 = s[first]
+        if b > ' ' {
+            if b < 0xC2 {
+                break
+            }
+            let n: usize = wide_space(s, first)
+            if n == 0 {
+                break
+            }
+            first += n
+        } else if b == ' ' {
+            first += 1
+        } else if b >= '\t' && b <= '\r' {
+            first += 1
+        } else {
+            break
+        }
     }
     return s[first..]
 }
@@ -255,10 +286,59 @@ pub fn (s: String).trim_start() String in s {
 // A view of `s` without the whitespace at its end, as `trim` reads it: indentation stays.
 pub fn (s: String).trim_end() String in s {
     var past: usize = s.len()
-    for past > 0 && ascii::is_space(s[past - 1]) {
-        past -= 1
+    for past > 0 {
+        let b: u8 = s[past - 1]
+        if b > ' ' {
+            // Only a later byte, 0x80 to 0xBF, ends a whitespace character past ASCII.
+            if b < 0x80 || b > 0xBF {
+                break
+            }
+            if past >= 2 && wide_space(s, past - 2) == 2 {
+                past -= 2
+            } else if past >= 3 && wide_space(s, past - 3) == 3 {
+                past -= 3
+            } else {
+                break
+            }
+        } else if b == ' ' {
+            past -= 1
+        } else if b >= '\t' && b <= '\r' {
+            past -= 1
+        } else {
+            break
+        }
     }
     return s[..<past]
+}
+
+// The length of the whitespace character past ASCII that starts at `s[at]`, 2 or 3 bytes,
+// or 0 where none does. Each one's first byte is 0xC2, 0xE1, 0xE2 or 0xE3, so any other
+// byte is decoded no further.
+fn wide_space(s: String, at: usize) usize {
+    let b: u8 = s[at]
+    let n: usize
+    if b == 0xC2 {
+        n = 2
+    } else if b < 0xE1 || b > 0xE3 {
+        return 0
+    } else {
+        n = 3
+    }
+    if at + n > s.len() {
+        return 0
+    }
+    // The first byte's payload, 2 of 0xC2 or 1 to 3 of 0xE1 to 0xE3, is its low four bits.
+    var cp: u32 = u32(b & 0x0F)
+    for c in s[(at + 1)..<(at + n)].bytes() {
+        if (c & 0xC0) != 0x80 {
+            return 0
+        }
+        cp = (cp << 6) | u32(c & 0x3F)
+    }
+    match cp {
+        0x85, 0xA0, 0x1680, 0x2000..=0x200A, 0x2028, 0x2029, 0x202F, 0x205F, 0x3000 => return n
+        _ => return 0
+    }
 }
 
 // A view of `s` without `part` at its start, once, where it starts with it; else `s` whole.
@@ -759,3 +839,265 @@ pub fn i64.from_big_endian(bytes: []u8) i64
 // Encodes `n` as 8 big-endian bytes (two's complement).
 #compiler
 pub fn i64.to_big_endian(n: i64) [8]u8
+
+// Each byte's part in whitespace, for `words`: 0 for text, 1 for ASCII whitespace, and 2 for
+// the first byte of a whitespace character past ASCII, 0xC2, 0xE1, 0xE2 or 0xE3, which
+// `wide_space` decodes.
+const SPACE_CLASS: [256]u8 = [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    1,
+    1,
+    1,
+    1,
+    1,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    1,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    2,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    2,
+    2,
+    2,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+]

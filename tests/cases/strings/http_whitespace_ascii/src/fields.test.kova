@@ -1,0 +1,58 @@
+import std
+import std::http
+import std::httptest
+import std::testing
+
+// What the handler was given: a header's value and the cookie `id`, `|` between.
+fn echo(req: http::Request, _: u8, _: std::Io) http::Response!std::IoError {
+    let note: String = req.headers.first("x-note").clone() ?? "none"
+    let id: String = req.cookie("id").clone() ?? "none"
+    return http::Response.text(200, "${note}|${id}")
+}
+
+fn read(req: own http::Request, _: u8, io: std::Io) http::Response!std::IoError {
+    var r: http::Request = own req
+    let n: u32 = try r->read_json<u32>(64, io)
+    return http::Response.text(200, "${n}")
+}
+
+fn routes() http::Routes<u8> {
+    var table = http::Routes<u8>.new()
+    table->add(http::Method.Get, "/echo", echo)
+    table->add(http::Method.Post, "/read", read)
+    return table
+}
+
+// HTTP's optional whitespace is a space or a tab: a no-break space around a field's value,
+// before a cookie's name or around a media type is part of the text, where `trim` would take it.
+test "a field's value and a cookie's name keep a no-break space; tabs and spaces go" (
+    sim: testing::World,
+) {
+    var request = http::ClientRequest.new(http::Method.Get, "http://shop.test/echo")
+    request.headers->add("x-note", "\t \u{a0}note\u{2028} \t")
+    request.headers->add("cookie", "\u{a0}id=nbsp; \u{3000}id=wide;  id=plain")
+    let got: httptest::Recorded = try httptest::call(routes(), 0, request, sim.io())
+    testing::expect_eq(got.status, 200)
+    testing::expect_eq(got.body, "\u{a0}note\u{2028}|plain")
+}
+
+test "a media type with a no-break space before it is not JSON's" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let nbsp = http::ClientRequest.bytes(
+        http::Method.Post,
+        "http://shop.test/read",
+        "\u{a0}application/json",
+        "7",
+    )
+    let refused: httptest::Recorded = try httptest::call(routes(), 0, nbsp, io)
+    testing::expect_eq(refused.status, 415)
+    let ows = http::ClientRequest.bytes(
+        http::Method.Post,
+        "http://shop.test/read",
+        " application/json\t; charset=utf-8",
+        "7",
+    )
+    let taken: httptest::Recorded = try httptest::call(routes(), 0, ows, io)
+    testing::expect_eq(taken.status, 200)
+    testing::expect_eq(taken.body, "7")
+}

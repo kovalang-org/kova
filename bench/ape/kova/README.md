@@ -51,11 +51,11 @@ Lines that are neither blank nor comments, program and tests counted apart; Go's
 | | program | tests |
 | --- | --- | --- |
 | Go original | 2,910 (25 files) | 3,700 (15 files) |
-| Kova port | 3,632 (25 files) | 4,088 (16 files) |
+| Kova port | 3,566 (25 files) | 4,088 (16 files) |
 
 Counted with `grep -hvE '^\s*(//|$)' FILES | wc -l`. Go: program = the `*.go` files outside `e2e/` that aren't `*_test.go`; tests = the `*_test.go` files outside `e2e/`. Kova: tests = `src/**/*.test.kova`; program = the other `src/**/*.kova` files, less the 255 such lines of the five embedded Markdown files in `src/framework/framework.kova`, which the original and the Rust port keep in `.md` files outside their count.
 
-The formatter breaks lines at 100 columns where `gofmt` doesn't, which spreads long calls and the tests' case tables over more lines. Some of the program's lines do what Go's standard library does for the original and Kova's doesn't: Unicode white space (`task::trim_space`, `task::fields`), Go's quoting of invalid UTF-8 and the flag parsing (`FlagSet`).
+The formatter breaks lines at 100 columns where `gofmt` doesn't, which spreads long calls and the tests' case tables over more lines. Some of the program's lines do what Go's standard library does for the original and Kova's doesn't: Go's quoting of invalid UTF-8 and the flag parsing (`FlagSet`).
 
 ## Where it differs
 
@@ -70,7 +70,6 @@ Behaviour, byte for byte, is the same for everything the program says and does: 
 - `lockfile::acquire` gives an `fs::Lock`, held by a `hold` block until its end, where Go returns a release function; a timeout is `std::IoError.TimedOut` (Go's `ErrTimeout`).
 - `fsx::write_atomic` renames a temporary file over the path, as the original does, rather than use `fs::Draft`, which writes through a link and keeps a replaced file's mode; the temporary file's random part is 32 hex digits where Go's is base 36.
 - `task::parse` keeps the path it is given; Go's makes a relative one absolute from the working directory. Every caller gives an absolute path.
-- Kova's `String.trim` and `words` take ASCII white space only; `task::trim_space` and `task::fields` take Unicode's, as Go's `strings.TrimSpace` and `Fields` do, wherever the original reads text a person wrote. Git's own output is trimmed with `String.trim`, which differs only for a branch name ending in non-ASCII white space.
 - Quoted values in messages (Go's `%q`) come from `task::quote`, which escapes `"`, `\`, ASCII control bytes and each byte of invalid UTF-8 as `strconv.Quote` does and writes every other character as it is, where Go also escapes the ones Unicode doesn't class as printable (a no-break space is `\u00a0` there).
 - `new` reads a body from standard input when it isn't a terminal; Go also skips `/dev/null`, which reads as empty here, so it gives no body either way.
 - The board's merge checks run in a `taskgroup` of at most 8 tasks; when several fail, the first error to happen is reported where Go reports the first in job order. The board's own `get` helper is `Task.get`.

@@ -51,9 +51,9 @@ fn guest() User {
 The text functions were designed as one set, from what the cases, `std`, the dry run and a 3,450-line Go CLI do with text, not one at a time as programs asked. Programs do four things with text: ask about it, take a part of it, walk it in pieces, build it. Each job has one form.
 
 - **A position is a byte offset, and every searched part is a `String`.** A match of valid UTF-8 inside valid UTF-8 starts and ends on a character boundary, so no search needs code points, and slicing at a position a search gave never splits a character. A byte is a one-byte string, `s.index_of(",")`: one function for a byte or a run, and a character literal there doesn't compile.
-- **A function whose answer depends on what a character means is in `std::ascii`, later `std::unicode`; one that moves bytes is a method**, correct for any UTF-8. `ascii::lower(s)` says which alphabet it lowers, where `s.to_lower()` would promise Unicode's. `trim` and `words` are methods though they read whitespace: theirs is fixed, a non-ASCII space is content and no character is split, where lowering only ASCII would be silently wrong for `Élan`.
+- **A function whose answer depends on what a character means is in `std::ascii`, later `std::unicode`; one that moves bytes is a method**, correct for any UTF-8. `ascii::lower(s)` says which alphabet it lowers, where `s.to_lower()` would promise Unicode's. `trim` and `words` are methods though they read whitespace: Unicode's is a fixed set of 25 characters, so they are right for any UTF-8 without Unicode's tables and split no character, where lowering needs those tables and lowering only ASCII would be silently wrong for `Élan`.
 - **A searched part is never empty.** An empty part, separator or `old` panics, naming the function; a literal `""` doesn't compile (`empty-part`). Why: what an empty part means differs by function and by language (Go's `Split(s, "")` splits into characters, `Index(s, "")` is 0), and an empty one is mostly a variable empty by mistake. `join`'s `sep` and `replace_all`'s `new` are not searched and may be empty.
-- **Whitespace is space, `\t`, `\n`, `\r`, `\v` and `\f`**, for `trim`, `trim_start`, `trim_end`, `words` and `ascii::is_space`: C's `isspace`, as in Go, Python and Zig.
+- **Whitespace is Unicode's White_Space for `trim`, `trim_start`, `trim_end` and `words`**: space, `\t`, `\n`, `\v`, `\f`, `\r`, U+0085, the no-break space U+00A0, U+1680, U+2000 to U+200A, U+2028, U+2029, U+202F, U+205F and U+3000. Bytes that aren't valid UTF-8 are content, and no character is split. `ascii::is_space` is ASCII's six, C's `isspace`. Why: Go's `strings.TrimSpace` and `Fields` (`unicode.IsSpace`) and Rust's `trim` and `split_whitespace` take these 25; Python's `str.strip` adds U+001C to U+001F, and TypeScript's `trim` takes U+FEFF and not U+0085. Only Zig (`std.ascii.whitespace`) and C take ASCII's alone, and Rust names that form apart, `trim_ascii`. An ASCII-only `trim` is silent for a writer from the others: it leaves a no-break space on the text with no error, and a port of a Go program found it only by comparing its output with the original's byte for byte.
 
 Asking:
 
@@ -208,7 +208,7 @@ The first bad byte wins over a short end. Each decoder's alphabet and groups: [T
 - **A prefix that must be there is named twice**, `starts_with("--")` then `trim_prefix("--")`.
 - **`cut` needs a null test even where the format guarantees the separator.**
 - **The pieces of a walk can't be indexed or counted without the loop**: the third field is a test of `i`, and a list of them is a loop of `.clone()`s.
-- **`trim` and `words` see only ASCII whitespace**: a no-break space is content.
+- **`trim` and `words` take Unicode's whitespace**, so a format whose specification names ASCII's, as HTTP's fields and cookies do, can't use them without accepting more than it should; `std` trims those with an ASCII trim of its own (question below). `words` looks each byte up in a table of 256 entries where ASCII's set alone needs one compare: about the same time on ASCII text, in more instructions.
 
 ## Alternatives considered
 
@@ -257,6 +257,7 @@ The first bad byte wins over a short end. Each decoder's alphabet and groups: [T
 | `lines` keeping the `\n`, as Go's `Lines` | Every caller trims it |
 | `s.split("\n")` and `s.split("\r\n")` refused, with `s.lines()` as the fix | They differ from `lines()` on a final line end, on the `\r` of a `\r\n` and on a bare `\n` in a `\r\n` format, and the pieces of a split join back into the text where lines don't: the fix would change what right code does ([Tooling](tooling.md#tooling)). In the dry run a writer of a parser whose input splits at `\n` alone wrote an `index_of` loop by hand to get past it |
 | `sep.join(xs)`, as Python; `strings.Join(xs, sep)`, as Go | `xs.join(sep)` reads in order: the items, then what goes between |
+| Whitespace as C's `isspace`, ASCII's six bytes, as Zig and C | Silent for a writer from Go, Rust, Python or TypeScript, whose `trim` takes a no-break space off: a port of a Go program left one on its text, and only a byte-for-byte comparison with the original found it |
 | Trimming a set of characters, Go's `Trim(s, cutset)` | Go's `TrimLeft(s, "http://")` is misread as taking a prefix often enough that staticcheck warns (SA1024); `trim_prefix` names a part |
 
 ### Not yet
@@ -266,6 +267,19 @@ The first bad byte wins over a short end. Each decoder's alphabet and groups: [T
 - **`std::unicode`**: properties, case, graphemes, display width, normalisation.
 
 ## Open questions
+
+### Question 354: Does a program get an ASCII-only trim?
+
+`trim` takes Unicode's whitespace. A format whose specification names ASCII's must not take a no-break space off: HTTP's optional whitespace is space and tab. Each of `std`'s own five trims outside `String` is such a place, all in HTTP (a field's value, `Connection`'s options, `Content-Type`'s media type twice, a cookie's pairs), and they use an ASCII trim programs can't call. Rust has `trim_ascii` and `split_ascii_whitespace`; Go's `strings` has none, but `net/textproto` exports `TrimString` for its own protocols; Python's `bytes.strip` is ASCII's; Zig's `std.mem.trim(u8, s, " \t")` and C's `isspace` loops take a set the caller names.
+- **A: None** (recommended) — a wire format's parser writes its own: `for b in s.bytes()` with `ascii::is_space(b)`, or `trim_prefix(" ")`.
+  + One trim, one meaning; nothing to choose wrong. − A loop of a few lines in a protocol parser.
+- **B: `ascii::trim(s)`, `ascii::trim_start(s)`, `ascii::trim_end(s)`** — the two `std` uses made `pub`, and the end's beside them.
+  + Says the alphabet on the line, as `ascii::lower(s)` does. − Two trims, and a writer must know which a format wants.
+- **C: `s.trim_ascii()` and its kin, methods as Rust's** — `s.trim_ascii_start()`, `s.trim_ascii_end()`.
+  + Rust's name. − A method whose answer depends on an alphabet, where Kova puts those in `std::ascii`.
+Why A: most programs read text a person wrote, which `trim` serves; the protocols with a fixed set are mostly `std`'s own, and Go leaves them to the protocol's package. Evidence: `std`'s five HTTP trims.
+Confidence: medium; a second program parsing a wire format by hand would bring B.
+Easiest to reverse: A; B adds a name later without breaking any program.
 
 ### Question 343: Which case do hex escapes write?
 

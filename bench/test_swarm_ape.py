@@ -96,7 +96,7 @@ class CountTest(unittest.TestCase):
     def test_the_versions_size_as_their_readmes_count(self):
         sizes = {lang: ape.size(lang, ape.original(lang)) for lang in ape.LANGS}
         self.assertEqual(sizes, dict(go=dict(program=2910, tests=3700), rust=dict(program=3303, tests=5094),
-                                     kova=dict(program=3632, tests=4088)))
+                                     kova=dict(program=3566, tests=4088)))
         self.assertEqual({lang: ape.test_count(lang, ape.original(lang)) for lang in ape.LANGS},
                          dict(go=101, rust=102, kova=102))
 

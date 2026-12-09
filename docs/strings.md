@@ -154,14 +154,15 @@ Positions are byte offsets. A searched part is a non-empty `String`: a literal `
 | `s.index_of(p)`, `s.last_index_of(p)` | `?usize`, start of the first or last match. From a position: `s[at..].index_of(p)` |
 | `s.count(p)` | Non-overlapping matches |
 | `s.cut(sep)`, `s.cut_last(sep)` | `?std::Cut` with `.before` and `.after`, split at the first or last `sep` |
-| `s.trim()`, `s.trim_start()`, `s.trim_end()` | Without ASCII whitespace (space, `\t`, `\n`, `\r`, `\v`, `\f`) |
+| `s.trim()`, `s.trim_start()`, `s.trim_end()` | Without whitespace at both ends, the start or the end (below) |
 | `s.trim_prefix(p)`, `s.trim_suffix(p)` | Without `p` once, or `s` unchanged |
 | `for l in s.lines()` | Lines without `\n` or `\r\n`; a final line break adds no empty line |
 | `for p in s.split(sep)` | Every piece, empty ones kept: `"a,,b"` gives `a`, `""`, `b` |
-| `for w in s.words()` | Runs of non-whitespace |
+| `for w in s.words()` | Runs between whitespace, never empty |
 | `s.replace_all(old, new)`, `s.repeat(n)`, `xs.join(sep)` | New owned `String`s |
 
 - Only the last row allocates.
+- Whitespace, for `trim`, `trim_start`, `trim_end` and `words`, is Unicode's White_Space, as Go's `strings.TrimSpace` and `Fields` and Rust's `trim` and `split_whitespace` take it: space, `\t`, `\n`, `\v`, `\f`, `\r`, U+0085, the no-break space U+00A0, U+1680, U+2000 to U+200A, U+2028, U+2029, U+202F, U+205F and U+3000. Bytes that aren't valid UTF-8 are text, and no character is split. `ascii::is_space(b)` tests ASCII's six alone; a format that names its own whitespace, as HTTP's space and tab, tests its bytes itself, with `ascii::is_space(b)` or `b == ' '`.
 - Use `s.starts_with(prefix)` instead of slicing and comparing a prefix by its literal length (`prefix-length`).
 - `s.index_of(p) != null` with the index unread is `index-test`: use `s.contains(p)`.
 - `s.split("\n")` gives the exact pieces: a final `\n` gives an empty last piece, a `\r` before a `\n` stays in its piece, and the pieces joined with `"\n"` give `s` back. `s.lines()` reads `\n` or `\r\n` and drops a final end. A format with one line end, as a `\r\n` protocol that refuses a bare `\n`, splits at it.
