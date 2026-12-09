@@ -185,6 +185,7 @@ enum Cell {
         n: usize,
         ns: List<usize>,
         grid: List<List<String>>,
+        bs: List<bool>,
     },
     Raw {
         a: u64,
@@ -201,12 +202,19 @@ fn fresh() Cell {
     ns->push(1)
     var grid = List<List<String>>.new()
     grid->push(items.clone())
-    return Cell.Full{ text: "text".clone(), items: own items, n: 1, ns: own ns, grid: own grid }
+    var bs = List<bool>.new()
+    bs->push(true)
+    return Cell.Full{ text: "text".clone(), items: own items, n: 1, ns: own ns, grid: own grid, bs: own bs }
 }
 
 fn (c: mut Cell)->end() usize {
     c.* = Cell.Raw{ a: 4702111234474983745, b: 4702111234474983745, c: 4702111234474983745, d: 4702111234474983745 }
     return 0
+}
+
+fn (c: mut Cell)->ended() bool {
+    c.* = Cell.Raw{ a: 4702111234474983745, b: 4702111234474983745, c: 4702111234474983745, d: 4702111234474983745 }
+    return true
 }
 
 fn (c: mut Cell)->sample() String {
@@ -219,6 +227,10 @@ fn slot(xs: mut List<String>) mut String in xs {
 }
 
 fn slotn(xs: mut List<usize>) mut usize in xs {
+    return xs[0]
+}
+
+fn flag(xs: mut List<bool>) mut bool in xs {
     return xs[0]
 }
 
@@ -240,6 +252,10 @@ fn read(_: String, _: usize) usize {
 
 fn readn(n: usize, _: usize) usize {
     return n
+}
+
+fn readb(_: bool, _: usize) usize {
+    return 1
 }
 
 fn put(s: mut String, _: usize) usize {
@@ -275,6 +291,7 @@ PATHS = (
     Path("slot", "slot(mut c.items)", "read", "same-value"),
     Path("n", "c.n", "readn", ""),
     Path("slotn", "slotn(mut c.ns)", "readn", ""),
+    Path("flag", "flag(mut c.bs)", "readb", ""),
     Path("mut_text", "mut c.text", "put", "narrowing-ended"),
     Path("mut_item", "mut c.items[0]", "put", "same-value"),
     Path("mut_slot", "mut slot(mut c.items)", "put", "same-value"),
@@ -309,7 +326,20 @@ STATEMENTS = (
     ("pick_item_before", 'testing::expect(put(mut pick(mut c.items)[k], 0) == 1)\ntesting::expect(c.items[0] == "written")', ""),
 )
 
-POSITIONS = ("call", "operator", "interpolation", "index")
+POSITIONS = ("call", "operator", "compare", "interpolation", "index")
+
+# The later operand beside a read: a value of the read's type where the path's own index ends the
+# narrowing, else a call that replaces the variant and returns one.
+LATER = {"read": ('"x"', "c->sample()"), "readn": ("0", "c->end()"), "readb": ("true", "c->ended()")}
+
+# A primitive read beside the later operand: joined by an operator, then compared with `==`, each
+# true when the primitive was copied before the change, as the language orders it; and the text of
+# their interpolation. Only a primitive read has a `compare` position: the other operator rows
+# already compare.
+PRIMITIVE = {
+    "readn": ("{p} + {o} == 1", "{p} == {o} + 1", "10"),
+    "readb": ("{p} && {o}", "{p} == {o}", "truetrue"),
+}
 
 
 def narrowed_use(p, pos):
@@ -321,15 +351,17 @@ def narrowed_use(p, pos):
         return call
     if pos == "index":
         return f"{p.sink}({p.expr}, ys[{later}])"
-    if p.sink in ("read", "readn"):
+    if p.sink in LATER:
         # The read itself is the operand; the later one has its type.
-        other = {"read": ('"x"', "c->sample()"), "readn": ("0", "c->end()")}[p.sink][not p.inside]
-        if pos == "operator":
-            # 1 when the number was copied before the change, as the language orders it.
-            return f"testing::expect({p.expr} != {other})" if p.sink == "read" else f"testing::expect({p.expr} + {other} == 1)"
+        other = LATER[p.sink][not p.inside]
+        if pos == "operator" and p.sink == "read":
+            return f"testing::expect({p.expr} != {other})"
+        if pos in ("operator", "compare"):
+            return f"testing::expect({PRIMITIVE[p.sink][pos == 'compare'].format(p=p.expr, o=other)})"
         if p.inside:
             return f'let s = "${{{p.expr}}}"'
-        return f'let s = "${{{p.expr}}}${{{other}}}"' + ('\ntesting::expect(s == "10")' if p.sink == "readn" else "")
+        text = f'\ntesting::expect(s == "{PRIMITIVE[p.sink][2]}")' if p.sink in PRIMITIVE else ""
+        return f'let s = "${{{p.expr}}}${{{other}}}"' + text
     # A writable or moved operand is a call's argument; the call stands in the operator.
     return f"testing::expect({call} == 1)" if pos == "operator" else f'let s = "${{{call}}}"'
 
@@ -353,7 +385,7 @@ def narrowed_paths():
     copied = "a primitive is copied at its turn, before the change (design/memory.md, Borrows and parameter modes)"
     for p in PATHS:
         for pos in POSITIONS:
-            if p.inside and pos == "index":
+            if p.inside and pos == "index" or pos == "compare" and p.sink not in PRIMITIVE:
                 continue
             verdict = f"reject[{p.code}]" if p.code else "accept"
             yield (f"same_call_narrowed_{p.name}_{pos}", narrowed_program(narrowed_use(p, pos)), verdict,
