@@ -44,11 +44,12 @@ PLATFORMS = {
     'macos-arm64': 'aarch64-macos.14.4',
 }
 
-# Safety checks stay on in the compiler: a bug in it then stops with a message and a stack trace
-# instead of building a wrong program. Their cost, against ReleaseFast on one 4-vCPU x86-64 runner: a
-# generated 100,000-line program's development build 0.94 s instead of 0.80, its release build 3.1 s
-# instead of 2.2, `kova` 78 MiB instead of 103 (its archive 28 MiB instead of 33).
-OPTIMIZE = 'ReleaseSafe'
+# The released compiler is built as the one the benchmarks measure, without Zig's safety checks, so
+# what users time is what is published. Against ReleaseSafe on one 4-vCPU x86-64 runner: a generated
+# 100,000-line program's development build 0.80 s instead of 0.94, its release build 2.2 s instead of
+# 3.1, `kova` 103 MiB instead of 78 (its archive 33 MiB instead of 28). The cost: a compiler bug that a
+# safety check would have stopped with a message and a stack trace is undefined behaviour here.
+OPTIMIZE = 'ReleaseFast'
 
 # Each licence text the archive's parts need (THIRD_PARTY_NOTICES.md says which part each covers):
 # its path in the archive's `licenses/`, its source (`zig:` = in the Zig installation), and the platforms
