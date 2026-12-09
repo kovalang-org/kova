@@ -20,13 +20,15 @@ BUILD_CHECKS = {'python-tests', 'check-docs', 'debug-units', 'release-units', 't
 # machine, and check the tools they need there (a probe skipped for a missing tool fails the lane): a run of one alone
 # needs here only what starts its command.
 TARGET_CHECKS = {'linux-arm64', 'linux-arm64-16k', 'macos-arm64'}
+# So does the runtime's C suite, which runs on every machine: its verdict refuses a build it couldn't make or run.
+ALONE = TARGET_CHECKS | {'runtime-conformance'}
 # GNU time and timeout, which each of a run's commands runs under: the system's on Linux, Homebrew's (g-prefixed)
 # on macOS.
 TIME, TIMEOUT = ('/usr/bin/time', 'timeout') if sys.platform == 'linux' else ('gtime', 'gtimeout')
 
 
 def required_tools(config, env):
-    if config.get('only') in TARGET_CHECKS:
+    if config.get('only') in ALONE:
         return found_tools([sys.executable, TIME, TIMEOUT, 'git', 'nice'], env)
     names = [sys.executable, TIME, *BASE_TOOLS]
     if config.get('only') not in BUILD_CHECKS:
@@ -52,7 +54,7 @@ def found_tools(names, env):
 
 
 def check_tool_capabilities(config, tools, env, scratch):
-    if config.get('only') in BUILD_CHECKS | TARGET_CHECKS:
+    if config.get('only') in BUILD_CHECKS | ALONE:
         return
 
     def probe(label, argv, *, source=None, environ=env):

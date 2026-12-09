@@ -217,12 +217,20 @@ class Receipts(unittest.TestCase):
                 self.assertEqual(argv, units.pop(lane))
                 # An optimized compile of every unit test dominates release-units: a build's cap, not a suite's.
                 self.assertEqual((call.kwargs['kind'], call.kwargs.get('suite_cap')), ('test' if lane == 'debug-units' else 'build', None))
-            elif lane not in {'zig-fmt', 'release-build', 'case-containment'}:
+            elif lane not in {'zig-fmt', 'release-build', 'case-containment', 'runtime-conformance'}:
                 self.assertIn(kova, argv, lane)
         self.assertFalse(units)
         self.assertEqual(classes.call_args.args, (g, g.prefix, {'hello'}))
         self.assertEqual(soundness.call_args.args[:2], (g, kova))
         self.assertIn('hand-probes', soundness.call_args.args[3])
+
+        (conformance,) = [call for call in checks.call_args_list if call.args[0] == 'runtime-conformance']
+        self.assertEqual(conformance.args[1][:4], [sys.executable, '-B', ROOT / 'tools/runtime_conformance.py', 'host'])
+        judge = conformance.kwargs['validate']
+        self.assertEqual(judge(['runtime conformance: 16 passed, 0 built only, 0 failed, 0 not run']), [None])
+        for red in ('8 passed, 0 built only, 0 failed, 8 not run', '8 passed, 8 built only, 0 failed, 0 not run',
+                    '0 passed, 0 built only, 0 failed, 0 not run'):
+            self.assertTrue(judge([f'runtime conformance: {red}'])[0], red)
 
         (probe,) = [call for call in checks.call_args_list if call.args[0] == 'native-probes']
         timings = g.artifacts / 'native-probes/probes.tsv'

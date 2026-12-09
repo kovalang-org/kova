@@ -155,6 +155,15 @@ class Summary(unittest.TestCase):
             self.assertEqual(sorted(str(p.relative_to(out)) for p in out.rglob('*') if p.is_file()),
                              ['REPORT.md', 'plan.json', 'result', 'runs/run-1/cases/run.log', 'verdicts.json'])
 
+    def test_no_two_jobs_of_a_run_name_their_reports_alike(self):
+        sha = 'a' * 40
+        lane_only = f'{sha}-runtime-conformance'
+        for lane, folder, name in ((None, sha, f'main-{sha}'), (None, lane_only, f'main-{lane_only}'),
+                                   ('macos-arm64', f'{sha}-macos-arm64', f'main-{sha}-macos-arm64'),
+                                   ('macos-arm64', lane_only, f'main-{lane_only}-macos-arm64')):
+            with self.subTest(lane=lane, folder=folder), patch.object(workflow.target_cases, 'IN_PLACE_LANE', lane):
+                self.assertEqual(workflow.artifact('main', folder), name)
+
 
 class CommitStatus(unittest.TestCase):
     """A whole run's jobs mark the commit they tested, so that it shows ✓ only once all of them passed; a run of one

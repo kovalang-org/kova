@@ -321,7 +321,7 @@ class Fast(unittest.TestCase):
         self.assertEqual([note.split(':')[1] for note in notes],
                          [' the documentation examples', ' linux-arm64 over every case', ' checked-heap over the routed cases',
                           ' sanitized-runtime over the routed cases', ' written-static over the routed cases',
-                          ' the Zig unit tests a runtime change could reach'])
+                          ' the Zig unit tests a runtime change could reach', " the runtime's C suite for arm64 Linux and macOS"])
 
     def test_updates_only_explicitly_filtered_cases(self):
         planned, _ = steps(Diff(('tests/cases/programs/hello/runs.txt',)),
@@ -403,7 +403,7 @@ class Fast(unittest.TestCase):
             with self.subTest(path=path):
                 planned, notes = steps(Diff((path,)))
                 self.assertNotIn('probes', planned)  # main's runtime-probes lane runs them
-                self.assertLessEqual({'runtime-probes', 'sanitized-runtime', 'written-static'},
+                self.assertLessEqual({'runtime-probes', 'sanitized-runtime', 'written-static', 'runtime-conformance'},
                                      t.gate_lanes(Diff((path,))).keys())
                 # The routed C ABI cases' modes are main's: its checking-heap and sanitized-runtime lanes add them, its
                 # written-static lane runs every executable case.
@@ -418,8 +418,15 @@ class Fast(unittest.TestCase):
                               'executable case; --only written-static runs it here', notes)
                 self.assertEqual(list(steps(Diff((path,)), only='written-static')[0]), ['build', 'written-static'])
                 self.assertEqual(planned['runtime-layout'].argv[-1:], [str(t.ROOT / 'tools/runtime_layout.py')])
-                self.assertEqual(planned['runtime-conformance'].argv[-4:],
-                                 [str(t.ROOT / 'tools/runtime_conformance.py'), 'host', 'aarch64-linux-musl', 'aarch64-macos'])
+                # This machine's alone: the build compiles the runtime for the others, and main's runtime-conformance
+                # lane runs the suite on each CI machine; by hand, the others too.
+                self.assertEqual(planned['runtime-conformance'].argv[-2:],
+                                 [str(t.ROOT / 'tools/runtime_conformance.py'), 'host'])
+                self.assertIn("not run: the runtime's C suite for arm64 Linux and macOS: main's runtime-conformance "
+                              'lane runs it on each CI machine; --only runtime-conformance runs it for both (under qemu, '
+                              'built only) here', notes)
+                self.assertEqual(steps(Diff((path,)), only='runtime-conformance')[0]['runtime-conformance'].argv[-3:],
+                                 ['host', 'aarch64-linux-musl', 'aarch64-macos'])
 
     def test_walk_growth_oom_probe_runs_in_main_on_walk_changes(self):
         for path in ('src/core/walk.zig', 'src/core/drop.zig', 'src/core/translate.zig', 'src/checker/format.zig',
@@ -1007,7 +1014,8 @@ class GatePlan(unittest.TestCase):
         self.assertTrue(all(line.startswith('  run  ') for line in lines[1:-1]))
         self.assertEqual(lines[-1], '  skip: matrix, ownership-fuzz, facts-matrix, release-compile, facts-probes, release-units, '
                                     'facts, sanitized-runtime, written-static, core-acceptance, core-lox, '
-                                    'hand-probes, tls-suites, native-accept, linux-arm64-16k, bench, facts-value')
+                                    'hand-probes, tls-suites, native-accept, linux-arm64-16k, bench, facts-value, '
+                                    'runtime-conformance')
 
     def test_dry_run_selects_hand_probes_only_in_full(self):
         self.assertFalse(any(line.startswith('  run   hand-probes ') for line in self.print_plan(False)))
@@ -1047,7 +1055,9 @@ class GatePlan(unittest.TestCase):
         cfg = configure('full', 'macos-arm64', Diff(()), Path('/missing.jsonl'))
         self.assertTrue(cfg['tls_suites'])
         rows = plan(cfg, Support(test_slow=True, probe_tier=True))
-        self.assertEqual({lane for lane, (run, _) in rows.items() if run}, {'macos-arm64'})
+        # Its lane, and what every machine runs of its own.
+        self.assertEqual({lane for lane, (run, _) in rows.items() if run}, {'macos-arm64', 'runtime-conformance'})
+        self.assertIsNone(batch_not_here('runtime-conformance'))
         self.assertRegex(rows['macos-arm64'][1], r'^the ordinary pass of every case on this machine, .*the TLS suites '
                                                  r'that run on macOS$')
         self.assertEqual(batch_not_here('cases'), 'not run here: it needs x86-64 Linux, not macos-arm64')

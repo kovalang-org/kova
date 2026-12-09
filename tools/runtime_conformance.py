@@ -18,7 +18,10 @@ unless it names one) runs on a Mac whose processor it is; elsewhere its builds a
 and linked, which still finds the runtime naming what macOS lacks. --remote runs the whole command on the Mac instead, through
 `tools/remote_run.py --host macos --no-build` (KOVA_REMOTE_HOST). A target whose `zig` or qemu
 is missing prints "not run" and doesn't fail, as does --remote when the Mac can't be reached.
-Exit status 1 when a build or a check fails, with what the compiler or the suite printed.
+Exit status 1 when a build or a check fails, with what the compiler or the suite printed, or when a
+TARGET is named twice. The last line counts the builds: `runtime conformance: P passed, B built
+only, F failed, N not run`, each build of a target not run, or whose heap doesn't build, among the
+last two.
 
 Each build also runs one round of the stress suite, `lib/runtime/os/stress_test.c`: tasks that hand
 data to each other through channels, groups, stops and mutexes, checking that each hand-off makes
@@ -119,13 +122,16 @@ def main(args):
         if args and args[0].replace('.', '', 1).isdigit():
             seconds = float(args.pop(0))
     targets = args or ['host']
+    if len(set(targets)) < len(targets):  # its builds would share their paths and race
+        print('a target named twice: ' + ' '.join(targets))
+        return 1
     if tsan and targets != ['host']:
         print('--tsan builds for the host only')
         return 1
     # Without --stress, one round of the stress suite runs too, so that it keeps building.
     suites = [(SUITE, []), (STRESS, ['0'])] if seconds is None else [(STRESS, [str(seconds)])]
     timeout = TIMEOUT if seconds is None else seconds + TIMEOUT
-    failed = False
+    passed = built_only = failed = not_run = 0
     with tempfile.TemporaryDirectory(prefix='kova-conformance-') as scratch:
         jobs = []
         for target in targets:
@@ -133,6 +139,7 @@ def main(args):
             label = '' if target == 'host' else target + ' '
             if isinstance(how, str):
                 print(f'{label}not run ({how})')
+                not_run += len(suites) * len(BUILDS)
                 continue
             cc, prefix = how
             if tsan:
@@ -143,7 +150,7 @@ def main(args):
                 built = heap(cc, inputs[0])
                 if built.returncode != 0:
                     print(f'{label}heap does not build\n{built.stdout}{built.stderr}', end='')
-                    failed = True
+                    failed += len(suites) * len(BUILDS)
                     continue
             for suite, argv in suites:
                 for name, flags in BUILDS.items():
@@ -155,23 +162,29 @@ def main(args):
                 built = built.result()
                 if built.returncode != 0:
                     print(f'{name}: {suite.name} does not build\n{built.stdout}{built.stderr}', end='')
-                    failed = True
+                    failed += 1
                     continue
                 if prefix is None:
                     where = 'a Mac: --remote' if '-macos' in Path(exe).name else 'Linux'
                     print(f'{name}: {suite.name} builds (runs on {where})')
+                    built_only += 1
                     continue
                 try:
                     ran = subprocess.run([*prefix, exe, *argv], stdin=subprocess.DEVNULL, capture_output=True,
                                          text=True, cwd=scratch, timeout=timeout)
-                except subprocess.TimeoutExpired:
-                    print(f'{name}: {suite.name} ran past {timeout:g} s')
-                    failed = True
+                except subprocess.TimeoutExpired as late:
+                    # What it wrote before it was stopped (its stdout as far as it flushed), which says where.
+                    wrote = ''.join(out if isinstance(out, str) else out.decode(errors='replace')
+                                    for out in (late.stdout, late.stderr) if out).rstrip()
+                    print(f'{name}: {suite.name} ran past {timeout:g} s' + (f'; it wrote:\n{wrote}' if wrote else ''))
+                    failed += 1
                     continue
                 print(f'{name}: {ran.stdout}{ran.stderr}', end='')
                 if ran.returncode < 0:
                     print(f'{name}: ended by signal {-ran.returncode}')
-                failed |= ran.returncode != 0
+                failed += ran.returncode != 0
+                passed += ran.returncode == 0
+    print(f'runtime conformance: {passed} passed, {built_only} built only, {failed} failed, {not_run} not run')
     return 1 if failed else 0
 
 

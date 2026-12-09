@@ -53,6 +53,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'tools'))
 # The project's Zig, pinned there for the Mac and its VM too.
 from remote_run import ZIG, ZIG_LINUX_ARM64_SHA256, ZIG_LINUX_X64_SHA256, ZIG_MACOS_SHA256  # noqa: E402
+import target_cases  # noqa: E402
 from target_cases import host_target  # noqa: E402
 
 ZIG_MIRRORS = 'https://ziglang.org/download/community-mirrors.txt'
@@ -235,8 +236,15 @@ def report(out):
         output('GITHUB_STEP_SUMMARY', summary((folder / 'REPORT.md').read_text(), red))
     else:
         output('GITHUB_STEP_SUMMARY', f'# {tier}\n\nThe run ended before its report; see the Run step\'s log.')
-    output('GITHUB_OUTPUT', f'name={tier}-{folder.name}')
+    output('GITHUB_OUTPUT', f'name={artifact(tier, folder.name)}')
     return 0
+
+
+def artifact(tier, folder):
+    """The report's name: `<tier>-<receipt folder>`; on a target's machine also its lane's name where the folder lacks
+    it (a run --only a lane every machine runs), so that no two jobs of a run name theirs alike."""
+    lane = target_cases.IN_PLACE_LANE
+    return f'{tier}-{folder}' + (f'-{lane}' if lane and not folder.endswith(f'-{lane}') else '')
 
 
 def commit_statuses(end, *, tier, platform, posted=(), result=None, red=(), job_status='', setup=''):

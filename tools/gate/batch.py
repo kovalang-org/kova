@@ -15,6 +15,7 @@ import json
 import math
 import os
 from pathlib import Path
+import platform
 import re
 import shlex
 import shutil
@@ -592,7 +593,8 @@ STAGES = (
                               'core', 'native-probes', 'facts-probes', 'release-units', 'facts', 'cases',
                               'cases-diagnostics', 'sanitized-runtime', 'written-static', 'checking-heap',
                               'core-acceptance', 'core-lox', 'test-slow', 'hand-probes', 'tls-suites', 'native-accept',
-                              'linux-arm64', 'linux-arm64-16k', 'macos-arm64', 'bench', 'difftest', 'check-docs', 'facts-value')),
+                              'linux-arm64', 'linux-arm64-16k', 'macos-arm64', 'bench', 'difftest', 'check-docs', 'facts-value',
+                              'runtime-conformance')),
 )
 ORDER = tuple(lane for _, lanes in STAGES for lane in lanes)
 # Lanes that run as several, each with a name of its own.
@@ -760,6 +762,8 @@ def plan(cfg, support):
         + ', '.join(str(start + i * VALUE_FUZZ_STRIDE) for i in range(VALUE_FUZZ_CHUNKS)) if full
         else f'seeds {VALUE_FUZZ_SEEDS}'))
     rows['matrix'] = triggered('matrix', 'every row soundness/gen.py writes, in all required modes')
+    rows['runtime-conformance'] = triggered('runtime-conformance', "the runtime's C suite built and run on this "
+                                            'machine, for ' + ', '.join(conformance_targets()))
     rows['core'] = (True, 'core route lint and executable agreement checks')
     # On the lane's own machine it runs in place: nothing to reach.
     here = target_cases().IN_PLACE_LANE
@@ -795,12 +799,26 @@ def plan(cfg, support):
                                 if any(rows[lane][0] for lane in THREADED) else (False, 'no threaded probes run'))
     if only := cfg.get('only'):
         needed = prerequisites(only, full=full)
+        if only == target_cases().IN_PLACE_LANE:  # a target's machine: its lane, and what every machine runs
+            needed |= EVERY_MACHINE
         rows = {lane: (run, why) if lane in needed
                 else (False, '--only ' + only) for lane, (run, why) in rows.items()}
     rows.update((lane, (False, why)) for lane, (run, _) in rows.items() if run and (why := not_here(lane)))
     if taken := cfg.get('reuse'):
         rows.update(dict.fromkeys(taken['lanes'], (False, 'reused from main ' + Path(taken['directory']).name[:12])))
     return rows
+
+
+# The lanes every machine runs, each on its own processor and OS: a target's machine beside its lane (the share of the
+# tier test.py gives it as --only that lane). The runtime's C suite: CI's three machines run it natively, where one
+# would cross-build it, run arm64 under qemu (which checks no weak memory order) and only link macOS's.
+EVERY_MACHINE = {'runtime-conformance'}
+
+
+def conformance_targets():
+    """runtime-conformance's targets here: the host's C library, and on Linux the processor's musl, which the static
+    bundle links."""
+    return ['host', *([f'{platform.machine()}-linux-musl'] if sys.platform == 'linux' else [])]
 
 
 # The lanes that run `kova-threads`: the threaded probes. Cases build with `kova` alone, on the backend
@@ -828,7 +846,10 @@ def not_here(lane):
     """Why this machine doesn't run `lane`, or None when it does. One rule for every machine: a lane of x86-64 Linux
     needs x86-64 Linux; a target lane runs in place on its own machine (tools/target_cases.py IN_PLACE_LANE), else on
     the target's machine through tools/remote_run.py when there is a route to the Mac (KOVA_REMOTE_HOST), else not
-    here. So GitHub's x86-64 runner leaves the target lanes to the runners of their targets, which run them in place."""
+    here. So GitHub's x86-64 runner leaves the target lanes to the runners of their targets, which run them in place.
+    A lane of EVERY_MACHINE runs on any."""
+    if lane in EVERY_MACHINE:
+        return None
     remote = target_cases().REMOTE_LANES.get(lane)
     if remote is None:
         here = target_cases().host_target()
@@ -1194,6 +1215,11 @@ def batch(g):
             checks[lane] = partial(g.check, lane,
                 ['bash', tools / 'fuzz.sh', kova, f'--targets={target}'],
                 kind='cases', suite_cap=True, validate=lambda lines, t=target: [verdicts.require(lines, verdicts.fuzz(t))])
+    if 'runtime-conformance' in runs:
+        checks['runtime-conformance'] = partial(
+            g.check, 'runtime-conformance', [sys.executable, '-B', ROOT / 'tools/runtime_conformance.py',
+                                             *conformance_targets()], cwd=ROOT,
+            validate=lambda lines: [verdicts.require(lines, verdicts.RUNTIME_CONFORMANCE)])
     soundness_checks(g, kova, checks, runs)
     route_checks(g, kova, checks, runs)
     for lane in (*REMOTE_TARGET_LANES, 'macos-arm64'):

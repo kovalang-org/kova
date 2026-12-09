@@ -12,7 +12,7 @@ SUMMARY = re.compile(
     r'written-static actions:|[\w-]+ (?:outcomes|runs): \d+ passed|[a-z]+-[a-z0-9_]+ cases: \d+|target (?:cases|host|ratchet|probes|units|tls-suites|times):|'
     r'facts census:|CLI smoke:|difftest:|\{"summary":|wycheproof:|x509_diff:|limbo:|openssl:|bogo:|'
     r'fuzz:|value-fuzz:|declines:|.*: (?:incomplete; rerun the same command|requested rows complete;)|'
-    r'verdict:|execution:|coverage:|\d+ programs:|epoll:|bench:|skip |'
+    r'verdict:|execution:|coverage:|\d+ programs:|epoll:|bench:|skip |runtime conformance:|'
     r'near limit:|FAIL |Ran \d+ tests? in |OK(?: \(|$)|FAILED \(|API\.txt: |check_docs: )')
 # The lines of a failed command's log that say why, for the excerpt test.py and batch.py print.
 FAILURE = re.compile(r'^\s*(?:FAIL\b|FAILED\b|ERROR\b|error(?:\[[^\]]*\])?:|\w+Error\b|(?:[^\n]+?:[0-9]+:[0-9]+: )?native (?:test|run|build) blocked\b|'
@@ -51,6 +51,10 @@ def build(lines, units=False):
     return require(lines, r'Build Summary: ([1-9]\d*)/\1 steps succeeded' + (UNITS if units else ''),
                    lambda m: not units or int(m[2]) + int(m[4] or 0) == int(m[3]),
                    candidates='Build Summary:')
+
+
+# Every build of tools/runtime_conformance.py ran here and passed: none only built, failed or not run.
+RUNTIME_CONFORMANCE = r'runtime conformance: [1-9]\d* passed, 0 built only, 0 failed, 0 not run'
 
 
 def hand_probes(lines):

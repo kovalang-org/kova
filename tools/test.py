@@ -11,7 +11,8 @@
          linux-arm64 lane; a change to the lane's own tooling runs a sample), checked-heap, sanitized-runtime
          and written-static over a runtime change's routed cases (main's checking-heap, sanitized-runtime and
          written-static lanes), the documentation examples after a compiler change (main's check-docs
-         lane), every Zig unit after a runtime change (main's debug-units lane), the self-checking programs
+         lane), every Zig unit after a runtime change (main's debug-units lane), the runtime's C suite beyond
+         this machine (main's runtime-conformance lane, on each CI machine), the self-checking programs
          but after a change to their generator (main's value-fuzz lane), the differential, the fuzzers and
          the native probes. fast notes each one the change routes, and --only STEP runs it by hand. A commit
          that adds to fast or widens a step states the step's measured cost and what it catches that the
@@ -65,8 +66,9 @@ import time
 #           'docs' (check_docs.py), 'markdown' (unwrap_md.py --check on the route's paths), 'std-check' (std's own source),
 #           'host-lint' (host_lint.py: host code only under src/host/),
 #           'runtime-layout' (runtime_layout.py: OS and processor code where they belong),
-#           'runtime-conformance' (runtime_conformance.py: the runtime's C suite on this host, for
-#           aarch64 Linux under qemu-user where it is installed, and for aarch64 macOS built only),
+#           'runtime-conformance' (runtime_conformance.py: the runtime's C suite on this host; with
+#           --only runtime-conformance also for aarch64 Linux under qemu-user where it is installed, and for
+#           aarch64 macOS built only),
 #           'std-c-names' (std_c_names.py --check: each std module's names header is current),
 #           'heap-names' (heap_names.py --check: the macOS runtime heap's names header is current),
 #           'heavy-queue' (gate/check_heavy.py: heavy.sh's queue, on a private one),
@@ -79,7 +81,7 @@ import time
 #           target_cases.sample over every subject), 'linux-arm64' (above), 'linux-arm64 corpus' (the lane over
 #           every case), 'checked-heap', 'sanitized-runtime', 'written-static' (over the routed cases; main's lanes
 #           of the first two add them: main_cases), 'units' (every Zig unit test, after a runtime change, whose own
-#           suite is runtime-conformance)
+#           suite is runtime-conformance), 'runtime-conformance targets' (that suite for arm64 Linux and macOS)
 #   python  `fast`, and the batch's python-tests beside GATE_PYTHON: folders of Python unit tests
 #   gate    main: lanes beyond the always-on checks (GATE_ALWAYS)
 C_ABI = ('c_library', 'export', 'cabi')
@@ -139,10 +141,12 @@ ROUTES = (
     # Where C calls and entries are placed: the probe that pairs Kova and C across every shape.
     Route('C calling convention', r'src/core/(?:abi(?:/|\.zig$)|foreign\.zig$|c_entry\.zig$)', cases=C_ABI,
           gate=frozenset({'native-probes'})),
-    Route('runtime conformance suite', r'tools/runtime_conformance\.py$', fast=frozenset({'runtime-conformance'})),
+    Route('runtime conformance suite', r'tools/runtime_conformance\.py$', fast=frozenset({'runtime-conformance'}),
+          hand=frozenset({'runtime-conformance targets'}), gate=frozenset({'runtime-conformance'})),
     # The heap the macOS runtime links under names of its own.
     Route('macOS runtime heap', r'(?:vendor/mimalloc/|tools/heap_names\.py$)',
-          fast=frozenset({'heap-names', 'runtime-conformance'})),
+          fast=frozenset({'heap-names', 'runtime-conformance'}), hand=frozenset({'runtime-conformance targets'}),
+          gate=frozenset({'runtime-conformance'})),
     Route('host isolation', r'(?:src/.*\.zig|tools/host_lint\.py)$', fast=frozenset({'host-lint'})),
     Route('tools', r'(?:tools|tests/probes)/.*\.py$', python=GATE_PYTHON),
     # Which jobs a run of one lane starts: tools/gate/test_workflow.py checks it against the lanes' machines.
@@ -184,9 +188,9 @@ ROUTES = (
     Route('std export fn', r'lib/std/', lines=r'.*\bexport fn\b', cases=C_ABI),
     # Compile the runtime as C with warnings as errors: tty-fatal covers the C library
     # and program layouts, epoll-shared covers epoll with and without sanitizers.
-    Route('runtime', r'lib/runtime/', cases=C_ABI, gate=RUNTIME_LANES,
+    Route('runtime', r'lib/runtime/', cases=C_ABI, gate=RUNTIME_LANES | {'runtime-conformance'},
           fast=frozenset({'runtime-layout', 'runtime-conformance'}),
-          hand=frozenset({'checked-heap', 'sanitized-runtime', 'written-static', 'units'})),
+          hand=frozenset({'checked-heap', 'sanitized-runtime', 'written-static', 'units', 'runtime-conformance targets'})),
     Route('value walks', r'src/(?:core/(?:clone|display|drop|translate|values|walk)|checker/(?:format|operators))\.zig$',
           gate=frozenset({'runtime-probes'})),
     Route('link or std I/O', r'(?:src/native/(?:static_)?link|lib/std/(?:net|io|fs|task|process)\b)', gate=RUNTIME_LANES),
@@ -206,7 +210,7 @@ GATE_ALWAYS = ('debug-units', 'python-tests', 'kova-check', 'zig-fmt', 'release-
                'macos-arm64')
 # Lanes that main routes by change and full always includes.
 GATE_TRIGGERED = ('native-probes', 'sanitized-runtime', 'written-static', 'runtime-probes',
-                  'ownership-fuzz', 'value-fuzz', 'tls-suites', 'bench')
+                  'ownership-fuzz', 'value-fuzz', 'tls-suites', 'bench', 'runtime-conformance')
 FULL_ONLY = ('native-accept', 'release-units', 'hand-probes', 'matrix', 'release-compile',
              'core-acceptance', 'core-lox', 'facts', 'facts-probes', 'facts-matrix', 'facts-value', 'linux-arm64-16k')
 SUPPLEMENTAL = ('checked-heap', 'sanitized-runtime', 'written-static')
@@ -235,6 +239,7 @@ LANE_PATHS = {
     **dict.fromkeys(('cases', 'cases-diagnostics', 'checking-heap', 'sanitized-runtime',
                      'written-static', 'release-compile'), RUNNER_CODE),
     'difftest': r'tools/difftest[^/]*\.(?:py|jsonl)$',
+    'runtime-conformance': r'tools/runtime_conformance\.py$',
     'test-slow': BUILD_CODE,
     'check-docs': r'tools/check_docs\.py$',
     'zig-fmt': r'tools/(?:test\.py|gate/batch\.py)$',
@@ -321,6 +326,11 @@ HAND = {
                        'written-static', 'it'),
     'units': ('the Zig unit tests a runtime change could reach', "main's debug-units lane runs every one", 'units',
               'every one'),
+    # The build compiles the runtime for both already (the static bundles, macOS's archives), which finds a name the
+    # other OS lacks.
+    'runtime-conformance targets': ("the runtime's C suite for arm64 Linux and macOS",
+                                    "main's runtime-conformance lane runs it on each CI machine",
+                                    'runtime-conformance', 'it for both (under qemu, built only)'),
 }
 # Set for fast's Python suites: tools/gate/test_heavy.py then leaves heavy.sh's queue to the 'heavy-queue' step.
 HEAVY_QUEUE_TEST = 'KOVA_HEAVY_QUEUE_TEST'
@@ -536,8 +546,10 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
         add('heavy-queue', extra.get('heavy-queue', '--only=heavy-queue'),
             [sys.executable, '-B', str(ROOT / 'tools/gate/check_heavy.py')])
     if 'runtime-conformance' in extra or only == 'runtime-conformance':
+        # This machine's alone; by hand the other targets too (HAND).
+        targets = ['host', *(['aarch64-linux-musl', 'aarch64-macos'] if only == 'runtime-conformance' else [])]
         add('runtime-conformance', extra.get('runtime-conformance', '--only=runtime-conformance'),
-            [sys.executable, '-B', str(ROOT / 'tools/runtime_conformance.py'), 'host', 'aarch64-linux-musl', 'aarch64-macos'])
+            [sys.executable, '-B', str(ROOT / 'tools/runtime_conformance.py'), *targets])
     picked_units = unit_filters(changed.paths) if 'units' in extra or only == 'units' else None
     if only == 'units' and picked_units is None:
         picked_units = []
@@ -1177,8 +1189,9 @@ def integrated(args):
     if not (args.dry_run or main_checkout()):
         raise ValueError(REFUSED)
     # A machine runs what it can (batch.not_here): x86-64 Linux every lane but the target lanes it has no route to;
-    # a target's own machine its lane alone, as the whole tier's. A lane it leaves to another machine fails here, so
-    # that the exit code alone never reads as a pass; CI starts a lane only on its machine (tests.yml).
+    # a target's own machine its lane, as the whole tier's, with the lanes every machine runs (batch.EVERY_MACHINE). A
+    # lane it leaves to another machine fails here, so that the exit code alone never reads as a pass; CI starts a lane
+    # only on the machines that run it (tests.yml).
     if only and (why := batch.not_here(only)):
         raise ValueError(f'{only}: {why}: nothing to run')
     if not (only or X86_LINUX):
