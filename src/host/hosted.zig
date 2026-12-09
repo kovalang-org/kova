@@ -15,13 +15,19 @@ const platform = if (native_target == null) struct {} else if (host.target.os ==
 pub const Runtime = if (native_target != null) @import("platform/runtime.zig") else struct {};
 pub const Publication = if (native_target != null) platform.Publication else struct {};
 
-pub fn publish(a: Allocator, program: target.Program, resolver: image.Resolver) image.Error!Publication {
+/// `roots`: functions besides the entry whose addresses are wanted (`load.load`).
+pub fn publish(a: Allocator, program: target.Program, resolver: image.Resolver, roots: []const image.Ref) image.Error!Publication {
     const machine = native_target orelse return error.Unsupported;
     if (!program.target.eql(machine)) return error.Unsupported;
-    return memory.load(platform.Mapping, a, program.image, resolver, program.target.relocator());
+    return memory.load(platform.Mapping, a, program.image, resolver, program.target.relocator(), roots);
 }
 
 pub const Test = @import("../native/wire.zig").Test;
+
+/// Whether this host forks a run's in-memory tests from one helper that loaded their code
+/// (`platform/test_fork.zig`), and what does it.
+pub const forks_tests = native_target != null and @import("platform/test_fork.zig").enabled;
+pub const TestServers = if (forks_tests) @import("platform/test_fork.zig").Servers else void;
 
 /// A test's launch errors: a host without a loader has its own set's `Timeout` too, so a
 /// caller's handling compiles on every host.
@@ -44,7 +50,7 @@ const names = @import("../native/symbols.zig");
 const test_runtime: [:0]const u8 = @import("cache_options").native_test_runtime ++ "";
 
 fn load(a: Allocator, input: image.Image, resolver: image.Resolver) image.Error!Publication {
-    return publish(a, .{ .target = native_target.?, .image = input }, resolver);
+    return publish(a, .{ .target = native_target.?, .image = input }, resolver, &.{});
 }
 
 fn entryAddress(published: Publication) usize {

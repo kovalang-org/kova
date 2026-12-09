@@ -280,6 +280,7 @@ See [README](README.md) for the pipeline and entry points.
 - [`helper.zig`](host/platform/helper.zig) — Early entry point after exec.
 - [`linux.zig`](host/platform/linux.zig) — Linux executable mappings.
 - [`runtime.zig`](host/platform/runtime.zig) — Hosted resolver, beside GNU's C library on Linux or `libSystem` on macOS.
+- [`test_fork.zig`](host/platform/test_fork.zig) — A run's in-memory tests, each forked from one helper that loaded and bound their code once (src/design/build.md, "In memory"), so a test costs a `fork`, not an exec, a dynamic load and a bind of its own.
 
 ## native
 

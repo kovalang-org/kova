@@ -1,0 +1,139 @@
+"""On Linux, a run's in-memory tests are forked from one helper, a server per worker: kova, helper, server and
+test each die with the one that started them, and kova never waits for one that died. Each check starts `kova
+test` in a session of its own, waits until its tests run, ends a process of the chain, and asserts that the run
+ends at once and leaves no process of its session behind."""
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import time
+
+kova, work = Path(sys.argv[1]).resolve(), Path(sys.argv[2])
+if sys.platform != 'linux':
+    print('test fork lifeline: Linux only (macOS starts a helper per test)')
+    sys.exit(0)
+pkg = work / 'sleepers'
+(pkg / 'src').mkdir(parents=True)
+(pkg / 'kova.toml').write_text('name = "sleepers"\nversion = "0.1.0"\n')
+(pkg / 'src/sleepers.kova').write_text('pub fn minutes() u32 {\n    return 5\n}\n')
+(pkg / 'src/sleepers.test.kova').write_text('import std\nimport std::time\nimport std::testing\n' + ''.join(f'''
+test "sleeps {i}" (io: std::Io) {{
+    if time::sleep(300s, io).error != null {{
+        testing::expect(false)
+    }}
+    testing::expect_eq(minutes(), 5)
+}}
+''' for i in range(4)))
+# A test that kills its own server, first in the report's order, while the others sleep.
+early = work / 'early'
+(early / 'src').mkdir(parents=True)
+(early / 'kova.toml').write_text('name = "early"\nversion = "0.1.0"\n')
+(early / 'src/early.test.kova').write_text('''import std
+import std::process
+import std::time
+import std::testing
+
+test "a kills its server" (io: std::Io) {
+    let killer = process::Command.new("sh", ["-c", "kill -9 $(ps -o ppid= -p $PPID)"])
+    let out: process::Output = try killer.run(process::Stdin.Empty, io)
+    testing::expect_eq("${out.exit}", "exit code 0")
+    if time::sleep(300s, io).error != null {
+        testing::expect(false)
+    }
+}
+''' + ''.join(f'''
+test "sleeps {i}" (io: std::Io) {{
+    if time::sleep(300s, io).error != null {{
+        testing::expect(false)
+    }}
+}}
+''' for i in range(4)))
+env = dict(os.environ, XDG_CACHE_HOME=str(work / 'cache'), TMPDIR=str(work))
+
+
+def tree(session):
+    """{pid: (parent, args)} of the processes of `session` still running: a process that died and that the
+    subreaper that adopted it hasn't waited for yet (`<defunct>`) isn't."""
+    out = subprocess.run(['ps', '-o', 'pid=,ppid=,stat=,args=', '--sid', str(session)], capture_output=True,
+                         text=True).stdout
+    rows = [line.split(None, 3) for line in out.splitlines() if line.strip()]
+    return {int(r[0]): (int(r[1]), r[3] if len(r) > 3 else '') for r in rows if not r[2].startswith('Z')}
+
+
+def started(*args, at=pkg):
+    """`kova test` running its tests: kova, its helper, the servers and the tests they forked."""
+    p = subprocess.Popen([kova, 'test', *args], cwd=at, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                         start_new_session=True)
+    for _ in range(600):
+        procs = tree(p.pid)
+        helpers = [pid for pid, (parent, _) in procs.items() if parent == p.pid and 'exec-helper' in procs[pid][1]]
+        servers = [pid for pid, (parent, _) in procs.items() if helpers and parent == helpers[0]]
+        tests = [pid for pid, (parent, _) in procs.items() if parent in servers]
+        if tests:
+            return p, helpers[0], servers, tests
+        time.sleep(0.1)
+    p.kill()
+    raise AssertionError(f'no forked test started: {procs}')
+
+
+def ended(p, status, within=10):
+    out, err = p.communicate(timeout=within)
+    for _ in range(50):
+        left = tree(p.pid)
+        if not left:
+            break
+        time.sleep(0.1)
+    assert not left, left
+    assert p.returncode == status, (p.returncode, out, err)
+    return out, err
+
+
+# Every test runs at once, each a process of its own forked from its worker's server.
+p, helper, servers, tests = started()
+assert len(servers) >= 1 and len(tests) >= 1, (servers, tests)
+# kova killed: the helper, each server and each test die with the one that started it.
+os.kill(p.pid, signal.SIGKILL)
+ended(p, -signal.SIGKILL)
+# SIGTERM to kova alone: it ends the helper, and the rest with it, then itself by the signal.
+p, *_ = started()
+os.kill(p.pid, signal.SIGTERM)
+ended(p, -signal.SIGTERM)
+# Ctrl-C, to the whole group.
+p, *_ = started()
+os.killpg(p.pid, signal.SIGINT)
+ended(p, -signal.SIGINT)
+# Each server stopped, then kova killed: a stopped process dies of SIGKILL, its parent's death's too.
+p, helper, servers, tests = started()
+for pid in servers:
+    os.kill(pid, signal.SIGSTOP)
+os.kill(p.pid, signal.SIGKILL)
+ended(p, -signal.SIGKILL)
+# The helper stopped, then killed: its servers and tests die with it, and the run fails at once.
+p, helper, servers, tests = started('--name=sleeps 0')
+os.kill(helper, signal.SIGSTOP)
+os.kill(helper, signal.SIGKILL)
+out, err = ended(p, 1)
+assert b'error: NativeHelperSetup' in out + err, (out, err)
+# An early error while other servers' tests run: the run ends at once, and they with it.
+p = subprocess.Popen([kova, 'test'], cwd=early, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                     start_new_session=True)
+out, err = ended(p, 1, within=30)
+assert b'error: NativeHelperSetup' in out + err, (out, err)
+# A server that dies fails its test with a setup error, and the run doesn't wait for anything.
+p, helper, servers, tests = started('--name=sleeps 0')
+os.kill(servers[0], signal.SIGKILL)
+out, err = ended(p, 1)
+assert b'error: NativeHelperSetup' in out + err, (out, err)
+# The helper killed: likewise.
+p, helper, servers, tests = started('--name=sleeps 0')
+os.kill(helper, signal.SIGKILL)
+out, err = ended(p, 1)
+assert b'error: NativeHelperSetup' in out + err, (out, err)
+# A test killed is a test that failed, as one a helper of its own ran.
+p, helper, servers, tests = started('--name=sleeps 0')
+os.kill(tests[0], signal.SIGKILL)
+out, _ = ended(p, 1)
+assert b'killed by signal 9' in out, out
+print('test fork lifeline: kova, helper, server and test die with the one that started them; '
+      'TERM, INT, a dead server or helper end the run at once, with no process left')

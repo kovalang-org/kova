@@ -127,29 +127,6 @@ const TestCapture = struct {
 
 fn launchExec(a: std.mem.Allocator, io: std.Io, req: wire.Request, capture: ?*TestCapture, timeout: ?u32, runtime_file: ?std.Io.File, started: ?*posix.pid_t) !std.process.Child.Term {
     try temp.checkInterrupted();
-    const fd = try Capture.memfd("kova-image", linux.MFD.ALLOW_SEALING);
-    defer _ = linux.close(fd);
-    var buf: [4096]u8 = undefined;
-    var writer: std.Io.File.Writer = .initStreaming(.{ .handle = fd, .flags = .{ .nonblocking = false } }, io, &buf);
-    try wire.write(&writer.interface, req);
-    try writer.interface.flush();
-    const size = linux.lseek(fd, 0, linux.SEEK.END);
-    if (linux.errno(size) != .SUCCESS) return error.NativeImageSeal;
-    if (size > wire.max_size) return error.NativeImageTooLarge;
-    if (linux.errno(linux.fcntl(fd, linux.F.ADD_SEALS, helper.seals)) != .SUCCESS) return error.NativeImageSeal;
-
-    // A readiness byte distinguishes every program exit from a setup exit,
-    // even if the helper exits before Zig code can report a specific error.
-    const report = try Capture.memfd("kova-helper-status", linux.MFD.ALLOW_SEALING);
-    defer _ = linux.close(report);
-    if (linux.errno(linux.ftruncate(report, 1)) != .SUCCESS or
-        linux.errno(linux.fcntl(report, linux.F.ADD_SEALS, helper.report_seals)) != .SUCCESS) return error.NativeImageSeal;
-    var actions: FileActions = undefined;
-    if (posix_spawn_file_actions_init(&actions) != 0) return error.NativeSpawn;
-    defer _ = posix_spawn_file_actions_destroy(&actions);
-    try dup(&actions, fd, fd);
-    try dup(&actions, report, report);
-    if (runtime_file) |file| try dup(&actions, file.handle, file.handle);
     const stdout = if (capture != null) try TestCapture.pipe() else null;
     defer if (stdout) |fds| {
         _ = linux.close(fds[0]);
@@ -162,7 +139,7 @@ fn launchExec(a: std.mem.Allocator, io: std.Io, req: wire.Request, capture: ?*Te
         _ = linux.close(fds[0]);
     };
     if (timeout != null) try temp.adoptCaseChildren();
-    const pid = spawn: {
+    const helper_process = spawn: {
         // Close both parent writers as soon as spawn returns, before draining.
         defer if (stdout) |fds| {
             _ = linux.close(fds[1]);
@@ -170,34 +147,10 @@ fn launchExec(a: std.mem.Allocator, io: std.Io, req: wire.Request, capture: ?*Te
         defer if (stderr) |fds| {
             _ = linux.close(fds[1]);
         };
-        if (capture != null) {
-            if (posix_spawn_file_actions_addopen(&actions, posix.STDIN_FILENO, "/dev/null", .{ .ACCMODE = .RDWR }, 0) != 0) return error.NativeSpawn;
-            try dup(&actions, stdout.?[1], posix.STDOUT_FILENO);
-            try dup(&actions, stderr.?[1], posix.STDERR_FILENO);
-        }
-        var fd_text: [16]u8 = undefined;
-        var report_text: [16]u8 = undefined;
-        var runtime_text: [16]u8 = undefined;
-        const argv = [_:null]?[*:0]const u8{
-            helper.argv0,
-            helper.flag,
-            launch.snapshot().ptr,
-            (std.fmt.bufPrintSentinel(&fd_text, "{d}", .{fd}, 0) catch unreachable).ptr,
-            (std.fmt.bufPrintSentinel(&report_text, "{d}", .{report}, 0) catch unreachable).ptr,
-            if (runtime_file) |file| (std.fmt.bufPrintSentinel(&runtime_text, "{d}", .{file.handle}, 0) catch unreachable).ptr else null,
-        };
-        // Match the C launch: the original environment, minus Zig's own progress fd.
-        const env = if (std.c.getenv("ZIG_PROGRESS") != null) env: {
-            const parent: std.process.Environ = .{ .block = .{ .slice = std.mem.span(std.c.environ) } };
-            break :env try parent.createPosixBlock(a, .{ .zig_progress_fd = -1 });
-        } else null;
-        defer if (env) |block| block.deinit(a);
-        try temp.checkInterrupted();
-        var pid: posix.pid_t = undefined;
-        if (posix_spawn(&pid, launch.self(), &actions, null, &argv, if (env) |block| block.slice.ptr else std.c.environ) != 0)
-            return error.NativeSpawn;
-        break :spawn pid;
+        break :spawn try spawnHelper(a, io, req, if (capture != null) .{ stdout.?[1], stderr.?[1] } else null, runtime_file, &.{});
     };
+    defer _ = linux.close(helper_process.report);
+    const pid = helper_process.pid;
     if (started) |p| p.* = pid;
     var child: std.process.Child = .{
         .id = pid,
@@ -216,11 +169,72 @@ fn launchExec(a: std.mem.Allocator, io: std.Io, req: wire.Request, capture: ?*Te
     const term = if (watch) |*w| try w.wait(io, &child, &slot) else try child.wait(io);
     // Do not turn a signal during startup into an exit code; it may have
     // been delivered to the helper by the terminal or the parent.
-    if (term == .exited) try checkSetup(report);
+    if (term == .exited) try checkSetup(helper_process.report);
     return term;
 }
 
-fn checkSetup(report: posix.fd_t) !void {
+/// A helper started: its process, and the file of its setup byte (`helper.Setup`), which the
+/// caller closes.
+pub const Spawned = struct { pid: posix.pid_t, report: posix.fd_t };
+
+/// Starts a `kova` helper sent `req`. `streams`: the write ends of its standard output and
+/// error, null to inherit them (a program's); `keep`: descriptors it gets besides, at the same
+/// numbers, as a forked run's sockets (`test_fork.zig`).
+pub fn spawnHelper(a: std.mem.Allocator, io: std.Io, req: wire.Request, streams: ?[2]posix.fd_t, runtime_file: ?std.Io.File, keep: []const posix.fd_t) !Spawned {
+    const fd = try Capture.memfd("kova-image", linux.MFD.ALLOW_SEALING);
+    defer _ = linux.close(fd);
+    var buf: [4096]u8 = undefined;
+    var writer: std.Io.File.Writer = .initStreaming(.{ .handle = fd, .flags = .{ .nonblocking = false } }, io, &buf);
+    try wire.write(&writer.interface, req);
+    try writer.interface.flush();
+    const size = linux.lseek(fd, 0, linux.SEEK.END);
+    if (linux.errno(size) != .SUCCESS) return error.NativeImageSeal;
+    if (size > wire.max_size) return error.NativeImageTooLarge;
+    if (linux.errno(linux.fcntl(fd, linux.F.ADD_SEALS, helper.seals)) != .SUCCESS) return error.NativeImageSeal;
+
+    // A readiness byte distinguishes every program exit from a setup exit,
+    // even if the helper exits before Zig code can report a specific error.
+    const report = try Capture.memfd("kova-helper-status", linux.MFD.ALLOW_SEALING);
+    errdefer _ = linux.close(report);
+    if (linux.errno(linux.ftruncate(report, 1)) != .SUCCESS or
+        linux.errno(linux.fcntl(report, linux.F.ADD_SEALS, helper.report_seals)) != .SUCCESS) return error.NativeImageSeal;
+    var actions: FileActions = undefined;
+    if (posix_spawn_file_actions_init(&actions) != 0) return error.NativeSpawn;
+    defer _ = posix_spawn_file_actions_destroy(&actions);
+    try dup(&actions, fd, fd);
+    try dup(&actions, report, report);
+    if (runtime_file) |file| try dup(&actions, file.handle, file.handle);
+    for (keep) |k| try dup(&actions, k, k);
+    if (streams) |pipes| {
+        if (posix_spawn_file_actions_addopen(&actions, posix.STDIN_FILENO, "/dev/null", .{ .ACCMODE = .RDWR }, 0) != 0) return error.NativeSpawn;
+        try dup(&actions, pipes[0], posix.STDOUT_FILENO);
+        try dup(&actions, pipes[1], posix.STDERR_FILENO);
+    }
+    var fd_text: [16]u8 = undefined;
+    var report_text: [16]u8 = undefined;
+    var runtime_text: [16]u8 = undefined;
+    const argv = [_:null]?[*:0]const u8{
+        helper.argv0,
+        helper.flag,
+        launch.snapshot().ptr,
+        (std.fmt.bufPrintSentinel(&fd_text, "{d}", .{fd}, 0) catch unreachable).ptr,
+        (std.fmt.bufPrintSentinel(&report_text, "{d}", .{report}, 0) catch unreachable).ptr,
+        if (runtime_file) |file| (std.fmt.bufPrintSentinel(&runtime_text, "{d}", .{file.handle}, 0) catch unreachable).ptr else null,
+    };
+    // Match the C launch: the original environment, minus Zig's own progress fd.
+    const env = if (std.c.getenv("ZIG_PROGRESS") != null) env: {
+        const parent: std.process.Environ = .{ .block = .{ .slice = std.mem.span(std.c.environ) } };
+        break :env try parent.createPosixBlock(a, .{ .zig_progress_fd = -1 });
+    } else null;
+    defer if (env) |block| block.deinit(a);
+    try temp.checkInterrupted();
+    var pid: posix.pid_t = undefined;
+    if (posix_spawn(&pid, launch.self(), &actions, null, &argv, if (env) |block| block.slice.ptr else std.c.environ) != 0)
+        return error.NativeSpawn;
+    return .{ .pid = pid, .report = report };
+}
+
+pub fn checkSetup(report: posix.fd_t) !void {
     var byte: [1]u8 = undefined;
     while (true) {
         const n = linux.pread(report, &byte, 1, 0);

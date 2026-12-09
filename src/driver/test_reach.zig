@@ -134,7 +134,9 @@ pub const Shipper = struct {
     }
 
     /// The fragments `entry` reaches, its own included, in the selection's order, with
-    /// `entry` renumbered into them.
+    /// `entry` renumbered into them. Closed: each name they import that the selection defines
+    /// is defined among them, as `Graph` finds it by the loader's rule, so a helper that loads
+    /// more than the part, other tests' parts too, binds the part's code to the part alone.
     pub fn imageOf(s: *Shipper, entry: image.Ref) Part {
         var n: usize = 1;
         s.order[0] = @intCast(entry.fragment);
@@ -242,8 +244,8 @@ test "a test is sent what its entry reaches through code and data, in order, and
             return if (std.mem.eql(u8, name.scope, "runtime")) .{ .ordinary = 0x1000 } else error.Unsupported;
         }
     };
-    (try load.load(Mapping, a, second.image, .{ .lookup = Runtime.lookup }, host.relocator())).close();
-    try std.testing.expectError(error.Unsupported, load.load(Mapping, a, part, .{ .lookup = Runtime.lookup }, host.relocator()));
+    (try load.load(Mapping, a, second.image, .{ .lookup = Runtime.lookup }, host.relocator(), &.{})).close();
+    try std.testing.expectError(error.Unsupported, load.load(Mapping, a, part, .{ .lookup = Runtime.lookup }, host.relocator(), &.{}));
 }
 
 const load = @import("../native/load.zig");

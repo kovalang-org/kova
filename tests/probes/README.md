@@ -41,7 +41,7 @@ Direct runs of threaded probes need `kova-threads` beside `kova` (`zig build ins
 | Formatting, fixed arrays and vectors | `tags-format,lanes` |
 | Frame layout: homes, spill slots and places shared across live ranges | `frame-sharing` |
 | How deep code may nest: the parser's limit, and code at it in both tiers | `nesting` |
-| Hosted, written and sanitized execution, I/O and launch | `decline,helper-protocol,hosted,launch-state,main-,nonblocking,paired-test-io,ptr-,static-io,tty-,written` |
+| Hosted, written and sanitized execution, I/O and launch | `decline,helper-protocol,hosted,launch-state,main-,nonblocking,paired-test-io,ptr-,static-io,test-fork,tty-,written` |
 
 ## Add a probe
 

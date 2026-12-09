@@ -37,6 +37,9 @@ pub const Loaded = struct {
     pid: c_int,
     report: std.posix.fd_t,
     fragments: []const image.Fragment,
+    /// The process forks the tests that run the image, each from a server of its own
+    /// (`platform/test_fork.zig`): the image is that of a process whose parent's parent it is.
+    forks: bool = false,
     next: ?*Loaded = null,
 };
 
@@ -164,6 +167,15 @@ pub fn take(message: *const anyopaque) void {
     count += 1;
 }
 
+/// The parent of process `pid`, -1 when it has none or has ended: `pbi_ppid` of its
+/// `struct proc_bsdinfo` (`PROC_PIDTBSDINFO`, `<sys/proc_info.h>`), at byte 16 of 136.
+fn parentOf(pid: c_int) c_int {
+    if (pid <= 0) return -1;
+    var info: [136]u8 align(8) = undefined;
+    if (mach.proc_pidinfo(pid, 3, 0, &info, info.len) != info.len) return -1;
+    return @intCast(std.mem.readInt(u32, info[16..20], .native));
+}
+
 const exception_names = [_][]const u8{ "no exception (sent by kill or raise)", "EXC_BAD_ACCESS", "EXC_BAD_INSTRUCTION", "EXC_ARITHMETIC", "EXC_EMULATION", "EXC_SOFTWARE", "EXC_BREAKPOINT", "EXC_SYSCALL", "EXC_MACH_SYSCALL", "EXC_RPC_ALERT", "EXC_CRASH", "EXC_RESOURCE", "EXC_GUARD", "EXC_CORPSE_NOTIFY" };
 
 fn describe(w: *std.Io.Writer, r: *const Raise, pid: c_int, exception: u4, first: u64) !void {
@@ -181,7 +193,7 @@ fn describe(w: *std.Io.Writer, r: *const Raise, pid: c_int, exception: u4, first
     var images: Images = .{ .pid = pid };
     // The newest first: a process that ended may still be watched as its pid is reused.
     var each = loaded;
-    while (each) |l| : (each = l.next) if (l.pid == pid) {
+    while (each) |l| : (each = l.next) if (l.pid == pid or (l.forks and parentOf(parentOf(pid)) == l.pid)) {
         var base: [8]u8 = undefined;
         if (std.c.pread(l.report, &base, 8, 8) == 8) images.loaded = .{ .base = std.mem.readInt(u64, &base, .native), .fragments = l.fragments };
         break;

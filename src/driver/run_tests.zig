@@ -26,6 +26,7 @@ const test_cache = @import("test_cache.zig");
 const test_reach = @import("test_reach.zig");
 const TestIo = @import("../native/wire.zig").TestIo;
 const Pid = @import("../host/process.zig").Pid;
+const hosted = @import("../host/hosted.zig");
 
 /// The seed of the test named `name`, its hashing's and its simulated world's: 64-bit FNV-1a
 /// of the name, so it stays the same from run to run, and a cached pass stays valid.
@@ -156,6 +157,22 @@ const Ran = struct {
     done: Io.Event = .unset,
 };
 
+/// Whether a run's in-memory tests are forked from one helper that loaded and bound their
+/// code once (`host/platform/test_fork.zig`), rather than each started as a helper of its own
+/// that loads what it reaches: the run's process image is then shared by the tests of a
+/// worker, never their memory. Every other run starts a process image per test:
+/// - a per-test time limit: its watch reaps every process the run adopts, which would end
+///   the servers, and can't wait for a test it didn't start;
+/// - the checking heap, which a helper starts before any runtime code, per process;
+/// - sanitizers, tests with C and tests that read their own executable, which run a written or
+///   system-linked file, never code loaded in memory;
+/// - a selection whose references can't be trusted (`test_reach.Graph`), whose tests are each
+///   sent all of it, and which no loader takes;
+/// - a host where `hosted.forks_tests` is false (macOS, for now).
+fn forksTests(core: CoreTests, runtime: NativeRuntime, timeout: ?u32, graph: ?test_reach.Graph) bool {
+    return hosted.forks_tests and core.code == .hosted and runtime == .plain and timeout == null and graph != null;
+}
+
 /// How many tests run at once: as many as the CPUs this process may use, as the C
 /// compiles of a build do (`objects.zig`), since each test is a process of its own. One at a
 /// time under a time limit: a timed test's watch reaps every process this one adopts
@@ -189,8 +206,13 @@ const Runner = struct {
     /// Set when the report ends early: no more tests start, and those running are ended.
     stop: std.atomic.Value(bool) = .init(false),
     workers: []Worker,
+    /// What forks the run's tests (`forksTests`), and each test's root in what it loaded.
+    servers: ?*hosted.TestServers = null,
+    root_of: []const u32 = &.{},
 
     const Worker = struct {
+        /// Its server's, where the run's tests are forked (`servers`).
+        index: usize,
         /// What its tests' results are made in, read by the report until the run ends.
         arena: std.heap.ArenaAllocator,
         /// What an in-memory test is sent, where the selection's references can be trusted.
@@ -223,12 +245,24 @@ const Runner = struct {
             return finished(a, result, fragments, pid, crashes);
         }
         const image = r.core.code.hosted;
-        const entry: @import("../native/image.zig").Ref = if (image.entries) |refs| refs[i] else .{ .fragment = i, .symbol = 0 };
+        const entry = entryOf(image.entries, i);
+        if (comptime hosted.forks_tests) if (r.servers) |servers| forked: {
+            const result = servers.run(a, r.io, w.index, r.root_of[i], .{
+                .note = job.note,
+                .seed = job.seed,
+                .capability = job.capability,
+                .backend = r.backend,
+            }, &pid) catch |err| switch (err) {
+                // A helper of its own reports what the run's failed on, or runs it.
+                error.NotForked => break :forked,
+                else => return err,
+            };
+            return finished(a, result, image.fragments.len, pid, crashes);
+        };
         // What an in-memory test's helper is sent where the selection's references can be
         // trusted; else it is sent the whole selection, and there is no cache.
         const part = if (w.shipper) |*s| s.imageOf(entry) else null;
         const program: native_target.Program = .{ .target = image.machine, .image = if (part) |p| p.image else .{ .fragments = image.fragments, .entry = entry } };
-        const hosted = @import("../host/hosted.zig");
         const result = hosted.launchTest(a, r.io, program, if (r.release) .release else .dev, r.runtime == .checked_heap, .{
             .note = job.note,
             .seed = job.seed,
@@ -251,6 +285,47 @@ const Runner = struct {
         return .{ .ran = .{ .result = result, .fragments = fragments, .crash = crash.written() } };
     }
 };
+
+fn entryOf(entries: ?[]const @import("../native/image.zig").Ref, i: usize) @import("../native/image.zig").Ref {
+    return if (entries) |refs| refs[i] else .{ .fragment = i, .symbol = 0 };
+}
+
+/// Starts what forks the tests of `order` (`forksTests`): sent the fragments they reach, each
+/// once, in the selection's order, and their roots in them, `root_of` each test's. Each test's
+/// part is closed (`test_reach.Shipper.imageOf`), so the helper, which binds the union of the
+/// parts, binds each test's code to its own part, the code its key covers.
+fn startServers(arena: Allocator, io: Io, image: @FieldType(@FieldType(CoreTests, "code"), "hosted"), graph: test_reach.Graph, order: []const usize, root_of: []u32, release: bool, backend: @import("../precompiled.zig").IoBackend, workers: usize, runtime_file: ?Io.File) !*hosted.TestServers {
+    const Ref = @import("../native/image.zig").Ref;
+    const n = image.fragments.len;
+    // One walk from every root: the union of the tests' parts.
+    const sent = try arena.alloc(bool, n);
+    @memset(sent, false);
+    var next: std.ArrayList(u32) = .empty;
+    for (order) |i| {
+        const f = entryOf(image.entries, i).fragment;
+        if (sent[f]) continue;
+        sent[f] = true;
+        try next.append(arena, @intCast(f));
+    }
+    while (next.pop()) |f| for (graph.calleesOf(f)) |callee| {
+        if (sent[callee]) continue;
+        sent[callee] = true;
+        try next.append(arena, callee);
+    };
+    const renumbered = try arena.alloc(u32, n);
+    var fragments: std.ArrayList(@import("../native/image.zig").Fragment) = .empty;
+    for (sent, image.fragments, renumbered) |yes, f, *at| if (yes) {
+        at.* = @intCast(fragments.items.len);
+        try fragments.append(arena, f);
+    };
+    const roots = try arena.alloc(Ref, order.len);
+    for (order, roots, 0..) |i, *root, k| {
+        const entry = entryOf(image.entries, i);
+        root.* = .{ .fragment = renumbered[entry.fragment], .symbol = entry.symbol };
+        root_of[i] = @intCast(k);
+    }
+    return hosted.TestServers.start(arena, io, .{ .fragments = fragments.items, .entry = roots[0] }, roots, if (release) .release else .dev, backend, workers, runtime_file);
+}
 
 pub const SelectionSummary = struct { total: usize, path: []const u8 };
 
@@ -340,8 +415,18 @@ pub fn runWithCore(arena: Allocator, io: Io, env: *std.process.Environ.Map, out:
         .order = to_run.items,
         .workers = try arena.alloc(Runner.Worker, workerCount(to_run.items.len, timeout)),
     };
-    for (runner.workers) |*w| w.* = .{ .arena = .init(arena_backing.allocator), .shipper = if (graph) |g| try test_reach.Shipper.init(arena, g) else null };
+    for (runner.workers, 0..) |*w, k| w.* = .{ .index = k, .arena = .init(arena_backing.allocator), .shipper = if (graph) |g| try test_reach.Shipper.init(arena, g) else null };
     defer for (runner.workers) |*w| w.arena.deinit();
+    // Started from this thread, which outlives every test: the helper dies with it.
+    if (comptime hosted.forks_tests) if (to_run.items.len != 0 and forksTests(core, runtime, timeout, graph)) {
+        const root_of = try arena.alloc(u32, module.tests.len);
+        runner.root_of = root_of;
+        // One that doesn't start, as its code passes what one helper is sent, leaves each test
+        // a helper of its own, which reports what fails as it does.
+        runner.servers = startServers(arena, io, core.code.hosted, graph.?, to_run.items, root_of, release, backend, runner.workers.len, runner.runtime_file) catch null;
+    };
+    // After the workers have ended (`group`'s `defer`, below).
+    defer if (comptime hosted.forks_tests) if (runner.servers) |s| s.stop();
     var group: Io.Group = .init;
     // A report that ends early, on an error, leaves the tests not yet started unstarted and
     // ends those running, which no one reads (`Child.kill`, as a cancelled wait leaves it):

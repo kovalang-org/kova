@@ -123,15 +123,36 @@ pub fn snapshot() [:0]const u8 {
 /// native helper's setup channel, closed before it enters user code.
 pub fn restore(spec: []const u8, report: ?posix.fd_t) !void {
     var fields = std.mem.splitScalar(u8, spec, ',');
-    const mask = std.fmt.parseInt(u3, fields.first(), 10) catch return error.LaunchState;
+    _ = fields.first();
     if (!is_linux) try closeFromProc(fields, report) else closeRanges(fields, report) catch |err| switch (err) {
         error.CloseRangeUnavailable => try closeFromProc(fields, report),
         else => |e| return e,
     };
+    try restoreSignals(spec);
+}
+
+/// The signal dispositions of `spec` alone: a test forked from a helper that restored them
+/// and changed SIGCHLD's since, to wait for its children (`platform/test_fork.zig`).
+pub fn restoreSignals(spec: []const u8) !void {
+    const mask = std.fmt.parseInt(u3, std.mem.sliceTo(spec, ','), 10) catch return error.LaunchState;
     for (signals, 0..) |sig, i| {
         const bit = @as(u3, 1) << @intCast(i);
         posix.sigaction(sig, &disposition(mask & bit != 0), null);
     }
+}
+
+/// `spec` with `extra` kept too, for a helper that keeps descriptors of its own past `restore`.
+pub fn withKept(a: Allocator, spec: []const u8, extra: []const posix.fd_t) ![]const u8 {
+    var fields = std.mem.splitScalar(u8, spec, ',');
+    const mask = fields.first();
+    var keep: std.ArrayList(posix.fd_t) = .empty;
+    while (fields.next()) |f| try keep.append(a, std.fmt.parseInt(posix.fd_t, f, 10) catch return error.LaunchState);
+    try keep.appendSlice(a, extra);
+    std.mem.sort(posix.fd_t, keep.items, {}, std.sort.asc(posix.fd_t));
+    var out: std.Io.Writer.Allocating = .init(a);
+    try out.writer.writeAll(mask);
+    for (keep.items) |fd| try out.writer.print(",{d}", .{fd});
+    return out.written();
 }
 
 const Fields = std.mem.SplitIterator(u8, .scalar);

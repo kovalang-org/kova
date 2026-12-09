@@ -18,6 +18,8 @@ pub fn Published(comptime Mapping: type) type {
         regions: Regions,
         /// The development PC table's rows, together in code order (`runtime/core/trace.h`).
         pc_table: Span = .{},
+        /// The offset of each of `load`'s `roots`, as of the entry.
+        root_offsets: []const usize = &.{},
 
         pub fn close(p: @This()) void {
             p.mapping.close();
@@ -82,7 +84,20 @@ pub const Placement = struct {
     }
 };
 
-pub fn load(comptime Mapping: type, a: Allocator, input: image.Image, resolver: image.Resolver, relocator: image.Relocator) Error!Published(Mapping) {
+/// The offset of `root`'s definition, which must be in code, given each section's `offsets`.
+fn codeOffset(fragments: []const image.Fragment, offsets: []const []const usize, root: image.Ref) Error!usize {
+    if (root.fragment >= fragments.len) return error.Unsupported;
+    const f = fragments[root.fragment];
+    if (root.symbol >= f.symbols.len) return error.Unsupported;
+    const at = try definition(f, f.symbols[root.symbol]);
+    const section = f.sections[at.section];
+    if (section.permissions != .code or at.offset >= section.bytes.len) return error.Unsupported;
+    return offsets[root.fragment][at.section] + at.offset;
+}
+
+/// `roots`: functions of `input` besides its entry whose offsets are wanted, each checked
+/// as the entry is (`Published.root_offsets`): the tests a helper forks (`wire.Tests`).
+pub fn load(comptime Mapping: type, a: Allocator, input: image.Image, resolver: image.Resolver, relocator: image.Relocator, roots: []const image.Ref) Error!Published(Mapping) {
     var scratch = std.heap.ArenaAllocator.init(a);
     defer scratch.deinit();
     const work = scratch.allocator();
@@ -109,12 +124,6 @@ pub fn load(comptime Mapping: type, a: Allocator, input: image.Image, resolver: 
             gop.value_ptr.* = .{ .fragment = fi, .symbol = si };
         }
     }
-    if (input.entry.fragment >= input.fragments.len) return error.Unsupported;
-    const entry_frag = input.fragments[input.entry.fragment];
-    if (input.entry.symbol >= entry_frag.symbols.len) return error.Unsupported;
-    const entry = try definition(entry_frag, entry_frag.symbols[input.entry.symbol]);
-    const entry_section = entry_frag.sections[entry.section];
-    if (entry_section.permissions != .code or entry.offset >= entry_section.bytes.len) return error.Unsupported;
 
     // One trampoline per external definition a fixup reaches through one, numbered in
     // order of first use; they follow the image's code.
@@ -197,8 +206,12 @@ pub fn load(comptime Mapping: type, a: Allocator, input: image.Image, resolver: 
             try relocator.apply(map.bytes[at..][0 .. length - rel.offset], base + at, binding, rel.addend, rel.kind);
         }
     }
+    const entry_offset = try codeOffset(input.fragments, offsets, input.entry);
+    const root_offsets = try a.alloc(usize, roots.len);
+    errdefer a.free(root_offsets);
+    for (roots, root_offsets) |root, *at| at.* = try codeOffset(input.fragments, offsets, root);
     try map.publish(regions);
-    return .{ .mapping = map, .regions = regions, .pc_table = pc_table, .entry_offset = offsets[input.entry.fragment][entry.section] + entry.offset };
+    return .{ .mapping = map, .regions = regions, .pc_table = pc_table, .root_offsets = root_offsets, .entry_offset = entry_offset };
 }
 
 test "arm64 fixups reach an external function through one trampoline after the code" {
@@ -267,7 +280,7 @@ test "arm64 fixups reach an external function through one trampoline after the c
         .fixups = &.{.{ .section = 0, .offset = 0, .symbol = 1, .kind = K.call26.tag() }},
     };
     const machine: image.Relocator = .{ .apply = arm64.apply, .trampoline = arm64.trampoline };
-    const loaded = try load(Mapping, std.testing.allocator, .{ .entry = .{ .fragment = 0, .symbol = 0 }, .fragments = &.{ entry, other } }, .{ .lookup = Far.lookup }, machine);
+    const loaded = try load(Mapping, std.testing.allocator, .{ .entry = .{ .fragment = 0, .symbol = 0 }, .fragments = &.{ entry, other } }, .{ .lookup = Far.lookup }, machine, &.{});
     defer loaded.close();
     const bytes = loaded.mapping.bytes;
     const base = @intFromPtr(bytes.ptr);

@@ -8,6 +8,7 @@ const wire = @import("../../native/wire.zig");
 const hosted = @import("../hosted.zig");
 const lifeline = @import("../lifeline.zig");
 const Runtime = @import("runtime.zig");
+const test_fork = @import("test_fork.zig");
 const Mode = @import("../../precompiled.zig").Runtime;
 
 pub const flag = "--internal-native-helper";
@@ -181,19 +182,36 @@ fn execute(fd: posix.fd_t, report: *volatile u8, loaded_at: ?*volatile u64, spec
     const bytes = try openImage(fd);
     defer posix.munmap(bytes);
     const req = try wire.read(a, bytes);
-    if (runtime_fd != null and (req.entry != .test_case or req.mode != .dev or req.checked_heap or req.entry.test_case.launch.capability == .real)) return error.NativeWire;
-    if (req.entry == .test_case) {
-        const t = req.entry.test_case;
-        lifeline.hold(.{ .parent = @intCast(t.parent), .guard = t.guard }) catch return error.NativeHelperSetup;
+    // A pinned runtime is the one a reusable pass is keyed on: development, no checking heap.
+    if (runtime_fd != null and (req.mode != .dev or req.checked_heap or switch (req.entry) {
+        .test_case => |t| t.launch.capability == .real,
+        .tests => false,
+        .program => true,
+    })) return error.NativeWire;
+    switch (req.entry) {
+        .test_case => |t| lifeline.hold(.{ .parent = @intCast(t.parent), .guard = t.guard }) catch return error.NativeHelperSetup,
+        // Its servers and tests hold the guard's pipe too.
+        .tests => |t| {
+            if (req.checked_heap or !test_fork.enabled) return error.NativeWire;
+            lifeline.holdOpen(.{ .parent = @intCast(t.parent), .guard = t.guard }) catch return error.NativeHelperSetup;
+        },
+        .program => {},
     }
     var rt = try openRuntime(a, req.mode, switch (req.entry) {
         .test_case => |t| t.launch.backend,
+        .tests => |t| t.backend,
         .program => |p| p.backend,
     }, runtime_fd);
-    // Restore the caller's launch state before user code.
-    try launch.restore(spec, null);
+    // Restore the caller's launch state before user code; a forked run's helper keeps its
+    // sockets and, on macOS, the guard's pipe.
+    const restored = switch (req.entry) {
+        .tests => |t| try launch.withKept(a, spec, try std.mem.concat(a, posix.fd_t, &.{ t.sockets, if (t.guard != -1) &.{t.guard} else &.{} })),
+        else => spec,
+    };
+    try launch.restore(restored, null);
     const heap = if (req.checked_heap) try rt.startHeapCheck() else null;
-    const published = try hosted.publish(a, .{ .target = hosted.native_target.?, .image = req.image }, rt.resolver());
+    const roots = if (req.entry == .tests) req.entry.tests.roots else &.{};
+    const published = try hosted.publish(a, .{ .target = hosted.native_target.?, .image = req.image }, rt.resolver(), roots);
     const addr = @intFromPtr(published.mapping.bytes.ptr) + published.entry_offset;
     if (loaded_at) |at| at.* = @intFromPtr(published.mapping.bytes.ptr);
     rt.registerTable(published.mapping.bytes[published.pc_table.offset..][0..published.pc_table.size]);
@@ -208,6 +226,24 @@ fn execute(fd: posix.fd_t, report: *volatile u8, loaded_at: ?*volatile u64, spec
             const entered = child.enter(t.launch, addr);
             const status = child.status();
             std.c.exit(if (entered) status else 1);
+        },
+        .tests => |t| {
+            const children = try test_fork.Children.of(rt);
+            if (!test_fork.singleThreaded()) return error.NativeHelperSetup;
+            // What the servers keep: each fork copies what they hold, so the image sent and
+            // its decoded tables go, now that the code is loaded.
+            const at = try std.heap.page_allocator.alloc(usize, roots.len);
+            for (at, published.root_offsets) |*x, offset| x.* = @intFromPtr(published.mapping.bytes.ptr) + offset;
+            var kept = t;
+            kept.roots = &.{};
+            kept.sockets = try std.heap.page_allocator.dupe(i32, t.sockets);
+            report.* = @backingInt(Setup.ready);
+            // No test may write it: the tests share nothing but their code and layout.
+            const page: [*]align(std.heap.page_size_min) u8 = @ptrCast(@alignCast(@volatileCast(report)));
+            posix.munmap(page[0..report_size]);
+            arena.deinit();
+            posix.munmap(bytes);
+            test_fork.serve(children, at, kept, spec);
         },
         .program => |p| {
             const child = try rt.child();

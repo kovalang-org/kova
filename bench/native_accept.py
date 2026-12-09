@@ -212,7 +212,8 @@ class Acceptance:
             declined = rc == 125 and bool(refusals)
             if action == 'test':
                 n = len(test_labels(rc, out, err, tests, eligible=len(case_tests(module.name)) if selected else None))
-                expected_routes = (['file-relay', 'written'] if written else ['fileless']) * n
+                # A written image runs a relay and the file per test; in memory, one helper forks the run's tests.
+                expected_routes = ['file-relay', 'written'] * n if written else ['fileless'] if n else []
                 if routes != expected_routes:
                     raise ValueError(f'wrong test exec route: {routes}, expected {expected_routes}')
             elif action == 'run' and not declined:

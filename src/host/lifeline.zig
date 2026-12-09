@@ -2,15 +2,24 @@
 //! `kova test` starts, in memory or from a written file (`launch.fileArgs`), and a written
 //! program the case runner's supervisor starts. The parent
 //! gives the child a `Lifeline` (`ofThisProcess`); the child holds it (`hold`) before it runs
-//! user code or executes another program, with no thread of its own.
+//! user code or executes another program, with no thread of its own. A run's tests forked
+//! from one helper (`platform/test_fork.zig`) make a chain, each link held after its fork:
+//! `kova` starts the helper, which holds a lifeline to `kova`; the helper forks a server per
+//! worker, each holding one to the helper; a server forks each test, which holds one to the
+//! server. Each waits for the processes it forks, and `kova` for the helper; a helper `kova`
+//! kills, as a run that ends early does, takes its servers and their tests with it.
 //!
-//! Linux: `PR_SET_PDEATHSIG` with SIGKILL, which lasts through exec.
+//! Linux: `PR_SET_PDEATHSIG` with SIGKILL, which lasts through exec, not `fork`, and is tied
+//! to the thread that started the child: `kova` starts a helper from a thread that waits for
+//! it, a run's forked helper from the one that runs the whole run.
 //!
 //! macOS has no parent-death signal. The parent starts a guard once, a `kova` of its own
 //! (`guard_flag`, `guardMain`), which waits on a kqueue for the parent's exit
 //! (`EVFILT_PROC`, `NOTE_EXIT`) and for the children that hold a lifeline: each writes its
 //! pid and its start time to the guard's pipe before user code.
-//! When the parent ends the guard kills each such child still running and exits. Its process
+//! When the parent ends the guard kills each such child still running and exits. A run's
+//! forked helper and its servers keep the pipe open (`holdOpen`), so each process of the
+//! chain registers with `kova`'s guard, which kills them all when `kova` ends. Its process
 //! group is its own, so a terminal's Ctrl-C to the parent's group leaves it running until
 //! the parent ends. Why a guard process: a thread watching the parent would be a thread in
 //! the test before user code, and would end at exec; a pipe whose end of file the child
@@ -61,6 +70,16 @@ pub fn ofThisProcess(io: std.Io) !Lifeline {
 /// Has this process killed when its parent ends; `error.ParentExited` when it has already.
 /// Before user code or exec, with no thread but the caller.
 pub fn hold(l: Lifeline) !void {
+    defer if (macos) {
+        _ = std.c.close(l.guard);
+    };
+    return holdOpen(l);
+}
+
+/// `hold`, keeping the guard's pipe open on macOS, for a process that forks children which
+/// hold a lifeline of their own (`platform/test_fork.zig`). Linux clears the parent-death
+/// signal at `fork`, so each child holds one again.
+pub fn holdOpen(l: Lifeline) !void {
     if (builtin.os.tag == .linux) {
         const linux = std.os.linux;
         if (linux.errno(linux.prctl(@backingInt(linux.PR.SET_PDEATHSIG), @backingInt(posix.SIG.KILL), 0, 0, 0)) != .SUCCESS)
@@ -69,7 +88,6 @@ pub fn hold(l: Lifeline) !void {
         return;
     }
     const c = std.c;
-    defer _ = c.close(l.guard);
     const self = c.getpid();
     const record: Record = .{ .pid = self, .started = startedAt(self) orelse return error.ParentGuard };
     // One write of less than `PIPE_BUF` bytes: whole, never mixed with another child's.

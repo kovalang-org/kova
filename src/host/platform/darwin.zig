@@ -251,44 +251,6 @@ fn pipe() ![2]posix.fd_t {
 
 fn launchExec(a: std.mem.Allocator, io: std.Io, req: wire.Request, capture: ?*TestCapture, timeout: ?u32, started: ?*posix.pid_t) !std.process.Child.Term {
     try temp.checkInterrupted();
-    const fd = try privateFile();
-    defer closeFd(fd);
-    var buf: [4096]u8 = undefined;
-    var writer: std.Io.File.Writer = .initStreaming(.{ .handle = fd, .flags = .{ .nonblocking = false } }, io, &buf);
-    try wire.write(&writer.interface, req);
-    try writer.interface.flush();
-    var st: c.Stat = undefined;
-    if (c.fstat(fd, &st) != 0) return error.NativeImageSeal;
-    if (st.size > wire.max_size) return error.NativeImageTooLarge;
-
-    // A readiness byte distinguishes every program exit from a setup exit,
-    // even if the helper exits before Zig code can report a specific error.
-    const report = try privateFile();
-    defer closeFd(report);
-    if (c.ftruncate(report, helper.report_size) != 0) return error.NativeImageSeal;
-
-    var actions: c.posix_spawn_file_actions_t = undefined;
-    if (c.posix_spawn_file_actions_init(&actions) != 0) return error.NativeSpawn;
-    defer _ = c.posix_spawn_file_actions_destroy(&actions);
-    var attr: c.posix_spawnattr_t = undefined;
-    if (c.posix_spawnattr_init(&attr) != 0) return error.NativeSpawn;
-    defer _ = c.posix_spawnattr_destroy(&attr);
-    // Every descriptor but those passed on here is closed in the helper, whatever its
-    // close-on-exec flag: no race with a descriptor another thread opens meanwhile.
-    if (c.posix_spawnattr_setflags(&attr, .{ .CLOEXEC_DEFAULT = true }) != 0) return error.NativeSpawn;
-    const inherit = struct {
-        fn f(acts: *c.posix_spawn_file_actions_t, d: posix.fd_t) !void {
-            if (c.posix_spawn_file_actions_addinherit_np(acts, d) != 0) return error.NativeSpawn;
-        }
-    }.f;
-    try inherit(&actions, fd);
-    try inherit(&actions, report);
-    if (req.entry == .test_case) try inherit(&actions, req.entry.test_case.guard);
-    // The descriptors `kova` was started with, which the program gets as it would.
-    var kept = std.mem.splitScalar(u8, launch.snapshot(), ',');
-    _ = kept.first();
-    while (kept.next()) |field| try inherit(&actions, std.fmt.parseInt(posix.fd_t, field, 10) catch return error.NativeSpawn);
-
     const stdout = if (capture != null) try pipe() else null;
     defer if (stdout) |fds| closeFd(fds[0]);
     const stderr = if (capture != null) pipe() catch |e| {
@@ -296,38 +258,15 @@ fn launchExec(a: std.mem.Allocator, io: std.Io, req: wire.Request, capture: ?*Te
         return e;
     } else null;
     defer if (stderr) |fds| closeFd(fds[0]);
-    const pid = spawn: {
+    const helper_process = spawn: {
         // Close both parent writers as soon as spawn returns, before draining.
         defer if (stdout) |fds| closeFd(fds[1]);
         defer if (stderr) |fds| closeFd(fds[1]);
-        if (capture != null) {
-            if (c.posix_spawn_file_actions_addopen(&actions, posix.STDIN_FILENO, "/dev/null", @bitCast(c.O{ .ACCMODE = .RDWR }), 0) != 0) return error.NativeSpawn;
-            if (c.posix_spawn_file_actions_adddup2(&actions, stdout.?[1], posix.STDOUT_FILENO) != 0) return error.NativeSpawn;
-            if (c.posix_spawn_file_actions_adddup2(&actions, stderr.?[1], posix.STDERR_FILENO) != 0) return error.NativeSpawn;
-        } else for (0..3) |i| {
-            if (launch.stdio(@intCast(i)) == .inherit) try inherit(&actions, @intCast(i));
-        }
-        var fd_text: [16]u8 = undefined;
-        var report_text: [16]u8 = undefined;
-        const argv = [_:null]?[*:0]const u8{
-            helper.argv0,
-            helper.flag,
-            launch.snapshot().ptr,
-            (std.fmt.bufPrintSentinel(&fd_text, "{d}", .{fd}, 0) catch unreachable).ptr,
-            (std.fmt.bufPrintSentinel(&report_text, "{d}", .{report}, 0) catch unreachable).ptr,
-        };
-        // Match the C launch: the original environment, minus Zig's own progress fd.
-        const env = if (c.getenv("ZIG_PROGRESS") != null) env: {
-            const parent: std.process.Environ = .{ .block = .{ .slice = std.mem.span(c.environ) } };
-            break :env try parent.createPosixBlock(a, .{ .zig_progress_fd = -1 });
-        } else null;
-        defer if (env) |block| block.deinit(a);
-        try temp.checkInterrupted();
-        var pid: c.pid_t = undefined;
-        if (c.posix_spawn(&pid, launch.self(), &actions, &attr, &argv, if (env) |block| block.slice.ptr else c.environ) != 0)
-            return error.NativeSpawn;
-        break :spawn pid;
+        break :spawn try spawnHelper(a, io, req, if (capture != null) .{ stdout.?[1], stderr.?[1] } else null, null, &.{});
     };
+    const report = helper_process.report;
+    defer closeFd(report);
+    const pid = helper_process.pid;
     if (started) |p| p.* = pid;
     var child: std.process.Child = .{
         .id = pid,
@@ -354,7 +293,89 @@ fn launchExec(a: std.mem.Allocator, io: std.Io, req: wire.Request, capture: ?*Te
     return term;
 }
 
-fn checkSetup(report: posix.fd_t) !void {
+/// A helper started: its process, and the file of its setup byte (`helper.Setup`), which the
+/// caller closes.
+pub const Spawned = struct { pid: posix.pid_t, report: posix.fd_t };
+
+/// Starts a `kova` helper sent `req`. `streams`: the write ends of its standard output and
+/// error, null to inherit them (a program's); `keep`: descriptors it gets besides, at the same
+/// numbers, as a forked run's sockets (`test_fork.zig`). The helper opens the runtime by its
+/// path, as a dynamic library is opened by path here: `runtime_file` is unused.
+pub fn spawnHelper(a: std.mem.Allocator, io: std.Io, req: wire.Request, streams: ?[2]posix.fd_t, runtime_file: ?std.Io.File, keep: []const posix.fd_t) !Spawned {
+    _ = runtime_file;
+    const fd = try privateFile();
+    defer closeFd(fd);
+    var buf: [4096]u8 = undefined;
+    var writer: std.Io.File.Writer = .initStreaming(.{ .handle = fd, .flags = .{ .nonblocking = false } }, io, &buf);
+    try wire.write(&writer.interface, req);
+    try writer.interface.flush();
+    var st: c.Stat = undefined;
+    if (c.fstat(fd, &st) != 0) return error.NativeImageSeal;
+    if (st.size > wire.max_size) return error.NativeImageTooLarge;
+
+    // A readiness byte distinguishes every program exit from a setup exit,
+    // even if the helper exits before Zig code can report a specific error.
+    const report = try privateFile();
+    errdefer closeFd(report);
+    if (c.ftruncate(report, helper.report_size) != 0) return error.NativeImageSeal;
+
+    var actions: c.posix_spawn_file_actions_t = undefined;
+    if (c.posix_spawn_file_actions_init(&actions) != 0) return error.NativeSpawn;
+    defer _ = c.posix_spawn_file_actions_destroy(&actions);
+    var attr: c.posix_spawnattr_t = undefined;
+    if (c.posix_spawnattr_init(&attr) != 0) return error.NativeSpawn;
+    defer _ = c.posix_spawnattr_destroy(&attr);
+    // Every descriptor but those passed on here is closed in the helper, whatever its
+    // close-on-exec flag: no race with a descriptor another thread opens meanwhile.
+    if (c.posix_spawnattr_setflags(&attr, .{ .CLOEXEC_DEFAULT = true }) != 0) return error.NativeSpawn;
+    const inherit = struct {
+        fn f(acts: *c.posix_spawn_file_actions_t, d: posix.fd_t) !void {
+            if (c.posix_spawn_file_actions_addinherit_np(acts, d) != 0) return error.NativeSpawn;
+        }
+    }.f;
+    try inherit(&actions, fd);
+    try inherit(&actions, report);
+    switch (req.entry) {
+        .test_case => |t| try inherit(&actions, t.guard),
+        .tests => |t| try inherit(&actions, t.guard),
+        .program => {},
+    }
+    for (keep) |k| try inherit(&actions, k);
+    // The descriptors `kova` was started with, which the program gets as it would.
+    var kept = std.mem.splitScalar(u8, launch.snapshot(), ',');
+    _ = kept.first();
+    while (kept.next()) |field| try inherit(&actions, std.fmt.parseInt(posix.fd_t, field, 10) catch return error.NativeSpawn);
+
+    if (streams) |pipes| {
+        if (c.posix_spawn_file_actions_addopen(&actions, posix.STDIN_FILENO, "/dev/null", @bitCast(c.O{ .ACCMODE = .RDWR }), 0) != 0) return error.NativeSpawn;
+        if (c.posix_spawn_file_actions_adddup2(&actions, pipes[0], posix.STDOUT_FILENO) != 0) return error.NativeSpawn;
+        if (c.posix_spawn_file_actions_adddup2(&actions, pipes[1], posix.STDERR_FILENO) != 0) return error.NativeSpawn;
+    } else for (0..3) |i| {
+        if (launch.stdio(@intCast(i)) == .inherit) try inherit(&actions, @intCast(i));
+    }
+    var fd_text: [16]u8 = undefined;
+    var report_text: [16]u8 = undefined;
+    const argv = [_:null]?[*:0]const u8{
+        helper.argv0,
+        helper.flag,
+        launch.snapshot().ptr,
+        (std.fmt.bufPrintSentinel(&fd_text, "{d}", .{fd}, 0) catch unreachable).ptr,
+        (std.fmt.bufPrintSentinel(&report_text, "{d}", .{report}, 0) catch unreachable).ptr,
+    };
+    // Match the C launch: the original environment, minus Zig's own progress fd.
+    const env = if (c.getenv("ZIG_PROGRESS") != null) env: {
+        const parent: std.process.Environ = .{ .block = .{ .slice = std.mem.span(c.environ) } };
+        break :env try parent.createPosixBlock(a, .{ .zig_progress_fd = -1 });
+    } else null;
+    defer if (env) |block| block.deinit(a);
+    try temp.checkInterrupted();
+    var pid: c.pid_t = undefined;
+    if (c.posix_spawn(&pid, launch.self(), &actions, &attr, &argv, if (env) |block| block.slice.ptr else c.environ) != 0)
+        return error.NativeSpawn;
+    return .{ .pid = pid, .report = report };
+}
+
+pub fn checkSetup(report: posix.fd_t) !void {
     var byte: [1]u8 = undefined;
     while (true) {
         const n = c.pread(report, &byte, 1, 0);

@@ -41,7 +41,27 @@ pub const Request = struct {
         /// `parent` and `guard` make the test's lifeline (`host/lifeline.zig`).
         test_case: struct { parent: u32, guard: i32 = -1, launch: Test },
         program: Program,
+        tests: Tests,
     },
+};
+
+/// A run's tests, each a process forked from the helper that loaded the image once
+/// (`host/platform/test_fork.zig`): `parent` and `guard` make the helper's lifeline; `roots`
+/// are the tests' functions in the image; each of `sockets` is one worker's, over which it
+/// asks for one test at a time (`ForkedTest`).
+pub const Tests = struct {
+    parent: u32,
+    guard: i32 = -1,
+    backend: support.IoBackend = .auto,
+    roots: []const image.Ref,
+    sockets: []const i32,
+};
+
+/// One test of a `Tests` helper: its root, an index into `Tests.roots`, and how it is
+/// launched (its `backend` is the run's).
+pub const ForkedTest = struct {
+    root: u32,
+    launch: Test,
 };
 
 pub const Program = struct {
@@ -79,17 +99,19 @@ pub fn write(w: *Writer, req: Request) !void {
         .test_case => |t| {
             try w.writeInt(u32, t.parent, .little);
             try w.writeInt(i32, t.guard, .little);
-            const test_case = t.launch;
-            try w.writeByte(@backingInt(std.meta.activeTag(test_case.capability)));
-            switch (test_case.capability) {
-                .none => {},
-                .real => |cwd| try putBytes(w, cwd[0 .. cwd.len + 1]),
-                .simulated => |sim| try putBytes(w, sim.testdata[0 .. sim.testdata.len + 1]),
+            try putLaunch(w, t.launch);
+        },
+        .tests => |t| {
+            try w.writeInt(u32, t.parent, .little);
+            try w.writeInt(i32, t.guard, .little);
+            try w.writeByte(@backingInt(t.backend));
+            try putCount(w, t.roots.len);
+            for (t.roots) |root| {
+                try putCount(w, root.fragment);
+                try putCount(w, root.symbol);
             }
-            try w.writeInt(u64, test_case.seed, .little);
-            try w.writeByte(@backingInt(test_case.backend));
-            const note = test_case.note orelse "";
-            try putBytes(w, note[0 .. note.len + 1]);
+            try putCount(w, t.sockets.len);
+            for (t.sockets) |s| try w.writeInt(i32, s, .little);
         },
         .program => |p| {
             try w.writeByte(@backingInt(p.status));
@@ -99,6 +121,48 @@ pub fn write(w: *Writer, req: Request) !void {
         },
     }
     try writeImage(w, req.image);
+}
+
+fn putLaunch(w: *Writer, test_case: Test) !void {
+    try w.writeByte(@backingInt(std.meta.activeTag(test_case.capability)));
+    switch (test_case.capability) {
+        .none => {},
+        .real => |cwd| try putBytes(w, cwd[0 .. cwd.len + 1]),
+        .simulated => |sim| try putBytes(w, sim.testdata[0 .. sim.testdata.len + 1]),
+    }
+    try w.writeInt(u64, test_case.seed, .little);
+    try w.writeByte(@backingInt(test_case.backend));
+    const note = test_case.note orelse "";
+    try putBytes(w, note[0 .. note.len + 1]);
+}
+
+fn readLaunch(r: *Reader) Invalid!Test {
+    const capability: TestIo = switch (try r.tag(std.meta.Tag(TestIo))) {
+        .none => .none,
+        .real => .{ .real = try r.z() },
+        .simulated => .{ .simulated = .{ .testdata = try r.z() } },
+    };
+    const seed = try r.int(u64);
+    const backend = try r.tag(support.IoBackend);
+    const note = try r.z();
+    return .{ .note = if (note.len == 0) null else note, .seed = seed, .capability = capability, .backend = backend };
+}
+
+/// The longest `ForkedTest` message: its root, then its launch, two paths at most.
+pub const max_forked_test = 4 + 1 + 2 * (4 + std.fs.max_path_bytes + 1) + 8 + 1;
+
+pub fn writeForkedTest(w: *Writer, t: ForkedTest) !void {
+    try w.writeInt(u32, t.root, .little);
+    try putLaunch(w, t.launch);
+}
+
+/// A `ForkedTest` `writeForkedTest` wrote, its paths borrowed from `data`.
+pub fn readForkedTest(data: []const u8) Invalid!ForkedTest {
+    var r: Reader = .{ .rest = data };
+    const root = try r.int(u32);
+    const launch = try readLaunch(&r);
+    if (r.rest.len != 0) return error.NativeWire;
+    return .{ .root = root, .launch = launch };
 }
 
 /// Exact image bytes sent to the loader, without per-launch arguments such as
@@ -258,24 +322,17 @@ pub fn read(a: Allocator, data: []const u8) (Allocator.Error || Invalid)!Request
         .test_case => blk: {
             const parent = try r.int(u32);
             const guard = try r.int(i32);
-            const capability: TestIo = switch (try r.tag(std.meta.Tag(TestIo))) {
-                .none => .none,
-                .real => .{ .real = try r.z() },
-                .simulated => .{ .simulated = .{ .testdata = try r.z() } },
-            };
-            const seed = try r.int(u64);
+            break :blk .{ .test_case = .{ .parent = parent, .guard = guard, .launch = try readLaunch(&r) } };
+        },
+        .tests => blk: {
+            const parent = try r.int(u32);
+            const guard = try r.int(i32);
             const backend = try r.tag(support.IoBackend);
-            const note = try r.z();
-            break :blk .{ .test_case = .{
-                .parent = parent,
-                .guard = guard,
-                .launch = .{
-                    .note = if (note.len == 0) null else note,
-                    .seed = seed,
-                    .capability = capability,
-                    .backend = backend,
-                },
-            } };
+            const roots = try r.records(a, image.Ref, try r.int(u32), 8);
+            for (roots) |*root| root.* = .{ .fragment = try r.int(u32), .symbol = try r.int(u32) };
+            const sockets = try r.records(a, i32, try r.int(u32), 4);
+            for (sockets) |*s| s.* = try r.int(i32);
+            break :blk .{ .tests = .{ .parent = parent, .guard = guard, .backend = backend, .roots = roots, .sockets = sockets } };
         },
         .program => blk: {
             const status = try r.tag(ExitStatus);
@@ -362,4 +419,27 @@ test "test requests carry the full unsigned seed, not process state" {
     // A malformed capability tag must not select a runtime entry ABI.
     out.written()[magic.len + 3 + @sizeOf(u32) + @sizeOf(i32)] = 0xff;
     try std.testing.expectError(error.NativeWire, read(a, out.written()));
+}
+
+test "a forked run's request and each test's round trip" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var out: Writer.Allocating = .init(a);
+    try write(&out.writer, .{
+        .mode = .dev,
+        .image = .{ .entry = .{ .fragment = 0, .symbol = 0 }, .fragments = &.{} },
+        .entry = .{ .tests = .{ .parent = 9, .guard = -1, .backend = .threads, .roots = &.{ .{ .fragment = 1, .symbol = 2 }, .{ .fragment = 0, .symbol = 4 } }, .sockets = &.{ 5, 7 } } },
+    });
+    const got = try read(a, out.written());
+    try std.testing.expectEqual(@as(u32, 9), got.entry.tests.parent);
+    try std.testing.expectEqualSlices(image.Ref, &.{ .{ .fragment = 1, .symbol = 2 }, .{ .fragment = 0, .symbol = 4 } }, got.entry.tests.roots);
+    try std.testing.expectEqual(support.IoBackend.threads, got.entry.tests.backend);
+    try std.testing.expectEqualSlices(i32, &.{ 5, 7 }, got.entry.tests.sockets);
+    const t: ForkedTest = .{ .root = 3, .launch = .{ .note = "/n", .seed = 77, .capability = .{ .real = "/pkg/src" } } };
+    var one: Writer.Allocating = .init(a);
+    try writeForkedTest(&one.writer, t);
+    try std.testing.expect(one.written().len <= max_forked_test);
+    try std.testing.expectEqualDeep(t, try readForkedTest(one.written()));
+    for (0..one.written().len) |cut| try std.testing.expectError(error.NativeWire, readForkedTest(one.written()[0..cut]));
 }
