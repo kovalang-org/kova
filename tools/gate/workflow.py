@@ -14,11 +14,13 @@ for about two days the judging run falls out of those 100, and one more `main` r
 the run goes on: a redundant run costs less than a commit never judged. Writes `skip=true` or `skip=false` to
 GITHUB_OUTPUT.
 
-`setup`: the packages preflight needs that the image lacks; a lingering user manager, so that
-`systemd-run --user --scope` can delegate the cgroup the case runner needs (its variables written to GITHUB_ENV);
-Zig from the community mirrors in random order, as ziglang.org asks of automated downloads, and from ziglang.org if
-none serves it; Go from go.dev, for the TLS suites. Each archive is checked against its pinned SHA-256 before it is
-unpacked. Writes the bin folders to GITHUB_PATH.
+`setup`: the packages preflight and the tests need that the image lacks; an AppArmor profile that lets bwrap make
+the user namespace of the build-cost replays' sandbox (bench/frozen/replay.py), which Ubuntu 24.04 refuses a program
+without one (`kernel.apparmor_restrict_unprivileged_userns`), checked by running bwrap; a lingering user manager, so
+that `systemd-run --user --scope` can delegate the cgroup the case runner needs (its variables written to
+GITHUB_ENV); Zig from the community mirrors in random order, as ziglang.org asks of automated downloads, and from
+ziglang.org if none serves it; Go from go.dev, for the TLS suites. Each archive is checked against its pinned SHA-256
+before it is unpacked. Writes the bin folders to GITHUB_PATH.
 
 `report`: the run's receipt folder is the one folder under `<git common dir>/kova-test/<tier>/` (a hosted runner
 starts with none). Appends REPORT.md's lane table and the sections of the lanes that didn't pass to
@@ -45,8 +47,15 @@ from remote_run import ZIG, ZIG_LINUX_X64_SHA256  # noqa: E402 (the project's Zi
 ZIG_MIRRORS = 'https://ziglang.org/download/community-mirrors.txt'
 GO = '1.26.12'
 GO_SHA256 = '625e6b3f7170876645a980a9c5813c1bba8b3182ba2d06f002b8dcbb599b9f1f'  # go1.26.12.linux-amd64.tar.gz
-# What preflight needs that the ubuntu-24.04 image lacks.
-PACKAGES = ['strace', 'time', 'zlib1g-dev', 'libsqlite3-dev']
+# What preflight and the tests need that the ubuntu-24.04 image lacks.
+PACKAGES = ['bubblewrap', 'lld', 'strace', 'time', 'zlib1g-dev', 'libsqlite3-dev']
+BWRAP_PROFILE = '''abi <abi/4.0>,
+include <tunables/global>
+
+profile bwrap /usr/bin/bwrap flags=(unconfined) {
+  userns,
+}
+'''
 # GitHub keeps a step summary up to 1 MiB.
 SUMMARY_BYTES = 900_000
 API = 'https://api.github.com'
@@ -108,6 +117,10 @@ def fetch(url, sha256, into):
 def setup(directory):
     subprocess.run(['sudo', 'apt-get', 'update', '-qq'], check=True)
     subprocess.run(['sudo', 'apt-get', 'install', '-y', '-qq', '--no-install-recommends', *PACKAGES], check=True)
+    subprocess.run(['sudo', 'tee', '/etc/apparmor.d/bwrap'], input=BWRAP_PROFILE, text=True, stdout=subprocess.DEVNULL,
+                   check=True)
+    subprocess.run(['sudo', 'apparmor_parser', '--replace', '/etc/apparmor.d/bwrap'], check=True)
+    subprocess.run(['bwrap', '--unshare-net', '--ro-bind', '/', '/', 'true'], check=True)
     uid = os.getuid()
     subprocess.run(['sudo', 'loginctl', 'enable-linger', os.environ['USER']], check=True)
     subprocess.run(['sudo', 'systemctl', 'start', f'user@{uid}.service'], check=True)

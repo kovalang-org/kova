@@ -94,14 +94,14 @@ fn shareCCache(arena: Allocator, io: Io, cache: []const u8, shared: []const u8) 
 }
 
 pub fn checkCgroupsOrReport(init: std.process.Init, name: []const u8, out: *Io.Writer) !?[]const u8 {
-    return checkCgroups(init, name) catch |err| {
+    return checkCgroups(init, name, out) catch |err| {
         try out.print("cases: {s} ({t}){s}\n", .{ case_group.requirement, err, case_group.remedy });
         try out.flush();
         return null;
     };
 }
 
-fn checkCgroups(init: std.process.Init, name: []const u8) ![]const u8 {
+fn checkCgroups(init: std.process.Init, name: []const u8, out: *Io.Writer) ![]const u8 {
     const a = init.arena.allocator();
     const io = init.io;
     const root = try case_group.root(a, io);
@@ -109,7 +109,11 @@ fn checkCgroups(init: std.process.Init, name: []const u8) ![]const u8 {
     try case_group.enter(io, leaf);
     errdefer case_group.leave(io, leaf) catch {};
     const usage = try case_group.watch(init, leaf, 0, &.{case_group.probe});
-    if (!usage.term.success() or usage.limit != null) return error.CgroupProbeFailed;
+    if (!usage.term.success() or usage.limit != null) {
+        // What the probe saw, so a host that fails it shows why.
+        try out.print("cases: the probe `{s}` in {s}: {f}, limit {?t}, {d} CPU us, {d} wall us\n", .{ case_group.probe, leaf, usage.term, usage.limit, usage.cpu_us, usage.wall_us });
+        return error.CgroupProbeFailed;
+    }
     try case_group.leave(io, leaf);
     return root;
 }

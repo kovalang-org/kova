@@ -243,8 +243,15 @@ pub fn watch(init: std.process.Init, leaf: []const u8, parent: std.posix.pid_t, 
     var left_writer = Io.File.stderr().writerStreaming(io, &left_buf);
     const left = &left_writer.interface;
     // Verify kill access before any case starts, including on hosts that
-    // expose cpu.stat but do not delegate the subtree.
-    try drain(io, dir, left);
+    // expose cpu.stat but do not delegate the subtree. Ask, never kill the
+    // empty group: from Linux 6.14 until the fix "cgroup: fix spurious
+    // SIGKILL of CLONE_INTO_CGROUP children" (8e3599202166), a group once
+    // killed has every child later cloned into it SIGKILLed at its start.
+    // `faccessat` asks as the real ids, which the kill's effective ones equal:
+    // the runner is never a set-id program.
+    const access = linux.faccessat(dir.handle, "cgroup.kill", linux.W_OK, 0);
+    if (linux.errno(access) == .NOENT) return error.CgroupKillUnavailable; // before Linux 5.14
+    _ = try checked(access);
     if (parent != 0) try temp.adoptCaseChildren();
     const started = Io.Clock.awake.now(io);
     var worker_fd: linux.fd_t = undefined;

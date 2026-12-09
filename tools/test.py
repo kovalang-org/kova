@@ -225,7 +225,7 @@ LANE_PATHS = {
     'python-tests': r'(?:tools/.*\.py$|bench/test_.*\.py$|tests/probes/test_.*\.py$)',
     'kova-check': RUNNER_CODE,
     'release-build': BUILD_CODE,
-    'case-containment': r'(?:src/cases(?:\.zig|/pool\.zig)$|tools/(?:heavy\.sh|gate/check_containment\.py)$)',
+    'case-containment': r'(?:src/(?:cases(?:\.zig|/pool\.zig)|host/case_group\.zig)$|tools/(?:heavy\.sh|gate/check_containment\.py)$)',
     'threaded-fixture': BUILD_CODE,
     'case-classes': RUNNER_CODE,
     **dict.fromkeys(('cases', 'cases-diagnostics', 'checking-heap', 'sanitized-runtime',
