@@ -457,7 +457,7 @@ pub fn entryOf(c: *Checker, i: u32, want: Type) ![]const u8 {
     const tables = @import("tables.zig");
     const arena = c.table.list.arena;
     const module = try tables.cModule(arena, sig.src.module);
-    const ty = try tables.cName(c.table.list, t.namedIndex().?);
+    const ty = try adapterTypeName(c.table.list, t.namedIndex().?);
     const symbol = try std.fmt.allocPrint(arena, "{f}", .{symbols.name(.cb_entry_, .{ module, sig.short, ty })});
     try list.append(c.table.list.bookAllocator(), .{ .target = .{ .kova = i }, .type = t, .symbol = symbol });
     return symbol;
@@ -476,7 +476,7 @@ pub fn importedEntry(c: *Checker, h: *c_header.Header, native: []const u8, name:
         };
         if (x.type == t and std.mem.eql(u8, imported, name)) return x.symbol;
     }
-    const ty = try @import("tables.zig").cName(c.table.list, t.namedIndex().?);
+    const ty = try adapterTypeName(c.table.list, t.namedIndex().?);
     const symbol = try c.print("{f}", .{symbols.name(.cb_import_, .{ name, ty })});
     const target: C.FnEntry.Target = if (exact_symbol) |alias|
         .{ .extern_alias = .{ .name = name, .symbol = alias } }
@@ -484,6 +484,128 @@ pub fn importedEntry(c: *Checker, h: *c_header.Header, native: []const u8, name:
         .{ .imported = .{ .name = name, .bridge = try @import("c_names.zig").pointerBridge(c, h, ft, native) } };
     try list.append(c.table.list.bookAllocator(), .{ .target = target, .type = t, .symbol = symbol });
     return symbol;
+}
+
+/// The part of an adapter's symbol that names its function type `i` (`entryOf`,
+/// `importedEntry`). Only these private link names spell a type so; native code keys a type
+/// by its checked identity and shows it by its written name. A type is its name, or for
+/// an instance of a generic type, the generic type's name, then the count of its type
+/// arguments and each (see `adapterSuffix`), as `Pair_2_u32_string`. No type's name has a
+/// `_`, so no two meet.
+fn adapterTypeName(ts: *Types, i: u32) error{OutOfMemory}![]const u8 {
+    const arena = ts.arena;
+    const types = ts.list.items;
+    const info = types[i];
+    // A C struct is `c`, a hash of what it is, then C's name for it, as
+    // `c5f0e…_struct_stat`: the hash, of its package and `c.h` and its spelling, and of an
+    // `export fn` type its types, tells two packages' structs of one name apart. Of what it
+    // is, not of its place among the build's types, nor of where the package sits on disk:
+    // one package builds to the same names wherever it is.
+    if (info.c_record) |r| {
+        var h: std.hash.Wyhash = .init(0);
+        if (info.identity_header) |header| {
+            h.update(header.package);
+            h.update(&.{0});
+            h.update(header.name);
+        }
+        h.update(&.{0});
+        h.update(r.spelling);
+        if (r.export_fn) |x| {
+            for (x.params) |p| {
+                h.update(&.{ 0, @as(u8, @backingInt(p.mode)) });
+                h.update(try adapterSuffix(ts, p.type));
+            }
+            if (x.ret) |t| {
+                h.update(&.{1});
+                h.update(try adapterSuffix(ts, t));
+            }
+        }
+        const k = h.final();
+        // A C function's type, `c…_fn`: its spelling is no name.
+        if (r.function != null) return std.fmt.allocPrint(arena, "c{x:0>16}_fn", .{k});
+        // One with no name of its own is named after its holder's field, `struct in6_addr.__in6_u`.
+        const name = try arena.dupe(u8, r.spelling);
+        std.mem.replaceScalar(u8, name, ' ', '_');
+        std.mem.replaceScalar(u8, name, '.', '_');
+        return std.fmt.allocPrint(arena, "c{x:0>16}_{s}", .{ k, name });
+    }
+    // A raw pointer is `ptr_`, then what it points to: no type's name starts lowercase.
+    if (info.pointer) return std.fmt.allocPrint(arena, "ptr_{s}", .{if (info.generic == i) "T" else try adapterSuffix(ts, info.args[0])});
+    // A function type is `fn_`, a letter for the mode of each parameter, `r` when it
+    // returns a value, then the count of its types and each, as `fn_bbr_3_u32_u32_bool`.
+    if (info.func) |f| {
+        var out: std.ArrayList(u8) = .empty;
+        try out.appendSlice(arena, "fn_");
+        for (f.modes) |m| try out.append(arena, switch (m) {
+            .borrow => 'b',
+            .mut => 'm',
+            .own => 'o',
+        });
+        if (f.ret) try out.append(arena, 'r');
+        if (info.generic == i) return out.items;
+        try out.print(arena, "_{d}", .{info.args.len});
+        for (info.args) |a| try out.print(arena, "_{s}", .{try adapterSuffix(ts, a)});
+        return out.items;
+    }
+    // An array is `arr`, its length, then the count of its types and each, as `arr4_1_u8`.
+    if (info.array) |n| {
+        if (info.generic == i) return std.fmt.allocPrint(arena, "arr{d}", .{n});
+        return std.fmt.allocPrint(arena, "arr{d}_1_{s}", .{ n, try adapterSuffix(ts, info.args[0]) });
+    }
+    // A type of `std` is `std_`, then its name, as `std_List`.
+    const own = try declaredCName(arena, info);
+    const g = info.generic orelse return own;
+    if (g == i) return own;
+    var out: std.ArrayList(u8) = .empty;
+    try out.print(arena, "{s}_{d}", .{ try declaredCName(arena, types[g]), info.args.len });
+    for (info.args) |a| try out.print(arena, "_{s}", .{try adapterSuffix(ts, a)});
+    return out.items;
+}
+
+/// The C name of struct, enum or interface `info`, as its declaration names it: `std_`
+/// before a type of `std`, as `std_List`, and the path of its module before one of a
+/// module other than the package's root, as `8wordfreq4text__Word` (see `tables.cModule`).
+fn declaredCName(arena: Allocator, info: TypeInfo) ![]const u8 {
+    if (std.mem.startsWith(u8, info.name, "std::")) return std.fmt.allocPrint(arena, "std_{s}", .{info.name[5..]});
+    if (std.mem.indexOf(u8, info.name, "::") == null) return info.name;
+    return std.fmt.allocPrint(arena, "{s}__{s}", .{ try @import("tables.zig").cModule(arena, info.src.module), lastName(info.name) });
+}
+
+test "a C struct's name is of its package and header, not of where they sit on disk" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const src = try diag.Source.init(arena.allocator(), "main.kova", "");
+    const table: c_header.Table = .{ .target = @import("../host/target.zig").target };
+    var ts: Types = .{ .arena = arena.allocator(), .diags = undefined, .target = @import("../host/target.zig").target, .fns_ready = true };
+    const places = [_]struct { package: []const u8, path: []const u8 }{
+        .{ .package = "p", .path = "/one/p/c.h" },
+        .{ .package = "p", .path = "/two/p-copy/c.h" },
+        .{ .package = "q", .path = "/one/p/c.h" },
+    };
+    var names: [places.len][]const u8 = undefined;
+    for (places, &names, 0..) |place, *name, i| {
+        const record = try arena.allocator().create(C.CRecord);
+        record.* = .{ .spelling = "struct counter", .header = place.path, .size = 4, .alignment = 4, .members = &.{} };
+        try ts.appendType(.{ .name = "c::struct_counter", .src = &src, .name_start = 0, .line = 0, .in_test_file = false, .fields = &.{}, .c_record = record, .identity_header = .{ .package = place.package, .name = "c.h", .table = &table } });
+        name.* = try adapterTypeName(&ts, @intCast(i));
+    }
+    try std.testing.expectEqualStrings(names[0], names[1]);
+    try std.testing.expect(!std.mem.eql(u8, names[0], names[2]));
+    try std.testing.expect(std.mem.endsWith(u8, names[0], "_struct_counter"));
+}
+
+/// The part of an adapter's symbol that names type `t`: `u32`, a struct's or an enum's
+/// `adapterTypeName`, `o1_u8` for `?u8`, and `r_u8_E` for `u8!E`.
+fn adapterSuffix(ts: *Types, t: Type) error{OutOfMemory}![]const u8 {
+    const b = t.base();
+    const rest = if (b.namedIndex()) |i|
+        try adapterTypeName(ts, i)
+    else if (b.isUnion())
+        try std.fmt.allocPrint(ts.arena, "r_{s}_{s}", .{ try adapterSuffix(ts, b.unionValue()), try adapterTypeName(ts, b.unionError().namedIndex().?) })
+    else
+        @tagName(b);
+    if (!t.isOptional()) return rest;
+    return std.fmt.allocPrint(ts.arena, "o{d}_{s}", .{ t.depth(), rest });
 }
 
 /// Each named function given an entry of an `export fn` type, with the C the program

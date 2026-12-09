@@ -34,9 +34,6 @@ const Scoped = @import("tables.zig").Scoped;
 const Signature = @import("tables.zig").Signature;
 const Table = @import("tables.zig").Table;
 const TypeFns = @import("tables.zig").TypeFns;
-const cName = @import("tables.zig").cName;
-const cSuffix = @import("tables.zig").cSuffix;
-const c_symbols = @import("../c_symbols.zig");
 const sameModule = @import("tables.zig").sameModule;
 const twins = @import("twins.zig");
 const TypeInfo = @import("types.zig").TypeInfo;
@@ -586,21 +583,14 @@ pub fn instantiate(arena: Allocator, table: *const Table, functions: *std.ArrayL
             f.reached = m.reached;
             f.ret = if (sig.ret) |r| try types.subst(r, sig.type_params, args) else null;
             var base = if (types.blame) |b| b.base else types.argsSize(args);
-            var own_args = args[sig.owner_type_params..];
             if (sig.owner_type) |o| {
                 // `subst` may add an instance, which moves `types.list.items`.
                 const owner = try types.subst(o, sig.type_params, args);
                 if (owner.namedIndex()) |k| {
-                    if (m.emit) f.owner = try cName(types, k);
+                    if (m.emit) f.owner = types.list.items[k].name;
                     // Made for no body, as an equality operator used by a type a body holds.
-                    if (types.blame == null) base = types.list.items[k].base + types.argsSize(own_args);
-                } else own_args = args; // `?T`'s, whose owner names no type argument in C.
-            }
-            // The owner's C name already gives the type arguments it supplied.
-            if (m.emit and own_args.len > 0) {
-                var suffix: std.Io.Writer.Allocating = .init(m.arena);
-                for (own_args) |a| c_symbols.frame(&suffix.writer, try cSuffix(types, a)) catch return error.OutOfMemory;
-                f.instance = suffix.written();
+                    if (types.blame == null) base = types.list.items[k].base + types.argsSize(args[sig.owner_type_params..]);
+                }
             }
             const index: u32 = @intCast(m.functions.items.len);
             try m.functions.append(m.arena, f);

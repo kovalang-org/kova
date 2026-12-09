@@ -1157,10 +1157,7 @@ pub const Plan = struct {
 
     /// The name printed when a declaration's frame is visible.
     pub fn traceName(p: *const Plan, f: C.Function) ![:0]const u8 {
-        const o = f.owner orelse return try p.a.dupeSentinel(u8, f.name, 0);
-        const owner = if (std.mem.indexOfScalar(u8, o, '_') == null) o else for (p.module.types) |t| {
-            if (std.mem.eql(u8, t.c_name, o)) break t.name;
-        } else o;
+        const owner = f.owner orelse return try p.a.dupeSentinel(u8, f.name, 0);
         return try std.fmt.allocPrintSentinel(p.a, "{s}.{s}{s}", .{ owner, f.name, f.traceSuffix() }, 0);
     }
 

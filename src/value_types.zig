@@ -197,8 +197,8 @@ test "optional wrappers preserve presence independently of places and views" {
     const addressed: C.Type = .ofNamed(0);
     const record: C.Type = .ofNamed(1);
     const types: []const C.TypeDecl = &.{
-        .{ .name = "Addressed", .c_name = "", .fields = &.{}, .variants = null, .needs_drop = true },
-        .{ .name = "Record", .c_name = "", .fields = &.{}, .variants = null, .copies_view = true },
+        .{ .name = "Addressed", .fields = &.{}, .variants = null, .needs_drop = true },
+        .{ .name = "Record", .fields = &.{}, .variants = null, .copies_view = true },
     };
     const view: ValueTypeId = .{ .source = addressed.optional().optional(), .mode = .read_view };
     const outer = layout(types, view).optional;

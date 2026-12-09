@@ -730,16 +730,16 @@ const variant: Source = .ofNamed(4);
 const halves: Source = .ofNamed(5);
 const Field = @import("../checked.zig").TypeDecl.Field;
 const fixture_types: V.Types = &.{
-    .{ .name = "words", .c_name = "", .fields = @constCast(&[_]Field{.{ .name = "items", .type = .u64 }}), .variants = null, .array = 4 },
-    .{ .name = "byte_array", .c_name = "", .fields = @constCast(&[_]Field{.{ .name = "items", .type = .u8 }}), .variants = null, .array = 2 },
-    .{ .name = "rows", .c_name = "", .fields = @constCast(&[_]Field{.{ .name = "items", .type = halves }}), .variants = null, .array = 2 },
-    .{ .name = "record", .c_name = "", .fields = @constCast(&[_]Field{ .{ .name = "prefix", .type = .u64 }, .{ .name = "value", .type = byte_array.optional() } }), .variants = null },
-    .{ .name = "variant", .c_name = "", .fields = &.{}, .variants = &.{
+    .{ .name = "words", .fields = @constCast(&[_]Field{.{ .name = "items", .type = .u64 }}), .variants = null, .array = 4 },
+    .{ .name = "byte_array", .fields = @constCast(&[_]Field{.{ .name = "items", .type = .u8 }}), .variants = null, .array = 2 },
+    .{ .name = "rows", .fields = @constCast(&[_]Field{.{ .name = "items", .type = halves }}), .variants = null, .array = 2 },
+    .{ .name = "record", .fields = @constCast(&[_]Field{ .{ .name = "prefix", .type = .u64 }, .{ .name = "value", .type = byte_array.optional() } }), .variants = null },
+    .{ .name = "variant", .fields = &.{}, .variants = &.{
         .{ .name = "short", .fields = &.{.{ .name = "value", .type = halves }} },
         .{ .name = "long", .fields = &.{.{ .name = "value", .type = words }} },
     } },
-    .{ .name = "halves", .c_name = "", .fields = @constCast(&[_]Field{.{ .name = "items", .type = .u64 }}), .variants = null, .array = 2 },
-    .{ .name = "narrow", .c_name = "", .fields = @constCast(&[_]Field{.{ .name = "items", .type = .u32 }}), .variants = null, .array = 8 },
+    .{ .name = "halves", .fields = @constCast(&[_]Field{.{ .name = "items", .type = .u64 }}), .variants = null, .array = 2 },
+    .{ .name = "narrow", .fields = @constCast(&[_]Field{.{ .name = "items", .type = .u32 }}), .variants = null, .array = 8 },
 };
 
 const ItemFixture = struct {

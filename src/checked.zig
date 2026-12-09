@@ -599,10 +599,6 @@ pub const TypeDecl = struct {
     identity: ?[]const u8 = null,
     /// As the language writes it, as `Pair<u32, String>`.
     name: []const u8,
-    /// As C names it: the name, or for an instance, the generic type's name, the count
-    /// of its type arguments and each, as `Pair_2_u32_string`.
-    /// No type's name has a `_`, so no two meet.
-    c_name: []const u8,
     /// It holds a type parameter, or is one: only a generic body or declaration names it,
     /// and it is never compiled.
     generic: bool = false,
@@ -871,9 +867,9 @@ test "GNU C layout of empty structs and arrays of them" {
     var items = [_]TypeDecl.Field{.{ .name = "items", .type = empty }};
     var fields = [_]TypeDecl.Field{ .{ .name = "a", .type = .u64 }, .{ .name = "empty", .type = empty }, .{ .name = "b", .type = .u64 } };
     var decls = [_]TypeDecl{
-        .{ .name = "Empty", .c_name = "Empty", .fields = &.{}, .variants = null },
-        .{ .name = "[3]Empty", .c_name = "EmptyArray", .fields = &items, .variants = null, .array = 3 },
-        .{ .name = "Pair", .c_name = "Pair", .fields = &fields, .variants = null },
+        .{ .name = "Empty", .fields = &.{}, .variants = null },
+        .{ .name = "[3]Empty", .fields = &items, .variants = null, .array = 3 },
+        .{ .name = "Pair", .fields = &fields, .variants = null },
     };
     layOut(&decls);
     const types: []const TypeDecl = &decls;
@@ -891,9 +887,9 @@ test "a layout past the size limit stops at it, without overflow" {
     var fields = [_]TypeDecl.Field{ .{ .name = "a", .type = huge }, .{ .name = "b", .type = huge } };
     var bytes = [_]TypeDecl.Field{.{ .name = "items", .type = .u8 }};
     var decls = [_]TypeDecl{
-        .{ .name = "[4611686018427387904]u64", .c_name = "Huge", .fields = &items, .variants = null, .array = 1 << 62 },
-        .{ .name = "Pair", .c_name = "Pair", .fields = &fields, .variants = null },
-        .{ .name = "[1125899906842623]u8", .c_name = "Fits", .fields = &bytes, .variants = null, .array = max_size - 1 },
+        .{ .name = "[4611686018427387904]u64", .fields = &items, .variants = null, .array = 1 << 62 },
+        .{ .name = "Pair", .fields = &fields, .variants = null },
+        .{ .name = "[1125899906842623]u8", .fields = &bytes, .variants = null, .array = max_size - 1 },
     };
     layOut(&decls);
     const types: []const TypeDecl = &decls;
@@ -963,8 +959,10 @@ pub const Place = enum { none, whole, maybe };
 pub const Function = struct {
     /// Checker declaration/instance identity, independent of all C spellings.
     identity: ?[]const u8 = null,
-    /// The type the function is attached to, as `Point` in `Point.new`, or `string` in
-    /// `std`'s `String.trim`.
+    /// The type the function is attached to, as the language writes it (`TypeDecl.name`):
+    /// `Point` in `Point.new`, `Pair<u32, String>` in an instance's method; or a built-in
+    /// receiver's spelling, `string` in `std`'s `String.trim`, `optional` for `?T`. Text
+    /// to show, as in a trace, never a link name.
     owner: ?[]const u8,
     name: []const u8,
     /// Parameter zero is the checked method receiver, not a static argument.
@@ -989,9 +987,6 @@ pub const Function = struct {
     /// It has type parameters: only its instances, which follow it in the module's list
     /// of functions, are compiled.
     generic: bool = false,
-    /// Length-framed C spellings of a generic function's own type arguments.
-    /// An attached type's arguments are part of `owner`.
-    instance: ?[]const u8 = null,
     /// A function of an interface: its body calls the function of its name in the table
     /// of the value it is called on. Its locals are its parameters; it has no statements.
     dispatch: bool = false,

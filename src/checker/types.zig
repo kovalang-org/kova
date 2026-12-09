@@ -210,11 +210,6 @@ pub const TypeInfo = struct {
     /// The interfaces whose condition had an error: what it says is not known.
     condition_errors: []const Target = &.{},
 
-    /// The name C gives it, once `tables.cName` has worked it out: what the name is made of
-    /// is set before any body is checked (a declaration's type parameters in `collect`), so
-    /// it never changes.
-    c_name: ?[]const u8 = null,
-
     pub const Seen = struct { src: *const diag.Source, at: u32, written: bool };
 
     /// Shared by the declaration and its instances, checked once in its file.

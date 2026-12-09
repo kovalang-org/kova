@@ -285,8 +285,8 @@ test "an incoming array's receipt splices only onto a slot whose stored layout i
     const Field = @import("../../checked.zig").TypeDecl.Field;
     const items = @constCast(&[_]Field{.{ .name = "items", .type = .u8 }});
     const types: Values.Types = &.{
-        .{ .name = "four_bytes", .c_name = "", .fields = items, .variants = null, .array = 4 },
-        .{ .name = "five_bytes", .c_name = "", .fields = items, .variants = null, .array = 5 },
+        .{ .name = "four_bytes", .fields = items, .variants = null, .array = 4 },
+        .{ .name = "five_bytes", .fields = items, .variants = null, .array = 5 },
     };
     // `[4]u8`, `[5]u8`, and four bytes with no stored layout.
     for ([_]?u32{ 0, 1, null }) |named| {

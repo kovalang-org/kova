@@ -49,7 +49,7 @@ pub fn Overlay(comptime Map: type, comptime K: type, comptime V: type) type {
 /// Between serial jobs, keep the prefix and copy only intervening appends from
 /// specialization. A discarded or independently checked job must not return
 /// its buffer to this serial workspace. Semantic changes to old slots go through `edit` and publish
-/// below. Derived caches (`held`, `thread`, `c_name`) can differ in either copy.
+/// below. Derived caches (`held`, `thread`) can differ in either copy.
 pub const Workspace = struct {
     allocator: Allocator = arena_backing.allocator,
     list: std.ArrayList(TypeInfo) = .empty,

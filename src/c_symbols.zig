@@ -50,7 +50,7 @@ pub fn write(w: *Writer, role: Role, parts: anytype) Writer.Error!void {
     }
 }
 
-pub fn frame(w: *Writer, bytes: []const u8) Writer.Error!void {
+fn frame(w: *Writer, bytes: []const u8) Writer.Error!void {
     try w.print("{d}_{s}", .{ bytes.len, bytes });
 }
 

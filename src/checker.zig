@@ -99,7 +99,6 @@ const Capability = @import("checker/types.zig").Capability;
 const Signature = @import("checker/tables.zig").Signature;
 const Table = @import("checker/tables.zig").Table;
 const cModule = @import("checker/tables.zig").cModule;
-const cName = @import("checker/tables.zig").cName;
 const checkedFields = @import("checker/tables.zig").checkedFields;
 const checkedFunc = @import("checker/tables.zig").checkedFunc;
 const declModules = @import("checker/tables.zig").declModules;
@@ -731,7 +730,7 @@ pub fn check(arena: Allocator, input: []const Unit, std_modules: []const []const
                     };
                     try functions.append(arena, .{
                         .identity = if (options.emit) try body_identity.function(arena, table.types(), sig.*, runtimeBody(unit.src, sig.*) != null) else null,
-                        .owner = if (sig.owner) |o| try cName(table.list, o) else if (sig.builtin()) |t| (if (t.isOptional()) "optional" else @tagName(t)) else null,
+                        .owner = if (sig.owner) |o| table.types()[o].name else if (sig.builtin()) |t| (if (t.isOptional()) "optional" else @tagName(t)) else null,
                         .name = sig.short,
                         .twin = sig.twin,
                         .on_value = sig.on_value,
@@ -871,7 +870,7 @@ pub fn check(arena: Allocator, input: []const Unit, std_modules: []const []const
         } else unreachable, .decl = null };
         try functions.append(arena, .{
             .identity = if (options.emit) try body_identity.function(arena, table.types(), sig, false) else null,
-            .owner = try cName(table.list, sig.owner.?),
+            .owner = table.types()[sig.owner.?].name,
             .name = sig.short,
             .generic = sig.kind == .constraint or sig.kind == .required or (sig.written and sig.type_params.len > 0),
             .file = sig.src.name,
@@ -1023,7 +1022,6 @@ pub fn check(arena: Allocator, input: []const Unit, std_modules: []const []const
     if (!options.emit) return null;
     for (table.types(), types, 0..) |s, *out, i| {
         if (!s.open) out.identity = try body_identity.concreteType(arena, table.types(), .ofNamed(@intCast(i)));
-        out.c_name = try cName(table.list, @intCast(i));
         out.exported = s.exported;
         out.header = s.exported and if (s.src.package) |p| !p.dep and p.exports(s.src.module) else true;
         out.export_fn = if (s.c_record) |r| r.export_fn else null;
@@ -1190,7 +1188,6 @@ pub fn layoutDecls(arena: Allocator, table: *const Table) ![]C.TypeDecl {
         const unbuilt = if (s.c_record) |r| r.unbuilt != null else false;
         out.* = .{
             .name = s.name,
-            .c_name = "",
             // A C struct not built, only pointed to, has no C of its own: a pointer is `void *`.
             .generic = s.open or unbuilt,
             .c_record = if (unbuilt) null else s.c_record,

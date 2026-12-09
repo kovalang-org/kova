@@ -481,7 +481,10 @@ test "checked identities survive independent edits" {
         try std.testing.expectEqual(2, used);
         if (std.mem.order(u8, roots[0].module.?, roots[1].module.?) == .gt) std.mem.swap(C.Function, &roots[0], &roots[1]);
         const fn_ = module.functions[target.?];
-        try std.testing.expect(fn_.instance != null);
+        // An instance: compiled, after its generic template of the same name.
+        try std.testing.expect(!fn_.generic and for (module.functions[0..target.?]) |g| {
+            if (g.generic and std.mem.eql(u8, g.name, fn_.name)) break true;
+        } else false);
         var keys: [4][]const u8 = undefined;
         for ([_][]const u8{ roots[0].identity.?, roots[1].identity.?, fn_.identity.?, module.tests[0].identity.? }, &keys, 0..) |id, *key, i| {
             key.* = id;
