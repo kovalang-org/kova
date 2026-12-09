@@ -397,7 +397,7 @@ pub fn diagnoseWith(arena: Allocator, io: Io, env: *const std.process.Environ.Ma
     var unparsed: std.ArrayList([]const u8) = .empty;
     var fmt_arena: std.heap.ArenaAllocator = .init(arena_backing.allocator);
     defer fmt_arena.deinit();
-    var formatted: Formatted = .open(arena, io, env, formatting, path);
+    var formatted: Formatted = .open(arena, io, env, formatting, if (found.standalone != null) .standalone else .{ .package = found.name orelse "" });
     defer formatted.close();
     var typed: checker.Typed = .{ .arena = arena };
     for (units, read.lexed) |*unit, lexed| {
@@ -788,25 +788,96 @@ test "a build keeps the digests of its formatted texts, and formats the rest aga
         try std.testing.expectEqual(0, try run(arena, io, &env, &out.writer, &report.writer, args));
         // The file not formatted is formatted every time, the other's digest kept.
         try std.testing.expectEqualStrings("formatted  src/b.kova\n", out.written());
-        var known: Formatted = .open(arena, io, &env, .write, path);
+        var known: Formatted = .open(arena, io, &env, .write, .{ .package = "probe" });
         defer known.close();
         try std.testing.expect(known.has(Formatted.digest(&a)));
         try std.testing.expect(!known.has(Formatted.digest(&b)));
     }
-    var off: Formatted = .open(arena, io, &env, .off, path);
+    var off: Formatted = .open(arena, io, &env, .off, .{ .package = "probe" });
     defer off.close();
     try std.testing.expect(off.store == null);
+}
+
+test "checkouts of a package share its formatted texts, and settle when their texts differ" {
+    const io = std.testing.io;
+    var state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    var env: std.process.Environ.Map = .init(arena);
+    try env.put("XDG_CACHE_HOME", try std.fs.path.join(arena, &.{ root, "cache" }));
+    for ([_][]const u8{ "p", "q" }) |dir| {
+        try tmp.dir.createDirPath(io, try std.fs.path.join(arena, &.{ dir, "src" }));
+        try tmp.dir.writeFile(io, .{ .sub_path = try std.fs.path.join(arena, &.{ dir, "kova.toml" }), .data = "name = \"probe\"\nversion = \"0.1.0\"\n" });
+        for ([_][]const u8{ "a", "b", "c" }) |name| {
+            const file = try std.fmt.allocPrint(arena, "{s}/src/{s}.kova", .{ dir, name });
+            try tmp.dir.writeFile(io, .{ .sub_path = file, .data = try std.fmt.allocPrint(arena, "pub fn {s}() u32 {{\n    return 1\n}}\n", .{name}) });
+        }
+    }
+    const p = try std.fs.path.join(arena, &.{ root, "p" });
+    const q = try std.fs.path.join(arena, &.{ root, "q" });
+    try checkedQuietly(arena, &env, p);
+    // The set's entry in the store, backdated before each build: a build that writes it dates it now.
+    var set: Formatted = .open(arena, io, &env, .write, .{ .package = "probe" });
+    set.close();
+    const hex = std.fmt.bytesToHex(set.set, .lower);
+    const entry = try std.fmt.allocPrint(arena, "cache/kova/store-v1/{s}/{s}", .{ hex[0..2], hex[2..] });
+    const writes = struct {
+        fn writes(a: Allocator, d: Io.Dir, e: *std.process.Environ.Map, file: []const u8, at: []const u8) !bool {
+            try d.setTimestamps(std.testing.io, file, .{ .modify_timestamp = .{ .new = .{ .nanoseconds = 0 } } });
+            try checkedQuietly(a, e, at);
+            return (try d.statFile(std.testing.io, file, .{})).mtime.nanoseconds != 0;
+        }
+    }.writes;
+    // Another checkout of the same texts finds them all formatted.
+    try std.testing.expect(!try writes(arena, tmp.dir, &env, entry, q));
+    // Checkouts that differ in a file each write the set once, then neither writes again.
+    try tmp.dir.writeFile(io, .{ .sub_path = "p/src/b.kova", .data = "pub fn b() u32 {\n    return 2\n}\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "q/src/c.kova", .data = "pub fn c() u32 {\n    return 3\n}\n" });
+    try std.testing.expect(try writes(arena, tmp.dir, &env, entry, p));
+    try std.testing.expect(try writes(arena, tmp.dir, &env, entry, q));
+    try std.testing.expect(!try writes(arena, tmp.dir, &env, entry, p));
+    try std.testing.expect(!try writes(arena, tmp.dir, &env, entry, q));
+}
+
+/// `kova check` of the package at `path`, which passes and formats no file.
+fn checkedQuietly(arena: Allocator, env: *std.process.Environ.Map, path: []const u8) !void {
+    var out: Io.Writer.Allocating = .init(arena);
+    var report: Io.Writer.Allocating = .init(arena);
+    const args = &.{ "kova", "check", try arena.dupeSentinel(u8, path, 0) };
+    try std.testing.expectEqual(0, try run(arena, std.testing.io, env, &out.writer, &report.writer, args));
+    try std.testing.expectEqualStrings("", out.written());
+}
+
+test "a set past its cap starts again from this build's digests" {
+    var state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer state.deinit();
+    const digests: [5]store.Key = .{ @splat(1), @splat(2), @splat(3), @splat(4), @splat(5) };
+    var found = [_]store.Key{ digests[4], digests[1], digests[4] };
+    const known = [_]store.Key{ digests[0], digests[1], digests[2], digests[3] };
+    const all = try Formatted.merge(state.allocator(), &known, &found, 8);
+    try std.testing.expectEqualSlices(store.Key, &digests, all);
+    try std.testing.expectEqualSlices(store.Key, &digests, try Formatted.merge(state.allocator(), &known, &found, 5));
+    const capped = try Formatted.merge(state.allocator(), &known, &found, 4);
+    try std.testing.expectEqualSlices(store.Key, &.{ digests[1], digests[4] }, capped);
 }
 
 /// The texts this compiler found already formatted, so a build doesn't print again a file it
 /// printed unchanged before. Whether a file that parsed is in its formatted form depends
 /// only on its text and how it parses (`std`'s own source, or not): a module with a habit
-/// isn't formatted at all. Each text is known by its digest, in a set the machine store
-/// keeps for each package directory, read once and written once, where a file was new to it:
-/// a digest says the same of its text in any package, so the set can be out of date but
-/// never wrong. Only that outcome is kept; a missing or unusable store formats every file.
+/// isn't formatted at all. Each text is known by its digest, so a digest says the same of
+/// its text in any directory, and the set can be out of date but never wrong. The machine
+/// store keeps a set per `Owner`, never per directory: a fresh checkout or copy of a package
+/// finds the texts another one formatted. A build reads its set once and writes it once,
+/// where a file was new to it, as the union of what the store had and what it found, so
+/// checkouts with different edits settle: once each has built, none writes again. Two
+/// builds writing at once may lose one's digests, which its next build writes again.
+/// Only that outcome is kept; a missing or unusable store formats every file.
 const Formatted = struct {
     store: ?store.Store = null,
+    arena: Allocator = undefined,
     set: store.Key = undefined,
     /// The digests the store had, sorted.
     known: []const store.Key = &.{},
@@ -814,19 +885,26 @@ const Formatted = struct {
     found: std.ArrayList(store.Key) = .empty,
     new: bool = false,
 
-    fn open(arena: Allocator, io: Io, env: *const std.process.Environ.Map, formatting: Formatting, path: []const u8) Formatted {
+    /// Whose texts a set holds: a package's, by its name, every standalone file's (which
+    /// has no name to tell one script from another), or `std`'s own source.
+    const Owner = union(enum) { package: []const u8, standalone, std };
+
+    /// The most digests a set keeps (1 MiB): room for the files of several checkouts of a
+    /// large package and their recent edits, read whole by every build. The texts of old
+    /// edits stay until a write would pass it; that write keeps only its own build's, so
+    /// each other checkout formats its files once more, and writes its own back.
+    const cap = 1 << 15;
+
+    fn open(arena: Allocator, io: Io, env: *const std.process.Environ.Map, formatting: Formatting, owner: Owner) Formatted {
         if (formatting == .off) return .{};
         const s = store.Store.open(io, env) orelse return .{};
-        const real = Io.Dir.cwd().realPathFileAlloc(io, path, arena) catch {
-            s.close();
-            return .{};
-        };
-        var k = store.KeyBuilder.init(compiler, "formatted texts", "1");
-        k.add(real);
+        var k = store.KeyBuilder.init(compiler, "formatted texts", "2");
+        k.add(@tagName(owner));
+        if (owner == .package) k.add(owner.package);
         const set = k.finish();
-        const bytes = s.get(arena, set, store.max_payload) orelse "";
+        const bytes = s.get(arena, set, cap * @sizeOf(store.Key)) orelse "";
         const known = std.mem.bytesAsSlice(store.Key, bytes[0 .. bytes.len - bytes.len % @sizeOf(store.Key)]);
-        return .{ .store = s, .set = set, .known = known };
+        return .{ .store = s, .arena = arena, .set = set, .known = known };
     }
 
     fn digest(src: *const diag.Source) store.Key {
@@ -853,8 +931,31 @@ const Formatted = struct {
         const s = f.store orelse return;
         defer s.close();
         if (!f.new) return;
-        std.mem.sort(store.Key, f.found.items, {}, less);
-        s.put(f.set, std.mem.sliceAsBytes(f.found.items));
+        const set = merge(f.arena, f.known, f.found.items, cap) catch return;
+        s.put(f.set, std.mem.sliceAsBytes(set));
+    }
+
+    /// The sorted union of `known`, sorted, and `found`, sorted here, if it has at most
+    /// `most` digests, else `found`'s alone (at most `most` of them). Starting again, not
+    /// dropping some of `known`'s, keeps two checkouts from dropping each other's every build.
+    fn merge(arena: Allocator, known: []const store.Key, found: []store.Key, most: usize) ![]const store.Key {
+        std.mem.sort(store.Key, found, {}, less);
+        var n: usize = 0;
+        for (found) |d| {
+            if (n > 0 and order(found[n - 1], d) == .eq) continue;
+            found[n] = d;
+            n += 1;
+        }
+        const mine = found[0..n];
+        var out: std.ArrayList(store.Key) = try .initCapacity(arena, mine.len + known.len);
+        var i: usize = 0;
+        for (known) |d| {
+            while (i < mine.len and order(mine[i], d) == .lt) : (i += 1) out.appendAssumeCapacity(mine[i]);
+            if (i < mine.len and order(mine[i], d) == .eq) continue;
+            out.appendAssumeCapacity(d);
+        }
+        out.appendSliceAssumeCapacity(mine[i..]);
+        return if (out.items.len <= most) out.items else mine[0..@min(n, most)];
     }
 };
 
@@ -941,7 +1042,7 @@ pub fn diagnoseStd(arena: Allocator, io: Io, env: *const std.process.Environ.Map
     var unparsed: std.ArrayList([]const u8) = .empty;
     var fmt_arena: std.heap.ArenaAllocator = .init(arena_backing.allocator);
     defer fmt_arena.deinit();
-    var formatted: Formatted = .open(arena, io, env, formatting, path);
+    var formatted: Formatted = .open(arena, io, env, formatting, .std);
     defer formatted.close();
     var typed: checker.Typed = .{ .arena = arena };
     for (units, std_files, 0..) |*u, f, k| {
