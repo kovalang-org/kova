@@ -72,7 +72,17 @@ def stats(rounds):
                   for c in measured for w in c['disk']['worktrees']],
         machine=[c['disk']['machine']['release']['blocks'] - c['disk']['machine']['setup']['blocks']
                  for c in measured if c['disk']['machine']['setup']],
-        repo=[c['disk']['repo']['tool']['blocks'] for c in measured])
+        repo=[c['disk']['repo']['tool']['blocks'] for c in measured],
+        # Retries per worktree add; receipts from before adds were retried have none.
+        adds=[o.get('retries', 0) for c in dev for o in ops(c, 'dev', 'worktree')])
+
+
+def retried(name, s, k=None):
+    """A line naming the cell's worktree adds that took more than one try, or '' when none did."""
+    n, tries = sum(1 for r in s['adds'] if r), sum(s['adds'])
+    at = f' at K={k}' if k is not None else ''
+    return (f'\n\n{name}{at}: {n} of {len(s["adds"])} worktree adds retried ({tries} retr{"y" if tries == 1 else "ies"}), '
+            f'on the task\'s clock.' if n else '')
 
 
 def num(values, unit, f=median):
@@ -86,13 +96,14 @@ def killed(n, rounds):
 def lifecycle(data, size):
     cells = group(data['cells'])
     test = data['loop'] == 'test'
-    rows, release = [], []
+    rows, release, notes = [], [], ''
     for k in data['widths']:
         base = stats(cells[('kova', size, k)]) if ('kova', size, k) in cells else None
         for lane in data['lanes']:
             if (lane, size, k) not in cells:
                 continue
             s, n = stats(cells[(lane, size, k)]), len(cells[(lane, size, k)])
+            notes += retried(NAMES[lane], s, k)
 
             def vs(key):
                 return versus(lane, s, base, key)
@@ -108,7 +119,7 @@ def lifecycle(data, size):
     head = ('Lane,K,Task wall s (median),Task wall s (p95),Wall to last s,Total CPU s,Group peak MiB,'
             'Group peak process memory MiB,Tasks/hour,First build s (median),Edit build s (median)'
             + (',Test s (median)' if test else ''))
-    return (table(head, rows),
+    return (table(head, rows) + notes,
             table('Lane,K,Wall to last s,Total CPU s,Group peak MiB,Group peak process memory MiB,'
                   'Build wall s (median)', release))
 
@@ -141,7 +152,7 @@ def headline(data, size, k):
     if ('kova', size, k) not in cells:
         raise SystemExit(f'no Kova cell at {size}, K={k}')
     base = stats(cells[('kova', size, k)])
-    rows, absent = [], []
+    rows, absent, notes = [], [], ''
     for lane in data['lanes']:
         if (lane, size, k) not in cells:
             if size != 'hello':
@@ -151,6 +162,7 @@ def headline(data, size, k):
         s, n = stats(cells[(lane, size, k)]), len(cells[(lane, size, k)])
         # Default Cargo keeps a project's compiled code in its worktree only: no machine-level state to grow.
         none = lane == 'rust' and s['worktree']
+        notes += retried(NAMES[lane] + TUNED.get(lane, ''), s)
         rows.append([NAMES[lane] + TUNED.get(lane, '') + killed(max(s['killed']), n),
                      num(s['wall'], S) + versus(lane, s, base, 'wall'),
                      (f'{median(s["rate"]):,.0f}' if s['rate'] else '—') + versus(lane, s, base, 'rate'),
@@ -186,7 +198,7 @@ def headline(data, size, k):
         f'[build comparison](bench/build_compare/REPORT.md).')
     note = ''.join(f'\n\nNot run in this cell: {a}.' for a in absent)
     return caption + '\n\n' + table('Lane,Wall to last task s,Tasks/hour,Total CPU s,Group peak MiB,'
-                                     'Group peak process memory MiB,Disk per worktree MiB,Machine-level disk MiB', rows) + note
+                                     'Group peak process memory MiB,Disk per worktree MiB,Machine-level disk MiB', rows) + notes + note
 
 
 def edits(data, k=1):

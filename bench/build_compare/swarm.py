@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
+import random
 import shutil
 import subprocess as sp
 import sys
@@ -30,6 +31,10 @@ SAMPLE_PERIOD = .005
 PROCESS = ('anon', 'shmem', 'kernel_stack', 'pagetables')
 GIT = ['git', '-c', 'user.name=bench', '-c', 'user.email=bench@example.org', '-c', 'init.defaultBranch=main',
        '-c', 'core.hooksPath=/dev/null']
+# Tries of one `git worktree add`, and the backoff before the first retry (doubling, randomised): concurrent adds on
+# one repository can fail when one reads another's half-written `.git/worktrees/<name>/commondir`.
+WORKTREE_TRIES = 6
+WORKTREE_BACKOFF = .02
 
 
 def language(lane):
@@ -84,10 +89,35 @@ def account(argv, cwd, env, log, capture_stdout=False):
         _, status, usage = os.wait4(p.pid, 0)
     wall = time.monotonic_ns() - start
     code = os.waitstatus_to_exitcode(status)
+    record = dict(wall_ns=wall, user_us=round(usage.ru_utime * 1e6), sys_us=round(usage.ru_stime * 1e6),
+                  max_rss_kib=usage.ru_maxrss)
     if code:
-        raise ValueError(f'{argv} exited {code} in {cwd}; see {log}')
-    return stdout, dict(wall_ns=wall, user_us=round(usage.ru_utime * 1e6), sys_us=round(usage.ru_stime * 1e6),
-                        max_rss_kib=usage.ru_maxrss)
+        error = ValueError(f'{argv} exited {code} in {cwd}; see {log}')
+        error.record = record
+        raise error
+    return stdout, record
+
+
+def add_worktree(op, env, log, tries=WORKTREE_TRIES):
+    """`git worktree add -B` with bounded retries after a short randomised backoff, as a swarm's launcher would. A
+    failed add leaves its branch (reset by `-B`) and at most a partial directory (removed). The record covers every
+    try, the backoff included, and counts the retries; the last failure is raised."""
+    start = time.monotonic_ns()
+    total = dict(user_us=0, sys_us=0, max_rss_kib=0)
+    for retry in range(tries):
+        try:
+            _, record = account(op['argv'], op['cwd'], env, log)
+            failed = None
+        except ValueError as error:
+            record, failed = error.record, error
+        total.update(user_us=total['user_us'] + record['user_us'], sys_us=total['sys_us'] + record['sys_us'],
+                     max_rss_kib=max(total['max_rss_kib'], record['max_rss_kib']))
+        if failed is None:
+            return dict(total, wall_ns=time.monotonic_ns() - start, retries=retry)
+        if retry == tries - 1:
+            raise failed
+        shutil.rmtree(op['argv'][-1], ignore_errors=True)
+        time.sleep(random.uniform(.5, 1) * WORKTREE_BACKOFF * 2 ** retry)
 
 
 def task(spec, env, log):
@@ -98,7 +128,11 @@ def task(spec, env, log):
             for src, dst in op['copy']:
                 Path(dst).write_bytes(Path(src).read_bytes())
             continue
-        stdout, rec = account(op['argv'], op['cwd'], env, log)
+        if op['op'] == 'worktree':
+            rec = add_worktree(op, env, log)
+        else:
+            stdout, rec = account(op['argv'], op['cwd'], env, log)
+        rec.setdefault('retries', 0)
         rec.update(op=op['op'], edit=op.get('edit'), kind=op.get('kind'))
         records.append(rec)
         if 'exe' in op:
@@ -106,7 +140,7 @@ def task(spec, env, log):
             stdout, check = account([exe], op['cwd'], env, log, capture_stdout=True)
             if stdout != f'{op["checksum"]}\n'.encode():
                 raise ValueError(f'{exe}: expected {op["checksum"]}, got {stdout!r}; see {log}')
-            check.update(op='check', edit=op.get('edit'), kind=op.get('kind'))
+            check.update(op='check', edit=op.get('edit'), kind=op.get('kind'), retries=0)
             records.append(check)
     return records
 
@@ -265,7 +299,7 @@ def cell(root, lane, size, k, seed, loop, env, args, cpus, states):
     for t in range(k):
         _, first, edits = states.get(size, seed, t)
         wt = root / f'wt{t:02}'
-        ops = [dict(op='worktree', argv=[*GIT, 'worktree', 'add', '-q', '-b', f'task{t:02}', str(wt)], cwd=str(repo))]
+        ops = [dict(op='worktree', argv=[*GIT, 'worktree', 'add', '-q', '-B', f'task{t:02}', str(wt)], cwd=str(repo))]
 
         def rebuild(edit, kind, checksum):
             ops.append(dict(op='build', argv=cmd['build'], cwd=str(wt), exe=cmd['exe'], checksum=checksum,

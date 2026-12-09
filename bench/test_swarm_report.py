@@ -1,30 +1,36 @@
 """The worktree-swarm report renders a receipt's memory columns, old receipts without sampled process memory
-included, and the sampler keeps the peak of the parts' sum and of each part."""
+included, and its retried worktree adds; the sampler keeps the peak of the parts' sum and of each part; a worktree
+add is retried a bounded number of times."""
 
 from pathlib import Path
 import sys
 import tempfile
 from threading import Event
 import unittest
+from unittest import mock
 
 sys.path.append(str(Path(__file__).resolve().parent / 'build_compare'))
-from swarm import PROCESS, sample  # noqa: E402
+import swarm  # noqa: E402
+from swarm import PROCESS, WORKTREE_TRIES, sample, task  # noqa: E402
 from swarm_report import MIB, S, headline, lifecycle  # noqa: E402
 
 
-def phase(op, peak, process):
-    out = dict(tasks=[dict(end_ns=2 * S, ops=[dict(op=op, edit=0, kind='first', wall_ns=S, user_us=10**6,
-                                                   sys_us=0, max_rss_kib=1)])], wall_ns=2 * S, peak_bytes=peak * MIB)
+def phase(op, peak, process, retries=None):
+    ops = [dict(op=op, edit=0, kind='first', wall_ns=S, user_us=10**6, sys_us=0, max_rss_kib=1)]
+    if retries is not None:  # receipts from before worktree adds were retried have no retry count
+        ops.insert(0, dict(op='worktree', edit=None, kind=None, wall_ns=0, user_us=0, sys_us=0, max_rss_kib=1,
+                           retries=retries))
+    out = dict(tasks=[dict(end_ns=2 * S, ops=ops)], wall_ns=2 * S, peak_bytes=peak * MIB)
     if process is not None:
         out['process_peak_bytes'] = process * MIB
     return out
 
 
-def receipt(process):
+def receipt(process, retries=dict(kova=None, rust=None)):
     """Kova and Rust at 1k, K=1: group peaks of 100 and 300 MiB, process memory peaks `process[lane]` MiB (None: not
-    sampled)."""
+    sampled), the worktree add retried `retries[lane]` times (None: no count)."""
     usage = dict(sources=dict(bytes=MIB, blocks=MIB), tool=dict(bytes=MIB, blocks=MIB))
-    cells = [dict(lane=lane, size='1k', k=1, seed=1, loop='build', round=0, dev=phase('build', peak, process[lane]),
+    cells = [dict(lane=lane, size='1k', k=1, seed=1, loop='build', round=0, dev=phase('build', peak, process[lane], retries[lane]),
                   release=phase('release', peak, process[lane]),
                   disk=dict(repo=usage, machine=dict(start=None, setup=None, dev=None, release=None),
                             worktrees=[dict(dev=usage, release=usage)]))
@@ -49,6 +55,30 @@ class SwarmReportTest(unittest.TestCase):
         self.assertIn('| 300.000 · 3.000× | — |', headline(data, '1k', 1))
         for table in lifecycle(data, '1k'):
             self.assertIn('| 300.000 [300.000, 300.000] · 3.000× | — |', table)
+
+    def test_retried_worktree_adds_get_a_line_under_the_table(self):
+        line = 'Rust at K=1: 1 of 1 worktree adds retried (2 retries), on the task\'s clock.'
+        data = receipt(dict(kova=40, rust=50), dict(kova=0, rust=2))
+        dev, _ = lifecycle(data, '1k')
+        self.assertIn('|\n\n' + line, dev)
+        self.assertIn(line.replace(' at K=1', ''), headline(data, '1k', 1))
+        for counts in dict(kova=0, rust=0), dict(kova=None, rust=None):
+            data = receipt(dict(kova=40, rust=50), counts)
+            self.assertNotIn('retried', lifecycle(data, '1k')[0] + headline(data, '1k', 1))
+
+    def test_worktree_add_retries_then_fails_with_the_last_error(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(swarm, 'WORKTREE_BACKOFF', 0):
+            tmp = Path(tmp)
+            # Fails once after making a partial directory, which the retry removes; then succeeds.
+            script = 'if [ -e "$1.failed" ]; then mkdir "$1"; else touch "$1.failed"; mkdir "$1"; exit 128; fi'
+            op = dict(op='worktree', argv=['sh', '-c', script, 'sh', str(tmp / 'wt')], cwd=tmp)
+            [record] = task([op], {}, tmp / 'log')
+            self.assertEqual((record['op'], record['retries']), ('worktree', 1))
+            self.assertEqual((tmp / 'log').read_text().count('$ sh -c'), 2)
+            op = dict(op='worktree', argv=['sh', '-c', 'exit 7', 'sh', str(tmp / 'never')], cwd=tmp)
+            with self.assertRaisesRegex(ValueError, 'exited 7'):
+                task([op], {}, tmp / 'log')
+            self.assertEqual((tmp / 'log').read_text().count("exit 7"), WORKTREE_TRIES)
 
     def test_sampler_keeps_the_highest_sum_of_one_read_and_each_part(self):
         peaks, stop = dict.fromkeys(('total', *PROCESS), 0), Event()
