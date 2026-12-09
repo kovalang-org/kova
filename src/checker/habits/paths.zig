@@ -3,7 +3,7 @@
 //! The block at the end holds the disk's answers, `fs::cwd` and `fs::realpath`, by other
 //! languages' names, and `chdir`, which has none; then the functions on names, `fs::stat`,
 //! `readdir`, `mkdir`, `remove`, `remove_tree`, `rename`, `symlink`, `readlink`,
-//! `same_file`, `chmod`, `mkdtemp` and `set_mtime`, by theirs, and a mode written in decimal.
+//! `same_file`, `chmod`, `mkdtemp` and `set_mtime`, by theirs, and a decimal mode past `0o777`.
 
 const std = @import("std");
 const ast = @import("../../ast.zig");
@@ -742,29 +742,25 @@ pub fn octalMode(c: *Checker, text: []const u8, default: u32) !?[]const u8 {
 }
 
 /// `fs::chmod(p, 644, io)`, `a`, or a `_mode` call that makes something, as
-/// `fs::mkdir_mode(p, 755, io)`: a mode written in decimal, the argument before `io`, which
-/// reads as the octal it was meant to be and is another number, as C's `0644` was read as
-/// decimal. Digits 0 to 7 were octal meant, `0o644`; an 8 or a 9 is the decimal of a mode,
-/// written in octal, `493` as `0o755`. `0` is `0` in any base.
+/// `fs::mkdir_mode(p, 755, io)`: a mode written in decimal, the argument before `io`, past
+/// `0o777`, where the call panics on every run. Digits 0 to 7 were octal meant, as `chmod 644`
+/// is typed in a shell, and the fix writes them so where that is a mode, `0o644`. A decimal
+/// mode at or below `0o777` is the mode it is, `420` for `0o644`, as Node's
+/// `fs.chmod(p, 420)` writes it, and compiles.
 fn decimalMode(c: *Checker, a: habits.Args) habits.Error!bool {
     if (a.args.len < 3) return false;
     const m = stripParens(a.args[a.args.len - 2]);
-    if (m.kind != .int or m.kind.int.negative or m.kind.int.magnitude == 0) return false;
+    if (m.kind != .int or m.kind.int.negative or m.kind.int.magnitude <= 0o777) return false;
     const text = c.source(m);
     if (intBase(text) != 10) return false;
     _ = try c.argsAlone(a.args);
     var digits: std.ArrayList(u8) = .empty;
-    var octal = true;
-    for (text) |ch| if (ch != '_') {
-        try digits.append(c.arena, ch);
-        octal = octal and ch <= '7';
-    };
-    const value = m.kind.int.magnitude;
-    const fixed = if (octal) try c.print("0o{s}", .{digits.items}) else try c.print("0o{o}", .{value});
-    const message = if (octal)
-        try c.print("the mode `{s}` is decimal, `0o{o}` in octal: a mode is written in octal, a digit each for the owner's, the group's and the others' bits", .{ text, value })
+    for (text) |ch| if (ch != '_') try digits.append(c.arena, ch);
+    const message = try c.print("the mode `{s}` is decimal, `0o{o}` in octal, and `{s}` panics on a mode past `0o777`: a mode is written in octal, a digit each for the owner's, the group's and the others' bits", .{ text, m.kind.int.magnitude, a.sig.name });
+    const meant = std.fmt.parseInt(u32, digits.items, 8) catch std.math.maxInt(u32);
+    if (meant > 0o777)
+        try c.report(m.start, "decimal-mode", message, "write the mode in octal, at most `0o777`, as `0o644`")
     else
-        try c.print("the mode `{s}` is decimal: a mode is written in octal, a digit each for the owner's, the group's and the others' bits, as `{s}` writes it", .{ text, fixed });
-    try c.reportEdit(m.start, "decimal-mode", message, .of(m, fixed));
+        try c.reportEdit(m.start, "decimal-mode", message, .of(m, try c.print("0o{s}", .{digits.items})));
     return true;
 }
