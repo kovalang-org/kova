@@ -54,6 +54,7 @@ PLAN_VERSION = 4
 # the `cases` tokens other checks queue for. Optimised builds still take the host's `build` tokens: at about
 # 7 GB each, they are what fills the slice's memory, whoever starts them. RUN_SLOTS commands run at once
 # (heavy.sh admits as many), each still nice 19 on the capped slice; at most BUILD_SLOTS are optimised builds.
+# On a hosted runner (the plan's `hosted`), see host_slots.
 RUN_SLOTS = 6
 BUILD_SLOTS = 2
 DEFAULT_SCOPE = 'tasks,simulated_tasks,cancel,taskgroup'
@@ -254,7 +255,9 @@ class Gate:
         self.children = set()
         self.lock = threading.Lock()
         self.started = time.monotonic()
-        self.slots, self.builds = Slots(RUN_SLOTS), Slots(BUILD_SLOTS)
+        self.hosted = bool(config.get('hosted'))
+        self.commands, builds = host_slots(config)
+        self.slots, self.builds = Slots(self.commands), Slots(builds)
         self.needs = {}  # lane → the lanes it waited for, for the critical path
         # A checkout older than heavy.sh's `whole` class takes the shared classes' tokens.
         self.whole = bool(re.search(r'^\s*whole\)', Path(HEAVY).read_text(), re.M))
@@ -323,7 +326,10 @@ class Gate:
         cap = cap or (SUITE_WALL_CAP if suite_cap else BUILD_WALL_CAP if kind == 'build' else None)
         deadline = ['timeout', '--verbose', '--kill-after=8s', cap] if cap else []
         token = 'whole' if self.whole and kind == 'cases' else kind
-        cmd = ['nice', '-n', '19', HEAVY, token, '--', '/usr/bin/time', '-q', '-f', '%e %U %S %M', '-o', timer,
+        # A hosted runner has no queue to share: each command runs in a delegated scope of its own, which the case
+        # runner needs, as heavy.sh gives it on the development host.
+        queue = target_cases().DELEGATED if self.hosted else [HEAVY, token, '--']
+        cmd = ['nice', '-n', '19', *queue, '/usr/bin/time', '-q', '-f', '%e %U %S %M', '-o', timer,
                *deadline, *argv]
         with self.admitted(lane, kind):
             if prepare:
@@ -549,6 +555,13 @@ class Gate:
             indent=1) + '\n')
 
 
+def host_slots(cfg):
+    """Commands at once and how many of them may be optimised builds. On a hosted runner, a machine of the run's own
+    (GitHub's: 4 CPUs, 16 GB), a command per CPU and one optimised build at a time: two ReleaseSafe compiles beside
+    the rest of the run would not fit in its memory."""
+    return (len(os.sched_getaffinity(0)), 1) if cfg.get('hosted') else (RUN_SLOTS, BUILD_SLOTS)
+
+
 def scope_line(cfg):
     tier = tier_title(cfg)
     return f'Scope: {tier}' + (f' --only {cfg["only"]}.' if cfg.get('only') else '.')
@@ -772,6 +785,10 @@ def plan(cfg, support):
             ('facts-matrix', 'soundness matrix packages'),
             ('facts-value', 'fixed value generator seeds')):
         rows[lane] = triggered(lane, why)
+    if cfg.get('hosted'):
+        for lane in (*REMOTE_TARGET_LANES, 'macos-arm64'):
+            rows[lane] = (False, f'not run on a hosted x86-64 runner: the lane runs on its target\'s own machine '
+                                 f'({target_cases().REMOTE_LANES[lane].target})')
     rows['threaded-fixture'] = ((True, 'ReleaseSafe -Dverify-lowered=true kova-threads')
                                 if any(rows[lane][0] for lane in THREADED) else (False, 'no threaded probes run'))
     if only := cfg.get('only'):
@@ -932,7 +949,9 @@ def link(source, target):
         one(source, target)
 
 
-def configure(tier, only, changed, previous, *, branch=False):
+def configure(tier, only, changed, previous, *, branch=False, hosted=False):
+    """The plan of a run. `hosted`: on a hosted runner (host_slots, Gate.run, and the target lanes, which need
+    their targets' machines)."""
     full = tier == 'full' or branch
     lanes = routing().gate_lanes(changed, full=full)
     if only:
@@ -943,6 +962,8 @@ def configure(tier, only, changed, previous, *, branch=False):
                   sanitized_filter=[*DEFAULT_SCOPE.split(','), 'channels_crawler_runs'],
                   tls_suites=(only == 'tls-suites' if only else 'tls-suites' in lanes),
                   ownership_fuzz=4 if full else 1, value_fuzz_start=value_fuzz_start(datetime.date.today()))
+    if hosted:
+        config['hosted'] = True
     if previous.is_file():
         config['previous'] = class_counts(json.loads(line) for line in previous.read_text().splitlines())
     return config
@@ -970,7 +991,8 @@ def print_plan(cfg, support, changed, *, sha, verbose=False):
     reused = (cfg.get('reuse') or {}).get('lanes', {})
     runs = {lane for lane, (run, _) in rows.items() if run}
     if verbose:
-        print(f'{RUN_SLOTS} commands at once, at most {BUILD_SLOTS} of them optimised builds; '
+        commands, builds = host_slots(cfg)
+        print(f'{commands} commands at once, at most {builds} of them optimised builds; '
               'a lane starts once the lanes it runs after have passed, then the longest first')
     rank = lane_rank(cfg)
     for title, lanes in STAGES:
@@ -1154,7 +1176,7 @@ def batch(g):
         cases = cache(case_lanes)
 
         def ordinary_pass():
-            with ThreadPoolExecutor(max_workers=RUN_SLOTS) as pool:
+            with ThreadPoolExecutor(max_workers=g.commands) as pool:
                 coverage = cases().run(pool)
             if set(ORDINARY) <= coverage.keys():
                 rows = coverage['cases'] | coverage['cases-diagnostics']

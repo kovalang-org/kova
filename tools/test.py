@@ -242,16 +242,16 @@ from core_check import routed_sections  # noqa: E402
 from chunks import CASE_JOBS, case_paths, case_rows, check_rows, diagnostic_only, select, stage_cases  # noqa: E402
 from verdicts import SUMMARY, UNITS, build as build_verdict, cases as case_verdict, excerpt, target_skips  # noqa: E402
 import batch  # noqa: E402
-from target_cases import (DELEGATED, NATIVE, TARGETS, RUNNER as target_runner, check as target_check,  # noqa: E402
-                          host_target, missing_cross_c_tools, main_checkout, read_ratchet, recordable,
+from target_cases import (DELEGATED, HOSTED_RUNNER, NATIVE, SHARED_HOST, TARGETS, RUNNER as target_runner,  # noqa: E402
+                          check as target_check, host_target, missing_cross_c_tools, main_checkout, read_ratchet, recordable,
                           sample as target_sample, CHECK_SAMPLE_PER_SUBJECT, TARGET_SAMPLE_PER_SUBJECT)
 
-# Whether this is x86-64 Linux, the development host: then fast's commands queue in heavy.sh, which shares the host
-# and gives the case runner the cgroup it needs. heavy.sh is that host's (its CPU split, slice and bench lease);
-# elsewhere the commands run directly, on another Linux in a delegated scope of their own, which the case runner
-# needs there too, and a Mac shared by several callers takes its turns in remote_run.py.
+# Whether this is x86-64 Linux, which decides the steps that apply. Where commands run is SHARED_HOST's: on the
+# development host they queue in heavy.sh, which shares the host and gives the case runner the cgroup it needs;
+# elsewhere they run directly, on another Linux (a hosted runner too) in a delegated scope of their own, which the
+# case runner needs there too, and a Mac shared by several callers takes its turns in remote_run.py.
 X86_LINUX = host_target() == 'linux-x86_64'
-OTHER_LINUX_SCOPE = DELEGATED if platform.system() == 'Linux' and not X86_LINUX else []
+OWN_SCOPE = DELEGATED if platform.system() == 'Linux' and not SHARED_HOST else []
 # The steps that check what x86-64 Linux alone has: on another machine they don't run, and say why.
 X86_LINUX_STEPS = {
     'core': "x86-64 Linux's core route, against its LLVM oracle",
@@ -647,9 +647,9 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
 
 
 def queued(token):
-    """A command's prefix to take a heavy.sh `token` on x86-64 Linux (X86_LINUX); on another Linux, the delegated
-    cgroup scope heavy.sh would give; else none."""
-    return [HEAVY, token, '--'] if X86_LINUX else OTHER_LINUX_SCOPE
+    """A command's prefix to take a heavy.sh `token` on the development host (SHARED_HOST); on another Linux, the
+    delegated cgroup scope heavy.sh would give; else none."""
+    return [HEAVY, token, '--'] if SHARED_HOST else OWN_SCOPE
 
 
 def unit_filters(paths):
@@ -1128,7 +1128,7 @@ def integrated(args):
             base = green_base(ref, tip)
             previous = root / tier / base / 'ordinary-cases.jsonl'
             changed = changes(base, worktree=False, end=sha)
-            config = batch.configure(tier, only, changed, previous, branch=bool(args.branch))
+            config = batch.configure(tier, only, changed, previous, branch=bool(args.branch), hosted=HOSTED_RUNNER)
             if config['full'] and not only:
                 config['lane_order'] = batch.timed_lane_order(batch.green_full_receipts(root))
             main = root / 'main' / sha

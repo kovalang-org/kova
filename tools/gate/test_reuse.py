@@ -158,6 +158,10 @@ class Reuse(unittest.TestCase):
 
 
 class DryRun(unittest.TestCase):
+    def setUp(self):
+        # The development host's plan, wherever the tests run: a hosted runner's leaves out the target lanes.
+        self.enterContext(patch.object(t, 'HOSTED_RUNNER', False))
+
     def test_full_lists_the_lanes_it_reuses_and_main_or_a_lane_never_does(self):
         with TemporaryDirectory(prefix='kova-gate-tests.', dir='/var/tmp') as tmp:
             root = Path(tmp)

@@ -4,7 +4,7 @@ Run commands from the repository root.
 
 | Job | Entry point and inputs |
 |---|---|
-| Compiler checks | `python3 tools/test.py fast` for working-tree changes, `main` or `full` for committed checks. See the [test tiers and options](gate/README.md#toolstestpy). |
+| Compiler checks | `python3 tools/test.py fast` for working-tree changes, `main` or `full` for committed checks, which also run on a [GitHub-hosted runner](gate/README.md#on-a-github-hosted-runner). See the [test tiers and options](gate/README.md#toolstestpy). |
 | Core image checks | [core_check.py](core_check.py) compares executable artifacts in named sections. `test.py fast --only core` runs the sections routed by the diff and the smoke set; `main` and `full` run all sections. |
 | Remote arm64 and macOS hosts | [remote_run.py](remote_run.py) runs a command on a commit natively on a Mac, in the environment of the user's login shell, or in the arm64 Linux VM on it ([remote_run_vm.yaml](remote_run_vm.yaml)), one heavy run at a time on the whole Mac, the test tiers' lanes first ([why](gate/README.md#the-mac)); `setup` installs both. `--exec FILE` runs a program built here instead, as `KOVA_INTERNAL_RUNNER` for `kova run --target=linux-arm64`. |
 | Other targets' cases | [target_cases.py](target_cases.py) judges a target lane's report against the cases [tests/targets/](../tests/targets/) names as passing there; `test.py fast` runs the `linux-arm64` lane under qemu-user, and `main` and `full` run it natively in the arm64 Linux VM through it, and the `macos-arm64` lane on the Mac, with the Mac's unit tests ([format](../tests/cases/README.md#other-targets)). |

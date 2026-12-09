@@ -21,8 +21,8 @@ from unittest.mock import patch
 
 import json
 
-from batch import (STAGES, Gate, RetryFailed, Slots, Step, Support, configure, dispatch, execute, kova_check, plan,
-                   print_plan, python_tests, routing, target_lane)
+from batch import (BUILD_SLOTS, RUN_SLOTS, STAGES, Gate, RetryFailed, Slots, Step, Support, configure, dispatch, execute,
+                   host_slots, kova_check, plan, print_plan, python_tests, routing, target_cases, target_lane)
 
 t = routing()
 from target_cases import NATIVE, Ratchet  # noqa: E402 (on the path routing() sets)
@@ -136,6 +136,10 @@ class Routing(unittest.TestCase):
 
 
 class Fast(unittest.TestCase):
+    def setUp(self):
+        # The development host's plan, wherever the tests run (a hosted runner too): commands queue in heavy.sh.
+        self.enterContext(patch.object(t, 'SHARED_HOST', True))
+
     def test_units_run_the_changed_areas_tests(self):
         self.assertEqual(t.unit_filters(['src/core/frame.zig', 'src/core/abi/tables/sysv.txt']), ['core.'])
         self.assertEqual(t.unit_filters(['src/checker.zig', 'src/checker/moves.zig', 'src/format.zig', 'README.md']),
@@ -561,7 +565,8 @@ class MacPlan(unittest.TestCase):
     """On the Mac, fast runs its commands without heavy.sh, and its cases as the passes of the Mac's own lane."""
 
     def setUp(self):
-        mac = patch.multiple(t, X86_LINUX=False, HOST_PASSES=t.lane_passes(NATIVE['macos-arm64']))
+        mac = patch.multiple(t, X86_LINUX=False, SHARED_HOST=False, OWN_SCOPE=[],
+                             HOST_PASSES=t.lane_passes(NATIVE['macos-arm64']))
         mac.start()
         self.addCleanup(mac.stop)
 
@@ -694,6 +699,9 @@ class FastRun(unittest.TestCase):
 
 
 class FastScope(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.object(t, 'SHARED_HOST', True))  # as in Fast
+
     def dry_run(self, paths, *flags):
         out = io.StringIO()
         with (patch.object(t, 'changes', return_value=Diff(paths, base='c' * 40)) as changes,
@@ -906,6 +914,20 @@ class GatePlan(unittest.TestCase):
         self.assertFalse(any(line.startswith('  run   hand-probes ') for line in self.print_plan(False)))
         self.assertTrue(any(line.startswith('  run   hand-probes ') for line in self.print_plan(False, full=True)))
 
+    def test_a_hosted_runner_leaves_the_target_lanes_to_their_machines_and_sizes_its_slots(self):
+        cfg = configure('full', None, Diff(()), Path('/missing.jsonl'), hosted=True)
+        rows = plan(cfg, Support(test_slow=True, probe_tier=True))
+        for lane, target in (('linux-arm64', 'linux-arm64'), ('linux-arm64-16k', 'linux-arm64'),
+                             ('macos-arm64', 'macos-arm64')):
+            self.assertEqual(rows[lane], (False, 'not run on a hosted x86-64 runner: the lane runs on its target\'s '
+                                                 f'own machine ({target})'))
+        self.assertEqual({lane for lane, (run, _) in rows.items() if not run},
+                         {'linux-arm64', 'linux-arm64-16k', 'macos-arm64'})
+        with patch('batch.os.sched_getaffinity', return_value={0, 1, 2, 3}):
+            self.assertEqual(host_slots(cfg), (4, 1))
+        self.assertNotIn('hosted', configure('full', None, Diff(()), Path('/missing.jsonl')))
+        self.assertEqual(host_slots({}), (RUN_SLOTS, BUILD_SLOTS))
+
     def test_verbose_dry_run_prints_every_stage_and_skip_reason(self):
         lines = self.print_plan(True)
         self.assertTrue(lines[0].startswith('main (dry run)  bbbbbbbbbbbb'))
@@ -1104,6 +1126,18 @@ class Dispatch(unittest.TestCase):
                         g.run(kind, 'run', ['true'], kind=kind)
                         command = (g.artifacts / kind / 'run.log').read_text().split()
                         self.assertEqual(command[4:7], [str(heavy), token, '--'], (script, kind))
+
+    def test_on_a_hosted_runner_a_command_runs_in_a_delegated_scope_not_heavy_sh(self):
+        with TemporaryDirectory(prefix='kova-gate-tests.', dir='/var/tmp') as tmp:
+            scope = Path(tmp) / 'scope'
+            scope.write_text('#!/bin/sh\nshift\nexec "$@"\n')
+            scope.chmod(0o755)
+            with patch.object(target_cases(), 'DELEGATED', [str(scope), '--delegated']):
+                g = Gate(Path(tmp), {'hosted': True}, 'commit')
+                for kind in ('cases', 'build'):
+                    step = g.run(kind, 'run', ['true'], kind=kind)
+                    command = (g.artifacts / kind / 'run.log').read_text().split()
+                    self.assertEqual((step.rc, command[4:7]), (0, [str(scope), '--delegated', '/usr/bin/time']))
 
     def test_a_waiting_lane_ends_when_the_run_is_interrupted(self):
         with TemporaryDirectory(prefix='kova-gate-tests.', dir='/var/tmp') as tmp:
@@ -1320,6 +1354,8 @@ class Checkout(unittest.TestCase):
 
 class IntegratedRun(unittest.TestCase):
     def setUp(self):
+        # The development host's plan, wherever the tests run: a hosted runner's leaves out the target lanes.
+        self.enterContext(patch.object(t, 'HOSTED_RUNNER', False))
         self.root = Path(self.enterContext(TemporaryDirectory(dir='/var/tmp')))
         self.enterContext(patch.object(t, 'receipt_root', return_value=self.root))
         commits = {'refs/heads/main': 'tip', 'old': 'sha', 'feature': 'sha'}

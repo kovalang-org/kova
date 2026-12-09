@@ -60,7 +60,7 @@ class Chunks(unittest.TestCase):
             self.assertEqual(out.getvalue().splitlines()[0], 'second/0000: d')
 
     def run_batch(self, root, *, full=False, lanes=None):
-        gate = Mock(root=root, directory=root, tmp=root, artifacts=root / 'run', prefix=root / 'release',
+        gate = Mock(root=root, directory=root, tmp=root, artifacts=root / 'run', prefix=root / 'release', commands=RUN_SLOTS,
                     tools={'zig': Path('/usr/bin/zig')}, config={
             'base': 'base', 'heap_filter': ['hello'], 'sanitized_filter': ['hello'],
             'full': full, 'lanes': routing().gate_lanes(None, full=True) if full else lanes or {},
@@ -137,7 +137,7 @@ class Chunks(unittest.TestCase):
             case.mkdir(parents=True)
             (case / 'expected.txt').write_text('pass  main.test.kova "test"\n')
             g = Mock(root=root, directory=root, artifacts=root / 'run', prefix=root / 'release',
-                     tmp=root, config={'base': 'base', 'only': 'release-compile',
+                     tmp=root, commands=RUN_SLOTS, config={'base': 'base', 'only': 'release-compile',
                              'full': True, 'lanes': {'release-compile': ['full']}, 'heap_filter': []})
             g.failed.return_value = False
             with (patch('batch.git', side_effect=['tests/cases/programs/hello/expected.txt\0', '']),

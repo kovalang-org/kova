@@ -609,6 +609,12 @@ def run_native(target, jobs=None, tls=False, selected=None):
 
 
 DELEGATED = ['systemd-run', '--user', '--scope', '--quiet', '-p', 'Delegate=yes']
+# A GitHub-hosted runner (GitHub Actions sets GITHUB_ACTIONS=true): a fresh machine that runs one job alone.
+HOSTED_RUNNER = os.environ.get('GITHUB_ACTIONS') == 'true'
+# The development host: x86-64 Linux shared by many callers, whose commands queue through tools/heavy.sh (its tokens,
+# CPU split, capped slice and timing lease). A hosted runner is x86-64 Linux too, but no one shares it: there, as on
+# any other Linux, a command runs in a delegated scope of its own (DELEGATED).
+SHARED_HOST = host_target() == 'linux-x86_64' and not HOSTED_RUNNER
 
 
 def native_probes(target, native, scope, kova, zig, scratch, words=None):

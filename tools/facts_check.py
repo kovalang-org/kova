@@ -19,6 +19,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'bench'))
 import build_cost
 from scoreboard_inputs import packages
+from target_cases import SHARED_HOST
 
 
 def inputs(scratch, measurements=False, selected=()):
@@ -128,10 +129,14 @@ def summarize(reports, label, *, specialized=False, details=False):
 def qualify(kova, scratch, kind):
     reports, env = census_env(scratch)
     tools = ROOT / 'tools' / 'soundness'
-    heavy = ROOT / 'tools' / 'heavy.sh'
+
+    def queued(token):
+        # On the development host, its queue; elsewhere the command this one runs in has a delegated scope already.
+        return [ROOT / 'tools' / 'heavy.sh', token, '--'] if SHARED_HOST else []
+
     kova = pin_compiler(kova, scratch, ('kova-threads', 'cases') if kind == 'native' else ())
     if kind == 'value':
-        status = subprocess.run([heavy, 'test', '--', sys.executable, '-B', tools / 'value_fuzz.py',
+        status = subprocess.run([*queued('test'), sys.executable, '-B', tools / 'value_fuzz.py',
                                  'run', '--seeds', '0..199', '-j', '2', '--kova', kova,
                                  '--out', scratch / 'value-fuzz'], env=env, cwd=ROOT)
         if status.returncode != 2:  # Known native declines are not facts failures.
@@ -140,7 +145,7 @@ def qualify(kova, scratch, kind):
         zig = shutil.which('zig')
         if zig is None:
             raise RuntimeError('native probes require zig')
-        subprocess.run([heavy, 'test', '--', sys.executable, '-B', ROOT / 'tests/probes/run.py', kova, zig,
+        subprocess.run([*queued('test'), sys.executable, '-B', ROOT / 'tests/probes/run.py', kova, zig,
                         '--tier=full', '--timings=' + str(scratch / 'native-probes.tsv')],
                        env=env, cwd=ROOT, check=True)
     else:
@@ -156,7 +161,7 @@ def qualify(kova, scratch, kind):
         stalls = 0
         progress = 0
         while True:
-            status = subprocess.run([heavy, 'cases', '--', *command], env=env, cwd=ROOT)
+            status = subprocess.run([*queued('cases'), *command], env=env, cwd=ROOT)
             if status.returncode != 75:
                 status.check_returncode()
                 break

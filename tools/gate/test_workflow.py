@@ -1,0 +1,67 @@
+"""The workflow's side of a hosted run: whether a commit is judged, and the job summary."""
+
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+import urllib.error
+
+import workflow
+from workflow import judged_by, keep, red_lanes, summary
+
+
+def job(conclusion):
+    return {'steps': [{'name': 'Checkout', 'conclusion': 'success'}, {'name': 'Run', 'conclusion': conclusion}]}
+
+
+class Judged(unittest.TestCase):
+    def test_only_another_whole_main_whose_run_step_ended_judges_the_commit(self):
+        runs = [{'id': 1, 'display_title': 'main', 'html_url': 'one'},
+                {'id': 2, 'display_title': 'main --only cases', 'html_url': 'two'},
+                {'id': 3, 'display_title': 'main', 'html_url': 'three'},
+                {'id': 4, 'display_title': 'main', 'html_url': 'four'}]
+        jobs = {1: [job('cancelled')], 2: [job('success')], 3: [job('skipped')], 4: [job('failure')]}
+        self.assertEqual(judged_by(runs, jobs.get, this_run=9), 'four')
+        self.assertIsNone(judged_by(runs, jobs.get, this_run=4))
+        self.assertIsNone(judged_by(runs[:3], jobs.get, this_run=9))
+
+    def test_an_api_error_runs_the_commit_rather_than_skip_it_or_fail(self):
+        with TemporaryDirectory(prefix='kova-gate-tests.', dir='/var/tmp') as tmp:
+            out = Path(tmp) / 'output'
+            env = {'GITHUB_REPOSITORY': 'o/r', 'GITHUB_SHA': 'c' * 40, 'WORKFLOW': 'tests.yml',
+                   'GITHUB_RUN_ID': '9', 'GITHUB_OUTPUT': str(out)}
+            with (patch.dict('os.environ', env), patch('builtins.print'),
+                  patch.object(workflow, 'api', side_effect=urllib.error.URLError('down'))):
+                self.assertEqual(workflow.judged(), 0)
+            self.assertEqual(out.read_text(), 'skip=false\n')
+
+
+class Summary(unittest.TestCase):
+    def test_the_lane_table_and_the_sections_of_the_lanes_that_did_not_pass(self):
+        report = ('# Native test report\n\n| Lane | Verdict |\n| cases | FAIL |\n\n## Verdict lines\n\n'
+                  '### bench: skip\n- not triggered\n\n### cases: FAIL\n- exit 1\n\n### core: incomplete\n- stopped\n\n'
+                  '### difftest: pass\n- exit 0\n')
+        red = red_lanes({'lanes': {'bench': ['skip', None], 'cases': ['FAIL', 3.0], 'core': ['incomplete', 1.0],
+                                   'difftest': ['pass', 2.0]}})
+        self.assertEqual(red, ['cases', 'core'])
+        self.assertEqual(summary(report, red), '# Native test report\n\n| Lane | Verdict |\n| cases | FAIL |\n'
+                                               '\n### cases: FAIL\n- exit 1\n\n### core: incomplete\n- stopped\n')
+
+    def test_the_artifact_keeps_the_report_and_the_logs_of_the_lanes_that_did_not_pass(self):
+        with TemporaryDirectory(prefix='kova-gate-tests.', dir='/var/tmp') as tmp:
+            folder, out = Path(tmp) / 'sha', Path(tmp) / 'out'
+            for lane in ('cases', 'difftest'):
+                (folder / 'runs/run-1' / lane).mkdir(parents=True)
+                (folder / 'runs/run-1' / lane / 'run.log').write_text(lane)
+            (folder / 'verdicts.json').write_text(json.dumps(
+                {'receipts': 'runs/run-1', 'lanes': {'cases': ['FAIL', 1.0], 'difftest': ['pass', 1.0]}}))
+            for name in ('REPORT.md', 'plan.json', 'result'):
+                (folder / name).write_text(name)
+            self.assertEqual(keep(folder, out), ['cases'])
+            self.assertEqual(sorted(str(p.relative_to(out)) for p in out.rglob('*') if p.is_file()),
+                             ['REPORT.md', 'plan.json', 'result', 'runs/run-1/cases/run.log', 'verdicts.json'])
+
+
+if __name__ == '__main__':
+    unittest.main()

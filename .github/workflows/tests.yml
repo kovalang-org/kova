@@ -1,0 +1,79 @@
+# The committed tiers on a GitHub-hosted runner: `main` every 30 minutes on the tip of main, `full` nightly, either
+# by hand (`tier`, `at`, `only`). tools/test.py plans, runs and judges them (tools/gate/README.md); this file only
+# prepares the machine, starts it and keeps its report.
+name: tests
+run-name: >-
+  ${{ inputs.tier || (github.event.schedule == '13 18 * * *' && 'full') || 'main' }}${{
+  inputs.only && format(' --only {0}', inputs.only) || '' }}${{ inputs.at && format(' --at {0}', inputs.at) || '' }}
+
+on:
+  schedule:
+    - cron: '7,37 * * * *'  # main
+    - cron: '13 18 * * *'  # full, 02:13 in UTC+8
+  workflow_dispatch:
+    inputs:
+      tier:
+        description: main or full
+        type: choice
+        options: [main, full]
+        default: main
+      at:
+        description: a commit of main (default its tip)
+        required: false
+      only:
+        description: one lane and its prerequisites
+        required: false
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  x64:
+    name: x86-64 Linux
+    if: github.ref == 'refs/heads/main'  # test.py checks commits of main, with main's tools
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    concurrency:
+      group: &tier ${{ inputs.tier || (github.event.schedule == '13 18 * * *' && 'full') || 'main' }}
+      cancel-in-progress: false
+    env:
+      TIER: *tier
+      AT: ${{ inputs.at }}
+      ONLY: ${{ inputs.only }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Skip a commit already judged
+        id: judged
+        if: github.event_name == 'schedule' && env.TIER == 'main'
+        run: python3 tools/gate/workflow.py judged
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          WORKFLOW: tests.yml
+
+      - name: Host tools
+        if: steps.judged.outputs.skip != 'true'
+        run: python3 tools/gate/workflow.py setup "$RUNNER_TEMP/toolchains"
+
+      - name: Run
+        if: steps.judged.outputs.skip != 'true'
+        run: python3 tools/test.py "$TIER" ${AT:+--at "$AT"} ${ONLY:+--only "$ONLY"}
+
+      - name: Report
+        id: report
+        if: always() && steps.judged.outputs.skip != 'true'
+        run: python3 tools/gate/workflow.py report "$RUNNER_TEMP/report"
+
+      - name: Keep the report
+        if: always() && steps.report.outputs.name
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: ${{ steps.report.outputs.name }}
+          path: ${{ runner.temp }}/report
+          if-no-files-found: ignore
+          overwrite: true  # a rerun of the job replaces its report
