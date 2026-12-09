@@ -26,6 +26,9 @@ pub const Source = struct {
     root: bool = true,
     /// Some of this module's files were skipped, so a rename cannot account for all uses.
     partial_module: bool = false,
+    /// Some files of its package were skipped, a module or a module's tests: a fix that
+    /// edits each call of a `pub` function cannot account for all of them.
+    partial_package: bool = false,
     /// The conversion in an isolated cast edit trial, not an input rule.
     cast_probe: ?*CastProbe = null,
     /// The package it is in, the one being built or a dependency; null in `std` and in a

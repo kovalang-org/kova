@@ -669,7 +669,7 @@ pub const Resolver = struct {
         const declared = try d.print("pub {s}", .{s.src.text[s.decl_start..end]});
         const message = try d.print("`{s}` has `pub`, and {s} names `{s}`, which has none: another module could use `{s}` but not name `{s}`", .{ e.name, e.part, name.text, e.name, name.text });
         const fix = try d.print("write `{s}`, at {s}:{d}", .{ declared, s.src.name, s.line });
-        const edit: []const diag.Piece = if (s.src == src) try d.arena.dupe(diag.Piece, &.{.{ .start = s.decl_start, .end = end, .text = declared }}) else &.{};
+        const edit = try d.arena.dupe(diag.Piece, &.{.{ .start = s.decl_start, .end = end, .text = declared, .file = if (s.src == src) null else s.src.name }});
         try d.addEdit(src, name.start, "private-in-pub", message, fix, edit);
     }
 
@@ -1964,16 +1964,16 @@ pub fn checkCastTargets(table: *const Table, units: []const Unit, files: []const
     };
 }
 
-/// A single-file edit can rename a private struct when its other occurrences are
-/// all known type references. An ambiguous use, or an occupied new name, leaves advice.
+/// An edit renames a private struct, in each file of its module, when its other occurrences
+/// are all known type references. An ambiguous use, or an occupied new name, leaves advice.
 fn structRename(diags: *diag.List, units: []const Unit, unit: Unit, name: ast.Name) ![]const diag.Piece {
     if (unit.src.in_std or ofDep(unit.src) or unit.src.partial_module) return &.{};
     const renamed = try ast.toTypeName(diags.arena, name.text);
     if (isBuiltinName(renamed) or isPointerName(renamed) or std.mem.eql(u8, renamed, "Self")) return &.{};
+    var edits: std.ArrayList(diag.Piece) = .empty;
     for (units) |other| {
         if (!sameModule(other.src, unit.src)) continue;
         if (nextWord(other.src.text, renamed, 0) != null) return &.{};
-        if (other.src != unit.src and nextWord(other.src.text, name.text, 0) != null) return &.{};
         // Two simultaneous renames must not pick the same new name.
         for (other.file.decls) |decl| {
             if (decl != .@"struct") continue;
@@ -1981,13 +1981,14 @@ fn structRename(diags: *diag.List, units: []const Unit, unit: Unit, name: ast.Na
             if (other.src == unit.src and n.start == name.start) continue;
             if (ast.isConstantName(n.text) and std.mem.eql(u8, try ast.toTypeName(diags.arena, n.text), renamed)) return &.{};
         }
-    }
-    var edits: std.ArrayList(diag.Piece) = .empty;
-    var from: usize = 0;
-    while (nextWord(unit.src.text, name.text, from)) |at| {
-        if (at != name.start and std.mem.indexOfScalar(u32, unit.file.constant_shaped_types, @intCast(at)) == null) return &.{};
-        from = at + name.text.len;
-        try edits.append(diags.arena, .{ .start = @intCast(at), .end = @intCast(from), .text = renamed });
+        const file = if (other.src == unit.src) null else other.src.name;
+        var from: usize = 0;
+        while (nextWord(other.src.text, name.text, from)) |at| {
+            const declared = other.src == unit.src and at == name.start;
+            if (!declared and std.mem.indexOfScalar(u32, other.file.constant_shaped_types, @intCast(at)) == null) return &.{};
+            from = at + name.text.len;
+            try edits.append(diags.arena, .{ .start = @intCast(at), .end = @intCast(from), .text = renamed, .file = file });
+        }
     }
     return edits.items;
 }

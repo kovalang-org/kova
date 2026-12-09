@@ -108,7 +108,7 @@ pub const SelectedRoots = struct {
 /// Test helpers are in scope in the modules with selected tests, not in imported modules.
 pub fn readSelectedUnits(arena: Allocator, io: Io, dir: Io.Dir, files: []const package.File, roots: SelectedRoots, layout: *package.Layout, replaced: []const Replaced, rewrite: ?*const RewriteProbe, internals: []const []const u8) !ReadUnits {
     const selection = roots.tests;
-    const Module = struct { first: usize, end: usize, with_tests: bool, has_tests: bool, seen: bool = false };
+    const Module = struct { first: usize, end: usize, with_tests: bool, has_tests: bool, own: bool, seen: bool = false };
     var modules: std.StringHashMapUnmanaged(Module) = .empty;
     var pending: std.ArrayList([]const u8) = .empty;
     var first: usize = 0;
@@ -133,7 +133,7 @@ pub fn readSelectedUnits(arena: Allocator, io: Io, dir: Io.Dir, files: []const p
             has_tests = has_tests or targets.isTest(files[end].path);
             if (selection) |s| with_tests = with_tests or s.roots.contains(files[end].path);
         }
-        try modules.put(arena, name, .{ .first = first, .end = end, .with_tests = with_tests, .has_tests = has_tests });
+        try modules.put(arena, name, .{ .first = first, .end = end, .with_tests = with_tests, .has_tests = has_tests, .own = if (f.package) |p| !p.dep else true });
         if (direct or entry or with_tests) try pending.append(arena, name);
         first = end;
     }
@@ -189,11 +189,16 @@ pub fn readSelectedUnits(arena: Allocator, io: Io, dir: Io.Dir, files: []const p
             _ = scratch.reset(.retain_capacity);
         }
     }
+    // A module of the package left unread, or read without its tests, may call a `pub` function.
+    var partial = selection != null;
+    var all = modules.valueIterator();
+    while (all.next()) |m| partial = partial or (m.own and (!m.seen or (m.has_tests and !m.with_tests)));
     var kept: usize = 0;
     for (seen, 0..) |used, i| {
         if (!used) continue;
         units[kept] = units[i];
         lexed[kept] = lexed[i];
+        @constCast(units[kept].src).partial_package = partial;
         kept += 1;
     }
     return .{ .units = units[0..kept], .lexed = lexed[0..kept], .declared = declared, .needs_deps = needs_deps };

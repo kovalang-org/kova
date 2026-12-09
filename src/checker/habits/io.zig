@@ -1570,8 +1570,9 @@ pub const CheckerState = struct {
 /// Reports `cap`, `io` or `cpu`, read at `at` in a body whose function or test doesn't take
 /// it, once a body: a capability comes only as a parameter (design/effects.md, Effects). The fix
 /// declares it on the function, in the order of capabilities, and passes it at each call
-/// of the module, and of the modules that import a `pub` one, the edit's where they are
-/// all in this file and nothing else names the function; a caller that lacks it in turn
+/// of the module, and of the modules that import a `pub` one, in whichever file each is, an
+/// edit where nothing names the function as a value and each file that may call it was
+/// read (`CallsFound.partial`); a caller that lacks it in turn
 /// gets this error once its call passes it, so the chain of fixes ends at `main`. A
 /// function that takes it under another name writes that name. A test gets the headers
 /// the test runner fills (`testLacks`).
@@ -1700,21 +1701,21 @@ const Renames = struct {
 /// The calls of `sig`, declared as `decl`, with `name`, a
 /// capability, where it is given, passed at each: before the argument `index`, else after the last; with
 /// `fails`, where the function is given a result that fails, after `try` too. `pieces` edit
-/// the calls in this file, and `lines` show each call as the edit writes it, as
-/// `    main.kova:12: greet(io)`.
+/// the calls, in whichever file of the package each is, and `lines` show each call as the
+/// edit writes it, as `    main.kova:12: greet(io)`.
 const Passed = struct {
     pieces: []const diag.Piece,
     lines: []const u8,
-    /// A call is in another file, which the edit can't change.
-    elsewhere: bool,
     /// The function is named as a value, whose type the parameter changes.
     as_value: bool,
     /// A call of a function declared on a value can't be told from another's of its name.
     unsure: bool,
+    /// A file that may hold a call wasn't read (`CallsFound.partial`).
+    partial: bool,
 
-    /// Whether an edit of the calls in this file leaves one unchanged.
+    /// Whether an edit of the calls may leave a use of the function unchanged.
     pub fn held(p: Passed) bool {
-        return p.unsure or p.elsewhere or p.as_value;
+        return p.unsure or p.as_value or p.partial;
     }
 };
 
@@ -1731,26 +1732,22 @@ fn passAtCalls(c: *Checker, sig: *const Signature, decl: ast.FnHeader, name: ?[]
     const calls = try callsOf(c.arena, c.table.units, .{ .name = sig.short, .owner = owner, .on_value = sig.on_value, .public = sig.public, .arity = sig.params.len - @intFromBool(sig.on_value), .src = c.src });
     var pieces: std.ArrayList(diag.Piece) = .empty;
     var lines: std.ArrayList(u8) = .empty;
-    var elsewhere = false;
     for (calls.list.items) |call| {
         const text = call.src.text;
         const e = call.e;
+        const file = if (call.src == c.src) null else call.src.name;
         const piece: diag.Piece = if (name == null)
             .{ .start = e.start, .end = e.start, .text = "" }
         else if (call.args.len == 0)
-            .{ .start = e.end - 1, .end = e.end - 1, .text = name.? }
+            .{ .start = e.end - 1, .end = e.end - 1, .text = name.?, .file = file }
         else
-            .{ .start = call.args[call.args.len - 1].end, .end = call.args[call.args.len - 1].end, .text = try c.print(", {s}", .{name.?}) };
+            .{ .start = call.args[call.args.len - 1].end, .end = call.args[call.args.len - 1].end, .text = try c.print(", {s}", .{name.?}), .file = file };
         const try_word = if (fails) "try " else "";
-        if (call.src != c.src) {
-            elsewhere = true;
-        } else {
-            if (name != null) try pieces.append(c.arena, piece);
-            if (fails) try pieces.append(c.arena, .{ .start = e.start, .end = e.start, .text = try_word });
-        }
+        if (name != null) try pieces.append(c.arena, piece);
+        if (fails) try pieces.append(c.arena, .{ .start = e.start, .end = e.start, .text = try_word, .file = file });
         try lines.print(c.arena, "    {s}:{d}: {s}{s}{s}{s}\n", .{ call.src.name, call.src.lineCol(e.start).line, try_word, text[e.start..piece.start], piece.text, text[piece.end..e.end] });
     }
-    return .{ .pieces = pieces.items, .lines = lines.items, .elsewhere = elsewhere, .as_value = calls.values.items.len > 0, .unsure = unsure };
+    return .{ .pieces = pieces.items, .lines = lines.items, .as_value = calls.values.items.len > 0, .unsure = unsure, .partial = calls.partial };
 }
 
 /// `main`'s header with `io: std::Io` as its last parameter,

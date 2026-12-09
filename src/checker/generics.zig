@@ -1480,7 +1480,8 @@ pub fn nameIn(text: []const u8, from: u32, name: []const u8) u32 {
 /// declared on that value: a plain one, or one declared on the type. The fix declares it on
 /// the value, writes each call on the value of its first argument and names it on its type
 /// where it is a value, `Lru.put`, in whichever file of the package each is: one edit, but
-/// where the header holds a comment or type parameters (`headerSpan`).
+/// where the header holds a comment or type parameters (`headerSpan`), or a file that may
+/// call it wasn't read (`CallsFound.partial`).
 pub fn mustAttach(arena: Allocator, diags: *diag.List, units: []const Unit, src: *const diag.Source, f: ast.Fn, type_name: []const u8, receiver: []const u8) !void {
     var value = f.params[0];
     value.type_name.text = receiver;
@@ -1520,7 +1521,7 @@ pub fn mustAttach(arena: Allocator, diags: *diag.List, units: []const Unit, src:
     else
         "";
     try diags.addDetail(src, f.name.start, "attach", message, try diags.print("declare it `{s}{f}`{s}", .{ public, decl, then }), if (lines.items.len == 0) null else lines.items);
-    if (!held) diags.items.items[diags.items.items.len - 1].edit = pieces.items;
+    if (!held and !calls.partial) diags.items.items[diags.items.items.len - 1].edit = pieces.items;
 }
 
 /// The span of `f`'s header in `text` that a fix declaring it anew replaces: from `fn` to
@@ -1602,6 +1603,9 @@ pub const CallsFound = struct {
     /// Where the function is named as a value, whose type a change to its header changes
     /// too: `greet`, or `util::greet` in a file whose `prefix` is `util`.
     values: std.ArrayList(struct { src: *const diag.Source, e: *const ast.Expr, prefix: []const u8 }) = .empty,
+    /// A file that may hold a call wasn't read, as a module's tests in a check of one
+    /// command: an edit of the calls found may leave one unchanged.
+    partial: bool = false,
 };
 
 /// The calls of `f`, for a fix that changes its header and so each of them: in its module,
@@ -1611,6 +1615,7 @@ pub const CallsFound = struct {
 /// does).
 pub fn callsOf(arena: Allocator, units: []const Unit, f: Callee) !CallsFound {
     var walk: CallWalk = .{ .arena = arena, .f = f };
+    walk.calls.partial = if (f.public) f.src.partial_package else f.src.partial_module;
     for (units) |unit| if (unit.src.in_std == f.src.in_std) {
         if (std.mem.eql(u8, unit.src.module, f.src.module)) {
             walk.prefix = "";

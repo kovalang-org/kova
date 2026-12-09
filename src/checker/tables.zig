@@ -491,13 +491,14 @@ pub const FileScope = struct {
             try usesOf(arena, file, bind, &uses);
             if (uses.items.len == 0) continue;
             var left = uses.items.len;
-            for (uses.items) |u| for (pieces) |p| if (u >= p.start and u < p.end) {
+            // A piece of another file (`diag.Piece.file`) removes no use of this one's.
+            for (uses.items) |u| for (pieces) |p| if (p.file == null and u >= p.start and u < p.end) {
                 left -= 1;
                 break;
             };
             if (left > 0) continue;
             var written: std.ArrayList(u32) = .empty;
-            for (pieces) |p| try usesOf(arena, p.text, bind, &written);
+            for (pieces) |p| if (p.file == null) try usesOf(arena, p.text, bind, &written);
             if (written.items.len > 0) continue;
             // The line goes. Drop its blank separator only if nothing above it is left
             // and no piece starts there: importPiece inserts new imports at that boundary.
@@ -506,7 +507,7 @@ pub const FileScope = struct {
             const alone = start == 0 or (start >= 2 and file[start - 2] == '\n');
             if (alone and end < file.len and file[end] == '\n') {
                 for (pieces) |p| {
-                    if (p.start == end) break;
+                    if (p.file == null and p.start == end) break;
                 } else end += 1;
             }
             const line = std.mem.trimEnd(u8, file[start..end], "\n");
