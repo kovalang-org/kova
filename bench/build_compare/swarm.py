@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""The worktree-swarm lifecycle: K agent tasks at once, each a git worktree of one built repo, a first build, 20
-edits each followed by a rebuild (and, in the test loop, the test command), then one release build. The program is
-generated in one of its sizes, or is ape, a real program in its three versions (ape.py)."""
+"""The worktree-swarm lifecycle: K agent tasks at once, each a git worktree of one built repo, a first step, 20
+edits each followed by the same step, then one release build. The step is the loop's: a build (the build loop) or the
+test command alone (the test loop, which builds no executable before the release build). The program is generated in
+one of its sizes, or is ape, a real program in its three versions (ape.py)."""
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -471,13 +472,15 @@ def cell(root, lane, size, k, seed, loop, env, args, cpus, states):
         wt = root / f'wt{t:02}'
         ops = [dict(op='worktree', argv=[*GIT, 'worktree', 'add', '-q', '-B', f'task{t:02}', str(wt)], cwd=str(repo))]
 
-        def rebuild(edit, kind, stdout):
-            ops.append(dict(op='build', argv=cmd['build'], cwd=str(wt), exe=cmd['exe'], args=check_args,
-                            stdout=stdout, fresh=True, edit=edit, kind=kind))
+        def step(edit, kind, stdout):
+            # The test loop checks no binary here: the release build at the task's end checks the last edit's output.
             if loop == 'test':
                 ops.append(dict(op='test', argv=cmd['test'], cwd=str(wt), edit=edit, kind=kind, **count))
+            else:
+                ops.append(dict(op='build', argv=cmd['build'], cwd=str(wt), exe=cmd['exe'], args=check_args,
+                                stdout=stdout, fresh=True, edit=edit, kind=kind))
 
-        rebuild(0, 'first', first)
+        step(0, 'first', first)
         before = sources
         for n, (kind, g, c) in enumerate(edits, 1):
             after = g.sources(lang)
@@ -486,7 +489,7 @@ def cell(root, lane, size, k, seed, loop, env, args, cpus, states):
             stage = root / 'edits' / f't{t:02}' / f'{n:02}'
             write_tree(stage, changed)
             ops.append(dict(op='edit', copy=[[str(stage / name), str(wt / name)] for name in changed]))
-            rebuild(n, kind, c)
+            step(n, kind, c)
             before = after
         expected[wt] = before, edits[-1][2], edits[-1][1]
         tasks.append(ops)
@@ -501,7 +504,7 @@ def cell(root, lane, size, k, seed, loop, env, args, cpus, states):
     for wt, (files, _, _) in expected.items():
         for name, text in files.items():
             if (wt / name).read_text() != text:
-                raise ValueError(f'build rewrote source: {wt / name}')
+                raise ValueError(f'a command rewrote source: {wt / name}')
     (root / 'release').mkdir()
     os.sync()
     release = scope(root / 'release', [[dict(op='release', argv=cmd['release'], cwd=str(wt), exe=cmd['release_exe'],

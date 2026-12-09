@@ -171,15 +171,16 @@ class AdmissionTest(unittest.TestCase):
         self.assertTrue(receipt['headline'])
 
 
-def ops(scale, kinds):
-    """A task's development loop: each build takes 2 s, its check none, each test command 3 s, CPU half the wall,
-    all times `scale`."""
+def ops(scale, kinds, loop='test'):
+    """A task's development loop: the test loop's test command takes 3 s, the build loop's build 2 s and its check
+    none; CPU half the wall, all times `scale`."""
     def op(name, edit, kind, wall):
         return dict(op=name, edit=edit, kind=kind, wall_ns=int(wall * scale * S), user_us=int(wall * scale * 5e5),
                     sys_us=0, max_rss_kib=1, retries=0)
     out = [op('worktree', None, None, 1)]
     for edit, kind in enumerate(['first', *kinds]):
-        out += [op('build', edit, kind, 2), op('check', edit, kind, 0), op('test', edit, kind, 3)]
+        out += ([op('test', edit, kind, 3)] if loop == 'test' else
+                [op('build', edit, kind, 2), op('check', edit, kind, 0)])
     return out
 
 
@@ -191,9 +192,9 @@ def usage(blocks):
     return dict(bytes=blocks, blocks=blocks)
 
 
-def fixture_cell(lane, size, k, other=0, holders=(), tests=None):
+def fixture_cell(lane, size, k, other=0, holders=(), tests=None, loop='test'):
     scale = SCALE[lane]
-    task = ops(scale, KINDS)
+    task = ops(scale, KINDS, loop)
     if tests:
         for o in task:
             if o['op'] == 'test':
@@ -202,7 +203,7 @@ def fixture_cell(lane, size, k, other=0, holders=(), tests=None):
     machine = None if lane == 'rust' else usage(10 * MIB)
     grown = None if lane == 'rust' else usage(int((10 + 10 * scale) * MIB))
     return dict(
-        lane=lane, size=size, k=k, seed=1, loop='test', round=0, failures=[], setup={},
+        lane=lane, size=size, k=k, seed=1, loop=loop, round=0, failures=[], setup={},
         dev=dict(tasks=[dict(end_ns=wall, ops=task)] * k, wall_ns=wall, peak_bytes=int(100 * scale * MIB),
                  process_peak_bytes=int(50 * scale * MIB), other_cpu_us=int(other * wall / 1000 * 12),
                  host_cpus=12),
@@ -218,20 +219,20 @@ def fixture_cell(lane, size, k, other=0, holders=(), tests=None):
         holding_events=[], cell_s=60)
 
 
-def fixture(real=False):
-    """A headline receipt at 50k: the default lanes at K=1, 4 and 16, Go `-trimpath` at 16 with a ticket holder
-    after it, Kova at K=4 beside other work, Go at K=4 failed, Rust's shared build directory absent; with `real`,
-    ape at K=16 too."""
-    cells = [fixture_cell(lane, '50k', k, other=.25 if (lane, k) == ('kova', 4) else 0)
+def fixture(real=False, loop='test'):
+    """A headline receipt of the loop at 50k: the default lanes at K=1, 4 and 16, Go `-trimpath` at 16 with a ticket
+    holder after it, Kova at K=4 beside other work, Go at K=4 failed, Rust's shared build directory absent; with
+    `real`, ape at K=16 too."""
+    cells = [fixture_cell(lane, '50k', k, other=.25 if (lane, k) == ('kova', 4) else 0, loop=loop)
              for k in (1, 4, 16) for lane in ('kova', 'go', 'rust')]
-    cells.append(fixture_cell('go-trimpath', '50k', 16, holders=['holding cases pid=7']))
+    cells.append(fixture_cell('go-trimpath', '50k', 16, holders=['holding cases pid=7'], loop=loop))
     step = dict(failed="['go', 'test', './...'] exited 1 in /run/r0-50k-k4-go-0/wt02; see log", task=2,
                 step=dict(op='test', edit=7, kind='leaf'), log='dev/task02.log')
     failed = dict(failed='failed steps: 1', failures=[step])
     go4 = next(c for c in cells if (c['lane'], c['k']) == ('go', 4))
     go4.update(dev=failed, release=failed, failures=[dict(step, phase='dev')], logs='failed/r0-50k-k4-go-0')
     del go4['disk']
-    data = dict(smoke=False, headline=True, date='2026-12-10', duration_s=1860, loop='test', tests_per_unit=10,
+    data = dict(smoke=False, headline=True, date='2026-12-10', duration_s=1860, loop=loop, tests_per_unit=10,
                 lines={'50k': dict(kova=51000, go=52000, rust=52500)}, tests={'50k': 501}, lanes=list(LANES),
                 sizes=['50k'], widths=[1, 4, 16], cells=cells, discarded=[],
                 machine=dict(cpu='Example CPU', cpus=list(range(12)), kernel='7.0.0', filesystem='btrfs',
@@ -256,24 +257,27 @@ class PageTest(unittest.TestCase):
 
     def test_page_from_a_receipt_with_a_failed_cell_a_marked_cell_an_absent_lane_and_no_real_program(self):
         text = page(fixture())
-        # The headline: wall to last task is 1 s + 21 × 5 s times the lane's scale; CPU half of it, 16 tasks.
-        self.assertIn('| Kova | 106 | 543 | 848 | 100 | 50.0 | 2.00 | 10.0 |', text)
-        self.assertIn('| Go `-trimpath` (tuned) † | 159 · 1.5× | 362 · 0.67× | 1,270 · 1.5× |', text)
+        # The headline: wall to last task is 1 s + 21 × 3 s times the lane's scale; CPU half of it, 16 tasks.
+        self.assertIn('| Kova | 64.0 | 900 | 512 | 100 | 50.0 | 2.00 | 10.0 |', text)
+        self.assertIn('| Go `-trimpath` (tuned) † | 96.0 · 1.5× | 600 · 0.67× | 768 · 1.5× |', text)
         self.assertIn('Not run in this cell: Rust shared build dir: worktrees sharing one Cargo build directory', text)
         self.assertIn('**Date:** 2026-12-10 · **Benchmark checkout:** `abcdef123456` · **Compiler:** `123456789` '
                       '(ReleaseFast) · **Host:** Example CPU, 12 logical CPUs · **Run time:** 31 minutes.', text)
         # The widths: the failed cell's row says so and has no numbers; the cell beside other work is marked.
         self.assertIn('## 1, 4 and 16 tasks at once', text)
         self.assertIn('| 4 | Go (a command failed in 1 of 1 rounds) | — | — | — |', text)
-        self.assertIn('| 4 | Kova † | 106 | 212 | 50.0 |', text)
-        self.assertIn('| 16 | Rust | 318 · 3.0× | 2,540 · 3.0× | 150 · 3.0× |', text)
-        # Steps at K=16, wall / CPU: a build with its check, a test command, tasks summed from their own steps.
+        self.assertIn('| 4 | Kova † | 64.0 | 128 | 50.0 |', text)
+        self.assertIn('| 16 | Rust | 192 · 3.0× | 1,540 · 3.0× | 150 · 3.0× |', text)
+        # Steps at K=16, wall / CPU: the test command alone after each edit, tasks summed from their own steps.
         self.assertIn('| Step | Kova | Go | Rust | Go `-trimpath` (tuned) |', text)
         self.assertIn('| Add the worktree (`git worktree add`) | 1.00 / 0.500 | 2.00 / 1.00 |', text)
+        self.assertIn('| First test run in the new worktree | 3.00 / 1.50 |', text)
         self.assertIn('| Core-signature edit: tests | 3.00 / 1.50 | 6.00 / 3.00 | 9.00 / 4.50 | 4.50 / 2.25 |', text)
+        self.assertNotIn(': build |', text)
         self.assertIn('| Release build at the end | 4.00 / 2.00 |', text)
-        self.assertIn('| Task of 5 edits | 31.0 / 15.5 |', text)
-        self.assertIn('| Task of 20 edits | 106 / 53.0 |', text)
+        self.assertIn('| Task of 5 edits | 19.0 / 9.50 |', text)
+        self.assertIn('| Task of 20 edits | 64.0 / 32.0 |', text)
+        self.assertIn('each followed by the tests alone, with no build', text)
         # Disk: 16 worktrees of 2 MiB and 10 MiB of cache growth; default Cargo keeps no machine-level state.
         self.assertIn('| Kova | 2.00 | 10.0 | 42.0 |', text)
         self.assertIn('| Rust | 4.00 · 2.0× | none | 64.0 · 1.5× |', text)
@@ -303,14 +307,12 @@ class PageTest(unittest.TestCase):
                      'a new worktree\'s first test run replays what the main checkout passed', 'determinism only',
                      'not matched optimisation', 'The authors of Kova wrote this benchmark'):
             self.assertIn(said, first)
-        build = fixture()
-        build['loop'] = 'build'
-        for c in build['cells']:
-            for phase in 'dev', 'release':
-                for t in c[phase].get('tasks', ()):
-                    t['ops'] = [o for o in t['ops'] if o['op'] != 'test']
-        self.assertNotIn('determinism only', page(build))
-        self.assertNotIn('First test run', page(build))
+        build = page(fixture(loop='build'))
+        self.assertNotIn('determinism only', build)
+        self.assertNotIn('First test run', build)
+        # Wall to last task: 1 s + 21 × 2 s, a build with its check after each edit.
+        self.assertIn('| Kova | 43.0 | 1,340 | 344 |', build)
+        self.assertIn('| Leaf-body edit: build | 2.00 / 1.00 |', build)
 
     def test_one_cell_of_any_receipt_lists_kova_first(self):
         data = fixture()
@@ -323,7 +325,7 @@ class PageTest(unittest.TestCase):
         text = page(fixture(real=True))
         section = text.split('## A real program: ape, at K=16')[1].split('## How it was measured')[0]
         self.assertIn('most of the test time is git, the same work in every language', section)
-        self.assertIn('| Kova | 106 | 543 | 848 |', section)
+        self.assertIn('| Kova | 64.0 | 900 | 512 |', section)
         self.assertIn('| Go | 16 | 71 [71, 71] of 100 |', section)
         self.assertNotIn('Not in this receipt', text)
 

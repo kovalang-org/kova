@@ -50,7 +50,7 @@ def stats(rounds):
     """Pooled task samples and per-round group values over the rounds whose phase finished; empty lists for a
     phase that didn't finish in any round. `killed` counts the rounds per phase killed for memory, `failed` those in
     which a command failed."""
-    k = rounds[0]['k']
+    k, step = rounds[0]['k'], rounds[0]['loop']  # the loop's step is a build or the test command
     dev = [c for c in rounds if 'failed' not in c['dev']]
     done = [c for c in rounds if 'failed' not in c['release']]
     measured = [c for c in done if 'disk' in c]
@@ -63,9 +63,8 @@ def stats(rounds):
         # Receipts from before process memory was sampled have none.
         proc=[c['dev']['process_peak_bytes'] for c in dev if 'process_peak_bytes' in c['dev']],
         rate=[k * 3600 * S / c['dev']['wall_ns'] for c in dev],
-        first=[o['wall_ns'] for c in dev for o in ops(c, 'dev', 'build', False)],
-        edit=[o['wall_ns'] for c in dev for o in ops(c, 'dev', 'build', True)],
-        test=[o['wall_ns'] for c in dev for o in ops(c, 'dev', 'test')],
+        first=[o['wall_ns'] for c in dev for o in ops(c, 'dev', step, False)],
+        edit=[o['wall_ns'] for c in dev for o in ops(c, 'dev', step, True)],
         rwall=[c['release']['wall_ns'] for c in done],
         rcpu=[cpu([o for t in c['release']['tasks'] for o in t['ops'] if o['op'] == 'release']) for c in done],
         rpeak=[c['release']['peak_bytes'] for c in done],
@@ -125,9 +124,12 @@ def failures(data):
     return table('Lane,Program,K,Round,Phase,Task,Step,Error,Log', rows) if rows else ''
 
 
+STEP = {'build': 'build', 'test': 'test run'}  # what follows each edit, per loop
+STEPS = {'build': 'builds', 'test': 'test runs'}
+
+
 def lifecycle(data, size):
     cells = group(data['cells'])
-    test = data['loop'] == 'test'
     rows, release, notes = [], [], ''
     for k in data['widths']:
         base = stats(cells[('kova', size, k)]) if ('kova', size, k) in cells else None
@@ -144,13 +146,13 @@ def lifecycle(data, size):
                          num(s['task'], S, p95), cell(s['wall'], S), cell(s['cpu'], S) + vs('cpu'),
                          cell(s['peak'], MIB) + vs('peak'), cell(s['proc'], MIB) + vs('proc'),
                          f'{median(s["rate"]):,.0f}' if s['rate'] else '—', num(s['first'], S),
-                         num(s['edit'], S), *([num(s['test'], S)] if test else [])])
+                         num(s['edit'], S)])
             release.append([NAMES[lane] + unfinished(s, n, 1), k, cell(s['rwall'], S),
                             cell(s['rcpu'], S) + vs('rcpu'), cell(s['rpeak'], MIB) + vs('rpeak'),
                             cell(s['rproc'], MIB) + vs('rproc'), num(s['rbuild'], S)])
+    step = STEP[data['loop']]
     head = ('Lane,K,Task wall s (median),Task wall s (p95),Wall to last s,Total CPU s,Group peak MiB,'
-            'Group peak process memory MiB,Tasks/hour,First build s (median),Edit build s (median)'
-            + (',Test s (median)' if test else ''))
+            f'Group peak process memory MiB,Tasks/hour,First {step} s (median),Edit {step} s (median)')
     return (table(head, rows) + notes,
             table('Lane,K,Wall to last s,Total CPU s,Group peak MiB,Group peak process memory MiB,'
                   'Build wall s (median)', release))
@@ -210,18 +212,30 @@ def figures(data, size, k, fmt=num, rate=lambda v: f'{median(v):,.0f}' if v else
     return rows, absent, notes
 
 
-COLUMNS = (
-    'Wall, tasks per hour (K × 3,600 / wall), CPU and the two group peaks of memory (all K together) cover the '
-    'development loop, not the release builds. Group peak is the most memory charged to the tasks at once: '
-    'their processes\' memory, the kernel\'s on their behalf and the page cache of the files they read and '
-    'write, which the kernel could drop under pressure. Group peak process memory is the part the processes '
-    'hold themselves: their heaps and stacks, their in-memory files and shared memory (Kova sends each program '
-    'or test it runs to a helper in an in-memory file) and the kernel\'s stacks and page tables for them, '
-    'without the page cache of files on disk or the kernel\'s other memory; it is read every '
-    f'{SAMPLE_PERIOD * 1000:g} ms, so it is a lower bound: a spike between two reads is missed. Disk is '
-    'allocated bytes when the tasks end: one worktree with its sources and every build\'s output (both profiles for '
-    'Rust, both tiers for Kova; Go\'s release build replaces its binary), and what the K tasks added to the cache '
-    'each tool keeps outside the worktree (Go keeps its compiled packages there; default Cargo keeps none).')
+def written(test):
+    """What a worktree holds besides its sources when its task ends, per loop."""
+    if test:
+        return ('what the test commands and the release build wrote (Rust\'s test builds and its release profile; '
+                'Kova\'s and Go\'s release executable: `kova test` and `go test` write nothing there)')
+    return ('every build\'s output (both profiles for Rust, both tiers for Kova; Go\'s release build replaces its '
+            'binary)')
+
+
+def columns(test):
+    return (
+        'Wall, tasks per hour (K × 3,600 / wall), CPU and the two group peaks of memory (all K together) cover the '
+        'development loop, not the release builds. Group peak is the most memory charged to the tasks at once: '
+        'their processes\' memory, the kernel\'s on their behalf and the page cache of the files they read and '
+        'write, which the kernel could drop under pressure. Group peak process memory is the part the processes '
+        'hold themselves: their heaps and stacks, their in-memory files and shared memory (Kova sends each program '
+        'or test it runs to a helper in an in-memory file) and the kernel\'s stacks and page tables for them, '
+        'without the page cache of files on disk or the kernel\'s other memory; it is read every '
+        f'{SAMPLE_PERIOD * 1000:g} ms, so it is a lower bound: a spike between two reads is missed. Disk is '
+        f'allocated bytes when the tasks end: one worktree with its sources and {written(test)}, and what the K tasks '
+        'added to the cache each tool keeps outside the worktree (Go keeps its compiled packages there; default Cargo '
+        'keeps none).')
+
+
 RATIOS = ('Ratios are lane / Kova: above 1× costs more than Kova, except tasks per hour, where below 1× finishes '
           'fewer.')
 FIGURES = ('Lane,Wall to last task s,Tasks/hour,Total CPU s,Group peak MiB,Group peak process memory MiB,'
@@ -246,10 +260,11 @@ def headline(data, size, k):
     machine, tools = data['machine'], data['tools']
     caption = (
         f'{k} tasks at once on one repository of {lines["kova"]:,} lines of Kova ({lines["go"]:,} of Go, '
-        f'{lines["rust"]:,} of Rust){tests}, standard library only. A task adds a git worktree, builds, then makes '
-        f'20 edits, each followed by {"a build and the tests" if test else "a build"}, and ends with a release '
-        f'build. Go and Rust run with their defaults; rows marked tuned change one setting a Go or Rust user might. '
-        f'{COLUMNS} Median of {rounds} round{"s" if rounds > 1 else ""}. {RATIOS} '
+        f'{lines["rust"]:,} of Rust){tests}, standard library only. A task adds a git worktree, '
+        f'{"runs the tests" if test else "builds"}, then makes 20 edits, each followed by '
+        f'{"the tests alone, with no build" if test else "a build"}, and ends with a release build. Go and Rust run '
+        'with their defaults; rows marked tuned change one setting a Go or Rust user might. '
+        f'{columns(test)} Median of {rounds} round{"s" if rounds > 1 else ""}. {RATIOS} '
         f'{machine["cpu"]}, {len(machine["cpus"])} logical CPUs; {tools["go"]}; '
         f'{tools["rustc"].splitlines()[0]}; Kova repository at {tools["repo_head"][:12]}. Full tables and fairness notes: '
         f'[build comparison](bench/build_compare/REPORT.md).')
@@ -258,7 +273,8 @@ def headline(data, size, k):
 
 
 def edits(data, sizes, k=1):
-    """First build and edit medians by kind, wall and CPU, at width k."""
+    """The loop's step (a build, or the test command) medians by kind, first and after each kind of edit, wall and
+    CPU, at width k."""
     cells = group(data['cells'])
     rows = []
     for size in sizes:
@@ -268,15 +284,15 @@ def edits(data, sizes, k=1):
                 continue
             row = [NAMES[lane], size]
             for edited, kind in ((False, None), (True, 'leaf'), (True, 'core'), (True, 'signature')):
-                found = [o for c in rounds for o in ops(c, 'dev', 'build', edited, kind)]
+                found = [o for c in rounds for o in ops(c, 'dev', data['loop'], edited, kind)]
                 row.append(f'{median(o["wall_ns"] for o in found) / S:.3f} / '
                            f'{median((o["user_us"] + o["sys_us"]) for o in found) / 1e6:.3f}' if found else '—')
             rows.append(row)
-    return table('Lane,Size,First build,Leaf body edit,Core body edit,Core signature edit', rows)
+    return table(f'Lane,Size,First {STEP[data["loop"]]},Leaf body edit,Core body edit,Core signature edit', rows)
 
 
 def floor(data):
-    """Kova: a hello task's CPU (the fixed floor of the same builds) against each size's task CPU, per K."""
+    """Kova: a hello task's CPU (the fixed floor of the same commands) against each size's task CPU, per K."""
     cells = group(data['cells'])
     rows = []
     for k in data['widths']:
@@ -313,7 +329,7 @@ def ran(data, widths=None):
                 row.append(f'{median(counts):.0f} [{min(counts)}, {max(counts)}] of {found[0]["tests"]}'
                            if found else '—')
             rows.append(row)
-    return table('Lane,K,After the first build,After a leaf edit,After a core edit,After a signature edit', rows)
+    return table('Lane,K,First run in the worktree,After a leaf edit,After a core edit,After a signature edit', rows)
 
 
 def split(data):
@@ -370,7 +386,7 @@ def real(data):
         f'## The real program: ape\n\n{about_real(data)}\n\n'
         f'### ape: development loop\n\n{dev}\n\n### ape: release build at the end\n\n{release}\n\n'
         f'### ape: disk at the end of the tasks (allocated MiB)\n\n{disk(data, NAME)}\n\n'
-        f'### ape: builds by edit kind at K=1 (median wall s / CPU s)\n\n{edits(data, [NAME])}\n\n'
+        f'### ape: {STEPS[data["loop"]]} by edit kind at K=1 (median wall s / CPU s)\n\n{edits(data, [NAME])}\n\n'
         f'### ape: tests run per test command (median [min, max] of all)\n\n{REPLAYS}\n\n{ran(data)}\n\n'
         f'### ape: the test command, its tests built apart (median wall s / CPU s)\n\n'
         f'Measured after the tasks, off the clock, in one worktree per cell: three more edits, each followed by the '
@@ -455,10 +471,11 @@ EDITS = (5, 10, 20)
 
 def phases(data, size, k):
     """Median wall s / CPU s of each step of a task at width k, per lane, and of tasks of 5, 10 and 20 edits summed
-    from each task's own steps. A build counts with the run of its binary that checks it."""
+    from each task's own steps. The step after each edit is the loop's (data['loop']): a build, which counts with the
+    run of its binary that checks it, or the test command."""
     cells = group(data['cells'])
     lanes = [lane for lane in ordered(data) if (lane, size, k) in cells]
-    test = data['loop'] == 'test'
+    step = data['loop']
     rows = {}
     for lane in lanes:
         steps, tasks, release = {}, [], []
@@ -481,20 +498,16 @@ def phases(data, size, k):
         def cell(costs):
             return pair([w for w, _ in costs], [c for _, c in costs])
 
-        out = [cell(steps.get((None, 'worktree'), [])), cell(steps.get(('first', 'build'), []))]
-        out += [cell(steps.get(('first', 'test'), []))] if test else []
-        for kind in KINDS[1:]:
-            out += [cell(steps.get((kind, 'build'), []))] + ([cell(steps.get((kind, 'test'), []))] if test else [])
+        out = [cell(steps.get((None, 'worktree'), []))] + [cell(steps.get((kind, step), [])) for kind in KINDS]
         out.append(cell(release))
         for n in EDITS:
             out.append(cell([[sum(v[i] for (edit, _, _), v in t.items() if edit is None or edit <= n)
                               for i in (0, 1)] for t in tasks]))
         rows[lane] = out
-    labels = ['Add the worktree (`git worktree add`)', 'First build in the new worktree',
-              *(['First test run'] if test else [])]
-    for kind, what in ('leaf', 'Leaf-body edit'), ('core', 'Core-body edit'), ('signature', 'Core-signature edit'):
-        labels += [f'{what}: build'] + ([f'{what}: tests'] if test else [])
-    labels += ['Release build at the end', *(f'Task of {n} edits' for n in EDITS)]
+    labels = ['Add the worktree (`git worktree add`)', f'First {STEP[step]} in the new worktree',
+              *(f'{what}: {"tests" if step == "test" else "build"}'
+                for what in ('Leaf-body edit', 'Core-body edit', 'Core-signature edit')),
+              'Release build at the end', *(f'Task of {n} edits' for n in EDITS)]
     return table('Step,' + ','.join(NAMES[lane] + TUNED.get(lane, '') for lane in lanes),
                  [[label, *(rows[lane][i] for lane in lanes)] for i, label in enumerate(labels)])
 
@@ -525,13 +538,13 @@ def toolchains(tools):
 
 def page_columns(test):
     """What each column of the page's lane tables counts, said under the first of them."""
-    step = 'the build and tests' if test else 'the build'
+    step = 'the tests' if test else 'the build'
     return '\n'.join([
         f'- **Wall to last task**: seconds from the moment the K tasks start together until the last of them has run '
         f'{step} after its 20th edit. **Tasks/hour**: K × 3,600 / that wall.',
         '- **Total CPU**: user and system seconds of every command of the K tasks together, with their child '
-        'processes: each `git worktree add`, build, run of the new binary to check its output'
-        + (' and test command.' if test else '.'),
+        'processes: each `git worktree add` and '
+        + ('test command.' if test else 'build, and each run of the new binary to check its output.'),
         '- **Group peak**: the most memory charged to the K tasks at once: their processes\' memory, the kernel\'s on '
         'their behalf and the page cache of the files they read and write, which the kernel could drop under '
         'pressure. **Group peak process memory**: the part the processes hold themselves (heaps and stacks, '
@@ -539,10 +552,9 @@ def page_columns(test):
         'or test it runs to a helper in an in-memory file), without the page cache of files on disk; read every '
         f'{SAMPLE_PERIOD * 1000:g} ms, so it is a lower bound: a spike between two reads is missed.',
         '- **Disk per worktree**: allocated bytes of one worktree when its task ends, after the release build: its '
-        'sources and every build\'s output (both profiles for Rust, both tiers for Kova; Go\'s release build replaces '
-        'its binary). **Machine-level disk**: what the K tasks added to the cache each tool keeps outside the '
-        'worktrees (Kova\'s cache directory, Go\'s `GOCACHE`, where Go keeps its compiled packages; default Cargo '
-        'keeps none).',
+        f'sources and {written(test)}. **Machine-level disk**: what the K tasks added to the cache each tool keeps '
+        'outside the worktrees (Kova\'s cache directory, Go\'s `GOCACHE`, where Go keeps its compiled packages; '
+        'default Cargo keeps none).',
         '- Wall, tasks per hour, CPU and memory cover the development loop; the release build at each task\'s end is '
         'timed apart, in the step table below.',
         '- Ratios are lane / Kova: above 1× costs more than Kova, except tasks per hour, where below 1× finishes '
@@ -553,18 +565,27 @@ def caveats(test):
     """What the comparison leaves out or chooses that a Go or Rust user would object to, each with whom it favours."""
     return '\n'.join([
         '- **One crate, no dependencies.** The Rust program is one crate: every edit recompiles it (incrementally) '
-        'for `cargo build`' + (' and again as its test harness for `cargo test`' if test else '') + '. A 50k-line '
+        + ('as its test harness for `cargo test`' if test else 'for `cargo build`') + '. A 50k-line '
         'Rust project is often a workspace of crates, which rebuilds and relinks less per edit, so this layout can '
         'favour Kova. The Go program has one package per module, each compiled, cached and tested on its own. No '
         'version has dependencies, only its standard library: a real Rust project compiles its crates again in every '
-        'worktree that has its own `target/`, so the Rust lane\'s first build and disk here are a lower bound, which '
-        'favours Rust.',
-        '- **Each tool as installed.** `cargo build --offline` uses Cargo\'s dev profile (unoptimised, with debug info, '
-        'incremental) and the release build `cargo build --offline --release`; Go has one optimised build mode, used '
-        'for both; Kova runs `kova build` and `kova build --release`. Nothing else is changed outside the rows marked '
+        f'worktree that has its own `target/`, so the Rust lane\'s first {"test run" if test else "build"} and disk '
+        'here are a lower bound, which favours Rust.',
+        '- **Each tool as installed.** '
+        + ('After each edit every lane runs its test command alone, with no build before it, as an agent checking its '
+           'work does: `go test ./...`, `cargo test --offline` (Cargo\'s dev profile: unoptimised, with debug info, '
+           'incremental) and `kova test .`, each compiling what its tests reach. No lane builds an executable before '
+           'the release build at the task\'s end: `go build` (Go has one optimised build mode), `cargo build --offline '
+           '--release` and `kova build --release`. ' if test else
+           '`cargo build --offline` uses Cargo\'s dev profile (unoptimised, with debug info, incremental) and the '
+           'release build `cargo build --offline --release`; Go has one optimised build mode, used for both; Kova runs '
+           '`kova build` and `kova build --release`. ')
+        + 'Nothing else is changed outside the rows marked '
         'tuned: no other linker, no build-cache wrapper. sccache can\'t cache a crate that links an executable, or an '
-        'incremental build, so it would save nothing here. `go build` stamps version-control information, running '
-        'git' + ('; `go test` runs part of `go vet` before the tests' if test else '') + '; these count.',
+        'incremental build, so it would save nothing here. '
+        + ('`go test` runs part of `go vet` before the tests, and the release `go build` stamps version-control '
+           'information, running git; these count.' if test else
+           '`go build` stamps version-control information, running git; this counts.'),
         *(['- **Each tool replays passing tests its own way, by default.** `go test` replays a package whose test '
            'binary and inputs are unchanged, keyed by its directory, so a new worktree runs every test again. `kova '
            'test` replays a test that takes no `Io` while the code it reaches compiles to the same bytes, across the '
@@ -610,15 +631,19 @@ def page(data):
         f'**Date:** {data.get("date", "—")} · **Benchmark checkout:** `{tools["repo_head"][:12]}` · **Compiler:** '
         f'{compiler} · **Host:** {machine["cpu"]}, {len(machine["cpus"])} logical CPUs{minutes}.',
         f'K agents work on one git repository at once, each on its own task in its own worktree. A task adds a git '
-        f'worktree of the repository, whose main checkout is already built; builds the program'
-        f'{" and runs its tests" if test else ""}; makes 20 edits, each followed by a build'
-        f'{" and the tests" if test else ""}; and ends with one release build. The program is generated, the same '
+        f'worktree of the repository, whose main checkout is already built; '
+        + ('runs the program\'s tests; makes 20 edits, each followed by the tests alone, with no build; and ends with '
+           'one release build, its only build of an executable.' if test else
+           'builds the program; makes 20 edits, each followed by a build; and ends with one release build.')
+        + f' The program is generated, the same '
         f'in each language: {lines["kova"]:,} lines of Kova ({lines["go"]:,} of Go, {lines["rust"]:,} of Rust)'
         + (f' and {data["tests"][size]:,} tests' if test else '') + ', standard library only. Each task\'s 20 edits '
         'are 12 to bodies of leaf modules, 4 to bodies of the core module every module imports and 4 that change a '
         'core function\'s signature with its callers, shuffled per task; every lane gets the same tasks. Go and Rust '
-        'run their default commands (`go build`, `go test ./...`, `cargo build`, `cargo test`); a row marked tuned '
-        'changes one setting a Go or Rust user might.']
+        'run their default commands ('
+        + ('`go test ./...`, `cargo test`, then `go build`, `cargo build --release`' if test else
+           '`go build`, `cargo build`, `cargo build --release`')
+        + '); a row marked tuned changes one setting a Go or Rust user might.']
     if data['smoke']:
         parts.append('**Untimed check (`--smoke`):** the tasks ran beside other work, without the timed run\'s '
                      'checks; these numbers are not results.')
@@ -642,19 +667,21 @@ def page(data):
               'The default lanes at each width; ratios against Kova at the same width.',
               widths(data, size, marked),
               f'## What one task costs, step by step, at K={k}',
-              f'Median wall seconds / CPU seconds of each step, over the {k} tasks, with {k} tasks running at once. A '
-              'build includes running the new binary once to check its output. The release build is timed apart, '
-              f'after the {k} development loops. A task of 5, 10 or 20 edits sums each task\'s own recorded steps, '
-              'from adding its worktree through its first build' + (' and test run' if test else '') + ' to its 5th, '
+              f'Median wall seconds / CPU seconds of each step, over the {k} tasks, with {k} tasks running at once. '
+              + ('After each edit a task runs the test command only. The release build includes running the new '
+                 'binary once to check the last edit\'s output; it is timed apart, ' if test else
+                 'A build includes running the new binary once to check its output. The release build is timed apart, ')
+              + f'after the {k} development loops. A task of 5, 10 or 20 edits sums each task\'s own recorded steps, '
+              f'from adding its worktree through its first {STEP[data["loop"]]} to its 5th, '
               '10th or 20th edit, then takes the median over the tasks; the kinds of edit are shuffled '
               'per task, so its first edits mix them differently. It leaves out the release build: add that row for '
-              'one. Go builds one way, so its release build finds the development binary up to date.',
+              'one. ' + ('The release build is each task\'s first build of an executable.' if test else
+                         'Go builds one way, so its release build finds the development binary up to date.'),
               phases(data, size, k),
               f'## Disk at K={k}',
-              f'Allocated MiB when the tasks end. Per worktree: its sources and every build\'s output (both profiles '
-              f'for Rust, both tiers for Kova; Go\'s release build replaces its binary). Outside the worktrees: what '
-              f'the {k} tasks added to the cache each tool keeps across projects (Go keeps its compiled packages '
-              f'there; default Cargo keeps none). The total is {k} worktrees and that.',
+              f'Allocated MiB when the tasks end. Per worktree: its sources and {written(test)}. Outside the '
+              f'worktrees: what the {k} tasks added to the cache each tool keeps across projects (Go keeps its '
+              f'compiled packages there; default Cargo keeps none). The total is {k} worktrees and that.',
               disk_totals(data, size, k),
               f'## A real program: ape, at K={k}']
     if (NAME in data['sizes']) and ('kova', NAME, k) in cells:
@@ -766,7 +793,8 @@ def main():
         print(f'### {size}: development loop\n\n{dev}\n\n### {size}: release build at the end\n\n{release}\n\n'
               f'### {size}: disk at the end of the tasks (allocated MiB)\n\n{disk(data, size)}\n')
     if generated:
-        print(f'### Builds by edit kind at K=1 (median wall s / CPU s)\n\n{edits(data, generated)}\n')
+        print(f'### {STEPS[data["loop"]].capitalize()} by edit kind at K=1 (median wall s / CPU s)\n\n'
+              f'{edits(data, generated)}\n')
         print(f'### Kova floor per task\n\n{floor(data)}\n')
     if NAME in data['sizes']:
         print(real(data))

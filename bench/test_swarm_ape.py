@@ -112,8 +112,7 @@ def receipt():
     cells = []
     for lane in 'kova', 'go':
         ran, total = run[lane]
-        ops = [op('build', 'first'), op('test', 'first', tests_run=total, tests=total),
-               op('build', 'leaf'), op('test', 'leaf', tests_run=ran, tests=total)]
+        ops = [op('test', 'first', tests_run=total, tests=total), op('test', 'leaf', tests_run=ran, tests=total)]
         phase = dict(tasks=[dict(end_ns=2 * 10**9, ops=ops)], wall_ns=2 * 10**9, peak_bytes=2**20,
                      process_peak_bytes=2**20)
         split = dict(kind='leaf', build=op('build', 'leaf'), test=op('test', 'leaf', 3, tests_run=ran, tests=total))

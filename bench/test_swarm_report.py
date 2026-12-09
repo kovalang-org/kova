@@ -2,10 +2,13 @@
 included, its retried worktree adds and its failed steps; the sampler keeps the peak of the parts' sum and of each
 part; a worktree add is retried a bounded number of times; a failed step names itself and stops a task."""
 
+import os
 from pathlib import Path
+import shutil
 import sys
 import tempfile
 from threading import Event
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
@@ -107,6 +110,54 @@ class SwarmReportTest(unittest.TestCase):
         for table in dev, release, headline(data, '1k', 1):
             self.assertIn('| Rust (a command failed in 1 of 1 rounds) |', table)
         self.assertEqual(failures(receipt(dict(kova=40, rust=50))), '')
+
+    def test_each_edit_is_followed_by_the_loops_step_alone_and_the_release_checks_the_last_edit(self):
+        """The test loop runs the test command alone after each edit (no build, no binary to check); the build
+        loop a build whose fresh binary is checked. Both end with a release build checked against the last edit's
+        checksum."""
+        states = swarm.States(1)
+        _, first, edits = states.get('hello', 1, 0)
+        for loop in 'test', 'build':
+            with tempfile.TemporaryDirectory() as tmp:
+                root, phases = Path(tmp) / 'cell', []
+                root.mkdir()
+
+                def scope(path, tasks, env, smoke, cpus):
+                    phases.append(tasks)
+                    if len(phases) > 1:
+                        return dict(failed='stopped here', failures=[])
+                    for ops in tasks:  # what the tasks leave in their worktrees, without running a command
+                        shutil.copytree(root / 'repo', ops[0]['argv'][-1], ignore=shutil.ignore_patterns('.git'))
+                        for op in ops:
+                            if 'copy' in op:
+                                swarm.operation(op, {}, None)
+                    return dict(tasks=[], wall_ns=1, peak_bytes=1)
+
+                args = SimpleNamespace(kova='kova', out=Path(tmp), smoke=True)
+                with mock.patch.object(swarm, 'scope', scope), \
+                        mock.patch.object(swarm, 'account', lambda *a, **k: (b'', {})):
+                    swarm.cell(root, 'rust', 'hello', 1, 1, loop, os.environ.copy(), args, 1, states)
+            [[dev], [[release]]] = phases
+            steps = [op for op in dev if 'copy' not in op]
+            self.assertEqual([op['op'] for op in steps], ['worktree', *[loop] * (1 + len(edits))])
+            self.assertEqual([op['kind'] for op in steps[1:]], ['first', *(kind for kind, _, _ in edits)])
+            if loop == 'test':
+                self.assertFalse(any('exe' in op for op in steps))
+            else:
+                self.assertEqual([op['stdout'] for op in steps[1:]], [first, *(c for _, _, c in edits)])
+                self.assertTrue(all(op['fresh'] for op in steps[1:]))
+            self.assertEqual((release['op'], release['exe'], release['stdout']),
+                             ('release', 'target/release/buildcompare', edits[-1][2]))
+
+    def test_a_binary_that_prints_another_checksum_fails_its_step(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            (tmp / 'exe').write_text('#!/bin/sh\necho 41\n')
+            (tmp / 'exe').chmod(0o755)
+            op = dict(op='release', argv=['true'], cwd=tmp, exe='exe', args=[], stdout='41\n')
+            self.assertEqual([r['op'] for r in task([op], {}, tmp / 'log')], ['release', 'check'])
+            with self.assertRaisesRegex(ValueError, r"expected '42\\n', got b'41\\n'"):
+                task([dict(op, stdout='42\n')], {}, tmp / 'log')
 
     def test_sampler_keeps_the_highest_sum_of_one_read_and_each_part(self):
         peaks, stop = dict.fromkeys(('total', *PROCESS), 0), Event()
