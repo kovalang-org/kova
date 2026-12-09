@@ -698,7 +698,7 @@ fn stdArchive(b: *std.Build, target: std.Build.ResolvedTarget, groups: []const S
 /// - for `aarch64-linux-gnu`, the hosted shared objects (an arm64 `kova` installs its own): the
 ///   runtimes and a `std` module each. The static bundle for `aarch64-linux-musl` is installed
 ///   beside x86-64's (`buildStaticRuntime`);
-/// - for `aarch64-macos` (deployment target 14.4), the thread backend's runtimes, dev and
+/// - for `aarch64-macos` (`macosTarget`), the thread backend's runtimes, dev and
 ///   release, each as an archive and a dynamic library, with the bundled heap of its own
 ///   (`addDarwinHeap`), and `std`'s C as one archive and a dynamic library per module. Each
 ///   exports `kova_` names alone, by visibility at compile time.
@@ -811,12 +811,12 @@ fn addDarwinHeap(b: *std.Build, m: *std.Build.Module) void {
     });
 }
 
-/// arm64 macOS from 14.4, the first with `os_sync_wait_on_address`.
+/// arm64 macOS from the oldest Kova supports (`target.macos_min`).
 fn macosTarget(b: *std.Build) std.Build.ResolvedTarget {
     return b.resolveTargetQuery(.{
         .cpu_arch = .aarch64,
         .os_tag = .macos,
-        .os_version_min = .{ .semver = .{ .major = 14, .minor = 4, .patch = 0 } },
+        .os_version_min = .{ .semver = @import("src/target.zig").macos_min_version },
     });
 }
 

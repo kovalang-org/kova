@@ -142,8 +142,8 @@ pub fn writes(host: std.Target, os: Os) bool {
     return (mac or Static.supported(host)) and (os == .linux or os == .macos);
 }
 
-/// The archives a program for macOS links, under the install's `bin`, built for macOS 14.4
-/// beside `libSystem` (no heap, C library or start file of the bundle's): the thread
+/// The archives a program for macOS links, under the install's `bin`, built for the oldest macOS
+/// Kova supports (`target.macos_min`) beside `libSystem` (no heap, C library or start file of the bundle's): the thread
 /// backend's runtime of each mode and `std`'s C, which Kova's linker links into a pure
 /// program, on any host; and on a Mac, each runtime also built with the checking heap on from
 /// its first allocation, which Apple's linker links into a program with C, and built for a C

@@ -1,6 +1,6 @@
 // The macOS headers and names that `os/darwin/sys.h` uses, with the POSIX ones
-// (`os/posix/system.h`) before the checking heap renames `malloc`. Deployment target 14.4, the
-// first with `os_sync_wait_on_address`.
+// (`os/posix/system.h`) before the checking heap renames `malloc`. Deployment target:
+// the oldest macOS Kova supports (`os_sync_wait_on_address` needs 14.4).
 #ifndef KOVA_DARWIN_SYSTEM_H
 #define KOVA_DARWIN_SYSTEM_H
 
@@ -17,7 +17,7 @@
 #include <sys/socket.h>
 #include <sys/sysctl.h>
 
-// Waits on an address (macOS 14.4). A C library's headers that lack them still link them.
+// Waits on an address. Headers that lack them, as Zig's bundled macOS headers, still link them.
 #if __has_include(<os/os_sync_wait_on_address.h>)
 #include <os/os_sync_wait_on_address.h>
 #else

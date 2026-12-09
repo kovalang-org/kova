@@ -37,11 +37,13 @@ ROOT = Path(__file__).resolve().parents[2]
 
 # The Zig target each archive's `kova` is built for. Linux: GNU's C library, dynamically linked, from 2.34
 # on, the oldest the in-memory runtime libraries `kova` loads support (`build.zig`, `gnuTarget`): `kova`
-# loads them into its own process, which a static `kova` can't. macOS: from 14.4, as the runtime.
+# loads them into its own process, which a static `kova` can't. macOS: from the oldest Kova supports, as the
+# runtime (`src/target.zig`, `macos_min`).
+MACOS_MIN = re.search(r'^pub const macos_min = "(.+)";$', (ROOT / 'src/target.zig').read_text(), re.M)[1]
 PLATFORMS = {
     'linux-x86_64': 'x86_64-linux-gnu.2.34',
     'linux-arm64': 'aarch64-linux-gnu.2.34',
-    'macos-arm64': 'aarch64-macos.14.4',
+    'macos-arm64': f'aarch64-macos.{MACOS_MIN}',
 }
 
 # The released compiler is built as the one the benchmarks measure, without Zig's safety checks, so

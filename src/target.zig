@@ -31,6 +31,13 @@ pub const Arch = enum {
 };
 pub const Os = enum { linux, macos, windows };
 
+/// The oldest macOS Kova supports, `major.minor`: what the runtime, `std`'s C and a release
+/// `kova` are built for (`build.zig`), what Kova's Mach-O files and the system link name, and
+/// `c.h`'s triple (the runtime's `os_sync_wait_on_address` alone needs 14.4). The tools that
+/// build for macOS read it from this line.
+pub const macos_min = "15.0";
+pub const macos_min_version = std.SemanticVersion.parse(macos_min ++ ".0") catch unreachable;
+
 /// What a build is for: an architecture and an OS, named `os-arch` (`linux-x86_64`). The C
 /// library and how an image is linked or loaded are separate choices (`Libc`), not targets.
 pub const Target = struct {

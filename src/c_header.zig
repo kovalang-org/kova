@@ -382,7 +382,7 @@ pub const InputTrace = aro.Compilation.InputTrace;
 /// then skipped by `kova check`, `driver/c_build.zig`'s `headerless`).
 pub const Read = struct {
     /// Zig's and Aro's triple: `x86_64-linux-gnu`, `aarch64-linux-musl`,
-    /// `aarch64-macos.14.4-none`. Aro takes the C data model and the predefined macros from it.
+    /// `aarch64-macos.15.0-none`. Aro takes the C data model and the predefined macros from it.
     triple: []const u8,
     /// Whether the target is the host: then Aro reads for the host's own CPU, as the host's
     /// C compiler does, and `CPATH` and `C_INCLUDE_PATH`, that compiler's, are searched.
@@ -419,15 +419,15 @@ fn cName(target: Target, label: []const u8) []const u8 {
 }
 
 /// Zig's (and Aro's) triple of `target`: on Linux GNU's C library for the host, musl's, which
-/// its static executables link, for another; MinGW's on Windows, and macOS from 14.4, whose
-/// availability macros `c.h` then sees.
+/// its static executables link, for another; MinGW's on Windows, and macOS from the oldest Kova
+/// supports (`target.macos_min`), whose availability macros `c.h` then sees.
 fn triple(target: Target, native: bool) []const u8 {
     return switch (target.os) {
         inline else => |os| switch (target.arch) {
             inline else => |arch| switch (native) {
                 inline else => |own| comptime arch.triple() ++ "-" ++ switch (os) {
                     .linux => if (own) "linux-gnu" else "linux-musl",
-                    .macos => "macos.14.4-none",
+                    .macos => "macos." ++ @import("target.zig").macos_min ++ "-none",
                     .windows => "windows-gnu",
                 },
             },

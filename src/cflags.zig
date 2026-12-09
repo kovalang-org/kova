@@ -107,9 +107,9 @@ pub const no_errno = "-fno-math-errno";
 /// Internal runtime vector types are not part of the public C ABI.
 pub const no_psabi = "-Wno-psabi";
 
-/// A program for macOS: arm64, and the deployment target, which a Mac's Clang otherwise takes
-/// from the running macOS.
-pub const macos = [_][]const u8{ "-arch", "arm64", "-mmacosx-version-min=14.4" };
+/// A program for macOS: arm64, and the deployment target (`target.macos_min`), which a Mac's
+/// Clang otherwise takes from the running macOS.
+pub const macos = [_][]const u8{ "-arch", "arm64", "-mmacosx-version-min=" ++ @import("target.zig").macos_min };
 
 /// A program for another Linux than the host's, through Clang: the target `<arch>-linux-musl`,
 /// and the headers of the bundle at `sysroot`, its C library's then `includes`, never the

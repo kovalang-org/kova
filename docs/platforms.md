@@ -22,7 +22,7 @@ A target is named `os-arch`. Kova makes code for three:
 |---|---|
 | `linux-x86_64` | Linux on x86-64 |
 | `linux-arm64` | Linux on arm64 (AArch64) |
-| `macos-arm64` | macOS 14.4 or later on Apple silicon |
+| `macos-arm64` | macOS 15 or later on Apple silicon |
 
 Without `--target`, a command builds for the machine it runs on. `kova` builds for all three, on Linux and on a Mac. `kova build --help` lists the targets this machine builds for and what each needs here. A name that isn't one, such as `linux-amd64` or `darwin-arm64`, is an error that lists the valid names. `kova check` also takes `macos-x86_64`, `windows-x86_64` and `windows-arm64`, which have no code generation yet.
 

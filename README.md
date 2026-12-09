@@ -110,7 +110,7 @@ initialized package hello
 Hello, Kova!
 ```
 
-Programs in Kova alone need nothing else installed: no Zig, no C compiler. Linux needs glibc 2.34 or later (Ubuntu 22.04, Debian 12, RHEL 9 and later), macOS version 14.4 or later. The macOS build isn't notarized yet: download it with `curl` as above, not with a browser, whose downloads macOS refuses to run until they are.
+Programs in Kova alone need nothing else installed: no Zig, no C compiler. Linux needs glibc 2.34 or later (Ubuntu 22.04, Debian 12, RHEL 9 and later), macOS 15 or later. The macOS build isn't notarized yet: download it with `curl` as above, not with a browser, whose downloads macOS refuses to run until they are.
 
 Then point your agent at `kova doc`. It prints the language overview, the list of guides and how to look up any standard library function. That's all an agent needs to start.
 

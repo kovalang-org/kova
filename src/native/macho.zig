@@ -1,4 +1,4 @@
-//! Mach-O executable writer for arm64 macOS, from 14.4: what Kova's linker writes for a
+//! Mach-O executable writer for arm64 macOS: what Kova's linker writes for a
 //! pure program, as `elf.zig` writes a static Linux one, from the same layout
 //! (`static_layout.zig`). `libSystem` is a shared library on macOS, never linked statically:
 //! each name no input defines but a C name outside `kova_` is imported from it by `dyld`.
@@ -41,8 +41,12 @@ const branch_span = 128 << 20;
 /// `adrp x16, slot@PAGE; ldr x16, [x16, slot@PAGEOFF]; br x16`.
 const stub = [3]u32{ 0x90000010, 0xf9400210, 0xd61f0200 };
 const stub_size = 4 * stub.len;
-/// macOS 14.4, `xxxx.yy.zz` in nibbles.
-const min_os: u32 = 14 << 16 | 4 << 8;
+/// The oldest macOS Kova supports (`target.macos_min`), `xxxx.yy.zz` in nibbles: the OS and SDK
+/// version of every Mach-O file Kova writes.
+pub const min_os: u32 = blk: {
+    const v = @import("../target.zig").macos_min_version;
+    break :blk v.major << 16 | v.minor << 8 | v.patch;
+};
 const dyld_path = "/usr/lib/dyld";
 const libsystem_path = "/usr/lib/libSystem.B.dylib";
 

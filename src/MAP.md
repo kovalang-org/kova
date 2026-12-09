@@ -292,7 +292,7 @@ See [README](README.md) for the pipeline and entry points.
 - [`image.zig`](native/image.zig) — Linker input: a set of relocatable fragments and an entry symbol.
 - [`load.zig`](native/load.zig) — In-memory layout and binding.
 - [`machine.zig`](native/machine.zig) — What a native image is built for: a `Target` and the C library it links.
-- [`macho.zig`](native/macho.zig) — Mach-O executable writer for arm64 macOS, from 14.4: what Kova's linker writes for a pure program, as `elf.zig` writes a static Linux one, from the same layout (`static_layout.zig`).
+- [`macho.zig`](native/macho.zig) — Mach-O executable writer for arm64 macOS: what Kova's linker writes for a pure program, as `elf.zig` writes a static Linux one, from the same layout (`static_layout.zig`).
 - [`macho_object.zig`](native/macho_object.zig) — Reader for the arm64 Mach-O relocatable files (`MH_OBJECT`) in a macOS install's archives, as Zig's Clang writes them: file-format numbers stop here, and the binder sees Objects.
 - [`macho_relocatable.zig`](native/macho_relocatable.zig) — Mach-O relocatable object (`MH_OBJECT`) writer for selected arm64 code, not a linker: Apple's `ld` links it with the runtime's and `std`'s archives and `libSystem`.
 - [`merge_strings.zig`](native/merge_strings.zig) — Liveness and offset translation for a read-only sequence of terminated strings.

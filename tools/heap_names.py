@@ -12,6 +12,7 @@ Mach-O object's symbol table. Run it after changing `vendor/mimalloc`; `test.py 
 """
 
 from pathlib import Path
+import re
 import shutil
 import struct
 import subprocess
@@ -21,7 +22,8 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 HEAP = ROOT / 'vendor/mimalloc'
 HEADER = HEAP / 'kova_names.h'
-TARGET = 'aarch64-macos.14.4'
+# The runtime's target: the oldest macOS Kova supports, as `src/target.zig` names it.
+TARGET = 'aarch64-macos.' + re.search(r'^pub const macos_min = "(.+)";$', (ROOT / 'src/target.zig').read_text(), re.M)[1]
 
 
 def defined_globals(obj: bytes):

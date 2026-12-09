@@ -17,6 +17,7 @@ const std = @import("std");
 const macho = std.macho;
 const image = @import("image.zig");
 const Kind = @import("arm64/relocate.zig").Kind;
+const min_os = @import("macho.zig").min_os;
 const Allocator = std.mem.Allocator;
 pub const Error = image.Error || std.Io.Writer.Error || error{InvalidImage};
 
@@ -25,8 +26,6 @@ pub const Names = struct {
     external: *const fn (*const anyopaque, Allocator, image.Name) image.Error!?[:0]const u8,
     /// What a C name starts with as a symbol: the target's `symbolPrefix`.
     prefix: []const u8 = "_",
-    /// The OS version the object is built for, `xxxx.yy.zz` in nibbles: macOS 14.4.
-    min_os: u32 = 14 << 16 | 4 << 8,
 };
 
 /// A Mach-O section of the object; fragments' sections of the same permissions share one.
@@ -379,8 +378,8 @@ pub fn write(a: Allocator, fragments: []const image.Fragment, names: Names, w: *
     try w.writeStruct(macho.build_version_command{
         .cmdsize = @sizeOf(macho.build_version_command),
         .platform = .MACOS,
-        .minos = names.min_os,
-        .sdk = names.min_os,
+        .minos = min_os,
+        .sdk = min_os,
         .ntools = 0,
     }, .little);
     try w.writeStruct(macho.symtab_command{ .symoff = @intCast(symoff), .nsyms = nsyms, .stroff = @intCast(stroff), .strsize = @intCast(strings.items.len) }, .little);
@@ -555,7 +554,7 @@ test "an object Apple's ld links: calls, pages, GOT loads, pointers and differen
     try write(a, &.{ main, callee }, .{ .context = undefined, .external = testExternal }, &object.writer);
     try std.testing.expectEqualStrings(
         \\flags 2000
-        \\macos e0400
+        \\macos f0000
         \\__TEXT,__text addr 0 size 24 align 4 flags 80000400
         \\  00000094000000900000009101000090210040f900000094c0035fd600000000c0035fd6
         \\  0 ARM64_RELOC_BRANCH26 pcrel 1 length 2 _ext
