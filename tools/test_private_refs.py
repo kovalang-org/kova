@@ -143,6 +143,23 @@ class PrivateReferences(unittest.TestCase):
         self.assertEqual(out.getvalue(), f'{path}:2: task ID: {citation!r}\n'
                          'private references: 1 hit(s) (bench=1)\n')
 
+    def test_a_receipt_names_the_ported_program_but_not_a_private_directory(self):
+        name, path = 'ap' 'e', 'bench/results/swarm.json.gz'
+        receipt = self.root / path
+        receipt.parent.mkdir(parents=True)
+        receipt.write_bytes(gzip.compress(
+            f'{{\n "sizes": [\n  "{name}"\n ],\n "size": "{name}",\n "{name}": {{}},\n'
+            f' "dir": "{name}/tasks", "other": "{name}" "dryru' f'n"\n}}\n'.encode()))
+        subprocess.run(['git', 'add', '--', path], check=True, cwd=self.root)
+        # The same quoted name outside a receipt is a directory.
+        for other in ('bench/results/SWARM.md', 'bench/results/swarm.json', 'tools/swarm.py'):
+            self.write(other, f'cwd = "{name}"\n')
+        self.assertEqual(sorted(refs.scan(self.root)), [
+            ('bench/results/SWARM.md', 1, 'quoted private directory', f'"{name}"'),
+            ('bench/results/swarm.json', 1, 'quoted private directory', f'"{name}"'),
+            (path, 7, 'private directory', name + '/'), (path, 7, 'quoted private directory', '"dryru' 'n"'),
+            ('tools/swarm.py', 1, 'quoted private directory', f'"{name}"')])
+
     def test_batch_numbers_in_prose_are_not_type_names(self):
         identifier = 'B' + '33'
         path = 'src/example.zig'

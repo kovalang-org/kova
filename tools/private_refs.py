@@ -22,6 +22,11 @@ VENDORED_TREES = ('vendor/', 'lib/std/math/musl/', 'lib/std/password_kdf/monocyp
 PORTED_TREE = re.compile(r'bench/ap[e]/[^/]+/')
 PORTED_TEXT = re.compile(r'bench/ap[e]/(?:go/(?!README\.md$)|[^/]+/(?:src/)?framework/)')
 PORTED_VOCABULARY = frozenset({'task ID', 'decision ID', 'private directory', 'quoted private directory'})
+# A benchmark receipt (JSON, read decompressed) names that board's program by its directory's name, quoted as a
+# value or a key (the swarm's `size`): a program, not a directory. Only that quoted name is dropped before the scan;
+# a path to it, and the other names, are still checked.
+RECEIPT = re.compile(r'bench/results/[^/]+\.json\.gz')
+PORTED_NAME = re.compile(r'"ap[e]"')
 # Under vendor/, what Kova writes is public too: each package's notes and carried patches in whole, and in
 # the third-party files the edits marked with Kova's name.
 VENDOR_NOTES = re.compile(r'vendor/[^/]+/(?:README[^/]*\.md|patches/.*)')
@@ -90,7 +95,7 @@ def contents(root, name):
     try:
         if path.is_symlink():
             return os.readlink(path)
-        if path.parent == root / 'bench/results' and name.endswith('.json.gz'):
+        if RECEIPT.fullmatch(name):
             with gzip.open(path, 'rt', encoding='utf-8') as receipt:
                 return receipt.read()
         raw = path.read_bytes()
@@ -153,6 +158,8 @@ def scan(root, paths=None):
         text = zig[name] if name in zig else contents(root, name)
         if name == 'AGENTS.md':
             text = LOCAL_POINTER.sub(lambda block: '\n' * block[0].count('\n'), text, count=1)
+        elif RECEIPT.fullmatch(name):
+            text = PORTED_NAME.sub('""', text)
         whole = name.startswith(STD_TREES) or name in embedded
         edits_only = name.startswith('vendor/') and not VENDOR_NOTES.fullmatch(name)
         ported = PORTED_TREE.match(name) and not posixpath.basename(name).startswith('README')
