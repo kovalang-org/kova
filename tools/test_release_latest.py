@@ -1,6 +1,7 @@
 """release/latest.py: which release the publish step marks latest."""
 
 import importlib.util
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -45,7 +46,7 @@ class IsLatest(unittest.TestCase):
 class FromOrigin(unittest.TestCase):
     """The script as the workflow runs it: in a clone, against origin's tags."""
 
-    def run_script(self, tags, version):
+    def run_script(self, tags, version, lose_origin=False):
         with tempfile.TemporaryDirectory() as scratch:
             origin, clone = Path(scratch, 'origin'), Path(scratch, 'clone')
             git = ['git', '-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'init.defaultBranch=main']
@@ -54,6 +55,8 @@ class FromOrigin(unittest.TestCase):
             for tag in tags:  # an annotated tag too, whose peeled `^{}` line ls-remote prints without --refs
                 subprocess.run([*git, '-C', str(origin), 'tag', '-a', '-m', tag, tag], check=True)
             subprocess.run([*git, 'clone', '-q', str(origin), str(clone)], check=True)
+            if lose_origin:
+                shutil.rmtree(origin)
             return subprocess.run([sys.executable, '-B', str(SCRIPT), version], cwd=clone,
                                   capture_output=True, text=True)
 
@@ -62,9 +65,9 @@ class FromOrigin(unittest.TestCase):
         self.assertEqual(self.run_script(['v0.9.0', 'other'], '0.10.0').stdout, 'true\n')
 
     def test_an_unreadable_origin_fails(self):
-        with tempfile.TemporaryDirectory() as scratch:
-            run = subprocess.run([sys.executable, '-B', str(SCRIPT), '0.1.0'], cwd=scratch, capture_output=True,
-                                 text=True, env={'GIT_CEILING_DIRECTORIES': scratch, 'PATH': '/usr/bin:/bin'})
+        # A clone whose origin is gone: unlike a directory outside any clone, git can't find some other repository
+        # around it (a temporary directory may sit inside one) and answer from that one's origin.
+        run = self.run_script(['v0.1.0'], '0.1.0', lose_origin=True)
         self.assertNotEqual(run.returncode, 0)
         self.assertEqual(run.stdout, '')
 
