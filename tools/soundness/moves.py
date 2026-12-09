@@ -310,8 +310,8 @@ def rows(full=False):
         movable = [s for s in SOURCES if s.movable]
         # one owner kind meets everything
         plan.append(([by["string"]], SOURCES, FORMS, AFTERS, PATHS))
-        # three other owners, every movable source × use after × path, moved by `let`
-        others = [by[n] for n in ("named", "tracked", "optstring")]
+        # four other owners, every movable source × use after × path, moved by `let`
+        others = [by[n] for n in ("named", "tracked", "optstring", "optnamed")]
         plan.append((others, movable, [FORMS[0]], AFTERS, PATHS))
         # every kind × source × form, nothing used after, on four paths
         four = [p for p in PATHS if p.name in ("straight", "branch", "loop", "loopassign")]

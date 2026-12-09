@@ -135,6 +135,17 @@ KINDS = [
         plain=False,
         view_struct=True,
     ),
+    # A nullable record: a view of it, or a copy out of it, starts at a place that may hold null
+    Kind(
+        "optnamed",
+        "?Named",
+        "struct Named {\n    id: u64,\n    name: String,\n}\n",
+        f'if i == 99 {{\n    return null\n}}\nreturn Named{{ id: i, name: "{LONG} ${{i}}" }}',
+        "if x == null {\n    return seed\n}\n"
+        + BYTES.format(x="x.name").replace("var s: u64 = seed", "var s: u64 = seed + x.id"),
+        f'x.* = Named{{ id: 9, name: "{LONG}, and then some more of it" }}',
+        plain=False,
+    ),
     Kind(
         "shape",
         "Shape",
