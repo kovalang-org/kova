@@ -67,7 +67,7 @@ pub const SignalScope = struct {
     pub fn deinit(scope: SignalScope, out: *Io.Writer) void {
         scope.restore();
         const sig = signalled.swap(0, .seq_cst);
-        if (sig == 0) return;
+        if (sig == 0 or sig == forgotten) return;
         out.flush() catch {};
         std.posix.raise(@fromBackingInt(sig)) catch {};
     }
@@ -83,8 +83,10 @@ pub const SignalScope = struct {
 /// forwarded within its group either: `kill` reports the same signal info for a PID and
 /// a process group. TERM and HUP are forwarded to each child PID.
 const caught = [_]std.posix.SIG{ .INT, .QUIT, .TERM, .HUP };
-/// The first caught signal; 0 for none.
+/// The first caught signal; 0 for none; `forgotten` once `forget` has run.
 var signalled: std.atomic.Value(u32) = .init(0);
+/// No signal's number: `signalled` after `forget`, which a handler that runs late leaves as is.
+const forgotten = std.math.maxInt(u32);
 
 const Running = packed struct(u64) {
     /// Negative for a child that leads a process group of its own; 0 for an empty slot.
@@ -215,7 +217,8 @@ test "registration and handler forward the first direct signal only once" {
 }
 
 pub fn checkInterrupted() error{Interrupted}!void {
-    if (signalled.load(.seq_cst) != 0) return error.Interrupted;
+    const sig = signalled.load(.seq_cst);
+    if (sig != 0 and sig != forgotten) return error.Interrupted;
 }
 
 pub const Observe = struct {
@@ -566,9 +569,23 @@ fn reapAdopted(io: Io, leader: std.posix.pid_t) !void {
 }
 
 /// Forgets a caught signal, so `Temp.deinit` doesn't end the process by it: `kova run`, when
-/// the program it ran exited as it decided.
+/// the program it ran exited as it decided. That includes this process's own copy of a signal
+/// the program got too and handled, as Ctrl-C reaches the whole group, even one not handled
+/// yet: the kernel may have given it to another thread of this process (the main one, which
+/// waits for the command's thread), which runs the handler whenever it is next scheduled, so
+/// after the program ended, and then, as `signalled` or as the default action once `deinit`
+/// has restored it, would end the process by a signal the program already answered. So the
+/// caught signals are ignored until the scope ends, which drops a copy still pending, and a
+/// handler already running finds `signalled` taken. A child started meanwhile would inherit
+/// the ignored ones: none is.
 pub fn forget() void {
-    signalled.store(0, .seq_cst);
+    const ignore: std.posix.Sigaction = .{ .handler = .{ .handler = std.posix.SIG.IGN }, .mask = std.posix.sigemptyset(), .flags = 0 };
+    for (caught) |sig| {
+        var now: std.posix.Sigaction = undefined;
+        std.posix.sigaction(sig, null, &now);
+        if (now.handler.handler == onSignal) std.posix.sigaction(sig, &ignore, null);
+    }
+    signalled.store(forgotten, .seq_cst);
 }
 
 test {
