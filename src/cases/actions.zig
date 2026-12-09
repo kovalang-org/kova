@@ -249,11 +249,15 @@ pub const Runner = struct {
         const release: []const []const u8 = if (dev or hasFlag(flags, "--release")) &.{} else &.{"--release"};
         const runtime: []const []const u8 = if (r.laneRuntime(flags)) |flag| &.{flag} else &.{};
         const internals: []const []const u8 = if (std.mem.eql(u8, command, "test")) r.internals else &.{native_protocol.report_run_fault};
-        const target: []const []const u8 = if (std.mem.eql(u8, command, "test")) target: {
-            for (flags) |flag| if (!std.mem.startsWith(u8, flag, "-")) break :target &.{};
-            break :target &.{r.target};
-        } else &.{r.target};
+        const target: []const []const u8 = if (std.mem.eql(u8, command, "test")) r.targetUnlessNamed(flags) else &.{r.target};
         return std.mem.concat(r.arena, []const u8, &.{ &.{ r.kova, command }, release, runtime, internals, flags, target });
+    }
+
+    /// The case target, as a command's last word, unless `flags` name a path of their own
+    /// (a word that isn't a flag), as `src/cache --list` does.
+    fn targetUnlessNamed(r: *const Runner, flags: []const []const u8) []const []const u8 {
+        for (flags) |flag| if (!std.mem.startsWith(u8, flag, "-")) return &.{};
+        return (&r.target)[0..1];
     }
 
     fn laneRuntime(r: *const Runner, flags: []const []const u8) ?[]const u8 {
@@ -394,7 +398,8 @@ const TestLine = struct {
     flags: []const []const u8,
     env: std.process.Environ.Map,
     heap: bool,
-    /// A first word `check`: `kova check` with the flags after it, the front end alone.
+    /// A first word `check`: `kova check` with the flags after it, the front end alone, of
+    /// the path among them or else the case target.
     check: bool,
     /// A first word `build`: `kova build` with the flags after it (`buildLine`).
     build: bool,
@@ -537,7 +542,7 @@ pub fn runCase(r: *Runner, dir: Io.Dir, name: []const u8) !Outcome {
                 defer Runner.Action.finish(measured);
                 const release: []const []const u8 = if (dev) &.{} else &.{"--release"};
                 break :checked try r.run(.{
-                    .argv = try std.mem.concat(arena, []const u8, &.{ &.{ r.kova, "check" }, release, flags[1..], &.{r.target} }),
+                    .argv = try std.mem.concat(arena, []const u8, &.{ &.{ r.kova, "check" }, release, flags[1..], r.targetUnlessNamed(flags[1..]) }),
                     .cwd = .{ .dir = run_dir },
                     .environ_map = &parsed.env,
                 });
