@@ -29,6 +29,7 @@ kova doc --json [std]           structured JSON export of topics, sections, and 
 ## Scope, packages, and third-party libraries
 
 - **Inside a package**, lookup covers the built-in topics, `std`, the package's own modules and every direct dependency already in the local cache. **Outside a package**, topics and `std`; an unrecognised module qualifier points the reader to the importing package directory.
+- **A package with errors doesn't stop a lookup.** The writer reaches for `kova doc` most while fixing errors, so a lookup, search or `--json` answers from the topics, `std` and the files of the package and its dependencies without errors. One line on stderr per package names the files and directories left out, or says that a `kova.toml` with errors left the whole package out, with `kova check` as where to read the errors. Only `--lint` and `--list`, which document the package itself, stop at its errors.
 - **A dependency shows only its root module and the modules its manifest makes `public`** ([Modules](modules.md)). The current package shows all its modules, internal ones marked, since an agent editing it needs them.
 - **Offline always.** `kova doc` never fetches; a dependency not yet cached is named, with `kova check` as the fix.
 - **A package's overview is the leading comment of its root module**, not a README: dependency hashes leave `README.md` out, so the overview is always hashed, cached and offline.

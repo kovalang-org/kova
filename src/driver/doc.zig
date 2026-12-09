@@ -78,6 +78,8 @@ pub const ModuleDoc = struct {
 pub const Workspace = struct {
     topics: []const doc_topics.Topic = &.{},
     modules: []const ModuleDoc = &.{},
+    /// Run in a package, even one whose `kova.toml` has errors and so has no `current_pkg`.
+    in_package: bool = false,
     current_pkg: ?[]const u8 = null,
     missing_deps: []const deps.Missing = &.{},
     check_deps: []const deps.Found = &.{},
@@ -412,28 +414,31 @@ fn loadLocalWorkspace(arena: Allocator, io: Io, env: *const std.process.Environ.
     if (try isStdSource(io, opened, basename)) {
         if (mode == .search) return Workspace{};
         const mods = (try loadStdFromDisk(arena, io, target_dir, err_out)) orelse return null;
-        return .{ .modules = mods, .current_pkg = "std" };
+        return .{ .modules = mods, .in_package = true, .current_pkg = "std" };
     }
 
     var all_mods: std.ArrayList(ModuleDoc) = .empty;
     var manifest_diags: diag.List = .{ .arena = arena };
     const maybe_manifest = try io_failure.at(.{ .read_package = target_dir }, package.readManifest(arena, io, opened, target_dir, &manifest_diags));
+    // Outside `--lint`, which reports them with the package's own, errors of `kova.toml` leave the
+    // package's own files out, whichever it would have listed, and its note says so.
+    const manifest_broken = mode != .lint and (try errorPlaces(arena, manifest_diags.items.items)).len > 0;
+    if (manifest_broken) try err_out.writeAll("note: `kova.toml` has errors, so the package is left out of the docs; `kova check` shows them\n");
     var current_pkg: ?[]const u8 = null;
     var cached: deps.Cached = .{};
 
     if (maybe_manifest) |m| {
         current_pkg = m.name;
         var diags: diag.List = .{ .arena = arena };
-        const own_files = try io_failure.at(.{ .read_package = target_dir }, package.files(arena, io, opened, target_dir, null, &diags));
+        const own_files: []const package.File = if (manifest_broken) &.{} else try io_failure.at(.{ .read_package = target_dir }, package.files(arena, io, opened, target_dir, null, &diags));
         if (own_files.len > 0) {
             const parsed = try parseDocFiles(arena, io, opened, own_files, false, &diags);
-            if (try reportDiagnostics(err_out, diags.items.items)) return null;
-            const pkg_mods = try buildPackageModuleDocs(arena, parsed, m.name, null);
-            try all_mods.appendSlice(arena, pkg_mods);
+            if (mode == .lint and try reportDiagnostics(err_out, diags.items.items)) return null;
+            try all_mods.appendSlice(arena, try docsWithoutErrors(arena, err_out, parsed, diags.items.items, m.name, null));
         } else if (mode == .lint) {
             try noFiles(err_out, target_dir, &diags);
             return null;
-        } else if (try reportDiagnostics(err_out, diags.items.items)) return null;
+        } else try noteLeftOut(err_out, m.name, try errorPlaces(arena, diags.items.items));
 
         cached = try deps.resolveCached(arena, io, env, m, if (mode == .written) .graph else .direct);
         for (cached.found) |d| {
@@ -442,21 +447,64 @@ fn loadLocalWorkspace(arena: Allocator, io: Io, env: *const std.process.Environ.
             const dep_files = try package.depPublicFiles(arena, io, d, &dep_diags);
             if (dep_files.len == 0) continue;
             const dep_parsed = try parseDocFiles(arena, io, Io.Dir.cwd(), dep_files, false, &dep_diags);
-            if (dep_diags.items.items.len > 0) continue;
-            const dep_mods = try buildPackageModuleDocs(arena, dep_parsed, d.package.name, d.package.version);
-            try all_mods.appendSlice(arena, dep_mods);
+            try all_mods.appendSlice(arena, try docsWithoutErrors(arena, err_out, dep_parsed, dep_diags.items.items, d.package.name, d.package.version));
         }
-    } else if (try reportDiagnostics(err_out, manifest_diags.items.items)) {
-        return null;
+    } else if (mode == .lint) {
+        if (try reportDiagnostics(err_out, manifest_diags.items.items)) return null;
     }
 
     sortModules(all_mods.items);
     return .{
         .modules = all_mods.items,
+        .in_package = true,
         .current_pkg = current_pkg,
         .missing_deps = cached.missing,
         .check_deps = if (mode == .written) cached.found else &.{},
     };
+}
+
+/// The modules of package `name` from `parsed`, but the files and directories that hold an
+/// error of `diags`, which one note names. A lookup in a package with errors still answers
+/// from topics, `std`, dependencies and the rest of the package: the docs are needed most
+/// while the package doesn't compile.
+fn docsWithoutErrors(arena: Allocator, err_out: *Io.Writer, parsed: []const api.File, diags: []const diag.Diagnostic, name: []const u8, dep_version: ?[]const u8) ![]const ModuleDoc {
+    const left_out = try errorPlaces(arena, diags);
+    try noteLeftOut(err_out, name, left_out);
+    return buildPackageModuleDocs(arena, try withoutPlaces(arena, parsed, left_out), name, dep_version);
+}
+
+/// The files and directories that hold an error of `diags`, sorted.
+fn errorPlaces(arena: Allocator, diags: []const diag.Diagnostic) ![]const []const u8 {
+    var places: std.ArrayList([]const u8) = .empty;
+    for (diags) |d| {
+        if (d.warning) continue;
+        for (places.items) |p| {
+            if (std.mem.eql(u8, p, d.file)) break;
+        } else try places.append(arena, d.file);
+    }
+    sortStrings(places.items);
+    return places.items;
+}
+
+fn withoutPlaces(arena: Allocator, parsed: []const api.File, places: []const []const u8) ![]const api.File {
+    if (places.len == 0) return parsed;
+    var kept: std.ArrayList(api.File) = .empty;
+    for (parsed) |f| {
+        for (places) |p| {
+            if (std.mem.eql(u8, p, f.src.name)) break;
+        } else try kept.append(arena, f);
+    }
+    return kept.items;
+}
+
+/// One line, however many errors: `kova check` is where they are read.
+fn noteLeftOut(err_out: *Io.Writer, pkg_name: []const u8, places: []const []const u8) !void {
+    if (places.len == 0) return;
+    const shown = @min(places.len, 3);
+    try err_out.print("note: package `{s}` has errors, so its docs leave out ", .{pkg_name});
+    for (places[0..shown], 0..) |p, i| try err_out.print("{s}{s}", .{ if (i == 0) "" else ", ", p });
+    if (places.len > shown) try err_out.print(" and {d} more", .{places.len - shown});
+    try err_out.writeAll("; `kova check` shows them\n");
 }
 
 fn buildPackageModuleDocs(arena: Allocator, parsed: []const api.File, fallback_name: []const u8, dep_version: ?[]const u8) ![]const ModuleDoc {
@@ -733,7 +781,7 @@ fn isDiagnosticSpelling(text: []const u8) bool {
 }
 
 fn needsPackage(ws: Workspace, q: ParsedTarget) bool {
-    if (ws.current_pkg != null or q.scope == .topic_only or q.scope == .std_only) return false;
+    if (ws.in_package or q.scope == .topic_only or q.scope == .std_only) return false;
     const sep = std.mem.indexOf(u8, q.body, "::") orelse return false;
     const root = q.body[0..sep];
     if (root.len == 0) return false;
