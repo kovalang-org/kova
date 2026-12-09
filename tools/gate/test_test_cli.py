@@ -85,17 +85,17 @@ class Routing(unittest.TestCase):
             'tools/check_docs.py': {'docs', 'tools'},
             'tools/check_docs_integration.py': {'docs', 'tools'},
             'tools/test_check_docs.py': {'docs', 'tools'},
-            'src/native/arm64/encode.zig': {'lowering, optimiser or native', 'arm64 code or its case lane'},
-            'src/core/emit_arm64.zig': {'arm64 code or its case lane'},
-            'src/cases/actions.zig': {'arm64 code or its case lane'},
-            'tests/targets/linux-arm64.txt': {'arm64 code or its case lane'},
-            'tools/target_cases.py': {'arm64 code or its case lane', 'tools'},
+            'src/native/arm64/encode.zig': {'lowering, optimiser or native', 'arm64 code'},
+            'src/core/emit_arm64.zig': {'arm64 code'},
+            'src/cases/actions.zig': {'arm64 case lane'},
+            'tests/targets/linux-arm64.txt': {'arm64 case lane'},
+            'tools/target_cases.py': {'arm64 case lane', 'tools'},
         }
         for path, whys in cases.items():
             if path.startswith(('src/', 'lib/')) and not path.endswith('.md'):
                 whys = whys | {'compiler source'}
             if path.startswith('src/') and path.endswith('.zig'):
-                whys = whys | {'docs', 'host isolation'}
+                whys = whys | {'host isolation'}
             if path.startswith('lib/std/') and path.endswith('.kova'):
                 whys = whys | {'std source', 'doc lookup and search'}
             if re.match(r'(?:src/(?:core|lower|opt|native)(?:/|\.zig$)|lib/std/)', path) and not path.endswith('.md'):
@@ -109,6 +109,13 @@ class Routing(unittest.TestCase):
         self.assertEqual(quiet, {'compiler source', 'code generation or std', 'std', 'std source', 'doc lookup and search'})
         loud = {route.why for route, _ in t.matches(Diff((path,), {path: ['pub fn open() void {', 'export fn f() {']}))}
         self.assertEqual(loud, quiet | {'std public signature', 'std export fn'})
+
+    def test_what_fast_leaves_to_main_names_a_lane_main_runs_after_that_change(self):
+        for route in t.ROUTES:
+            for check in route.hand:
+                with self.subTest(route=route.why, check=check):
+                    lane = re.search(r"main's (\S+) lane", t.HAND[check][1])[1]
+                    self.assertIn(lane, {*t.GATE_ALWAYS, *route.gate})
 
     def test_gate_lanes_name_their_reasons_and_full_takes_all(self):
         lanes = t.gate_lanes(Diff(('src/opt/a.zig', 'src/opt/b.zig', 'docs.md')))
@@ -145,45 +152,57 @@ class Fast(unittest.TestCase):
         self.assertEqual(t.unit_filters(['src/checker.zig', 'src/checker/moves.zig', 'src/format.zig', 'README.md']),
                          ['checker.', 'format.'])
         self.assertEqual(t.unit_filters(['lib/std/list.kova']), sorted(t.STD_UNIT_TESTS))
-        # Every test: the runtime, the build script, an area with no tests of its own.
-        for path in ('lib/runtime/object.c', 'build.zig', 'src/core/frame.zig\0src/parser/postfix.zig'):
+        # Every test: the build script, an area with no tests of its own.
+        for path in ('build.zig', 'src/core/frame.zig\0src/parser/postfix.zig', 'lib/runtime/object.c\0vendor/x.c'):
             with self.subTest(path=path):
                 self.assertEqual(t.unit_filters(path.split('\0')), [])
+        # None: the runtime's own suite is the runtime-conformance step.
+        self.assertIsNone(t.unit_filters(['lib/runtime/object.c', 'README.md']))
+        runtime, notes = steps(Diff(('lib/runtime/object.c',)))
+        self.assertNotIn('units', runtime)
+        self.assertIn("not run: the Zig unit tests a runtime change could reach: main's debug-units lane runs every "
+                      'one; --only units runs every one here', notes)
+        self.assertEqual(list(steps(Diff(('lib/runtime/object.c',)), only='units')[0]), ['units'])
+        self.assertEqual(runtime['build'].argv[3:6], ['zig', 'build', 'install'])
         units = steps(Diff(('src/core/frame.zig',)))[0]['units']
         self.assertIn('-Dunit-filter=core.', units.argv)
         self.assertTrue(units.why.endswith(': tests named core.'))
         self.assertNotIn('-Dunit-filter=core.', steps(Diff(('src/core/frame.zig', 'build.zig')))[0]['units'].argv)
 
-    def test_front_end_changes_check_a_sample_of_every_subject_and_the_routed_cases(self):
-        checker, _ = steps(Diff(('src/checker.zig',)))
-        command = checker['check'].argv
-        self.assertEqual(command[:3], [t.HEAVY, 'cases', '--'])
-        self.assertEqual(command[5:7], ['<scratch>/check-cases', '--mode=check'])
-        self.assertEqual(checker['check'].after, ('build',))
-
+    def test_front_end_changes_check_the_changed_and_routed_cases_and_a_sample_by_hand(self):
         def staged(step):
             names = []
             with patch.object(t, 'stage_cases', side_effect=lambda paths, dest, picked: names.extend(picked)):
                 step.prepare()
             return names
 
-        paths = t.case_paths(t.ROOT)
-        sample = t.target_sample(paths.keys(), paths, t.CHECK_SAMPLE_PER_SUBJECT)
-        self.assertEqual(staged(checker['check']), sorted(sample))
-        # Every subject, a small share of the corpus: main's kova-check lane checks every case.
-        self.assertEqual({paths[name].parent.name for name in sample}, {path.parent.name for path in paths.values()})
-        self.assertLess(len(sample), len(paths) // 4)
-        for path in ('src/parser.zig', 'src/parser/postfix.zig', 'src/lexer.zig', 'src/ast.zig',
+        note = ("not run: kova check beyond the changed and routed cases: main's kova-check lane checks every case; "
+                '--only check runs a sample of every subject here')
+        for path in ('src/checker.zig', 'src/parser.zig', 'src/parser/postfix.zig', 'src/lexer.zig', 'src/ast.zig',
                      'src/format.zig', 'src/doc.zig', 'src/diag.zig',
                      'src/driver/diagnose.zig', 'src/driver/fixes.zig'):
             with self.subTest(path=path):
-                planned, _ = steps(Diff((path,)))
-                self.assertEqual(planned['check'].argv, command)
-                self.assertTrue({'cases', 'difftest', 'value-fuzz'}.isdisjoint(planned))
-        planned, _ = steps(Diff(('src/parser/postfix.zig', 'tests/cases/programs/hello/src/main.kova')),
-                           filters=['wordfreq'])
+                planned, notes = steps(Diff((path,)))
+                self.assertTrue({'check', 'cases', 'difftest', 'value-fuzz'}.isdisjoint(planned))
+                self.assertIn(note, notes)
+        planned, notes = steps(Diff(('src/parser/postfix.zig', 'tests/cases/programs/hello/src/main.kova')),
+                               filters=['wordfreq'])
+        command = planned['check'].argv
+        self.assertEqual(command[:3], [t.HEAVY, 'cases', '--'])
+        self.assertEqual(command[5:7], ['<scratch>/check-cases', '--mode=check'])
+        self.assertEqual(planned['check'].after, ('build',))
         self.assertIn('-Dfilter=hello,wordfreq', planned['cases'].argv)
-        self.assertLessEqual({'hello', 'wordfreq'}, set(staged(planned['check'])))
+        paths = t.case_paths(t.ROOT)
+        self.assertEqual(staged(planned['check']), sorted({'hello'} | t.select(paths, ['wordfreq'])))
+        self.assertIn(note, notes)
+        # By hand: a sample of every subject, a small share of the corpus.
+        checker, notes = steps(Diff(('src/checker.zig',)), only='check')
+        self.assertEqual(list(checker), ['build', 'check'])
+        self.assertNotIn(note, notes)
+        sample = t.target_sample(paths.keys(), paths, t.CHECK_SAMPLE_PER_SUBJECT)
+        self.assertEqual(staged(checker['check']), sorted(sample))
+        self.assertEqual({paths[name].parent.name for name in sample}, {path.parent.name for path in paths.values()})
+        self.assertLess(len(sample), len(paths) // 4)
 
     def test_check_sweep_excludes_files_outside_the_check_path(self):
         for path in ('src/apply.zig', 'src/driver/doc.zig', 'src/parser/README.md', 'src/parser_extra.zig'):
@@ -222,10 +241,8 @@ class Fast(unittest.TestCase):
                      'src/driver/test_replay.zig', 'src/driver/build_outputs.zig', 'tools/kova_output.py'):
             with self.subTest(path=path):
                 planned, _ = steps(Diff((path,)))
-                compiler = 'docs' if path.startswith('src/') else 'build'
-                self.assertLess(list(planned).index(compiler), list(planned).index('cli-smoke'))
-                if path == 'src/driver/test_replay.zig':
-                    self.assertNotIn('build', planned)
+                self.assertEqual(planned['cli-smoke'].after, ('build',))
+                self.assertNotIn('docs', planned)
                 self.assertIn('tools/cli_smoke.py', planned['cli-smoke'].argv)
                 if path != 'src/native/report.zig':  # the separate native-code route still applies there
                     self.assertNotIn('difftest', planned)
@@ -280,7 +297,7 @@ class Fast(unittest.TestCase):
         planned, notes = steps(Diff(('tests/cases/programs/hello/runs.txt', 'tests/cases/tooling/err_x/a.kova', 'lib/runtime/io.c',
                                      os_kova), {os_kova: ['export fn f() {']}), filters=['tasks'])
         self.assertEqual(list(planned), ['runtime-layout', 'runtime-conformance', 'units', 'build', 'std-check', 'cases', 'checked-heap',
-                                         'sanitized-runtime', 'written-static', 'linux-arm64', 'api', 'core'])
+                                         'sanitized-runtime', 'linux-arm64', 'api', 'core'])
         expected = doc_snapshot_cases(t.case_paths(t.ROOT)) | {
             'c_library', 'cabi', 'err_internals', 'err_module_names', 'err_x', 'export', 'hello', 'tasks',
         }
@@ -293,7 +310,9 @@ class Fast(unittest.TestCase):
         units = planned['units'].validate
         self.assertEqual(units(['Build Summary: 5/5 steps succeeded; 544/545 tests passed (1 skipped)']), [])
         self.assertTrue(units(['Build Summary: 5/5 steps succeeded; 543/545 tests passed (1 skipped)']))
-        self.assertEqual(notes, [])
+        self.assertEqual([note.split(':')[1] for note in notes],
+                         [' the documentation examples', ' linux-arm64 over every case',
+                          ' written-static over the routed cases', ' the Zig unit tests a runtime change could reach'])
 
     def test_updates_only_explicitly_filtered_cases(self):
         planned, _ = steps(Diff(('tests/cases/programs/hello/runs.txt',)),
@@ -302,7 +321,7 @@ class Fast(unittest.TestCase):
         self.assertIn('-Dfilter=wanted', planned['cases'].argv)
         self.assertIn('-Dupdate=true', planned['cases'].argv)
 
-    def test_arm64_lane_runs_its_ratchet_and_touched_cases_under_qemu_or_says_not_run(self):
+    def test_arm64_lane_runs_the_touched_cases_under_qemu_its_ratchet_by_hand_or_says_not_run(self):
         with TemporaryDirectory(dir='/var/tmp') as tmp:
             root = Path(tmp)
             paths = {name: root / name for name in ('main_plain', 'known', 'touched', 'other')}
@@ -312,47 +331,77 @@ class Fast(unittest.TestCase):
             with patch.object(t, 'case_paths', return_value=paths), \
                     patch.object(t, 'read_ratchet', return_value=Ratchet({'main_plain'}, {'known': 'why'})), \
                     patch.object(t.shutil, 'which', return_value='/usr/bin/qemu-aarch64-static'):
-                planned, _ = steps(Diff(('src/core/a.zig', 'tests/cases/programs/touched/main.kova')), scratch=root)
+                codegen = Diff(('src/core/a.zig', 'tests/cases/programs/touched/main.kova'))
+                planned, notes = steps(codegen, filters=['oth'], scratch=root)
                 step = planned['linux-arm64']
                 self.assertEqual(step.argv[3:5], ['env', 'KOVA_INTERNAL_RUNNER=qemu-aarch64-static'])
                 self.assertIn('--target=linux-arm64', step.argv)
-                # The ratchet's passes, sampled, not its known failures.
-                self.assertTrue(step.why.endswith(': main_plain, touched'), step.why)
-                corpus, _ = steps(Diff(('src/native/arm64/encode.zig',)), scratch=root)
-                self.assertIn('tests/cases', corpus['linux-arm64'].argv)
-                self.assertTrue(corpus['linux-arm64'].why.endswith(': every case'))
+                # The touched cases and those --filter adds; the rest is main's.
+                self.assertTrue(step.why.endswith(': other, touched'), step.why)
+                note = ("not run: linux-arm64 over every case: main's linux-arm64 lane runs every case on "
+                        'arm64 Linux; --only linux-arm64 runs a sample under qemu (every case after a change to how '
+                        'arm64 programs are built or judged) here')
+                self.assertIn(note, notes)
+                # By hand: the ratchet's passes, sampled, not its known failures.
+                sampled, notes = steps(codegen, only='linux-arm64', scratch=root)
+                self.assertTrue(sampled['linux-arm64'].why.endswith(': main_plain, touched'), sampled['linux-arm64'].why)
+                self.assertNotIn(note, notes)
+                for path in ('src/native/arm64/encode.zig', 'src/core/a.zig'):
+                    with self.subTest(path=path):
+                        planned, notes = steps(Diff((path,)), scratch=root)
+                        self.assertNotIn('linux-arm64', planned)
+                        self.assertIn(note, notes)
+                # The lane's own tooling: the sample; by hand, every case.
+                for path in ('tools/target_cases.py', 'tests/targets/linux-arm64.txt', 'src/cases/actions.zig'):
+                    with self.subTest(path=path):
+                        planned, notes = steps(Diff((path,)), scratch=root)
+                        self.assertTrue(planned['linux-arm64'].why.endswith(': main_plain'), planned['linux-arm64'].why)
+                        self.assertIn(note, notes)
+                for path in ('src/native/arm64/encode.zig', 'tools/target_cases.py'):
+                    with self.subTest(path=path):
+                        corpus, _ = steps(Diff((path,)), only='linux-arm64', scratch=root)
+                        self.assertIn('tests/cases', corpus['linux-arm64'].argv)
+                        self.assertTrue(corpus['linux-arm64'].why.endswith(': every case'))
                 recorded, _ = steps(Diff(('docs/x.md',)), only='linux-arm64', update=True, filters=['oth'], scratch=root)
                 self.assertEqual(list(recorded), ['build', 'linux-arm64'])
                 self.assertTrue(recorded['linux-arm64'].why.endswith(': other'))
-                self.assertNotIn('linux-arm64', steps(Diff(('src/checker/views.zig',)))[0])
+                self.assertNotIn('linux-arm64', steps(Diff(('src/checker/views.zig',)), filters=['oth'])[0])
                 # A case change alone: no other case's outcome can change.
                 alone, _ = steps(Diff(('tests/cases/programs/touched/main.kova',)), scratch=root)
                 self.assertTrue(alone['linux-arm64'].why.endswith(': touched'), alone['linux-arm64'].why)
                 self.assertTrue(alone['linux-arm64'].why.startswith('case ('), alone['linux-arm64'].why)
             with patch.object(t.shutil, 'which', return_value=None):
-                missing, _ = steps(Diff(('src/core/a.zig',)))
+                missing, _ = steps(Diff(('src/core/a.zig',)), filters=['hello'])
             self.assertEqual(missing['linux-arm64'].run(), (True, 'not run: no qemu-aarch64-static on the PATH'))
 
-    def test_codegen_leaves_the_bug_hunts_to_main_and_runs_changed_probes_checker_adds_the_check_sweep(self):
+    def test_codegen_leaves_the_bug_hunts_and_samples_to_main_and_runs_changed_probes(self):
         diff = Diff(('src/native/emit.zig', 'tests/probes/static-io/probe.sh', 'src/checker/views.zig'))
         planned, notes = steps(diff)
-        self.assertEqual(list(planned), ['host-lint', 'units', 'py-probes', 'build', 'linux-arm64', 'docs',
-                                         'probes', 'check'])
+        self.assertEqual(list(planned), ['host-lint', 'units', 'py-probes', 'build', 'probes'])
+        self.assertEqual(planned['build'].why, 'compiler source (src/native/emit.zig, +1 more)')
+        self.assertEqual(planned['build'].argv[3:7], ['zig', 'build', 'install', 'cases-runner'])
         self.assertLessEqual({'native-probes', 'value-fuzz'}, t.gate_lanes(diff).keys())
-        self.assertIn('difftest', t.GATE_ALWAYS)
+        self.assertLessEqual({'difftest', 'kova-check', 'linux-arm64'}, set(t.GATE_ALWAYS))
         self.assertIn('-Dfilter=static-io', planned['probes'].argv)
-        self.assertEqual(planned['check'].argv[:3], [t.HEAVY, 'cases', '--'])
-        self.assertIn('--mode=check', planned['check'].argv)
-        self.assertIn('--jobs=3', planned['check'].argv)
-        self.assertEqual(notes, ['no cases routed: rerun this command with --filter=CASE'])
+        self.assertEqual([note.split(':')[:2] for note in notes],
+                         [['not run', ' the documentation examples'],
+                          ['not run', ' kova check beyond the changed and routed cases'],
+                          ['not run', ' linux-arm64 over every case'],
+                          ['no cases routed', ' rerun this command with --filter=CASE']])
 
     def test_runtime_changes_run_strict_c_hosts_and_walk_growth_oom(self):
         for path in ('lib/runtime/core/core.h', 'lib/runtime/os/linux/sys.h'):
             with self.subTest(path=path):
-                planned, _ = steps(Diff((path,)))
+                planned, notes = steps(Diff((path,)))
                 self.assertNotIn('probes', planned)  # main's runtime-probes lane runs them
-                self.assertIn('runtime-probes', t.gate_lanes(Diff((path,))))
-                self.assertLessEqual({*t.SUPPLEMENTAL}, planned.keys())
+                self.assertLessEqual({'runtime-probes', 'sanitized-runtime', 'written-static'},
+                                     t.gate_lanes(Diff((path,))).keys())
+                # The routed C ABI cases: main's checking-heap and sanitized-runtime lanes don't run them, its
+                # written-static lane runs every executable case.
+                self.assertEqual([mode for mode in t.SUPPLEMENTAL if mode in planned], ['checked-heap', 'sanitized-runtime'])
+                self.assertIn("not run: written-static over the routed cases: main's written-static lane runs every "
+                              'executable case; --only written-static runs it here', notes)
+                self.assertEqual(list(steps(Diff((path,)), only='written-static')[0]), ['build', 'written-static'])
                 self.assertEqual(planned['runtime-layout'].argv[-1:], [str(t.ROOT / 'tools/runtime_layout.py')])
                 self.assertEqual(planned['runtime-conformance'].argv[-4:],
                                  [str(t.ROOT / 'tools/runtime_conformance.py'), 'host', 'aarch64-linux-musl', 'aarch64-macos'])
@@ -500,16 +549,27 @@ class Fast(unittest.TestCase):
     def test_supplemental_checks_stage_only_the_exact_touched_and_routed_executable_cases(self):
         with TemporaryDirectory(dir='/var/tmp') as tmp:
             root = Path(tmp)
-            paths = {name: root / name for name in ('touched', 'touched_neighbor', 'routed_example', 'err_example')}
+            paths = {name: root / name for name in ('touched', 'touched_neighbor', 'routed_example', 'err_example',
+                                                    'cabi_example')}
             for name, path in paths.items():
                 path.mkdir()
                 (path / 'expected.txt').write_text('error[x]\n' if name.startswith('err_') else 'pass  main.test.kova "test"\n')
             diff = Diff(('lib/runtime/io.c', 'src/lower/a.zig', 'tests/cases/programs/touched/main.kova'))
             with patch.object(t, 'case_paths', return_value=paths):
+                # written-static by hand: main's lane runs every executable case.
                 planned, _ = steps(diff, filters=['routed', 'err_'], scratch=root)
+                self.assertEqual([mode for mode in t.SUPPLEMENTAL if mode in planned], ['checked-heap', 'sanitized-runtime'])
                 for mode in t.SUPPLEMENTAL:
+                    planned, _ = steps(diff, filters=['routed', 'err_'], only=mode, scratch=root)
                     self.assertIn(f'--mode={mode}', planned[mode].argv)
                     planned[mode].prepare()
+                    self.assertEqual({p.name for p in (root / 'supplemental-cases').iterdir()},
+                                     {'touched', 'routed_example', 'cabi_example'})
+                    shutil.rmtree(root / 'supplemental-cases')
+                # A case change alone: checked-heap over its cases and those --filter adds.
+                planned, _ = steps(Diff(diff.paths[2:]), filters=['routed', 'err_'], scratch=root)
+                self.assertEqual([mode for mode in t.SUPPLEMENTAL if mode in planned], ['checked-heap'])
+                planned['checked-heap'].prepare()
                 self.assertEqual({p.name for p in (root / 'supplemental-cases').iterdir()}, {'touched', 'routed_example'})
                 unscoped, _ = steps(Diff(('src/lower/a.zig',)))
                 self.assertFalse(set(t.SUPPLEMENTAL) & set(unscoped), unscoped)
@@ -539,7 +599,7 @@ class Fast(unittest.TestCase):
 
     def test_dry_run_prints_the_plan_and_runs_nothing(self):
         self.assertEqual(self.dry_run(False).splitlines(), [
-            'fast (dry run)  bbbbbbbbbbbb→worktree (1 file: compiler source, code generation or std, docs, '
+            'fast (dry run)  bbbbbbbbbbbb→worktree (1 file: compiler source, code generation or std, '
             'host isolation, lowering, optimiser or native)',
             '  step private-refs: tools/private_refs.py --strict (1 changed file)',
             '  step host-lint: tools/host_lint.py (host isolation (src/opt/a.zig))',
@@ -548,8 +608,12 @@ class Fast(unittest.TestCase):
             '  step cases: zig build cases -Dfilter=hello -Djobs=3 (cases: hello)',
             "  step linux-arm64: env KOVA_INTERNAL_RUNNER=qemu-aarch64-static zig-out/bin/cases zig-out/bin/kova "
             "'<scratch>/linux-arm64-cases' --mode=written-static --target=linux-arm64 --jobs=3 "
-            "'--report=<scratch>/linux-arm64.jsonl' (code generation or std (src/opt/a.zig): hello, main_plain)",
-            '  step docs: zig build check-docs (docs (src/opt/a.zig))',
+            "'--report=<scratch>/linux-arm64.jsonl' (code generation or std (src/opt/a.zig): hello)",
+            "  note: not run: the documentation examples: main's check-docs lane compiles them; --only docs runs them "
+            'here',
+            "  note: not run: linux-arm64 over every case: main's linux-arm64 lane runs every case on arm64 Linux; "
+            '--only linux-arm64 runs a sample under qemu (every case after a change to how arm64 programs are built or '
+            'judged) here',
         ])
 
     def test_verbose_dry_run_prints_paths_and_whole_commands(self):
@@ -571,8 +635,9 @@ class MacPlan(unittest.TestCase):
         self.addCleanup(mac.stop)
 
     def test_cases_run_as_the_lane_s_passes_judged_by_their_ratchets(self):
-        planned, notes = steps(Diff(('tests/cases/programs/hello/runs.txt', 'lib/runtime/io.c', 'tools/heavy.sh',
-                                     'src/core/frame.zig', 'tools/cli_smoke.py')))
+        diff = Diff(('tests/cases/programs/hello/runs.txt', 'lib/runtime/io.c', 'tools/heavy.sh',
+                     'src/core/frame.zig', 'tools/cli_smoke.py'))
+        planned, notes = steps(diff)
         self.assertTrue({'sanitized-runtime', 'heavy-queue', 'core', 'cli-smoke'}.isdisjoint(planned))
         self.assertIn("not run: sanitized-runtime: macos-arm64's lane has no such pass; main runs it on x86-64 Linux",
                       notes)
@@ -587,7 +652,7 @@ class MacPlan(unittest.TestCase):
         self.assertEqual((cases.after, cases.passing), (('build',), (0, 1, 125)))
         self.assertEqual(cases.validate.args[0], 'macos-arm64')
         self.assertIn('hello', cases.validate.args[3])
-        written = planned['written-static']
+        written = steps(diff, only='written-static')[0]['written-static']
         self.assertIn('--target=macos-arm64', written.argv)
         self.assertEqual(written.validate.args[0], 'macos-arm64-written')
         self.assertEqual(planned['checked-heap'].validate.args[0], 'macos-arm64-checked-heap')
@@ -898,7 +963,7 @@ class GatePlan(unittest.TestCase):
     def test_dry_run_lists_the_lanes_it_runs_and_one_line_of_skips(self):
         lines = self.print_plan(False)
         self.assertEqual(lines[0], 'main (dry run)  bbbbbbbbbbbb→cccccccccccc '
-                                   '(1 file: compiler source, code generation or std, docs, host isolation, '
+                                   '(1 file: compiler source, code generation or std, host isolation, '
                                    'lowering, optimiser or native)')
         self.assertEqual([line.split()[1] for line in lines[1:-1]],
                          ['zig-fmt', 'debug-units', 'python-tests', 'kova-check', 'release-build', 'threaded-fixture',

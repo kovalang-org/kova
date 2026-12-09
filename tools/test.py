@@ -1,15 +1,22 @@
 #!/usr/bin/env python3
 """Kova's one test entry point (tools/gate/README.md, "tools/test.py").
 
-  fast   A budgeted check of what the working-tree change can break, on any branch: a typical compiler
-         change about 60 s wall and 150 CPU-s beside other work, a tools or docs change about 30 s, since
-         everyone who changes the code runs it. In it: the build, lints, units, the cases and lanes the
-         change routes to, and small fixed samples where a change can reach every case (kova check,
-         linux-arm64). Not in it: whatever hunts for bugs the change didn't aim at (the differential, the
-         fuzzers, the native probes, whole-corpus sweeps), which `main` and `full` run on a schedule. A
-         commit that adds to fast or widens a step states the step's measured cost and what it catches that
-         the scheduled runs would catch too late (tools/gate/README.md, "Working-tree checks"). It runs on a
-         Mac too, its cases as the macOS lane's passes; what checks x86-64 Linux alone says it didn't run.
+  fast   The working-tree change itself, on any branch: does it build, is it formatted and lint-clean, do
+         its own units and its own cases pass (those it touches and those it routes to), as fast as it can,
+         since everyone who changes the code runs it: a typical compiler change about 25-40 s wall and
+         60-100 CPU-s beside other work, a tools change about 15 s. Not in it: whatever samples
+         cases the change didn't touch, sweeps a corpus or hunts for bugs the change didn't aim at; the
+         scheduled runs cover those (`main` every 30 minutes, `full` nightly, on GitHub-hosted runners):
+         kova check of every case (main's kova-check lane), linux-arm64 beyond the changed cases (main's
+         linux-arm64 lane; a change to the lane's own tooling runs a sample), written-static over a
+         runtime change's routed cases (main's written-static lane), the documentation examples after a
+         compiler change (main's check-docs lane), every Zig unit after a runtime change (main's debug-units
+         lane), the self-checking programs but after a change to their generator (main's value-fuzz lane),
+         the differential, the fuzzers and the native probes. fast notes each one the change routes, and
+         --only STEP runs it by hand. A commit that adds to fast or widens a step states the step's measured
+         cost and what it catches that the scheduled runs would catch too late (tools/gate/README.md,
+         "Working-tree checks"). It runs on a Mac too, its cases as the macOS lane's passes; what checks
+         x86-64 Linux alone says it didn't run.
   main   Whole-corpus checks and diff-routed lanes on a commit of main.
   full   Every lane on a commit of main.
 
@@ -50,11 +57,12 @@ import time
 #   case_globs  `fast`: fixture globs under tests/cases; select the containing cases
 #   probes  `fast`: native-probes name prefixes, for a change to a probe's own files alone (its directory, the
 #           case source it builds); a change a probe checks from outside routes main's native-probes instead
-#   fast    `fast`: extra checks: 'units' (Zig unit tests, of the changed areas: unit_filters), 'api' (std/API.txt),
+#   fast    `fast`: extra checks: 'build' (the compiler, installed), 'units' (Zig unit tests, of the changed areas:
+#           unit_filters), 'api' (std/API.txt),
+#           'checked-heap', 'sanitized-runtime' (those modes over the changed and routed cases),
 #           'value-fuzz' (soundness/value_fuzz.py, seeds FAST_VALUE_SEEDS: a change to the generator itself),
-#           'checked-heap', 'sanitized-runtime', 'written-static' (those modes over the routed and changed cases),
-#           'cli-smoke' (one item per CLI-output consumer), 'check' (`kova check` of target_cases.sample over
-#           every case, and the changed and routed cases; main's kova-check checks every case),
+#           'cli-smoke' (one item per CLI-output consumer), 'check' (`kova check` of the changed and routed
+#           cases; main's kova-check checks every case),
 #           'docs' (check_docs.py), 'markdown' (unwrap_md.py --check on the route's paths), 'std-check' (std's own source),
 #           'host-lint' (host_lint.py: host code only under src/host/),
 #           'runtime-layout' (runtime_layout.py: OS and processor code where they belong),
@@ -63,11 +71,15 @@ import time
 #           'std-c-names' (std_c_names.py --check: each std module's names header is current),
 #           'heap-names' (heap_names.py --check: the macOS runtime heap's names header is current),
 #           'heavy-queue' (gate/check_heavy.py: heavy.sh's queue, on a private one),
-#           'linux-arm64' (the target lane under qemu-user: a fixed sample of the cases its ratchet names as
-#           passing, target_cases.sample, 3 a subject, and those the diff touches or --filter adds; the
-#           whole ratchet runs in main's linux-arm64 lane and on 'linux-arm64 corpus'),
-#           'linux-arm64 cases' (those the diff touches or --filter adds alone),
-#           'linux-arm64 corpus' (the same over every case)
+#           'linux-arm64 cases' (the target lane under qemu-user over the cases the diff touches or --filter adds),
+#           'linux-arm64' (the same, and a fixed sample of the cases its ratchet names as passing,
+#           target_cases.sample, 3 a subject)
+#   hand    `fast`: checks the route would add that `fast` leaves to the scheduled main run, which covers them
+#           (HAND says where); fast notes each, and runs it with --only STEP: 'docs' (check_docs.py: every
+#           documentation example, with the changed compiler), 'check sample' (kova check of
+#           target_cases.sample over every subject), 'linux-arm64' (above), 'linux-arm64 corpus' (the lane over
+#           every case), 'written-static' (over the routed cases), 'units' (every Zig unit test, after a runtime
+#           change, whose own suite is runtime-conformance)
 #   python  `fast`, and the batch's python-tests beside GATE_PYTHON: folders of Python unit tests
 #   gate    main: lanes beyond the always-on checks (GATE_ALWAYS)
 C_ABI = ('c_library', 'export', 'cabi')
@@ -92,6 +104,7 @@ class Route:
     case_globs: tuple = ()
     probes: tuple = ()
     fast: frozenset = frozenset()
+    hand: frozenset = frozenset()
     python: tuple = ()
     gate: frozenset = frozenset()
 
@@ -99,14 +112,18 @@ class Route:
 # The Python unit-test folders the batch python-tests lane runs; `fast` runs them for a tools change.
 GATE_PYTHON = ('tools/gate', 'tools')
 ROUTES = (
-    Route('compiler source', r'(?:src/|lib/|vendor/|build(?:_runtime)?\.zig)(?!.*\.md$)', fast=frozenset({'units'}),
-          gate=frozenset({'value-fuzz'})),
-    # What a program for arm64 Linux is made of: a sample of the cases that pass there, so they keep passing.
-    Route('code generation or std', r'(?:src/(?:core|lower|opt|native)(?:/|\.zig$)|lib/std/)(?!.*\.md$)', fast=frozenset({'linux-arm64'})),
-    # What decides how a program for arm64 Linux is built and judged: every case, to find new passes too.
-    Route('arm64 code or its case lane', r'(?:src/(?:native/arm64/|core/emit_arm64\.zig|native/elf\.zig|target\.zig'
-          r'|cases(?:/|\.zig))|tests/targets/|tools/target_cases\.py$)', fast=frozenset({'linux-arm64 corpus'})),
-    Route('docs', r'(?:docs/.*\.md$|src/.*\.zig$|tools/(?:check_docs(?:_integration)?|test_check_docs|unwrap_md)\.py$)',
+    Route('compiler source', r'(?:src/|lib/|vendor/|build(?:_runtime)?\.zig)(?!.*\.md$)', fast=frozenset({'units', 'build'}),
+          hand=frozenset({'docs'}), gate=frozenset({'value-fuzz'})),
+    # What a program for arm64 Linux is made of: by hand, a sample of the cases that pass there.
+    Route('code generation or std', r'(?:src/(?:core|lower|opt|native)(?:/|\.zig$)|lib/std/)(?!.*\.md$)',
+          fast=frozenset({'linux-arm64 cases'}), hand=frozenset({'linux-arm64'})),
+    # How a program for arm64 Linux is built: by hand, every case, to find new passes too.
+    Route('arm64 code', r'src/(?:native/arm64/|core/emit_arm64\.zig|native/elf\.zig|target\.zig)',
+          fast=frozenset({'linux-arm64 cases'}), hand=frozenset({'linux-arm64 corpus'})),
+    # The lane's own tooling, which runs and judges the cases: the sample; by hand, every case.
+    Route('arm64 case lane', r'(?:src/cases(?:/|\.zig)|tests/targets/|tools/target_cases\.py$)',
+          fast=frozenset({'linux-arm64'}), hand=frozenset({'linux-arm64 corpus'})),
+    Route('docs', r'(?:docs/.*\.md$|tools/(?:check_docs(?:_integration)?|test_check_docs|unwrap_md)\.py$)',
           fast=frozenset({'docs'})),
     Route('markdown', MARKDOWN, fast=frozenset({'markdown'})),
     Route('runtime layout check', r'tools/(?:test_)?runtime_layout\.py$', fast=frozenset({'runtime-layout'})),
@@ -160,21 +177,22 @@ ROUTES = (
     Route('std', r'lib/std/', cases=('err_module_names', 'err_internals'), fast=frozenset({'api'})),
     Route('std source', r'lib/std/.*\.kova$', fast=frozenset({'std-check'})),
     Route('CRC tables', r'lib/std/checksum/tables\.kova\Z', cases=('crc_tables',)),
-    Route('std public signature', r'lib/std/.*\.kova$', lines=r'\s*pub\b', fast=frozenset({'check'})),
+    Route('std public signature', r'lib/std/.*\.kova$', lines=r'\s*pub\b', fast=frozenset({'check'}),
+          hand=frozenset({'check sample'})),
     Route('std export fn', r'lib/std/', lines=r'.*\bexport fn\b', cases=C_ABI),
     # Compile the runtime as C with warnings as errors: tty-fatal covers the C library
     # and program layouts, epoll-shared covers epoll with and without sanitizers.
     Route('runtime', r'lib/runtime/', cases=C_ABI, gate=RUNTIME_LANES,
-          fast=frozenset({'checked-heap', 'sanitized-runtime', 'written-static', 'runtime-layout',
-                           'runtime-conformance'})),
+          fast=frozenset({'checked-heap', 'sanitized-runtime', 'runtime-layout', 'runtime-conformance'}),
+          hand=frozenset({'written-static', 'units'})),
     Route('value walks', r'src/(?:core/(?:clone|display|drop|translate|values|walk)|checker/(?:format|operators))\.zig$',
           gate=frozenset({'runtime-probes'})),
     Route('link or std I/O', r'(?:src/native/(?:static_)?link|lib/std/(?:net|io|fs|task|process)\b)', gate=RUNTIME_LANES),
     Route('lowering, optimiser or native', r'src/(?:lower|opt|native|host)(?:/|\.zig$)', gate=frozenset({'native-probes'})),
     # Syntax, formatting and diagnostic handling can all change the check verdict.
     Route('front end', r'src/(?:parser(?:/.*)?|lexer|ast|format|doc|diag|driver/(?:diagnose|fixes))\.zig$',
-          fast=frozenset({'check'})),
-    Route('checker', r'src/checker(?:/|\.zig$)', fast=frozenset({'check'})),
+          fast=frozenset({'check'}), hand=frozenset({'check sample'})),
+    Route('checker', r'src/checker(?:/|\.zig$)', fast=frozenset({'check'}), hand=frozenset({'check sample'})),
     Route('move, view or spawn rules', r'src/checker/(?:moves|views|concurrency|held)\.zig$',
           gate=frozenset({'ownership-fuzz'})),
     Route('crypto, x509 or tls', r'lib/std/(?:crypto|x509|tls)/', gate=frozenset({'tls-suites'})),
@@ -279,6 +297,22 @@ HOST_PASSES = lane_passes(NATIVE[host_target()]) if host_target() in NATIVE else
 # `fast`'s fixed self-checking programs: a regression set, the same seeds each run. Known declines pass.
 FAST_VALUE_SEEDS = '0..199'
 FAST_VALUE_JOBS = 6
+# The routes' `hand` checks, each sampling or sweeping cases the change didn't touch: what it covers, where the
+# scheduled main run covers it, the --only step that runs it in `fast`, and what that runs. fast notes the ones the
+# change routes.
+HAND = {
+    'docs': ('the documentation examples', "main's check-docs lane compiles them", 'docs', 'them'),
+    'check sample': ('kova check beyond the changed and routed cases', "main's kova-check lane checks every case",
+                     'check', 'a sample of every subject'),
+    **dict.fromkeys(('linux-arm64', 'linux-arm64 corpus'), (
+        'linux-arm64 over every case', "main's linux-arm64 lane runs every case on arm64 Linux", 'linux-arm64',
+        'a sample under qemu (every case after a change to how arm64 programs are built or judged)')),
+    # main's checking-heap and sanitized-runtime lanes don't run the routed cases: fast runs those two modes.
+    'written-static': ('written-static over the routed cases', "main's written-static lane runs every executable case",
+                       'written-static', 'it'),
+    'units': ('the Zig unit tests a runtime change could reach', "main's debug-units lane runs every one", 'units',
+              'every one'),
+}
 # Set for fast's Python suites: tools/gate/test_heavy.py then leaves heavy.sh's queue to the 'heavy-queue' step.
 HEAVY_QUEUE_TEST = 'KOVA_HEAVY_QUEUE_TEST'
 VERIFY = '-Dverify-lowered=true'
@@ -401,7 +435,7 @@ def routable_probe(name):
 def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snapshot_checks=False, update=False):
     """The steps `fast` runs for `changed`, and the routes behind them."""
     routes = matches(changed)
-    cases, touched, probes, extra = list(filters), set(), [], {}
+    cases, touched, probes, extra, hand = list(filters), set(), [], {}, {}
     for route, hits in routes:
         for template in route.cases:
             names = [m.expand(template) for m in hits]
@@ -415,11 +449,16 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
             probes += [m.expand(template) for m in hits]
         for check in route.fast:
             extra.setdefault(check, reason(route, hits))
+        for check in route.hand:  # in the plan with --only of its step
+            (extra if only == check.split()[0] else hand).setdefault(check, reason(route, hits))
     routed_filters = [c for c in cases if c]
     cases = sorted(set(filters) if update else set(routed_filters) | touched)
     probes = sorted(p for p in set(probes) if routable_probe(p))
     heavy = queued('test')
-    steps, notes = [], []
+    steps = []
+    # In HAND's order: a route's checks are a set.
+    notes = list(dict.fromkeys(f'not run: {what}: {where}; --only {step} runs {here} here'
+                               for check, (what, where, step, here) in HAND.items() if check in hand and only is None))
 
     def add(name, why, argv=None, run=None, cwd=ROOT, passing=(0,), prepare=None, validate=None, env=None):
         if only in (None, name) or (name == 'build' and only in (
@@ -474,13 +513,20 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
     if 'runtime-conformance' in extra or only == 'runtime-conformance':
         add('runtime-conformance', extra.get('runtime-conformance', '--only=runtime-conformance'),
             [sys.executable, '-B', str(ROOT / 'tools/runtime_conformance.py'), 'host', 'aarch64-linux-musl', 'aarch64-macos'])
-    if 'units' in extra or only == 'units':
-        picked_units = unit_filters(changed.paths)
+    picked_units = unit_filters(changed.paths) if 'units' in extra or only == 'units' else None
+    if only == 'units' and picked_units is None:
+        picked_units = []
+    if picked_units is not None:
         why = extra.get('units', '--only=units') + (f': tests named {", ".join(picked_units)}' if picked_units else '')
         add('units', why, [*heavy, 'zig', 'build', 'test-units', VERIFY, *(f'-Dunit-filter={f}' for f in picked_units),
                            '--summary', 'line'],
             validate=lambda picked: [error] if (error := build_verdict(picked, units=True)) else [])
-    wants_check = 'check' in extra or only == 'check'
+    # kova check: the changed and routed cases; with --only check, a sample of every subject too.
+    check_names = set()
+    if 'check' in extra and only is None:
+        paths = case_paths(ROOT)
+        check_names = (touched | select(paths, routed_filters)) & paths.keys()
+    wants_check = bool(check_names) or only == 'check'
     wants_docs = 'docs' in extra or only == 'docs'
     wants_cli = 'cli-smoke' in extra or only == 'cli-smoke'
     wants_fuzz = 'value-fuzz' in extra or only == 'value-fuzz'
@@ -523,7 +569,8 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
             picked = target_sample(ratchet, paths, TARGET_SAMPLE_PER_SUBJECT)
             targets[target] = sorted((picked | touched | select(paths, routed_filters)) & paths.keys())
         elif f'{target} cases' in extra:
-            targets[target] = sorted((touched | select(paths, routed_filters)) & paths.keys())
+            targets[target] = sorted((touched | select(paths, filters)) & paths.keys())
+    targets = {target: names for target, names in targets.items() if names != []}
     needs_build = scoped_paths if only in SUPPLEMENTAL else (cases or targets or 'api' in extra or wants_check or wants_fuzz)
     if only == 'std-check':
         needs_build = 'std-check' in extra
@@ -535,8 +582,11 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
         runner = [] if only == 'std-check' else ['cases-runner']
         add('build', 'kova' + (' and the case runner' if runner else '') + ' for the checks below',
             [*heavy, 'zig', 'build', 'install', *runner, VERIFY, '--summary', 'line'])
-    elif wants_cli and (not wants_docs or only == 'cli-smoke'):
+    elif wants_cli:
         add('build', 'kova for the CLI output smoke', [*heavy, 'zig', 'build', 'install', VERIFY, '--summary', 'line'])
+    elif 'build' in extra and only is None:
+        # Units build only the code their tests reach: whether the compiler and the case runner still build.
+        add('build', extra['build'], [*heavy, 'zig', 'build', 'install', 'cases-runner', VERIFY, '--summary', 'line'])
     if 'std-check' in extra:
         # The compiler checks all of std together, including users of changed modules.
         add('std-check', extra['std-check'],
@@ -577,8 +627,6 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
                 return True, f'not run: no {emulator} on the PATH'
             add(target, why, run=not_run)
             continue
-        if names == []:
-            continue
         report = scratch / (target + '.jsonl')
         where = Path('tests/cases') if names is None else scratch / (target + '-cases')
 
@@ -600,7 +648,6 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
     if wants_docs:
         add('docs', extra.get('docs', '--only=docs'),
             [*heavy, 'zig', 'build', 'check-docs', VERIFY, '--summary', 'line'])
-    # check-docs itself depends on install. A CLI-only diff doesn't need a second build command.
     if wants_cli:
         add('cli-smoke', extra.get('cli-smoke', '--only=cli-smoke'),
             [*heavy, sys.executable, '-B', 'tools/cli_smoke.py', 'zig-out/bin/kova', str(scratch / 'cli-smoke')])
@@ -617,19 +664,22 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
         add('probes', 'probes: ' + ', '.join(probes),
             [*heavy, 'zig', 'build', 'native-probes', VERIFY, '-Dfilter=' + ','.join(probes), '--summary', 'line'])
     if wants_check:
-        # The target lanes' fixed sample of every subject, and the changed and routed cases; main's kova-check
-        # lane checks every case.
-        # Picked when the step starts: reading every case's sources takes about a second.
+        # main's kova-check lane checks every case.
+        # A sample is picked when the step starts: reading every case's sources takes about a second.
         paths = case_paths(ROOT)
         where = scratch / 'check-cases'
 
         def stage():
             if not where.exists():
-                picked = target_sample(paths.keys(), paths, CHECK_SAMPLE_PER_SUBJECT)
-                names = (picked | touched | select(paths, routed_filters)) & paths.keys()
+                names = check_names
+                if only == 'check':
+                    picked = target_sample(paths.keys(), paths, CHECK_SAMPLE_PER_SUBJECT)
+                    names = (picked | touched | select(paths, routed_filters)) & paths.keys()
                 stage_cases(paths, where, sorted(names))
 
-        add('check', f'{extra.get("check", "--only=check")}: a sample of each subject, and the changed and routed cases',
+        scope = (': a sample of each subject, and the changed and routed cases' if only == 'check'
+                 else ': ' + ', '.join(sorted(check_names)))
+        add('check', extra.get('check', '--only=check') + scope,
             [*queued('cases'), 'zig-out/bin/cases', 'zig-out/bin/kova', str(where), '--mode=check',
              f'--jobs={CASE_JOBS}', f'--report={scratch / "check.jsonl"}'], prepare=stage)
     if only in SUPPLEMENTAL and not scoped_paths:
@@ -654,17 +704,20 @@ def queued(token):
 
 
 def unit_filters(paths):
-    """The Zig unit tests `fast` runs for a change to `paths`, as name filters; empty: every test. A test's name
-    starts with its file's path under src/ (`core.verify.test.…`), so a change to compiler source runs its own area's
-    tests (`core.` for anything under src/core/), and Zig builds only the code they reach: a fifth of the whole test
-    build for src/core. A change to std's sources runs the tests that read them as data (its file list, C and reach,
-    its public names, its docs). The tests of other areas that reach the change through the compiler, and a change
-    elsewhere (the runtime, vendor/, the build script) or to an area without tests of its own, run every test;
-    main's debug-units lane runs every test on every run."""
-    filters = set()
+    """The Zig unit tests `fast` runs for a change to `paths`, as name filters; empty: every test; None: none. A
+    test's name starts with its file's path under src/ (`core.verify.test.…`), so a change to compiler source runs
+    its own area's tests (`core.` for anything under src/core/), and Zig builds only the code they reach: a fifth of
+    the whole test build for src/core. A change to std's sources runs the tests that read them as data (its file
+    list, C and reach, its public names, its docs). A change to the runtime runs none: its own suite is the
+    runtime-conformance step. The tests of other areas that reach the change through the compiler are main's
+    debug-units lane's, which runs every test on every run; a change elsewhere (vendor/, the build script) or to an
+    area without tests of its own runs every test."""
+    filters = None
     for path in paths:
-        if not any('units' in route.fast and re.match(route.paths, path) for route in ROUTES):
+        if not any('units' in route.fast and re.match(route.paths, path) for route in ROUTES) or (
+                path.startswith('lib/runtime/')):
             continue
+        filters = filters or set()
         if path.startswith('lib/std/'):
             filters.update(STD_UNIT_TESTS)
             continue
@@ -672,7 +725,7 @@ def unit_filters(paths):
         if area is None or not has_unit_tests(area[1]):
             return []
         filters.add(area[1] + '.')
-    return sorted(filters)
+    return None if filters is None else sorted(filters)
 
 
 def has_unit_tests(area):
