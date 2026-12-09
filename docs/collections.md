@@ -114,7 +114,7 @@ Methods: `->put(own k, own v)` (insert or replace; the only insert), `.get(k) ?V
 
 `(own m).into_list()` hands over the entry list without cloning keys or values. It packs the list in place first if there are holes left by removals.
 
-Hashing uses one seed per process. A map still iterates in insertion order, not hash order.
+Hashing uses one seed per process, from the system; a test under `kova test` hashes with its own seed, derived from its name (`kova doc tests#seeds`). A map still iterates in insertion order, not hash order.
 
 ## Sets
 

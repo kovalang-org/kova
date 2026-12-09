@@ -90,16 +90,16 @@ KOVA_RT bool kova_native_sim_body(void (*entry)(struct kova_native_world), uint6
     return true;
 }
 
-static void kova_native_test_begin(int argc, char **argv, bool checked_heap) {
+static void kova_native_test_begin(int argc, char **argv, bool checked_heap, uint64_t seed) {
     kova_testing = true;
     if (argc > 3 && argv[3][0]) kova_panic_path = argv[3];
     if (checked_heap) kova_start_checked();
     else kova_start();
-    kova_start_hash();
+    kova_start_test_hash(seed);
 }
 
 // A test image, written or system-linked, carries every requested root; argv[1] selects
-// one by its index. Each root has exactly one of the two entry forms.
+// one by its index, argv[2] is the test's seed. Each root has exactly one of the two entry forms.
 struct kova_native_test_root {
     void (*plain)(void);
     void (*simulated)(struct kova_native_world);
@@ -110,10 +110,11 @@ KOVA_RT int kova_native_tests(int argc, char **argv, const struct kova_native_te
     char *end;
     unsigned long long index = strtoull(argv[1], &end, 10);
     if (*end != '\0' || index >= count) return 2;
-    kova_native_test_begin(argc, argv, checked_heap);
+    const uint64_t seed = argc > 2 ? strtoull(argv[2], NULL, 10) : 0;
+    kova_native_test_begin(argc, argv, checked_heap, seed);
     const struct kova_native_test_root *root = &roots[index];
     if (root->simulated) {
-        if (!kova_native_sim_body(root->simulated, argc > 2 ? strtoull(argv[2], NULL, 10) : 0, argc > 4 ? argv[4] : NULL))
+        if (!kova_native_sim_body(root->simulated, seed, argc > 4 ? argv[4] : NULL))
             return kova_native_status(1);
     } else root->plain();
     return kova_native_test_status();

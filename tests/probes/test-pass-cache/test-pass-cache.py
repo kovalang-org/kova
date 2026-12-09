@@ -107,22 +107,30 @@ test "stop request state" {
     testing::expect(!delayed.requested())
 }
 
+// A test's hash seed comes from its name, so neither a hash nor a map keeps its pass from reuse.
 test "salted" {
     testing::expect(u64(1).hash() != u64(2).hash())
+}
+
+test "map" {
+    var m = Map<String, u32>.new()
+    m->put("a", 1)
+    m->put("b", 2)
+    testing::expect_eq(m.get("b"), 2)
 }
 
 test "panic" panics "expected" {
     panic("expected message")
 }
 ''')
-cold = dict.fromkeys(('plain', 'world', 'real', 'debug', 'stop request state', 'salted', 'panic', 'sibling', 'command'), 'pass')
-warm = cold | dict.fromkeys(('plain', 'world', 'stop request state', 'panic', 'sibling', 'command'), 'cached')
+cold = dict.fromkeys(('plain', 'world', 'real', 'debug', 'stop request state', 'salted', 'map', 'panic', 'sibling', 'command'), 'pass')
+warm = cold | dict.fromkeys(('plain', 'world', 'stop request state', 'salted', 'map', 'panic', 'sibling', 'command'), 'cached')
 verdicts(run('--no-cache'), **cold)
 verdicts(run(KOVA_TEST_FRESH='1'), **cold)
 verdicts(run(), **cold)  # Neither override writes a receipt.
 out = run()
 verdicts(out, **warm)
-assert test_counts(out, 9, cached=6) and ': not cached\n' in out, out
+assert test_counts(out, 10, cached=8) and ': not cached\n' in out, out
 verdicts(run(LD_BIND_NOW='1'), **cold)
 verdicts(run('--seed=17'), **cold)
 verdicts(run('--internal-checked-heap'), **cold)

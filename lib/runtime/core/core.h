@@ -356,8 +356,8 @@ __attribute__((unused)) static kova_string kova_read_string(const void *p) {
     return (kova_string){b, n, n + 1};
 }
 
-// The seed for standard library hashing. Programs set it at startup; libraries initialize
-// it on the first call to `kova_os_hash_seed`.
+// The seed for standard library hashing. Programs set it at startup, tests to their own seed;
+// libraries initialize it on the first call to `kova_os_hash_seed`.
 KOVA_STATE uint64_t kova_hash_seed;
 
 // Test binaries prefix `debug_print` lines with `KOVA_DEBUG_MARK` so the runner can show
@@ -585,6 +585,12 @@ __attribute__((unused)) KOVA_RT void kova_start_hash(void) {
     // Read into a local: with its address never taken, the C compiler knows no store
     // through a pointer changes `kova_hash_seed`, and keeps it in a register in a loop.
     const uint64_t seed = kova_system_entropy();
+    kova_hash_seed = seed;
+}
+
+// A test's start-up sets its own seed instead, the one its simulated world takes too: derived
+// from its name, or `--seed`'s, so every run of the test hashes alike and its pass can be reused.
+__attribute__((unused)) KOVA_RT void kova_start_test_hash(uint64_t seed) {
     kova_hash_seed = seed;
 }
 

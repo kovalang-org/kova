@@ -25,8 +25,8 @@ const test_replay = @import("test_replay.zig");
 const test_cache = @import("test_cache.zig");
 const TestIo = @import("../native/wire.zig").TestIo;
 
-/// The seed of the simulated world of the test named `name`: 64-bit FNV-1a of the name, so
-/// it stays the same from run to run, and a cached pass stays valid.
+/// The seed of the test named `name`, its hashing's and its simulated world's: 64-bit FNV-1a
+/// of the name, so it stays the same from run to run, and a cached pass stays valid.
 fn nameSeed(name: []const u8) u64 {
     var h: u64 = 0xcbf29ce484222325;
     for (name) |b| h = (h ^ b) *% 0x100000001b3;
@@ -73,8 +73,8 @@ const debug_mark = 0x1e;
 
 /// `runner`: the words of the command that runs an executable for another target here, as
 /// `qemu-aarch64-static`; none for the host's.
-fn runWrittenTest(a: Allocator, io: Io, exe: []const u8, runner: []const []const u8, index: []const u8, cap: TestIo, note: ?[:0]const u8, timeout: ?u32) !std.process.RunResult {
-    const seed_arg = if (cap == .simulated) try std.fmt.allocPrint(a, "{d}", .{cap.simulated.seed}) else "0";
+fn runWrittenTest(a: Allocator, io: Io, exe: []const u8, runner: []const []const u8, index: []const u8, seed: u64, cap: TestIo, note: ?[:0]const u8, timeout: ?u32) !std.process.RunResult {
+    const seed_arg = try std.fmt.allocPrint(a, "{d}", .{seed});
     const args = [_][]const u8{ exe, index, seed_arg, note orelse "", if (cap == .simulated) cap.simulated.testdata else "" };
     const argv = args[0..if (cap == .simulated) 5 else if (note != null) 4 else 3];
     // The test dies with `kova`, as an in-memory one does.
@@ -88,21 +88,21 @@ fn runWrittenTest(a: Allocator, io: Io, exe: []const u8, runner: []const []const
     });
 }
 
-fn testIo(a: Allocator, dir: []const u8, t: C.Test, seed: u64) !TestIo {
+fn testIo(a: Allocator, dir: []const u8, t: C.Test) !TestIo {
     if (t.io == .none) return .none;
     const module_dir = try std.fs.path.join(a, &.{ dir, std.fs.path.dirname(t.file) orelse "." });
     return switch (t.io) {
         .none => unreachable,
         .real => .{ .real = try a.dupeSentinel(u8, module_dir, 0) },
-        .simulated => .{ .simulated = .{ .seed = seed, .testdata = try std.fmt.allocPrintSentinel(a, "{s}/testdata", .{module_dir}, 0) } },
+        .simulated => .{ .simulated = .{ .testdata = try std.fmt.allocPrintSentinel(a, "{s}/testdata", .{module_dir}, 0) } },
     };
 }
 
 /// Run admitted native tests in separate child processes. If system linking is needed,
 /// link the test executable once. The sanitizer mode applies to both linked C and Kova code.
 /// A failing test shows what it wrote; a passing one shows only its `debug_print` lines.
-/// Expected panics are checked against the runtime's panic note (`panicOutcome`). Simulated
-/// I/O uses the command-line seed if given, or one derived from the test name.
+/// Expected panics are checked against the runtime's panic note (`panicOutcome`). A test's
+/// hashing and simulated I/O use the command-line seed if given, or one derived from its name.
 pub const CoreTests = struct {
     /// What the tests are built for.
     target: @import("../target.zig").Target,
@@ -189,8 +189,9 @@ pub fn runWithCore(arena: Allocator, io: Io, env: *std.process.Environ.Map, out:
     var cached: usize = 0;
     for (module.tests, 0..) |t, i| {
         const test_seed = seed orelse nameSeed(t.name);
-        const replay_seed = if (t.io == .simulated) test_seed else null;
-        var capability = try testIo(arena, dir, t, test_seed);
+        // A replay keeps a simulated test's seed, and any test's under `--seed=N`.
+        const replay_seed = if (t.io == .simulated or seed != null) test_seed else null;
+        var capability = try testIo(arena, dir, t);
         const key = if (cache) |c_pass| c_pass.key(t, i, test_seed, &capability) else null;
         if (key) |k| {
             if (cache.?.has(k)) {
@@ -210,7 +211,7 @@ pub fn runWithCore(arena: Allocator, io: Io, env: *std.process.Environ.Map, out:
         const crashes = crash_note.mark();
         const native: Outcome = native_entry: {
             if (written) |fragments| {
-                const result = runWrittenTest(arena, io, native_exe, core.runner, index, capability, note, timeout) catch |err| switch (err) {
+                const result = runWrittenTest(arena, io, native_exe, core.runner, index, test_seed, capability, note, timeout) catch |err| switch (err) {
                     error.Timeout => break :native_entry .timed_out,
                     else => return err,
                 };
@@ -223,6 +224,7 @@ pub fn runWithCore(arena: Allocator, io: Io, env: *std.process.Environ.Map, out:
             const runtime_file = if (key != null) cache.?.runtime_file else null;
             const result = hosted.launchTest(arena, io, program, if (release) .release else .dev, runtime == .checked_heap, .{
                 .note = note,
+                .seed = test_seed,
                 .capability = capability,
                 .backend = backend,
             }, timeout, runtime_file) catch |err| switch (err) {
@@ -239,7 +241,7 @@ pub fn runWithCore(arena: Allocator, io: Io, env: *std.process.Environ.Map, out:
             .timed_out => {
                 if (receipt) |rows| rows[i] = .timed_out;
                 try out.print("FAIL  {s} \"{s}\"\n      test timed out\n", .{ t.file, t.name });
-                try test_replay.write(arena, out, invocation, t.file, t.name, replay_seed);
+                try test_replay.write(arena, out, invocation, t.file, t.name, replay_seed, t.io == .simulated);
                 continue;
             },
         };
@@ -287,7 +289,7 @@ pub fn runWithCore(arena: Allocator, io: Io, env: *std.process.Environ.Map, out:
         };
         // Where it crashed, on macOS, where no crash report is written.
         if (result.term == .signal) try crash_note.writeSince(out, crashes, "      ");
-        try test_replay.write(arena, out, invocation, t.file, t.name, replay_seed);
+        try test_replay.write(arena, out, invocation, t.file, t.name, replay_seed, t.io == .simulated);
     }
     const total = module.tests.len;
     if (test_fragments) try report.print("native selected test: {d} emitted fragments\n", .{native_fragments});

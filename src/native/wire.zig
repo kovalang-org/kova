@@ -16,10 +16,12 @@ const magic = "KOVALA\x0a\x00";
 pub const TestIo = union(enum) {
     none,
     real: [:0]const u8, // module directory
-    simulated: struct { seed: u64, testdata: [:0]const u8 },
+    simulated: struct { testdata: [:0]const u8 },
 };
 pub const Test = struct {
     note: ?[:0]const u8,
+    /// The test's seed: its hashing's and, when simulated, its world's.
+    seed: u64,
     capability: TestIo = .none,
     backend: support.IoBackend = .auto,
 };
@@ -82,11 +84,9 @@ pub fn write(w: *Writer, req: Request) !void {
             switch (test_case.capability) {
                 .none => {},
                 .real => |cwd| try putBytes(w, cwd[0 .. cwd.len + 1]),
-                .simulated => |sim| {
-                    try w.writeInt(u64, sim.seed, .little);
-                    try putBytes(w, sim.testdata[0 .. sim.testdata.len + 1]);
-                },
+                .simulated => |sim| try putBytes(w, sim.testdata[0 .. sim.testdata.len + 1]),
             }
+            try w.writeInt(u64, test_case.seed, .little);
             try w.writeByte(@backingInt(test_case.backend));
             const note = test_case.note orelse "";
             try putBytes(w, note[0 .. note.len + 1]);
@@ -256,8 +256,9 @@ pub fn read(a: Allocator, data: []const u8) (Allocator.Error || Invalid)!Request
             const capability: TestIo = switch (try r.tag(std.meta.Tag(TestIo))) {
                 .none => .none,
                 .real => .{ .real = try r.z() },
-                .simulated => .{ .simulated = .{ .seed = try r.int(u64), .testdata = try r.z() } },
+                .simulated => .{ .simulated = .{ .testdata = try r.z() } },
             };
+            const seed = try r.int(u64);
             const backend = try r.tag(support.IoBackend);
             const note = try r.z();
             break :blk .{ .test_case = .{
@@ -265,6 +266,7 @@ pub fn read(a: Allocator, data: []const u8) (Allocator.Error || Invalid)!Request
                 .guard = guard,
                 .launch = .{
                     .note = if (note.len == 0) null else note,
+                    .seed = seed,
                     .capability = capability,
                     .backend = backend,
                 },
@@ -341,7 +343,7 @@ test "test requests carry the full unsigned seed, not process state" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const t: Test = .{ .note = "/panic", .backend = .threads, .capability = .{ .simulated = .{ .seed = std.math.maxInt(u64), .testdata = "/pkg/src/testdata" } } };
+    const t: Test = .{ .note = "/panic", .seed = std.math.maxInt(u64), .backend = .threads, .capability = .{ .simulated = .{ .testdata = "/pkg/src/testdata" } } };
     var out: Writer.Allocating = .init(a);
     try write(&out.writer, .{
         .mode = .dev,

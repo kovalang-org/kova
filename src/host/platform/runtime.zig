@@ -153,12 +153,14 @@ pub const TestChild = struct {
     child: Child,
     sim: ?SimRuntime,
     status: *const fn () callconv(.c) c_int,
+    /// Sets the hash seed to the test's own, where the image hashes.
+    start_hash: ?*const fn (u64) callconv(.c) void,
 
     pub fn enter(rt: TestChild, t: WireTest, addr: usize) bool {
         rt.child.begin(true, t.note);
+        if (rt.start_hash) |start| start(t.seed);
         if (rt.sim) |sim| {
-            const fixture_input = t.capability.simulated;
-            const world = sim.new(fixture_input.seed, fixture_input.testdata) orelse return false;
+            const world = sim.new(t.seed, t.capability.simulated.testdata) orelse return false;
             defer sim.drop(world, "the end of the test");
             const fixture: TestingWorld = .{ .root = .{ .world = world } };
             const body: *const fn (TestingWorld) callconv(.c) void = @ptrFromInt(addr);
@@ -172,8 +174,15 @@ pub const TestChild = struct {
 };
 
 pub fn testChild(rt: Runtime, t: WireTest) !TestChild {
+    var base = try rt.child();
+    // A test hashes with its own seed, never the system's.
+    base.start_hash = null;
     return .{
-        .child = try rt.child(),
+        .child = base,
+        .start_hash = if (rt.uses_hash)
+            @ptrCast(@alignCast(std.c.dlsym(rt.handle, "kova_start_test_hash") orelse return error.NativeRuntimeMissing))
+        else
+            null,
         .status = @ptrCast(@alignCast(std.c.dlsym(rt.handle, "kova_native_test_status") orelse return error.NativeRuntimeMissing)),
         .sim = switch (t.capability) {
             .none, .real => null,

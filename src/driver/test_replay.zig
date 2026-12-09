@@ -30,11 +30,13 @@ pub const Invocation = struct {
     target: Target,
 };
 
-pub fn write(arena: std.mem.Allocator, out: *Writer, invocation: Invocation, file: []const u8, name: []const u8, seed: ?u64) !void {
+/// `seed`: the one the replay passes as `--seed`; `show_seed` prints it on a line of its own
+/// too, as for a simulated test, whose seed is otherwise derived from its name unseen.
+pub fn write(arena: std.mem.Allocator, out: *Writer, invocation: Invocation, file: []const u8, name: []const u8, seed: ?u64, show_seed: bool) !void {
     const path = try invocation.paths.file(arena, file);
     const exe = invocation.exe;
     const command = Arg{ .text = exe, .quote = !std.mem.eql(u8, exe, "kova") and std.mem.indexOfScalar(u8, exe, '/') == null };
-    if (seed) |n| try out.print("      seed: {d}\n", .{n});
+    if (show_seed) try out.print("      seed: {d}\n", .{seed.?});
     try out.print(prefix ++ "{f} test", .{command});
     if (invocation.release) try out.writeAll(" --release");
     switch (invocation.sanitize) {

@@ -11,7 +11,7 @@ aliases: [test, testing, unit-test, assert, expect, mock, fake, stub, simulation
 - [Test files](#test-files): Put tests in `.test.kova` files; narrow by path or exact name, or use `--list`.
 - [Cached passes](#cached-passes): `cached` is a reused pass; force a fresh run with `--no-cache`.
 - [Simulated worlds](#simulated-worlds): Take `testing::World` to run against simulated I/O, including files you create.
-- [Seeds](#seeds): Use the printed seed to replay a simulated failure.
+- [Seeds](#seeds): A test's seed comes from its name and fixes its hashes; use the printed seed to replay a simulated failure.
 - [Assertions](#assertions): Use `expect_eq` for values; test an optional for null before reading its fields.
 - [Panic tests](#panic-tests): Use `panics "prefix"` for a test that must abort with that message.
 - [Debug printing](#debug-printing): `debug_print` writes to real stderr even with simulated I/O.
@@ -29,7 +29,7 @@ Use `kova test src/cache --name='a cache hit'` to keep only tests with the exact
 
 Add `--list` to see what a selection would run without building or running it. Each line is `file: name`. Paths are relative to the package root, or just the file name for a standalone test file. Split at the first `: `, even if the test name contains another. Lines are ordered by file, then by declaration order; only line breaks in names are escaped (`\r` or `\n`).
 
-A failed test prints a `replay:` command. Run it from the same working directory to rerun just that test. It keeps the release and sanitizer flags, and includes the seed only for a test that takes `testing::World`.
+A failed test prints a `replay:` command. Run it from the same working directory to rerun just that test. It keeps the release and sanitizer flags, and includes the seed for a test that takes `testing::World`, or for every test when the run was given `--seed=N`.
 
 | Header | Gets |
 |---|---|
@@ -115,9 +115,10 @@ test "read a file written in the test" (sim: testing::World) {
 
 ## Seeds
 
-- Each simulated test's seed is derived from its name, so every run of an unchanged test behaves the same.
-- The seed decides task turn order, the bytes `std::random` gives, and `fs::mkdtemp` names. It never changes a time on the fake clock, and it never makes a call fail.
-- A failed or timed-out simulated test prints its seed. `--seed=N` applies to every world the runner creates (not to `testing::World.new(seed)`); try several seeds to shake out ordering bugs.
+- Each test's seed is derived from its name, so every run of an unchanged test behaves the same.
+- Every test hashes with its seed, so `x.hash()` gives the same value on every run, and a test that uses a `Map` or `Set` can reuse its pass. A program outside `kova test` hashes with a seed the system gives it.
+- In a simulated test the seed also decides task turn order, the bytes `std::random` gives, and `fs::mkdtemp` names. It never changes a time on the fake clock, and it never makes a call fail.
+- A failed or timed-out simulated test prints its seed. `--seed=N` applies to every test and every world the runner creates (not to `testing::World.new(seed)`); try several seeds to shake out ordering bugs.
 
 ## Assertions
 

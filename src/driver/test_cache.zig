@@ -196,7 +196,6 @@ fn blockedFragments(a: Allocator, fragments: []const image.Fragment) !?[]const b
 fn hostDependent(name: []const u8) bool {
     for ([_][]const u8{
         "kova_native_debug_ref",
-        "kova_os_hash_seed", // `x.hash()` can observe the per-process seed.
         "kova_native_fmt_pointer", // Formatting can observe a process address.
     }) |effect| {
         if (std.mem.eql(u8, name, effect)) return true;
