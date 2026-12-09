@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from batch import Gate, RetryFailed, Step, Support, batch, case_names, case_seconds, lane_rank, routing, sanitized_cases
-from chunks import CaseLanes, Lane, case_rows, check_rows, chunks, class_counts, run_chunk, select
+from chunks import CaseLanes, Lane, case_filter, case_rows, check_rows, chunks, class_counts, run_chunk, select
 from test_verdicts import sequential
 
 
@@ -34,6 +34,18 @@ class Chunks(unittest.TestCase):
         names = ['hello', 'err_hello', 'hello_world', 'tasks']
         self.assertEqual(select(names, ['=hello', 'task']), {'hello', 'tasks'})
         self.assertEqual(select(names, ['=', '', '=ell']), set())
+
+    def test_a_user_filter_takes_case_paths_and_refuses_a_part_that_selects_no_case(self):
+        paths = {name: Path('tests/cases', subject, name)
+                 for subject, name in [('programs', 'hello'), ('c-abi', 'cabi'), ('modules', 'err_deps')]}
+        self.assertEqual(case_filter(['hell', '=cabi', 'c-abi/cabi', './tests/cases/modules/err_deps/'], paths),
+                         ['hell', '=cabi', '=cabi', '=err_deps'])
+        for parts, unmatched in [(['hello', 'nope'], 'nope'), (['=hell'], '=hell'), (['modules/cabi'], 'modules/cabi'),
+                                 (['c-abi/cabi/x', 'c-abi/cab'], 'c-abi/cabi/x, c-abi/cab'), (['c-abi'], 'c-abi')]:
+            with self.subTest(parts=parts), self.assertRaises(ValueError) as error:
+                case_filter(parts, paths)
+            self.assertIn(f'no case under tests/cases/ matches {unmatched}: ', str(error.exception))
+            self.assertIn('`=NAME`', str(error.exception))
 
     def test_dispatch_shares_workers_across_lanes_and_keeps_exact_coverage(self):
         both = Barrier(2, timeout=5)

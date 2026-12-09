@@ -270,7 +270,7 @@ HEAVY = str(ROOT / 'tools/heavy.sh')
 sys.dont_write_bytecode = True
 sys.path[:0] = [str(GATE), str(ROOT / 'tools')]
 from core_check import routed_sections  # noqa: E402
-from chunks import CASE_JOBS, case_paths, case_rows, check_rows, diagnostic_only, select, stage_cases  # noqa: E402
+from chunks import CASE_JOBS, FILTER_FORMS, case_filter, case_paths, case_rows, check_rows, diagnostic_only, select, stage_cases  # noqa: E402
 from verdicts import SUMMARY, UNITS, build as build_verdict, cases as case_verdict, excerpt, target_skips  # noqa: E402
 import batch  # noqa: E402
 from target_cases import (DELEGATED, IN_PLACE_LANE, NATIVE, RUN_CHECKOUT, TARGETS,  # noqa: E402
@@ -1289,7 +1289,7 @@ def interrupt(_signum, _frame):
 def options(text):
     parts = [p for p in text.split(',') if p]
     if not parts:
-        raise argparse.ArgumentTypeError('expected comma-separated case-name substrings or =NAMEs')
+        raise argparse.ArgumentTypeError('expected comma-separated parts: ' + FILTER_FORMS)
     return parts
 
 
@@ -1298,7 +1298,8 @@ def main(argv=None):
     sub = p.add_subparsers(dest='command', required=True)
     fast_parser = sub.add_parser('fast', help='Debug checks for what changed in the working tree')
     fast_parser.add_argument('--base', default='main', help='compare with the merge base of this ref (default: main)')
-    fast_parser.add_argument('--filter', type=options, metavar='CASE[,CASE...]', help='add cases to those routed by the diff')
+    fast_parser.add_argument('--filter', type=options, metavar='CASE[,CASE...]',
+                             help='add cases to those routed by the diff: ' + FILTER_FORMS)
     fast_parser.add_argument('--only', choices=FAST_ONLY, help='run this check alone')
     fast_parser.add_argument('-Dupdate=true', dest='update', action='store_true',
                              help='regenerate snapshots for the explicit --filter with --only cases; with --only '
@@ -1319,6 +1320,11 @@ def main(argv=None):
         if args.update and not ((args.only == 'cases' and args.filter) or args.only in TARGETS):
             fast_parser.error('-Dupdate=true requires --only cases and --filter CASE[,CASE...], '
                               'or --only TARGET (its passing cases, those --filter selects or every case)')
+        if args.filter:
+            try:
+                args.filter = case_filter(args.filter, case_paths(ROOT))
+            except ValueError as error:
+                fast_parser.error(str(error))
         return fast(args)
     if args.branch and args.only:
         p.error('--branch runs every lane and cannot take --only')

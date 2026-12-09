@@ -848,6 +848,20 @@ class FastScope(unittest.TestCase):
         changes.assert_called_once_with('c' * 40, worktree=True, end='tree', env=None)
         return out.getvalue()
 
+    def test_filter_takes_case_paths_and_refuses_a_part_that_selects_no_case(self):
+        text = self.dry_run((), '--only=cases', '--filter=c-abi/cabi,tests/cases/modules/err_deps/')
+        self.assertIn('step cases: zig build cases -Dfilter==cabi,=err_deps ', text)
+        # Every --only, an update too: a step over no case would pass having checked nothing.
+        for flags, unmatched in [(['--filter=c-abi/cabix'], 'c-abi/cabix'),
+                                 (['--only=cases', '--filter=hello,no_such_case'], 'no_such_case'),
+                                 (['--only=linux-arm64', '-Dupdate=true', '--filter==no_such_case'], '=no_such_case'),
+                                 (['--only=check', '--filter=modules/cabi'], 'modules/cabi')]:
+            with (self.subTest(flags=flags), redirect_stderr(io.StringIO()) as err,
+                  self.assertRaises(SystemExit) as exc):
+                t.main(['fast', '--dry-run', *flags])
+            self.assertEqual(exc.exception.code, 2)
+            self.assertIn(f'no case under tests/cases/ matches {unmatched}: ', err.getvalue())
+
     def test_unindexed_markdown_diff_keeps_cheap_checks(self):
         text = self.dry_run(('design/memory.md', 'tools/gate/README.md'))
         self.assertEqual([line.split()[1] for line in text.splitlines()[1:]], ['private-refs:', 'markdown:'])

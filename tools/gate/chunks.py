@@ -40,6 +40,29 @@ def select(names, filters):
             if any(name == part[1:] if part.startswith('=') else part and part in name for part in filters)}
 
 
+FILTER_FORMS = ('a part selects each case whose name contains it, `=NAME` the case of that name alone, and '
+                'SUBJECT/NAME or tests/cases/SUBJECT/NAME the case at that path')
+
+
+def case_filter(parts, paths):
+    """A `--filter`'s `parts` as `select` takes them, each path (`SUBJECT/NAME`, `tests/cases/SUBJECT/NAME`) as
+    `=NAME`; ValueError naming the parts that select no case of `paths` (`case_paths`): a filter that selects nothing
+    would pass having checked nothing."""
+    picked, unmatched = [], []
+    for typed in parts:
+        part = typed
+        if '/' in typed:  # no case name holds a slash: a path
+            subject, _, name = typed.rstrip('/').removeprefix('./').removeprefix('tests/cases/').partition('/')
+            part = '=' + name if name in paths and paths[name].parent.name == subject else ''
+        if part and select(paths, [part]):
+            picked.append(part)
+        else:
+            unmatched.append(typed)
+    if unmatched:
+        raise ValueError(f'--filter: no case under tests/cases/ matches {", ".join(unmatched)}: {FILTER_FORMS}')
+    return picked
+
+
 def chunks(names, size):
     if size < 1:
         raise ValueError('chunk size must be positive')
