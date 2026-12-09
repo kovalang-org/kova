@@ -965,7 +965,7 @@ pub fn instantiate(arena: Allocator, table: *const Table, functions: *std.ArrayL
         /// Where the body just visited, its errors in `diags` from `errors` on, or the body it
         /// is a copy of (`erred`) has an error, what it reaches is unknown (`Unchecked.erred`).
         fn recordErrors(m: *@This(), errors: usize, erred: bool) !void {
-            if (erred or @import("tables.zig").hasError(m.table.list.diags.items.items[errors..], null, .{ 0, 0 })) try m.marks.add(.unknown);
+            if (erred or @import("tables.zig").hasError(m.table.list.diags.items.items[errors..])) try m.marks.add(.unknown);
         }
 
         const Walked = union(enum) {

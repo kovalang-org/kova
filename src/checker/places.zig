@@ -445,7 +445,7 @@ pub fn allMade(c: *Checker, locals: usize, diags: *const diag.List, reported: us
         const h = while (keys.next()) |k| {
             if (k.* >= locals) break k.*;
         } else return;
-        if (std.debug.runtime_safety and !@import("tables.zig").hasError(diags.items.items[@min(reported, diags.items.items.len)..], null, .{ 0, 0 }))
+        if (std.debug.runtime_safety and !@import("tables.zig").hasError(diags.items.items[@min(reported, diags.items.items.len)..]))
             @panic("a hidden local for a place a call hands out was never made by its use: call `madeAt` or `madeFor` where the value built from the place is used");
         _ = c.places.binds.remove(h);
     }

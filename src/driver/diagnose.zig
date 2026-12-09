@@ -482,7 +482,7 @@ pub fn diagnoseWith(arena: Allocator, io: Io, env: *const std.process.Environ.Ma
         .facts_census = facts_census,
     };
     var module = try checker.check(arena, try std.mem.concat(arena, checker.Unit, &.{ units, std_units }), std_modules, &diags, checking, library);
-    const erred = checker.hasError(diags.items.items[before.len..], null, .{ 0, 0 });
+    const erred = checker.hasError(diags.items.items[before.len..]);
     // The check for errors leaves `std`'s bodies unchecked, as they have none
     // (`checker.Purpose.errors`): where this check found an error in `std`'s own source, as
     // while it is changed, a check of the modules of `std` the build reaches, every body
@@ -521,7 +521,7 @@ pub fn diagnoseWith(arena: Allocator, io: Io, env: *const std.process.Environ.Ma
         _ = try checker.check(arena, try std.mem.concat(arena, checker.Unit, &.{ try reparsed(arena, units, declared, rechecked, found.selection), try every.every(arena, &diags) }), std_modules, &diags, checking, library);
         // An error all of `std` takes away was a module of it the build reaches and
         // `reached` left out: the second check would hide it, so a debug build stops.
-        if (std.debug.runtime_safety and !std_erred and !checker.hasError(diags.items.items[before.len..], null, .{ 0, 0 }))
+        if (std.debug.runtime_safety and !std_erred and !checker.hasError(diags.items.items[before.len..]))
             @panic("a build has an error with the modules of `std` it reaches and none with all of them, and none in `std`'s own source: `StdUnits.reached` left one out");
     }
     // The errors of `std`'s own source the check for errors shows: its parser's, its
@@ -1056,7 +1056,7 @@ pub fn diagnoseStd(arena: Allocator, io: Io, env: *const std.process.Environ.Map
         }
     }
     _ = try checker.check(arena, units, std_modules, &diags, .{ .purpose = .complete, .every = release, .target = build_target }, "");
-    const typing = typed.entries.items.len > 0 and !checker.hasError(diags.items.items, null, .{ 0, 0 });
+    const typing = typed.entries.items.len > 0 and !checker.hasError(diags.items.items);
     if (typing and (formatting != .write or release)) try typed.diagnostics(&diags);
     diag.sort(diags.items.items);
     const sources = try arena.alloc(*const diag.Source, units.len);

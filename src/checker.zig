@@ -91,6 +91,7 @@ const Leave = @import("checker/match.zig").Leave;
 const fallOff = @import("checker/match.zig").fallOff;
 const leaves = @import("checker/match.zig").leaves;
 const stmtStart = @import("checker/match.zig").stmtStart;
+const ErrorLines = @import("checker/tables.zig").ErrorLines;
 const FileScope = @import("checker/tables.zig").FileScope;
 const ModuleSet = @import("checker/tables.zig").ModuleSet;
 const Modules = @import("checker/tables.zig").Modules;
@@ -364,7 +365,7 @@ pub const Unchecked = struct {
         // `calls.pathModule` reports and still gives. That build has its error, and `std`'s
         // body has none: it is left unchecked.
         if (b.file.rejectedImport("c") != null) {
-            if (std.debug.runtime_safety and !hasError(u.diags.items.items, null, .{ 0, 0 }))
+            if (std.debug.runtime_safety and !hasError(u.diags.items.items))
                 @panic("a check reached a function of a module of `std` the build doesn't reach, whose `c.h` it didn't read");
             return &.{};
         }
@@ -401,7 +402,7 @@ pub const Unchecked = struct {
         u.generic_uses[i] = result.generic_uses;
         // A twin's body is its `.` function's, which gives the warnings.
         if (!sig.twin) try u.diags.items.appendSlice(u.arena, warnings.items.items);
-        u.erred[i] = was or hasError(u.diags.items.items[errors..], null, .{ 0, 0 });
+        u.erred[i] = was or hasError(u.diags.items.items[errors..]);
         return result.calls;
     }
 };
@@ -602,7 +603,7 @@ pub fn check(arena: Allocator, input: []const Unit, std_modules: []const []const
     const export_consts = try exportConstants(arena, diags, table.list, table.consts, library);
     const const_used = try arena.alloc(bool, table.consts.list.len);
     for (const_used, table.consts.list) |*u, ct| u.* = ct.used;
-    if (purpose == .fast and hasError(diags.items.items[start..], null, .{ 0, 0 })) return null;
+    if (purpose == .fast and hasError(diags.items.items[start..])) return null;
 
     // Pass 2: the bodies.
     // `std`'s bodies wait until they are reached (`Unchecked`).
@@ -620,7 +621,7 @@ pub fn check(arena: Allocator, input: []const Unit, std_modules: []const []const
     defer later.type_workspace.deinit();
     defer later.facts_rows.deinit();
     @memset(later.bodies, null);
-    const declarations_erred = hasError(diags.items.items, null, .{ 0, 0 });
+    const declarations_erred = hasError(diags.items.items);
     @memset(later.erred, declarations_erred);
     @memset(later.test_erred, declarations_erred);
     var functions: std.ArrayList(C.Function) = .empty;
@@ -667,6 +668,7 @@ pub fn check(arena: Allocator, input: []const Unit, std_modules: []const []const
     var least_authority: std.ArrayList(struct { fn_id: u32, name: ast.Name }) = .empty;
     var import_warnings: diag.List = .{ .arena = arena };
     var twin_diags: std.ArrayList(diag.Diagnostic) = .empty;
+    var error_lines: ErrorLines = .{};
     for (units, files) |unit, *file| {
         // A missing import is reported once per file and module, at its first use. The
         // message names the module.
@@ -754,7 +756,7 @@ pub fn check(arena: Allocator, input: []const Unit, std_modules: []const []const
                 },
             }
             // An error in a body may be what hides a use, so a body with one gets no warning.
-            const clean = body_diags.items.items.len == 0 and !hasError(diags.items.items, unit.src, span);
+            const clean = body_diags.items.items.len == 0 and !try error_lines.has(arena, diags.items.items, unit.src, span);
             if (!clean) if (self) |i| {
                 later.erred[i] = true;
             } else {
@@ -803,7 +805,7 @@ pub fn check(arena: Allocator, input: []const Unit, std_modules: []const []const
                 .@"test" => |t| t.params,
                 else => unreachable,
             }, .calls = result.calls, .warnings = .{ warnings_start, diags.items.items.len } });
-            if (purpose == .fast and hasError(diags.items.items[errors_start..], null, .{ 0, 0 })) return null;
+            if (purpose == .fast and hasError(diags.items.items[errors_start..])) return null;
         }
         // What a file of `std` names is known only from all its bodies, and every other
         // check judges its imports.
@@ -827,7 +829,7 @@ pub fn check(arena: Allocator, input: []const Unit, std_modules: []const []const
         } else false;
         if (!seen) try diags.items.append(arena, d);
     }
-    if (purpose == .fast and twin_diags.items.len > 0 and hasError(diags.items.items[start..], null, .{ 0, 0 })) return null;
+    if (purpose == .fast and twin_diags.items.len > 0 and hasError(diags.items.items[start..])) return null;
     for (table.exports) |e| functions.items[e.sig].exported = e.info;
     // The functions of interfaces and of constraints, which have no body: one of an
     // interface calls through a table, and one of a constraint, or one an interface requires
@@ -949,7 +951,7 @@ pub fn check(arena: Allocator, input: []const Unit, std_modules: []const []const
 
     // What a module never uses is judged only when the whole module is free of errors, as
     // a use may be in code with an error.
-    if (!hasError(diags.items.items, null, .{ 0, 0 })) {
+    if (!hasError(diags.items.items)) {
         try diags.items.appendSlice(arena, import_warnings.items.items);
         for (table.sigs, called, calls_itself) |sig, used, recursive| {
             // A `pub` function is there for other modules to call, and `std`'s for any.
@@ -981,14 +983,14 @@ pub fn check(arena: Allocator, input: []const Unit, std_modules: []const []const
     // An error in a body the compiler wrote is the compiler's.
     try wire.provenance(arena, table, diags, start);
     // An error in a body of `std` reached late, as while `std`'s source is changed.
-    if (purpose == .fast and hasError(diags.items.items[start..], null, .{ 0, 0 })) return null;
+    if (purpose == .fast and hasError(diags.items.items[start..])) return null;
     // What a layout reads (`C.layOut`), for every purpose: a type too big to make is an
     // error of the declarations.
     const types = try layoutDecls(arena, table);
     C.layOut(types);
     try @import("checker/type_sizes.zig").report(arena, diags, table.types(), table.decls, types);
     if (purpose == .errors) return null;
-    if (purpose == .fast and hasError(diags.items.items[start..], null, .{ 0, 0 })) return null;
+    if (purpose == .fast and hasError(diags.items.items[start..])) return null;
     if (!options.emit) return null;
     for (table.types(), types, 0..) |s, *out, i| {
         if (!s.open) out.identity = try body_identity.concreteType(arena, table.types(), .ofNamed(@intCast(i)));

@@ -1408,18 +1408,46 @@ pub fn checkedFields(arena: Allocator, fields: []const TypeInfo.Field) ![]C.Type
     return out;
 }
 
-/// Whether `diags` holds an error, other than a file that isn't formatted, in `src` between
-/// the lines of the offsets `span`, or anywhere when `src` is null.
-pub fn hasError(diags: []const diag.Diagnostic, src: ?*const diag.Source, span: [2]u32) bool {
-    const first = if (src) |s| s.lineCol(span[0]).line else 0;
-    const last = if (src) |s| s.lineCol(span[1]).line else 0;
+/// Whether `diags` holds an error, other than a file that isn't formatted.
+pub fn hasError(diags: []const diag.Diagnostic) bool {
     for (diags) |d| {
-        if (d.warning or std.mem.eql(u8, d.name, "format")) continue;
-        const s = src orelse return true;
-        if (std.mem.eql(u8, d.file, s.name) and d.line >= first and d.line <= last) return true;
+        if (isError(d)) return true;
     }
     return false;
 }
+
+fn isError(d: diag.Diagnostic) bool {
+    return !d.warning and !std.mem.eql(u8, d.name, "format");
+}
+
+/// The lines of each file that hold an error, as `hasError` counts them, in a list of
+/// diagnostics that only grows: each diagnostic is read once, when first asked about, so
+/// asking for every function of a file costs its lines and errors, not their product.
+pub const ErrorLines = struct {
+    files: std.StringHashMapUnmanaged(std.DynamicBitSetUnmanaged) = .empty,
+    read: usize = 0,
+
+    /// Whether `diags`, the list this has read the start of, holds an error in `src` between
+    /// the lines of the offsets `span`.
+    pub fn has(e: *ErrorLines, arena: Allocator, diags: []const diag.Diagnostic, src: *const diag.Source, span: [2]u32) !bool {
+        std.debug.assert(e.read <= diags.len);
+        for (diags[e.read..]) |d| if (isError(d)) {
+            const lines = try e.files.getOrPut(arena, d.file);
+            if (!lines.found_existing) lines.value_ptr.* = .{};
+            const set = lines.value_ptr;
+            if (d.line >= set.bit_length) try set.resize(arena, @max(d.line + 1, 2 * set.bit_length), false);
+            set.set(d.line);
+        };
+        e.read = diags.len;
+        const set = e.files.get(src.name) orelse return false;
+        const first = src.lineCol(span[0]).line;
+        const last = @min(src.lineCol(span[1]).line + 1, set.bit_length);
+        for (first..@max(first, last)) |line| {
+            if (set.isSet(line)) return true;
+        }
+        return false;
+    }
+};
 
 test usesOf {
     const t = std.testing;

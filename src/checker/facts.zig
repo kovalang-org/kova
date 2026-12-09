@@ -2036,7 +2036,7 @@ fn checkFactSourceCounted(a: Allocator, src: *const @import("../diag.zig").Sourc
         try @import("../diag.zig").render(&output.writer, diags.items.items);
         std.debug.print("{s}", .{output.written()});
     }
-    try std.testing.expect(!@import("../checker.zig").hasError(diags.items.items, null, .{ 0, 0 }));
+    try std.testing.expect(!@import("../checker.zig").hasError(diags.items.items));
     return module.?;
 }
 
