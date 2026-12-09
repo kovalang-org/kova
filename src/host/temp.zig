@@ -88,6 +88,13 @@ var signalled: std.atomic.Value(u32) = .init(0);
 /// No signal's number: `signalled` after `forget`, which a handler that runs late leaves as is.
 const forgotten = std.math.maxInt(u32);
 
+/// The caught signal that still decides how the process ends: none before one comes or once
+/// `forget` has run.
+fn pending() ?std.posix.SIG {
+    const sig = signalled.load(.seq_cst);
+    return if (sig == 0 or sig == forgotten) null else @fromBackingInt(sig);
+}
+
 const Running = packed struct(u64) {
     /// Negative for a child that leads a process group of its own; 0 for an empty slot.
     pid: std.posix.pid_t = 0,
@@ -147,9 +154,7 @@ pub fn track(child: *const std.process.Child, group: bool) ?usize {
     const slot = for (&running, 0..) |*s, i| {
         if (s.cmpxchgStrong(.{}, .{ .pid = pid }, .seq_cst, .seq_cst) == null) break i;
     } else null;
-    const caught_sig = signalled.load(.seq_cst);
-    if (caught_sig != 0) {
-        const sig: std.posix.SIG = @fromBackingInt(caught_sig);
+    if (pending()) |sig| {
         const to = if (slot) |s| Running.claimTarget(&running[s], sig, .replay) else Running.target(pid, sig, .replay);
         if (to) |dest| std.posix.kill(dest, sig) catch {};
     }
@@ -217,8 +222,7 @@ test "registration and handler forward the first direct signal only once" {
 }
 
 pub fn checkInterrupted() error{Interrupted}!void {
-    const sig = signalled.load(.seq_cst);
-    if (sig != 0 and sig != forgotten) return error.Interrupted;
+    if (pending() != null) return error.Interrupted;
 }
 
 pub const Observe = struct {
@@ -586,6 +590,43 @@ pub fn forget() void {
         if (now.handler.handler == onSignal) std.posix.sigaction(sig, &ignore, null);
     }
     signalled.store(forgotten, .seq_cst);
+}
+
+test "after forget, neither a copy of the signal still pending nor a handler running late ends the process" {
+    const Count = struct {
+        var calls: std.atomic.Value(u32) = .init(0);
+        fn handler(_: std.posix.SIG) callconv(.c) void {
+            _ = calls.fetchAdd(1, .seq_cst);
+        }
+    };
+    // What `deinit` restores counts the signals that reach it, as the default action would end
+    // the process.
+    const counting: std.posix.Sigaction = .{ .handler = .{ .handler = Count.handler }, .mask = std.posix.sigemptyset(), .flags = 0 };
+    var outer: std.posix.Sigaction = undefined;
+    std.posix.sigaction(.INT, &counting, &outer);
+    defer std.posix.sigaction(.INT, &outer, null);
+    var int = std.posix.sigemptyset();
+    std.posix.sigaddset(&int, .INT);
+    var mask: std.posix.sigset_t = undefined;
+    std.posix.sigprocmask(std.posix.SIG.BLOCK, &int, &mask);
+    defer std.posix.sigprocmask(std.posix.SIG.SETMASK, &mask, null);
+
+    const scope: SignalScope = .init();
+    // Even when this test fails, the tests after it aren't interrupted.
+    defer signalled.store(0, .seq_cst);
+    // A copy given to a thread that hasn't run its handler yet, as Ctrl-C reaches the program
+    // and this process both.
+    try std.posix.raise(.INT);
+    forget();
+    // A handler already running when `forget` came.
+    onSignal(.INT);
+    try checkInterrupted();
+    var buffer: [16]u8 = undefined;
+    var out: Io.Writer.Discarding = .init(&buffer);
+    scope.deinit(&out.writer);
+    std.posix.sigprocmask(std.posix.SIG.UNBLOCK, &int, null);
+    try std.testing.expectEqual(0, Count.calls.load(.seq_cst));
+    try std.testing.expectEqual(0, signalled.load(.seq_cst));
 }
 
 test {

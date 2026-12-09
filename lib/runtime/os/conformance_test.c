@@ -374,6 +374,29 @@ static void test_files(void) {
     CHECK(kova_os_open(text(b), 1, 0666, here) == -8);
     CHECK(kova_os_remove(text(b), here) == 0);
     CHECK(stat_kind(in_dir(c, sizeof c, "made"), &size, &mode, &seconds) == 105);
+    // A link to nothing with no slash makes its target, relative to the link's directory or
+    // absolute, and through a chain of links, but not as a new file only (7), which makes
+    // nothing; a link to a directory is a directory (8); a target under nothing is nothing (5),
+    // under a file not a directory (9); a link to itself is a link too many.
+    char absolute[600];
+    const kova_string target = in_dir(absolute, sizeof absolute, "made");
+    const struct { const char *target; uint8_t how; int32_t want; } through[] = {
+        {"made", 1, 0}, {"made", 2, 0}, {"made", 5, 0}, {absolute, 1, 0}, {"chain", 1, 0},
+        {"made", 3, -7}, {".", 1, -8}, {dir, 2, -8}, {"missing/made", 1, -5}, {"file/made", 1, -9},
+        {"dangling", 1, -(int32_t)kova_os_failure(ELOOP)},
+    };
+    in_dir(c, sizeof c, "chain");
+    CHECK(symlink("made", c) == 0);
+    for (size_t i = 0; i < sizeof through / sizeof through[0]; i++) {
+        CHECK(symlink(through[i].target, b) == 0);
+        fd = kova_os_open(text(b), through[i].how, 0666, here);
+        CHECK(through[i].want == 0 ? fd >= 3 : fd == through[i].want);
+        if (fd >= 3) kova_os_close(NULL, fd, here);
+        CHECK(stat_kind(target, &size, &mode, &seconds) == (through[i].want == 0 ? 1 : 105));
+        if (through[i].want == 0) CHECK(kova_os_remove(target, here) == 0);
+        CHECK(kova_os_remove(text(b), here) == 0);
+    }
+    CHECK(kova_os_remove(text(c), here) == 0);
     // Directories: one already there is made, a file in the way exists (7), and one with
     // entries isn't empty (16).
     const kova_string sub = in_dir(b, sizeof b, "sub");
