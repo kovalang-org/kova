@@ -583,7 +583,7 @@ MACOS_PROBES = {
     **dict.fromkeys(('hosted-cleanup', 'hosted-net', 'hosted-programs', 'hosted-rest', 'hosted-route-report-signal',
                      'static-bundle', 'static-heap', 'static-heap-kept', 'static-runtime'), _STATIC),
     **dict.fromkeys(('verifier-calls', 'epoll-c-blocks', 'epoll-held', 'epoll-http', 'epoll-idle', 'epoll-live',
-                     'epoll-lookup', 'epoll-shared', 'epoll-multi-dev-2-asan', 'epoll-multi-dev-4-asan',
+                     'epoll-lookup', 'epoll-shared', 'epoll-signal', 'epoll-multi-dev-2-asan', 'epoll-multi-dev-4-asan',
                      'epoll-multi-release-2-asan', 'epoll-multi-release-4-asan',
                      'epoll-multi-whitebox-asan-2', 'epoll-multi-whitebox-asan-4', 'epoll-multi-whitebox-release-2',
                      'epoll-multi-whitebox-release-4', 'epoll-multi-whitebox-tsan-2', 'epoll-multi-whitebox-tsan-4',

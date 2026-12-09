@@ -425,6 +425,38 @@ static bool kova_io_defer_cpu_start(struct kova_task *t) {
     return true;
 }
 
+#if __has_feature(thread_sanitizer)
+// ThreadSanitizer runs a signal handler at once only on a thread blocked in a call it
+// intercepts; any other signal waits on the thread's current fiber until that fiber next
+// returns from an intercepted call. A fiber stays current for it through part of a switch
+// and of its own destroy, after its last such call, and one that parks or ends there keeps
+// the signal for ever: a SIGTERM that `std::Stop.on` holds would never request the stop.
+// So every signal stays blocked across both. Blocking runs what is queued
+// (`pthread_sigmask` is intercepted), and a signal that comes meanwhile waits in the
+// kernel until the fiber switched to puts the mask back.
+static __thread sigset_t kova_io_signal_mask;
+
+static void kova_io_block_signals(void) {
+    sigset_t all;
+    sigfillset(&all);
+    pthread_sigmask(SIG_SETMASK, &all, &kova_io_signal_mask);
+}
+
+static void kova_io_unblock_signals(void) {
+    pthread_sigmask(SIG_SETMASK, &kova_io_signal_mask, NULL);
+}
+#else
+static void kova_io_block_signals(void) {}
+static void kova_io_unblock_signals(void) {}
+#endif
+
+// A fresh fiber unblocks signals in `kova_io_entry`.
+static void kova_io_swap(struct kova_fiber_context *from, const struct kova_fiber_context *to, bool last) {
+    kova_io_block_signals();
+    kova_fiber_swap(from, to, last);
+    kova_io_unblock_signals();
+}
+
 static void kova_io_run(struct kova_io_fiber *f) {
     const struct kova_io_locals root = kova_io_save();
     kova_io_current = f;
@@ -432,7 +464,7 @@ static void kova_io_run(struct kova_io_fiber *f) {
     // Keep kova_stack_top for the native stack and use just this exact guard
     // in the fault handler while on the fiber. The alt stack stays native.
     kova_io_guard = &f->guard;
-    kova_fiber_swap(&f->owner->native, &f->context, false);
+    kova_io_swap(&f->owner->native, &f->context, false);
     kova_io_guard = NULL;
     kova_io_current = NULL;
     kova_io_restore(root);
@@ -452,7 +484,9 @@ static void kova_io_run(struct kova_io_fiber *f) {
     if (!f->done) return; // Parked; its stack and stop chain are still live.
 
 #if __has_feature(thread_sanitizer)
+    kova_io_block_signals();
     __tsan_destroy_fiber(f->context.tsan);
+    kova_io_unblock_signals();
 #endif
     kova_io_cache_stack(w, (void *)f->guard.lo);
     free(f);
@@ -465,7 +499,7 @@ static void kova_io_yield(struct kova_io_fiber *f, bool done) {
 #ifdef KOVA_TRACE
     if (f->site != NULL) kova_io_hold_turn(f->owner);
 #endif
-    kova_fiber_swap(&f->context, &f->owner->native, done);
+    kova_io_swap(&f->context, &f->owner->native, done);
 #ifdef KOVA_TRACE
     if (f->site != NULL) kova_io_hold_begin(f);
 #endif
@@ -489,6 +523,7 @@ __attribute__((noreturn)) KOVA_FIBER_NO_SANITIZE static void kova_io_entry(void)
     struct kova_fiber_context *root = &f->owner->native;
     __sanitizer_finish_switch_fiber(NULL, &root->bottom, &root->size);
 #endif
+    kova_io_unblock_signals();
     kova_io_run_job(f);
 }
 
