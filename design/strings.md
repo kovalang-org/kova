@@ -95,7 +95,7 @@ Building, a new owned `String` each:
 - **`utf8::is_valid(bytes)`** tells valid text (a literal U+FFFD included) from broken input; **`utf8::index_of_invalid(bytes) ?usize`** gives the offset of the first broken unit.
 - **`utf8::count(bytes)`** counts units, not bytes: a decoded code point or one maximal subpart each.
 - **`utf8::get(bytes, i) ?utf8::Decoded`** reads at byte offset `i`, null at or past the end; **`utf8::get_before(bytes, i)`** gives the last unit of `bytes[..<i]`. `Decoded` holds a `code_point: u32` and an `encoded_length: usize`.
-- **`for cp in utf8::code_points(bytes)`** yields `u32`s. `for i, cp in …` doesn't compile (`loop-position`): Go and Rust spell a byte offset this way. A byte offset is a `utf8::get` loop advancing by `encoded_length`.
+- **`for cp in utf8::code_points(bytes)`** yields `u32`s. `for i, cp in …` counts them from 0, as over any iterator: `i` is a code point's place, a column in code points, not its byte offset as in Go's `for i, r := range s`. A byte offset is a `utf8::get` loop advancing by `encoded_length`.
 - **`utf8::push(mut out, cp)`** appends one code point to a `String`, U+FFFD for a surrogate or a value past U+10FFFF; **`utf8::replace_invalid(bytes)`** makes an owned UTF-8 copy.
 
 Unicode properties, case, graphemes, display width and normalisation belong to the later `std::unicode`.
@@ -256,6 +256,7 @@ The first bad byte wins over a short end. Each decoder's alphabet and groups: [T
 | `split(sep, n)`, Go's `SplitN` | `cut`, and `cut` again on `.after` |
 | `lines` keeping the `\n`, as Go's `Lines` | Every caller trims it |
 | `s.split("\n")` and `s.split("\r\n")` refused, with `s.lines()` as the fix | They differ from `lines()` on a final line end, on the `\r` of a `\r\n` and on a bare `\n` in a `\r\n` format, and the pieces of a split join back into the text where lines don't: the fix would change what right code does ([Tooling](tooling.md#tooling)). In the dry run a writer of a parser whose input splits at `\n` alone wrote an `index_of` loop by hand to get past it |
+| `for i, cp in utf8::code_points(s)` refused, with a `utf8::get` loop or a counter by hand as the fix | Go's `for i, r := range s` and Rust's `s.char_indices()` give byte offsets, but `for i, x in` counts from 0 over every other iterator, and a count is what right code wants for a column in code points, a caret under a character. A `utf8::get` loop gives another number past the first multi-byte code point (`!` of `"é!"`: 1, against byte offset 2), and a counter by hand the same number spelled worse ([Tooling](tooling.md#tooling)) |
 | `sep.join(xs)`, as Python; `strings.Join(xs, sep)`, as Go | `xs.join(sep)` reads in order: the items, then what goes between |
 | Whitespace as C's `isspace`, ASCII's six bytes, as Zig and C | Silent for a writer from Go, Rust, Python or TypeScript, whose `trim` takes a no-break space off: a port of a Go program left one on its text, and only a byte-for-byte comparison with the original found it |
 | Trimming a set of characters, Go's `Trim(s, cutset)` | Go's `TrimLeft(s, "http://")` is misread as taking a prefix often enough that staticcheck warns (SA1024); `trim_prefix` names a part |

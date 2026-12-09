@@ -235,12 +235,15 @@ fn method(c: *Checker, e: *const ast.Expr, t: C.Type) habits.Error!bool {
     } else if (m.args.len == 0 and isOneOf(n, &.{ "chars", "code_points", "char_indices" })) {
         const b = try binding(c);
         if (eq(u8, n, "char_indices")) {
-            try offsetFix(c, b, m.name.start, x, "i", "cp");
+            // Rust's pairs give byte offsets, which a `utf8::get` loop gives; a count from a
+            // `code_points` loop would differ past the first multi-byte code point.
+            const d = try c.freshAvoiding("decoded", &.{"i"});
+            try c.report(m.name.start, "utf8-habit", msg, try c.print("for a byte offset, write `var i: usize = 0`, then `for let {s} = {s}::get({s}, i) {{`; use `{s}.code_point` and save the current offset before `i += {s}.encoded_length`, advancing before any `continue`{s}", .{ d, b.name, x, d, d, try b.hint(c.arena) }));
         } else {
             const text = try c.print("{s}::code_points({s})", .{ b.name, x });
             const why = try c.print("{s}: code points are given by an iterator, written after `in`", .{msg});
             if (c.loop.form) |form| {
-                if (form.call == e and !form.mut and !form.counted) {
+                if (form.call == e and !form.mut) {
                     try edit(b, c, e, m.name.start, "utf8-habit", why, text);
                     return true;
                 }
@@ -266,22 +269,7 @@ pub fn stringLoopFix(c: *Checker, text: []const u8) habits.Error![]const u8 {
     return c.print("loop over its bytes, `for b in {s}.bytes() {{`, or its pieces, as `for line in {s}.lines() {{`, `.split(sep)` or `.words()`; for code points write `for cp in {s}::code_points({s}) {{`{s}", .{ text, text, b.name, text, try b.hint(c.arena) });
 }
 
-fn offsetFix(c: *Checker, b: Binding, at: u32, bytes: []const u8, i: []const u8, item: []const u8) habits.Error!void {
-    const d = try c.freshAvoiding(if (eq(u8, i, "decoded")) "unit" else "decoded", &.{i});
-    try c.report(at, "loop-position", "a code-point walk does not take a position name: a count could be mistaken for a byte offset", try c.print("for a byte offset, write `var {s}: usize = 0`, then `for let {s} = {s}::get({s}, {s}) {{`; use `{s}.code_point` and save the current offset before `{s} += {s}.encoded_length`, advancing before any `continue`; for a count, write `for {s} in {s}::code_points({s}) {{` with a counter incremented on every pass{s}", .{ i, d, b.name, bytes, i, d, i, d, item, b.name, bytes, try b.hint(c.arena) }));
-}
-
-pub const iterator_rows = [_]habits.IteratorRow{.{ .module = path, .function = "code_points", .loop = countedLoop, .value = iteratorValue }};
-
-fn countedLoop(c: *Checker, e: *const ast.Expr, position: ast.Name, item: ast.Name) habits.Error!void {
-    const args = switch (e.kind) {
-        .path_call => |call_| call_.args,
-        .call => |call_| call_.args,
-        else => unreachable,
-    };
-    const i = if (eq(u8, position.text, "_")) try c.freshNamed("offset") else position.text;
-    try offsetFix(c, try binding(c), position.start, c.source(args[0]), i, item.text);
-}
+pub const iterator_rows = [_]habits.IteratorRow{.{ .module = path, .function = "code_points", .value = iteratorValue }};
 
 fn iteratorValue(c: *Checker, at: u32, sig: Signature, text: []const u8, args: []const *ast.Expr) habits.Error!void {
     const item = try c.freshNamed("cp");

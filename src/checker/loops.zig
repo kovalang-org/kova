@@ -49,7 +49,6 @@ pub const Form = struct {
     call: *const ast.Expr,
     item: []const u8,
     mut: bool,
-    counted: bool,
     n: ?*C.Expr = null,
     reversed: bool = false,
     at: u32,
@@ -822,7 +821,7 @@ fn each(c: *Checker, f: ast.For, written: ast.For.Each, br: *Branches) !?C.Stmt 
     const outer_form = c.loop.form;
     const form_call = header.kind == .method_call;
     c.loop.form = switch (header.kind) {
-        .method_call, .call, .path_call => .{ .call = header, .item = x.item.text, .mut = x.mut != null, .counted = x.position != null, .at = f.start },
+        .method_call, .call, .path_call => .{ .call = header, .item = x.item.text, .mut = x.mut != null, .at = f.start },
         else => null,
     };
     // `for x in mut grid->row(3)`: a place a call hands out, made where the loop starts.
@@ -951,10 +950,9 @@ fn iterate(c: *Checker, f: ast.For, x: ast.For.Each, first: *C.Expr, br: *Branch
     const call = first.kind.call;
     const sig = c.table.sigs[call.func];
     const text_ = c.source(header);
-    const habit = try habits.countedIterator(c, sig, header, x.position, x.item);
     const mut_item = sig.twin;
-    var ok = !habit;
-    if (!habit and (mut_item != (x.mut != null))) {
+    var ok = true;
+    if (mut_item != (x.mut != null)) {
         ok = false;
         const pos = if (x.position) |n| try c.print("{s}, ", .{n.text}) else "";
         const lead = try c.print("for {s}{s} in ", .{ pos, x.item.text });
@@ -985,7 +983,7 @@ fn iterate(c: *Checker, f: ast.For, x: ast.For.Each, first: *C.Expr, br: *Branch
         }
     }
     // `for i, x in c.name()` counts the passes from 0, and `for i, _ in …` the passes alone.
-    const misnamed = habit or (ok and try loopNames(c, f, x, text_, .counted));
+    const misnamed = ok and try loopNames(c, f, x, text_, .counted);
     if (misnamed) {
         ok = false;
         for ([_]?ast.Name{ x.position, x.item }) |m| if (m) |n| if (!std.mem.eql(u8, n.text, "_")) {

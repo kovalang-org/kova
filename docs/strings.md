@@ -192,7 +192,7 @@ test "header value" {
 - `ascii::lower(s)`, `ascii::upper(s)` build a new string, changing only `A`-`Z`/`a`-`z`. `ascii::eq_ignore_case(a, b)` compares without making a copy; `ascii::is_valid(bytes)` (every byte below `0x80`); `ascii::is_digit(b)`, `is_hex_digit`, `is_letter`, `is_space` take a `u8`.
 - `utf8::is_valid(bytes)`, `utf8::index_of_invalid(bytes) ?usize`, `utf8::replace_invalid(bytes) String`.
 - `utf8::count(bytes)`: code points, each broken sequence counting as one. Widths in `${}` count the same way.
-- `for cp in utf8::code_points(bytes)`: each code point as a `u32`, U+FFFD for a broken sequence.
+- `for cp in utf8::code_points(bytes)`: each code point as a `u32`, U+FFFD for a broken sequence. In `for i, cp in …`, `i` counts code points from 0, not bytes: in `"é!"` the `!` is at 1, its byte offset 2. A byte offset is a `utf8::get` loop, as below.
 - `utf8::get(bytes, i) ?utf8::Decoded` decodes at byte offset `i` (null at or past the end); `utf8::get_before(bytes, i)` the last code point of `bytes[..<i]` (null at 0 or past the end). `Decoded` has `code_point` and `encoded_length`.
 - `utf8::push(mut out, cp)` appends a code point's UTF-8 to a `String`; an invalid one writes U+FFFD.
 

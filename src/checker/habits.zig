@@ -366,7 +366,6 @@ pub fn args(c: *Checker, a: Args) Error!bool {
 pub const IteratorRow = struct {
     module: []const u8,
     function: []const u8,
-    loop: *const fn (*Checker, *const ast.Expr, ast.Name, ast.Name) Error!void,
     value: *const fn (*Checker, u32, Signature, []const u8, []const *ast.Expr) Error!void,
 };
 
@@ -376,13 +375,6 @@ fn iteratorRow(sig: Signature) ?IteratorRow {
     if (!sig.src.in_std) return null;
     for (iterator_rows) |row| if (sig.owner == null and std.mem.eql(u8, sig.src.module, row.module) and std.mem.eql(u8, sig.short, row.function)) return row;
     return null;
-}
-
-pub fn countedIterator(c: *Checker, sig: Signature, e: *const ast.Expr, position: ?ast.Name, item: ast.Name) Error!bool {
-    const n = position orelse return false;
-    const row = iteratorRow(sig) orelse return false;
-    try row.loop(c, e, n, item);
-    return true;
 }
 
 pub fn iteratorValue(c: *Checker, at: u32, sig: Signature, text: []const u8, args_: []const *ast.Expr) Error!bool {
