@@ -67,6 +67,8 @@ class Routing(unittest.TestCase):
             'lib/std/io_extra.kova': {'std'},
             'lib/std/tls/handshake.kova': {'std', 'crypto, x509 or tls'},
             'lib/runtime/core.c': {'runtime'},
+            'tests/probes/static-runtime/layout.h': {'native probe', 'probe tools and fixtures', 'probe C hosts'},
+            'tests/probes/compile_c.py': {'tools', 'probe tools and fixtures', 'probe C hosts'},
             'src/native/static_link.zig': {'lowering, optimiser or native', 'link or std I/O'},
             'src/lower.zig': {'lowering, optimiser or native'},
             'src/opt/inline.zig': {'lowering, optimiser or native'},
@@ -348,7 +350,7 @@ class Fast(unittest.TestCase):
         os_kova = 'lib/std/os/os.kova'
         planned, notes = steps(Diff(('tests/cases/programs/hello/runs.txt', 'tests/cases/tooling/err_x/a.kova', 'lib/runtime/io.c',
                                      os_kova), {os_kova: ['export fn f() {']}), filters=['tasks'])
-        self.assertEqual(list(planned), ['runtime-layout', 'runtime-conformance', 'units', 'build', 'std-check', 'cases', 'checked-heap',
+        self.assertEqual(list(planned), ['runtime-layout', 'probe-c', 'runtime-conformance', 'units', 'build', 'std-check', 'cases', 'checked-heap',
                                          'linux-arm64', 'api', 'core'])
         expected = whole(doc_snapshot_cases(t.case_paths(t.ROOT)) | {'err_x', 'hello'}) | {
             'c_library', 'cabi', 'err_internals', 'err_module_names', 'export', 'tasks',
@@ -462,6 +464,8 @@ class Fast(unittest.TestCase):
                               'executable case; --only written-static runs it here', notes)
                 self.assertEqual(list(steps(Diff((path,)), only='written-static')[0]), ['build', 'written-static'])
                 self.assertEqual(planned['runtime-layout'].argv[-1:], [str(t.ROOT / 'tools/runtime_layout.py')])
+                # The probes' C hosts compile, nothing runs: a renamed entry they bind fails here, not in main.
+                self.assertEqual(planned['probe-c'].argv[-1:], [str(t.ROOT / 'tests/probes/compile_c.py')])
                 # This machine's alone: the build compiles the runtime for the others, and main's runtime-conformance
                 # lane runs the suite on each CI machine; by hand, the others too.
                 self.assertEqual(planned['runtime-conformance'].argv[-2:],
@@ -724,6 +728,16 @@ class MacPlan(unittest.TestCase):
         self.assertIn('--target=macos-arm64', written.argv)
         self.assertEqual(written.validate.args[0], 'macos-arm64-written')
         self.assertEqual(planned['checked-heap'].validate.args[0], 'macos-arm64-checked-heap')
+
+    def test_probe_c_hosts_compile_after_a_change_to_one_or_its_configurations(self):
+        script = 'tests/probes/hosted-rest/probe.sh'
+        for diff in (Diff(('tests/probes/static-runtime/layout.h',)), Diff(('tests/probes/compile_c.py',)),
+                     Diff((script,), {script: ['# c-check: hosted-rest.c -DKOVA_TRACE=1']})):
+            with self.subTest(paths=diff.paths):
+                self.assertIn('probe-c', steps(diff)[0])
+        for diff in (Diff((script,), {script: ['set -eu']}), Diff(('src/native/emit.zig', 'tools/test.py'))):
+            with self.subTest(paths=diff.paths):
+                self.assertNotIn('probe-c', steps(diff)[0])
 
     def test_native_probes_say_they_did_not_run(self):
         # `zig build native-probes` skips every probe off x86-64 Linux, and passes.

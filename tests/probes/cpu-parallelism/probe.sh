@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # needs: taskset python3
+# c-check: library.c -DKOVA_LIBRARY=1
 set -euo pipefail
 kova=$1
 here=$(dirname -- "$(realpath -- "$0")")

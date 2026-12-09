@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # needs: clang python3 loopback
+# c-check: races.c
+# c-check: races.c -DKOVA_INTERNAL_IO_EPOLL
 # variants: dev-threaded dev-plain dev-heap dev-asan dev-tsan
 # variants: release-threaded release-plain release-heap release-asan release-tsan
 # variants: wire-threaded wire-release wire-asan wire-tsan races-threaded races-release races-asan races-tsan

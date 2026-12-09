@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # needs: cc:cc sleep
+# c-check: hosted-rest.c
+# c-check: hosted-rest.c -DKOVA_TRACE=1
 # Check the hosted runtime ABI with a C caller.
 set -euo pipefail
 kova=$(realpath "$1")

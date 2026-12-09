@@ -67,6 +67,8 @@ import time
 #           'docs' (check_docs.py), 'markdown' (unwrap_md.py --check on the route's paths), 'std-check' (std's own source),
 #           'host-lint' (host_lint.py: host code only under src/host/),
 #           'runtime-layout' (runtime_layout.py: OS and processor code where they belong),
+#           'probe-c' (tests/probes/compile_c.py: every probe C host of the runtime still compiles, x86-64 and
+#           arm64 Linux, nothing run),
 #           'runtime-conformance' (runtime_conformance.py: the runtime's C suite on this host; with
 #           --only runtime-conformance also for aarch64 Linux under qemu-user where it is installed, and for
 #           aarch64 macOS built only),
@@ -156,6 +158,9 @@ ROUTES = (
     # The host queue's own test (about 15 s, mostly waiting): fast's tools/gate suite leaves it to this route.
     Route('host queue', r'tools/(?:heavy\.sh|gate/(?:check|test)_heavy\.py)$', fast=frozenset({'heavy-queue'})),
     Route('probe tools and fixtures', r'tests/probes/', python=('tests/probes',)),
+    # A shared header (static-runtime/layout.h) reaches other probes' hosts.
+    Route('probe C hosts', r'tests/probes/(?:[^/]+/[^/]+\.[ch]|compile_c\.py)$', fast=frozenset({'probe-c'})),
+    Route('probe C configurations', r'tests/probes/[^/]+/probe\.sh$', lines=r'#\s*c-check:', fast=frozenset({'probe-c'})),
     Route('soundness tools', r'tools/soundness/.*\.py$', python=('tools/soundness',)),
     Route('self-checking programs', r'tools/soundness/(?:value_fuzz\.py$|declines/)', fast=frozenset({'value-fuzz'}),
           gate=frozenset({'value-fuzz'})),
@@ -191,8 +196,9 @@ ROUTES = (
     Route('std export fn', r'lib/std/', lines=r'.*\bexport fn\b', cases=C_ABI),
     # Compile the runtime as C with warnings as errors: tty-fatal covers the C library
     # and program layouts, epoll-shared covers epoll with and without sanitizers.
+    # A probe's C host binds runtime names; main's runtime-probes lane would be the first to build it.
     Route('runtime', r'lib/runtime/', cases=C_ABI, gate=RUNTIME_LANES | {'runtime-conformance'},
-          fast=frozenset({'runtime-layout', 'runtime-conformance'}),
+          fast=frozenset({'runtime-layout', 'runtime-conformance', 'probe-c'}),
           hand=frozenset({'checked-heap', 'sanitized-runtime', 'written-static', 'units', 'runtime-conformance targets'})),
     Route('value walks', r'src/(?:core/(?:clone|display|drop|translate|values|walk)|checker/(?:format|operators))\.zig$',
           gate=frozenset({'runtime-probes'})),
@@ -220,7 +226,7 @@ SUPPLEMENTAL = ('checked-heap', 'sanitized-runtime', 'written-static')
 # The case modes whose main lane runs a fixed set: a route that leaves one to main has the lane add its routed cases.
 ROUTED_MODES = frozenset({'checked-heap', 'sanitized-runtime'})
 FAST_ONLY = ('units', 'cases', 'difftest', 'value-fuzz', 'probes', 'check', 'docs', 'private-refs',
-             'host-lint', 'runtime-layout', 'runtime-conformance', 'std-c-names', 'heap-names', 'heavy-queue',
+             'host-lint', 'runtime-layout', 'probe-c', 'runtime-conformance', 'std-c-names', 'heap-names', 'heavy-queue',
              'zig-fmt', 'std-check', 'core', 'cli-smoke',
              *SUPPLEMENTAL, 'linux-arm64')  # the last, each target lane (target_cases.TARGETS)
 # The native probes of the runtime lanes: the runtime, its I/O, heap and task support, launch.
@@ -549,6 +555,9 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
     if 'runtime-layout' in extra or only == 'runtime-layout':
         add('runtime-layout', extra.get('runtime-layout', '--only=runtime-layout'),
             [sys.executable, '-B', str(ROOT / 'tools/runtime_layout.py')])
+    if 'probe-c' in extra or only == 'probe-c':
+        add('probe-c', extra.get('probe-c', '--only=probe-c'),
+            [sys.executable, '-B', str(ROOT / 'tests/probes/compile_c.py')])
     if 'std-c-names' in extra or only == 'std-c-names':
         add('std-c-names', extra.get('std-c-names', '--only=std-c-names'),
             [sys.executable, '-B', str(ROOT / 'tools/std_c_names.py'), '--check'])

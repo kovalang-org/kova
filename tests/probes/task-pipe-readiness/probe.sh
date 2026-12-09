@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # needs: clang
+# c-check: readiness.c fallback.c
+# c-check: readiness.c fallback.c -DKOVA_INTERNAL_IO_EPOLL -DKOVA_INTERNAL_IO_AUTO
 # variants: threads epoll threads-tsan epoll-tsan
 set -euo pipefail
 here=$(dirname -- "$(realpath -- "$0")")

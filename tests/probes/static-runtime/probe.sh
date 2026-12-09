@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # needs: python3 readelf
+# c-check: tasks.c
+# c-check: tasks.c -DCHILD_PANIC=1
 # variants: exit42 tasks child_panic floats numeric_dns process
 set -euo pipefail
 here=$(dirname "$(realpath "$0")")

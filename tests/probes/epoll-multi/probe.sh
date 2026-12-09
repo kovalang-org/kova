@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # needs: clang python3
+# c-check: workers.c -DKOVA_INTERNAL_IO_EPOLL -DKOVA_INTERNAL_IO_WORKERS=2
 # variants: dev-2-plain dev-2-heap dev-2-asan dev-2-tsan
 # variants: dev-4-plain dev-4-heap dev-4-asan dev-4-tsan
 # variants: release-2-plain release-2-heap release-2-asan release-2-tsan
