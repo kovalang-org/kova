@@ -28,7 +28,7 @@ import time
 sys.dont_write_bytecode = True
 from chunks import CASE_JOBS, case_paths, CLASSES, CaseLanes, Lane, case_rows, check_rows, class_counts, diagnostic_only, select
 from extras import BENCHMARKS, benchmark_tiers
-from preflight import check_tool_capabilities, required_tools
+from preflight import TIME, TIMEOUT, check_tool_capabilities, required_tools
 import verdicts
 from verdicts import SUMMARY
 
@@ -66,6 +66,9 @@ SUITE_WALL_CAP = '30m'
 # A target lane's cap also covers its wait for the Mac, which runs one heavy run at a time: the run in progress
 # (another of the run's target lanes, or one run ahead of them) and the lane itself.
 REMOTE_WALL_CAP = '1h'
+# In place, on its own hosted runner, the lane is its job's whole work, on 3 or 4 CPUs where the shared Mac gives
+# it 7: the job's 6 hours but for its setup, the build and the report.
+HOSTED_WALL_CAP = '5h'
 MATRIX_PROGRESS = re.compile(r'^(?:verdict: [1-9]\d* rows|execution: [1-9]\d* group-mode receipts);')
 
 
@@ -324,12 +327,13 @@ class Gate:
         for path in (status, timer, *evidence):
             path.unlink(missing_ok=True)
         cap = cap or (SUITE_WALL_CAP if suite_cap else BUILD_WALL_CAP if kind == 'build' else None)
-        deadline = ['timeout', '--verbose', '--kill-after=8s', cap] if cap else []
+        deadline = [TIMEOUT, '--verbose', '--kill-after=8s', cap] if cap else []
         token = 'whole' if self.whole and kind == 'cases' else kind
-        # A hosted runner has no queue to share: each command runs in a delegated scope of its own, which the case
-        # runner needs, as heavy.sh gives it on the development host.
-        queue = target_cases().DELEGATED if self.hosted else [HEAVY, token, '--']
-        cmd = ['nice', '-n', '19', *queue, '/usr/bin/time', '-q', '-f', '%e %U %S %M', '-o', timer,
+        # A hosted runner has no queue to share: on Linux each command runs in a delegated scope of its own, which the
+        # case runner needs, as heavy.sh gives it on the development host; on macOS, directly.
+        queue = ([HEAVY, token, '--'] if not self.hosted else target_cases().DELEGATED if sys.platform == 'linux'
+                 else [])
+        cmd = ['nice', '-n', '19', *queue, TIME, '-q', '-f', '%e %U %S %M', '-o', timer,
                *deadline, *argv]
         with self.admitted(lane, kind):
             if prepare:
@@ -559,7 +563,9 @@ def host_slots(cfg):
     """Commands at once and how many of them may be optimised builds. On a hosted runner, a machine of the run's own
     (GitHub's: 4 CPUs, 16 GB), a command per CPU and one optimised build at a time: two ReleaseSafe compiles beside
     the rest of the run would not fit in its memory."""
-    return (len(os.sched_getaffinity(0)), 1) if cfg.get('hosted') else (RUN_SLOTS, BUILD_SLOTS)
+    if not cfg.get('hosted'):
+        return RUN_SLOTS, BUILD_SLOTS
+    return (len(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else os.cpu_count()), 1
 
 
 def scope_line(cfg):
@@ -762,20 +768,27 @@ def plan(cfg, support):
         else f'seeds {VALUE_FUZZ_SEEDS}'))
     rows['matrix'] = triggered('matrix', 'every row soundness/gen.py writes, in all required modes')
     rows['core'] = (True, 'core route lint and executable agreement checks')
+    # A hosted runner of a target runs its lane in place: nothing to reach.
+    here = target_cases().HOSTED_LANE
     for lane, pages in REMOTE_TARGET_LANES.items():
-        why = (f'every case\'s programs built for linux-arm64 and run natively in the arm64 Linux VM ({pages}-page '
-               'kernel) through tools/remote_run.py, against tests/targets/linux-arm64.txt, then the native probes '
-               "but x86-64's own (tools/target_cases.py X86_PROBES) and difftest seeds 0..127; "
-               + ('an unreachable Mac fails it' if lane in REMOTE_REQUIRED else 'an unreachable Mac skips it as not run'))
+        why = ('every case\'s programs built for linux-arm64 and run natively '
+               + ('on this runner' if lane == here else
+                  f'in the arm64 Linux VM ({pages}-page kernel) through tools/remote_run.py')
+               + ', against tests/targets/linux-arm64.txt, then the native probes '
+               "but x86-64's own (tools/target_cases.py X86_PROBES) and difftest seeds 0..127"
+               + ('' if lane == here else '; an unreachable Mac fails it' if lane in REMOTE_REQUIRED
+                  else '; an unreachable Mac skips it as not run'))
         rows[lane] = (True, why) if lane == 'linux-arm64' else triggered(lane, why)
-    rows['macos-arm64'] = (True, 'the ordinary pass of every case on the Mac through tools/remote_run.py, against '
+    rows['macos-arm64'] = (True, 'the ordinary pass of every case '
+                           + ('on this runner' if here == 'macos-arm64' else 'on the Mac through tools/remote_run.py')
+                           + ', against '
                            'tests/targets/macos-arm64.txt, and its written pass (`--mode=written-static`, kova\'s own '
                            'Mach-O linker), against tests/targets/macos-arm64-written.txt, and its checking-heap pass '
                            '(`--mode=checked-heap`), against tests/targets/macos-arm64-checked-heap.txt, then the native '
                            'probes but those tools/target_cases.py skips '
                            'there, difftest seeds 0..127 and the unit tests' + (
-                               ', and the TLS suites that run on macOS' if 'tls-suites' in lanes else '')
-                           + '; an unreachable Mac fails it')
+                               ', and the TLS suites that run on macOS' if cfg.get('tls_suites') else '')
+                           + ('' if here == 'macos-arm64' else '; an unreachable Mac fails it'))
     for lane, why in (
             ('release-compile', 'ordinary release compilations, chunks of 24'),
             ('core-acceptance', 'executed shape probes in both tiers'),
@@ -785,16 +798,14 @@ def plan(cfg, support):
             ('facts-matrix', 'soundness matrix packages'),
             ('facts-value', 'fixed value generator seeds')):
         rows[lane] = triggered(lane, why)
-    if cfg.get('hosted'):
-        for lane in (*REMOTE_TARGET_LANES, 'macos-arm64'):
-            rows[lane] = (False, f'not run on a hosted x86-64 runner: the lane runs on its target\'s own machine '
-                                 f'({target_cases().REMOTE_LANES[lane].target})')
     rows['threaded-fixture'] = ((True, 'ReleaseSafe -Dverify-lowered=true kova-threads')
                                 if any(rows[lane][0] for lane in THREADED) else (False, 'no threaded probes run'))
     if only := cfg.get('only'):
         needed = prerequisites(only, full=full)
         rows = {lane: (run, why) if lane in needed
                 else (False, '--only ' + only) for lane, (run, why) in rows.items()}
+    if cfg.get('hosted'):
+        rows.update((lane, (False, why)) for lane in rows if (why := elsewhere(lane)))
     if taken := cfg.get('reuse'):
         rows.update(dict.fromkeys(taken['lanes'], (False, 'reused from main ' + Path(taken['directory']).name[:12])))
     return rows
@@ -819,6 +830,19 @@ REMOTE_REQUIRED = {'macos-arm64'}
 REMOTE_NOT_RUN = 75
 
 
+def elsewhere(lane):
+    """On a hosted runner, why this job doesn't run `lane`, or None when it does. Each target lane runs in a job of
+    its own, in place on a hosted runner of its target (tools/target_cases.py HOSTED_LANE), and that job runs it
+    alone; the x86-64 Linux job runs the rest."""
+    own, remote = target_cases().HOSTED_LANE, target_cases().REMOTE_LANES.get(lane)
+    if lane == own:
+        return None
+    if remote:
+        return (f'runs in its own job, on a hosted {remote.target} runner' if lane in target_cases().HOSTED_LANES
+                else 'no hosted runner has its kernel: it runs in the arm64 Linux VM through tools/remote_run.py')
+    return own and f'runs in the x86-64 Linux job, not on this {own} runner'
+
+
 def target_lane(g, lane, tls=False):
     """A target lane on the target's machine: tools/target_cases.py runs it there and judges it against the
     ratchet; `tls`: the TLS suites run too, where the target has them."""
@@ -828,7 +852,8 @@ def target_lane(g, lane, tls=False):
     native = target_cases().NATIVE[target]
     tls = tls and bool(native.tls)
     step = g.run(lane, 'run', [sys.executable, '-B', ROOT / 'tools/target_cases.py', 'remote', lane, report, '--first',
-                               *(['--tls'] if tls else [])], cwd=ROOT, cap=REMOTE_WALL_CAP)
+                               *(['--tls'] if tls else [])], cwd=ROOT,
+                 cap=HOSTED_WALL_CAP if lane == target_cases().HOSTED_LANE else REMOTE_WALL_CAP)
     if step.rc == REMOTE_NOT_RUN and lane not in REMOTE_REQUIRED:
         g.skip(lane, next((line.strip() for line in step.summary if 'not run' in line), 'not run: the Mac is out of reach'))
         return True
@@ -954,13 +979,16 @@ def configure(tier, only, changed, previous, *, branch=False, hosted=False):
     their targets' machines)."""
     full = tier == 'full' or branch
     lanes = routing().gate_lanes(changed, full=full)
+    # A hosted runner of a target runs its lane alone (test.py's --only), as the whole tier's: with the TLS suites
+    # where the tier has them.
+    tls_suites = 'tls-suites' in lanes if not only or only == target_cases().HOSTED_LANE else only == 'tls-suites'
     if only:
         lanes.setdefault(only, ['--only ' + only])
     config = dict(base=changed.base, tier=tier, branch=branch, full=full, only=only, slowest=10,
                   lanes=lanes, python=routing().python_suites(changed, full=full),
                   heap_filter=DEFAULT_SCOPE.split(','),
                   sanitized_filter=[*DEFAULT_SCOPE.split(','), 'channels_crawler_runs'],
-                  tls_suites=(only == 'tls-suites' if only else 'tls-suites' in lanes),
+                  tls_suites=tls_suites,
                   ownership_fuzz=4 if full else 1, value_fuzz_start=value_fuzz_start(datetime.date.today()))
     if hosted:
         config['hosted'] = True
@@ -1167,7 +1195,7 @@ def batch(g):
     route_checks(g, kova, checks, runs)
     for lane in (*REMOTE_TARGET_LANES, 'macos-arm64'):
         if lane in runs:
-            checks[lane] = partial(target_lane, g, lane, tls='tls-suites' in runs)
+            checks[lane] = partial(target_lane, g, lane, tls=bool(cfg.get('tls_suites')))
 
     jobs = {lane: job for lane, job in jobs.items() if lane in runs}
     release = 'release-build' in runs

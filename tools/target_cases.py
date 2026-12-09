@@ -41,8 +41,10 @@ VM (`linux-arm64`, `linux-arm64-16k`) or the Mac (`macos-arm64`), on HEAD's comm
 pass's rows to its report (the first to REPORT, each other to REPORT's name with its suffix after
 its stem, as `-written`) and checks them apart, with `--new-ok` unless `--record`; `--first` queues it on the Mac
 ahead of runs without it, as the committed tiers' lanes do (remote_run.py). It exits 75 with "not run: ..."
-when the Mac or the VM is out of reach. `native` is its other side: in the checkout there, after
-remote_run.py built kova, it builds the threaded fixture and the case runner, runs each pass of
+when the Mac or the VM is out of reach. On a GitHub-hosted runner of LANE's own target (HOSTED_LANE: `linux-arm64`
+on `ubuntu-24.04-arm`, `macos-arm64` on a macOS one) it runs `native` in place, in this checkout, instead of
+through remote_run.py, and judges it the same way. `native` is its other side: in the checkout there, after
+remote_run.py built kova, it builds kova, the threaded fixture and the case runner, runs each pass of
 the cases (on Linux in a delegated cgroup scope) and prints the rows, each after its ratchet's name; then the native probes
 (tests/probes/run.py, paired-c-abi among them) but those X86_PROBES and the target's
 `skipped_probes` name, each with why, tools/difftest.py's seeds DIFFTEST_SEEDS, where NATIVE says
@@ -59,8 +61,8 @@ selected cases, the probes only the selected probes, and difftest and the unit t
 the selected cases, so a ratchet's other passes fail nothing, and `--record` adds only their new passes. A filtered
 run on the Mac holds its lock for the build and the selected work alone, about a minute for one case, where the whole
 lane holds it about ten. The whole lane (no `--filter`, `--record` included) runs only from the repository's main
-checkout, as `test.py`'s main and full do: from a linked worktree, `remote` and `native` refuse to run without
-`--filter`.
+checkout or the checkout a `test.py` main or full run made of its commit (RUN_CHECKOUT), as `test.py`'s main and
+full do: from another linked worktree, `remote` and `native` refuse to run without `--filter`.
 """
 
 import argparse
@@ -140,13 +142,19 @@ class Ratchet:
         return Ratchet(self.passing | self.qemu.keys(), dict(self.failing))
 
 
+# The file `test.py` writes into the git folder of the checkout it makes for a main or full run: that checkout
+# holds the run's commit, where its lanes run whole.
+RUN_CHECKOUT = 'kova-test-run'
+
+
 def main_checkout(root=ROOT):
     """Whether `root` is the repository's main worktree, not one linked to it; a worktree of a bare repository, as
-    remote_run.py's one checkout per host, is the main one there."""
+    remote_run.py's one checkout per host, is the main one there, and so is a main or full run's checkout."""
     def git(*args):
         return subprocess.run(['git', *args], cwd=root, text=True, stdout=subprocess.PIPE).stdout.split()
     git_dir, common_dir = git('rev-parse', '--path-format=absolute', '--git-dir', '--git-common-dir')
-    return Path(git_dir).resolve() == Path(common_dir).resolve() or git('config', '--get', 'core.bare') == ['true']
+    return (Path(git_dir).resolve() == Path(common_dir).resolve() or (Path(git_dir) / RUN_CHECKOUT).is_file()
+            or git('config', '--get', 'core.bare') == ['true'])
 
 
 REFUSED = ('the whole lane runs only from the main checkout, not from a linked worktree: narrow it to the cases and '
@@ -565,7 +573,8 @@ def run_native(target, jobs=None, tls=False, selected=None):
         return result
 
     with tempfile.TemporaryDirectory(prefix='kova-target-') as scratch:
-        jobs = jobs or max(1, int((os.cpu_count() or 1) * native.share))
+        # A hosted runner runs this job alone: all its CPUs.
+        jobs = jobs or max(1, int((os.cpu_count() or 1) * (1 if HOSTED_RUNNER else native.share)))
         ok = True
         if filtered:
             print(f'target filter: {target}: cases {",".join(case_words) or "none"}; probes '
@@ -615,6 +624,11 @@ HOSTED_RUNNER = os.environ.get('GITHUB_ACTIONS') == 'true'
 # CPU split, capped slice and timing lease). A hosted runner is x86-64 Linux too, but no one shares it: there, as on
 # any other Linux, a command runs in a delegated scope of its own (DELEGATED).
 SHARED_HOST = host_target() == 'linux-x86_64' and not HOSTED_RUNNER
+# The lanes hosted runners of their targets run in place, each named as its target: `linux-arm64` on arm64 Linux
+# (4 KiB pages, as GitHub's runners have; no hosted runner has a 16 KiB-page kernel), `macos-arm64` on an
+# Apple-silicon Mac. HOSTED_LANE: this runner's, if any.
+HOSTED_LANES = ('linux-arm64', 'macos-arm64')
+HOSTED_LANE = host_target() if HOSTED_RUNNER and host_target() in HOSTED_LANES else None
 
 
 def native_probes(target, native, scope, kova, zig, scratch, words=None):
@@ -677,10 +691,11 @@ def remote(lane, report, *, tls=False, record=False, first=False, selected=None)
     remote = REMOTE_LANES[lane]
     case_words, probe_words, scope = selected or ((), (), None)
     words = list(dict.fromkeys([*case_words, *probe_words]))
-    command = [sys.executable, str(ROOT / 'tools/remote_run.py'), '--host', remote.host, '--at', 'HEAD',
-               *(['--first'] if first else []), '--',
-               'python3', 'tools/target_cases.py', 'native', remote.target, *(['--tls'] if tls else []),
-               *([f'--filter={",".join(words)}'] if words else [])]
+    native = ['tools/target_cases.py', 'native', remote.target, *(['--tls'] if tls else []),
+              *([f'--filter={",".join(words)}'] if words else [])]
+    command = ([sys.executable, *native] if lane == HOSTED_LANE else
+               [sys.executable, str(ROOT / 'tools/remote_run.py'), '--host', remote.host, '--at', 'HEAD',
+                *(['--first'] if first else []), '--', 'python3', *native])
     ran = subprocess.run(command, cwd=ROOT, stdout=subprocess.PIPE, text=True)
     passes = NATIVE[remote.target].passes
     rows = {p.ratchet: [] for p in passes}
@@ -690,7 +705,7 @@ def remote(lane, report, *, tls=False, record=False, first=False, selected=None)
             rows[ratchet].append(row)
         else:
             print(line)
-    if ran.returncode == NOT_RUN:
+    if ran.returncode == NOT_RUN and lane != HOSTED_LANE:  # in place, nothing is out of reach: a failure
         print(f'target cases: {lane}: not run (the Mac or its VM is out of reach; see remote_run above)')
         return NOT_RUN
     # The receipt's host line says the VM booted the kernel the lane is named for.

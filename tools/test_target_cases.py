@@ -330,6 +330,15 @@ class Filter(unittest.TestCase):
             self.assertEqual(tc.remote('macos-arm64', Path(tmp) / 'r.jsonl', selected=([], ['p'], set())), 0)
             check.assert_not_called()
 
+    def test_on_its_own_hosted_runner_the_lane_runs_native_in_place_where_nothing_is_out_of_reach(self):
+        ran = unittest.mock.Mock(returncode=tc.NOT_RUN, stdout='')
+        with tempfile.TemporaryDirectory(dir='/var/tmp') as tmp, patch.object(tc, 'HOSTED_LANE', 'macos-arm64'), \
+                patch.object(tc.subprocess, 'run', return_value=ran) as run, patch('sys.stdout', io.StringIO()):
+            self.assertEqual(tc.remote('macos-arm64', Path(tmp) / 'r.jsonl', first=True), 1)
+            self.assertEqual(run.call_args.args[0], [sys.executable, 'tools/target_cases.py', 'native', 'macos-arm64'])
+            self.assertEqual(tc.remote('linux-arm64', Path(tmp) / 'r.jsonl'), tc.NOT_RUN)
+            self.assertIn('tools/remote_run.py', run.call_args.args[0][1])
+
     def test_the_whole_lane_runs_only_from_the_main_checkout(self):
         with patch.object(tc, 'main_checkout', return_value=False), patch.object(tc, 'remote') as remote, \
                 patch('sys.stderr', io.StringIO()) as err:

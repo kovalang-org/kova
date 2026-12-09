@@ -16,16 +16,29 @@ TLS_TOOLS = 'comm curl go gzip mkfifo od openssl paste seq sha256sum tar tr'.spl
 
 
 BUILD_CHECKS = {'python-tests', 'check-docs', 'debug-units', 'release-units', 'test-slow', 'release-build', 'zig-fmt'}
+# The target lanes run on their targets' machines, through tools/remote_run.py or in place on a hosted runner of the
+# target, and check the tools they need there (a probe skipped for a missing tool fails the lane): a run of one alone
+# needs here only what starts its command.
+TARGET_CHECKS = {'linux-arm64', 'linux-arm64-16k', 'macos-arm64'}
+# GNU time and timeout, which each of a run's commands runs under: the system's on Linux, Homebrew's (g-prefixed)
+# on macOS.
+TIME, TIMEOUT = ('/usr/bin/time', 'timeout') if sys.platform == 'linux' else ('gtime', 'gtimeout')
 
 
 def required_tools(config, heavy, env):
-    names = [heavy, sys.executable, '/usr/bin/time', *BASE_TOOLS]
+    if config.get('only') in TARGET_CHECKS:
+        return found_tools([heavy, sys.executable, TIME, TIMEOUT, 'git', 'nice'], env)
+    names = [heavy, sys.executable, TIME, *BASE_TOOLS]
     if config.get('only') not in BUILD_CHECKS:
         names += PROBE_TOOLS
     if config['tls_suites']:
         names += TLS_TOOLS
     if config.get('only') not in BUILD_CHECKS or config['tls_suites']:
         names += SCRIPT_TOOLS
+    return found_tools(names, env)
+
+
+def found_tools(names, env):
     found, missing = {}, []
     for group in names:
         matches = {name: Path(p).absolute() for name in group.split('|')
@@ -39,7 +52,7 @@ def required_tools(config, heavy, env):
 
 
 def check_tool_capabilities(config, tools, env, scratch):
-    if config.get('only') in BUILD_CHECKS:
+    if config.get('only') in BUILD_CHECKS | TARGET_CHECKS:
         return
 
     def probe(label, argv, *, source=None, environ=env):

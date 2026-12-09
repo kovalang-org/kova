@@ -58,8 +58,9 @@ import time
 
 ZIG = '0.17.1'
 ZIG_MACOS_SHA256 = '75f1bc7a1e9852f17ec9a0c1895f767c4ec56d46bc8a834920eece1d0359dd8d'
-# The hosted runner's (tools/gate/workflow.py).
+# The hosted runners' (tools/gate/workflow.py); the VM's is in remote_run_vm.yaml.
 ZIG_LINUX_X64_SHA256 = '3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a'
+ZIG_LINUX_ARM64_SHA256 = 'a1546d5646eb184437918d6635ca6b762a0e889eac09cef720ee7a1ed3fe7795'
 LIMA = '2.3.1'
 LIMA_SHA256 = '79d2b6c357cfd1c4a93ead440d7f545c5b5e159d1c2090c4a2b418cfa4198bc1'
 VM = 'kova-arm64'

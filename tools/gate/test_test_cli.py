@@ -14,6 +14,7 @@ import signal
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import threading
 import time
 import unittest
@@ -980,18 +981,35 @@ class GatePlan(unittest.TestCase):
         self.assertTrue(any(line.startswith('  run   hand-probes ') for line in self.print_plan(False, full=True)))
 
     def test_a_hosted_runner_leaves_the_target_lanes_to_their_machines_and_sizes_its_slots(self):
+        self.enterContext(patch.object(target_cases(), 'HOSTED_LANE', None))
         cfg = configure('full', None, Diff(()), Path('/missing.jsonl'), hosted=True)
         rows = plan(cfg, Support(test_slow=True, probe_tier=True))
-        for lane, target in (('linux-arm64', 'linux-arm64'), ('linux-arm64-16k', 'linux-arm64'),
-                             ('macos-arm64', 'macos-arm64')):
-            self.assertEqual(rows[lane], (False, 'not run on a hosted x86-64 runner: the lane runs on its target\'s '
-                                                 f'own machine ({target})'))
+        self.assertEqual(rows['linux-arm64'], (False, 'runs in its own job, on a hosted linux-arm64 runner'))
+        self.assertEqual(rows['macos-arm64'], (False, 'runs in its own job, on a hosted macos-arm64 runner'))
+        self.assertEqual(rows['linux-arm64-16k'], (False, 'no hosted runner has its kernel: it runs in the arm64 '
+                                                          'Linux VM through tools/remote_run.py'))
         self.assertEqual({lane for lane, (run, _) in rows.items() if not run},
                          {'linux-arm64', 'linux-arm64-16k', 'macos-arm64'})
         with patch('batch.os.sched_getaffinity', return_value={0, 1, 2, 3}):
             self.assertEqual(host_slots(cfg), (4, 1))
+        with patch('batch.os', SimpleNamespace(cpu_count=lambda: 3)):  # macOS has no sched_getaffinity
+            self.assertEqual(host_slots(cfg), (3, 1))
         self.assertNotIn('hosted', configure('full', None, Diff(()), Path('/missing.jsonl')))
         self.assertEqual(host_slots({}), (RUN_SLOTS, BUILD_SLOTS))
+
+    def test_a_hosted_runner_of_a_target_runs_its_lane_alone_as_the_whole_tier_s(self):
+        self.enterContext(patch.object(target_cases(), 'HOSTED_LANE', 'macos-arm64'))
+        cfg = configure('full', 'macos-arm64', Diff(()), Path('/missing.jsonl'), hosted=True)
+        self.assertTrue(cfg['tls_suites'])
+        rows = plan(cfg, Support(test_slow=True, probe_tier=True))
+        self.assertEqual({lane for lane, (run, _) in rows.items() if run}, {'macos-arm64'})
+        self.assertRegex(rows['macos-arm64'][1], r'^the ordinary pass of every case on this runner, .*the TLS suites '
+                                                 r'that run on macOS$')
+        self.assertEqual(rows['cases'], (False, 'runs in the x86-64 Linux job, not on this macos-arm64 runner'))
+        self.assertEqual(rows['linux-arm64'], (False, 'runs in its own job, on a hosted linux-arm64 runner'))
+        # The development host's --only of the lane runs it without the suites, as before.
+        self.enterContext(patch.object(target_cases(), 'HOSTED_LANE', None))
+        self.assertFalse(configure('full', 'macos-arm64', Diff(()), Path('/missing.jsonl'))['tls_suites'])
 
     def test_verbose_dry_run_prints_every_stage_and_skip_reason(self):
         lines = self.print_plan(True)
@@ -1276,7 +1294,14 @@ class TargetLane(unittest.TestCase):
             # The Mac's queue: ahead of other runs, and the cap covers the wait.
             self.assertIn('--first', run.call_args.args[2])
             self.assertEqual(run.call_args.kwargs['cap'], '1h')
-            return g.verdicts[lane]
+            verdict = g.verdicts[lane]
+            # In place on the lane's own hosted runner, the job's hours.
+            g = Gate(Path(tmp), {}, 'commit')
+            with patch.object(target_cases(), 'HOSTED_LANE', lane), redirect_stdout(io.StringIO()), \
+                    patch.object(g, 'run', return_value=Step(lane, 'run', rc, 1, 1, summary)) as run:
+                target_lane(g, lane, tls)
+            self.assertEqual(run.call_args.kwargs['cap'], '5h')
+            return verdict
 
     difftest = 'difftest: 128 seeds (0..127), fast native = optimised native = recorded results; 0 mismatches'
 
@@ -1412,7 +1437,10 @@ class Checkout(unittest.TestCase):
             git('clone', '--quiet', '--bare', str(main), str(bare))
             host = Path(tmp) / 'host'
             subprocess.run(['git', '-C', str(bare), 'worktree', 'add', '--quiet', '--detach', str(host)], check=True)
-            for root, expected in ((main, True), (linked, False), (host, True)):
+            run = Path(tmp) / 'run'  # a main or full run's checkout, as test.py's detached() marks it
+            git('worktree', 'add', '--quiet', '--detach', str(run))
+            (Path(git('-C', str(run), 'rev-parse', '--absolute-git-dir').strip()) / t.RUN_CHECKOUT).touch()
+            for root, expected in ((main, True), (linked, False), (host, True), (run, True)):
                 with self.subTest(root=root.name):
                     self.assertIs(t.main_checkout(root), expected)
 
@@ -1475,6 +1503,29 @@ class IntegratedRun(unittest.TestCase):
         self.git.assert_not_called()  # A scoped pass never advances the green ref.
         self.assertFalse(self.checkout.exists())
         self.assertIn(f'PASS · saved; report: {self.root}/main/sha-check-docs/REPORT.md', self.out.getvalue())
+
+    def test_a_hosted_runner_runs_its_own_lanes_and_ends_on_another_job_s(self):
+        self.outcomes = ['pass', 'pass']
+        with (patch.object(t, 'HOSTED_RUNNER', True), patch.object(t, 'HOSTED_LANE', 'linux-arm64'),
+              patch.object(t.batch.target_cases(), 'HOSTED_LANE', 'linux-arm64'),
+              patch.object(t.batch, 'execute', side_effect=self.run_engine) as engine):
+            self.assertEqual(t.main(['full']), 0)
+            self.assertEqual(engine.call_args.args[1]['only'], 'linux-arm64')
+            self.assertTrue((self.root / 'full/tip-linux-arm64/result').is_file())
+            self.assertEqual(t.main(['main', '--only', 'cases']), 0)
+            self.assertIn('test.py: cases runs in the x86-64 Linux job, not on this linux-arm64 runner: nothing to run '
+                          'here', self.out.getvalue())
+            self.assertEqual(engine.call_count, 1)
+        with (patch.object(t, 'HOSTED_RUNNER', True), patch.object(t, 'HOSTED_LANE', None),
+              patch.object(t.batch.target_cases(), 'HOSTED_LANE', None),
+              patch.object(t.batch, 'execute', side_effect=self.run_engine) as engine):
+            self.assertEqual(t.main(['main', '--only', 'macos-arm64']), 0)
+            self.assertIn('macos-arm64 runs in its own job, on a hosted macos-arm64 runner', self.out.getvalue())
+            with self.assertRaisesRegex(ValueError, 'linux-arm64-16k no hosted runner has its kernel: .*: no job of '
+                                                    'this workflow runs it'):
+                t.main(['full', '--only', 'linux-arm64-16k'])
+            self.assertEqual(t.main(['main']), 0)
+            self.assertIsNone(engine.call_args.args[1]['only'])
 
     def test_saved_full_result_requires_the_current_driver(self):
         self.outcomes = ['pass', 'incomplete', 'pass']

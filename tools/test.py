@@ -261,8 +261,9 @@ from core_check import routed_sections  # noqa: E402
 from chunks import CASE_JOBS, case_paths, case_rows, check_rows, diagnostic_only, select, stage_cases  # noqa: E402
 from verdicts import SUMMARY, UNITS, build as build_verdict, cases as case_verdict, excerpt, target_skips  # noqa: E402
 import batch  # noqa: E402
-from target_cases import (DELEGATED, HOSTED_RUNNER, NATIVE, SHARED_HOST, TARGETS, RUNNER as target_runner,  # noqa: E402
-                          check as target_check, host_target, missing_cross_c_tools, main_checkout, read_ratchet, recordable,
+from target_cases import (DELEGATED, HOSTED_LANE, HOSTED_LANES, HOSTED_RUNNER, NATIVE, REMOTE_LANES,  # noqa: E402
+                          RUN_CHECKOUT, SHARED_HOST, TARGETS, RUNNER as target_runner, check as target_check,
+                          host_target, missing_cross_c_tools, main_checkout, read_ratchet, recordable,
                           sample as target_sample, CHECK_SAMPLE_PER_SUBJECT, TARGET_SAMPLE_PER_SUBJECT)
 
 # Whether this is x86-64 Linux, which decides the steps that apply. Where commands run is SHARED_HOST's: on the
@@ -1102,6 +1103,8 @@ def detached(sha):
         checkout = Path(scratch) / 'source'
         try:
             git('worktree', 'add', '--quiet', '--detach', str(checkout), sha)
+            # Marks it as a run's own checkout, where target_cases.py runs a whole target lane.
+            (Path(git('rev-parse', '--absolute-git-dir', cwd=checkout).strip()) / RUN_CHECKOUT).touch()
             yield checkout
         finally:
             if (checkout / '.git').is_file():
@@ -1149,6 +1152,15 @@ def integrated(args):
     tier, only = args.command, args.only
     if not (args.dry_run or main_checkout()):
         raise ValueError(REFUSED)
+    if HOSTED_RUNNER:
+        # A hosted runner of a target runs its lane alone; a lane another job runs is none of this one's, and one no
+        # job runs fails every job rather than leave the run green with nothing run.
+        if only and (why := batch.elsewhere(only)):
+            if only in REMOTE_LANES and only not in HOSTED_LANES:
+                raise ValueError(f'{only} {why}: no job of this workflow runs it')
+            print(f'test.py: {only} {why}: nothing to run here')
+            return 0
+        only = HOSTED_LANE or only
     tip = commit(MAIN_REF)
     if args.branch:
         try:
