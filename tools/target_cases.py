@@ -59,9 +59,10 @@ rows; the CPU is its commands'. A failing probe that the target's
 failing unit test or suite fails the lane, as does a report the case runner left
 cut off mid-row (it stopped before finishing, whatever its exit status): none of it is judged.
 
-`--filter=A,B` narrows `remote` and `native` to what a change touched: a word selects the cases whose name
-contains it, as the case runner's and `test.py fast`'s --filter do, and the native probes whose name starts with
-it, as tests/probes/run.py's does; a word that selects neither is refused before the run. Each pass runs only the
+`--filter=A,B` narrows `remote` and `native` to what a change touched: a word selects cases as `test.py fast`'s
+--filter does (those whose name contains it; with `=NAME`, the case of that name alone; a path, SUBJECT/NAME or
+tests/cases/SUBJECT/NAME, the case there), and the native probes whose name starts with it, as tests/probes/run.py's
+does; a word that selects neither is refused before the run. Each pass runs only the
 selected cases, the probes only the selected probes, and difftest and the unit tests don't run; `check` judges only
 the selected cases, so a ratchet's other passes fail nothing, and `--record` adds only their new passes. A filtered
 run on the Mac holds its lock for the build and the selected work alone, about a minute for one case, where the whole
@@ -94,6 +95,9 @@ import tempfile
 import time
 
 from remote_run import PAGE_SIZES
+
+sys.path.append(str(Path(__file__).resolve().parent / 'gate'))
+from chunks import FILTER_FORMS, case_filter, select  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 CASES = ROOT / 'tests/cases'
@@ -174,27 +178,33 @@ def main_checkout(root=ROOT):
             or git('config', '--get', 'core.bare') == ['true'])
 
 
+FILTER_HELP = f'for cases, {FILTER_FORMS}; for native probes, a part selects each whose name starts with it'
 REFUSED = ('the whole lane runs only from the main checkout, not from a linked worktree: narrow it to the cases and '
            'probes your change touched with --filter=A,B. Report this refusal; do not work around it.')
 
 
 def split_filter(words):
-    """`--filter`'s words as (the case words, the probe words, the cases they select): a word selects the cases whose
-    name contains it and the native probes whose name starts with it. ValueError for a word that selects neither."""
+    """`--filter`'s words as (the case runner's filter parts, the probe words, the cases they select): a word selects
+    cases as `test.py fast`'s --filter does (`case_filter`: a substring, `=NAME`, or a case's path, passed on as
+    `=NAME`) and the native probes whose name starts with it. ValueError for a word that selects neither."""
     probes = load_probe_runner()
-    names = corpus()
-    case_words = [w for w in words if any(w in name for name in names)]
-    probe_words = []
+    paths = case_paths()
+    case_parts, probe_words, unknown = [], [], []
     for word in words:
+        try:
+            case_parts += case_filter([word], paths)
+            cases = True
+        except ValueError:
+            cases = False
         try:
             probes.discover(PROBES, word)
             probe_words.append(word)
         except ValueError:
-            pass
-    if unknown := [w for w in words if w not in case_words and w not in probe_words]:
-        raise ValueError(f'--filter: no case name contains, and no native probe name starts with, '
-                         f'{", ".join(unknown)}')
-    return case_words, probe_words, {name for name in names if any(w in name for w in case_words)}
+            if not cases:
+                unknown.append(word)
+    if unknown:
+        raise ValueError(f'--filter: no case and no native probe matches {", ".join(unknown)}: {FILTER_HELP}')
+    return case_parts, probe_words, select(paths, case_parts)
 
 
 def load_probe_runner():
@@ -837,8 +847,7 @@ def main(argv=None):
     r.add_argument('--tls', action='store_true', help='run the TLS suites too, where the target has them')
     r.add_argument('--record', action='store_true', help='add cases that pass beyond the ratchet (a target with no '
                                                          'lane under qemu-user)')
-    r.add_argument('--filter', type=filter_words, metavar='A,B', help='only the cases whose name contains a word and '
-                                                                      'the native probes whose name starts with one')
+    r.add_argument('--filter', type=filter_words, metavar='A,B', help='the cases and probes to run: ' + FILTER_HELP)
     r.add_argument('--first', action='store_true', help="queue on the Mac ahead of runs without it (the committed "
                                                         "tiers' lanes)")
     n = sub.add_parser('native', help="the lane's side on the target's machine")

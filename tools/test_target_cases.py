@@ -357,8 +357,15 @@ class Filter(unittest.TestCase):
         self.assertEqual(probes, ['cli-add', 'checked-heap'])
         self.assertIn('checked_scalars', scope)
         self.assertFalse({'cli-add', 'err_c_numbers'} & scope)
-        with self.assertRaisesRegex(ValueError, 'no case name contains, and no native probe name starts with, zzz9'):
-            tc.split_filter(['checked_scalars', 'zzz9'])
+        with self.assertRaisesRegex(ValueError, 'no case and no native probe matches zzz9, =checked_scalar: for cases, '):
+            tc.split_filter(['checked_scalars', 'zzz9', '=checked_scalar'])
+
+    def test_a_word_takes_the_forms_of_fasts_filter_and_passes_each_case_on_by_its_whole_name(self):
+        name, subject = 'fs_set_mtime', 'effects'
+        self.assertEqual(tc.split_filter([name])[2], {name, 'err_fs_set_mtime'})  # a substring: a longer name too
+        for word in (f'={name}', f'{subject}/{name}', f'tests/cases/{subject}/{name}/'):
+            with self.subTest(word=word):
+                self.assertEqual(tc.split_filter([word]), ([f'={name}'], [], {name}))
 
     def test_a_filtered_remote_run_passes_its_words_and_judges_only_the_selected_cases(self):
         a = json.dumps({'case': 'a', 'status': 'pass'})
