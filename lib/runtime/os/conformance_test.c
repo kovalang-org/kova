@@ -516,6 +516,13 @@ static void pipe_read_stop(bool cancel) {
 }
 
 static void test_pipe_stops(void) {
+    // A signal at its default can carry the flags of a handler a parent had: a .NET parent's
+    // SIGURG leaves `SA_SIGINFO | SA_RESTART` behind through `exec` on macOS. It is still the
+    // default, so a runtime that signals the read can take it. Set before the process's first
+    // stoppable pipe read, which looks once.
+    struct sigaction inherited = {.sa_handler = SIG_DFL, .sa_flags = SA_SIGINFO | SA_RESTART};
+    sigemptyset(&inherited.sa_mask);
+    CHECK(sigaction(SIGURG, &inherited, NULL) == 0);
     pipe_read_stop(false);
     pipe_read_stop(true);
 }

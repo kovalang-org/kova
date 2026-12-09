@@ -45,8 +45,7 @@ static void kova_pipe_read_interrupt(int sig) {
 // Whether SIGURG is still this runtime's handler.
 static bool kova_pipe_read_signal_ours(void) {
     struct sigaction now;
-    return sigaction(SIGURG, NULL, &now) == 0 && (now.sa_flags & SA_SIGINFO) == 0 &&
-           now.sa_handler == kova_pipe_read_interrupt;
+    return sigaction(SIGURG, NULL, &now) == 0 && now.sa_handler == kova_pipe_read_interrupt;
 }
 
 static void *kova_pipe_read_watch(void *arg) {
@@ -89,9 +88,10 @@ static void *kova_pipe_read_watch(void *arg) {
 static void kova_pipe_read_start(void) {
     struct sigaction before;
     if (sigaction(SIGURG, NULL, &before) != 0) return;
-    const bool unclaimed = (before.sa_flags & SA_SIGINFO) == 0 &&
-                      (before.sa_handler == SIG_DFL || before.sa_handler == SIG_IGN);
-    if (!unclaimed) return;
+    // The handler alone says: `sa_handler` and `sa_sigaction` share their storage, and a
+    // default or ignored one can come with any flags. A parent's handler with `SA_SIGINFO`
+    // leaves that flag behind on macOS when `exec` resets the handler to the default.
+    if (before.sa_handler != SIG_DFL && before.sa_handler != SIG_IGN) return;
     const int wake = kova_sys_wakeup_new();
     if (wake < 0) return;
     kova_pipe_reads.wake = wake;
