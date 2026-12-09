@@ -3,7 +3,6 @@
 import concurrent.futures as cf
 from enum import Enum, auto
 import json
-import os
 from pathlib import Path
 import re
 from selectors import DefaultSelector, EVENT_READ
@@ -15,6 +14,7 @@ from time import monotonic
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from kova_output import PANIC, TIMED_OUT, blockers, diagnostic_codes, test_report  # noqa: E402
+from process_group import signal_group  # noqa: E402
 from source_layout import source_target  # noqa: E402
 
 KOVA = Path(__file__).resolve().parents[2] / 'zig-out/bin/kova'
@@ -60,13 +60,6 @@ class Stop:
         return self.event.is_set() or monotonic() >= self.deadline
 
 
-def kill_group(child):
-    try:
-        os.killpg(child.pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
-
-
 def call(argv, pkg, env, timeout, stop):
     """Bound the check as well as the run. A slice stop isn't a row failure."""
     if stop.requested():
@@ -86,7 +79,7 @@ def call(argv, pkg, env, timeout, stop):
             cancelled = stop.requested()
             if not cancelled and monotonic() < deadline:
                 continue
-            kill_group(child)
+            signal_group(child.pid, signal.SIGKILL)
             out, err = child.communicate()
             return None if cancelled else (None, out, err)
 
@@ -237,7 +230,7 @@ def batch_check(kova, paths, cwd, env, timeout, stop, prepare=None):
             return records, None
         finally:
             if child.returncode is None:
-                kill_group(child)
+                signal_group(child.pid, signal.SIGKILL)
 
 
 def verdict(row, expect, checked):

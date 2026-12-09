@@ -16,6 +16,7 @@ import tempfile
 
 from kova_output import PANIC, blockers, test_report
 from no_core_dumps import no_core_dumps
+from process_group import signal_group
 
 
 LANDING_SEEDS = range(128)
@@ -376,10 +377,7 @@ def run(kova, pkg, lane, env, source):
         status = child.returncode
     except BaseException as exc:
         # Kill the compiler and its children on timeout or Ctrl-C.
-        try:
-            os.killpg(child.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
+        signal_group(child.pid, signal.SIGKILL)
         out, err = child.communicate()
         if not isinstance(exc, subprocess.TimeoutExpired):
             raise

@@ -277,6 +277,7 @@ from target_cases import (DELEGATED, IN_PLACE_LANE, NATIVE, RUN_CHECKOUT, TARGET
                           RUNNER as target_runner, check as target_check, host_target, missing_cross_c_tools,
                           main_checkout, read_ratchet, recordable, sample as target_sample, CHECK_SAMPLE_PER_SUBJECT,
                           TARGET_SAMPLE_PER_SUBJECT)
+from process_group import signal_group  # noqa: E402
 from shared_host import SHARED_HOST  # noqa: E402
 
 # Whether this is x86-64 Linux, which decides the steps that apply. Where commands run is SHARED_HOST's: on a
@@ -923,10 +924,7 @@ class Commands:
         with self.lock:
             self.stopped = True
             for child in self.running:
-                try:
-                    os.killpg(child.pid, signal.SIGTERM)
-                except ProcessLookupError:
-                    pass
+                signal_group(child.pid, signal.SIGTERM)
 
 
 @dataclass

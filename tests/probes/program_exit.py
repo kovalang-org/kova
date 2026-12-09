@@ -49,7 +49,8 @@ def probe_child(argv, *, kill_group=False, **kwargs):
         yield child
     finally:
         if child.poll() is None:
-            with suppress(ProcessLookupError):
+            # EPERM: macOS's killpg of a group whose members have all exited since, unreaped.
+            with suppress(ProcessLookupError, PermissionError):
                 if kill_group:
                     os.killpg(child.pid, signal.SIGKILL)
                 else:

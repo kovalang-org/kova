@@ -1,5 +1,7 @@
 import fcntl
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -56,6 +58,16 @@ class HeavyQueue(unittest.TestCase):
             for first in (False, True):
                 rr.heavy(Path(tmp), 'run', first).close()
             say.assert_not_called()
+
+
+class Stop(unittest.TestCase):
+    def test_a_group_of_only_exited_members_is_stopped(self):
+        # macOS's killpg of a group whose members have all exited, unreaped, fails with EPERM.
+        child = subprocess.Popen([sys.executable, '-c', 'pass'], start_new_session=True)
+        with patch.object(rr.os, 'killpg', side_effect=PermissionError) as killpg:
+            rr.stop(child)
+        self.assertEqual(2, killpg.call_count)  # TERM, then KILL
+        self.assertEqual(0, child.wait(30))
 
 
 if __name__ == '__main__':

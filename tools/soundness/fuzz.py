@@ -84,6 +84,7 @@ sys.path.insert(0, str(HERE.parent))
 from difftest import Random  # noqa: E402  SplitMix64: the seed-to-source mapping needs no Python RNG
 from driver import OWNERSHIP  # noqa: E402
 from kova_output import ERROR_LEFT_TEST, PANIC, blockers, diagnostic_codes  # noqa: E402
+from process_group import signal_group  # noqa: E402
 from no_core_dumps import no_core_dumps  # noqa: E402
 
 # The codes a rejection may give; any other is a generator bug. Beside the ownership verdicts, the two
@@ -1202,10 +1203,7 @@ def call(argv, cwd, env, timeout):
         out, _ = child.communicate(timeout=timeout)
         return child.returncode, out.decode("utf-8", "replace")
     except BaseException as exc:
-        try:
-            os.killpg(child.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
+        signal_group(child.pid, signal.SIGKILL)
         out, _ = child.communicate()
         if not isinstance(exc, subprocess.TimeoutExpired):
             raise

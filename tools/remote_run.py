@@ -236,7 +236,9 @@ def stop(child):
             os.killpg(child.pid, sig)
             child.wait(grace)
             return
-        except (ProcessLookupError, subprocess.TimeoutExpired):
+        # EPERM: on macOS, a group whose members have all exited but are not yet reaped (killpg signals no zombie,
+        # and having signalled no one fails so, where Linux succeeds), so nothing is left to stop.
+        except (ProcessLookupError, PermissionError, subprocess.TimeoutExpired):
             pass
 
 
