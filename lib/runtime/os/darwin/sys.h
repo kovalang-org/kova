@@ -244,21 +244,12 @@ KOVA_SYS char *kova_sys_executable(void) {
     return copy;
 }
 
-// macOS 26 names it `posix_spawn_file_actions_addchdir` and deprecates the `_np` name, the only
-// one before it. Built for an earlier macOS, the new name is linked weakly, null where the
-// system lacks it (`os/darwin/system.h`), and the old one is called there.
+// The `_np` name, which every macOS from 10.15 has. macOS 26 adds `posix_spawn_file_actions_addchdir`
+// and deprecates this one from 26, which warns only at a deployment target of 26 or later. The new
+// name can't be linked even weakly: a link against an older macOS's SDK, the archive's on a user's
+// Mac, finds no such symbol and fails.
 KOVA_SYS int kova_sys_spawn_chdir(posix_spawn_file_actions_t *actions, const char *path) {
-#if __MAC_OS_X_VERSION_MIN_REQUIRED >= 260000
-    return posix_spawn_file_actions_addchdir(actions, path);
-#else
-    // A null test, not `__builtin_available`, whose check is a compiler runtime function that
-    // Kova's linker doesn't link; the compiler takes only the latter as the guard.
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wunguarded-availability"
-    if (posix_spawn_file_actions_addchdir != NULL) return posix_spawn_file_actions_addchdir(actions, path);
-#pragma clang diagnostic pop
     return posix_spawn_file_actions_addchdir_np(actions, path);
-#endif
 }
 
 // `/dev/fd/N` opens a copy of the descriptor, as `dup` does: no new offset, no new access mode.

@@ -677,7 +677,7 @@ fn stdShared(b: *std.Build, target: std.Build.ResolvedTarget, name: []const u8, 
     const id = try std.mem.replaceOwned(u8, b.allocator, name, "/", "_");
     const m = supportModule(b, target);
     const lib = b.addLibrary(.{ .name = b.fmt("kova-std-{s}", .{id}), .root_module = m, .linkage = .dynamic });
-    group.add(b, m, .checkout(b, "std"));
+    group.add(b, m, if (target.result.os.tag == .macos) .macos(b, "std") else .checkout(b, "std"));
     // `c.h`'s functions are the only C with default visibility (the names header);
     // the version script also keeps the assembly's globals in. Mach-O takes no version
     // script, and the module has no assembly there.
@@ -735,7 +735,7 @@ fn crossSupport(b: *std.Build, modules: []const []const u8) !void {
         const lib = try stdShared(b, macos, name, group, generated);
         step.dependOn(&b.addInstallFile(lib.getEmittedBin(), b.fmt("{s}/std/{s}.dylib", .{ mac_dir, name })).step);
     }
-    step.dependOn(&b.addInstallFile(stdArchive(b, macos, groups, .checkout(b, "std")).getEmittedBin(), b.fmt("{s}/libkova-std.a", .{mac_dir})).step);
+    step.dependOn(&b.addInstallFile(stdArchive(b, macos, groups, .macos(b, "std")).getEmittedBin(), b.fmt("{s}/libkova-std.a", .{mac_dir})).step);
 }
 
 /// The thread backend's runtime in `mode` for macOS, with the bundled heap of its own
@@ -745,7 +745,7 @@ fn crossSupport(b: *std.Build, modules: []const []const u8) !void {
 fn darwinRuntime(b: *std.Build, mode: @import("src/precompiled.zig").Runtime, linkage: std.builtin.LinkMode, variant: @import("src/precompiled.zig").darwin.Variant) !*std.Build.Step.Compile {
     const m = supportModule(b, macosTarget(b));
     // A library's frames are never traced, in development too, as Linux compiles its runtime.
-    try addRuntimeC(b, m, mode, mode == .dev and variant != .library, .checkout(b, "runtime"), .threads, false);
+    try addRuntimeC(b, m, mode, mode == .dev and variant != .library, .macos(b, "runtime"), .threads, false);
     addDarwinHeap(b, m);
     switch (variant) {
         .program => {},
@@ -792,7 +792,7 @@ fn darwinArchives(b: *std.Build, groups: []const StdSupportSources, on_mac: bool
         const lib = try darwinRuntime(b, mode, .static, variant);
         install.dependOn(&b.addInstallBinFile(lib.getEmittedBin(), precompiled.darwin.runtime(mode, variant)).step);
     };
-    install.dependOn(&b.addInstallBinFile(stdArchive(b, macosTarget(b), groups, .checkout(b, "std")).getEmittedBin(), precompiled.darwin.std_c).step);
+    install.dependOn(&b.addInstallBinFile(stdArchive(b, macosTarget(b), groups, .macos(b, "std")).getEmittedBin(), precompiled.darwin.std_c).step);
 }
 
 /// The runtime's own heap on macOS (`lib/runtime/os/darwin/heap.h`): the patched mimalloc
@@ -805,8 +805,8 @@ fn addDarwinHeap(b: *std.Build, m: *std.Build.Module) void {
     m.addCSourceFile(.{
         .file = root.path(b, "src/static.c"),
         .flags = b.allocator.dupe([]const u8, &.{
-            "-include",                     b.root.joinString(b.allocator, "vendor/mimalloc/kova_names.h") catch @panic("OOM"), "-O2",                     "-fvisibility=hidden", "-ffunction-sections", "-fdata-sections", "-DNDEBUG",
-            "-Wno-builtin-macro-redefined", "-D__DATE__=\"Jan  1 1970\"",                                                       "-D__TIME__=\"00:00:00\"",
+            "-include",                     b.root.joinString(b.allocator, "vendor/mimalloc/kova_names.h") catch @panic("OOM"), "-O2",                     "-fvisibility=hidden",            "-ffunction-sections", "-fdata-sections", "-DNDEBUG",
+            "-Wno-builtin-macro-redefined", "-D__DATE__=\"Jan  1 1970\"",                                                       "-D__TIME__=\"00:00:00\"", "-Werror=unguarded-availability",
         }) catch @panic("OOM"),
     });
 }
@@ -865,6 +865,15 @@ const CTree = struct {
             b.fmt("-ffile-prefix-map={s}={s}", .{ dir, name }),
             b.fmt("-ffile-prefix-map={s}={s}", .{ sub, name }),
         }) catch @panic("OOM") };
+    }
+
+    /// The checkout's own, built for macOS (`macosTarget`): a use of a function newer than the
+    /// deployment target is an error, where the C compiler only warns. Such a function can't be
+    /// named even behind a test of the running system, linked weakly: Apple's linker, on a Mac
+    /// whose SDK predates the function, refuses the name.
+    fn macos(b: *std.Build, name: []const u8) CTree {
+        const tree = checkout(b, name);
+        return .{ .root = tree.root, .flags = std.mem.concat(b.allocator, []const u8, &.{ tree.flags, &.{"-Werror=unguarded-availability"} }) catch @panic("OOM") };
     }
 
     /// A copy of `paths` of `dir` (`lib/<name>`), whose directory is named by a hash of

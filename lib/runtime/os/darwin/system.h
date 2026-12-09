@@ -30,12 +30,6 @@ int os_sync_wake_by_address_any(void *addr, size_t size, uint32_t flags);
 int os_sync_wake_by_address_all(void *addr, size_t size, uint32_t flags);
 #endif
 
-// The directory a child starts in (macOS 26), linked weakly where the deployment target is
-// earlier, as the headers that declare it do.
-#ifndef __MAC_26_0
-int posix_spawn_file_actions_addchdir(posix_spawn_file_actions_t *actions, const char *path) __attribute__((weak_import));
-#endif
-
 // A dynamic library can't name `environ`, which only an executable's start-up defines.
 #define environ (*_NSGetEnviron())
 
