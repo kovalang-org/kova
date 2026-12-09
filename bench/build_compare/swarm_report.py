@@ -318,25 +318,29 @@ def floor(data):
 KINDS = ('first', 'leaf', 'core', 'signature')
 
 
-def ran(data, widths=None):
+def tests_ran(rounds, kind):
+    """How many tests the development loop's test commands after one kind of edit ran: median [min, max] of all the
+    program's tests, over the rounds whose loop finished; None where none recorded it (a receipt from before the
+    count, or the build loop)."""
+    found = [o for c in rounds if 'failed' not in c['dev'] for o in ops(c, 'dev', 'test', kind=kind)
+             if 'tests_run' in o]
+    counts = [o['tests_run'] for o in found]
+    return f'{median(counts):.0f} [{min(counts)}, {max(counts)}] of {found[0]["tests"]}' if found else None
+
+
+def ran(data, size=NAME, widths=None):
     """Tests that ran per test command of the development loop, by what came before it, per lane and K: `go test`
     replays a package's passing result when its inputs are unchanged, `kova test` a passing test that takes no real
-    `Io` and whose code is unchanged, `cargo test` nothing."""
+    `Io` and whose code is unchanged, `cargo test` nothing. Empty when no cell of the size recorded a count."""
     cells = group(data['cells'])
     rows = []
     for k in widths or data['widths']:
         for lane in data['lanes']:
-            rounds = [c for c in cells.get((lane, NAME, k), []) if 'failed' not in c['dev']]
-            if not rounds:
-                continue
-            row = [NAMES[lane], k]
-            for kind in KINDS:
-                found = [o for c in rounds for o in ops(c, 'dev', 'test', kind=kind) if 'tests_run' in o]
-                counts = [o['tests_run'] for o in found]
-                row.append(f'{median(counts):.0f} [{min(counts)}, {max(counts)}] of {found[0]["tests"]}'
-                           if found else '—')
-            rows.append(row)
-    return table('Lane,K,First run in the worktree,After a leaf edit,After a core edit,After a signature edit', rows)
+            row = [tests_ran(cells.get((lane, size, k), []), kind) for kind in KINDS]
+            if any(row):
+                rows.append([NAMES[lane], k, *(c or '—' for c in row)])
+    return table('Lane,K,First run in the worktree,After a leaf edit,After a core edit,After a signature edit',
+                 rows) if rows else ''
 
 
 def split(data):
@@ -480,11 +484,12 @@ EDITS = (5, 10, 20)
 def phases(data, size, k):
     """Median wall s / CPU s of each step of a task at width k, per lane, and of tasks of 5, 10 and 20 edits summed
     from each task's own steps. The step after each edit is the loop's (data['loop']): a build, which counts with the
-    run of its binary that checks it, or the test command."""
+    run of its binary that checks it, or the test command. Then, where the receipt counts them, the tests each test
+    command ran (median [min, max] of all)."""
     cells = group(data['cells'])
     lanes = [lane for lane in ordered(data) if (lane, size, k) in cells]
     step = data['loop']
-    rows = {}
+    rows, counted = {}, {}
     for lane in lanes:
         steps, tasks, release = {}, [], []
         for c in cells[(lane, size, k)]:
@@ -512,10 +517,16 @@ def phases(data, size, k):
             out.append(cell([[sum(v[i] for (edit, _, _), v in t.items() if edit is None or edit <= n)
                               for i in (0, 1)] for t in tasks]))
         rows[lane] = out
+        counted[lane] = [tests_ran(cells[(lane, size, k)], kind) for kind in KINDS]
     labels = ['Add the worktree (`git worktree add`)', f'First {STEP[step]} in the new worktree',
               *(f'{what}: {"tests" if step == "test" else "build"}'
                 for what in ('Leaf-body edit', 'Core-body edit', 'Core-signature edit')),
               'Release build at the end', *(f'Task of {n} edits' for n in EDITS)]
+    if any(any(counts) for counts in counted.values()):  # the test loop, in a receipt that counts the tests
+        labels += [f'Tests run: {what}' for what in ('first test run', 'after a leaf-body edit',
+                                                     'after a core-body edit', 'after a core-signature edit')]
+        for lane in lanes:
+            rows[lane] += [count or '—' for count in counted[lane]]
     return table('Step,' + ','.join(NAMES[lane] + TUNED.get(lane, '') for lane in lanes),
                  [[label, *(rows[lane][i] for lane in lanes)] for i, label in enumerate(labels)])
 
@@ -619,7 +630,7 @@ def page_columns(test):
         'fewer.'])
 
 
-def caveats(test):
+def caveats(test, counted=False):
     """What the comparison leaves out or chooses that a Go or Rust user would object to, each with whom it favours."""
     return '\n'.join([
         '- **One crate, no dependencies.** The Rust program is one crate: every edit recompiles it (incrementally) '
@@ -649,7 +660,8 @@ def caveats(test):
            'test` replays a test that takes no `Io` while the code it reaches compiles to the same bytes, across the '
            'machine: a new worktree\'s first test run replays what the main checkout passed, and an edit reruns only '
            'the tests that reach the code it changed. These tests take no `Io`, so that holds for all of them. '
-           '`cargo test` replays nothing. Go with `-trimpath` (tuned) shares its replays across worktrees.',
+           '`cargo test` replays nothing. Go with `-trimpath` (tuned) shares its replays across worktrees.'
+           + (' The step table below counts the tests each test command ran.' if counted else ''),
            '- **The tests check determinism only.** Each calls one module\'s function twice on its own input and '
            'compares; running one takes microseconds, so the test loop prices building and starting the tests (or '
            'replaying them), not running them.'] if test else []),
@@ -715,11 +727,12 @@ def page(data):
         return ' †' if (lane, at, k) in marked else ''
 
     rows, missing, notes = figures(data, size, k, three, three, times, mark)
+    counted = ran(data, size, [k])
     absent = ''.join(f'\n\nNot run in this cell: {NAMES[lane]}: {SHARED}.' for lane in missing if lane == 'rust-shared')
     ks = [str(w) for w in sorted(data['widths'])]
     parts += [f'## {k} tasks at once', f'Every lane, {k} tasks at once on the generated program; ratios against Kova.',
               table(FIGURES, rows) + notes + absent, page_columns(test), '## What a Go or Rust user would point out',
-              caveats(test),
+              caveats(test, bool(counted)),
               f'## {" and ".join([", ".join(ks[:-1]), ks[-1]] if len(ks) > 1 else ks)} tasks at once',
               'The default lanes at each width; ratios against Kova at the same width.',
               widths(data, size, marked),
@@ -733,7 +746,9 @@ def page(data):
               '10th or 20th edit, then takes the median over the tasks; the kinds of edit are shuffled '
               'per task, so its first edits mix them differently. It leaves out the release build: add that row for '
               'one. ' + ('The release build is each task\'s first build of an executable.' if test else
-                         'Go builds one way, so its release build finds the development binary up to date.'),
+                         'Go builds one way, so its release build finds the development binary up to date.')
+              + (f' The last rows count the tests each test command ran, median [min, max] over the {k} tasks, of all '
+                 'the program\'s tests.' if counted else ''),
               phases(data, size, k),
               f'## Disk at K={k}',
               f'Allocated MiB when the tasks end. Per worktree: its sources and {written(test)}. Outside the '
@@ -749,7 +764,7 @@ def page(data):
                   table(FIGURES, rows) + notes
                   + (f'\n\nNot run in this cell: {", ".join(red)}, failing the end-to-end suite.' if red else ''),
                   f'Tests each test command ran, median [min, max] over the {k} tasks. {REPLAYS}',
-                  ran(data, [k])]
+                  ran(data, NAME, [k])]
     else:
         parts.append('Not in this receipt: the run measured the generated program only.')
     loads = [(c['load_before'][0], 'before', c) for c in data['cells']] + [(c['load_after'][0], 'after', c)
@@ -825,6 +840,8 @@ def tables(data):
         dev, release = lifecycle(data, size)
         out.append(f'### {size}: development loop\n\n{dev}\n\n### {size}: release build at the end\n\n{release}\n\n'
                    f'### {size}: disk at the end of the tasks (allocated MiB)\n\n{disk(data, size)}\n')
+        if counts := ran(data, size):
+            out.append(f'### {size}: tests run per test command (median [min, max] of all)\n\n{REPLAYS}\n\n{counts}\n')
     if kinds := edits(data, generated):
         out.append(f'### {STEPS[data["loop"]].capitalize()} by edit kind at K=1 (median wall s / CPU s)\n\n{kinds}\n')
     if kova_floor := floor(data):

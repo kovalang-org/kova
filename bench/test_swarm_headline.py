@@ -329,6 +329,32 @@ class PageTest(unittest.TestCase):
         self.assertIn('| Go | 16 | 71 [71, 71] of 100 |', section)
         self.assertNotIn('Not in this receipt', text)
 
+    def test_the_step_table_counts_the_tests_each_test_command_ran_where_the_receipt_does(self):
+        data = fixture()
+        self.assertNotIn('Tests run:', page(data))
+        self.assertNotIn('tests run per test command', swarm_report.tables(data))
+        for c in data['cells']:
+            if c['lane'] == 'kova' and 'failed' not in c['dev']:
+                for o in c['dev']['tasks'][0]['ops']:
+                    if o['op'] == 'test':
+                        o.update(tests_run={'first': 0, 'leaf': 11}.get(o['kind'], 100), tests=501)
+            elif c['lane'] != 'kova' and 'failed' not in c['dev']:
+                for o in c['dev']['tasks'][0]['ops']:
+                    if o['op'] == 'test':
+                        o.update(tests_run=501, tests=501)
+        text = page(data)
+        steps = text.split('## What one task costs, step by step, at K=16')[1].split('## Disk at K=16')[0]
+        self.assertIn('The last rows count the tests each test command ran', steps)
+        self.assertIn('| Tests run: first test run | 0 [0, 0] of 501 | 501 [501, 501] of 501 | 501 [501, 501] of 501 '
+                      '| 501 [501, 501] of 501 |', steps)
+        self.assertIn('| Tests run: after a leaf-body edit | 11 [11, 11] of 501 |', steps)
+        self.assertIn('| Tests run: after a core-signature edit | 100 [100, 100] of 501 |', steps)
+        self.assertIn('The step table below counts the tests each test command ran.', text)
+        tables = swarm_report.tables(data)
+        self.assertIn('### 50k: tests run per test command (median [min, max] of all)', tables)
+        self.assertIn('| Kova | 4 | 0 [0, 0] of 501 | 11 [11, 11] of 501 |', tables)
+        self.assertNotIn('| Go | 4 |', tables.split('### 50k: tests run per test command')[1])  # its cell failed
+
     def test_a_smoke_says_so_and_only_a_headline_receipt_renders(self):
         data = fixture()
         data['smoke'] = True

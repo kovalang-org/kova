@@ -448,7 +448,7 @@ def cell(root, lane, size, k, seed, loop, env, args, cpus, states):
     repo = root / 'repo'
     program, _, _ = states.get(size, seed, 0)
     sources = program.sources(lang)
-    count = dict(count=dict(lang=lang, packages=ape.go_tests(sources) if lang == 'go' else None)) if real else {}
+    count = dict(lang=lang, packages=ape.go_tests(sources) if lang == 'go' else None)
     tracked = frozenset(sources)
     write_tree(repo, sources)
     log = root / 'setup.log'
@@ -476,7 +476,7 @@ def cell(root, lane, size, k, seed, loop, env, args, cpus, states):
         def step(edit, kind, stdout):
             # The test loop checks no binary here: the release build at the task's end checks the last edit's output.
             if loop == 'test':
-                ops.append(dict(op='test', argv=cmd['test'], cwd=str(wt), edit=edit, kind=kind, **count))
+                ops.append(dict(op='test', argv=cmd['test'], cwd=str(wt), edit=edit, kind=kind, count=count))
             else:
                 ops.append(dict(op='build', argv=cmd['build'], cwd=str(wt), exe=cmd['exe'], args=check_args,
                                 stdout=stdout, fresh=True, edit=edit, kind=kind))
@@ -520,7 +520,7 @@ def cell(root, lane, size, k, seed, loop, env, args, cpus, states):
         if real and loop == 'test':
             wt, (_, _, last) = next(iter(expected.items()))
             try:
-                result['split'] = split(root, cmd, env, wt, last, seed, lang, count['count']['packages'])
+                result['split'] = split(root, cmd, env, wt, last, seed, lang, count['packages'])
             except ValueError as error:
                 result['failures'] += phase_failures('split', failure('split', error, 'split.log'))
     return result

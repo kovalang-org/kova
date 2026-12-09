@@ -312,19 +312,24 @@ def test_count(lang, files):
     return sum(len(TEST[lang].findall(text)) for text in files.values())
 
 
+GO_MODULE = re.compile(r'^module (\S+)$', re.M)
+
+
 def go_tests(files):
-    """Unit tests per Go package (import path): `go test` runs or caches a package's tests together."""
+    """Unit tests per Go package (import path) of a module's files: `go test` runs or caches a package's tests
+    together."""
+    module = GO_MODULE.search(files['go.mod'])[1]
     out = {}
     for name, text in files.items():
         if name.endswith('_test.go'):
-            pkg = 'github.com/AaronCQL/ape' + ('/' + os.path.dirname(name) if os.path.dirname(name) else '')
+            pkg = module + ('/' + os.path.dirname(name) if os.path.dirname(name) else '')
             out[pkg] = out.get(pkg, 0) + len(GO_TEST.findall(text))
     return out
 
 
 GO_PACKAGE = re.compile(r'^(ok|FAIL)\s+(\S+)\s+(\(cached\)|[0-9.]+s)', re.M)
 CARGO_RESULT = re.compile(r'^test result: \w+\. (\d+) passed; (\d+) failed; (\d+) ignored', re.M)
-KOVA_RESULT = re.compile(r'^(\d+) tests: (\d+) passed, (\d+) failed(?:, (\d+) cached)?$', re.M)
+KOVA_RESULT = re.compile(r'^(\d+) tests?: (\d+) passed, (\d+) failed(?:, (\d+) cached)?$', re.M)
 
 
 def tests_run(lang, stdout, packages=None):

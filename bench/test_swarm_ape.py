@@ -83,12 +83,26 @@ class CountTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             ape.tests_run('go', 'ok  \tm/a\t(cached)\n', packages)
 
+    def test_the_generated_program_counts_its_go_packages_from_its_module(self):
+        from graph import Graph
+        graph = Graph.seeded('1k', 1611, 3)
+        packages = ape.go_tests(graph.sources('go'))
+        self.assertEqual(sum(packages.values()), graph.test_count)
+        self.assertIn('example.org/buildcompare', packages)  # the test that calls every module
+        self.assertTrue(all(pkg.startswith('example.org/buildcompare') for pkg in packages))
+        # After a leaf edit only the leaf's package runs again.
+        leaf = graph.leaves[0].name
+        out = ''.join(f'ok  \t{pkg}\t{"0.010s" if pkg.endswith("/" + leaf) else "(cached)"}\n' for pkg in packages)
+        self.assertEqual(ape.tests_run('go', out, packages), (3, graph.test_count))
+
     def test_cargo_and_kova(self):
         self.assertEqual(ape.tests_run('rust', 'test result: ok. 102 passed; 0 failed; 0 ignored; 0 measured\n'),
                          (102, 102))
         self.assertEqual(ape.tests_run('kova', 'cached  x "y"\n102 tests: 102 passed, 0 failed, 30 cached\n'),
                          (72, 102))
         self.assertEqual(ape.tests_run('kova', '3 tests: 3 passed, 0 failed\n'), (3, 3))
+        # The one-file program has one test, which kova test names in the singular.
+        self.assertEqual(ape.tests_run('kova', '1 test: 1 passed, 0 failed, 1 cached\n'), (0, 1))
         for lang in 'rust', 'kova':
             with self.assertRaisesRegex(ValueError, 'printed'):
                 ape.tests_run(lang, 'running 0 tests\n')
