@@ -15,6 +15,7 @@ import unittest
 from unittest.mock import patch
 
 import run
+import watchdog
 
 
 class RunnerTests(unittest.TestCase):
@@ -168,6 +169,35 @@ class RunnerTests(unittest.TestCase):
             _, err = child.communicate(timeout=10)
             self.assertEqual(child.returncode, 128 + signal.SIGTERM, err)
         self.assertFalse(Path('/proc', pidfile.read_text()).exists())
+
+    def kill_group_refused(self, group):
+        # macOS refuses killpg of a group it finds no live member of that it may signal.
+        err = io.StringIO()
+        with patch.object(watchdog.os, 'killpg', side_effect=PermissionError), patch.object(sys, 'stderr', err):
+            return watchdog.kill_group_leftovers(group), err.getvalue()
+
+    def test_watchdog_group_of_zombies_is_no_leftover(self):
+        child = subprocess.Popen(['true'], start_new_session=True)
+        with child:
+            os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT)  # Exited, not yet reaped.
+            self.assertEqual(self.kill_group_refused(child.pid), (False, ''))
+
+    def test_watchdog_live_member_it_may_not_kill_is_a_leftover(self):
+        child = subprocess.Popen(['sleep', '60'], start_new_session=True)
+        with child:
+            try:
+                self.assertEqual(self.kill_group_refused(child.pid),
+                                 (True, f'watchdog: may not kill probe group members [{child.pid}]\n'))
+            finally:
+                child.kill()
+
+    def test_watchdog_counts_neither_zombie_nor_exiting_members(self):
+        # macOS ps: a member past killpg's reach but not yet a zombie shows flag E.
+        listing = '  101  4242 Z\n  102  4242 RE\n  103  4242 S+\n  104   999 S\n'
+        ps = subprocess.CompletedProcess([], 0, stdout=listing)
+        with patch.object(watchdog.subprocess, 'run', return_value=ps):
+            self.assertEqual(self.kill_group_refused(4242),
+                             (True, 'watchdog: may not kill probe group members [103]\n'))
 
 
 class DiscoveryTests(unittest.TestCase):

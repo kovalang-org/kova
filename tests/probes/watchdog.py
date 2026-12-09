@@ -40,12 +40,30 @@ def reap_leftovers():
 
 
 def kill_group_leftovers(group):
-    """Kills what is left of the probe's process group (macOS); whether there was any."""
+    """Kills what is left of the probe's process group (macOS); whether there was any.
+
+    A group whose members have all exited but are not yet reaped still exists: macOS's killpg skips
+    those zombies (and members so far into exiting that it can no longer look them up) and, having
+    signalled no one, fails with EPERM (xnu, bsd/kern/kern_sig.c, killpg1), where Linux succeeds.
+    A zombie or an exiting member is no leftover, as on Linux; a live member it may not signal is one."""
     try:
         os.killpg(group, signal.SIGKILL)
     except ProcessLookupError:
         return False
+    except PermissionError:
+        live = live_group_members(group)
+        if live:
+            print(f'watchdog: may not kill probe group members {live}', file=sys.stderr)
+        return bool(live)
     return True
+
+
+def live_group_members(group):
+    # `stat` is the state letter, then flags: Z is a zombie; on macOS, flag E is a process exiting.
+    listing = subprocess.run(['ps', '-A', '-o', 'pid=,pgid=,stat='], capture_output=True, text=True,
+                             check=True).stdout
+    return [int(pid) for pid, pgid, state in map(str.split, listing.splitlines())
+            if int(pgid) == group and not state.startswith('Z') and 'E' not in state]
 
 
 def main(argv):
