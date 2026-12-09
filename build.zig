@@ -147,7 +147,7 @@ pub fn build(b: *std.Build) !void {
     if (diff_expected) |path| run_diff.addArg(b.fmt("--expected={s}", .{path}));
     run_diff.has_side_effects = true;
     b.step("difftest", "Compare both native tiers on seeded programs against recorded results").dependOn(&run_diff.step);
-    const filter = b.option([]const u8, "filter", "Comma-separated name filters (case name substrings, native probe prefixes)");
+    const filter = b.option([]const u8, "filter", "Comma-separated name filters (case name substrings or =whole names, native probe prefixes)");
     const jobs = b.option(usize, "jobs", "Maximum concurrent cases or native probes (default: CPU count for case runs, 2 for probes)");
     const precompiled = @import("src/precompiled.zig");
 

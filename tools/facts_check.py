@@ -95,7 +95,8 @@ def census(kova, scratch, filters):
     # Check mode lacks the internal-module options of the ordinary test inputs.
     internal_cases = sorted(p.parent.name for p in (ROOT / 'tests/cases').glob('*/*/internals.txt'))
     if internal_cases:
-        subprocess.run([*cases, '--filter=' + ','.join(internal_cases)], env=env, cwd=ROOT, check=True)
+        subprocess.run([*cases, '--filter=' + ','.join('=' + name for name in internal_cases)], env=env, cwd=ROOT,
+                       check=True)
     # Include the concrete bodies actually demanded by the benchmark builds.
     for _, work, source, product, _ in inputs(scratch / 'benchmarks'):
         build(kova, work, source, product, True, environ=env)

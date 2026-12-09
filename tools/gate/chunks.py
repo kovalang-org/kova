@@ -35,7 +35,9 @@ def stage_cases(paths, dest, names):
 
 
 def select(names, filters):
-    return {name for name in names if any(part in name for part in filters)}
+    """The `names` the case runner's `--filter` selects: each part a substring, or after `=` a whole name."""
+    return {name for name in names
+            if any(name == part[1:] if part.startswith('=') else part and part in name for part in filters)}
 
 
 def chunks(names, size):

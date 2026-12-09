@@ -400,9 +400,10 @@ def gate_lanes(changed, *, full=False):
 
 
 def routed_cases(route, hits=None):
-    """The case-name filters `route` adds for the paths `hits` it matched; without `hits`, its fixed ones."""
+    """The case-name filters `route` adds for the paths `hits` it matched; without `hits`, its fixed ones. A glob's
+    cases are whole names (`=NAME`): a substring would also select every longer name that contains one."""
     return [*(route.cases if hits is None else (m.expand(template) for template in route.cases for m in hits)),
-            *(path.parent.name for pattern in route.case_globs
+            *('=' + path.parent.name for pattern in route.case_globs
               for path in (ROOT / 'tests/cases').glob(pattern) if path.is_file())]
 
 
@@ -484,7 +485,7 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
         for check in route.hand:  # in the plan with --only of its step
             (extra if only == check.split()[0] else hand).setdefault(check, reason(route, hits))
     routed_filters = [c for c in cases if c]
-    cases = sorted(set(filters) if update else set(routed_filters) | touched)
+    cases = sorted(set(filters) if update else set(routed_filters) | {'=' + name for name in touched})
     probes = sorted(p for p in set(probes) if routable_probe(p))
     heavy = queued('test')
     steps = []
@@ -1279,7 +1280,7 @@ def interrupt(_signum, _frame):
 def options(text):
     parts = [p for p in text.split(',') if p]
     if not parts:
-        raise argparse.ArgumentTypeError('expected comma-separated case-name substrings')
+        raise argparse.ArgumentTypeError('expected comma-separated case-name substrings or =NAMEs')
     return parts
 
 

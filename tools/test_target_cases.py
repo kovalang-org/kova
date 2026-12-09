@@ -107,7 +107,7 @@ class Check(unittest.TestCase):
         status, text = self.check(report)
         self.assertEqual(status, 1)
         self.assertIn("FAIL: 2 case(s) pass on linux-arm64 that tests/targets/linux-arm64.txt doesn't name as passing: b, c", text)
-        self.assertIn('--only linux-arm64 --filter=b,c -Dupdate=true', text)
+        self.assertIn('--only linux-arm64 --filter==b,=c -Dupdate=true', text)
         self.assertEqual(self.check(report, new_ok=True)[0], 1)  # `old` no longer exists
         status, text = self.check(report, qemu=True, record=True)
         self.assertEqual(status, 0, text)

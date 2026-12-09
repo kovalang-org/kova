@@ -52,6 +52,11 @@ def doc_snapshot_cases(paths):
             if (path / 'docs.txt').is_file() or (path / 'expected-doc.txt').is_file()}
 
 
+def whole(names):
+    """`names` as the filter parts that select those cases alone."""
+    return {'=' + name for name in names}
+
+
 class Routing(unittest.TestCase):
     def test_each_route_matches_its_paths_only(self):
         cases = {
@@ -199,7 +204,7 @@ class Fast(unittest.TestCase):
         self.assertEqual(command[:3], [t.HEAVY, 'cases', '--'])
         self.assertEqual(command[5:7], ['<scratch>/check-cases', '--mode=check'])
         self.assertEqual(planned['check'].after, ('build',))
-        self.assertIn('-Dfilter=hello,wordfreq', planned['cases'].argv)
+        self.assertIn('-Dfilter==hello,wordfreq', planned['cases'].argv)
         paths = t.case_paths(t.ROOT)
         self.assertEqual(staged(planned['check']), sorted({'hello'} | t.select(paths, ['wordfreq'])))
         self.assertIn(note, notes)
@@ -221,17 +226,18 @@ class Fast(unittest.TestCase):
         paths = t.case_paths(t.ROOT)
         snapshots = doc_snapshot_cases(paths)
         self.assertLessEqual({'doc_c_marks', 'doc_lookup', 'path_matches', 'stream_read_exact'}, snapshots)
-        self.assertEqual(t.select(paths, snapshots), snapshots)  # the runner uses substring filters
         for path in ('src/driver/doc.zig', 'src/driver/doc_search.zig', 'src/driver/doc_topics.zig',
                      'src/api.zig', 'src/doc_index_gen.zig', 'docs/ownership.md',
                      'lib/std/list.kova', 'lib/std/ascii/ascii.kova'):
             with self.subTest(path=path):
                 planned, _ = steps(Diff((path,)))
-                expected = snapshots
+                expected = whole(snapshots)
                 if path.startswith('lib/std/'):
                     expected = expected | {'err_internals', 'err_module_names'}
                 self.assertIn('cases', planned)
                 self.assertIn('-Dfilter=' + ','.join(sorted(expected)), planned['cases'].argv)
+                if not path.startswith('lib/std/'):  # whole names: never a longer name that contains one
+                    self.assertEqual(t.select(paths, sorted(expected)), snapshots)
 
     def test_doc_search_ignores_other_text(self):
         for path in ('src/doc.zig', 'docs/nested/ownership.md', 'docs/notes.txt', 'design/doc.md'):
@@ -242,7 +248,7 @@ class Fast(unittest.TestCase):
                 planned, _ = steps(Diff((path,)))
                 self.assertIn('-Dfilter=err_internals,err_module_names', planned['cases'].argv)
         planned, _ = steps(Diff(('tests/cases/doc/doc_deps/repos/json/1.0.0/src/json.kova',)))
-        self.assertIn('-Dfilter=doc_deps', planned['cases'].argv)
+        self.assertIn('-Dfilter==doc_deps', planned['cases'].argv)
 
     def test_cli_output_routes_one_smoke_not_the_heavy_lanes(self):
         for path in ('src/main.zig', 'src/diag.zig', 'src/native/report.zig',
@@ -306,8 +312,8 @@ class Fast(unittest.TestCase):
                                      os_kova), {os_kova: ['export fn f() {']}), filters=['tasks'])
         self.assertEqual(list(planned), ['runtime-layout', 'runtime-conformance', 'units', 'build', 'std-check', 'cases', 'checked-heap',
                                          'linux-arm64', 'api', 'core'])
-        expected = doc_snapshot_cases(t.case_paths(t.ROOT)) | {
-            'c_library', 'cabi', 'err_internals', 'err_module_names', 'err_x', 'export', 'hello', 'tasks',
+        expected = whole(doc_snapshot_cases(t.case_paths(t.ROOT)) | {'err_x', 'hello'}) | {
+            'c_library', 'cabi', 'err_internals', 'err_module_names', 'export', 'tasks',
         }
         self.assertIn('-Dfilter=' + ','.join(sorted(expected)), planned['cases'].argv)
         self.assertEqual(planned['cases'].argv[:3], [t.HEAVY, 'test', '--'])
@@ -477,7 +483,7 @@ class Fast(unittest.TestCase):
                 ('memory/dev_nullable_writable_place', 'nullable-writable-place')):
             with self.subTest(case=case):
                 planned, _ = steps(Diff((f'tests/cases/{case}/main.kova',)))
-                self.assertIn('-Dfilter=' + case.split('/')[1], planned['cases'].argv)
+                self.assertIn('-Dfilter==' + case.split('/')[1], planned['cases'].argv)
                 self.assertIn('-Dfilter=' + probe, planned['probes'].argv)
 
     def test_never_the_batch_gate_or_a_release_build(self):
@@ -812,7 +818,7 @@ class FastScope(unittest.TestCase):
         text = self.dry_run(('tests/cases/programs/hello/runs.txt', 'docs/ownership.md', 'design/memory.md'),
                             '--filter=err_operators')
         self.assertIn('(3 files: docs, markdown, case, doc lookup and search)', text)
-        expected = doc_snapshot_cases(t.case_paths(t.ROOT)) | {'err_operators', 'hello'}
+        expected = whole(doc_snapshot_cases(t.case_paths(t.ROOT)) | {'hello'}) | {'err_operators'}
         self.assertIn('step cases: zig build cases -Dfilter=' + ','.join(sorted(expected)), text)
         self.assertIn('step docs:', text)
         self.assertIn('tools/unwrap_md.py --check design/memory.md', text)

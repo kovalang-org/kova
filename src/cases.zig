@@ -3,7 +3,7 @@
 //! never updates a snapshot. A failing case exits 1, a run the runner itself stopped
 //! before its last case 3, with the report rows of the cases before it. `--list` prints
 //! case classes as JSONL without running kova.
-//! `--filter=a,b` selects cases by name substring (none is an error).
+//! `--filter=a,b` selects cases by name substring, or `=a` by whole name (none is an error).
 //!
 //! Each case runs in a worker of its own, with
 //! its own temporary directory, `TMPDIR`, deadline and output; `--jobs=N` of them at once,
@@ -254,7 +254,7 @@ pub fn main(init: std.process.Init) !u8 {
         return 1;
     }
     if (filter != null and cases.items.len == 0) {
-        try out.print("cases: no case's name contains any of the filter's substrings: `{s}`\n", .{filter.?});
+        try out.print("cases: no case's name matches the filter: `{s}`\n", .{filter.?});
         try out.flush();
         return 1;
     }
@@ -358,11 +358,16 @@ pub fn main(init: std.process.Init) !u8 {
 /// itself: its report holds whole rows of the cases before, and no others.
 const stopped_status = 3;
 
-/// Whether a case's `name` contains one of the comma-separated substrings of `filter`. An empty
-/// one matches nothing, so `--filter=` or a stray comma never runs every case.
+/// Whether a case's `name` matches one of the comma-separated parts of `filter`: contains it, or
+/// is it whole after a leading `=` (a list of names, as a tool routes, never runs a longer one
+/// that contains a name). An empty one matches nothing, so `--filter=` or a stray comma never
+/// runs every case.
 fn matches(filter: []const u8, name: []const u8) bool {
     var parts = std.mem.tokenizeScalar(u8, filter, ',');
-    while (parts.next()) |part| if (std.mem.indexOf(u8, name, part) != null) return true;
+    while (parts.next()) |part| {
+        if (if (std.mem.startsWith(u8, part, "=")) std.mem.eql(u8, name, part[1..]) else std.mem.indexOf(u8, name, part) != null)
+            return true;
+    }
     return false;
 }
 
@@ -372,6 +377,9 @@ test matches {
     try std.testing.expect(!matches("nosuchcase", "http_client"));
     try std.testing.expect(!matches("", "http_client"));
     try std.testing.expect(!matches(",", "http_client"));
+    try std.testing.expect(matches("=http_client", "http_client"));
+    try std.testing.expect(!matches("=http_client", "err_http_client"));
+    try std.testing.expect(!matches("=", "http_client"));
 }
 
 test {

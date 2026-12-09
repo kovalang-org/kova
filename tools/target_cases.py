@@ -236,7 +236,8 @@ def recordable(target, qemu):
 
 def record_command(ratchet, names=()):
     if ratchet in TARGETS:
-        return f'python3 tools/test.py fast --only {ratchet} --filter={",".join(names) or "CASE,..."} -Dupdate=true'
+        cases = ','.join('=' + name for name in names) or 'CASE,...'  # whole names: not a longer one that contains one
+        return f'python3 tools/test.py fast --only {ratchet} --filter={cases} -Dupdate=true'
     return f'python3 tools/target_cases.py remote {RATCHETS[ratchet].target} REPORT --record'
 
 

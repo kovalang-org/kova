@@ -30,6 +30,11 @@ class Chunks(unittest.TestCase):
         self.assertEqual(list(chunks(scope, 2)), [['err_hello', 'hello'], ['simulated_tasks', 'tasks']])
         self.assertEqual(list(chunks(reversed(sorted(scope)), 2)), list(chunks(scope, 2)))
 
+    def test_a_filter_part_after_equals_selects_that_name_alone(self):
+        names = ['hello', 'err_hello', 'hello_world', 'tasks']
+        self.assertEqual(select(names, ['=hello', 'task']), {'hello', 'tasks'})
+        self.assertEqual(select(names, ['=', '', '=ell']), set())
+
     def test_dispatch_shares_workers_across_lanes_and_keeps_exact_coverage(self):
         both = Barrier(2, timeout=5)
         lanes = [Lane('first', {'a', 'b'}, 1), Lane('second', {'c', 'd'}, 1)]
