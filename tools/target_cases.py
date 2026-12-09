@@ -2,8 +2,8 @@
 """The cases whose programs pass on each other target, and the lanes that run them.
 
   tools/target_cases.py check RATCHET REPORT [--qemu] [--record] [--new-ok]
-  tools/target_cases.py remote LANE REPORT [--filter=A,B] [--tls] [--record] [--first]
-  tools/target_cases.py native TARGET [--filter=A,B] [--jobs N] [--tls]
+  tools/target_cases.py remote LANE REPORT [--filter=A,B | --sample] [--tls] [--record] [--first]
+  tools/target_cases.py native TARGET [--filter=A,B | --sample] [--jobs N] [--tls]
 
 A target lane runs every case for TARGET in each of its passes, the case runner's flags NATIVE
 gives it. For linux-arm64, `--mode=written-static --target=TARGET`: each case's programs (its
@@ -44,13 +44,17 @@ ahead of runs without it, as the committed tiers' lanes do (remote_run.py). It e
 when the Mac or the VM is out of reach. On LANE's own machine (IN_PLACE_LANE: `linux-arm64` on arm64 Linux with
 4 KiB pages, `linux-arm64-16k` with 16 KiB pages, `macos-arm64` on an Apple-silicon Mac, as GitHub's hosted runners
 of those targets are) it runs `native` in place, in this checkout, on all the machine's CPUs, instead of through
-remote_run.py, and judges it the same way. `native` is its other side: in the checkout there, after
+remote_run.py, and judges it the same way. Either way it prints `native`'s lines as they come and judges each pass
+as soon as `native` says the pass ended, so that a run cut short (a cap, a killed job) still shows how far it got,
+what each finished part cost and the verdicts of the finished passes. `native` is its other side: in the checkout there, after
 remote_run.py built kova, it builds kova, the threaded fixture and the case runner, runs each pass of
 the cases (on Linux in a delegated cgroup scope) and prints the rows, each after its ratchet's name; then the native probes
 (tests/probes/run.py, paired-c-abi among them) but those X86_PROBES and the target's
 `skipped_probes` name, each with why, tools/difftest.py's seeds DIFFTEST_SEEDS, where NATIVE says
 so the unit tests (`zig build test-units`), and with `--tls` the TLS suites the target runs
-(tools/tls_suites), and prints their verdicts. A failing probe that the target's
+(tools/tls_suites), and prints their verdicts. Each part (the build, each pass, the probes, difftest, the unit
+tests, the TLS suites) prints `target times: TARGET: PART: W s wall, C s CPU` as it ends, a pass's after its
+rows; the CPU is its commands'. A failing probe that the target's
 `known_probe_failures` doesn't name, a probe skipped for a missing tool, a difftest mismatch, a
 failing unit test or suite fails the lane, as does a report the case runner left
 cut off mid-row (it stopped before finishing, whatever its exit status): none of it is judged.
@@ -64,9 +68,17 @@ run on the Mac holds its lock for the build and the selected work alone, about a
 lane holds it about ten. The whole lane (no `--filter`, `--record` included) runs only from the repository's main
 checkout or the checkout a `test.py` main or full run made of its commit (RUN_CHECKOUT), as `test.py`'s main and
 full do: from another linked worktree, `remote` and `native` refuse to run without `--filter`.
+
+`--sample` runs each pass over a fixed sample of its cases (`pass_sample`): `sample`'s pick of those the pass's
+ratchet names as passing, 3 a subject, the rule `test.py fast` samples linux-arm64's ratchet by, and the rest of the
+lane (probes, difftest, unit tests, TLS suites) whole. It reads the cases alone, so a run of a commit picks the same
+cases every time, and a case recorded as passing can enter the sample. Each pass is judged on its sample's cases
+alone, as `--filter`'s are: a passing case outside it fails nothing and is never "missing", and the verdict line says
+it ran a sample, how many of how many. `main` runs the macOS lane this way (batch.py MAIN_SAMPLE); `full` runs it whole.
 """
 
 import argparse
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 import importlib.util
 import json
@@ -74,6 +86,7 @@ import os
 from pathlib import Path
 import platform
 import re
+import resource
 import shutil
 import subprocess
 import sys
@@ -91,6 +104,8 @@ TARGETS = {'linux-arm64': 'qemu-aarch64-static'}
 RUNNER = 'KOVA_INTERNAL_RUNNER'
 NOT_RUN = 75
 ROW = 'target row: '
+# How native's line for each part of the lane starts, as it ends: `target times: TARGET: PART: …`.
+TIMES = 'target times: '
 # The native probes (tests/probes) that test what only x86-64 has, each with why: the VM lane skips them, and
 # runs every other probe natively.
 X86_PROBES = {
@@ -109,7 +124,8 @@ DIFFTEST_SEEDS = '0..127'
 # The cases `test.py fast` takes at most per subject (`sample`), each step's set by its cost per case against fast's
 # budget: its check step from every case after a front-end or checker change (`kova check`, about 0.3 CPU-s a case),
 # its linux-arm64 step from the ratchet after a change to code generation or std (an arm64 build and its run under
-# qemu, about 0.85 CPU-s a case: 3 a subject cost 46 CPU-s, 5 cost 79).
+# qemu, about 0.85 CPU-s a case: 3 a subject cost 46 CPU-s, 5 cost 79). `--sample` takes as many from each pass's
+# ratchet: `main`'s macOS lane.
 CHECK_SAMPLE_PER_SUBJECT = 5
 TARGET_SAMPLE_PER_SUBJECT = 3
 WORD = re.compile(rb'[A-Za-z_][A-Za-z0-9_]*')
@@ -286,7 +302,19 @@ def format_ratchet(target, ratchet):
 
 
 def corpus():
-    return {p.parent.name for p in CASES.glob('*/*/expected.txt')}
+    return set(case_paths())
+
+
+def case_paths():
+    """Each case's directory, by its name."""
+    return {p.parent.name: p.parent for p in CASES.glob('*/*/expected.txt')}
+
+
+def pass_sample(case_pass, paths):
+    """The cases a sampled run of `case_pass` (`--sample`) runs: `sample`'s pick of those its ratchet names as
+    passing on the target's machine, TARGET_SAMPLE_PER_SUBJECT a subject, as `test.py fast`'s linux-arm64 step picks
+    from its ratchet. `paths`: `case_paths()`."""
+    return sample(read_ratchet(case_pass.ratchet).on(False).passing & paths.keys(), paths, TARGET_SAMPLE_PER_SUBJECT)
 
 
 def sample(names, paths, per_subject):
@@ -377,20 +405,25 @@ def judge(target, rows, ratchet, existing, scope=None, excused=()):
     return problems, new, stale
 
 
-def tally(target, rows, ratchet):
+def tally(target, rows, ratchet, sampled=None):
+    """The verdict line; `sampled`: (the cases a sample ran, those it was drawn from), if a sample ran."""
     counts = {status: sum(row['status'] == status for row in rows.values())
               for status in ('pass', 'decline', 'fail', 'not-run')}
     beyond = sum(row['status'] == 'pass' and name not in ratchet.passing for name, row in rows.items())
     known = sum(row['status'] == 'fail' and name in ratchet.failing for name, row in rows.items())
     return (f'target cases: {target}: {counts["pass"]} passed ({beyond} beyond the ratchet), '
-            f'{counts["decline"]} not yet, {counts["fail"]} failed ({known} known), {counts["not-run"]} not run')
+            f'{counts["decline"]} not yet, {counts["fail"]} failed ({known} known), {counts["not-run"]} not run'
+            + ('' if sampled is None else f'; a sample: {sampled[0]} of the {sampled[1]} cases the ratchet names as '
+                                          f'passing, {TARGET_SAMPLE_PER_SUBJECT} a subject'))
 
 
-def check(target, report, *, qemu=False, record=False, new_ok=False, scope=None, missing=(), out=sys.stdout):
+def check(target, report, *, qemu=False, record=False, new_ok=False, scope=None, sampled=False, missing=(),
+          out=sys.stdout):
     """Judge the lane's `report` against the ratchet named `target` (a pass's, RATCHETS); with `record`, add its
     new passes.
     `qemu`: the report's programs ran under qemu-user, not on the target's machine (`record` needs
-    it); `scope`: the cases the lane ran, if not every case; `missing`: the tools this host lacks
+    it); `scope`: the cases the lane ran, if not every case; `sampled`: `scope` is the pass's sample (`pass_sample`),
+    which the verdict line says; `missing`: the tools this host lacks
     (`missing_cross_c_tools`). The exit status: 1 when the lane fails."""
     assert not record or recordable(target, qemu)
     try:
@@ -405,7 +438,7 @@ def check(target, report, *, qemu=False, record=False, new_ok=False, scope=None,
     held = ratchet.on(qemu)
     existing = corpus()
     problems, new, stale = judge(target, rows, held, existing, scope, excused)
-    print(tally(target, rows, held), file=out)
+    print(tally(target, rows, held, (len(scope), len(held.passing & existing)) if sampled else None), file=out)
     for tool in sorted(set(excused.values())):
         names = sorted(name for name, t in excused.items() if t == tool)
         print(f'not run: {len(names)} case(s) build with `{tool}`, which isn\'t on the PATH here: {", ".join(names)}',
@@ -468,6 +501,11 @@ class Pass:
     @property
     def ratchet(self):
         return self.target + self.suffix
+
+    @property
+    def part(self):
+        """Its name among the parts of the lane native times."""
+        return 'cases' + self.suffix
 
     def report(self, first):
         """Its report, beside `first`, the first pass's."""
@@ -549,30 +587,35 @@ NATIVE = {
 RATCHETS = {p.ratchet: p for native in NATIVE.values() for p in native.passes}
 
 
-def run_native(target, jobs=None, tls=False, selected=None):
+def run_native(target, jobs=None, tls=False, selected=None, sampled=False):
     """On the target's machine, in its checkout, after remote_run.py built kova: build what the lane runs, run it,
     print the host, the case rows and the verdict of each other part. The exit status: 0 when every part but the
-    cases passed (the ratchet judges those, on the other side). `selected`: --filter's `split_filter`, if any."""
+    cases passed (the ratchet judges those, on the other side). `selected`: --filter's `split_filter`, if any;
+    `sampled`: each pass runs its sample (`pass_sample`) alone, the rest whole."""
     native = NATIVE[target]
     case_words, probe_words, _ = selected or ((), (), None)
     filtered = selected is not None
     machine = os.uname()
     print(f'target host: {machine.nodename}, {machine.sysname} {machine.release} {machine.machine}, '
           f'{os.sysconf("SC_PAGE_SIZE")}-byte pages', flush=True)
-    built = subprocess.run(['zig', 'build', 'install', 'kova-threads', 'cases-runner', '--summary', 'line'], cwd=ROOT)
+
+    @contextmanager
+    def part(name):
+        """Time a part of the lane: its wall and its commands' CPU, printed as it ends, so that a run cut short
+        shows which parts finished and what each cost."""
+        wall, cpu = time.monotonic(), children_cpu()
+        yield
+        print(f'{TIMES}{target}: {name}: {time.monotonic() - wall:.0f} s wall, {children_cpu() - cpu:.0f} s CPU',
+              flush=True)
+
+    with part('build'):
+        built = subprocess.run(['zig', 'build', 'install', 'kova-threads', 'cases-runner', '--summary', 'line'],
+                               cwd=ROOT)
     if built.returncode:
         return built.returncode
     kova, zig = str(ROOT / 'zig-out/bin/kova'), shutil.which('zig') or 'zig'
     # The case runner and the probes that run its cases need, on Linux, a cgroup v2 subtree of their own.
     scope = DELEGATED
-    times = {}
-
-    def timed(part, run):
-        start = time.monotonic()
-        result = run()
-        times[part] = time.monotonic() - start
-        return result
-
     with tempfile.TemporaryDirectory(prefix='kova-target-') as scratch:
         jobs = jobs or max(1, int((os.cpu_count() or 1) * native.share))
         ok = True
@@ -580,41 +623,52 @@ def run_native(target, jobs=None, tls=False, selected=None):
             print(f'target filter: {target}: cases {",".join(case_words) or "none"}; probes '
                   f'{",".join(probe_words) or "none"}; difftest and unit tests not run', flush=True)
         case_filter = [f'--filter={",".join(case_words)}'] if filtered else []
+        paths = case_paths() if sampled else {}
         for case_pass in native.passes if case_words or not filtered else ():
-            report = case_pass.report(Path(scratch) / 'report.jsonl')
-            ran = timed(f'cases{case_pass.suffix}', lambda: subprocess.run(
-                [*scope, str(ROOT / 'zig-out/bin/cases'), kova, str(CASES), *case_pass.flags, *case_filter,
-                 f'--jobs={jobs}', f'--report={report}'], cwd=ROOT))
-            if not report.is_file():
-                return ran.returncode or 1
-            text = report.read_text()
-            # The runner writes its report a buffer at a time: one that ends mid-row is from a runner that stopped
-            # before it finished, even with the exit status of a run whose cases failed. None of it is judged.
-            if text and not text.endswith('\n'):
-                print(f'target cases: {case_pass.ratchet}: FAIL: the case runner stopped mid-report (exit '
-                      f'{ran.returncode}; its error is above): its last row is cut off', flush=True)
-                ok = False
-                continue
-            for line in text.splitlines():
-                print(f'{ROW}{case_pass.ratchet} {line}')
-            sys.stdout.flush()
-            # A case that failed (exit 1) or declined (exit 125) is the ratchet's to judge; anything else is the
-            # runner's.
-            ok &= ran.returncode in (0, 1, 125)
+            # Its rows go out before its time, the line `remote` judges the pass on.
+            with part(case_pass.part):
+                report = case_pass.report(Path(scratch) / 'report.jsonl')
+                if sampled:  # exactly the sample's cases, each by its whole name
+                    case_filter = ['--filter=' + ','.join(f'={name}' for name in sorted(pass_sample(case_pass, paths)))]
+                ran = subprocess.run([*scope, str(ROOT / 'zig-out/bin/cases'), kova, str(CASES), *case_pass.flags,
+                                      *case_filter, f'--jobs={jobs}', f'--report={report}'], cwd=ROOT)
+                if not report.is_file():
+                    return ran.returncode or 1
+                text = report.read_text()
+                # The runner writes its report a buffer at a time: one that ends mid-row is from a runner that
+                # stopped before it finished, even with the exit status of a run whose cases failed. None of it is
+                # judged.
+                if text and not text.endswith('\n'):
+                    print(f'target cases: {case_pass.ratchet}: FAIL: the case runner stopped mid-report (exit '
+                          f'{ran.returncode}; its error is above): its last row is cut off', flush=True)
+                    ok = False
+                    continue
+                for line in text.splitlines():
+                    print(f'{ROW}{case_pass.ratchet} {line}')
+                # A case that failed (exit 1) or declined (exit 125) is the ratchet's to judge; anything else is the
+                # runner's.
+                ok &= ran.returncode in (0, 1, 125)
         if probe_words or not filtered:
-            ok &= timed('probes', lambda: native_probes(target, native, scope, kova, zig, Path(scratch), probe_words))
+            with part('probes'):
+                ok &= native_probes(target, native, scope, kova, zig, Path(scratch), probe_words)
         if not filtered:
-            difftest = timed('difftest', lambda: subprocess.run(
-                [sys.executable, str(ROOT / 'tools/difftest.py'), kova, f'--seeds={DIFFTEST_SEEDS}',
-                 f'--output={Path(scratch) / "difftest"}'], cwd=ROOT))
-            ok &= difftest.returncode == 0
+            with part('difftest'):
+                ok &= subprocess.run([sys.executable, str(ROOT / 'tools/difftest.py'), kova,
+                                      f'--seeds={DIFFTEST_SEEDS}', f'--output={Path(scratch) / "difftest"}'],
+                                     cwd=ROOT).returncode == 0
     if native.units and not filtered:
-        ok &= timed('units', lambda: native_units(target))
+        with part('units'):
+            ok &= native_units(target)
     if tls:
-        ok &= timed('tls-suites', lambda: native_tls(target, native, kova))
-    print(f'target times: {target}: ' + ', '.join(f'{part} {seconds:.0f} s' for part, seconds in times.items()),
-          flush=True)
+        with part('tls-suites'):
+            ok &= native_tls(target, native, kova)
     return int(not ok)
+
+
+def children_cpu():
+    """The CPU seconds, user and system, of this process's ended children and what they waited for."""
+    usage = resource.getrusage(resource.RUSAGE_CHILDREN)
+    return usage.ru_utime + usage.ru_stime
 
 
 # A command's own scope: on Linux a cgroup v2 subtree the user manager delegates, which the case runner needs for its
@@ -688,47 +742,77 @@ def native_tls(target, native, kova):
     return not failed
 
 
-def remote(lane, report, *, tls=False, record=False, first=False, selected=None):
+def remote(lane, report, *, tls=False, record=False, first=False, selected=None, sampled=False):
     """Run the lane on the target's machine on HEAD's commit; write its rows to `report` and check them (with
-    `record`, for a target with no lane under qemu-user, add its new passes). `selected`: --filter's `split_filter`, if any."""
+    `record`, for a target with no lane under qemu-user, add its new passes). `selected`: --filter's `split_filter`,
+    if any; `sampled`: each pass over its sample (`pass_sample`), judged on those cases alone."""
     remote = REMOTE_LANES[lane]
     case_words, probe_words, scope = selected or ((), (), None)
     words = list(dict.fromkeys([*case_words, *probe_words]))
     native = ['tools/target_cases.py', 'native', remote.target, *(['--tls'] if tls else []),
-              *([f'--filter={",".join(words)}'] if words else [])]
+              *([f'--filter={",".join(words)}'] if words else []), *(['--sample'] if sampled else [])]
     # In place, the lane runs alone: all the machine's CPUs (through remote_run.py, the shared Mac's `share`).
     command = ([sys.executable, *native, f'--jobs={os.cpu_count() or 1}'] if lane == IN_PLACE_LANE else
                [sys.executable, str(ROOT / 'tools/remote_run.py'), '--host', remote.host, '--at', 'HEAD',
                 *(['--first'] if first else []), '--', 'python3', *native])
-    ran = subprocess.run(command, cwd=ROOT, stdout=subprocess.PIPE, text=True)
-    passes = NATIVE[remote.target].passes
+    passes = NATIVE[remote.target].passes if case_words or not selected else ()
     rows = {p.ratchet: [] for p in passes}
-    for line in ran.stdout.splitlines():
+    paths = case_paths() if sampled else {}
+    # The cases each pass runs: the same sample `native` picks from the same commit.
+    scopes = {p.ratchet: pass_sample(p, paths) if sampled else scope for p in passes}
+    judged = {}  # ratchet → its exit status
+
+    def judge_pass(case_pass, rc=None):
+        if not rows[case_pass.ratchet]:
+            print(f'FAIL: the lane on {lane} wrote no case rows for {case_pass.ratchet}'
+                  + ('' if rc is None else f' (exit {rc})'), flush=True)
+            judged[case_pass.ratchet] = 1
+            return
+        path = case_pass.report(report)
+        path.write_text(''.join(row + '\n' for row in rows[case_pass.ratchet]))
+        judged[case_pass.ratchet] = check(case_pass.ratchet, path, record=record, new_ok=not record,
+                                          scope=scopes[case_pass.ratchet], sampled=sampled)
+        sys.stdout.flush()
+
+    # Each line as it comes, so that a run cut short shows how far it got: a pass is judged as soon as its time
+    # follows its rows.
+    hosts = []
+
+    def take(line):
         ratchet, _, row = line[len(ROW):].partition(' ') if line.startswith(ROW) else ('', '', '')
         if ratchet in rows:
             rows[ratchet].append(row)
-        else:
-            print(line)
-    if ran.returncode == NOT_RUN and lane != IN_PLACE_LANE:  # in place, nothing is out of reach: a failure
+            return
+        print(line, flush=True)
+        if line.startswith('target host: '):
+            hosts.append(line)
+        ended = next((p for p in passes if line.startswith(f'{TIMES}{remote.target}: {p.part}: ')), None)
+        if ended and ended.ratchet not in judged:
+            judge_pass(ended)
+
+    rc = run_streamed(command, take)
+    if rc == NOT_RUN and lane != IN_PLACE_LANE:  # in place, nothing is out of reach: a failure
         print(f'target cases: {lane}: not run (the Mac or its VM is out of reach; see remote_run above)')
         return NOT_RUN
     # The receipt's host line says the VM booted the kernel the lane is named for.
     if remote.host in PAGE_SIZES:
         pages = f', {PAGE_SIZES[remote.host]}-byte pages'
-        if not any(line.startswith('target host: ') and line.endswith(pages) for line in ran.stdout.splitlines()):
+        if not any(line.endswith(pages) for line in hosts):
             print(f'FAIL: the lane on {lane} ran on no kernel with {PAGE_SIZES[remote.host]}-byte pages '
                   '(see `target host:` above)')
             return 1
-    status = 0
-    for case_pass in passes if case_words or not selected else ():
-        if not rows[case_pass.ratchet]:
-            print(f'FAIL: the lane on {lane} wrote no case rows for {case_pass.ratchet} (exit {ran.returncode})')
-            status = 1
-            continue
-        path = case_pass.report(report)
-        path.write_text(''.join(row + '\n' for row in rows[case_pass.ratchet]))
-        status |= check(case_pass.ratchet, path, record=record, new_ok=not record, scope=scope)
-    return status or int(ran.returncode != 0)
+    for case_pass in passes:
+        if case_pass.ratchet not in judged:
+            judge_pass(case_pass, rc)
+    return int(any(judged.values()) or rc != 0)
+
+
+def run_streamed(command, take):
+    """Run `command` in the checkout, handing each line of its output to `take` as it comes; its exit status."""
+    with subprocess.Popen(command, cwd=ROOT, stdout=subprocess.PIPE, text=True, errors='replace') as proc:
+        for line in proc.stdout:
+            take(line.rstrip('\n'))
+    return proc.returncode
 
 
 def filter_words(text):
@@ -762,7 +846,13 @@ def main(argv=None):
     n.add_argument('--filter', type=filter_words, metavar='A,B')
     n.add_argument('--jobs', type=int, help="cases at once (default: the target's share of the CPUs)")
     n.add_argument('--tls', action='store_true')
+    for command in (r, n):
+        command.add_argument('--sample', action='store_true', help='each pass over a fixed sample of its passing '
+                                                                   f'cases, {TARGET_SAMPLE_PER_SUBJECT} a subject; '
+                                                                   'the rest whole')
     args = p.parse_args(argv)
+    if args.command != 'check' and args.sample and args.filter:
+        p.error('--sample and --filter: one or the other')
     if args.command != 'native' and args.record and not recordable(RATCHETS[args.target].target if args.command == 'check'
                                                                     else REMOTE_LANES[args.lane].target,
                                                                     args.__dict__.get('qemu')):
@@ -777,8 +867,9 @@ def main(argv=None):
     except ValueError as e:
         p.error(str(e))
     if args.command == 'remote':
-        return remote(args.lane, args.report, tls=args.tls, record=args.record, first=args.first, selected=selected)
-    return run_native(args.target, args.jobs, args.tls, selected)
+        return remote(args.lane, args.report, tls=args.tls, record=args.record, first=args.first, selected=selected,
+                      sampled=args.sample)
+    return run_native(args.target, args.jobs, args.tls, selected, args.sample)
 
 
 if __name__ == '__main__':

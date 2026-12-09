@@ -24,7 +24,7 @@ import json
 
 from batch import (STAGES, Gate, RetryFailed, Slots, Step, Support, configure, dispatch, execute,
                    host_slots, kova_check, not_here as batch_not_here, plan, print_plan, python_tests, routing,
-                   target_cases, target_lane)
+                   sample_lines, target_cases, target_lane)
 
 t = routing()
 from target_cases import NATIVE, Ratchet  # noqa: E402 (on the path routing() sets)
@@ -1066,6 +1066,14 @@ class GatePlan(unittest.TestCase):
         self.assertIsNone(batch_not_here('runtime-conformance'))
         self.assertRegex(rows['macos-arm64'][1], r'^the ordinary pass of every case on this machine, .*the TLS suites '
                                                  r'that run on macOS$')
+        # main: a sample of the cases, which REPORT.md's head says.
+        main = configure('main', 'macos-arm64', Diff(()), Path('/missing.jsonl'))
+        self.assertRegex(plan(main, Support(test_slow=True, probe_tier=True))['macos-arm64'][1],
+                         r'^the ordinary pass of a sample of the cases \(each pass over 3 a subject')
+        self.assertEqual(sample_lines(main, ['macos-arm64', 'runtime-conformance'])[0], '')
+        self.assertIn('Sample: `macos-arm64` ran each pass over a sample', sample_lines(main, ['macos-arm64'])[1])
+        self.assertEqual(sample_lines(main, ['runtime-conformance']), [])
+        self.assertEqual(sample_lines(cfg, ['macos-arm64']), [])
         self.assertEqual(batch_not_here('cases'), 'not run here: it needs x86-64 Linux, not macos-arm64')
         self.assertEqual(rows['linux-arm64'], (False, '--only macos-arm64'))
         # Elsewhere, --only the lane runs it without the suites, as before.
@@ -1337,14 +1345,15 @@ class PythonTests(unittest.TestCase):
 
 
 class TargetLane(unittest.TestCase):
-    def verdict(self, rc, summary, lane='linux-arm64', tls=False):
+    def verdict(self, rc, summary, lane='linux-arm64', tls=False, sample=False):
         with TemporaryDirectory(prefix='kova-gate-tests.', dir='/var/tmp') as tmp:
             g = Gate(Path(tmp), {}, 'commit')
             with patch.object(g, 'run', return_value=Step(lane, 'run', rc, 1, 1, summary)) as run, \
                     redirect_stdout(io.StringIO()):
-                target_lane(g, lane, tls)
+                target_lane(g, lane, tls, sample)
             self.assertEqual(run.call_args.args[2][2:5], [t.ROOT / 'tools/target_cases.py', 'remote', lane])
             self.assertEqual('--tls' in run.call_args.args[2], tls and lane == 'macos-arm64')
+            self.assertEqual('--sample' in run.call_args.args[2], sample)
             # The Mac's queue: ahead of other runs, and the cap covers the wait.
             self.assertIn('--first', run.call_args.args[2])
             self.assertEqual(run.call_args.kwargs['cap'], '1h')
@@ -1353,7 +1362,7 @@ class TargetLane(unittest.TestCase):
             g = Gate(Path(tmp), {}, 'commit')
             with patch.object(target_cases(), 'IN_PLACE_LANE', lane), redirect_stdout(io.StringIO()), \
                     patch.object(g, 'run', return_value=Step(lane, 'run', rc, 1, 1, summary)) as run:
-                target_lane(g, lane, tls)
+                target_lane(g, lane, tls, sample)
             self.assertEqual(run.call_args.kwargs['cap'], '5h')
             return verdict
 
@@ -1402,6 +1411,12 @@ class TargetLane(unittest.TestCase):
         self.assertEqual(self.verdict(0, lines + suites[:6] + suites[7:], 'macos-arm64', tls=True)[0], 'FAIL')  # no pem
         not_run = 'target cases: macos-arm64: not run (the Mac or its VM is out of reach; see remote_run above)'
         self.assertEqual(self.verdict(75, [not_run], 'macos-arm64')[0], 'FAIL')
+        # A sampled run: each pass's line says it ran a sample, or the lane fails.
+        self.assertEqual(self.verdict(0, lines, 'macos-arm64', sample=True)[0], 'FAIL')
+        sampled = [line + ('; a sample: 54 of the 1500 cases the ratchet names as passing, 3 a subject'
+                           if line.startswith('target cases:') else '') for line in lines]
+        self.assertEqual(self.verdict(0, sampled, 'macos-arm64', sample=True), ('pass', []))
+        self.assertEqual(self.verdict(0, sampled[:1] + sampled[2:], 'macos-arm64', sample=True)[0], 'FAIL')
 
 
 class KovaCheck(unittest.TestCase):

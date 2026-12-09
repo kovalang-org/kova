@@ -93,6 +93,7 @@ class Chunks(unittest.TestCase):
             gate.failed.return_value = False
             batch(gate)
         gate.targets = [c.args[1] for c in target.call_args_list]
+        gate.target_calls = target.call_args_list
         # Case chunks may fill every slot of the run.
         pool.assert_called_once_with(max_workers=COMMANDS)
         self.assertEqual(run.call_args.args[2], 3)
@@ -108,6 +109,7 @@ class Chunks(unittest.TestCase):
             scope = {'hello', 'unrelated'}
             gate, full = self.run_batch(root, full=True)
             self.assertEqual(gate.targets, ['linux-arm64', 'linux-arm64-16k', 'macos-arm64'])
+            self.assertFalse(any(c.kwargs['sample'] for c in gate.target_calls))  # full: every case
             self.assertEqual(full['sanitized-runtime'].names, scope)
             for lane in full.values():
                 self.assertEqual({name for chunk in chunks(lane.names, lane.size) for name in chunk}, lane.names)
@@ -128,6 +130,9 @@ class Chunks(unittest.TestCase):
             gate, lanes = self.run_batch(root)
             self.assertEqual(set(lanes), {'cases', 'cases-diagnostics', 'checking-heap'})
             self.assertEqual(gate.targets, ['linux-arm64', 'macos-arm64'])
+            # main: the macOS lane over its sample, the others whole.
+            self.assertEqual({c.args[1]: c.kwargs['sample'] for c in gate.target_calls},
+                             {'linux-arm64': False, 'macos-arm64': True})
             self.assertEqual([c.args[0] for c in gate.check.call_args_list],
                              ['zig-fmt', 'debug-units', 'release-build', 'case-containment', 'difftest', 'check-docs'])
             release = gate.check.call_args_list[2]

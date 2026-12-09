@@ -478,7 +478,9 @@ class Gate:
         artifacts = self.artifacts.relative_to(self.directory)
         lines = ['# Native test report', '', f'Candidate `{self.sha}`; base `{cfg["base"]}`.',
                  f'Logs and receipts: [{artifacts}]({artifacts}/).',
-                 scope_line(cfg), '', f'Result: **{state}**.',
+                 scope_line(cfg),
+                 *sample_lines(cfg, [lane for lane, (verdict, _) in self.verdicts.items() if verdict != 'skip']),
+                 '', f'Result: **{state}**.',
                  '', 'Start and end: seconds after the run started, from a lane\'s first command to its last. '
                  'Wall and CPU sum its commands in seconds, excluding waits for a slot; peak RSS is its largest '
                  'process, in MB.',
@@ -566,6 +568,14 @@ def host_slots():
 def scope_line(cfg):
     tier = tier_title(cfg)
     return f'Scope: {tier}' + (f' --only {cfg["only"]}.' if cfg.get('only') else '.')
+
+
+def sample_lines(cfg, lanes):
+    """What REPORT.md's head says of the `lanes` that ran a sample of their cases (MAIN_SAMPLE), a paragraph each."""
+    return [line for lane in sorted(lanes) if sampled(cfg, lane) for line in (
+        '', f'Sample: `{lane}` ran each pass over a sample of its cases, 3 a subject of those its ratchet names as '
+            'passing, judged on those alone (its `target cases:` lines say how many of how many); `full` runs every '
+            'case.')]
 
 
 def case_classes(g, prefix, scope):
@@ -779,7 +789,9 @@ def plan(cfg, support):
                + ('' if lane == here else '; an unreachable Mac fails it' if lane in REMOTE_REQUIRED
                   else '; an unreachable Mac skips it as not run'))
         rows[lane] = (True, why) if lane == 'linux-arm64' else triggered(lane, why)
-    rows['macos-arm64'] = (True, 'the ordinary pass of every case '
+    rows['macos-arm64'] = (True, 'the ordinary pass of ' + (
+                               'a sample of the cases (each pass over 3 a subject of those its ratchet names as '
+                               'passing; full: every case)' if sampled(cfg, 'macos-arm64') else 'every case') + ' '
                            + ('on this machine' if here == 'macos-arm64' else 'on the Mac through tools/remote_run.py')
                            + ', against '
                            'tests/targets/macos-arm64.txt, and its written pass (`--mode=written-static`, kova\'s own '
@@ -840,6 +852,12 @@ REMOTE_TARGET_LANES = {'linux-arm64': '4 KiB', 'linux-arm64-16k': '16 KiB'}
 # that can't reach it (the Mac or its VM unreachable) is never passed: one named here fails, so main can't pass
 # without it; another (linux-arm64 is no supported target yet) is skipped as "not run".
 REMOTE_REQUIRED = {'macos-arm64'}
+# The target lanes `main` runs over a sample of their cases (tools/target_cases.py --sample: each pass over 3 cases a
+# subject of those its ratchet names as passing, the probes, difftest and unit tests whole), judged on those cases
+# alone; `full` runs them whole. The macOS lane: every case of its three passes takes about an hour of a hosted
+# macOS runner (3 cores), and `main` runs every 30 minutes; the sample's three passes take about 2 minutes there, the
+# whole job about 16.
+MAIN_SAMPLE = {'macos-arm64'}
 REMOTE_NOT_RUN = 75
 # How not_here's reasons start.
 NOT_HERE = 'not run here'
@@ -864,29 +882,35 @@ def not_here(lane):
             + (f' with {pages // 1024} KiB pages' if pages else ''))
 
 
+def sampled(cfg, lane):
+    """Whether the plan `cfg` runs target lane `lane` over a sample of its cases (MAIN_SAMPLE)."""
+    return lane in MAIN_SAMPLE and not cfg.get('full')
+
+
 def left_to_others(cfg, support):
     """The lanes of the plan `cfg` this machine leaves to others (not_here). A pass of the rest is this machine's
     share of the tier, not the tier's: it never moves the tier's green ref."""
     return sorted(lane for lane, (run, why) in plan(cfg, support).items() if not run and why.startswith(NOT_HERE))
 
 
-def target_lane(g, lane, tls=False):
+def target_lane(g, lane, tls=False, sample=False):
     """A target lane on the target's machine: tools/target_cases.py runs it there and judges it against the
-    ratchet; `tls`: the TLS suites run too, where the target has them."""
+    ratchet; `tls`: the TLS suites run too, where the target has them; `sample`: each pass over its sample."""
     g.start(lane)
     report = g.artifacts / lane / 'cases.jsonl'
     target = target_cases().REMOTE_LANES[lane].target
     native = target_cases().NATIVE[target]
     tls = tls and bool(native.tls)
     step = g.run(lane, 'run', [sys.executable, '-B', ROOT / 'tools/target_cases.py', 'remote', lane, report, '--first',
-                               *(['--tls'] if tls else [])], cwd=ROOT,
+                               *(['--tls'] if tls else []), *(['--sample'] if sample else [])], cwd=ROOT,
                  cap=IN_PLACE_WALL_CAP if lane == target_cases().IN_PLACE_LANE else REMOTE_WALL_CAP)
     if step.rc == REMOTE_NOT_RUN and lane not in REMOTE_REQUIRED:
         g.skip(lane, next((line.strip() for line in step.summary if 'not run' in line), 'not run: the Mac is out of reach'))
         return True
     name = re.escape(target)
     required = [('target host:', r'target host: .+'),
-                *((f'target cases: {p.ratchet}:', rf'target cases: {re.escape(p.ratchet)}: \d+ passed .+')
+                *((f'target cases: {p.ratchet}:', rf'target cases: {re.escape(p.ratchet)}: \d+ passed .+'
+                   + (r'; a sample: \d+ of the \d+ cases .+' if sample else ''))
                   for p in native.passes),
                 ('target probes:', rf'target probes: {name}: \d+ passed, .+'), ('difftest:', verdicts.DIFFTEST)]
     if native.units:
@@ -1236,7 +1260,7 @@ def batch(g):
     route_checks(g, kova, checks, runs)
     for lane in (*REMOTE_TARGET_LANES, 'macos-arm64'):
         if lane in runs:
-            checks[lane] = partial(target_lane, g, lane, tls=bool(cfg.get('tls_suites')))
+            checks[lane] = partial(target_lane, g, lane, tls=bool(cfg.get('tls_suites')), sample=sampled(cfg, lane))
 
     jobs = {lane: job for lane, job in jobs.items() if lane in runs}
     release = 'release-build' in runs
