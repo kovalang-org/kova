@@ -10,7 +10,10 @@ static const char site[] = "lookup race fixture";
 static pthread_mutex_t gate = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t changed = PTHREAD_COND_INITIALIZER;
 static const char *scenario;
-static unsigned entered, published, freed, subscribed;
+static unsigned entered, published, freed;
+#ifndef KOVA_INTERNAL_IO_EPOLL
+static unsigned subscribed; // The threaded helper's gate; see `dropped`.
+#endif
 static bool released;
 static struct addrinfo *owned;
 static _Thread_local struct kova_word_lock *publishing;
@@ -135,10 +138,12 @@ static void dropped(struct kova_word_lock *lock) {
         pthread_mutex_unlock(&gate);
     }
     if (before_suspend) {
+#ifndef KOVA_INTERNAL_IO_EPOLL
         pthread_mutex_lock(&gate);
         subscribed++;
         pthread_cond_broadcast(&changed);
         pthread_mutex_unlock(&gate);
+#endif
         await(&published, 1);
     }
 }
