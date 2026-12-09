@@ -785,7 +785,7 @@ def plan(cfg, support):
                + ('on this machine' if lane == here else
                   f'in the arm64 Linux VM ({pages}-page kernel) through tools/remote_run.py')
                + ', against tests/targets/linux-arm64.txt, then the native probes '
-               "but x86-64's own (tools/target_cases.py X86_PROBES) and difftest seeds 0..127"
+               "but those whose header says x86-64-only, and difftest seeds 0..127"
                + ('' if lane == here else '; an unreachable Mac fails it' if lane in REMOTE_REQUIRED
                   else '; an unreachable Mac skips it as not run'))
         rows[lane] = (True, why) if lane == 'linux-arm64' else triggered(lane, why)

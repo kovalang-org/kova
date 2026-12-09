@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # needs: objdump
+# x86-64-only: x86-64 copies (`movups`) around an out-of-line call
 set -euo pipefail
 kova=$1
 here=$(dirname "$(realpath "$0")")

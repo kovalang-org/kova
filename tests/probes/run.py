@@ -6,6 +6,7 @@ from collections import Counter, deque
 from contextlib import suppress
 from dataclasses import dataclass, replace
 import os
+import platform
 from pathlib import Path
 import re
 import shutil
@@ -28,7 +29,7 @@ class Probe:
     opt_in: str | None
     variant: str = ''
     fast: bool = True
-    linux_only: str | None = None  # why it runs on Linux alone; None: it runs everywhere
+    only: tuple = ()  # (kind, why) of each `# linux-only` or `# x86-64-only` line that covers it; (): runs anywhere
 
     @property
     def name(self):
@@ -43,7 +44,7 @@ class Probe:
         variants = []
         tier = None
         fast = []
-        linux_only = []  # (its variants, or None for every one; why)
+        only = []  # (kind, its variants or None for every one, why)
         with script.open() as source:
             for line in source:
                 line = line.strip()
@@ -57,9 +58,12 @@ class Probe:
                     tier = line.split(':', 1)[1].strip()
                 elif line.startswith('# fast:'):
                     fast.extend(line.split(':', 1)[1].split())
-                elif found := LINUX_ONLY.fullmatch(line):
+                elif found := ONLY_LINE.fullmatch(line):
                     named = found['variants']
-                    linux_only.append((None if named is None else named.split(), found['why'].strip()))
+                    only.append((found['kind'], None if named is None else named.split(), found['why'].strip()))
+                elif line.startswith(tuple(f'# {kind}' for kind in ONLY)):
+                    raise ValueError(f'{script.parent.name}: `{line}` is no `# KIND: why` or '
+                                     '`# KIND (variant...): why` line')
                 elif line == '# serial':
                     serial = True
                 elif line and not line.startswith('#'):
@@ -69,36 +73,40 @@ class Probe:
             raise ValueError(f'{name}: unknown tier {tier!r}; only `# tier: full` is known')
         if unknown := [v for v in fast if v not in variants]:
             raise ValueError(f'{name}: `# fast:` names no variant {" ".join(unknown)}')
-        for named, why in linux_only:
+        for kind, named, why in only:
             if not why:
-                raise ValueError(f'{name}: `# linux-only` says no why')
+                raise ValueError(f'{name}: `# {kind}` says no why')
             if named == []:
-                raise ValueError(f'{name}: `# linux-only ()` names no variant')
+                raise ValueError(f'{name}: `# {kind} ()` names no variant')
             if unknown := [v for v in named or () if v not in variants]:
-                raise ValueError(f'{name}: `# linux-only (…)` names no variant {" ".join(unknown)}')
+                raise ValueError(f'{name}: `# {kind} (…)` names no variant {" ".join(unknown)}')
 
-        def linux(variant):
-            whys = [why for named, why in linux_only if named is None or variant in named]
-            if len(whys) > 1:
-                raise ValueError(f'{name}: more than one `# linux-only` line covers {variant or "the probe"}')
-            return whys[0] if whys else None
+        def covering(variant):
+            found = tuple((kind, why) for kind, named, why in only if named is None or variant in named)
+            kinds = [kind for kind, _ in found]
+            if twice := next((kind for kind in kinds if kinds.count(kind) > 1), None):
+                raise ValueError(f'{name}: more than one `# {twice}` line covers {variant or "the probe"}')
+            return found
 
-        probe = cls(script, tuple(needs), serial, opt_in, fast=tier is None, linux_only=linux(''))
+        probe = cls(script, tuple(needs), serial, opt_in, fast=tier is None, only=covering(''))
         if not variants:
             return [probe]
-        return [replace(probe, variant=v, fast=probe.fast and (not fast or v in fast), linux_only=linux(v))
+        return [replace(probe, variant=v, fast=probe.fast and (not fast or v in fast), only=covering(v))
                 for v in variants]
 
 
-# `# linux-only: why` (every variant) or `# linux-only (variant…): why` (those).
-LINUX_ONLY = re.compile(r'# linux-only(?: \((?P<variants>[^)]*)\))?:(?P<why>.*)')
+# What a probe needs of the machine it runs on, by its header: `# KIND: why` (every variant) or
+# `# KIND (variant…): why` (those). Each kind: how a skip elsewhere starts, and whether this machine has it.
+ONLY = {'linux-only': ('Linux only', lambda: sys.platform == 'linux'),
+        'x86-64-only': ('x86-64 only', lambda: platform.machine() in ('x86_64', 'AMD64'))}
+ONLY_LINE = re.compile(rf'# (?P<kind>{"|".join(ONLY)})(?: \((?P<variants>[^)]*)\))?:(?P<why>.*)')
 
 
-def os_skips(probes):
-    """The probes that can't run on this system, each with why: on any but Linux, those its `# linux-only` names."""
-    if sys.platform == 'linux':
-        return {}
-    return {p: f'Linux only: {p.linux_only}' for p in probes if p.linux_only}
+def platform_skips(probes):
+    """The probes that can't run on this system or machine, each with why: those a `# linux-only` line covers on any
+    system but Linux, and those an `# x86-64-only` line covers on any machine but x86-64."""
+    skips = {p: '; '.join(f'{ONLY[kind][0]}: {why}' for kind, why in p.only if not ONLY[kind][1]()) for p in probes}
+    return {p: why for p, why in skips.items() if why}
 
 
 def discover(root, filter_value, *, listing=False, static_only=False, tier='full'):
@@ -279,13 +287,13 @@ def main():
     try:
         probes = discover(Path(__file__).resolve().parent, args.filter, listing=args.list,
                           static_only=args.static_only, tier=args.tier)
-        skipped = {**os_skips(probes), **skips(args.skip, probes, Path(__file__).resolve().parent)}
+        skipped = {**platform_skips(probes), **skips(args.skip, probes, Path(__file__).resolve().parent)}
     except ValueError as error:
         parser.error(str(error))
     if args.list:
         for probe in probes:
             print(probe.name + (f' (opt-in: {probe.opt_in})' if probe.opt_in else '')
-                  + ('' if probe.fast else ' (tier: full)') + (' (Linux only)' if probe.linux_only else ''))
+                  + ('' if probe.fast else ' (tier: full)') + ''.join(f' ({ONLY[kind][0]})' for kind, _ in probe.only))
         return 0
     if args.kova is None or args.zig is None:
         parser.error('kova and zig are required unless listing')

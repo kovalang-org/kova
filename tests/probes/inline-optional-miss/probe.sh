@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # needs: objdump
+# x86-64-only: x86-64 calls of `memset` counted in the disassembly
 set -euo pipefail
 kova=$1
 here=$(dirname "$(realpath "$0")")

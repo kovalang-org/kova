@@ -2,6 +2,7 @@ import functools
 import io
 import json
 from pathlib import Path
+import platform
 import sys
 import tempfile
 import unittest
@@ -229,16 +230,17 @@ class Check(unittest.TestCase):
 
 
 class NativeProbes(unittest.TestCase):
-    def verdict(self, statuses, code=1, target='linux-arm64'):
+    def verdict(self, statuses, code=1, target='linux-arm64', machine='aarch64'):
         def run(argv, **_):
             timings = Path(next(a for a in argv if a.startswith('--timings='))[len('--timings='):])
             timings.write_text('probe\tstatus\twall_s\tcpu_s\n' + ''.join(f'{n}\t{s}\t1\t1\n' for n, s in statuses.items()))
-            self.assertIn('--skip=frame-sharing: x86-64 only: ' + tc.X86_PROBES['frame-sharing'], argv)
+            # The runner skips what the probes' headers keep from this machine itself: nothing is named here.
+            self.assertFalse([a for a in argv if a.startswith('--skip')])
             return unittest.mock.Mock(returncode=code)
 
         out = io.StringIO()
         with tempfile.TemporaryDirectory(dir='/var/tmp') as tmp, patch.object(tc.subprocess, 'run', run), \
-                patch('sys.stdout', out):
+                patch.object(platform, 'machine', return_value=machine), patch('sys.stdout', out):
             return tc.native_probes(target, tc.NATIVE[target], [], 'kova', 'zig', Path(tmp)), out.getvalue()
 
     def test_an_unknown_failure_or_a_missing_tool_fails_and_a_known_failure_shows(self):
@@ -255,6 +257,14 @@ class NativeProbes(unittest.TestCase):
             ok, text = self.verdict({'needs-tool': 'skipped'}, 0)
             self.assertFalse(ok)
             self.assertIn('FAIL probe needs-tool: skipped for a missing tool', text)
+
+    def test_the_arm64_lanes_skip_the_probes_their_headers_call_x86_64_only(self):
+        # frame-sharing says `# x86-64-only` in its header; nothing in this file names it.
+        self.assertTrue(self.verdict({'paired-c-abi': 'passed', 'frame-sharing': 'skipped'}, 0)[0])
+        # On x86-64 it runs: skipped, it is a missing tool.
+        ok, text = self.verdict({'frame-sharing': 'skipped'}, 0, machine='x86_64')
+        self.assertFalse(ok)
+        self.assertIn('FAIL probe frame-sharing: skipped for a missing tool', text)
 
     def test_the_macos_lane_skips_the_probes_their_headers_call_linux_only(self):
         # epoll-signal says `# linux-only` in its header; nothing in this file names it.

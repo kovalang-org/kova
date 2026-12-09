@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # needs: objdump
+# x86-64-only: x86-64 flags branches after `ucomiss` and `ucomisd`
 # variants: dev release
 set -euo pipefail
 kova=$1

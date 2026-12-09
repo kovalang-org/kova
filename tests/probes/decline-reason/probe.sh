@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # needs: clang
+# x86-64-only: x86-64's 2 GiB frame and value limits (arm64's frame limit is the compiler's for now, `error[not-supported]`)
 # A frame or a value past what x86-64 code addresses is refused as a limit of
 # the target, before any link or run: tests, `run` and `build` alike, in both
 # tiers, with no test run and no executable written.

@@ -51,8 +51,8 @@ as soon as `native` says the pass ended, so that a run cut short (a cap, a kille
 what each finished part cost and the verdicts of the finished passes. `native` is its other side: in the checkout there, after
 remote_run.py built kova, it builds kova, the threaded fixture and the case runner, runs each pass of
 the cases (on Linux in a delegated cgroup scope) and prints the rows, each after its ratchet's name; then the native probes
-(tests/probes/run.py, paired-c-abi among them) but those X86_PROBES name, each with why, and on macOS those
-whose header says `# linux-only`, tools/difftest.py's seeds DIFFTEST_SEEDS, where NATIVE says
+(tests/probes/run.py, paired-c-abi among them) but those whose header says `# x86-64-only`, and on macOS
+`# linux-only`, each with why, tools/difftest.py's seeds DIFFTEST_SEEDS, where NATIVE says
 so the unit tests (`zig build test-units`), and with `--tls` the TLS suites the target runs
 (tools/tls_suites), and prints their verdicts. Each part (the build, each pass, the probes, difftest, the unit
 tests, the TLS suites) prints `target times: TARGET: PART: W s wall, C s CPU` as it ends, a pass's after its
@@ -112,19 +112,6 @@ NOT_RUN = 75
 ROW = 'target row: '
 # How native's line for each part of the lane starts, as it ends: `target times: TARGET: PART: …`.
 TIMES = 'target times: '
-# The native probes (tests/probes) that test what only x86-64 has, each with why: the VM lane skips them, and
-# runs every other probe natively.
-X86_PROBES = {
-    'decline-reason': "x86-64's 2 GiB frame and value limits (arm64's frame limit is the compiler's for now, "
-                      '`error[not-supported]`)',
-    'float-compare-branch': 'x86-64 flags branches after `ucomiss` and `ucomisd`',
-    'forward-snapshots': 'x86-64 copies (`movups`) around an out-of-line call',
-    'forward-snapshots-private': 'x86-64 copies (`movups`) around an out-of-line call',
-    'frame-sharing': "a frame's size read from x86-64's prologue (`sub $N,%rsp`)",
-    'inline-optional-miss': 'x86-64 calls of `memset` counted in the disassembly',
-    'inline-record-loop': 'x86-64 copies and compares (`movups`, `ucomisd`) in the disassembly',
-    'scalar-sqrt': "x86-64's square root instructions (`sqrtss`, `sqrtsd`)",
-}
 # The seeds of tools/difftest.py the lane runs, as main's x86-64 difftest lane does.
 DIFFTEST_SEEDS = '0..127'
 # The cases `test.py fast` takes at most per subject (`sample`), each step's set by its cost per case against fast's
@@ -694,15 +681,13 @@ IN_PLACE_LANE = in_place_lane(host_target(), os.sysconf('SC_PAGE_SIZE'))
 
 
 def native_probes(target, native, scope, kova, zig, scratch, words=None):
-    """Run every native probe but X86_PROBES (and those the runner skips itself, on macOS the `# linux-only` ones),
-    or those whose name starts with one of `words`; print the verdict; whether it passes."""
+    """Run every native probe but those the runner skips on this machine by their headers (`# x86-64-only`, and on
+    macOS `# linux-only`), or those whose name starts with one of `words`; print the verdict; whether it passes."""
     timings = scratch / 'probes.tsv'
-    skipped = {name: f'x86-64 only: {why}' for name, why in X86_PROBES.items()}
     runner = load_probe_runner()
-    linux_only = {p.name for p in runner.os_skips(runner.discover(PROBES, None, listing=True))}
+    by_design = {p.name for p in runner.platform_skips(runner.discover(PROBES, None, listing=True))}
     ran = subprocess.run([*scope, sys.executable, str(ROOT / 'tests/probes/run.py'), kova, zig, '--jobs=3',
-                          f'--timings={timings}', *(f'--skip={name}: {why}' for name, why in skipped.items()),
-                          *([f'--filter={",".join(words)}'] if words else [])],
+                          f'--timings={timings}', *([f'--filter={",".join(words)}'] if words else [])],
                          cwd=ROOT)
     if not timings.is_file():
         print(f'target probes: {target}: FAIL: the probe runner wrote no timings (exit {ran.returncode})')
@@ -713,8 +698,7 @@ def native_probes(target, native, scope, kova, zig, scratch, words=None):
     skips = [name for name, s in status.items() if s == 'skipped']
     # Every tool a probe the lane runs needs is on the target's machine: one skipped for a missing tool is a fault
     # of its setup.
-    missing = sorted(name for name in skips
-                     if name not in linux_only and not any(name == f or name.startswith(f + '-') for f in skipped))
+    missing = sorted(name for name in skips if name not in by_design)
     print(f'target probes: {target}: {sum(s == "passed" for s in status.values())} passed, {len(failed)} failed '
           f'({len(known)} known), {len(skips) - len(missing)} skipped as x86-64 or Linux only, '
           f'{len(missing)} skipped for a missing tool; paired-c-abi: {status.get("paired-c-abi", "not run")}')

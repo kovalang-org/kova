@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # needs: objdump
+# x86-64-only: a frame's size read from x86-64's prologue (`sub $N,%rsp`)
 # The frame of a function whose temporaries live one after another: frame homes, spill
 # slots and places share bytes across disjoint live ranges. One home per value
 # made `total` reserve 2368 bytes; the ceiling below is today's frame, lower it when it shrinks.
