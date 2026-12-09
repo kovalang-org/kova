@@ -72,6 +72,7 @@ KOVA_LIBC_1(disk, int, fsync, int)
 KOVA_LIBC_4(disk, ssize_t, pread, int, void *, size_t, off_t)
 KOVA_LIBC_4(disk, ssize_t, pwrite, int, const void *, size_t, off_t)
 KOVA_LIBC_2(disk, int, ftruncate, int, off_t)
+KOVA_LIBC_2(disk, int, flock, int, int)
 
 KOVA_LIBC_1(control, int, close, int)
 // libc may issue a tty ioctl on any supplied fd, including FUSE/CUSE devices.

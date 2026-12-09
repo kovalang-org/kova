@@ -11,8 +11,11 @@
 // the task that opened it: a task that opens a lock on a file it holds already panics, as
 // it would wait for itself. `flock` alone wouldn't tell: two opens of one file in one
 // process are two locks, which wait for each other, as two processes' do. A lock moved to
-// another task stays its opener's here (costs). The lock is the open file's: `O_CLOEXEC` keeps
-// it from a program run by `exec`, but a child C `fork`s shares it until both have closed it.
+// another task stays its opener's here (costs). The lock is the open file's, and every copy of
+// the descriptor holds it: a child another thread starts (`posix_spawn`) holds one from its
+// start until its `exec`, where `O_CLOEXEC` closes it, and a child C `fork`s holds one until
+// it closes it. So a release unlocks before it closes, which lets go at once whatever copies
+// are left.
 
 struct kova_fslock {
     // The world it is held in, NULL for the real OS, and its file there: the device and the
@@ -272,7 +275,9 @@ KOVA_RT_INLINE uint8_t kova_os_file_lock(void *world, void *stop, kova_string pa
 }
 
 // `os::file_unlock(world, fd)`: the lock let go, and every task of its world that waits for one
-// tries again, then the file closed, the kernel's `flock` with it.
+// tries again, then the file closed. On the real OS `flock`'s unlock lets go, not the close,
+// which leaves the lock held while a child process holds a copy of the descriptor. An unlock
+// that fails otherwise than by a signal leaves it to the close, as a drop can't report one.
 KOVA_RT_INLINE void kova_os_file_unlock(void *world, int32_t fd, const char *at) {
     if (world != NULL) kova_sim_mine(world, at);
     pthread_mutex_lock(&kova_fslocks.lock);
@@ -291,5 +296,9 @@ KOVA_RT_INLINE void kova_os_file_unlock(void *world, int32_t fd, const char *at)
         kova_fslocks.waiting[i] = kova_fslocks.waiting[--kova_fslocks.waiting_count];
     }
     pthread_mutex_unlock(&kova_fslocks.lock);
+    if (world == NULL) {
+        while (kova_disk_flock(fd, LOCK_UN) != 0 && errno == EINTR) {
+        }
+    }
     kova_os_close(world, fd, at);
 }
