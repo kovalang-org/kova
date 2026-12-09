@@ -208,10 +208,6 @@ KOVA_RT void kova_native_lit_string_ref(kova_string *o, const kova_string *s) {
     kova_lit_string(o, *s);
 }
 
-KOVA_RT void kova_native_debug_ref(const kova_string *s) {
-    kova_debug_print(*s);
-}
-
 KOVA_RT void kova_native_append_hex_byte(kova_string *out, uint8_t byte) {
     char pair[2];
     kova_hex_byte(pair, byte);
@@ -263,29 +259,6 @@ KOVA_RT void kova_error_trace_stderr(kova_string *o) {
 }
 #endif
 
-// std::os's ordinary Kova ABI supplies borrowed strings and mutable slices
-// by address. The runtime's primitives take a string value or items/count.
-struct kova_native_mut_bytes { uint8_t *items; uint64_t count; };
-struct kova_native_bytes { const uint8_t *items; uint64_t count; };
-struct kova_native_strings { const kova_string *items; uint64_t count; };
-
-KOVA_RT void kova_native_os_sim_set_env(void *world, const kova_string *name, const kova_string *value, const char *at) {
-    kova_os_sim_set_env(world, *name, *value, at);
-}
-// Core borrows the input descriptor by address and supplies owned output homes.
-KOVA_RT void kova_core_sim_set_stdin(void *world, const struct kova_native_bytes *bytes, const char *at) {
-    kova_os_sim_set_stdin(world, bytes->items, bytes->count, at);
-}
-KOVA_RT void kova_core_sim_printed(kova_string *out, void *world, int32_t stream, const char *at) {
-    *out = kova_os_sim_printed(world, stream, at);
-}
-KOVA_RT void kova_core_sim_cwd(kova_string *out, void *world, const char *at) {
-    *out = kova_os_sim_cwd(world, at);
-}
-KOVA_RT void kova_native_os_fill_entropy(void *world, const struct kova_native_mut_bytes *bytes, const char *at) {
-    kova_os_fill_entropy(world, bytes->items, bytes->count, at);
-}
-
 // Both ranges are already checked. Keep the length diagnostic and the
 // overlap-safe copy in the same runtime operation.
 KOVA_RT void kova_native_copy_run(void *to, size_t count, const void *from, size_t n, size_t stride,
@@ -330,131 +303,6 @@ KOVA_RT uint64_t kova_core_endian_read(const uint8_t *p, size_t n, size_t width,
 KOVA_RT void kova_core_endian_write(uint8_t *p, uint64_t bits, size_t width, bool big) {
     for (size_t i = 0; i < width; ++i, bits >>= 8) p[big ? width - 1 - i : i] = (uint8_t)bits;
 }
-
-// Keep the task-free OS bridges at the descriptor boundary: the Kova
-// implementations still map errors, manage owners and choose the operation.
-#define OS_BRIDGE(ret, name, params, args) \
-    KOVA_RT ret kova_native_os_##name params { return kova_os_##name args; }
-OS_BRIDGE(int64_t, read, (void *world, void *stop, int32_t *fd, const struct kova_native_mut_bytes *b, const char *at),
-          (world, stop, fd, b->items, b->count, at))
-OS_BRIDGE(uint8_t, read_exact_at, (void *world, void *stop, int32_t fd, uint64_t off, const struct kova_native_mut_bytes *b, const char *at),
-          (world, stop, fd, off, b->items, b->count, at))
-OS_BRIDGE(int64_t, tty_read, (void *world, void *stop, int32_t *fd, const struct kova_native_mut_bytes *b, const char *at),
-          (world, stop, fd, b->items, b->count, at))
-OS_BRIDGE(int32_t, open, (const kova_string *p, uint8_t how, uint32_t mode, const char *at), (*p, how, mode, at))
-OS_BRIDGE(bool, has_env, (const kova_string *p, const char *at), (*p, at))
-OS_BRIDGE(bool, sim_has_env, (void *world, const kova_string *name, const char *at), (world, *name, at))
-// Core supplies the result home explicitly. It is uninitialized, unlike a
-// mut String argument, so install the owned value without dropping it first.
-KOVA_RT void kova_native_os_env_into(kova_string *out, const kova_string *name, const char *at) {
-    *out = kova_os_env(*name, at);
-}
-KOVA_RT void kova_native_os_sim_env_into(kova_string *out, void *world, const kova_string *name, const char *at) {
-    *out = kova_os_sim_env(world, *name, at);
-}
-OS_BRIDGE(uint8_t, mkdir, (const kova_string *p, uint32_t mode, const char *at), (*p, mode, at))
-#define PATH_BRIDGE(name) OS_BRIDGE(uint8_t, name, (const kova_string *p, const char *at), (*p, at))
-PATH_BRIDGE(remove)
-PATH_BRIDGE(remove_tree)
-#undef PATH_BRIDGE
-#define PATH_OUT_BRIDGE(name) OS_BRIDGE(uint8_t, name, (const kova_string *p, kova_string *out, const char *at), (*p, out, at))
-PATH_OUT_BRIDGE(realpath)
-PATH_OUT_BRIDGE(readdir)
-PATH_OUT_BRIDGE(readlink)
-#undef PATH_OUT_BRIDGE
-#define TWO_PATH_BRIDGE(name) OS_BRIDGE(uint8_t, name, (const kova_string *a, const kova_string *b, const char *at), (*a, *b, at))
-TWO_PATH_BRIDGE(rename)
-TWO_PATH_BRIDGE(symlink)
-#undef TWO_PATH_BRIDGE
-OS_BRIDGE(uint8_t, stat, (const kova_string *p, bool follow, uint8_t *kind, uint64_t *size, uint32_t *mode, int64_t *seconds, uint32_t *nanos, const char *at),
-          (*p, follow, kind, size, mode, seconds, nanos, at))
-OS_BRIDGE(uint8_t, same_file, (const kova_string *a, const kova_string *b, bool *out, const char *at), (*a, *b, out, at))
-OS_BRIDGE(uint8_t, chmod, (const kova_string *p, uint32_t mode, const char *at), (*p, mode, at))
-OS_BRIDGE(uint8_t, set_mtime, (const kova_string *p, int64_t seconds, uint32_t nanos, const char *at), (*p, seconds, nanos, at))
-OS_BRIDGE(int32_t, draft_open, (const kova_string *p, bool private_file, uint32_t mode, int32_t *dir, kova_string *name, kova_string *temp, const char *at),
-          (*p, private_file, mode, dir, name, temp, at))
-OS_BRIDGE(uint8_t, draft_finish, (int32_t fd, int32_t dir, const kova_string *name, bool private_file, uint32_t mode, kova_string *temp, const char *at),
-          (fd, dir, *name, private_file, mode, temp, at))
-OS_BRIDGE(void, draft_drop, (void *world, int32_t fd, int32_t dir, const kova_string *temp, const char *at),
-          (world, fd, dir, *temp, at))
-OS_BRIDGE(int32_t, sim_draft_open, (void *world, const kova_string *p, bool private_file, uint32_t mode, int32_t *dir, kova_string *name, const char *at),
-          (world, *p, private_file, mode, dir, name, at))
-OS_BRIDGE(uint8_t, sim_draft_finish, (void *world, int32_t fd, int32_t dir, const kova_string *name, bool private_file, const char *at),
-          (world, fd, dir, *name, private_file, at))
-OS_BRIDGE(uint8_t, walk_open, (void *world, void *stop, const kova_string *root, void **out, const char *at),
-          (world, stop, *root, out, at))
-
-// Both real and simulated locks use the shared runtime's wait and error handling.
-OS_BRIDGE(uint8_t, file_lock, (void *world, void *stop, const kova_string *path, uint32_t mode, int32_t *out, const char *at),
-          (world, stop, *path, mode, out, at))
-
-// Simulated counterparts of the real file and stream bridges. Keep the
-// world's turn and stop handling in the same runtime entry points as C.
-OS_BRIDGE(int32_t, sim_open, (void *world, const kova_string *p, uint8_t how, uint32_t mode, const char *at), (world, *p, how, mode, at))
-OS_BRIDGE(uint8_t, sim_chmod, (void *world, const kova_string *p, uint32_t mode, const char *at), (world, *p, mode, at))
-OS_BRIDGE(uint8_t, sim_set_mtime, (void *world, const kova_string *p, int64_t seconds, uint32_t nanos, const char *at),
-          (world, *p, seconds, nanos, at))
-OS_BRIDGE(uint8_t, sim_stat, (void *world, const kova_string *p, bool follow, uint8_t *kind, uint64_t *size, uint32_t *mode, int64_t *seconds, uint32_t *nanos, const char *at),
-          (world, *p, follow, kind, size, mode, seconds, nanos, at))
-OS_BRIDGE(uint8_t, sim_mkdir, (void *world, const kova_string *p, uint32_t mode, const char *at), (world, *p, mode, at))
-#define SIM_PATH_BRIDGE(name) OS_BRIDGE(uint8_t, sim_##name, (void *world, const kova_string *p, const char *at), (world, *p, at))
-SIM_PATH_BRIDGE(remove)
-SIM_PATH_BRIDGE(remove_tree)
-#undef SIM_PATH_BRIDGE
-#define SIM_PATH_OUT_BRIDGE(name) \
-    OS_BRIDGE(uint8_t, sim_##name, (void *world, const kova_string *p, kova_string *out, const char *at), (world, *p, out, at))
-SIM_PATH_OUT_BRIDGE(realpath)
-SIM_PATH_OUT_BRIDGE(readdir)
-SIM_PATH_OUT_BRIDGE(readlink)
-#undef SIM_PATH_OUT_BRIDGE
-#define SIM_TWO_PATH_BRIDGE(name) \
-    OS_BRIDGE(uint8_t, sim_##name, (void *world, const kova_string *a, const kova_string *b, const char *at), (world, *a, *b, at))
-SIM_TWO_PATH_BRIDGE(rename)
-SIM_TWO_PATH_BRIDGE(symlink)
-#undef SIM_TWO_PATH_BRIDGE
-OS_BRIDGE(uint8_t, sim_same_file, (void *world, const kova_string *a, const kova_string *b, bool *out, const char *at),
-          (world, *a, *b, out, at))
-
-// Network operations share the C runtime's socket state. Translate only the
-// native call's descriptors, leaving output addresses and caller site intact.
-OS_BRIDGE(uint8_t, net_listen, (void *world, void *stop, const kova_string *address, void **out, const char *at),
-          (world, stop, *address, out, at))
-OS_BRIDGE(uint8_t, net_connect, (void *world, void *stop, const kova_string *address, void **out, const char *at),
-          (world, stop, *address, out, at))
-OS_BRIDGE(int64_t, net_read, (void *world, void *stop, void *socket, const struct kova_native_mut_bytes *b, const char *at),
-          (world, stop, socket, b->items, b->count, at))
-OS_BRIDGE(bool, net_redirect_address, (const kova_string *address, const char *at), (*address, at))
-
-OS_BRIDGE(uint8_t, sim_set_program, (void *world, const kova_string *path, struct SimProgram *program, kova_sim_runner runner, const char *at),
-          (world, *path, program, runner, at))
-
-// Core passes descriptor operands by address; the C primitive takes items and count.
-#define REF_BRIDGE(ret, name, params, args) \
-    KOVA_RT ret kova_native_os_##name##_ref params { return kova_os_##name args; }
-REF_BRIDGE(void *, process_start, (void *world, const kova_string *program,
-    const struct kova_native_strings *args, const struct kova_native_strings *steps,
-    const struct kova_native_strings *values, bool has_cwd, const kova_string *cwd,
-    bool own_group, uint8_t stdin_kind, int32_t stdin_fd, const struct kova_native_bytes *bytes,
-    int32_t stdout_fd, int32_t stderr_fd, uint8_t *failure, const char *at),
-    (world, *program, args->items, args->count, steps->items, steps->count, values->items, values->count,
-     has_cwd, *cwd, own_group, stdin_kind, stdin_fd, bytes->items, bytes->count, stdout_fd, stderr_fd, failure, at))
-REF_BRIDGE(uint8_t, process_find, (void *world, const kova_string *name, const struct kova_native_strings *steps,
-    const struct kova_native_strings *values, kova_string *out, const char *at),
-    (world, *name, steps->items, steps->count, values->items, values->count, out, at))
-REF_BRIDGE(uint8_t, file_write, (void *stop, int32_t *fd, const struct kova_native_bytes *b, const char *at),
-    (stop, *fd, b->items, b->count, at))
-REF_BRIDGE(uint8_t, write_at, (void *world, void *stop, int32_t *fd, uint64_t off, const struct kova_native_bytes *b, const char *at),
-    (world, stop, fd, off, b->items, b->count, at))
-REF_BRIDGE(uint8_t, tty_write, (void *stop, int32_t fd, const struct kova_native_bytes *b, const char *at),
-    (stop, fd, b->items, b->count, at))
-REF_BRIDGE(uint8_t, net_write, (void *world, void *stop, void *socket, const struct kova_native_bytes *b, const char *at),
-    (world, stop, socket, b->items, b->count, at))
-REF_BRIDGE(uint8_t, net_write_counted, (void *world, void *stop, void *socket, const struct kova_native_bytes *b, size_t *sent, const char *at),
-    (world, stop, socket, b->items, b->count, sent, at))
-REF_BRIDGE(uint8_t, net_write_unanswered, (void *world, void *stop, void *socket, const struct kova_native_bytes *b, size_t *sent, const char *at),
-    (world, stop, socket, b->items, b->count, sent, at))
-#undef REF_BRIDGE
-#undef OS_BRIDGE
 
 // Lock storage is private to this ABI and never reaches the Kova graph.
 // A shared hold is linked into the current task's read holds until release.

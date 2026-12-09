@@ -539,9 +539,12 @@ static void kova_process_launch(void *data) {
 // `os::process_start`: the child's record, or NULL with `*failure` set.
 // stdout and stderr: a descriptor, -1 for null, -3 for capture, or -2 for
 // stderr to follow stdout. The supplied descriptors stay owned by `std`.
-KOVA_RT_INLINE void *kova_os_process_start(void *world, kova_string program, const kova_string *args, size_t arg_count, const kova_string *steps, size_t step_count, const kova_string *values, size_t value_count, bool has_cwd, kova_string cwd, bool own_group, uint8_t stdin_kind, int32_t stdin_fd, const uint8_t *bytes, size_t byte_count, int32_t stdout_fd, int32_t stderr_fd, uint8_t *failure, const char *at) {
-    (void)value_count;
-    if (!has_cwd) cwd = (kova_string){0};
+KOVA_RT_INLINE void *kova_native_os_process_start_ref(void *world, const kova_string *name, const struct kova_native_strings *arg_list, const struct kova_native_strings *step_list, const struct kova_native_strings *value_list, bool has_cwd, const kova_string *dir, bool own_group, uint8_t stdin_kind, int32_t stdin_fd, const struct kova_native_bytes *input, int32_t stdout_fd, int32_t stderr_fd, uint8_t *failure, const char *at) {
+    const kova_string program = *name, cwd = has_cwd ? *dir : (kova_string){0};
+    const kova_string *args = arg_list->items, *steps = step_list->items, *values = value_list->items;
+    const size_t arg_count = arg_list->count, step_count = step_list->count;
+    const uint8_t *bytes = input->items;
+    const size_t byte_count = input->count;
     *failure = kova_process_valid(program, args, arg_count, steps, values, step_count, cwd);
     if (*failure != 0) return NULL;
     if (world != NULL) return kova_sim_child_start(kova_sim_here(world, at), program, args, arg_count, steps, step_count, values, cwd, stdin_kind, stdin_fd, bytes, byte_count, stdout_fd, stderr_fd, failure, at);
@@ -757,8 +760,10 @@ KOVA_RT_INLINE uint8_t kova_os_process_pipe(void *world, int32_t *reader, int32_
 }
 
 // `os::process_find(world, name, steps, values, mut out)`.
-KOVA_RT_INLINE uint8_t kova_os_process_find(void *world, kova_string name, const kova_string *steps, size_t step_count, const kova_string *values, size_t value_count, kova_string *out, const char *at) {
-    (void)value_count;
+KOVA_RT_INLINE uint8_t kova_native_os_process_find_ref(void *world, const kova_string *named, const struct kova_native_strings *step_list, const struct kova_native_strings *value_list, kova_string *out, const char *at) {
+    const kova_string name = *named;
+    const kova_string *steps = step_list->items, *values = value_list->items;
+    const size_t step_count = step_list->count;
     const uint8_t invalid = kova_process_valid(name, NULL, 0, steps, values, step_count, (kova_string){0});
     if (invalid != 0) return invalid;
     if (world != NULL) {

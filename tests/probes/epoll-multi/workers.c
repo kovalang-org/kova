@@ -183,7 +183,7 @@ static void join_job(struct job *j) {
         const pid_t me = gettid();
         assert(me != p->root && kova_io_owner == &p->group.io_worker->pool->workers[1]);
         __atomic_store_n(&p->remote, me, __ATOMIC_RELEASE);
-        assert(kova_os_net_read(NULL, NULL, p->socket, &byte, 1, site) == 1 && byte == 'x');
+        assert(kova_native_os_net_read(NULL, NULL, p->socket, &(struct kova_native_mut_bytes){&byte, 1}, site) == 1 && byte == 'x');
         assert(gettid() == me && kova_task_now == &j->task);
         struct kova_group g;
         open_group(&g);
@@ -246,7 +246,7 @@ static void read_half(struct job *j) {
     struct split_case *p = j->arg;
     assert(gettid() == p->root);
     uint8_t byte = 0;
-    assert(kova_os_net_read(NULL, NULL, p->socket, &byte, 1, site) == 1 && byte == 'r');
+    assert(kova_native_os_net_read(NULL, NULL, p->socket, &(struct kova_native_mut_bytes){&byte, 1}, site) == 1 && byte == 'r');
     kova_os_net_drop(p->socket, 1, site);
 }
 
@@ -256,7 +256,7 @@ static void write_half(struct job *j) {
     assert(tid != p->root);
     __atomic_store_n(&p->writer, tid, __ATOMIC_RELEASE);
     size_t sent;
-    assert(kova_os_net_write_counted(NULL, &p->stop, p->socket, (const uint8_t *)"y", 1, &sent, site) == KOVA_CANCELLED);
+    assert(kova_native_os_net_write_counted_ref(NULL, &p->stop, p->socket, &(struct kova_native_bytes){(const uint8_t *)"y", 1}, &sent, site) == KOVA_CANCELLED);
     assert(sent == 0 && gettid() == tid);
     kova_os_net_drop(p->socket, 2, site);
 }
@@ -266,7 +266,7 @@ static void *native_read(void *arg) {
     assert(kova_io_owner == NULL);
     __atomic_store_n(&p->native, gettid(), __ATOMIC_RELEASE);
     uint8_t byte = '!';
-    assert(kova_os_net_read(NULL, &p->stop, p->native_socket, &byte, 1, site) == -KOVA_CANCELLED && byte == '!');
+    assert(kova_native_os_net_read(NULL, &p->stop, p->native_socket, &(struct kova_native_mut_bytes){&byte, 1}, site) == -KOVA_CANCELLED && byte == '!');
     kova_waiter_close();
     return NULL;
 }
@@ -442,7 +442,7 @@ static void session(struct job *j) {
     else assert(kova_stop_reason(p->shutdown) == KOVA_CANCELLED);
     struct kova_sock *s = p->sockets[j->value];
     uint8_t byte = '?';
-    assert(kova_os_net_read(NULL, p->shutdown, s, &byte, 1, site) == -KOVA_CANCELLED && byte == '?');
+    assert(kova_native_os_net_read(NULL, p->shutdown, s, &(struct kova_native_mut_bytes){&byte, 1}, site) == -KOVA_CANCELLED && byte == '?');
     kova_os_net_drop(s, 2, site);
     kova_os_net_drop(s, 1, site);
 }

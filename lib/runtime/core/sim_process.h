@@ -566,16 +566,16 @@ static void kova_sim_children_end(struct kova_world *w, const char *at) {
 // `0o755`, made where missing, with its directory and each above it, whose program is
 // `program`, which it takes ownership of, run through `runner`. Gives 0, or the failure, as
 // `fs::FileWriter.open` and `fs::mkdir` fail.
-KOVA_RT_INLINE uint8_t kova_os_sim_set_program(void *world, kova_string path, struct SimProgram *program, kova_sim_runner runner, const char *at) {
+KOVA_RT_INLINE uint8_t kova_native_os_sim_set_program(void *world, const kova_string *path, struct SimProgram *program, kova_sim_runner runner, const char *at) {
     struct kova_world *w = kova_sim_here(world, at);
     w->runner = runner;
-    size_t slash = path.len;
-    while (slash > 0 && path.ptr[slash - 1] != '/') slash--;
-    while (slash > 1 && path.ptr[slash - 1] == '/') slash--;
-    uint8_t failure = slash > 1 ? kova_os_sim_mkdir(w, (kova_string){path.ptr, slash, 0}, 0777, at) : 0;
+    size_t slash = path->len;
+    while (slash > 0 && path->ptr[slash - 1] != '/') slash--;
+    while (slash > 1 && path->ptr[slash - 1] == '/') slash--;
+    uint8_t failure = slash > 1 ? kova_native_os_sim_mkdir(w, &(kova_string){path->ptr, slash, 0}, 0777, at) : 0;
     int32_t fd = -1;
     if (failure == 0) {
-        fd = kova_os_sim_open(w, path, 1, 0666, at);
+        fd = kova_native_os_sim_open(w, path, 1, 0666, at);
         if (fd < 0) failure = (uint8_t)-fd;
     }
     if (failure != 0) {

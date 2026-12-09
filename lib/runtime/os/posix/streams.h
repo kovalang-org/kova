@@ -172,17 +172,19 @@ static int64_t kova_stream_read(void *world, void *stop, int32_t fd, uint8_t *it
     return kova_sim_desc_get(w, stop, kova_sim_desc(kova_sim_proc_now(w), fd), items, count, at);
 }
 
-KOVA_RT_INLINE int64_t kova_os_read(void *world, void *stop, int32_t *file, uint8_t *items, size_t count, const char *at) {
-    return kova_stream_read(world, stop, *file, items, count, at);
+KOVA_RT_INLINE int64_t kova_native_os_read(void *world, void *stop, int32_t *file, const struct kova_native_mut_bytes *bytes, const char *at) {
+    return kova_stream_read(world, stop, *file, bytes->items, bytes->count, at);
 }
 
-KOVA_RT_INLINE int64_t kova_os_tty_read(void *world, void *stop, int32_t *file, uint8_t *items, size_t count, const char *at) {
-    return kova_stream_read(world, stop, *file, items, count, at);
+KOVA_RT_INLINE int64_t kova_native_os_tty_read(void *world, void *stop, int32_t *file, const struct kova_native_mut_bytes *bytes, const char *at) {
+    return kova_stream_read(world, stop, *file, bytes->items, bytes->count, at);
 }
 
 // Positional I/O never consumes or sets the descriptor's position. Nonempty reads of
 // pipes and terminals fail at `pread` (`ESPIPE`), without waiting for bytes.
-KOVA_RT_INLINE uint8_t kova_os_read_exact_at(void *world, void *stop, int32_t fd, uint64_t offset, uint8_t *items, size_t count, const char *at) {
+KOVA_RT_INLINE uint8_t kova_native_os_read_exact_at(void *world, void *stop, int32_t fd, uint64_t offset, const struct kova_native_mut_bytes *bytes, const char *at) {
+    uint8_t *const items = bytes->items;
+    const size_t count = bytes->count;
     if (count == 0) return 0;
     if (offset > INT64_MAX) return 4;
     if (world != NULL) {
@@ -220,8 +222,10 @@ KOVA_RT_INLINE uint8_t kova_os_read_exact_at(void *world, void *stop, int32_t fd
     return 0;
 }
 
-KOVA_RT_INLINE uint8_t kova_os_write_at(void *world, void *stop, int32_t *file, uint64_t offset, const uint8_t *items, size_t count, const char *at) {
+KOVA_RT_INLINE uint8_t kova_native_os_write_at_ref(void *world, void *stop, int32_t *file, uint64_t offset, const struct kova_native_bytes *bytes, const char *at) {
     const int32_t fd = *file;
+    const uint8_t *const items = bytes->items;
+    const size_t count = bytes->count;
     if (count == 0) return 0;
     if (offset > INT64_MAX || count > INT64_MAX - offset) return kova_os_failure(EFBIG);
     if (world != NULL) {
@@ -271,13 +275,13 @@ KOVA_RT_INLINE uint8_t kova_os_file_stat(void *world, void *stop, int32_t fd, ui
     return 0;
 }
 
-// `os::sim_set_stdin(world, bytes)`: the world's standard input holds the `count` bytes at
-// `items`, in place of what it held unread.
-KOVA_RT_INLINE void kova_os_sim_set_stdin(void *world, const uint8_t *items, size_t count, const char *at) {
+// `os::sim_set_stdin(world, bytes)`: the world's standard input holds `bytes`, borrowed, in
+// place of what it held unread.
+KOVA_RT_INLINE void kova_core_sim_set_stdin(void *world, const struct kova_native_bytes *bytes, const char *at) {
     struct kova_world *w = kova_sim_here(world, at);
     w->in.f_count = 0;
     w->in_pos = 0;
-    kova_put(&w->in, items, count);
+    kova_put(&w->in, bytes->items, bytes->count);
 }
 
 // `os::is_tty(world, fd)`: whether the file descriptor is a terminal, `isatty`'s answer on
@@ -458,12 +462,12 @@ static uint8_t kova_stream_write(void *stop, int32_t fd, const uint8_t *items, s
     }
 }
 
-KOVA_RT_INLINE uint8_t kova_os_file_write(void *stop, int32_t fd, const uint8_t *items, size_t count, const char *at) {
-    return kova_stream_write(stop, fd, items, count, KOVA_WRITE_FILE, at);
+KOVA_RT_INLINE uint8_t kova_native_os_file_write_ref(void *stop, int32_t *fd, const struct kova_native_bytes *bytes, const char *at) {
+    return kova_stream_write(stop, *fd, bytes->items, bytes->count, KOVA_WRITE_FILE, at);
 }
 
-KOVA_RT_INLINE uint8_t kova_os_tty_write(void *stop, int32_t fd, const uint8_t *items, size_t count, const char *at) {
-    return kova_stream_write(stop, fd, items, count, KOVA_WRITE_FILE, at);
+KOVA_RT_INLINE uint8_t kova_native_os_tty_write_ref(void *stop, int32_t fd, const struct kova_native_bytes *bytes, const char *at) {
+    return kova_stream_write(stop, fd, bytes->items, bytes->count, KOVA_WRITE_FILE, at);
 }
 
 KOVA_RT_INLINE uint8_t kova_os_print_write(void *stop, bool stderr_stream, const uint8_t *items, size_t count, const char *at) {

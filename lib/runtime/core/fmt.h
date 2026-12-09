@@ -238,7 +238,8 @@ KOVA_FN void kova_fmt_exp_int(kova_string *o, bool neg, uint64_t n, int places, 
 
 // `debug_print(…)`: its line, which ends in `\n`, on the real standard error, in one write
 // in a program; in a test, each line marked, one a value's newline starts too.
-__attribute__((unused)) KOVA_RT void kova_debug_print(kova_string line) {
+__attribute__((unused)) KOVA_RT void kova_native_debug_ref(const kova_string *text) {
+    const kova_string line = *text;
     struct kova_diag d = {0};
     if (!kova_testing) {
         kova_diag_write(&d, line.ptr, line.len);

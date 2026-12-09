@@ -108,7 +108,7 @@ static void kova_fslock_check_held(const void *world, const struct kova_stop *st
 }
 
 // The file at `path` opened to read and write, made where missing with the permission bits
-// `mode` less the umask, as `kova_os_open` opens one, given a number past the standard
+// `mode` less the umask, as `kova_native_os_open` opens one, given a number past the standard
 // streams': its descriptor, or the failure, negative.
 static int32_t kova_fslock_open(kova_string path, uint32_t mode, const char *at) {
     char *p = kova_c_path(path, at);
@@ -275,10 +275,10 @@ static uint8_t kova_fslock_sim(void *world, const struct kova_stop *stop, kova_s
 }
 
 // `os::file_lock(world, stop, path, mode, mut fd)`.
-KOVA_RT_INLINE uint8_t kova_os_file_lock(void *world, void *stop, kova_string path, uint32_t mode, int32_t *out, const char *at) {
+KOVA_RT_INLINE uint8_t kova_native_os_file_lock(void *world, void *stop, const kova_string *path, uint32_t mode, int32_t *out, const char *at) {
     if (kova_stop_reason(stop) == 10) return 10;
-    if (world == NULL) return kova_fslock_real(stop, path, mode, out, at);
-    return kova_fslock_sim(world, stop, path, mode, out, at);
+    if (world == NULL) return kova_fslock_real(stop, *path, mode, out, at);
+    return kova_fslock_sim(world, stop, *path, mode, out, at);
 }
 
 // `os::file_unlock(world, fd)`: the lock let go, and every task of its world that waits for one

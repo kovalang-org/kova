@@ -207,8 +207,8 @@ static void addresses(struct kova_task *t) {
         stop_at_socket = late_stop ? &stop : NULL;
         attempts = 0;
         void *out = NULL;
-        const uint8_t r = listen ? kova_os_net_listen(NULL, &stop, address, &out, site)
-                                 : kova_os_net_connect(NULL, &stop, address, &out, site);
+        const uint8_t r = listen ? kova_native_os_net_listen(NULL, &stop, &address, &out, site)
+                                 : kova_native_os_net_connect(NULL, &stop, &address, &out, site);
         stop_at_socket = NULL;
         assert(out == NULL && ordered_frees == i + 1);
 #ifdef KOVA_INTERNAL_IO_EPOLL
@@ -241,8 +241,8 @@ static void try_open(struct kova_task *t) {
     snprintf(address, sizeof address, "%s:0", job->name);
     kova_string input = {(const uint8_t *)address, strlen(address), 0};
     void *socket = job;
-    *job->answer = job->listen ? kova_os_net_listen(NULL, job->stop, input, &socket, site)
-                              : kova_os_net_connect(NULL, job->stop, input, &socket, site);
+    *job->answer = job->listen ? kova_native_os_net_listen(NULL, job->stop, &input, &socket, site)
+                              : kova_native_os_net_connect(NULL, job->stop, &input, &socket, site);
     assert(socket == job);
 }
 

@@ -343,6 +343,16 @@ typedef struct {
 _Static_assert(offsetof(kova_string, cap) == 16 && sizeof(kova_string) == 24,
     "native String descriptor ABI");
 
+// A slice as native code passes one by address to the runtime's `std::os` entries, whose
+// bodies read its items and count: of bytes to fill, of bytes to read, of strings.
+struct kova_native_mut_bytes { uint8_t *items; uint64_t count; };
+struct kova_native_bytes { const uint8_t *items; uint64_t count; };
+struct kova_native_strings { const kova_string *items; uint64_t count; };
+_Static_assert(offsetof(struct kova_native_mut_bytes, count) == 8 && sizeof(struct kova_native_mut_bytes) == 16 &&
+    offsetof(struct kova_native_bytes, count) == 8 && sizeof(struct kova_native_bytes) == 16 &&
+    offsetof(struct kova_native_strings, count) == 8 && sizeof(struct kova_native_strings) == 16,
+    "native slice descriptor ABI");
+
 // A string literal, whose bytes `s`, of length `n`, C ends with a NUL.
 #define KOVA_STRING(s, n) ((kova_string){(const uint8_t *)(s), (n), 0})
 

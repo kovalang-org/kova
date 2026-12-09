@@ -60,7 +60,7 @@ static void check(bool all, bool replace_byte, const char *fifo) {
         struct kova_stop deadline = {.until = kova_mono() + 100000000, .due = KOVA_TIMED_OUT};
         int32_t fd = ends[0];
         uint8_t byte;
-        assert(kova_os_read(NULL, &deadline, &fd, &byte, 1, site) == -KOVA_TIMED_OUT);
+        assert(kova_native_os_read(NULL, &deadline, &fd, &(struct kova_native_mut_bytes){&byte, 1}, site) == -KOVA_TIMED_OUT);
         ends[1] = open(fifo, O_WRONLY);
         assert(ends[1] >= 0);
         assert(fcntl(ends[0], F_SETFL, 0) == 0);
@@ -91,7 +91,7 @@ static void check(bool all, bool replace_byte, const char *fifo) {
         kova_drop_string(&text);
     } else {
         uint8_t byte = 0;
-        const int64_t n = kova_os_read(NULL, &inherited, &input, &byte, 1, site);
+        const int64_t n = kova_native_os_read(NULL, &inherited, &input, &(struct kova_native_mut_bytes){&byte, 1}, site);
         assert(n == (refill ? 1 : -KOVA_TIMED_OUT));
         assert(byte == (refill ? 'y' : 0));
     }

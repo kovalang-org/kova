@@ -52,7 +52,7 @@ static void check(bool all, int error) {
         assert(text.ptr == NULL);
     } else {
         uint8_t byte = 0;
-        assert(kova_os_read(NULL, &deadline, &input, &byte, 1, site) == -(int64_t)expected);
+        assert(kova_native_os_read(NULL, &deadline, &input, &(struct kova_native_mut_bytes){&byte, 1}, site) == -(int64_t)expected);
         assert(byte == 0);
     }
     assert(reopen_attempts == 1);
@@ -70,14 +70,14 @@ static void check_without_reopen(void) {
     int32_t input = ends[0];
     uint8_t byte = 0;
     struct kova_stop deadline = {.until = kova_mono() + 100000000, .due = KOVA_TIMED_OUT};
-    assert(kova_os_read(NULL, &deadline, &input, &byte, 1, site) == -KOVA_TIMED_OUT);
+    assert(kova_native_os_read(NULL, &deadline, &input, &(struct kova_native_mut_bytes){&byte, 1}, site) == -KOVA_TIMED_OUT);
     assert(reopen_attempts == 0);  // Don't acquire another reader while parked.
 
     const struct iovec iov = {&byte, 1};
     if (__real_preadv2(input, &iov, 1, -1, RWF_NOWAIT) < 0 && errno == EAGAIN) {
         assert(write(ends[1], "x", 1) == 1);
         deadline.until = kova_mono() + 1000000000;
-        assert(kova_os_read(NULL, &deadline, &input, &byte, 1, site) == 1 && byte == 'x');
+        assert(kova_native_os_read(NULL, &deadline, &input, &(struct kova_native_mut_bytes){&byte, 1}, site) == 1 && byte == 'x');
         assert(reopen_attempts == 0);
     }
     assert(close(input) == 0);

@@ -1,9 +1,9 @@
 #include "layout.h"
 
-ENTRY(os_process_start);
+ENTRY(native_os_process_start_ref);
 ENTRY(os_process_output);
 ENTRY(os_child_drop);
-ENTRY(os_env);
+ENTRY(native_os_env_into);
 
 int main(int argc, char **argv) {
     // The shell may have left SIGCHLD ignored. Kova must restore it before
@@ -16,7 +16,8 @@ int main(int argc, char **argv) {
         sigaction(SIGCHLD, NULL, &a) != 0 || a.sa_handler != SIG_DFL ||
         sigaction(SIGSEGV, NULL, &a) != 0 || (a.sa_flags & SA_ONSTACK) == 0 ||
         sigaltstack(NULL, &alt) != 0 || (alt.ss_flags & SS_DISABLE) != 0) return 5;
-    kova_string env = rt_os_env(TEXT("KOVA_STATIC_TEST"), SITE);
+    kova_string env;
+    rt_native_os_env_into(&env, &TEXT("KOVA_STATIC_TEST"), SITE);
     const bool env_ok = kova_eq_string(env, TEXT("inherited"));
     kova_drop_string(&env);
     if (!env_ok) return 6;
@@ -31,8 +32,9 @@ int main(int argc, char **argv) {
     kova_string arg = TEXT("child"), out = {0}, err = {0};
     uint8_t failure, signum;
     uint32_t code;
-    void *child = rt_os_process_start(NULL, program, &arg, 1, NULL, 0, NULL, 0,
-        true, TEXT("/"), true, 0, -1, NULL, 0, -3, -3, &failure, SITE);
+    const struct kova_native_strings args = {&arg, 1}, none = {NULL, 0};
+    void *child = rt_native_os_process_start_ref(NULL, &program, &args, &none, &none,
+        true, &TEXT("/"), true, 0, -1, &(struct kova_native_bytes){NULL, 0}, -3, -3, &failure, SITE);
     if (child == NULL || failure != 0) return 2;
     failure = rt_os_process_output(NULL, NULL, child, &code, &signum, &out, &err, SITE);
     rt_os_child_drop(NULL, child, SITE);

@@ -29,8 +29,8 @@ def check(exe, extracted):
     required = {"tasks": {"kova_spawn", "kova_os_chan_receive", "kova_alloc"},
                 "child_panic": {"kova_trace", "kova_panic", "kova_spawn"},
                 "floats": {"kova_math_sin"},
-                "numeric_dns": {"kova_os_net_listen", "getaddrinfo"},
-                "process": {"kova_os_env", "kova_os_process_start", "posix_spawn"}}
+                "numeric_dns": {"kova_native_os_net_listen", "getaddrinfo"},
+                "process": {"kova_native_os_env_into", "kova_native_os_process_start_ref", "posix_spawn"}}
     defined = {fields[7] for line in elf.splitlines()
                if len(fields := line.split()) >= 8 and fields[0].rstrip(":").isdigit()
                and fields[6].isdigit()}
