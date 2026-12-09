@@ -49,6 +49,13 @@ pub const sanitize_address = [_][]const u8{
 /// `--sanitize=thread`'s, to compile and to link.
 pub const sanitize_thread = [_][]const u8{ "-fsanitize=thread", "-fno-omit-frame-pointer" };
 
+/// The words after the C compiler's that join objects into one (`cc -r`), as `std`'s C and a
+/// library's object are joined: no start files, no C library, and no sanitizer's runtime,
+/// which Clang before 21 copies whole into the joined object when `$CC` names a sanitizer
+/// (llvm/llvm-project#147905), so the program's link, which links it too, defines each of its
+/// names twice. GCC and Clang take `-fno-sanitize=all`.
+pub const join = [_][]const u8{ "-r", "-nostdlib", "-fno-sanitize=all" };
+
 /// The code-generation flags of every native build's C, its package's sources, side files and
 /// runtime support: position-independent, so one object links into an executable or a shared
 /// library; no common symbols, so two C definitions of one name are an error the duplicate

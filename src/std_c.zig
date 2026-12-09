@@ -310,7 +310,8 @@ const Tree = struct {
             return null;
         };
         var joined: std.ArrayList([]const u8) = .empty;
-        const joiner = try std.mem.concat(arena, []const u8, &.{ cc, join_flags });
+        // The whole command but its files, so the key changes with any of its words.
+        const joiner = try std.mem.concat(arena, []const u8, &.{ cc, &cflags.join, join_flags });
         const kept = if (cache.cache != null) Io.Dir.cwd().openDir(io, obj_dir, .{}) catch null else null;
         defer if (kept) |d| d.close(io);
         var joined_miss = false;
@@ -381,10 +382,10 @@ test "each of std's C files is of a module with a c.h" {
     try std.testing.expectEqual(.{ 0, 1, 2, null }, .{ owner(nested, "a/x.c"), owner(nested, "a/b/y/z.c"), owner(nested, "ab/w.c"), owner(nested, "c/v.c") });
 }
 
-/// `objs` joined by `cc -r` (`cc`, its words) into `into`. False when it fails, which is
-/// reported on `out` as a bug in kova.
-fn join(arena: Allocator, io: Io, out: *Io.Writer, cc: []const []const u8, objs: []const []const u8, into: []const u8) !bool {
-    const step = try std.mem.concat(arena, []const u8, &.{ cc, &.{ "-r", "-nostdlib", "-o", into }, objs });
+/// `objs` joined by `joiner` (`cc -r` and its flags, `cflags.join`) into `into`. False when it
+/// fails, which is reported on `out` as a bug in kova.
+fn join(arena: Allocator, io: Io, out: *Io.Writer, joiner: []const []const u8, objs: []const []const u8, into: []const u8) !bool {
+    const step = try std.mem.concat(arena, []const u8, &.{ joiner, &.{ "-o", into }, objs });
     const r = try temp.run(arena, io, .{ .argv = step });
     if (r.term.success()) return true;
     try out.print("error: `{s}` failed on `std`'s C, which is a bug in kova\n{s}{s}", .{ step[0], r.stdout, r.stderr });

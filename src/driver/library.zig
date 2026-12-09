@@ -134,7 +134,8 @@ const Files = struct {
 fn elfObject(arena: Allocator, io: Io, out: *Io.Writer, files: Files, bundled: Bundled, roots: []const []const u8) !?[]const u8 {
     const reached = try std.fmt.allocPrint(arena, "{s}/{s}-reached.o", .{ files.product, files.name });
     var join: std.ArrayList([]const u8) = .fromOwnedSlice(try arena.dupe([]const u8, files.cc));
-    try join.appendSlice(arena, &.{ "-r", "-nostdlib", "-Wl,--gc-sections" });
+    try join.appendSlice(arena, &cflags.join);
+    try join.append(arena, "-Wl,--gc-sections");
     try join.appendSlice(arena, roots);
     try join.appendSlice(arena, &.{ "-o", reached, files.own });
     try join.appendSlice(arena, bundled.std);
@@ -142,7 +143,7 @@ fn elfObject(arena: Allocator, io: Io, out: *Io.Writer, files: Files, bundled: B
     // The packages' C whole: a section only its name keeps would be lost to `-r --gc-sections`.
     const obj = if (bundled.package.len == 0) reached else obj: {
         const all = try std.fmt.allocPrint(arena, "{s}/{s}-all.o", .{ files.product, files.name });
-        if (!try tool(arena, io, out, try std.mem.concat(arena, []const u8, &.{ files.cc, &.{ "-r", "-nostdlib", "-o", all, reached }, bundled.package }))) return null;
+        if (!try tool(arena, io, out, try std.mem.concat(arena, []const u8, &.{ files.cc, &cflags.join, &.{ "-o", all, reached }, bundled.package }))) return null;
         break :obj all;
     };
     // Only the exports stay global.
@@ -177,7 +178,7 @@ fn darwinObject(arena: Allocator, io: Io, out: *Io.Writer, files: Files, bundled
     const exports = try std.fmt.allocPrint(arena, "{s}/{s}.exports", .{ files.product, files.name });
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = exports, .data = list.written() });
     const obj = try std.fmt.allocPrint(arena, "{s}/{s}-all.o", .{ files.product, files.name });
-    const join = try std.mem.concat(arena, []const u8, &.{ files.cc, &cflags.macos, &.{ "-r", "-nostdlib", try std.fmt.allocPrint(arena, "-Wl,-exported_symbols_list,{s}", .{exports}), "-o", obj, files.own }, bundled.package, bundled.std });
+    const join = try std.mem.concat(arena, []const u8, &.{ files.cc, &cflags.macos, &cflags.join, &.{ try std.fmt.allocPrint(arena, "-Wl,-exported_symbols_list,{s}", .{exports}), "-o", obj, files.own }, bundled.package, bundled.std });
     if (!try tool(arena, io, out, join)) return null;
     return obj;
 }
