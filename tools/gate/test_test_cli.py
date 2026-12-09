@@ -250,6 +250,44 @@ class Fast(unittest.TestCase):
         planned, _ = steps(Diff(('tests/cases/doc/doc_deps/repos/json/1.0.0/src/json.kova',)))
         self.assertIn('-Dfilter==doc_deps', planned['cases'].argv)
 
+    def test_std_source_routes_the_cases_whose_snapshots_name_its_lines(self):
+        with TemporaryDirectory(dir='/var/tmp') as tmp:
+            root = Path(tmp)
+            for case, file, text in (
+                    ('panics', 'expected.txt', '  std/fs/fs.kova:52:19 in fs::FileReader.open (try)'),
+                    ('panics_more', 'expected.txt', 'std/fs/fs.kova is named, not a line of it'),
+                    ('mac', 'expected-macos.txt', 'note: (std/fs/fs.kova:7)'),
+                    ('io', 'expected.txt', 'std/io.kova:1:1 and std/fs/fs.kova_other:1'),
+                    ('input', 'runs.txt', 'std/fs/fs.kova:1')):
+                (root / 'tests/cases/errors' / case).mkdir(parents=True)
+                (root / 'tests/cases/errors' / case / file).write_text(text + '\n')
+            with patch.object(t, 'ROOT', root):
+                fs = steps(Diff(('lib/std/fs/fs.kova',)))[0]['cases'].argv
+                both = steps(Diff(('lib/std/fs/fs.kova', 'lib/std/io.kova')))[0]['cases'].argv
+                other = steps(Diff(('lib/std/list.kova',)))[0]['cases'].argv
+        self.assertIn('-Dfilter==mac,=panics,err_internals,err_module_names', fs)
+        self.assertIn('-Dfilter==io,=mac,=panics,err_internals,err_module_names', both)
+        self.assertIn('-Dfilter=err_internals,err_module_names', other)
+
+    def test_a_renamed_std_file_routes_the_cases_that_name_its_old_path(self):
+        with TemporaryDirectory(dir='/var/tmp') as tmp:
+            root = Path(tmp)
+            git = init_repo(root)
+            (root / 'lib/std').mkdir(parents=True)
+            (root / 'lib/std/old.kova').write_text('pub fn f() {\n    panic("stop")\n}\n')
+            (root / 'tests/cases/errors/traced').mkdir(parents=True)
+            (root / 'tests/cases/errors/traced/expected.txt').write_text('| panic: stop at std/old.kova:2:5\n')
+            git('add', '-A')
+            git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'std')
+            base = git('rev-parse', 'HEAD').strip()
+            git('mv', 'lib/std/old.kova', 'lib/std/new.kova')
+            git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'rename')
+            with patch.object(t, 'ROOT', root), patch.object(t, 'git', git):
+                changed = t.changes(base, worktree=False, end='HEAD')
+                self.assertEqual(changed.paths, ('lib/std/new.kova', 'lib/std/old.kova'))
+                cases = steps(changed)[0]['cases'].argv
+        self.assertIn('-Dfilter==traced,err_internals,err_module_names', cases)
+
     def test_cli_output_routes_one_smoke_not_the_heavy_lanes(self):
         for path in ('src/main.zig', 'src/diag.zig', 'src/native/report.zig',
                      'src/driver/test_replay.zig', 'src/driver/build_outputs.zig', 'tools/kova_output.py'):

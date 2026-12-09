@@ -55,6 +55,7 @@ import time
 # path's first group.
 #   cases   `fast`: case name filters for its scoped case run
 #   case_globs  `fast`: fixture globs under tests/cases; select the containing cases
+#   case_text  `fast`: text whose presence in a case's snapshot (expected*.txt) selects that case
 #   probes  `fast`: native-probes name prefixes, for a change to a probe's own files alone (its directory, the
 #           case source it builds); a change a probe checks from outside routes main's native-probes instead
 #   fast    `fast`: extra checks: 'build' (the compiler, installed), 'units' (Zig unit tests, of the changed areas:
@@ -104,6 +105,7 @@ class Route:
     lines: str | None = None
     cases: tuple = ()
     case_globs: tuple = ()
+    case_text: tuple = ()
     probes: tuple = ()
     fast: frozenset = frozenset()
     hand: frozenset = frozenset()
@@ -181,7 +183,8 @@ ROUTES = (
           ('memory/dev_nullable_writable_place', 'nullable-writable-place'),
       )),
     Route('std', r'lib/std/', cases=('err_module_names', 'err_internals'), fast=frozenset({'api'})),
-    Route('std source', r'lib/std/.*\.kova$', fast=frozenset({'std-check'})),
+    # A panic, trace or note names a line of std as `std/<path>:<line>`: an edit that moves it changes that output.
+    Route('std source', r'lib/(std/.*\.kova)$', case_text=(r'\1:',), fast=frozenset({'std-check'})),
     Route('CRC tables', r'lib/std/checksum/tables\.kova\Z', cases=('crc_tables',)),
     Route('std public signature', r'lib/std/.*\.kova$', lines=r'\s*pub\b', fast=frozenset({'check'}),
           hand=frozenset({'check sample'})),
@@ -401,10 +404,18 @@ def gate_lanes(changed, *, full=False):
 
 def routed_cases(route, hits=None):
     """The case-name filters `route` adds for the paths `hits` it matched; without `hits`, its fixed ones. A glob's
-    cases are whole names (`=NAME`): a substring would also select every longer name that contains one."""
+    and a text's cases are whole names (`=NAME`): a substring would also select every longer name that contains one."""
+    texts = () if hits is None else {m.expand(template) for template in route.case_text for m in hits}
     return [*(route.cases if hits is None else (m.expand(template) for template in route.cases for m in hits)),
             *('=' + path.parent.name for pattern in route.case_globs
-              for path in (ROOT / 'tests/cases').glob(pattern) if path.is_file())]
+              for path in (ROOT / 'tests/cases').glob(pattern) if path.is_file()),
+            *(cases_holding(texts) if texts else ())]
+
+
+def cases_holding(texts):
+    """The cases whose snapshot (an expected*.txt) holds one of `texts`, as whole names: about 40 ms to read them all."""
+    return ['=' + path.parent.name for path in (ROOT / 'tests/cases').glob('*/*/expected*.txt')
+            for snapshot in (path.read_text(errors='replace'),) if any(text in snapshot for text in texts)]
 
 
 def main_cases(changed, *, full=False):
