@@ -1,0 +1,316 @@
+import std
+import std::fs
+import std::testing
+
+// Fails unless the board has every one of lines.
+fn (p: WtProject).board_has(lines: []String, io: std::Io) {
+    let got: String = p.must_run(Env.board, none(), io)
+    for l in lines {
+        testing::expect_eq("${l}: ${"\n${got}".contains("\n${l}\n")}", "${l}: true")
+    }
+}
+
+// A task renamed after start keeps its branch and worktree: every command finds them by number.
+test "TestRenamedTask" (io: std::Io) {
+    let p: WtProject = try new_wt_project(io)
+    try p.task("T12-old", "Old", ["kind: feat", "pri: 1", "status: ready", "area: src/"], io)
+    p.must_run(Env.start, ["12"], io)
+    let wt: String = p.wt("T12-old")
+    try p.git(p.ape, ["mv", "tasks/T12-old.md", "tasks/T12-new.md"], io)
+    try p.git(p.ape, ["commit", "-q", "-m", "rename"], io)
+
+    p.board_has(["DOING", "  T12  feat  p1  Old   [no commits]"], io)
+    p.run(Env.start, ["12"], io).want_exit(EXIT_CONFLICT, "taken: worktree ${wt}")
+    testing::expect_eq(p.must_run(Env.pause, ["12"], io), "paused T12; branch ape/T12-old kept\n")
+    testing::expect_eq(p.must_run(Env.start, ["12"], io), "${wt}\nbranch ape/T12-old\n")
+    try p.git(wt, ["commit", "-q", "--allow-empty", "-m", "work"], io)
+    try p.git(p.root, ["merge", "-q", "--ff-only", "ape/T12-old"], io)
+    let out: String = p.must_run(Env.done, ["12", "ok"], io)
+    testing::expect(out.ends_with("\nremoved worktree ${wt}, branch ape/T12-old\n"))
+    testing::expect(!lexists(wt, io))
+    p.remove(io)
+}
+
+test "TestSeveralBranches" (io: std::Io) {
+    let p: WtProject = try new_wt_project(io)
+    try p.task("T12-a", "A", ["kind: feat", "pri: 1", "status: ready", "area: src/"], io)
+    try p.git(p.root, ["branch", "ape/T12-a"], io)
+    try p.git(p.root, ["branch", "ape/T12-b"], io)
+    let want: String = "T12 has several branches: ape/T12-a, ape/T12-b; delete the stale one"
+    p.run(Env.start, ["12"], io).want_exit(EXIT_CONFLICT, want)
+    p.run(Env.pause, ["12"], io).want_exit(EXIT_CONFLICT, want)
+    p.run(Env.done, ["12", "x"], io).want_exit(EXIT_CONFLICT, want)
+    p.run(Env.drop, ["12", "x"], io).want_exit(EXIT_CONFLICT, want)
+    p.board_has(["  T12: several branches: ape/T12-a, ape/T12-b; delete the stale one"], io)
+    testing::expect(lexists("${p.ape}/tasks/T12-a.md", io))
+    p.remove(io)
+}
+
+fn (p: WtProject).commit_file(wt: String, file: String, msg: String, io: std::Io) !Error {
+    try p.write(wt, file, "${msg}\n", io)
+    try p.git(wt, ["add", file.clone()], io)
+    try p.git(wt, ["commit", "-q", "-m", msg.clone()], io)
+}
+
+// A worktree detached mid-rebase still makes its task DOING, and its commits aren't lost to pause
+// or done.
+test "TestDetachedWorktree" (io: std::Io) {
+    let p: WtProject = try new_wt_project(io)
+    try p.task("T12-x", "X", ["kind: feat", "pri: 1", "status: ready", "area: src/"], io)
+    p.must_run(Env.start, ["12"], io)
+    let wt: String = p.wt("T12-x")
+    try p.commit_file(wt, "src/a.go", "on branch", io)
+    try p.git(wt, ["checkout", "-q", "--detach"], io)
+    try p.commit_file(wt, "src/b.go", "rebased, not on the branch yet", io)
+
+    p.board_has(["DOING", "  T12  feat  p1  X   [0m since commit]"], io)
+    p.run(Env.start, ["12"], io).want_exit(EXIT_CONFLICT, "taken: worktree ${wt}")
+    p.run(Env.pause, ["12"], io).want_exit(
+        EXIT_CONFLICT,
+        "worktree ${wt} is detached at commits not in ape/T12-x; finish the rebase (or check out its branch), then pause",
+    )
+    try p.git(p.root, ["merge", "-q", "--ff-only", "ape/T12-x"], io)
+    p.run(Env.done, ["12", "ok"], io).want_exit(
+        EXIT_CONFLICT,
+        "worktree ${wt} is detached at commits not in main; finish the rebase (or check out its branch), then done",
+    )
+    testing::expect(lexists(wt, io))
+    testing::expect((try p.git(p.root, ["branch", "--list", "ape/T12-x"], io)).len() != 0)
+
+    try p.git(wt, ["branch", "-f", "ape/T12-x", "HEAD"], io)
+    try p.git(wt, ["checkout", "-q", "ape/T12-x"], io)
+    try p.git(wt, ["checkout", "-q", "--detach"], io)  // detached within its branch: nothing to lose
+    p.must_run(Env.pause, ["12"], io)
+    testing::expect(!lexists(wt, io))
+    p.remove(io)
+}
+
+// A worktree deleted by hand: not DOING, CHECK says so; start prunes it and starts again.
+test "TestDeletedWorktree" (io: std::Io) {
+    let p: WtProject = try new_wt_project(io)
+    try p.task("T7-z", "Z", ["kind: chore", "pri: 3", "status: ready", "area: docs/"], io)
+    p.must_run(Env.start, ["7"], io)
+    let wt: String = p.wt("T7-z")
+    try fs::remove_tree(wt, io)
+    p.board_has(
+        [
+            "READY",
+            "  T7   chore p3  Z   [paused]",
+            "  T7: worktree ${wt} missing; ape pause T7 prunes it",
+        ],
+        io,
+    )
+    testing::expect_eq(p.must_run(Env.start, ["7"], io), "${wt}\nbranch ape/T7-z\n")
+    p.board_has(["DOING"], io)
+    p.remove(io)
+}
+
+// git's own clean check follows status.showUntrackedFiles; ape's doesn't, so untracked work is
+// never deleted.
+test "TestUntrackedHiddenByConfig" (io: std::Io) {
+    let p: WtProject = try new_wt_project(io)
+    try p.git(p.root, ["config", "status.showUntrackedFiles", "no"], io)
+    try p.task("T5-x", "X", ["kind: bug", "pri: 1", "status: ready", "area: src/"], io)
+    p.must_run(Env.start, ["5"], io)
+    let wt: String = p.wt("T5-x")
+    try p.write(wt, "notes.txt", "precious\n", io)
+
+    p.run(Env.pause, ["5"], io).want_exit(
+        EXIT_CONFLICT,
+        "worktree ${wt} has uncommitted changes; commit or stash, then pause",
+    )
+    p.run(Env.done, ["5", "ok"], io).want_exit(
+        EXIT_CONFLICT,
+        "worktree ${wt} has uncommitted changes; commit or stash, then done",
+    )
+    p.run(Env.drop, ["5", "no"], io).want_exit(
+        EXIT_CONFLICT,
+        "worktree ${wt} has uncommitted changes; commit or stash, then drop (or drop --force to discard them)",
+    )
+    testing::expect(lexists("${wt}/notes.txt", io))
+    p.remove(io)
+}
+
+// done deletes the branch at the commit it checked against main, whatever its upstream says.
+test "TestDoneIgnoresUpstream" (io: std::Io) {
+    let p: WtProject = try new_wt_project(io)
+    try p.task("T3-x", "X", ["kind: feat", "pri: 1", "status: ready", "area: src/"], io)
+    try p.git(p.root, ["branch", "up"], io)
+    p.must_run(Env.start, ["3"], io)
+    let wt: String = p.wt("T3-x")
+    try p.git(wt, ["commit", "-q", "--allow-empty", "-m", "work"], io)
+    try p.git(p.root, ["branch", "-q", "-u", "up", "ape/T3-x"], io)
+    try p.git(p.root, ["merge", "-q", "--ff-only", "ape/T3-x"], io)
+    p.must_run(Env.done, ["3", "ok"], io)
+    testing::expect_eq(try p.git(p.root, ["branch", "--list", "ape/*"], io), "")
+    testing::expect(!lexists("${p.ape}/tasks/T3-x.md", io))
+    p.remove(io)
+}
+
+test "TestLockedWorktree" (io: std::Io) {
+    let p: WtProject = try new_wt_project(io)
+    try p.task("T4-x", "X", ["kind: feat", "pri: 1", "status: ready", "area: src/"], io)
+    p.must_run(Env.start, ["4"], io)
+    let wt: String = p.wt("T4-x")
+    try p.git(p.root, ["worktree", "lock", wt.clone()], io)
+    let want: String = "worktree ${wt} is locked; git worktree unlock it"
+    p.run(Env.pause, ["4"], io).want_exit(EXIT_CONFLICT, want)
+    p.run(Env.drop, ["4", "x", "--force"], io).want_exit(EXIT_CONFLICT, want)
+    p.run(Env.done, ["4", "x"], io).want_exit(EXIT_CONFLICT, want)
+    testing::expect(lexists("${wt}/ape", io))
+    testing::expect((try p.git(p.root, ["branch", "--list", "ape/T4-x"], io)).len() != 0)
+    try p.git(p.root, ["worktree", "unlock", wt.clone()], io)
+    p.remove(io)
+}
+
+// A branch checked out in the main worktree: taken; pause, done and drop refuse.
+test "TestBranchInMainWorktree" (io: std::Io) {
+    let p: WtProject = try new_wt_project(io)
+    try p.task("T8-x", "X", ["kind: feat", "pri: 1", "status: ready", "area: src/"], io)
+    try p.git(p.root, ["checkout", "-q", "-b", "ape/T8-x"], io)
+    p.run(Env.start, ["8"], io).want_exit(EXIT_CONFLICT, "taken: worktree ${p.root}")
+    p.run(Env.pause, ["8"], io).want_exit(
+        EXIT_CONFLICT,
+        "ape/T8-x is checked out in the main worktree ${p.root}; check out another branch there first",
+    )
+    testing::expect(!lexists("${p.root}-wt", io))
+    p.remove(io)
+}
+
+test "TestStartNoCommits" (io: std::Io) {
+    let p: WtProject = try new_wt_project(io)
+    try p.task("T1-x", "X", ["kind: feat", "pri: 1", "status: ready", "area: src/"], io)
+    try p.git(p.root, ["checkout", "-q", "--orphan", "fresh"], io)
+    p.run(Env.start, ["1"], io).want_exit(EXIT_USAGE, "code repo has no commits; commit first")
+    testing::expect(!lexists("${p.root}-wt", io))
+    p.remove(io)
+}
+
+// set, done and drop first commit the task's own hand edits, alone, as "edit(Tn): hand edits";
+// other dirty files stay so.
+test "TestEditedTask" (io: std::Io) {
+    let p: WtProject = try new_wt_project(io)
+    try p.task("T2-x", "X", ["kind: feat", "pri: 1", "status: ready", "area: src/"], io)
+    try p.task("T4-z", "Z", ["kind: feat"], io)
+    try p.task("T5-v", "V", ["kind: feat"], io)
+    try p.write(
+        p.ape,
+        "tasks/T2-x.md",
+        "---\nkind: feat\npri: 1\nstatus: ready\narea: src/\n---\n# X\nbody\n",
+        io,
+    )
+    try p.write(p.ape, "PROJECT.md", "dirty\n", io)
+    try p.write(p.ape, "tasks/T4-z.md", "---\nkind: feat\n---\n# Z\nother task\n", io)
+
+    p.must_run(Env.set, ["2", "pri=2"], io)
+    testing::expect_eq(
+        try p.git(p.ape, ["log", "--format=%s", "-3"], io),
+        "set(T2): pri=2\nedit(T2): hand edits\ntask T5-v",
+    )
+    let held: String = try p.git(p.ape, ["show", "HEAD~:tasks/T2-x.md"], io)
+    testing::expect(held.contains("pri: 1") && held.ends_with("# X\nbody"))
+    testing::expect_eq(
+        try p.git(p.ape, ["show", "--format=", "--name-status", "HEAD~"], io),
+        "M\ttasks/T2-x.md",
+    )
+    testing::expect_eq(
+        try p.git(p.ape, ["status", "--porcelain"], io),
+        "M tasks/T4-z.md\n?? PROJECT.md",
+    )
+
+    // Nothing pending: no edit commit.
+    p.must_run(Env.set, ["2", "pri=3"], io)
+    testing::expect_eq(
+        try p.git(p.ape, ["log", "--format=%s", "-2"], io),
+        "set(T2): pri=3\nset(T2): pri=2",
+    )
+
+    // An untracked task (made by hand) is added by its edit commit.
+    try p.write(p.ape, "tasks/T3-y.md", "---\nstatus: new\n---\n# Y\n", io)
+    p.must_run(Env.set, ["3", "kind=bug"], io)
+    testing::expect_eq(
+        try p.git(p.ape, ["log", "--format=%s", "-2"], io),
+        "set(T3): kind=bug\nedit(T3): hand edits",
+    )
+
+    // done and drop: the edits are in history, then the task goes.
+    let cmds: [2]Cmd = [Env.done, Env.drop]
+    let cases: [2][4]String = [["T2", "done", "T2-x", "T2"], ["t5", "drop", "T5-v", "T5"]]
+    for i, c in cases {
+        try p.write(p.ape, "tasks/${c[2]}.md", "---\nkind: feat\n---\n# T\n## Progress\nhalf\n", io)
+        p.must_run(cmds[i], [c[0].clone(), "why"], io)
+        testing::expect_eq(
+            try p.git(p.ape, ["log", "--format=%s", "-2"], io),
+            "${c[1]}(${c[3]}): why\nedit(${c[3]}): hand edits",
+        )
+        testing::expect(
+            (try p.git(p.ape, ["show", "HEAD~:tasks/${c[2]}.md"], io)).ends_with(
+                "## Progress\nhalf",
+            ),
+        )
+    }
+    testing::expect_eq(
+        try p.git(p.ape, ["status", "--porcelain"], io),
+        "M tasks/T4-z.md\n?? PROJECT.md",
+    )
+    p.remove(io)
+}
+
+// A refused set or done commits nothing, the edit included.
+test "TestEditedTaskRefused" (io: std::Io) {
+    let p: WtProject = try new_wt_project(io)
+    try p.task("T2-x", "X", ["kind: feat", "pri: 1", "status: ready", "area: src/"], io)
+    p.must_run(Env.start, ["2"], io)
+    try p.write(p.wt("T2-x"), "src/new.go", "package main\n", io)
+    try p.git(p.wt("T2-x"), ["add", "-A"], io)
+    try p.git(p.wt("T2-x"), ["commit", "-q", "-m", "work"], io)
+    try p.write(p.ape, "tasks/T2-x.md", "---\nkind: feat\n---\n# X\nedited\n", io)
+    let head: String = try p.git(p.ape, ["rev-parse", "HEAD"], io)
+    p.run(Env.set, ["2", "pri=7"], io).want_exit(EXIT_USAGE, "T2: bad pri \"7\"; pri is 1, 2 or 3")
+    p.run(Env.done, ["2", "x"], io).want_exit(
+        EXIT_CONFLICT,
+        "ape/T2-x not merged into main; merge first",
+    )
+    testing::expect_eq(try p.git(p.ape, ["rev-parse", "HEAD"], io), head)
+    testing::expect_eq(try p.git(p.ape, ["status", "--porcelain"], io), "M tasks/T2-x.md")
+    p.remove(io)
+}
+
+test "TestSetUnreadable" (io: std::Io) {
+    let p: WtProject = try new_wt_project(io)
+    try p.task("T2-x", "X", ["kind: feat"], io)
+    try p.write(p.ape, "tasks/T2-x.md", "no header\n", io)
+    try p.git(p.ape, ["commit", "-q", "-am", "break it"], io)
+    let o: Outcome = p.run(Env.set, ["2", "pri=2"], io)
+    o.want_exit(EXIT_USAGE, "")
+    let err: ?Error = o.err
+    if err == null {
+        panic("no error")
+    }
+    testing::expect(
+        err.msg.starts_with("T2 is unreadable: ") && err.msg.ends_with("; fix the file by hand"),
+    )
+    p.remove(io)
+}
+
+// set's hook between reading the task and writing it: a hand edit.
+fn edit_by_hand(task_path: String, io: std::Io) {
+    if write_file(task_path, "---\nkind: bug\n---\n# X\n", io).error != null {
+        panic("hand edit failed")
+    }
+}
+
+// A hand edit between set reading the task and writing it isn't overwritten.
+test "TestSetTaskChanged" (io: std::Io) {
+    let p: WtProject = try new_wt_project(io)
+    try p.task("T2-x", "X", ["kind: feat"], io)
+    var env: Env = p.env()
+    env.set_read = edit_by_hand
+    let done: !Error = env->set(["2", "pri=2"], io)
+    Outcome{ out: "", err: done.error.clone() }.want_exit(
+        EXIT_CONFLICT,
+        "T2 changed while ape set ran; run it again",
+    )
+    testing::expect_eq(try read_file("${p.ape}/tasks/T2-x.md", io), "---\nkind: bug\n---\n# X\n")
+    p.remove(io)
+}

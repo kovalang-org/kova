@@ -1,0 +1,348 @@
+// Classifies tasks into columns and renders the board (SPEC.md "State" and "Board output").
+import std
+import std::fs
+import std::path
+import ape::framework
+import ape::gitx
+import ape::locate
+import ape::task
+
+// Everything the board is computed from. `collect` fills it; tests build it by hand.
+pub struct State {
+    pub tasks: List<task::Task>,
+    // From task::load and task::validate.
+    pub problems: List<task::Problem>,
+    pub worktrees: List<gitx::Worktree>,
+    // Local branches under ape/.
+    pub branches: List<gitx::Branch>,
+    // Where `ape start` puts worktrees (resolve's wt_dir).
+    pub worktree_dir: String,
+    // A DOING task's worktree path → the time of its HEAD's newest commit not on the main root's
+    // HEAD; absent: none.
+    pub last_own: Map<String, std::Timestamp>,
+    // Worktree path → when it was created, for those without a last_own (the quiet check's age
+    // when there's no own commit). Absent if git or the file system can't tell.
+    pub started: Map<String, std::Timestamp>,
+    // ape repo commits from the last 24 h, newest first.
+    pub done: List<gitx::LogEntry>,
+    // _FRAMEWORK.md differs from the embedded one.
+    pub outdated: bool,
+    pub now: std::Timestamp,
+    // [a READY task with a branch, a task with a worktree] → what merging their commits
+    // conflicts in; only pairs that conflict.
+    pub conflicts: Map<[2]i64, Conflict>,
+    // A task with a worktree and own commits → what merging it into the main root's HEAD
+    // (main_branch) conflicts in; only those that conflict.
+    pub main_conflicts: Map<i64, Conflict>,
+    pub main_branch: String,
+    // Tasks named in a blocked task's needs that are gone: true if `ape drop` closed them.
+    pub dropped: Map<i64, bool>,
+}
+
+// A State with nothing in it, at now.
+pub fn State.empty(now: std::Timestamp) State {
+    return State{
+        tasks: List<task::Task>.new(),
+        problems: List<task::Problem>.new(),
+        worktrees: List<gitx::Worktree>.new(),
+        branches: List<gitx::Branch>.new(),
+        worktree_dir: "",
+        last_own: Map<String, std::Timestamp>.new(),
+        started: Map<String, std::Timestamp>.new(),
+        done: List<gitx::LogEntry>.new(),
+        outdated: false,
+        now: now,
+        conflicts: Map<[2]i64, Conflict>.new(),
+        main_conflicts: Map<i64, Conflict>.new(),
+        main_branch: "",
+        dropped: Map<i64, bool>.new(),
+    }
+}
+
+// What a merge of two commits would conflict in (git merge-tree).
+pub struct Conflict implements std::Equality {
+    // Sorted.
+    pub files: List<String>,
+    // Every one is linguist-generated (.gitattributes): regenerate, don't resolve.
+    pub regenerated: bool,
+}
+
+// One of the board's sections.
+pub enum Column implements std::Equality {
+    Owner,
+    Doing,
+    New,
+    Blocked,
+    Ready,
+}
+
+// The column's place in the board's order.
+pub fn (c: Column).index() usize {
+    match c {
+        Column.Owner => return 0
+        Column.Doing => return 1
+        Column.New => return 2
+        Column.Blocked => return 3
+        Column.Ready => return 4
+    }
+}
+
+// One task on the board.
+pub struct Row {
+    pub task: task::Task,
+    pub col: Column,
+    // In display order, e.g. "clashes T4", "paused", "12m since commit".
+    pub marks: List<String>,
+}
+
+// The classified state.
+pub struct Board {
+    // Grouped by col (Owner..Ready), each group sorted as SPEC.md says.
+    pub rows: List<Row>,
+    // Rendered DONE lines, without the leading two spaces.
+    pub done: List<String>,
+    // Rendered CHECK lines, without the leading two spaces.
+    pub check: List<String>,
+}
+
+// Why `collect` failed.
+pub enum Error implements std::Error, std::Format {
+    Git {
+        cause: gitx::Error,
+    },
+    Load {
+        cause: task::LoadError,
+    },
+}
+
+pub fn (e: Error).format(out: mut String) {
+    match e {
+        Error.Git => out->append("${e.cause}")
+        Error.Load => out->append("${e.cause}")
+    }
+}
+
+// Reads the ape dir and both repos into a State. Git calls: a fixed few, plus one per task with a
+// worktree (last_own: build reads it only for those), and one more for each of those without an
+// own commit (started); merge checks (conflicts, main_conflicts: one merge-tree per pair, run in
+// parallel); and one log search when a blocked task needs a task that's gone (dropped).
+pub fn collect(ape_dir: String, main_root: String, now: std::Timestamp, io: std::Io) State!Error {
+    var s = State.empty(now)
+    s.worktree_dir = locate::worktree_path(main_root, "")
+    let loaded: task::Loaded!task::LoadError = task::load("${ape_dir}/tasks", io)
+    if loaded.error != null {
+        return Error.Load{ cause: own loaded.error }
+    }
+    s.tasks = own loaded.tasks
+    s.problems = own loaded.problems
+    s.problems->append(task::validate(s.tasks))
+
+    let read: !gitx::Error = s->collect_repos(ape_dir, main_root, io)
+    if read.error != null {
+        return Error.Git{ cause: own read.error }
+    }
+    // Unreadable or missing counts as outdated: init rewrites it either way.
+    s.outdated = read_file("${ape_dir}/_FRAMEWORK.md", io) != framework::framework_md()
+    return s
+}
+
+// collect's git part: worktrees and branches, each DOING task's last own commit or start, the
+// merge checks, the dropped tasks and the DONE log.
+fn (s: mut State)->collect_repos(ape_dir: String, main_root: String, io: std::Io) !gitx::Error {
+    let code = gitx::Repo{ dir: main_root.clone() }
+    s.worktrees = try code.worktrees(io)
+    s.branches = try code.branches(BRANCH_PREFIX, io)
+    var head = ""
+    var working = Map<i64, String>.new()  // task with a worktree → its HEAD
+    var paused = Map<i64, String>.new()  // READY task with a branch and no worktree → its branch
+    var own_commits = List<i64>.new()  // tasks with a worktree and commits of their own: checked against main
+    for c in s.tasks {
+        let work: Work = resolve(c.num, s.worktree_dir, s.worktrees, s.branches)
+        let w: ?gitx::Worktree = work.live()
+        if w == null && work.branch().len() != 0 && c.get("status") == "ready" {
+            paused->put(c.num, "refs/heads/${work.branch()}")
+        }
+        if w == null || w.head.len() == 0 {
+            continue
+        }
+        working->put(c.num, w.head.clone())
+        if head.len() == 0 {
+            head = try code.head(io)
+        }
+        let last: ?std::Timestamp = try code.last_own_commit(w.head, head, io)
+        if last == null {
+            let t: ?std::Timestamp = worktree_created(w.path, io)
+            if t != null {
+                s.started->put(w.path.clone(), t)
+            }
+        } else {
+            s.last_own->put(w.path.clone(), last)
+            own_commits->push(c.num)
+        }
+    }
+    try s->collect_conflicts(code, head, own_commits, working, paused, io)
+    try s->collect_dropped(ape_dir, io)
+    let since: ?std::Timestamp = std::Timestamp.from_unix_seconds(s.now.unix_seconds() - 24 * 3600)
+    s.done = try gitx::Repo{ dir: ape_dir.clone() }.log(since, io)
+}
+
+// The file at p, or null if it can't be read.
+fn read_file(p: String, io: std::Io) ?String {
+    var f: fs::FileReader!std::IoError = fs::FileReader.open(p, io)
+    if f.error != null {
+        return null
+    }
+    let data: String!std::IoError = f->read_all(usize.MAX, io)
+    if data.error != null {
+        return null
+    }
+    return data
+}
+
+// One merge check: commits a and b, and where its conflict goes.
+struct Job {
+    a: String,
+    b: String,
+    // [0, n]: n against main.
+    key: [2]i64,
+}
+
+// Fills conflicts (each paused READY task against each task with a worktree) and main_conflicts
+// (each of own_commits, against head), running the merges in parallel.
+fn (s: mut State)->collect_conflicts(
+    code: gitx::Repo,
+    head: String,
+    own_commits: []i64,
+    working: Map<i64, String>,
+    paused: Map<i64, String>,
+    io: std::Io,
+) !gitx::Error {
+    var jobs = List<Job>.new()
+    for n in own_commits {
+        jobs->push(Job{ a: head.clone(), b: working.at(n).clone(), key: [0, n] })
+    }
+    for r in paused.entries() {
+        for w in working.entries() {
+            jobs->push(Job{ a: r.value.clone(), b: w.value.clone(), key: [r.key, w.key] })
+        }
+    }
+    if own_commits.len() > 0 {
+        let b: String = try code.current_branch(io)
+        if b.len() == 0 {
+            s.main_branch = "HEAD"
+        } else {
+            s.main_branch = b.clone()
+        }
+    }
+    var found = List<Conflict>.new()
+    taskgroup (io, limit: 8) {
+        for j in jobs {
+            found->push(try spawn conflict_of(code, j.a, j.b, io))
+        }
+    }
+    for i, job in jobs {
+        if found[i].files.len() == 0 {
+            continue
+        }
+        if job.key[0] == 0 {
+            s.main_conflicts->put(job.key[1], found[i].clone())
+        } else {
+            s.conflicts->put(job.key, found[i].clone())
+        }
+    }
+}
+
+// What merging commits a and b conflicts in, and whether only in regenerated files.
+fn conflict_of(code: gitx::Repo, a: String, b: String, io: std::Io) Conflict!gitx::Error {
+    let files: List<String> = try code.conflicts(a, b, io)
+    let regenerated: bool
+    if files.len() > 0 {
+        regenerated = try code.generated(files, io)
+    } else {
+        regenerated = false
+    }
+    return Conflict{ files: own files, regenerated: regenerated }
+}
+
+// Fills dropped: of the tasks blocked tasks need, those gone because they were dropped.
+fn (s: mut State)->collect_dropped(ape_dir: String, io: std::Io) !gitx::Error {
+    var open = Set<i64>.new()
+    for c in s.tasks {
+        open->add(c.num)
+    }
+    var gone = List<i64>.new()
+    for c in s.tasks {
+        let nums: ?List<i64> = task::needs_nums(c.get("needs"))
+        if nums != null && c.get("status") == "blocked" {
+            for n in nums {
+                if !open.contains(n) {
+                    gone->push(n)
+                }
+            }
+        }
+    }
+    let how: Map<i64, String> = try closed(ape_dir, gone, io)
+    for e in how.entries() {
+        s.dropped->put(e.key, e.value == "drop")
+    }
+}
+
+// How each of nums, tasks no longer in tasks/, was closed: "done" or "drop", from the newest such
+// commit in the ape repo; absent if none (never filed, or deleted by hand). One git call; none
+// for no nums.
+pub fn closed(ape_dir: String, nums: []i64, io: std::Io) Map<i64, String>!gitx::Error {
+    var found = Map<i64, String>.new()
+    if nums.len() == 0 {
+        return found
+    }
+    var alt = ""
+    for i, n in nums {
+        if i > 0 {
+            alt->append("|")
+        }
+        alt->append("${n}")
+    }
+    let repo = gitx::Repo{ dir: ape_dir.clone() }
+    let head: String!gitx::Error = repo.run(["rev-parse", "-q", "--verify", "HEAD^{commit}"], io)
+    if head.error != null || head.len() == 0 {
+        return found  // no commits yet
+    }
+    let out: String = try repo.run(
+        ["log", "--format=%s", "-E", "--grep=^(done|drop)\\([Tt]?0*(${alt})\\):", "HEAD", "--"],
+        io,
+    )
+    for line in out.lines() {
+        let verb: ?std::Cut = line.cut("(")
+        if verb == null {
+            continue
+        }
+        let id: ?std::Cut = verb.after.cut(")")
+        if id == null {
+            continue
+        }
+        let n: ?i64 = task::parse_id(id.before)
+        if n != null && !found.contains(n) {
+            found->put(n, verb.before.clone())  // newest first: numbers are never reused, so this is how it ended
+        }
+    }
+    return found
+}
+
+// When the linked worktree at p was created: the mtime of `commondir` in its admin dir
+// (<common dir>/worktrees/<name>, from `git rev-parse --git-dir` there). git writes that file
+// once, at `worktree add`; the admin dir's own mtime moves with every index or HEAD write. Null
+// for a main worktree or one git can't read (deleted by hand).
+fn worktree_created(p: String, io: std::Io) ?std::Timestamp {
+    let git_dir: String!gitx::Error = gitx::Repo{ dir: p.clone() }.run(
+        ["rev-parse", "--path-format=absolute", "--git-dir"],
+        io,
+    )
+    if git_dir.error != null {
+        return null
+    }
+    let st: ?fs::Stat!std::IoError = fs::stat(path::resolve("commondir", git_dir), io)
+    if st.error != null || st == null {
+        return null
+    }
+    return st.mtime
+}

@@ -1,0 +1,163 @@
+import std
+import std::fs
+import std::path
+import std::testing
+
+fn is_short_sha(out: String) bool {
+    if !out.ends_with("\n") || out.len() < 8 {
+        return false
+    }
+    for b in out.trim_suffix("\n").bytes() {
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) {
+            return false
+        }
+    }
+    return true
+}
+
+test "TestCommit" (io: std::Io) {
+    var env: Env = try project(io)
+    let ape: String = env.ape_dir.clone()
+    try write_file_t("${ape}/ref/old.md", "old\n", io)
+    try write_file_t("${ape}/ref/gone.md", "gone\n", io)
+    try must_git(ape, ["add", "ref"], io)
+    try must_git(ape, ["commit", "-q", "-m", "ref"], io)
+    try write_file_t("${ape}/ref/old.md", "changed\n", io)
+    try fs::remove("${ape}/ref/gone.md", io)
+    try write_file_t("${ape}/ref/new.md", "new\n", io)
+    try write_file_t("${ape}/staged.md", "staged\n", io)
+    try must_git(ape, ["add", "staged.md"], io)
+    try write_file_t("${ape}/PROJECT.md", "not named\n", io)
+
+    // From the main root (ape/...), from inside ape/ (relative), and absolute.
+    env.cwd = "${ape}/ref"
+    let out: String = env->run(
+        Env.commit,
+        ["-m", "notes", "new.md", "${env.main_root}/ape/ref/old.md", "gone.md"],
+        io,
+    )
+    testing::expect(is_short_sha(out))
+    testing::expect_eq(out, "${try must_git(ape, ["rev-parse", "--short", "HEAD"], io)}\n")
+    testing::expect_eq(
+        try must_git(ape, ["show", "--name-status", "--format=%s", "HEAD"], io),
+        "notes\n\nD\tref/gone.md\nA\tref/new.md\nM\tref/old.md",
+    )
+    testing::expect_eq(
+        try must_git(ape, ["status", "--porcelain"], io),
+        "M PROJECT.md\nA  staged.md",
+    )
+
+    let n: usize = (try env.subjects(io)).len()
+    testing::expect_eq(
+        env->run(Env.commit, ["-m", "again", "new.md", "gone.md"], io),
+        "nothing to commit\n",
+    )
+    testing::expect_eq((try env.subjects(io)).len(), n)
+    env.remove(io)
+}
+
+// From a worktree, ape/ is a symlink to the main root's; paths through it count as inside the ape
+// dir.
+test "TestCommitThroughWorktreeLink" (io: std::Io) {
+    var env: Env = try project(io)
+    let wt: String = try env.start_t("T1-x", io)
+    try write_file_t("${env.ape_dir}/tasks/T1-x.md", "---\nstatus: new\n---\n# x\n", io)
+    env.cwd = wt.clone()
+    env->run(Env.commit, ["-m", "task", "ape/tasks/T1-x.md"], io)
+    env.cwd = "${wt}/ape/tasks"
+    try write_file_t("${env.ape_dir}/ref/new dir/n.md", "n\n", io)
+    env->run(Env.commit, ["-m", "note", "../ref/new dir/n.md"], io)
+    testing::expect_eq((try env.subjects(io))[..<2].clone(), List<String>.from(["note", "task"]))
+
+    // Not found from the cwd → relative to the ape dir: an agent in its worktree names tasks/….
+    env.cwd = wt.clone()
+    try write_file_t("${env.ape_dir}/tasks/T1-x.md", "---\nstatus: new\n---\n# x, edited\n", io)
+    env->run(Env.commit, ["-m", "edit", "tasks/T1-x.md"], io)
+    testing::expect_eq(
+        try must_git(env.ape_dir, ["show", "--name-only", "--format=%s", "HEAD"], io),
+        "edit\n\ntasks/T1-x.md",
+    )
+    // Both exist, the cwd's outside ape/ (the worktree's README): ape/'s wins.
+    try write_file_t("${env.ape_dir}/README", "ape's\n", io)
+    env->run(Env.commit, ["-m", "readme", "README"], io)
+    testing::expect_eq(
+        try must_git(env.ape_dir, ["show", "--name-only", "--format=%s", "HEAD"], io),
+        "readme\n\nREADME",
+    )
+    env.remove(io)
+}
+
+// From the main root, a relative path that resolves outside ape/ is ape/'s when it exists there
+// or is in its HEAD.
+test "TestCommitPrefersApe" (io: std::Io) {
+    var env: Env = try project(io)
+    try write_file_t("${env.main_root}/DECISIONS.md", "code's\n", io)
+    try write_file_t("${env.ape_dir}/DECISIONS.md", "ape's, edited\n", io)
+    try write_file_t("${env.ape_dir}/ref/gone.md", "gone\n", io)
+    try must_git(env.ape_dir, ["add", "ref"], io)
+    try must_git(env.ape_dir, ["commit", "-q", "-m", "ref"], io)
+    try fs::remove("${env.ape_dir}/ref/gone.md", io)
+    try write_file_t("${env.main_root}/ref/gone.md", "code's\n", io)
+
+    env->run(Env.commit, ["-m", "both", "DECISIONS.md", "ref/gone.md"], io)
+    testing::expect_eq(
+        try must_git(env.ape_dir, ["show", "--name-status", "--format=%s", "HEAD"], io),
+        "both\n\nM\tDECISIONS.md\nD\tref/gone.md",
+    )
+    // Neither in ape/ nor in its HEAD: still the code repo's, refused.
+    env->want_code(EXIT_USAGE, Env.commit, ["-m", "x", "ref/gone.md"], io)
+    env.remove(io)
+}
+
+// A directory is the files under it that differ from HEAD: new (in new subdirectories too),
+// edited, deleted; ignored ones and other directories' changes stay out.
+test "TestCommitDirectory" (io: std::Io) {
+    var env: Env = try project(io)
+    let ape: String = env.ape_dir.clone()
+    try write_file_t("${ape}/ref/audit/old.md", "old\n", io)
+    try write_file_t("${ape}/ref/audit/gone.md", "gone\n", io)
+    try write_file_t("${ape}/ref/kept/k.md", "k\n", io)
+    try write_file_t("${ape}/ref/dead/d.md", "d\n", io)
+    try must_git(ape, ["add", "ref"], io)
+    try must_git(ape, ["commit", "-q", "-m", "ref"], io)
+    try write_file_t("${ape}/ref/audit/old.md", "changed\n", io)
+    try fs::remove("${ape}/ref/audit/gone.md", io)
+    try write_file_t("${ape}/ref/audit/new/n*.md", "n\n", io)
+    try write_file_t("${ape}/ref/audit/x.log", "ignored\n", io)
+    try write_file_t("${ape}/.gitignore", "*.log\n", io)
+    try write_file_t("${ape}/ref/other.md", "not named\n", io)
+    try fs::remove_tree("${ape}/ref/dead", io)
+
+    env.cwd = env.main_root.clone()
+    env->run(Env.commit, ["-m", "audit", "ape/ref/audit/", "ref/kept", "ref/dead"], io)
+    testing::expect_eq(
+        try must_git(ape, ["show", "--name-status", "--format=%s", "HEAD"], io),
+        "audit\n\nD\tref/audit/gone.md\nA\tref/audit/new/n*.md\nM\tref/audit/old.md\nD\tref/dead/d.md",
+    )
+    testing::expect_eq(
+        try must_git(ape, ["status", "--porcelain"], io),
+        "?? .gitignore\n?? ref/other.md",
+    )
+    testing::expect_eq(
+        env->run(Env.commit, ["-m", "again", "ref/audit", "ref/kept"], io),
+        "nothing to commit\n",
+    )
+    env.remove(io)
+}
+
+test "TestCommitRefuses" (io: std::Io) {
+    var env: Env = try project(io)
+    try write_file_t("${env.ape_dir}/ref/a.md", "a\n", io)
+    let n: usize = (try env.subjects(io)).len()
+    env->want_code(EXIT_USAGE, Env.commit, ["ape/ref/a.md"], io)  // no message
+    env->want_code(EXIT_USAGE, Env.commit, ["-m", " ", "ape/ref/a.md"], io)  // blank message
+    env->want_code(EXIT_USAGE, Env.commit, ["-m", "x"], io)  // no paths
+    env->want_code(EXIT_USAGE, Env.commit, ["-m", "x", "README"], io)  // in the code repo
+    env->want_code(EXIT_USAGE, Env.commit, ["-m", "x", "ape/../README"], io)  // the same, spelt through ape/
+    env->want_code(EXIT_USAGE, Env.commit, ["-m", "x", path::dirname(env.main_root).clone()], io)  // further out
+    env->want_code(EXIT_USAGE, Env.commit, ["-m", "x", "ape"], io)  // the ape dir itself
+    env->want_code(EXIT_USAGE, Env.commit, ["-m", "x", "ape/.git/config"], io)  // ape's git dir
+    env->want_code(EXIT_USAGE, Env.commit, ["-m", "x", "ape/ref/a.md", "nope/b"], io)  // one bad path refuses all
+    testing::expect_eq((try env.subjects(io)).len(), n)
+    env.remove(io)
+}

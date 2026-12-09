@@ -1,0 +1,187 @@
+import std
+import std::path
+import ape::gitx
+import ape::task
+
+const COMMIT_USAGE: String = "ape commit -m \"<msg>\" <paths…> (files or directories; relative to the cwd, else to ape/)"
+
+// Runs `ape commit` with its arguments (after the subcommand name): it commits exactly the paths
+// given (a directory: the files under it), as ape's own writes do, so that hand edits in ape/
+// never go through the shared index. See SPEC.md.
+pub fn (env: mut Env)->commit(args: []String, io: std::Io) !Error {
+    var fset = FlagSet.new()
+    fset->string("m")
+    let pos: List<String> = try fset->parse_args(args, COMMIT_USAGE)
+    let msg: String = fset.get("m")
+    if task::trim_space(msg).len() == 0 {
+        return usage_err(COMMIT_USAGE, "want a message (-m)")
+    }
+    if pos.len() == 0 {
+        return usage_err(COMMIT_USAGE, "want the paths to commit")
+    }
+    var paths = List<String>.new()
+    for p in pos {
+        paths->push(try env.ape_path(p, io))
+    }
+    hold try env.lock_ape(io) {
+        var files = List<String>.new()
+        for p in paths {
+            files->append(try env.files_under(p, io))
+        }
+        var sha = ""
+        if files.len() > 0 {
+            let made: String!gitx::Error = env.ape_repo().commit_paths(msg, files, io)
+            if made.error != null {
+                return git_error(made.error)
+            }
+            sha = own made
+        }
+        if sha.len() == 0 {
+            env.out->append("nothing to commit\n")
+            return
+        }
+        let short: String!gitx::Error = (
+            env
+            .ape_repo()
+            .run(["rev-parse", "--short", sha.clone()], io)
+        )
+        if short.error == null {
+            sha = own short
+        }
+        env.out->append("${sha}\n")
+    }
+}
+
+// p (absolute, or relative to the cwd, or else to the ape dir) relative to the ape dir. It must
+// name a file, directory, symlink or deleted path inside the ape dir, not the ape dir itself (it
+// would sweep up other agents' edits), outside its .git. The ape dir may be reached through a
+// symlink (a worktree's ape/); p itself may no longer exist. A relative p that isn't an existing
+// path inside the ape dir from the cwd is the ape dir's if that one exists or is in its HEAD:
+// agents in a worktree name tasks/…, and from the repo root DECISIONS.md is ape/'s even when the
+// code repo has one too.
+fn (env: Env).ape_path(p: String, io: std::Io) String!Error {
+    var abs: String = p.clone()
+    if !path::is_absolute(p) {
+        abs = path::resolve(p, env.cwd)
+        if env.ape_rel(abs, io) == null || !lexists(abs, io) {
+            let alt: String = path::resolve(p, env.ape_dir)
+            if lexists(alt, io) || env.committed(alt, io) {
+                abs = own alt
+            }
+        }
+    }
+    let rel: ?String = env.ape_rel(abs, io)
+    if rel == null {
+        return fail(
+            EXIT_USAGE,
+            "${p} is outside ${env.ape_dir}; ape commit commits files in ape/ only",
+        )
+    }
+    if rel == ".git" || rel.starts_with(".git/") {
+        return fail(EXIT_USAGE, "${p} is inside ape/.git; name files in ape/")
+    }
+    if rel == "." {
+        return fail(
+            EXIT_USAGE,
+            "${p} is ape/ itself; name the files or directories in it to commit",
+        )
+    }
+    return rel
+}
+
+// rel itself, or if it's a directory on disk or in the ape repo's HEAD, the files under it that
+// may differ from HEAD: in HEAD, in the index, or untracked and not ignored. Unchanged ones
+// commit nothing.
+fn (env: Env).files_under(rel: String, io: std::Io) List<String>!Error {
+    let repo: gitx::Repo = env.ape_repo()
+    let tree: bool = env.in_head(rel, "tree", io)
+    if !tree && !is_real_dir(path::resolve(rel, env.ape_dir), io) {
+        return List<String>.from([rel.clone()])
+    }
+    var lists = List<List<String>>.new()
+    lists->push(
+        List<String>.from([
+            "ls-files",
+            "-z",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+            "--",
+            rel.clone(),
+        ]),
+    )
+    if tree {
+        lists->push(
+            List<String>.from(["ls-tree", "-r", "-z", "--name-only", "HEAD", "--", rel.clone()]),
+        )
+    }
+    var seen = Set<String>.new()
+    var files = List<String>.new()
+    for args in lists {
+        var all = List<String>.from(["--literal-pathspecs"])
+        all->append(args.clone())
+        let out: String = try git(repo, all, io)
+        for f in out.split("\x00") {
+            if f.len() != 0 && !seen.contains(f) {
+                seen->add(f.clone())
+                files->push(f.clone())
+            }
+        }
+    }
+    return files
+}
+
+// abs relative to the ape dir, null if it's outside it. Symlinks are resolved in abs's directory,
+// not abs itself: a symlink in ape/ is committed as a symlink.
+fn (env: Env).ape_rel(abs: String, io: std::Io) ?String {
+    let resolved: String = path::resolve(
+        path::basename(abs),
+        resolve_existing(path::dirname(abs), io),
+    )
+    let rel: ?String = path::relative(resolved, env.ape_dir)
+    if rel == null || rel == ".." || rel.starts_with("../") {
+        return null
+    }
+    return rel
+}
+
+// Whether abs is a file, symlink or directory in the ape repo's HEAD: a deleted task is still
+// named.
+fn (env: Env).committed(abs: String, io: std::Io) bool {
+    let rel: ?String = env.ape_rel(abs, io)
+    return (
+        rel != null && rel != "." && (env.in_head(rel, "blob", io) || env.in_head(rel, "tree", io))
+    )
+}
+
+// Whether the ape repo's HEAD has an object of type typ (blob, tree) at rel.
+fn (env: Env).in_head(rel: String, typ: String, io: std::Io) bool {
+    let got: String!gitx::Error = env.ape_repo().run(["cat-file", "-t", "HEAD:${rel}"], io)
+    return got.error == null && got == typ
+}
+
+// dir with symlinks resolved in its longest existing prefix, the rest appended unchanged.
+fn resolve_existing(dir: String, io: std::Io) String {
+    var d: String = dir.clone()
+    var rest = ""
+    for {
+        let r: ?String = eval_symlinks(d, io)
+        if r != null {
+            return join_rest(r, rest)
+        }
+        let parent: String = path::dirname(d).clone()
+        if parent == d {
+            return join_rest(d, rest)
+        }
+        rest = join_rest(path::basename(d), rest)
+        d = own parent
+    }
+}
+
+// filepath.Join(a, b) with b possibly empty.
+fn join_rest(a: String, b: String) String {
+    if b.len() == 0 {
+        return path::clean(a)
+    }
+    return path::resolve(b, a)
+}

@@ -107,6 +107,7 @@ class PrivateReferences(unittest.TestCase):
         leak = '/' + 'home/x'
         self.write(port + 'src/task.rs', f'{note} in ' + 'ap' + 'e/tasks\n' + leak + '\n')
         self.write(port + 'framework/text.md', f'{note}\n{leak}\n')
+        self.write('bench/ap' + 'e/kova/src/framework/framework.kova', f'{note}\n{leak}\n')
         self.write(port + 'README.md', note)
         self.assertEqual(sorted(refs.scan(self.root)), [
             (port + 'README.md', 1, 'task ID', note[4:]), (port + 'src/task.rs', 2, 'absolute path', leak[:6])])

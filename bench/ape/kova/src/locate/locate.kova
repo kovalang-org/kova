@@ -1,0 +1,135 @@
+// Finds the ape dir and the code repo's main root (SPEC.md "Finding the ape dir").
+import std
+import std::fs
+import std::path
+import ape::gitx
+
+// Why `find` found no ape dir.
+pub enum Error implements std::Error, std::Equality, std::Format {
+    // No ape dir from cwd upwards, and $APE_DIR unset.
+    NotFound,
+    // $APE_DIR names a directory without _FRAMEWORK.md.
+    NoFramework {
+        dir: String,
+    },
+    // The file system failed resolving a path.
+    Io {
+        cause: std::IoError,
+    },
+}
+
+pub fn (e: Error).format(out: mut String) {
+    match e {
+        Error.NotFound => out->append("no ape/ found")
+        Error.NoFramework => out->append("$APE_DIR=${e.dir} has no _FRAMEWORK.md")
+        Error.Io => out->append("${e.cause}")
+    }
+}
+
+// What `find` found: the resolved ape dir and the code repo's main root.
+pub struct Found implements std::Equality {
+    pub ape_dir: String,
+    pub main_root: String,
+}
+
+// The resolved (symlink-free, absolute) ape dir for cwd and the code repo's main root (SPEC.md
+// "Finding the ape dir"). ape_dir_env is $APE_DIR, "" when unset; the caller reads it. The main
+// root comes from git, not from where the ape dir resolves to: `ape` may be a symlink to a
+// directory outside the repo.
+pub fn find(cwd: String, ape_dir_env: String, io: std::Io) Found!Error {
+    let here: String = try abs(cwd, io)
+    if ape_dir_env.len() != 0 {
+        let d: String = path::resolve(ape_dir_env, here)
+        if !exists(path::resolve("_FRAMEWORK.md", d), io) {
+            return Error.NoFramework{ dir: ape_dir_env.clone() }
+        }
+        let dir: String = try resolve(d, io)
+        return Found{ ape_dir: dir.clone(), main_root: main_root_of(here, path::dirname(dir), io) }
+    }
+    // Walk the path as given (not resolved first), so a worktree's `ape` symlink is found by name.
+    var d: String = here.clone()
+    for {
+        // Inside ape/: git there is the ape repo's, so ask from its parent (still the path as
+        // given).
+        if (
+            path::basename(d) == "ape"
+            && exists(path::resolve("_FRAMEWORK.md", d), io)
+            && (exists(path::resolve("tasks", d), io) || exists(path::resolve(".git", d), io))
+        ) {
+            let parent: String = path::dirname(d)
+            return Found{ ape_dir: try resolve(d, io), main_root: main_root_of(parent, parent, io) }
+        }
+        let a: String = path::resolve("ape", d)
+        if exists(path::resolve("_FRAMEWORK.md", a), io) {
+            return Found{ ape_dir: try resolve(a, io), main_root: main_root_of(d, d, io) }
+        }
+        let up: String = path::dirname(d).clone()
+        if up == d {
+            return Error.NotFound
+        }
+        d = own up
+    }
+}
+
+// p made absolute against the working directory.
+fn abs(p: String, io: std::Io) String!Error {
+    if path::is_absolute(p) {
+        return path::clean(p)
+    }
+    let cwd: String!std::IoError = fs::cwd(io)
+    if cwd.error != null {
+        return Error.Io{ cause: cwd.error }
+    }
+    return path::resolve(p, cwd)
+}
+
+// p with every symlink resolved, as Go's filepath.EvalSymlinks.
+fn resolve(p: String, io: std::Io) String!Error {
+    let r: ?String!std::IoError = fs::realpath(p, io)
+    if r.error != null {
+        return Error.Io{ cause: r.error }
+    }
+    if r == null {
+        return Error.Io{ cause: std::IoError.NotFound }
+    }
+    return r
+}
+
+// The main worktree of the code repo holding dir, resolved: the parent of
+// `git rev-parse --path-format=absolute --git-common-dir` when that ends in /.git. Outside a repo
+// (or with a bare or separate git dir) it's fallback, resolved.
+fn main_root_of(dir: String, fallback: String, io: std::Io) String {
+    let common: String!gitx::Error = gitx::Repo{ dir: dir.clone() }.run(
+        ["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        io,
+    )
+    var root: String = fallback.clone()
+    if common.error == null && path::basename(common) == ".git" {
+        root = path::dirname(common).clone()
+    }
+    let r: ?String!std::IoError = fs::realpath(root, io)
+    if r.error == null && r != null {
+        return r
+    }
+    return root
+}
+
+// find's ape dir.
+pub fn ape_dir(cwd: String, ape_dir_env: String, io: std::Io) String!Error {
+    let found: Found = try find(cwd, ape_dir_env, io)
+    return found.ape_dir
+}
+
+fn exists(p: String, io: std::Io) bool {
+    let st: ?fs::Stat!std::IoError = fs::stat(p, io)
+    return st.error == null && st != null
+}
+
+// <dirname(main_root)>/<basename(main_root)>-wt/<name>; without name, the -wt directory itself.
+pub fn worktree_path(main_root: String, name: String) String {
+    let dir: String = path::resolve("${path::basename(main_root)}-wt", path::dirname(main_root))
+    if name.len() == 0 {
+        return dir
+    }
+    return path::resolve(name, dir)
+}

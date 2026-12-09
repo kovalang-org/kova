@@ -1,0 +1,688 @@
+// Parses, edits and validates tasks: ape/tasks/T12-slug.md (SPEC.md "Task file").
+import std
+import std::fs
+import std::path
+import std::utf8
+
+// Known header keys, in the order ape writes them.
+pub const KEYS: [7]String = ["kind", "pri", "status", "area", "excl", "needs", "from"]
+
+pub const KINDS: [5]String = ["bug", "feat", "spike", "chore", "owner"]
+pub const STATUSES: [4]String = ["new", "triage", "ready", "blocked"]
+
+// The Title of a task whose file doesn't parse (Task.err).
+pub const UNREADABLE: String = "(unreadable)"
+
+const DELIM: String = "---"
+
+// One header line.
+pub struct Field implements std::Equality {
+    pub key: String,
+    pub value: String,
+}
+
+// A header line as written, for its key: `bytes` reuses it while its value is unchanged, so a
+// hand-formatted line ("kind:bug") survives an edit to another key.
+struct RawLine {
+    value: String,
+    line: String,
+}
+
+// One tasks/T12-slug.md file.
+pub struct Task {
+    pub num: i64,
+    pub slug: String,
+    // As given to `parse`; `load` gives the absolute path.
+    pub path: String,
+    // In file order.
+    pub header: List<Field>,
+    pub title: String,
+    // First non-empty line after "## Ask"; "" if none.
+    pub ask: String,
+    // Everything after the header's closing "---\n", byte for byte.
+    pub body: String,
+    // Why a well-named file failed to parse. Such a task has num, slug and path, title
+    // UNREADABLE, no header and no body; `bytes` returns the file as read, and `check`
+    // reports nothing (`load`'s Problem does).
+    pub err: ?String,
+    raw: Map<String, RawLine>,
+    // The delimiter lines as written ("---", or "---\r" in a CRLF file); "" means "---".
+    open: String,
+    close: String,
+    // "\r" when the opening line ends in CRLF: a header line ape adds ends the same way.
+    cr: String,
+    // The file ended at the closing "---" with no newline.
+    unterminated: bool,
+    // An unreadable task's file, for `bytes`.
+    orig: String,
+}
+
+// A validation finding, shown in the board's CHECK section.
+pub struct Problem implements std::Equality {
+    // 0 if the file name has no number.
+    pub num: i64,
+    // Base name.
+    pub file: String,
+    pub msg: String,
+}
+
+// Why a task file doesn't parse.
+pub struct ParseError implements std::Error, std::Format {
+    pub msg: String,
+}
+
+pub fn (e: ParseError).format(out: mut String) {
+    out->append(e.msg)
+}
+
+// A file system failure reading tasks: what failed, on which path, and why, as Go's
+// os.PathError prints it ("open <path>: <why>").
+pub struct LoadError implements std::Error, std::Format {
+    pub op: String,
+    pub path: String,
+    pub cause: std::IoError,
+}
+
+pub fn (e: LoadError).format(out: mut String) {
+    out->append("${e.op} ${e.path}: ${e.cause}")
+}
+
+// The tasks of a tasks/ directory and the problems found reading it.
+pub struct Loaded {
+    pub tasks: List<Task>,
+    pub problems: List<Problem>,
+}
+
+// A task with no header, for a board built by hand.
+pub fn Task.new(num: i64, slug: String, title: String) Task {
+    return Task{
+        num: num,
+        slug: slug.clone(),
+        path: "",
+        header: List<Field>.new(),
+        title: title.clone(),
+        ask: "",
+        body: "",
+        err: null,
+        raw: Map<String, RawLine>.new(),
+        open: "",
+        close: "",
+        cr: "",
+        unterminated: false,
+        orig: "",
+    }
+}
+
+// A task's ID: "T12". It names the task everywhere: prose, needs, the board, commits, its file
+// (file_name), its branch and worktree.
+pub fn id(num: i64) String {
+    return "T${num}"
+}
+
+// Parses a task ID as typed: "T12", "t12" or a bare "12" (leading zeros allowed). Null for
+// anything else, and for 0.
+pub fn parse_id(s: String) ?i64 {
+    var digits: String = s.clone()
+    if s.starts_with("T") || s.starts_with("t") {
+        digits = s[1..].clone()
+    }
+    if !all_digits(digits) {
+        return null
+    }
+    let num: ?i64 = i64.parse(digits)
+    if num == null || num <= 0 {
+        return null
+    }
+    return num
+}
+
+// "T12-slug.md".
+pub fn file_name(num: i64, slug: String) String {
+    return "${id(num)}-${slug}.md"
+}
+
+// A task file name split: its number and slug.
+pub struct Name implements std::Equality {
+    pub num: i64,
+    pub slug: String,
+}
+
+// Splits "T12-slug.md" into its number and slug; null for any other name. Only the canonical
+// spelling is accepted (parse_name(file_name(n, s)) round-trips): "T012-x.md" and "12-x.md"
+// are not tasks, so a number names one file. Number 0 is rejected (Problem.num uses 0 for "no
+// number").
+pub fn parse_name(base: String) ?Name {
+    if !base.ends_with(".md") {
+        return null
+    }
+    let stem: String = base.trim_suffix(".md")
+    let cut: ?std::Cut = stem.cut("-")
+    if cut == null || !valid_slug(cut.after) {
+        return null
+    }
+    let num: ?i64 = parse_id(cut.before)
+    if num == null || file_name(num, cut.after) != base {
+        return null
+    }
+    return Name{ num: num, slug: cut.after.clone() }
+}
+
+// Whether s is [a-z0-9]+(-[a-z0-9]+)*.
+pub fn valid_slug(s: String) bool {
+    if s.len() == 0 {
+        return false
+    }
+    for part in s.split("-") {
+        if part.len() == 0 {
+            return false
+        }
+        for b in part.bytes() {
+            if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')) {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+fn all_digits(s: String) bool {
+    for b in s.bytes() {
+        if b < '0' || b > '9' {
+            return false
+        }
+    }
+    return s.len() != 0
+}
+
+fn trim_cr(line: String) String in line {
+    return line.trim_suffix("\r")
+}
+
+// Parses a task file's contents. path gives num, slug and path. Lines may end in "\r\n": the
+// "\r" is not part of a header line's value, and `bytes` writes it back.
+pub fn parse(p: String, data: String) Task!ParseError {
+    let name: ?Name = parse_name(path::basename(p))
+    if name == null {
+        return ParseError{ msg: "bad filename" }
+    }
+    var c = Task.new(name.num, name.slug.clone(), "")
+    c.path = p.clone()
+    let first: ?std::Cut = data.cut("\n")
+    if first == null || trim_cr(first.before) != DELIM {
+        return ParseError{ msg: "no header (first line must be ---)" }
+    }
+    c.open = first.before.clone()
+    if c.open != DELIM {
+        c.cr = "\r"
+    }
+    var at: usize = first.before.len() + 1  // the start of the rest
+    var n: usize = 2
+    for {
+        if at >= data.len() {
+            return ParseError{ msg: "header not closed (no --- line)" }
+        }
+        let rest: String = data[at..]
+        let nl: ?usize = rest.index_of("\n")
+        let end: usize
+        if nl != null {
+            end = nl
+        } else {
+            end = rest.len()
+        }
+        let line: String = rest[..<end]
+        if trim_cr(line) == DELIM {
+            c.close = line.clone()
+            c.unterminated = nl == null
+            if nl != null {
+                c.body = rest[(end + 1)..].clone()
+            }
+            break
+        }
+        at += end + 1
+        let kv: ?std::Cut = trim_cr(line).cut(":")
+        if kv == null || trim_space(kv.before).len() == 0 {
+            return ParseError{ msg: "header line ${n}: want key: value" }
+        }
+        let key: String = trim_space(kv.before)
+        if c.raw.contains(key) {
+            return ParseError{ msg: "header line ${n}: duplicate key ${quote(key)}" }
+        }
+        c.raw->put(key.clone(), RawLine{ value: trim_space(kv.after).clone(), line: line.clone() })
+        c.header->push(Field{ key: key.clone(), value: trim_space(kv.after).clone() })
+        n += 1
+    }
+    let found: TitleAsk = scan_body(c.body)
+    c.title = found.title.clone()
+    c.ask = found.ask.clone()
+    return c
+}
+
+struct TitleAsk {
+    title: String,
+    ask: String,
+}
+
+// Finds the title (first "# " line) and the Ask (first non-empty line after "## Ask", unless
+// that line is another heading, which means the Ask section is empty).
+fn scan_body(body: String) TitleAsk {
+    var title = ""
+    var ask = ""
+    var in_ask = false
+    var ask_done = false
+    for raw in body.lines() {
+        let line: String = trim_right(raw, " \t\r")
+        if title.len() == 0 && line.starts_with("# ") {
+            title = trim_space(line[2..]).clone()
+        } else if ask_done {} else if line == "## Ask" {
+            in_ask = true
+        } else if in_ask && trim_space(line).len() != 0 {
+            if !line.starts_with("#") {
+                ask = trim_space(line).clone()
+            }
+            in_ask = false
+            ask_done = true
+        }
+    }
+    return TitleAsk{ title: own title, ask: own ask }
+}
+
+// s without the trailing bytes that are in cut.
+pub fn trim_right(s: String, cut: String) String in s {
+    var end: usize = s.len()
+    for end > 0 && cut.bytes().contains(s[end - 1]) {
+        end -= 1
+    }
+    return s[..<end]
+}
+
+// Parses every *.md in tasks_dir. Unparsable files and bad names become Problems, not errors;
+// an unparsable file with a task's name is also a Task, with err set. A missing tasks_dir is
+// an empty list. Tasks are sorted by number, then slug.
+pub fn load(tasks_dir: String, io: std::Io) Loaded!LoadError {
+    var loaded = Loaded{ tasks: List<Task>.new(), problems: List<Problem>.new() }
+    let entries: ?List<fs::DirEntry>!std::IoError = fs::readdir(tasks_dir, io)
+    if entries.error != null {
+        return LoadError{ op: "open", path: tasks_dir.clone(), cause: entries.error }
+    }
+    if entries == null {
+        return loaded
+    }
+    for e in entries {
+        if e.name.starts_with(".") || !e.name.ends_with(".md") || e.kind == fs::Kind.Dir {
+            continue
+        }
+        let p: String = "${tasks_dir}/${e.name}"
+        let data: String = try read_task(p, io)
+        let c: Task!ParseError = parse(p, data)
+        if c.error == null {
+            loaded.tasks->push(own c)
+            continue
+        }
+        let name: ?Name = parse_name(e.name)
+        let num: i64
+        if name != null {
+            num = name.num
+        } else {
+            num = 0
+        }
+        loaded.problems->push(Problem{ num: num, file: e.name.clone(), msg: "${c.error}" })
+        if name == null {
+            continue
+        }
+        // A well-named file is still task num: it counts, holds its number, and commands find it.
+        var u = Task.new(name.num, name.slug.clone(), UNREADABLE)
+        u.path = p.clone()
+        u.err = "${c.error}"
+        u.orig = data.clone()
+        loaded.tasks->push(own u)
+    }
+    loaded.tasks->sort_by(fn(a: Task, b: Task) bool {
+        if a.num != b.num {
+            return a.num < b.num
+        }
+        return a.slug < b.slug
+    })
+    return loaded
+}
+
+// The file at p, with its error as Go's os.ReadFile gives it.
+fn read_task(p: String, io: std::Io) String!LoadError {
+    var file: fs::FileReader!std::IoError = fs::FileReader.open(p, io)
+    if file.error != null {
+        return LoadError{ op: "open", path: p.clone(), cause: file.error }
+    }
+    let data: String!std::IoError = file->read_all(usize.MAX, io)
+    if data.error != null {
+        return LoadError{ op: "read", path: p.clone(), cause: data.error }
+    }
+    return data
+}
+
+// A header value, "" if absent.
+pub fn (c: Task).get(key: String) String in c {
+    for f in c.header {
+        if f.key == key {
+            return f.value
+        }
+    }
+    return ""
+}
+
+// Sets a header value in place; a new known key goes at its position in KEYS order, an unknown
+// one last; value "" deletes the key.
+//
+// Whitespace in value is collapsed to single spaces (a header value is one trimmed line). A new
+// known key goes after the last known key that precedes it in KEYS, or first if there is none.
+pub fn (c: mut Task)->set(key: String, value: String) {
+    let v: String = one_line(value)
+    let i: ?usize = c.header.index_where(fn(f: Field) bool {
+        return f.key == key
+    })
+    if v.len() == 0 {
+        c.header->keep_where(fn(f: Field) bool {
+            return f.key != key
+        })
+    } else if i != null {
+        c.header[i].value = own v
+    } else {
+        let at: usize = c.insert_at(key)
+        c.header->insert_at(at, Field{ key: key.clone(), value: own v })
+    }
+}
+
+fn (c: Task).insert_at(key: String) usize {
+    let rank: ?usize = KEYS.index_of(key)
+    if rank == null {
+        return c.header.len()
+    }
+    var at: usize = 0
+    for i, f in c.header {
+        let r: ?usize = KEYS.index_of(f.key)
+        if r != null && r < rank {
+            at = i + 1
+        }
+    }
+    return at
+}
+
+// Whitespace (newlines included) collapsed to single spaces, as a header value or commit
+// subject needs.
+pub fn one_line(s: String) String {
+    var out = ""
+    for w in fields(s) {
+        if out.len() > 0 {
+            out->append(" ")
+        }
+        out->append(w)
+    }
+    return out
+}
+
+// The task rendered: header then body unchanged. An unreadable task (err) renders as its file
+// was read.
+pub fn (c: Task).bytes() String {
+    if c.err != null {
+        return c.orig.clone()
+    }
+    var b = ""
+    if c.open.len() == 0 {
+        b->append("${DELIM}\n")
+    } else {
+        b->append("${c.open}\n")
+    }
+    for f in c.header {
+        let r: ?RawLine = c.raw.get(f.key)
+        if r != null && r.value == f.value {
+            b->append(r.line)
+        } else {
+            b->append("${f.key}: ${f.value}${c.cr}")
+        }
+        b->append("\n")
+    }
+    if c.close.len() == 0 {
+        b->append(DELIM)
+    } else {
+        b->append(c.close)
+    }
+    if !c.unterminated || c.body.len() > 0 {
+        b->append("\n")
+    }
+    b->append(c.body)
+    return b
+}
+
+// The task's own problems (values, required keys, unknown keys, title). See SPEC.md.
+pub fn (c: Task).check() List<String> {
+    var ps = List<String>.new()
+    if c.err != null {
+        return ps
+    }
+    let kind: String = c.get("kind")
+    let pri: String = c.get("pri")
+    let status: String = c.get("status")
+    let area: String = c.get("area")
+    let needs: String = c.get("needs")
+
+    if kind.len() == 0 && (status == "ready" || status == "blocked") {  // triage sets it
+        ps->push("missing kind")
+    } else if kind.len() != 0 && !KINDS.contains(kind) {
+        ps->push("bad kind ${quote(kind)}")
+    }
+    if pri.len() != 0 && pri != "1" && pri != "2" && pri != "3" {
+        ps->push("bad pri ${quote(pri)}")
+    }
+    let excl: String = c.get("excl")
+    if excl.len() != 0 && excl != "yes" {
+        ps->push("bad excl ${quote(excl)}")
+    }
+    if status.len() == 0 {
+        ps->push("missing status")
+    } else if !STATUSES.contains(status) {
+        ps->push("bad status ${quote(status)}")
+    } else if status == "ready" || (status == "blocked" && needs.len() != 0 && needs != "owner") {
+        // Ranked work needs pri and area; a task blocked on the owner may still be in triage,
+        // and an owner task touches no code.
+        if pri.len() == 0 {
+            ps->push("${status} without pri")
+        }
+        if area.len() == 0 && kind != "owner" {
+            ps->push("${status} without area")
+        }
+    }
+    if status == "blocked" && needs.len() == 0 {
+        ps->push("blocked without needs")
+    } else if needs.len() == 0 {} else if status != "blocked" {
+        ps->push("needs on a task that isn't blocked")
+    } else if needs != "owner" {
+        let nums: ?List<i64> = needs_nums(needs)
+        if nums == null {
+            ps->push("bad needs ${quote(needs)}")
+        } else if nums.contains(c.num) {
+            ps->push("needs itself")
+        }
+    }
+    for f in c.header {
+        if !KEYS.contains(f.key) {
+            ps->push("unknown key ${quote(f.key)}")
+        }
+    }
+    if c.title.len() == 0 {
+        ps->push("no title")
+    }
+    return ps
+}
+
+// Parses a needs value naming tasks: IDs separated by spaces, as parse_id reads them ("T3 t05 7"
+// → 3 5 7). Null for anything else: "", "owner", a token that isn't an ID.
+pub fn needs_nums(v: String) ?List<i64> {
+    var nums = List<i64>.new()
+    for tok in fields(v) {
+        let n: ?i64 = parse_id(tok)
+        if n == null {
+            return null
+        }
+        nums->push(n)
+    }
+    if nums.len() == 0 {
+        return null
+    }
+    return nums
+}
+
+// nums as space-separated IDs: "T3 T5".
+pub fn join_ids(nums: []i64) String {
+    var out = ""
+    for i, n in nums {
+        if i > 0 {
+            out->append(" ")
+        }
+        out->append(id(n))
+    }
+    return out
+}
+
+// Every task's problems plus duplicate numbers.
+pub fn validate(tasks: []Task) List<Problem> {
+    var count = Map<i64, u32>.new()
+    for c in tasks {
+        let n: ?mut u32 = mut count->get(c.num)
+        if n == null {
+            count->put(c.num, 1)
+        } else {
+            n.* += 1
+        }
+    }
+    var ps = List<Problem>.new()
+    for c in tasks {
+        let file: String = path::basename(c.path)
+        for msg in c.check() {
+            ps->push(Problem{ num: c.num, file: file.clone(), msg: msg.clone() })
+        }
+        if count.at(c.num) > 1 {
+            ps->push(Problem{ num: c.num, file: file.clone(), msg: "duplicate number" })
+        }
+    }
+    return ps
+}
+
+// s as Go's %q writes it: double-quoted, with `"`, `\`, ASCII control bytes and each byte of
+// invalid UTF-8 escaped. Other characters are written as they are, where Go also escapes those
+// Unicode doesn't class as printable.
+pub fn quote(s: String) String {
+    var out = "\""
+    var at: usize = 0
+    for at < s.len() {
+        let b: u8 = s[at]
+        let n: usize = valid_len(s, at)
+        match b {
+            '"' => out->append("\\\"")
+            '\\' => out->append("\\\\")
+            '\n' => out->append("\\n")
+            '\r' => out->append("\\r")
+            '\t' => out->append("\\t")
+            0x07 => out->append("\\a")
+            0x08 => out->append("\\b")
+            0x0c => out->append("\\f")
+            0x0b => out->append("\\v")
+            0..=6, 14..=31, 0x7f => out->append("\\x${b:02x}")
+            _ => {
+                if n == 0 {
+                    out->append("\\x${b:02x}")
+                } else {
+                    out->append(s[at..<(at + n)])
+                }
+            }
+        }
+        if n == 0 {
+            at += 1
+        } else {
+            at += n
+        }
+    }
+    out->append("\"")
+    return out
+}
+
+// The length of the valid UTF-8 sequence starting at s[at]; 0 where none does. Go reads each
+// byte that doesn't start one as a character of its own, U+FFFD.
+pub fn valid_len(s: String, at: usize) usize {
+    let d: ?utf8::Decoded = utf8::get(s, at)
+    if d == null {
+        return 0
+    }
+    if d.code_point == utf8::REPLACEMENT_CHARACTER && !s[at..].starts_with("\u{fffd}") {
+        return 0  // a broken sequence, which std decodes as one replacement
+    }
+    return d.encoded_length
+}
+
+// Whether c is white space as Go's unicode.IsSpace reads it: Unicode's White_Space, which
+// `String.trim` and `words` (ASCII only) leave alone past ASCII, the no-break space among them.
+fn is_space(c: u32) bool {
+    match c {
+        0x09..=0x0d,
+        0x20,
+        0x85,
+        0xa0,
+        0x1680,
+        0x2000..=0x200a,
+        0x2028,
+        0x2029,
+        0x202f,
+        0x205f,
+        0x3000 => return true
+        _ => return false
+    }
+}
+
+// The length of the white space character starting at s[at]; 0 if none does.
+fn space_len(s: String, at: usize) usize {
+    let d: ?utf8::Decoded = utf8::get(s, at)
+    if d == null || valid_len(s, at) == 0 || !is_space(d.code_point) {
+        return 0
+    }
+    return d.encoded_length
+}
+
+// s without the white space at either end, as Go's strings.TrimSpace.
+pub fn trim_space(s: String) String in s {
+    var at: usize = 0
+    for at < s.len() && space_len(s, at) > 0 {
+        at += space_len(s, at)
+    }
+    var end: usize = s.len()
+    for end > at {
+        let d: ?utf8::Decoded = utf8::get_before(s, end)
+        if d == null || space_len(s, end - d.encoded_length) != d.encoded_length {
+            break
+        }
+        end -= d.encoded_length
+    }
+    return s[at..<end]
+}
+
+// The words of s, split at runs of white space, as Go's strings.Fields.
+pub fn fields(s: String) List<String> {
+    var out = List<String>.new()
+    var start: ?usize = null
+    var at: usize = 0
+    for at < s.len() {
+        let n: usize = space_len(s, at)
+        if n > 0 {
+            if start != null {
+                out->push(s[start..<at].clone())
+                start = null
+            }
+            at += n
+            continue
+        }
+        if start == null {
+            start = at
+        }
+        at += 1
+    }
+    if start != null {
+        out->push(s[start..].clone())
+    }
+    return out
+}

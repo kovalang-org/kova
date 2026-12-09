@@ -1,0 +1,166 @@
+// The lock's other process is flock(1), from util-linux, which takes the same flock(2) lock the
+// original's helper process (its own test binary) takes.
+import std
+import std::fs
+import std::process
+import std::testing
+import std::time
+
+fn ape_dir(io: std::Io) String!std::IoError {
+    let dir: String = try fs::mkdtemp(io)
+    try fs::mkdir("${dir}/.git", io)
+    return dir
+}
+
+fn lock_path(dir: String) String {
+    return "${dir}/.git/ape.lock"
+}
+
+// Tries the lock from another process for `wait` seconds ("0.1"): exit 0 (got it) or 2 (timed out).
+fn try_other(dir: String, wait: String, io: std::Io) u32!std::IoError {
+    let cmd = process::Command.new("flock", ["-E", "2", "-w", wait, lock_path(dir), "true"])
+    let out: process::Output = try cmd.run(process::Stdin.Empty, io)
+    match out.exit {
+        process::Exit.Exited => return out.exit.code
+        process::Exit.Killed => panic("flock killed")
+    }
+}
+
+test "TestAcquire" (io: std::Io) {
+    let dir: String = try ape_dir(io)
+    hold try acquire(dir, 1s, io) {
+        let st: ?fs::Stat = try fs::stat(lock_path(dir), io)
+        if st == null {
+            panic("no lock file")
+        }
+        // 0o644 less the umask: the original sets the umask to 022 and wants 0o644; a test
+        // can't set its umask, so it reads it off a new file's mode, 0o666 less it.
+        testing::expect_eq(st.mode, (try new_file_mode(dir, io)) & 0o644)
+        // A second taker while it is held times out, after its timeout and not before. It is
+        // another task: a task that holds the lock can't wait for it.
+        for timeout in [0s, 30ms, 150ms] {
+            let start: std::Instant = time::monotonic(io)
+            taskgroup (io) {
+                try spawn expect_timeout(dir, timeout, io)
+            }
+            testing::expect(time::monotonic(io) - start >= timeout)
+        }
+    }
+    try take(dir, 0s, io)
+    try fs::remove_tree(dir, io)
+}
+
+// The permissions a new file in dir gets.
+fn new_file_mode(dir: String, io: std::Io) u32!std::IoError {
+    let p: String = "${dir}/probe"
+    let f = try fs::FileWriter.open(p, fs::IfExists.Fail, io)
+    let st: fs::Stat = try f.stat(io)
+    try fs::remove(p, io)
+    return st.mode
+}
+
+fn expect_timeout(dir: String, timeout: std::Duration, io: std::Io) !std::IoError {
+    testing::expect_err(acquire(dir, timeout, io), std::IoError.TimedOut)
+}
+
+// Takes the lock within timeout, and while it holds it another task can't.
+fn take(dir: String, timeout: std::Duration, io: std::Io) !std::IoError {
+    hold try acquire(dir, timeout, io) {
+        taskgroup (io) {
+            try spawn expect_timeout(dir, 0s, io)
+        }
+    }
+}
+
+fn hold_briefly(dir: String, io: std::Io) !std::IoError {
+    hold try acquire(dir, 0s, io) {
+        try time::sleep(100ms, io)
+    }
+}
+
+fn wait_for(dir: String, io: std::Io) std::Duration!std::IoError {
+    try time::sleep(20ms, io)  // the holder first
+    let start: std::Instant = time::monotonic(io)
+    try take(dir, 10s, io)
+    return time::monotonic(io) - start
+}
+
+// A waiter gets the lock once the holder releases it within the timeout.
+test "TestAcquireWaits" (io: std::Io) {
+    let dir: String = try ape_dir(io)
+    let waited: std::Duration
+    taskgroup (io) {
+        try spawn hold_briefly(dir, io)
+        waited = try spawn wait_for(dir, io)
+    }
+    testing::expect(waited >= 60ms)
+    try fs::remove_tree(dir, io)
+}
+
+test "TestAcquireNoGitDir" (io: std::Io) {
+    let dir: String = try fs::mkdtemp(io)
+    let got: fs::Lock!std::IoError = acquire(dir, 1s, io)
+    if got.error != null {
+        testing::expect(got.error != std::IoError.TimedOut)
+        try fs::remove_tree(dir, io)
+        return
+    }
+    hold own got {
+        panic("no error")
+    }
+}
+
+// A holder in another process: flock holding the lock while `sh` prints "locked" and reads its
+// standard input to the end.
+struct Holder {
+    child: process::Child,
+    stdin: ?fs::FileWriter,
+}
+
+fn start_holder(dir: String, io: std::Io) Holder!std::IoError {
+    let input = try process::Pipe.open(io)
+    let output = try process::Pipe.open(io)
+    let cmd = process::Command.new(
+        "flock",
+        ["-o", lock_path(dir), "sh", "-c", "echo locked; cat >/dev/null"],
+    )
+    let child = try process::Child.open(
+        cmd,
+        process::Stdin.File{ file: own input.reader },
+        process::Stdout.File{ file: own output.writer },
+        process::Stderr.Discard,
+        io,
+    )
+    var from: fs::FileReader = own output.reader
+    var buf = [16]u8.filled(0)
+    let said: ?[]u8 = try from->read(mut buf, io)
+    if said == null || String.over(said) != "locked\n" {
+        panic("holder said ${said:?}")
+    }
+    return Holder{ child: own child, stdin: own input.writer }
+}
+
+test "TestCrossProcess" (io: std::Io) {
+    let dir: String = try ape_dir(io)
+
+    // child holds, parent waits
+    var holder: Holder = try start_holder(dir, io)
+    testing::expect_err(acquire(dir, 100ms, io), std::IoError.TimedOut)
+    testing::expect_eq(try try_other(dir, "0.1", io), 2)
+    holder.stdin = null  // the holder releases and exits
+    try take(dir, 5s, io)
+    testing::expect_eq(try holder.child->wait(io), process::Exit.Exited{ code: 0 })
+
+    // parent holds, child waits
+    hold try acquire(dir, 0s, io) {
+        testing::expect_eq(try try_other(dir, "0.1", io), 2)
+    }
+    testing::expect_eq(try try_other(dir, "0.1", io), 0)
+
+    // lock dies with its holder: its standard input stays open, so it never releases on its own
+    var killed: Holder = try start_holder(dir, io)
+    try killed.child.signal(std::Signal.Kill, io)
+    testing::expect_eq(try killed.child->wait(io), process::Exit.Killed{ signal: std::Signal.Kill })
+    try take(dir, 5s, io)
+    try fs::remove_tree(dir, io)
+}

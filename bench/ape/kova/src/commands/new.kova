@@ -1,0 +1,190 @@
+import std
+import std::fs
+import std::path
+import ape::fsx
+import ape::gitx
+import ape::task
+
+const NEW_USAGE: String = "ape new <slug> [--title \"…\"] [k=v…] (keys as ape set; body on stdin)"
+
+// Runs `ape new` with its arguments (after the subcommand name). See SPEC.md.
+pub fn (env: mut Env)->new(args: []String, io: std::Io) !Error {
+    var fset = FlagSet.new()
+    fset->string("kind")  // = kind=…, from=…: the forms before labels
+    fset->string("from")
+    fset->string("title")
+    let pos: List<String> = try fset->parse_args(args, NEW_USAGE)
+    var slugs = List<String>.new()
+    var kvs = List<String>.new()
+    for a in pos {
+        if a.contains("=") {
+            kvs->push(a.clone())
+        } else {
+            slugs->push(a.clone())
+        }
+    }
+    if slugs.len() != 1 {
+        return usage_err(NEW_USAGE, "want one slug, got ${slugs.len()} arguments")
+    }
+    let slug: String = slugs[0]
+    if !task::valid_slug(slug) {
+        return fail(
+            EXIT_USAGE,
+            "bad slug ${task::quote(slug)}; use lowercase letters and digits, words joined by single dashes",
+        )
+    }
+    var labels = List<task::Field>.new()
+    if fset.get("kind").len() != 0 {
+        labels->push(task::Field{ key: "kind", value: fset.get("kind") })
+    }
+    if fset.get("from").len() != 0 {
+        labels->push(task::Field{ key: "from", value: fset.get("from") })
+    }
+    labels->append(try parse_labels(kvs, NEW_USAGE))
+    var t: String = one_line(fset.get("title"))
+    if t.len() == 0 {
+        t = slug.replace_all("-", " ")
+    }
+    var text = "---\nstatus: new\n---\n# ${t}\n\n"
+    // Read before the lock: a slow writer mustn't hold up other ape commands.
+    let body: String = try env.read_input(io)
+    let b: String = trim_left_newlines(body)
+    if task::trim_space(b).len() != 0 {
+        text->append("${trim_right_newlines(b)}\n")
+    }
+
+    hold try env.lock_ape(io) {
+        let n: i64 = try env.next_number(io)
+        let p: String = "${env.tasks_dir()}/${task::file_name(n, slug)}"
+        let parsed: task::Task!task::ParseError = task::parse(p, text)
+        if parsed.error != null {
+            return unforeseen("${parsed.error}")
+        }
+        var c: task::Task = own parsed
+        try env.apply_labels(mut c, labels, io)
+        // Unlike set, which builds a task up one label at a time, new files it whole: no CHECK
+        // problem.
+        let ps: List<String> = c.check()
+        if ps.len() > 0 {
+            return fail(
+                EXIT_USAGE,
+                "${ps.join(", ")}; give the labels it lacks, or file it as status new",
+            )
+        }
+        try mkdir_all(env.tasks_dir(), io)
+        let written: !std::IoError = write_exclusive(p, c.bytes(), io)
+        if written.error != null {
+            return fs_error("open", p, written.error)
+        }
+        let next: !std::IoError = fsx::write_atomic(env.next_path(), "${plus_one(n)}\n", 0o644, io)
+        if next.error != null {
+            return fs_error("write", env.next_path(), next.error)
+        }
+        try commit_in(env.ape_repo(), subject("new", n, t), [env.rel_path(p), ".next"], io)
+        env.out->append("${p}\n")
+    }
+}
+
+// The task body new reads, "" if none: standard input when it's a pipe or a file.
+fn (env: Env).read_input(io: std::Io) String!Error {
+    match env.input {
+        Input.None => return ""
+        Input.Text => return env.input.text.clone()
+        Input.Stdin => {
+            var stdin = fs::FileReader.stdin(io)
+            let data: String!std::IoError = stdin->read_all(usize.MAX, io)
+            if data.error != null {
+                return fs_error("read", "/dev/stdin", data.error)
+            }
+            return data
+        }
+    }
+}
+
+// Writes data to p, which must not exist yet; it gets 0o644 less the umask.
+fn write_exclusive(p: String, data: String, io: std::Io) !std::IoError {
+    var f = try fs::FileWriter.open(p, fs::IfExists.Fail, io)
+    try f->write(data, io)
+    try narrow(p, 0o644, io)
+}
+
+fn trim_left_newlines(s: String) String in s {
+    var at: usize = 0
+    for at < s.len() && (s[at] == '\r' || s[at] == '\n') {
+        at += 1
+    }
+    return s[at..]
+}
+
+fn trim_right_newlines(s: String) String in s {
+    return task::trim_right(s, "\r\n")
+}
+
+fn (env: Env).next_path() String {
+    return "${env.ape_dir}/.next"
+}
+
+// The number for a new task: .next, or without it 1 + the highest number in tasks/ or ever in
+// the ape repo's history. Never below 1 + the highest in tasks/, so a stale .next can't make a
+// duplicate.
+fn (env: Env).next_number(io: std::Io) i64!Error {
+    let entries: ?List<fs::DirEntry>!std::IoError = fs::readdir(env.tasks_dir(), io)
+    if entries.error != null {
+        return fs_error("open", env.tasks_dir(), entries.error)
+    }
+    var top: i64 = 0
+    if entries != null {
+        for e in entries {
+            let n: i64 = leading_num(e.name)
+            if n > top {
+                top = n
+            }
+        }
+    }
+    let data: ?String = try read_if_exists(env.next_path(), io)
+    if data != null {
+        let v: ?i64 = i64.parse(task::trim_space(data))
+        if v == null || v < 1 {
+            return fail(
+                EXIT_USAGE,
+                "${env.next_path()} holds ${task::quote(task::trim_space(data))}, not a number; delete it and ape recomputes it",
+            )
+        }
+        if v > plus_one(top) {
+            return v
+        }
+        return plus_one(top)
+    }
+    let touched: List<String> = try env.git_paths_ever_touched(io)
+    for p in touched {
+        let n: i64 = leading_num(path::basename(p))
+        if n > top {
+            top = n
+        }
+    }
+    return plus_one(top)
+}
+
+// n + 1 as the original's int gives it: past the largest number, 2^63 - 1, it wraps to the
+// smallest. n is never negative here.
+fn plus_one(n: i64) i64 {
+    return i64.wrap(u64(n) + 1)
+}
+
+fn (env: Env).git_paths_ever_touched(io: std::Io) List<String>!Error {
+    let ps: List<String>!gitx::Error = env.ape_repo().paths_ever_touched("tasks", io)
+    if ps.error != null {
+        return git_error(ps.error)
+    }
+    return ps
+}
+
+// The number a file name starts with ("T12-x.md" → 12), 0 if none. Lenient on purpose, as
+// task::parse_id: a misnamed task ("12-x.md", "t012-x.md") still holds its number.
+fn leading_num(name: String) i64 {
+    let cut: ?std::Cut = name.cut("-")
+    if cut == null {
+        return task::parse_id(name) ?? 0
+    }
+    return task::parse_id(cut.before) ?? 0
+}

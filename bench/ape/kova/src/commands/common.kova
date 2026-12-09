@@ -1,0 +1,240 @@
+import std
+import std::fs
+import std::path
+import ape::board
+import ape::fsx
+import ape::gitx
+import ape::lockfile
+import ape::task
+
+// How long a write command waits for another ape process (SPEC.md "Writes").
+const LOCK_TIMEOUT: std::Duration = 30s
+
+// The ape lock, held by the caller for the rest of its run:
+// `hold try lock_ape(env, io) { … }`.
+fn (env: Env).lock_ape(io: std::Io) fs::Lock!Error {
+    let held: fs::Lock!std::IoError = lockfile::acquire(env.ape_dir, LOCK_TIMEOUT, io)
+    if held.error == std::IoError.TimedOut {
+        return fail(
+            EXIT_CONFLICT,
+            "lock held >${LOCK_TIMEOUT}: ${env.ape_dir}/.git/ape.lock; another ape is stuck or slow",
+        )
+    }
+    if held.error != null {
+        return fs_error("open", "${env.ape_dir}/.git/ape.lock", held.error)
+    }
+    return held
+}
+
+// The ape dir's own git repo.
+fn (env: Env).ape_repo() gitx::Repo {
+    return gitx::Repo{ dir: env.ape_dir.clone() }
+}
+
+// The code repo's main worktree.
+fn (env: Env).code_repo() gitx::Repo {
+    return gitx::Repo{ dir: env.main_root.clone() }
+}
+
+// <ape>/tasks.
+fn (env: Env).tasks_dir() String {
+    return "${env.ape_dir}/tasks"
+}
+
+// A gitx error as ape reports it: its own text, exit 1.
+fn git_error(e: gitx::Error) Error {
+    return unforeseen("${e}")
+}
+
+// A file system error on p as ape reports it: "<op> <p>: <what>", exit 1.
+fn fs_error(op: String, p: String, e: std::IoError) Error {
+    return unforeseen("${op} ${p}: ${e}")
+}
+
+// Runs git in r's dir (gitx::Repo.run) with its error as ape's.
+fn git(r: gitx::Repo, args: []String, io: std::Io) String!Error {
+    let out: String!gitx::Error = r.run(args, io)
+    if out.error != null {
+        return git_error(out.error)
+    }
+    return out
+}
+
+// Commits exactly paths in r (gitx::Repo.commit) with its error as ape's.
+fn commit_in(r: gitx::Repo, msg: String, paths: []String, io: std::Io) !Error {
+    let done: !gitx::Error = r.commit(msg, paths, io)
+    if done.error != null {
+        return git_error(done.error)
+    }
+}
+
+// Parses a task ID argument: "T12", "t12" or "12".
+fn parse_num(s: String) i64!Error {
+    let n: ?i64 = task::parse_id(s)
+    if n == null {
+        return fail(EXIT_USAGE, "${task::quote(s)} isn't a task ID; IDs look like T12")
+    }
+    return n
+}
+
+// The tasks in tasks/, with their errors as ape's.
+fn (env: Env).load_tasks(io: std::Io) List<task::Task>!Error {
+    let loaded: task::Loaded!task::LoadError = task::load(env.tasks_dir(), io)
+    if loaded.error != null {
+        return unforeseen("${loaded.error}")
+    }
+    return loaded.tasks
+}
+
+// Loads task n, or fails with EXIT_NOT_FOUND.
+fn (env: Env).find_task(n: i64, io: std::Io) task::Task!Error {
+    var tasks: List<task::Task> = try env.load_tasks(io)
+    for i in 0..<tasks.len() {
+        if tasks[i].num == n {
+            return tasks->remove_at(i)
+        }
+    }
+    return fail(EXIT_NOT_FOUND, "no ${task::id(n)} in ${env.tasks_dir()}")
+}
+
+// The task's branch, ape/T12-slug.
+fn branch_name(c: task::Task) String {
+    return "${board::BRANCH_PREFIX}${task::file_name(c.num, c.slug).trim_suffix(".md")}"
+}
+
+// p relative to the ape dir, for commits.
+fn (env: Env).rel_path(p: String) String {
+    return path::relative(p, env.ape_dir) ?? p.clone()
+}
+
+// An ape commit's message: "<verb>(T12): <text>", Conventional Commits with the task's ID as
+// scope.
+fn subject(verb: String, n: i64, text: String) String {
+    return "${verb}(${task::id(n)}): ${text}"
+}
+
+// Commits task c's own pending hand edits (tracked or not; that file only) on their own, as
+// "edit(T12): hand edits", so that a command that then rewrites or deletes it neither folds them
+// into its commit nor loses them. Nothing pending: no commit.
+fn (env: Env).commit_edits(c: task::Task, io: std::Io) !Error {
+    try commit_in(env.ape_repo(), subject("edit", c.num, "hand edits"), [env.rel_path(c.path)], io)
+}
+
+// Writes c to its path.
+fn write_task(c: task::Task, io: std::Io) !Error {
+    let done: !std::IoError = fsx::write_atomic(c.path, c.bytes(), 0o644, io)
+    if done.error != null {
+        return fs_error("write", c.path, done.error)
+    }
+}
+
+// The file at p.
+fn read_file(p: String, io: std::Io) String!Error {
+    let data: ?String = try read_if_exists(p, io)
+    if data == null {
+        return fs_error("open", p, std::IoError.NotFound)
+    }
+    return data
+}
+
+// The file at p; null for a missing file, "" for an empty one.
+fn read_if_exists(p: String, io: std::Io) ?String!Error {
+    var f: fs::FileReader!std::IoError = fs::FileReader.open(p, io)
+    if f.error == std::IoError.NotFound {
+        return null
+    }
+    if f.error != null {
+        return fs_error("open", p, f.error)
+    }
+    let data: String!std::IoError = f->read_all(usize.MAX, io)
+    if data.error != null {
+        return fs_error("read", p, data.error)
+    }
+    return data
+}
+
+// Writes data to p, creating it or emptying it first, as Go's os.WriteFile(p, data, 0o644): a
+// file it creates gets 0o644 less the umask, one already there keeps its mode.
+fn write_file(p: String, data: String, io: std::Io) !Error {
+    let done: !std::IoError = write_new(p, data, !exists(p, io), io)
+    if done.error != null {
+        return fs_error("write", p, done.error)
+    }
+}
+
+fn write_new(p: String, data: String, create: bool, io: std::Io) !std::IoError {
+    var f = try fs::FileWriter.open(p, fs::IfExists.Truncate, io)
+    try f->write(data, io)
+    if create {
+        try narrow(p, 0o644, io)
+    }
+}
+
+// Narrows what was just made at p from the permissions std gives (0o666 for a file, 0o777 for a
+// directory, less the umask) to perm less the umask, as Go's os.OpenFile and os.Mkdir make it.
+fn narrow(p: String, perm: u32, io: std::Io) !std::IoError {
+    let st: ?fs::Stat = try fs::stat(p, io)
+    if st != null {
+        try fs::chmod(p, st.mode & perm, io)
+    }
+}
+
+// Makes directory p and its missing parents, each with 0o755 less the umask, as Go's
+// os.MkdirAll(p, 0o755).
+fn mkdir_all(p: String, io: std::Io) !Error {
+    var missing = List<String>.new()
+    var d: String = p.clone()
+    for !exists(d, io) {
+        missing->push(d.clone())
+        let up: String = path::dirname(d).clone()
+        if up == d {
+            break
+        }
+        d = own up
+    }
+    let done: !std::IoError = fs::mkdir(p, io)
+    if done.error != null {
+        return fs_error("mkdir", p, done.error)
+    }
+    for m in missing {
+        let narrowed: !std::IoError = narrow(m, 0o755, io)
+        if narrowed.error != null {
+            return fs_error("chmod", m, narrowed.error)
+        }
+    }
+}
+
+// Whether something is at p, through links (Go's os.Stat).
+fn exists(p: String, io: std::Io) bool {
+    let st: ?fs::Stat!std::IoError = fs::stat(p, io)
+    return st.error == null && st != null
+}
+
+// Whether a name is at p, link or not, without following a link (Go's os.Lstat).
+fn lexists(p: String, io: std::Io) bool {
+    let link: ?String!std::IoError = fs::readlink(p, io)
+    if link.error == null && link != null {
+        return true
+    }
+    let st: ?fs::Stat!std::IoError = fs::stat(p, io)
+    return st.error == null && st != null
+}
+
+// Whether p is a directory, not a link to one (Go's os.Lstat(p).IsDir()).
+fn is_real_dir(p: String, io: std::Io) bool {
+    let link: ?String!std::IoError = fs::readlink(p, io)
+    if link.error != null || link != null {
+        return false
+    }
+    let st: ?fs::Stat!std::IoError = fs::stat(p, io)
+    return st.error == null && st != null && st.kind == fs::Kind.Dir
+}
+
+// p with every symlink resolved, or null if it can't be (Go's filepath.EvalSymlinks).
+fn eval_symlinks(p: String, io: std::Io) ?String {
+    let r: ?String!std::IoError = fs::realpath(p, io)
+    if r.error != null {
+        return null
+    }
+    return r
+}

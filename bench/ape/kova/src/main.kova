@@ -1,0 +1,152 @@
+// ape: the CLI of APE, Agentic Plaintext Engineering, a task board + project memory for AI
+// agents, in ape/ (markdown + git). A port of github.com/AaronCQL/ape; see the README.
+import std
+import std::env
+import std::fs
+import std::stderr
+import std::stdout
+import ape::commands
+import ape::framework
+import ape::locate
+import ape::task
+
+const USAGE: String = """
+    ape: a task board + project memory for AI agents, in ape/ (markdown + git).
+    https://github.com/AaronCQL/ape
+    usage:
+      ape                          board
+      ape new <slug> [--title "…"] [k=v...]   body on stdin
+      ape set <id> k=v...
+      ape start <id>
+      ape pause <id>
+      ape done <id> "<summary>" [--code <sha>]
+      ape drop <id> "<reason>" [--force]
+      ape commit -m "<msg>" <paths…>
+      ape init
+      ape version
+    details: ape/_FRAMEWORK.md (ape init writes it)
+    """
+
+fn main(args: []String, io: std::Io) u8 {
+    return run(args[1..], io)
+}
+
+fn run(args: []String, io: std::Io) u8 {
+    let sub: String
+    let skip: usize
+    if args.len() > 0 {
+        sub = args[0].clone()
+        skip = 1
+    } else {
+        sub = ""
+        skip = 0
+    }
+    let rest: []String = args[skip..]
+    match sub {
+        "-h", "--help", "help" => {
+            print("${USAGE}\n", io)
+            return 0
+        }
+        "version", "--version" => {
+            print("ape ${framework::VERSION}\n", io)
+            return 0
+        }
+        "", "new", "set", "start", "pause", "done", "drop", "init", "commit" => {}
+        _ => return fail(unknown(sub), io)
+    }
+    let cwd: String!std::IoError = getwd(io)
+    if cwd.error != null {
+        return fail(commands::Error{ code: 1, msg: "getwd: ${cwd.error}", unforeseen: true }, io)
+    }
+    var e = commands::Env.at(cwd)
+    // Not a terminal: a heredoc, a pipe, a file (or /dev/null, which reads as empty).
+    if !fs::FileReader.stdin(io).is_tty(io) {
+        e.input = commands::Input.Stdin
+    }
+    if sub != "init" {
+        let found: locate::Found!locate::Error = locate::find(
+            cwd,
+            env::get("APE_DIR", io) ?? "",
+            io,
+        )
+        if found.error != null {
+            return fail(
+                commands::Error{
+                    code: commands::EXIT_NOT_FOUND,
+                    msg: "no ape/ found here or above; run 'ape init' in the repo root",
+                    ..
+                },
+                io,
+            )
+        }
+        e.ape_dir = found.ape_dir.clone()
+        e.main_root = found.main_root.clone()
+    }
+    let done: !commands::Error = dispatch(sub, mut e, rest, io)
+    let printed: !std::IoError = stdout::print(e.out, io)
+    if done.error != null {
+        return fail(done.error, io)
+    }
+    // The board is its output, so failing to write it fails the board; the other commands report
+    // what they did after it is committed, and a failed report changes nothing.
+    if sub.len() == 0 && printed.error != null {
+        return fail(
+            commands::Error{
+                code: 1,
+                msg: "write /dev/stdout: ${printed.error}",
+                unforeseen: true,
+            },
+            io,
+        )
+    }
+    return 0
+}
+
+fn unknown(sub: String) commands::Error {
+    return commands::Error{
+        code: 1,
+        msg: "unknown command ${task::quote(sub)}; run 'ape help'",
+        ..
+    }
+}
+
+fn dispatch(sub: String, e: mut commands::Env, args: []String, io: std::Io) !commands::Error {
+    match sub {
+        "" => try e->board(args, io)
+        "new" => try e->new(args, io)
+        "set" => try e->set(args, io)
+        "start" => try e->start(args, io)
+        "pause" => try e->pause(args, io)
+        "done" => try e->done(args, io)
+        "drop" => try e->drop(args, io)
+        "init" => try e->init(args, io)
+        "commit" => try e->commit(args, io)
+        _ => return unknown(sub)
+    }
+}
+
+// The working directory as Go's os.Getwd gives it: $PWD when it is absolute and names the same
+// directory, so a path through a symlink (a worktree's ape link) keeps its name.
+fn getwd(io: std::Io) String!std::IoError {
+    let cwd: String = try fs::cwd(io)
+    let pwd: ?String = env::get("PWD", io)
+    if pwd != null && pwd.starts_with("/") {
+        let same: bool!std::IoError = fs::same_file(pwd, cwd, io)
+        if same.error == null && same {
+            return pwd.clone()
+        }
+    }
+    return cwd
+}
+
+// Prints text on standard output; a closed one ends ape quietly.
+fn print(text: String, io: std::Io) {
+    if stdout::print(text, io).error != null {}
+}
+
+// Prints e as one line on stderr and gives its exit code (commands::Error.report).
+fn fail(e: commands::Error, io: std::Io) u8 {
+    let r: commands::Report = e.report()
+    stderr::print("ape: ${r.msg}\n", io)
+    return r.code
+}

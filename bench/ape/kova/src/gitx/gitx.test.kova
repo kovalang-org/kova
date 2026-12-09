@@ -1,0 +1,483 @@
+// Real git in temporary repos, which these tests remove when they pass, with git kept from the
+// user's configuration (GIT_ENV).
+import std
+import std::env
+import std::fs
+import std::stdout
+import std::testing
+import std::time
+
+// The environment every git these tests start needs, theirs and the code's (see the README): no
+// user or system configuration, attributes or ignore files (hooks, signing, a default branch),
+// and a fixed identity. The original sets it in its own test process; a Kova test can't change
+// its own environment, which git inherits, so `kova test`'s caller sets it.
+const GIT_ENV: [7]String = [
+    "GIT_CONFIG_GLOBAL=/dev/null",
+    "GIT_CONFIG_NOSYSTEM=1",
+    "XDG_CONFIG_HOME=/dev/null",
+    "GIT_AUTHOR_NAME=t",
+    "GIT_AUTHOR_EMAIL=t@t",
+    "GIT_COMMITTER_NAME=t",
+    "GIT_COMMITTER_EMAIL=t@t",
+]
+
+// Stops the test unless GIT_ENV is set, rather than run git with the user's configuration.
+fn require_git_env(io: std::Io) {
+    for kv in GIT_ENV {
+        let cut: ?std::Cut = kv.cut("=")
+        if cut != null && env::get(cut.before, io) != cut.after {
+            panic("git isn't kept from your configuration: run `env ${GIT_ENV.join(" ")} kova test`")
+        }
+    }
+}
+
+// An empty repo on branch main.
+fn new_repo(io: std::Io) Repo!Error {
+    require_git_env(io)
+    let dir: String!std::IoError = fs::mkdtemp(io)
+    if dir.error != null {
+        return Error{ args: List<String>.new(), code: -1, stderr: "${dir.error}" }
+    }
+    let r = Repo{ dir: try real(dir, io) }
+    try r.run(["init", "-q", "-b", "main"], io)
+    try r.run(["config", "user.name", "t"], io)
+    try r.run(["config", "user.email", "t@t"], io)
+    return r
+}
+
+fn real(p: String, io: std::Io) String!Error {
+    let got: ?String!std::IoError = fs::realpath(p, io)
+    if got.error != null || got == null {
+        return Error{ args: List<String>.new(), code: -1, stderr: "realpath ${p}" }
+    }
+    return got
+}
+
+fn (r: Repo).remove(io: std::Io) {
+    if fs::remove_tree(r.dir, io).error != null {}
+}
+
+fn (r: Repo).write(name: String, content: String, io: std::Io) !std::IoError {
+    let p: String = "${r.dir}/${name}"
+    let slash: ?std::Cut = p.cut_last("/")
+    if slash != null {
+        try fs::mkdir(slash.before, io)
+    }
+    var f = try fs::FileWriter.open(p, fs::IfExists.Truncate, io)
+    try f->write(content, io)
+}
+
+// Writes files and commits everything.
+fn (r: Repo).commit_all(msg: String, files: []String, io: std::Io) !Error {
+    for f in files {
+        if r.write(f, "${msg}\n", io).error != null {
+            return Error{ args: List<String>.new(), code: -1, stderr: "write ${f}" }
+        }
+    }
+    try r.run(["add", "-A"], io)
+    try r.run(["commit", "-q", "--allow-empty", "-m", msg.clone()], io)
+}
+
+fn (r: Repo).count(io: std::Io) u64!Error {
+    let n: ?u64 = u64.parse(try r.run(["rev-list", "--count", "HEAD"], io))
+    return n ?? 0
+}
+
+fn sorted_lines(s: String) String {
+    var l = List<String>.new()
+    for line in s.lines() {
+        l->push(line.clone())
+    }
+    l->sort()
+    return l.join("\n")
+}
+
+test "TestRunError" (io: std::Io) {
+    let r: Repo = try new_repo(io)
+    let out: String!Error = r.run(["rev-parse", "--verify", "nosuchref"], io)
+    if out.error == null {
+        panic("no error")
+    }
+    testing::expect("${out.error}".contains("fatal: Needed a single revision"))
+    r.remove(io)
+}
+
+test "TestCommitExactPaths" (io: std::Io) {
+    let r: Repo = try new_repo(io)
+    try r.commit_all("init", ["mod.md", "del.md", "other.md"], io)
+    try r.write("tasks/new.md", "new\n", io)
+    try r.write("mod.md", "changed\n", io)
+    try fs::remove("${r.dir}/del.md", io)
+    try r.write("staged.md", "staged\n", io)
+    try r.run(["add", "staged.md"], io)
+    try r.write("other.md", "unstaged change\n", io)
+
+    try r.commit("one", ["tasks/new.md", "mod.md", "del.md"], io)
+    let got: String = try r.run(["show", "--name-status", "--format=%s", "HEAD"], io)
+    testing::expect_eq(
+        sorted_lines(got),
+        sorted_lines("one\n\nM\tmod.md\nD\tdel.md\nA\ttasks/new.md"),
+    )
+    testing::expect_eq(try r.run(["status", "--porcelain"], io), "M other.md\nA  staged.md")
+    r.remove(io)
+}
+
+test "TestCommitNothing" (io: std::Io) {
+    let r: Repo = try new_repo(io)
+    try r.commit_all("init", ["a.md", "gone.md"], io)
+    try r.run(["rm", "-q", "gone.md"], io)
+    try r.run(["commit", "-q", "-m", "rm"], io)
+    try r.write("staged.md", "x\n", io)
+    try r.run(["add", "staged.md"], io)
+    // Unchanged, already deleted, never existed: nothing to commit, and other staged files don't
+    // count.
+    try r.commit("none", ["a.md", "gone.md", "never.md"], io)
+    testing::expect_eq(try r.count(io), 2)
+    r.remove(io)
+}
+
+test "TestCommitInEmptyRepo" (io: std::Io) {
+    let r: Repo = try new_repo(io)
+    try r.write("a.md", "a\n", io)
+    try r.write("b.md", "b\n", io)
+    try r.commit("init", ["a.md"], io)
+    testing::expect_eq(try r.run(["ls-tree", "--name-only", "HEAD"], io), "a.md")
+    r.remove(io)
+}
+
+fn remove_later(p: String, io: std::Io) !std::IoError {
+    try time::sleep(500ms, io)
+    try fs::remove(p, io)
+}
+
+test "TestCommitWaitsForIndexLock" (io: std::Io) {
+    let r: Repo = try new_repo(io)
+    try r.commit_all("init", ["a.md"], io)
+    let index_lock: String = "${r.dir}/.git/index.lock"
+    try fs::FileWriter.open(index_lock, fs::IfExists.Fail, io)
+    try r.write("a.md", "changed\n", io)
+    taskgroup (io) {
+        try spawn remove_later(index_lock, io)
+        try spawn r.commit("after lock", own ["a.md"], io)
+    }
+    testing::expect_eq(try r.run(["log", "-1", "--format=%s"], io), "after lock")
+    // The commit doesn't need the shared index; its refresh waited for the lock.
+    testing::expect_eq(try r.run(["status", "--porcelain"], io), "")
+    r.remove(io)
+}
+
+test "TestCommitPaths" (io: std::Io) {
+    let r: Repo = try new_repo(io)
+    testing::expect_eq(try r.commit_paths("none", ["never.md"], io), "")
+    testing::expect(!try r.has_head(io))  // nothing to commit in an empty repo made no commit
+    try r.write("a.md", "a\n", io)
+    let sha: String = try r.commit_paths("first\n\nbody", ["a.md"], io)
+    testing::expect_eq(sha, try r.run(["rev-parse", "HEAD"], io))
+    testing::expect_eq(try r.commit_paths("again", ["a.md"], io), "")
+    testing::expect_eq(try r.run(["log", "-1", "--format=%B"], io), "first\n\nbody")
+    testing::expect(r.commit_paths("x", List<String>.new(), io).error != null)
+    r.remove(io)
+}
+
+// What's staged in the shared index, for paths or others, never reaches the commit; paths are
+// committed as they are on disk.
+test "TestCommitIgnoresSharedIndex" (io: std::Io) {
+    let r: Repo = try new_repo(io)
+    try r.commit_all("init", ["a.md"], io)
+    try r.write("a.md", "staged\n", io)
+    try r.run(["add", "a.md"], io)
+    try r.write("a.md", "on disk\n", io)
+    try r.write("b.md", "staged too\n", io)
+    try r.run(["add", "b.md"], io)
+    try r.commit("one", ["a.md"], io)
+    testing::expect_eq(try r.run(["show", "HEAD:a.md"], io), "on disk")
+    testing::expect_eq(try r.run(["ls-tree", "--name-only", "HEAD"], io), "a.md")
+    testing::expect_eq(try r.run(["status", "--porcelain"], io), "A  b.md")
+    r.remove(io)
+}
+
+test "TestCommitConcurrent" (io: std::Io) {
+    let r: Repo = try new_repo(io)
+    try r.commit_all("init", ["base.md"], io)
+    let n: usize = 10
+    var names = List<String>.new()
+    for i in 0..<n {
+        let name: String = "tasks/${i:04}.md"
+        try r.write(name, "x\n", io)
+        names->push(own name)
+    }
+    taskgroup (io) {
+        for name in names {
+            try spawn r.commit(own "c ${name}", own [name.clone()], io)
+        }
+    }
+    testing::expect_eq(try r.count(io), u64(n) + 1)
+    testing::expect_eq(try r.run(["status", "--porcelain"], io), "")
+    r.remove(io)
+}
+
+// `git commit -q -m <msg> -- <path>`, retried on contention as a person would.
+fn (r: Repo).hand_commit(msg: String, p: String, io: std::Io) !Error {
+    let deadline: std::Instant = time::monotonic(io) + COMMIT_BUDGET
+    for {
+        let done: String!Error = r.run(["commit", "-q", "-m", msg.clone(), "--", p.clone()], io)
+        if done.error == null {
+            return
+        }
+        if !done.error.contended() || time::monotonic(io) > deadline {
+            return done.error
+        }
+        if time::sleep(jitter(io), io).error != null {}
+    }
+}
+
+// Races commit against `git commit -- <path>` processes, each retried on contention as a person
+// would: every commit lands, with its content.
+test "TestCommitWithHandCommits" (io: std::Io) {
+    for round in 0..<3 {
+        let r: Repo = try new_repo(io)
+        let n: usize = 8
+        for i in 0..<n {
+            try r.write("hand/${i}.md", "old\n", io)
+        }
+        try r.commit_all("init", List<String>.new(), io)
+        for i in 0..<n {
+            try r.write("hand/${i}.md", "hand ${i}\n", io)
+            try r.write("ape/${i}.md", "ape ${i}\n", io)
+        }
+        taskgroup (io) {
+            for i in 0..<n {
+                try spawn r.commit(own "ape ${i}", own ["ape/${i}.md"], io)
+                try spawn r.hand_commit(own "hand ${i}", own "hand/${i}.md", io)
+            }
+        }
+        testing::expect_eq("round ${round}: ${try r.count(io)}", "round ${round}: ${2 * n + 1}")
+        for i in 0..<n {
+            testing::expect_eq(try r.run(["show", "HEAD:hand/${i}.md"], io), "hand ${i}")
+            testing::expect_eq(try r.run(["show", "HEAD:ape/${i}.md"], io), "ape ${i}")
+        }
+        r.remove(io)
+    }
+}
+
+test "TestBranchExistsAndDeleteBranchAt" (io: std::Io) {
+    let r: Repo = try new_repo(io)
+    try r.commit_all("init", ["a.md"], io)
+    let old: String = try r.run(["rev-parse", "HEAD"], io)
+    try r.run(["branch", "ape/T1-a"], io)
+    try r.run(["tag", "ape/T2-b"], io)  // a tag isn't a branch
+    testing::expect(try r.branch_exists("ape/T1-a", io))
+    testing::expect(try r.branch_exists("main", io))
+    testing::expect(!try r.branch_exists("ape/T2-b", io))
+    testing::expect(!try r.branch_exists("nosuch", io))
+
+    try r.run(["switch", "-q", "ape/T1-a"], io)
+    try r.commit_all("work", ["b.md"], io)
+    try r.run(["switch", "-q", "main"], io)
+    // A stale sha: an error, and the branch stays.
+    testing::expect(r.delete_branch_at("ape/T1-a", old, io).error != null)
+    testing::expect(try r.branch_exists("ape/T1-a", io))
+    try r.delete_branch_at("ape/T1-a", try r.run(["rev-parse", "ape/T1-a"], io), io)
+    testing::expect(!try r.branch_exists("ape/T1-a", io))
+    r.remove(io)
+}
+
+test "TestDirty" (io: std::Io) {
+    let r: Repo = try new_repo(io)
+    try r.commit_all("init", ["a.md", "old.md", ".gitignore"], io)
+    try r.write(".gitignore", "*.log\n", io)
+    try r.run(["commit", "-qam", "ignore"], io)
+    testing::expect_eq(try dirty(r.dir, io), List<String>.new())
+    // Config that would hide untracked files from a plain `git status`.
+    try r.run(["config", "status.showUntrackedFiles", "no"], io)
+    try r.write("new dir/n.md", "n\n", io)
+    try r.write("x.log", "ignored\n", io)
+    testing::expect_eq(try dirty(r.dir, io), List<String>.from(["?? new dir/"]))
+    try r.write("a.md", "changed\n", io)
+    try r.run(["mv", "old.md", "renamed.md"], io)
+    var es: List<String> = try dirty(r.dir, io)
+    es->sort()
+    testing::expect_eq(es, List<String>.from([" M a.md", "?? new dir/", "R  renamed.md"]))
+    testing::expect(dirty("${r.dir}/nosuch", io).error != null)
+    r.remove(io)
+}
+
+fn worktree(p: String, branch: String, head: String) Worktree {
+    var wt = Worktree.at(p, branch)
+    wt.head = head.clone()
+    return wt
+}
+
+test "TestWorktreesAndBranches" (io: std::Io) {
+    let r: Repo = try new_repo(io)
+    try r.commit_all("init", ["a.md"], io)
+    let wt_dir: String = try real(try fs::mkdtemp(io), io)
+    let feat: String = "${wt_dir}/T12-x"
+    let det: String = "${wt_dir}/det"
+    try r.run(["worktree", "add", "-q", "-b", "ape/T12-x", feat.clone(), "main"], io)
+    try r.run(["worktree", "add", "-q", "--detach", det.clone(), "main"], io)
+    try r.run(["worktree", "lock", "--reason", "usb disk", det.clone()], io)
+    try r.run(["branch", "ape/T31-foo"], io)
+    try r.run(["branch", "wip"], io)
+    try r.run(["tag", "ape/T12-x"], io)  // makes %(refname:short) ambiguous
+
+    let gone: String = "${wt_dir}/gone"
+    try r.run(["worktree", "add", "-q", "-b", "ape/T40-gone", gone.clone(), "main"], io)
+    try fs::remove_tree(gone, io)
+    let head: String = try r.run(["rev-parse", "HEAD"], io)
+
+    var detached: Worktree = worktree(det, "", head)
+    detached.detached = true
+    detached.locked = true
+    var pruned: Worktree = worktree(gone, "ape/T40-gone", head)
+    pruned.prunable = true
+    let want = List<Worktree>.from([
+        worktree(r.dir, "main", head),
+        worktree(feat, "ape/T12-x", head),
+        own detached,
+        own pruned,
+    ])
+    testing::expect_eq(try r.worktrees(io), want)
+
+    let bs: List<Branch> = try r.branches("ape/", io)
+    var names = List<String>.new()
+    let now: std::Timestamp = time::now(io)
+    for b in bs {
+        names->push(b.name.clone())
+        let since: i64 = now.unix_seconds() - b.last.unix_seconds()
+        testing::expect(since <= 60 && since >= -60)
+    }
+    testing::expect_eq(names, List<String>.from(["ape/T12-x", "ape/T31-foo", "ape/T40-gone"]))
+    try r.run(["worktree", "unlock", det.clone()], io)
+    if fs::remove_tree(wt_dir, io).error != null {}
+    r.remove(io)
+}
+
+test "TestRefs" (io: std::Io) {
+    let r: Repo = try new_repo(io)
+    try r.commit_all("init", ["a.md"], io)
+    let base: String = try r.run(["rev-parse", "HEAD"], io)
+    try r.run(["branch", "ape/T1-a"], io)
+
+    let head: String = try r.head(io)
+    testing::expect_eq(head, base)
+    testing::expect_eq(head.len(), 40)
+    testing::expect_eq(try r.current_branch(io), "main")
+    testing::expect(!try r.ahead_of("ape/T1-a", "main", io))
+    testing::expect_eq(try r.last_own_commit("ape/T1-a", "main", io), null)
+
+    try r.run(["switch", "-q", "ape/T1-a"], io)
+    try r.commit_all("work", ["b.md"], io)
+    try r.run(["switch", "-q", "main"], io)
+    testing::expect(try r.ahead_of("ape/T1-a", "main", io))
+    let last: ?std::Timestamp = try r.last_own_commit("ape/T1-a", "main", io)
+    if last == null {
+        panic("no last own commit")
+    }
+    testing::expect(time::now(io).unix_seconds() - last.unix_seconds() <= 60)
+    testing::expect(!try r.is_ancestor("ape/T1-a", "main", io))
+    testing::expect(try r.is_ancestor("main", "ape/T1-a", io))
+    testing::expect(try r.is_ancestor("main", "main", io))
+    testing::expect(r.is_ancestor("nosuch", "main", io).error != null)
+
+    try r.run(["switch", "-q", "--detach", "main"], io)
+    testing::expect_eq(try r.current_branch(io), "")
+    r.remove(io)
+}
+
+test "TestMerged" (io: std::Io) {
+    let r: Repo = try new_repo(io)
+    try r.commit_all("init", ["a.md"], io)
+    try r.run(["switch", "-q", "-c", "ape/T1-a"], io)
+    try r.commit_all("one", ["b.md"], io)
+    try r.commit_all("two", ["c.md"], io)
+    try r.run(["switch", "-q", "main"], io)
+    try r.commit_all("other", ["d.md"], io)
+    testing::expect(try r.merged("main~1", "main", io))  // ancestor
+    testing::expect(!try r.merged("ape/T1-a", "main", io))
+
+    try r.run(["merge", "-q", "--squash", "ape/T1-a"], io)
+    try r.run(["commit", "-q", "-m", "squash"], io)
+    testing::expect(try r.merged("ape/T1-a", "main", io))
+    try r.commit_all("later", ["a.md", "d.md"], io)  // main moves on elsewhere: merging still changes nothing
+    testing::expect(try r.merged("ape/T1-a", "main", io))
+
+    try r.run(["rm", "-q", "c.md"], io)  // the branch's change undone on main: merging brings it back
+    try r.run(["commit", "-q", "-m", "revert c"], io)
+    testing::expect(!try r.merged("ape/T1-a", "main", io))
+
+    try r.run(["switch", "-q", "ape/T1-a"], io)  // a conflict isn't merged
+    try r.commit_all("clash", ["a.md"], io)
+    try r.run(["switch", "-q", "main"], io)
+    testing::expect(!try r.merged("ape/T1-a", "main", io))
+
+    testing::expect(r.merged("nosuch", "main", io).error != null)
+    r.remove(io)
+}
+
+test "TestLog" (io: std::Io) {
+    let r: Repo = try new_repo(io)
+    testing::expect_eq(try r.log(null, io), List<LogEntry>.new())
+    let old: i64 = time::now(io).unix_seconds() - 48 * 3600
+    try r.write("a.md", "old\n", io)
+    try r.run(["add", "-A"], io)
+    let date = List<EnvVar>.from([EnvVar{ name: "GIT_COMMITTER_DATE", value: "@${old} +0000" }])
+    try r.run_env(date, ["commit", "-q", "-m", "old"], io)
+    try r.commit_all("done(T1): a", ["b.md"], io)
+    try r.commit_all("drop(T2): b", ["c.md"], io)
+
+    let since: ?std::Timestamp = std::Timestamp.from_unix_seconds(
+        time::now(io).unix_seconds() - 24 * 3600,
+    )
+    let es: List<LogEntry> = try r.log(since, io)
+    testing::expect_eq(es.len(), 2)
+    testing::expect_eq(es[0].subject, "drop(T2): b")
+    testing::expect_eq(es[1].subject, "done(T1): a")
+    testing::expect(time::now(io).unix_seconds() - es[0].time.unix_seconds() <= 60)
+    let all: List<LogEntry> = try r.log(null, io)
+    testing::expect_eq(all.len(), 3)
+    testing::expect_eq(all[2].time.unix_seconds(), old)
+    r.remove(io)
+}
+
+test "TestPathsEverTouched" (io: std::Io) {
+    let r: Repo = try new_repo(io)
+    testing::expect_eq(try r.paths_ever_touched("tasks", io), List<String>.new())
+    try r.commit_all("1", ["tasks/T1-a.md", "tasks/T2-b.md", "README.md"], io)
+    try r.run(["rm", "-q", "tasks/T1-a.md"], io)
+    try r.run(["commit", "-q", "-m", "2"], io)
+    try r.run(["mv", "tasks/T2-b.md", "tasks/T3-c.md"], io)
+    try r.run(["commit", "-q", "-m", "3"], io)
+
+    var ps: List<String> = try r.paths_ever_touched("tasks", io)
+    ps->sort()
+    testing::expect_eq(ps, List<String>.from(["tasks/T1-a.md", "tasks/T2-b.md", "tasks/T3-c.md"]))
+    r.remove(io)
+}
+
+// A fake git: prints the environment it got for the variables a git hook sets, and HEAD's sha.
+fn fake_git(_: []String, io: std::Io) u8!std::IoError {
+    for v in REPO_VARS {
+        if env::get(v, io) != null {
+            try stdout::print("${v} leaked\n", io)
+        }
+    }
+    try stdout::print(
+        "LC_ALL=${env::get("LC_ALL", io) ?? ""} KEEP=${env::get("KEEP", io) ?? ""}\n",
+        io,
+    )
+    return 0
+}
+
+// A git hook runs ape with GIT_DIR and friends set for the hook's repo; gitx works on its dir
+// regardless. The original sets them in its own process and runs real git; here a simulated
+// world sets them and a fake git reports what reached it (see the README).
+test "TestIgnoresRepoEnv" (sim: testing::World) {
+    for v in REPO_VARS {
+        sim.set_env(v, "/other/.git")
+    }
+    sim.set_env("KEEP", "yes")
+    sim.set_program("/usr/bin/git", fake_git)
+    let r = Repo{ dir: "/work" }
+    testing::expect_eq(try r.run(["status"], sim.io()), "LC_ALL=C KEEP=yes")
+}

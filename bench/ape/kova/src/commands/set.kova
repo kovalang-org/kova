@@ -1,0 +1,216 @@
+import std
+import ape::board
+import ape::gitx
+import ape::task
+
+const SET_USAGE: String = "ape set <id> k=v... (keys: kind pri status area excl needs from; k= deletes k)"
+
+// Runs `ape set` with its arguments (after the subcommand name). See SPEC.md.
+pub fn (env: mut Env)->set(args: []String, io: std::Io) !Error {
+    if args.len() < 2 {
+        return usage_err(SET_USAGE, "want a task ID and at least one k=v")
+    }
+    let n: i64 = try parse_num(args[0])
+    let labels: List<task::Field> = try parse_labels(args[1..], SET_USAGE)
+    hold try env.lock_ape(io) {
+        let found: task::Task = try env.find_task(n, io)
+        if found.err != null {
+            return fail(
+                EXIT_USAGE,
+                "${task::id(n)} is unreadable: ${found.err}; fix the file by hand",
+            )
+        }
+        // Hand edits don't take the lock: the task is parsed from these bytes, and written only
+        // if the file still holds them.
+        let read: String = try read_file(found.path, io)
+        let parsed: task::Task!task::ParseError = task::parse(found.path, read)
+        if parsed.error != null {
+            return fail(
+                EXIT_USAGE,
+                "${task::id(n)} is unreadable: ${parsed.error}; fix the file by hand",
+            )
+        }
+        var c: task::Task = own parsed
+        for l in labels {
+            // Triage is a claim: another agent's set status=triage on a task in triage loses.
+            if l.key == "status" && l.value == "triage" && c.get("status") == "triage" {
+                return fail(EXIT_CONFLICT, "${task::id(n)} is already in triage")
+            }
+        }
+        try env.apply_labels(mut c, labels, io)
+        // After the read: an edit landing in between goes into this commit and fails the check
+        // below, instead of being folded into set's commit.
+        try env.commit_edits(c, io)
+        let hook: ?fn(String, std::Io) = env.set_read
+        if hook != null {
+            hook(c.path, io)
+        }
+        let now: ?String!Error = read_if_exists(c.path, io)
+        if now.error != null || now != read {
+            return fail(EXIT_CONFLICT, "${task::id(n)} changed while ape set ran; run it again")
+        }
+        try write_task(c, io)
+        var pairs = List<String>.new()
+        for l in labels {
+            pairs->push("${l.key}=${l.value}")
+        }
+        try commit_in(
+            env.ape_repo(),
+            subject("set", n, pairs.join(" ")),
+            [env.rel_path(c.path)],
+            io,
+        )
+        env.out->append("${c.path}\n")
+        for f in c.header {
+            env.out->append("${f.key}: ${f.value}\n")
+        }
+        for p in c.check() {
+            env.out->append("warning: ${p}\n")
+        }
+    }
+}
+
+// Parses k=v arguments (set's and new's): known keys only; a value is made one line, needs IDs
+// written as ape writes them ("3 t5" → "T3 T5").
+fn parse_labels(args: []String, usage: String) List<task::Field>!Error {
+    var labels = List<task::Field>.new()
+    for a in args {
+        let kv: ?std::Cut = a.cut("=")
+        if kv == null {
+            return usage_err(usage, "${task::quote(a)} isn't k=v")
+        }
+        if !task::KEYS.contains(kv.before) {
+            return fail(
+                EXIT_USAGE,
+                "unknown key ${task::quote(kv.before)}; keys are ${task::KEYS.join(" ")}",
+            )
+        }
+        var v: String = one_line(kv.after)
+        let nums: ?List<i64> = task::needs_nums(v)
+        if nums != null && kv.before == "needs" {
+            v = task::join_ids(nums)
+        }
+        labels->push(task::Field{ key: kv.before.clone(), value: own v })
+    }
+    return labels
+}
+
+// Sets labels on c, then refuses values outside their sets (check_values) and, if needs was
+// given, a needs that names c, a closed task or a loop (check_needs). Nothing is written.
+fn (env: Env).apply_labels(c: mut task::Task, labels: []task::Field, io: std::Io) !Error {
+    var needs = false
+    for l in labels {
+        c->set(l.key, l.value)
+        needs = needs || l.key == "needs"
+    }
+    try check_values(c)
+    if needs {
+        try env.check_needs(c, io)
+    }
+}
+
+// Refuses a task whose kind, status, pri, excl or needs holds a value outside its set (SPEC.md
+// "Task file"). The rest of check (missing keys, combinations) are warnings: set builds a task up
+// one key at a time.
+fn check_values(c: task::Task) !Error {
+    let kind: String = c.get("kind")
+    if kind.len() != 0 && !task::KINDS.contains(kind) {
+        return bad(c, "kind", "kind is one of ${task::KINDS.join(" ")}")
+    }
+    let status: String = c.get("status")
+    if status.len() != 0 && !task::STATUSES.contains(status) {
+        return bad(c, "status", "status is one of ${task::STATUSES.join(" ")}")
+    }
+    let pri: String = c.get("pri")
+    if pri.len() != 0 && pri != "1" && pri != "2" && pri != "3" {
+        return bad(c, "pri", "pri is 1, 2 or 3")
+    }
+    let excl: String = c.get("excl")
+    if excl.len() != 0 && excl != "yes" {
+        return bad(c, "excl", "excl is yes, or excl= to remove it")
+    }
+    let needs: String = c.get("needs")
+    if needs.len() != 0 && needs != "owner" && task::needs_nums(needs) == null {
+        return bad(c, "needs", "needs is owner, or task IDs: needs=\"T3 T5\"")
+    }
+}
+
+fn bad(c: task::Task, key: String, want: String) Error {
+    return fail(EXIT_USAGE, "${task::id(c.num)}: bad ${key} ${task::quote(c.get(key))}; ${want}")
+}
+
+// Refuses needs naming c itself, a task not open in tasks/ (done, dropped, never filed), or one
+// that (through needs) already waits on c: a cycle.
+fn (env: Env).check_needs(c: task::Task, io: std::Io) !Error {
+    let nums: ?List<i64> = task::needs_nums(c.get("needs"))
+    if nums == null {
+        return  // owner, or none
+    }
+    let tasks: List<task::Task> = try env.load_tasks(io)
+    var needs = Map<i64, List<i64>>.new()  // open task → the tasks it needs
+    for t in tasks {
+        needs->put(t.num, task::needs_nums(t.get("needs")) ?? List<i64>.new())
+    }
+    let id: String = task::id(c.num)
+    for m in nums {
+        if m == c.num {
+            return fail(EXIT_USAGE, "${id} can't need itself")
+        }
+        if needs.contains(m) {
+            continue
+        }
+        let closed: Map<i64, String>!gitx::Error = board::closed(env.ape_dir, [m], io)
+        if closed.error != null {
+            return git_error(closed.error)
+        }
+        let how: ?String = closed.get(m)
+        if how == "done" {
+            return fail(EXIT_USAGE, "${task::id(m)} is done; nothing to wait for")
+        }
+        if how == "drop" {
+            return fail(EXIT_USAGE, "${task::id(m)} was dropped; need what replaces it")
+        }
+        return fail(EXIT_NOT_FOUND, "no ${task::id(m)} in ${env.tasks_dir()}")
+    }
+    needs->put(c.num, nums.clone())
+    let path: ?List<i64> = cycle(c.num, needs)
+    if path != null {
+        return fail(
+            EXIT_USAGE,
+            "needs would loop: ${task::join_ids(path).replace_all(" ", " → ")}; drop one of them",
+        )
+    }
+}
+
+// A path n → … → n through needs, null if there is none.
+fn cycle(n: i64, needs: Map<i64, List<i64>>) ?List<i64> {
+    var seen = Set<i64>.new()
+    var p = List<i64>.new()
+    if walk(n, n, needs, mut seen, mut p) {
+        return p
+    }
+    return null
+}
+
+// Walks from m, p the path so far; true when it reached n again, p then the loop.
+fn walk(n: i64, m: i64, needs: Map<i64, List<i64>>, seen: mut Set<i64>, p: mut List<i64>) bool {
+    p->push(m)
+    if m == n && p.len() > 1 {
+        return true
+    }
+    if seen.contains(m) {
+        p->pop()
+        return false
+    }
+    seen->add(m)
+    let next: ?List<i64> = needs.get(m)
+    if next != null {
+        for k in next {
+            if walk(n, k, needs, mut seen, mut p) {
+                return true
+            }
+        }
+    }
+    p->pop()
+    return false
+}

@@ -16,10 +16,10 @@ EXEMPT_FILES = {'tools/difftest-expected.jsonl'}  # Frozen results, not prose.
 VENDORED_TREES = ('vendor/', 'lib/std/math/musl/', 'lib/std/password_kdf/monocypher/')
 # Ports of a third-party task board, one per language under bench/ap[e]/. The board's own vocabulary shares the
 # forms of task and decision IDs and the name of a private directory: in a port's files those rules don't apply, the
-# rest do. The text a port embeds (framework/) is the original's, byte for byte, and is skipped whole. READMEs are
-# ours, checked in full.
+# rest do. The text a port embeds (framework/, or src/framework/ where it is a module of string constants) is the
+# original's, byte for byte, and is skipped whole. READMEs are ours, checked in full.
 PORTED_TREE = re.compile(r'bench/ap[e]/[^/]+/')
-PORTED_TEXT = re.compile(r'bench/ap[e]/[^/]+/framework/')
+PORTED_TEXT = re.compile(r'bench/ap[e]/[^/]+/(?:src/)?framework/')
 PORTED_VOCABULARY = frozenset({'task ID', 'decision ID', 'private directory', 'quoted private directory'})
 # Under vendor/, what Kova writes is public too: each package's notes and carried patches in whole, and in
 # the third-party files the edits marked with Kova's name.

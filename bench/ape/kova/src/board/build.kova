@@ -1,0 +1,342 @@
+import std
+import ape::gitx
+import ape::task
+
+// How long a DOING task's branch may go without a commit before CHECK says so.
+const QUIET_AFTER: std::Duration = 3h
+
+// Classifies s. Pure: no I/O.
+pub fn (s: State).build() Board {
+    var by_num = Set<i64>.new()
+    for c in s.tasks {
+        by_num->add(c.num)
+    }
+
+    var check = List<String>.new()
+    for p in s.problems {
+        if p.num == 0 {
+            check->push("${p.file}: ${p.msg}")
+        } else {
+            check->push("${task::id(p.num)}: ${p.msg}")
+        }
+    }
+
+    // Worktrees and branches without a task; a task's own are resolve's.
+    var in_worktree = Set<String>.new()
+    for w in s.worktrees {
+        let n: ?i64 = branch_num(w.branch)
+        if n == null {
+            continue
+        }
+        in_worktree->add(w.branch.clone())
+        if !by_num.contains(n) {
+            check->push("${w.branch}: worktree without a task")
+        }
+    }
+    for br in s.branches {
+        let n: ?i64 = branch_num(br.name)
+        if n != null && !in_worktree.contains(br.name) && !by_num.contains(n) {
+            check->push("${br.name}: branch without a task")
+        }
+    }
+
+    var rows = List<Row>.new()
+    var task_checks = List<String>.new()
+    var paused = Set<i64>.new()
+    var working = Set<i64>.new()  // has a worktree: DOING, or OWNER marked doing
+    for c in s.tasks {
+        let id: String = task::id(c.num)
+        let status: String = c.get("status")
+        let needs: String = c.get("needs")
+        let needs_nums: ?List<i64> = task::needs_nums(needs)
+        let work: Work = resolve(c.num, s.worktree_dir, s.worktrees, s.branches)
+        if work.branches.len() > 1 {
+            task_checks->push(
+                "${id}: several branches: ${work.branches.join(", ")}; delete the stale one",
+            )
+        }
+        for w in work.worktrees {
+            if w.prunable {
+                task_checks->push("${id}: worktree ${w.path} missing; ape pause ${id} prunes it")
+            }
+        }
+        let live: ?gitx::Worktree = work.live()
+        if live == null && work.branches.len() > 0 {
+            paused->add(c.num)
+        }
+        let kind: String = c.get("kind")
+        let since: String  // DOING's mark
+        // Quiet finds stalled agents; a blocked task's agent is waiting, as the board already
+        // shows.
+        let waiting: bool = status == "blocked" && needs.len() != 0
+        if live != null {
+            working->add(c.num)
+            let last: ?std::Timestamp = s.last_own.get(live.path)
+            if last == null {
+                since = "no commits"
+                let start: ?std::Timestamp = s.started.get(live.path)
+                if start != null && !waiting && elapsed(s.now, start) >= QUIET_AFTER {
+                    task_checks->push(
+                        "${id}: quiet ${age(elapsed(s.now, start))} (no commits since start)",
+                    )
+                }
+            } else {
+                let d: std::Duration = elapsed(s.now, last)
+                since = "${age(d)} since commit"
+                if !waiting && d >= QUIET_AFTER {
+                    task_checks->push("${id}: quiet ${age(d)} (worktree, no commit)")
+                }
+            }
+        } else {
+            since = ""
+        }
+        var marks = List<String>.new()
+        let col: Column
+        if live != null && (needs != "owner" || kind == "owner") {
+            col = Column.Doing
+            marks->push(own since)
+            let mc: ?Conflict = s.main_conflicts.get(c.num)
+            if mc != null {
+                var with: String = s.main_branch.clone()
+                if with.len() == 0 {
+                    with = "HEAD"
+                }
+                marks->push(conflict_mark(with, mc))
+            }
+        } else if needs == "owner" || kind == "owner" {
+            // Includes an agent's own task waiting on the owner's answer.
+            col = Column.Owner
+            if c.ask.len() == 0 {
+                marks->push("needs owner")
+            }
+            if live != null {
+                marks->push("doing")
+            }
+        } else if status == "new" || status == "triage" {
+            col = Column.New
+            if status == "triage" {
+                marks->push("triage")
+            }
+            let from: String = c.get("from")
+            if from.len() != 0 {
+                marks->push("from ${from}")
+            }
+        } else if status == "blocked" && needs_nums != null {
+            // The mark lists the tasks still open; none left → all of them, for CHECK's hint.
+            col = Column.Blocked
+            let all: String = task::join_ids(needs_nums)
+            var still = List<i64>.new()
+            for n in needs_nums {
+                if by_num.contains(n) {
+                    still->push(n)
+                }
+            }
+            let open: String = task::join_ids(still)
+            // A dropped task never landed: what needed it waits until it is pointed elsewhere.
+            var dropped = false
+            for n in needs_nums {
+                if !by_num.contains(n) && (s.dropped.get(n) ?? false) {
+                    dropped = true
+                    task_checks->push(
+                        "${id}: needs ${task::id(n)}, dropped; ape set ${id} needs=… (what replaces it), or drop ${id}",
+                    )
+                }
+            }
+            if open.len() != 0 {
+                marks->push("needs ${open}")
+            } else if dropped {
+                marks->push("needs ${all} (gone)")
+            } else {
+                marks->push("needs ${all} (gone)")
+                task_checks->push(
+                    "${id}: needs ${all}: all done; ape set ${id} status=ready needs=",
+                )
+            }
+        } else if status == "ready" {
+            col = Column.Ready
+        } else {
+            // Labels too broken to place (missing or unknown status, blocked without a usable
+            // needs): CHECK already lists the problem; NEW is where triage fixes it.
+            col = Column.New
+        }
+        rows->push(Row{ task: c.clone(), col: col, marks: own marks })
+    }
+    check->append(own task_checks)
+    if s.outdated {
+        check->push("_FRAMEWORK.md: outdated; run ape init")
+    }
+
+    // A READY task against every task with a worktree: areas overlapping with either one excl
+    // clash; else, when both have a branch, a real merge conflict (outside regenerated files)
+    // shows.
+    for i in 0..<rows.len() {
+        if rows[i].col != Column.Ready {
+            continue
+        }
+        let num: i64 = rows[i].task.num
+        let area: List<String> = task::fields(rows[i].task.get("area"))
+        let excl: bool = rows[i].task.get("excl") == "yes"
+        var with = List<i64>.new()
+        var conflicts = List<String>.new()
+        for d in rows {  // rows are in number order here
+            let n: i64 = d.task.num
+            if !working.contains(n) {
+                continue
+            }
+            if (
+                (excl || d.task.get("excl") == "yes")
+                && clash(area, task::fields(d.task.get("area")))
+            ) {
+                if with.get_last() != n {
+                    with->push(n)
+                }
+                continue
+            }
+            let mc: ?Conflict = s.conflicts.get([num, n])
+            if mc != null && !mc.regenerated {
+                conflicts->push(conflict_mark(task::id(n), mc))
+            }
+        }
+        if with.len() > 0 {
+            rows[i].marks->push("clashes ${task::join_ids(with).replace_all(" ", ", ")}")
+        }
+        rows[i].marks->append(own conflicts)
+        if paused.contains(num) {
+            rows[i].marks->push("paused")
+        }
+    }
+
+    rows->sort_by(fn(a: Row, b: Row) bool {
+        if a.col != b.col {
+            return a.col.index() < b.col.index()
+        }
+        let pa: i64 = pri_key(a.task)
+        let pb: i64 = pri_key(b.task)
+        if pa != pb {
+            return pa < pb
+        }
+        return a.task.num < b.task.num
+    })
+
+    var done = List<String>.new()
+    for e in s.done {
+        let line: ?String = done_line(e.subject)
+        if line != null {
+            done->push(line.clone())
+        }
+    }
+    return Board{ rows: own rows, done: own done, check: own check }
+}
+
+// now - then.
+fn elapsed(now: std::Timestamp, then: std::Timestamp) std::Duration {
+    return now - then
+}
+
+// How many conflicting files a mark names; the rest are counted.
+const SHOWN_FILES: usize = 3
+
+// A Conflict with what ("T4", "main"): "conflicts T4: a.go, b.go, c.go, +2 more", or for
+// regenerated files only "conflicts main in regenerated files only: x".
+fn conflict_mark(with: String, c: Conflict) String {
+    var what = "conflicts ${with}"
+    if c.regenerated {
+        what->append(" in regenerated files only")
+    }
+    if c.files.len() > SHOWN_FILES {
+        return "${what}: ${c.files[..<SHOWN_FILES].join(", ")}, +${c.files.len() - SHOWN_FILES} more"
+    }
+    return "${what}: ${c.files.join(", ")}"
+}
+
+// Whether two area token lists clash (SPEC.md "State").
+pub fn clash(a: []String, b: []String) bool {
+    for x0 in a {
+        for y0 in b {
+            let x: String = trim_slashes(x0)
+            let y: String = trim_slashes(y0)
+            if x.len() == 0 || y.len() == 0 {
+                continue
+            }
+            if x == "." || y == "." || x == y || under(x, y) || under(y, x) {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+// Whether x starts with y and a slash, byte for byte, as the original compares area tokens. Not
+// `x.starts_with("${y}/")`, which the path-prefix lint rejects for `path::within`: that cleans
+// both paths first, so `./auth/x` would fall under `auth`, where the original says it doesn't.
+fn under(x: String, y: String) bool {
+    return x.len() > y.len() && x[y.len()] == '/' && x.starts_with(y)
+}
+
+fn trim_slashes(s: String) String in s {
+    return task::trim_right(s, "/")
+}
+
+// Starts every branch ape creates: ape/T12-slug.
+pub const BRANCH_PREFIX: String = "ape/"
+
+// The task number of "ape/T12-slug"; null for any other branch. A worktree on such a branch
+// makes T12 DOING (SPEC.md "State").
+pub fn branch_num(branch: String) ?i64 {
+    if !branch.starts_with(BRANCH_PREFIX) {
+        return null
+    }
+    let cut: ?std::Cut = branch.trim_prefix(BRANCH_PREFIX).cut("-")
+    if cut == null || cut.after.len() == 0 || !cut.before.starts_with("T") {
+        return null
+    }
+    return task::parse_id(cut.before)
+}
+
+// Orders by pri ascending, no (or unparsable) pri last.
+fn pri_key(c: task::Task) i64 {
+    let p: String = c.get("pri")
+    if p.len() == 0 {
+        return 1 << 30
+    }
+    for b in p.bytes() {
+        if b < '0' || b > '9' {
+            return 1 << 30
+        }
+    }
+    return i64.parse(p) ?? (1 << 30)
+}
+
+// d as Nm under an hour, Nh under 48 h, else Nd.
+fn age(d: std::Duration) String {
+    if d < 0s {
+        return "0m"
+    }
+    if d < 1h {
+        return "${d / 1min}m"
+    }
+    if d < 48h {
+        return "${d / 1h}h"
+    }
+    return "${d / 24h}d"
+}
+
+// A "done(T12): text" or "drop(T12): text" subject as a DONE line; null for any other subject.
+fn done_line(subject: String) ?String {
+    let verb: ?std::Cut = subject.cut("(")
+    if verb == null || (verb.before != "done" && verb.before != "drop") {
+        return null
+    }
+    let rest: ?std::Cut = verb.after.cut("):")
+    if rest == null {
+        return null
+    }
+    let n: ?i64 = task::parse_id(rest.before)
+    if n == null {
+        return null
+    }
+    return task::trim_right(
+        "${task::id(n):<4} ${verb.before:<5} ${task::trim_space(rest.after)}",
+        " ",
+    ).clone()
+}

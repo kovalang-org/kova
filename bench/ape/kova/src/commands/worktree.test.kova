@@ -1,0 +1,221 @@
+import std
+import std::fs
+import std::path
+import std::testing
+import ape::framework
+import ape::locate
+
+// A code repo with an ape dir set up by hand (as `ape init` would leave it), for start, pause and
+// the board.
+struct WtProject {
+    // Main root, symlink-free.
+    root: String,
+    ape: String,
+}
+
+fn new_wt_project(io: std::Io) WtProject!Error {
+    let tmp: String = try temp_dir(io)
+    let p = WtProject{ root: "${tmp}/repo", ape: "${tmp}/repo/ape" }
+    try p.write(p.root, ".gitignore", "/ape\n", io)
+    try p.write(p.root, "src/main.go", "package main\n", io)
+    try p.git(p.root, ["init", "-q", "-b", "main"], io)
+    try p.git(p.root, ["add", "-A"], io)
+    try p.git(p.root, ["commit", "-q", "-m", "code"], io)
+
+    try p.write(p.ape, "_FRAMEWORK.md", framework::framework_md(), io)
+    try p.write(p.ape, "tasks/.keep", "", io)
+    try p.git(p.ape, ["init", "-q", "-b", "main"], io)
+    try p.git(p.ape, ["add", "-A"], io)
+    try p.git(p.ape, ["commit", "-q", "-m", "init"], io)
+    return p
+}
+
+fn (p: WtProject).env() Env {
+    var env = Env.at(p.root)
+    env.ape_dir = p.ape.clone()
+    env.main_root = p.root.clone()
+    return env
+}
+
+fn (p: WtProject).remove(io: std::Io) {
+    remove_temp(path::dirname(p.root), io)
+}
+
+fn (_: WtProject).write(dir: String, name: String, content: String, io: std::Io) !Error {
+    try write_file_t("${dir}/${name}", content, io)
+}
+
+fn (_: WtProject).git(dir: String, args: []String, io: std::Io) String!Error {
+    return try must_git(dir, args, io)
+}
+
+// Writes and commits tasks/<name>.md with header lines kv ("status: ready", ...) and a title.
+fn (p: WtProject).task(name: String, title: String, kv: []String, io: std::Io) !Error {
+    try p.write(p.ape, "tasks/${name}.md", "---\n${kv.join("\n")}\n---\n# ${title}\n", io)
+    try p.git(p.ape, ["add", "-A"], io)
+    try p.git(p.ape, ["commit", "-q", "-m", "task ${name}"], io)
+}
+
+// What a command printed, or its error.
+struct Outcome {
+    out: String,
+    err: ?Error,
+}
+
+fn (p: WtProject).run(cmd: Cmd, args: []String, io: std::Io) Outcome {
+    var env: Env = p.env()
+    let done: !Error = cmd(mut env, args, io)
+    if done.error != null {
+        return Outcome{ out: own env.out, err: done.error.clone() }
+    }
+    return Outcome{ out: own env.out, err: null }
+}
+
+// Runs cmd and fails the test on an error.
+fn (p: WtProject).must_run(cmd: Cmd, args: []String, io: std::Io) String {
+    let o: Outcome = p.run(cmd, args, io)
+    if o.err != null {
+        panic("${args}: ${o.err}")
+    }
+    return o.out.clone()
+}
+
+fn (p: WtProject).wt(name: String) String {
+    return locate::worktree_path(p.root, name)
+}
+
+// Checks err is an Error with code (and, if msg isn't "", that message).
+fn (o: Outcome).want_exit(code: u8, msg: String) {
+    let err: ?Error = o.err
+    if err == null {
+        panic("no error, want exit ${code}")
+    }
+    testing::expect_eq("exit ${err.code}: ${err.msg}", "exit ${code}: ${err.msg}")
+    if msg.len() != 0 {
+        testing::expect_eq(err.msg, msg)
+    }
+}
+
+fn none() List<String> {
+    return List<String>.new()
+}
+
+test "TestStart" (io: std::Io) {
+    let p: WtProject = try new_wt_project(io)
+    try p.task("T12-login", "Login", ["kind: feat", "pri: 1", "status: ready", "area: src/"], io)
+
+    let out: String = p.must_run(Env.start, ["12"], io)
+    let wt: String = p.wt("T12-login")
+    testing::expect_eq(out, "${wt}\nbranch ape/T12-login\n")
+    testing::expect_eq(try p.git(wt, ["rev-parse", "--abbrev-ref", "HEAD"], io), "ape/T12-login")
+    testing::expect_eq(
+        try p.git(wt, ["rev-parse", "HEAD"], io),
+        try p.git(p.root, ["rev-parse", "HEAD"], io),
+    )
+    testing::expect_eq(try fs::readlink("${wt}/ape", io), p.ape)
+    testing::expect_eq(try locate::ape_dir("${wt}/src", "", io), p.ape)
+    testing::expect_eq(try p.git(wt, ["status", "--porcelain"], io), "")
+
+    p.run(Env.start, ["12"], io).want_exit(EXIT_CONFLICT, "taken: worktree ${wt}")
+    p.remove(io)
+}
+
+test "TestStartRefuses" (io: std::Io) {
+    let p: WtProject = try new_wt_project(io)
+    try p.task("T1-idea", "Idea", ["kind: feat", "status: new"], io)
+    try p.task("T2-approve", "Approve", ["kind: owner", "pri: 1", "status: ready"], io)
+    try p.task(
+        "T3-wait",
+        "Wait",
+        ["kind: feat", "pri: 1", "status: blocked", "area: x", "needs: 1"],
+        io,
+    )
+
+    p.run(Env.start, ["1"], io).want_exit(EXIT_USAGE, "T1 is new; triage it")
+    p.run(Env.start, ["3"], io).want_exit(
+        EXIT_USAGE,
+        "T3 needs 1; once that's resolved: ape set T3 status=ready needs=",
+    )
+    p.run(Env.start, ["2"], io).want_exit(EXIT_USAGE, "T2 is kind owner; only the owner can do it")
+    p.run(Env.start, ["9"], io).want_exit(EXIT_NOT_FOUND, "")
+    p.run(Env.start, ["x"], io).want_exit(EXIT_USAGE, "")
+    p.run(Env.start, none(), io).want_exit(EXIT_USAGE, "")
+    p.run(Env.start, ["1", "2"], io).want_exit(EXIT_USAGE, "")
+    testing::expect(!lexists("${p.root}-wt", io))  // a refused start made no worktree dir
+    p.remove(io)
+}
+
+test "TestStartResumesPaused" (io: std::Io) {
+    let p: WtProject = try new_wt_project(io)
+    try p.task("T4-csv", "CSV", ["kind: feat", "pri: 2", "status: ready", "area: src/"], io)
+    p.must_run(Env.start, ["4"], io)
+    let wt: String = p.wt("T4-csv")
+    try p.write(wt, "src/csv.go", "package main\n", io)
+    try p.git(wt, ["add", "-A"], io)
+    try p.git(wt, ["commit", "-q", "-m", "csv"], io)
+    let sha: String = try p.git(wt, ["rev-parse", "HEAD"], io)
+
+    testing::expect_eq(p.must_run(Env.pause, ["4"], io), "paused T4; branch ape/T4-csv kept\n")
+    testing::expect(!lexists(wt, io))
+    testing::expect_eq(try p.git(p.root, ["rev-parse", "ape/T4-csv"], io), sha)
+
+    try p.git(p.root, ["commit", "-q", "--allow-empty", "-m", "main moves on"], io)
+    p.must_run(Env.start, ["4"], io)
+    testing::expect_eq(try p.git(wt, ["rev-parse", "HEAD"], io), sha)  // resumed at the paused branch
+    testing::expect(lexists("${wt}/src/csv.go", io) && lexists("${wt}/ape/_FRAMEWORK.md", io))
+    p.remove(io)
+}
+
+test "TestPauseDirty" (io: std::Io) {
+    let p: WtProject = try new_wt_project(io)
+    try p.task("T5-x", "X", ["kind: bug", "pri: 1", "status: ready", "area: src/"], io)
+    p.must_run(Env.start, ["5"], io)
+    let wt: String = p.wt("T5-x")
+    let want: String = "worktree ${wt} has uncommitted changes; commit or stash, then pause"
+
+    try p.write(wt, "src/main.go", "package changed\n", io)
+    p.run(Env.pause, ["5"], io).want_exit(EXIT_CONFLICT, want)
+    try p.git(wt, ["checkout", "--", "src/main.go"], io)
+
+    try p.write(wt, "new.txt", "untracked\n", io)
+    p.run(Env.pause, ["5"], io).want_exit(EXIT_CONFLICT, want)
+    testing::expect(lexists("${wt}/ape", io))  // a refused pause kept the ape link
+    try fs::remove("${wt}/new.txt", io)
+
+    p.must_run(Env.pause, ["5"], io)
+    testing::expect(!lexists(wt, io))
+    testing::expect(lexists("${p.ape}/_FRAMEWORK.md", io))  // the ape dir behind the link is untouched
+    p.run(Env.pause, ["5"], io).want_exit(EXIT_USAGE, "T5 has no worktree; nothing to pause")
+    p.run(Env.pause, ["6"], io).want_exit(EXIT_NOT_FOUND, "")
+    p.remove(io)
+}
+
+// A code repo that doesn't ignore ape/: start warns, pause still works (the link is untracked,
+// not ignored).
+test "TestApeNotIgnored" (io: std::Io) {
+    let p: WtProject = try new_wt_project(io)
+    try p.git(p.root, ["rm", "-q", ".gitignore"], io)
+    try p.git(p.root, ["commit", "-q", "-m", "no ignore"], io)
+    try p.task("T6-y", "Y", ["kind: chore", "pri: 3", "status: ready", "area: docs/"], io)
+
+    let out: String = p.must_run(Env.start, ["6"], io)
+    testing::expect(
+        out.ends_with(
+            "\nwarning: ape/ not ignored by the code repo; run ape init in the main worktree\n",
+        ),
+    )
+    p.must_run(Env.pause, ["6"], io)
+    testing::expect(!lexists(p.wt("T6-y"), io))
+    p.remove(io)
+}
+
+test "TestPauseDeletedWorktree" (io: std::Io) {
+    let p: WtProject = try new_wt_project(io)
+    try p.task("T7-z", "Z", ["kind: chore", "pri: 3", "status: ready", "area: docs/"], io)
+    p.must_run(Env.start, ["7"], io)
+    try fs::remove_tree(p.wt("T7-z"), io)
+    p.must_run(Env.pause, ["7"], io)
+    testing::expect(!(try p.git(p.root, ["worktree", "list"], io)).contains("T7-z"))
+    p.must_run(Env.start, ["7"], io)  // and it can be started again
+    p.remove(io)
+}

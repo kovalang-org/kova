@@ -1,0 +1,816 @@
+import std
+import std::fs
+import std::testing
+import ape::framework
+import ape::gitx
+import ape::task
+
+fn now() std::Timestamp {
+    return std::Timestamp.parse("2026-11-12T12:00:00Z") ?? testing::simulated_start()
+}
+
+// A task; kv alternates header keys and values, a later value replacing an earlier one.
+fn mk(num: i64, title: String, kv: []String) task::Task {
+    var c = task::Task.new(num, "s", title)
+    var i: usize = 0
+    for i + 1 < kv.len() {
+        let at: ?usize = c.header.index_where(fn(f: task::Field) bool {
+            return f.key == kv[i]
+        })
+        if at != null {
+            c.header[at].value = kv[i + 1].clone()
+        } else {
+            c.header->push(task::Field{ key: kv[i].clone(), value: kv[i + 1].clone() })
+        }
+        i += 2
+    }
+    return c
+}
+
+fn with_ask(c: own task::Task, ask: String) task::Task {
+    var t: task::Task = own c
+    t.ask = ask.clone()
+    return t
+}
+
+// A ready task with labels kv over kind feat, pri 2, area x/.
+fn ready(num: i64, kv: []String) task::Task {
+    var all = List<String>.from(["kind", "feat", "pri", "2", "status", "ready", "area", "x/"])
+    for x in kv {
+        all->push(x.clone())
+    }
+    return mk(num, "t", all)
+}
+
+fn none() List<String> {
+    return List<String>.new()
+}
+
+fn wt(branch: String) gitx::Worktree {
+    return gitx::Worktree.at("/wt/${branch}", branch)
+}
+
+fn br(name: String) gitx::Branch {
+    return gitx::Branch{ name: name.clone(), last: now() }
+}
+
+fn conflict(files: []String, regenerated: bool) Conflict {
+    return Conflict{ files: files.clone(), regenerated: regenerated }
+}
+
+test "TestClash" {
+    let cases: [_][3]String = [
+        ["auth", "auth", "true"],
+        ["auth/", "auth", "true"],
+        ["auth/", "auth/session", "true"],
+        ["auth/session/", "auth", "true"],
+        ["auth", "authz", "false"],
+        ["auth/a", "auth/b", "false"],
+        ["ui/ auth/", "db/ auth/x.go", "true"],
+        ["ui/", "db/", "false"],
+        [".", "db/x.go", "true"],
+        ["ui/", "./", "true"],
+        ["", "auth", "false"],
+        ["/", "auth", "false"],
+        ["a/b", "a/bc", "false"],
+    ]
+    for tc in cases {
+        let want: bool = tc[2] == "true"
+        testing::expect_eq(
+            "${tc[0]} ${tc[1]}: ${clash(task::fields(tc[0]), task::fields(tc[1]))}",
+            "${tc[0]} ${tc[1]}: ${want}",
+        )
+        // symmetry
+        testing::expect_eq(
+            "${tc[1]} ${tc[0]}: ${clash(task::fields(tc[1]), task::fields(tc[0]))}",
+            "${tc[1]} ${tc[0]}: ${want}",
+        )
+    }
+}
+
+// The board's rows by number, a line each: "T1 DOING [12m since commit]".
+fn (b: Board).rows_by_num() String {
+    var rows = List<String>.new()
+    var nums = List<i64>.new()
+    for r in b.rows {
+        nums->push(r.task.num)
+    }
+    nums->sort()
+    for n in nums {
+        for r in b.rows {
+            if r.task.num == n {
+                rows->push("T${n} ${COL_NAMES[r.col.index()]} [${r.marks.join("; ")}]")
+            }
+        }
+    }
+    return rows.join("\n")
+}
+
+// Builds s (at now) and checks its rows and CHECK lines.
+fn expect_board(name: String, s: own State, rows: String, check: String) {
+    var st: State = own s
+    st.now = now()
+    let b: Board = st.build()
+    testing::expect_eq("${name}:\n${b.rows_by_num()}", "${name}:\n${rows}")
+    testing::expect_eq("${name}:\n${b.check.join("\n")}", "${name}:\n${check}")
+}
+
+fn state() State {
+    return State.empty(now())
+}
+
+test "TestBuildClassify" {
+    var s: State = state()
+    s.tasks->push(ready(1, none()))
+    s.worktrees->push(wt("ape/T1-any-name"))
+    s.last_own->put("/wt/ape/T1-any-name", now() - 12min)
+    expect_board("doing: worktree on the task's branch", own s, "T1 DOING [12m since commit]", "")
+
+    s = state()
+    s.tasks->push(ready(1, none()))
+    s.worktrees->push(wt("ape/T1-x"))
+    expect_board("doing: no commits beyond base", own s, "T1 DOING [no commits]", "")
+
+    s = state()
+    s.tasks->push(mk(1, "t", ["kind", "owner", "status", "blocked", "needs", "owner"]))
+    s.tasks->push(mk(2, "t", ["kind", "owner", "status", "ready"]))
+    s.worktrees->push(wt("ape/T1-x"))
+    s.worktrees->push(wt("ape/T2-x"))
+    expect_board(
+        "doing beats you for kind owner: the owner is doing it",
+        own s,
+        "T1 DOING [no commits]\nT2 DOING [no commits]",
+        "",
+    )
+
+    s = state()
+    s.tasks->push(ready(1, ["status", "blocked", "needs", "owner"]))
+    s.tasks->push(with_ask(ready(2, ["status", "blocked", "needs", "owner"]), "ok?"))
+    s.tasks->push(ready(3, ["area", "x/y", "excl", "yes"]))
+    s.worktrees->push(wt("ape/T1-x"))
+    s.worktrees->push(wt("ape/T2-x"))
+    s.last_own->put("/wt/ape/T2-x", now() - 4h)
+    expect_board(
+        "you beats doing for needs owner: the agent waits on the owner",
+        own s,
+        "T1 OWNER [needs owner; doing]\nT2 OWNER [doing]\nT3 READY [clashes T1, T2]",
+        "",
+    )
+
+    s = state()
+    s.tasks->push(ready(1, ["status", "blocked", "needs", "T3"]))
+    s.tasks->push(ready(2, ["status", "blocked", "needs", "owner"]))
+    s.tasks->push(ready(3, none()))
+    s.worktrees->push(wt("ape/T1-x"))
+    s.worktrees->push(wt("ape/T2-x"))
+    s.worktrees->push(wt("ape/T3-x"))
+    s.last_own->put("/wt/ape/T1-x", now() - 4h)
+    s.last_own->put("/wt/ape/T3-x", now() - 4h)
+    s.started->put("/wt/ape/T2-x", now() - 4h)
+    expect_board(
+        "no quiet while blocked: the agent waits",
+        own s,
+        "T1 DOING [4h since commit]\nT2 OWNER [needs owner; doing]\nT3 DOING [4h since commit]",
+        "T3: quiet 4h (worktree, no commit)",
+    )
+
+    s = state()
+    s.tasks->push(mk(1, "t", ["status", "new"]))
+    s.worktrees->push(wt("ape/T1-x"))
+    expect_board("doing beats new", own s, "T1 DOING [no commits]", "")
+
+    s = state()
+    s.tasks->push(ready(1, ["status", "blocked", "needs", "owner"]))
+    s.tasks->push(mk(2, "t", ["kind", "owner", "status", "ready"]))
+    s.tasks->push(with_ask(mk(3, "t", ["kind", "owner", "status", "ready"]), "ok?"))
+    expect_board(
+        "you: needs owner, kind owner, ask hides the mark",
+        own s,
+        "T1 OWNER [needs owner]\nT2 OWNER [needs owner]\nT3 OWNER []",
+        "",
+    )
+
+    s = state()
+    s.tasks->push(mk(1, "t", ["kind", "owner", "status", "new"]))
+    expect_board("you beats new", own s, "T1 OWNER [needs owner]", "")
+
+    s = state()
+    s.tasks->push(mk(1, "t", ["status", "new"]))
+    s.tasks->push(mk(2, "t", ["status", "triage", "from", "web@3f2a9c1"]))
+    expect_board(
+        "new: new, triage, from",
+        own s,
+        "T1 NEW []\nT2 NEW [triage; from web@3f2a9c1]",
+        "",
+    )
+
+    s = state()
+    s.tasks->push(ready(1, none()))
+    s.tasks->push(ready(2, ["status", "blocked", "needs", "1"]))
+    expect_board("blocked on an existing task", own s, "T1 READY []\nT2 BLOCKED [needs T1]", "")
+
+    s = state()
+    s.tasks->push(ready(2, ["status", "blocked", "needs", "0009"]))
+    expect_board(
+        "blocked on a gone task",
+        own s,
+        "T2 BLOCKED [needs T9 (gone)]",
+        "T2: needs T9: all done; ape set T2 status=ready needs=",
+    )
+
+    s = state()
+    s.tasks->push(ready(1, none()))
+    s.tasks->push(ready(2, ["status", "blocked", "needs", "1 9"]))
+    s.tasks->push(ready(3, ["status", "blocked", "needs", "8 9"]))
+    s.dropped->put(9, true)
+    s.dropped->put(8, false)
+    expect_board(
+        "blocked on dropped tasks: CHECK per dropped one, no all-done hint",
+        own s,
+        "T1 READY []\nT2 BLOCKED [needs T1]\nT3 BLOCKED [needs T8 T9 (gone)]",
+        "T2: needs T9, dropped; ape set T2 needs=… (what replaces it), or drop T2\nT3: needs T9, dropped; ape set T3 needs=… (what replaces it), or drop T3",
+    )
+
+    s = state()
+    s.tasks->push(ready(3, none()))
+    s.tasks->push(ready(7, none()))
+    s.tasks->push(ready(10, ["status", "blocked", "needs", "3 5 07"]))
+    s.tasks->push(ready(11, ["status", "blocked", "needs", "5 3"]))
+    expect_board(
+        "blocked on several tasks: the mark lists the open ones",
+        own s,
+        "T3 READY []\nT7 READY []\nT10 BLOCKED [needs T3 T7]\nT11 BLOCKED [needs T3]",
+        "",
+    )
+
+    s = state()
+    s.tasks->push(ready(10, ["status", "blocked", "needs", "3 5 7"]))
+    expect_board(
+        "blocked on several tasks, all gone",
+        own s,
+        "T10 BLOCKED [needs T3 T5 T7 (gone)]",
+        "T10: needs T3 T5 T7: all done; ape set T10 status=ready needs=",
+    )
+
+    s = state()
+    s.tasks->push(ready(1, none()))
+    s.tasks->push(ready(2, ["area", "y/"]))
+    s.worktree_dir = "/wt"
+    var mid = gitx::Worktree.at("/wt/T1-old-name", "")
+    mid.detached = true
+    s.worktrees->push(own mid)
+    var elsewhere = gitx::Worktree.at("/elsewhere/T2-x", "")
+    elsewhere.detached = true
+    s.worktrees->push(own elsewhere)
+    s.branches->push(br("ape/T1-old-name"))
+    s.branches->push(br("ape/T2-x"))
+    s.last_own->put("/wt/T1-old-name", now() - 1h)
+    expect_board(
+        "doing: detached worktree at the task's path (mid-rebase), any slug",
+        own s,
+        "T1 DOING [1h since commit]\nT2 READY [paused]",
+        "",
+    )
+
+    s = state()
+    s.tasks->push(ready(1, none()))
+    var pruned = gitx::Worktree.at("/wt/ape/T1-x", "ape/T1-x")
+    pruned.prunable = true
+    s.worktrees->push(own pruned)
+    s.branches->push(br("ape/T1-x"))
+    expect_board(
+        "prunable worktree: not doing, paused, CHECK",
+        own s,
+        "T1 READY [paused]",
+        "T1: worktree /wt/ape/T1-x missing; ape pause T1 prunes it",
+    )
+
+    s = state()
+    s.tasks->push(ready(1, none()))
+    s.worktrees->push(wt("ape/T1-new"))
+    s.branches->push(br("ape/T1-old"))
+    s.branches->push(br("ape/T1-new"))
+    expect_board(
+        "several branches",
+        own s,
+        "T1 DOING [no commits]",
+        "T1: several branches: ape/T1-new, ape/T1-old; delete the stale one",
+    )
+
+    s = state()
+    s.tasks->push(ready(1, ["area", "auth/"]))
+    s.tasks->push(ready(2, ["area", "ui/ auth/session", "excl", "yes"]))
+    s.tasks->push(ready(3, ["area", "db/"]))
+    s.tasks->push(ready(4, ["area", "ui/"]))
+    s.tasks->push(ready(5, ["area", "auth", "excl", "yes"]))
+    s.tasks->push(ready(6, ["area", "ui/x"]))  // overlaps T4, neither excl: no clash
+    s.worktrees->push(wt("ape/T4-ui"))
+    s.worktrees->push(wt("ape/T1-auth"))
+    for name in ["ape/T1-auth", "ape/T4-ui", "ape/T2-x", "ape/T3-db"] {
+        s.branches->push(br(name))
+    }
+    expect_board(
+        "ready: clashes when either is excl, sorted, paused",
+        own s,
+        "T1 DOING [no commits]\nT2 READY [clashes T1, T4; paused]\nT3 READY [paused]\nT4 DOING [no commits]\nT5 READY [clashes T1]\nT6 READY []",
+        "",
+    )
+
+    s = state()
+    s.tasks->push(ready(1, ["area", ".", "excl", "yes"]))
+    s.tasks->push(ready(2, ["area", "docs/"]))
+    s.tasks->push(ready(3, ["area", "ui/"]))
+    s.worktrees->push(wt("ape/T1-fmt"))
+    expect_board(
+        "ready: excl on the task with a worktree; any overlap",
+        own s,
+        "T1 DOING [no commits]\nT2 READY [clashes T1]\nT3 READY [clashes T1]",
+        "",
+    )
+
+    s = state()
+    s.tasks->push(ready(1, ["area", "a/"]))
+    s.tasks->push(ready(2, ["area", "b/"]))
+    s.tasks->push(ready(3, ["area", "x/", "excl", "yes"]))
+    s.tasks->push(ready(4, ["area", "x/y"]))
+    s.tasks->push(ready(5, ["area", "q/"]))
+    s.worktrees->push(wt("ape/T1-a"))
+    s.worktrees->push(wt("ape/T2-b"))
+    s.worktrees->push(wt("ape/T3-x"))
+    for name in ["ape/T1-a", "ape/T2-b", "ape/T3-x", "ape/T4-y", "ape/T5-q"] {
+        s.branches->push(br(name))
+    }
+    s.conflicts->put([4, 1], conflict(["a.go", "b.go", "c.go", "d.go", "e.go"], false))
+    s.conflicts->put([4, 2], conflict(["gen.txt"], true))
+    s.conflicts->put([4, 3], conflict(["x/y/z.go"], false))
+    s.conflicts->put([5, 2], conflict(["go.sum"], false))
+    expect_board(
+        "ready: real conflicts with a paused branch; regenerated only hidden; excl clash wins",
+        own s,
+        "T1 DOING [no commits]\nT2 DOING [no commits]\nT3 DOING [no commits]\nT4 READY [clashes T3; conflicts T1: a.go, b.go, c.go, +2 more; paused]\nT5 READY [conflicts T2: go.sum; paused]",
+        "",
+    )
+
+    s = state()
+    s.tasks->push(ready(1, none()))
+    s.tasks->push(ready(2, ["area", "y/"]))
+    s.tasks->push(ready(3, ["area", "z/"]))
+    s.worktrees->push(wt("ape/T1-a"))
+    s.worktrees->push(wt("ape/T2-b"))
+    s.worktrees->push(wt("ape/T3-c"))
+    s.main_branch = "master"
+    s.main_conflicts->put(1, conflict(["x/a.go"], false))
+    s.main_conflicts->put(2, conflict(["corpus/e/expected.txt"], true))
+    expect_board(
+        "doing: conflicts with main, regenerated only said so",
+        own s,
+        "T1 DOING [no commits; conflicts master: x/a.go]\nT2 DOING [no commits; conflicts master in regenerated files only: corpus/e/expected.txt]\nT3 DOING [no commits]",
+        "",
+    )
+
+    s = state()
+    s.tasks->push(mk(1, "t", none()))
+    s.tasks->push(mk(2, "t", ["status", "done"]))
+    s.tasks->push(mk(3, "t", ["status", "blocked"]))
+    s.tasks->push(mk(4, "t", ["status", "blocked", "needs", "soon"]))
+    s.tasks->push(mk(5, "t", ["status", "blocked", "needs", "owner 3"]))
+    expect_board(
+        "broken labels go to new",
+        own s,
+        "T1 NEW []\nT2 NEW []\nT3 NEW []\nT4 NEW []\nT5 NEW []",
+        "",
+    )
+
+    s = state()
+    s.tasks->push(ready(1, none()))
+    s.worktrees->push(gitx::Worktree.at("/main", "main"))
+    s.worktrees->push(wt("ape/board"))
+    s.worktrees->push(wt("ape/T31-foo"))
+    s.worktrees->push(gitx::Worktree.at("/d", ""))
+    for name in ["ape/board", "ape/12-short", "ape/T31-foo", "ape/T32-bar"] {
+        s.branches->push(br(name))
+    }
+    expect_board(
+        "branches and worktrees without a task; other branches ignored",
+        own s,
+        "T1 READY []",
+        "ape/T31-foo: worktree without a task\nape/T32-bar: branch without a task",
+    )
+
+    s = state()
+    s.problems->push(task::Problem{ num: 3, file: "T3-x.md", msg: "invalid pri" })
+    s.problems->push(task::Problem{ num: 0, file: "notes.md", msg: "bad filename" })
+    s.outdated = true
+    expect_board(
+        "problems and outdated",
+        own s,
+        "",
+        "T3: invalid pri\nnotes.md: bad filename\n_FRAMEWORK.md: outdated; run ape init",
+    )
+}
+
+struct SinceCase {
+    ago: std::Duration,
+    mark: String,
+    quiet: String,
+}
+
+test "TestBuildSinceCommit" {
+    let cases: [_]SinceCase = [
+        SinceCase{ ago: 0s, mark: "0m since commit", quiet: "" },
+        SinceCase{ ago: 59min + 59s, mark: "59m since commit", quiet: "" },
+        SinceCase{ ago: 1h, mark: "1h since commit", quiet: "" },
+        SinceCase{ ago: 3h - 1s, mark: "2h since commit", quiet: "" },
+        SinceCase{ ago: 3h, mark: "3h since commit", quiet: "T1: quiet 3h (worktree, no commit)" },
+        SinceCase{
+            ago: 48h - 1s,
+            mark: "47h since commit",
+            quiet: "T1: quiet 47h (worktree, no commit)",
+        },
+        SinceCase{ ago: 48h, mark: "2d since commit", quiet: "T1: quiet 2d (worktree, no commit)" },
+        SinceCase{ ago: -1min, mark: "0m since commit", quiet: "" },
+    ]
+    for tc in cases {
+        var s: State = state()
+        s.tasks->push(mk(1, "t", ["status", "ready"]))
+        s.worktrees->push(wt("ape/T1-x"))
+        s.last_own->put("/wt/ape/T1-x", now() - tc.ago)
+        let b: Board = s.build()
+        testing::expect_eq(b.rows[0].marks, List<String>.from([tc.mark.clone()]))
+        testing::expect_eq(b.check.join("\n"), tc.quiet)
+    }
+}
+
+test "TestBuildQuietWithoutCommits" {
+    let agos: [2]std::Duration = [3h - 1s, 4h]
+    let quiet: [2]String = ["", "T1: quiet 4h (no commits since start)"]
+    for i, ago in agos {
+        var s: State = state()
+        s.tasks->push(mk(1, "t", ["status", "ready"]))
+        s.worktrees->push(wt("ape/T1-x"))
+        s.started->put("/wt/ape/T1-x", now() - ago)
+        let b: Board = s.build()
+        testing::expect_eq(b.rows[0].marks, List<String>.from(["no commits"]))
+        testing::expect_eq(b.check.join("\n"), quiet[i])
+    }
+}
+
+test "TestResolve" {
+    var wts = List<gitx::Worktree>.new()
+    wts->push(gitx::Worktree.at("/r", "main"))
+    wts->push(gitx::Worktree.at("/r-wt/T12-a", "ape/T12-a"))
+    var mid = gitx::Worktree.at("/r-wt/T12-b", "")  // mid-rebase
+    mid.detached = true
+    wts->push(own mid)
+    wts->push(gitx::Worktree.at("/r-wt/T13-c", "ape/T13-c"))  // its branch decides, not its path
+    wts->push(gitx::Worktree.at("/r-wt/T12-d", "ape/T14-d"))  // likewise
+    var outside = gitx::Worktree.at("/other/T12-e", "")  // outside the worktree dir
+    outside.detached = true
+    wts->push(own outside)
+    var gone = gitx::Worktree.at("/r-wt/T12-gone", "ape/T12-gone")
+    gone.prunable = true
+    wts->push(own gone)
+    var brs = List<gitx::Branch>.new()
+    for name in ["ape/T12-z", "ape/T12-a", "ape/12-short", "main", "ape/T13-c"] {
+        brs->push(br(name))
+    }
+    let w: Work = resolve(12, "/r-wt", wts, brs)
+    testing::expect_eq(w.branches, List<String>.from(["ape/T12-a", "ape/T12-z"]))
+    var paths = List<String>.new()
+    for x in w.worktrees {
+        paths->push(x.path.clone())
+    }
+    testing::expect_eq(paths, List<String>.from(["/r-wt/T12-a", "/r-wt/T12-b", "/r-wt/T12-gone"]))
+    testing::expect_eq(w.branch(), "")
+    let live: ?gitx::Worktree = w.live()
+    if live == null {
+        panic("no live worktree")
+    }
+    testing::expect_eq(live.path, "/r-wt/T12-a")
+
+    var only = gitx::Worktree.at("/r-wt/T40-x", "ape/T40-x")
+    only.prunable = true
+    let p: Work = resolve(40, "/r-wt", [only], [br("ape/T40-x")])
+    testing::expect(p.live() == null)
+    testing::expect_eq(p.branch(), "ape/T40-x")
+}
+
+test "TestBuildOrder" {
+    var s: State = state()
+    s.tasks->push(mk(9, "t", ["status", "ready"]))
+    s.tasks->push(mk(8, "t", ["status", "ready", "pri", "2"]))
+    s.tasks->push(mk(7, "t", ["status", "new"]))
+    s.tasks->push(mk(6, "t", ["status", "ready", "pri", "1"]))
+    s.tasks->push(mk(5, "t", ["status", "ready", "pri", "2"]))
+    s.tasks->push(mk(4, "t", ["status", "ready", "pri", "bogus"]))
+    s.tasks->push(mk(3, "t", ["kind", "owner"]))
+    s.tasks->push(mk(1, "t", ["status", "ready"]))
+    s.tasks->push(mk(2, "t", ["kind", "owner", "pri", "3"]))
+    s.tasks->push(mk(10, "t", ["status", "new", "needs", "owner"]))
+    s.tasks->push(mk(11, "t", ["status", "blocked", "needs", "owner", "pri", "1"]))
+    let b: Board = s.build()
+    var got = List<i64>.new()
+    for r in b.rows {
+        got->push(r.task.num)
+    }
+    testing::expect_eq(got, List<i64>.from([11, 2, 3, 10, 7, 6, 5, 8, 1, 4, 9]))
+}
+
+fn entry(subject: String) gitx::LogEntry {
+    return gitx::LogEntry{ time: now(), subject: subject.clone() }
+}
+
+test "TestBuildDone" {
+    var s: State = state()
+    for subject in [
+        "done(T12): login works (code abc1234)",
+        "set(T3): pri=1",
+        "drop(T12345): dup of T3",
+        "done x y",
+        "done(T4):",
+        "done T5 old-style: x",
+        "done(x): y",
+        "done(T6) no colon",
+        "dropped(T7): x",
+    ] {
+        s.done->push(entry(subject))
+    }
+    let b: Board = s.build()
+    testing::expect_eq(
+        b.done,
+        List<String>.from([
+            "T12  done  login works (code abc1234)",
+            "T12345 drop  dup of T3",
+            "T4   done",
+        ]),
+    )
+}
+
+test "TestFit" {
+    let exact: String = "é".repeat(WIDTH)
+    testing::expect_eq(fit(exact), exact)  // a line of exactly WIDTH code points isn't cut
+    testing::expect_eq(fit("${exact}x"), "${"é".repeat(WIDTH - 1)}…")
+    testing::expect_eq(fit("${"a".repeat(WIDTH - 2)}  bc"), "${"a".repeat(WIDTH - 2)}…")  // no spaces before …
+}
+
+// _FRAMEWORK.md's board example.
+fn example_state() State {
+    var s: State = state()
+    s.tasks->push(
+        with_ask(
+            mk(
+                3,
+                "Approve the pricing page copy",
+                ["kind", "owner", "pri", "1", "status", "ready"],
+            ),
+            "Ship the shorter copy? rec: yes; the long one tested worse.",
+        ),
+    )
+    s.tasks->push(
+        mk(4, "OAuth login", ["kind", "feat", "pri", "1", "status", "ready", "area", "auth/"]),
+    )
+    s.tasks->push(
+        mk(
+            5,
+            "Session expires early",
+            ["kind", "bug", "pri", "1", "status", "ready", "area", "auth/session.go"],
+        ),
+    )
+    s.tasks->push(
+        mk(
+            7,
+            "Export to CSV",
+            ["kind", "feat", "pri", "2", "status", "blocked", "area", "export/", "needs", "owner"],
+        ),
+    )
+    s.tasks->push(
+        mk(
+            9,
+            "Upgrade the test runner",
+            ["kind", "chore", "pri", "2", "status", "ready", "area", "ci/"],
+        ),
+    )
+    s.tasks->push(
+        mk(
+            11,
+            "Dark mode flickers on load",
+            ["kind", "bug", "status", "new", "from", "web@3f2a9c1"],
+        ),
+    )
+    s.tasks->push(
+        mk(
+            12,
+            "Split auth/ into packages",
+            ["kind", "chore", "pri", "3", "status", "ready", "area", "auth/", "excl", "yes"],
+        ),
+    )
+    s.worktrees->push(gitx::Worktree.at("/r", "main"))
+    s.worktrees->push(wt("ape/T4-oauth-login"))
+    for name in ["ape/T4-oauth-login", "ape/T9-test-runner", "ape/T31-foo"] {
+        s.branches->push(br(name))
+    }
+    s.last_own->put("/wt/ape/T4-oauth-login", now() - 12min)
+    s.done->push(entry("done(T2): signup form + validation; e2e green (code 8c1d2e4)"))
+    s.conflicts->put([9, 4], conflict(["go.mod"], false))
+    s.main_conflicts->put(4, conflict(["auth/session.go"], false))
+    s.main_branch = "main"
+    return s
+}
+
+fn everything_state() State {
+    var s: State = state()
+    s.tasks->push(
+        with_ask(
+            mk(1, "Pick a database", ["kind", "owner", "pri", "1", "status", "ready"]),
+            "Postgres or SQLite? rec: SQLite.",
+        ),
+    )
+    s.tasks->push(mk(2, "Buy the domain", ["kind", "owner", "status", "new"]))
+    s.tasks->push(
+        mk(
+            3,
+            "Billing",
+            ["kind", "feat", "pri", "2", "status", "blocked", "area", "billing/", "needs", "owner"],
+        ),
+    )
+    s.tasks->push(
+        with_ask(
+            mk(
+                4,
+                "Payments",
+                ["kind", "feat", "pri", "1", "status", "blocked", "area", "pay/", "needs", "owner"],
+            ),
+            "Stripe or Paddle? Stripe has the better API and docs, Paddle handles VAT as merchant of record. rec: Stripe, since we're EU-only for now and can file VAT ourselves.",
+        ),
+    )
+    s.tasks->push(
+        mk(
+            5,
+            "Invoices",
+            ["kind", "feat", "pri", "2", "status", "blocked", "area", "invoice/", "needs", "owner"],
+        ),
+    )
+    s.tasks->push(mk(6, "Sign the contract", ["kind", "owner", "pri", "1", "status", "ready"]))
+    s.tasks->push(mk(10, "Login", ["kind", "feat", "pri", "1", "status", "ready", "area", "auth/"]))
+    s.tasks->push(
+        mk(11, "Search", ["kind", "feat", "pri", "2", "status", "ready", "area", "search/ ui/"]),
+    )
+    s.tasks->push(
+        mk(12, "Stale thing", ["kind", "chore", "pri", "3", "status", "ready", "area", "ci/"]),
+    )
+    s.tasks->push(mk(13, "Unlabelled work", ["status", "ready"]))
+    s.tasks->push(mk(20, "Crash on save", ["kind", "bug", "status", "new", "from", "app@1234567"]))
+    s.tasks->push(mk(21, "Slow start", ["kind", "bug", "status", "triage"]))
+    s.tasks->push(mk(22, "Odd status", ["kind", "bug", "status", "later"]))
+    s.tasks->push(
+        mk(
+            30,
+            "Reports",
+            ["kind", "feat", "pri", "2", "status", "blocked", "area", "reports/", "needs", "11"],
+        ),
+    )
+    s.tasks->push(
+        mk(
+            31,
+            "Exports",
+            ["kind", "feat", "pri", "3", "status", "blocked", "area", "export/", "needs", "99"],
+        ),
+    )
+    s.tasks->push(
+        mk(
+            32,
+            "Launch",
+            [
+                "kind",
+                "feat",
+                "pri",
+                "2",
+                "status",
+                "blocked",
+                "area",
+                "launch/",
+                "needs",
+                "10 98 30",
+            ],
+        ),
+    )
+    s.tasks->push(
+        mk(
+            40,
+            "Session fix",
+            [
+                "kind",
+                "bug",
+                "pri",
+                "1",
+                "status",
+                "ready",
+                "area",
+                "auth/session ui/nav",
+                "excl",
+                "yes",
+            ],
+        ),
+    )
+    s.tasks->push(
+        mk(41, "Resume me", ["kind", "spike", "pri", "2", "status", "ready", "area", "spikes/"]),
+    )
+    s.tasks->push(mk(42, "Nav polish", ["kind", "feat", "status", "ready", "area", "ui"]))
+    s.tasks->push(
+        mk(43, "Refunds", ["kind", "feat", "pri", "2", "status", "ready", "area", "pay/refunds"]),
+    )
+    s.problems->push(
+        task::Problem{
+            num: 22,
+            file: "T22-odd.md",
+            msg: "status later not in new, triage, ready, blocked",
+        },
+    )
+    s.problems->push(task::Problem{ num: 0, file: "todo.md", msg: "bad filename" })
+    s.worktrees->push(gitx::Worktree.at("/r", "main"))
+    for name in [
+        "ape/T4-payments",
+        "ape/T5-invoices",
+        "ape/T6-contract",
+        "ape/T10-login",
+        "ape/T11-search",
+        "ape/T12-stale",
+        "ape/T13-unlabelled",
+        "ape/T50-orphan",
+    ] {
+        s.worktrees->push(wt(name))
+    }
+    for name in [
+        "ape/T10-login",
+        "ape/T11-search",
+        "ape/T12-stale",
+        "ape/T13-unlabelled",
+        "ape/T41-resume",
+        "ape/T50-orphan",
+        "ape/T51-gone",
+        "ape/T4-payments",
+        "ape/T5-invoices",
+        "ape/T6-contract",
+    ] {
+        s.branches->push(br(name))
+    }
+    s.last_own->put("/wt/ape/T4-payments", now() - 20min)
+    s.last_own->put("/wt/ape/T6-contract", now() - 1h)
+    s.last_own->put("/wt/ape/T10-login", now() - 5min)
+    s.last_own->put("/wt/ape/T11-search", now() - 26h)
+    s.last_own->put("/wt/ape/T12-stale", now() - 80h)
+    s.started->put("/wt/ape/T13-unlabelled", now() - 4h)
+    for subject in [
+        "done(T5): signup form + validation (code 8c1d2e4)",
+        "drop(T6): dup of T20",
+        "done(T7): CSV and JSON importers, streaming, 40 MB in 1.2 s, round-trip tests green; left: XLSX and the progress bar (T44) (code 1a2b3c4)",
+        "done(T8): a",
+        "done(T9): b",
+        "done(T14): c",  // beyond the first 5
+    ] {
+        s.done->push(entry(subject))
+    }
+    s.conflicts->put([41, 10], conflict(["corpus/a/expected.txt"], true))
+    s.conflicts->put([41, 11], conflict(["search/index.go", "ui/list.go"], false))
+    s.main_conflicts->put(10, conflict(["corpus/a/expected.txt"], true))
+    s.main_conflicts->put(11, conflict(["a", "b", "c", "d"], false))
+    s.main_branch = "main"
+    s.dropped->put(99, true)
+    s.outdated = true
+    return s
+}
+
+fn golden(name: String, got: String, io: std::Io) !std::IoError {
+    var f = try fs::FileReader.open("testdata/${name}.golden", io)
+    let want: String = try f->read_all(1 << 20, io)
+    testing::expect_eq("${name}:\n${got}", "${name}:\n${want}")
+}
+
+// There is no -update flag: a new golden file is written by hand from the failure's output.
+test "TestRenderGolden" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    try golden("empty", state().build().render(), io)
+    try golden("example", example_state().build().render(), io)
+    try golden("everything", everything_state().build().render(), io)
+}
+
+// The example against _FRAMEWORK.md's own board, below its first line: that line's counts include
+// tasks the example doesn't show.
+test "TestRenderMatchesFramework" {
+    let doc: String = framework::framework_md()
+    let after: ?std::Cut = doc.cut("$ ape\n")
+    if after == null {
+        panic("no `$ ape` block in _FRAMEWORK.md")
+    }
+    let block: ?std::Cut = after.after.cut("```")
+    if block == null {
+        panic("no `$ ape` block in _FRAMEWORK.md")
+    }
+    let want: ?std::Cut = block.before.cut("\n")
+    let rendered: String = example_state().build().render()
+    let got: ?std::Cut = rendered.cut("\n")
+    if want == null || got == null {
+        panic("no first line")
+    }
+    testing::expect_eq(got.after, want.after)
+}

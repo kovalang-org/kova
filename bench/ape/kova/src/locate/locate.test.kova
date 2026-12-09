@@ -1,0 +1,210 @@
+// Real git in temporary directories. $APE_DIR is find's parameter here, so "unset" is "".
+import std
+import std::env
+import std::fs
+import std::testing
+import ape::gitx
+
+// The environment every git these tests start needs, theirs and the code's (see the README): no
+// user or system configuration, attributes or ignore files (hooks, signing, a default branch),
+// and a fixed identity. The original sets it in its own test process; a Kova test can't change
+// its own environment, which git inherits, so `kova test`'s caller sets it.
+const GIT_ENV: [7]String = [
+    "GIT_CONFIG_GLOBAL=/dev/null",
+    "GIT_CONFIG_NOSYSTEM=1",
+    "XDG_CONFIG_HOME=/dev/null",
+    "GIT_AUTHOR_NAME=t",
+    "GIT_AUTHOR_EMAIL=t@t",
+    "GIT_COMMITTER_NAME=t",
+    "GIT_COMMITTER_EMAIL=t@t",
+]
+
+// Stops the test unless GIT_ENV is set, rather than run git with the user's configuration.
+fn require_git_env(io: std::Io) {
+    for kv in GIT_ENV {
+        let cut: ?std::Cut = kv.cut("=")
+        if cut != null && env::get(cut.before, io) != cut.after {
+            panic("git isn't kept from your configuration: run `env ${GIT_ENV.join(" ")} kova test`")
+        }
+    }
+}
+
+struct Setup {
+    tmp: String,
+    root: String,
+    wt: String,
+}
+
+fn git(dir: String, args: []String, io: std::Io) !gitx::Error {
+    try gitx::Repo{ dir: dir.clone() }.run(args, io)
+}
+
+fn real(p: String, io: std::Io) String!std::IoError {
+    let r: ?String = try fs::realpath(p, io)
+    if r == null {
+        return std::IoError.NotFound
+    }
+    return r
+}
+
+// <tmp>/repo (a git repo with ape/ in it) and a linked worktree <tmp>/repo-wt/T12-x whose `ape`
+// links to it; the main root is resolved.
+fn setup(io: std::Io) Setup!gitx::Error {
+    require_git_env(io)
+    let made: String!std::IoError = make_dirs(io)
+    if made.error != null {
+        return gitx::Error{ args: List<String>.new(), code: -1, stderr: "${made.error}" }
+    }
+    let root: String = "${made}/repo"
+    try git(root, ["init", "-q", "-b", "main"], io)
+    try git(
+        root,
+        [
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "init",
+        ],
+        io,
+    )
+    let wt: String = worktree_path(root, "T12-x")
+    try git(root, ["worktree", "add", "-q", "-b", "ape/T12-x", wt.clone()], io)
+    if link_ape(root, wt, io).error != null {
+        return gitx::Error{ args: List<String>.new(), code: -1, stderr: "symlink" }
+    }
+    return Setup{ tmp: made.clone(), root: root.clone(), wt: wt.clone() }
+}
+
+fn make_dirs(io: std::Io) String!std::IoError {
+    let tmp: String = try real(try fs::mkdtemp(io), io)
+    let root: String = "${tmp}/repo"
+    try fs::mkdir("${root}/src/deep", io)
+    try fs::mkdir("${root}/ape/tasks", io)
+    try fs::FileWriter.open("${root}/ape/_FRAMEWORK.md", fs::IfExists.Fail, io)
+    try fs::chmod("${root}/ape/_FRAMEWORK.md", 0o444, io)
+    return tmp
+}
+
+fn link_ape(root: String, wt: String, io: std::Io) !std::IoError {
+    try fs::mkdir("${wt}/src", io)
+    try fs::symlink("${root}/ape", "${wt}/ape", io)
+}
+
+fn (s: Setup).remove(io: std::Io) {
+    if fs::remove_tree(s.tmp, io).error != null {}
+}
+
+// find from each cwd (as given, symlinks unresolved, as a shell's $PWD keeps them).
+fn find_from(ape: String, root: String, cwds: []String, io: std::Io) {
+    for cwd in cwds {
+        let got: Found!Error = find(cwd, "", io)
+        if got.error != null {
+            panic("Find(${cwd}): ${got.error}")
+        }
+        testing::expect_eq("${cwd}: ${got.ape_dir} ${got.main_root}", "${cwd}: ${ape} ${root}")
+    }
+}
+
+test "TestFind" (io: std::Io) {
+    let s: Setup = try setup(io)
+    let ape: String = "${s.root}/ape"
+    find_from(
+        ape,
+        s.root,
+        [
+            s.root.clone(),  // root
+            "${s.root}/src/deep",  // nested subdir
+            ape.clone(),  // inside ape
+            "${ape}/tasks",  // inside ape/tasks
+            s.wt.clone(),  // worktree
+            "${s.wt}/src",  // worktree subdir
+            "${s.wt}/ape/tasks",  // via worktree's ape
+        ],
+        io,
+    )
+    testing::expect_eq(try ape_dir(s.wt, "", io), ape)
+    s.remove(io)
+}
+
+fn move_ape(root: String, ape: String, io: std::Io) !std::IoError {
+    try fs::mkdir(path_dir(ape), io)
+    try fs::rename("${root}/ape", ape, io)
+}
+
+fn path_dir(p: String) String in p {
+    let cut: ?std::Cut = p.cut_last("/")
+    if cut == null {
+        return p
+    }
+    return cut.before
+}
+
+// The main root's `ape` is a symlink to a directory outside the repo (its own git repo). The
+// main root is still the code repo's, not the ape dir's parent.
+test "TestFindApeElsewhere" (io: std::Io) {
+    let s: Setup = try setup(io)
+    let ape: String = "${s.tmp}/notes/ape"
+    try move_ape(s.root, ape, io)
+    try git(ape, ["init", "-q"], io)
+    try fs::symlink(ape, "${s.root}/ape", io)
+    find_from(
+        ape,
+        s.root,
+        [
+            s.root.clone(),  // root
+            "${s.root}/src/deep",  // nested subdir
+            "${s.root}/ape/tasks",  // via root's ape
+            "${s.wt}/src",  // worktree
+            "${s.wt}/ape/tasks",  // via worktree's ape
+            "${s.wt}/ape",  // worktree's ape itself
+            "${s.root}/ape",  // via root's ape, itself
+        ],
+        io,
+    )
+    s.remove(io)
+}
+
+test "TestApeDirNotFound" (io: std::Io) {
+    let s: Setup = try setup(io)
+    testing::expect_err(ape_dir(s.tmp, "", io), Error.NotFound)
+    // An ape/ without _FRAMEWORK.md isn't one.
+    let other: String = "${s.tmp}/other"
+    try fs::mkdir("${other}/ape/tasks", io)
+    testing::expect_err(ape_dir("${other}/ape/tasks", "", io), Error.NotFound)
+    s.remove(io)
+}
+
+test "TestFindEnv" (io: std::Io) {
+    let s: Setup = try setup(io)
+    let ape: String = "${s.root}/ape"
+    let env: String = "${s.wt}/ape"
+    // Outside any repo: the ape dir's parent.
+    let outside: String = try real(try fs::mkdtemp(io), io)
+    testing::expect_eq(
+        try find(outside, env, io),
+        Found{ ape_dir: ape.clone(), main_root: s.root.clone() },
+    )
+    try fs::remove_tree(outside, io)
+    // In a repo: that repo's main root, wherever $APE_DIR points.
+    let other: String = "${s.tmp}/other"
+    try fs::mkdir("${other}/sub", io)
+    try git(other, ["init", "-q"], io)
+    testing::expect_eq(
+        try find("${other}/sub", env, io),
+        Found{ ape_dir: ape.clone(), main_root: other.clone() },
+    )
+    // In a linked worktree: the main root.
+    testing::expect_eq((try find("${s.wt}/src", env, io)).main_root, s.root)
+    // $APE_DIR without _FRAMEWORK.md.
+    testing::expect(ape_dir(s.root, "${s.root}/src", io).error != null)
+    s.remove(io)
+}
+
+test "TestWorktreePath" {
+    testing::expect_eq(worktree_path("/a/repo", "T12-x"), "/a/repo-wt/T12-x")
+}

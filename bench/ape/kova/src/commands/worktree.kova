@@ -1,0 +1,149 @@
+import std
+import std::fs
+import std::path
+import ape::board
+import ape::gitx
+import ape::locate
+import ape::task
+
+// The name of the symlink to the ape dir inside a task's worktree.
+const APE_LINK: String = "ape"
+
+// Finds task n's branch and worktrees as the board does (board::resolve); several branches is a
+// conflict.
+fn (env: Env).task_work(n: i64, io: std::Io) board::Work!Error {
+    let code: gitx::Repo = env.code_repo()
+    let wts: List<gitx::Worktree>!gitx::Error = code.worktrees(io)
+    if wts.error != null {
+        return git_error(wts.error)
+    }
+    let brs: List<gitx::Branch>!gitx::Error = code.branches(board::BRANCH_PREFIX, io)
+    if brs.error != null {
+        return git_error(brs.error)
+    }
+    let w: board::Work = board::resolve(n, locate::worktree_path(env.main_root, ""), wts, brs)
+    if w.branches.len() > 1 {
+        return fail(
+            EXIT_CONFLICT,
+            "${task::id(n)} has several branches: ${w.branches.join(", ")}; delete the stale one",
+        )
+    }
+    return w
+}
+
+// The branch's commit; "" for no branch.
+fn tip(code: gitx::Repo, branch: String, io: std::Io) String!Error {
+    if branch.len() == 0 {
+        return ""
+    }
+    return try git(code, ["rev-parse", "--verify", "refs/heads/${branch}^{commit}"], io)
+}
+
+// Fails unless removing wt loses nothing: it isn't the main worktree nor locked, and unless force,
+// a detached HEAD (mid-rebase, say) is merged into keep (gitx::Repo.merged) (a commit; named
+// keep_name in messages) and nothing is uncommitted (a conflict whose message ends "commit or
+// stash, then <then>"). A worktree deleted by hand can go. The ape link doesn't count as
+// uncommitted.
+fn (env: Env).check_removable(
+    wt: gitx::Worktree,
+    force: bool,
+    keep: String,
+    keep_name: String,
+    then: String,
+    io: std::Io,
+) !Error {
+    if wt.prunable {
+        return
+    }
+    if same_path(wt.path, env.main_root, io) {
+        return fail(
+            EXIT_CONFLICT,
+            "${wt.branch} is checked out in the main worktree ${wt.path}; check out another branch there first",
+        )
+    }
+    if wt.locked {
+        return fail(EXIT_CONFLICT, "worktree ${wt.path} is locked; git worktree unlock it")
+    }
+    if force {
+        return
+    }
+    if wt.detached && wt.head.len() != 0 {
+        let kept: bool
+        if keep.len() != 0 {
+            let merged: bool!gitx::Error = env.code_repo().merged(wt.head, keep, io)
+            if merged.error != null {
+                return git_error(merged.error)
+            }
+            kept = merged
+        } else {
+            kept = false
+        }
+        if !kept {
+            return fail(
+                EXIT_CONFLICT,
+                "worktree ${wt.path} is detached at commits not in ${keep_name}; finish the rebase (or check out its branch), then ${then}",
+            )
+        }
+    }
+    let dirt: List<String>!gitx::Error = gitx::dirty(wt.path, io)
+    if dirt.error != null {
+        return git_error(dirt.error)
+    }
+    for e in dirt {
+        if e != "?? ${APE_LINK}" {
+            return fail(
+                EXIT_CONFLICT,
+                "worktree ${wt.path} has uncommitted changes; commit or stash, then ${then}",
+            )
+        }
+    }
+}
+
+// Removes wt, which check_removable passed (with the same force); one deleted by hand is pruned.
+// The ape link goes first: git refuses to remove a worktree with an untracked file, which the link
+// is when the code repo doesn't ignore it (start warned), and git mustn't follow it either way.
+fn remove_worktree(code: gitx::Repo, wt: gitx::Worktree, force: bool, io: std::Io) !Error {
+    if wt.prunable {
+        try git(code, ["worktree", "prune"], io)
+        return
+    }
+    let link: String = "${wt.path}/${APE_LINK}"
+    let target: ?String!std::IoError = fs::readlink(link, io)
+    let linked: bool = target.error == null && target != null
+    if linked {
+        let removed: !std::IoError = fs::remove(link, io)
+        if removed.error != null {
+            return fs_error("remove", link, removed.error)
+        }
+    }
+    var args = List<String>.from(["worktree", "remove"])
+    if force {
+        args->push("--force")
+    }
+    args->push(wt.path.clone())
+    let out: String!gitx::Error = code.run(args, io)
+    if out.error != null {
+        if target.error == null && target != null {
+            if fs::symlink(target, link, io).error != null {}  // put it back; the worktree stays usable
+        }
+        return git_error(out.error)
+    }
+}
+
+// Whether two paths are one after resolving symlinks.
+fn same_path(a: String, b: String, io: std::Io) bool {
+    let ra: ?String = eval_symlinks(a, io)
+    let rb: ?String = eval_symlinks(b, io)
+    if ra == null || rb == null {
+        return path::clean(a) == path::clean(b)
+    }
+    return ra == rb
+}
+
+// Parses args that must be exactly one task number.
+fn one_num(cmd: String, args: []String) i64!Error {
+    if args.len() != 1 {
+        return fail(EXIT_USAGE, "usage: ape ${cmd} <id>")
+    }
+    return try parse_num(args[0])
+}

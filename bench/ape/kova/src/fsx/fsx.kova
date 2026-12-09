@@ -1,0 +1,61 @@
+// File-system helpers ape's writes share.
+import std
+import std::fs
+import std::path
+import std::random
+
+// Writes data to p so that a reader, or a crash, sees either the old file or the whole new one:
+// it writes a temporary file in p's directory, syncs it, and renames it over p. perm is applied
+// as a new file's permissions are (less the umask), also when p already exists. Not `fs::Draft`,
+// which writes through a link at p and keeps a replaced file's mode: this replaces the link
+// itself and sets perm, as the original does.
+pub fn write_atomic(p: String, data: String, perm: u32, io: std::Io) !std::IoError {
+    let tmp: Temp = try create_temp(p, io)
+    var done: !std::IoError = fill(own tmp.file, tmp.name, data, perm, io)
+    if done.error == null {
+        done = fs::rename(tmp.name, p, io)
+    }
+    if done.error != null {
+        if fs::remove(tmp.name, io).error != null {}
+        return done.error
+    }
+}
+
+// A new file next to the one it will replace.
+struct Temp {
+    name: String,
+    file: fs::FileWriter,
+}
+
+// Creates a new empty file next to p, with the default permissions.
+fn create_temp(p: String, io: std::Io) Temp!std::IoError {
+    for {
+        let name: String = path::resolve(
+            ".${path::basename(p)}.tmp${random::token(io)}",
+            path::dirname(p),
+        )
+        let made: fs::FileWriter!std::IoError = fs::FileWriter.open(name, fs::IfExists.Fail, io)
+        if made.error == null {
+            return Temp{ name: own name, file: own made }
+        }
+        if made.error != std::IoError.AlreadyExists {
+            return made.error
+        }
+    }
+}
+
+// Writes data to the new file named name, syncs it, narrows its permissions to perm (a new
+// file's, 0o666 less the umask, become perm less the umask) and closes it.
+fn fill(
+    file: own fs::FileWriter,
+    name: String,
+    data: String,
+    perm: u32,
+    io: std::Io,
+) !std::IoError {
+    var f: fs::FileWriter = own file
+    try f->write(data, io)
+    try f.sync(io)
+    let st: fs::Stat = try f.stat(io)
+    try fs::chmod(name, st.mode & perm, io)
+}

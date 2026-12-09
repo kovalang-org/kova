@@ -1,0 +1,183 @@
+import std
+import std::fs
+import ape::board
+import ape::gitx
+import ape::task
+
+// done and drop: task n's branch (if any) and any detached worktree of it must be merged into the
+// main root's HEAD (gitx::Repo.merged: squash merges count), unless force, and its worktrees
+// clean; only then do its worktrees, its branch and the task go, in one ape commit
+// "<verb>(T12): <text>[ (code <sha>)]", after one "edit(T12): hand edits" of the task's pending
+// hand edits, if any. code (done --code) is the commit that merged the task: it must be in the
+// main root's HEAD, stands for the branch's merge check, and is the sha recorded (else HEAD's,
+// with a branch). done also releases the tasks that need n, in that same commit (release); drop
+// leaves them blocked and names them. A refusal leaves everything as it was.
+fn (env: mut Env)->finish(
+    verb: String,
+    n: i64,
+    text: String,
+    force: bool,
+    code_arg: String,
+    io: std::Io,
+) !Error {
+    let c: task::Task = try env.find_task(n, io)
+    let w: board::Work = try env.task_work(n, io)
+    let repo: gitx::Repo = env.code_repo()
+    let branch: String = w.branch()
+    let head: String
+    if branch.len() != 0 || w.worktrees.len() > 0 || code_arg.len() != 0 {
+        let h: String!gitx::Error = repo.head(io)
+        if h.error != null {
+            return git_error(h.error)
+        }
+        head = own h
+    } else {
+        head = ""
+    }
+    let into: String = main_branch(repo, io)
+    var code: String = code_arg.clone()
+    if code.len() != 0 {
+        let sha: String!gitx::Error = repo.run(
+            ["rev-parse", "--verify", "-q", "${code}^{commit}"],
+            io,
+        )
+        if sha.error != null {
+            return fail(EXIT_USAGE, "--code ${code_arg} isn't a commit in the code repo")
+        }
+        code = own sha
+        let is_in: bool!gitx::Error = repo.is_ancestor(code, head, io)
+        if is_in.error != null {
+            return git_error(is_in.error)
+        }
+        if !is_in {
+            return fail(
+                EXIT_USAGE,
+                "--code ${code_arg} isn't in ${into}; name the commit that merged ${task::id(n)}",
+            )
+        }
+    }
+    let sha: String = try tip(repo, branch, io)
+    if branch.len() != 0 && !force && code.len() == 0 {
+        let merged: bool!gitx::Error = repo.merged(sha, head, io)
+        if merged.error != null {
+            return git_error(merged.error)
+        }
+        if !merged && verb == "drop" {
+            return fail(
+                EXIT_CONFLICT,
+                "${branch} has commits not in ${into}; merge them, or drop --force to discard them",
+            )
+        }
+        if !merged {
+            return fail(EXIT_CONFLICT, "${branch} not merged into ${into}; merge first")
+        }
+    }
+    let then: String
+    if verb == "drop" {
+        then = "drop (or drop --force to discard them)"
+    } else {
+        then = "done"
+    }
+    for wt in w.worktrees {
+        try env.check_removable(wt, force, head, into, then, io)
+    }
+
+    var gone = List<String>.new()  // what went besides the task, for the output
+    for wt in w.worktrees {
+        try remove_worktree(repo, wt, force, io)
+        gone->push("worktree ${wt.path}")
+    }
+    if branch.len() != 0 {
+        // At the commit checked above: a commit made to it since fails this instead of being lost.
+        let deleted: !gitx::Error = repo.delete_branch_at(branch, sha, io)
+        if deleted.error != null {
+            return git_error(deleted.error)
+        }
+        gone->push("branch ${branch}")
+        if verb == "done" && code.len() == 0 {
+            code = head.clone()
+        }
+    }
+    let suffix: String
+    if code.len() != 0 {
+        let short: String = try git(repo, ["rev-parse", "--short", code.clone()], io)
+        suffix = " (code ${short})"
+    } else {
+        suffix = ""
+    }
+    // Last, so that a refusal commits nothing and a hand edit has the least time to land after it
+    // and be lost.
+    try env.commit_edits(c, io)
+    var needers: List<task::Task> = try env.needed_by(n, io)
+    var paths = List<String>.from([env.rel_path(c.path)])
+    let released: List<i64>
+    if verb == "done" {
+        released = try env.release(n, mut needers, io)
+        for d in needers {
+            paths->push(env.rel_path(d.path))
+        }
+    } else {
+        released = List<i64>.new()
+    }
+    let removed: !std::IoError = fs::remove(c.path, io)
+    if removed.error != null {
+        return fs_error("remove", c.path, removed.error)
+    }
+    try commit_in(env.ape_repo(), subject(verb, n, "${text}${suffix}"), paths, io)
+    env.out->append("${c.path} deleted\n")
+    if gone.len() > 0 {
+        env.out->append("removed ${gone.join(", ")}\n")
+    }
+    if released.len() > 0 {
+        env.out->append("released: ${task::join_ids(released)}\n")
+    }
+    if verb == "drop" && needers.len() > 0 {
+        var nums = List<i64>.new()
+        for d in needers {
+            nums->push(d.num)
+        }
+        env.out->append(
+            "still needed by ${task::join_ids(nums)}: ape set their needs to what replaces it, or drop them\n",
+        )
+    }
+}
+
+// The readable tasks whose needs name task n.
+fn (env: Env).needed_by(n: i64, io: std::Io) List<task::Task>!Error {
+    var tasks: List<task::Task> = try env.load_tasks(io)
+    tasks->keep_where(fn(d: task::Task) bool {
+        let nums: ?List<i64> = task::needs_nums(d.get("needs"))
+        return nums != null && d.err == null && d.num != n && nums.contains(n)
+    })
+    return tasks
+}
+
+// Takes n out of each needer's needs, after committing its pending hand edits; one left with no
+// needs and status blocked becomes ready. Writes the files (the caller commits them) and gives the
+// tasks made ready.
+fn (env: Env).release(n: i64, needers: mut List<task::Task>, io: std::Io) List<i64>!Error {
+    var released = List<i64>.new()
+    for d in mut needers {
+        try env.commit_edits(d, io)
+        var nums: List<i64> = task::needs_nums(d.get("needs")) ?? List<i64>.new()
+        nums->keep_where(fn(m: i64) bool {
+            return m != n
+        })
+        d->set("needs", task::join_ids(nums))
+        if d.get("needs").len() == 0 && d.get("status") == "blocked" {
+            d->set("status", "ready")
+            released->push(d.num)
+        }
+        try write_task(d, io)
+    }
+    return released
+}
+
+// The main root's branch for messages ("HEAD" if detached).
+fn main_branch(code: gitx::Repo, io: std::Io) String {
+    let b: String!gitx::Error = code.current_branch(io)
+    if b.error == null && b.len() != 0 {
+        return b
+    }
+    return "HEAD"
+}

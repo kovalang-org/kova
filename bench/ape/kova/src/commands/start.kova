@@ -1,0 +1,104 @@
+import std
+import std::fs
+import std::path
+import ape::board
+import ape::gitx
+import ape::locate
+import ape::task
+
+// Runs `ape start` with its arguments (after the subcommand name). See SPEC.md.
+pub fn (env: mut Env)->start(args: []String, io: std::Io) !Error {
+    let n: i64 = try one_num("start", args)
+    hold try env.lock_ape(io) {
+        try env->start_locked(n, io)
+    }
+}
+
+fn (env: mut Env)->start_locked(n: i64, io: std::Io) !Error {
+    let c: task::Task = try env.find_task(n, io)
+    let code: gitx::Repo = env.code_repo()
+    // A worktree deleted by hand would still hold its branch.
+    try git(code, ["worktree", "prune"], io)
+    let w: board::Work = try env.task_work(n, io)
+    let live: ?gitx::Worktree = w.live()
+    if live != null {
+        return fail(EXIT_CONFLICT, "taken: worktree ${live.path}")
+    }
+    let id: String = task::id(n)
+    let needs: String = c.get("needs")
+    if needs.len() != 0 {
+        return fail(
+            EXIT_USAGE,
+            "${id} needs ${needs}; once that's resolved: ape set ${id} status=ready needs=",
+        )
+    }
+    let status: String = c.get("status")
+    if status != "ready" {
+        if status.len() == 0 {
+            return fail(EXIT_USAGE, "${id} is without a status; triage it")
+        }
+        return fail(EXIT_USAGE, "${id} is ${status}; triage it")
+    }
+    if c.get("kind") == "owner" {
+        return fail(EXIT_USAGE, "${id} is kind owner; only the owner can do it")
+    }
+
+    // A paused branch is resumed under its own name, whatever the task's slug is now.
+    let paused: bool = w.branch().len() != 0
+    let branch: String
+    if paused {
+        branch = w.branch().clone()
+    } else {
+        branch = branch_name(c)
+    }
+    let p: String = locate::worktree_path(env.main_root, branch.trim_prefix(board::BRANCH_PREFIX))
+    if lexists(p, io) {
+        return fail(
+            EXIT_CONFLICT,
+            "${p} exists but isn't a worktree of ${branch}; move it away, then start",
+        )
+    }
+    let base: String
+    if !paused {
+        let head: String!gitx::Error = code.head(io)
+        if head.error != null {
+            let b: String!gitx::Error = code.current_branch(io)
+            if b.error == null && b.len() != 0 {
+                let ok: bool!gitx::Error = code.branch_exists(b, io)
+                if ok.error == null && !ok {
+                    return fail(EXIT_USAGE, "code repo has no commits; commit first")
+                }
+            }
+            return git_error(head.error)
+        }
+        base = own head
+    } else {
+        base = ""
+    }
+    try mkdir_all(path::dirname(p), io)
+    if paused {
+        try git(code, ["worktree", "add", "-q", p.clone(), branch.clone()], io)
+    } else {
+        try git(code, ["worktree", "add", "-q", "-b", branch.clone(), p.clone(), base.clone()], io)
+    }
+    let linked: !std::IoError = fs::symlink(env.ape_dir, "${p}/${APE_LINK}", io)
+    if linked.error != null {
+        return fail(
+            EXIT_CONFLICT,
+            "worktree ${p} created, but linking ape/ into it failed: symlink ${env.ape_dir} ${p}/${APE_LINK}: ${linked.error}; link it by hand",
+        )
+    }
+
+    env.out->append("${p}\nbranch ${branch}\n")
+    // check-ignore prints the path when it's ignored; anything else (not ignored, or git failing)
+    // gets the warning.
+    let ignored: String!gitx::Error = gitx::Repo{ dir: p.clone() }.run(
+        ["check-ignore", APE_LINK],
+        io,
+    )
+    if ignored.error != null || ignored != APE_LINK {
+        env.out->append(
+            "warning: ape/ not ignored by the code repo; run ape init in the main worktree\n",
+        )
+    }
+}

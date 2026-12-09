@@ -1,0 +1,177 @@
+// collect on real repos in a temporary directory, which these tests remove when they pass.
+import std
+import std::env
+import std::fs
+import std::process
+import std::testing
+import ape::framework
+import ape::gitx
+
+// The environment every git these tests start needs, theirs and the code's (see the README): no
+// user or system configuration, attributes or ignore files (hooks, signing, a default branch),
+// and a fixed identity. The original sets it in its own test process; a Kova test can't change
+// its own environment, which git inherits, so `kova test`'s caller sets it.
+const GIT_ENV: [7]String = [
+    "GIT_CONFIG_GLOBAL=/dev/null",
+    "GIT_CONFIG_NOSYSTEM=1",
+    "XDG_CONFIG_HOME=/dev/null",
+    "GIT_AUTHOR_NAME=t",
+    "GIT_AUTHOR_EMAIL=t@t",
+    "GIT_COMMITTER_NAME=t",
+    "GIT_COMMITTER_EMAIL=t@t",
+]
+
+// Stops the test unless GIT_ENV is set, rather than run git with the user's configuration.
+fn require_git_env(io: std::Io) {
+    for kv in GIT_ENV {
+        let cut: ?std::Cut = kv.cut("=")
+        if cut != null && env::get(cut.before, io) != cut.after {
+            panic("git isn't kept from your configuration: run `env ${GIT_ENV.join(" ")} kova test`")
+        }
+    }
+}
+
+fn git_t(dir: String, args: []String, io: std::Io) !gitx::Error {
+    var all = List<String>.from(["-c", "user.name=t", "-c", "user.email=t@t"])
+    for a in args {
+        all->push(a.clone())
+    }
+    try gitx::Repo{ dir: dir.clone() }.run(all, io)
+}
+
+fn write_t(p: String, data: String, io: std::Io) !std::IoError {
+    var f = try fs::FileWriter.open(p, fs::IfExists.Truncate, io)
+    try f->write(data, io)
+}
+
+fn temp(io: std::Io) String!std::IoError {
+    require_git_env(io)
+    let made: ?String = try fs::realpath(try fs::mkdtemp(io), io)
+    if made == null {
+        return std::IoError.NotFound
+    }
+    return made
+}
+
+// Sets p's modification time: std has no call for it, so touch(1) does.
+fn touch(p: String, t: std::Timestamp, io: std::Io) !std::IoError {
+    let cmd = process::Command.new("touch", ["-d", "@${t.unix_seconds()}", p.clone()])
+    let out: process::Output = try cmd.run(process::Stdin.Empty, io)
+    testing::expect_eq(out.exit, process::Exit.Exited{ code: 0 })
+}
+
+// collect on a real code repo with an ape dir: a worktree without an own commit gets started (its
+// creation time), one with a commit doesn't; an unreadable task still counts and keeps its
+// worktree's task.
+test "TestCollect" (io: std::Io) {
+    let tmp: String = try temp(io)
+    let root: String = "${tmp}/repo"
+    let ape: String = "${tmp}/repo/ape"
+    try fs::mkdir("${ape}/tasks", io)
+    try write_t("${ape}/_FRAMEWORK.md", framework::framework_md(), io)
+    try write_t(
+        "${ape}/tasks/T1-fresh.md",
+        "---\nkind: bug\npri: 1\nstatus: ready\narea: a/\n---\n# A\n",
+        io,
+    )
+    try write_t(
+        "${ape}/tasks/T2-busy.md",
+        "---\nkind: bug\n\nstatus: ready\n---\n# Blank line\n",
+        io,
+    )
+    try git_t(ape, ["init", "-q", "-b", "main"], io)
+    try git_t(root, ["init", "-q", "-b", "main"], io)
+    try git_t(root, ["commit", "-q", "--allow-empty", "-m", "init"], io)
+    let fresh: String = "${tmp}/repo-wt/T1-fresh"
+    let busy: String = "${tmp}/repo-wt/T2-busy"
+    try git_t(root, ["worktree", "add", "-q", "-b", "ape/T1-fresh", fresh.clone()], io)
+    try git_t(root, ["worktree", "add", "-q", "-b", "ape/T2-busy", busy.clone()], io)
+    try git_t(busy, ["commit", "-q", "--allow-empty", "-m", "work"], io)
+    let created: std::Timestamp = (
+        std::Timestamp.parse("2026-11-12T07:00:00Z") ?? testing::simulated_start()
+    )
+    // The admin dir is named after the worktree's basename here; collect asks git for it.
+    try touch("${root}/.git/worktrees/T1-fresh/commondir", created, io)
+    // Activity in the worktree (an index write) doesn't move its creation time.
+    try write_t("${fresh}/f", "x", io)
+    try git_t(fresh, ["add", "f"], io)
+
+    let s: State = try collect(ape, root, now(), io)
+    testing::expect_eq(s.tasks.len(), 2)
+    testing::expect(s.tasks[1].err != null)
+    testing::expect_eq(s.started.get(fresh), created)
+    testing::expect(!s.started.contains(busy))
+    testing::expect(s.last_own.contains(busy))
+    let b: Board = s.build()
+    for line in b.check {
+        testing::expect(line != "ape/T2-busy: worktree without a task")  // the unreadable task keeps its worktree
+    }
+    try fs::remove_tree(tmp, io)
+}
+
+// The merge checks on real branches: a DOING task against main (real and regenerated-only
+// conflicts), a paused READY task against a DOING one, a clean pair; and dropped from the ape
+// repo's log.
+test "TestCollectConflicts" (io: std::Io) {
+    let tmp: String = try temp(io)
+    let root: String = "${tmp}/repo"
+    let ape: String = "${tmp}/repo/ape"
+    try fs::mkdir("${ape}/tasks", io)
+    let ready_text: String = "---\nkind: bug\npri: 1\nstatus: ready\narea: a/\n---\n# A\n"
+    for name in ["T1-real", "T2-gen", "T3-paused", "T4-clean"] {
+        try write_t("${ape}/tasks/${name}.md", ready_text, io)
+    }
+    try write_t(
+        "${ape}/tasks/T5-blocked.md",
+        "---\nkind: bug\npri: 1\nstatus: blocked\narea: a/\nneeds: T8 T9\n---\n# B\n",
+        io,
+    )
+    try git_t(ape, ["init", "-q", "-b", "main"], io)
+    try git_t(ape, ["commit", "-q", "--allow-empty", "-m", "done(T8): landed"], io)
+    try git_t(ape, ["commit", "-q", "--allow-empty", "-m", "drop(T9): never mind"], io)
+
+    try git_t(root, ["init", "-q", "-b", "trunk"], io)
+    try write_t("${root}/f", "one\n", io)
+    try write_t("${root}/gen.txt", "one\n", io)
+    try write_t("${root}/.gitattributes", "gen.txt linguist-generated\n", io)
+    try git_t(root, ["add", "f", "gen.txt", ".gitattributes"], io)
+    try git_t(root, ["commit", "-q", "-m", "init"], io)
+    try edit(try add_worktree(tmp, root, "T1-real", io), "f", "real\n", io)
+    try edit(try add_worktree(tmp, root, "T2-gen", io), "gen.txt", "gen\n", io)
+    try git_t(root, ["branch", "ape/T3-paused"], io)
+    try edit(try add_worktree(tmp, root, "T4-clean", io), "other", "x\n", io)
+    try git_t(root, ["checkout", "-q", "ape/T3-paused"], io)
+    try edit(root, "f", "paused\n", io)
+    try git_t(root, ["checkout", "-q", "trunk"], io)
+    try edit(root, "f", "main\n", io)
+    try edit(root, "gen.txt", "main\n", io)
+
+    let s: State = try collect(ape, root, now(), io)
+    var want_main = Map<i64, Conflict>.new()
+    want_main->put(1, conflict(["f"], false))
+    want_main->put(2, conflict(["gen.txt"], true))
+    testing::expect_eq(s.main_conflicts, want_main)
+    testing::expect_eq(s.main_branch, "trunk")
+    var want = Map<[2]i64, Conflict>.new()
+    want->put([3, 1], conflict(["f"], false))
+    testing::expect_eq(s.conflicts, want)
+    var dropped = Map<i64, bool>.new()
+    dropped->put(8, false)
+    dropped->put(9, true)
+    testing::expect_eq(s.dropped, dropped)
+    try fs::remove_tree(tmp, io)
+}
+
+fn edit(dir: String, file: String, text: String, io: std::Io) !gitx::Error {
+    if write_t("${dir}/${file}", text, io).error != null {
+        return gitx::Error{ args: List<String>.new(), code: -1, stderr: "write ${file}" }
+    }
+    try git_t(dir, ["add", file.clone()], io)
+    try git_t(dir, ["commit", "-q", "-m", text.clone()], io)
+}
+
+fn add_worktree(tmp: String, root: String, name: String, io: std::Io) String!gitx::Error {
+    let p: String = "${tmp}/repo-wt/${name}"
+    try git_t(root, ["worktree", "add", "-q", "-b", "ape/${name}", p.clone()], io)
+    return p
+}

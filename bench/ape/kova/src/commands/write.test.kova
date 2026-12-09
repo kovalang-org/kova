@@ -1,0 +1,881 @@
+// Commands in real repos in temporary directories, which a test removes when it passes, with git
+// kept from the user's configuration, hooks and identity (GIT_ENV).
+import std
+import std::env
+import std::fs
+import std::path
+import std::testing
+import ape::framework
+import ape::gitx
+import ape::locate
+
+// The environment every git these tests start needs, theirs and the code's (see the README): no
+// user or system configuration, attributes or ignore files (hooks, signing, a default branch),
+// and a fixed identity. The original sets it in its own test process; a Kova test can't change
+// its own environment, which git inherits, so `kova test`'s caller sets it.
+const GIT_ENV: [7]String = [
+    "GIT_CONFIG_GLOBAL=/dev/null",
+    "GIT_CONFIG_NOSYSTEM=1",
+    "XDG_CONFIG_HOME=/dev/null",
+    "GIT_AUTHOR_NAME=t",
+    "GIT_AUTHOR_EMAIL=t@t",
+    "GIT_COMMITTER_NAME=t",
+    "GIT_COMMITTER_EMAIL=t@t",
+]
+
+// Stops the test unless GIT_ENV is set, rather than run git with the user's configuration.
+fn require_git_env(io: std::Io) {
+    for kv in GIT_ENV {
+        let cut: ?std::Cut = kv.cut("=")
+        if cut != null && env::get(cut.before, io) != cut.after {
+            panic("git isn't kept from your configuration: run `env ${GIT_ENV.join(" ")} kova test`")
+        }
+    }
+}
+
+// A command, as main runs it.
+type Cmd = fn(mut Env, []String, std::Io) !Error
+
+// A temporary directory, symlink-free.
+fn temp_dir(io: std::Io) String!Error {
+    require_git_env(io)
+    let made: String!std::IoError = fs::mkdtemp(io)
+    if made.error != null {
+        return fail(EXIT_USAGE, "mkdtemp: ${made.error}")
+    }
+    return eval_symlinks(made, io) ?? made.clone()
+}
+
+fn remove_temp(p: String, io: std::Io) {
+    if fs::remove_tree(p, io).error != null {}
+}
+
+// A code repo on branch main with one commit, in its own temporary directory; its resolved root.
+fn code_repo_t(io: std::Io) String!Error {
+    let root: String = "${try temp_dir(io)}/proj"
+    try mkdir_all(root, io)
+    try must_git(root, ["init", "-q", "-b", "main"], io)
+    try write_file_t("${root}/README", "hi\n", io)
+    try must_git(root, ["add", "README"], io)
+    try must_git(root, ["commit", "-q", "-m", "first"], io)
+    return root
+}
+
+// A code repo after ape init, and the Env commands get there.
+fn project(io: std::Io) Env!Error {
+    let root: String = try code_repo_t(io)
+    var init = Env.at(root)
+    try init->init(List<String>.new(), io)
+    // Without init's task 1, so tests number their own tasks from 1.
+    let ape: String = "${root}/ape"
+    try must_git(ape, ["rm", "-q", "tasks/T1-setup-ape.md"], io)
+    try write_file_t("${ape}/.next", "1\n", io)
+    try must_git(ape, ["commit", "-q", "--amend", "--no-edit", "-a"], io)
+    let found: locate::Found!locate::Error = locate::find(root, "", io)
+    if found.error != null {
+        return fail(EXIT_USAGE, "${found.error}")
+    }
+    var env = Env.at(root)
+    env.ape_dir = found.ape_dir.clone()
+    env.main_root = found.main_root.clone()
+    return env
+}
+
+// Removes a project's temporary directory.
+fn (env: Env).remove(io: std::Io) {
+    remove_temp(path::dirname(env.main_root), io)
+}
+
+fn must_git(dir: String, args: []String, io: std::Io) String!Error {
+    return try git(gitx::Repo{ dir: dir.clone() }, args, io)
+}
+
+fn write_file_t(p: String, s: String, io: std::Io) !Error {
+    try mkdir_all(path::dirname(p), io)
+    try write_file(p, s, io)
+}
+
+// Runs cmd and gives its output; a failure fails the test.
+fn (env: mut Env)->run(cmd: Cmd, args: []String, io: std::Io) String {
+    env.out = ""
+    let done: !Error = cmd(mut env, args, io)
+    if done.error != null {
+        panic("${args}: ${done.error}")
+    }
+    return env.out.clone()
+}
+
+// Runs cmd, checks it fails with code and prints nothing, and gives the message.
+fn (env: mut Env)->want_code(code: u8, cmd: Cmd, args: []String, io: std::Io) String {
+    env.out = ""
+    let done: !Error = cmd(mut env, args, io)
+    if done.error == null {
+        panic("${args}: no error, want exit ${code}")
+    }
+    testing::expect_eq("${args}: exit ${done.error.code}", "${args}: exit ${code}")
+    // ape's own failure, not git's or the file system's
+    testing::expect_eq("${args}: unforeseen ${done.error.unforeseen}", "${args}: unforeseen false")
+    testing::expect_eq("${args}: printed ${env.out:?}", "${args}: printed \"\"")
+    return done.error.msg.clone()
+}
+
+// The ape repo's commit subjects, newest first.
+fn (env: Env).subjects(io: std::Io) List<String>!Error {
+    var out = List<String>.new()
+    for l in (try must_git(env.ape_dir, ["log", "--format=%s"], io)).lines() {
+        out->push(l.clone())
+    }
+    return out
+}
+
+fn (env: Env).task_path(name: String) String {
+    return "${env.ape_dir}/tasks/${name}"
+}
+
+// What `ape start` does: branch, worktree, ape symlink. Gives the worktree path.
+fn (env: Env).start_t(name: String, io: std::Io) String!Error {
+    let wt: String = locate::worktree_path(env.main_root, name)
+    try must_git(
+        env.main_root,
+        ["worktree", "add", "-q", "-b", "ape/${name}", wt.clone(), "main"],
+        io,
+    )
+    let linked: !std::IoError = fs::symlink(env.ape_dir, "${wt}/ape", io)
+    if linked.error != null {
+        return fs_error("symlink", wt, linked.error)
+    }
+    return wt
+}
+
+// Commits a new file in dir.
+fn commit_in_t(dir: String, file: String, io: std::Io) !Error {
+    try write_file_t("${dir}/${file}", "${file}\n", io)
+    try must_git(dir, ["add", file.clone()], io)
+    try must_git(dir, ["commit", "-q", "-m", "add ${file}"], io)
+}
+
+// p's permission bits; 0 if nothing is there.
+fn mode_of(p: String, io: std::Io) u32 {
+    let st: ?fs::Stat!std::IoError = fs::stat(p, io)
+    if st.error != null || st == null {
+        return 0
+    }
+    return st.mode
+}
+
+fn exists_t(p: String, io: std::Io) bool {
+    return lexists(p, io)
+}
+
+test "TestInitClaudeMD" (io: std::Io) {
+    let root: String = try code_repo_t(io)
+    try write_file_t("${root}/CLAUDE.md", "# Claude\n", io)
+    try write_file_t("${root}/.claude/CLAUDE.md", "", io)
+    var env = Env.at(root)
+    let out: String = env->run(Env.init, List<String>.new(), io)
+    for name in ["AGENTS.md", "CLAUDE.md", ".claude/CLAUDE.md"] {
+        testing::expect(out.contains("${root}/${name}: points at ape/\n"))
+    }
+    testing::expect_eq(
+        try read_file("${root}/CLAUDE.md", io),
+        "${framework::AGENTS_POINTER}\n# Claude\n",
+    )
+    testing::expect_eq(try read_file("${root}/.claude/CLAUDE.md", io), framework::AGENTS_POINTER)
+    testing::expect(
+        out.ends_with(
+            "commit .claude/CLAUDE.md, AGENTS.md and CLAUDE.md in the code repo: worktrees branch from HEAD\nnext: T1 (ape/tasks/T1-setup-ape.md): move what's only yours into ape/, shared rules stay; read it before starting\n",
+        ),
+    )
+    try must_git(root, ["add", "-A"], io)
+    try must_git(root, ["commit", "-q", "-m", "ape"], io)
+    var again = Env.at(root)
+    testing::expect_eq(again->run(Env.init, List<String>.new(), io), "up to date\n")
+    remove_temp(path::dirname(root), io)
+}
+
+test "TestInitClaudeImportsAgents" (io: std::Io) {
+    let root: String = try code_repo_t(io)
+    try write_file_t("${root}/AGENTS.md", "# Rules\n", io)
+    try write_file_t("${root}/CLAUDE.md", "@AGENTS.md\n", io)
+    try write_file_t("${root}/.claude/CLAUDE.md", "x\n@../AGENTS.md\n", io)
+    var env = Env.at(root)
+    env->run(Env.init, List<String>.new(), io)
+    testing::expect_eq(try read_file("${root}/CLAUDE.md", io), "@AGENTS.md\n")
+    testing::expect_eq(try read_file("${root}/.claude/CLAUDE.md", io), "x\n@../AGENTS.md\n")
+    let root2: String = try code_repo_t(io)
+    try write_file_t("${root2}/AGENTS.md", "# Rules\n", io)
+    try fs::symlink("AGENTS.md", "${root2}/CLAUDE.md", io)
+    var env2 = Env.at(root2)
+    env2->run(Env.init, List<String>.new(), io)
+    testing::expect_eq(try fs::readlink("${root2}/CLAUDE.md", io), "AGENTS.md")  // the link isn't replaced
+    testing::expect(
+        (try read_file("${root2}/AGENTS.md", io)).starts_with(framework::AGENTS_POINTER),
+    )
+    remove_temp(path::dirname(root), io)
+    remove_temp(path::dirname(root2), io)
+}
+
+test "TestInit" (io: std::Io) {
+    let root: String = try code_repo_t(io)
+    try write_file_t("${root}/AGENTS.md", "# Rules\nbe nice\n", io)
+    try write_file_t("${root}/.gitignore", "/bin", io)
+    var env = Env.at(root)
+
+    let out: String = env->run(Env.init, List<String>.new(), io)
+    let ape: String = "${root}/ape"
+    for want in [
+        "${ape}: created (git repo)",
+        "${ape}/_FRAMEWORK.md: created",
+        "${ape}/PROJECT.md: created",
+        "${ape}/DECISIONS.md: created",
+        "${ape}/tasks/.keep: created",
+        "${ape}/tasks/T1-setup-ape.md: created",
+        "${ape}/.next: created",
+        "${ape}: committed init",
+        "${root}/.git/info/exclude: added /ape",
+        "${root}/AGENTS.md: points at ape/",
+    ] {
+        testing::expect_eq("${want}: ${out.contains("${want}\n")}", "${want}: true")
+    }
+    testing::expect_eq(try read_file("${ape}/_FRAMEWORK.md", io), framework::framework_md())
+    testing::expect_eq(mode_of("${ape}/_FRAMEWORK.md", io), 0o444)
+    testing::expect_eq(try read_file("${ape}/.next", io), "2\n")
+    testing::expect_eq(try read_file("${ape}/tasks/T1-setup-ape.md", io), framework::SETUP_TASK)
+    testing::expect_eq(
+        try must_git(ape, ["ls-files"], io),
+        ".next\nDECISIONS.md\nPROJECT.md\n_FRAMEWORK.md\ntasks/.keep\ntasks/T1-setup-ape.md",
+    )
+    testing::expect_eq(try must_git(ape, ["status", "--porcelain"], io), "")
+    testing::expect_eq(try read_file("${root}/.gitignore", io), "/bin")
+    testing::expect((try read_file("${root}/.git/info/exclude", io)).ends_with("\n/ape\n"))
+    let agents: String = try read_file("${root}/AGENTS.md", io)
+    testing::expect_eq(agents, "${framework::AGENTS_POINTER}\n# Rules\nbe nice\n")
+    testing::expect_eq(try must_git(root, ["log", "--format=%s"], io), "first")  // init committed nothing in the code repo
+
+    // Twice: nothing changes.
+    testing::expect_eq(
+        env->run(Env.init, List<String>.new(), io),
+        "up to date\ncommit AGENTS.md in the code repo: worktrees branch from HEAD\n",
+    )
+    testing::expect_eq(try must_git(ape, ["rev-list", "--count", "HEAD"], io), "1")
+    testing::expect_eq(try read_file("${root}/AGENTS.md", io), agents)
+
+    // An outdated framework file and pointer block are rewritten; from a subdirectory too.
+    let fw: String = "${ape}/_FRAMEWORK.md"
+    try chmod(fw, 0o644, io)
+    try write_file_t(fw, "old\n", io)
+    try chmod(fw, 0o444, io)
+    try must_git(ape, ["commit", "-q", "-am", "old"], io)
+    try write_file_t(
+        "${root}/AGENTS.md",
+        "x\n<!-- ape -->\nold pointer\n<!-- /ape -->\n\n# Rules\n",
+        io,
+    )
+    let sub: String = "${root}/sub"
+    try mkdir_all(sub, io)
+    var from_sub = Env.at(sub)
+    testing::expect_eq(
+        from_sub->run(Env.init, List<String>.new(), io),
+        "${fw}: updated to ${framework::VERSION}\n${root}/AGENTS.md: points at ape/\ncommit AGENTS.md in the code repo: worktrees branch from HEAD\n",
+    )
+    testing::expect_eq(try read_file(fw, io), framework::framework_md())
+    testing::expect_eq(mode_of(fw, io), 0o444)
+    var at_ape = Env.at(root)
+    at_ape.ape_dir = ape.clone()
+    testing::expect_eq((try at_ape.subjects(io))[0], "framework: ${framework::VERSION}")
+    testing::expect_eq(
+        try read_file("${root}/AGENTS.md", io),
+        "${framework::AGENTS_POINTER}\nx\n# Rules\n",
+    )
+    testing::expect(!exists_t("${sub}/ape", io))
+    remove_temp(path::dirname(root), io)
+}
+
+// No AGENTS.md, no info/: both created. A /ape line in .gitignore is left there, and ape/ is
+// excluded anyway.
+test "TestInitNoAgentsNoInfo" (io: std::Io) {
+    let root: String = try code_repo_t(io)
+    try fs::remove_tree("${root}/.git/info", io)
+    try write_file_t("${root}/.gitignore", "/ape\n", io)
+    var env = Env.at(root)
+    env->run(Env.init, List<String>.new(), io)
+    testing::expect_eq(try read_file("${root}/AGENTS.md", io), framework::AGENTS_POINTER)
+    testing::expect_eq(try read_file("${root}/.gitignore", io), "/ape\n")
+    testing::expect_eq(try read_file("${root}/.git/info/exclude", io), "/ape\n")
+    remove_temp(path::dirname(root), io)
+}
+
+// Start right after init, nothing committed in the code repo: the worktree's ape link is ignored.
+test "TestInitThenStartClean" (io: std::Io) {
+    let root: String = try code_repo_t(io)
+    var init = Env.at(root)
+    init->run(Env.init, List<String>.new(), io)
+    var env = Env.at(root)
+    env.ape_dir = "${root}/ape"
+    env.main_root = root.clone()
+    try write_file_t(
+        env.task_path("T2-x.md"),
+        "---\nkind: chore\npri: 1\nstatus: ready\narea: x/\n---\n# X\n",
+        io,
+    )
+    try must_git(env.ape_dir, ["add", "-A"], io)
+    try must_git(env.ape_dir, ["commit", "-q", "-m", "x"], io)
+    testing::expect(!env->run(Env.start, ["2"], io).contains("warning"))
+    let wt: String = locate::worktree_path(root, "T2-x")
+    testing::expect_eq(try must_git(wt, ["status", "--porcelain", "--untracked-files=all"], io), "")
+    remove_temp(path::dirname(root), io)
+}
+
+test "TestInitErrors" (io: std::Io) {
+    let not_repo: String = try temp_dir(io)
+    var outside = Env.at(not_repo)
+    outside->want_code(EXIT_USAGE, Env.init, List<String>.new(), io)
+    testing::expect(!exists_t("${not_repo}/ape", io))
+
+    let root: String = try code_repo_t(io)
+    var env = Env.at(root)
+    env->want_code(EXIT_USAGE, Env.init, ["extra"], io)
+
+    let wt: String = "${path::dirname(root)}/linked"
+    try must_git(root, ["worktree", "add", "-q", "-b", "other", wt.clone()], io)
+    var linked = Env.at(wt)
+    testing::expect(linked->want_code(EXIT_USAGE, Env.init, List<String>.new(), io).contains(root))
+
+    try mkdir_all("${root}/ape", io)
+    env->want_code(EXIT_USAGE, Env.init, List<String>.new(), io)
+    remove_temp(not_repo, io)
+    remove_temp(path::dirname(root), io)
+}
+
+test "TestInitAfterFailedCommit" (io: std::Io) {
+    let root: String = try code_repo_t(io)
+    let ape: String = "${root}/ape"
+    // A first init whose commit failed leaves an ape repo without commits; rerunning finishes it.
+    try mkdir_all(ape, io)
+    try must_git(ape, ["init", "-q"], io)
+    try write_file_t("${ape}/PROJECT.md", "mine\n", io)
+    var env = Env.at(root)
+    env->run(Env.init, List<String>.new(), io)
+    var at_ape = Env.at(root)
+    at_ape.ape_dir = ape.clone()
+    testing::expect_eq(try at_ape.subjects(io), List<String>.from(["init: set up ape/"]))
+    testing::expect_eq(try read_file("${ape}/PROJECT.md", io), "mine\n")  // not overwritten
+    remove_temp(path::dirname(root), io)
+}
+
+test "TestNew" (io: std::Io) {
+    var env: Env = try project(io)
+    let out: String = env->run(
+        Env.new,
+        ["login-timeout", "--kind", "bug", "--from=web@3f2a9c1"],
+        io,
+    )
+    let p: String = env.task_path("T1-login-timeout.md")
+    testing::expect_eq(out, "${p}\n")
+    testing::expect_eq(
+        try read_file(p, io),
+        "---\nkind: bug\nstatus: new\nfrom: web@3f2a9c1\n---\n# login timeout\n\n",
+    )
+    env->run(Env.new, ["--title", "Export  to\nCSV", "export"], io)
+    testing::expect_eq(
+        try read_file(env.task_path("T2-export.md"), io),
+        "---\nstatus: new\n---\n# Export to CSV\n\n",
+    )
+    testing::expect_eq(try read_file("${env.ape_dir}/.next", io), "3\n")
+    let subjects: List<String> = try env.subjects(io)
+    testing::expect_eq(subjects[0], "new(T2): Export to CSV")
+    testing::expect_eq(subjects[1], "new(T1): login timeout")
+    testing::expect_eq(try must_git(env.ape_dir, ["status", "--porcelain"], io), "")
+
+    env->want_code(EXIT_USAGE, Env.new, List<String>.new(), io)
+    env->want_code(EXIT_USAGE, Env.new, ["a", "b"], io)
+    env->want_code(EXIT_USAGE, Env.new, ["Bad"], io)
+    env->want_code(EXIT_USAGE, Env.new, ["a--b"], io)
+    env->want_code(EXIT_USAGE, Env.new, ["-x"], io)
+    env->want_code(EXIT_USAGE, Env.new, ["x", "--kind", "epic"], io)
+    env->want_code(EXIT_USAGE, Env.new, ["x", "--kind"], io)
+    env->want_code(EXIT_USAGE, Env.new, ["x", "--nope"], io)
+    testing::expect_eq(try read_file("${env.ape_dir}/.next", io), "3\n")  // failed new didn't change it
+    env.remove(io)
+}
+
+test "TestNewLabelsAndBody" (io: std::Io) {
+    var env: Env = try project(io)
+    env->run(Env.new, ["dep"], io)
+    env.input = Input.Text{ text: "\nWhat happened.\n## Ask\nShip it? rec: yes.\n\n" }
+    env->run(
+        Env.new,
+        [
+            "flaky",
+            "--title",
+            "Flaky login",
+            "pri=2",
+            "kind=bug",
+            "area=auth/  web/",
+            "status=blocked",
+            "needs=1",
+        ],
+        io,
+    )
+    testing::expect_eq(
+        try read_file(env.task_path("T2-flaky.md"), io),
+        "---\nkind: bug\npri: 2\nstatus: blocked\narea: auth/ web/\nneeds: T1\n---\n# Flaky login\n\nWhat happened.\n## Ask\nShip it? rec: yes.\n",
+    )
+    let subjects: List<String> = try env.subjects(io)
+    testing::expect_eq(subjects[0], "new(T2): Flaky login")
+    testing::expect_eq(subjects[1], "new(T1): dep")
+    testing::expect_eq(try must_git(env.ape_dir, ["status", "--porcelain"], io), "")
+    env.input = Input.Text{ text: " \n" }
+    env->run(Env.new, ["blank", "--kind", "chore", "kind=feat"], io)
+    testing::expect_eq(
+        try read_file(env.task_path("T3-blank.md"), io),
+        "---\nkind: feat\nstatus: new\n---\n# blank\n\n",
+    )
+
+    env.input = Input.None
+    testing::expect(
+        env->want_code(EXIT_USAGE, Env.new, ["x", "prio=1"], io).contains("unknown key"),
+    )
+    testing::expect(env->want_code(EXIT_USAGE, Env.new, ["x", "pri=4"], io).contains("bad pri"))
+    testing::expect(
+        env
+        ->want_code(EXIT_USAGE, Env.new, ["x", "kind=bug", "status=ready"], io)
+        .contains("ready without pri, ready without area"),
+    )
+    testing::expect(
+        env
+        ->want_code(EXIT_USAGE, Env.new, ["x", "needs=T1"], io)
+        .contains("needs on a task that isn't blocked"),
+    )
+    testing::expect(
+        env
+        ->want_code(EXIT_NOT_FOUND, Env.new, ["x", "status=blocked", "needs=T9"], io)
+        .contains("no T9"),
+    )
+    testing::expect(
+        env
+        ->want_code(EXIT_USAGE, Env.new, ["x", "status=blocked", "needs=T4"], io)
+        .contains("can't need itself"),
+    )
+    testing::expect_eq(try read_file("${env.ape_dir}/.next", io), "4\n")  // refused new didn't change it
+    env.remove(io)
+}
+
+test "TestNewNeverReuses" (io: std::Io) {
+    var env: Env = try project(io)
+    for s in ["a", "b", "c"] {
+        env->run(Env.new, [s.clone()], io)
+    }
+    env->run(Env.drop, ["3", "gone"], io)
+    env->run(Env.drop, ["2", "gone"], io)
+    env->run(Env.new, ["d"], io)
+    testing::expect(exists_t(env.task_path("T4-d.md"), io))  // new after drops takes 4
+
+    // Without .next: from history, though the highest tasks are deleted.
+    env->run(Env.drop, ["4", "gone"], io)
+    try fs::remove("${env.ape_dir}/.next", io)
+    env->run(Env.new, ["e"], io)
+    testing::expect(exists_t(env.task_path("T5-e.md"), io))
+    testing::expect_eq(try read_file("${env.ape_dir}/.next", io), "6\n")
+
+    // A stale .next doesn't duplicate a task in tasks/.
+    try write_file_t("${env.ape_dir}/.next", "2\n", io)
+    env->run(Env.new, ["f"], io)
+    testing::expect(exists_t(env.task_path("T6-f.md"), io))
+
+    try write_file_t("${env.ape_dir}/.next", "x\n", io)
+    env->want_code(EXIT_USAGE, Env.new, ["g"], io)
+    env.remove(io)
+}
+
+test "TestSet" (io: std::Io) {
+    var env: Env = try project(io)
+    let p: String = env.task_path("T1-thing.md")
+    let body: String = "# Thing\r\nbody  with trailing spaces   \n\n## Ask\nwhy? rec: yes\n\n\n"
+    try write_file_t(p, "---\nkind:bug\nstatus: new\nzzz: keep\n---\n${body}", io)
+    try must_git(env.ape_dir, ["add", "."], io)
+    try must_git(env.ape_dir, ["commit", "-q", "-m", "hand"], io)
+
+    let out: String = env->run(
+        Env.set,
+        ["1", "pri=1", "status=ready", "area=web/  api/", "needs="],
+        io,
+    )
+    testing::expect_eq(
+        out,
+        "${p}\nkind: bug\npri: 1\nstatus: ready\narea: web/ api/\nzzz: keep\nwarning: unknown key \"zzz\"\n",
+    )
+    testing::expect_eq(
+        try read_file(p, io),
+        "---\nkind:bug\npri: 1\nstatus: ready\narea: web/ api/\nzzz: keep\n---\n${body}",
+    )
+    testing::expect_eq(
+        (try env.subjects(io))[0],
+        "set(T1): pri=1 status=ready area=web/ api/ needs=",
+    )
+
+    // k= deletes; warnings for an incomplete task.
+    let out2: String = env->run(Env.set, ["0001", "kind=", "status=blocked", "needs=owner"], io)
+    testing::expect(out2.contains("\nwarning: missing kind\n") && !out2.contains("kind:"))
+    testing::expect_eq(
+        try read_file(p, io),
+        "---\npri: 1\nstatus: blocked\narea: web/ api/\nneeds: owner\nzzz: keep\n---\n${body}",
+    )
+
+    // needs takes several tasks, whitespace collapsed, written as IDs.
+    env->run(Env.new, ["two"], io)
+    env->run(Env.new, ["three"], io)
+    env->run(Env.set, ["1", "needs= 2\t t3 "], io)
+    testing::expect((try read_file(p, io)).contains("\nneeds: T2 T3\n"))
+
+    let before: String = try read_file(p, io)
+    let head: String = try must_git(env.ape_dir, ["rev-parse", "HEAD"], io)
+    let refused: [14][3]String = [
+        ["1", "", ""],
+        ["x", "pri=1", ""],
+        ["1", "pri", ""],
+        ["1", "title=x", ""],
+        ["1", "kind=epic", ""],
+        ["1", "status=doing", ""],
+        ["1", "pri=4", ""],
+        ["1", "needs=me", ""],
+        ["1", "needs=0", ""],
+        ["1", "needs=owner 2", ""],
+        ["1", "needs=2,3", ""],
+        ["1", "pri=1", "status=nope"],
+        ["1", "zzz=", ""],
+        ["1", "excl=no", ""],
+    ]
+    for args in refused {
+        var given = List<String>.new()
+        for a in args {
+            if a.len() != 0 {
+                given->push(a.clone())
+            }
+        }
+        env->want_code(EXIT_USAGE, Env.set, given, io)
+    }
+    env->want_code(EXIT_NOT_FOUND, Env.set, ["9", "pri=1"], io)
+    testing::expect_eq(try read_file(p, io), before)  // a failed set didn't write
+    testing::expect_eq(try must_git(env.ape_dir, ["rev-parse", "HEAD"], io), head)
+    env.remove(io)
+}
+
+// status=triage claims a task: a second claim is a conflict and writes nothing; other keys still
+// set.
+test "TestSetTriageClaim" (io: std::Io) {
+    var env: Env = try project(io)
+    env->run(Env.new, ["bug"], io)
+    env->run(Env.set, ["1", "status=triage"], io)
+    let head: String = try must_git(env.ape_dir, ["rev-parse", "HEAD"], io)
+    testing::expect_eq(
+        env->want_code(EXIT_CONFLICT, Env.set, ["1", "status=triage"], io),
+        "T1 is already in triage",
+    )
+    testing::expect_eq(
+        env->want_code(EXIT_CONFLICT, Env.set, ["1", "kind=bug", "status=triage"], io),
+        "T1 is already in triage",
+    )
+    testing::expect_eq(try must_git(env.ape_dir, ["rev-parse", "HEAD"], io), head)
+    env->run(Env.set, ["1", "kind=bug", "pri=2", "area=x/", "status=ready"], io)
+    env->run(Env.set, ["1", "status=triage"], io)  // back from ready: a claim again
+    env.remove(io)
+}
+
+test "TestDone" (io: std::Io) {
+    var env: Env = try project(io)
+    env->run(Env.new, ["plain"], io)
+    testing::expect_eq(
+        env->run(Env.done, ["1", "nothing  to\nit"], io),
+        "${env.task_path("T1-plain.md")} deleted\n",
+    )
+    testing::expect(!exists_t(env.task_path("T1-plain.md"), io))
+    testing::expect_eq((try env.subjects(io))[0], "done(T1): nothing to it")
+
+    env->run(Env.new, ["feature"], io)
+    let wt: String = try env.start_t("T2-feature", io)
+    try commit_in_t(wt, "feature.go", io)
+
+    // Unmerged: refused, nothing touched.
+    testing::expect(
+        env
+        ->want_code(EXIT_CONFLICT, Env.done, ["2", "shipped"], io)
+        .contains("not merged into main"),
+    )
+    try must_git(env.main_root, ["merge", "-q", "--ff-only", "ape/T2-feature"], io)
+
+    // Merged but dirty: refused, worktree and its ape link kept.
+    try write_file_t("${wt}/scratch", "x", io)
+    testing::expect(
+        env->want_code(EXIT_CONFLICT, Env.done, ["2", "shipped"], io).contains("commit or stash"),
+    )
+    testing::expect(exists_t("${wt}/ape", io) && exists_t(env.task_path("T2-feature.md"), io))
+    try fs::remove("${wt}/scratch", io)
+
+    testing::expect_eq(
+        env->run(Env.done, ["2", "shipped"], io),
+        "${env.task_path("T2-feature.md")} deleted\nremoved worktree ${wt}, branch ape/T2-feature\n",
+    )
+    testing::expect(!exists_t(wt, io) && !exists_t(env.task_path("T2-feature.md"), io))
+    testing::expect(exists_t("${env.ape_dir}/_FRAMEWORK.md", io))  // removing the worktree didn't follow its ape link
+    testing::expect_eq(try must_git(env.main_root, ["branch", "--list", "ape/*"], io), "")
+    let short: String = try must_git(env.main_root, ["rev-parse", "--short", "HEAD"], io)
+    testing::expect_eq((try env.subjects(io))[0], "done(T2): shipped (code ${short})")
+    testing::expect_eq(try must_git(env.ape_dir, ["status", "--porcelain"], io), "")
+
+    env->want_code(EXIT_NOT_FOUND, Env.done, ["2", "again"], io)
+    env->run(Env.new, ["x"], io)
+    env->want_code(EXIT_USAGE, Env.done, ["3"], io)
+    env->want_code(EXIT_USAGE, Env.done, ["3", "  "], io)
+    env->want_code(EXIT_USAGE, Env.done, ["3", "a", "b"], io)
+    env->want_code(EXIT_USAGE, Env.done, ["x", "y"], io)
+    env->want_code(EXIT_USAGE, Env.done, ["3", "y", "--force"], io)
+    env.remove(io)
+}
+
+test "TestDoneMergedBranchNoWorktree" (io: std::Io) {
+    var env: Env = try project(io)
+    env->run(Env.new, ["paused"], io)
+    let wt: String = try env.start_t("T1-paused", io)
+    try commit_in_t(wt, "a", io)
+    try must_git(env.main_root, ["worktree", "remove", "--force", wt.clone()], io)
+    try must_git(env.main_root, ["merge", "-q", "--ff-only", "ape/T1-paused"], io)
+    testing::expect(
+        env->run(Env.done, ["1", "ok"], io).ends_with("\nremoved branch ape/T1-paused\n"),
+    )
+    env.remove(io)
+}
+
+// A squash merge edited at merge time isn't merged by the tree check; --code names it, and is the
+// sha recorded though HEAD moved past it.
+test "TestDoneCode" (io: std::Io) {
+    var env: Env = try project(io)
+    env->run(Env.new, ["edited"], io)
+    let wt: String = try env.start_t("T1-edited", io)
+    try commit_in_t(wt, "a.go", io)
+    try must_git(env.main_root, ["merge", "-q", "--squash", "ape/T1-edited"], io)
+    try write_file_t("${env.main_root}/a.go", "edited at merge\n", io)
+    try must_git(env.main_root, ["commit", "-q", "-am", "squash"], io)
+    let squash: String = try must_git(env.main_root, ["rev-parse", "--short", "HEAD"], io)
+    try commit_in_t(env.main_root, "later.go", io)
+    let other: String = try must_git(env.main_root, ["rev-parse", "HEAD"], io)
+
+    env->want_code(EXIT_CONFLICT, Env.done, ["1", "ok"], io)
+    env->want_code(EXIT_USAGE, Env.done, ["1", "ok", "--code", "nope"], io)
+    let tip_sha: String = try must_git(env.main_root, ["rev-parse", "ape/T1-edited"], io)
+    env->want_code(EXIT_USAGE, Env.done, ["1", "ok", "--code", tip_sha.clone()], io)  // squashed: not in main
+    env->want_code(EXIT_USAGE, Env.done, ["1", "ok (code ${squash})"], io)
+    env->run(Env.done, ["1", "ok", "--code", squash.clone()], io)
+    testing::expect_eq((try env.subjects(io))[0], "done(T1): ok (code ${squash})")
+    testing::expect(!exists_t(wt, io))
+    testing::expect_eq(try must_git(env.main_root, ["branch", "--list", "ape/*"], io), "")
+
+    // Without a branch (an ape/-only task, or work done on main), --code is still recorded.
+    env->run(Env.new, ["onmain"], io)
+    env->run(Env.done, ["2", "ok", "--code=${other}"], io)
+    testing::expect_eq((try env.subjects(io))[0], "done(T2): ok (code ${other[..<squash.len()]})")
+    env.remove(io)
+}
+
+// A squash merge (or a forge's) leaves the branch's tip out of main's history; done and drop take
+// it as merged.
+test "TestFinishSquashMerged" (io: std::Io) {
+    var env: Env = try project(io)
+    let verbs: [2]Cmd = [Env.done, Env.drop]
+    for i, verb in verbs {
+        let name: String = "T${i + 1}-sq"
+        env->run(Env.new, ["sq"], io)
+        let wt: String = try env.start_t(name, io)
+        try commit_in_t(wt, "a${i}.go", io)
+        try commit_in_t(wt, "b${i}.go", io)
+        try must_git(env.main_root, ["merge", "-q", "--squash", "ape/${name}"], io)
+        try must_git(env.main_root, ["commit", "-q", "-m", "squash"], io)
+        env->run(verb, ["${i + 1}", "ok"], io)
+        testing::expect(!exists_t(wt, io))
+        testing::expect_eq(try must_git(env.main_root, ["branch", "--list", "ape/*"], io), "")
+    }
+
+    // Squashed, then more work on the branch: not merged.
+    env->run(Env.new, ["more"], io)
+    let wt: String = try env.start_t("T3-more", io)
+    try commit_in_t(wt, "c.go", io)
+    try must_git(env.main_root, ["merge", "-q", "--squash", "ape/T3-more"], io)
+    try must_git(env.main_root, ["commit", "-q", "-m", "squash"], io)
+    try commit_in_t(wt, "d.go", io)
+    env->want_code(EXIT_CONFLICT, Env.done, ["3", "ok"], io)
+    env->want_code(EXIT_CONFLICT, Env.drop, ["3", "ok"], io)
+    env.remove(io)
+}
+
+test "TestDrop" (io: std::Io) {
+    var env: Env = try project(io)
+    env->run(Env.new, ["idea"], io)
+    let wt: String = try env.start_t("T1-idea", io)
+    try commit_in_t(wt, "half.go", io)
+    try write_file_t("${wt}/dirty", "x", io)
+
+    testing::expect(
+        env->want_code(EXIT_CONFLICT, Env.drop, ["1", "not worth it"], io).contains("--force"),
+    )
+    testing::expect(exists_t(wt, io) && exists_t(env.task_path("T1-idea.md"), io))
+    env->run(Env.drop, ["1", "not worth it", "--force"], io)
+    testing::expect(!exists_t(wt, io) && !exists_t(env.task_path("T1-idea.md"), io))
+    testing::expect(exists_t("${env.ape_dir}/_FRAMEWORK.md", io))  // removing the worktree didn't follow its ape link
+    testing::expect_eq(try must_git(env.main_root, ["branch", "--list", "ape/*"], io), "")
+    testing::expect_eq((try env.subjects(io))[0], "drop(T1): not worth it")
+
+    // A branch with nothing unmerged goes without --force; a dirty worktree still needs it.
+    env->run(Env.new, ["empty"], io)
+    let wt2: String = try env.start_t("T2-empty", io)
+    try write_file_t("${wt2}/dirty", "x", io)
+    env->want_code(EXIT_CONFLICT, Env.drop, ["2", "dup of T1"], io)
+    try fs::remove("${wt2}/dirty", io)
+    env->run(Env.drop, ["2", "dup of T1"], io)
+    testing::expect(!exists_t(wt2, io))
+    testing::expect_eq(try must_git(env.main_root, ["branch", "--list", "ape/*"], io), "")
+
+    env->want_code(EXIT_NOT_FOUND, Env.drop, ["2", "again"], io)
+    env->run(Env.new, ["x"], io)
+    env->want_code(EXIT_USAGE, Env.drop, ["3"], io)
+    env->want_code(EXIT_USAGE, Env.drop, ["3", ""], io)
+    env->want_code(EXIT_USAGE, Env.drop, ["3", "a", "--forse"], io)
+    env->want_code(EXIT_USAGE, Env.drop, ["--force", "3"], io)
+    env.remove(io)
+}
+
+// Writes and commits tasks by hand: name, header lines (without ---); title "# <name>".
+fn (env: Env).write_tasks(tasks: [][2]String, io: std::Io) !Error {
+    for t in tasks {
+        try write_file_t(env.task_path("${t[0]}.md"), "---\n${t[1]}---\n# ${t[0]}\n", io)
+    }
+    try must_git(env.ape_dir, ["add", "."], io)
+    try must_git(env.ape_dir, ["commit", "-q", "-m", "hand"], io)
+}
+
+const BLOCKED_ON: String = "kind: feat\npri: 2\nstatus: blocked\narea: x/\nneeds: "
+
+// done releases what waited on it in its own commit; drop releases nothing and says who still
+// needs it.
+test "TestDoneReleases" (io: std::Io) {
+    var env: Env = try project(io)
+    try env.write_tasks(
+        [
+            ["T1-base", "kind: feat\npri: 1\nstatus: ready\narea: x/\n"],
+            ["T2-next", "${BLOCKED_ON}T1\n"],
+            ["T3-two", "${BLOCKED_ON}T1 T4\n"],
+            ["T4-other", "kind: feat\npri: 1\nstatus: ready\narea: y/\n"],
+            ["T5-owner", "${BLOCKED_ON}owner\n"],
+            ["T6-edited", "${BLOCKED_ON}T1\n"],
+            ["T7-broken", "needs: T1\n"],
+            ["T8-notready", "kind: feat\nstatus: triage\nneeds: T1\n"],
+        ],
+        io,
+    )
+    try write_file_t(env.task_path("T7-broken.md"), "needs: T1\nno header\n", io)
+    try must_git(env.ape_dir, ["commit", "-q", "-am", "break T7"], io)
+    try write_file_t(
+        env.task_path("T6-edited.md"),
+        "---\n${BLOCKED_ON}T1\n---\n# T6-edited\nhand edit\n",
+        io,
+    )
+    let owner_before: String = try read_file(env.task_path("T5-owner.md"), io)
+    let broken_before: String = try read_file(env.task_path("T7-broken.md"), io)
+
+    testing::expect_eq(
+        env->run(Env.done, ["1", "landed"], io),
+        "${env.task_path("T1-base.md")} deleted\nreleased: T2 T6\n",
+    )
+    let want: [6][2]String = [
+        ["T2-next", "---\nkind: feat\npri: 2\nstatus: ready\narea: x/\n---\n# T2-next\n"],
+        ["T3-two", "---\n${BLOCKED_ON}T4\n---\n# T3-two\n"],
+        [
+            "T6-edited",
+            "---\nkind: feat\npri: 2\nstatus: ready\narea: x/\n---\n# T6-edited\nhand edit\n",
+        ],
+        ["T8-notready", "---\nkind: feat\nstatus: triage\n---\n# T8-notready\n"],
+        ["T5-owner", owner_before.clone()],
+        ["T7-broken", broken_before.clone()],
+    ]
+    for w in want {
+        testing::expect_eq(
+            "${w[0]}: ${try read_file(env.task_path("${w[0]}.md"), io)}",
+            "${w[0]}: ${w[1]}",
+        )
+    }
+    let subjects: List<String> = try env.subjects(io)
+    testing::expect_eq(
+        subjects[..<2].clone(),
+        List<String>.from(["done(T1): landed", "edit(T6): hand edits"]),
+    )
+    testing::expect_eq(
+        try must_git(env.ape_dir, ["show", "--name-only", "--format=", "HEAD"], io),
+        "tasks/T1-base.md\ntasks/T2-next.md\ntasks/T3-two.md\ntasks/T6-edited.md\ntasks/T8-notready.md",
+    )
+    testing::expect_eq(try must_git(env.ape_dir, ["status", "--porcelain"], io), "")
+
+    // drop: T3 keeps needing T4, and the board says it was dropped.
+    testing::expect_eq(
+        env->run(Env.drop, ["4", "not needed"], io),
+        "${env.task_path("T4-other.md")} deleted\nstill needed by T3: ape set their needs to what replaces it, or drop them\n",
+    )
+    testing::expect_eq(
+        try must_git(env.ape_dir, ["show", "--name-only", "--format=", "HEAD"], io),
+        "tasks/T4-other.md",
+    )
+    testing::expect((try read_file(env.task_path("T3-two.md"), io)).contains("\nneeds: T4\n"))
+    let board: String = env->run(Env.board, List<String>.new(), io)
+    for line in [
+        "  T3   feat  p2  T3-two   [needs T4 (gone)]",
+        "  T3: needs T4, dropped; ape set T3 needs=… (what replaces it), or drop T3",
+    ] {
+        testing::expect_eq("${line}: ${board.contains("\n${line}\n")}", "${line}: true")
+    }
+    env.remove(io)
+}
+
+// set needs=… names open tasks only, never the task itself, and never closes a loop.
+test "TestSetNeedsChecks" (io: std::Io) {
+    var env: Env = try project(io)
+    try env.write_tasks(
+        [
+            ["T1-a", "kind: feat\npri: 1\nstatus: ready\narea: x/\n"],
+            ["T2-b", "${BLOCKED_ON}T1\n"],
+            ["T3-c", "${BLOCKED_ON}T2\n"],
+            ["T4-d", "kind: feat\npri: 1\nstatus: ready\narea: x/\n"],
+            ["T5-e", "kind: feat\npri: 1\nstatus: ready\narea: x/\n"],
+        ],
+        io,
+    )
+    env->run(Env.done, ["4", "landed"], io)
+    env->run(Env.drop, ["5", "no"], io)
+    let head: String = try must_git(env.ape_dir, ["rev-parse", "HEAD"], io)
+    testing::expect_eq(
+        env->want_code(EXIT_USAGE, Env.set, ["1", "status=blocked", "needs=1"], io),
+        "T1 can't need itself",
+    )
+    testing::expect_eq(
+        env->want_code(EXIT_USAGE, Env.set, ["1", "needs=T4"], io),
+        "T4 is done; nothing to wait for",
+    )
+    testing::expect_eq(
+        env->want_code(EXIT_USAGE, Env.set, ["1", "needs=5"], io),
+        "T5 was dropped; need what replaces it",
+    )
+    testing::expect_eq(
+        env->want_code(EXIT_NOT_FOUND, Env.set, ["1", "needs=9"], io),
+        "no T9 in ${env.ape_dir}/tasks",
+    )
+    testing::expect_eq(
+        env->want_code(EXIT_USAGE, Env.set, ["1", "needs=T3"], io),
+        "needs would loop: T1 → T3 → T2 → T1; drop one of them",
+    )
+    testing::expect_eq(
+        env->want_code(EXIT_USAGE, Env.set, ["2", "needs=T3 T1"], io),
+        "needs would loop: T2 → T3 → T2; drop one of them",
+    )
+    testing::expect_eq(try must_git(env.ape_dir, ["rev-parse", "HEAD"], io), head)
+    env->run(Env.set, ["3", "needs=T1 T2"], io)  // no loop: fine
+    env->run(Env.set, ["1", "needs=owner", "status=blocked"], io)
+    env->run(Env.set, ["1", "needs=", "status=ready"], io)
+    env.remove(io)
+}

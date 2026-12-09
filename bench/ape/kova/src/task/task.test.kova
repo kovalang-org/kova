@@ -1,0 +1,850 @@
+import std
+import std::fs
+import std::testing
+
+struct NameCase {
+    name: String,
+    num: i64,
+    slug: String,
+    ok: bool,
+}
+
+test "TestFileNameParseName" {
+    let cases: [_]NameCase = [
+        NameCase{ name: "T12-foo.md", num: 12, slug: "foo", ok: true },
+        NameCase{ name: "T1-a.md", num: 1, slug: "a", ok: true },
+        NameCase{ name: "T12345-big-one.md", num: 12345, slug: "big-one", ok: true },
+        NameCase{ name: "T7-a1-b2-c3.md", num: 7, slug: "a1-b2-c3", ok: true },
+        NameCase{ name: "0012-foo.md", num: 0, slug: "", ok: false },  // no T
+        NameCase{ name: "12-foo.md", num: 0, slug: "", ok: false },  // no T
+        NameCase{ name: "t12-foo.md", num: 0, slug: "", ok: false },  // lowercase t
+        NameCase{ name: "T012-foo.md", num: 0, slug: "", ok: false },  // padded
+        NameCase{ name: "T0-foo.md", num: 0, slug: "", ok: false },  // number 0
+        NameCase{ name: "T-foo.md", num: 0, slug: "", ok: false },  // no number
+        NameCase{ name: "T12-Foo.md", num: 0, slug: "", ok: false },  // uppercase
+        NameCase{ name: "T12-foo-.md", num: 0, slug: "", ok: false },  // trailing dash
+        NameCase{ name: "T12--foo.md", num: 0, slug: "", ok: false },  // double dash
+        NameCase{ name: "T12-.md", num: 0, slug: "", ok: false },  // empty slug
+        NameCase{ name: "T12.md", num: 0, slug: "", ok: false },  // no slug
+        NameCase{ name: "T12-foo.txt", num: 0, slug: "", ok: false },  // not .md
+        NameCase{ name: "T12-foo.md.bak", num: 0, slug: "", ok: false },  // not .md
+        NameCase{ name: "+T12-foo.md", num: 0, slug: "", ok: false },
+        NameCase{ name: "T+12-foo.md", num: 0, slug: "", ok: false },
+        NameCase{ name: "T1a2-foo.md", num: 0, slug: "", ok: false },
+        NameCase{ name: "foo.md", num: 0, slug: "", ok: false },
+        NameCase{ name: "T99999999999999999999-x.md", num: 0, slug: "", ok: false },  // overflow
+    ]
+    for tc in cases {
+        let got: ?Name = parse_name(tc.name)
+        if !tc.ok {
+            testing::expect_eq(got, null)
+            continue
+        }
+        if got == null {
+            panic("ParseName(${tc.name}) = null")
+        }
+        testing::expect_eq(got.num, tc.num)
+        testing::expect_eq(got.slug, tc.slug)
+        testing::expect_eq(file_name(tc.num, tc.slug), tc.name)
+    }
+}
+
+struct IdCase {
+    text: String,
+    num: i64,
+    ok: bool,
+}
+
+test "TestParseID" {
+    let cases: [_]IdCase = [
+        IdCase{ text: "T12", num: 12, ok: true },
+        IdCase{ text: "t12", num: 12, ok: true },
+        IdCase{ text: "12", num: 12, ok: true },
+        IdCase{ text: "T0012", num: 12, ok: true },
+        IdCase{ text: "0012", num: 12, ok: true },
+        IdCase{ text: "T0", num: 0, ok: false },
+        IdCase{ text: "0", num: 0, ok: false },
+        IdCase{ text: "T", num: 0, ok: false },
+        IdCase{ text: "", num: 0, ok: false },
+        IdCase{ text: "TT12", num: 0, ok: false },
+        IdCase{ text: "T-1", num: 0, ok: false },
+        IdCase{ text: "T+1", num: 0, ok: false },
+        IdCase{ text: "-1", num: 0, ok: false },
+        IdCase{ text: "D12", num: 0, ok: false },
+        IdCase{ text: "T12x", num: 0, ok: false },
+        IdCase{ text: "T99999999999999999999", num: 0, ok: false },
+    ]
+    for tc in cases {
+        let got: ?i64 = parse_id(tc.text)
+        if tc.ok {
+            testing::expect_eq(got, tc.num)
+        } else {
+            testing::expect_eq(got, null)
+        }
+    }
+    testing::expect_eq(id(12), "T12")
+    testing::expect_eq(join_ids([3, 15]), "T3 T15")
+}
+
+struct SlugCase {
+    slug: String,
+    want: bool,
+}
+
+test "TestValidSlug" {
+    let cases: [_]SlugCase = [
+        SlugCase{ slug: "a", want: true },
+        SlugCase{ slug: "foo", want: true },
+        SlugCase{ slug: "foo-bar", want: true },
+        SlugCase{ slug: "a1-2b-c", want: true },
+        SlugCase{ slug: "0", want: true },
+        SlugCase{ slug: "", want: false },
+        SlugCase{ slug: "-", want: false },
+        SlugCase{ slug: "-a", want: false },
+        SlugCase{ slug: "a-", want: false },
+        SlugCase{ slug: "a--b", want: false },
+        SlugCase{ slug: "Foo", want: false },
+        SlugCase{ slug: "a_b", want: false },
+        SlugCase{ slug: "a b", want: false },
+        SlugCase{ slug: "a.b", want: false },
+        SlugCase{ slug: "é", want: false },
+    ]
+    for tc in cases {
+        testing::expect_eq(valid_slug(tc.slug), tc.want)
+    }
+}
+
+// A header as "k=v" pairs joined by "|", for comparison.
+fn header_text(header: []Field) String {
+    var out = ""
+    for i, f in header {
+        if i > 0 {
+            out->append("|")
+        }
+        out->append("${f.key}=${f.value}")
+    }
+    return out
+}
+
+struct ParseCase {
+    name: String,
+    data: String,
+    header: String,
+    title: String,
+    ask: String,
+    body: String,
+    // A substring of the error; "" = no error.
+    err: String,
+}
+
+test "TestParse" {
+    let cases: [_]ParseCase = [
+        ParseCase{
+            name: "full",
+            data: "---\nkind: bug\npri: 1\nstatus: ready\narea: a/ b/\n---\n# Fix it\nbody\n",
+            header: "kind=bug|pri=1|status=ready|area=a/ b/",
+            title: "Fix it",
+            ask: "",
+            body: "# Fix it\nbody\n",
+            err: "",
+        },
+        ParseCase{
+            name: "trimmed, split at first colon, empty value",
+            data: "---\n  kind :  feat  \nfrom: me@abc:def\nneeds:\n---\n#  Title  \n",
+            header: "kind=feat|from=me@abc:def|needs=",
+            title: "Title",
+            ask: "",
+            body: "#  Title  \n",
+            err: "",
+        },
+        ParseCase{
+            name: "empty header, no body",
+            data: "---\n---\n",
+            header: "",
+            title: "",
+            ask: "",
+            body: "",
+            err: "",
+        },
+        ParseCase{
+            name: "closing --- at EOF",
+            data: "---\nkind: bug\n---",
+            header: "kind=bug",
+            title: "",
+            ask: "",
+            body: "",
+            err: "",
+        },
+        ParseCase{
+            name: "title is the first '# ' line; '#x' and '##' are not",
+            data: "---\n---\n#nospace\n## Sub\ntext\n# Real\n# Second\n",
+            header: "",
+            title: "Real",
+            ask: "",
+            body: "#nospace\n## Sub\ntext\n# Real\n# Second\n",
+            err: "",
+        },
+        ParseCase{
+            name: "ask",
+            data: "---\n---\n# T\n## Ask\n\n  Ship it? rec: yes  \nmore\n## Progress\n",
+            header: "",
+            title: "T",
+            ask: "Ship it? rec: yes",
+            body: "# T\n## Ask\n\n  Ship it? rec: yes  \nmore\n## Progress\n",
+            err: "",
+        },
+        ParseCase{
+            name: "empty ask section",
+            data: "---\n---\n# T\n## Ask\n\n## Progress\nhalf done\n",
+            header: "",
+            title: "T",
+            ask: "",
+            body: "# T\n## Ask\n\n## Progress\nhalf done\n",
+            err: "",
+        },
+        ParseCase{
+            name: "## Asking is not ## Ask",
+            data: "---\n---\n# T\n## Asking\nno\n",
+            header: "",
+            title: "T",
+            ask: "",
+            body: "# T\n## Asking\nno\n",
+            err: "",
+        },
+        ParseCase{
+            name: "--- inside the body is body",
+            data: "---\nkind: bug\n---\n# T\n---\nx: y\n",
+            header: "kind=bug",
+            title: "T",
+            ask: "",
+            body: "# T\n---\nx: y\n",
+            err: "",
+        },
+        ParseCase{
+            name: "CRLF",
+            data: "---\r\nkind: bug\r\nneeds:\r\n---\r\n# T\r\n## Ask\r\nq?\r\n",
+            header: "kind=bug|needs=",
+            title: "T",
+            ask: "q?",
+            body: "# T\r\n## Ask\r\nq?\r\n",
+            err: "",
+        },
+        ParseCase{
+            name: "CRLF closed at EOF",
+            data: "---\r\nkind: bug\r\n---\r",
+            header: "kind=bug",
+            title: "",
+            ask: "",
+            body: "",
+            err: "",
+        },
+        ParseCase{
+            name: "no header",
+            data: "# Title\n",
+            header: "",
+            title: "",
+            ask: "",
+            body: "",
+            err: "no header",
+        },
+        ParseCase{
+            name: "empty file",
+            data: "",
+            header: "",
+            title: "",
+            ask: "",
+            body: "",
+            err: "no header",
+        },
+        ParseCase{
+            name: "only opening",
+            data: "---",
+            header: "",
+            title: "",
+            ask: "",
+            body: "",
+            err: "no header",
+        },
+        ParseCase{
+            name: "indented opening",
+            data: " ---\n---\n",
+            header: "",
+            title: "",
+            ask: "",
+            body: "",
+            err: "no header",
+        },
+        ParseCase{
+            name: "unclosed",
+            data: "---\nkind: bug\n",
+            header: "",
+            title: "",
+            ask: "",
+            body: "",
+            err: "not closed",
+        },
+        ParseCase{
+            name: "line without colon",
+            data: "---\nkind bug\n---\n",
+            header: "",
+            title: "",
+            ask: "",
+            body: "",
+            err: "line 2",
+        },
+        ParseCase{
+            name: "blank header line",
+            data: "---\nkind: bug\n\n---\n",
+            header: "",
+            title: "",
+            ask: "",
+            body: "",
+            err: "line 3",
+        },
+        ParseCase{
+            name: "empty key",
+            data: "---\n: bug\n---\n",
+            header: "",
+            title: "",
+            ask: "",
+            body: "",
+            err: "line 2",
+        },
+        ParseCase{
+            name: "duplicate key",
+            data: "---\nkind: bug\nkind: feat\n---\n",
+            header: "",
+            title: "",
+            ask: "",
+            body: "",
+            err: "duplicate key \"kind\"",
+        },
+    ]
+    for tc in cases {
+        let c: Task!ParseError = parse("/x/tasks/T42-the-slug.md", tc.data)
+        if tc.err.len() != 0 {
+            if c.error == null {
+                panic("${tc.name}: no error; want one containing ${tc.err}")
+            }
+            testing::expect("${c.error}".contains(tc.err))
+            continue
+        }
+        if c.error != null {
+            panic("${tc.name}: ${c.error}")
+        }
+        testing::expect_eq(c.num, 42)
+        testing::expect_eq(c.slug, "the-slug")
+        testing::expect_eq(c.path, "/x/tasks/T42-the-slug.md")
+        testing::expect_eq(header_text(c.header), tc.header)
+        testing::expect_eq(c.title, tc.title)
+        testing::expect_eq(c.ask, tc.ask)
+        testing::expect_eq(c.body, tc.body)
+        testing::expect_eq(c.bytes(), tc.data)
+    }
+}
+
+// The original's second half, a relative path made absolute from the working directory, has no
+// equivalent: parse reads no directory (see the README).
+test "TestParsePath" {
+    let c: Task!ParseError = parse("/x/tasks/notes.md", "---\n---\n")
+    testing::expect_eq("${c.error}", "bad filename")
+}
+
+// An unmodified task renders byte for byte, with and without a trailing newline, and with
+// hand-formatted header lines.
+test "TestRoundTrip" {
+    let inputs: [_]String = [
+        "---\nkind: bug\nstatus: new\n---\n# T\n\nbody\n",
+        "---\nkind: bug\nstatus: new\n---\n# T\n\nbody",
+        "---\nkind: bug\n---\n# T",
+        "---\nkind: bug\n---\n",
+        "---\nkind: bug\n---",
+        "---\n---\n",
+        "---\nkind:bug\n  status :  new  \nfoo: bar\n---\n# T\n\n\n## Ask\nq?\n",
+        "---\nkind: bug\n---\n# T\n\ttabs \t\n\x00binary\xff\n",
+        "---\r\nkind: bug\r\nstatus: new\r\n---\r\n# T\r\n",
+        "---\r\nkind: bug\nstatus: new\r\n---\n# T\r\n",
+    ]
+    for data in inputs {
+        let c: Task = try parse("/t/T1-x.md", data)
+        testing::expect_eq(c.bytes(), data)
+    }
+}
+
+fn must_parse(name: String, data: String) Task {
+    let c: Task!ParseError = parse("/t/tasks/${name}", data)
+    if c.error != null {
+        panic("Parse(${data:?}): ${c.error}")
+    }
+    return c
+}
+
+test "TestGet" {
+    let c: Task = must_parse("T1-x.md", "---\nkind: bug\nneeds:\n---\n")
+    testing::expect_eq(c.get("kind"), "bug")
+    testing::expect_eq(c.get("needs"), "")
+    testing::expect_eq(c.get("pri"), "")
+}
+
+struct SetCase {
+    name: String,
+    input: String,
+    key: String,
+    value: String,
+    output: String,
+}
+
+test "TestSet" {
+    let cases: [_]SetCase = [
+        SetCase{
+            name: "change in place",
+            input: "---\nkind: bug\nstatus: new\n---\n# T\n",
+            key: "kind",
+            value: "feat",
+            output: "---\nkind: feat\nstatus: new\n---\n# T\n",
+        },
+        SetCase{
+            name: "change keeps unknown key position",
+            input: "---\nfoo: 1\nstatus: new\nbar: 2\n---\n",
+            key: "status",
+            value: "ready",
+            output: "---\nfoo: 1\nstatus: ready\nbar: 2\n---\n",
+        },
+        SetCase{
+            name: "new known key in Keys order",
+            input: "---\nkind: bug\nstatus: new\nfrom: a@b\n---\n",
+            key: "pri",
+            value: "1",
+            output: "---\nkind: bug\npri: 1\nstatus: new\nfrom: a@b\n---\n",
+        },
+        SetCase{
+            name: "new known key after an earlier one",
+            input: "---\nkind: bug\nstatus: new\nfrom: a@b\n---\n",
+            key: "area",
+            value: "x/ y/",
+            output: "---\nkind: bug\nstatus: new\narea: x/ y/\nfrom: a@b\n---\n",
+        },
+        SetCase{
+            name: "new first key goes first",
+            input: "---\nstatus: new\n---\n",
+            key: "kind",
+            value: "bug",
+            output: "---\nkind: bug\nstatus: new\n---\n",
+        },
+        SetCase{
+            name: "new known key with only unknowns goes first",
+            input: "---\nfoo: 1\n---\n",
+            key: "pri",
+            value: "2",
+            output: "---\npri: 2\nfoo: 1\n---\n",
+        },
+        SetCase{
+            name: "new known key after known, before trailing unknown",
+            input: "---\nkind: bug\nfoo: 1\n---\n",
+            key: "status",
+            value: "new",
+            output: "---\nkind: bug\nstatus: new\nfoo: 1\n---\n",
+        },
+        SetCase{
+            name: "new last known key",
+            input: "---\nkind: bug\nfoo: 1\n---\n",
+            key: "from",
+            value: "x@y",
+            output: "---\nkind: bug\nfrom: x@y\nfoo: 1\n---\n",
+        },
+        SetCase{
+            name: "new key into empty header",
+            input: "---\n---\n# T\n",
+            key: "status",
+            value: "new",
+            output: "---\nstatus: new\n---\n# T\n",
+        },
+        SetCase{
+            name: "unknown key goes last",
+            input: "---\nkind: bug\nstatus: new\n---\n",
+            key: "zzz",
+            value: "1",
+            output: "---\nkind: bug\nstatus: new\nzzz: 1\n---\n",
+        },
+        SetCase{
+            name: "empty deletes",
+            input: "---\nkind: bug\nneeds: 3\nstatus: new\n---\nbody",
+            key: "needs",
+            value: "",
+            output: "---\nkind: bug\nstatus: new\n---\nbody",
+        },
+        SetCase{
+            name: "delete absent is a no-op",
+            input: "---\nkind: bug\n---\n",
+            key: "needs",
+            value: "",
+            output: "---\nkind: bug\n---\n",
+        },
+        SetCase{
+            name: "whitespace-only deletes",
+            input: "---\nkind: bug\n---\n",
+            key: "kind",
+            value: "  ",
+            output: "---\n---\n",
+        },
+        SetCase{
+            name: "value whitespace collapsed",
+            input: "---\n---\n",
+            key: "area",
+            value: "  a/\n b/\t c/ ",
+            output: "---\narea: a/ b/ c/\n---\n",
+        },
+        SetCase{
+            name: "untouched hand-formatted lines kept",
+            input: "---\nkind:bug\n status :new\n---\n",
+            key: "pri",
+            value: "3",
+            output: "---\nkind:bug\npri: 3\n status :new\n---\n",
+        },
+        SetCase{
+            name: "edited hand-formatted line normalised",
+            input: "---\nkind:bug\n---\n",
+            key: "kind",
+            value: "feat",
+            output: "---\nkind: feat\n---\n",
+        },
+        SetCase{
+            name: "same value keeps raw line",
+            input: "---\nkind:bug\n---\n",
+            key: "kind",
+            value: "bug",
+            output: "---\nkind:bug\n---\n",
+        },
+        SetCase{
+            name: "set into header closed at EOF",
+            input: "---\nkind: bug\n---",
+            key: "pri",
+            value: "1",
+            output: "---\nkind: bug\npri: 1\n---",
+        },
+        SetCase{
+            name: "CRLF: new and edited lines end in CRLF",
+            input: "---\r\nkind: bug\r\nstatus: new\r\n---\r\n# T\r\n",
+            key: "pri",
+            value: "1",
+            output: "---\r\nkind: bug\r\npri: 1\r\nstatus: new\r\n---\r\n# T\r\n",
+        },
+        SetCase{
+            name: "CRLF: edit in place",
+            input: "---\r\nkind: bug\r\n---\r\n",
+            key: "kind",
+            value: "feat",
+            output: "---\r\nkind: feat\r\n---\r\n",
+        },
+    ]
+    for tc in cases {
+        var c: Task = must_parse("T1-x.md", tc.input)
+        c->set(tc.key, tc.value)
+        testing::expect_eq(c.bytes(), tc.output)
+        // The rendered task parses back to the same header.
+        let back: Task = must_parse("T1-x.md", tc.output)
+        testing::expect_eq(back.header, c.header)
+    }
+}
+
+test "TestBytesHandBuilt" {
+    var c = Task.new(0, "", "")
+    c.header->push(Field{ key: "kind", value: "bug" })
+    c.header->push(Field{ key: "status", value: "new" })
+    c.body = "# T\n"
+    testing::expect_eq(c.bytes(), "---\nkind: bug\nstatus: new\n---\n# T\n")
+}
+
+struct CheckCase {
+    name: String,
+    header: String,
+    // The problems, joined by "|".
+    want: String,
+}
+
+const OK: String = "kind: bug\npri: 1\nstatus: ready\narea: a/\n"
+
+test "TestCheck" {
+    let cases: [_]CheckCase = [
+        CheckCase{ name: "valid ready", header: OK, want: "" },
+        CheckCase{ name: "valid new, minimal", header: "kind: feat\nstatus: new\n", want: "" },
+        CheckCase{
+            name: "valid triage with from",
+            header: "kind: spike\nstatus: triage\nfrom: web@3f2a9c1\n",
+            want: "",
+        },
+        CheckCase{
+            name: "valid blocked on owner",
+            header: "kind: chore\npri: 2\nstatus: blocked\narea: x\nneeds: owner\n",
+            want: "",
+        },
+        CheckCase{
+            name: "valid blocked on task",
+            header: "kind: owner\npri: 3\nstatus: blocked\narea: x\nneeds: 0007\n",
+            want: "",
+        },
+        CheckCase{ name: "missing kind, new", header: "status: new\n", want: "" },
+        CheckCase{ name: "missing kind, triage", header: "status: triage\n", want: "" },
+        CheckCase{
+            name: "missing kind, ready",
+            header: "pri: 1\nstatus: ready\narea: a\n",
+            want: "missing kind",
+        },
+        CheckCase{
+            name: "missing kind, blocked",
+            header: "status: blocked\nneeds: owner\n",
+            want: "missing kind",
+        },
+        CheckCase{
+            name: "empty kind",
+            header: "kind:\npri: 1\nstatus: ready\narea: a\n",
+            want: "missing kind",
+        },
+        CheckCase{ name: "bad kind", header: "kind: x\nstatus: new\n", want: "bad kind \"x\"" },
+        CheckCase{
+            name: "bad pri",
+            header: "kind: bug\npri: 4\nstatus: new\n",
+            want: "bad pri \"4\"",
+        },
+        CheckCase{
+            name: "bad pri word",
+            header: "kind: bug\npri: high\nstatus: new\n",
+            want: "bad pri \"high\"",
+        },
+        CheckCase{ name: "excl yes", header: "kind: bug\nexcl: yes\nstatus: new\n", want: "" },
+        CheckCase{
+            name: "bad excl",
+            header: "kind: bug\nexcl: no\nstatus: new\n",
+            want: "bad excl \"no\"",
+        },
+        CheckCase{ name: "missing status", header: "kind: bug\n", want: "missing status" },
+        CheckCase{
+            name: "bad status",
+            header: "kind: bug\nstatus: doing\n",
+            want: "bad status \"doing\"",
+        },
+        CheckCase{
+            name: "ready without pri",
+            header: "kind: bug\nstatus: ready\narea: a\n",
+            want: "ready without pri",
+        },
+        CheckCase{
+            name: "ready without area",
+            header: "kind: bug\npri: 1\nstatus: ready\n",
+            want: "ready without area",
+        },
+        CheckCase{
+            name: "ready without both",
+            header: "kind: bug\nstatus: ready\n",
+            want: "ready without pri|ready without area",
+        },
+        CheckCase{
+            name: "blocked without needs",
+            header: "kind: bug\nstatus: blocked\n",
+            want: "blocked without needs",
+        },
+        CheckCase{
+            name: "blocked on owner, untriaged",
+            header: "kind: bug\nstatus: blocked\nneeds: owner\n",
+            want: "",
+        },
+        CheckCase{
+            name: "blocked on a task without pri, area",
+            header: "kind: bug\nstatus: blocked\nneeds: 7\n",
+            want: "blocked without pri|blocked without area",
+        },
+        CheckCase{
+            name: "owner task ready without area",
+            header: "kind: owner\npri: 2\nstatus: ready\n",
+            want: "",
+        },
+        CheckCase{
+            name: "needs on non-blocked",
+            header: "${OK}needs: owner\n",
+            want: "needs on a task that isn't blocked",
+        },
+        CheckCase{
+            name: "needs on new",
+            header: "kind: bug\nstatus: new\nneeds: 3\n",
+            want: "needs on a task that isn't blocked",
+        },
+        CheckCase{
+            name: "needs itself",
+            header: "kind: bug\npri: 1\nstatus: blocked\narea: a\nneeds: 42\n",
+            want: "needs itself",
+        },
+        CheckCase{
+            name: "needs itself padded",
+            header: "kind: bug\npri: 1\nstatus: blocked\narea: a\nneeds: 0042\n",
+            want: "needs itself",
+        },
+        CheckCase{
+            name: "bad needs",
+            header: "kind: bug\npri: 1\nstatus: blocked\narea: a\nneeds: bob\n",
+            want: "bad needs \"bob\"",
+        },
+        CheckCase{
+            name: "bad needs sign",
+            header: "kind: bug\npri: 1\nstatus: blocked\narea: a\nneeds: +3\n",
+            want: "bad needs \"+3\"",
+        },
+        CheckCase{
+            name: "bad needs zero",
+            header: "kind: bug\npri: 1\nstatus: blocked\narea: a\nneeds: 0\n",
+            want: "bad needs \"0\"",
+        },
+        CheckCase{
+            name: "valid needs several",
+            header: "kind: bug\npri: 1\nstatus: blocked\narea: a\nneeds: 3  05 7\n",
+            want: "",
+        },
+        CheckCase{
+            name: "needs itself among several",
+            header: "kind: bug\npri: 1\nstatus: blocked\narea: a\nneeds: 3 42\n",
+            want: "needs itself",
+        },
+        CheckCase{
+            name: "bad needs owner plus task",
+            header: "kind: bug\npri: 1\nstatus: blocked\narea: a\nneeds: owner 3\n",
+            want: "bad needs \"owner 3\"",
+        },
+        CheckCase{
+            name: "bad needs comma",
+            header: "kind: bug\npri: 1\nstatus: blocked\narea: a\nneeds: 3,5\n",
+            want: "bad needs \"3,5\"",
+        },
+        CheckCase{
+            name: "unknown keys, in order",
+            header: "${OK}foo: 1\nBar: 2\n",
+            want: "unknown key \"foo\"|unknown key \"Bar\"",
+        },
+        CheckCase{
+            name: "everything",
+            header: "kind: x\npri: 9\nstatus: nope\nneeds: 1\nzz: 1\n",
+            want: "bad kind \"x\"|bad pri \"9\"|bad status \"nope\"|needs on a task that isn't blocked|unknown key \"zz\"",
+        },
+    ]
+    for tc in cases {
+        let c: Task = must_parse("T42-x.md", "---\n${tc.header}---\n# Title\n")
+        testing::expect_eq("${tc.name}: ${c.check().join("|")}", "${tc.name}: ${tc.want}")
+    }
+    // no title
+    let c: Task = must_parse("T42-x.md", "---\n${OK}---\nbody only\n## Ask\n")
+    testing::expect_eq(c.check(), List<String>.from(["no title"]))
+}
+
+fn problem(num: i64, file: String, msg: String) Problem {
+    return Problem{ num: num, file: file.clone(), msg: msg.clone() }
+}
+
+test "TestValidate" {
+    let good: String = "---\nkind: bug\nstatus: new\n---\n# T\n"
+    var tasks = List<Task>.new()
+    tasks->push(must_parse("T1-a.md", good))
+    tasks->push(must_parse("T2-b.md", "---\npri: 1\nstatus: ready\narea: a\n---\n# T\n"))
+    tasks->push(must_parse("T2-c.md", good))
+    tasks->push(must_parse("T3-d.md", good))
+    let want = List<Problem>.from([
+        problem(2, "T2-b.md", "missing kind"),
+        problem(2, "T2-b.md", "duplicate number"),
+        problem(2, "T2-c.md", "duplicate number"),
+    ])
+    testing::expect_eq(validate(tasks), want)
+    testing::expect_eq(validate(List<Task>.new()), List<Problem>.new())
+}
+
+fn write(p: String, data: String, io: std::Io) !std::IoError {
+    var f = try fs::FileWriter.open(p, fs::IfExists.Truncate, io)
+    try f->write(data, io)
+}
+
+test "TestLoad" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    // missing dir
+    let none: Loaded = try load("/tmp/nope", io)
+    testing::expect_eq(none.tasks.len(), 0)
+    testing::expect_eq(none.problems.len(), 0)
+    // not a dir
+    try write("/tmp/file", "", io)
+    testing::expect(load("/tmp/file", io).error != null)
+    // mixed
+    let dir: String = "/tmp/mixed"
+    try fs::mkdir(dir, io)
+    let good: String = "---\nkind: bug\nstatus: new\n---\n# T\n"
+    try write("${dir}/T10-ten.md", good, io)
+    try write("${dir}/T2-two.md", good, io)
+    try write("${dir}/T12345-big.md", good, io)
+    try write("${dir}/T3-broken.md", "no header\n", io)
+    try write("${dir}/notes.md", good, io)
+    try write("${dir}/0012-old.md", good, io)
+    try write("${dir}/.keep", "", io)
+    try write("${dir}/.T4-hidden.md", good, io)
+    try write("${dir}/README.txt", "x", io)
+    try write("${dir}/T5-x.md.orig", good, io)
+    try fs::mkdir("${dir}/T6-dir.md", io)
+    let got: Loaded = try load(dir, io)
+    var names = List<String>.new()
+    for c in got.tasks {
+        names->push(path_base(c.path).clone())
+        testing::expect_eq(c.path, "${dir}/${path_base(c.path)}")
+        testing::expect_eq(c.err != null, c.num == 3)
+    }
+    testing::expect_eq(
+        names,
+        List<String>.from(["T2-two.md", "T3-broken.md", "T10-ten.md", "T12345-big.md"]),
+    )
+    var problems: List<Problem> = got.problems.clone()
+    problems->sort_by(fn(a: Problem, b: Problem) bool {
+        return a.file < b.file
+    })
+    let want = List<Problem>.from([
+        problem(0, "0012-old.md", "bad filename"),
+        problem(3, "T3-broken.md", "no header (first line must be ---)"),
+        problem(0, "notes.md", "bad filename"),
+    ])
+    testing::expect_eq(problems, want)
+}
+
+fn path_base(p: String) String in p {
+    let cut: ?std::Cut = p.cut_last("/")
+    if cut == null {
+        return p
+    }
+    return cut.after
+}
+
+// A well-named file that doesn't parse is still a task (it counts, commands find it), and
+// writing it back changes nothing.
+test "TestLoadUnreadable" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let dir: String = "/tmp/tasks"
+    try fs::mkdir(dir, io)
+    let data: String = "---\nkind: bug\n\nstatus: ready\n---\n# Blank line in the header\n"
+    try write("${dir}/T7-blank.md", data, io)
+    try write("${dir}/T7-dup.md", "---\nkind: bug\nstatus: new\n---\n# T\n", io)
+    var got: Loaded = try load(dir, io)
+    testing::expect_eq(got.tasks.len(), 2)
+    var c: Task = got.tasks->remove_at(0)
+    testing::expect_eq(c.num, 7)
+    testing::expect_eq(c.slug, "blank")
+    testing::expect_eq(c.path, "${dir}/T7-blank.md")
+    testing::expect_eq(c.title, UNREADABLE)
+    testing::expect_eq(c.header.len(), 0)
+    let err: ?String = c.err
+    if err == null {
+        panic("no err")
+    }
+    testing::expect(err.contains("line 3"))
+    testing::expect_eq(got.problems, List<Problem>.from([problem(7, "T7-blank.md", err)]))
+    testing::expect_eq(c.check().len(), 0)
+    got.tasks->insert_at(0, c.clone())
+    testing::expect_eq(
+        validate(got.tasks),
+        List<Problem>.from([
+            problem(7, "T7-blank.md", "duplicate number"),
+            problem(7, "T7-dup.md", "duplicate number"),
+        ]),
+    )
+    c->set("pri", "1")
+    testing::expect_eq(c.bytes(), data)
+}

@@ -1,0 +1,276 @@
+import std
+import std::fs
+import std::path
+import ape::framework
+import ape::gitx
+import ape::task
+
+// Runs `ape init` with its arguments (after the subcommand name). See SPEC.md.
+pub fn (env: mut Env)->init(args: []String, io: std::Io) !Error {
+    if args.len() > 0 {
+        return usage_err("ape init", "init takes no arguments")
+    }
+    let root: String = try init_root(env.cwd, io)
+    env.main_root = root.clone()
+    env.ape_dir = "${root}/ape"
+    var changed = false
+    var fresh = false
+
+    if !try stat_exists("${env.ape_dir}/.git", io) {
+        if exists(env.ape_dir, io) {
+            return fail(
+                EXIT_USAGE,
+                "${env.ape_dir} exists but isn't a git repo; move it aside, or git init it, and rerun",
+            )
+        }
+        try mkdir_all(env.ape_dir, io)
+        try git(env.ape_repo(), ["init", "-q"], io)
+        note(mut env.out, env.ape_dir, "created (git repo)", mut changed)
+    }
+
+    hold try env.lock_ape(io) {
+        let ape: gitx::Repo = env.ape_repo()
+        // No commit yet (new, or a first init whose commit failed): scaffold what's missing and
+        // commit it all.
+        if ape.head(io).error != null {
+            let names: [5]String = [
+                "PROJECT.md",
+                "DECISIONS.md",
+                "tasks/.keep",
+                "tasks/T1-setup-ape.md",
+                ".next",
+            ]
+            let texts: [5]String = [
+                framework::PROJECT_MD,
+                framework::DECISIONS_MD,
+                "",
+                framework::SETUP_TASK,
+                "2\n",
+            ]
+            var paths = List<String>.from(["_FRAMEWORK.md"])
+            if try env.write_framework(io) {
+                note(mut env.out, "${env.ape_dir}/_FRAMEWORK.md", "created", mut changed)
+            }
+            for i, name in names {
+                let p: String = "${env.ape_dir}/${name}"
+                paths->push(name.clone())
+                if exists(p, io) {
+                    continue
+                }
+                try mkdir_all(path::dirname(p), io)
+                try write_file(p, texts[i], io)
+                note(mut env.out, p, "created", mut changed)
+            }
+            try commit_in(ape, "init: set up ape/", paths, io)
+            note(mut env.out, env.ape_dir, "committed init", mut changed)
+            fresh = true
+        } else if try env.write_framework(io) {
+            note(
+                mut env.out,
+                "${env.ape_dir}/_FRAMEWORK.md",
+                "updated to ${framework::VERSION}",
+                mut changed,
+            )
+            try commit_in(ape, "framework: ${framework::VERSION}", ["_FRAMEWORK.md"], io)
+        }
+    }
+
+    // The common dir's info/exclude covers every worktree with no commit: a worktree started
+    // before a .gitignore line is committed would otherwise not ignore its ape link. init_root
+    // made root/.git the common dir.
+    let exclude: String = "${root}/.git/info/exclude"
+    var old: String = (try read_if_exists(exclude, io)) ?? ""
+    if !has_line(old, "/ape") {
+        if old.len() > 0 && !old.ends_with("\n") {
+            old->append("\n")
+        }
+        try mkdir_all(path::dirname(exclude), io)
+        old->append("/ape\n")
+        try write_file(exclude, old, io)
+        note(mut env.out, exclude, "added /ape", mut changed)
+    }
+
+    // AGENTS.md always; CLAUDE.md files only if present: Claude Code reads them instead of
+    // AGENTS.md.
+    var pointed = List<String>.from(["AGENTS.md"])
+    for name in ["CLAUDE.md", ".claude/CLAUDE.md"] {
+        if exists("${root}/${name}", io) && !reads_agents(root, name, io) {
+            pointed->push(name.clone())
+        }
+    }
+    for name in pointed {
+        let p: String = "${root}/${name}"
+        let before: ?String = try read_if_exists(p, io)
+        let updated: String = with_pointer(before.clone() ?? "")
+        if before == null || updated != before {
+            try write_file(p, updated, io)
+            note(mut env.out, p, "points at ape/", mut changed)
+        }
+    }
+
+    if !changed {
+        env.out->append("up to date\n")
+    }
+    var dirty = List<String>.new()
+    for l in env.status_of(pointed, io).lines() {  // "XY path"; our paths have no spaces
+        let fields: List<String> = task::fields(l)
+        if fields.len() > 1 {
+            dirty->push(fields[fields.len() - 1].clone())
+        }
+    }
+    if dirty.len() > 0 {
+        var list: String = dirty[dirty.len() - 1].clone()
+        if dirty.len() > 1 {
+            list = "${dirty[..<(dirty.len() - 1)].join(", ")} and ${list}"
+        }
+        env.out->append("commit ${list} in the code repo: worktrees branch from HEAD\n")
+    }
+    if fresh {
+        env.out->append(
+            "next: T1 (ape/tasks/T1-setup-ape.md): move what's only yours into ape/, shared rules stay; read it before starting\n",
+        )
+    }
+}
+
+// git status --porcelain for paths in the code repo; "" if git fails (best effort: no
+// reminder then).
+fn (env: Env).status_of(paths: []String, io: std::Io) String {
+    var args = List<String>.from(["status", "--porcelain", "--"])
+    args->append(paths.clone())
+    let out: String!gitx::Error = env.code_repo().run(args, io)
+    if out.error != null {
+        return ""
+    }
+    return out
+}
+
+// Prints "<p>: <what>" and records that something changed.
+fn note(out: mut String, p: String, what: String, changed: mut bool) {
+    out->append("${p}: ${what}\n")
+    changed.* = true
+}
+
+// Whether something is at p, through links; an error other than its absence is ape's.
+fn stat_exists(p: String, io: std::Io) bool!Error {
+    let st: ?fs::Stat!std::IoError = fs::stat(p, io)
+    if st.error != null {
+        return fs_error("stat", p, st.error)
+    }
+    return st != null
+}
+
+// Whether root/name already brings in AGENTS.md (a link to it, or an `@AGENTS.md` import line),
+// so the pointer there would be read twice.
+fn reads_agents(root: String, name: String, io: std::Io) bool {
+    let p: String = "${root}/${name}"
+    let target: ?String = eval_symlinks(p, io)
+    let agents: ?String = eval_symlinks("${root}/AGENTS.md", io)
+    if target != null && agents != null && target == agents {
+        return true
+    }
+    let data: ?String!Error = read_if_exists(p, io)
+    if data.error != null || data == null {
+        return false
+    }
+    let rel: String = path::relative("${root}/AGENTS.md", path::dirname(p)) ?? ""
+    for l in data.lines() {
+        let f: String = task::trim_space(l)
+        if f == "@${rel}" || f == "@./${rel}" {
+            return true
+        }
+    }
+    return false
+}
+
+// The code repo's main root, which must be cwd's worktree (SPEC.md "init").
+fn init_root(cwd: String, io: std::Io) String!Error {
+    let out: String!gitx::Error = gitx::Repo{ dir: cwd.clone() }.run(
+        ["rev-parse", "--path-format=absolute", "--git-common-dir", "--show-toplevel"],
+        io,
+    )
+    if out.error != null {
+        return fail(EXIT_USAGE, "not in a git work tree; run ape init in your code repo's root")
+    }
+    let cut: ?std::Cut = out.cut("\n")
+    let common: String
+    let top: String
+    if cut != null {
+        common = cut.before
+        top = cut.after
+    } else {
+        common = own out
+        top = ""
+    }
+    if path::basename(common) != ".git" || top.len() == 0 {
+        return fail(
+            EXIT_USAGE,
+            "${common} isn't a normal repo's .git; run ape init in a repo with a main worktree",
+        )
+    }
+    let root: String = path::dirname(common).clone()
+    if !same_path(root, top, io) {
+        return fail(
+            EXIT_USAGE,
+            "${top} is a linked worktree; run ape init in the main worktree ${root}",
+        )
+    }
+    return root
+}
+
+// Writes _FRAMEWORK.md (read-only) if it differs from this version's; true if it wrote.
+fn (env: Env).write_framework(io: std::Io) bool!Error {
+    let p: String = "${env.ape_dir}/_FRAMEWORK.md"
+    let want: String = framework::framework_md()
+    let old: ?String = try read_if_exists(p, io)
+    if old != null && old == want {
+        return false
+    }
+    if old != null {
+        try chmod(p, 0o644, io)
+    }
+    try write_file(p, want, io)
+    try chmod(p, 0o444, io)
+    return true
+}
+
+fn chmod(p: String, mode: u32, io: std::Io) !Error {
+    let done: !std::IoError = fs::chmod(p, mode, io)
+    if done.error != null {
+        return fs_error("chmod", p, done.error)
+    }
+}
+
+fn has_line(data: String, line: String) bool {
+    for l in data.lines() {
+        if task::trim_space(l) == line {
+            return true
+        }
+    }
+    return false
+}
+
+// An instructions file's content starting with the ape pointer block: an existing block (from
+// "<!-- ape -->" to "<!-- /ape -->", perhaps an older version's, anywhere) is replaced, else the
+// block is prepended.
+fn with_pointer(old: String) String {
+    let open: String = "<!-- ape -->\n"
+    let close: String = "<!-- /ape -->"
+    var rest: String = old.clone()
+    let i: ?usize = old.index_of(open)
+    if i != null && (i == 0 || old[i - 1] == '\n') {
+        let j: ?usize = old[i..].index_of(close)
+        if j != null {
+            var end: usize = i + j + close.len()
+            var k: u32 = 0
+            for k < 2 && end < old.len() && old[end] == '\n' {  // its newline and one blank line
+                end += 1
+                k += 1
+            }
+            rest = "${old[..<i]}${old[end..]}"
+        }
+    }
+    if rest.len() == 0 {
+        return framework::AGENTS_POINTER.clone()
+    }
+    return "${framework::AGENTS_POINTER}\n${rest}"
+}
