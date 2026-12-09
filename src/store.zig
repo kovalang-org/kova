@@ -107,7 +107,7 @@ pub const Store = struct {
         const path = location(key);
         const dir = s.dir.createDirPathOpen(s.io, path[0..2], .{ .open_options = .{ .iterate = true } }) catch return;
         defer dir.close(s.io);
-        const lock = dir.createFile(s.io, ".lock", .{ .truncate = false, .lock = .exclusive }) catch return;
+        const lock = create(s.io, dir, ".lock", .{ .truncate = false, .lock = .exclusive }) catch return;
         defer lock.close(s.io);
         const stored: []const u8 = if (dir.openFile(s.io, path[3..], .{ .follow_symlinks = false })) |file| stored: {
             defer file.close(s.io);
@@ -129,7 +129,7 @@ pub const Store = struct {
         const path = location(key);
         const dir = try s.dir.createDirPathOpen(s.io, path[0..2], .{ .open_options = .{ .iterate = true } });
         defer dir.close(s.io);
-        const lock = try dir.createFile(s.io, ".lock", .{ .truncate = false, .lock = .exclusive });
+        const lock = try create(s.io, dir, ".lock", .{ .truncate = false, .lock = .exclusive });
         defer lock.close(s.io);
         try s.write(dir, key, data);
     }
@@ -155,7 +155,7 @@ pub const Store = struct {
     }
 
     fn sweepDaily(s: Store) void {
-        const gate = s.dir.createFile(s.io, ".sweep", .{ .truncate = false, .read = true, .lock = .exclusive, .lock_nonblocking = true }) catch return;
+        const gate = create(s.io, s.dir, ".sweep", .{ .truncate = false, .read = true, .lock = .exclusive, .lock_nonblocking = true }) catch return;
         defer gate.close(s.io);
         const st = gate.stat(s.io) catch return;
         var previous: [8]u8 = undefined;
@@ -171,7 +171,7 @@ pub const Store = struct {
                 continue;
             };
             defer dir.close(s.io);
-            const lock = dir.createFile(s.io, ".lock", .{ .truncate = false, .lock = .exclusive, .lock_nonblocking = true }) catch {
+            const lock = create(s.io, dir, ".lock", .{ .truncate = false, .lock = .exclusive, .lock_nonblocking = true }) catch {
                 complete = false;
                 continue;
             };
@@ -231,6 +231,17 @@ pub const Store = struct {
         }
     }
 };
+
+/// Opens `name` in `dir`, creating it if missing. On macOS, of opens that create the same new
+/// name at once, all but one can fail with FileNotFound although that one created the file.
+/// One more try opens it, as the store never deletes a `.lock` or `.sweep`; a FileNotFound
+/// then means `dir` itself is gone.
+fn create(io: Io, dir: Io.Dir, name: []const u8, options: Io.Dir.CreateFileOptions) Io.File.OpenError!Io.File {
+    return dir.createFile(io, name, options) catch |err| switch (err) {
+        error.FileNotFound => dir.createFile(io, name, options),
+        else => err,
+    };
+}
 
 fn homePath(env: *const std.process.Environ.Map, buf: []u8) ?[]const u8 {
     const home = env.get("HOME") orelse return null;
