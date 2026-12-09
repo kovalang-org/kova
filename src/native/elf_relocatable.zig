@@ -1,6 +1,11 @@
 //! Linux ET_REL writer for selected code, x86-64 or arm64, not a linker. The caller
 //! supplies the real C spellings at the ABI boundary; other qualified names
 //! are object-local. The system linker binds all foreign objects/libraries.
+//!
+//! On arm64, an address the code takes of a function the object doesn't define goes through
+//! its GOT slot (`adrp` + `ldr`), as the Mach-O writer's does: a position-independent
+//! executable, which Ubuntu's and Debian's compilers link by default, can't reach a shared C
+//! library's function PC-relatively, and the linker refuses `adrp` + `add` of one.
 const std = @import("std");
 const elf = std.elf;
 const image = @import("image.zig");
@@ -18,7 +23,12 @@ pub const Names = struct {
     name_local_code: bool = false,
 };
 
-const Section = struct { header: elf.Elf64_Shdr = std.mem.zeroes(elf.Elf64_Shdr), bytes: []const u8 = &.{} };
+const Section = struct {
+    header: elf.Elf64_Shdr = std.mem.zeroes(elf.Elf64_Shdr),
+    bytes: []const u8 = &.{},
+    /// `bytes` copied, once an instruction of them is rewritten (`gotLoad`).
+    own: []u8 = &.{},
+};
 const Sections = std.ArrayList(Section);
 
 fn str(a: Allocator, table: *std.ArrayList(u8), s: []const u8) Error!u32 {
@@ -165,10 +175,13 @@ pub fn write(a: Allocator, fragments: []const image.Fragment, names: Names, w: *
         @memset(rels, .empty);
         for (f.fixups) |fix| {
             if (fix.section >= rels.len or fix.symbol >= ids.len) return error.InvalidImage;
-            const ty, const width = try relocation(names.arch, fix.kind);
+            var ty, const width = try relocation(names.arch, fix.kind);
             const len = f.sections[fix.section].bytes.len;
             if (fix.offset > len or width > len - fix.offset) return error.InvalidImage;
-            try rels[fix.section].append(a, .{ .r_offset = fix.offset, .r_info = (@as(u64, ids[fix.symbol]) << 32) | ty, .r_addend = fix.addend });
+            const symbol = ids[fix.symbol];
+            if (names.arch == .arm64 and syms.items[symbol].st_shndx == elf.SHN_UNDEF)
+                ty = try gotLoad(a, &sections.items[first + fix.section], fix, ty);
+            try rels[fix.section].append(a, .{ .r_offset = fix.offset, .r_info = (@as(u64, symbol) << 32) | ty, .r_addend = fix.addend });
         }
         for (rels, first..) |r, section| {
             if (r.items.len == 0) continue;
@@ -265,6 +278,36 @@ fn relocation(arch: Arch, kind: image.Kind) error{Unsupported}!struct { u32, usi
     }
 }
 
+/// The relocation type `ty`, of `fix` in `section`, of arm64 code against a symbol the object
+/// doesn't define: an `adrp` of its page becomes one of its GOT slot's page, and the `add` of
+/// its offset in the page a 64-bit `ldr` of the slot. A branch or a pointer in data is the
+/// linker's to bind (a PLT entry, a dynamic relocation) and stays. Generated code reads no
+/// data of another object: a load or store of one is refused, as its `adrp` now names the slot.
+fn gotLoad(a: Allocator, section: *Section, fix: image.Fixup, ty: u32) Error!u32 {
+    const R = elf.R_AARCH64;
+    switch (@as(R, @fromBackingInt(ty))) {
+        .ADR_PREL_PG_HI21, .ADR_PREL_PG_HI21_NC => {
+            if (fix.addend != 0) return error.Unsupported;
+            return @backingInt(R.ADR_GOT_PAGE);
+        },
+        .ADD_ABS_LO12_NC => {
+            if (fix.addend != 0) return error.Unsupported;
+            if (section.own.len == 0) {
+                section.own = try a.dupe(u8, section.bytes);
+                section.bytes = section.own;
+            }
+            const field = section.own[fix.offset..][0..4];
+            const word = std.mem.readInt(u32, field, .little);
+            // `add xd, xn, #imm12`, 64 bits, unshifted, as `ldr xd, [xn, #0]`.
+            if (word & 0xffc00000 != 0x91000000) return error.Unsupported;
+            std.mem.writeInt(u32, field, 0xf9400000 | (word & 0x3ff), .little);
+            return @backingInt(R.LD64_GOT_LO12_NC);
+        },
+        .LDST8_ABS_LO12_NC, .LDST16_ABS_LO12_NC, .LDST32_ABS_LO12_NC, .LDST64_ABS_LO12_NC, .LDST128_ABS_LO12_NC => return error.Unsupported,
+        else => return ty,
+    }
+}
+
 fn appendSection(a: Allocator, sections: *Sections, shstr: *std.ArrayList(u8), name: []const u8, kind: u32, bytes: []const u8, alignment: u64) Error!u32 {
     const i: u32 = @intCast(sections.items.len);
     var section: Section = .{ .bytes = bytes };
@@ -274,4 +317,66 @@ fn appendSection(a: Allocator, sections: *Sections, shstr: *std.ArrayList(u8), n
     section.header.sh_size = bytes.len;
     try sections.append(a, section);
     return i;
+}
+
+test "arm64 code takes the address of a function the object doesn't define from its GOT slot" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const word = struct {
+        fn of(comptime words: []const u32) []const u8 {
+            comptime var b: [4 * words.len]u8 = undefined;
+            inline for (words, 0..) |x, k| std.mem.writeInt(u32, b[4 * k ..][0..4], x, .little);
+            const out = b;
+            return &out;
+        }
+    }.of;
+    const external = struct {
+        fn of(_: *const anyopaque, _: Allocator, n: image.Name) image.Error!?[:0]const u8 {
+            return if (std.mem.eql(u8, n.scope, "C")) n.spelling else null;
+        }
+    }.of;
+    const code = [_]u32{ 0x90000000, 0x91000000, 0x90000021, 0x91000421, 0x94000000, 0xd65f03c0 };
+    const body: image.Fragment = .{
+        // adrp x0, free; add x0, x0; adrp x1, own; add x1, x1; bl free; ret
+        .sections = &.{.{ .permissions = .code, .alignment = .@"4", .bytes = word(&code) }},
+        .symbols = &.{
+            .{ .linkage = .{ .exported = .{ .name = .{ .scope = "C", .spelling = "main" }, .range = .{ .section = 0, .size = 24 } } } },
+            .{ .linkage = .{ .imported = .{ .scope = "C", .spelling = "free" } } },
+            .{ .linkage = .{ .local = .{ .section = 0, .offset = 20, .size = 4 } } },
+        },
+        .fixups = &.{
+            .{ .section = 0, .offset = 0, .symbol = 1, .kind = Arm64.adr_prel_pg_hi21.tag() },
+            .{ .section = 0, .offset = 4, .symbol = 1, .kind = Arm64.add_abs_lo12_nc.tag() },
+            .{ .section = 0, .offset = 8, .symbol = 2, .kind = Arm64.adr_prel_pg_hi21.tag() },
+            .{ .section = 0, .offset = 12, .symbol = 2, .kind = Arm64.add_abs_lo12_nc.tag() },
+            .{ .section = 0, .offset = 16, .symbol = 1, .kind = Arm64.call26.tag() },
+        },
+    };
+    var object: std.Io.Writer.Allocating = .init(a);
+    try write(a, &.{body}, .{ .arch = .arm64, .context = undefined, .external = external }, &object.writer);
+    const bytes = object.written();
+    const header = std.mem.bytesAsValue(elf.Elf64_Ehdr, bytes[0..@sizeOf(elf.Elf64_Ehdr)]);
+    const headers = std.mem.bytesAsSlice(elf.Elf64_Shdr, bytes[header.e_shoff..][0 .. header.e_shnum * @sizeOf(elf.Elf64_Shdr)]);
+    const names = bytes[headers[header.e_shstrndx].sh_offset..];
+    var text: []const u8 = &.{};
+    var types: std.ArrayList(elf.R_AARCH64) = .empty;
+    for (headers) |h| {
+        const name = std.mem.sliceTo(names[h.sh_name..], 0);
+        const content = bytes[h.sh_offset..][0..h.sh_size];
+        if (std.mem.eql(u8, name, ".text")) text = content;
+        if (std.mem.eql(u8, name, ".rela.text")) for (std.mem.bytesAsSlice(elf.Elf64_Rela, content)) |r|
+            try types.append(a, @fromBackingInt(@as(u32, @truncate(r.r_info))));
+    }
+    try std.testing.expectEqualSlices(elf.R_AARCH64, &.{ .ADR_GOT_PAGE, .LD64_GOT_LO12_NC, .ADR_PREL_PG_HI21, .ADD_ABS_LO12_NC, .CALL26 }, types.items);
+    // `add x0, x0, #0` became `ldr x0, [x0]`; the rest is as written.
+    try std.testing.expectEqualSlices(u8, word(&.{ code[0], 0xf9400000, code[2], code[3], code[4], code[5] }), text);
+    // A load from another object's data is refused: its `adrp` would name the GOT slot.
+    var load = body;
+    load.fixups = &.{
+        .{ .section = 0, .offset = 0, .symbol = 1, .kind = Arm64.adr_prel_pg_hi21.tag() },
+        .{ .section = 0, .offset = 4, .symbol = 1, .kind = Arm64.ldst64_abs_lo12_nc.tag() },
+    };
+    var refused: std.Io.Writer.Allocating = .init(a);
+    try std.testing.expectError(error.Unsupported, write(a, &.{load}, .{ .arch = .arm64, .context = undefined, .external = external }, &refused.writer));
 }
