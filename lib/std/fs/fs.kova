@@ -24,7 +24,7 @@ import std
 import std::os
 
 // What opening a `FileWriter` does with a file already at the path. A missing file is
-// created, with the permissions the OS gives by default.
+// created, with the permissions the OS gives by default, or those `open_mode` is given.
 pub enum IfExists implements std::Equality {
     // The file is emptied when it is opened.
     Truncate,
@@ -49,7 +49,7 @@ pub struct FileWriter implements std::Cleanup, std::Writer {
 // Opens the file at `p` to read. A directory fails here, with `IsDir`.
 pub fn FileReader.open(p: String, io: std::Io) FileReader!std::IoError {
     try stopped(io)
-    let fd: i32 = try io.file_open(p, 0)
+    let fd: i32 = try io.file_open(p, 0, 0)
     return FileReader{ fd: fd, world: io.world() }
 }
 
@@ -111,8 +111,30 @@ fn (from: mut FileReader)->cleanup() {
 }
 
 // Opens the file at `p` to write, doing with a file already there what `if_exists` says.
-// The directory it is in must be there.
+// The directory it is in must be there. A missing file is made with the OS's default
+// permissions, `0o666` less the umask; `open_mode` makes it with others.
 pub fn FileWriter.open(p: String, if_exists: IfExists, io: std::Io) FileWriter!std::IoError {
+    return try open_writer(p, if_exists, 0o666, io)
+}
+
+// As `open`, but a missing file is made with `mode`, its nine permission bits written in
+// octal, less the umask, as `open(2)` makes one: `0o644` gives `0o644` under a umask of
+// `0o002` and `0o600` under `0o077`; a simulated disk's umask is `0o022`. A file already
+// there keeps its mode, which `chmod` sets. A mode past `0o777` panics, as `chmod`'s does.
+// `open` leaves the bits to the user's umask; `open_mode` caps them, as `0o644` for a file
+// no one else may write whatever the umask. A secret's file is `Draft.open_private`, `0o600`
+// whatever was there: `open_mode` with `0o600` leaves a file already there at its mode.
+pub fn FileWriter.open_mode(
+    p: String,
+    if_exists: IfExists,
+    mode: u32,
+    io: std::Io,
+) FileWriter!std::IoError {
+    permission_bits("fs::FileWriter.open_mode", p, mode)
+    return try open_writer(p, if_exists, mode, io)
+}
+
+fn open_writer(p: String, if_exists: IfExists, mode: u32, io: std::Io) FileWriter!std::IoError {
     try stopped(io)
     let how: u8
     match if_exists {
@@ -120,7 +142,7 @@ pub fn FileWriter.open(p: String, if_exists: IfExists, io: std::Io) FileWriter!s
         IfExists.Append => how = 2
         IfExists.Fail => how = 3
     }
-    let fd: i32 = try io.file_open(p, how)
+    let fd: i32 = try io.file_open(p, how, mode)
     return FileWriter{ fd: fd, world: io.world() }
 }
 
@@ -160,7 +182,8 @@ fn (to: mut FileWriter)->cleanup() {
 pub enum IfMissing implements std::Equality {
     // The open fails with `std::IoError.NotFound`.
     Fail,
-    // The file is created, with the permissions the OS gives by default.
+    // The file is created, with the permissions the OS gives by default, or those
+    // `RandomAccessFile.open_mode` is given.
     Create,
 }
 
@@ -177,13 +200,35 @@ pub fn RandomAccessFile.open(
     if_missing: IfMissing,
     io: std::Io,
 ) RandomAccessFile!std::IoError {
+    return try open_random(p, if_missing, 0o666, io)
+}
+
+// As `open`, but a file `IfMissing.Create` makes gets `mode`, less the umask, as
+// `FileWriter.open_mode` makes one. A file already there keeps its mode. A mode past
+// `0o777` panics, as `chmod`'s does.
+pub fn RandomAccessFile.open_mode(
+    p: String,
+    if_missing: IfMissing,
+    mode: u32,
+    io: std::Io,
+) RandomAccessFile!std::IoError {
+    permission_bits("fs::RandomAccessFile.open_mode", p, mode)
+    return try open_random(p, if_missing, mode, io)
+}
+
+fn open_random(
+    p: String,
+    if_missing: IfMissing,
+    mode: u32,
+    io: std::Io,
+) RandomAccessFile!std::IoError {
     try stopped(io)
     let how: u8
     match if_missing {
         IfMissing.Fail => how = 4
         IfMissing.Create => how = 5
     }
-    let fd: i32 = try io.file_open(p, how)
+    let fd: i32 = try io.file_open(p, how, mode)
     return RandomAccessFile{ fd: fd, world: io.world() }
 }
 
@@ -254,6 +299,8 @@ pub struct Draft implements std::Cleanup, std::Writer {
     temp: String,
     world: Ptr<u8>,
     private_file: bool,
+    // What a new file is made with, less the umask.
+    mode: u32,
 }
 
 // A draft of the file at `p`, written beside it, in its directory: through links to the
@@ -261,21 +308,31 @@ pub struct Draft implements std::Cleanup, std::Writer {
 // A directory at `p` fails with `IsDir`; a device, a pipe or a socket with `Other`, as a
 // rename would put a file in its place: one is written as it goes, with `IfExists.Truncate`.
 pub fn Draft.open(p: String, io: std::Io) Draft!std::IoError {
-    return try open_draft(p, false, io)
+    return try open_draft(p, false, 0o666, io)
+}
+
+// As `open`, but where no file is at `p`, the new one gets `mode`, its nine permission bits
+// written in octal, less the umask, as `FileWriter.open_mode` makes one; a file it replaces
+// gives the draft its mode at `finish`, as with `open`. A mode past `0o777` panics, as
+// `chmod`'s does. A secret's file is `open_private`, whatever it replaces.
+pub fn Draft.open_mode(p: String, mode: u32, io: std::Io) Draft!std::IoError {
+    permission_bits("fs::Draft.open_mode", p, mode)
+    return try open_draft(p, false, mode, io)
 }
 
 // A draft for a secret, with mode `0o600` before any bytes are written and when finished,
-// whatever the replaced file's mode. A symlink at `p` is replaced, not written through.
+// whatever the replaced file's mode and the umask. A symlink at `p` is replaced, not
+// written through.
 pub fn Draft.open_private(p: String, io: std::Io) Draft!std::IoError {
-    return try open_draft(p, true, io)
+    return try open_draft(p, true, 0o600, io)
 }
 
-fn open_draft(p: String, private_file: bool, io: std::Io) Draft!std::IoError {
+fn open_draft(p: String, private_file: bool, mode: u32, io: std::Io) Draft!std::IoError {
     try stopped(io)
     var dir: i32 = -1
     var name = ""
     var temp = ""
-    let fd: i32 = try io.draft_open(p, private_file, mut dir, mut name, mut temp)
+    let fd: i32 = try io.draft_open(p, private_file, mode, mut dir, mut name, mut temp)
     return Draft{
         fd: fd,
         dir: dir,
@@ -283,6 +340,7 @@ fn open_draft(p: String, private_file: bool, io: std::Io) Draft!std::IoError {
         temp: own temp,
         world: io.world(),
         private_file: private_file,
+        mode: mode,
     }
 }
 
@@ -296,7 +354,8 @@ pub fn (draft: mut Draft)->write(bytes: []u8, io: std::Io) !std::IoError {
 
 // Ends the draft: puts what was written in place of the file at its path, at once, and
 // returns once it is on the disk. An ordinary draft takes the mode of the file it replaces
-// (a new file has the default, `0o666` under the umask); a private draft keeps `0o600`.
+// (a new file has the default, `0o666` less the umask, or the mode `open_mode` was given,
+// less the umask); a private draft keeps `0o600`.
 // It syncs the bytes, renames them over the name and syncs the directory. A hard link to the
 // old file keeps the old bytes, and the file's owner becomes the writer. On a failure the
 // file is as it was, or, where only the directory's sync failed, replaced but not yet sure
@@ -304,7 +363,14 @@ pub fn (draft: mut Draft)->write(bytes: []u8, io: std::Io) !std::IoError {
 pub fn (draft: own Draft).finish(io: std::Io) !std::IoError {
     os::same_world(draft.world, io.world())
     try stopped(io)
-    try io.draft_finish(draft.fd, draft.dir, draft.name, draft.private_file, mut draft.temp)
+    try io.draft_finish(
+        draft.fd,
+        draft.dir,
+        draft.name,
+        draft.private_file,
+        draft.mode,
+        mut draft.temp,
+    )
 }
 
 // Ends the draft on purpose without putting it in place: what was written is dropped, and
@@ -464,11 +530,31 @@ pub fn readdir(dir: String, io: std::Io) ?List<DirEntry>!std::IoError {
 }
 
 // Makes `p` a directory, and each missing directory above it, with the OS's default
-// permissions, `0o777` under the umask. A directory already there, through a link too, is
+// permissions, `0o777` less the umask. A directory already there, through a link too, is
 // success; anything else at a part is `AlreadyExists`.
 pub fn mkdir(p: String, io: std::Io) !std::IoError {
     try stopped(io)
-    try io.mkdir(p)
+    try io.mkdir(p, 0o777)
+}
+
+// As `mkdir`, but each directory it makes, the missing ones above `p` too, gets `mode`, its
+// nine permission bits written in octal, less the umask, as `mkdir(2)` makes one: `0o755`
+// gives `0o755` under a umask of `0o002` and `0o700` under `0o077`. One already there keeps
+// its mode. A mode without the owner's write and search bits, `0o300`, makes a directory
+// nothing can be made in, so the next one fails with `PermissionDenied`, as Go's `MkdirAll`
+// does. A mode past `0o777` panics, as `chmod`'s does.
+pub fn mkdir_mode(p: String, mode: u32, io: std::Io) !std::IoError {
+    permission_bits("fs::mkdir_mode", p, mode)
+    try stopped(io)
+    try io.mkdir(p, mode)
+}
+
+// Panics where `mode`, which `call` gives what it makes at `p`, has bits past the nine
+// permission bits, as `chmod` does.
+fn permission_bits(call: String, p: String, mode: u32) {
+    if mode > 0o777 {
+        panic("${call} makes \"${p}\" with the mode 0o${mode:o}, which has bits past the nine permission bits, 0o777: setuid (0o4000), setgid (0o2000) and sticky (0o1000) wait for a program that needs them")
+    }
 }
 
 // Removes the file, the link (not its target) or the empty directory at `p`. Nothing there
@@ -641,7 +727,8 @@ pub struct Lock implements std::Cleanup {
     world: Ptr<u8>,
 }
 
-// Opens the file at `p`, made empty where missing with the default permissions, and waits
+// Opens the file at `p`, made empty where missing with the default permissions, `0o666`
+// less the umask, or those `open_mode` is given, and waits
 // for its exclusive lock, which no other `Lock` holds, in this process or another. The file
 // stays: a removed one would let a program lock a new file while another holds the old.
 // The wait is `io`'s: `io.within(30s)` gives up with `TimedOut`, and `io.within(0s)` tries
@@ -654,8 +741,20 @@ pub struct Lock implements std::Cleanup {
 // A lock dropped where it is opened, on its line or read only for its `error`, is caught
 // by its type, held only for its drop.
 pub fn Lock.open(p: String, io: std::Io) Lock!std::IoError {
+    return try open_lock(p, 0o666, io)
+}
+
+// As `open`, but a missing file is made with `mode`, less the umask, as
+// `FileWriter.open_mode` makes one. A file already there keeps its mode. A mode past
+// `0o777` panics, as `chmod`'s does.
+pub fn Lock.open_mode(p: String, mode: u32, io: std::Io) Lock!std::IoError {
+    permission_bits("fs::Lock.open_mode", p, mode)
+    return try open_lock(p, mode, io)
+}
+
+fn open_lock(p: String, mode: u32, io: std::Io) Lock!std::IoError {
     var fd: i32 = 0
-    try std::IoError.of(os::file_lock(io.world(), io.stop(), p, mut fd))
+    try std::IoError.of(os::file_lock(io.world(), io.stop(), p, mode, mut fd))
     return Lock{ fd: fd, world: io.world() }
 }
 

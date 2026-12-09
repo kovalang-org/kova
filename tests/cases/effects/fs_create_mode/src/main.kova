@@ -1,0 +1,137 @@
+// The permissions of what `std::fs` makes, on the real disk (design/effects.md, Files):
+// `fs_create_mode umasks DIR` runs `fs_create_mode make DIR/uUMASK` under the umasks
+// `002`, `022` and `077`, each in a `sh` that sets it, and prints what each made;
+// `fs_create_mode past CALL DIR` gives CALL a mode past `0o777`, which panics.
+import std
+import std::fs
+import std::process
+import std::stderr
+import std::stdout
+
+fn main(args: []String, io: std::Io) u8!std::IoError {
+    if args.len() == 3 && args[1] == "umasks" {
+        try umasks(args[2], io)
+        return 0
+    }
+    if args.len() == 3 && args[1] == "make" {
+        try make(args[2], io)
+        return 0
+    }
+    if args.len() == 4 && args[1] == "past" {
+        try past(args[2], args[3], io)
+        return 0
+    }
+    stderr::print("usage: fs_create_mode umasks DIR | make DIR | past CALL DIR\n", io)
+    return 2
+}
+
+fn umasks(dir: String, io: std::Io) !std::IoError {
+    let exe: String = try process::executable(io)
+    for mask in ["002", "022", "077"] {
+        let sh = process::Command.new(
+            "sh",
+            ["-c", "umask ${mask} && exec \"$0\" make \"$1\"", exe.clone(), "${dir}/u${mask}"],
+        )
+        let out: process::Output = try sh.run(process::Stdin.Empty, io)
+        try stdout::print("umask ${mask}: ${out.exit}\n${out.stdout}${out.stderr}", io)
+    }
+}
+
+// The nine permission bits of what is at `p`, in octal.
+fn mode(p: String, io: std::Io) String!std::IoError {
+    let found: ?fs::Stat = try fs::stat(p, io)
+    if found == null {
+        return "nothing"
+    }
+    return "0o${found.mode:03o}"
+}
+
+fn show(what: String, p: String, io: std::Io) !std::IoError {
+    try stdout::print("  ${what}: ${try mode(p, io)}\n", io)
+}
+
+fn write(p: String, if_exists: fs::IfExists, bits: u32, io: std::Io) !std::IoError {
+    var to = try fs::FileWriter.open_mode(p, if_exists, bits, io)
+    try to->write("x", io)
+}
+
+fn make(d: String, io: std::Io) !std::IoError {
+    try fs::mkdir_mode(d, 0o755, io)
+    // New files and directories: the mode given, less the umask, or the OS's default.
+    try write("${d}/new", fs::IfExists.Fail, 0o644, io)
+    try show("FileWriter.open_mode 0o644", "${d}/new", io)
+    try write("${d}/group", fs::IfExists.Truncate, 0o664, io)
+    try show("FileWriter.open_mode 0o664", "${d}/group", io)
+    try write("${d}/readonly", fs::IfExists.Append, 0o444, io)
+    try show("FileWriter.open_mode 0o444, written", "${d}/readonly", io)
+    var plain = try fs::FileWriter.open("${d}/plain", fs::IfExists.Fail, io)
+    try plain->write("x", io)
+    try show("FileWriter.open", "${d}/plain", io)
+    try fs::RandomAccessFile.open_mode("${d}/random", fs::IfMissing.Create, 0o640, io)
+    try show("RandomAccessFile.open_mode 0o640", "${d}/random", io)
+    var draft = try fs::Draft.open_mode("${d}/draft", 0o644, io)
+    try draft->write("x", io)
+    try (own draft).finish(io)
+    try show("Draft.open_mode 0o644", "${d}/draft", io)
+    var plain_draft = try fs::Draft.open("${d}/plain_draft", io)
+    try plain_draft->write("x", io)
+    try (own plain_draft).finish(io)
+    try show("Draft.open", "${d}/plain_draft", io)
+    var secret = try fs::Draft.open_private("${d}/secret", io)
+    try secret->write("x", io)
+    try (own secret).finish(io)
+    try show("Draft.open_private", "${d}/secret", io)
+    hold try fs::Lock.open_mode("${d}/lock", 0o644, io) {
+        try show("Lock.open_mode 0o644", "${d}/lock", io)
+    }
+    hold try fs::Lock.open("${d}/plain_lock", io) {
+        try show("Lock.open", "${d}/plain_lock", io)
+    }
+    try fs::mkdir_mode("${d}/a/b/c", 0o750, io)
+    try show("mkdir_mode 0o750, a parent", "${d}/a", io)
+    try show("mkdir_mode 0o750, a parent", "${d}/a/b", io)
+    try show("mkdir_mode 0o750", "${d}/a/b/c", io)
+    try fs::mkdir("${d}/plain_dir", io)
+    try show("mkdir", "${d}/plain_dir", io)
+    // What is there already keeps its mode.
+    try fs::chmod("${d}/new", 0o600, io)
+    try write("${d}/new", fs::IfExists.Truncate, 0o666, io)
+    try show("there, 0o600, FileWriter.open_mode Truncate 0o666", "${d}/new", io)
+    try write("${d}/new", fs::IfExists.Append, 0o666, io)
+    try show("there, 0o600, FileWriter.open_mode Append 0o666", "${d}/new", io)
+    try fs::RandomAccessFile.open_mode("${d}/new", fs::IfMissing.Fail, 0o666, io)
+    try show("there, 0o600, RandomAccessFile.open_mode 0o666", "${d}/new", io)
+    hold try fs::Lock.open_mode("${d}/new", 0o666, io) {
+        try show("there, 0o600, Lock.open_mode 0o666", "${d}/new", io)
+    }
+    var replace = try fs::Draft.open_mode("${d}/new", 0o666, io)
+    try replace->write("y", io)
+    try (own replace).finish(io)
+    try show("there, 0o600, Draft.open_mode 0o666, finished", "${d}/new", io)
+    try fs::chmod("${d}/a", 0o700, io)
+    try fs::mkdir_mode("${d}/a/b/d", 0o777, io)
+    try show("there, 0o700, mkdir_mode 0o777, a parent", "${d}/a", io)
+    try show("mkdir_mode 0o777", "${d}/a/b/d", io)
+    // A mode without the owner's write bit; what it refuses is a test's (`created.test.kova`).
+    try fs::mkdir_mode("${d}/closed", 0o555, io)
+    try show("mkdir_mode 0o555", "${d}/closed", io)
+}
+
+fn past(call: String, d: String, io: std::Io) !std::IoError {
+    let p = "${d}/past"
+    if call == "FileWriter" {
+        try fs::FileWriter.open_mode(p, fs::IfExists.Truncate, 0o4755, io)
+    } else if call == "RandomAccessFile" {
+        try fs::RandomAccessFile.open_mode(p, fs::IfMissing.Create, 0o1000, io)
+    } else if call == "Draft" {
+        let draft = try fs::Draft.open_mode(p, 0o2644, io)
+        (own draft).discard()
+    } else if call == "Lock" {
+        hold try fs::Lock.open_mode(p, 0o7777, io) {
+            stderr::print("fs_create_mode: held\n", io)
+        }
+    } else if call == "mkdir" {
+        try fs::mkdir_mode(p, 0o1777, io)
+    }
+    stderr::print("fs_create_mode: no panic\n", io)
+}

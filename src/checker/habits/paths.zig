@@ -31,8 +31,8 @@ pub const call_rows = [_]habits.Row{
 pub const value_rows = [_]habits.ValueRow{.{ .handler = pathOf }};
 
 pub const args_rows = [_]habits.ArgsRow{
-    // `fs::chmod(p, 644, io)`, a disk's (below).
-    .{ .functions = &.{"fs::chmod"}, .handler = decimalMode },
+    // `fs::chmod(p, 644, io)` and `fs::mkdir_mode(p, 755, io)`, a disk's (below).
+    .{ .functions = &.{ "fs::chmod", "fs::mkdir_mode", "fs::FileWriter.open_mode", "fs::RandomAccessFile.open_mode", "fs::Draft.open_mode", "fs::Lock.open_mode" }, .handler = decimalMode },
 };
 
 /// What `std::path` calls a job, and how its fix is written.
@@ -711,6 +711,8 @@ fn nameFix(c: *Checker, e: *const ast.Expr, missing: []const u8, at: u32, job: N
     const call = switch (job) {
         .rename, .symlink, .same_file, .chmod => try c.print("{s}::{s}({s}, {s}, {s})", .{ fs.name, @tagName(job), paths[0], paths[1], io }),
         .mkdtemp => try c.print("{s}::mkdtemp({s})", .{ fs.name, io }),
+        // Go's `os.MkdirAll(p, 0o755)`: each directory it makes gets the mode.
+        .mkdir => if (try octalMode(c, if (paths.len > 1) paths[1] else "", 0o777)) |m| try c.print("{s}::mkdir_mode({s}, {s}, {s})", .{ fs.name, p, m, io }) else try c.print("{s}::mkdir({s}, {s})", .{ fs.name, p, io }),
         .readdir => try c.print("{s}::readdir({s}, {s})", .{ fs.name, p, io }),
         else => try c.print("{s}::{s}({s}, {s})", .{ fs.name, @tagName(job), p, io }),
     };
@@ -722,13 +724,31 @@ fn nameFix(c: *Checker, e: *const ast.Expr, missing: []const u8, at: u32, job: N
     return true;
 }
 
-/// `fs::chmod(p, 644, io)`, `a`: a mode written in decimal, which reads as the octal it was
-/// meant to be and is another number, as C's `0644` was read as decimal. Digits 0 to 7 were
-/// octal meant, `0o644`; an 8 or a 9 is the decimal of a mode, written in octal, `493` as
-/// `0o755`. `0` is `0` in any base.
+/// The mode another language's call gives what it makes, `text`, written in Kova's octal:
+/// from `0o644`, or C's and Go's `0644`; null where it is no octal literal, or is `default`,
+/// the mode the plain call gives, which a fix leaves out.
+pub fn octalMode(c: *Checker, text: []const u8, default: u32) !?[]const u8 {
+    const digits = if (std.mem.startsWith(u8, text, "0o")) text[2..] else if (text.len > 1 and text[0] == '0') text[1..] else return null;
+    var value: u32 = 0;
+    var any = false;
+    for (digits) |ch| {
+        if (ch == '_') continue;
+        if (ch < '0' or ch > '7' or value > 0o7777) return null;
+        value = value * 8 + (ch - '0');
+        any = true;
+    }
+    if (!any or value == default) return null;
+    return try c.print("0o{o:0>3}", .{value});
+}
+
+/// `fs::chmod(p, 644, io)`, `a`, or a `_mode` call that makes something, as
+/// `fs::mkdir_mode(p, 755, io)`: a mode written in decimal, the argument before `io`, which
+/// reads as the octal it was meant to be and is another number, as C's `0644` was read as
+/// decimal. Digits 0 to 7 were octal meant, `0o644`; an 8 or a 9 is the decimal of a mode,
+/// written in octal, `493` as `0o755`. `0` is `0` in any base.
 fn decimalMode(c: *Checker, a: habits.Args) habits.Error!bool {
-    if (a.args.len != 3) return false;
-    const m = stripParens(a.args[1]);
+    if (a.args.len < 3) return false;
+    const m = stripParens(a.args[a.args.len - 2]);
     if (m.kind != .int or m.kind.int.negative or m.kind.int.magnitude == 0) return false;
     const text = c.source(m);
     if (intBase(text) != 10) return false;

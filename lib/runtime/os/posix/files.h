@@ -99,8 +99,8 @@ KOVA_FN int kova_fd_above_stdio(int fd) {
     return kova_fd_move_above_stdio(fd, false);
 }
 
-// `os::open(path, how)`: the file at `path` opened to read (`how` 0), or to write, created
-// if missing with the OS's default permissions, 0666 under the umask, and emptied (1),
+// `os::open(path, how, mode)`: the file at `path` opened to read (`how` 0), or to write,
+// created if missing with the permission bits `mode` less the umask, and emptied (1),
 // appended to (2), or refused when it exists (3); or for random access (4, 5).
 // Its file descriptor, or the failure,
 // negative. A directory opened to read fails here, not at the first read. A path that holds
@@ -109,6 +109,7 @@ KOVA_FN int kova_fd_above_stdio(int fd) {
 struct kova_open_job {
     const char *path;
     uint8_t how;
+    mode_t mode;
     int32_t result;
 };
 
@@ -122,7 +123,7 @@ static void kova_open_run(void *data) {
                             : how == 0 ? O_RDONLY : O_WRONLY | O_CREAT | write_how;
     const int flags = O_CLOEXEC | mode;
     int fd;
-    do fd = kova_disk_open(job->path, flags, 0666);
+    do fd = kova_disk_open(job->path, flags, job->mode);
     while (fd < 0 && errno == EINTR);
     if (fd < 0) {
         job->result = -(int32_t)kova_os_failure(KOVA_SYS_CREATE_FAILURE(job->path, flags, errno));
@@ -148,10 +149,10 @@ static void kova_open_run(void *data) {
     job->result = fd < 0 ? -(int32_t)kova_os_failure(errno) : fd;
 }
 
-KOVA_RT_INLINE int32_t kova_os_open(kova_string path, uint8_t how, const char *at) {
+KOVA_RT_INLINE int32_t kova_os_open(kova_string path, uint8_t how, uint32_t mode, const char *at) {
     char *p = kova_c_path(path, at);
     if (p == NULL) return -4;
-    struct kova_open_job job = {.path = p, .how = how};
+    struct kova_open_job job = {.path = p, .how = how, .mode = (mode_t)mode};
     (void)kova_disk_job(kova_open_run, &job, NULL, at);
     free(p);
     return job.result;
@@ -420,10 +421,10 @@ KOVA_FN uint8_t kova_mkdir_found(const char *p) {
 }
 
 // Makes the directory `p`, a C string it changes and puts back, and each missing one above
-// it, `0777` under the umask: 0, or the failure; 7 where a file, or anything but a
-// directory, is at a part. One already there, through a link too, is success.
-static uint8_t kova_mkdir_all(char *p) {
-    if (KOVA_SYS_MKDIR(p, 0777) == 0) return 0;
+// it, `mode` less the umask, as Go's `MkdirAll`: 0, or the failure; 7 where a file, or
+// anything but a directory, is at a part. One already there, through a link too, is success.
+static uint8_t kova_mkdir_all(char *p, mode_t mode) {
+    if (KOVA_SYS_MKDIR(p, mode) == 0) return 0;
     int e = errno;
     if (e == EEXIST) return kova_mkdir_found(p);
     if (e != ENOENT && e != ENOTDIR) return kova_os_failure(e);
@@ -437,20 +438,21 @@ static uint8_t kova_mkdir_all(char *p) {
     if (above == 0 || (above == 1 && p[0] == '/')) return kova_os_failure(e);
     const char kept = p[above];
     p[above] = 0;
-    const uint8_t made = kova_mkdir_all(p);
+    const uint8_t made = kova_mkdir_all(p, mode);
     p[above] = kept;
     if (made != 0) return made;
-    if (KOVA_SYS_MKDIR(p, 0777) == 0) return 0;
+    if (KOVA_SYS_MKDIR(p, mode) == 0) return 0;
     e = errno;
     if (e == EEXIST) return kova_mkdir_found(p);
     return kova_os_failure(e);
 }
 
-// `os::mkdir(path)`: `path` a directory, as `kova_mkdir_all` makes it, and 0, or the failure.
-KOVA_RT_INLINE uint8_t kova_os_mkdir(kova_string path, const char *at) {
+// `os::mkdir(path, mode)`: `path` a directory, as `kova_mkdir_all` makes it, and 0, or the
+// failure.
+KOVA_RT_INLINE uint8_t kova_os_mkdir(kova_string path, uint32_t mode, const char *at) {
     char *p = kova_c_path(path, at);
     if (p == NULL) return 4;
-    const uint8_t r = kova_mkdir_all(p);
+    const uint8_t r = kova_mkdir_all(p, (mode_t)mode);
     free(p);
     return r;
 }
@@ -721,12 +723,13 @@ KOVA_FN int kova_draft_create(int dir, const char *name, char *hidden, mode_t mo
     return -1;
 }
 
-// The permission bits a new file gets in `dir`, `0666` under the umask and a default ACL,
-// into `*mode`, and 0, or the failure: read from a hidden file made there and removed at
-// once, never written, as the umask can't be read without changing it for every thread.
-KOVA_FN uint8_t kova_draft_default_mode(int dir, const char *name, mode_t *mode) {
+// The permission bits a new file made with `asked` gets in `dir`, less the umask and a
+// default ACL, into `*mode`, and 0, or the failure: read from a hidden file made there and
+// removed at once, never written, as the umask can't be read without changing it for every
+// thread.
+KOVA_FN uint8_t kova_draft_default_mode(int dir, const char *name, mode_t asked, mode_t *mode) {
     char probe[KOVA_DRAFT_NAME];
-    const int fd = kova_draft_create(dir, name, probe, 0666);
+    const int fd = kova_draft_create(dir, name, probe, asked);
     if (fd < 0) return kova_os_failure(errno);
     struct stat st;
     const int r = kova_disk_fstat(fd, &st);
@@ -750,10 +753,12 @@ KOVA_FN uint8_t kova_draft_named_dir(const char *p) {
 // `os::draft_open`: the draft's descriptor, or a negative failure. The directory it goes
 // in, held open, goes into `*dir`, its name there into `*name`, and its hidden name, if it
 // has one, into `*temp`. A private draft does not follow the last link and starts at `0600`.
-// An ordinary draft follows links and starts at `0666` under the umask if unnamed, or at
+// An ordinary draft follows links and starts at `mode` less the umask if unnamed, or at
 // most `0600` if named, until `finish` sets its mode. A directory at the path is 8; a
 // device, pipe or socket is 4: a rename would put a file in its place, not write to it.
-KOVA_RT_INLINE int32_t kova_os_draft_open(kova_string path, bool private_file, int32_t *dir, kova_string *name, kova_string *temp, const char *at) {
+KOVA_RT_INLINE int32_t kova_os_draft_open(kova_string path, bool private_file, uint32_t mode, int32_t *dir, kova_string *name, kova_string *temp, const char *at) {
+    // A named draft starts at `0600`; `mode` is for an unnamed one (`O_TMPFILE`) alone.
+    (void)mode;
     char *p = kova_c_path(path, at);
     if (p == NULL) return -4;
     if (path.len == 0) {
@@ -820,7 +825,7 @@ KOVA_RT_INLINE int32_t kova_os_draft_open(kova_string path, bool private_file, i
 #ifdef O_TMPFILE
     const char *fds = kova_sys_fd_dir();
     if (failure == 0 && fds != NULL) {
-        do fd = kova_disk_openat(dfd, ".", O_TMPFILE | O_WRONLY | O_CLOEXEC, private_file ? 0600 : 0666);
+        do fd = kova_disk_openat(dfd, ".", O_TMPFILE | O_WRONLY | O_CLOEXEC, private_file ? 0600 : (mode_t)mode);
         while (fd < 0 && errno == EINTR);
         // An unnamed file is named at `finish` through `kova_sys_fd_dir`, which a container
         // may lack.
@@ -864,10 +869,10 @@ KOVA_RT_INLINE int32_t kova_os_draft_open(kova_string path, bool private_file, i
 
 // `os::draft_finish`: the draft `fd` put in place of `name` in `dir`, and 0, or the
 // failure. A private draft keeps `0600`; an ordinary one takes the mode of the file it
-// replaces, or a new file's mode. Sync the file, give it a hidden name if unnamed,
+// replaces, or a new file's made with `mode`. Sync the file, give it a hidden name if unnamed,
 // rename it over `name`, then sync the directory. `*temp` is emptied once renamed;
 // a hidden name an unnamed draft got is removed where its rename fails.
-KOVA_RT_INLINE uint8_t kova_os_draft_finish(int32_t fd, int32_t dir, kova_string name, bool private_file, kova_string *temp, const char *at) {
+KOVA_RT_INLINE uint8_t kova_os_draft_finish(int32_t fd, int32_t dir, kova_string name, bool private_file, uint32_t mode, kova_string *temp, const char *at) {
     char *target = kova_c_path(name, at);
     if (target == NULL) return 4;
     uint8_t failure = 0;
@@ -878,7 +883,7 @@ KOVA_RT_INLINE uint8_t kova_os_draft_finish(int32_t fd, int32_t dir, kova_string
         file = S_ISREG(st.st_mode);
     }
     if (!private_file) {
-        if (failure == 0 && !file && temp->len > 0) failure = kova_draft_default_mode(dir, target, &st.st_mode);
+        if (failure == 0 && !file && temp->len > 0) failure = kova_draft_default_mode(dir, target, (mode_t)mode, &st.st_mode);
         if (failure == 0 && (file || temp->len > 0) && kova_disk_fchmod(fd, st.st_mode & 0777) != 0) failure = kova_os_failure(errno);
     }
     if (failure == 0) failure = kova_os_sync(fd, at);

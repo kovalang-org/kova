@@ -341,7 +341,7 @@ OS_BRIDGE(uint8_t, read_exact_at, (void *world, void *stop, int32_t fd, uint64_t
           (world, stop, fd, off, b->items, b->count, at))
 OS_BRIDGE(int64_t, tty_read, (void *world, void *stop, int32_t *fd, const struct kova_native_mut_bytes *b, const char *at),
           (world, stop, fd, b->items, b->count, at))
-OS_BRIDGE(int32_t, open, (const kova_string *p, uint8_t how, const char *at), (*p, how, at))
+OS_BRIDGE(int32_t, open, (const kova_string *p, uint8_t how, uint32_t mode, const char *at), (*p, how, mode, at))
 OS_BRIDGE(bool, has_env, (const kova_string *p, const char *at), (*p, at))
 OS_BRIDGE(bool, sim_has_env, (void *world, const kova_string *name, const char *at), (world, *name, at))
 // Core supplies the result home explicitly. It is uninitialized, unlike a
@@ -352,8 +352,8 @@ KOVA_RT void kova_native_os_env_into(kova_string *out, const kova_string *name, 
 KOVA_RT void kova_native_os_sim_env_into(kova_string *out, void *world, const kova_string *name, const char *at) {
     *out = kova_os_sim_env(world, *name, at);
 }
+OS_BRIDGE(uint8_t, mkdir, (const kova_string *p, uint32_t mode, const char *at), (*p, mode, at))
 #define PATH_BRIDGE(name) OS_BRIDGE(uint8_t, name, (const kova_string *p, const char *at), (*p, at))
-PATH_BRIDGE(mkdir)
 PATH_BRIDGE(remove)
 PATH_BRIDGE(remove_tree)
 #undef PATH_BRIDGE
@@ -371,33 +371,33 @@ OS_BRIDGE(uint8_t, stat, (const kova_string *p, bool follow, uint8_t *kind, uint
 OS_BRIDGE(uint8_t, same_file, (const kova_string *a, const kova_string *b, bool *out, const char *at), (*a, *b, out, at))
 OS_BRIDGE(uint8_t, chmod, (const kova_string *p, uint32_t mode, const char *at), (*p, mode, at))
 OS_BRIDGE(uint8_t, set_mtime, (const kova_string *p, int64_t seconds, uint32_t nanos, const char *at), (*p, seconds, nanos, at))
-OS_BRIDGE(int32_t, draft_open, (const kova_string *p, bool private_file, int32_t *dir, kova_string *name, kova_string *temp, const char *at),
-          (*p, private_file, dir, name, temp, at))
-OS_BRIDGE(uint8_t, draft_finish, (int32_t fd, int32_t dir, const kova_string *name, bool private_file, kova_string *temp, const char *at),
-          (fd, dir, *name, private_file, temp, at))
+OS_BRIDGE(int32_t, draft_open, (const kova_string *p, bool private_file, uint32_t mode, int32_t *dir, kova_string *name, kova_string *temp, const char *at),
+          (*p, private_file, mode, dir, name, temp, at))
+OS_BRIDGE(uint8_t, draft_finish, (int32_t fd, int32_t dir, const kova_string *name, bool private_file, uint32_t mode, kova_string *temp, const char *at),
+          (fd, dir, *name, private_file, mode, temp, at))
 OS_BRIDGE(void, draft_drop, (void *world, int32_t fd, int32_t dir, const kova_string *temp, const char *at),
           (world, fd, dir, *temp, at))
-OS_BRIDGE(int32_t, sim_draft_open, (void *world, const kova_string *p, bool private_file, int32_t *dir, kova_string *name, const char *at),
-          (world, *p, private_file, dir, name, at))
+OS_BRIDGE(int32_t, sim_draft_open, (void *world, const kova_string *p, bool private_file, uint32_t mode, int32_t *dir, kova_string *name, const char *at),
+          (world, *p, private_file, mode, dir, name, at))
 OS_BRIDGE(uint8_t, sim_draft_finish, (void *world, int32_t fd, int32_t dir, const kova_string *name, bool private_file, const char *at),
           (world, fd, dir, *name, private_file, at))
 OS_BRIDGE(uint8_t, walk_open, (void *world, void *stop, const kova_string *root, void **out, const char *at),
           (world, stop, *root, out, at))
 
 // Both real and simulated locks use the shared runtime's wait and error handling.
-OS_BRIDGE(uint8_t, file_lock, (void *world, void *stop, const kova_string *path, int32_t *out, const char *at),
-          (world, stop, *path, out, at))
+OS_BRIDGE(uint8_t, file_lock, (void *world, void *stop, const kova_string *path, uint32_t mode, int32_t *out, const char *at),
+          (world, stop, *path, mode, out, at))
 
 // Simulated counterparts of the real file and stream bridges. Keep the
 // world's turn and stop handling in the same runtime entry points as C.
-OS_BRIDGE(int32_t, sim_open, (void *world, const kova_string *p, uint8_t how, const char *at), (world, *p, how, at))
+OS_BRIDGE(int32_t, sim_open, (void *world, const kova_string *p, uint8_t how, uint32_t mode, const char *at), (world, *p, how, mode, at))
 OS_BRIDGE(uint8_t, sim_chmod, (void *world, const kova_string *p, uint32_t mode, const char *at), (world, *p, mode, at))
 OS_BRIDGE(uint8_t, sim_set_mtime, (void *world, const kova_string *p, int64_t seconds, uint32_t nanos, const char *at),
           (world, *p, seconds, nanos, at))
 OS_BRIDGE(uint8_t, sim_stat, (void *world, const kova_string *p, bool follow, uint8_t *kind, uint64_t *size, uint32_t *mode, int64_t *seconds, uint32_t *nanos, const char *at),
           (world, *p, follow, kind, size, mode, seconds, nanos, at))
+OS_BRIDGE(uint8_t, sim_mkdir, (void *world, const kova_string *p, uint32_t mode, const char *at), (world, *p, mode, at))
 #define SIM_PATH_BRIDGE(name) OS_BRIDGE(uint8_t, sim_##name, (void *world, const kova_string *p, const char *at), (world, *p, at))
-SIM_PATH_BRIDGE(mkdir)
 SIM_PATH_BRIDGE(remove)
 SIM_PATH_BRIDGE(remove_tree)
 #undef SIM_PATH_BRIDGE

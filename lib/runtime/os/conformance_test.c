@@ -322,14 +322,14 @@ static void test_files(void) {
     char a[600], b[600], c[600];
     const kova_string file = in_dir(a, sizeof a, "file");
     // Create, refused where it exists (`how` 3).
-    int32_t fd = kova_os_open(file, 3, here);
+    int32_t fd = kova_os_open(file, 3, 0666, here);
     CHECK(fd >= 3);
     if (fd < 3) return;
     CHECK(cloexec(fd));
     CHECK(kova_os_file_write(NULL, fd, (const uint8_t *)"hello", 5, here) == 0);
     kova_os_close(NULL, fd, here);
-    CHECK(kova_os_open(file, 3, here) == -7);
-    fd = kova_os_open(file, 0, here);
+    CHECK(kova_os_open(file, 3, 0666, here) == -7);
+    fd = kova_os_open(file, 0, 0666, here);
     CHECK(fd >= 3);
     kova_string got = {0};
     CHECK(kova_os_read_all(NULL, &fd, 1 << 20, &got, here) == 0);
@@ -350,27 +350,27 @@ static void test_files(void) {
     // Failures, by Kova's codes: nothing there (5), a directory (8), not a directory (9).
     CHECK(stat_kind(in_dir(b, sizeof b, "missing"), &size, &mode, &seconds) == 105);
     CHECK(stat_kind(in_dir(b, sizeof b, "file/below"), &size, &mode, &seconds) == 105);
-    CHECK(kova_os_open(in_dir(b, sizeof b, "missing"), 0, here) == -5);
-    CHECK(kova_os_open(text(dir), 0, here) == -8);
-    CHECK(kova_os_open(in_dir(b, sizeof b, "file/below"), 0, here) == -9);
+    CHECK(kova_os_open(in_dir(b, sizeof b, "missing"), 0, 0666, here) == -5);
+    CHECK(kova_os_open(text(dir), 0, 0666, here) == -8);
+    CHECK(kova_os_open(in_dir(b, sizeof b, "file/below"), 0, 0666, here) == -9);
     // A name to create followed by a slash is a directory's (8), whether a file has the name or
     // none has, and through a link whose target ends so; a file above the name is not (9).
-    CHECK(kova_os_open(in_dir(b, sizeof b, "file/"), 5, here) == -8);
-    CHECK(kova_os_open(in_dir(b, sizeof b, "file/"), 3, here) == -8);
-    CHECK(kova_os_open(in_dir(b, sizeof b, "missing/"), 1, here) == -8);
-    CHECK(kova_os_open(in_dir(b, sizeof b, "file/below/"), 5, here) == -9);
+    CHECK(kova_os_open(in_dir(b, sizeof b, "file/"), 5, 0666, here) == -8);
+    CHECK(kova_os_open(in_dir(b, sizeof b, "file/"), 3, 0666, here) == -8);
+    CHECK(kova_os_open(in_dir(b, sizeof b, "missing/"), 1, 0666, here) == -8);
+    CHECK(kova_os_open(in_dir(b, sizeof b, "file/below/"), 5, 0666, here) == -9);
     in_dir(b, sizeof b, "slashed");
     CHECK(symlink("file/", b) == 0);
-    CHECK(kova_os_open(text(b), 2, here) == -8);
-    CHECK(kova_os_open(text(b), 3, here) == -7);  // a new file only: the link isn't followed
+    CHECK(kova_os_open(text(b), 2, 0666, here) == -8);
+    CHECK(kova_os_open(text(b), 3, 0666, here) == -7);  // a new file only: the link isn't followed
     CHECK(kova_os_remove(text(b), here) == 0);
     // Directories: one already there is made, a file in the way exists (7), and one with
     // entries isn't empty (16).
     const kova_string sub = in_dir(b, sizeof b, "sub");
-    CHECK(kova_os_mkdir(sub, here) == 0);
-    CHECK(kova_os_mkdir(sub, here) == 0);
-    CHECK(kova_os_mkdir(file, here) == 7);
-    fd = kova_os_open(in_dir(c, sizeof c, "sub/inner"), 1, here);
+    CHECK(kova_os_mkdir(sub, 0777, here) == 0);
+    CHECK(kova_os_mkdir(sub, 0777, here) == 0);
+    CHECK(kova_os_mkdir(file, 0777, here) == 7);
+    fd = kova_os_open(in_dir(c, sizeof c, "sub/inner"), 1, 0666, here);
     CHECK(fd >= 3);
     kova_os_close(NULL, fd, here);
     CHECK(kova_os_remove(sub, here) == 16);
@@ -381,16 +381,16 @@ static void test_files(void) {
     // followed to make its target (7). A directory followed by a slash is renamed and removed.
     // A last name `..` is a directory with entries (16), and an empty target names nothing (5).
     char d[600];
-    CHECK(kova_os_mkdir(in_dir(c, sizeof c, "file/"), here) == 7);
+    CHECK(kova_os_mkdir(in_dir(c, sizeof c, "file/"), 0777, here) == 7);
     CHECK(kova_os_symlink(text("sub"), in_dir(c, sizeof c, "file/"), here) == 7);
-    CHECK(kova_os_mkdir(in_dir(c, sizeof c, "sub/empty"), here) == 0);
+    CHECK(kova_os_mkdir(in_dir(c, sizeof c, "sub/empty"), 0777, here) == 0);
     in_dir(c, sizeof c, "to_empty");
     CHECK(symlink("sub/empty", c) == 0);
     CHECK(kova_os_remove(in_dir(c, sizeof c, "to_empty/"), here) == 9);
     CHECK(kova_os_rename(in_dir(c, sizeof c, "to_empty/"), in_dir(d, sizeof d, "moved"), here) == 9);
     CHECK(stat_kind(in_dir(c, sizeof c, "sub/empty"), &size, &mode, &seconds) == 2);
     CHECK(kova_os_rename(file, in_dir(c, sizeof c, "missing/"), here) == 9);
-    CHECK(kova_os_mkdir(in_dir(c, sizeof c, "sub/other"), here) == 0);
+    CHECK(kova_os_mkdir(in_dir(c, sizeof c, "sub/other"), 0777, here) == 0);
     CHECK(kova_os_rename(in_dir(c, sizeof c, "sub/other"), in_dir(d, sizeof d, "to_empty/"), here) == 9);
     CHECK(stat_kind(in_dir(c, sizeof c, "sub/empty"), &size, &mode, &seconds) == 2);
     CHECK(kova_os_rename(in_dir(c, sizeof c, "sub/other/"), in_dir(d, sizeof d, "sub/again/"), here) == 0);
@@ -398,7 +398,7 @@ static void test_files(void) {
     CHECK(stat_kind(in_dir(c, sizeof c, "sub/again"), &size, &mode, &seconds) == 105);
     in_dir(c, sizeof c, "dangling");
     CHECK(symlink("sub/made", c) == 0);
-    CHECK(kova_os_mkdir(in_dir(c, sizeof c, "dangling/"), here) == 7);
+    CHECK(kova_os_mkdir(in_dir(c, sizeof c, "dangling/"), 0777, here) == 7);
     CHECK(stat_kind(in_dir(c, sizeof c, "sub/made"), &size, &mode, &seconds) == 105);
     CHECK(kova_os_remove(in_dir(c, sizeof c, "dangling"), here) == 0);
     CHECK(kova_os_remove(in_dir(c, sizeof c, "sub/empty/.."), here) == 16);
@@ -411,13 +411,13 @@ static void test_files(void) {
     CHECK(kova_os_rename(file, moved, here) == 0);
     CHECK(stat_kind(file, &size, &mode, &seconds) == 105);
     CHECK(kova_os_chmod(moved, 0, here) == 0);
-    if (geteuid() != 0) CHECK(kova_os_open(moved, 0, here) == -6);
+    if (geteuid() != 0) CHECK(kova_os_open(moved, 0, 0666, here) == -6);
     // A descriptor's file, opened anew through `kova_sys_fd_dir`: at its start and read-only,
     // and given a name of its own.
     const char *fds = kova_sys_fd_dir();
     if (fds != NULL) {
         CHECK(fds[0] == '/');
-        fd = kova_os_open(in_dir(b, sizeof b, "named"), 3, here);
+        fd = kova_os_open(in_dir(b, sizeof b, "named"), 3, 0666, here);
         CHECK(fd >= 3);
         CHECK(kova_os_file_write(NULL, fd, (const uint8_t *)"abc", 3, here) == 0);
         char self[64];

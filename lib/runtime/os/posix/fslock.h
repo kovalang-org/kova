@@ -107,14 +107,14 @@ static void kova_fslock_check_held(const void *world, const struct kova_stop *st
     kova_panic(reason.f_items, at);
 }
 
-// The file at `path` opened to read and write, made where missing with the default
-// permissions, 0666 under the umask, as `kova_os_open` opens one, given a number past the
-// standard streams': its descriptor, or the failure, negative.
-static int32_t kova_fslock_open(kova_string path, const char *at) {
+// The file at `path` opened to read and write, made where missing with the permission bits
+// `mode` less the umask, as `kova_os_open` opens one, given a number past the standard
+// streams': its descriptor, or the failure, negative.
+static int32_t kova_fslock_open(kova_string path, uint32_t mode, const char *at) {
     char *p = kova_c_path(path, at);
     if (p == NULL) return -4;
     int fd;
-    do fd = kova_disk_open(p, O_RDWR | O_CREAT | O_CLOEXEC, 0666);
+    do fd = kova_disk_open(p, O_RDWR | O_CREAT | O_CLOEXEC, (mode_t)mode);
     while (fd < 0 && errno == EINTR);
     if (fd < 0) {
         const int e = KOVA_SYS_CREATE_FAILURE(p, O_CREAT, errno);
@@ -147,8 +147,8 @@ static void kova_fslock_try_native(void *data) {
 #endif
 
 // `os::file_lock` on the real OS.
-static uint8_t kova_fslock_real(const struct kova_stop *stop, kova_string path, int32_t *out, const char *at) {
-    const int32_t fd = kova_fslock_open(path, at);
+static uint8_t kova_fslock_real(const struct kova_stop *stop, kova_string path, uint32_t mode, int32_t *out, const char *at) {
+    const int32_t fd = kova_fslock_open(path, mode, at);
     if (fd < 0) return (uint8_t)-fd;
     struct stat st;
     if (kova_disk_fstat(fd, &st) != 0) {
@@ -220,14 +220,15 @@ static void kova_fslock_wait(struct kova_world *w, const struct kova_stop *stop,
 }
 
 // `os::file_lock` on a simulated world: its file opened as one to append to is, made where
-// missing with the owner's write bit asked, and refused without the read bit too, as
-// `O_RDWR` would be.
-static uint8_t kova_fslock_sim(void *world, const struct kova_stop *stop, kova_string path, int32_t *out, const char *at) {
-    const int32_t fd = kova_os_sim_open(world, path, 2, at);
+// missing with `mode` less the umask, and one already there refused without the read bit
+// too, as `O_RDWR` would be; the open that makes a file opens it whatever its mode.
+static uint8_t kova_fslock_sim(void *world, const struct kova_stop *stop, kova_string path, uint32_t mode, int32_t *out, const char *at) {
+    struct kova_world *w = kova_sim_here(world, at);
+    bool made;
+    const int32_t fd = kova_sim_open(w, path, 2, mode, &made, at);
     if (fd < 0) return (uint8_t)-fd;
-    struct kova_world *w = world;
     const size_t node = w->opens[fd - 3].node;
-    if (!kova_sim_may(w, node, 0400)) {
+    if (!made && !kova_sim_may(w, node, 0400)) {
         kova_os_close(world, fd, at);
         return 6;
     }
@@ -273,11 +274,11 @@ static uint8_t kova_fslock_sim(void *world, const struct kova_stop *stop, kova_s
     }
 }
 
-// `os::file_lock(world, stop, path, mut fd)`.
-KOVA_RT_INLINE uint8_t kova_os_file_lock(void *world, void *stop, kova_string path, int32_t *out, const char *at) {
+// `os::file_lock(world, stop, path, mode, mut fd)`.
+KOVA_RT_INLINE uint8_t kova_os_file_lock(void *world, void *stop, kova_string path, uint32_t mode, int32_t *out, const char *at) {
     if (kova_stop_reason(stop) == 10) return 10;
-    if (world == NULL) return kova_fslock_real(stop, path, out, at);
-    return kova_fslock_sim(world, stop, path, out, at);
+    if (world == NULL) return kova_fslock_real(stop, path, mode, out, at);
+    return kova_fslock_sim(world, stop, path, mode, out, at);
 }
 
 // `os::file_unlock(world, fd)`: the lock let go, and every task of its world that waits for one

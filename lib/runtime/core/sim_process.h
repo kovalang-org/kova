@@ -572,10 +572,10 @@ KOVA_RT_INLINE uint8_t kova_os_sim_set_program(void *world, kova_string path, st
     size_t slash = path.len;
     while (slash > 0 && path.ptr[slash - 1] != '/') slash--;
     while (slash > 1 && path.ptr[slash - 1] == '/') slash--;
-    uint8_t failure = slash > 1 ? kova_os_sim_mkdir(w, (kova_string){path.ptr, slash, 0}, at) : 0;
+    uint8_t failure = slash > 1 ? kova_os_sim_mkdir(w, (kova_string){path.ptr, slash, 0}, 0777, at) : 0;
     int32_t fd = -1;
     if (failure == 0) {
-        fd = kova_os_sim_open(w, path, 1, at);
+        fd = kova_os_sim_open(w, path, 1, 0666, at);
         if (fd < 0) failure = (uint8_t)-fd;
     }
     if (failure != 0) {

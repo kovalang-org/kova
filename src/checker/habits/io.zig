@@ -22,6 +22,7 @@ const isUntilHabit = @import("time.zig").isUntilHabit;
 const leave_fix = @import("time.zig").leave_fix;
 const isFailureHabit = @import("net.zig").isFailureHabit;
 const isPeerHabit = @import("net.zig").isPeerHabit;
+const octalMode = @import("paths.zig").octalMode;
 const hasName = @import("../helpers.zig").hasName;
 const isNameByte = @import("../helpers.zig").isNameByte;
 const isOneOf = @import("../helpers.zig").isOneOf;
@@ -169,7 +170,7 @@ pub const open_options_why = "there is no options builder: the file's type says 
 pub fn openOptionsFix(file: *const FileScope, arena: Allocator) ![]const u8 {
     const m = file.modules.find("std::fs").?;
     const fs = try file.fixModule(arena, m);
-    return std.fmt.allocPrint(arena, "write `{0s}::FileReader.open(path, io)` to read, `{0s}::FileWriter.open(path, if_exists, io)` to write, or `{0s}::RandomAccessFile.open(path, {0s}::IfMissing.Fail, io)` to read and write at offsets (`Create` to make a missing file){1s}", .{ fs.name, try fs.hint(arena) });
+    return std.fmt.allocPrint(arena, "write `{0s}::FileReader.open(path, io)` to read, `{0s}::FileWriter.open(path, if_exists, io)` to write, or `{0s}::RandomAccessFile.open(path, {0s}::IfMissing.Fail, io)` to read and write at offsets (`Create` to make a missing file); a mode for a file they make is `open_mode`'s, as `{0s}::FileWriter.open_mode(path, if_exists, 0o644, io)`{1s}", .{ fs.name, try fs.hint(arena) });
 }
 
 fn openOptionsCall(c: *Checker, s: Shape) habits.Error!bool {
@@ -949,6 +950,9 @@ fn fileHabit(c: *Checker, at: u32, what: []const u8, name: []const u8, texts: []
     const path = if (texts.len > 0) texts[0] else "path";
     const import_fs = try c.file.importIt(c.arena, c.file.modules.find("std::fs").?);
     const io_fix = try ioFix(c);
+    // Go's `os.WriteFile(p, data, 0o644)` and `os.OpenFile(p, flags, 0o644)`, C's
+    // `open(p, flags, 0644)`: the mode a file they make gets, which `open_mode` takes.
+    const mode = if (texts.len > 2) try octalMode(c, texts[2], 0o666) else null;
     switch (kind) {
         .read => {
             const message = try c.print("there is no `{s}`: a whole file is read in two lines, its open and `read_all`, with no shorthand for the pair", .{what});
@@ -961,15 +965,25 @@ fn fileHabit(c: *Checker, at: u32, what: []const u8, name: []const u8, texts: []
             const bytes = if (texts.len > 1) texts[1] else "text";
             const message = try c.print("there is no `{s}`: a whole file is written in two lines, its open and `write`, with no shorthand for the pair", .{what});
             if (passesIoError(c))
-                try c.report(at, "file-habit", message, try c.print("write `var to = try fs::FileWriter.open({s}, fs::IfExists.Truncate, io)`, then `try to->write({s}, io)`{s}{s}", .{ path, bytes, import_fs, io_fix }))
+                try c.report(at, "file-habit", message, try c.print("write `var to = try {s}`, then `try to->write({s}, io)`{s}{s}", .{ try writerOpen(c, path, mode), bytes, import_fs, io_fix }))
             else
-                try fileHelper(c, at, message, "`write`", .void, "    fn write_file(path: String, bytes: []u8, io: std::Io) !std::IoError {\n        var to = try fs::FileWriter.open(path, fs::IfExists.Truncate, io)\n        try to->write(bytes, io)\n    }\n", import_fs, try c.print("write_file({s}, {s}, io)", .{ path, bytes }), "written");
+                try fileHelper(c, at, message, "`write`", .void, try c.print("    fn write_file(path: String, bytes: []u8, io: std::Io) !std::IoError {{\n        var to = try {s}\n        try to->write(bytes, io)\n    }}\n", .{try writerOpen(c, "path", mode)}), import_fs, try c.print("write_file({s}, {s}, io)", .{ path, bytes }), "written");
         },
-        .open => try c.report(at, "file-habit", try c.print("there is no `{s}`: the file's type says how it is read or written", .{what}), try c.print("write `fs::FileReader.open({s}, io)` to read, or `fs::FileWriter.open({s}, fs::IfExists.Truncate, io)` to write, with `fs::IfExists.Append` to keep a file that is there or `fs::IfExists.Fail` to refuse it; for both reading and writing at offsets, use `fs::RandomAccessFile.open({s}, fs::IfMissing.Fail, io)`{s}{s}", .{ path, path, path, import_fs, io_fix })),
+        .open => if (mode) |m|
+            try c.report(at, "file-habit", try c.print("there is no `{s}`: the file's type says how it is read or written", .{what}), try c.print("write `fs::FileReader.open({s}, io)` to read, or `{s}` to write, making a missing file with the mode `{s}` less the umask, with `fs::IfExists.Append` to keep a file that is there or `fs::IfExists.Fail` to refuse it; for both reading and writing at offsets, use `fs::RandomAccessFile.open_mode({s}, fs::IfMissing.Create, {s}, io)`{s}{s}", .{ path, try writerOpen(c, path, mode), m, path, m, import_fs, io_fix }))
+        else
+            try c.report(at, "file-habit", try c.print("there is no `{s}`: the file's type says how it is read or written", .{what}), try c.print("write `fs::FileReader.open({s}, io)` to read, or `fs::FileWriter.open({s}, fs::IfExists.Truncate, io)` to write, with `fs::IfExists.Append` to keep a file that is there or `fs::IfExists.Fail` to refuse it; for both reading and writing at offsets, use `fs::RandomAccessFile.open({s}, fs::IfMissing.Fail, io)`{s}{s}", .{ path, path, path, import_fs, io_fix })),
         .create => try c.report(at, "file-habit", try c.print("there is no `{s}`: a file to write is an `fs::FileWriter`, opened with the `fs::IfExists` that says what happens to a file already there", .{what}), try c.print("write `fs::FileWriter.open({s}, fs::IfExists.Truncate, io)`, which empties it, or `fs::IfExists.Fail`, which refuses it{s}{s}", .{ path, import_fs, io_fix })),
         .close => try closeHabit(c, at, what, if (texts.len > 0) texts[0] else null, if (types.len > 0) types[0] else .err),
     }
     return true;
+}
+
+/// The open of a file `path` to write, emptied where it is there, and made where missing
+/// with `mode`, where another language's call gave one, else with the default.
+fn writerOpen(c: *Checker, path: []const u8, mode: ?[]const u8) ![]const u8 {
+    if (mode) |m| return c.print("fs::FileWriter.open_mode({s}, fs::IfExists.Truncate, {s}, io)", .{ path, m });
+    return c.print("fs::FileWriter.open({s}, fs::IfExists.Truncate, io)", .{path});
 }
 
 /// The fix for `e`, a call that makes standard stream `stream` by a name it lacks, given

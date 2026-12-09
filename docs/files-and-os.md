@@ -3,7 +3,7 @@ id: files-and-os
 title: Files, Paths, Flags, Env, and Processes
 section: recipes
 summary: std::fs, std::path, std::flags, std::env, std::process and std::tty, each with a recipe
-aliases: [file, files, fs, read, write, filesystem, stream, lines, readline, stdin, buffered, draft, atomic, lock, flock, walk, dir, mkdir, symlink, tempdir, path, join, flags, cli, args, argv, getopt, env, environment, getenv, process, subprocess, exec, command, pipe, shell, tty, terminal, password, raw mode]
+aliases: [file, files, fs, read, write, filesystem, stream, lines, readline, stdin, buffered, draft, atomic, lock, flock, walk, dir, mkdir, symlink, tempdir, path, join, flags, cli, args, argv, getopt, env, environment, getenv, process, subprocess, exec, command, pipe, shell, tty, terminal, password, raw mode, permissions, umask]
 section_aliases:
   reading-files: ["files-and-os#files"]
 ---
@@ -58,6 +58,7 @@ pub fn matching_lines(path: String, prefix: String, io: std::Io) List<String>!st
 - `std::BufferedWriter<W>.new(own w)` buffers any `std::Writer`; `out->flush(io)`. It must end in `try (own out).finish(io)` (returns `W`) or `(own out).discard()`, else `unfinished-writer`. After a failed write every later one fails. Writes smaller than 4096 bytes copy into the buffer, flushing first if they won't fit. A write of at least 4096 bytes goes straight to the underlying writer after any pending bytes; it isn't copied into that buffer.
 - `fs::Draft.open(path, io)` replaces a file whole, crash-safe: write, then `try (own draft).finish(io)` or `(own draft).discard()` (same `unfinished-writer` rule). Keeps the old file's mode; writes through a symlink. `fs::Draft.open_private` makes it `0o600` and replaces a symlink instead: use it for secrets.
 - `fs::RandomAccessFile.open(path, fs::IfMissing.Create, io)` (or `.Fail`): `read_exact_at`, `->write_at(offset, bytes, io)`, `->set_size(n, io)`, `sync`, `stat`. No position, no `seek`.
+- What a call makes gets the OS's default permissions, `0o666` for a file and `0o777` for a directory less the umask. Each call that makes something has a `_mode` form that takes them, in octal, as `fs::chmod` does: `fs::FileWriter.open_mode(path, if_exists, 0o644, io)`, `fs::RandomAccessFile.open_mode(path, if_missing, mode, io)`, `fs::Draft.open_mode(path, mode, io)`, `fs::Lock.open_mode(path, mode, io)`, `fs::mkdir_mode(path, 0o755, io)`. The mode is applied less the umask (`0o644` under `0o077` is `0o600`), and only to what the call makes: an existing file keeps its mode, a draft that replaces a file takes that file's, and `mkdir_mode` gives it to every directory it makes, parents too. A mode past `0o777` panics. A simulated world's umask is `0o022`. For a secret, `Draft.open_private`, not `open_mode`.
 - `hold try fs::Lock.open(path, io) { ... }`: an exclusive `flock` on `path` (created if missing) until the `}` (`kova doc ownership#cleanup`). `io.within(30s)` bounds the wait, `io.within(0s)` is a try-lock. Advisory: it binds only programs that take it.
 
 ```kova

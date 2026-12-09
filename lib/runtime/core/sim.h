@@ -222,6 +222,11 @@ KOVA_FN uint64_t kova_task_id(void *task) {
 // The working directory of every simulated world, `testing::SIMULATED_CWD`, which
 // `fs::cwd` gives, node 1.
 #define KOVA_SIM_CWD "/work"
+// The world's umask, the usual one: what it takes off the permission bits a call makes a
+// file or a directory with.
+#define KOVA_SIM_UMASK 0022
+// `kova_sim_walk_on`'s `make`, with the permission bits of each directory it makes.
+#define KOVA_SIM_MAKE 01000000u
 
 // The `PATH` every simulated world starts with, `testing::SIMULATED_PATH`.
 #define KOVA_SIM_PATH "/usr/bin:/bin"
@@ -340,7 +345,7 @@ KOVA_FN uint64_t kova_sim_next(uint64_t *state) {
 }
 
 // `os::sim_new(seed)`: an empty world, whose disk holds `/`, the working directory and
-// `/tmp`, each empty, made as under a umask of `0o022`, `/tmp` as on Linux, and whose
+// `/tmp`, each empty, made as under its umask, `/tmp` as on Linux, and whose
 // environment holds `PATH`, `KOVA_SIM_PATH`.
 KOVA_RT_INLINE void *kova_os_sim_new(uint64_t seed, const char *at) {
     struct kova_world *w = kova_alloc(sizeof *w, at);
@@ -627,7 +632,7 @@ enum kova_sim_lookup_mode { KOVA_SIM_NO_FOLLOW, KOVA_SIM_FOLLOW, KOVA_SIM_CREATE
 
 static uint8_t kova_sim_lookup(struct kova_world *w, struct kova_sim_path *p, enum kova_sim_lookup_mode mode, size_t *node, size_t *k, const char *at);
 
-static uint8_t kova_sim_walk_on(struct kova_world *w, kova_string path, bool make, struct kova_sim_path *p, const char *at);
+static uint8_t kova_sim_walk_on(struct kova_world *w, kova_string path, uint32_t make, struct kova_sim_path *p, const char *at);
 
 // Follows the link `link`, whose entry is in `p->dir`, to what it leads to, through each
 // link after it, into `*node` and `*k`, as `kova_sim_lookup` gives them, and `*q`, the walk
@@ -651,10 +656,10 @@ static uint8_t kova_sim_follow(struct kova_world *w, size_t link, const struct k
 // Walks `path` on from `p->dir`, or from `/` where it is absolute, to its last name, into
 // `*p`: 0, or the failure, as `std::os` numbers them: 5 a part missing, or an empty path; 9
 // a part that is no directory; 6 a directory that can't be searched; 4 a NUL in the path, or
-// a link too many. A link before the last name is followed. With `make`, as `fs::mkdir`, a
-// missing part is made a directory, the last too, and a part that is something else, a link
-// to nothing too, is 7.
-static uint8_t kova_sim_walk_on(struct kova_world *w, kova_string path, bool make, struct kova_sim_path *p, const char *at) {
+// a link too many. A link before the last name is followed. With `make`, `KOVA_SIM_MAKE` and
+// permission bits, as `fs::mkdir`, a missing part is made a directory with those bits less
+// the umask, the last too, and a part that is something else, a link to nothing too, is 7.
+static uint8_t kova_sim_walk_on(struct kova_world *w, kova_string path, uint32_t make, struct kova_sim_path *p, const char *at) {
     if (path.len > 0 && memchr(path.ptr, 0, path.len) != NULL) return 4;
     if (path.len == 0) return 5;
     if (path.ptr[0] == '/') {
@@ -710,7 +715,7 @@ static uint8_t kova_sim_walk_on(struct kova_world *w, kova_string path, bool mak
                 // A directory removed, as the working directory may be, takes no new name.
                 if (w->nodes[p->dir].names == 0) return 5;
                 if (!kova_sim_may(w, p->dir, 0200)) return 6;
-                child = kova_sim_node_new(w, 2, 0755, p->dir, at);
+                child = kova_sim_node_new(w, 2, make & 0777 & ~KOVA_SIM_UMASK, p->dir, at);
                 kova_sim_link(w, p->dir, part, child, at);
             }
             p->dir = child;
@@ -723,7 +728,7 @@ static uint8_t kova_sim_walk_on(struct kova_world *w, kova_string path, bool mak
 
 // Walks `path`, from `/` where it is absolute, else from the working directory of the process
 // whose task runs, as `kova_sim_walk_on`, into `*p`, whose `real` the caller frees.
-KOVA_FN uint8_t kova_sim_walk(struct kova_world *w, kova_string path, bool make, struct kova_sim_path *p, const char *at) {
+KOVA_FN uint8_t kova_sim_walk(struct kova_world *w, kova_string path, uint32_t make, struct kova_sim_path *p, const char *at) {
     const struct kova_sim_proc *proc = kova_sim_proc_now(w);
     *p = (struct kova_sim_path){.dir = proc->cwd};
     if (proc->cwd != 0) kova_put(&p->real, proc->cwd_path.ptr, proc->cwd_path.len);
@@ -779,13 +784,10 @@ KOVA_FN size_t kova_sim_open_new(struct kova_world *w, uint8_t kind, size_t node
     return w->open_count++;
 }
 
-// `os::sim_open(world, path, how)`: as `os::open`, on the world's disk: its number, or the
-// failure, negative. A file to write that is missing is made, `0o644`, in a directory that
-// is there, where a link to nothing leads too, but to be new (`how` 3), where nothing may be
-// at the path, a link neither; a file followed by `/` is no directory, and a missing one, to
-// be made, is one (8), as on Linux.
-KOVA_RT_INLINE int32_t kova_os_sim_open(void *world, kova_string path, uint8_t how, const char *at) {
-    struct kova_world *w = kova_sim_here(world, at);
+// As `os::sim_open`, in the turn of the task that runs, and whether it made the file into
+// `*made`: the open that makes a file opens it whatever its mode, as on the OS.
+KOVA_FN int32_t kova_sim_open(struct kova_world *w, kova_string path, uint8_t how, uint32_t bits, bool *made, const char *at) {
+    *made = false;
     struct kova_sim_path p;
     size_t node, k;
     const enum kova_sim_lookup_mode mode = how == KOVA_OPEN_RANDOM_CREATE ? KOVA_SIM_CREATE_FILE
@@ -807,8 +809,9 @@ KOVA_RT_INLINE int32_t kova_os_sim_open(void *world, kova_string path, uint8_t h
         else if (!kova_sim_may(w, p.dir, 0200)) failure = 6;
         else {
             failure = 0;
-            node = kova_sim_node_new(w, 1, 0644, 0, at);
+            node = kova_sim_node_new(w, 1, bits & 0777 & ~KOVA_SIM_UMASK, 0, at);
             kova_sim_link(w, p.dir, p.name, node, at);
+            *made = true;
         }
     }
     if (failure == 0 && w->open_count >= INT32_MAX - 3) failure = 4;
@@ -817,6 +820,16 @@ KOVA_RT_INLINE int32_t kova_os_sim_open(void *world, kova_string path, uint8_t h
         return -(int32_t)failure;
     }
     return (int32_t)(3 + kova_sim_open_new(w, KOVA_SIM_FILE, node, how == 2, kova_sim_real(&p), at));
+}
+
+// `os::sim_open(world, path, how, bits)`: as `os::open`, on the world's disk: its number, or
+// the failure, negative. A file to write that is missing is made, `bits` less the world's
+// umask, in a directory that is there, where a link to nothing leads too, but to be new
+// (`how` 3), where nothing may be at the path, a link neither; a file followed by `/` is no
+// directory, and a missing one, to be made, is one (8), as on Linux.
+KOVA_RT_INLINE int32_t kova_os_sim_open(void *world, kova_string path, uint8_t how, uint32_t bits, const char *at) {
+    bool made;
+    return kova_sim_open(kova_sim_here(world, at), path, how, bits, &made, at);
 }
 
 // `os::sim_cwd(world)`: the working directory of the process whose task runs, the world's
@@ -889,12 +902,12 @@ KOVA_RT_INLINE uint8_t kova_os_sim_readdir(void *world, kova_string path, kova_s
     return 0;
 }
 
-// `os::sim_mkdir(world, path)`: as `os::mkdir`, on the world's disk: each missing directory
-// made, `0o755`.
-KOVA_RT_INLINE uint8_t kova_os_sim_mkdir(void *world, kova_string path, const char *at) {
+// `os::sim_mkdir(world, path, mode)`: as `os::mkdir`, on the world's disk: each missing
+// directory made, `mode` less the world's umask.
+KOVA_RT_INLINE uint8_t kova_os_sim_mkdir(void *world, kova_string path, uint32_t mode, const char *at) {
     struct kova_world *w = kova_sim_here(world, at);
     struct kova_sim_path p;
-    const uint8_t failure = kova_sim_walk(w, path, true, &p, at);
+    const uint8_t failure = kova_sim_walk(w, path, KOVA_SIM_MAKE | (mode & 0777), &p, at);
     kova_bytes_free(p.real);
     return failure;
 }
@@ -1291,9 +1304,10 @@ KOVA_RT_INLINE void kova_os_same_world(void *file, void *io, const char *at) {
 // gives it the name in one step, as Linux's `rename` replaces a file.
 
 // `os::sim_draft_open`: as `os::draft_open`, on the world's disk: a new node with no name,
-// `0o600` if private (with no follow of the last link), `0o644` otherwise. Gives its number
+// `0o600` if private (with no follow of the last link), `mode` less the world's umask
+// otherwise. Gives its number
 // or a negative failure, the directory's number in `*dir`, and its name there in `*name`.
-KOVA_RT_INLINE int32_t kova_os_sim_draft_open(void *world, kova_string path, bool private_file, int32_t *dir, kova_string *name, const char *at) {
+KOVA_RT_INLINE int32_t kova_os_sim_draft_open(void *world, kova_string path, bool private_file, uint32_t mode, int32_t *dir, kova_string *name, const char *at) {
     struct kova_world *w = kova_sim_here(world, at);
     struct kova_sim_path p;
     size_t node, k;
@@ -1317,7 +1331,7 @@ KOVA_RT_INLINE int32_t kova_os_sim_draft_open(void *world, kova_string path, boo
         kova_drop_string(&in);
         in = kova_clone_string(KOVA_STRING("/", 1), at);
     }
-    const size_t draft = kova_sim_node_new(w, 1, private_file ? 0600 : 0644, 0, at);
+    const size_t draft = kova_sim_node_new(w, 1, private_file ? 0600 : mode & 0777 & ~KOVA_SIM_UMASK, 0, at);
     const size_t file = kova_sim_open_new(w, KOVA_SIM_FILE, draft, false, kova_sim_real(&p), at);
     *dir = (int32_t)(3 + kova_sim_open_new(w, KOVA_SIM_FILE, p.dir, false, in, at));
     return (int32_t)(3 + file);
