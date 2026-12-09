@@ -14,6 +14,7 @@ import time
 import build_cost
 from common import (ROOT, capture, cell, chosen, counts, executable, memory, memory_report, pair, perf, ratio, refusal,
                     spread, table, uptime, values)
+import headline_summary
 from kova_output import build_output_flags, executable_path, without_package_banner
 import references
 import results_summary
@@ -89,6 +90,8 @@ def runtime_references(name, rows, conf, tools, manifest, cache):
     refs = dict(keys={}, cached={}, live={}, drift={})
     if conf['pair']:
         return [], refs
+    if conf.get('headline'):
+        return [lane for lane in headline_summary.LANES if lane != 'native'], refs
     if manifest is None:
         # Standalone rows require live ports, without a historical drift gauge.
         return ['c-handwritten', 'go', 'rust'], refs
@@ -137,7 +140,8 @@ def prepare(out, conf):
     extra_graphs = ['llm_server'] if 'llm_server' in extra else []
     frozen_runtime = [k for k in runtime if k not in inputs.STANDALONE_OUTPUTS]
     frozen_build = [k for k in build if k not in inputs.STANDALONE_OUTPUTS]
-    manifest = (inputs.open_frozen(out, frozen_runtime, not conf['pair'] and bool(frozen_runtime),
+    references_wanted = not conf['pair'] and not conf.get('headline') and bool(frozen_runtime)
+    manifest = (inputs.open_frozen(out, frozen_runtime, references_wanted,
                                    extra_graphs if not conf['pair'] else (), frozen_build if not conf['pair'] else ())
                 if frozen_runtime or frozen_build or extra_graphs else None)
     frozen = inputs.provenance(out, manifest) if manifest else None
@@ -194,8 +198,16 @@ def prepare(out, conf):
     assert set(rows) == set(runtime)
     compilers = {label: inputs.compiler_info(path) for label in ('kova', 'pair') if (path := conf[label])}
     build_rows = cached_builds(build_cost.prepare(out, conf, sources, manifest) if sources else {}, tools, cache)
-    return dict(rows=rows, packages=packages, frozen=frozen, build_rows=build_rows, compilers=compilers,
+    prep = dict(rows=rows, packages=packages, frozen=frozen, build_rows=build_rows, compilers=compilers,
                 tools=tools, launcher=launcher, git=capture('git', '-C', ROOT, 'rev-parse', 'HEAD'))
+    if conf.get('headline'):
+        try:
+            prep['system_reference'] = headline_summary.system_reference(
+                results_summary.read_receipt(results_summary.LATEST))
+        except (OSError, ValueError, KeyError) as e:
+            print(f'bench: no system-time reference: {e}', flush=True)
+        prep['kova_revision'] = headline_summary.provenance(conf['kova'])
+    return prep
 
 
 def usage_counts(path):
@@ -266,7 +278,7 @@ def measure(out, key, conf, prep, series):
         os.sched_setaffinity(0, {min(os.sched_getaffinity(0))})
     inputs.warm_fixture(action)
     # The timed runs check the oracle too; the untimed run adds a warm-up and the thread count.
-    check = conf['smoke'] or conf['full']
+    check = conf['smoke'] or conf['full'] or conf.get('headline')
     valid = []
     for lane, binary in lanes.items():
         if lane in result['errors'] or lane in result['excluded']:
@@ -511,7 +523,7 @@ def selections(only, runtime_only, full):
 
 def mode(conf):
     return ('smoke' if conf['smoke'] else 'pair' if conf['pair'] else 'full' if conf['full'] else
-            'quiet' if conf['quiet'] else 'shared')
+            'headline' if conf.get('headline') else 'quiet' if conf['quiet'] else 'shared')
 
 
 def run_step(out, conf, prep, step, args):
@@ -546,11 +558,17 @@ def run_timing(out, conf, previous):
     results, builds = {}, {}
     data = dict(schema=3, date=datetime.now().astimezone().isoformat(timespec='seconds'), mode=mode(conf),
                 config=conf, prepare=prep, results=results, build_results=builds, build_method=build_cost.METHOD)
+    if conf.get('headline'):
+        # At the start of timing: after bench mode's compaction, so a warning means it could not free the blocks.
+        data['host'] = headline_summary.host_state()
+        preflight(data['host'])
 
     def write_report():
         data['timing_s'] = round(time.monotonic() - start, 1)
         save(out / 'receipt.json', data)
         (out / 'REPORT.md').write_text(report(data, previous))
+        if conf.get('headline'):
+            (out / 'HEADLINE.md').write_text(headline_summary.render(data))
 
     def stop(label, chunk):
         """Whether a fragmented chunk stops timing; the report says so."""
@@ -616,6 +634,11 @@ def run_timing(out, conf, previous):
     return int(bool(runtime_blocked or build_blocked))
 
 
+def preflight(state):
+    if warning := headline_summary.memory_warning(state):
+        print(f'\n{"!" * 80}\nbench: WARNING: {warning}\n{"!" * 80}\n', file=sys.stderr, flush=True)
+
+
 def main():
     if len(sys.argv) > 2 and sys.argv[1] == '_build_scope':
         build_cost.worker(Path(sys.argv[2]))
@@ -636,8 +659,13 @@ def main():
     p.add_argument('--kova', type=executable, help='installed candidate compiler')
     p.add_argument('--render-results', action='store_true',
                    help='rewrite bench/RESULTS.md from bench/results/latest.json.gz without running benchmarks')
+    p.add_argument('--render-headline', type=Path, metavar='RECEIPT',
+                   help='print HEADLINE.md for a --headline receipt without running benchmarks')
     p.add_argument('--full', action='store_true', help='every row, every lane timed live, 5 rounds with a repeat '
                    'over 3%% spread, in one exclusive timing session')
+    p.add_argument('--headline', action='store_true', help='the rows and lanes the project README quotes '
+                   '(Kova, hand-written C, Rust, Go), runtime only, timed live in one exclusive session, '
+                   f'{headline_summary.REPS} rounds; writes HEADLINE.md')
     mode_ = p.add_mutually_exclusive_group()
     mode_.add_argument('--quiet', action='store_true', help='time in one exclusive measure-quiet session')
     mode_.add_argument('--smoke', action='store_true', help='check selected oracles and build paths without timing')
@@ -663,18 +691,31 @@ def main():
         except (OSError, ValueError) as e:
             p.error(str(e))
         return 0
+    if args.render_headline:
+        if [a for a in sys.argv[1:] if a != str(args.render_headline) and not a.startswith('--render-headline')]:
+            p.error('--render-headline takes no other arguments')
+        try:
+            sys.stdout.write(headline_summary.render(results_summary.read_receipt(args.render_headline)))
+        except (OSError, ValueError, KeyError) as e:
+            p.error(str(e))
+        return 0
     if args.output is None or args.kova is None:
         p.error('output and --kova are required to run benchmarks')
     if args.full and args.pair:
         p.error('--full times the reference lanes; --pair has none')
-    if args.hold_tests and (args.smoke or not (args.quiet or args.full)):
-        p.error('--hold-tests requires --quiet or a timed --full run')
+    if args.headline and (args.full or args.quiet or args.pair or args.only or args.build_only or args.runtime_only
+                          or args.burst):
+        p.error('--headline measures a fixed set of rows and lanes; it takes only --smoke, --hold-tests, --reps '
+                'and --previous')
+    if args.hold_tests and (args.smoke or not (args.quiet or args.full or args.headline)):
+        p.error('--hold-tests requires --quiet or a timed --full or --headline run')
     if args.reps is not None and not (1 if args.build_only else 3) <= args.reps <= 9:
         p.error('rounds must be 3–9 with runtime or 1–9 with --build-only')
     if args.burst and args.runtime_only:
         p.error('--burst requires build columns')
     try:
-        keys, extra = selections(args.only, args.runtime_only, args.full)
+        keys, extra = (list(headline_summary.ROWS), []) if args.headline else selections(
+            args.only, args.runtime_only, args.full)
         previous = results_summary.read_receipt(args.previous) if args.previous else None
         if previous is not None and previous.get('schema') != 3:
             raise ValueError('unsupported previous receipt schema')
@@ -691,6 +732,10 @@ def main():
                 bench_mode=os.environ.get('KOVA_BENCH_MODE', 'auto'))
     if args.hold_tests:
         conf['hold_tests'] = True
+    if args.headline:
+        # Runtime only, every lane live, in one exclusive session like --full.
+        conf.update(headline=True, runtime_only=True, quiet=not args.smoke, cached=False,
+                    reps=args.reps or headline_summary.REPS)
     save(out / 'config.json', conf)
     print(f'Preparing {len(keys)} runtime/build action(s) and {len(extra)} compile-only row(s) in a test scope',
           flush=True)

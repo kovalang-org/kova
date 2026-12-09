@@ -1,0 +1,273 @@
+"""The headline run: its rows, lanes and admission, and HEADLINE.md rendered from a small receipt."""
+
+from contextlib import redirect_stderr, redirect_stdout
+from copy import deepcopy
+import gzip
+import io
+import json
+from pathlib import Path
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+from unittest import mock
+
+import bench as board
+import common
+import headline_summary as headline
+from results_summary import BENCH, read_receipt
+
+FLAGS = ['--no-default-config', '-march=x86-64', '-O2', '-ffp-contract=off', '-lm']
+# CPU µs per round: Kova is 10-12% slower than C on nbody and level on sort; level with Rust; faster than Go on
+# nbody and slower on sort.
+CPU = {'nbody-main': dict(native=[1100, 1120, 1110], **{'c-handwritten': [1000] * 3}, rust=[1120, 1100, 1110],
+                          go=[2000] * 3),
+       'sort-main': dict(native=[990, 1010, 1000], **{'c-handwritten': [1000] * 3}, rust=[1000] * 3, go=[900] * 3)}
+
+
+def snapshot(free, t=0):
+    return dict(time=t, free_2m={'Normal': free}, compact_stall=0, compact_fail=0, thp_fault_alloc=0,
+                thp_fault_fallback=0)
+
+
+def receipt():
+    def lanes(standalone):
+        env = dict(RUSTFLAGS='-Ctarget-cpu=x86-64', GOAMD64='v1') if standalone else {}
+        return {'native': dict(build=['<run>/kova', 'build', '--release']),
+                'c-handwritten': dict(build=['clang', '-o', '<run>/program', '<checkout>/main.c',
+                                             *(FLAGS if standalone else ['-std=gnu11', '-O2'])]),
+                'rust': dict(build=['cargo', 'build', '--release'], build_env=env),
+                'go': dict(build=['go', 'build'], build_env=env)}
+
+    def result(key):
+        samples = [dict(lane=lane, series=0, round=i, cpu_us=cpu, sys_us=cpu // 5 if lane == 'native' else 0,
+                        user_us=cpu - (cpu // 5 if lane == 'native' else 0))
+                   for lane, rounds in CPU[key].items() for i, cpu in enumerate(rounds)]
+        series = [dict(series=0, load_start='up 1 day, load average: 1.00', memory_start=snapshot(100),
+                       load_end='12:00 up 1 day, load average: 2.00, 1.50, 1.00', memory_end=snapshot(90, 1))]
+        return dict(samples=samples, checks={lane: {} for lane in headline.LANES}, errors={}, excluded={},
+                    series=series, spread=[{}])
+
+    tools = dict(kernel='Linux 7.2.13 #1 SMP x86_64 GNU/Linux', cpu='Model name: Example CPU', clang='clang 21',
+                 rustc='rustc 1.98', go='go 1.26', zig='0.17.1', ldd='glibc 2.42', measurement_cpu=5,
+                 cpu_policy=dict(scaling_governor='powersave'))
+    prep = dict(git='abc123', tools=tools, kova_revision=['4ce910cc4faf9f25', 'ReleaseFast'],
+                rows={'nbody-main': dict(package='nbody'), 'sort-main': dict(package='sort')},
+                packages={'nbody': dict(lanes=lanes(True), errors={}, excluded={}),
+                          'sort': dict(lanes=lanes(False), errors={}, excluded={})},
+                system_reference=dict(date='2026-12-08T10:00:00+08:00', git='bb3ab088745d', host='Example CPU',
+                                      shares={'nbody-main': {'native': [.15, .19]}, 'sort-main': {'native': [.04, .05]}}))
+    return dict(schema=3, date='2026-12-09T20:00:00+08:00', mode='headline', prepare=prep,
+                config=dict(reps=3, smoke=False, headline=True, hold_tests=True),
+                host=dict(load='load average: 1.00, 1.00, 1.00', memory=snapshot(100), affinity=[5], isolated=True),
+                results={key: result(key) for key in CPU})
+
+
+class HeadlineTest(unittest.TestCase):
+    def test_rows_are_the_workloads_with_a_handwritten_c_port(self):
+        self.assertEqual(headline.ROWS, ('sort-main', 'map-main', 'lru-main', 'trees-main', 'sieve-main',
+                                         'raytrace-main', 'nbody-main', 'spectralnorm-main', 'mandelbrot-main'))
+
+    def test_lanes_keep_the_settings_the_page_states(self):
+        # HEADLINE.md states that the Kova programs keep the release defaults (checks on, speed, baseline CPU) and
+        # that the Rust ports use Cargo's release profile and no unsafe code.
+        for key in headline.ROWS:
+            name = key.removesuffix('-main')
+            manifest = (BENCH / name / 'kova/kova.toml').read_text()
+            with self.subTest(key=key):
+                self.assertNotRegex(manifest, r'(?m)^\s*(checks|optimize|min_cpu)\s*=')
+                self.assertNotIn('[profile', (BENCH / name / 'rust/Cargo.toml').read_text())
+                for source in (BENCH / name / 'rust').rglob('*.rs'):
+                    self.assertNotRegex(source.read_text(), r'\bunsafe\b')
+
+    def test_figures_rows_and_host(self):
+        text = headline.render(receipt())
+        self.assertIn('on the 2 workloads written in all four languages: `nbody-main`, `sort-main`. These are all the '
+                      'workloads with a hand-written C port; the set follows from which ports exist', text)
+        self.assertIn('CPU time (user plus system, not wall time)', text)
+        # Two decimals; ranges rounded outwards (1.045–1.065 → 1.04–1.07).
+        self.assertIn("Kova against hand-written C compiled by Clang `-O2`. **The median workload takes 1.06× C's "
+                      "time** (rounds 1.04–1.07×) across 2 workloads; the range is 1.00–1.11×.", text)
+        self.assertIn('| `nbody-main` | 1.1 | 1.0 | 1.11× | 1.10–1.12× | slower |', text)
+        self.assertIn('| `sort-main` | 1.0 | 1.0 | 1.00× | 0.99–1.01× | too close to call |', text)
+        # Rounds straddling 1.0× make the figure too close to call, not a bare ratio.
+        self.assertIn("**Too close to call: the median workload takes 1.00× Rust's time** (rounds 0.98–1.02×)", text)
+        self.assertIn('**Faster than Go on 1 of 2 workloads**; slower on 1, too close to call on 0.', text)
+        self.assertIn('- C: `clang --no-default-config -march=x86-64 -O2 -ffp-contract=off -lm` (`nbody-main`)', text)
+        self.assertIn('- C: `clang -std=gnu11 -O2` (`sort-main`)', text)
+        self.assertIn('- Rust: `cargo build --release` with `RUSTFLAGS=-Ctarget-cpu=x86-64` (`nbody-main`)', text)
+        self.assertIn('- Kova: `kova build --release`\n', text)
+        self.assertIn('runtime safety checks on', text)
+        self.assertIn('**Compiler:** `4ce910cc4` (ReleaseFast)', text)
+        self.assertIn('Example CPU; Linux 7.2.13; timing CPU 5, governor powersave; bench mode', text)
+        self.assertIn('test jobs held', text)
+        self.assertIn('- Load at the start of timing: load average: 1.00, 1.00, 1.00; at the end: load average: 2.00, '
+                      '1.50, 1.00.', text)
+        self.assertIn('at the start of timing, after bench mode compacted memory: 100; at the end: 90.', text)
+        self.assertIn('- Target CPU: every lane builds for the baseline x86-64 instruction set', text)
+        self.assertIn('integer overflow wraps, because Cargo\'s release profile turns overflow checks off', text)
+        # Few free 2 MiB blocks after bench mode compacted: short of memory, not a command to run.
+        self.assertIn('**Warning:** host memory is fragmented: 100 free 2 MiB blocks (order 9 and up in '
+                      '/proc/buddyinfo) at the start of timing', text)
+        self.assertIn('Bench mode had already compacted memory', text)
+        self.assertNotIn(headline.FIX, text)
+        # A system share 15 points over the full run's highest round is flagged; one point over is not.
+        self.assertIn('| `sort-main` | Kova | 0.8 | 0.2 | **20.0%** | 4.0%–5.0% |', text)
+        self.assertIn('| `nbody-main` | Kova | 0.9 | 0.2 | 20.0% | 15.0%–19.0% |', text)
+        self.assertIn("**Warning:** System time above the full run's highest round on `sort-main` Kova.", text)
+
+    def test_system_shares_from_another_cpu_are_not_compared(self):
+        data = receipt()
+        data['prepare']['system_reference']['host'] = 'Other CPU'
+        text = headline.render(data)
+        self.assertIn('ran on another CPU (Other CPU), so its system shares are not compared.', text)
+        self.assertIn('| `sort-main` | Kova | 0.8 | 0.2 | 20.0% | — |', text)
+        self.assertNotIn('System time above', text)
+        data['prepare'].pop('system_reference')
+        self.assertIn('No full run was available to compare system shares with.', headline.render(data))
+        self.assertNotIn('<run>', text)
+        self.assertNotIn('<checkout>', text)
+
+    def test_missing_lane_leaves_the_row_out_of_its_figure(self):
+        data = receipt()
+        data['results']['sort-main']['errors']['go'] = 'exit 1'
+        text = headline.render(data)
+        self.assertIn('**Faster than Go on 1 of 1 workloads**', text)
+        self.assertIn('Not in this figure (a lane failed or was not comparable): `sort-main`.', text)
+
+    def test_smoke_lists_output_checks_without_figures(self):
+        data = receipt()
+        data['config']['smoke'] = True
+        for key in data['results']:
+            data['results'][key]['samples'] = []
+        data['results']['sort-main']['checks'].pop('rust')
+        data['results']['sort-main']['errors']['rust'] = 'exit 1'
+        text = headline.render(data)
+        self.assertIn('**Untimed check (`--smoke`): no figures.**', text)
+        self.assertIn('output checked once in this session, without timing.', text)
+        self.assertIn('| `sort-main` | pass | pass | failed | pass |', text)
+        self.assertNotIn('median workload', text)
+        self.assertNotIn('A ratio is', text)
+
+    def test_only_a_headline_receipt_renders(self):
+        data = receipt()
+        data['config'].pop('headline')
+        with self.assertRaisesRegex(ValueError, 'not a --headline receipt'):
+            headline.render(data)
+
+    def test_render_headline_reads_a_receipt_without_measuring(self):
+        with TemporaryDirectory() as d:
+            path = Path(d) / 'headline.json.gz'
+            with gzip.open(path, 'wt') as f:
+                json.dump(receipt(), f)
+            out = io.StringIO()
+            with mock.patch.object(sys, 'argv', ['bench.py', '--render-headline', str(path)]), \
+                    mock.patch.object(board.sp, 'run') as run, redirect_stdout(out):
+                self.assertEqual(board.main(), 0)
+            run.assert_not_called()
+            self.assertEqual(out.getvalue(), headline.render(receipt()))
+            for extra in (['--full'], ['--render-results']):
+                with self.subTest(extra=extra), mock.patch.object(sys, 'argv', ['bench.py', '--render-headline',
+                                                                               str(path), *extra]), \
+                        redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                    board.main()
+
+    def test_published_headline_matches_its_receipt(self):
+        path = BENCH / 'results/headline.json.gz'
+        if not path.exists():
+            self.skipTest('no published headline receipt')
+        page = (BENCH / 'results/HEADLINE.md').read_text()
+        self.assertEqual(headline.render(read_receipt(path)), page)
+
+    def test_system_reference_from_a_full_receipt(self):
+        data = receipt()
+        data['config']['reps'] = 3
+        reference = headline.system_reference(data)
+        self.assertEqual(reference['shares']['sort-main']['native'], [198 / 990, 202 / 1010])
+        self.assertEqual(reference['shares']['sort-main']['go'], [0, 0])
+        self.assertEqual((reference['git'], reference['host']), ('abc123', 'Example CPU'))
+
+    def test_memory_warning_threshold(self):
+        self.assertIsNone(headline.memory_warning(dict(memory=snapshot(headline.LOW_FREE_2M))))
+        self.assertIsNone(headline.memory_warning(dict(memory=None)))
+        self.assertIn('As root, before timing: sync;', headline.memory_warning(dict(memory=snapshot(0))))
+        self.assertNotIn('As root', headline.memory_warning(dict(memory=snapshot(0), isolated=True)))
+
+    def test_ranges_round_outwards(self):
+        self.assertEqual(headline.span(.993, 1.005), '0.99–1.01×')
+        self.assertEqual(headline.span(1.04, 1.07), '1.04–1.07×')  # exact values stay put
+        self.assertEqual(headline.span(.996, .999), '0.99–1.00×')
+
+
+class HeadlineRunTest(unittest.TestCase):
+    def run_main(self, out, *opts, env=None):
+        argv = ['bench.py', str(out), '--kova', sys.executable, *opts]
+        with mock.patch.object(sys, 'argv', argv), redirect_stdout(io.StringIO()), \
+                redirect_stderr(io.StringIO()) as stderr, mock.patch.dict(board.os.environ, env or {}), \
+                mock.patch.object(board.sp, 'run', return_value=mock.Mock(returncode=0)) as run, \
+                mock.patch.object(board.os, 'execv') as timing, \
+                mock.patch.object(common, 'PROC', Path('/nonexistent')), \
+                mock.patch.object(headline, 'uptime', return_value='up 1 day, load average: 1.00, 1.00, 1.00'):
+            board.main()
+        return board.read(out / 'config.json'), run, timing, stderr.getvalue()
+
+    def test_headline_times_nine_rows_four_lanes_in_one_quiet_session(self):
+        with TemporaryDirectory() as d:
+            out = Path(d) / 'run'
+            conf, run, timing, _ = self.run_main(out, '--headline', '--hold-tests')
+            self.assertEqual(conf['only'], list(headline.ROWS))
+            self.assertEqual((conf['compile_only'], conf['runtime_only'], conf['cached'], conf['reps'], conf['quiet'],
+                              conf['full'], board.mode(conf)), ([], True, False, 3, True, False, 'headline'))
+            run.assert_called_once_with([board.HEAVY, 'test', '--', *board.SCRIPT, '_prepare', out])
+            timing.assert_called_once_with(
+                board.HEAVY, [board.HEAVY, 'measure-quiet', '--hold-tests', '--', *board.SCRIPT, '_timing', out])
+        self.assertEqual(board.runtime_references('sort', ['sort-main'], conf, {}, 'm', None),
+                         (['c-handwritten', 'rust', 'go'], dict(keys={}, cached={}, live={}, drift={})))
+        with TemporaryDirectory() as d:
+            out = Path(d) / 'run'
+            conf, run, timing, _ = self.run_main(out, '--headline', '--smoke')
+            self.assertEqual((conf['quiet'], board.mode(conf)), (False, 'smoke'))
+            self.assertEqual([c.args[0][1] for c in run.call_args_list], ['test', 'test'])
+            timing.assert_not_called()
+
+    def test_headline_takes_a_fixed_set(self):
+        for opts in (['--only', 'sort'], ['--full'], ['--quiet'], ['--runtime-only'], ['--burst'],
+                     ['--pair', sys.executable]):
+            with self.subTest(opts=opts), TemporaryDirectory() as d, self.assertRaises(SystemExit):
+                self.run_main(Path(d) / 'run', '--headline', *opts)
+
+    def test_preflight_warns_on_fragmented_memory(self):
+        with TemporaryDirectory() as d:
+            proc = Path(d) / 'proc'
+            proc.mkdir()
+            (proc / 'buddyinfo').write_text('Node 0, zone   Normal 9 9 9 9 9 9 9 9 9 3 1\n')
+            (proc / 'vmstat').write_text('compact_stall 0\n')
+            with mock.patch.object(common, 'PROC', proc), redirect_stderr(io.StringIO()) as stderr:
+                board.preflight(headline.host_state())
+            self.assertIn('WARNING: host memory is fragmented: 5 free 2 MiB blocks', stderr.getvalue())
+            self.assertIn(headline.FIX, stderr.getvalue())
+
+    def test_other_modes_plan_the_same_rows_and_lanes(self):
+        """--headline leaves the default, --full and --pair configurations as they were."""
+        common_conf = dict(pair=None, compile_only=['10k', '30k', '100k', 'llm_server', 'http_tls'], smoke=False,
+                           build_only=False, runtime_only=False, burst=False, bench_mode='auto')
+        expected = {
+            (): dict(common_conf, only=board.inputs.select(None, False), full=False, quiet=False, cached=True, reps=3,
+                     build_reps=1),
+            ('--full',): dict(common_conf, only=board.inputs.select(None, True), full=True, quiet=True, cached=False,
+                              reps=5, build_reps=5),
+            ('--pair', sys.executable): dict(common_conf, pair=sys.executable, only=board.inputs.select(None, False),
+                                             full=False, quiet=False, cached=False, reps=5, build_reps=5),
+        }
+        self.assertEqual(len(expected[('--full',)]['only']), 40)
+        self.assertEqual(len(expected[()]['only']), 26)
+        for opts, want in expected.items():
+            with self.subTest(opts=opts), TemporaryDirectory() as d, \
+                    mock.patch.object(board, 'run_timing', return_value=0):
+                conf = self.run_main(Path(d) / 'run', *opts, env={'KOVA_BENCH_MODE': 'auto'})[0]
+                for key in ('kova', 'argv'):
+                    conf.pop(key)
+                self.assertEqual(conf, deepcopy(want))
+
+
+if __name__ == '__main__':
+    unittest.main()
