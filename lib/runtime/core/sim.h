@@ -347,7 +347,7 @@ KOVA_FN uint64_t kova_sim_next(uint64_t *state) {
 // `os::sim_new(seed)`: an empty world, whose disk holds `/`, the working directory and
 // `/tmp`, each empty, made as under its umask, `/tmp` as on Linux, and whose
 // environment holds `PATH`, `KOVA_SIM_PATH`.
-KOVA_RT_INLINE void *kova_os_sim_new(uint64_t seed, const char *at) {
+KOVA_RT void *kova_os_sim_new(uint64_t seed, const char *at) {
     struct kova_world *w = kova_alloc(sizeof *w, at);
     *w = (struct kova_world){0};
     w->id = __atomic_add_fetch(&kova_sim_worlds, 1, __ATOMIC_RELAXED);
@@ -378,7 +378,7 @@ KOVA_RT_INLINE void *kova_os_sim_new(uint64_t seed, const char *at) {
 }
 
 // `os::real(world)`: whether the world is the real OS's, nowhere.
-KOVA_RT_INLINE bool kova_os_real(void *world, const char *at) {
+KOVA_RT bool kova_os_real(void *world, const char *at) {
     (void)at;
     return world == NULL;
 }
@@ -395,7 +395,7 @@ KOVA_FN struct kova_world *kova_sim_mine(void *world, const char *at) {
 }
 
 // A configuration change, not a switch point.
-KOVA_RT_INLINE void kova_os_sim_set_parallelism(void *world, size_t n, const char *at) {
+KOVA_RT void kova_os_sim_set_parallelism(void *world, size_t n, const char *at) {
     if (n == 0) kova_panic("sim.set_parallelism requires a positive CPU count", at);
     kova_sim_mine(world, at)->cpu_parallelism = n;
 }
@@ -420,7 +420,7 @@ KOVA_FN struct kova_world *kova_sim_here(void *world, const char *at) {
 // `os::sim_start(world, job)`: starts the task, a record the compiler writes for a `spawn`
 // line, in the world's turns, on a thread of its own that runs only in its turn. A spawn is
 // no switch point.
-KOVA_RT_INLINE void kova_os_sim_start(void *world, void *job, const char *at) {
+KOVA_RT void kova_os_sim_start(void *world, void *job, const char *at) {
     struct kova_task *t = job;
     t->world = kova_sim_mine(world, at);
     t->proc = kova_sim_proc_now(t->world);
@@ -429,12 +429,12 @@ KOVA_RT_INLINE void kova_os_sim_start(void *world, void *job, const char *at) {
 
 // `os::sim_turn(world)`: a switch point that does nothing else, for a call through the
 // world that changes nothing in memory, as a file's `sync`.
-KOVA_RT_INLINE void kova_os_sim_turn(void *world, const char *at) {
+KOVA_RT void kova_os_sim_turn(void *world, const char *at) {
     kova_sim_here(world, at);
 }
 
 // One switch point per nonempty simulated fill; no fallback for live OS failure.
-KOVA_RT_INLINE void kova_native_os_fill_entropy(void *world, const struct kova_native_mut_bytes *bytes, const char *at) {
+KOVA_RT void kova_native_os_fill_entropy(void *world, const struct kova_native_mut_bytes *bytes, const char *at) {
     uint8_t *items = bytes->items;
     size_t count = bytes->count;
     if (count == 0) return;
@@ -457,7 +457,7 @@ KOVA_RT_INLINE void kova_native_os_fill_entropy(void *world, const struct kova_n
 
 // `os::sim_drop(world)`: frees the world, which panics while a file opened on it is still
 // open: the file would outlive the world it means something in.
-KOVA_RT_INLINE void kova_os_sim_drop(void *world, const char *at) {
+KOVA_RT void kova_os_sim_drop(void *world, const char *at) {
     struct kova_world *w = kova_sim_mine(world, at);
     kova_sim_children_end(w, at);
     if (kova_sim_held == w) kova_sim_held = NULL;
@@ -498,7 +498,7 @@ KOVA_RT_INLINE void kova_os_sim_drop(void *world, const char *at) {
 
 // `os::sim_printed(world, stream)`: a copy of all that was written to standard output
 // (`stream` 1) or standard error (2), into `*out`, the result's home, which holds nothing yet.
-KOVA_RT_INLINE void kova_core_sim_printed(kova_string *out, void *world, int32_t stream, const char *at) {
+KOVA_RT void kova_core_sim_printed(kova_string *out, void *world, int32_t stream, const char *at) {
     const struct kova_world *w = kova_sim_here(world, at);
     const struct kova_bytes *b = stream == 1 ? &w->out : &w->err;
     *out = kova_clone_string((kova_string){b->f_items, b->f_count, 0}, at);
@@ -542,13 +542,13 @@ KOVA_FN void kova_sim_set_var(struct kova_sim_proc *p, kova_string name, kova_st
 
 // `os::sim_set_env(world, name, value)`: sets the variable of the process whose task runs,
 // or replaces its value.
-KOVA_RT_INLINE void kova_native_os_sim_set_env(void *world, const kova_string *name, const kova_string *value, const char *at) {
+KOVA_RT void kova_native_os_sim_set_env(void *world, const kova_string *name, const kova_string *value, const char *at) {
     struct kova_world *w = kova_sim_here(world, at);
     kova_sim_set_var(kova_sim_proc_now(w), *name, *value, at);
 }
 
 // `os::sim_has_env(world, name)`.
-KOVA_RT_INLINE bool kova_native_os_sim_has_env(void *world, const kova_string *name, const char *at) {
+KOVA_RT bool kova_native_os_sim_has_env(void *world, const kova_string *name, const char *at) {
     struct kova_world *w = kova_sim_here(world, at);
     return kova_sim_find_var(kova_sim_proc_now(w), *name) != NULL;
 }
@@ -556,7 +556,7 @@ KOVA_RT_INLINE bool kova_native_os_sim_has_env(void *world, const kova_string *n
 // `os::sim_env(world, name)`: a copy of the variable's value, empty when it isn't set, into
 // `*out`, the result's home, which holds nothing yet, as `os::env`'s. No switch point:
 // `env::get` reaches it after `os::sim_has_env`, its one.
-KOVA_RT_INLINE void kova_native_os_sim_env_into(kova_string *out, void *world, const kova_string *name, const char *at) {
+KOVA_RT void kova_native_os_sim_env_into(kova_string *out, void *world, const kova_string *name, const char *at) {
     struct kova_world *w = kova_sim_mine(world, at);
     const struct kova_sim_var *v = kova_sim_find_var(kova_sim_proc_now(w), *name);
     *out = kova_clone_string(v == NULL ? KOVA_STRING("", 0) : v->value, at);
@@ -567,7 +567,7 @@ KOVA_RT_INLINE void kova_native_os_sim_env_into(kova_string *out, void *world, c
 // first set, copied into `*name` and `*value`, and 0; 1 for an entry of `environ` without
 // `=` or with an empty name, which no name reads; 2 past the last. A switch point at the
 // first entry only, so `env::all` lists one state of the world.
-KOVA_RT_INLINE uint8_t kova_os_env_at(void *world, size_t i, kova_string *name, kova_string *value, const char *at) {
+KOVA_RT uint8_t kova_os_env_at(void *world, size_t i, kova_string *name, kova_string *value, const char *at) {
     kova_string n, v;
     if (world == NULL) {
         size_t k = 0;
@@ -830,14 +830,14 @@ KOVA_FN int32_t kova_sim_open(struct kova_world *w, kova_string path, uint8_t ho
 // umask, in a directory that is there, where a link to nothing leads too, but to be new
 // (`how` 3), where nothing may be at the path, a link neither; a file followed by `/` is no
 // directory, and a missing one, to be made, is one (8), as on Linux.
-KOVA_RT_INLINE int32_t kova_native_os_sim_open(void *world, const kova_string *path, uint8_t how, uint32_t bits, const char *at) {
+KOVA_RT int32_t kova_native_os_sim_open(void *world, const kova_string *path, uint8_t how, uint32_t bits, const char *at) {
     bool made;
     return kova_sim_open(kova_sim_here(world, at), *path, how, bits, &made, at);
 }
 
 // `os::sim_cwd(world)`: the working directory of the process whose task runs, the world's
 // own `KOVA_SIM_CWD`, into `*out`, the result's home, which holds nothing yet.
-KOVA_RT_INLINE void kova_core_sim_cwd(kova_string *out, void *world, const char *at) {
+KOVA_RT void kova_core_sim_cwd(kova_string *out, void *world, const char *at) {
     struct kova_world *w = kova_sim_here(world, at);
     *out = kova_clone_string(kova_sim_proc_now(w)->cwd_path, at);
 }
@@ -845,7 +845,7 @@ KOVA_RT_INLINE void kova_core_sim_cwd(kova_string *out, void *world, const char 
 // `os::sim_realpath(world, path, mut text)`: as `os::realpath`, on the world's disk: the path
 // walked, every link followed, absolute and clean, into `*out`, and 0, or the failure: 5
 // where nothing is there.
-KOVA_RT_INLINE uint8_t kova_native_os_sim_realpath(void *world, const kova_string *path, kova_string *out, const char *at) {
+KOVA_RT uint8_t kova_native_os_sim_realpath(void *world, const kova_string *path, kova_string *out, const char *at) {
     struct kova_world *w = kova_sim_here(world, at);
     struct kova_sim_path p;
     size_t node, k;
@@ -870,7 +870,7 @@ KOVA_FN void kova_sim_stat_fields(const struct kova_sim_node *n, uint8_t *kind, 
 // `os::sim_stat(world, path, follow, mut kind, mut size, mut mode, mut seconds, mut nanos)`: as
 // `os::stat`, on the world's disk: through a link at the last name with `follow` or a slash
 // after it. A directory's size is 0, a link's its target's length.
-KOVA_RT_INLINE uint8_t kova_native_os_sim_stat(void *world, const kova_string *path, bool follow, uint8_t *kind, uint64_t *size, uint32_t *mode, int64_t *seconds, uint32_t *nanos, const char *at) {
+KOVA_RT uint8_t kova_native_os_sim_stat(void *world, const kova_string *path, bool follow, uint8_t *kind, uint64_t *size, uint32_t *mode, int64_t *seconds, uint32_t *nanos, const char *at) {
     struct kova_world *w = kova_sim_here(world, at);
     struct kova_sim_path p;
     size_t node, k;
@@ -884,7 +884,7 @@ KOVA_RT_INLINE uint8_t kova_native_os_sim_stat(void *world, const kova_string *p
 
 // `os::sim_readdir(world, path, mut text)`: as `os::readdir`, on the world's disk, whose
 // directories keep their entries in order.
-KOVA_RT_INLINE uint8_t kova_native_os_sim_readdir(void *world, const kova_string *path, kova_string *out, const char *at) {
+KOVA_RT uint8_t kova_native_os_sim_readdir(void *world, const kova_string *path, kova_string *out, const char *at) {
     struct kova_world *w = kova_sim_here(world, at);
     struct kova_sim_path p;
     size_t node, k;
@@ -907,7 +907,7 @@ KOVA_RT_INLINE uint8_t kova_native_os_sim_readdir(void *world, const kova_string
 
 // `os::sim_mkdir(world, path, mode)`: as `os::mkdir`, on the world's disk: each missing
 // directory made, `mode` less the world's umask.
-KOVA_RT_INLINE uint8_t kova_native_os_sim_mkdir(void *world, const kova_string *path, uint32_t mode, const char *at) {
+KOVA_RT uint8_t kova_native_os_sim_mkdir(void *world, const kova_string *path, uint32_t mode, const char *at) {
     struct kova_world *w = kova_sim_here(world, at);
     struct kova_sim_path p;
     const uint8_t failure = kova_sim_walk(w, *path, KOVA_SIM_MAKE | (mode & 0777), &p, at);
@@ -925,7 +925,7 @@ KOVA_FN uint8_t kova_sim_unnamed(const struct kova_world *w, const struct kova_s
 }
 
 // `os::sim_remove(world, path)`: as `os::remove`, on the world's disk.
-KOVA_RT_INLINE uint8_t kova_native_os_sim_remove(void *world, const kova_string *path, const char *at) {
+KOVA_RT uint8_t kova_native_os_sim_remove(void *world, const kova_string *path, const char *at) {
     struct kova_world *w = kova_sim_here(world, at);
     struct kova_sim_path p;
     size_t node, k;
@@ -972,7 +972,7 @@ KOVA_FN uint8_t kova_sim_remove_at(struct kova_world *w, size_t dir, size_t k) {
 // `os::sim_remove_tree(world, path)`: as `os::remove_tree`, on the world's disk, never through
 // a link at its last name or under it. Its last name is read without the `/`s after it, as
 // the real disk's, so a file or a link followed by `/` is the file or the link.
-KOVA_RT_INLINE uint8_t kova_native_os_sim_remove_tree(void *world, const kova_string *named, const char *at) {
+KOVA_RT uint8_t kova_native_os_sim_remove_tree(void *world, const kova_string *named, const char *at) {
     struct kova_world *w = kova_sim_here(world, at);
     struct kova_sim_path p;
     size_t node, k;
@@ -989,7 +989,7 @@ KOVA_RT_INLINE uint8_t kova_native_os_sim_remove_tree(void *world, const kova_st
 // `os::sim_rename(world, from, to)`: as `os::rename`, on the world's disk, as Linux's
 // `rename`: a file replaces a file at `to`, a directory an empty directory; a directory
 // can't go under itself (4); a name onto itself does nothing.
-KOVA_RT_INLINE uint8_t kova_native_os_sim_rename(void *world, const kova_string *from, const kova_string *to, const char *at) {
+KOVA_RT uint8_t kova_native_os_sim_rename(void *world, const kova_string *from, const kova_string *to, const char *at) {
     struct kova_world *w = kova_sim_here(world, at);
     struct kova_sim_path a, b;
     size_t node, k, there, place;
@@ -1034,7 +1034,7 @@ KOVA_RT_INLINE uint8_t kova_native_os_sim_rename(void *world, const kova_string 
 // `0o777` as on Linux, holding a copy of `target`. A link already at `path` to `target` is
 // success; anything else there is 7, followed by `/` too; as Linux gives them, an empty
 // target is 5, and so is a new name followed by `/`.
-KOVA_RT_INLINE uint8_t kova_native_os_sim_symlink(void *world, const kova_string *target, const kova_string *path, const char *at) {
+KOVA_RT uint8_t kova_native_os_sim_symlink(void *world, const kova_string *target, const kova_string *path, const char *at) {
     struct kova_world *w = kova_sim_here(world, at);
     if (target->len > 0 && memchr(target->ptr, 0, target->len) != NULL) return 4;
     struct kova_sim_path p;
@@ -1061,7 +1061,7 @@ KOVA_RT_INLINE uint8_t kova_native_os_sim_symlink(void *world, const kova_string
 
 // `os::sim_readlink(world, path, mut text)`: as `os::readlink`, on the world's disk: the
 // link's target into `*out`, and 0, or the failure: 5 where no link is there.
-KOVA_RT_INLINE uint8_t kova_native_os_sim_readlink(void *world, const kova_string *path, kova_string *out, const char *at) {
+KOVA_RT uint8_t kova_native_os_sim_readlink(void *world, const kova_string *path, kova_string *out, const char *at) {
     struct kova_world *w = kova_sim_here(world, at);
     struct kova_sim_path p;
     size_t node, k;
@@ -1077,7 +1077,7 @@ KOVA_RT_INLINE uint8_t kova_native_os_sim_readlink(void *world, const kova_strin
 
 // `os::sim_same_file(world, a, b, mut same)`: as `os::same_file`, on the world's disk:
 // whether `a` and `b` lead to one node.
-KOVA_RT_INLINE uint8_t kova_native_os_sim_same_file(void *world, const kova_string *a, const kova_string *b, bool *same, const char *at) {
+KOVA_RT uint8_t kova_native_os_sim_same_file(void *world, const kova_string *a, const kova_string *b, bool *same, const char *at) {
     struct kova_world *w = kova_sim_here(world, at);
     const kova_string paths[2] = {*a, *b};
     size_t nodes[2];
@@ -1095,7 +1095,7 @@ KOVA_RT_INLINE uint8_t kova_native_os_sim_same_file(void *world, const kova_stri
 
 // `os::sim_chmod(world, path, mode)`: as `os::chmod`, on the world's disk, through links:
 // the world's one user owns every node, so only the walk is checked.
-KOVA_RT_INLINE uint8_t kova_native_os_sim_chmod(void *world, const kova_string *path, uint32_t mode, const char *at) {
+KOVA_RT uint8_t kova_native_os_sim_chmod(void *world, const kova_string *path, uint32_t mode, const char *at) {
     struct kova_world *w = kova_sim_here(world, at);
     struct kova_sim_path p;
     size_t node, k;
@@ -1111,7 +1111,7 @@ KOVA_RT_INLINE uint8_t kova_native_os_sim_chmod(void *world, const kova_string *
 // through links, to the nanosecond: the time stays until the next change sets the calendar
 // clock's (`kova_sim_touch`). The world's one user owns every node, so only the walk is
 // checked.
-KOVA_RT_INLINE uint8_t kova_native_os_sim_set_mtime(void *world, const kova_string *path, int64_t seconds, uint32_t nanos, const char *at) {
+KOVA_RT uint8_t kova_native_os_sim_set_mtime(void *world, const kova_string *path, int64_t seconds, uint32_t nanos, const char *at) {
     struct kova_world *w = kova_sim_here(world, at);
     struct kova_sim_path p;
     size_t node, k;
@@ -1128,7 +1128,7 @@ KOVA_RT_INLINE uint8_t kova_native_os_sim_set_mtime(void *world, const kova_stri
 // `0o700`, `/tmp/tmp.` and six letters and digits from the world's seeded generator, a name
 // not taken, that path into `*out`, through a link at `/tmp` too, as the real disk's, and 0,
 // or the failure, as where `/tmp` was removed.
-KOVA_RT_INLINE uint8_t kova_os_sim_mkdtemp(void *world, kova_string *out, const char *at) {
+KOVA_RT uint8_t kova_os_sim_mkdtemp(void *world, kova_string *out, const char *at) {
     static const char letters[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
     struct kova_world *w = kova_sim_here(world, at);
     char name[] = "/tmp/tmp.XXXXXX";
@@ -1235,7 +1235,7 @@ KOVA_FN void kova_sim_file_stat(struct kova_world *w, int32_t d, uint8_t *kind, 
 // string, from where the file's position is, which moves to its end; a pipe's until its
 // write end is closed everywhere, waited for through `stop`. Gives 0, or the reason the stop
 // stopped with, what was read dropped.
-KOVA_RT_INLINE uint8_t kova_os_sim_read_all(void *world, void *stop, int32_t fd, size_t limit, kova_string *out, const char *at) {
+KOVA_RT uint8_t kova_os_sim_read_all(void *world, void *stop, int32_t fd, size_t limit, kova_string *out, const char *at) {
     struct kova_world *w = kova_sim_here(world, at);
     const int32_t d = kova_sim_desc(kova_sim_proc_now(w), fd);
     struct kova_bytes got = {0};
@@ -1275,7 +1275,7 @@ KOVA_FN void kova_sim_file_write(struct kova_world *w, struct kova_sim_open *o, 
 // on `EINTR`: on Linux the descriptor is closed already. A standard stream stays open, as
 // `fs::FileWriter.stdout(io)` dropped leaves it to `stdout::print`. A simulated file's node
 // whose names were all removed is freed with its last open.
-KOVA_RT_INLINE void kova_os_close(void *world, int32_t fd, const char *at) {
+KOVA_RT void kova_os_close(void *world, int32_t fd, const char *at) {
     if (world == NULL) {
         if (fd >= 3) kova_disk_close(fd);
         return;
@@ -1298,7 +1298,7 @@ KOVA_FN void kova_same_world(const void *file, const void *io, const char *what,
 }
 
 // `os::same_world(file, io)`, for a file.
-KOVA_RT_INLINE void kova_os_same_world(void *file, void *io, const char *at) {
+KOVA_RT void kova_os_same_world(void *file, void *io, const char *at) {
     kova_same_world(file, io, "file", at);
 }
 
@@ -1311,7 +1311,7 @@ KOVA_RT_INLINE void kova_os_same_world(void *file, void *io, const char *at) {
 // `0o600` if private (with no follow of the last link), `mode` less the world's umask
 // otherwise. Gives its number
 // or a negative failure, the directory's number in `*dir`, and its name there in `*name`.
-KOVA_RT_INLINE int32_t kova_native_os_sim_draft_open(void *world, const kova_string *path, bool private_file, uint32_t mode, int32_t *dir, kova_string *name, const char *at) {
+KOVA_RT int32_t kova_native_os_sim_draft_open(void *world, const kova_string *path, bool private_file, uint32_t mode, int32_t *dir, kova_string *name, const char *at) {
     struct kova_world *w = kova_sim_here(world, at);
     struct kova_sim_path p;
     size_t node, k;
@@ -1344,7 +1344,7 @@ KOVA_RT_INLINE int32_t kova_native_os_sim_draft_open(void *world, const kova_str
 // `os::sim_draft_finish`: as `os::draft_finish`, in one step. The node takes `name` in
 // `dir`, keeping its modification time and (if private) mode. Gives 0 or the failure:
 // 5 where the directory was removed, 6 where it can't be written, 8 where a directory took the name.
-KOVA_RT_INLINE uint8_t kova_native_os_sim_draft_finish(void *world, int32_t fd, int32_t dir, const kova_string *name, bool private_file, const char *at) {
+KOVA_RT uint8_t kova_native_os_sim_draft_finish(void *world, int32_t fd, int32_t dir, const kova_string *name, bool private_file, const char *at) {
     struct kova_world *w = kova_sim_here(world, at);
     const size_t draft = w->opens[fd - 3].node;
     const size_t d = w->opens[dir - 3].node;
@@ -1364,7 +1364,7 @@ KOVA_RT_INLINE uint8_t kova_native_os_sim_draft_finish(void *world, int32_t fd, 
 // `os::draft_drop(world, fd, dir, temp)`: the draft closed, on the real OS when `world` is
 // NULL, else on the simulated world, as `os::close` closes a file: a hidden file, `temp`,
 // not yet renamed, is removed first, and the directory closed after. A failure is ignored.
-KOVA_RT_INLINE void kova_native_os_draft_drop(void *world, int32_t fd, int32_t dir, const kova_string *temp, const char *at) {
+KOVA_RT void kova_native_os_draft_drop(void *world, int32_t fd, int32_t dir, const kova_string *temp, const char *at) {
     kova_os_close(world, fd, at);
     if (world == NULL && temp->len > 0) {
         char *hidden = kova_c_path(*temp, at);
@@ -1455,7 +1455,7 @@ KOVA_FN void kova_walk_pop(struct kova_walk *walk) {
     free(level);
 }
 
-KOVA_RT_INLINE void kova_os_walk_drop(void *state, const char *at) {
+KOVA_RT void kova_os_walk_drop(void *state, const char *at) {
     struct kova_walk *walk = state;
     if (walk == NULL) return;
     if (walk->world != NULL) kova_sim_mine(walk->world, at)->walks--;
@@ -1463,7 +1463,7 @@ KOVA_RT_INLINE void kova_os_walk_drop(void *state, const char *at) {
     free(walk);
 }
 
-KOVA_RT_INLINE uint8_t kova_native_os_walk_open(void *world, void *stop, const kova_string *root, void **out, const char *at) {
+KOVA_RT uint8_t kova_native_os_walk_open(void *world, void *stop, const kova_string *root, void **out, const char *at) {
     uint8_t failure = (uint8_t)kova_stop_reason(stop);
     if (failure != 0) return failure;
     struct kova_walk walk = {.world = world == NULL ? NULL : kova_sim_here(world, at)};
@@ -1478,7 +1478,7 @@ KOVA_RT_INLINE uint8_t kova_native_os_walk_open(void *world, void *stop, const k
     return 0;
 }
 
-KOVA_RT_INLINE void kova_os_walk_skip(void **state, const char *at) {
+KOVA_RT void kova_os_walk_skip(void **state, const char *at) {
     (void)at;
     struct kova_walk *walk = *state;
     if (walk != NULL) walk->descend = false;
@@ -1486,7 +1486,7 @@ KOVA_RT_INLINE void kova_os_walk_skip(void **state, const char *at) {
 
 // A failed descent leaves the parent positioned at the next sibling.
 // Exhaustion or a stop releases all directories and leaves a null state.
-KOVA_RT_INLINE uint8_t kova_os_walk_next(void **state, void *world, void *stop, kova_string *path, uint8_t *kind, size_t *depth, const char *at) {
+KOVA_RT uint8_t kova_os_walk_next(void **state, void *world, void *stop, kova_string *path, uint8_t *kind, size_t *depth, const char *at) {
     struct kova_walk *walk = *state;
     if (walk == NULL) return 0;
     kova_same_world(walk->world, world, "directory walk", at);

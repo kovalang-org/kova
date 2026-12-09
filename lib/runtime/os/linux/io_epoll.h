@@ -141,7 +141,7 @@ static const size_t kova_io_stack_size = 8 * 1024 * 1024;
 static const size_t kova_io_remote_staging = 16;
 static void kova_io_boot(struct kova_group *g, const char *at);
 
-KOVA_RT_INLINE void kova_io_open(struct kova_group *g, bool real_io, const char *at) {
+KOVA_FN void kova_io_open(struct kova_group *g, bool real_io, const char *at) {
     if (!real_io) {
         // Simulated turns still use native waits and keep a reference to
         // their native root's shared-hold list. CPU groups don't need either.

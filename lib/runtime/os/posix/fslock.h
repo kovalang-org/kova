@@ -275,7 +275,7 @@ static uint8_t kova_fslock_sim(void *world, const struct kova_stop *stop, kova_s
 }
 
 // `os::file_lock(world, stop, path, mode, mut fd)`.
-KOVA_RT_INLINE uint8_t kova_native_os_file_lock(void *world, void *stop, const kova_string *path, uint32_t mode, int32_t *out, const char *at) {
+KOVA_RT uint8_t kova_native_os_file_lock(void *world, void *stop, const kova_string *path, uint32_t mode, int32_t *out, const char *at) {
     if (kova_stop_reason(stop) == 10) return 10;
     if (world == NULL) return kova_fslock_real(stop, *path, mode, out, at);
     return kova_fslock_sim(world, stop, *path, mode, out, at);
@@ -285,7 +285,7 @@ KOVA_RT_INLINE uint8_t kova_native_os_file_lock(void *world, void *stop, const k
 // tries again, then the file closed. On the real OS `flock`'s unlock lets go, not the close,
 // which leaves the lock held while a child process holds a copy of the descriptor. An unlock
 // that fails otherwise than by a signal leaves it to the close, as a drop can't report one.
-KOVA_RT_INLINE void kova_os_file_unlock(void *world, int32_t fd, const char *at) {
+KOVA_RT void kova_os_file_unlock(void *world, int32_t fd, const char *at) {
     if (world != NULL) kova_sim_mine(world, at);
     pthread_mutex_lock(&kova_fslocks.lock);
     for (size_t i = 0; i < kova_fslocks.held_count; i++) {

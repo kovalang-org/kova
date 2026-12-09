@@ -83,7 +83,7 @@ KOVA_STATE struct kova_cpu_slots kova_program_cpu = {
 KOVA_STATE _Thread_local struct kova_cpu_slots *kova_cpu_slot;
 
 // The group on a capability: its `self`, its table's `start`, and its `world()`.
-__attribute__((unused)) KOVA_RT void kova_group_open(struct kova_group *g, void *self, void (*start)(void *, void *), void *world, bool io_capable) {
+KOVA_FN void kova_group_open(struct kova_group *g, void *self, void (*start)(void *, void *), void *world, bool io_capable) {
 #ifdef KOVA_INTERNAL_IO_EPOLL
     g->io_worker = NULL;
 #endif
@@ -107,14 +107,14 @@ __attribute__((unused)) KOVA_RT void kova_group_open(struct kova_group *g, void 
 }
 
 // Applied at open, before the group is visible to any task.
-__attribute__((unused)) KOVA_RT void kova_group_limit(struct kova_group *g, size_t n, const char *at) {
+KOVA_FN void kova_group_limit(struct kova_group *g, size_t n, const char *at) {
     if (n == 0) kova_panic("taskgroup limit must be positive", at);
     g->slots = n;
 }
 
 // A capability, at `cap`, given to a task of group `g` on a `spawn` line, narrowed into `n`
 // (see `struct kova_narrowed`): gives the copy, which the task is given.
-__attribute__((unused)) KOVA_RT void *kova_narrow(struct kova_narrowed *n, const void *cap, struct kova_group *g) {
+KOVA_FN void *kova_narrow(struct kova_narrowed *n, const void *cap, struct kova_group *g) {
     memcpy(n->cap, cap, sizeof n->cap);
     n->stop = (struct kova_stop){.until = UINT64_MAX, .world = g->world, .parent = n->cap[1], .group = &g->stop, .due = KOVA_CANCELLED};
     n->cap[1] = &n->stop;
@@ -189,7 +189,7 @@ static void kova_group_done(struct kova_group *g, size_t n, bool admitted) {
     kova_word_lock_drop(&g->lock);
 }
 
-__attribute__((unused)) KOVA_RT void kova_group_cancel(struct kova_group *g) {
+KOVA_RT void kova_group_cancel(struct kova_group *g) {
     kova_word_lock_take(&g->lock);
     struct kova_task *pending = kova_group_cancel_locked(g);
     kova_word_lock_drop(&g->lock);
@@ -220,7 +220,7 @@ static bool kova_task_finish(struct kova_task *t) {
 
 // A record whose result the group needs is listed immediately, in spawn order, regardless
 // of when it starts. If all places are in use, enqueue without waiting for one.
-__attribute__((unused)) KOVA_RT void kova_spawn(struct kova_group *g, struct kova_task *t, void (*run)(struct kova_task *), void (*drop)(struct kova_task *), void (*discard)(struct kova_task *), bool kept, const char *at) {
+KOVA_FN void kova_spawn(struct kova_group *g, struct kova_task *t, void (*run)(struct kova_task *), void (*drop)(struct kova_task *), void (*discard)(struct kova_task *), bool kept, const char *at) {
     *t = (struct kova_task){.run = run, .drop = drop, .discard = discard, .at = at, .group = g, .kept = kept};
     kova_word_lock_take(&g->lock);
     if (kept) {
@@ -314,7 +314,7 @@ KOVA_STATE _Thread_local struct kova_thread_scope *kova_scope;
 KOVA_STATE _Thread_local size_t kova_export_depth;
 KOVA_STATE _Thread_local bool kova_thread_exiting;
 
-__attribute__((unused)) KOVA_RT void kova_library_enter(void) {
+KOVA_FN void kova_library_enter(void) {
     if (kova_export_depth++ != 0) return;
     kova_scope = &kova_export_scope;
     pthread_mutex_init(&kova_scope->lock, NULL);
@@ -338,7 +338,7 @@ static void kova_thread_join(struct kova_thread *t) {
     }
 }
 
-__attribute__((unused)) KOVA_RT void kova_library_leave(void) {
+KOVA_FN void kova_library_leave(void) {
     --kova_export_depth;
     if (kova_export_depth != 0) {
         // A foreign TLS destructor can reenter after the worker closed its waiter.
@@ -535,7 +535,7 @@ static void kova_task_job(void *job) {
 
 // Run a simulated task in its world's turns, an epoll group's task on its worker,
 // or a real task on a dedicated thread otherwise.
-__attribute__((unused)) KOVA_RT void kova_os_task_thread(void *job, const char *at) {
+KOVA_RT void kova_os_task_thread(void *job, const char *at) {
     if (((struct kova_task *)job)->world != NULL) {
         kova_sim_start(job, at);
         return;
@@ -583,7 +583,7 @@ KOVA_FN size_t kova_usable_cpus(void) {
 #endif
 }
 
-__attribute__((unused)) KOVA_RT size_t kova_os_cpu_parallelism(void *world, const char *at) {
+KOVA_RT size_t kova_os_cpu_parallelism(void *world, const char *at) {
     if (world != NULL) return kova_sim_mine(world, at)->cpu_parallelism;
     return kova_usable_cpus();
 }
@@ -668,7 +668,7 @@ static void kova_cpu_worker(void *job) {
 }
 
 // `os::task_pool(job)`: queue a CPU task and borrow a thread only for an available slot.
-__attribute__((unused)) KOVA_RT void kova_os_task_pool(void *job, const char *at) {
+KOVA_RT void kova_os_task_pool(void *job, const char *at) {
     struct kova_cpu_slots *cpu = kova_cpu_current();
     if (cpu == NULL) kova_panic("a library CPU task needs an export call", at);
     struct kova_task *t = job;
@@ -762,7 +762,7 @@ static struct kova_task *kova_cpu_help(struct kova_cpu_slots *cpu, struct kova_g
 
 // At join, help only this group's tasks, not arbitrary work that might depend on
 // the join returning. If there's nothing to help with, the park releases the slot.
-__attribute__((unused)) KOVA_RT void kova_group_wait(struct kova_group *g) {
+KOVA_FN void kova_group_wait(struct kova_group *g) {
     if (g->world != NULL) {
         kova_sim_group_wait(g);
         return;
@@ -793,7 +793,7 @@ __attribute__((unused)) KOVA_RT void kova_group_wait(struct kova_group *g) {
 
 // The group's end: waits for every task, then drops each result its block's `}` didn't
 // write, and frees the records it kept, the first to fail's too.
-__attribute__((unused)) KOVA_RT void kova_group_end(struct kova_group *g) {
+KOVA_FN void kova_group_end(struct kova_group *g) {
     kova_group_wait(g);
     if (g->failed != NULL && !g->failed->kept) kova_task_free(g->failed);
     struct kova_task *t = g->first;

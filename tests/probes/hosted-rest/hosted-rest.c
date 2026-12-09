@@ -9,20 +9,14 @@
 // same runtime, including the thread-local state used by the waiter.
 #define kova_os_sim_new fixture_sim_new
 #define kova_os_sim_drop fixture_sim_drop
-#define kova_os_sim_start fixture_sim_start
 #define kova_os_sim_signal fixture_sim_signal
 #define kova_os_stop_on fixture_stop_on
 #define kova_os_stop_drop fixture_stop_drop
 #define kova_os_sleep fixture_sleep
-#define kova_group_open fixture_group_open
-#define kova_group_wait fixture_group_wait
-#define kova_group_end fixture_group_end
-#define kova_spawn fixture_spawn
 #include "../static-runtime/layout.h"
 #include <assert.h>
 
-#define RUNTIME_ENTRY(fn, prefix) extern __typeof__(fixture_##fn) rt_##fn __asm__(prefix #fn)
-#define HOSTED_ENTRY(fn) RUNTIME_ENTRY(fn, "kova_os_")
+#define HOSTED_ENTRY(fn) extern __typeof__(fixture_##fn) rt_##fn __asm__("kova_os_" #fn)
 HOSTED_ENTRY(sim_process_arg);
 HOSTED_ENTRY(chan_new);
 HOSTED_ENTRY(chan_received);
@@ -31,17 +25,11 @@ HOSTED_ENTRY(until);
 HOSTED_ENTRY(tty_open);
 HOSTED_ENTRY(sim_new);
 HOSTED_ENTRY(sim_drop);
-HOSTED_ENTRY(sim_start);
 HOSTED_ENTRY(sim_signal);
 HOSTED_ENTRY(stop_on);
 HOSTED_ENTRY(stop_drop);
 HOSTED_ENTRY(sleep);
-RUNTIME_ENTRY(group_open, "kova_");
-RUNTIME_ENTRY(group_wait, "kova_");
-RUNTIME_ENTRY(group_end, "kova_");
-RUNTIME_ENTRY(spawn, "kova_");
 #define OS(fn) rt_##fn
-#define RT(fn) rt_##fn
 
 static void sim_arguments(void) {
     kova_string args[] = {TEXT("test-program"), TEXT("one argument")};
@@ -123,19 +111,17 @@ static void stop_limit(uint64_t duration) {
 }
 
 struct signal_waiter {
-    struct kova_task task;
+    void *world;
     void *stop;
-    bool finished;
+    bool *finished;
 };
 
-static void wait_for_signal(struct kova_task *task) {
-    struct signal_waiter *waiter = (struct signal_waiter *)task;
-    assert(OS(sleep)(task->world, waiter->stop, 100, SITE) == KOVA_CANCELLED);
-    waiter->finished = true;
-}
-
-static void start_waiter(void *world, void *task) {
-    OS(sim_start)(world, task, SITE);
+static bool wait_for_signal(void *captures, void *result, const char *at) {
+    (void)result, (void)at;
+    const struct signal_waiter *waiter = captures;
+    assert(OS(sleep)(waiter->world, waiter->stop, 100, SITE) == KOVA_CANCELLED);
+    *waiter->finished = true;
+    return false;
 }
 
 static void simulated_signal(void) {
@@ -143,20 +129,20 @@ static void simulated_signal(void) {
     assert(OS(sim_signal)(world, SIGWINCH, SITE)); // ignored without a holder
     assert(!OS(sim_signal)(world, SIGTERM, SITE));
     void *stop = OS(stop_on)(world, UINT64_C(1) << (SIGTERM - 1), SITE);
-    struct signal_waiter *waiter = calloc(1, sizeof *waiter);
-    assert(waiter != NULL);
-    waiter->stop = OS(until)(world, NULL, stop, SITE);
-    struct kova_group group;
-    RT(group_open)(&group, world, start_waiter, world, true);
-    RT(spawn)(&group, &waiter->task, wait_for_signal, NULL, NULL, true, SITE);
+    bool finished = false;
+    const struct signal_waiter waiter = {.world = world, .stop = OS(until)(world, NULL, stop, SITE), .finished = &finished};
+    // An `Io` capability of the simulated world: its tasks run in the world's turns.
+    void *io[2] = {world, NULL};
+    struct kova_group *group = rt_core_group_open(io, SIZE_MAX, true, SITE);
+    standin_spawn(group, wait_for_signal, &waiter, sizeof waiter);
     // The clock only advances while all runnable turns are parked.
-    assert(OS(sleep)(world, NULL, 1, SITE) == 0 && !waiter->finished);
+    assert(OS(sleep)(world, NULL, 1, SITE) == 0 && !finished);
     assert(OS(sim_signal)(world, SIGTERM, SITE));
-    RT(group_wait)(&group);
-    assert(waiter->finished && world->clock == 1);
+    rt_native_group_wait(group);
+    assert(finished && world->clock == 1);
     assert(!OS(sim_signal)(world, SIGTERM, SITE));
-    OS(stop_drop)(waiter->stop, SITE);
-    RT(group_end)(&group);
+    OS(stop_drop)(waiter.stop, SITE);
+    rt_native_group_close(group);
     OS(stop_drop)(stop, SITE);
     OS(sim_drop)(world, SITE);
 }

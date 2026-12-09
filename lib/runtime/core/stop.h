@@ -220,7 +220,7 @@ static void kova_stop_release(const struct kova_stop *s) {
 // `stop`'s chain. A stop adds no time, requested or not, `stop.after(d)`'s included: so a
 // client wait through an `io` with none panics on every run, and the compiler rejects
 // calls whose missing limit it can prove.
-__attribute__((unused)) KOVA_RT bool kova_os_limited(void *stop, const char *at) {
+KOVA_RT bool kova_os_limited(void *stop, const char *at) {
     (void)at;
     for (const struct kova_stop *s = stop; s != NULL; s = s->parent) {
         if (s->due == KOVA_TIMED_OUT) return true;
@@ -229,7 +229,7 @@ __attribute__((unused)) KOVA_RT bool kova_os_limited(void *stop, const char *at)
 }
 
 // `os::stopped(stop)`.
-__attribute__((unused)) KOVA_RT uint8_t kova_os_stopped(void *stop, const char *at) {
+KOVA_RT uint8_t kova_os_stopped(void *stop, const char *at) {
     (void)at;
     kova_cpu_switch();
     return (uint8_t)kova_stop_reason(stop);
@@ -244,7 +244,7 @@ static void kova_signals_let_go(struct kova_stop *s);
 // now on world `world`'s clock, the real OS's for NULL, and with `stop`, the stop of the
 // capability it is made from. One made from a capability that has stopped keeps that
 // stop's reason, the first, with no time of its own. Let go by `os::stop_drop`.
-__attribute__((unused)) KOVA_RT void *kova_os_deadline(void *world, void *stop, uint64_t ns, const char *at) {
+KOVA_RT void *kova_os_deadline(void *world, void *stop, uint64_t ns, const char *at) {
     struct kova_world *w = world == NULL ? NULL : kova_sim_mine(world, at);
     const uint64_t now = kova_stop_clock(w);
     uint64_t until = ns >= UINT64_MAX - now ? UINT64_MAX - 1 : now + ns;
@@ -259,7 +259,7 @@ __attribute__((unused)) KOVA_RT void *kova_os_deadline(void *world, void *stop, 
 // `std::Stop`'s, happens, at once if it has, and with `stop`, the stop of the capability it
 // is made from, on world `world`. One made from a capability that has stopped keeps that
 // stop's reason, as a deadline does. Let go by `os::stop_drop`.
-__attribute__((unused)) KOVA_RT void *kova_os_until(void *world, void *stop, void *after, const char *at) {
+KOVA_RT void *kova_os_until(void *world, void *stop, void *after, const char *at) {
     struct kova_world *w = world == NULL ? NULL : kova_sim_mine(world, at);
     struct kova_stop *s = kova_alloc(sizeof *s, at);
     const struct kova_stop *on = kova_stop_reason(stop) != 0 ? NULL : after;
@@ -270,7 +270,7 @@ __attribute__((unused)) KOVA_RT void *kova_os_until(void *world, void *stop, voi
 }
 
 // `os::stop_new()`: a `std::Stop`, not happened.
-__attribute__((unused)) KOVA_RT void *kova_os_stop_new(const char *at) {
+KOVA_RT void *kova_os_stop_new(const char *at) {
     const struct kova_world *w = kova_stop_requester();
     struct kova_stop *s = kova_alloc(sizeof *s, at);
     *s = (struct kova_stop){.until = UINT64_MAX, .due = KOVA_CANCELLED, .refs = 1, .made = w == NULL ? 0 : w->id};
@@ -279,21 +279,21 @@ __attribute__((unused)) KOVA_RT void *kova_os_stop_new(const char *at) {
 
 // `os::stop_after(stop, ns)`: `stop.after(d)`'s, which happens `ns` nanoseconds after `stop`
 // does, on the clock of the world that reads it.
-__attribute__((unused)) KOVA_RT void *kova_os_stop_after(void *stop, uint64_t ns, const char *at) {
+KOVA_RT void *kova_os_stop_after(void *stop, uint64_t ns, const char *at) {
     struct kova_stop *s = kova_alloc(sizeof *s, at);
     *s = (struct kova_stop){.until = UINT64_MAX, .after = stop, .grace = ns, .due = KOVA_CANCELLED, .refs = 1};
     kova_stop_hold(stop);
     return s;
 }
 
-__attribute__((unused)) KOVA_RT void kova_os_stop_hold(void *stop, const char *at) {
+KOVA_RT void kova_os_stop_hold(void *stop, const char *at) {
     (void)at;
     kova_stop_hold(stop);
 }
 
 // `os::stop_drop(stop)`: a `std::Stop`, or a narrowed `io`, is gone; its stop is freed once
 // nothing made from it holds it.
-__attribute__((unused)) KOVA_RT void kova_os_stop_drop(void *stop, const char *at) {
+KOVA_RT void kova_os_stop_drop(void *stop, const char *at) {
     (void)at;
     kova_signals_let_go(stop);
     kova_stop_release(stop);
@@ -303,7 +303,7 @@ __attribute__((unused)) KOVA_RT void kova_os_stop_drop(void *stop, const char *a
 // requested in, unless it has; every wait through an `io` joined to it ends, as at a cancel.
 // In a simulated world's turns, then a switch point (provisional), as every call through
 // the world is: the tasks it woke may run.
-__attribute__((unused)) KOVA_RT void kova_os_stop_request(void *stop, const char *at) {
+KOVA_RT void kova_os_stop_request(void *stop, const char *at) {
     struct kova_world *w = kova_stop_requester();
     kova_stop_cancel(stop, KOVA_CANCELLED, w);
     kova_signals_let_go(stop);
@@ -313,7 +313,7 @@ __attribute__((unused)) KOVA_RT void kova_os_stop_request(void *stop, const char
 // `os::stop_requested(stop)`: read requests, not deadlines. A zero grace forwards an
 // upstream request without a clock, but cannot expose expiry of a positive grace earlier
 // in the chain. Keep the switch point so other tasks can make requests.
-__attribute__((unused)) KOVA_RT bool kova_os_stop_requested(void *stop, const char *at) {
+KOVA_RT bool kova_os_stop_requested(void *stop, const char *at) {
     struct kova_world *w = kova_stop_requester();
     if (w != NULL && w->turns != NULL) kova_sim_here(w, at);
     else kova_cpu_switch();

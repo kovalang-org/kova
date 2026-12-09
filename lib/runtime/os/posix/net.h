@@ -126,7 +126,7 @@ static bool kova_net_address(kova_string a, char host[256], uint16_t *port) {
 
 // Checks a redirect's socket address without a lookup. A bracketed host must be
 // an IPv6 literal, not a name that the socket parser would strip the brackets from.
-KOVA_RT_INLINE bool kova_native_os_net_redirect_address(const kova_string *a, const char *at) {
+KOVA_RT bool kova_native_os_net_redirect_address(const kova_string *a, const char *at) {
     (void)at;
     char host[256];
     uint16_t port;
@@ -351,7 +351,7 @@ static void kova_sim_sock_drop(struct kova_sock *s, uint8_t part, const char *at
 // host has that a socket binds, its IPv4 ones first, as Go's (so `localhost` is `127.0.0.1`,
 // as on a simulated world, where `::1` comes first), with `SO_REUSEADDR`, as Go's and
 // Rust's listeners.
-__attribute__((unused)) KOVA_RT uint8_t kova_native_os_net_listen(void *world, void *stop, const kova_string *address, void **out, const char *at) {
+KOVA_RT uint8_t kova_native_os_net_listen(void *world, void *stop, const kova_string *address, void **out, const char *at) {
     if (world != NULL) return kova_sim_listen(kova_sim_here(world, at), stop, *address, out, at);
     const int stopped = kova_stop_reason(stop);
     if (stopped != 0) return (uint8_t)stopped;
@@ -409,13 +409,13 @@ static struct kova_sock *kova_net_connection(int fd, const char *at) {
 }
 
 // `os::net_port(socket)`.
-__attribute__((unused)) KOVA_RT uint16_t kova_os_net_port(void *socket, const char *at) {
+KOVA_RT uint16_t kova_os_net_port(void *socket, const char *at) {
     (void)at;
     return ((struct kova_sock *)socket)->port;
 }
 
 // `os::net_accept(world, stop, mut listener, mut socket)`.
-__attribute__((unused)) KOVA_RT uint8_t kova_os_net_accept(void *world, void *stop, void **listener, void **out, const char *at) {
+KOVA_RT uint8_t kova_os_net_accept(void *world, void *stop, void **listener, void **out, const char *at) {
     struct kova_sock *l = *listener;
     kova_sock_same_world(l, world, at);
     if (world != NULL) return kova_sim_accept(l, stop, out, at);
@@ -460,7 +460,7 @@ static bool kova_net_self(int fd) {
 
 // `os::net_connect(world, stop, address, mut socket)`: each address the host has in turn,
 // until one connects; the last one's failure else.
-__attribute__((unused)) KOVA_RT uint8_t kova_native_os_net_connect(void *world, void *stop, const kova_string *address, void **out, const char *at) {
+KOVA_RT uint8_t kova_native_os_net_connect(void *world, void *stop, const kova_string *address, void **out, const char *at) {
     if (world != NULL) return kova_sim_connect(kova_sim_here(world, at), stop, *address, out, at);
     const int stopped = kova_stop_reason(stop);
     if (stopped != 0) return (uint8_t)stopped;
@@ -519,7 +519,7 @@ __attribute__((unused)) KOVA_RT uint8_t kova_native_os_net_connect(void *world, 
 }
 
 // `os::net_read(world, stop, socket, mut buf)`.
-__attribute__((unused)) KOVA_RT int64_t kova_native_os_net_read(void *world, void *stop, void *socket, const struct kova_native_mut_bytes *bytes, const char *at) {
+KOVA_RT int64_t kova_native_os_net_read(void *world, void *stop, void *socket, const struct kova_native_mut_bytes *bytes, const char *at) {
     uint8_t *const items = bytes->items;
     const size_t count = bytes->count;
     struct kova_sock *s = socket;
@@ -541,7 +541,7 @@ __attribute__((unused)) KOVA_RT int64_t kova_native_os_net_read(void *world, voi
 
 // All of the bytes, a short write followed by the rest. A stop that ends a wait for room
 // meanwhile leaves the bytes before it written, whose count `net_write_counted` gives.
-__attribute__((unused)) KOVA_RT uint8_t kova_native_os_net_write_counted_ref(void *world, void *stop, void *socket, const struct kova_native_bytes *bytes, size_t *sent, const char *at) {
+KOVA_RT uint8_t kova_native_os_net_write_counted_ref(void *world, void *stop, void *socket, const struct kova_native_bytes *bytes, size_t *sent, const char *at) {
     const uint8_t *const items = bytes->items;
     const size_t count = bytes->count;
     struct kova_sock *s = socket;
@@ -571,7 +571,7 @@ __attribute__((unused)) KOVA_RT uint8_t kova_native_os_net_write_counted_ref(voi
     }
 }
 
-__attribute__((unused)) KOVA_RT uint8_t kova_native_os_net_write_ref(void *world, void *stop, void *socket, const struct kova_native_bytes *bytes, const char *at) {
+KOVA_RT uint8_t kova_native_os_net_write_ref(void *world, void *stop, void *socket, const struct kova_native_bytes *bytes, const char *at) {
     size_t sent;
     return kova_native_os_net_write_counted_ref(world, stop, socket, bytes, &sent, at);
 }
@@ -592,7 +592,7 @@ static bool kova_net_heard(int fd) {
 // `os::net_write_unanswered(world, stop, socket, bytes, mut sent)`: `net_write`'s loop, which
 // looks for the peer before each `send` and waits for room or for the peer at once, so a peer
 // that answers but neither reads nor closes ends the write.
-__attribute__((unused)) KOVA_RT uint8_t kova_native_os_net_write_unanswered_ref(void *world, void *stop, void *socket, const struct kova_native_bytes *bytes, size_t *sent, const char *at) {
+KOVA_RT uint8_t kova_native_os_net_write_unanswered_ref(void *world, void *stop, void *socket, const struct kova_native_bytes *bytes, size_t *sent, const char *at) {
     const uint8_t *const items = bytes->items;
     const size_t count = bytes->count;
     struct kova_sock *s = socket;
@@ -623,7 +623,7 @@ __attribute__((unused)) KOVA_RT uint8_t kova_native_os_net_write_unanswered_ref(
 
 // Watch only end-of-stream or errors, never readability (`kova_sys_hangup_watch`). The caller
 // keeps the socket and its new, private `gone` stop alive until unwatch.
-__attribute__((unused)) KOVA_RT void kova_os_net_watch(void *world, void *socket, void *gone, const char *at) {
+KOVA_RT void kova_os_net_watch(void *world, void *socket, void *gone, const char *at) {
     struct kova_sock *s = socket;
     kova_sock_same_world(s, world, at);
     if (world != NULL) {
@@ -635,7 +635,7 @@ __attribute__((unused)) KOVA_RT void kova_os_net_watch(void *world, void *socket
     kova_sys_hangup_watch(s->fd, gone, at);
 }
 
-__attribute__((unused)) KOVA_RT void kova_os_net_unwatch(void *socket, const char *at) {
+KOVA_RT void kova_os_net_unwatch(void *socket, const char *at) {
     struct kova_sock *s = socket;
     if (s->world != NULL) {
         kova_sim_mine(s->world, at);
@@ -647,7 +647,7 @@ __attribute__((unused)) KOVA_RT void kova_os_net_unwatch(void *socket, const cha
 
 // `os::net_stale(world, socket)`: whether a connection kept idle can't take the next
 // exchange: its peer has ended its side, gone, or sent bytes unasked. It waits for nothing.
-__attribute__((unused)) KOVA_RT bool kova_os_net_stale(void *world, void *socket, const char *at) {
+KOVA_RT bool kova_os_net_stale(void *world, void *socket, const char *at) {
     struct kova_sock *s = socket;
     kova_sock_same_world(s, world, at);
     if (world != NULL) {
@@ -659,7 +659,7 @@ __attribute__((unused)) KOVA_RT bool kova_os_net_stale(void *world, void *socket
 
 // Records pool ownership for the simulated world's open-socket diagnostic. This is
 // bookkeeping, not a switch point (the client can hold its pool lock here).
-__attribute__((unused)) KOVA_RT void kova_os_net_http_idle(void *socket, bool idle, const char *at) {
+KOVA_RT void kova_os_net_http_idle(void *socket, bool idle, const char *at) {
     struct kova_sock *s = socket;
     if (s->world == NULL) return;
     kova_sim_mine(s->world, at);
@@ -668,7 +668,7 @@ __attribute__((unused)) KOVA_RT void kova_os_net_http_idle(void *socket, bool id
 
 // `os::net_drop(socket, part)`: the half that writes ends the stream for the peer, `shutdown`;
 // the last part closes the socket, on whichever thread lets it go.
-__attribute__((unused)) KOVA_RT void kova_os_net_drop(void *socket, uint8_t part, const char *at) {
+KOVA_RT void kova_os_net_drop(void *socket, uint8_t part, const char *at) {
     struct kova_sock *s = socket;
     if (s->world != NULL) {
         kova_sim_sock_drop(s, part, at);

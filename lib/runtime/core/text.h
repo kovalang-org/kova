@@ -43,7 +43,7 @@ KOVA_FN void kova_string_reserve(kova_string *s, size_t n, const char *at) {
     s->cap = cap;
 }
 
-KOVA_RT_INLINE void kova_os_string_reserve(kova_string *s, size_t n, const char *at) {
+KOVA_RT void kova_os_string_reserve(kova_string *s, size_t n, const char *at) {
     kova_string_reserve(s, n, at);
 }
 
@@ -57,15 +57,15 @@ KOVA_FN void kova_string_append(kova_string *s, const uint8_t *bytes, size_t n, 
     p[s->len] = 0;
 }
 
-KOVA_RT_INLINE void kova_os_string_append(kova_string *s, const kova_string *text, const char *at) {
+KOVA_RT void kova_os_string_append(kova_string *s, const kova_string *text, const char *at) {
     kova_string_append(s, text->ptr, text->len, at);
 }
 
-KOVA_RT_INLINE void kova_os_string_push(kova_string *s, uint8_t b, const char *at) {
+KOVA_RT void kova_os_string_push(kova_string *s, uint8_t b, const char *at) {
     kova_string_append(s, &b, 1, at);
 }
 
-KOVA_RT_INLINE void kova_os_string_keep_first(kova_string *s, size_t n, const char *at) {
+KOVA_RT void kova_os_string_keep_first(kova_string *s, size_t n, const char *at) {
     if (n == s->len) return;
     if (s->cap != 0) {
         ((uint8_t *)s->ptr)[n] = 0;
@@ -174,12 +174,12 @@ KOVA_FN size_t kova_utf8_count(const uint8_t *p, size_t n) {
     return count;
 }
 
-KOVA_RT_INLINE size_t kova_os_utf8_count(const uint8_t *p, size_t n, const char *at) {
+KOVA_RT size_t kova_os_utf8_count(const uint8_t *p, size_t n, const char *at) {
     (void)at;
     return kova_utf8_count(p, n);
 }
 
-KOVA_RT_INLINE size_t kova_os_utf8_first_invalid(const uint8_t *p, size_t n, const char *at) {
+KOVA_RT size_t kova_os_utf8_first_invalid(const uint8_t *p, size_t n, const char *at) {
     (void)at;
     for (size_t i = 0; i < n;) {
         const struct kova_utf8_unit unit = kova_utf8_decode(p + i, n - i);
@@ -189,7 +189,7 @@ KOVA_RT_INLINE size_t kova_os_utf8_first_invalid(const uint8_t *p, size_t n, con
     return n;
 }
 
-KOVA_RT_INLINE uint32_t kova_os_utf8_decode(const uint8_t *p, size_t n, size_t *length, const char *at) {
+KOVA_RT uint32_t kova_os_utf8_decode(const uint8_t *p, size_t n, size_t *length, const char *at) {
     (void)at;
     const struct kova_utf8_unit unit = kova_utf8_decode(p, n);
     *length = unit.length;

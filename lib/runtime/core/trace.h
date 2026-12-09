@@ -344,7 +344,7 @@ static void kova_cursor_skip_uncalled(struct kova_cursor *c) {
 // Prints the trace of this thread's frames, after the panic's line, which names `at`. The
 // frames of `std` the panic is in are left out: its line is that of the call from outside
 // `std`, which the frame below them names. A function's frame names the panic's line.
-KOVA_RT void kova_trace(struct kova_diag *d, const char *at) {
+static void kova_trace(struct kova_diag *d, const char *at) {
     if (d->failed) return;
     struct kova_cursor start = kova_cursor_start();
     start.inlined = kova_trace_inlined;
@@ -440,7 +440,7 @@ static const char *kova_trace_line_now(void) {
 
 // A stack overflow's panic (`kova_on_fault`): at the innermost call, as the frames that have
 // made none yet are left out, so the trace ends at that call.
-__attribute__((noreturn)) KOVA_RT void kova_trace_overflow(void) {
+__attribute__((noreturn)) static void kova_trace_overflow(void) {
     kova_trace_overflowing = true;
     struct kova_cursor c = kova_cursor_start();
     kova_cursor_skip_uncalled(&c);

@@ -10,7 +10,7 @@
 // `IoError.of` reads: 1 no space, 2 not open, 3 the device, 4 another, 5 no
 // such file, 6 permission denied, 7 the file exists, 8 a directory, 9 not a directory, 16
 // a directory not empty.
-KOVA_RT_INLINE uint8_t kova_os_failure(int e) {
+KOVA_FN uint8_t kova_os_failure(int e) {
     switch (e) {
     case ENOTEMPTY:
         return 16;
@@ -60,7 +60,7 @@ KOVA_FN bool kova_env(kova_string name, kova_string *out) {
 }
 
 // `os::has_env(name)`.
-KOVA_RT_INLINE bool kova_native_os_has_env(const kova_string *name, const char *at) {
+KOVA_RT bool kova_native_os_has_env(const kova_string *name, const char *at) {
     (void)at;
     kova_string v;
     return kova_env(*name, &v);
@@ -68,7 +68,7 @@ KOVA_RT_INLINE bool kova_native_os_has_env(const kova_string *name, const char *
 
 // `os::env(name)`: a copy of the variable's value, empty when it isn't set, into `*out`, the
 // result's home, which holds nothing yet: unlike a `mut String`'s, nothing there is dropped.
-KOVA_RT_INLINE void kova_native_os_env_into(kova_string *out, const kova_string *name, const char *at) {
+KOVA_RT void kova_native_os_env_into(kova_string *out, const kova_string *name, const char *at) {
     kova_string v;
     kova_env(*name, &v);
     *out = kova_clone_string(v, at);
@@ -150,7 +150,7 @@ static void kova_open_run(void *data) {
     job->result = fd < 0 ? -(int32_t)kova_os_failure(errno) : fd;
 }
 
-KOVA_RT_INLINE int32_t kova_native_os_open(const kova_string *path, uint8_t how, uint32_t mode, const char *at) {
+KOVA_RT int32_t kova_native_os_open(const kova_string *path, uint8_t how, uint32_t mode, const char *at) {
     char *p = kova_c_path(*path, at);
     if (p == NULL) return -4;
     struct kova_open_job job = {.path = p, .how = how, .mode = (mode_t)mode};
@@ -163,7 +163,7 @@ KOVA_RT_INLINE int32_t kova_native_os_open(const kova_string *path, uint8_t how,
 // failure, with `*out` left as it was. `$PWD` where it is absolute and names the directory
 // `.` names, the same device and inode, as a shell keeps it through a link, else `getcwd`,
 // as Go's `os.Getwd`. A directory removed under the program is `ENOENT`, no such file.
-KOVA_RT_INLINE uint8_t kova_os_cwd(kova_string *out, const char *at) {
+KOVA_RT uint8_t kova_os_cwd(kova_string *out, const char *at) {
     kova_string pwd;
     struct stat named, dot;
     // `pwd` is a view into the environment, so it ends in a NUL.
@@ -189,7 +189,7 @@ KOVA_RT_INLINE uint8_t kova_os_cwd(kova_string *out, const char *at) {
 // `*out`, an owned string, and 0, or the failure, with `*out` left as it was. A part that
 // is missing, `ENOENT`, or a file where a directory should be, `ENOTDIR`, is 5, no such
 // file, which `fs::realpath` gives as null. A path that holds a NUL is another failure.
-KOVA_RT_INLINE uint8_t kova_native_os_realpath(const kova_string *path, kova_string *out, const char *at) {
+KOVA_RT uint8_t kova_native_os_realpath(const kova_string *path, kova_string *out, const char *at) {
     char *p = kova_c_path(*path, at);
     if (p == NULL) return 4;
     char *real = kova_disk_realpath(p, NULL);
@@ -204,7 +204,7 @@ KOVA_RT_INLINE uint8_t kova_native_os_realpath(const kova_string *path, kova_str
 
 // The kind of a file, of mode `m`, as `fs::Kind` numbers it from 1: a file, a directory, a
 // link, another (a device, a pipe, a socket).
-KOVA_RT_INLINE uint8_t kova_os_kind(mode_t m) {
+KOVA_FN uint8_t kova_os_kind(mode_t m) {
     return S_ISREG(m) ? 1 : S_ISDIR(m) ? 2 : S_ISLNK(m) ? 3 : 4;
 }
 
@@ -222,7 +222,7 @@ KOVA_FN void kova_stat_fields(const struct stat *st, uint8_t *kind, uint64_t *si
 // its kind (`kova_os_kind`), size, nine permission bits and modification time, to the
 // nanosecond, into the five, and 0, or the failure: 5 where nothing is there, `ENOENT`, or a
 // part before the last is no directory, `ENOTDIR`.
-KOVA_RT_INLINE uint8_t kova_native_os_stat(const kova_string *path, bool follow, uint8_t *kind, uint64_t *size, uint32_t *mode, int64_t *seconds, uint32_t *nanos, const char *at) {
+KOVA_RT uint8_t kova_native_os_stat(const kova_string *path, bool follow, uint8_t *kind, uint64_t *size, uint32_t *mode, int64_t *seconds, uint32_t *nanos, const char *at) {
     char *p = kova_c_path(*path, at);
     if (p == NULL) return 4;
     struct stat st;
@@ -335,7 +335,7 @@ static void kova_readdir_run(void *data) {
     job->failure = e != 0 ? kova_os_failure(e) : 0;
 }
 
-KOVA_RT_INLINE uint8_t kova_native_os_readdir(const kova_string *path, kova_string *out, const char *at) {
+KOVA_RT uint8_t kova_native_os_readdir(const kova_string *path, kova_string *out, const char *at) {
     char *p = kova_c_path(*path, at);
     if (p == NULL) return 4;
     struct kova_readdir_job job = {.path = p, .at = at};
@@ -450,7 +450,7 @@ static uint8_t kova_mkdir_all(char *p, mode_t mode) {
 
 // `os::mkdir(path, mode)`: `path` a directory, as `kova_mkdir_all` makes it, and 0, or the
 // failure.
-KOVA_RT_INLINE uint8_t kova_native_os_mkdir(const kova_string *path, uint32_t mode, const char *at) {
+KOVA_RT uint8_t kova_native_os_mkdir(const kova_string *path, uint32_t mode, const char *at) {
     char *p = kova_c_path(*path, at);
     if (p == NULL) return 4;
     const uint8_t r = kova_mkdir_all(p, (mode_t)mode);
@@ -463,7 +463,7 @@ KOVA_RT_INLINE uint8_t kova_native_os_mkdir(const kova_string *path, uint32_t mo
 // directory with entries is 16, not empty, `ENOTEMPTY` or `EEXIST` from `rmdir`. A link to
 // a directory followed by `/` is the directory, which neither call removes: 9, not a
 // directory, as `rmdir` gives it.
-KOVA_RT_INLINE uint8_t kova_native_os_remove(const kova_string *path, const char *at) {
+KOVA_RT uint8_t kova_native_os_remove(const kova_string *path, const char *at) {
     char *p = kova_c_path(*path, at);
     if (p == NULL) return 4;
     int e = KOVA_SYS_UNLINK(p) == 0 ? 0 : errno;
@@ -526,7 +526,7 @@ static int kova_remove_at(int dir, const char *name, const char *at) {
 // `os::remove_tree(path)`: what is at `path` removed, and everything under it, never through
 // a link, and 0, or the failure; nothing there is success, as `os::remove`'s. Its last name
 // is read without the `/`s after it, so a link followed by `/` is the link, removed.
-KOVA_RT_INLINE uint8_t kova_native_os_remove_tree(const kova_string *path, const char *at) {
+KOVA_RT uint8_t kova_native_os_remove_tree(const kova_string *path, const char *at) {
     char *p = kova_c_path(*path, at);
     if (p == NULL) return 4;
     size_t end = path->len;
@@ -541,7 +541,7 @@ KOVA_RT_INLINE uint8_t kova_native_os_remove_tree(const kova_string *path, const
 // `os::rename(from, to)`: POSIX's `rename`, which replaces a file or an empty directory at
 // `to` at once, and 0, or the failure: across devices, `EXDEV`, another (4); onto a directory
 // with entries 16, not empty.
-KOVA_RT_INLINE uint8_t kova_native_os_rename(const kova_string *from, const kova_string *to, const char *at) {
+KOVA_RT uint8_t kova_native_os_rename(const kova_string *from, const kova_string *to, const char *at) {
     char *a = kova_c_path(*from, at);
     char *b = kova_c_path(*to, at);
     const int e = a == NULL || b == NULL ? EINVAL : KOVA_SYS_RENAME(a, b) == 0 ? 0 : errno;
@@ -554,7 +554,7 @@ KOVA_RT_INLINE uint8_t kova_native_os_rename(const kova_string *from, const kova
 // `os::symlink(target, path)`: a link at `path` to `target`, stored as given, and 0, or the
 // failure. A link already at `path` to `target` is success; anything else there is 7. An
 // empty target is `ENOENT`, as Linux gives it.
-KOVA_RT_INLINE uint8_t kova_native_os_symlink(const kova_string *target, const kova_string *path, const char *at) {
+KOVA_RT uint8_t kova_native_os_symlink(const kova_string *target, const kova_string *path, const char *at) {
     char *t = kova_c_path(*target, at);
     char *p = kova_c_path(*path, at);
     int e = t == NULL || p == NULL ? EINVAL : KOVA_SYS_SYMLINK(t, p) == 0 ? 0 : errno;
@@ -573,7 +573,7 @@ KOVA_RT_INLINE uint8_t kova_native_os_symlink(const kova_string *target, const k
 // `os::readlink(path, mut text)`: the target of the link at `path`, as it holds it, into
 // `*out`, an owned string, and 0, or the failure, with `*out` left as it was: 5 where no
 // link is there, `EINVAL`, or nothing is, `ENOENT` and `ENOTDIR`.
-KOVA_RT_INLINE uint8_t kova_native_os_readlink(const kova_string *path, kova_string *out, const char *at) {
+KOVA_RT uint8_t kova_native_os_readlink(const kova_string *path, kova_string *out, const char *at) {
     char *p = kova_c_path(*path, at);
     if (p == NULL) return 4;
     for (size_t cap = 256;; cap *= 2) {
@@ -600,7 +600,7 @@ KOVA_RT_INLINE uint8_t kova_native_os_readlink(const kova_string *path, kova_str
 // `os::same_file(a, b, mut same)`: whether `a` and `b` name one file, through links, the
 // same device and inode, into `*same`, and 0, or the failure; nothing at either, as
 // `os::stat` reads it, is false.
-KOVA_RT_INLINE uint8_t kova_native_os_same_file(const kova_string *a, const kova_string *b, bool *same, const char *at) {
+KOVA_RT uint8_t kova_native_os_same_file(const kova_string *a, const kova_string *b, bool *same, const char *at) {
     struct stat st[2];
     const kova_string *paths[2] = {a, b};
     *same = false;
@@ -619,7 +619,7 @@ KOVA_RT_INLINE uint8_t kova_native_os_same_file(const kova_string *a, const kova
 
 // `os::chmod(path, mode)`: the permission bits of what is at `path`, through links, set to
 // `mode`, and 0, or the failure.
-KOVA_RT_INLINE uint8_t kova_native_os_chmod(const kova_string *path, uint32_t mode, const char *at) {
+KOVA_RT uint8_t kova_native_os_chmod(const kova_string *path, uint32_t mode, const char *at) {
     char *p = kova_c_path(*path, at);
     if (p == NULL) return 4;
     const int e = kova_disk_chmod(p, (mode_t)mode) == 0 ? 0 : errno;
@@ -631,7 +631,7 @@ KOVA_RT_INLINE uint8_t kova_native_os_chmod(const kova_string *path, uint32_t mo
 // links, set to `seconds` from 1970 and `nanos` past them, its access time left as it was
 // (`UTIME_OMIT`), and 0, or the failure. The file system keeps it to its own precision and
 // range; only the file's owner may set it, whatever its permission bits.
-KOVA_RT_INLINE uint8_t kova_native_os_set_mtime(const kova_string *path, int64_t seconds, uint32_t nanos, const char *at) {
+KOVA_RT uint8_t kova_native_os_set_mtime(const kova_string *path, int64_t seconds, uint32_t nanos, const char *at) {
     char *p = kova_c_path(*path, at);
     if (p == NULL) return 4;
     const struct timespec times[2] = {{.tv_sec = 0, .tv_nsec = UTIME_OMIT}, {.tv_sec = (time_t)seconds, .tv_nsec = (long)nanos}};
@@ -644,7 +644,7 @@ KOVA_RT_INLINE uint8_t kova_native_os_set_mtime(const kova_string *path, int64_t
 // digits, as `mkdtemp(3)` names it, under `$TMPDIR` where it is set and absolute, else
 // `/tmp`, its path into `*out`, an owned string, and 0, or the failure, with `*out` left as
 // it was.
-KOVA_RT_INLINE uint8_t kova_os_mkdtemp(kova_string *out, const char *at) {
+KOVA_RT uint8_t kova_os_mkdtemp(kova_string *out, const char *at) {
     (void)at;
     kova_string dir;
     if (!kova_env(KOVA_STRING("TMPDIR", 6), &dir) || dir.len == 0 || dir.ptr[0] != '/') dir = KOVA_STRING("/tmp", 4);
@@ -668,7 +668,7 @@ KOVA_RT_INLINE uint8_t kova_os_mkdtemp(kova_string *out, const char *at) {
 // `os::sync(fd)`: returns once what was written to `fd` has reached the disk, and gives 0,
 // or the failure. Where `fsync` leaves it in the drive's cache, as on macOS, the drive is
 // asked first (`kova_sys_drive_flush`), `fsync` the fallback for a file system that refuses.
-KOVA_RT_INLINE uint8_t kova_os_sync(int32_t fd, const char *at) {
+KOVA_RT uint8_t kova_os_sync(int32_t fd, const char *at) {
     (void)at;
     if (kova_sys_drive_flush(fd)) return 0;
     int r;
@@ -683,7 +683,7 @@ KOVA_RT_INLINE uint8_t kova_os_sync(int32_t fd, const char *at) {
 // unnamed file.
 
 // The system's secure generator (`os/sys.h`), defined after.
-KOVA_RT_INLINE int kova_secure_fill(uint8_t *p, size_t n);
+KOVA_FN int kova_secure_fill(uint8_t *p, size_t n);
 
 // The most links a draft's path follows, Linux's, as a walk does.
 #define KOVA_DRAFT_HOPS 40
@@ -757,7 +757,7 @@ KOVA_FN uint8_t kova_draft_named_dir(const char *p) {
 // An ordinary draft follows links and starts at `mode` less the umask if unnamed, or at
 // most `0600` if named, until `finish` sets its mode. A directory at the path is 8; a
 // device, pipe or socket is 4: a rename would put a file in its place, not write to it.
-KOVA_RT_INLINE int32_t kova_native_os_draft_open(const kova_string *path, bool private_file, uint32_t mode, int32_t *dir, kova_string *name, kova_string *temp, const char *at) {
+KOVA_RT int32_t kova_native_os_draft_open(const kova_string *path, bool private_file, uint32_t mode, int32_t *dir, kova_string *name, kova_string *temp, const char *at) {
     // A named draft starts at `0600`; `mode` is for an unnamed one (`O_TMPFILE`) alone.
     (void)mode;
     char *p = kova_c_path(*path, at);
@@ -873,7 +873,7 @@ KOVA_RT_INLINE int32_t kova_native_os_draft_open(const kova_string *path, bool p
 // replaces, or a new file's made with `mode`. Sync the file, give it a hidden name if unnamed,
 // rename it over `name`, then sync the directory. `*temp` is emptied once renamed;
 // a hidden name an unnamed draft got is removed where its rename fails.
-KOVA_RT_INLINE uint8_t kova_native_os_draft_finish(int32_t fd, int32_t dir, const kova_string *name, bool private_file, uint32_t mode, kova_string *temp, const char *at) {
+KOVA_RT uint8_t kova_native_os_draft_finish(int32_t fd, int32_t dir, const kova_string *name, bool private_file, uint32_t mode, kova_string *temp, const char *at) {
     char *target = kova_c_path(*name, at);
     if (target == NULL) return 4;
     uint8_t failure = 0;

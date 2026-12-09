@@ -666,8 +666,11 @@ fn runtimeLibrary(b: *std.Build, target: std.Build.ResolvedTarget, mode: @import
         try addRuntimeC(b, m, mode, mode == .dev, root, backend, true);
     } else {
         try addRuntimeC(b, m, mode, mode == .dev, root, backend, false);
-        m.addCSourceFile(.{ .file = root.root.path(b, "libm_bound.c"), .flags = root.flags });
-        m.linkSystemLibrary("m", .{ .use_pkg_config = .no });
+        // Code loaded beside the shared runtime binds libm's rounding functions and `fma`
+        // through it, as the dynamic linker finds them among its dependencies. Its own C
+        // need not call them (on arm64 the compiler inlines them), so libm is needed even
+        // where nothing references it.
+        m.linkSystemLibrary("m", .{ .use_pkg_config = .no, .needed = true });
     }
     return b.addLibrary(.{ .name = mode.name(backend), .root_module = m, .linkage = linkage });
 }

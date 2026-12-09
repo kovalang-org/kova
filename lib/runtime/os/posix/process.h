@@ -15,13 +15,13 @@ int mkostemp(char *name, int flags);
 #define KOVA_SIM_EXECUTABLE "/work/program"
 
 // `os::process_pid(world)`: a simulated world's, `KOVA_SIM_PID`, or a child's.
-KOVA_RT_INLINE uint32_t kova_os_process_pid(void *world, const char *at) {
+KOVA_RT uint32_t kova_os_process_pid(void *world, const char *at) {
     if (world == NULL) return (uint32_t)getpid();
     return kova_sim_proc_now(kova_sim_here(world, at))->pid;
 }
 
 // `os::process_executable(world, mut out)`: `kova_sys_executable`'s path on the real OS.
-KOVA_RT_INLINE uint8_t kova_os_process_executable(void *world, kova_string *out, const char *at) {
+KOVA_RT uint8_t kova_os_process_executable(void *world, kova_string *out, const char *at) {
     if (world == NULL) {
         char *path = kova_sys_executable();
         if (path == NULL && errno == ENOMEM) kova_panic("out of memory", at);
@@ -539,7 +539,7 @@ static void kova_process_launch(void *data) {
 // `os::process_start`: the child's record, or NULL with `*failure` set.
 // stdout and stderr: a descriptor, -1 for null, -3 for capture, or -2 for
 // stderr to follow stdout. The supplied descriptors stay owned by `std`.
-KOVA_RT_INLINE void *kova_native_os_process_start_ref(void *world, const kova_string *name, const struct kova_native_strings *arg_list, const struct kova_native_strings *step_list, const struct kova_native_strings *value_list, bool has_cwd, const kova_string *dir, bool own_group, uint8_t stdin_kind, int32_t stdin_fd, const struct kova_native_bytes *input, int32_t stdout_fd, int32_t stderr_fd, uint8_t *failure, const char *at) {
+KOVA_RT void *kova_native_os_process_start_ref(void *world, const kova_string *name, const struct kova_native_strings *arg_list, const struct kova_native_strings *step_list, const struct kova_native_strings *value_list, bool has_cwd, const kova_string *dir, bool own_group, uint8_t stdin_kind, int32_t stdin_fd, const struct kova_native_bytes *input, int32_t stdout_fd, int32_t stderr_fd, uint8_t *failure, const char *at) {
     const kova_string program = *name, cwd = has_cwd ? *dir : (kova_string){0};
     const kova_string *args = arg_list->items, *steps = step_list->items, *values = value_list->items;
     const size_t arg_count = arg_list->count, step_count = step_list->count;
@@ -621,7 +621,7 @@ static void kova_child_park(struct kova_waiter *me, const struct kova_stop *stop
 // `os::process_output`: drain both capture pipes while waiting for the
 // child. After exit take what is queued, without waiting for pipe EOF held
 // by a descendant. Stop returns only its error; `run` drops the child.
-KOVA_RT_INLINE uint8_t kova_os_process_output(void *world, void *stop, void *child, uint32_t *code, uint8_t *signal_number, kova_string *out, kova_string *err, const char *at) {
+KOVA_RT uint8_t kova_os_process_output(void *world, void *stop, void *child, uint32_t *code, uint8_t *signal_number, kova_string *out, kova_string *err, const char *at) {
     if (world != NULL) return kova_sim_child_output(child, stop, code, signal_number, out, err, at);
     struct kova_child *c = child;
     struct kova_bytes got[2] = {{0}, {0}};
@@ -660,7 +660,7 @@ KOVA_RT_INLINE uint8_t kova_os_process_output(void *world, void *stop, void *chi
 // after it has, the same. A stop ends the wait with its reason, the child left running; a
 // stop cancelled already does nothing, and a time limit passed already asks once, as
 // `os::file_lock` tries the lock once. 4 where its end was taken elsewhere.
-KOVA_RT_INLINE uint8_t kova_os_child_wait(void *world, void *stop, void **child, uint32_t *code, uint8_t *signal_number, const char *at) {
+KOVA_RT uint8_t kova_os_child_wait(void *world, void *stop, void **child, uint32_t *code, uint8_t *signal_number, const char *at) {
     if (world != NULL) return kova_sim_child_wait(*child, stop, code, signal_number, at);
     struct kova_child *c = *child;
     if (c->state == KOVA_CHILD_GONE) return 4;
@@ -688,7 +688,7 @@ KOVA_RT_INLINE uint8_t kova_os_child_wait(void *world, void *stop, void **child,
 // where it leads one, which its pid names until its end is taken. A child whose end this
 // program has taken, or that has none left to take, takes it as nothing. Gives 0, or the
 // failure.
-KOVA_RT_INLINE uint8_t kova_os_child_signal(void *world, void *child, uint8_t number, const char *at) {
+KOVA_RT uint8_t kova_os_child_signal(void *world, void *child, uint8_t number, const char *at) {
     if (world != NULL) return kova_sim_child_signal(child, number, at);
     const struct kova_child *c = child;
     if (c->state != KOVA_CHILD_RUNNING) return 0;
@@ -701,7 +701,7 @@ KOVA_RT_INLINE uint8_t kova_os_child_signal(void *world, void *child, uint8_t nu
 }
 
 // `os::child_pid(child)`: its process id.
-KOVA_RT_INLINE uint32_t kova_os_child_pid(void *world, void *child, const char *at) {
+KOVA_RT uint32_t kova_os_child_pid(void *world, void *child, const char *at) {
     (void)at;
     if (world != NULL) return ((const struct kova_sim_child *)child)->proc.pid;
     return (uint32_t)((const struct kova_child *)child)->pid;
@@ -709,7 +709,7 @@ KOVA_RT_INLINE uint32_t kova_os_child_pid(void *world, void *child, const char *
 
 // `os::child_detach(child)`: the child lives on, whatever its drop: the reaper takes its end
 // whenever it comes.
-KOVA_RT_INLINE void kova_os_child_detach(void *world, void *child, const char *at) {
+KOVA_RT void kova_os_child_detach(void *world, void *child, const char *at) {
     if (world != NULL) {
         kova_sim_here(world, at);
         ((struct kova_sim_child *)child)->detached = true;
@@ -724,7 +724,7 @@ KOVA_RT_INLINE void kova_os_child_detach(void *world, void *child, const char *a
 
 // `os::child_drop(child)`: a child still running is sent `SIGKILL`, its group where it leads
 // one, and given to the reaper: a drop never waits. Its record freed.
-KOVA_RT_INLINE void kova_os_child_drop(void *world, void *child, const char *at) {
+KOVA_RT void kova_os_child_drop(void *world, void *child, const char *at) {
     if (world != NULL) {
         kova_sim_child_drop(child, at);
         return;
@@ -745,7 +745,7 @@ KOVA_RT_INLINE void kova_os_child_drop(void *world, void *child, const char *at)
 // `os::process_pipe(world, mut reader, mut writer)`: a pipe, its two ends into `*reader` and
 // `*writer`, each closed in a child's `exec` but where it is given as a standard stream, and
 // 0, or the failure; a simulated world's, `kova_sim_pipe_new`'s.
-KOVA_RT_INLINE uint8_t kova_os_process_pipe(void *world, int32_t *reader, int32_t *writer, const char *at) {
+KOVA_RT uint8_t kova_os_process_pipe(void *world, int32_t *reader, int32_t *writer, const char *at) {
     if (world != NULL) {
         kova_sim_pipe_new(kova_sim_here(world, at), reader, writer, at);
         *reader += 3;
@@ -760,7 +760,7 @@ KOVA_RT_INLINE uint8_t kova_os_process_pipe(void *world, int32_t *reader, int32_
 }
 
 // `os::process_find(world, name, steps, values, mut out)`.
-KOVA_RT_INLINE uint8_t kova_native_os_process_find_ref(void *world, const kova_string *named, const struct kova_native_strings *step_list, const struct kova_native_strings *value_list, kova_string *out, const char *at) {
+KOVA_RT uint8_t kova_native_os_process_find_ref(void *world, const kova_string *named, const struct kova_native_strings *step_list, const struct kova_native_strings *value_list, kova_string *out, const char *at) {
     const kova_string name = *named;
     const kova_string *steps = step_list->items, *values = value_list->items;
     const size_t step_count = step_list->count;

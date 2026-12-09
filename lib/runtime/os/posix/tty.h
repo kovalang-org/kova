@@ -88,7 +88,7 @@ static void kova_tty_open_owned(void *data) {
 }
 
 // `os::tty_open(world, mut fd)`.
-KOVA_RT_INLINE uint8_t kova_os_tty_open(void *world, int32_t *out, const char *at) {
+KOVA_RT uint8_t kova_os_tty_open(void *world, int32_t *out, const char *at) {
     if (world != NULL) return kova_sim_tty_open(kova_sim_here(world, at), out, at);
     int fd;
 #ifdef KOVA_INTERNAL_IO_EPOLL
@@ -103,7 +103,7 @@ KOVA_RT_INLINE uint8_t kova_os_tty_open(void *world, int32_t *out, const char *a
 }
 
 // `os::tty_size(world, fd, mut columns, mut rows)`.
-KOVA_RT_INLINE uint8_t kova_os_tty_size(void *world, int32_t fd, uint16_t *columns, uint16_t *rows, const char *at) {
+KOVA_RT uint8_t kova_os_tty_size(void *world, int32_t fd, uint16_t *columns, uint16_t *rows, const char *at) {
     if (world != NULL) {
         struct kova_world *sw = kova_sim_here(world, at);
         if (!kova_sim_is_terminal(sw, kova_sim_desc(kova_sim_proc_now(sw), fd))) return 4;
@@ -206,7 +206,7 @@ static void kova_tty_end(struct kova_tty_change *change) {
 
 // `os::tty_read_line(world, stop, fd, secret, longest, mut line)`: 200 at the end, 201 for a
 // line too long.
-KOVA_RT_INLINE uint8_t kova_os_tty_read_line(void *world, void *stop, int32_t *file, bool secret, size_t longest, kova_string *line, const char *at) {
+KOVA_RT uint8_t kova_os_tty_read_line(void *world, void *stop, int32_t *file, bool secret, size_t longest, kova_string *line, const char *at) {
     if (world != NULL) return kova_sim_tty_line(kova_sim_here(world, at), stop, secret, longest, line, at);
     const int fd = *file;
     enum kova_stream_wait mode;
@@ -280,7 +280,7 @@ KOVA_RT_INLINE uint8_t kova_os_tty_read_line(void *world, void *stop, int32_t *f
 
 // `os::tty_raw(world, fd, mut copy, mut mode)`: raw as `cfmakeraw` makes it, every key read
 // as it is pressed, none echoed or sent as a signal, and the output's `\n` left as it is.
-KOVA_RT_INLINE uint8_t kova_os_tty_raw(void *world, int32_t *file, int32_t *copy, void **mode, const char *at) {
+KOVA_RT uint8_t kova_os_tty_raw(void *world, int32_t *file, int32_t *copy, void **mode, const char *at) {
     if (world != NULL) {
         // Raw until the copy is closed: what is typed is read as it is, not echoed.
         struct kova_world *sw = kova_sim_here(world, at);
@@ -307,7 +307,7 @@ KOVA_RT_INLINE uint8_t kova_os_tty_raw(void *world, int32_t *file, int32_t *copy
 }
 
 // `os::tty_put_back(world, fd, mode)`.
-KOVA_RT_INLINE void kova_os_tty_put_back(void *world, int32_t fd, void *mode, const char *at) {
+KOVA_RT void kova_os_tty_put_back(void *world, int32_t fd, void *mode, const char *at) {
     if (world != NULL) {
         struct kova_world *sw = kova_sim_here(world, at);
         sw->raw--;
@@ -321,7 +321,7 @@ KOVA_RT_INLINE void kova_os_tty_put_back(void *world, int32_t fd, void *mode, co
 }
 
 // Keep terminal descriptors out of filesystem admission, even above fd 2.
-KOVA_RT_INLINE void kova_os_tty_close(void *world, int32_t fd, const char *at) {
+KOVA_RT void kova_os_tty_close(void *world, int32_t fd, const char *at) {
     if (world != NULL) kova_os_close(world, fd, at);
     else if (fd >= 3) kova_control_close(fd);
 }

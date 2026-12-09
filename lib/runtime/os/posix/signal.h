@@ -31,13 +31,13 @@ static const uint8_t kova_signals_ignored[] = {KOVA_SYS_SIGNALS_IGNORED};
 
 // `os::signal_number(variant)`: the OS's number of the variant of `std::Signal` at `variant`
 // in its declaration, `Other` excluded.
-KOVA_RT_INLINE uint8_t kova_os_signal_number(uint8_t variant, const char *at) {
+KOVA_RT uint8_t kova_os_signal_number(uint8_t variant, const char *at) {
     if (variant >= sizeof kova_signal_numbers) kova_panic("no std::Signal variant has that place", at);
     return kova_signal_numbers[variant];
 }
 
 // `os::signal_last()`: the highest number of a signal of the OS that a stop can list.
-KOVA_RT_INLINE uint8_t kova_os_signal_last(const char *at) {
+KOVA_RT uint8_t kova_os_signal_last(const char *at) {
     (void)at;
     return NSIG - 1 < KOVA_SIGNALS ? NSIG - 1 : KOVA_SIGNALS;
 }
@@ -256,7 +256,7 @@ static void *kova_signal_main(void *unused) {
 // else those `testing::signal` sends the simulated world, or, made by a child's task, those
 // `child.signal` sends the child. One the OS won't let a handler catch, as one the C library
 // keeps for itself, panics (`std::Signal`'s `refusal` has refused those no process can hold).
-__attribute__((unused)) KOVA_RT void *kova_os_stop_on(void *world, uint64_t held, const char *at) {
+KOVA_RT void *kova_os_stop_on(void *world, uint64_t held, const char *at) {
     struct kova_world *w = world == NULL ? NULL : kova_sim_mine(world, at);
     const struct kova_sim_proc *p = w == NULL ? NULL : kova_sim_proc_now(w);
     struct kova_stop *s = kova_alloc(sizeof *s, at);
@@ -336,7 +336,7 @@ __attribute__((unused)) static bool kova_signal_ignored_by_default(uint8_t numbe
 // `std::Stop.on` of it that lists the signal is requested, a switch point after, as
 // `request()` is. With none, one the OS ignores by default is nothing; false for any other,
 // and `testing::signal` panics: the process would end.
-__attribute__((unused)) KOVA_RT bool kova_os_sim_signal(void *world, uint8_t number, const char *at) {
+KOVA_RT bool kova_os_sim_signal(void *world, uint8_t number, const char *at) {
     struct kova_world *w = kova_sim_mine(world, at);
     pthread_mutex_lock(&kova_signals.lock);
     const int requested = kova_signals_request(number - 1, w->id, NULL, w);

@@ -26,8 +26,8 @@ def check(exe, extracted):
             if len(fields) >= 8 and fields[6] == "UND" and allowed.get(fields[7]) != tuple(fields[4:6]):
                 raise SystemExit(f"{exe}: unexpected undefined symbol: {line}")
         return
-    required = {"tasks": {"kova_spawn", "kova_os_chan_receive", "kova_alloc"},
-                "child_panic": {"kova_trace", "kova_panic", "kova_spawn"},
+    required = {"tasks": {"kova_native_task_prepare", "kova_native_task_enqueue", "kova_os_chan_receive"},
+                "child_panic": {"kova_panic", "kova_native_task_enqueue"},
                 "floats": {"kova_math_sin"},
                 "numeric_dns": {"kova_native_os_net_listen", "getaddrinfo"},
                 "process": {"kova_native_os_env_into", "kova_native_os_process_start_ref", "posix_spawn"}}

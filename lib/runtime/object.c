@@ -1,8 +1,5 @@
-// Runtime entry points shared by native code.
+// Runtime entry points shared by native code: each `KOVA_RT` name is exported (`core/core.h`).
 #define KOVA_RT __attribute__((visibility("default")))
-#define KOVA_RT_INLINE KOVA_RT
-#define KOVA_RT_STATE KOVA_RT
-#define KOVA_RT_COLD __attribute__((noreturn, cold, noinline, unused)) KOVA_RT void
 #define KOVA_RUNTIME_HEAPS 1
 #include "prelude.h"
 #include "core/aligned_heap.h"
@@ -82,7 +79,7 @@ KOVA_RT void *kova_native_test_world(uint64_t seed, const char *testdata) {
     return NULL;
 }
 
-KOVA_RT bool kova_native_sim_body(void (*entry)(struct kova_native_world), uint64_t seed, const char *testdata) {
+static bool kova_native_sim_body(void (*entry)(struct kova_native_world), uint64_t seed, const char *testdata) {
     void *world = kova_native_test_world(seed, testdata);
     if (world == NULL) return false;
     entry((struct kova_native_world){{world, NULL}});

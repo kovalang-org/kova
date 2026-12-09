@@ -172,17 +172,17 @@ static int64_t kova_stream_read(void *world, void *stop, int32_t fd, uint8_t *it
     return kova_sim_desc_get(w, stop, kova_sim_desc(kova_sim_proc_now(w), fd), items, count, at);
 }
 
-KOVA_RT_INLINE int64_t kova_native_os_read(void *world, void *stop, int32_t *file, const struct kova_native_mut_bytes *bytes, const char *at) {
+KOVA_RT int64_t kova_native_os_read(void *world, void *stop, int32_t *file, const struct kova_native_mut_bytes *bytes, const char *at) {
     return kova_stream_read(world, stop, *file, bytes->items, bytes->count, at);
 }
 
-KOVA_RT_INLINE int64_t kova_native_os_tty_read(void *world, void *stop, int32_t *file, const struct kova_native_mut_bytes *bytes, const char *at) {
+KOVA_RT int64_t kova_native_os_tty_read(void *world, void *stop, int32_t *file, const struct kova_native_mut_bytes *bytes, const char *at) {
     return kova_stream_read(world, stop, *file, bytes->items, bytes->count, at);
 }
 
 // Positional I/O never consumes or sets the descriptor's position. Nonempty reads of
 // pipes and terminals fail at `pread` (`ESPIPE`), without waiting for bytes.
-KOVA_RT_INLINE uint8_t kova_native_os_read_exact_at(void *world, void *stop, int32_t fd, uint64_t offset, const struct kova_native_mut_bytes *bytes, const char *at) {
+KOVA_RT uint8_t kova_native_os_read_exact_at(void *world, void *stop, int32_t fd, uint64_t offset, const struct kova_native_mut_bytes *bytes, const char *at) {
     uint8_t *const items = bytes->items;
     const size_t count = bytes->count;
     if (count == 0) return 0;
@@ -222,7 +222,7 @@ KOVA_RT_INLINE uint8_t kova_native_os_read_exact_at(void *world, void *stop, int
     return 0;
 }
 
-KOVA_RT_INLINE uint8_t kova_native_os_write_at_ref(void *world, void *stop, int32_t *file, uint64_t offset, const struct kova_native_bytes *bytes, const char *at) {
+KOVA_RT uint8_t kova_native_os_write_at_ref(void *world, void *stop, int32_t *file, uint64_t offset, const struct kova_native_bytes *bytes, const char *at) {
     const int32_t fd = *file;
     const uint8_t *const items = bytes->items;
     const size_t count = bytes->count;
@@ -249,7 +249,7 @@ KOVA_RT_INLINE uint8_t kova_native_os_write_at_ref(void *world, void *stop, int3
     return 0;
 }
 
-KOVA_RT_INLINE uint8_t kova_os_set_size(void *world, void *stop, int32_t *file, uint64_t size, const char *at) {
+KOVA_RT uint8_t kova_os_set_size(void *world, void *stop, int32_t *file, uint64_t size, const char *at) {
     const int32_t fd = *file;
     if (size > INT64_MAX) return kova_os_failure(EFBIG);
     if (world != NULL) {
@@ -266,7 +266,7 @@ KOVA_RT_INLINE uint8_t kova_os_set_size(void *world, void *stop, int32_t *file, 
     }
 }
 
-KOVA_RT_INLINE uint8_t kova_os_file_stat(void *world, void *stop, int32_t fd, uint8_t *kind, uint64_t *size, uint32_t *mode, int64_t *seconds, uint32_t *nanos, const char *at) {
+KOVA_RT uint8_t kova_os_file_stat(void *world, void *stop, int32_t fd, uint8_t *kind, uint64_t *size, uint32_t *mode, int64_t *seconds, uint32_t *nanos, const char *at) {
     if (world == NULL) return kova_file_stat(fd, kind, size, mode, seconds, nanos);
     struct kova_world *w = kova_sim_here(world, at);
     const int stopped = kova_stop_reason(stop);
@@ -277,7 +277,7 @@ KOVA_RT_INLINE uint8_t kova_os_file_stat(void *world, void *stop, int32_t fd, ui
 
 // `os::sim_set_stdin(world, bytes)`: the world's standard input holds `bytes`, borrowed, in
 // place of what it held unread.
-KOVA_RT_INLINE void kova_core_sim_set_stdin(void *world, const struct kova_native_bytes *bytes, const char *at) {
+KOVA_RT void kova_core_sim_set_stdin(void *world, const struct kova_native_bytes *bytes, const char *at) {
     struct kova_world *w = kova_sim_here(world, at);
     w->in.f_count = 0;
     w->in_pos = 0;
@@ -288,7 +288,7 @@ KOVA_RT_INLINE void kova_core_sim_set_stdin(void *world, const struct kova_nativ
 // the real OS, for `NULL`, false for one that is closed; in a simulated world, whether the
 // process's file refers to its terminal (`testing::set_terminal`), a switch point as every
 // call through it.
-KOVA_RT_INLINE bool kova_os_is_tty(void *world, int32_t fd, const char *at) {
+KOVA_RT bool kova_os_is_tty(void *world, int32_t fd, const char *at) {
     if (world != NULL) {
         struct kova_world *w = kova_sim_here(world, at);
         return kova_sim_is_terminal(w, kova_sim_desc(kova_sim_proc_now(w), fd));
@@ -391,7 +391,7 @@ static void kova_read_all_job(void *data) {
 // trusts no size the OS reports. A pipe, a socket or a terminal is waited for through
 // `stop` (NULL for none), which ends the read with its reason, what was read dropped.
 // A pipe whose stop `kova_sys_pipe_stoppable` takes is read as `os::read` reads it.
-KOVA_RT_INLINE uint8_t kova_os_read_all(void *stop, int32_t *fd, size_t limit, kova_string *out, const char *at) {
+KOVA_RT uint8_t kova_os_read_all(void *stop, int32_t *fd, size_t limit, kova_string *out, const char *at) {
     struct kova_read_all r = {.stop = stop, .fd = *fd, .limit = limit, .mode = KOVA_STREAM_DIRECT, .at = at};
 #ifdef KOVA_INTERNAL_IO_EPOLL
     if (kova_io_native_active()) {
@@ -462,15 +462,15 @@ static uint8_t kova_stream_write(void *stop, int32_t fd, const uint8_t *items, s
     }
 }
 
-KOVA_RT_INLINE uint8_t kova_native_os_file_write_ref(void *stop, int32_t *fd, const struct kova_native_bytes *bytes, const char *at) {
+KOVA_RT uint8_t kova_native_os_file_write_ref(void *stop, int32_t *fd, const struct kova_native_bytes *bytes, const char *at) {
     return kova_stream_write(stop, *fd, bytes->items, bytes->count, KOVA_WRITE_FILE, at);
 }
 
-KOVA_RT_INLINE uint8_t kova_native_os_tty_write_ref(void *stop, int32_t fd, const struct kova_native_bytes *bytes, const char *at) {
+KOVA_RT uint8_t kova_native_os_tty_write_ref(void *stop, int32_t fd, const struct kova_native_bytes *bytes, const char *at) {
     return kova_stream_write(stop, fd, bytes->items, bytes->count, KOVA_WRITE_FILE, at);
 }
 
-KOVA_RT_INLINE uint8_t kova_os_print_write(void *stop, bool stderr_stream, const uint8_t *items, size_t count, const char *at) {
+KOVA_RT uint8_t kova_os_print_write(void *stop, bool stderr_stream, const uint8_t *items, size_t count, const char *at) {
     return stderr_stream ? kova_stream_write(stop, STDERR_FILENO, items, count, KOVA_WRITE_STDERR, at)
                          : kova_stream_write(stop, STDOUT_FILENO, items, count, KOVA_WRITE_STDOUT, at);
 }

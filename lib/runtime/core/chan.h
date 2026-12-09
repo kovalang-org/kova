@@ -34,7 +34,7 @@ struct kova_chan {
 };
 
 // `os::chan_new(cap)`.
-__attribute__((unused)) KOVA_RT void *kova_os_chan_new(size_t cap, const char *at) {
+KOVA_RT void *kova_os_chan_new(size_t cap, const char *at) {
     struct kova_chan *c = kova_alloc(sizeof *c, at);
     *c = (struct kova_chan){0};
     c->cap = cap;
@@ -139,7 +139,7 @@ static const char kova_chan_receive_fix[] = "close each sender once its values a
 // `os::chan_send(state, world, stop)`: the slot to move the value into, from 1, with the
 // lock held until `chan_sent`; 0 when it can't be sent, every receiver gone or the stop
 // stopped (`std::os`'s `stopped` tells which). A stopped capability sends nothing.
-__attribute__((unused)) KOVA_RT size_t kova_os_chan_send(void *state, void *world, void *stop, const char *at) {
+KOVA_RT size_t kova_os_chan_send(void *state, void *world, void *stop, const char *at) {
     struct kova_chan *c = state;
     struct kova_world *w = kova_chan_world(world, at);
     kova_word_lock_take(&c->lock);
@@ -159,7 +159,7 @@ __attribute__((unused)) KOVA_RT size_t kova_os_chan_send(void *state, void *worl
 // `os::chan_sent(state, world, stop)`: the value is queued; with `cap` 0 the send waits
 // until a receive takes it. False returns still holding the internal lock, so the caller
 // can move the untaken value out before `chan_received` frees the slot to another sender.
-__attribute__((unused)) KOVA_RT bool kova_os_chan_sent(void *state, void *world, void *stop, const char *at) {
+KOVA_RT bool kova_os_chan_sent(void *state, void *world, void *stop, const char *at) {
     struct kova_chan *c = state;
     // chan_send already took the simulated turn, before locking the channel.
     struct kova_world *w = world;
@@ -191,7 +191,7 @@ __attribute__((unused)) KOVA_RT bool kova_os_chan_sent(void *state, void *world,
 // `os::chan_receive(state, world, stop)`: the slot of the next value, from 1, with the lock
 // held until `chan_received`; 0 for none, every sender gone, or the stop stopped, values
 // still queued or not: a stopped capability takes nothing.
-__attribute__((unused)) KOVA_RT size_t kova_os_chan_receive(void *state, void *world, void *stop, const char *at) {
+KOVA_RT size_t kova_os_chan_receive(void *state, void *world, void *stop, const char *at) {
     struct kova_chan *c = state;
     struct kova_world *w = kova_chan_world(world, at);
     kova_word_lock_take(&c->lock);
@@ -210,7 +210,7 @@ __attribute__((unused)) KOVA_RT size_t kova_os_chan_receive(void *state, void *w
 
 // Free the slot after a receive or a retraction. Only a receive completed
 // the transfer, which still wins if the sender's stop is now requested.
-__attribute__((unused)) KOVA_RT void kova_os_chan_received(void *state, bool taken, const char *at) {
+KOVA_RT void kova_os_chan_received(void *state, bool taken, const char *at) {
     (void)at;
     struct kova_chan *c = state;
     if (taken) {
@@ -234,7 +234,7 @@ __attribute__((unused)) KOVA_RT void kova_os_chan_received(void *state, bool tak
 }
 
 // `os::chan_clone(state, sender)`.
-__attribute__((unused)) KOVA_RT void kova_os_chan_clone(void *state, bool sender, const char *at) {
+KOVA_RT void kova_os_chan_clone(void *state, bool sender, const char *at) {
     (void)at;
     struct kova_chan *c = state;
     kova_word_lock_take(&c->lock);
@@ -244,7 +244,7 @@ __attribute__((unused)) KOVA_RT void kova_os_chan_clone(void *state, bool sender
 }
 
 // `os::chan_drop(state, sender)`.
-__attribute__((unused)) KOVA_RT bool kova_os_chan_drop(void *state, bool sender, const char *at) {
+KOVA_RT bool kova_os_chan_drop(void *state, bool sender, const char *at) {
     (void)at;
     struct kova_chan *c = state;
     kova_word_lock_take(&c->lock);
@@ -264,20 +264,20 @@ __attribute__((unused)) KOVA_RT bool kova_os_chan_drop(void *state, bool sender,
 }
 
 // `os::chan_queued(state)`.
-__attribute__((unused)) KOVA_RT size_t kova_os_chan_queued(void *state, const char *at) {
+KOVA_RT size_t kova_os_chan_queued(void *state, const char *at) {
     (void)at;
     return ((struct kova_chan *)state)->count;
 }
 
 // `os::chan_slot(state, k)`.
-__attribute__((unused)) KOVA_RT size_t kova_os_chan_slot(void *state, size_t k, const char *at) {
+KOVA_RT size_t kova_os_chan_slot(void *state, size_t k, const char *at) {
     (void)at;
     const struct kova_chan *c = state;
     return (c->head + k) % c->room;
 }
 
 // `os::chan_free(state)`.
-__attribute__((unused)) KOVA_RT void kova_os_chan_free(void *state, const char *at) {
+KOVA_RT void kova_os_chan_free(void *state, const char *at) {
     (void)at;
     struct kova_chan *c = state;
     free(c->waiting);

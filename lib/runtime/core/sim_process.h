@@ -175,7 +175,7 @@ static void kova_sim_pipe_new(struct kova_world *w, int32_t *reader, int32_t *wr
 
 // `os::sim_set_terminal(world, columns, rows)`: its standard streams and `/dev/tty` are one
 // terminal of that size from now on.
-KOVA_RT_INLINE void kova_os_sim_set_terminal(void *world, uint16_t columns, uint16_t rows, const char *at) {
+KOVA_RT void kova_os_sim_set_terminal(void *world, uint16_t columns, uint16_t rows, const char *at) {
     struct kova_world *w = kova_sim_here(world, at);
     w->terminal = true;
     w->columns = columns;
@@ -254,7 +254,7 @@ static void kova_sim_child_ends(struct kova_sim_child *c, uint32_t code, uint8_t
 
 // `os::sim_write(world, fd, bytes)`: as `os::write`, on the current process's file number.
 // Like a Kova executable, a child ends on broken stdout, not on other broken pipes.
-KOVA_RT_INLINE uint8_t kova_os_sim_write(void *world, int32_t fd, const uint8_t *items, size_t count, const char *at) {
+KOVA_RT uint8_t kova_os_sim_write(void *world, int32_t fd, const uint8_t *items, size_t count, const char *at) {
     struct kova_world *w = kova_sim_here(world, at);
     struct kova_sim_proc *p = kova_sim_proc_now(w);
     if (p->ended) return 0;
@@ -566,7 +566,7 @@ static void kova_sim_children_end(struct kova_world *w, const char *at) {
 // `0o755`, made where missing, with its directory and each above it, whose program is
 // `program`, which it takes ownership of, run through `runner`. Gives 0, or the failure, as
 // `fs::FileWriter.open` and `fs::mkdir` fail.
-KOVA_RT_INLINE uint8_t kova_native_os_sim_set_program(void *world, const kova_string *path, struct SimProgram *program, kova_sim_runner runner, const char *at) {
+KOVA_RT uint8_t kova_native_os_sim_set_program(void *world, const kova_string *path, struct SimProgram *program, kova_sim_runner runner, const char *at) {
     struct kova_world *w = kova_sim_here(world, at);
     w->runner = runner;
     size_t slash = path->len;
@@ -592,7 +592,7 @@ KOVA_RT_INLINE uint8_t kova_native_os_sim_set_program(void *world, const kova_st
 
 // `os::sim_process_arg(proc, i, mut arg)`: argument `i` of the child, the program as given
 // first, into `*out`, and true; false past the last.
-KOVA_RT_INLINE bool kova_os_sim_process_arg(void *proc, size_t i, kova_string *out, const char *at) {
+KOVA_RT bool kova_os_sim_process_arg(void *proc, size_t i, kova_string *out, const char *at) {
     const struct kova_sim_child *c = proc;
     if (i >= c->arg_count) return false;
     kova_drop_string(out);

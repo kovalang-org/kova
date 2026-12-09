@@ -210,12 +210,12 @@ static void kova_io_c_run(void *data) {
     kova_caller = outer;
 }
 
-KOVA_RT_INLINE bool kova_io_c_active(void) {
+KOVA_FN bool kova_io_c_active(void) {
     // The native root of a real group can drive dispatch while it waits, too.
     return kova_io_group != NULL && kova_sim_now == NULL;
 }
 
-KOVA_RT_INLINE void kova_io_c_call(void (*run)(void *), void *args, const char *at) {
+KOVA_FN void kova_io_c_call(void (*run)(void *), void *args, const char *at) {
     struct kova_io_c_work work = {.run = run, .args = args, .at = at,
                                   .lock_owner = kova_lock_id(kova_task_now), .read_holds = kova_rw_holds,
 #ifdef KOVA_TRACE
