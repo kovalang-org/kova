@@ -646,17 +646,16 @@ pub fn checkMark(c: *Checker, e: *const ast.Expr, v: *C.Expr, sink: Sink, errors
 }
 
 /// Reports `x`, a place whose value of type `t` is taken to `sink` with no `own` before
-/// it. The fix writes the word, `own x`, or `(own x).f()` on the value a call is made on.
+/// it. The fix writes the word, `own x`, or `(own x).f()` on the value a call is made on;
+/// where the place is read after, the `moved` error there gives this one the copy
+/// (`usedAfterTake`).
 fn unmarkedTake(c: *Checker, x: *const ast.Expr, t: Type, sink: Sink) !void {
     // Recovery may have taken a value that turns out to copy once its field is fixed.
     if (classifyPlain(c.table.types(), t) == .unknown) return;
     const text = c.source(x);
-    const keep = if (sink.string_from) blk: {
-        const strings = @import("operators.zig");
-        const choices = try strings.stringOverAlternatives(c, text);
-        if ((try c.pathOf(x)).local) |i| try strings.rememberTakeOver(c, i, .{ .text = choices }, false);
-        break :blk try c.print("; to keep `{s}`, {s}", .{ text, choices });
-    } else if (try copyOf(c, text, t)) |y|
+    const keep = if (sink.string_from)
+        try c.print("; to keep `{s}`, {s}", .{ text, try @import("operators.zig").stringOverAlternatives(c, text) })
+    else if (try copyOf(c, text, t)) |y|
         try c.print("; to keep `{s}`, give a copy: `{s}`", .{ text, y })
     else
         "";
@@ -1465,12 +1464,41 @@ fn copyOrBorrow(c: *Checker, e: *const ast.Expr, sink: Sink, ty: Type) ![]const 
 /// which held it: "to keep `s`, move a copy: `keep(s.clone())`", with `keep` what the
 /// copy keeps; or where `ty` has no copy, "an `fs::FileReader` has no copy: pass `f` on
 /// line 4 instead, or move it after its last use", a borrow where the move is into a
-/// function the program declares. Each is written in backticks.
+/// function the program declares. Each is written in backticks. The take's own error, a
+/// missing `own`, gets a fix that keeps the value too (`usedAfterTake`).
 pub fn keepCopyFix(c: *Checker, keep: []const u8, moved: []const u8, used: ?[]const u8, m: Move, ty: Type) ![]const u8 {
+    try usedAfterTake(c, m, ty);
     if (try copyFix(c, m.at, m.end, .{ .into = m.into, .span = m.span, .string_from = m.string_from }, ty)) |copy| return c.print("to keep {s}, {s}", .{ keep, copy });
     const last = if (used) |u| try c.print("the last use of {s}", .{u}) else "its last use";
     if (!m.could_borrow) return c.print("{s}: move {s} after {s}", .{ (try noCopy(c, ty)).?, moved, last });
     return c.print("{s}: pass {s} on line {d} instead, or move it after {s}", .{ (try noCopy(c, ty)).?, moved, c.lineOf(m.at), last });
+}
+
+/// Gives the `own-missing` error at move `m`, of a value of type `ty`, the fix for a place
+/// read after it is taken, as an error at that read found: its edit, `own x`, would leave
+/// that error. Where the take is a call that ends the value, as `close` or `finish`, words
+/// that make it after the last use, as a copy ended would leave the value open; of bytes
+/// given to `String.from`, the ways to borrow or copy them; else a copy, `x.clone()`,
+/// written in its place; or, where the value has no copy, words that give it away at its
+/// last use. Called again for the same move, it gives the same fix.
+fn usedAfterTake(c: *Checker, m: Move, ty: Type) !void {
+    const d = for (c.diags.items.items) |*d| {
+        if (std.mem.eql(u8, d.name, "own-missing") and std.mem.eql(u8, d.file, c.src.name) and d.edit.len > 0 and d.edit[0].start == m.at and d.edit[0].end == m.end) break d;
+    } else return;
+    const x = c.src.text[m.at..m.end];
+    // `own x`, or `(own x)` on the value a call is made on.
+    const written = d.edit[0].text;
+    const ender: ?[]const u8 = if (closedEnd(m)) "close" else if (m.ended != null and c.usedUpOf(ty) != null) m.ended.?.name else null;
+    const fix: Checker.Fix = if (ender) |name|
+        .{ .text = try c.print("`{s}` is used after this, and `{s}` ends it: end it after its last use, with `{s}` there", .{ x, name, written }) }
+    else if (m.string_from)
+        .{ .text = try @import("operators.zig").stringOverAlternatives(c, x) }
+    else if (try copyOf(c, x, ty)) |copy|
+        try c.fixOf(.{ .start = m.at, .end = m.end, .text = copy, .note = try c.print(", a copy, as `{s}` is used after this; `own {s}` would give it up", .{ x, x }) })
+    else
+        .{ .text = try c.print("{s}, and `{s}` is used after this: give it away at its last use or after it, with `{s}` there", .{ (try noCopy(c, ty)) orelse return, x, written }) };
+    d.fix = fix.text;
+    d.edit = fix.edit;
 }
 
 /// The type of a copy of a value of type `t`, as a fix names it: of a slice, the list
@@ -1523,6 +1551,7 @@ pub fn reportMoved(c: *Checker, i: u32, at: u32, m: Move, earlier_pass: bool) !v
     for (c.ownership.reported_moves.items) |r| if (r == moveKey(i, m.at)) return;
     try c.ownership.reported_moves.append(c.arena, moveKey(i, m.at));
     const l = c.locals.items[i];
+    try usedAfterTake(c, m, l.type);
     if (closedEnd(m)) return c.reportClosed(at, l.name, m, earlier_pass);
     if (m.ended) |by| if (c.usedUpOf(l.type)) |u| return c.reportEnded(at, l, m, u, by, earlier_pass);
     // Recovery tracks a move even if the type only moves because a field erred.
@@ -1611,6 +1640,7 @@ pub fn reportPart(c: *Checker, i: u32, at: u32, p: PartMove, names: []const []co
         return true;
     }
     if (closedEnd(m)) {
+        try usedAfterTake(c, m, p.type);
         try c.reportClosed(at, c.src.text[m.at..m.end], m, earlier_pass);
         return false;
     }

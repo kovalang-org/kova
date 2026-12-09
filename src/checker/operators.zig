@@ -233,7 +233,7 @@ pub fn takeOver(c: *Checker, list: *const ast.Expr, at: *const ast.Expr, copy: C
 }
 
 /// Save the non-consuming fix for the next diagnostic, in case a later read needs the list.
-pub fn rememberTakeOver(c: *Checker, i: u32, copy: Checker.Fix, warning: bool) !void {
+fn rememberTakeOver(c: *Checker, i: u32, copy: Checker.Fix, warning: bool) !void {
     // The locals in scope that hold a view of it, which a later read keeps borrowed.
     var viewers: std.ArrayList([2]u32) = .empty;
     for (c.locals.items, 0..) |v, k| if (!v.hidden) for (v.views.holds) |w| {
