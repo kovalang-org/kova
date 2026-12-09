@@ -110,7 +110,6 @@ class DocLinksTest(unittest.TestCase):
         self.write("docs/cli.md", "---\nid: cli\n---\n\n# CLI\n\n"
                    "[broken](missing.md#section) [good](README.md#existing)\n")
         self.write("docs/README.md", "## Existing\n\n[broken](cli.md#gone)\n")
-        self.write("src/AGENTS.md", "# Notes\n")
         self.write("bench/example/README.md", "# Example\n\n[broken](#gone)\n")
         self.write("tests/cases/note.md", "`tests/cases/programs/deleted`\n")
         self.write("local/README.md", "[broken](#untracked)\n")

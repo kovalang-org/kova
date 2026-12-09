@@ -73,7 +73,7 @@ import time
 C_ABI = ('c_library', 'export', 'cabi')
 # Hand-written Markdown outside docs/ (check_docs.py checks docs/): not generated or vendored.
 MARKDOWN = (r'(?!docs/|vendor/|src/MAP\.md$|lib/std/password_kdf/monocypher/'
-            r'|(?:src/)?AGENTS\.md$).*\.md$')
+            r'|AGENTS\.md$).*\.md$')
 RUNTIME_LANES = frozenset({'sanitized-runtime', 'written-static', 'runtime-probes'})
 CORE_SOURCE = r'(?:src/core/.*\.zig$|src/driver/(?:core_oracle|diagnose)\.zig$|src/(?:main|facts|value_types|checked_walk)\.zig$)'
 # Writers of the build/test/diagnostic contract, not the whole driver or checker.

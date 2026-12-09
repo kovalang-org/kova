@@ -37,7 +37,6 @@ EXTERNAL = re.compile(r"^(?:[a-z][a-z0-9+.-]*:|//)", re.I)
 
 
 def documents(root):
-    yield root / "src/AGENTS.md"
     markdown_dirs = tuple(root / name for name in ("design", "docs", "src/design", "tests/cases"))
     for directory in markdown_dirs:
         yield from sorted(directory.glob("*.md"))

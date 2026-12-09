@@ -184,7 +184,7 @@ fn cli(io: Io, arena: Allocator, env: *std.process.Environ.Map, args: []const [:
 
 fn cliHere(io: Io, arena: Allocator, env: *std.process.Environ.Map, args: []const [:0]const u8) u8 {
     // Streaming, at the shared offset: a file the shell opened for a group of commands
-    // holds what came before (see AGENTS.md).
+    // holds what came before; a positional writer would overwrite it from offset 0.
     var buffer: [4096]u8 = undefined;
     var stdout_writer: Io.File.Writer = .initStreaming(.stdout(), io, &buffer);
     var err_buffer: [4096]u8 = undefined;
