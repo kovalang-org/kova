@@ -192,20 +192,22 @@ class RetryFailed(ValueError):
 
 
 class Slots:
-    """At most `n` holders at once; the waiter with the lowest rank goes first, then the earliest."""
+    """`n` slots, each holder taking one or more; the waiter with the lowest rank goes first, then the earliest."""
 
     def __init__(self, n):
-        self.free, self.queue, self.tickets = n, [], count()
+        self.n = self.free = n
+        self.queue, self.tickets = [], count()
         self.cond = threading.Condition()
 
     @contextmanager
-    def hold(self, rank, check=lambda: None):
-        """Wait for a slot, calling `check` (which may raise) while waiting."""
+    def hold(self, rank, check=lambda: None, n=1):
+        """Wait for `n` slots (all of them, if there are fewer), calling `check` (which may raise) while waiting."""
         ticket = (rank, next(self.tickets))
+        n = max(1, min(n, self.n))
         with self.cond:
             heapq.heappush(self.queue, ticket)
             try:
-                while not (self.free and self.queue[0] == ticket):
+                while not (self.free >= n and self.queue[0] == ticket):
                     check()
                     self.cond.wait(0.5)
             except BaseException:
@@ -214,13 +216,13 @@ class Slots:
                 self.cond.notify_all()
                 raise
             heapq.heappop(self.queue)
-            self.free -= 1
+            self.free -= n
             self.cond.notify_all()
         try:
             yield
         finally:
             with self.cond:
-                self.free += 1
+                self.free += n
                 self.cond.notify_all()
 
 
@@ -252,8 +254,8 @@ class Gate:
         self.children = set()
         self.lock = threading.Lock()
         self.started = time.monotonic()
-        self.commands, builds = host_slots()
-        self.slots, self.builds = Slots(self.commands), Slots(builds)
+        self.commands, self.build_slots = host_slots()
+        self.slots, self.builds = Slots(self.commands), Slots(self.build_slots)
         self.needs = {}  # lane → the lanes it waited for, for the critical path
 
     def preflight(self):
@@ -307,7 +309,7 @@ class Gate:
         write(path, ''.join(json.dumps(row) + '\n' for row in rows))
 
     def run(self, lane, label, argv, *, kind='test', cwd=None, suite_cap=False, cap=None,
-            prepare=None, evidence=(), env=None):
+            prepare=None, evidence=(), env=None, cpus=1):
         self.check_interrupt()
         folder = self.artifacts / lane
         folder.mkdir(exist_ok=True)
@@ -324,7 +326,7 @@ class Gate:
         scope = target_cases().DELEGATED
         cmd = ['nice', '-n', '19', *scope, TIME, '-q', '-f', '%e %U %S %M', '-o', timer,
                *deadline, *argv]
-        with self.admitted(lane, kind):
+        with self.admitted(lane, kind, cpus):
             if prepare:
                 prepare()
             if self.verbose:
@@ -349,12 +351,13 @@ class Gate:
         return result
 
     @contextmanager
-    def admitted(self, lane, kind):
-        """One of the run's slots, and for a build one of the build slots: the longest lanes first."""
+    def admitted(self, lane, kind, cpus=1):
+        """`cpus` of the run's slots (a slot is a CPU), and for a build one of the build slots: the longest lanes
+        first."""
         with ExitStack() as held:
             if kind == 'build':
                 held.enter_context(self.builds.hold(self.rank(lane), self.check_interrupt))
-            held.enter_context(self.slots.hold(self.rank(lane), self.check_interrupt))
+            held.enter_context(self.slots.hold(self.rank(lane), self.check_interrupt, cpus))
             yield
 
     def spawn(self, cmd, log, *, cwd, env):
@@ -918,11 +921,16 @@ def prerequisites(lane, *, full):
     return needed
 
 
-def needs(lane, *, full, release):
+def needs(lane, *, full, release, builds):
     """The lanes `lane` waits for: the builds, containment and inventory it reads (prerequisites), with
-    the Debug units before what shares their install. `release`: the run builds the ReleaseSafe kova."""
+    the Debug units before what shares their install. `release`: the run builds the ReleaseSafe kova;
+    `builds`: the optimised builds the machine runs at once (host_slots)."""
     lane = group(lane)
-    if lane in ('release-build', 'threaded-fixture', 'debug-units', 'python-tests'):
+    # With one build slot, release-build takes it first, as every other lane needs it: whichever thread asked
+    # first got it, and threaded-fixture first (1,390 s on a 4-CPU runner, one CPU busy) held back every lane.
+    if lane == 'threaded-fixture':
+        return {'release-build'} if release and builds == 1 else set()
+    if lane in ('release-build', 'debug-units', 'python-tests'):
         return set()  # each builds what it uses
     # release-units builds its own tests too, but after release-build: the compilers come first for the build slots.
     if lane in ('case-containment', 'case-classes', 'check-docs', 'release-units'):
@@ -1042,8 +1050,8 @@ def print_plan(cfg, support, changed, *, sha, verbose=False):
     skipped = []
     reused = (cfg.get('reuse') or {}).get('lanes', {})
     runs = {lane for lane, (run, _) in rows.items() if run}
+    commands, builds = host_slots()
     if verbose:
-        commands, builds = host_slots()
         print(f'{commands} commands at once, at most {builds} of them optimised builds; '
               'a lane starts once the lanes it runs after have passed, then the longest first')
     rank = lane_rank(cfg)
@@ -1056,7 +1064,8 @@ def print_plan(cfg, support, changed, *, sha, verbose=False):
                 cpu = reused[lane]
                 print(f'  reuse {lane:<19} {why}' + ('' if cpu is None else f' ({cpu:.0f} CPU-s)'))
             elif run or verbose:
-                after = sorted(needs(lane, full=cfg.get('full'), release='release-build' in runs) & runs, key=rank)
+                after = sorted(needs(lane, full=cfg.get('full'), release='release-build' in runs, builds=builds) & runs,
+                               key=rank)
                 print(f'  {"run " if run else "skip"}  {lane:<19} {why}' + (f' · after {", ".join(after)}' if run and after else ''))
             else:
                 skipped.append(lane)
@@ -1182,10 +1191,13 @@ def batch(g):
                 validate=lambda lines: [verdicts.build(lines), verdicts.require(lines, verdicts.CHECK_DOCS)])
     if 'native-probes' in runs:
         flags, every = probe_plan(cfg, support)
+        # A slot for each probe it runs at once: a command's scope gets an even share of the CPUs, and a probe's
+        # 150 s wall limit needs about a CPU (a case's limits suit a third). Holding one, on a 4-CPU runner beside
+        # three other commands, 6 of 118 probes ran out of time.
         checks['native-probes'] = partial(
             g.check, 'native-probes', [sys.executable, ROOT / 'tests/probes/run.py', kova, g.tools['zig'],
                                        f'--jobs={CASE_JOBS}', f'--timings={probe_timings}', *flags],
-            cwd=ROOT, env={'KOVA_PROBE_RELEASE': str(kova)}, evidence=(probe_timings,),
+            cwd=ROOT, cpus=CASE_JOBS, env={'KOVA_PROBE_RELEASE': str(kova)}, evidence=(probe_timings,),
             validate=lambda lines: [verdicts.probes(lines, every=every)])
     if 'release-units' in runs:
         checks['release-units'] = partial(zig, 'release-units', 'test-units', units=True)
@@ -1228,7 +1240,7 @@ def batch(g):
 
     jobs = {lane: job for lane, job in jobs.items() if lane in runs}
     release = 'release-build' in runs
-    graph = {lane: needs(lane, full=full, release=release) for lane in [*jobs, *checks]}
+    graph = {lane: needs(lane, full=full, release=release, builds=g.build_slots) for lane in [*jobs, *checks]}
     if case := [lane for lane in CASE_LANES if lane in runs]:
         cases = cache(case_lanes)
 
@@ -1243,7 +1255,8 @@ def batch(g):
             return True
 
         checks['case lanes'] = ordinary_pass
-        graph['case lanes'] = set().union(*(needs(lane, full=full, release=release) for lane in case))
+        graph['case lanes'] = set().union(*(needs(lane, full=full, release=release, builds=g.build_slots)
+                                            for lane in case))
     # On a resumed run, what was red runs first, one at a time, and the rest only once it passes.
     retried = {lane: checks.pop(lane) for lane in sorted(checks, key=g.rank) if g.failed(lane)}
     if retried or any(any((g.directory / lane / 'failed-cases').glob('*')) for lane in case):

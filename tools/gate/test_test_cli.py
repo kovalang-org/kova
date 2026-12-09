@@ -993,11 +993,11 @@ class GatePlan(unittest.TestCase):
         rows = plan(self.config(python=t.python_suites(tools)), Support(test_slow=True, probe_tier=True))
         self.assertEqual(rows['python-tests'], (True, 'gate/ and tools/ Python unit tests, private references in every file'))
 
-    def print_plan(self, verbose, *, full=False):
+    def print_plan(self, verbose, *, full=False, slots=(12, 1)):
         diff = Diff(('src/opt/a.zig',))
         cfg = self.config(base='b' * 40, full=full, lanes=t.gate_lanes(diff, full=full))
         out = io.StringIO()
-        with redirect_stdout(out):
+        with redirect_stdout(out), patch('batch.host_slots', return_value=slots):
             print_plan(cfg, Support(test_slow=True, probe_tier=True), diff, sha='c' * 40, verbose=verbose)
         return out.getvalue().splitlines()
 
@@ -1073,7 +1073,11 @@ class GatePlan(unittest.TestCase):
         self.assertIn('Stage 0, beside the builds (a red stops the run):', lines)
         self.assertTrue(any(line.startswith('  run   checking-heap       ') and
                             line.endswith(' · after release-build, case-containment') for line in lines), lines)
-        self.assertIn('  run   threaded-fixture    ReleaseSafe -Dverify-lowered=true kova-threads', lines)
+        self.assertIn('  run   threaded-fixture    ReleaseSafe -Dverify-lowered=true kova-threads · after release-build',
+                      lines)
+        # With room for two optimised builds, they build side by side.
+        self.assertIn('  run   threaded-fixture    ReleaseSafe -Dverify-lowered=true kova-threads',
+                      self.print_plan(True, slots=(16, 2)))
         self.assertIn('  run   test-slow           Debug slow units · after debug-units', lines)
         self.assertIn('  skip  matrix              not triggered', lines)
 
