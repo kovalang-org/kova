@@ -6,6 +6,7 @@ around tools/test.py, which plans, runs and judges it.
                                         on another branch, its commit as main (in a GitHub Actions job only)
   tools/gate/workflow.py zig DIR        Zig alone, as setup installs it (the release workflow's build)
   tools/gate/workflow.py report OUT     the job summary, and the artifact's files in OUT
+  tools/gate/workflow.py status start|end   the job's commit status, on a whole run only
 
 `setup` refuses a run of a lane alone (ONLY) that no job's machine runs (NO_JOB) before it installs anything,
 naming the command that runs it. Then, on the machine's platform (PLATFORMS): the packages the run needs
@@ -25,6 +26,15 @@ starts with none). Appends REPORT.md's lane table and the sections of the lanes 
 GITHUB_STEP_SUMMARY; copies REPORT.md, verdicts.json, plan.json, `result` and those lanes' logs into OUT, laid out as
 in the folder, so the report's links work there; writes `name=<tier>-<folder>` to GITHUB_OUTPUT, the artifact's name
 (the folder is the commit, with `-<lane>` for `--only`).
+
+`status`: a job of a whole run (no ONLY) marks the commit it tested (AT, else GITHUB_SHA) with commit statuses,
+context `<tier> / <job name>`, linking to the run, so that GitHub's commit list shows ✓ only once every job passed
+there. `start` reads the commit's statuses once and posts `pending` (WAITING) for each other job of the run whose
+context has none yet, then its own `pending`; it never posts over a status already there. `end` posts the job's
+verdict from the receipt folder's `result` (`success` for pass, `failure` naming the lanes that didn't pass), or
+`error` when there is none (the job cancelled or timed out, Host tools failed, or test.py ended without one). A run of
+one lane posts nothing: one lane's pass is not the commit's. It posts with GITHUB_TOKEN and never fails the job: a
+status not posted is a warning in the log.
 """
 
 import hashlib
@@ -36,6 +46,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.request
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -67,6 +78,12 @@ profile bwrap /usr/bin/bwrap flags=(unconfined) {
   userns,
 }
 '''
+# tests.yml's job name on each machine (test_workflow.py checks the file's names against these): the statuses' contexts.
+JOBS = {'linux-x86_64': 'x86-64 Linux', 'linux-arm64': 'arm64 Linux', 'macos-arm64': 'arm64 macOS'}
+# GitHub keeps a commit status's description up to 140 characters.
+DESCRIPTION_CHARS = 140
+# A job's status until it starts, posted by the first of its run's jobs to start; a job replaced while waiting keeps it.
+WAITING = 'waiting for its machine, unless a newer run replaced it'
 # What the macOS image lacks: GNU time and timeout, and the OpenSSL 3 the macOS lane's TLS suites run.
 BREW = ['coreutils', 'gnu-time', 'openssl@3']
 # GitHub keeps a step summary up to 1 MiB.
@@ -197,13 +214,17 @@ def keep(folder, out):
     return red
 
 
+def receipt_folders(tier):
+    common = subprocess.check_output(['git', 'rev-parse', '--path-format=absolute', '--git-common-dir'],
+                                     cwd=ROOT, text=True).strip()
+    return [path for path in (Path(common) / 'kova-test' / tier).glob('*') if (path / 'plan.json').is_file()]
+
+
 def report(out):
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
     tier = os.environ['TIER']
-    common = subprocess.check_output(['git', 'rev-parse', '--path-format=absolute', '--git-common-dir'],
-                                     cwd=ROOT, text=True).strip()
-    folders = [path for path in (Path(common) / 'kova-test' / tier).glob('*') if (path / 'plan.json').is_file()]
+    folders = receipt_folders(tier)
     if len(folders) != 1:
         output('GITHUB_STEP_SUMMARY', f'# {tier}\n\ntools/test.py wrote no report; see the Run step\'s log.')
         output('GITHUB_OUTPUT', f'name={tier}-{os.environ["GITHUB_SHA"]}')
@@ -218,9 +239,98 @@ def report(out):
     return 0
 
 
+def commit_statuses(end, *, tier, platform, posted=(), result=None, red=(), job_status='', setup=''):
+    """The statuses a job of a whole run posts, in order, as (context, state, description). At the start, `pending`
+    for each other job of the run whose context has no status on the commit yet (`posted`: the contexts that have one;
+    None if unknown, then for none), then its own. At the end its verdict, from the receipt folder's `result` (None if
+    it wrote none), the lanes that didn't pass, `job.status` and the Host tools step's outcome."""
+    contexts = {target: f'{tier} / {name}' for target, name in JOBS.items()}
+    own = contexts.pop(platform)
+    if not end:  # the others' first, so that a job starting at the same moment likelier posts its own after them
+        waiting = [] if posted is None else [context for context in contexts.values() if context not in posted]
+        return [(context, 'pending', WAITING) for context in waiting] + [(own, 'pending', 'running')]
+    if result == 'pass':
+        return [(own, 'success', 'passed')]
+    if result is not None:
+        if not red:
+            return [(own, 'failure', 'failed; see the run')]
+        for kept in range(len(red), -1, -1):  # as many of the lanes as fit, the rest counted
+            rest = [f'+{len(red) - kept} more'] if kept < len(red) else []
+            if len(named := 'failed: ' + ', '.join(red[:kept] + rest)) <= DESCRIPTION_CHARS:
+                return [(own, 'failure', named)]
+    why = ('cancelled or timed out' if job_status == 'cancelled' else 'Host tools failed' if setup == 'failure'
+           else 'tools/test.py wrote none; see the run')
+    return [(own, 'error', f'no verdict: {why}')]
+
+
+def tested_commit():
+    """The commit the job tests: AT resolved in the checkout as test.py resolves it, else the commit checked out."""
+    if at := os.environ.get('AT'):
+        found = subprocess.run(['git', 'rev-parse', '--verify', '--quiet', '--end-of-options', f'{at}^{{commit}}'],
+                               cwd=ROOT, capture_output=True, text=True)
+        if found.returncode:
+            raise ValueError(f'at {at}: not a commit of this checkout')
+        return found.stdout.strip()
+    return os.environ['GITHUB_SHA']
+
+
+def github(path, body=None):
+    """One request to the repository's REST API with the run's token (a POST of `body` if given), tried again once
+    after a failure: its answer's JSON."""
+    request = urllib.request.Request(
+        f'{os.environ["GITHUB_API_URL"]}/repos/{os.environ["GITHUB_REPOSITORY"]}/{path}',
+        body and json.dumps(body).encode(),
+        headers={'Authorization': f'Bearer {os.environ["GITHUB_TOKEN"]}', 'Accept': 'application/vnd.github+json',
+                 'X-GitHub-Api-Version': '2022-11-28'})
+    for attempt in range(2):
+        try:
+            with urllib.request.urlopen(request, timeout=30) as response:
+                return json.loads(response.read())
+        except OSError:
+            if attempt:
+                raise
+            time.sleep(10)
+
+
+def posted_contexts(sha):
+    """The contexts with a status on the commit, from its combined status (each context's newest, up to 100 a page),
+    or None if one page doesn't hold them all (a tier posts three)."""
+    combined = github(f'commits/{sha}/status?per_page=100')
+    if combined['total_count'] > len(combined['statuses']):
+        return None
+    return {status['context'] for status in combined['statuses']}
+
+
+def status(phase):
+    if phase not in ('start', 'end'):
+        raise SystemExit(__doc__)
+    try:  # the tier's verdict stands whatever happens to its mark: the first request that fails ends the step
+        if os.environ.get('ONLY'):
+            print('a run of one lane: no commit status')
+            return 0
+        tier, end, sha = os.environ['TIER'], phase == 'end', tested_commit()
+        result, red = None, []
+        if end and len(folders := receipt_folders(tier)) == 1:
+            if (folders[0] / 'result').is_file():
+                result = (folders[0] / 'result').read_text().strip()
+            if (folders[0] / 'verdicts.json').is_file():
+                red = red_lanes(json.loads((folders[0] / 'verdicts.json').read_text()))
+        server, repository = os.environ['GITHUB_SERVER_URL'], os.environ['GITHUB_REPOSITORY']
+        run = f'{server}/{repository}/actions/runs/{os.environ["GITHUB_RUN_ID"]}'
+        for context, state, description in commit_statuses(
+                end, tier=tier, platform=host_target(), posted=() if end else posted_contexts(sha), result=result,
+                red=red, job_status=os.environ.get('JOB_STATUS', ''), setup=os.environ.get('SETUP', '')):
+            github(f'statuses/{sha}', {'state': state, 'context': context, 'description': description,
+                                       'target_url': run})
+            print(f'{sha} {context}: {state} ({description})')
+    except Exception as error:
+        print(f'::warning::commit status not posted: {type(error).__name__}: {error}')
+    return 0
+
+
 def main(argv):
-    if argv[:1] in (['setup'], ['zig'], ['report']) and len(argv) == 2:
-        return {'setup': setup, 'zig': zig, 'report': report}[argv[0]](argv[1])
+    if argv[:1] in (['setup'], ['zig'], ['report'], ['status']) and len(argv) == 2:
+        return {'setup': setup, 'zig': zig, 'report': report, 'status': status}[argv[0]](argv[1])
     raise SystemExit(__doc__)
 
 

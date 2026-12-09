@@ -1,5 +1,7 @@
-"""The workflow's side of a hosted run: the jobs a run starts, a branch checked as main, and the job summary."""
+"""The workflow's side of a hosted run: the jobs a run starts, a branch checked as main, the job summary and the
+commit status."""
 
+import io
 import json
 from pathlib import Path
 import re
@@ -10,12 +12,13 @@ from unittest.mock import patch
 
 import batch
 import workflow
-from workflow import keep, red_lanes, summary
+from workflow import commit_statuses, keep, red_lanes, summary
 
 # Each runner tests.yml names, as the machine batch.not_here asks about: its target and page size.
 RUNNERS = {'ubuntu-24.04': ('linux-x86_64', 4096), 'ubuntu-24.04-arm': ('linux-arm64', 4096),
            'macos-26': ('macos-arm64', 16384)}
 JOB_NAMES = {'ubuntu-24.04': 'x86-64 Linux', 'ubuntu-24.04-arm': 'arm64 Linux', 'macos-26': 'arm64 macOS'}
+WORKFLOWS = workflow.ROOT / '.github/workflows'
 
 
 def matrix_rule():
@@ -109,6 +112,8 @@ class Matrix(unittest.TestCase):
     def test_a_whole_run_starts_every_job_under_its_name(self):
         terms, names = matrix_rule()
         self.assertEqual(names, JOB_NAMES)  # release.yml's gate and the run's page show these
+        # and the commit statuses' contexts name the jobs the same way
+        self.assertEqual({runner: workflow.JOBS[target] for runner, (target, _) in RUNNERS.items()}, JOB_NAMES)
         self.assertEqual(self.started(''), list(RUNNERS))  # no `only`, by dispatch or release.yml's call
         self.assertLessEqual({runner for _, runners in terms for runner in runners}, set(names))
 
@@ -149,6 +154,137 @@ class Summary(unittest.TestCase):
             self.assertEqual(keep(folder, out), ['cases'])
             self.assertEqual(sorted(str(p.relative_to(out)) for p in out.rglob('*') if p.is_file()),
                              ['REPORT.md', 'plan.json', 'result', 'runs/run-1/cases/run.log', 'verdicts.json'])
+
+
+class CommitStatus(unittest.TestCase):
+    """A whole run's jobs mark the commit they tested, so that it shows ✓ only once all of them passed; a run of one
+    lane marks nothing."""
+
+    MAC = 'main / arm64 macOS'
+    OTHERS = ['main / x86-64 Linux', 'main / arm64 Linux']
+
+    def end(self, **job):
+        (status,) = commit_statuses(True, tier='main', platform='macos-arm64', **job)
+        return status
+
+    def test_a_job_starting_marks_the_others_that_have_no_status_yet_as_waiting(self):
+        def start(posted):
+            return commit_statuses(False, tier='main', platform='macos-arm64', posted=posted)
+        running = (self.MAC, 'pending', 'running')
+        # the first job to start: the others wait for their machines, and its own comes last
+        self.assertEqual(start(set()), [(context, 'pending', workflow.WAITING) for context in self.OTHERS] + [running])
+        # a later one never posts over a status there, whatever its state, nor over another tier's
+        self.assertEqual(start({self.OTHERS[0], 'full / arm64 Linux'}),
+                         [(self.OTHERS[1], 'pending', workflow.WAITING), running])
+        self.assertEqual(start(set(self.OTHERS)), [running])
+        # its own old verdict (a rerun of the job) is replaced
+        self.assertEqual(start({self.MAC, *self.OTHERS}), [running])
+        self.assertEqual(start(None), [running])  # statuses past one page: none read as missing
+        self.assertEqual([context for context, _, _ in commit_statuses(False, tier='full', platform='linux-x86_64')],
+                         ['full / arm64 Linux', 'full / arm64 macOS', 'full / x86-64 Linux'])
+
+    def test_a_job_ending_posts_its_verdict(self):
+        self.assertEqual(self.end(result='pass', job_status='success'), (self.MAC, 'success', 'passed'))
+        self.assertEqual(self.end(result='FAIL', red=['cases', 'core'], job_status='failure'),
+                         (self.MAC, 'failure', 'failed: cases, core'))
+        self.assertEqual(self.end(result='FAIL', job_status='failure')[1:], ('failure', 'failed; see the run'))
+        # The tier's verdict stands, whatever happened to the job after it.
+        self.assertEqual(self.end(result='pass', job_status='cancelled')[1], 'success')
+
+    def test_a_job_ending_without_a_verdict_is_an_error_naming_why(self):
+        self.assertEqual(self.end(job_status='cancelled'), (self.MAC, 'error', 'no verdict: cancelled or timed out'))
+        self.assertEqual(self.end(job_status='failure', setup='failure')[2], 'no verdict: Host tools failed')
+        self.assertEqual(self.end(job_status='failure', setup='success')[2],
+                         'no verdict: tools/test.py wrote none; see the run')
+
+    def test_the_failing_lanes_fit_the_description(self):
+        red = [f'lane-number-{n:02}' for n in range(20)]
+        text = self.end(result='FAIL', red=red)[2]
+        self.assertLessEqual(len(text), workflow.DESCRIPTION_CHARS)
+        named = text.removeprefix('failed: ').split(', ')
+        self.assertEqual(named[:-1], red[:len(named) - 1])
+        self.assertEqual(named[-1], f'+{len(red) - len(named) + 1} more')
+        self.assertLessEqual(len(workflow.WAITING), workflow.DESCRIPTION_CHARS)
+
+    def test_the_commit_tested_is_at_if_given(self):
+        with TemporaryDirectory(prefix='kova-gate-tests.', dir='/var/tmp') as tmp:
+            git = ['git', '-c', 'user.name=t', '-c', 'user.email=t@t']
+            subprocess.run([*git, 'init', '--quiet', tmp], check=True)
+            for message in ('one', 'two'):
+                subprocess.run([*git, 'commit', '--quiet', '--allow-empty', '-m', message], cwd=tmp, check=True)
+            first = subprocess.check_output(['git', 'rev-parse', 'HEAD~1'], cwd=tmp, text=True).strip()
+            with patch.object(workflow, 'ROOT', Path(tmp)):
+                for at, sha in [('', 'head'), (first[:9], first), ('HEAD~1', first)]:
+                    with patch.dict('os.environ', {'AT': at, 'GITHUB_SHA': 'head'}):
+                        self.assertEqual(workflow.tested_commit(), sha)
+                with patch.dict('os.environ', {'AT': 'no-such-commit'}), self.assertRaises(ValueError):
+                    workflow.tested_commit()
+
+    def post(self, phase, only='', fails=False, combined=None):
+        """`workflow.py status PHASE` in a macOS job whose receipt folder says FAIL, with the commit's statuses
+        `combined`: the requests made, its output."""
+        env = {'TIER': 'main', 'ONLY': only, 'AT': '', 'GITHUB_SHA': 'abc123', 'GITHUB_API_URL': 'https://api',
+               'GITHUB_SERVER_URL': 'https://server', 'GITHUB_REPOSITORY': 'o/r', 'GITHUB_RUN_ID': '7',
+               'GITHUB_TOKEN': 'token', 'JOB_STATUS': 'failure', 'SETUP': 'success'}
+        combined = combined or {'total_count': 0, 'statuses': []}
+        requests = []
+
+        def urlopen(request, timeout):
+            requests.append(request)
+            if fails:
+                raise OSError('down')
+            answer = combined if request.get_method() == 'GET' else {}
+            return io.BytesIO(json.dumps(answer).encode())
+        with TemporaryDirectory(prefix='kova-gate-tests.', dir='/var/tmp') as tmp:
+            (Path(tmp) / 'result').write_text('FAIL\n')
+            (Path(tmp) / 'verdicts.json').write_text(json.dumps({'lanes': {'macos-arm64': ['FAIL', 1.0]}}))
+            with (patch.dict('os.environ', env), patch.object(workflow, 'receipt_folders', lambda tier: [Path(tmp)]),
+                  patch.object(workflow, 'host_target', lambda: 'macos-arm64'), patch('time.sleep'),
+                  patch('urllib.request.urlopen', urlopen), patch('builtins.print') as printed):
+                self.assertEqual(workflow.status(phase), 0)
+        return requests, ' '.join(str(call.args[0]) for call in printed.call_args_list)
+
+    def test_the_status_is_posted_on_the_commit_with_the_workflows_token(self):
+        (request,), _ = self.post('end')
+        self.assertEqual((request.get_method(), request.full_url), ('POST', 'https://api/repos/o/r/statuses/abc123'))
+        self.assertEqual(request.get_header('Authorization'), 'Bearer token')
+        self.assertEqual(json.loads(request.data), {'state': 'failure', 'context': self.MAC,
+                                                    'description': 'failed: macos-arm64',
+                                                    'target_url': 'https://server/o/r/actions/runs/7'})
+
+    def test_a_start_reads_the_commits_statuses_once_then_posts(self):
+        read, *posts = self.post('start', combined={'total_count': 1, 'statuses': [
+            {'context': self.OTHERS[0], 'state': 'success'}]})[0]
+        self.assertEqual((read.get_method(), read.full_url),
+                         ('GET', 'https://api/repos/o/r/commits/abc123/status?per_page=100'))
+        self.assertEqual([(json.loads(post.data)['context'], json.loads(post.data)['state']) for post in posts],
+                         [(self.OTHERS[1], 'pending'), (self.MAC, 'pending')])
+        # a page that doesn't hold every context: only its own
+        _, *posts = self.post('start', combined={'total_count': 101, 'statuses': []})[0]
+        self.assertEqual([json.loads(post.data)['context'] for post in posts], [self.MAC])
+
+    def test_a_run_of_one_lane_posts_nothing(self):
+        for phase in ('start', 'end'):
+            self.assertEqual(self.post(phase, only='macos-arm64')[0], [])
+
+    def test_a_status_not_posted_is_a_warning_never_a_failed_job(self):
+        for phase in ('start', 'end'):
+            requests, printed = self.post(phase, fails=True)
+            self.assertEqual(len(requests), 2)  # tried again once, then nothing more
+            self.assertIn('::warning::commit status not posted', printed)
+
+
+class Permissions(unittest.TestCase):
+    def test_release_yml_grants_the_call_of_tests_yml_what_tests_yml_asks(self):
+        """A called workflow gets no more than its caller's job grants: asking more fails the release at its start."""
+        def scopes(block):
+            return dict(re.findall(r'^ +([a-z-]+): ([a-z]+)', block, re.M))
+        asked = scopes(re.search(r'^permissions:\n((?: +.*\n)+)', (WORKFLOWS / 'tests.yml').read_text(), re.M)[1])
+        call = re.search(r'^    uses: \./\.github/workflows/tests\.yml\n    permissions:\n((?:      .*\n)+)',
+                         (WORKFLOWS / 'release.yml').read_text(), re.M)
+        self.assertTrue(call, 'release.yml: its call of tests.yml grants no permissions')
+        self.assertEqual(asked['statuses'], 'write')
+        self.assertEqual(scopes(call[1]), asked)
 
 
 if __name__ == '__main__':
