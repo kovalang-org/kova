@@ -610,8 +610,9 @@ fn writablePlace(c: *Checker, l: ast.Local, place: *const ast.Expr, how: How, de
             try c.print("`mut` before a call names the place it hands out, and `{s}` returns a read-only view, `{s} in {s}`: a function hands out a place with `mut` on its result's type", .{ try c.named(s), try c.tn(s.ret.?), s.params[s.view.?].name })
         else
             try c.print("`mut` before a call names the place it hands out, and `{s}` returns a new value, which nothing else names", .{try c.named(s)}) else plain_message;
-        // A view's copy is an owner, which a `var` holds.
+        // A view's copy is an owner, which a `var` holds: a slice's, a `List`.
         const value = if (viewIn(c, inner, v.type) != null) try c.copyOf(x, v.type) orelse x else try sidesCopied(c, inner, v.type);
+        const held = if (value.ptr == x.ptr) v.type else if (c.table.list.sliceItem(v.type)) |item| try c.table.list.listOf_(item) else v.type;
         // The value of `for let`, a `let` each pass: the read-only name.
         if (l.pull) {
             try c.reportEdit(inner.start, "borrow-value", message, .{ .start = l.value.?.start, .end = l.value.?.end, .text = x, .lead = "drop the `mut`: write " });
@@ -619,8 +620,12 @@ fn writablePlace(c: *Checker, l: ast.Local, place: *const ast.Expr, how: How, de
         }
         if (try twins.writeError(c, inner, v, inner.start, "borrow-value", message)) return null;
         // The line as written, `let` and `mut` aside: a type on the name stays.
-        const head = if (l.type_name) |t| try c.print("{s}: {s}", .{ name, t.text }) else name;
-        try c.reportEdit(inner.start, "borrow-value", message, .{ .start = l.start, .end = l.value.?.end, .text = try c.print("var {s} = {s}", .{ head, value }), .lead = "hold it in a `var`, which owns it and can change: write " });
+        var edit = if (l.type_name) |t|
+            Checker.Edit{ .start = l.start, .end = l.value.?.end, .text = try c.print("var {s}: {s} = {s}", .{ name, t.text, value }), .typed = true }
+        else
+            (try typed_locals.binding(c, "var", name, held, value, if (held == v.type) v else null, l.name.start)).edit(l.start, l.value.?.end);
+        edit.lead = "hold it in a `var`, which owns it and can change: write ";
+        try c.reportEdit(inner.start, "borrow-value", message, edit);
         return null;
     }
     if (is_slice) return writableSlice(c, l, place, how, declared);

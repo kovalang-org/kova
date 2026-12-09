@@ -8,6 +8,7 @@ const ast = @import("../ast.zig");
 const diag = @import("../diag.zig");
 const C = @import("../checked.zig");
 const Type = C.Type;
+const typed_locals = @import("typed_locals.zig");
 const Checker = @import("../checker.zig").Checker;
 const Binding = @import("../checker.zig").Checker.Binding;
 const writable = @import("../checker.zig").Checker.writable;
@@ -685,7 +686,7 @@ fn takeOut(c: *Checker, e_: *const ast.Expr, v: *C.Expr, sink: Sink) !void {
             if (v.kind != .payload) try takeResultWhole(c, whole.kind.local, inner);
             return move(c, whole.kind.local, inner, sink, whole);
         }
-        return errorOfTemp(c, e_, inner, sink);
+        return errorOfTemp(c, e_, inner, sink, whole);
     }
     // A view is never moved: only a `let` can hold one.
     if (c.viewIn(e, v.type)) |ws| {
@@ -745,26 +746,35 @@ fn markTakeThrough(value: *C.Expr) void {
 /// Reports `e`, the error of a result that nothing names, as `fails(2).error`, taken to
 /// `sink`: the result is dropped at the end of the statement, error and all, and an error
 /// moves out only of a local (design/errors.md, Errors and absence). The fix binds the
-/// result on the line before and takes the error of that local, `own got.error`, where a
-/// `let` there runs the call once, as the statement did.
-fn errorOfTemp(c: *Checker, written: *const ast.Expr, e: *const ast.Expr, sink: Sink) !void {
+/// result, `checked`, on the line before and takes the error of that local, `own got.error`,
+/// where a `let` there runs the call once, as the statement did.
+fn errorOfTemp(c: *Checker, written: *const ast.Expr, e: *const ast.Expr, sink: Sink, checked: *const C.Expr) !void {
     // `.error` is read only as a field is written (`members.zig`).
     const call = stripParens(e.kind.field.object);
     const x = c.source(e);
     const result = c.source(call);
     const name = try c.freshNamed("got");
-    const bind = try c.print("let {s} = {s}", .{ name, try c.letText(call) });
+    const value = try c.letText(call);
+    const at = @import("habits/math.zig").lineBefore(c, call);
+    const typed = try typed_locals.binding(c, "let", name, checked.type, value, checked, if (at) |a| a.start + @as(u32, @intCast(a.indent.len)) else call.start);
+    var edit: Checker.Edit = .{ .start = e.start, .end = e.end, .text = "", .typed = true };
+    // Words alone say no import: a type that needs one stays unwritten there.
+    const bind = if (typed.imports.len == 0 or (at != null and typed.importInto(&edit))) typed.text else try c.print("let {s} = {s}", .{ name, value });
     // A `let` with its value on its line names the place, and a `return` hands it back;
     // anything else takes it, with `own` unless the line has the word already.
     const bare = ownMark(written) != null or sink.to == .ret or (sink.to == .let and sink.names);
     const taken = if (bare) try c.print("{s}.error", .{name}) else if (sink.receiver) try c.print("(own {s}.error)", .{name}) else try c.print("own {s}.error", .{name});
     const message = try c.print("`{s}` is the error of `{s}`, a result that nothing names, which is dropped with its error at the end of this statement, so the error can't be moved {s}", .{ x, result, sink.into });
-    if (@import("habits/math.zig").lineBefore(c, call)) |at| {
+    if (at) |a| {
         const pieces = try c.arena.alloc(diag.Piece, 1);
-        pieces[0] = .{ .start = at.start, .end = at.start, .text = try c.print("{s}{s}\n", .{ at.indent, bind }) };
-        return c.reportEdit(e.start, "error-temp", message, .{ .start = e.start, .end = e.end, .text = taken, .lead = "bind the result first and take the error of that: write ", .note = try c.print(", with `{s}` on the line before", .{bind}), .also = pieces });
+        pieces[0] = .{ .start = a.start, .end = a.start, .text = try c.print("{s}{s}\n", .{ a.indent, bind }) };
+        edit.text = taken;
+        edit.lead = "bind the result first and take the error of that: write ";
+        edit.note = try c.print(", with `{s}` on the line before", .{bind});
+        edit.also = pieces;
+        return c.reportEdit(e.start, "error-temp", message, edit);
     }
-    try c.report(e.start, "error-temp", message, try c.print("bind the result first, as in `{s}`, where it runs once each time this does, and write `{s}` here", .{ bind, taken }));
+    try typed_locals.reportRepair(c, e.start, "error-temp", message, .{ .text = try c.print("bind the result first, as in `{s}`, where it runs once each time this does, and write `{s}` here", .{ bind, taken }) });
 }
 
 /// Reports `e`, the value a lookup of a pair names, `m.at(h)`, or a part of it, `m.at(h).name`,
@@ -794,7 +804,7 @@ fn lookupMove(c: *Checker, e: *const ast.Expr, v: *const C.Expr, sink: Sink) !bo
     else
         try c.print("take it out with {s}, which leaves another in its place", .{replace});
     const message = try c.print("`{s}` is {s}a value in `{s}`, which still holds it, so it can't be moved {s}", .{ x, if (e == root) "" else "in ", holder, sink.into });
-    try refuse(c, e, sink, "move-item", message, try either(c, try copyFix(c, e.start, e.end, sink, v.type), take));
+    try refuse(c, e, sink, v.type, "move-item", message, try either(c, try copyFix(c, e.start, e.end, sink, v.type), take));
     return true;
 }
 
@@ -820,13 +830,13 @@ fn itemMove(c: *Checker, e: *const ast.Expr, item: *const ast.Expr, t: Type, sin
         const mutable = if ((try c.pathOf(item)).local) |i| c.locals.items[i].param and c.locals.items[i].mutable else false;
         const keep = try copyOrBorrow(c, e, sink, t);
         const fix = if (mutable) try either(c, keep, try c.print("take it out with {s}, which leaves another in its place", .{replace})) else keep;
-        return refuse(c, e, sink, "move-item", message, fix);
+        return refuse(c, e, sink, t, "move-item", message, fix);
     }
     // A constant is the program's: nothing holds it to give an item up, and a `let` views the
     // item, so only a copy is left.
     if (c.constOf(item) != null) {
         const message = try c.print("`{s}` is {s} `{s}`, a constant, which is the program's and nothing takes, so it can't be moved {s}", .{ x, if (e == item) "an item of" else "in an item of", list, sink.into });
-        return refuse(c, e, sink, "move-item", message, copy orelse "view it with a `let`");
+        return refuse(c, e, sink, t, "move-item", message, copy orelse "view it with a `let`");
     }
     // Of a value nothing names, as `make()[0]`, there is no place to borrow or take from,
     // and no view of it for a `let` (`view-temp`): the fixes don't drop `own`.
@@ -841,7 +851,7 @@ fn itemMove(c: *Checker, e: *const ast.Expr, item: *const ast.Expr, t: Type, sin
             try c.print("`{s}` is an item of `{s}`, which the array still holds, so it can't be moved {s}", .{ x, list, sink.into })
         else
             try c.print("`{s}` is in an item of `{s}`, which the array still holds, so it can't be moved {s}", .{ x, list, sink.into });
-        return refuse(c, e, sink, "move-item", message, try either(c, copy, try c.print("take it out with {s}, which leaves another in its place", .{replace})));
+        return refuse(c, e, sink, t, "move-item", message, try either(c, copy, try c.print("take it out with {s}, which leaves another in its place", .{replace})));
     }
     const message = if (e == item)
         try c.print("`{s}` is an item of `{s}`, which the list still holds, so it can't be moved {s}", .{ x, list, sink.into })
@@ -851,7 +861,7 @@ fn itemMove(c: *Checker, e: *const ast.Expr, item: *const ast.Expr, t: Type, sin
         try c.print("take it out of the list: `{s}->pop()` gives the last item, and {s} leaves another in its place", .{ list, replace })
     else
         try c.print("take it out with {s}, which leaves another in its place", .{replace});
-    try refuse(c, e, sink, "move-item", message, try either(c, copy, fix));
+    try refuse(c, e, sink, t, "move-item", message, try either(c, copy, fix));
 }
 
 /// Adjusts `v` to `want` when an implicit conversion fits. A narrowed optional can
@@ -1001,13 +1011,21 @@ pub fn unmetFix(c: *Checker, t: Type, i: u32) ![]const u8 {
     return unmetFixIn(c.diags, c.table.list, t, i, c.src);
 }
 
+/// `t`, the type of local `e`, as a view of it holds it here: what it holds once for each
+/// test that narrows it.
+fn heldType(c: *Checker, e: *const ast.Expr, t: Type) !Type {
+    var out = t;
+    for (0..@import("flow.zig").narrowings(c, try c.pathOf(e))) |_| out = @import("helpers.zig").narrowed(out) orelse break;
+    return out;
+}
+
 /// Moves local `i`, written `e`, to `sink`. `read` is its read in the checked tree,
 /// which becomes the move.
 pub fn move(c: *Checker, i: u32, e: *const ast.Expr, sink: Sink, read: *C.Expr) !void {
     const l = &c.locals.items[i];
     if (l.binding) |b| {
         const errors = c.diags.items.items.len;
-        try refuse(c, e, sink, "move-field", try c.print("`{s}` is a writable view of `{s}`, the place itself, so it can't be moved {s}: something must stay behind", .{ l.name, b.subject, sink.into }), try replaceOrCopy(c, e, sink, l.type));
+        try refuse(c, e, sink, try heldType(c, e, read.type), "move-field", try c.print("`{s}` is a writable view of `{s}`, the place itself, so it can't be moved {s}: something must stay behind", .{ l.name, b.subject, sink.into }), try replaceOrCopy(c, e, sink, l.type));
         return c.callNoteSince(i, errors);
     }
     read.kind = .{ .moved = i };
@@ -1023,17 +1041,17 @@ pub fn move(c: *Checker, i: u32, e: *const ast.Expr, sink: Sink, read: *C.Expr) 
     }
     if (l.loop.each) |x| if (x.mut) {
         const fix = try replaceOrCopy(c, e, sink, l.type);
-        try refuse(c, e, sink, "move-item", try c.print("`{s}` is an item of `{s}`, which the loop changes where it lies, so it can't be moved {s}: something must stay behind", .{ l.name, l.loop.item.?, sink.into }), fix);
+        try refuse(c, e, sink, try heldType(c, e, read.type), "move-item", try c.print("`{s}` is an item of `{s}`, which the loop changes where it lies, so it can't be moved {s}: something must stay behind", .{ l.name, l.loop.item.?, sink.into }), fix);
         return;
     };
     if (l.tasks.locked != null) {
         const fix = try replaceOrCopy(c, e, sink, l.type);
-        try refuse(c, e, sink, "move-locked", try c.print("`{s}` is the data the mutex keeps, borrowed by this `lock`'s block alone, so it can't be moved {s}: something must stay behind", .{ l.name, sink.into }), fix);
+        try refuse(c, e, sink, try heldType(c, e, read.type), "move-locked", try c.print("`{s}` is the data the mutex keeps, borrowed by this `lock`'s block alone, so it can't be moved {s}: something must stay behind", .{ l.name, sink.into }), fix);
         return;
     }
     if (l.mut_param) {
         const fix = try replaceOrCopy(c, e, sink, l.type);
-        try refuse(c, e, sink, "move-parameter", try c.print("`{s}` is a `mut` parameter, whose value the caller still owns and sees after the call, so it can't be moved {s}: something must stay behind", .{ l.name, sink.into }), try c.viewFirst(try c.inFix(i, sink), fix, c.isPlain(l.type)));
+        try refuse(c, e, sink, try heldType(c, e, read.type), "move-parameter", try c.print("`{s}` is a `mut` parameter, whose value the caller still owns and sees after the call, so it can't be moved {s}: something must stay behind", .{ l.name, sink.into }), try c.viewFirst(try c.inFix(i, sink), fix, c.isPlain(l.type)));
         return;
     }
     if (l.own_param and !sink.items) if (c.table.list.sliceItem(l.type)) |item| {
@@ -1050,7 +1068,7 @@ pub fn move(c: *Checker, i: u32, e: *const ast.Expr, sink: Sink, read: *C.Expr) 
             if (in_it) break :fix try c.print("for a view of it, a slice of all of it: `{s}`; or {s}", .{ slice, owner_fix });
             break :fix try c.print("{s}; or, for a view of it, a slice of all of it: `{s}`", .{ owner_fix, slice });
         } else owner_fix;
-        try refuse(c, e, sink, "move-parameter", try c.print("`{s}` is a parameter, which borrows {f} the caller still owns, so it can't be moved {s}", .{ l.name, diag.an(try c.tn(l.type)), sink.into }), try c.viewFirst(try c.inFix(i, sink), fix, c.isPlain(l.type)));
+        try refuse(c, e, sink, try heldType(c, e, read.type), "move-parameter", try c.print("`{s}` is a parameter, which borrows {f} the caller still owns, so it can't be moved {s}", .{ l.name, diag.an(try c.tn(l.type)), sink.into }), try c.viewFirst(try c.inFix(i, sink), fix, c.isPlain(l.type)));
         return;
     }
     try @import("views.zig").endViewsWith(c, .{ .local = i, .text = l.name }, e.start, try c.print("moved {s}", .{sink.into}), sink.string_from);
@@ -1264,19 +1282,19 @@ fn fieldMove(c: *Checker, e: *const ast.Expr, v: *C.Expr, sink: Sink) !void {
             return;
         }
         const named = try c.print("name the value first, as in `let {s} = {s}`, then move `{s}`", .{ name, object, path.items });
-        return refuse(c, e, sink, "move-field", try c.print("this moves `{s}`, {f}, out of `{s}`, and a field moves only out of a local the function owns or a new value, such as a call's result", .{ field, diag.an(try c.tn(t)), object }), try either(c, named, try copyFix(c, e.start, e.end, sink, t)));
+        return refuse(c, e, sink, t, "move-field", try c.print("this moves `{s}`, {f}, out of `{s}`, and a field moves only out of a local the function owns or a new value, such as a call's result", .{ field, diag.an(try c.tn(t)), object }), try either(c, named, try copyFix(c, e.start, e.end, sink, t)));
     }
     const i = x.kind.local;
     const l = c.locals.items[i];
     const name = l.name;
-    if (l.binding) |b| return refuse(c, e, sink, "move-field", try c.print("this moves `{s}`, {f}, out of `{s}`, a writable view of `{s}`: something must stay behind", .{ field, diag.an(try c.tn(t)), name, b.subject }), try replaceOrCopy(c, e, sink, t));
+    if (l.binding) |b| return refuse(c, e, sink, t, "move-field", try c.print("this moves `{s}`, {f}, out of `{s}`, a writable view of `{s}`: something must stay behind", .{ field, diag.an(try c.tn(t)), name, b.subject }), try replaceOrCopy(c, e, sink, t));
     if (l.anon.capture) return c.report(e.start, "capture-move", try c.print("this moves `{s}`, {f}, out of `{s}`, a local of the body this anonymous function is written in, which it borrows read-only for the call", .{ field, diag.an(try c.tn(t)), name }), try copyOrBorrow(c, e, sink, t));
-    if (l.loop.each) |it| if (it.mut) return refuse(c, e, sink, "move-field", try c.print("this moves `{s}`, {f}, out of `{s}`, an item of `{s}` that the loop changes where it lies: something must stay behind", .{ field, diag.an(try c.tn(t)), name, l.loop.item.? }), try replaceOrCopy(c, e, sink, t));
-    if (l.tasks.locked != null) return refuse(c, e, sink, "move-field", try c.print("this moves `{s}`, {f}, out of `{s}`, the data the mutex keeps, borrowed by this `lock`'s block alone: something must stay behind", .{ field, diag.an(try c.tn(t)), name }), try replaceOrCopy(c, e, sink, t));
-    if (l.mut_param) return refuse(c, e, sink, "move-field", try c.print("this moves `{s}`, {f}, out of the `mut` parameter `{s}`, whose value the caller still owns: something must stay behind", .{ field, diag.an(try c.tn(t)), name }), try c.viewFirst(try c.inFix(i, sink), try replaceOrCopy(c, e, sink, t), c.isPlain(t)));
+    if (l.loop.each) |it| if (it.mut) return refuse(c, e, sink, t, "move-field", try c.print("this moves `{s}`, {f}, out of `{s}`, an item of `{s}` that the loop changes where it lies: something must stay behind", .{ field, diag.an(try c.tn(t)), name, l.loop.item.? }), try replaceOrCopy(c, e, sink, t));
+    if (l.tasks.locked != null) return refuse(c, e, sink, t, "move-field", try c.print("this moves `{s}`, {f}, out of `{s}`, the data the mutex keeps, borrowed by this `lock`'s block alone: something must stay behind", .{ field, diag.an(try c.tn(t)), name }), try replaceOrCopy(c, e, sink, t));
+    if (l.mut_param) return refuse(c, e, sink, t, "move-field", try c.print("this moves `{s}`, {f}, out of the `mut` parameter `{s}`, whose value the caller still owns: something must stay behind", .{ field, diag.an(try c.tn(t)), name }), try c.viewFirst(try c.inFix(i, sink), try replaceOrCopy(c, e, sink, t), c.isPlain(t)));
     if (l.param) {
         const fix = try ownOrCopy(c, i, e, sink, t);
-        return refuse(c, e, sink, "move-field", try c.print("this moves `{s}`, {f}, out of the parameter `{s}`, which only borrows its value", .{ field, diag.an(try c.tn(t)), name }), try c.viewFirst(try c.inFix(i, sink), fix, c.isPlain(t)));
+        return refuse(c, e, sink, t, "move-field", try c.print("this moves `{s}`, {f}, out of the parameter `{s}`, which only borrows its value", .{ field, diag.an(try c.tn(t)), name }), try c.viewFirst(try c.inFix(i, sink), fix, c.isPlain(t)));
     }
     if (through != null) {
         // The optional the field is in, as written.
@@ -1291,15 +1309,15 @@ fn fieldMove(c: *Checker, e: *const ast.Expr, v: *C.Expr, sink: Sink) !void {
         // Named with `let`, the value is no longer the optional or the `T!E`, and
         // gives the field up; held by another, it would be moved out of that one, and
         // the narrowing doesn't follow it into a `let` of the outer one.
-        if (r.nested) return refuse(c, e, sink, "move-field", message, try copyOrBorrow(c, e, sink, t));
+        if (r.nested) return refuse(c, e, sink, t, "move-field", message, try copyOrBorrow(c, e, sink, t));
         const y = try c.freshNamed(if (through.?.type.base().namedIndex()) |s| valueName("_", c.table.types()[s].name) else "y");
         var moved: std.ArrayList(u8) = .empty;
         try moved.appendSlice(c.arena, y);
         for (names.items[names.items.len - above ..]) |n| try moved.print(c.arena, ".{s}", .{n});
         const named = try c.print("name the value first, as in `let {s} = own {s}`, then take `own {s}`", .{ y, c.source(held), moved.items });
-        return refuse(c, e, sink, "move-field", message, try either(c, named, try copyFix(c, e.start, e.end, sink, t)));
+        return refuse(c, e, sink, t, "move-field", message, try either(c, named, try copyFix(c, e.start, e.end, sink, t)));
     }
-    if (dropsAround(c, x.type, r.steps)) |d| return refuse(c, e, sink, "move-field", try c.print("this moves `{s}`, {f}, out of `{s}`, {s}", .{ field, diag.an(try c.tn(t)), name, try dropsWhole(c, x.type, d) }), try replaceOrCopy(c, e, sink, t));
+    if (dropsAround(c, x.type, r.steps)) |d| return refuse(c, e, sink, t, "move-field", try c.print("this moves `{s}`, {f}, out of `{s}`, {s}", .{ field, diag.an(try c.tn(t)), name, try dropsWhole(c, x.type, d) }), try replaceOrCopy(c, e, sink, t));
     try @import("views.zig").endViewsWith(c, .{ .local = i, .fields = names.items, .text = field }, e.start, try c.print("moved {s}", .{sink.into}), sink.string_from);
     const projection = for (r.steps) |step| {
         if (step.variant == null) continue;
@@ -1418,7 +1436,7 @@ fn either(c: *Checker, first: ?[]const u8, second: ?[]const u8) ![]const u8 {
 /// `own` stands on a `let`'s value, the edit that drops it comes first: the `let` then
 /// names the place, a read-only view of it, and moves nothing. Not where the rest of the
 /// block gives the name away, which no view can be (see `givenAway`).
-fn refuse(c: *Checker, e: *const ast.Expr, sink: Sink, code: []const u8, message: []const u8, fix: []const u8) !void {
+fn refuse(c: *Checker, e: *const ast.Expr, sink: Sink, ty: Type, code: []const u8, message: []const u8, fix: []const u8) !void {
     const g = sink.own_let orelse return c.report(e.start, code, message, fix);
     // A `let` declared without a value is given away anywhere after its declaration,
     // past the branch that assigns it.
@@ -1426,7 +1444,19 @@ fn refuse(c: *Checker, e: *const ast.Expr, sink: Sink, code: []const u8, message
     if (givenAway(c, sink.local.?, after)) return c.report(e.start, code, message, fix);
     const t = c.src.text;
     const line = try c.print("{s}{s}{s}", .{ t[sink.span[0]..g.start], c.source(g.kind.give), t[g.end..sink.span[1]] });
-    try c.reportEdit(e.start, code, message, .{ .start = sink.span[0], .end = sink.span[1], .text = line, .lead = "remove `own`: ", .note = try c.print(", a read-only view of it; or {s}", .{fix}) });
+    var edit: Checker.Edit = .{ .start = sink.span[0], .end = sink.span[1], .text = line, .lead = "remove `own`: ", .note = try c.print(", a read-only view of it; or {s}", .{fix}) };
+    // An untyped `let` shows the type of the place it now names, `ty`.
+    if (!sink.once) if (c.statement.current) |s| if (s == .local) {
+        const l = s.local;
+        const view = c.source(g.kind.give);
+        if (!l.pull and l.type_name == null and l.start == sink.span[0] and l.value.?.end == sink.span[1]) if (try typed_locals.bindingType(c, ty, view, null, l.name.start)) |typed| {
+            var value: Checker.Edit = .{ .start = g.start, .end = g.end, .text = view };
+            value.lead = edit.lead;
+            value.note = edit.note;
+            edit = try typed.forLocal(c, l, value);
+        };
+    };
+    try c.reportEdit(e.start, code, message, edit);
 }
 
 /// Whether `name`, the `let` being checked, is given away in `after`, the statements after

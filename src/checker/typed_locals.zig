@@ -8,8 +8,11 @@
 //! them (`edits`), a release build reports each, `untyped-local`, with its edit
 //! (`diagnostics`). A type it can't spell leaves the line untyped (`left`). A written type is
 //! never rewritten: one that differs from its value's is that `let`'s `type-mismatch`. A
-//! fix's `let`s get their types here too, each checked where the fix is given (`typeFixes`),
-//! and a fix checked again reports each its edit declares untyped (`editedDiagnostics`).
+//! fix's `let`s get their types here too: where the fix is built, from the type its producer
+//! knows the value has (`binding`), one text for its words and its edit, the fix then marked
+//! `typed`; else by a scan of the fix's text, each checked where the fix is given
+//! (`typeFixes`). A fix checked again reports each its edit declares untyped
+//! (`editedDiagnostics`).
 
 const std = @import("std");
 const arena_backing = @import("../arena_backing.zig");
@@ -504,8 +507,9 @@ const Speller = struct {
 /// Report a repair whose binding types the producer has already accounted for.
 /// Only the remaining producers need the legacy scan in `typeFixes`.
 pub fn reportRepair(c: *Checker, offset: u32, name: []const u8, message: []const u8, fix: Checker.Fix) !void {
-    try c.reportFix(offset, name, message, fix);
-    c.diags.items.items[c.diags.items.items.len - 1].typed_fix = true;
+    var f = fix;
+    f.typed = true;
+    try c.reportFix(offset, name, message, f);
 }
 
 /// Each `let` and `var` a fix writes shows its type by the rule a file's do (design/tooling.md, Typed locals): in the fix's words, in each piece of its edit, in the
@@ -926,9 +930,57 @@ fn narrowingEnded(c: *Checker, v: *const ast.Expr) !bool {
 /// as before a narrowing ended, which `typeFixes` doesn't see: `name` alone where the value
 /// starts with the type, or the type needs an import or can't be written.
 pub fn typedName(c: *Checker, name: []const u8, ty: Type, value: []const u8, at: u32) ![]const u8 {
-    if (ty == .err or try shows(c, value, at, ty, true)) return name;
-    const s = (try spelling(c, ty, null, at, null)) orelse return name;
+    const s = (try bindingType(c, ty, value, null, at)) orelse return name;
     return if (s.imports.len > 0) name else c.print("{s}: {s}", .{ name, s.text });
+}
+
+/// A `let` or `var` a repair writes, typed where the repair is built, from the type its
+/// producer knows the value has, by the rule a file's locals follow: one text for the
+/// fix's words and its edit, with the modules the type names that the file doesn't import.
+pub const Binding = struct {
+    /// As `let y: f64 = half(x)`, or untyped where the value shows its type or the type
+    /// can't be written.
+    text: []const u8,
+    imports: []const []const u8 = &.{},
+
+    /// The edit that writes it in place of `start..end`, with the imports its type needs.
+    pub fn edit(b: Binding, start: u32, end: u32) Checker.Edit {
+        return (Spelling{ .text = "", .imports = b.imports }).forEdit(.{ .start = start, .end = end, .text = b.text, .typed = true });
+    }
+
+    /// Adds the imports its type needs to `e`'s, where `e` has room for them: whether it had.
+    pub fn importInto(b: Binding, e: *Checker.Edit) bool {
+        var have: [2]?[]const u8 = .{ e.import, e.import_also };
+        for (b.imports) |m| {
+            if (std.mem.eql(u8, have[0] orelse "", m) or std.mem.eql(u8, have[1] orelse "", m)) continue;
+            const slot = for (&have) |*h| {
+                if (h.* == null) break h;
+            } else return false;
+            slot.* = m;
+        }
+        e.import, e.import_also = have;
+        return true;
+    }
+};
+
+/// `keyword name = value`, `value` (after `try`, as written) of type `ty`, typed as a
+/// local written at `at` would be: by the alias `checked`, the value checked, is declared
+/// with, where it is known (see `spelling`).
+pub fn binding(c: *Checker, keyword: []const u8, name: []const u8, ty: Type, value: []const u8, checked: ?*const C.Expr, at: u32) !Binding {
+    const s = (try bindingType(c, ty, value, checked, at)) orelse return .{ .text = try c.print("{s} {s} = {s}", .{ keyword, name, value }) };
+    return .{ .text = try c.print("{s} {s}: {s} = {s}", .{ keyword, name, s.text, value }), .imports = s.imports };
+}
+
+/// The type a local of value `value`, of type `ty`, shows after its name, as the file
+/// writes it at `at`, by the alias of `checked`, the value checked, where it has one; null
+/// where the value shows it (see `missing`) or it can't be written.
+pub fn bindingType(c: *Checker, ty: Type, value: []const u8, checked: ?*const C.Expr, at: u32) !?Spelling {
+    if (ty == .err) return null;
+    const v = if (std.mem.startsWith(u8, value, "try ")) value["try ".len..] else value;
+    if (ty == .string and v.len > 0 and v[0] == '"') return null;
+    if (ty == .bool and (std.mem.eql(u8, v, "true") or std.mem.eql(u8, v, "false"))) return null;
+    if (try shows(c, v, at, ty, false)) return null;
+    return spelling(c, ty, checked, at, null);
 }
 
 test findLets {

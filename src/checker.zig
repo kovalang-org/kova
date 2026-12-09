@@ -1364,6 +1364,7 @@ pub const Checker = struct {
     pub const argAlone = @import("checker/exprs.zig").argAlone;
     pub const placeAround = @import("checker/exprs.zig").placeAround;
     pub const argAloneType = @import("checker/exprs.zig").argAloneType;
+    pub const argAloneValue = @import("checker/exprs.zig").argAloneValue;
     pub const boolOf = @import("checker/exprs.zig").boolOf;
     pub const callValue = @import("checker/exprs.zig").callValue;
     pub const constOf = @import("checker/exprs.zig").constOf;
@@ -1985,6 +1986,7 @@ pub const Checker = struct {
     pub fn warnFix(c: *Checker, offset: u32, name: []const u8, message: []const u8, f: Fix) !void {
         try c.warnings.addEdit(c.src, offset, name, message, f.text, f.edit);
         c.warnings.items.items[c.warnings.items.items.len - 1].warning = true;
+        c.warnings.items.items[c.warnings.items.items.len - 1].typed_fix = f.typed;
     }
 
     /// A fix that is an edit: `text` in place of the bytes `start..end`, which the fix says
@@ -2017,6 +2019,8 @@ pub const Checker = struct {
         product: bool = false,
         /// A signature fragment, not an expression to parenthesize in its context.
         header_fragment: bool = false,
+        /// Each `let` and `var` it writes was typed where it was built (see `Fix.typed`).
+        typed: bool = false,
 
         /// An edit that writes `text` in place of `e`.
         pub fn of(e: *const ast.Expr, written: []const u8) Edit {
@@ -2030,7 +2034,13 @@ pub const Checker = struct {
     pub const Header = struct { io: diag.Piece, ret: [2]u32, decl: ?ast.FnHeader = null, test_decl: ?ast.Test = null };
 
     /// A fix in words, and as an edit where it is one (see `Edit`).
-    pub const Fix = struct { text: []const u8, edit: []const diag.Piece = &.{} };
+    pub const Fix = struct {
+        text: []const u8,
+        edit: []const diag.Piece = &.{},
+        /// Each `let` and `var` it writes was typed where it was built, from the type its
+        /// value has (`typed_locals.binding`), so the scan of fixes (`typeFixes`) leaves it.
+        typed: bool = false,
+    };
 
     /// `e` as a fix: "write `…`", its note, then the import and the `io` it needs, each with
     /// its piece of the edit.
@@ -2092,7 +2102,7 @@ pub const Checker = struct {
         try pieces.appendSlice(c.arena, e.also);
         const header = try c.headerEdit(e.io, e.fails);
         // A header that can't take the `io` the code passes leaves it nowhere to be written.
-        if (header.instead) |words| return .{ .text = words };
+        if (header.instead) |words| return .{ .text = words, .typed = e.typed };
         try pieces.appendSlice(c.arena, header.pieces);
         // The imports the edit needs, in one piece, so that two don't meet at one place:
         // The modules the expression names, and `std` for a changed header.
@@ -2117,8 +2127,8 @@ pub const Checker = struct {
         const words = try c.print("{s}`{s}`{s}{s}{s}{s}", .{ e.lead, e.text, e.note, import, unused, header.text });
         // Code with a part left to the writer, as `if x { … }`, or a header fixed from
         // outside, is no edit.
-        if (std.mem.indexOf(u8, e.text, "…") != null or !header.edit or unsure != null) return .{ .text = words };
-        return .{ .text = words, .edit = pieces.items };
+        if (std.mem.indexOf(u8, e.text, "…") != null or !header.edit or unsure != null) return .{ .text = words, .typed = e.typed };
+        return .{ .text = words, .edit = pieces.items, .typed = e.typed };
     }
 
     /// A module code a fix writes names by its last name, written `to::` (see `fixOf`).
@@ -2199,6 +2209,7 @@ pub const Checker = struct {
 
     pub fn reportFix(c: *Checker, offset: u32, name: []const u8, message: []const u8, f: Fix) !void {
         try c.diags.addEdit(c.src, offset, name, message, f.text, f.edit);
+        c.diags.items.items[c.diags.items.items.len - 1].typed_fix = f.typed;
     }
 
     /// Declares parameter `sp` of the body's function, named `name`. One named `_` binds

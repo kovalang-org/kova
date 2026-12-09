@@ -873,7 +873,7 @@ pub const Types = struct {
     }
 
     /// `List<item>`.
-    fn listOf_(ts: *Types, item: Type) !Type {
+    pub fn listOf_(ts: *Types, item: Type) !Type {
         return ts.instance(ts.std_decls.get("List").?, &.{item});
     }
 

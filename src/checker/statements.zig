@@ -4,6 +4,7 @@ const std = @import("std");
 const declared_ops = @import("declared_operators.zig");
 const binaryRangeBound = @import("../format.zig").binaryRangeBound;
 const written_types = @import("written_types.zig");
+const typed_locals = @import("typed_locals.zig");
 const iterators = @import("iterators.zig");
 const numeric = @import("numeric.zig");
 const embedded = @import("embedded.zig");
@@ -495,14 +496,15 @@ fn passOrTest(c: *Checker, e: Checker.Edit, ret: Type) !Checker.Fix {
         const y = try c.freshName();
         const w = try wrapFix(c, ret, r, y);
         f.lead = "bind it, ";
-        f.text = try c.print("let {s} = {s}", .{ y, e.text });
+        const b = try typed_locals.binding(c, "let", y, ret, e.text, null, e.start);
+        f.text = if (b.importInto(&f)) b.text else try c.print("let {s} = {s}", .{ y, e.text });
         f.note = try c.print(", then {s} `if {s}.error != null {{ {s} }}`", .{ w.lead, y, w.leave });
     } else {
         f.lead = "test it: ";
         f.text = try c.print("if {s}.error != null {{ … }}", .{e.text});
         f.note = "; to throw the error away on purpose, leave that block empty";
     }
-    return .{ .text = (try c.fixOf(f)).text };
+    return .{ .text = (try c.fixOf(f)).text, .typed = true };
 }
 
 /// Reports `let _ = value` or `var _ = value`: `_` binds nothing, so the line keeps
@@ -639,7 +641,7 @@ fn runs(c: *Checker, e: *const ast.Expr) bool {
 /// Checks a `let` or `var`.
 fn checkLocal(c: *Checker, l: ast.Local) !C.Stmt {
     const checked = try checkedLocal(c, l);
-    try @import("typed_locals.zig").record(c, l);
+    try typed_locals.record(c, l);
     return checked;
 }
 
@@ -729,7 +731,7 @@ fn checkedLocal(c: *Checker, l: ast.Local) !C.Stmt {
             const message = try c.print("`{s}` is declared {f}, but its value is {f}", .{ name, try written_types.typeAt(c, d, c.src, l.type_name.?.start), (try written_types.valueType(c, value)).withArticle() });
             if (fix) |f| {
                 try c.report(lv.start, "type-mismatch", message, f);
-            } else if (try @import("typed_locals.zig").spelling(c, value.type, value, l.name.start, null)) |s| {
+            } else if (try typed_locals.spelling(c, value.type, value, l.name.start, null)) |s| {
                 // A type written stale, as after its value's function changed what it returns:
                 // the value's own, as the build writes a missing one.
                 const tn_ = l.type_name.?;
@@ -853,17 +855,16 @@ fn writableLocal(c: *Checker, l: ast.Local) !C.Stmt {
     const checked = try c.writableLet(l);
     if (l.mutable) {
         const local = c.locals.items[checked.local.local];
-        const s = if (local.type != .err) try @import("typed_locals.zig").placeSpelling(c, local.type, local.bound.?.value, l.name.start, local.binding.?.maybe) else null;
+        const s = if (local.type != .err) try typed_locals.placeSpelling(c, local.type, local.bound.?.value, l.name.start, local.binding.?.maybe) else null;
         const annotation = if (s) |t| try c.print(": {s}", .{t.text}) else "";
-        try c.reportEdit(l.start, "view-var", try c.print("`{s}` is declared `var`, the function's own, and `mut {s}` is a writable view of a place another name owns: a view is bound with `let`", .{ l.name.text, c.source(stripParens(place)) }), .{
-            .start = l.start,
-            .end = lv.end,
-            .text = try c.print("let {s}{s} = {s}", .{ l.name.text, annotation, c.source(lv) }),
-            .lead = "name the place with `let`: write ",
-            .note = "; or, for a `var` of its own, give it a copy of the place",
-            .import = if (s) |t| if (t.imports.len > 0) t.imports[0] else null else null,
-            .import_also = if (s) |t| if (t.imports.len > 1) t.imports[1] else null else null,
-        });
+        var edit: Checker.Edit = .{ .start = l.start, .end = lv.end, .text = try c.print("let {s}{s} = {s}", .{ l.name.text, annotation, c.source(lv) }) };
+        if (s) |t| {
+            edit = t.forEdit(edit);
+            edit.typed = true;
+        }
+        edit.lead = "name the place with `let`: write ";
+        edit.note = "; or, for a `var` of its own, give it a copy of the place";
+        try c.reportEdit(l.start, "view-var", try c.print("`{s}` is declared `var`, the function's own, and `mut {s}` is a writable view of a place another name owns: a view is bound with `let`", .{ l.name.text, c.source(stripParens(place)) }), edit);
     }
     return checked;
 }

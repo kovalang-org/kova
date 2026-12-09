@@ -35,6 +35,7 @@ const literalValue = @import("../loops.zig").literalValue;
 const reductions = @import("reductions.zig");
 const numeric = @import("../numeric.zig");
 const ImportRow = @import("types.zig").ImportRow;
+const typed_locals = @import("../typed_locals.zig");
 
 pub const import_rows = [_]ImportRow{
     .{ .names = &.{"std::cmp"}, .fix = .{ .advice = "import `std::math`, which holds `math::min`, `math::max` and `math::clamp`" } },
@@ -311,7 +312,8 @@ pub fn powerHabit(c: *Checker, e: *const ast.Expr, want: ?Type) !void {
     const r = for (c.file.powers) |*r| {
         if (r.base.start == e.start and r.exponent.end == e.end) break r;
     } else return;
-    const base_any = try aloneType(c, r.base);
+    const base_v = try aloneValue(c, r.base);
+    const base_any = if (base_v) |v| v.type else null;
     const exp_any = try aloneType(c, r.exponent);
     // C's `x * *p` written `x**p`: what the pointer points to, read, and no power.
     if (exp_any) |pt| if (c.table.list.pointee(pt) != null) {
@@ -341,7 +343,7 @@ pub fn powerHabit(c: *Checker, e: *const ast.Expr, want: ?Type) !void {
         const why = if (n.? == 2) "a square is the number times itself" else "a small whole power is the number multiplied by itself";
         // A base with a call is bound on the line before, where that runs it once.
         var twice: Twice = .{ .c = c, .e = e };
-        const once = try twice.of(r.base);
+        const once = try twice.of(.{ .e = r.base, .t = base_t, .v = base_v });
         var product: std.ArrayList(u8) = .empty;
         for (0..n.?) |k| try product.print(c.arena, "{s}{s}", .{ if (k == 0) "" else " * ", once });
         var edit: Checker.Edit = .of(e, product.items);
@@ -400,9 +402,14 @@ fn write(c: *Checker, r: *ast.Power, why: []const u8, fix: Checker.Fix) !void {
 /// The type of `x`, an operand of `**`, checked alone; null for a literal, which takes
 /// its type from the other side, and for one that doesn't check.
 fn aloneType(c: *Checker, x: *const ast.Expr) !?Type {
+    return if (try aloneValue(c, x)) |v| v.type else null;
+}
+
+/// `x` checked alone, as `aloneType`.
+fn aloneValue(c: *Checker, x: *const ast.Expr) !?*const C.Expr {
     if (needsContext(x)) return null;
-    const t = try c.argAloneType(x);
-    return if (t == .err) null else t;
+    const v = try c.argAloneValue(x);
+    return if (v.type == .err) null else v;
 }
 
 /// `t` where it is a number type.
@@ -530,13 +537,15 @@ fn eqlLooseName(a: []const u8, f: []const u8) bool {
 }
 
 /// An argument of a call of `std::math` written another way: as written, and its type:
-/// null for a literal, which takes its type where it goes, `.err` for one that doesn't check.
-pub const Arg = struct { e: *const ast.Expr, t: ?Type };
+/// null for a literal, which takes its type where it goes, `.err` for one that doesn't check;
+/// `v`, its checked value, where known, whose alias a `let` of it shows.
+pub const Arg = struct { e: *const ast.Expr, t: ?Type, v: ?*const C.Expr = null };
 
 /// `x` checked alone, as an `Arg`.
 pub fn argOf(c: *Checker, x: *const ast.Expr) !Arg {
     if (needsContext(x)) return .{ .e = x, .t = null };
-    return .{ .e = x, .t = try c.argAloneType(x) };
+    const v = try c.argAloneValue(x);
+    return .{ .e = x, .t = v.type, .v = v };
 }
 
 /// Each of `xs` checked alone, as an `Arg`.
@@ -695,7 +704,7 @@ fn asF64(c: *Checker, a: Arg) ![]const u8 {
 /// correctly rounded square (design/expressions.md, `std::math`).
 pub fn square(c: *Checker, e: *const ast.Expr, base: Arg) !Fixed {
     var twice: Twice = .{ .c = c, .e = e };
-    const x = try twice.of(base.e);
+    const x = try twice.of(base);
     var edit: Checker.Edit = .of(e, try c.print("{s} * {s}", .{ x, x }));
     edit.product = true;
     return .{ .fix = try twice.fix(edit), .why = square_why };
@@ -734,8 +743,8 @@ fn integerFix(c: *Checker, e: *const ast.Expr, name: []const u8, n: Arg, t: Type
         var twice: Twice = .{ .c = c, .e = e };
         if (!t.isSigned()) {
             if (inner.kind == .binary and inner.kind.binary.op == .sub) {
-                const a = try twice.of(inner.kind.binary.lhs);
-                const b = try twice.of(inner.kind.binary.rhs);
+                const a = try twice.of(.{ .e = inner.kind.binary.lhs, .t = t });
+                const b = try twice.of(.{ .e = inner.kind.binary.rhs, .t = t });
                 var edit: Checker.Edit = .of(e, try c.print("math::max({s}, {s}) - math::min({s}, {s})", .{ a, b, a, b }));
                 edit.import = "std::math";
                 return .{ .fix = try twice.fix(edit), .why = try c.print("{f} is never negative, and `{s}` fails its check where the right side is the larger: the distance between two values is the larger less the smaller", .{ diag.an(try c.tn(t)), c.source(inner) }) };
@@ -768,8 +777,8 @@ fn division(c: *Checker, e: *const ast.Expr, name: []const u8, d: *const ast.Exp
         return .{ .fix = try c.fixOf(.{ .start = e.start, .end = e.end, .text = text, .import = "std::math" }), .why = why };
     }
     var twice: Twice = .{ .c = c, .e = e };
-    const x = try twice.of(a);
-    const y = try twice.of(b);
+    const x = try twice.of(.{ .e = a, .t = t });
+    const y = try twice.of(.{ .e = b, .t = t });
     const tn = try c.tn(t);
     const ceil = std.mem.eql(u8, name, "ceil");
     var text = if (!t.isSigned())
@@ -811,39 +820,51 @@ pub const Twice = struct {
     e: *const ast.Expr,
     names: std.ArrayList([]const u8) = .empty,
     values: std.ArrayList([]const u8) = .empty,
+    /// Each value, with its type and checked value where its producer knows them, which
+    /// its `let` shows.
+    args: std.ArrayList(Arg) = .empty,
 
     /// `x` as the fix writes it each time: the name it is bound to where it holds a call,
     /// else as written, in parentheses where it is more than a name, a path or a literal.
-    pub fn of(t: *Twice, x: *const ast.Expr) ![]const u8 {
-        if (!hasCall(x)) return baseText(t.c, x);
+    pub fn of(t: *Twice, x: Arg) ![]const u8 {
+        if (!hasCall(x.e)) return baseText(t.c, x.e);
         const name = try t.c.freshAvoiding("y", t.names.items);
         try t.names.append(t.c.arena, name);
-        try t.values.append(t.c.arena, try t.c.text(x));
+        try t.values.append(t.c.arena, try t.c.text(x.e));
+        try t.args.append(t.c.arena, x);
         return name;
     }
 
-    /// The fix `edit`, with each value bound first.
+    /// The fix `edit`, with each value bound first, by a `let` typed here.
     pub fn fix(t: *Twice, edit: Checker.Edit) !Checker.Fix {
         const c = t.c;
         if (t.names.items.len == 0) return c.fixOf(edit);
+        const at = lineBefore(c, t.e);
+        // Where the statement starts, whose names the types are written with.
+        const from = if (at) |a| a.start + @as(u32, @intCast(a.indent.len)) else t.e.start;
+        var x = edit;
+        x.typed = true;
         var lets: std.ArrayList(u8) = .empty;
+        var lines: std.ArrayList(u8) = .empty;
         var values: std.ArrayList(u8) = .empty;
-        for (t.names.items, t.values.items, 0..) |n, v, k| {
+        for (t.names.items, t.values.items, t.args.items, 0..) |n, v, arg, k| {
             const sep = if (k == 0) "" else if (k + 1 == t.names.items.len) " and " else ", ";
-            try lets.print(c.arena, "{s}`let {s} = {s}`", .{ sep, n, v });
+            const typed = try typed_locals.binding(c, "let", n, arg.t orelse .err, v, arg.v, from);
+            // An edit takes two imports; words alone don't say one. A type that needs
+            // another stays unwritten.
+            const b = if (typed.imports.len == 0 or (at != null and typed.importInto(&x))) typed.text else try c.print("let {s} = {s}", .{ n, v });
+            try lets.print(c.arena, "{s}`{s}`", .{ sep, b });
             try values.print(c.arena, "{s}`{s}`", .{ sep, v });
+            if (at) |a| try lines.print(c.arena, "{s}{s}\n", .{ a.indent, b });
         }
-        if (lineBefore(c, t.e)) |at| {
-            var lines: std.ArrayList(u8) = .empty;
-            for (t.names.items, t.values.items) |n, v| try lines.print(c.arena, "{s}let {s} = {s}\n", .{ at.indent, n, v });
-            var x = edit;
+        if (at) |a| {
             const pieces = try c.arena.alloc(diag.Piece, 1);
-            pieces[0] = .{ .start = at.start, .end = at.start, .text = lines.items };
+            pieces[0] = .{ .start = a.start, .end = a.start, .text = lines.items };
             x.also = pieces;
             x.note = try c.print("{s}, with {s} on the line before, so {s} runs once", .{ edit.note, lets.items, values.items });
             return c.fixOf(x);
         }
-        return .{ .text = try c.print("bind {s} first, {s}, where it runs once each time this does, and write `{s}` here: not on the line before, which would run it once where this part runs it again or not at all", .{ values.items, lets.items, edit.text }) };
+        return .{ .text = try c.print("bind {s} first, {s}, where it runs once each time this does, and write `{s}` here: not on the line before, which would run it once where this part runs it again or not at all", .{ values.items, lets.items, edit.text }), .typed = true };
     }
 };
 
@@ -1091,7 +1112,7 @@ fn recipeCall(c: *Checker, s: Shape, args: []const *ast.Expr, on: ?Arg, lead: []
     if (x.t != null and (x.t.? == .err or !x.t.?.isFloat())) return false;
     const message = try because(c, lead, try c.print("`{s}` is not built, and is written with what is", .{name}));
     var twice: Twice = .{ .c = c, .e = s.e };
-    const v = try twice.of(x.e);
+    const v = try twice.of(x);
     // `math::PI` is an `f64`.
     const f64_only = x.t == null or x.t.? == .f64;
     switch (r) {
