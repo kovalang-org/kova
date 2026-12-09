@@ -407,6 +407,7 @@ fn (db: mut Db)->transfer(amount: u64, io: std::Io) !DbError {
 | `seek`, or C's `"r+"` | A position is state tasks can't share, and C itself requires a seek between a read and a write. An offset on each call, on `fs::RandomAccessFile`, does the job. |
 | A path type, as Rust's `PathBuf` or Python's `pathlib` | It needs a conversion at every boundary and is a second string type. Its one gain, a clean form, is what `path::clean` gives. |
 | `path::join` | Interpolation reads as the path it makes, and each language's `join` does a second job: Go's cleans, and Python's and Rust's drop the base for an absolute part. |
+| `x.starts_with("${dir}/")` refused, with `path::within(x, dir)` as its fix | A path is a `String`, so a rule can't tell a path from a git ref, a key or a URL, and `within` answers another question: it cleans both sides, so `./dir/a` is under `dir`, and it holds for `x == dir`. The fix would change what right code does ([Tooling](tooling.md#tooling)); a port of a Go command-line tool in `bench/`, which compares names byte for byte, wrote `x.len() > y.len() && x[y.len()] == '/' && x.starts_with(y)` to get past it. |
 | An extension with its dot, as Go's `Ext` and Node's `extname` | Go's `Ext(".bashrc")` is `.bashrc`. The separator belongs to neither part. |
 | `chdir` | It changes, at a distance, what every relative path in every task means. |
 | `fs::exists(p) bool` | It reads a refused permission as absent. `fs::stat` returns null instead. |

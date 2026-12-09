@@ -94,7 +94,7 @@ pub fn emptyCountPart(c: *Checker, e: *const ast.Expr, part_expr: *const ast.Exp
     return true;
 }
 
-/// Python's `split()` and `maxsplit`, and literal separators with a better spelling.
+/// Python's `split()` and `maxsplit`, and a byte or an empty literal for the separator.
 fn splitSeparator(c: *Checker, a: habits.Args) habits.Error!bool {
     if (a.e.kind != .method_call) return false;
     const x = c.source(a.e.kind.method_call.object);
@@ -107,9 +107,6 @@ fn splitSeparator(c: *Checker, a: habits.Args) habits.Error!bool {
             const bytes = arg.kind.string;
             if (bytes.len == 0) {
                 try c.report(arg.start, "empty-part", "`split` takes a separator of one byte or more, and `\"\"` is empty: an empty separator means something different in each language", try c.print("split at a byte or a run of them, as `{s}.split(\",\")`; for the bytes one at a time, `for b in {s}.bytes() {{`", .{ x, x }));
-            } else if (isOneOf(bytes, &.{ "\n", "\r\n" })) {
-                const detail = if (bytes.len == 1) "; it also keeps the `\\r` of a `\\r\\n`" else "; it also misses bare `\\n` line ends";
-                try c.reportEdit(a.e.start, "split-lines", try c.print("`{s}` gives an empty last piece if the text ends at that separator{s}. `lines()` handles both line endings and gives no empty line for a final line end", .{ c.source(a.e), detail }), .of(a.e, try c.print("{s}.lines()", .{x})));
             } else return false;
         },
         else => {

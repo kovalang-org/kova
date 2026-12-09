@@ -1,6 +1,5 @@
-//! Path habits: other languages' path functions, a join, a directory's prefix test and an
-//! extension compared with its dot. A path is a `String`, and
-//! `std::path` reads it; one is built by interpolation.
+//! Path habits: other languages' path functions, a join and an extension compared with its
+//! dot. A path is a `String`, and `std::path` reads it; one is built by interpolation.
 //! The block at the end holds the disk's answers, `fs::cwd` and `fs::realpath`, by other
 //! languages' names, and `chdir`, which has none; then the functions on names, `fs::stat`,
 //! `readdir`, `mkdir`, `remove`, `remove_tree`, `rename`, `symlink`, `readlink`,
@@ -32,7 +31,6 @@ pub const call_rows = [_]habits.Row{
 pub const value_rows = [_]habits.ValueRow{.{ .handler = pathOf }};
 
 pub const args_rows = [_]habits.ArgsRow{
-    .{ .functions = &.{"String.starts_with"}, .handler = prefixTest },
     // `fs::chmod(p, 644, io)`, a disk's (below).
     .{ .functions = &.{"fs::chmod"}, .handler = decimalMode },
 };
@@ -239,25 +237,6 @@ fn fix(c: *Checker, e: *const ast.Expr, missing: []const u8, at: u32, o: Ours, a
         },
     }
     try c.reportEdit(at, "unknown-function", message, edit);
-    return true;
-}
-
-/// `p.starts_with("${dir}/")`, a directory's prefix test by its bytes, which misses `p` being
-/// `dir` and reads `./src` or `src//a` as outside `src`: it is `path::within(p, dir)`, on
-/// the clean forms.
-fn prefixTest(c: *Checker, a: habits.Args) habits.Error!bool {
-    if (a.e.kind != .method_call or a.args.len != 1) return false;
-    const arg = stripParens(a.args[0]);
-    if (arg.kind != .interp) return false;
-    const pieces = arg.kind.interp;
-    if (pieces.len != 2 or pieces[0] != .value or pieces[1] != .bytes or !std.mem.eql(u8, pieces[1].bytes, "/")) return false;
-    const v = pieces[0].value;
-    if (v.spec_start != 0) return false;
-    _ = try c.argsAlone(a.args);
-    const p = c.source(a.e.kind.method_call.object);
-    const dir = c.source(v.expr);
-    const path = try c.file.fixModule(c.arena, c.file.modules.find("std::path").?);
-    try c.reportEdit(a.e.start, "path-prefix", try c.print("`{s}` tests whether `{s}` is under the directory `{s}` by its bytes, which misses `{s}` being `{s}` and reads `./{s}` or `{s}//x` as outside it: that is `path::within`, by whole names of the clean forms", .{ c.source(a.e), p, dir, p, dir, dir, dir }), .{ .start = a.e.start, .end = a.e.end, .text = try c.print("{s}::within({s}, {s})", .{ path.name, p, dir }), .import = path.path });
     return true;
 }
 

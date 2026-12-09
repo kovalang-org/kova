@@ -102,7 +102,7 @@ Unicode properties, case, graphemes, display width and normalisation belong to t
 
 **Another language's form gets a fix that names Kova's**, one way per job: `find`, `indexOf`, `rfind`, `split_once`, `strip_prefix`, `lstrip`, `split_whitespace`, `splitlines`, `to_lowercase`, `EqualFold` and their kin; Go's `strings.HasPrefix(s, p)` becomes the method on `s`. A few habits get a form of their own:
 
-- **`s.split("\n")` doesn't compile**: `s.lines()`, since a final `\n` gives an empty last piece. `split()` with no separator, Python's, gets `words()`.
+- **`split()` with no separator, Python's, doesn't compile**: `words()`. `s.split("\n")` compiles and gives the exact pieces; `lines()` is the walk that reads both line ends.
 - **An `index_of` compared with null and never read**, `if s.index_of(x) != null`, doesn't compile (`index-test`): `s.contains(x)`. So do Java's and JavaScript's tests against `-1`, as `index_of` is their word and a `?usize` is never `-1`.
 - **A prefix compared by its length**, `s.len() >= 8 && s[..<8] == "https://"`, doesn't compile (`prefix-length`): `starts_with`, then `trim_prefix`. The cases used `header[..<16] == "content-length: "` three times.
 
@@ -255,6 +255,7 @@ The first bad byte wins over a short end. Each decoder's alphabet and groups: [T
 | `split` giving a list, as Go's `Split` | A list can't hold views, so every piece would be cloned; 14 of 23 splits in a Go CLI were walked once |
 | `split(sep, n)`, Go's `SplitN` | `cut`, and `cut` again on `.after` |
 | `lines` keeping the `\n`, as Go's `Lines` | Every caller trims it |
+| `s.split("\n")` and `s.split("\r\n")` refused, with `s.lines()` as the fix | They differ from `lines()` on a final line end, on the `\r` of a `\r\n` and on a bare `\n` in a `\r\n` format, and the pieces of a split join back into the text where lines don't: the fix would change what right code does ([Tooling](tooling.md#tooling)). In the dry run a writer of a parser whose input splits at `\n` alone wrote an `index_of` loop by hand to get past it |
 | `sep.join(xs)`, as Python; `strings.Join(xs, sep)`, as Go | `xs.join(sep)` reads in order: the items, then what goes between |
 | Trimming a set of characters, Go's `Trim(s, cutset)` | Go's `TrimLeft(s, "http://")` is misread as taking a prefix often enough that staticcheck warns (SA1024); `trim_prefix` names a part |
 

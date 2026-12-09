@@ -163,7 +163,8 @@ Positions are byte offsets. A searched part is a non-empty `String`: a literal `
 
 - Only the last row allocates.
 - Use `s.starts_with(prefix)` instead of slicing and comparing a prefix by its literal length (`prefix-length`).
-- `s.index_of(p) != null` with the index unread is `index-test`: use `s.contains(p)`. `s.split("\n")` is `split-lines`: use `s.lines()`.
+- `s.index_of(p) != null` with the index unread is `index-test`: use `s.contains(p)`.
+- `s.split("\n")` gives the exact pieces: a final `\n` gives an empty last piece, a `\r` before a `\n` stays in its piece, and the pieces joined with `"\n"` give `s` back. `s.lines()` reads `\n` or `\r\n` and drops a final end. A format with one line end, as a `\r\n` protocol that refuses a bare `\n`, splits at it.
 
 ```kova
 import std

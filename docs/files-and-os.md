@@ -114,7 +114,7 @@ pub fn source_files(root: String, io: std::Io) List<String>!std::IoError {
 | `path::trim_extension(p)` | `String in p` | `"a/b.tar.gz"` to `"a/b.tar"` |
 | `path::clean(p)` | `String` | `"a//./b/../c/"` to `"a/c"` |
 | `path::is_absolute(p)` | `bool` | |
-| `path::within(p, dir)` | `bool` | whole names: `within("src2", "src")` is false |
+| `path::within(p, dir)` | `bool` | whole names of the clean forms: `within("src2", "src")` is false; `within("src", "src")` and `within("./src/a", "src/")` are true |
 | `path::relative(p, dir)` | `?String` | `relative("a/b", "a/c")` is `"../b"` |
 | `path::resolve(p, dir)` | `String` | `p` if absolute, else under `dir`; cleaned |
 | `path::matches(pattern, name)` | `bool!path::PatternError` | glob against the whole name without cleaning it |
@@ -122,7 +122,7 @@ pub fn source_files(root: String, io: std::Io) List<String>!std::IoError {
 
 - To apply a glob to a path's last component, use `try path::matches("*.kova", path::basename(p))`. `*` and `?` never match `/`; `?` matches one UTF-8 code point. For ranges, negation, escapes, and malformed patterns, see `kova doc path::matches`.
 - No `path::join`: `"${dir}/${name}"`, or `path::resolve(b, a)` when `b` may be absolute. Extensions have no dot: `== ".md"` is `dotted-extension`.
-- Absolute path: `path::resolve(p, try fs::cwd(io))`. `within` is lexical; to confine untrusted paths, compare `fs::realpath` results.
+- Absolute path: `path::resolve(p, try fs::cwd(io))`. `within` is lexical; to confine untrusted paths, compare `fs::realpath` results. A prefix by bytes, as of a git ref, a key or a URL, is `x.starts_with("${dir}/")`.
 
 ## Flags
 
