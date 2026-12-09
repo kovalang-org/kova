@@ -153,6 +153,8 @@ class Receipts(unittest.TestCase):
         scope.chmod(0o755)
         self.enterContext(patch.object(target_cases(), 'DELEGATED', [str(scope)]))
         self.out = self.enterContext(redirect_stdout(io.StringIO()))
+        # A Gate's slots come from the machine (a command per CPU); the side-by-side fuzz chunks need three at once.
+        self.enterContext(patch('batch.host_slots', return_value=(4, 2)))
 
     def driver(self, verbose=False):
         g = Gate(self.root, {'ownership_fuzz': False, 'tls_suites': False},

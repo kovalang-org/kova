@@ -5,6 +5,7 @@ import threading
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 from batch import Gate, Slots, green_full_receipts, lane_rank, needs, timed_lane_order
 
@@ -12,6 +13,9 @@ from batch import Gate, Slots, green_full_receipts, lane_rank, needs, timed_lane
 class Schedule(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(TemporaryDirectory(dir='/var/tmp')))
+        # A Gate's slots come from the machine (a command per CPU); the tests hold up to two commands at once, so they
+        # fix the machine rather than wait forever on one CPU.
+        self.enterContext(patch('batch.host_slots', return_value=(4, 2)))
 
     def receipt(self, name, stamp, rows, verdict='pass'):
         path = self.root / 'full' / name
