@@ -98,12 +98,12 @@ fn gateClass(arena: Allocator, io: Io, dir: Io.Dir) !GateClass {
     return .eligible;
 }
 
-/// Whether a line of the case's `tests.txt`, `runs.txt` or `host.txt` sets a variable that
+/// Whether a line of the case's `tests.txt` or `runs.txt` sets a variable that
 /// names or sizes kova's cache, `HOME`, `XDG_CACHE_HOME` or `KOVA_CACHE_MIB`: such a case
 /// tests the cache, so it starts from an empty one of its own, not from the C objects the
 /// other cases share (`pool.zig`, `sharedCCache`).
 pub fn testsCache(arena: Allocator, io: Io, case_dir: Io.Dir) !bool {
-    for ([_][]const u8{ "tests.txt", "runs.txt", "host.txt" }) |file| {
+    for ([_][]const u8{ "tests.txt", "runs.txt" }) |file| {
         const text = case_dir.readFileAlloc(io, file, arena, .unlimited) catch |err| switch (err) {
             error.FileNotFound => continue,
             else => |e| return e,
