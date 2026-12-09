@@ -2,10 +2,13 @@
 //! supplies the real C spellings at the ABI boundary; other qualified names
 //! are object-local. The system linker binds all foreign objects/libraries.
 //!
-//! On arm64, an address the code takes of a function the object doesn't define goes through
-//! its GOT slot (`adrp` + `ldr`), as the Mach-O writer's does: a position-independent
-//! executable, which Ubuntu's and Debian's compilers link by default, can't reach a shared C
-//! library's function PC-relatively, and the linker refuses `adrp` + `add` of one.
+//! On arm64, an address the code takes of a C import goes through its GOT slot (`adrp` +
+//! `ldr`), as x86-64's code does (`GOTPCREL`), whether or not the object defines it: a
+//! position-independent executable, which Ubuntu's and Debian's compilers link by default,
+//! can't reach a shared C library's function PC-relatively, and the linker refuses `adrp` +
+//! `add` of one; a shared library's link refuses it of the library's own export too (one its
+//! `c.h` declares), which a program may interpose. (The Mach-O writer loads only what the object
+//! doesn't define: Apple's linker binds a dynamic library's own references to its definitions.)
 const std = @import("std");
 const elf = std.elf;
 const image = @import("image.zig");
@@ -179,7 +182,7 @@ pub fn write(a: Allocator, fragments: []const image.Fragment, names: Names, w: *
             const len = f.sections[fix.section].bytes.len;
             if (fix.offset > len or width > len - fix.offset) return error.InvalidImage;
             const symbol = ids[fix.symbol];
-            if (names.arch == .arm64 and syms.items[symbol].st_shndx == elf.SHN_UNDEF)
+            if (names.arch == .arm64 and f.symbols[fix.symbol].linkage == .imported and syms.items[symbol].st_info >> 4 == elf.STB_GLOBAL)
                 ty = try gotLoad(a, &sections.items[first + fix.section], fix, ty);
             try rels[fix.section].append(a, .{ .r_offset = fix.offset, .r_info = (@as(u64, symbol) << 32) | ty, .r_addend = fix.addend });
         }
@@ -285,9 +288,9 @@ fn relocation(arch: Arch, kind: image.Kind) error{Unsupported}!struct { u32, usi
     }
 }
 
-/// The relocation type `ty`, of `fix` in `section`, of arm64 code against a symbol the object
-/// doesn't define: an `adrp` of its page becomes one of its GOT slot's page, and the `add` of
-/// its offset in the page a 64-bit `ldr` of the slot. A branch or a pointer in data is the
+/// The relocation type `ty`, of `fix` in `section`, of arm64 code against a C import, defined
+/// elsewhere or exported here: an `adrp` of its page becomes one of its GOT slot's page, and
+/// the `add` of its offset in the page a 64-bit `ldr` of the slot. A branch or a pointer in data is the
 /// linker's to bind (a PLT entry, a dynamic relocation) and stays. Generated code reads no
 /// data of another object: a load or store of one is refused, as its `adrp` now names the slot.
 fn gotLoad(a: Allocator, section: *Section, fix: image.Fixup, ty: u32) Error!u32 {
@@ -326,7 +329,7 @@ fn appendSection(a: Allocator, sections: *Sections, shstr: *std.ArrayList(u8), n
     return i;
 }
 
-test "arm64 code takes the address of a function the object doesn't define from its GOT slot" {
+test "arm64 code takes the address of a C import from its GOT slot, one the object defines too" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -343,21 +346,26 @@ test "arm64 code takes the address of a function the object doesn't define from 
             return if (std.mem.eql(u8, n.scope, "C")) n.spelling else null;
         }
     }.of;
-    const code = [_]u32{ 0x90000000, 0x91000000, 0x90000021, 0x91000421, 0x94000000, 0xd65f03c0 };
+    const code = [_]u32{ 0x90000000, 0x91000000, 0x90000021, 0x91000421, 0x90000002, 0x91000042, 0x94000000, 0xd65f03c0 };
     const body: image.Fragment = .{
-        // adrp x0, free; add x0, x0; adrp x1, own; add x1, x1; bl free; ret
+        // adrp x0, free; add x0, x0; adrp x1, own; add x1, x1; adrp x2, main; add x2, x2; bl free; ret
         .sections = &.{.{ .permissions = .code, .alignment = .@"4", .bytes = word(&code) }},
         .symbols = &.{
-            .{ .linkage = .{ .exported = .{ .name = .{ .scope = "C", .spelling = "main" }, .range = .{ .section = 0, .size = 24 } } } },
+            .{ .linkage = .{ .exported = .{ .name = .{ .scope = "C", .spelling = "main" }, .range = .{ .section = 0, .size = 32 } } } },
             .{ .linkage = .{ .imported = .{ .scope = "C", .spelling = "free" } } },
-            .{ .linkage = .{ .local = .{ .section = 0, .offset = 20, .size = 4 } } },
+            .{ .linkage = .{ .local = .{ .section = 0, .offset = 28, .size = 4 } } },
+            // The object's own export, declared as a C import: a shared library's link may not
+            // bind it here, as a program can interpose it.
+            .{ .linkage = .{ .imported = .{ .scope = "C", .spelling = "main" } } },
         },
         .fixups = &.{
             .{ .section = 0, .offset = 0, .symbol = 1, .kind = Arm64.adr_prel_pg_hi21.tag() },
             .{ .section = 0, .offset = 4, .symbol = 1, .kind = Arm64.add_abs_lo12_nc.tag() },
             .{ .section = 0, .offset = 8, .symbol = 2, .kind = Arm64.adr_prel_pg_hi21.tag() },
             .{ .section = 0, .offset = 12, .symbol = 2, .kind = Arm64.add_abs_lo12_nc.tag() },
-            .{ .section = 0, .offset = 16, .symbol = 1, .kind = Arm64.call26.tag() },
+            .{ .section = 0, .offset = 16, .symbol = 3, .kind = Arm64.adr_prel_pg_hi21.tag() },
+            .{ .section = 0, .offset = 20, .symbol = 3, .kind = Arm64.add_abs_lo12_nc.tag() },
+            .{ .section = 0, .offset = 24, .symbol = 1, .kind = Arm64.call26.tag() },
         },
     };
     var object: std.Io.Writer.Allocating = .init(a);
@@ -375,9 +383,9 @@ test "arm64 code takes the address of a function the object doesn't define from 
         if (std.mem.eql(u8, name, ".rela.text")) for (std.mem.bytesAsSlice(elf.Elf64_Rela, content)) |r|
             try types.append(a, @fromBackingInt(@as(u32, @truncate(r.r_info))));
     }
-    try std.testing.expectEqualSlices(elf.R_AARCH64, &.{ .ADR_GOT_PAGE, .LD64_GOT_LO12_NC, .ADR_PREL_PG_HI21, .ADD_ABS_LO12_NC, .CALL26 }, types.items);
-    // `add x0, x0, #0` became `ldr x0, [x0]`; the rest is as written.
-    try std.testing.expectEqualSlices(u8, word(&.{ code[0], 0xf9400000, code[2], code[3], code[4], code[5] }), text);
+    try std.testing.expectEqualSlices(elf.R_AARCH64, &.{ .ADR_GOT_PAGE, .LD64_GOT_LO12_NC, .ADR_PREL_PG_HI21, .ADD_ABS_LO12_NC, .ADR_GOT_PAGE, .LD64_GOT_LO12_NC, .CALL26 }, types.items);
+    // `add x0, x0, #0` became `ldr x0, [x0]`, and x2's too; the rest is as written.
+    try std.testing.expectEqualSlices(u8, word(&.{ code[0], 0xf9400000, code[2], code[3], code[4], 0xf9400042, code[6], code[7] }), text);
     // A load from another object's data is refused: its `adrp` would name the GOT slot.
     var load = body;
     load.fixups = &.{
