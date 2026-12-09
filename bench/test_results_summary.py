@@ -14,11 +14,56 @@ class ResultsSummaryTest(unittest.TestCase):
         data = read_receipt(LATEST)
         data['config']['reps'] = 1
         data['prepare']['rows'] = {'nbody-main': {'package': 'nbody'}}
-        data['prepare']['packages'] = {'nbody': {'errors': {}}}
+        lanes = {'native': {}, 'c-handwritten': {}}
+        data['prepare']['packages'] = {'nbody': dict(lanes=lanes, errors={}, excluded={}, cached={})}
         samples = [dict(lane=lane, cpu_us=cpu, max_rss_kib=1024, series=0, round=0)
                    for lane, cpu in [('native', 2000), ('c-handwritten', 1000)]]
-        data['results'] = {'nbody-main': dict(samples=samples, errors={}, spread=[{}])}
+        data['results'] = {'nbody-main': dict(samples=samples, errors={}, excluded={}, spread=[{}])}
         self.assertIn('| `nbody-main` | 2.00 ms | — | — | — | 2.000× |', render(data))
+
+    def test_edit_mark_follows_kova_via_c_figures(self):
+        data = read_receipt(LATEST)
+        prep = data['prepare']
+        # lru has Kova via C figures, raytrace none: only lru's edit is marked and listed.
+        for name in ('lru', 'raytrace'):
+            prep['packages'][name]['source_changed'] = prep['build_rows'][name]['source_changed'] = \
+                f'source changed since capture: main.kova ({name} edit (spelled))'
+        text = render(data)
+        self.assertIn('| `lru-main` † |', text)
+        self.assertIn('| `lru` † | release | cold |', text)
+        self.assertIn('| `lru` | dev | cold |', text)
+        self.assertIn('| `lru` | lru edit (spelled) |', text)
+        self.assertIn('| `raytrace-main` |', text)
+        self.assertIn('| `raytrace` | release | cold |', text)
+        self.assertNotIn('raytrace edit', text)
+
+    def test_unreadable_edit_label_fails(self):
+        data = read_receipt(LATEST)
+        data['prepare']['packages']['sort']['source_changed'] = 'edited'
+        with self.assertRaisesRegex(ValueError, 'unreadable source change label'):
+            render(data)
+
+    def test_a_lane_with_a_program_but_no_figure_fails(self):
+        # A dash means the lane has no program; a lane that has one but no figure must not render as a dash.
+        def runtime(data):
+            data['results']['sort-main']['excluded']['go'] = 'not comparable'
+
+        def runtime_rounds(data):
+            data['results']['sort-main']['samples'] = [
+                s for s in data['results']['sort-main']['samples'] if s['lane'] != 'clang']
+
+        def build(data):
+            for rnd in data['build_results']['sort']['release']['1']:
+                rnd['samples'] = [s for s in rnd['samples'] if s['lane'] != 'clang']
+
+        for name, change, message in [('runtime', runtime, 'sort-main: incomplete'),
+                                      ('runtime_rounds', runtime_rounds, 'sort-main: incomplete'),
+                                      ('build', build, 'sort: incomplete release')]:
+            with self.subTest(name):
+                data = read_receipt(LATEST)
+                change(data)
+                with self.assertRaisesRegex(ValueError, message):
+                    render(data)
 
     def test_archived_build_baseline_contains_complete_native_series(self):
         baseline = read_receipt(BENCH / 'results/build-baseline.json.gz')
