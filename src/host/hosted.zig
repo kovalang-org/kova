@@ -163,7 +163,7 @@ test "reject a fixup that crosses its section boundary" {
     }, .{}));
 }
 
-test "the hosted resolver binds runtime functions and no thread-local storage" {
+test "the hosted resolver binds runtime functions and no data or thread-local storage" {
     if (native_target == null) return error.SkipZigTest;
     var rt = try Runtime.openPath(test_runtime, .dev);
     defer rt.close();
@@ -176,9 +176,19 @@ test "the hosted resolver binds runtime functions and no thread-local storage" {
         "kova_native_record_test_error", "kova_native_test_status", "kova_endian_length", "kova_slice_sum_fail",
         "kova_load_fail",                "kova_store_fail",         "kova_padded_fail",   "kova_partial_fail",
         "kova_lanes_below_fail",         "kova_shift_fail",         "kova_sum_fail",      "kova_slice_fail",
-        "kova_native_slice_fail",        "kova_pc_register",
+        "kova_native_slice_fail",        "kova_pc_register",        "memcpy",             "kova_start",
     }) |symbol| {
         const binding = try resolver.lookup(resolver.context, names.runtime(symbol), .ordinary);
         try std.testing.expect(binding == .ordinary and binding.ordinary != 0);
     }
+    // The C library's code and the runtime's are known now; their data is still no function.
+    for ([_][:0]const u8{ "kova_testing", "kova_caller", "environ" }) |symbol|
+        try std.testing.expectError(error.Unsupported, resolver.lookup(resolver.context, names.runtime(symbol), .ordinary));
+    // A table with no room starts over with the next object's segments, all of them.
+    @memset(&rt.code, .{ 0, 0 });
+    rt.code_len = rt.code.len - 1;
+    for ([_][:0]const u8{ "memcpy", "kova_panic", "kova_start" }) |symbol|
+        _ = try resolver.lookup(resolver.context, names.runtime(symbol), .ordinary);
+    try std.testing.expect(rt.code_len < rt.code.len - 1);
+    try std.testing.expectError(error.Unsupported, resolver.lookup(resolver.context, names.runtime("kova_testing"), .ordinary));
 }

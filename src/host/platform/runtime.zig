@@ -13,8 +13,9 @@ const Runtime = @This();
 handle: *anyopaque,
 mode: precompiled.Runtime,
 uses_hash: bool = false,
-/// The executable segments (start, size) of the object of the latest import bound.
-code: [8][2]usize = undefined,
+/// The executable segments (start, size) of the objects imports have bound to: all of
+/// an object's or none, the table starting over when the next object's don't fit.
+code: [32][2]usize = undefined,
 code_len: usize = 0,
 std_support: ?struct { a: Allocator, bin: []const u8, handles: [std_modules.len]?*anyopaque = @splat(null) } = null,
 
@@ -44,61 +45,91 @@ fn resolve(context: ?*anyopaque, name: image.Name, storage: image.Storage) image
     return .{ .ordinary = address };
 }
 
-// glibc's `Dl_info`; Zig's `std.c` declares `dladdr` for Darwin only.
-const DlInfo = if (macos) std.c.dl_info else extern struct { fname: ?[*:0]const u8, fbase: ?*anyopaque, sname: ?[*:0]const u8, saddr: ?*anyopaque };
-const dladdr = if (macos) std.c.dladdr else struct {
-    extern "c" fn dladdr(address: ?*const anyopaque, info: *DlInfo) c_int;
-}.dladdr;
 const macos = @import("builtin").os.tag == .macos;
 
-/// Whether `address` is in an executable segment of the object that holds it.
+/// Whether `address` is in an executable segment of a loaded object.
 fn inCode(rt: *Runtime, address: usize) image.Error!bool {
     for (rt.code[0..rt.code_len]) |r| if (address -% r[0] < r[1]) return true;
-    var info: DlInfo = undefined;
-    if (dladdr(@ptrFromInt(address), &info) == 0) return error.Unsupported;
-    const base = @intFromPtr(if (macos) info.fbase else info.fbase orelse return error.Unsupported);
-    rt.code_len = 0;
-    if (macos) try rt.machoCode(base) else try rt.elfCode(base);
-    for (rt.code[0..rt.code_len]) |r| if (address -% r[0] < r[1]) return true;
-    return false;
+    return if (macos) rt.machoCode(address) else rt.elfCode(address);
 }
 
-fn addCode(rt: *Runtime, start: usize, size: usize) image.Error!void {
-    if (rt.code_len == rt.code.len) return error.Unsupported;
+/// Makes room for an object's `count` executable segments, starting the table over when
+/// they don't fit beside those known; false when they never fit, so none is remembered.
+fn room(rt: *Runtime, count: usize) bool {
+    if (count > rt.code.len) return false;
+    if (rt.code.len - rt.code_len < count) rt.code_len = 0;
+    return true;
+}
+
+fn addCode(rt: *Runtime, start: usize, size: usize) void {
     rt.code[rt.code_len] = .{ start, size };
     rt.code_len += 1;
 }
 
-fn elfCode(rt: *Runtime, base: usize) image.Error!void {
-    const header: *const std.elf.Elf64.Ehdr = @ptrFromInt(base);
-    const phdrs: [*]const std.elf.Elf64.Phdr = @ptrFromInt(base + header.phoff);
-    // A shared object's addresses are relative to its load base, its first segment's start.
-    const bias = base - for (phdrs[0..header.phnum]) |ph| {
-        if (ph.type == .LOAD) break std.mem.alignBackward(usize, ph.vaddr, std.heap.pageSize());
-    } else return error.Unsupported;
-    for (phdrs[0..header.phnum]) |ph| if (ph.type == .LOAD and ph.flags.X) try rt.addCode(bias + ph.vaddr, ph.memsz);
+/// Whether `address` is in an executable segment of a loaded ELF object, whose executable
+/// segments are then remembered. The loader's list of objects gives each one's segments,
+/// so nothing searches a symbol table, as `dladdr` does for the nearest symbol.
+fn elfCode(rt: *Runtime, address: usize) bool {
+    const Search = struct {
+        rt: *Runtime,
+        address: usize,
+
+        fn each(info: *std.c.dl_phdr_info, _: usize, data: ?*anyopaque) callconv(.c) c_int {
+            const search: *@This() = @ptrCast(@alignCast(data.?));
+            const phdrs = info.phdr[0..info.phnum];
+            var count: usize = 0;
+            var holds = false;
+            for (phdrs) |ph| {
+                if (ph.type != .LOAD or !ph.flags.X) continue;
+                count += 1;
+                holds = holds or search.address -% (info.addr +% ph.vaddr) < ph.memsz;
+            }
+            if (!holds) return 0;
+            if (search.rt.room(count)) for (phdrs) |ph| if (ph.type == .LOAD and ph.flags.X) search.rt.addCode(info.addr +% ph.vaddr, ph.memsz);
+            return 1;
+        }
+    };
+    var search: Search = .{ .rt = rt, .address = address };
+    // The last call's result: 1 once an object holds the address, else 0.
+    return std.c.dl_iterate_phdr(Search.each, &search) != 0;
 }
 
-/// A Mach-O image's executable segments: `base` is its header, at the start of `__TEXT`,
-/// which gives the slide from its addresses (an image of the shared cache included).
-fn machoCode(rt: *Runtime, base: usize) image.Error!void {
+/// Whether `address` is in an executable segment of the Mach-O image that holds it, whose
+/// executable segments are then remembered. The image's header, which `dladdr` finds, is at
+/// the start of `__TEXT`, which gives the slide from its addresses (an image of the shared
+/// cache included).
+fn machoCode(rt: *Runtime, address: usize) image.Error!bool {
+    var info: std.c.dl_info = undefined;
+    if (std.c.dladdr(@ptrFromInt(address), &info) == 0) return false;
+    const base = @intFromPtr(info.fbase);
     const macho = std.macho;
     const header: *const macho.mach_header_64 = @ptrFromInt(base);
     if (header.magic != macho.MH_MAGIC_64) return error.Unsupported;
     var slide: ?usize = null;
+    var count: usize = 0;
+    var keep = false;
+    var holds = false;
     for (0..2) |pass| {
         var at = base + @sizeOf(macho.mach_header_64);
         for (0..header.ncmds) |_| {
             const cmd: *align(1) const macho.load_command = @ptrFromInt(at);
             if (cmd.cmd == .SEGMENT_64) {
                 const seg: *align(1) const macho.segment_command_64 = @ptrFromInt(at);
-                if (pass == 0 and std.mem.eql(u8, std.mem.sliceTo(&seg.segname, 0), "__TEXT")) slide = base -% seg.vmaddr;
-                if (pass == 1 and seg.initprot.EXEC) try rt.addCode(slide.? +% seg.vmaddr, seg.vmsize);
+                if (pass == 0) {
+                    if (std.mem.eql(u8, std.mem.sliceTo(&seg.segname, 0), "__TEXT")) slide = base -% seg.vmaddr;
+                    if (seg.initprot.EXEC) count += 1;
+                } else if (seg.initprot.EXEC) {
+                    const start = slide.? +% seg.vmaddr;
+                    holds = holds or address -% start < seg.vmsize;
+                    if (keep) rt.addCode(start, seg.vmsize);
+                }
             }
             at += cmd.cmdsize;
         }
         if (slide == null) return error.Unsupported;
+        if (pass == 0) keep = rt.room(count);
     }
+    return holds;
 }
 
 fn stdHandle(rt: *Runtime, module: []const u8) image.Error!*anyopaque {
