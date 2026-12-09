@@ -444,9 +444,12 @@ pub fn noUnwrapWord(p: *Parser, value: *const Expr, kw: Token, code: []const u8,
     try p.reportGuard(kw.start, code, message, value, try p.diags.print("{s}        return …\n", .{lines}), at, lead);
 }
 
-/// A side of `??` as a fix writes it: in parentheses when it is another binary operator.
+/// A side of `??` as a fix's words write it: in parentheses when it is another binary
+/// operator, and cut as shown (`List.quote`), as each `else` of a nested value quotes the
+/// ones inside it.
 pub fn defaultSide(p: *Parser, e: *const Expr) ![]const u8 {
-    return if (e.kind == .binary) p.diags.print("({s})", .{p.source(e)}) else p.source(e);
+    const x = try p.diags.quote(p.source(e));
+    return if (e.kind == .binary) p.diags.print("({s})", .{x}) else x;
 }
 
 /// Reports, at `offset`, a way to unwrap `value` that the language doesn't have. The

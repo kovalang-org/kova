@@ -226,6 +226,47 @@ test "a long line is shown around its place" {
     try std.testing.expectEqualStrings("f.kova:1:8: error[n]: m\n    \t日é x\n    \t    ^\n", out.written());
 }
 
+test "long code in words and lines of detail is shown cut" {
+    var state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer state.deinit();
+    const a = state.allocator();
+    // An `é` across each cut: the start ends before it, the end starts after it.
+    const xs: [197]u8 = @splat('x');
+    const ys: [600]u8 = @splat('y');
+    const zs: [197]u8 = @splat('z');
+    const code = try std.mem.concat(a, u8, &.{ &xs, "é", &ys, "é", &zs });
+    const cut = try std.mem.concat(a, u8, &.{ &xs, "…", &zs });
+    var out: std.Io.Writer.Allocating = .init(a);
+    try renderOne(&out.writer, .{
+        .name = "n",
+        .file = "f.kova",
+        .line = 1,
+        .col = 1,
+        .line_text = "",
+        .message = try std.mem.concat(a, u8, &.{ "`", code, "` is `short`" }),
+        .fix = try std.mem.concat(a, u8, &.{ "write `", code, " ?? 1`, as in `x`` and a ` left open, `\"`\" ++ ", code, "`" }),
+        .detail = try std.mem.concat(a, u8, &.{ "    let y = ", code, "\n    `", code, "`\n" }),
+    });
+    const lines = [_][]const u8{
+        try std.mem.concat(a, u8, &.{ "f.kova:1:1: error[n]: `", cut, "` is `short`\n\n    ^\n" }),
+        // A backtick in a string of the code: the runs no longer pair, and each is cut.
+        try std.mem.concat(a, u8, &.{ "  fix: write `", &xs, "…", zs[4..], " ?? 1`, as in `x`` and a ` left open, `\"`\" ++ ", xs[0..193], "…", &zs, "`\n" }),
+        try std.mem.concat(a, u8, &.{ "    let y = ", xs[0..186], "…", &zs, "\n" }),
+        try std.mem.concat(a, u8, &.{ "    `", xs[0..193], "…", &zs, "`\n" }),
+    };
+    try std.testing.expectEqualStrings(try std.mem.concat(a, u8, &lines), out.written());
+    // Code a fix cut as it is built is shown as it would be shown whole.
+    var list: List = .{ .arena = a };
+    for ([_][]const u8{ code, code[0..398], code[0..400], code[0..401], code[0..402], code[0..799] }) |c| {
+        var whole: std.Io.Writer.Allocating = .init(a);
+        try writeCode(&whole.writer, c);
+        var built: std.Io.Writer.Allocating = .init(a);
+        try writeCode(&built.writer, try list.quote(c));
+        try std.testing.expectEqualStrings(whole.written(), built.written());
+        try std.testing.expect(whole.written().len <= max_quote);
+    }
+}
+
 pub const module_dot_type = "a type from an imported module uses `::` after the module's name in this file, not `.`";
 
 pub const CastProbe = struct { at: u32, checked: bool = false };
@@ -300,19 +341,55 @@ pub const List = struct {
         return std.fmt.allocPrint(l.arena, fmt, args);
     }
 
-    /// `code`, source a fix quotes, as the fix shows it: whole, or its first `max_quote`
-    /// bytes and `…`, so that no copy of it is longer.
+    /// `code` cut as `renderOne` shows it (see `writeCode`), for a fix that would copy long
+    /// code once per error, as the fixes of nested values do: so that building the fix
+    /// costs no more than showing it. Never for an edit's text, which is exact.
     pub fn quote(l: *List, code: []const u8) ![]const u8 {
         if (code.len <= max_quote) return code;
-        return l.print("{s}…", .{code[0..charStart(code, max_quote)]});
+        const start, const end = ends(code);
+        return l.print("{s}…{s}", .{ start, end });
     }
 };
 
 /// The most bytes of source a diagnostic shows: of a longer line (generated code, a file
-/// on one line), the part around its place; of longer code a fix quotes, its start. Each
-/// cut is marked `…`. So an error's text is short however long its line, and errors along
-/// one long line, as in deeply nested code, cost what they cost on short lines.
+/// on one line), the part around its place; of a longer run of its message or fix between
+/// backticks (the code it quotes), or a line of its detail, the start and the end. Each cut is marked `…`.
+/// `renderOne` cuts, so no diagnostic is shown uncut, and what a diagnostic holds, its
+/// edit above all, stays whole (`List.quote` cuts alike where building costs more). So an
+/// error's text is short however long its line, and errors along one long line, as in
+/// deeply nested code, cost what they cost on short lines.
 pub const max_quote = 400;
+
+/// Writes `text`, words with code between backticks, each run between two backticks (or
+/// an end) cut as `writeCode` cuts: the code, and words too, though none run that long.
+/// Cutting every run, not the code alone, holds the bound when the backticks don't pair,
+/// as when the code quoted holds a backtick of its own, in a string, or none is closed.
+fn writeWords(w: *Writer, text: []const u8) !void {
+    var runs = std.mem.splitScalar(u8, text, '`');
+    try writeCode(w, runs.first());
+    while (runs.next()) |run| {
+        try w.writeByte('`');
+        try writeCode(w, run);
+    }
+}
+
+/// Writes `code` whole, or when it is longer than `max_quote` bytes, its start and its end
+/// with `…` between, at most `max_quote` bytes in all: what opens it and what closes it, as
+/// `((((… else 1) else 1) ?? 1`.
+fn writeCode(w: *Writer, code: []const u8) !void {
+    if (code.len <= max_quote) return w.writeAll(code);
+    const start, const end = ends(code);
+    try w.print("{s}…{s}", .{ start, end });
+}
+
+/// The start and the end that `writeCode` shows of `code`, longer than `max_quote` bytes:
+/// whole characters, each at most half of what the `…` leaves.
+fn ends(code: []const u8) [2][]const u8 {
+    const half = (max_quote - "…".len) / 2;
+    var end = code.len - half;
+    while (end < code.len and code[end] & 0xc0 == 0x80) end += 1;
+    return .{ code[0..charStart(code, half)], code[end..] };
+}
 
 /// Writes the blank that `text` takes on a terminal, so a caret after it lines up: a tab
 /// copied, however tabs are shown; a space for each character, two for a wide one (CJK,
@@ -494,9 +571,12 @@ pub fn count(w: *Writer, diags: []const Diagnostic) !void {
 }
 
 /// Writes `d`: its place, kind, name and message, its line (at most `max_quote` bytes of
-/// it, around the place) with a caret under the place, and its fix.
+/// it, around the place) with a caret under the place, its fix and its detail, each piece
+/// of code in them cut (see `max_quote`).
 pub fn renderOne(w: *Writer, d: Diagnostic) !void {
-    try w.print("{s}:{d}:{d}: {s}[{s}]: {s}\n", .{ d.file, d.line, d.col, if (d.warning) "warning" else "error", d.name, d.message });
+    try w.print("{s}:{d}:{d}: {s}[{s}]: ", .{ d.file, d.line, d.col, if (d.warning) "warning" else "error", d.name });
+    try writeWords(w, d.message);
+    try w.writeByte('\n');
     const line = d.line_text;
     const at = @min(d.col - 1, line.len);
     var start: usize = 0;
@@ -511,7 +591,17 @@ pub fn renderOne(w: *Writer, d: Diagnostic) !void {
     if (start > 0) try w.writeByte(' ');
     try pad(w, line[start..at]);
     try w.writeAll("^\n");
-    if (d.fix) |fix| try w.print("  fix: {s}\n", .{fix});
-    if (d.detail) |detail| try w.writeAll(detail);
+    if (d.fix) |fix| {
+        try w.writeAll("  fix: ");
+        try writeWords(w, fix);
+        try w.writeByte('\n');
+    }
+    if (d.detail) |detail| {
+        var lines = std.mem.splitScalar(u8, detail, '\n');
+        while (lines.next()) |code| {
+            try writeCode(w, code);
+            if (lines.index != null) try w.writeByte('\n');
+        }
+    }
     if (d.warning) if (d.unreached) |f| try w.print("  note: no test reaches `{s}`, so this error is a warning until `--release`\n", .{f});
 }
