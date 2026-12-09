@@ -38,6 +38,16 @@ test clangCompiler {
 pub const immutable_data_link_flags = &[_][]const u8{ "-Wl,-z,text", "-Wl,-z,relro" };
 pub const executable_link_flags = &([_][]const u8{ "-Wl,--gc-sections", "-Wl,-z,nostart-stop-gc" } ++ immutable_data_link_flags.*);
 
+/// The kind of executable a system link for the host's Linux makes: position-independent, said
+/// rather than left to the C compiler's default, which differs by distribution (Debian's,
+/// Ubuntu's and Arch's GCC and Clang link PIE, Fedora's don't), so code a PIE link refuses
+/// fails on every host alike, never only on some. `-no-pie` makes it a fixed-address one
+/// instead; each object the link takes is position-independent either way (`cflags.objects`,
+/// `Build.stdC`). A static link stays fixed-address and is never given it, rather than left to
+/// a driver to drop beside `-static`: the bundle's musl for another Linux and Kova's own
+/// linker (`elf.zig`).
+pub const executable_kind = "-pie";
+
 pub const Entry = enum { program, library, tests };
 pub const Prepared = struct {
     fragments: []const image.Fragment,

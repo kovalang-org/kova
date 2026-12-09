@@ -217,4 +217,5 @@ sources = ["vendor/fold.c"]    # .c or .S files of the package
 - `sources` are paths from `kova.toml`'s directory. Assembly is `.S`; `.s` is rejected. `c.h` can include a source's header by path (`#include "vendor/fold.h"`).
 - No compiler or linker flags in the manifest (`manifest-key`). If an imported header needs a macro, put the `#define` before its `#include` in `c.h`: for PCRE2's 8-bit API, `#define PCRE2_CODE_UNIT_WIDTH 8` before `#include <pcre2.h>`, then call the actual 8-bit symbol (for example, `c::pcre2_config_8`). A separately compiled `.c` file that includes the library header needs the same definition, either in its own source or by including `c.h`.
 - C is compiled and linked with `$CC`; when unset, `clang` if found (dev) or `cc` (`--release`).
+- On Linux the program is a position-independent executable on every distribution, so a static library in `libs` must be compiled position-independent (`-fPIC` or `-fPIE`), as distributions build theirs; the link refuses one that isn't.
 - Memory is freed by the side that allocated it: free C's with C's function, and Kova's through an `own` export.

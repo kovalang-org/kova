@@ -417,7 +417,7 @@ pub fn probeable(env: *const std.process.Environ.Map, words: []const []const u8,
         for ([_][]const u8{ "-D", "-U", "-I", "-W", "-std=", "--include=", "-mmacosx-version-min=", "--target=", "--sysroot=" }) |prefix| {
             if (std.mem.startsWith(u8, flag, prefix)) break;
         } else if (!oneOf(flag, &(cflags.release ++ cflags.unoptimized ++ cflags.std_c ++ cflags.sanitize_address ++ cflags.sanitize_thread ++ cflags.objects ++ [_][]const u8{
-            "-g", "-g0", "-g1", "-g2", "-g3", "-Os", "-O1", "-O3", "-Og", "-Qunused-arguments", "-w", "-fsanitize=address,undefined", "-nostdlibinc",
+            cflags.executable, "-g", "-g0", "-g1", "-g2", "-g3", "-Os", "-O1", "-O3", "-Og", "-Qunused-arguments", "-w", "-fsanitize=address,undefined", "-nostdlibinc",
         }))) return false;
     }
     return true;

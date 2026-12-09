@@ -65,6 +65,12 @@ pub const join = [_][]const u8{ "-r", "-nostdlib", "-fno-sanitize=all" };
 /// every package object would be compiled again in each build.
 pub const objects = [_][]const u8{ "-fPIC", "-fno-common", "-ffunction-sections", "-fdata-sections", "-pthread" };
 
+/// The code of an object only an executable links, as `std`'s C in a program: position-
+/// independent, so a position-independent executable takes it, yet free to call and inline its
+/// own global functions as an executable's, which GCC's `-fPIC` isn't, since another object of
+/// a library could replace them. An executable at a fixed address takes it too.
+pub const executable = "-fPIE";
+
 /// The C flags of `std`'s own C (`std_c.zig`, and the shipped libraries `build.zig` builds),
 /// in every build, beside the C compiler and the sanitizer of the build, and the module's
 /// names header (`stdNames`): compiled once per machine for each, so `-O0` would buy nothing
@@ -126,7 +132,7 @@ pub const Build = struct {
     target: []const []const u8 = &.{},
     release: bool,
     sanitizer: Sanitizer = .none,
-    /// A shared library's: its package C and side files hidden, `std`'s C position-independent.
+    /// A shared library's: its package C and side files hidden.
     library: bool = false,
     /// The runtime's: on the checking heap from its first allocation; passing Kova's
     /// callbacks a trace frame; free to select the epoll runtime.
@@ -164,10 +170,12 @@ pub const Build = struct {
     }
 
     /// `std`'s C (`std_c.zig`): `std_c`, whatever the mode, with the target's flags and the
-    /// sanitizer; position-independent in a library. Each source adds its module's include
-    /// path and names header (`stdNames`).
+    /// sanitizer; position-independent, never the C compiler's default, which differs by
+    /// distribution, so it links into a position-independent executable on every host:
+    /// `-fPIC` in a library, else `executable`. Each source adds its module's include path and
+    /// names header (`stdNames`).
     pub fn stdC(b: Build, a: std.mem.Allocator) ![]const []const u8 {
-        return std.mem.concat(a, []const u8, &.{ b.cc, &std_c, b.target, b.sanitizer.flags(), &.{"-pthread"}, if (b.library) &.{"-fPIC"} else &.{} });
+        return std.mem.concat(a, []const u8, &.{ b.cc, &std_c, b.target, b.sanitizer.flags(), &.{ "-pthread", if (b.library) "-fPIC" else executable } });
     }
 
     fn hidden(b: Build) []const []const u8 {

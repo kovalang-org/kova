@@ -219,6 +219,7 @@ fn compileWith(a: Allocator, io: Io, env: *std.process.Environ.Map, out: *Io.Wri
     } else {
         try native_cc.appendExportRoots(a, &link, prepared, &ns, false, other == null);
         try link.appendSlice(a, native_cc.executable_link_flags);
+        if (other == null) try link.append(a, native_cc.executable_kind);
     }
     if (other) |x| {
         try link.appendSlice(a, x.link);
