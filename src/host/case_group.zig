@@ -214,6 +214,12 @@ fn readProc(io: Io, buf: []u8, pid: []const u8, name: []const u8) !Small {
     return result;
 }
 
+/// Holds a case's worker, this process, to the case's limits where its group doesn't: on
+/// macOS (`process_group.limitWorker`). Its first act, before a second thread or a child.
+pub fn limitWorker() !void {
+    if (macos) try process_group.limitWorker(cpu_seconds);
+}
+
 pub fn watch(init: std.process.Init, leaf: []const u8, parent: std.posix.pid_t, argv: []const []const u8) !Usage {
     if (macos) return process_group.watch(init.arena.allocator(), init.io, init.environ_map, parent, argv, cpu_seconds, wall_seconds);
     if (!supported) return error.CgroupV2Required;

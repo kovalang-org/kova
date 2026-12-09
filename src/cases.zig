@@ -79,6 +79,14 @@ const Scope = @import("cases/report.zig").Scope;
 const WrittenTotal = @import("cases/report.zig").WrittenTotal;
 const writeLane = @import("cases/report.zig").writeLane;
 
+/// Whether this process is a case's worker: the runner's command line with `case_work_flag`,
+/// not that of an internal mode, as the watchdog's, which carries the worker's.
+fn isWorker(args: []const [:0]const u8) bool {
+    if (args.len < 4 or std.mem.startsWith(u8, args[1], "--")) return false;
+    for (args[3..]) |arg| if (std.mem.startsWith(u8, arg, case_work_flag)) return true;
+    return false;
+}
+
 /// Returns the exit status rather than calling `std.process.exit`, which would skip the
 /// `defer` that deletes the temporary directory.
 pub fn main(init: std.process.Init) !u8 {
@@ -88,6 +96,14 @@ pub fn main(init: std.process.Init) !u8 {
     var stdout_writer: Io.File.Writer = .initStreaming(.stdout(), io, &buffer);
     const out = &stdout_writer.interface;
     const args = try init.minimal.args.toSlice(arena);
+    // Before anything else, while it has one thread: `noCoreDumps` below starts one on macOS.
+    if (isWorker(args)) case_group.limitWorker() catch |err| {
+        // The case fails with this line; it never runs without its limits.
+        var buf: [128]u8 = undefined;
+        const line = std.fmt.bufPrint(&buf, "cases: the case's worker could not set its limits: {t}\n", .{err}) catch unreachable;
+        Io.File.stderr().writeStreamingAll(io, line) catch {};
+        return 127;
+    };
     const lifeline = @import("host/lifeline.zig");
     if (args.len > 1 and std.mem.eql(u8, args[1], lifeline.guard_flag)) lifeline.guardMain(args);
     // A written program's runner relays through this binary (`launch.runnerArgs`).

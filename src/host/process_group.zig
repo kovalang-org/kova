@@ -8,9 +8,10 @@
 //! Each process of the case inherits a soft `RLIMIT_CPU` of the case's CPU limit, which the
 //! kernel enforces per process, and the tree's total, every process the worker waited for,
 //! is checked once it ends. Each file the case writes is held to `output_bytes` by
-//! `RLIMIT_FSIZE`, so a runaway writer fails rather than fill the disk. The worker's limits
-//! are set in the worker, between `fork` and `exec` (`spawnLimited`); the watchdog never
-//! changes its own: the coordinator's probe runs it inline, and lives longer than a case.
+//! `RLIMIT_FSIZE`, so a runaway writer fails rather than fill the disk. The worker, the
+//! runner itself, sets these limits on itself as its first act (`limitWorker`), before it
+//! has a second thread or a child; the watchdog never changes its own: the coordinator's
+//! probe runs it inline, and lives longer than a case.
 const std = @import("std");
 const builtin = @import("builtin");
 const temp = @import("temp.zig");
@@ -40,7 +41,7 @@ pub fn watch(a: Allocator, io: std.Io, environ_map: *const std.process.Environ.M
         if (c.getppid() != parent) return error.CaseCoordinatorExited;
     }
     const started = std.Io.Clock.awake.now(io);
-    const pid = try spawnLimited(a, environ_map, argv, @intCast(cpu_seconds));
+    const pid = try spawnGrouped(a, environ_map, argv);
     errdefer {
         end(pid);
         _ = wait(pid) catch {};
@@ -78,43 +79,45 @@ pub fn watch(a: Allocator, io: std.Io, environ_map: *const std.process.Environ.M
     return usage;
 }
 
-/// Starts `argv` as the leader of a process group of its own, with the soft `RLIMIT_CPU` of
-/// `cpu_seconds` and the soft `RLIMIT_FSIZE` of `output_bytes` (or the hard limits, if lower)
-/// set in the child between `fork` and `exec`. Never in this process around a spawn: on
-/// macOS, a process that lowers its CPU limit and restores it while another of its threads
-/// returns from a system call can get `SIGXCPU` with a fraction of a second used, as the
-/// thread checks the CPU timer the restore is clearing and reads it as run out.
-fn spawnLimited(a: Allocator, environ_map: *const std.process.Environ.Map, argv: []const []const u8, cpu_seconds: u64) !posix.pid_t {
+/// Starts `argv` as the leader of a process group of its own, made by `posix_spawn` before
+/// the child runs: no child of the worker's can start outside the group, and a signal to this
+/// process's group misses the worker. Not `fork` with `setpgid` on both sides: the child's
+/// `setpgid(0, 0)` fails now and then with `EPERM` on macOS (5 in 45,763 starts on a hosted
+/// macOS 26 runner, none in 45,762 by `posix_spawn`), which failed the case.
+fn spawnGrouped(a: Allocator, environ_map: *const std.process.Environ.Map, argv: []const []const u8) !posix.pid_t {
     if (std.mem.indexOfScalar(u8, argv[0], '/') == null) return error.FileNotFound;
-    // Everything the child needs is made before the fork: another thread may hold a lock
-    // that `malloc` takes, so the child makes only system calls.
     const args = try a.allocSentinel(?[*:0]const u8, argv.len, null);
     for (argv, args) |arg, *z| z.* = try a.dupeSentinel(u8, arg, 0);
     const env = try environ_map.createPosixBlock(a, .{ .zig_progress_fd = -1 });
-    const resources = [_]posix.rlimit_resource{ .CPU, .FSIZE };
-    var limits: [resources.len]posix.rlimit = undefined;
-    for (resources, [_]u64{ cpu_seconds, output_bytes }, &limits) |resource, cap, *limit| {
+    var attr: c.posix_spawnattr_t = undefined;
+    if (c.posix_spawnattr_init(&attr) != 0) return error.SystemResources;
+    defer _ = c.posix_spawnattr_destroy(&attr);
+    // No file actions and no other flag: the worker inherits what `exec` would keep.
+    if (c.posix_spawnattr_setflags(&attr, .{ .SETPGROUP = true }) != 0 or
+        c.posix_spawnattr_setpgroup(&attr, 0) != 0) return error.SystemResources;
+    var pid: c.pid_t = undefined;
+    const rc = c.posix_spawn(&pid, args[0].?, null, &attr, args.ptr, env.slice.ptr);
+    if (rc == 0) return pid;
+    // Named on the case's stderr, which the runner shows with the case's failure.
+    var buf: [600]u8 = undefined;
+    const reason = std.enums.tagName(posix.E, @fromBackingInt(@intCast(rc))) orelse "unknown error";
+    const line = std.fmt.bufPrint(&buf, "cases: could not start `{s}`: {s}\n", .{ argv[0], reason }) catch "cases: could not start the case\n";
+    _ = c.write(posix.STDERR_FILENO, line.ptr, line.len);
+    return error.CaseWorkerNotStarted;
+}
+
+/// Holds this process, a case's worker, and every process it starts to the case's limits:
+/// the soft `RLIMIT_CPU` of `cpu_seconds` and the soft `RLIMIT_FSIZE` of `output_bytes`, or
+/// the hard limits if lower. Set once, as the worker's first act, while it has one thread:
+/// on macOS, a process that lowers its CPU limit and restores it while another of its
+/// threads returns from a system call can get `SIGXCPU` with a fraction of a second used, as
+/// the thread checks the CPU timer the restore is clearing and reads it as run out. The CPU
+/// the worker used before counts too: the limit is on the process's whole CPU time.
+pub fn limitWorker(cpu_seconds: u64) !void {
+    for ([_]posix.rlimit_resource{ .CPU, .FSIZE }, [_]u64{ cpu_seconds, output_bytes }) |resource, cap| {
         const own = try posix.getrlimit(resource);
-        limit.* = .{ .cur = @min(cap, own.max), .max = own.max };
+        try posix.setrlimit(resource, .{ .cur = @min(cap, own.max), .max = own.max });
     }
-    var failed_buf: [512]u8 = undefined;
-    const failed = std.fmt.bufPrint(&failed_buf, "cases: could not start `{s}`: ", .{argv[0]}) catch "cases: could not start the case: ";
-    const pid = c.fork();
-    if (pid < 0) return posix.unexpectedErrno(posix.errno(pid));
-    if (pid > 0) {
-        // Both sides set the group, so the worker leads its own once this returns, as with
-        // `posix_spawn`, whichever runs first: a signal to this process's group then misses it.
-        _ = c.setpgid(pid, pid);
-        return pid;
-    }
-    if (c.setpgid(0, 0) == 0 and
-        c.setrlimit(resources[0], &limits[0]) == 0 and
-        c.setrlimit(resources[1], &limits[1]) == 0) _ = c.execve(args[0].?, args.ptr, env.slice.ptr);
-    const reason = std.enums.tagName(posix.E, posix.errno(-1)) orelse "unknown error";
-    _ = c.write(posix.STDERR_FILENO, failed.ptr, failed.len);
-    _ = c.write(posix.STDERR_FILENO, reason.ptr, reason.len);
-    _ = c.write(posix.STDERR_FILENO, "\n", 1);
-    c._exit(127);
 }
 
 /// Waits for the child `pid` to end and reaps it.
@@ -155,25 +158,36 @@ fn micros(t: c.timeval) i64 {
     return @as(i64, t.sec) * std.time.us_per_s + t.usec;
 }
 
-test "the case's CPU limit is the worker's, not the watchdog's" {
-    const own = try posix.getrlimit(.CPU);
-    if (own.max < 3600) return error.SkipZigTest;
+test "the worker leads a group of its own, and the watchdog's limits stay its own" {
+    const cpu = try posix.getrlimit(.CPU);
+    const fsize = try posix.getrlimit(.FSIZE);
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     var env: std.process.Environ.Map = .init(std.testing.allocator);
     defer env.deinit();
-    const usage = try watch(arena.allocator(), std.testing.io, &env, 0, &.{ "/bin/sh", "-c", "test \"$(ulimit -t)\" = 3600" }, 3600, 10);
+    // Its child is in its group too: `ps` names the group of each.
+    const usage = try watch(arena.allocator(), std.testing.io, &env, 0, &.{ "/bin/sh", "-c", "test $(/bin/ps -o pgid= -p $$) = $$ && test $(/bin/sh -c '/bin/ps -o pgid= -p $$') = $$" }, 10, 10);
     try std.testing.expect(usage.term.success() and usage.limit == null);
-    try std.testing.expectEqual(own.cur, (try posix.getrlimit(.CPU)).cur);
+    try std.testing.expectEqual(cpu, try posix.getrlimit(.CPU));
+    try std.testing.expectEqual(fsize, try posix.getrlimit(.FSIZE));
 }
 
-test "a worker that spins is ended at the case's CPU limit" {
+test "a worker not started is an error, not a case that ran" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var env: std.process.Environ.Map = .init(std.testing.allocator);
+    defer env.deinit();
+    try std.testing.expectError(error.CaseWorkerNotStarted, watch(arena.allocator(), std.testing.io, &env, 0, &.{"/nonexistent/worker"}, 10, 10));
+}
+
+test "a worker that spins is ended at its CPU limit" {
     if ((try posix.getrlimit(.CPU)).max < 1) return error.SkipZigTest;
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     var env: std.process.Environ.Map = .init(std.testing.allocator);
     defer env.deinit();
-    const usage = try watch(arena.allocator(), std.testing.io, &env, 0, &.{ "/bin/sh", "-c", "while :; do :; done" }, 1, 60);
+    // The worker sets its own limit, as `limitWorker` does in the runner.
+    const usage = try watch(arena.allocator(), std.testing.io, &env, 0, &.{ "/bin/sh", "-c", "ulimit -St 1 && while :; do :; done" }, 1, 60);
     try std.testing.expectEqual(std.process.Child.Term{ .signal = .XCPU }, usage.term);
     try std.testing.expectEqual(.cpu, usage.limit.?);
 }
