@@ -6,7 +6,7 @@
 
 ## Run
 
-On x86-64 Linux, install Python 3.11+, Zig, Clang, GNU binutils, zstd, Bubblewrap, Go and Rust with Cargo. Use a systemd user session with cgroup v2. Timed runs need access to `perf` counters. Go and Cargo dependencies must be available to the tools. Install the GitHub CLI (`gh`) to download the [frozen C reference](#frozen-c-reference).
+`bench.py`, `baseline_pair.py` and `core_llvm.py` time on [heavy.sh](../tools/heavy.sh)'s timing core (CPU 5, with [bench mode](#bench-mode) where installed), so they run only on a shared host, one that opted in with `~/.config/kova/shared-host` ([Two kinds of machine](../tools/gate/README.md#two-kinds-of-machine)); elsewhere they refuse and name the file. On x86-64 Linux, install Python 3.11+, Zig, Clang, GNU binutils, zstd, Bubblewrap, Go and Rust with Cargo. Use a systemd user session with cgroup v2. Timed runs need access to `perf` counters. Go and Cargo dependencies must be available to the tools. Install the GitHub CLI (`gh`) to download the [frozen C reference](#frozen-c-reference).
 
 ```sh
 zig build -Doptimize=ReleaseSafe
@@ -68,7 +68,7 @@ The [development runtime results](dev-parity.md) pair the core route with the co
 
 ## Optimised compilers of a commit
 
-`tools/kova_at.py REF` prints the install prefix of a ReleaseFast kova built from REF's commit (`--optimize ReleaseSafe` for the other mode). Installs live in `/var/tmp`, as `kova-base/<sha>-<mode>/`, shared by every checkout on the host, so each commit is built once: about 10 minutes and 6.6 GB through `tools/heavy.sh build`, from a detached worktree that is removed afterwards. Concurrent callers for the same commit wait for one build. A prefix holds `bin/kova` and the `REVISION` stamp that `baseline_pair.py` reads, written last; a prefix without a matching stamp is rebuilt. Commit first: REF naming the checkout's `HEAD` with uncommitted changes is refused. `--prune DAYS` removes installs that no call has returned for that many days.
+`tools/kova_at.py REF` prints the install prefix of a ReleaseFast kova built from REF's commit (`--optimize ReleaseSafe` for the other mode). Installs live in `/var/tmp`, as `kova-base/<sha>-<mode>/`, shared by every checkout on the host, so each commit is built once: about 10 minutes and 6.6 GB (on a shared host through `tools/heavy.sh build`), from a detached worktree that is removed afterwards. Concurrent callers for the same commit wait for one build. A prefix holds `bin/kova` and the `REVISION` stamp that `baseline_pair.py` reads, written last; a prefix without a matching stamp is rebuilt. Commit first: REF naming the checkout's `HEAD` with uncommitted changes is refused. `--prune DAYS` removes installs that no call has returned for that many days.
 
 ```sh
 base=$(tools/kova_at.py main) new=$(tools/kova_at.py HEAD)

@@ -21,6 +21,7 @@ import results_summary
 import spills
 import scoreboard_inputs as inputs
 from scoreboard_inputs import digest
+from shared_host import SHARED_HOST, TIMING_ONLY
 
 HEAVY = ROOT / 'tools/heavy.sh'
 EVENTS = ('cycles:u', 'instructions:u', 'branch-misses:u')
@@ -699,6 +700,8 @@ def main():
         except (OSError, ValueError, KeyError) as e:
             p.error(str(e))
         return 0
+    if not SHARED_HOST:
+        p.error(TIMING_ONLY)
     if args.output is None or args.kova is None:
         p.error('output and --kova are required to run benchmarks')
     if args.full and args.pair:

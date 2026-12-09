@@ -110,17 +110,6 @@ def check(root, children):
     assert nested.wait(timeout=10) == 0
     assert not status()
 
-    # A whole run's commands have tokens of their own: every cases token held doesn't hold them up.
-    held = [start('cases', WAIT, 'drain-held') for _ in range(3)]
-    for proc in held:
-        see('holding', 'cases', proc)
-    assert start('whole', 'true').wait(timeout=10) == 0
-    (root / 'drain-held').touch()
-    for proc in held:
-        assert proc.wait(timeout=10) == 0
-    assert not status()
-    print('whole-run tokens are separate from the cases tokens: OK')
-
     running = start('measure', WAIT, 'drain-measure')
     see('holding', 'measure', running)
     # An older caller and a new one must share the same queue.
@@ -140,7 +129,7 @@ def check(root, children):
         cd queue  # Reuse the session even when the command changes directory.
         "$1" measure-quiet -- bash -c 'echo first >> ../order'
         touch ../first-done
-        for class in build cases whole; do
+        for class in build cases; do
             if "$1" "$class" -- true; then exit 42; fi
         done
         if setsid --wait "$1" measure-quiet -- true; then exit 43; fi

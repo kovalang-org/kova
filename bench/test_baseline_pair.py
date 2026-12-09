@@ -18,6 +18,8 @@ LOAD = 'load average: 4.0, 3.0, 2.0'
 def setUpModule():
     # Timing chunks snapshot host memory from /proc; keep this host's fragmentation out of these checks.
     unittest.enterModuleContext(patch.object(common, 'PROC', Path('/nonexistent')))
+    # The shared host's timing tool, wherever the tests run.
+    unittest.enterModuleContext(patch.object(bp, 'SHARED_HOST', True))
 
 
 def config(counter_runs=1):

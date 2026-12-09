@@ -1,10 +1,16 @@
 #!/usr/bin/env bash
+# The queue of a shared development host: one x86-64 Linux machine (12 logical CPUs, 30 GB) where many callers
+# build, test and time at once. Only such a host uses it: it opts in with ~/.config/kova/shared-host
+# (tools/shared_host.py), and then test.py fast, kova_at.py, facts_check.py and the benchmarks queue their commands
+# here. Every other machine, CI's runners included, runs them directly (on Linux in a delegated cgroup scope); a
+# test.py main or full run takes no token here for its own commands, on any machine (facts_check.py, which its facts
+# lanes start, still queues its own). The timing tools (bench/bench.py, bench/baseline_pair.py, bench/core_llvm.py)
+# run only on a shared host. Its limits are fixed for that one machine: no other should opt in.
+#
 # From your worktree: tools/heavy.sh CLASS -- COMMAND [ARG...]
 #   cases         whole-tree case sweeps (including dev check), case chunks, census and soundness
 #                 (3 FIFO tokens shared with the legacy corpus class; up to 3 case workers per token)
 #   build         optimised kova builds (2 FIFO tokens, separate from cases)
-#   whole         the suites and case chunks of a whole run (tools/test.py main|full; its lock allows one
-#                 per host): 6 FIFO tokens of their own, separate from cases (its optimised builds take build)
 #   test          Debug builds, unit tests and scoped runs (unlimited unless held by --hold-tests)
 #   measure       short benchmark timing on CPU 5 alongside cases/build (1 token, 10 min wall cap)
 #   measure-quiet exclusive timing session on CPU 5 (2 h wall cap after admission)
@@ -20,11 +26,11 @@
 # Tests and --hold-tests inherit a shared or exclusive flock. Do not leave
 # detached processes holding these fds after the command exits.
 # Set KOVA_HEAVY_DIR to an absolute, private path on a local filesystem when testing directly.
-# The gate driver ignores this override so its commands share the host queue.
+# A test.py main or full run drops this override from its commands, so that what they queue shares the host's.
 set -eu
 
 usage() {
-    echo 'usage: heavy.sh {cases|build|whole|test|measure} -- command [args...] | heavy.sh measure-quiet [--hold-tests] -- command [args...] | heavy.sh status' >&2
+    echo 'usage: heavy.sh {cases|build|test|measure} -- command [args...] | heavy.sh measure-quiet [--hold-tests] -- command [args...] | heavy.sh status' >&2
     exit 2
 }
 
@@ -32,7 +38,6 @@ class=${1-}
 case $class in
     cases|corpus) class=cases; limit=3 ;;
     build) limit=2 ;;
-    whole) limit=6 ;;
     measure|measure-quiet) limit=1 ;;
     test|status) ;;
     *) usage ;;

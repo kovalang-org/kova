@@ -10,9 +10,13 @@ from threading import Barrier
 import unittest
 from unittest.mock import Mock, patch
 
-from batch import RUN_SLOTS, Gate, RetryFailed, Step, Support, batch, case_names, case_seconds, lane_rank, routing, sanitized_cases
+from batch import Gate, RetryFailed, Step, Support, batch, case_names, case_seconds, lane_rank, routing, sanitized_cases
 from chunks import CaseLanes, Lane, case_rows, check_rows, chunks, class_counts, run_chunk, select
 from test_verdicts import sequential
+
+
+# A run's commands at once (batch.host_slots: the machine's CPUs).
+COMMANDS = 6
 
 
 class Chunks(unittest.TestCase):
@@ -60,7 +64,7 @@ class Chunks(unittest.TestCase):
             self.assertEqual(out.getvalue().splitlines()[0], 'second/0000: d')
 
     def run_batch(self, root, *, full=False, lanes=None):
-        gate = Mock(root=root, directory=root, tmp=root, artifacts=root / 'run', prefix=root / 'release', commands=RUN_SLOTS,
+        gate = Mock(root=root, directory=root, tmp=root, artifacts=root / 'run', prefix=root / 'release', commands=COMMANDS,
                     tools={'zig': Path('/usr/bin/zig')}, config={
             'base': 'base', 'heap_filter': ['hello'], 'sanitized_filter': ['hello'],
             'full': full, 'lanes': routing().gate_lanes(None, full=True) if full else lanes or {},
@@ -69,7 +73,9 @@ class Chunks(unittest.TestCase):
         paths = '\0'.join(f'tests/cases/programs/{case}/expected.txt' for case in sorted(p.name for p in (root / 'tests/cases/programs').iterdir()))
         gate.needs = {}
         gate.rank = lane_rank(gate.config)
-        with (patch('batch.git', side_effect=[f'100644 {"a" * 40} 0\tsrc/main.zig\0', paths, '']),
+        # With a route to the Mac, which plans the target lanes on x86-64 Linux.
+        with (patch.dict('os.environ', KOVA_REMOTE_HOST='mac'),
+              patch('batch.git', side_effect=[f'100644 {"a" * 40} 0\tsrc/main.zig\0', paths, '']),
               patch('batch.Support.at', return_value=Support(test_slow=False, probe_tier=False)),
               patch('batch.dispatch', side_effect=sequential),
               patch('batch.python_tests', return_value=True), patch('batch.kova_check', return_value=True),
@@ -83,7 +89,7 @@ class Chunks(unittest.TestCase):
             batch(gate)
         gate.targets = [c.args[1] for c in target.call_args_list]
         # Case chunks may fill every slot of the run.
-        pool.assert_called_once_with(max_workers=RUN_SLOTS)
+        pool.assert_called_once_with(max_workers=COMMANDS)
         self.assertEqual(run.call_args.args[2], 3)
         return gate, {lane.name: lane for lane in run.call_args.args[1]}
 
@@ -137,7 +143,7 @@ class Chunks(unittest.TestCase):
             case.mkdir(parents=True)
             (case / 'expected.txt').write_text('pass  main.test.kova "test"\n')
             g = Mock(root=root, directory=root, artifacts=root / 'run', prefix=root / 'release',
-                     tmp=root, commands=RUN_SLOTS, config={'base': 'base', 'only': 'release-compile',
+                     tmp=root, commands=COMMANDS, config={'base': 'base', 'only': 'release-compile',
                              'full': True, 'lanes': {'release-compile': ['full']}, 'heap_filter': []})
             g.failed.return_value = False
             with (patch('batch.git', side_effect=['tests/cases/programs/hello/expected.txt\0', '']),

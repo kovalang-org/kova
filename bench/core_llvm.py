@@ -108,6 +108,8 @@ def main():
     parser.add_argument('--only', nargs='+', choices=ROWS, help='select exact rows')
     parser.add_argument('--hold-tests', action='store_true', help='also exclude test jobs in the quiet slot')
     args = parser.parse_args()
+    if not bench.SHARED_HOST:
+        parser.error(bench.TIMING_ONLY)
     if args.reps < 1:
         parser.error('--reps must be positive')
     selected = [key for key in ROWS if args.only is None or key in args.only]

@@ -92,6 +92,14 @@ class AsMain(unittest.TestCase):
                 self.assertEqual(self.git('rev-parse', 'main'), self.first)
 
 
+class Setup(unittest.TestCase):
+    def test_a_run_of_a_lane_no_job_runs_fails_every_job_before_it_installs_anything(self):
+        with (patch.dict('os.environ', {'ONLY': 'linux-arm64-16k'}), patch('subprocess.run') as run,
+              self.assertRaisesRegex(SystemExit, 'no job of this workflow runs linux-arm64-16k')):
+            workflow.setup('/missing')
+        run.assert_not_called()
+
+
 class Summary(unittest.TestCase):
     def test_the_lane_table_and_the_sections_of_the_lanes_that_did_not_pass(self):
         report = ('# Native test report\n\n| Lane | Verdict |\n| cases | FAIL |\n\n## Verdict lines\n\n'

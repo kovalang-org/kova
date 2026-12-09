@@ -16,6 +16,11 @@ import common
 import headline_summary as headline
 from results_summary import BENCH, read_receipt
 
+
+def setUpModule():
+    # The shared host's timing tool, wherever the tests run.
+    unittest.enterModuleContext(mock.patch.object(board, 'SHARED_HOST', True))
+
 FLAGS = ['--no-default-config', '-march=x86-64', '-O2', '-ffp-contract=off', '-lm']
 # CPU µs per round: Kova is 10-12% slower than C on nbody and level on sort; level with Rust; faster than Go on
 # nbody and slower on sort.

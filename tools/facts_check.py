@@ -19,7 +19,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'bench'))
 import build_cost
 from scoreboard_inputs import packages
-from target_cases import SHARED_HOST
+from shared_host import SHARED_HOST
 
 
 def inputs(scratch, measurements=False, selected=()):
@@ -131,7 +131,7 @@ def qualify(kova, scratch, kind):
     tools = ROOT / 'tools' / 'soundness'
 
     def queued(token):
-        # On the development host, its queue; elsewhere the command this one runs in has a delegated scope already.
+        # On a shared host, its queue; elsewhere the command this one runs in has a delegated scope already.
         return [ROOT / 'tools' / 'heavy.sh', token, '--'] if SHARED_HOST else []
 
     kova = pin_compiler(kova, scratch, ('kova-threads', 'cases') if kind == 'native' else ())

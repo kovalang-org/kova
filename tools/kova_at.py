@@ -6,9 +6,9 @@
 
 The prefix holds bin/kova and REVISION (full sha, mode, `zig VERSION` on three lines), the stamp
 bench/baseline_pair.py reads; it is written last, so a prefix without a matching stamp is unfinished
-and is rebuilt. A missing install is built from a detached worktree of the commit through
-`tools/heavy.sh build`, under a per-install lock: concurrent callers for the same commit wait for that
-one build instead of starting their own. The key is the commit, so REF naming this checkout's HEAD with
+and is rebuilt. A missing install is built from a detached worktree of the commit (on a shared host,
+tools/shared_host.py, through `tools/heavy.sh build`), under a per-install lock: concurrent callers for
+the same commit wait for that one build instead of starting their own. The key is the commit, so REF naming this checkout's HEAD with
 uncommitted changes to tracked files is refused. A hit refreshes the stamp's mtime, which --prune reads.
 """
 
@@ -22,6 +22,8 @@ import subprocess as sp
 import sys
 import tempfile
 import time
+
+from shared_host import SHARED_HOST
 
 ROOT = Path(__file__).resolve().parent.parent
 BASE = Path('/var/tmp') / 'kova-base'
@@ -55,12 +57,14 @@ def complete(prefix, sha, mode):
 
 
 def build(sha, mode, prefix):
-    """Installs kova at SHA into PREFIX from a throwaway detached worktree, through heavy.sh's build tokens."""
+    """Installs kova at SHA into PREFIX from a throwaway detached worktree, through heavy.sh's build tokens on a
+    shared host."""
     scratch = Path(tempfile.mkdtemp(prefix='kova-at-', dir='/var/tmp'))
     tree = scratch / 'src'
     try:
         git('worktree', 'add', '--detach', str(tree), sha)
-        sp.run([str(ROOT / 'tools/heavy.sh'), 'build', '--', 'zig', 'build', '-j5', f'-Doptimize={mode}',
+        queue = [str(ROOT / 'tools/heavy.sh'), 'build', '--'] if SHARED_HOST else []
+        sp.run([*queue, 'zig', 'build', '-j5', f'-Doptimize={mode}',
                 '--prefix', str(prefix)], cwd=tree, check=True, stdout=sys.stderr)
     finally:
         if tree.exists():

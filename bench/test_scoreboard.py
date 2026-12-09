@@ -23,6 +23,8 @@ from spills import classify, count_body
 def setUpModule():
     # Timing chunks snapshot host memory from /proc; keep this host's fragmentation out of these checks.
     unittest.enterModuleContext(mock.patch.object(common, 'PROC', Path('/nonexistent')))
+    # The shared host's timing tool, wherever the tests run.
+    unittest.enterModuleContext(mock.patch.object(board, 'SHARED_HOST', True))
 
 
 class CoreLLVMTest(unittest.TestCase):

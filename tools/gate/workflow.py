@@ -15,9 +15,10 @@ this job ends at once. A job that was cancelled or ended this way judged nothing
 days the judging run falls out of those 100, and one more `main` runs. An API error is a warning and the run goes
 on: a redundant run costs less than a commit never judged. Writes `skip=true` or `skip=false` to GITHUB_OUTPUT.
 
-`setup`, on the machine's platform (PLATFORMS): the packages the run needs that the image lacks, on Linux from apt,
-on macOS from Homebrew (GNU time and timeout, which preflight's TIME and TIMEOUT name there); on Linux an AppArmor
-profile that lets bwrap make the user namespace of the build-cost replays' sandbox (bench/frozen/replay.py), which
+`setup` refuses a run of a lane alone (ONLY) that no job's machine runs (NO_JOB), which every job would find
+not run there and pass with nothing run. Then, on the machine's platform (PLATFORMS): the packages the run needs
+that the image lacks, on Linux from apt, on macOS from Homebrew (GNU time and timeout, which preflight's TIME and
+TIMEOUT name there); on Linux an AppArmor profile that lets bwrap make the user namespace of the build-cost replays' sandbox (bench/frozen/replay.py), which
 Ubuntu 24.04 refuses a program without one (`kernel.apparmor_restrict_unprivileged_userns`), checked by running
 bwrap, and a lingering user manager, so that `systemd-run --user --scope` can delegate the cgroup the case runner
 needs (its variables written to GITHUB_ENV); Zig from the community mirrors in random order, as ziglang.org asks of
@@ -62,6 +63,9 @@ PLATFORMS = {
     'macos-arm64': ('aarch64-macos', ZIG_MACOS_SHA256,
                     'darwin-arm64', '8b4ad658d0e26c675a8ea1577dd19720e0abaa71d1b74745fb780e271889674d'),
 }
+# The lanes no job of this workflow runs: a job runs the lanes its machine runs (tools/gate/batch.py not_here), and
+# no hosted runner has the 16 KiB-page kernel of `linux-arm64-16k`.
+NO_JOB = {'linux-arm64-16k'}
 # What preflight and the tests need that the ubuntu-24.04 images lack.
 PACKAGES = ['bubblewrap', 'lld', 'strace', 'time', 'zlib1g-dev', 'libsqlite3-dev']
 BWRAP_PROFILE = '''abi <abi/4.0>,
@@ -150,6 +154,10 @@ def as_main(root=ROOT):
 
 
 def setup(directory):
+    if (only := os.environ.get('ONLY')) in NO_JOB:
+        raise SystemExit(f'workflow.py: no job of this workflow runs {only} (no hosted runner has its kernel): it '
+                         'runs only in the arm64 Linux VM, through tools/remote_run.py from a machine with a route '
+                         f'to the Mac: KOVA_REMOTE_HOST=<the Mac> python3 tools/test.py full --only {only}')
     as_main()
     if sys.platform == 'darwin':
         subprocess.run(['brew', 'install', '--quiet', *BREW], check=True,

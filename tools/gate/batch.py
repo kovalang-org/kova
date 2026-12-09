@@ -34,7 +34,6 @@ from verdicts import SUMMARY
 
 SOURCE_ROOT = Path(__file__).resolve().parents[2]
 ROOT = SOURCE_ROOT
-HEAVY = str(ROOT / 'tools/heavy.sh')
 
 
 def driver_digest():
@@ -50,25 +49,17 @@ def driver_digest():
 # A lane's verdict holds for another run only if the same driver code produced it.
 DRIVER = driver_digest()
 PLAN_VERSION = 4
-# test.py's lock allows one run of this driver per host, so its suites take heavy.sh's `whole` tokens, not
-# the `cases` tokens other checks queue for. Optimised builds still take the host's `build` tokens: at about
-# 7 GB each, they are what fills the slice's memory, whoever starts them. RUN_SLOTS commands run at once
-# (heavy.sh admits as many), each still nice 19 on the capped slice; at most BUILD_SLOTS are optimised builds.
-# On a hosted runner (the plan's `hosted`), see host_slots.
-RUN_SLOTS = 6
-BUILD_SLOTS = 2
 DEFAULT_SCOPE = 'tasks,simulated_tasks,cancel,taskgroup'
-# These caps start after admission and only end a hung command: allow slow builds on a shared host, and
-# suites that share the slice's CPUs with five other commands. Time-boxed suites stop themselves well before
-# the cap.
+# These caps start after admission and only end a hung command: allow slow builds, and suites that share the
+# machine's CPUs with the run's other commands. Time-boxed suites stop themselves well before the cap.
 BUILD_WALL_CAP = '1h'
 SUITE_WALL_CAP = '30m'
 # A target lane's cap also covers its wait for the Mac, which runs one heavy run at a time: the run in progress
 # (another of the run's target lanes, or one run ahead of them) and the lane itself.
 REMOTE_WALL_CAP = '1h'
-# In place, on its own hosted runner, the lane is its job's whole work, on 3 or 4 CPUs where the shared Mac gives
-# it 7: the job's 6 hours but for its setup, the build and the report.
-HOSTED_WALL_CAP = '5h'
+# In place, on the lane's own machine (a hosted runner of its target: 3 or 4 CPUs where the shared Mac gives it 7),
+# the lane is the run's whole work: a hosted job's 6 hours but for its setup, the build and the report.
+IN_PLACE_WALL_CAP = '5h'
 MATRIX_PROGRESS = re.compile(r'^(?:verdict: [1-9]\d* rows|execution: [1-9]\d* group-mode receipts);')
 
 
@@ -97,13 +88,13 @@ def git(*args):
 @contextmanager
 def in_checkout(root):
     """Run the driver against a detached tree, even for commits predating the driver."""
-    global ROOT, HEAVY
-    previous = ROOT, HEAVY
-    ROOT, HEAVY = root, str(root / 'tools/heavy.sh')
+    global ROOT
+    previous = ROOT
+    ROOT = root
     try:
         yield
     finally:
-        ROOT, HEAVY = previous
+        ROOT = previous
 
 
 def tracked_zig_files():
@@ -258,15 +249,12 @@ class Gate:
         self.children = set()
         self.lock = threading.Lock()
         self.started = time.monotonic()
-        self.hosted = bool(config.get('hosted'))
-        self.commands, builds = host_slots(config)
+        self.commands, builds = host_slots()
         self.slots, self.builds = Slots(self.commands), Slots(builds)
         self.needs = {}  # lane → the lanes it waited for, for the critical path
-        # A checkout older than heavy.sh's `whole` class takes the shared classes' tokens.
-        self.whole = bool(re.search(r'^\s*whole\)', Path(HEAVY).read_text(), re.M))
 
     def preflight(self):
-        self.tools = required_tools(self.config, HEAVY, self.env)
+        self.tools = required_tools(self.config, self.env)
         check_tool_capabilities(self.config, self.tools, self.env, self.tmp)
 
     def failed(self, lane):
@@ -328,12 +316,10 @@ class Gate:
             path.unlink(missing_ok=True)
         cap = cap or (SUITE_WALL_CAP if suite_cap else BUILD_WALL_CAP if kind == 'build' else None)
         deadline = [TIMEOUT, '--verbose', '--kill-after=8s', cap] if cap else []
-        token = 'whole' if self.whole and kind == 'cases' else kind
-        # A hosted runner has no queue to share: on Linux each command runs in a delegated scope of its own, which the
-        # case runner needs, as heavy.sh gives it on the development host; on macOS, directly.
-        queue = ([HEAVY, token, '--'] if not self.hosted else target_cases().DELEGATED if sys.platform == 'linux'
-                 else [])
-        cmd = ['nice', '-n', '19', *queue, TIME, '-q', '-f', '%e %U %S %M', '-o', timer,
+        # A run's commands queue nowhere, on any machine (host_slots sizes the run to it): on Linux each runs in a
+        # delegated scope of its own, which the case runner needs for its per-case limits; on macOS, directly.
+        scope = target_cases().DELEGATED
+        cmd = ['nice', '-n', '19', *scope, TIME, '-q', '-f', '%e %U %S %M', '-o', timer,
                *deadline, *argv]
         with self.admitted(lane, kind):
             if prepare:
@@ -441,7 +427,10 @@ class Gate:
         counts = [f'{len(lanes[v])} {word} ({", ".join(lanes[v])})'
                   for v, word in (('FAIL', 'failed'), ('incomplete', 'incomplete')) if v in lanes]
         reused = f' ({len(self.reused)} reused from main)' if self.reused else ''
-        counts += [f'{len(lanes.get("pass", []))} passed{reused}', f'{len(lanes.get("skip", []))} skipped']
+        elsewhere = sorted(lane for lane, (verdict, why) in self.verdicts.items()
+                           if verdict == 'skip' and why and why[0].startswith(NOT_HERE))
+        counts += [f'{len(lanes.get("pass", []))} passed{reused}', f'{len(lanes.get("skip", []))} skipped'
+                   + (f' ({len(elsewhere)} {NOT_HERE}: {", ".join(elsewhere)})' if elsewhere else '')]
         cpu = sum(s.cpu or 0 for steps in self.receipts.values() for s in steps)
         lines = [f'{state.upper()} {elapsed:.0f}s wall · {cpu:.0f}s CPU · ' + ', '.join(counts)]
         walls = {lane: sum(s.wall or 0 for s in steps) for lane, steps in self.receipts.items()}
@@ -559,13 +548,13 @@ class Gate:
             indent=1) + '\n')
 
 
-def host_slots(cfg):
-    """Commands at once and how many of them may be optimised builds. On a hosted runner, a machine of the run's own
-    (GitHub's: 4 CPUs, 16 GB), a command per CPU and one optimised build at a time: two ReleaseSafe compiles beside
-    the rest of the run would not fit in its memory."""
-    if not cfg.get('hosted'):
-        return RUN_SLOTS, BUILD_SLOTS
-    return (len(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else os.cpu_count()), 1
+def host_slots():
+    """Commands at once and how many of them may be optimised builds, from the machine: a command per CPU, and an
+    optimised build per 16 GB of memory, at least one. A ReleaseSafe compile of the compiler peaks at about 7 GB,
+    and the rest of the run needs room beside it: on GitHub's runners (16 GB) two would not fit."""
+    cpus = len(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else os.cpu_count() or 1
+    memory = os.sysconf('SC_PHYS_PAGES') * os.sysconf('SC_PAGE_SIZE')
+    return cpus, max(1, memory // (16 << 30))
 
 
 def scope_line(cfg):
@@ -768,11 +757,11 @@ def plan(cfg, support):
         else f'seeds {VALUE_FUZZ_SEEDS}'))
     rows['matrix'] = triggered('matrix', 'every row soundness/gen.py writes, in all required modes')
     rows['core'] = (True, 'core route lint and executable agreement checks')
-    # A hosted runner of a target runs its lane in place: nothing to reach.
-    here = target_cases().HOSTED_LANE
+    # On the lane's own machine it runs in place: nothing to reach.
+    here = target_cases().IN_PLACE_LANE
     for lane, pages in REMOTE_TARGET_LANES.items():
         why = ('every case\'s programs built for linux-arm64 and run natively '
-               + ('on this runner' if lane == here else
+               + ('on this machine' if lane == here else
                   f'in the arm64 Linux VM ({pages}-page kernel) through tools/remote_run.py')
                + ', against tests/targets/linux-arm64.txt, then the native probes '
                "but x86-64's own (tools/target_cases.py X86_PROBES) and difftest seeds 0..127"
@@ -780,7 +769,7 @@ def plan(cfg, support):
                   else '; an unreachable Mac skips it as not run'))
         rows[lane] = (True, why) if lane == 'linux-arm64' else triggered(lane, why)
     rows['macos-arm64'] = (True, 'the ordinary pass of every case '
-                           + ('on this runner' if here == 'macos-arm64' else 'on the Mac through tools/remote_run.py')
+                           + ('on this machine' if here == 'macos-arm64' else 'on the Mac through tools/remote_run.py')
                            + ', against '
                            'tests/targets/macos-arm64.txt, and its written pass (`--mode=written-static`, kova\'s own '
                            'Mach-O linker), against tests/targets/macos-arm64-written.txt, and its checking-heap pass '
@@ -804,8 +793,7 @@ def plan(cfg, support):
         needed = prerequisites(only, full=full)
         rows = {lane: (run, why) if lane in needed
                 else (False, '--only ' + only) for lane, (run, why) in rows.items()}
-    if cfg.get('hosted'):
-        rows.update((lane, (False, why)) for lane in rows if (why := elsewhere(lane)))
+    rows.update((lane, (False, why)) for lane, (run, _) in rows.items() if run and (why := not_here(lane)))
     if taken := cfg.get('reuse'):
         rows.update(dict.fromkeys(taken['lanes'], (False, 'reused from main ' + Path(taken['directory']).name[:12])))
     return rows
@@ -823,24 +811,35 @@ ORDINARY = ('cases', 'cases-diagnostics')
 # The target lanes on the Mac's arm64 Linux VM, with its kernel's page size; tools/target_cases.py runs them, and
 # the one on the Mac itself.
 REMOTE_TARGET_LANES = {'linux-arm64': '4 KiB', 'linux-arm64-16k': '16 KiB'}
-# A target lane that can't reach the Mac (KOVA_REMOTE_HOST unset, the Mac or its VM unreachable) is never
-# passed: one named here fails, so main can't pass without it; another (linux-arm64 is no supported target yet)
-# is skipped as "not run".
+# A target lane with a route to the Mac (KOVA_REMOTE_HOST; without one it is planned as not run here, not_here)
+# that can't reach it (the Mac or its VM unreachable) is never passed: one named here fails, so main can't pass
+# without it; another (linux-arm64 is no supported target yet) is skipped as "not run".
 REMOTE_REQUIRED = {'macos-arm64'}
 REMOTE_NOT_RUN = 75
+# How not_here's reasons start.
+NOT_HERE = 'not run here'
 
 
-def elsewhere(lane):
-    """On a hosted runner, why this job doesn't run `lane`, or None when it does. Each target lane runs in a job of
-    its own, in place on a hosted runner of its target (tools/target_cases.py HOSTED_LANE), and that job runs it
-    alone; the x86-64 Linux job runs the rest."""
-    own, remote = target_cases().HOSTED_LANE, target_cases().REMOTE_LANES.get(lane)
-    if lane == own:
+def not_here(lane):
+    """Why this machine doesn't run `lane`, or None when it does. One rule for every machine: a lane of x86-64 Linux
+    needs x86-64 Linux; a target lane runs in place on its own machine (tools/target_cases.py IN_PLACE_LANE), else on
+    the target's machine through tools/remote_run.py when there is a route to the Mac (KOVA_REMOTE_HOST), else not
+    here. So GitHub's x86-64 runner leaves the target lanes to the runners of their targets, which run them in place."""
+    remote = target_cases().REMOTE_LANES.get(lane)
+    if remote is None:
+        here = target_cases().host_target()
+        return None if here == 'linux-x86_64' else f'{NOT_HERE}: it needs x86-64 Linux, not {here}'
+    if lane == target_cases().IN_PLACE_LANE or os.environ.get('KOVA_REMOTE_HOST'):
         return None
-    if remote:
-        return (f'runs in its own job, on a hosted {remote.target} runner' if lane in target_cases().HOSTED_LANES
-                else 'no hosted runner has its kernel: it runs in the arm64 Linux VM through tools/remote_run.py')
-    return own and f'runs in the x86-64 Linux job, not on this {own} runner'
+    pages = target_cases().PAGE_SIZES.get(remote.host)
+    return (f'{NOT_HERE}: no route to the Mac (KOVA_REMOTE_HOST unset), and this is no {remote.target} machine'
+            + (f' with {pages // 1024} KiB pages' if pages else ''))
+
+
+def left_to_others(cfg, support):
+    """The lanes of the plan `cfg` this machine leaves to others (not_here). A pass of the rest is this machine's
+    share of the tier, not the tier's: it never moves the tier's green ref."""
+    return sorted(lane for lane, (run, why) in plan(cfg, support).items() if not run and why.startswith(NOT_HERE))
 
 
 def target_lane(g, lane, tls=False):
@@ -853,7 +852,7 @@ def target_lane(g, lane, tls=False):
     tls = tls and bool(native.tls)
     step = g.run(lane, 'run', [sys.executable, '-B', ROOT / 'tools/target_cases.py', 'remote', lane, report, '--first',
                                *(['--tls'] if tls else [])], cwd=ROOT,
-                 cap=HOSTED_WALL_CAP if lane == target_cases().HOSTED_LANE else REMOTE_WALL_CAP)
+                 cap=IN_PLACE_WALL_CAP if lane == target_cases().IN_PLACE_LANE else REMOTE_WALL_CAP)
     if step.rc == REMOTE_NOT_RUN and lane not in REMOTE_REQUIRED:
         g.skip(lane, next((line.strip() for line in step.summary if 'not run' in line), 'not run: the Mac is out of reach'))
         return True
@@ -974,14 +973,13 @@ def link(source, target):
         one(source, target)
 
 
-def configure(tier, only, changed, previous, *, branch=False, hosted=False):
-    """The plan of a run. `hosted`: on a hosted runner (host_slots, Gate.run, and the target lanes, which need
-    their targets' machines)."""
+def configure(tier, only, changed, previous, *, branch=False):
+    """The plan of a run."""
     full = tier == 'full' or branch
     lanes = routing().gate_lanes(changed, full=full)
-    # A hosted runner of a target runs its lane alone (test.py's --only), as the whole tier's: with the TLS suites
-    # where the tier has them.
-    tls_suites = 'tls-suites' in lanes if not only or only == target_cases().HOSTED_LANE else only == 'tls-suites'
+    # A target's own machine runs its lane alone (test.py's --only), as the whole tier's: with the TLS suites where the
+    # tier has them.
+    tls_suites = 'tls-suites' in lanes if not only or only == target_cases().IN_PLACE_LANE else only == 'tls-suites'
     if only:
         lanes.setdefault(only, ['--only ' + only])
     config = dict(base=changed.base, tier=tier, branch=branch, full=full, only=only, slowest=10,
@@ -990,8 +988,6 @@ def configure(tier, only, changed, previous, *, branch=False, hosted=False):
                   sanitized_filter=[*DEFAULT_SCOPE.split(','), 'channels_crawler_runs'],
                   tls_suites=tls_suites,
                   ownership_fuzz=4 if full else 1, value_fuzz_start=value_fuzz_start(datetime.date.today()))
-    if hosted:
-        config['hosted'] = True
     if previous.is_file():
         config['previous'] = class_counts(json.loads(line) for line in previous.read_text().splitlines())
     return config
@@ -1019,7 +1015,7 @@ def print_plan(cfg, support, changed, *, sha, verbose=False):
     reused = (cfg.get('reuse') or {}).get('lanes', {})
     runs = {lane for lane, (run, _) in rows.items() if run}
     if verbose:
-        commands, builds = host_slots(cfg)
+        commands, builds = host_slots()
         print(f'{commands} commands at once, at most {builds} of them optimised builds; '
               'a lane starts once the lanes it runs after have passed, then the longest first')
     rank = lane_rank(cfg)

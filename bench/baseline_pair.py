@@ -25,6 +25,7 @@ import scoreboard_inputs as inputs
 
 sys.path.insert(0, str(ROOT / 'tools'))
 from no_core_dumps import no_core_dumps  # noqa: E402
+from shared_host import SHARED_HOST, TIMING_ONLY  # noqa: E402
 
 HEAVY = ROOT / 'tools/heavy.sh'
 SCRIPT = [sys.executable, str(Path(__file__).resolve())]
@@ -590,6 +591,8 @@ def main():
     mode.add_argument('--quiet', action='store_true', help='time in one exclusive measure-quiet session')
     p.add_argument('--hold-tests', action='store_true', help='with --quiet, also hold test jobs (10 min cap)')
     args = p.parse_args()
+    if not SHARED_HOST:
+        p.error(TIMING_ONLY)
     if args.pairs < 1:
         p.error('--pairs must be positive')
     if args.counter_runs < 0:

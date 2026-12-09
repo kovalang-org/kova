@@ -5,7 +5,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from batch import BUILD_SLOTS, RUN_SLOTS, Gate, green_full_receipts, lane_rank, timed_lane_order
+from batch import Gate, green_full_receipts, lane_rank, timed_lane_order
 
 
 class Schedule(unittest.TestCase):
@@ -50,9 +50,10 @@ class Schedule(unittest.TestCase):
         path = self.receipt('a' * 40, 1, [('matrix', 'pass', '30'), ('release-units', 'pass', '90')])
         gate = Gate(path, {'lane_order': timed_lane_order([path])}, 'a' * 40)
         self.assertLess(gate.rank('release-units'), gate.rank('matrix'))
+        commands, builds = gate.slots.free, gate.builds.free
         with gate.admitted('release-units', 'build'):
-            self.assertEqual(gate.slots.free, RUN_SLOTS - 1)
-            self.assertEqual(gate.builds.free, BUILD_SLOTS - 1)
+            self.assertEqual(gate.slots.free, commands - 1)
+            self.assertEqual(gate.builds.free, builds - 1)
             with gate.admitted('matrix', 'cases'):
-                self.assertEqual(gate.slots.free, RUN_SLOTS - 2)
-                self.assertEqual(gate.builds.free, BUILD_SLOTS - 1)
+                self.assertEqual(gate.slots.free, commands - 2)
+                self.assertEqual(gate.builds.free, builds - 1)

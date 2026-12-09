@@ -41,9 +41,10 @@ VM (`linux-arm64`, `linux-arm64-16k`) or the Mac (`macos-arm64`), on HEAD's comm
 pass's rows to its report (the first to REPORT, each other to REPORT's name with its suffix after
 its stem, as `-written`) and checks them apart, with `--new-ok` unless `--record`; `--first` queues it on the Mac
 ahead of runs without it, as the committed tiers' lanes do (remote_run.py). It exits 75 with "not run: ..."
-when the Mac or the VM is out of reach. On a GitHub-hosted runner of LANE's own target (HOSTED_LANE: `linux-arm64`
-on `ubuntu-24.04-arm`, `macos-arm64` on a macOS one) it runs `native` in place, in this checkout, instead of
-through remote_run.py, and judges it the same way. `native` is its other side: in the checkout there, after
+when the Mac or the VM is out of reach. On LANE's own machine (IN_PLACE_LANE: `linux-arm64` on arm64 Linux with
+4 KiB pages, `linux-arm64-16k` with 16 KiB pages, `macos-arm64` on an Apple-silicon Mac, as GitHub's hosted runners
+of those targets are) it runs `native` in place, in this checkout, on all the machine's CPUs, instead of through
+remote_run.py, and judges it the same way. `native` is its other side: in the checkout there, after
 remote_run.py built kova, it builds kova, the threaded fixture and the case runner, runs each pass of
 the cases (on Linux in a delegated cgroup scope) and prints the rows, each after its ratchet's name; then the native probes
 (tests/probes/run.py, paired-c-abi among them) but those X86_PROBES and the target's
@@ -561,9 +562,8 @@ def run_native(target, jobs=None, tls=False, selected=None):
     if built.returncode:
         return built.returncode
     kova, zig = str(ROOT / 'zig-out/bin/kova'), shutil.which('zig') or 'zig'
-    # The case runner and the probes that run its cases need, on Linux, a cgroup v2 subtree of their own: a user
-    # scope the user manager delegates.
-    scope = DELEGATED if platform.system() == 'Linux' else []
+    # The case runner and the probes that run its cases need, on Linux, a cgroup v2 subtree of their own.
+    scope = DELEGATED
     times = {}
 
     def timed(part, run):
@@ -573,8 +573,7 @@ def run_native(target, jobs=None, tls=False, selected=None):
         return result
 
     with tempfile.TemporaryDirectory(prefix='kova-target-') as scratch:
-        # A hosted runner runs this job alone: all its CPUs.
-        jobs = jobs or max(1, int((os.cpu_count() or 1) * (1 if HOSTED_RUNNER else native.share)))
+        jobs = jobs or max(1, int((os.cpu_count() or 1) * native.share))
         ok = True
         if filtered:
             print(f'target filter: {target}: cases {",".join(case_words) or "none"}; probes '
@@ -617,18 +616,21 @@ def run_native(target, jobs=None, tls=False, selected=None):
     return int(not ok)
 
 
-DELEGATED = ['systemd-run', '--user', '--scope', '--quiet', '-p', 'Delegate=yes']
-# A GitHub-hosted runner (GitHub Actions sets GITHUB_ACTIONS=true): a fresh machine that runs one job alone.
-HOSTED_RUNNER = os.environ.get('GITHUB_ACTIONS') == 'true'
-# The development host: x86-64 Linux shared by many callers, whose commands queue through tools/heavy.sh (its tokens,
-# CPU split, capped slice and timing lease). A hosted runner is x86-64 Linux too, but no one shares it: there, as on
-# any other Linux, a command runs in a delegated scope of its own (DELEGATED).
-SHARED_HOST = host_target() == 'linux-x86_64' and not HOSTED_RUNNER
-# The lanes hosted runners of their targets run in place, each named as its target: `linux-arm64` on arm64 Linux
-# (4 KiB pages, as GitHub's runners have; no hosted runner has a 16 KiB-page kernel), `macos-arm64` on an
-# Apple-silicon Mac. HOSTED_LANE: this runner's, if any.
-HOSTED_LANES = ('linux-arm64', 'macos-arm64')
-HOSTED_LANE = host_target() if HOSTED_RUNNER and host_target() in HOSTED_LANES else None
+# A command's own scope: on Linux a cgroup v2 subtree the user manager delegates, which the case runner needs for its
+# per-case limits; none on macOS, which has no cgroups.
+DELEGATED = (['systemd-run', '--user', '--scope', '--quiet', '-p', 'Delegate=yes'] if platform.system() == 'Linux'
+             else [])
+
+
+def in_place_lane(target, page_size):
+    """The target lane a machine of `target` with pages of `page_size` bytes runs in place, being that lane's machine:
+    the lane's target, and for a lane named for a kernel page size (remote_run.py's PAGE_SIZES) that page size too."""
+    return next((lane for lane, remote in REMOTE_LANES.items()
+                 if remote.target == target and PAGE_SIZES.get(remote.host, page_size) == page_size), None)
+
+
+# This machine's, if any (none on x86-64 Linux).
+IN_PLACE_LANE = in_place_lane(host_target(), os.sysconf('SC_PAGE_SIZE'))
 
 
 def native_probes(target, native, scope, kova, zig, scratch, words=None):
@@ -693,7 +695,8 @@ def remote(lane, report, *, tls=False, record=False, first=False, selected=None)
     words = list(dict.fromkeys([*case_words, *probe_words]))
     native = ['tools/target_cases.py', 'native', remote.target, *(['--tls'] if tls else []),
               *([f'--filter={",".join(words)}'] if words else [])]
-    command = ([sys.executable, *native] if lane == HOSTED_LANE else
+    # In place, the lane runs alone: all the machine's CPUs (through remote_run.py, the shared Mac's `share`).
+    command = ([sys.executable, *native, f'--jobs={os.cpu_count() or 1}'] if lane == IN_PLACE_LANE else
                [sys.executable, str(ROOT / 'tools/remote_run.py'), '--host', remote.host, '--at', 'HEAD',
                 *(['--first'] if first else []), '--', 'python3', *native])
     ran = subprocess.run(command, cwd=ROOT, stdout=subprocess.PIPE, text=True)
@@ -705,7 +708,7 @@ def remote(lane, report, *, tls=False, record=False, first=False, selected=None)
             rows[ratchet].append(row)
         else:
             print(line)
-    if ran.returncode == NOT_RUN and lane != HOSTED_LANE:  # in place, nothing is out of reach: a failure
+    if ran.returncode == NOT_RUN and lane != IN_PLACE_LANE:  # in place, nothing is out of reach: a failure
         print(f'target cases: {lane}: not run (the Mac or its VM is out of reach; see remote_run above)')
         return NOT_RUN
     # The receipt's host line says the VM booted the kernel the lane is named for.

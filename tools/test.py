@@ -34,7 +34,6 @@ import hashlib
 import io
 import json
 import os
-import platform
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
@@ -261,22 +260,23 @@ from core_check import routed_sections  # noqa: E402
 from chunks import CASE_JOBS, case_paths, case_rows, check_rows, diagnostic_only, select, stage_cases  # noqa: E402
 from verdicts import SUMMARY, UNITS, build as build_verdict, cases as case_verdict, excerpt, target_skips  # noqa: E402
 import batch  # noqa: E402
-from target_cases import (DELEGATED, HOSTED_LANE, HOSTED_LANES, HOSTED_RUNNER, NATIVE, REMOTE_LANES,  # noqa: E402
-                          RUN_CHECKOUT, SHARED_HOST, TARGETS, RUNNER as target_runner, check as target_check,
-                          host_target, missing_cross_c_tools, main_checkout, read_ratchet, recordable,
-                          sample as target_sample, CHECK_SAMPLE_PER_SUBJECT, TARGET_SAMPLE_PER_SUBJECT)
+from target_cases import (DELEGATED, IN_PLACE_LANE, NATIVE, RUN_CHECKOUT, TARGETS,  # noqa: E402
+                          RUNNER as target_runner, check as target_check, host_target, missing_cross_c_tools,
+                          main_checkout, read_ratchet, recordable, sample as target_sample, CHECK_SAMPLE_PER_SUBJECT,
+                          TARGET_SAMPLE_PER_SUBJECT)
+from shared_host import SHARED_HOST  # noqa: E402
 
-# Whether this is x86-64 Linux, which decides the steps that apply. Where commands run is SHARED_HOST's: on the
-# development host they queue in heavy.sh, which shares the host and gives the case runner the cgroup it needs;
-# elsewhere they run directly, on another Linux (a hosted runner too) in a delegated scope of their own, which the
-# case runner needs there too, and a Mac shared by several callers takes its turns in remote_run.py.
+# Whether this is x86-64 Linux, which decides the steps that apply. Where commands run is SHARED_HOST's: on a
+# shared development host, which opts in (tools/shared_host.py), they queue in heavy.sh, which shares the host and
+# gives the case runner the cgroup it needs; on any other machine they run directly, on Linux in a delegated scope
+# of their own, which the case runner needs there too (a Mac shared by several callers takes its turns in
+# remote_run.py).
 X86_LINUX = host_target() == 'linux-x86_64'
-OWN_SCOPE = DELEGATED if platform.system() == 'Linux' and not SHARED_HOST else []
 # The steps that check what x86-64 Linux alone has: on another machine they don't run, and say why.
 X86_LINUX_STEPS = {
     'core': "x86-64 Linux's core route, against its LLVM oracle",
     'cli-smoke': 'what the lanes read of the command line, through the core oracle',
-    'heavy-queue': 'heavy.sh, the queue of the x86-64 Linux host',
+    'heavy-queue': "heavy.sh, a shared x86-64 Linux host's queue",
     'python': "the tools' unit tests, written for the x86-64 Linux host most of the tools serve",
     'probes': "the native probes, x86-64 Linux's programs and expectations (`zig build native-probes` skips them "
               'elsewhere)',
@@ -699,9 +699,9 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
 
 
 def queued(token):
-    """A command's prefix to take a heavy.sh `token` on the development host (SHARED_HOST); on another Linux, the
-    delegated cgroup scope heavy.sh would give; else none."""
-    return [HEAVY, token, '--'] if SHARED_HOST else OWN_SCOPE
+    """A command's prefix to take a heavy.sh `token` on a shared host (SHARED_HOST); on another Linux, the delegated
+    cgroup scope heavy.sh would give; else none."""
+    return [HEAVY, token, '--'] if SHARED_HOST else DELEGATED
 
 
 def unit_filters(paths):
@@ -1152,15 +1152,15 @@ def integrated(args):
     tier, only = args.command, args.only
     if not (args.dry_run or main_checkout()):
         raise ValueError(REFUSED)
-    if HOSTED_RUNNER:
-        # A hosted runner of a target runs its lane alone; a lane another job runs is none of this one's, and one no
-        # job runs fails every job rather than leave the run green with nothing run.
-        if only and (why := batch.elsewhere(only)):
-            if only in REMOTE_LANES and only not in HOSTED_LANES:
-                raise ValueError(f'{only} {why}: no job of this workflow runs it')
-            print(f'test.py: {only} {why}: nothing to run here')
-            return 0
-        only = HOSTED_LANE or only
+    # A machine runs what it can (batch.not_here): x86-64 Linux every lane but the target lanes it has no route to;
+    # a target's own machine its lane alone, as the whole tier's.
+    if only and (why := batch.not_here(only)):
+        print(f'test.py: {only}: {why}: nothing to run')
+        return 0
+    if not (only or X86_LINUX):
+        if not IN_PLACE_LANE:
+            raise ValueError(f'{tier} runs on x86-64 Linux or on a target lane\'s own machine, not on {host_target()}')
+        only = IN_PLACE_LANE
     tip = commit(MAIN_REF)
     if args.branch:
         try:
@@ -1194,7 +1194,7 @@ def integrated(args):
             base = green_base(ref, tip)
             previous = root / tier / base / 'ordinary-cases.jsonl'
             changed = changes(base, worktree=False, end=sha)
-            config = batch.configure(tier, only, changed, previous, branch=bool(args.branch), hosted=HOSTED_RUNNER)
+            config = batch.configure(tier, only, changed, previous, branch=bool(args.branch))
             if config['full'] and not only:
                 config['lane_order'] = batch.timed_lane_order(batch.green_full_receipts(root))
             main = root / 'main' / sha
@@ -1226,7 +1226,10 @@ def integrated(args):
         with detached(sha) as checkout, batch.in_checkout(checkout):
             verdict = batch.execute(directory, config, changed, sha, lock.fileno(), verbose=args.verbose)
         if verdict == 'pass' and not only and not args.branch:
-            git('update-ref', ref, sha)
+            if left := batch.left_to_others(config, batch.Support.at(sha)):
+                print(f'{ref} not moved: this machine passed its share of {tier}, not {", ".join(left)}')
+            else:
+                git('update-ref', ref, sha)
         if verdict != 'incomplete':
             batch.write(saved, verdict + '\n')
         return int(verdict != 'pass')

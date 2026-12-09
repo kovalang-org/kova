@@ -13,12 +13,12 @@ class Preflight(unittest.TestCase):
         absent = {'strace', 'readelf', 'stat', 'mkfifo', 'paste', 'seq'}
         with patch('preflight.shutil.which', side_effect=lambda name, **_: None if name in absent else '/bin/' + name):
             with self.assertRaisesRegex(ValueError, 'missing required host tools: readelf, stat, strace$'):
-                required_tools({'tls_suites': False}, '/bin/heavy', {})
+                required_tools({'tls_suites': False}, {})
             absent.difference_update({'strace', 'readelf', 'stat'})
             with self.assertRaisesRegex(ValueError, 'missing required host tools: mkfifo, paste, seq$'):
-                required_tools({'tls_suites': True}, '/bin/heavy', {})
-            self.assertIn('strace', required_tools({'tls_suites': False}, '/bin/heavy', {}))
-            self.assertNotIn('strace', required_tools({'only': 'check-docs', 'tls_suites': False}, '/bin/heavy', {}))
+                required_tools({'tls_suites': True}, {})
+            self.assertIn('strace', required_tools({'tls_suites': False}, {}))
+            self.assertNotIn('strace', required_tools({'only': 'check-docs', 'tls_suites': False}, {}))
 
     def test_preflight_checks_sanitizers(self):
         for flag, label in [('-fsanitize=address,undefined', 'Clang ASan/UBSan'),

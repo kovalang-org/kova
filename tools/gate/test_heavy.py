@@ -6,7 +6,6 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from batch import RUN_SLOTS
 from check_heavy import check
 
 
@@ -20,6 +19,3 @@ class HeavyTest(unittest.TestCase):
             with ExitStack() as children:
                 check(Path(root), children)
 
-    def test_whole_run_tokens_match_the_driver_s_slots(self):
-        heavy = (Path(__file__).resolve().parents[1] / 'heavy.sh').read_text()
-        self.assertIn(f'    whole) limit={RUN_SLOTS} ;;', heavy)

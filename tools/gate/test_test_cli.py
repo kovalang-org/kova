@@ -22,8 +22,9 @@ from unittest.mock import patch
 
 import json
 
-from batch import (BUILD_SLOTS, RUN_SLOTS, STAGES, Gate, RetryFailed, Slots, Step, Support, configure, dispatch, execute,
-                   host_slots, kova_check, plan, print_plan, python_tests, routing, target_cases, target_lane)
+from batch import (STAGES, Gate, RetryFailed, Slots, Step, Support, configure, dispatch, execute,
+                   host_slots, kova_check, not_here as batch_not_here, plan, print_plan, python_tests, routing,
+                   target_cases, target_lane)
 
 t = routing()
 from target_cases import NATIVE, Ratchet  # noqa: E402 (on the path routing() sets)
@@ -145,7 +146,7 @@ class Routing(unittest.TestCase):
 
 class Fast(unittest.TestCase):
     def setUp(self):
-        # The development host's plan, wherever the tests run (a hosted runner too): commands queue in heavy.sh.
+        # A shared host's plan, wherever the tests run: commands queue in heavy.sh.
         self.enterContext(patch.object(t, 'SHARED_HOST', True))
 
     def test_units_run_the_changed_areas_tests(self):
@@ -630,7 +631,7 @@ class MacPlan(unittest.TestCase):
     """On the Mac, fast runs its commands without heavy.sh, and its cases as the passes of the Mac's own lane."""
 
     def setUp(self):
-        mac = patch.multiple(t, X86_LINUX=False, SHARED_HOST=False, OWN_SCOPE=[],
+        mac = patch.multiple(t, X86_LINUX=False, SHARED_HOST=False, DELEGATED=[],
                              HOST_PASSES=t.lane_passes(NATIVE['macos-arm64']))
         mac.start()
         self.addCleanup(mac.stop)
@@ -907,6 +908,10 @@ class FastReceipts(unittest.TestCase):
 
 
 class GatePlan(unittest.TestCase):
+    def setUp(self):
+        # x86-64 Linux with a route to the Mac, wherever the tests run: every lane can run.
+        self.enterContext(patch.dict('os.environ', KOVA_REMOTE_HOST='mac'))
+
     def config(self, **extra):
         return {'base': 'b' * 40, 'lanes': {}, **extra}
 
@@ -980,35 +985,47 @@ class GatePlan(unittest.TestCase):
         self.assertFalse(any(line.startswith('  run   hand-probes ') for line in self.print_plan(False)))
         self.assertTrue(any(line.startswith('  run   hand-probes ') for line in self.print_plan(False, full=True)))
 
-    def test_a_hosted_runner_leaves_the_target_lanes_to_their_machines_and_sizes_its_slots(self):
-        self.enterContext(patch.object(target_cases(), 'HOSTED_LANE', None))
-        cfg = configure('full', None, Diff(()), Path('/missing.jsonl'), hosted=True)
+    def test_without_a_route_to_the_mac_the_target_lanes_are_not_run_here(self):
+        self.enterContext(patch.dict('os.environ', KOVA_REMOTE_HOST=''))
+        self.enterContext(patch.object(target_cases(), 'IN_PLACE_LANE', None))
+        cfg = configure('full', None, Diff(()), Path('/missing.jsonl'))
         rows = plan(cfg, Support(test_slow=True, probe_tier=True))
-        self.assertEqual(rows['linux-arm64'], (False, 'runs in its own job, on a hosted linux-arm64 runner'))
-        self.assertEqual(rows['macos-arm64'], (False, 'runs in its own job, on a hosted macos-arm64 runner'))
-        self.assertEqual(rows['linux-arm64-16k'], (False, 'no hosted runner has its kernel: it runs in the arm64 '
-                                                          'Linux VM through tools/remote_run.py'))
+        route = 'not run here: no route to the Mac (KOVA_REMOTE_HOST unset), and this is no '
+        self.assertEqual(rows['linux-arm64'], (False, route + 'linux-arm64 machine with 4 KiB pages'))
+        self.assertEqual(rows['linux-arm64-16k'], (False, route + 'linux-arm64 machine with 16 KiB pages'))
+        self.assertEqual(rows['macos-arm64'], (False, route + 'macos-arm64 machine'))
         self.assertEqual({lane for lane, (run, _) in rows.items() if not run},
                          {'linux-arm64', 'linux-arm64-16k', 'macos-arm64'})
-        with patch('batch.os.sched_getaffinity', return_value={0, 1, 2, 3}):
-            self.assertEqual(host_slots(cfg), (4, 1))
-        with patch('batch.os', SimpleNamespace(cpu_count=lambda: 3)):  # macOS has no sched_getaffinity
-            self.assertEqual(host_slots(cfg), (3, 1))
-        self.assertNotIn('hosted', configure('full', None, Diff(()), Path('/missing.jsonl')))
-        self.assertEqual(host_slots({}), (RUN_SLOTS, BUILD_SLOTS))
+        # A lane --only leaves out keeps its reason.
+        cfg = configure('main', 'cases', Diff(()), Path('/missing.jsonl'))
+        self.assertEqual(plan(cfg, Support(test_slow=True, probe_tier=True))['macos-arm64'], (False, '--only cases'))
 
-    def test_a_hosted_runner_of_a_target_runs_its_lane_alone_as_the_whole_tier_s(self):
-        self.enterContext(patch.object(target_cases(), 'HOSTED_LANE', 'macos-arm64'))
-        cfg = configure('full', 'macos-arm64', Diff(()), Path('/missing.jsonl'), hosted=True)
+    def test_slots_come_from_the_machine(self):
+        gib = 1 << 30
+        for cpus, memory, slots in ((4, 16 * 10**9, (4, 1)), (12, 31 * gib, (12, 1)), (16, 64 * gib, (16, 4))):
+            sysconf = {'SC_PHYS_PAGES': memory // 4096, 'SC_PAGE_SIZE': 4096}.get
+            with (patch('batch.os.sched_getaffinity', return_value=set(range(cpus))),
+                  patch('batch.os.sysconf', side_effect=sysconf)):
+                self.assertEqual(host_slots(), slots)
+        # macOS has no sched_getaffinity.
+        with patch('batch.os', SimpleNamespace(cpu_count=lambda: 3, sysconf={'SC_PHYS_PAGES': 7 * gib // 16384,
+                                                                            'SC_PAGE_SIZE': 16384}.get)):
+            self.assertEqual(host_slots(), (3, 1))
+
+    def test_a_target_s_own_machine_runs_its_lane_in_place_as_the_whole_tier_s(self):
+        self.enterContext(patch.dict('os.environ', KOVA_REMOTE_HOST=''))
+        self.enterContext(patch.object(target_cases(), 'IN_PLACE_LANE', 'macos-arm64'))
+        self.enterContext(patch.object(target_cases(), 'host_target', lambda: 'macos-arm64'))
+        cfg = configure('full', 'macos-arm64', Diff(()), Path('/missing.jsonl'))
         self.assertTrue(cfg['tls_suites'])
         rows = plan(cfg, Support(test_slow=True, probe_tier=True))
         self.assertEqual({lane for lane, (run, _) in rows.items() if run}, {'macos-arm64'})
-        self.assertRegex(rows['macos-arm64'][1], r'^the ordinary pass of every case on this runner, .*the TLS suites '
+        self.assertRegex(rows['macos-arm64'][1], r'^the ordinary pass of every case on this machine, .*the TLS suites '
                                                  r'that run on macOS$')
-        self.assertEqual(rows['cases'], (False, 'runs in the x86-64 Linux job, not on this macos-arm64 runner'))
-        self.assertEqual(rows['linux-arm64'], (False, 'runs in its own job, on a hosted linux-arm64 runner'))
-        # The development host's --only of the lane runs it without the suites, as before.
-        self.enterContext(patch.object(target_cases(), 'HOSTED_LANE', None))
+        self.assertEqual(batch_not_here('cases'), 'not run here: it needs x86-64 Linux, not macos-arm64')
+        self.assertEqual(rows['linux-arm64'], (False, '--only macos-arm64'))
+        # Elsewhere, --only the lane runs it without the suites, as before.
+        self.enterContext(patch.object(target_cases(), 'IN_PLACE_LANE', None))
         self.assertFalse(configure('full', 'macos-arm64', Diff(()), Path('/missing.jsonl'))['tls_suites'])
 
     def test_verbose_dry_run_prints_every_stage_and_skip_reason(self):
@@ -1032,6 +1049,8 @@ class GateSummary(unittest.TestCase):
                 g.receipts[lane] = [Step(lane, 'run', 0, wall, cpu, [])]
                 g.finish(lane, failures if lane == 'cases' else ())
             g.skip('bench', 'not triggered')
+            if failures:
+                g.skip('macos-arm64', 'not run here: no route to the Mac')
 
         out = io.StringIO()
         with (TemporaryDirectory(prefix='kova-gate-tests.', dir='/var/tmp') as tmp,
@@ -1055,7 +1074,7 @@ class GateSummary(unittest.TestCase):
     def test_a_fail_names_the_red_lanes(self):
         status, text, _ = self.finish(['red'])
         self.assertEqual((status, text.splitlines()[1:]), ('FAIL', [
-            'FAIL 0s wall · 71s CPU · 1 failed (cases), 1 passed, 1 skipped',
+            'FAIL 0s wall · 71s CPU · 1 failed (cases), 1 passed, 2 skipped (1 not run here: macos-arm64)',
             'report: OUT/REPORT.md']))
 
 
@@ -1196,28 +1215,15 @@ class Dispatch(unittest.TestCase):
                 self.assertEqual(gate.state(), 'incomplete')
                 self.assertFalse(gate.children)
 
-    def test_suites_take_whole_tokens_and_builds_the_host_s_build_tokens(self):
-        # A checkout whose heavy.sh lacks the `whole` class (an older commit) keeps the shared classes.
-        for script, cases in (('case $1 in\n    whole) ;;\nesac\n', 'whole'), ('', 'cases')):
-            with TemporaryDirectory(prefix='kova-gate-tests.', dir='/var/tmp') as tmp:
-                heavy = Path(tmp) / 'heavy'
-                heavy.write_text(f'#!/bin/sh\n{script}shift 2\nexec "$@"\n')
-                heavy.chmod(0o755)
-                with patch('batch.HEAVY', str(heavy)):
-                    g = self.gate(tmp)
-                    for kind, token in (('cases', cases), ('build', 'build'), ('test', 'test')):
-                        g.run(kind, 'run', ['true'], kind=kind)
-                        command = (g.artifacts / kind / 'run.log').read_text().split()
-                        self.assertEqual(command[4:7], [str(heavy), token, '--'], (script, kind))
-
-    def test_on_a_hosted_runner_a_command_runs_in_a_delegated_scope_not_heavy_sh(self):
+    def test_a_command_runs_in_a_delegated_scope_never_heavy_sh(self):
+        # On every machine, a shared host too: a run's commands don't queue.
         with TemporaryDirectory(prefix='kova-gate-tests.', dir='/var/tmp') as tmp:
             scope = Path(tmp) / 'scope'
             scope.write_text('#!/bin/sh\nshift\nexec "$@"\n')
             scope.chmod(0o755)
             with patch.object(target_cases(), 'DELEGATED', [str(scope), '--delegated']):
-                g = Gate(Path(tmp), {'hosted': True}, 'commit')
-                for kind in ('cases', 'build'):
+                g = self.gate(tmp)
+                for kind in ('cases', 'build', 'test'):
                     step = g.run(kind, 'run', ['true'], kind=kind)
                     command = (g.artifacts / kind / 'run.log').read_text().split()
                     self.assertEqual((step.rc, command[4:7]), (0, [str(scope), '--delegated', '/usr/bin/time']))
@@ -1246,10 +1252,10 @@ class Dispatch(unittest.TestCase):
 
     def test_stop_ends_a_running_command_tree(self):
         with TemporaryDirectory(prefix='kova-gate-tests.', dir='/var/tmp') as tmp:
-            heavy = Path(tmp) / 'heavy'
-            heavy.write_text('#!/bin/sh\nshift 2\nexec "$@"\n')
-            heavy.chmod(0o755)
-            with patch('batch.HEAVY', str(heavy)):
+            scope = Path(tmp) / 'scope'
+            scope.write_text('#!/bin/sh\nexec "$@"\n')
+            scope.chmod(0o755)
+            with patch.object(target_cases(), 'DELEGATED', [str(scope)]):
                 g = self.gate(tmp)
                 g.start('slow')
                 timer = threading.Timer(0.3, g.stop, args=('test',))
@@ -1295,9 +1301,9 @@ class TargetLane(unittest.TestCase):
             self.assertIn('--first', run.call_args.args[2])
             self.assertEqual(run.call_args.kwargs['cap'], '1h')
             verdict = g.verdicts[lane]
-            # In place on the lane's own hosted runner, the job's hours.
+            # In place on the lane's own machine, a hosted job's hours.
             g = Gate(Path(tmp), {}, 'commit')
-            with patch.object(target_cases(), 'HOSTED_LANE', lane), redirect_stdout(io.StringIO()), \
+            with patch.object(target_cases(), 'IN_PLACE_LANE', lane), redirect_stdout(io.StringIO()), \
                     patch.object(g, 'run', return_value=Step(lane, 'run', rc, 1, 1, summary)) as run:
                 target_lane(g, lane, tls)
             self.assertEqual(run.call_args.kwargs['cap'], '5h')
@@ -1447,8 +1453,8 @@ class Checkout(unittest.TestCase):
 
 class IntegratedRun(unittest.TestCase):
     def setUp(self):
-        # The development host's plan, wherever the tests run: a hosted runner's leaves out the target lanes.
-        self.enterContext(patch.object(t, 'HOSTED_RUNNER', False))
+        # x86-64 Linux with a route to the Mac, wherever the tests run: every lane can run.
+        self.enterContext(patch.dict('os.environ', KOVA_REMOTE_HOST='mac'))
         self.root = Path(self.enterContext(TemporaryDirectory(dir='/var/tmp')))
         self.enterContext(patch.object(t, 'receipt_root', return_value=self.root))
         commits = {'refs/heads/main': 'tip', 'old': 'sha', 'feature': 'sha'}
@@ -1464,6 +1470,7 @@ class IntegratedRun(unittest.TestCase):
         self.base = self.enterContext(patch.object(t, 'green_base', return_value='green'))
         self.changes = self.enterContext(patch.object(t, 'changes', side_effect=lambda base, **_: Diff((), base=base)))
         self.git = self.enterContext(patch.object(t, 'git'))
+        self.enterContext(patch.object(t.batch.Support, 'at', return_value=Support(test_slow=True, probe_tier=True)))
         self.out = self.enterContext(redirect_stdout(io.StringIO()))
         self.err = self.enterContext(redirect_stderr(io.StringIO()))
         self.checkout = self.root / 'checkout'
@@ -1504,28 +1511,40 @@ class IntegratedRun(unittest.TestCase):
         self.assertFalse(self.checkout.exists())
         self.assertIn(f'PASS · saved; report: {self.root}/main/sha-check-docs/REPORT.md', self.out.getvalue())
 
-    def test_a_hosted_runner_runs_its_own_lanes_and_ends_on_another_job_s(self):
+    def test_a_machine_runs_what_it_can_and_ends_on_what_it_can_t(self):
         self.outcomes = ['pass', 'pass']
-        with (patch.object(t, 'HOSTED_RUNNER', True), patch.object(t, 'HOSTED_LANE', 'linux-arm64'),
-              patch.object(t.batch.target_cases(), 'HOSTED_LANE', 'linux-arm64'),
+        # A target's own machine (arm64 Linux, as GitHub's runner): its lane alone, as the whole tier's.
+        tc = t.batch.target_cases()
+        with (patch.multiple(t, X86_LINUX=False, IN_PLACE_LANE='linux-arm64'),
+              patch.multiple(tc, IN_PLACE_LANE='linux-arm64', host_target=lambda: 'linux-arm64'),
+              patch.dict('os.environ', KOVA_REMOTE_HOST=''),
               patch.object(t.batch, 'execute', side_effect=self.run_engine) as engine):
             self.assertEqual(t.main(['full']), 0)
             self.assertEqual(engine.call_args.args[1]['only'], 'linux-arm64')
             self.assertTrue((self.root / 'full/tip-linux-arm64/result').is_file())
             self.assertEqual(t.main(['main', '--only', 'cases']), 0)
-            self.assertIn('test.py: cases runs in the x86-64 Linux job, not on this linux-arm64 runner: nothing to run '
-                          'here', self.out.getvalue())
+            self.assertIn('test.py: cases: not run here: it needs x86-64 Linux, not linux-arm64: nothing to run',
+                          self.out.getvalue())
             self.assertEqual(engine.call_count, 1)
-        with (patch.object(t, 'HOSTED_RUNNER', True), patch.object(t, 'HOSTED_LANE', None),
-              patch.object(t.batch.target_cases(), 'HOSTED_LANE', None),
+        # Another machine but x86-64 Linux, with no lane of its own: nothing to run.
+        with (patch.multiple(t, X86_LINUX=False, IN_PLACE_LANE=None, host_target=lambda: 'linux-arm64'),
+              patch.multiple(tc, IN_PLACE_LANE=None, host_target=lambda: 'linux-arm64'),
+              self.assertRaisesRegex(ValueError, "main runs on x86-64 Linux or on a target lane's own machine, not on "
+                                                 'linux-arm64')):
+            t.main(['main'])
+        # x86-64 Linux without a route to the Mac (as GitHub's runner): every lane but the target lanes.
+        with (patch.multiple(tc, IN_PLACE_LANE=None), patch.dict('os.environ', KOVA_REMOTE_HOST=''),
               patch.object(t.batch, 'execute', side_effect=self.run_engine) as engine):
-            self.assertEqual(t.main(['main', '--only', 'macos-arm64']), 0)
-            self.assertIn('macos-arm64 runs in its own job, on a hosted macos-arm64 runner', self.out.getvalue())
-            with self.assertRaisesRegex(ValueError, 'linux-arm64-16k no hosted runner has its kernel: .*: no job of '
-                                                    'this workflow runs it'):
-                t.main(['full', '--only', 'linux-arm64-16k'])
+            for lane in ('macos-arm64', 'linux-arm64-16k'):
+                self.assertEqual(t.main(['full', '--only', lane]), 0)
+                self.assertIn(f'test.py: {lane}: not run here: no route to the Mac', self.out.getvalue())
+                self.assertFalse((self.root / f'full/tip-{lane}').exists())  # nothing run: no receipt, no result
             self.assertEqual(t.main(['main']), 0)
             self.assertIsNone(engine.call_args.args[1]['only'])
+        # Its pass is its share of the tier, not the tier's: the green ref stays.
+        self.git.assert_not_called()
+        self.assertIn('refs/kova-test/main-green not moved: this machine passed its share of main, not linux-arm64, '
+                      'macos-arm64', self.out.getvalue())
 
     def test_saved_full_result_requires_the_current_driver(self):
         self.outcomes = ['pass', 'incomplete', 'pass']

@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import patch
 
 from batch import (ROOT, Gate, Step, Support, OWNERSHIP_FUZZ_STRIDE, VALUE_FUZZ_SEEDS, VALUE_FUZZ_STRIDE, batch, matrix, matrix_coverage, ownership_fuzz, routing,
-                   soundness_checks, summary_lines, value_fuzz)
+                   soundness_checks, summary_lines, target_cases, value_fuzz)
 import verdicts
 
 
@@ -114,10 +114,10 @@ class Receipts(unittest.TestCase):
         tmp = TemporaryDirectory(prefix='kova-gate-test.', dir='/var/tmp')
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
-        gate = self.root / 'heavy'
-        gate.write_text('#!/bin/sh\nshift 2\nexec "$@"\n')
-        gate.chmod(0o755)
-        self.enterContext(patch('batch.HEAVY', str(gate)))
+        scope = self.root / 'scope'  # the delegated scope a command runs in, passed through
+        scope.write_text('#!/bin/sh\nexec "$@"\n')
+        scope.chmod(0o755)
+        self.enterContext(patch.object(target_cases(), 'DELEGATED', [str(scope)]))
         self.out = self.enterContext(redirect_stdout(io.StringIO()))
 
     def driver(self, verbose=False):
@@ -248,8 +248,8 @@ class Receipts(unittest.TestCase):
         log = g.artifacts / 'release-build/run.log'
         cmd = shlex.split(log.read_text().splitlines()[0][2:])
         self.assertEqual(cmd[:3], ['nice', '-n', '19'])
-        self.assertEqual(cmd[4:7], ['build', '--', '/usr/bin/time'])
-        self.assertEqual(cmd[12:], ['timeout', '--verbose', '--kill-after=8s', '1h', 'true'])
+        self.assertEqual(cmd[3:5], [str(self.root / 'scope'), '/usr/bin/time'])
+        self.assertEqual(cmd[10:], ['timeout', '--verbose', '--kill-after=8s', '1h', 'true'])
 
     def test_build_wall_cap_stops_a_stalled_command(self):
         g = self.driver()
@@ -372,7 +372,7 @@ raise SystemExit({rc})
                 self.assertEqual(serial['hand-probes'](), passed)
                 self.assertEqual(g.failed('hand-probes'), not passed)
                 artifacts = g.artifacts / 'hand-probes'
-                self.assertIn(' cases -- ', (artifacts / 'run.log').read_text())
+                self.assertIn(f" {self.root / 'scope'} ", (artifacts / 'run.log').read_text())
                 self.assertIn('timeout --verbose --kill-after=8s 30m', (artifacts / 'run.log').read_text())
                 g.report()
                 if missing is not None:

@@ -19,6 +19,11 @@ SUPPORT = Support(test_slow=True, probe_tier=True)
 PATHS = ('src/opt/a.zig',)  # main also runs native-probes and value-fuzz
 
 
+def setUpModule():
+    # A plan with a route to the Mac, wherever the tests run: without one, x86-64 Linux leaves out the target lanes.
+    unittest.enterModuleContext(patch.dict('os.environ', KOVA_REMOTE_HOST='mac'))
+
+
 def config(tier, base='b' * 40):
     return configure(tier, None, Diff(PATHS, base=base), Path('/missing.jsonl'))
 
@@ -158,10 +163,6 @@ class Reuse(unittest.TestCase):
 
 
 class DryRun(unittest.TestCase):
-    def setUp(self):
-        # The development host's plan, wherever the tests run: a hosted runner's leaves out the target lanes.
-        self.enterContext(patch.object(t, 'HOSTED_RUNNER', False))
-
     def test_full_lists_the_lanes_it_reuses_and_main_or_a_lane_never_does(self):
         with TemporaryDirectory(prefix='kova-gate-tests.', dir='/var/tmp') as tmp:
             root = Path(tmp)

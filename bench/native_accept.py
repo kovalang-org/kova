@@ -2,7 +2,8 @@
 """Installed compiler smoke on x86-64 Linux. Requires Zig, strace and readelf.
 
 JSON lines on stdout (installation log on stderr). Exit 0: all pass;
-2: named native declines only; 1: any unexpected failure. Run under heavy.sh test.
+2: named native declines only; 1: any unexpected failure. tools/test.py's native-accept lanes run it; by
+hand on a shared host (tools/shared_host.py), run it under heavy.sh test.
 """
 
 import argparse
