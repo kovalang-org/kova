@@ -79,11 +79,9 @@ fn step_@i@(seed: u64) u64 {
     return score
 }
 """
-KOVA_TEST = """\
-import std::testing
-
-test "evaluate repeats" {
-    testing::expect_eq(evaluate(7), evaluate(7))
+KOVA_TEST = """
+test "evaluate repeats@n@" {
+    testing::expect_eq(evaluate(@arg@), evaluate(@arg@))
 }
 """
 
@@ -155,13 +153,9 @@ func step@i@(seed uint64) uint64 {
     return score
 }
 """
-GO_TEST = """\
-package @unit@
-
-import "testing"
-
-func TestEvaluateRepeats(t *testing.T) {
-    if Evaluate(7) != Evaluate(7) {
+GO_TEST = """
+func TestEvaluateRepeats@n@(t *testing.T) {
+    if Evaluate(@arg@) != Evaluate(@arg@) {
         t.Fatal("evaluate is not deterministic")
     }
 }
@@ -226,14 +220,30 @@ fn step_@i@(seed: u64) -> u64 {
 }
 """
 RUST_TEST = """
-#[cfg(test)]
-mod tests {
     #[test]
-    fn evaluate_repeats() {
-        assert_eq!(super::evaluate(7), super::evaluate(7));
+    fn evaluate_repeats@n@() {
+        assert_eq!(@call@(@arg@), @call@(@arg@));
     }
-}
 """
+# The wide test, in main's package or crate when a unit has more than one test: it calls every unit in turn.
+KOVA_WIDE = 'import std::testing\n@imports@\nfn chain(seed: u64) u64 {\n    var score: u64 = seed\n@calls@    return score\n}\n\ntest "every unit" {\n    testing::expect_eq(chain(7), chain(7))\n}\n'
+GO_WIDE = 'package main\n\nimport (\n    "testing"\n\n@imports@)\n\nfunc chain(seed uint64) uint64 {\n    score := seed\n@calls@    return score\n}\n\nfunc TestEveryUnit(t *testing.T) {\n    if chain(7) != chain(7) {\n        t.Fatal("the units are not deterministic")\n    }\n}\n'
+RUST_WIDE = '\n#[cfg(test)]\nmod tests {\n    fn chain(seed: u64) -> u64 {\n        let mut score = seed;\n@calls@        score\n    }\n\n    #[test]\n    fn every_unit() {\n        assert_eq!(chain(7), chain(7));\n    }\n}\n'
+
+
+def tests(lane, unit, count):
+    """A unit's tests: `count` determinism checks of `evaluate`, each on its own input. One test keeps the
+    original spelling."""
+    def one(template, i, **values):
+        return render(template, n=f' {i}' if lane == 'kova' and i else f'_{i}' if lane == 'rust' and i
+                      else str(i) if i else '', arg=7 + i, **values)
+    if lane == 'kova':
+        return 'import std::testing\n' + ''.join(one(KOVA_TEST, i) for i in range(count))
+    if lane == 'go':
+        return f'package {unit}\n\nimport "testing"\n' + ''.join(one(GO_TEST, i) for i in range(count))
+    return ('\n#[cfg(test)]\nmod tests {' + ''.join(one(RUST_TEST, i, call='super::evaluate') for i in range(count))
+            + '}\n')
+
 
 # Per lane: hub header, link, step, test, evaluate opening, step call, tune call, closing, qualifier, call prefix.
 SYNTAX = {
@@ -293,11 +303,14 @@ class Graph:
     mix: int
     tune: Tune
     units: tuple[Unit, ...]  # the hub first, then layer by layer
+    tests: int = 1  # per unit; above 1, main also gets the wide test
 
     @classmethod
-    def seeded(cls, size, seed):
+    def seeded(cls, size, seed, tests=1):
         if not 0 <= seed < 1 << 30:
             raise ValueError('seed out of range')
+        if tests < 1:
+            raise ValueError('a unit needs a test')
         layers, steps = SIZES[size]
         rng = random.Random(seed)
 
@@ -319,7 +332,11 @@ class Graph:
                 deps = (HUB,) + tuple(dict.fromkeys(below[(i + j) % len(below)] for j in range(2 if below else 0)))
                 units.append(unit(len(units), name, layer, deps))
             below = names
-        return cls(size, salt(0), salt(1), Tune(salt(2), None), tuple(units))
+        return cls(size, salt(0), salt(1), Tune(salt(2), None), tuple(units), tests)
+
+    @property
+    def test_count(self):
+        return len(self.units) * self.tests + (self.tests > 1) if self.units else 1
 
     def unit(self, name):
         return next(u for u in self.units if u.name == name)
@@ -358,7 +375,7 @@ class Graph:
         out = {MANIFESTS[lane][0]: MANIFESTS[lane][1], '.gitignore': GITIGNORE[lane]}
         out.update(main_source(lane, self))
         for u in self.units:
-            out.update(unit_source(lane, u, self.mix, self.tune if u.layer <= 1 else None))
+            out.update(unit_source(lane, u, self.mix, self.tune if u.layer <= 1 else None, self.tests))
         return out
 
     def task_edits(self, seed):
@@ -394,6 +411,7 @@ class Graph:
 
 def main_source(lane, graph):
     names = [u.name for u in graph.units]
+    wide = bool(names) and graph.tests > 1
     if lane == 'kova':
         main = {'src/main.kova': 'import std\nimport std::stdout\n'
                 + ''.join(f'import buildcompare::{n}\n' for n in names)
@@ -402,22 +420,31 @@ def main_source(lane, graph):
                 + '    try stdout::print("${score}\\n", io)\n}\n'}
         if not names:  # `kova test` fails a selection with no test.
             main['src/main.test.kova'] = 'import std::testing\n\ntest "it builds" {\n    testing::expect(true)\n}\n'
+        elif wide:
+            main['src/main.test.kova'] = render(
+                KOVA_WIDE, imports=''.join(f'import buildcompare::{n}\n' for n in names),
+                calls=''.join(f'    score = {n}::evaluate(score)\n' for n in names))
         return main
     if lane == 'go':
-        return {'main.go': 'package main\n\nimport (\n    "fmt"\n'
-                + ('\n' if names else '') + ''.join(f'    "example.org/buildcompare/{n}"\n' for n in names)
+        imports = ''.join(f'    "example.org/buildcompare/{n}"\n' for n in names)
+        main = {'main.go': 'package main\n\nimport (\n    "fmt"\n' + ('\n' if names else '') + imports
                 + f')\n\nfunc main() {{\n    score := uint64({graph.initial})\n'
                 + ''.join(f'    score = {n}.Evaluate(score)\n' for n in names)
                 + '    fmt.Println(score)\n}\n'}
+        if wide:
+            main['main_test.go'] = render(GO_WIDE, imports=imports,
+                                          calls=''.join(f'    score = {n}.Evaluate(score)\n' for n in names))
+        return main
     return {'src/main.rs': ''.join(f'mod {n};\n' for n in names)
             + f'\nfn main() {{\n    let {"mut " if names else ""}score: u64 = {graph.initial};\n'
             + ''.join(f'    score = {n}::evaluate(score);\n' for n in names)
             + '    println!("{score}");\n}\n'
-            + ('' if names else RUST_TEST.replace('super::evaluate(7)', '1'))}
+            + (render(RUST_WIDE, calls=''.join(f'        score = crate::{n}::evaluate(score);\n' for n in names))
+               if wide else '' if names else tests('rust', None, 1).replace('super::evaluate(7)', '1'))}
 
 
 @lru_cache(maxsize=4096)
-def unit_source(lane, unit, mix, tune):
+def unit_source(lane, unit, mix, tune, count):
     s = SYNTAX[lane]
     hub = unit.name == HUB
     q = '' if hub else render(s['q'], unit=HUB)
@@ -445,10 +472,11 @@ def unit_source(lane, unit, mix, tune):
         text += render(s['tune'], args='score' if tune.bias is None else f'score, {tune.bias}')
     text += s['end']
     if lane == 'kova':
-        return {f'src/{unit.name}/{unit.name}.kova': text, f'src/{unit.name}/{unit.name}.test.kova': KOVA_TEST}
+        return {f'src/{unit.name}/{unit.name}.kova': text,
+                f'src/{unit.name}/{unit.name}.test.kova': tests(lane, unit.name, count)}
     if lane == 'go':
-        return {f'{unit.name}/{unit.name}.go': text, f'{unit.name}/{unit.name}_test.go': render(GO_TEST, unit=unit.name)}
-    return {f'src/{unit.name}.rs': text + RUST_TEST}
+        return {f'{unit.name}/{unit.name}.go': text, f'{unit.name}/{unit.name}_test.go': tests(lane, unit.name, count)}
+    return {f'src/{unit.name}.rs': text + tests(lane, unit.name, count)}
 
 
 def source_lines(sources):

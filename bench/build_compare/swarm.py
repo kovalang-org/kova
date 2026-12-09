@@ -30,6 +30,32 @@ def language(lane):
     return lane.split('-')[0]
 
 
+# Machine-level state per lane: the directory, under a cell's scratch, that its tool keeps across projects. Cargo's
+# home is left as installed and not measured (a std-only build writes only its lock and usage database there).
+MACHINE = {'kova': 'xdg-cache', 'go': 'go-cache', 'go-trimpath': 'go-cache', 'rust': None, 'rust-shared': 'rust-build'}
+WARMED = ('xdg-cache', 'go-cache')  # warmed once per run, copied into each cell of a lane that keeps it
+
+
+def usage(root, tracked=frozenset()):
+    """Files under root, `.git` at the top skipped: logical bytes and bytes allocated on disk (`st_blocks`, a
+    hard-linked file once), split into the tracked paths ('sources') and the rest ('tool'). Directories don't count."""
+    out = {'sources': dict(bytes=0, blocks=0), 'tool': dict(bytes=0, blocks=0)}
+    seen = set()
+    for top, dirs, files in os.walk(root):
+        if top == str(root):
+            dirs[:] = [d for d in dirs if d != '.git']
+            files = [f for f in files if f != '.git']
+        for name in files:
+            path = os.path.join(top, name)
+            st = os.lstat(path)
+            part = out['sources' if os.path.relpath(path, root) in tracked else 'tool']
+            part['bytes'] += st.st_size
+            if (st.st_dev, st.st_ino) not in seen:
+                seen.add((st.st_dev, st.st_ino))
+                part['blocks'] += st.st_blocks * 512
+    return out
+
+
 def commands(lane):
     lang = language(lane)
     if lang == 'kova':
@@ -151,16 +177,17 @@ def write_tree(root, files):
 class States:
     """Each task's 20 programs and their checksums, shared by every lane of a cell."""
 
-    def __init__(self):
+    def __init__(self, tests):
         self.cache = {}
+        self.tests = tests
 
     def get(self, size, seed, t):
         key = size, seed, t
+        graph = Graph.seeded(size, seed, self.tests)
         if key not in self.cache:
-            graph = Graph.seeded(size, seed)
             edits = graph.task_edits(seed * 64 + t)
             self.cache[key] = (graph.checksum(), [(kind, g, g.checksum()) for kind, g in edits])
-        return Graph.seeded(size, seed), *self.cache[key]
+        return graph, *self.cache[key]
 
 
 def cell(root, lane, size, k, seed, loop, env, args, cpus, states):
@@ -168,7 +195,18 @@ def cell(root, lane, size, k, seed, loop, env, args, cpus, states):
     cmd = {name: [args.kova if a == '@kova@' else a for a in argv] if isinstance(argv, list) else argv
            for name, argv in commands(lane).items()}
     lang = language(lane)
-    env = dict(env)
+    # A lane with a warmed cache starts from its own copy, so what the cache grows by is this cell's. Temporary
+    # files go to the cell's scratch too: on the worktrees' filesystem, charged to the group like every other file.
+    if MACHINE[lane] in WARMED:
+        sp.run(['cp', '-a', '--reflink=auto', args.out / MACHINE[lane], root / MACHINE[lane]], check=True)
+    (root / 'tmp').mkdir()
+    env = dict(env, XDG_CACHE_HOME=str(root / 'xdg-cache'), GOCACHE=str(root / 'go-cache'), TMPDIR=str(root / 'tmp'))
+    machine = root / MACHINE[lane] if MACHINE[lane] else None
+
+    def machine_usage():
+        return usage(machine)['tool'] if machine else None  # the lane keeps none
+
+    disk = dict(machine=dict(start=machine_usage()))
     if lane == 'go-trimpath':
         env['GOFLAGS'] = '-trimpath'
     if lane == 'rust-shared':
@@ -176,6 +214,7 @@ def cell(root, lane, size, k, seed, loop, env, args, cpus, states):
     repo = root / 'repo'
     graph, checksum, _ = states.get(size, seed, 0)
     sources = graph.sources(lang)
+    tracked = frozenset(sources)
     write_tree(repo, sources)
     log = root / 'setup.log'
     sp.run([*GIT, 'init', '-q'], cwd=repo, check=True)
@@ -185,6 +224,8 @@ def cell(root, lane, size, k, seed, loop, env, args, cpus, states):
     _, setup['build'] = account(cmd['build'], repo, env, log)
     if loop == 'test':
         _, setup['test'] = account(cmd['test'], repo, env, log)
+    disk.update(repo=usage(repo, tracked))
+    disk['machine']['setup'] = machine_usage()
     expected = {}
     tasks = []
     for t in range(k):
@@ -212,17 +253,25 @@ def cell(root, lane, size, k, seed, loop, env, args, cpus, states):
         expected[wt] = before, edits[-1][2]
         tasks.append(ops)
     (root / 'dev').mkdir()
+    os.sync()  # the main checkout's build is written back before the clock starts, not during a lane's loop
     dev = scope(root / 'dev', tasks, env, args.smoke, cpus)
     if 'failed' in dev:
         return dict(lane=lane, size=size, k=k, seed=seed, loop=loop, setup=setup, dev=dev, release=dev)
+    disk['machine']['dev'] = machine_usage()
+    disk['worktrees'] = [dict(dev=usage(wt, tracked)) for wt in expected]
     for wt, (files, _) in expected.items():
         for name, text in files.items():
             if (wt / name).read_text() != text:
                 raise ValueError(f'build rewrote source: {wt / name}')
     (root / 'release').mkdir()
+    os.sync()
     release = scope(root / 'release', [[dict(op='release', argv=cmd['release'], cwd=str(wt), exe=cmd['release_exe'],
                                               checksum=c)] for wt, (_, c) in expected.items()], env, args.smoke, cpus)
-    return dict(lane=lane, size=size, k=k, seed=seed, loop=loop, setup=setup, dev=dev, release=release)
+    if 'failed' not in release:
+        disk['machine']['release'] = machine_usage()
+        for record, wt in zip(disk['worktrees'], expected):
+            record['release'] = usage(wt, tracked)
+    return dict(lane=lane, size=size, k=k, seed=seed, loop=loop, setup=setup, dev=dev, release=release, disk=disk)
 
 
 def run_matrix(args):
@@ -233,23 +282,30 @@ def run_matrix(args):
     if args.out.exists():
         raise ValueError('output must not exist; never reuse a measured application cache')
     args.out.mkdir()
+    filesystem = capture('stat', '-f', '-c', '%T', args.out)
+    if not args.smoke and filesystem == 'tmpfs':
+        # Files there stay in memory: a large cell's worktrees would fill its memory limit.
+        raise ValueError('output must be on a disk-backed filesystem, not tmpfs')
     env = dict(os.environ, GOCACHE=str(args.out / 'go-cache'), XDG_CACHE_HOME=str(args.out / 'xdg-cache'))
     os.environ.setdefault('XDG_RUNTIME_DIR', f'/run/user/{os.getuid()}')
     os.environ.setdefault('DBUS_SESSION_BUS_ADDRESS', 'unix:path=' + os.environ['XDG_RUNTIME_DIR'] + '/bus')
-    counts = {size: {lang: source_lines(Graph.seeded(size, 1611).sources(lang)) for lang in ('kova', 'go', 'rust')}
-              for size in args.sizes}
+    counts = {size: {lang: source_lines(Graph.seeded(size, 1611, args.tests_per_unit).sources(lang))
+                     for lang in ('kova', 'go', 'rust')} for size in args.sizes}
+    tests = {size: Graph.seeded(size, 1611, args.tests_per_unit).test_count for size in args.sizes}
     machine = dict(cpus=cpus, cpu=next(line.partition(':')[2].strip() for line in
                                        Path('/proc/cpuinfo').read_text().splitlines() if line.startswith('model name')),
-                   kernel=os.uname().release, mem_total=Path('/proc/meminfo').read_text().splitlines()[0])
+                   kernel=os.uname().release, mem_total=Path('/proc/meminfo').read_text().splitlines()[0],
+                   filesystem=filesystem)
     tools = dict(zip(('zig', 'go', 'rustc', 'cargo', 'git'),
                      (capture('zig', 'version'), capture('go', 'version'), capture('rustc', '-Vv'),
                       capture('cargo', '-V'), capture('git', '--version'))))
     tools.update(kova_sha256=capture('sha256sum', args.kova).split()[0],
                  repo_head=capture('git', '-C', run.ROOT, 'rev-parse', 'HEAD'))
-    receipt = dict(smoke=args.smoke, lines=counts, machine=machine, tools=tools, loop=args.loop,
+    receipt = dict(smoke=args.smoke, lines=counts, tests_per_unit=args.tests_per_unit, tests=tests, machine=machine,
+                   tools=tools, loop=args.loop,
                    lanes=args.lanes, sizes=args.sizes, widths=args.widths, cells=[], discarded=[])
     run.warm(args.out, env, args.kova)
-    states = States()
+    states = States(args.tests_per_unit)
     watch = AdmissionWatch(args.gate)
     if not args.smoke:
         capture(args.gate, 'status')
@@ -306,6 +362,8 @@ def main():
     parser.add_argument('--sizes', nargs='+', choices=list(SIZES), default=['hello', '1k', '10k', '50k'])
     parser.add_argument('--widths', nargs='+', type=int, default=list(WIDTHS))
     parser.add_argument('--rounds', type=int, default=3)
+    parser.add_argument('--tests-per-unit', type=int, default=1, metavar='N',
+                        help='tests per unit; above 1, main also gets one test that calls every unit')
     parser.add_argument('--shared-k', action='store_true', help='also run rust-shared with K > 1 (fails its check)')
     run_matrix(parser.parse_args())
 

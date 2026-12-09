@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Render a lifecycle receipt (swarm.py) as Markdown tables."""
+"""Render a lifecycle receipt (swarm.py) as Markdown tables, or with `--headline SIZE K` one cell's small table."""
 
+import argparse
 import json
 import math
 from pathlib import Path
@@ -12,6 +13,7 @@ from common import cell, ratio, table  # noqa: E402
 
 NAMES = {'kova': 'Kova', 'go': 'Go', 'rust': 'Rust', 'go-trimpath': 'Go `-trimpath`',
          'rust-shared': 'Rust shared build dir'}
+TUNED = {'go-trimpath': ' (tuned)', 'rust-shared': ' (tuned)'}
 S, MIB = 10**9, 1024**2
 
 
@@ -43,6 +45,7 @@ def stats(rounds):
     k = rounds[0]['k']
     dev = [c for c in rounds if 'failed' not in c['dev']]
     done = [c for c in rounds if 'failed' not in c['release']]
+    measured = [c for c in done if 'disk' in c]
     return dict(
         killed=(len(rounds) - len(dev), len(rounds) - len(done)),
         task=[t['end_ns'] for c in dev for t in c['dev']['tasks']], wall=[c['dev']['wall_ns'] for c in dev],
@@ -55,7 +58,17 @@ def stats(rounds):
         rwall=[c['release']['wall_ns'] for c in done],
         rcpu=[cpu([o for t in c['release']['tasks'] for o in t['ops'] if o['op'] == 'release']) for c in done],
         rpeak=[c['release']['peak_bytes'] for c in done],
-        rbuild=[o['wall_ns'] for c in done for o in ops(c, 'release', 'release')])
+        rbuild=[o['wall_ns'] for c in done for o in ops(c, 'release', 'release')],
+        # Disk, allocated bytes: each worktree at the task's end (after its release build), split into sources and
+        # what the tool wrote; the machine-level state's growth over the K tasks; the built main checkout's output.
+        # Receipts from before disk was measured have none.
+        sources=[w['release']['sources']['blocks'] for c in measured for w in c['disk']['worktrees']],
+        output=[w['release']['tool']['blocks'] for c in measured for w in c['disk']['worktrees']],
+        worktree=[w['release']['sources']['blocks'] + w['release']['tool']['blocks']
+                  for c in measured for w in c['disk']['worktrees']],
+        machine=[c['disk']['machine']['release']['blocks'] - c['disk']['machine']['setup']['blocks']
+                 for c in measured if c['disk']['machine']['setup']],
+        repo=[c['disk']['repo']['tool']['blocks'] for c in measured])
 
 
 def num(values, unit, f=median):
@@ -77,10 +90,8 @@ def lifecycle(data, size):
                 continue
             s, n = stats(cells[(lane, size, k)]), len(cells[(lane, size, k)])
 
-            def vs(key, f=median):
-                if lane == 'kova' or base is None or not s[key] or not base[key]:
-                    return ''
-                return ' · ' + ratio(f(s[key]), f(base[key]))
+            def vs(key):
+                return versus(lane, s, base, key)
 
             rows.append([NAMES[lane] + killed(s['killed'][0], n), k, num(s['task'], S) + vs('task'),
                          num(s['task'], S, p95), cell(s['wall'], S), cell(s['cpu'], S) + vs('cpu'),
@@ -92,6 +103,75 @@ def lifecycle(data, size):
             'First build s (median),Edit build s (median)' + (',Test s (median)' if test else ''))
     return (table(head, rows),
             table('Lane,K,Wall to last s,Total CPU s,Group peak MiB,Build wall s (median)', release))
+
+
+def disk(data, size):
+    cells = group(data['cells'])
+    rows = []
+    for k in data['widths']:
+        base = stats(cells[('kova', size, k)]) if ('kova', size, k) in cells else None
+        for lane in data['lanes']:
+            if (lane, size, k) not in cells:
+                continue
+            s = stats(cells[(lane, size, k)])
+            rows.append([NAMES[lane], k, num(s['sources'], MIB), num(s['output'], MIB), num(s['worktree'], MIB)
+                         + versus(lane, s, base, 'worktree'), num(s['machine'], MIB) + versus(lane, s, base, 'machine'),
+                         num(s['repo'], MIB)])
+    return table('Lane,K,Sources per worktree MiB,Tool output per worktree MiB,Worktree MiB,'
+                 'Machine-level growth MiB,Main checkout output MiB', rows)
+
+
+def versus(lane, s, base, key, f=median):
+    if lane == 'kova' or base is None or not s[key] or not base[key]:
+        return ''
+    return ' · ' + ratio(f(s[key]), f(base[key]))
+
+
+def headline(data, size, k):
+    """One cell, a row per lane: the numbers a one-line summary quotes, with ratios against Kova."""
+    cells = group(data['cells'])
+    if ('kova', size, k) not in cells:
+        raise SystemExit(f'no Kova cell at {size}, K={k}')
+    base = stats(cells[('kova', size, k)])
+    rows, absent = [], []
+    for lane in data['lanes']:
+        if (lane, size, k) not in cells:
+            if size != 'hello':
+                absent.append(NAMES[lane] + (': worktrees sharing one Cargo build directory get each other\'s '
+                                             'binaries, so it runs at K=1 only' if lane == 'rust-shared' else ''))
+            continue
+        s, n = stats(cells[(lane, size, k)]), len(cells[(lane, size, k)])
+        # Default Cargo keeps a project's compiled code in its worktree only: no machine-level state to grow.
+        none = lane == 'rust' and s['worktree']
+        rows.append([NAMES[lane] + TUNED.get(lane, '') + killed(max(s['killed']), n),
+                     num(s['wall'], S) + versus(lane, s, base, 'wall'),
+                     (f'{median(s["rate"]):,.0f}' if s['rate'] else '—') + versus(lane, s, base, 'rate'),
+                     num(s['cpu'], S) + versus(lane, s, base, 'cpu'), num(s['peak'], MIB) + versus(lane, s, base, 'peak'),
+                     num(s['worktree'], MIB) + versus(lane, s, base, 'worktree'),
+                     num(s['machine'], MIB) + versus(lane, s, base, 'machine') if not none else 'none'])
+    lines = data['lines'][size]
+    rounds = len(cells[('kova', size, k)])
+    test = data['loop'] == 'test'
+    tests = f' and {data["tests"][size]:,} tests' if test and 'tests' in data else ''
+    machine, tools = data['machine'], data['tools']
+    caption = (
+        f'{k} tasks at once on one repository of {lines["kova"]:,} lines of Kova ({lines["go"]:,} of Go, '
+        f'{lines["rust"]:,} of Rust){tests}, standard library only. A task adds a git worktree, builds, then makes '
+        f'20 edits, each followed by {"a build and the tests" if test else "a build"}, and ends with a release '
+        f'build. Go and Rust run with their defaults; rows marked tuned change one setting a Go or Rust user might. '
+        f'Wall, tasks per hour (K × 3,600 / wall), CPU and group peak memory (all K together, the page cache of '
+        f'the files they write included) cover the development loop, not the release builds. Disk is allocated bytes '
+        f'when the tasks end: one worktree with its sources and every build\'s output (both profiles for Rust, both '
+        f'tiers for Kova; Go\'s release build replaces its binary), and what the K tasks added to the cache each tool '
+        f'keeps outside the worktree (Go keeps its compiled packages there; default Cargo keeps none). Median of '
+        f'{rounds} round{"s" if rounds > 1 else ""}. Ratios are lane / Kova: above 1× costs more than Kova, except '
+        f'tasks per hour, where below 1× finishes fewer. '
+        f'{machine["cpu"]}, {len(machine["cpus"])} logical CPUs; {tools["go"]}; '
+        f'{tools["rustc"].splitlines()[0]}; Kova repository at {tools["repo_head"][:12]}. Full tables and fairness notes: '
+        f'[build comparison](bench/build_compare/REPORT.md).')
+    note = ''.join(f'\n\nNot run in this cell: {a}.' for a in absent)
+    return caption + '\n\n' + table('Lane,Wall to last task s,Tasks/hour,Total CPU s,Group peak MiB,'
+                                     'Disk per worktree MiB,Machine-level disk MiB', rows) + note
 
 
 def edits(data, k=1):
@@ -130,13 +210,21 @@ def floor(data):
 
 
 def main():
-    data = json.loads(Path(sys.argv[1]).read_text())
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('receipt', type=Path)
+    parser.add_argument('--headline', nargs=2, metavar=('SIZE', 'K'))
+    args = parser.parse_args()
+    data = json.loads(args.receipt.read_text())
+    if args.headline:
+        print(headline(data, args.headline[0], int(args.headline[1])))
+        return
     print(f'Loop: {data["loop"]}; rounds per cell: {len(data["cells"]) and max(c["round"] for c in data["cells"]) + 1}\n')
     for size in data['sizes']:
         if size == 'hello':
             continue
         dev, release = lifecycle(data, size)
-        print(f'### {size}: development loop\n\n{dev}\n\n### {size}: release build at the end\n\n{release}\n')
+        print(f'### {size}: development loop\n\n{dev}\n\n### {size}: release build at the end\n\n{release}\n\n'
+              f'### {size}: disk at the end of the tasks (allocated MiB)\n\n{disk(data, size)}\n')
     print(f'### Builds by edit kind at K=1 (median wall s / CPU s)\n\n{edits(data)}\n')
     print(f'### Kova floor per task\n\n{floor(data)}')
 
