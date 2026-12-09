@@ -116,6 +116,8 @@ pub const NamedSite = struct { function: u32, source: C.Type, scoped: bool };
 pub const Address = union(enum) { direct, adapter: G.Closure };
 pub const NamedAdapter = struct {
     function: u32,
+    /// The function value's type.
+    source: C.Type,
     scoped: bool,
     arguments: []const Argument,
 
@@ -129,9 +131,11 @@ pub const Closure = struct {
     name: image.Name,
     proto: Prototype,
     binding: union(enum) {
-        lexical: struct { function: u32, anon: C.Anon, captures: []const F.Capture },
+        /// `index`: of the anonymous function in the body of `parent`, else of `function`.
+        lexical: struct { function: u32, parent: ?G.Closure, index: u32, anon: C.Anon, captures: []const F.Capture },
         named: NamedAdapter,
-        dynamic,
+        /// The callback's type.
+        dynamic: C.Type,
     },
 };
 
@@ -207,7 +211,6 @@ pub const Plan = struct {
     display_index: Display.Index = .empty,
     display_book: ValueWalk.Book = .{},
     display_entries: std.ArrayList(DisplayEntry) = .empty,
-    display_bindings: std.StringHashMapUnmanaged(void) = .empty,
     /// Interfaces (by type index) whose values display in a form: every
     /// reached table of that interface holds the implementing type's entry.
     interface_displays: std.AutoHashMapUnmanaged(InterfaceDisplay, void) = .empty,
@@ -253,7 +256,8 @@ pub const Plan = struct {
     partial: std.AutoHashMapUnmanaged(Parts.Key, *const Parts.Tree) = .empty,
     witness_tables: std.ArrayList(W.Table) = .empty,
     witness_index: std.AutoHashMapUnmanaged(u32, G.Witness) = .empty,
-    witness_symbols: std.StringHashMapUnmanaged(void) = .empty,
+    /// Every name `internalName` gave: recipes, closures and witness tables.
+    internal_names: image.NameMap(void) = .empty,
     clones: std.AutoHashMapUnmanaged(C.Type, void) = .empty,
     clone_index: std.AutoHashMapUnmanaged(C.Type, ?Clone.Op) = .empty,
     clone_recipes: std.ArrayList(CloneRecipe) = .empty,
@@ -425,9 +429,8 @@ pub const Plan = struct {
         const id = try p.display_book.reserve(p.a, .display);
         std.debug.assert(id == p.display_entries.items.len);
         try p.display_index.put(p.a, key, id);
-        const name = try std.fmt.allocPrintSentinel(p.a, "{s}_{s}_{x}", .{ if (key.literal) "literal" else "text", @tagName(key.ty.mode), @backingInt(key.ty.source) }, 0);
-        try p.display_bindings.put(p.a, name, {});
-        try p.display_entries.append(p.a, .{ .key = key, .name = .{ .scope = "core display", .spelling = name } });
+        const name = try p.internalName("core display", "{s}.{s}.{f}", .{ if (key.literal) "literal" else "text", @tagName(key.ty.mode), p.typeSpelling(key.ty.source) });
+        try p.display_entries.append(p.a, .{ .key = key, .name = name });
         const step = try p.planDisplay(key);
         var children: []const u32 = &.{};
         if (step) |planned| {
@@ -603,10 +606,7 @@ pub const Plan = struct {
         const node = try p.key_book.reserve(p.a, key.operation.walk());
         std.debug.assert(node == index);
         const operation: V.KeyOp = .{ .generated = .{ .index = index, .stored = ty } };
-        try p.key_recipes.append(p.a, .{ .ty = key.ty, .name = .{
-            .scope = "core key",
-            .spelling = try std.fmt.allocPrintSentinel(p.a, "{s}_{d}", .{ @tagName(key.operation), @backingInt(key.ty) }, 0),
-        } });
+        try p.key_recipes.append(p.a, .{ .ty = key.ty, .name = try p.internalName("core key", "{s}.{f}", .{ @tagName(key.operation), p.typeSpelling(key.ty) }) });
         // Indirect fields can return to this entry. An unplannable child still
         // propagates a gap to every use that reaches this recipe.
         p.key_index.getPtr(key).?.* = operation;
@@ -735,9 +735,22 @@ pub const Plan = struct {
         return slot.value_ptr.*;
     }
 
+    /// A closure, named by what it is for (`internalName`): an anonymous function by its
+    /// place in the function that holds it, `c` and its index in its parent's body before
+    /// its parent's name, which ends in the function's link spelling; an adapter to a named
+    /// function by `a`, or `s` for a scoped one, the function value's type and the
+    /// function's link spelling; a dynamic callback by `d` and its type.
     fn addClosure(p: *Plan, proto: Prototype, target: @FieldType(Closure, "binding")) Error!G.Closure {
         const id: G.Closure = @fromBackingInt(@intCast(p.closures.items.len));
-        const name: image.Name = .{ .scope = "core closure", .spelling = try std.fmt.allocPrintSentinel(p.a, "c{d}", .{@backingInt(id)}, 0) };
+        const scope = "core closure";
+        const name = switch (target) {
+            .lexical => |l| if (l.parent) |parent|
+                try p.internalName(scope, "c{d}.{s}", .{ l.index, p.closures.items[@backingInt(parent)].name.spelling })
+            else
+                try p.internalName(scope, "c{d}.{s}", .{ l.index, p.linkSpelling(l.function) }),
+            .named => |n| try p.internalName(scope, "{s}{f}.{s}", .{ if (n.scoped) "s" else "a", p.typeSpelling(n.source), p.linkSpelling(n.function) }),
+            .dynamic => |source| try p.internalName(scope, "d{f}", .{p.typeSpelling(source)}),
+        };
         try p.closures.append(p.a, .{ .name = name, .proto = proto, .binding = target });
         return id;
     }
@@ -796,7 +809,7 @@ pub const Plan = struct {
         if (!adapted and !key.scoped) return .direct;
         if (key.scoped) try p.discoveryRecipe("named callback:{s}:{s}", .{ decl.identity orelse decl.name, try p.typeKey(key.source) }) else if (!thunk)
             try p.discoveryRecipe("function adapter:{s}:{s}", .{ decl.identity orelse decl.name, try p.typeKey(key.source) });
-        return .{ .adapter = try p.addClosure(proto, .{ .named = .{ .function = key.function, .scoped = key.scoped, .arguments = arguments } }) };
+        return .{ .adapter = try p.addClosure(proto, .{ .named = .{ .function = key.function, .source = key.source, .scoped = key.scoped, .arguments = arguments } }) };
     }
 
     fn formalsMatch(p: *const Plan, proto: Prototype, facts: *const F.Body) bool {
@@ -812,7 +825,7 @@ pub const Plan = struct {
         const s = try p.dynamic_callbacks.getOrPut(p.a, source);
         if (!s.found_existing) {
             try p.discoveryRecipe("dynamic callback:{s}", .{try p.typeKey(source)});
-            s.value_ptr.* = try p.addClosure(proto, .dynamic);
+            s.value_ptr.* = try p.addClosure(proto, .{ .dynamic = source });
         }
     }
 
@@ -858,6 +871,61 @@ pub const Plan = struct {
             return decl.identity orelse decl.name;
         }
         return @tagName(ty);
+    }
+
+    /// `ty` in an internal name: from its checker identity, not its index, which a type
+    /// declared or instantiated elsewhere changes, with the bytes of every test that reaches a
+    /// recipe named by it (`driver/test_cache.zig`). No spelling is the start of another, so
+    /// one followed by more text is read back one way: `?` and an optional's item, `!` and a
+    /// result's value and error, `B` and a built-in's length-prefixed tag, a declared type's
+    /// identity length-prefixed, or `#` and its index where it has none (a synthetic type).
+    fn writeType(p: *const Plan, w: *std.Io.Writer, ty: C.Type) std.Io.Writer.Error!void {
+        if (ty.isOptional()) {
+            try w.writeByte('?');
+            return p.writeType(w, ty.item());
+        }
+        if (ty.isUnion()) {
+            try w.writeByte('!');
+            try p.writeType(w, ty.unionValue());
+            return p.writeType(w, ty.unionError());
+        }
+        const i = ty.namedIndex() orelse {
+            const tag = @tagName(ty);
+            return w.print("B{d}:{s}", .{ tag.len, tag });
+        };
+        const identity = p.module.types[i].identity orelse return w.print("#{d}:", .{i});
+        try w.print("{d}:{s}", .{ identity.len, identity });
+    }
+
+    /// An internal definition's name: `spelling`, made of fixed-form parts (numbers, tags,
+    /// `writeType`'s spellings) and ended by at most one identity of another kind (a
+    /// function's link spelling), so no two keys give one spelling. Two keys can still meet
+    /// only if the checker gave two types one identity, which it never should: a checked
+    /// build of `kova` panics, so the cases catch it; another names the second `~` and a
+    /// count, which no spelling starts, as a name defined twice would be refused by the loader.
+    /// The count is a running number, so its users miss cached passes, but stay right.
+    fn internalName(p: *Plan, scope: []const u8, comptime fmt: []const u8, args: anytype) Error!image.Name {
+        var text: std.Io.Writer.Allocating = .init(p.a);
+        text.writer.print(fmt, args) catch return error.OutOfMemory;
+        const name: image.Name = .{ .scope = scope, .spelling = text.toOwnedSliceSentinel(0) catch return error.OutOfMemory };
+        const slot = try p.internal_names.getOrPut(p.a, name);
+        if (!slot.found_existing) return name;
+        if (std.debug.runtime_safety) std.debug.panic("core: two internal definitions named {s}|{s}", .{ scope, name.spelling });
+        const fallback: image.Name = .{ .scope = scope, .spelling = try std.fmt.allocPrintSentinel(p.a, "~{d}", .{p.internal_names.count()}, 0) };
+        try p.internal_names.putNoClobber(p.a, fallback, {});
+        return fallback;
+    }
+
+    const TypeSpelling = struct {
+        p: *const Plan,
+        ty: C.Type,
+        pub fn format(t: TypeSpelling, w: *std.Io.Writer) std.Io.Writer.Error!void {
+            return t.p.writeType(w, t.ty);
+        }
+    };
+
+    fn typeSpelling(p: *const Plan, ty: C.Type) TypeSpelling {
+        return .{ .p = p, .ty = ty };
     }
 
     fn listItem(p: *const Plan, decl: C.TypeDecl) ?C.Type {
@@ -939,10 +1007,7 @@ pub const Plan = struct {
         };
         const symbolic = F.layout(types, ty);
         const index = p.clone_recipes.items.len;
-        try p.clone_recipes.append(p.a, .{ .name = .{
-            .scope = "core clone",
-            .spelling = try std.fmt.allocPrintSentinel(p.a, "t{d}", .{@backingInt(source)}, 0),
-        } });
+        try p.clone_recipes.append(p.a, .{ .name = try p.internalName("core clone", "t{f}", .{p.typeSpelling(source)}) });
         const op: Clone.Op = .{ .generated = index };
         const node = try p.clone_book.reserve(p.a, .clone);
         std.debug.assert(node == index);
@@ -1104,7 +1169,7 @@ pub const Plan = struct {
             for (copies) |name| if (std.mem.eql(u8, name.spelling, n.spelling)) return true;
             return false;
         }
-        if (std.mem.eql(u8, n.scope, "core display")) return p.display_bindings.contains(n.spelling);
+        if (p.internal_names.contains(n)) return true;
         if (std.mem.eql(u8, n.scope, ValueWalk.scope)) return p.walks(std.meta.stringToEnum(ValueWalk.Kind, n.spelling) orelse return false);
         const eq: image.NameContext = .{};
         if (p.testImage()) {
@@ -1131,25 +1196,6 @@ pub const Plan = struct {
         for (fixed) |name| if (eq.eql(name, n)) return true;
         const runtime_names = if (p.hosted()) &hosted_runtime_names else &written_runtime_names;
         if (std.sort.binarySearch(image.Name, runtime_names, n, bindingOrder) != null) return true;
-        if (std.mem.eql(u8, n.scope, "core key")) {
-            const split = std.mem.indexOfScalar(u8, n.spelling, '_') orelse return false;
-            const kind = std.meta.stringToEnum(V.KeyKind, n.spelling[0..split]) orelse return false;
-            const ty: C.Type = @fromBackingInt(std.fmt.parseInt(u64, n.spelling[split + 1 ..], 10) catch return false);
-            const op = (p.key_index.get(.{ .operation = kind, .ty = ty }) orelse return false) orelse return false;
-            return op == .generated and eq.eql(p.key_recipes.items[op.generated.index].name, n);
-        }
-        if (std.mem.eql(u8, n.scope, "core clone")) {
-            if (n.spelling.len < 2 or n.spelling[0] != 't') return false;
-            const ty: C.Type = @fromBackingInt(std.fmt.parseInt(u64, n.spelling[1..], 10) catch return false);
-            const op = (p.clone_index.get(ty) orelse return false) orelse return false;
-            return op == .generated and eq.eql(p.clone_recipes.items[op.generated].name, n);
-        }
-        if (std.mem.eql(u8, n.scope, W.table_scope) or std.mem.eql(u8, n.scope, W.method_scope))
-            return p.witness_symbols.contains(n.spelling);
-        if (std.mem.eql(u8, n.scope, "core closure") and n.spelling.len > 1 and n.spelling[0] == 'c') {
-            const i = std.fmt.parseInt(usize, n.spelling[1..], 10) catch return false;
-            return i < p.closures.items.len and eq.eql(p.closures.items[i].name, n);
-        }
         for (p.passes.items) |r| if (eq.eql(r.name, n)) return true;
         for (p.tasks.items) |task| for (task.names, std.enums.values(Task.Callback)) |name, role| {
             if (task.hasCallback(role, p.module.types) and eq.eql(name, n)) return true;
@@ -1831,6 +1877,14 @@ const Scan = struct {
     owning_items: ?F.OccId = null,
     const Walk = @import("../checked_walk.zig").Walk(*Scan, false);
     const OpenGroup = struct { local: u32, errors: []const C.Type, outer: ?*const OpenGroup };
+
+    /// What ends the name of something made for a site of the body scanned: the anonymous
+    /// function's closure name, which starts with `c`, else the function's link spelling,
+    /// which doesn't (`Plan.addClosure`). A site is numbered within that body alone.
+    fn ownerSpelling(s: *const Scan) [:0]const u8 {
+        const p = s.plan;
+        return if (s.lexical_entry) |c| p.closures.items[@backingInt(c)].name.spelling else p.linkSpelling(s.function);
+    }
 
     fn body(s: *Scan, b: C.Body) Error!void {
         const facts = s.cursor.body;
@@ -2514,10 +2568,10 @@ const Scan = struct {
         row.value_ptr.* = witness;
         const table = p.module.tables[index];
         const iface = p.module.types[table.iface];
-        const name = try W.name(p.a, index);
+        // By the interface and the implementing type, not the table's index (`internalName`).
+        const name = try p.internalName(W.table_scope, "w{f}{f}", .{ p.typeSpelling(.ofNamed(table.iface)), p.typeSpelling(table.impl) });
         const methods = try p.a.alloc(?W.Method, table.fns.len);
         @memset(methods, null);
-        try p.witness_symbols.put(p.a, name.spelling, {});
         try p.witness_tables.append(p.a, .{ .name = name, .methods = methods, .bases = table.bases });
         for ([_]bool{ false, true }) |literal| if (p.interface_displays.contains(.{ .iface = table.iface, .literal = literal }))
             try p.tableDisplay(index, witness, literal);
@@ -2529,15 +2583,14 @@ const Scan = struct {
             try p.request(function);
             const f = p.module.functions[function];
             try p.discoveryRecipe("slot:{s}:{s}:{s}", .{ iface.identity orelse iface.name, impl, f.identity orelse f.name });
-            if (try s.witnessMethod(index, slot, dispatch, function)) |adapt| {
+            if (try s.witnessMethod(index, name, slot, dispatch, function)) |adapt| {
                 recipe.* = adapt;
-                try p.witness_symbols.put(p.a, adapt.name.spelling, {});
             } else try p.gap(f.name, null, "witness slot ABI");
         };
         for (table.bases) |base| try s.witnessTable(id, base);
     }
 
-    fn witnessMethod(s: *Scan, table: u32, slot: usize, dispatch: u32, target: u32) Error!?W.Method {
+    fn witnessMethod(s: *Scan, table: u32, table_name: image.Name, slot: usize, dispatch: u32, target: u32) Error!?W.Method {
         const p = s.plan;
         const types = p.module.types;
         const sig = p.module.functions[dispatch].dispatch_signature orelse return null;
@@ -2555,7 +2608,7 @@ const Scan = struct {
             if (formal.source != actual.source or !V.sameRepr(types, formal, actual)) return null;
         }
         return .{
-            .name = try W.methodName(p.a, table, slot),
+            .name = try p.internalName(W.method_scope, "{d}.{s}", .{ slot, table_name.spelling }),
             .target = p.index.get(target).?,
             .receiver = first,
             .shape = proto,
@@ -2599,7 +2652,7 @@ const Scan = struct {
             }
         }
         try p.discoveryRecipe("closure:{s}", .{path});
-        const entry = try p.addClosure(proto.?, .{ .lexical = .{ .function = s.function, .anon = anon, .captures = caps.items } });
+        const entry = try p.addClosure(proto.?, .{ .lexical = .{ .function = s.function, .parent = s.lexical_entry, .index = index, .anon = anon, .captures = caps.items } });
         try p.closure_index.put(p.a, key, entry);
         var child: Scan = .{ .plan = p, .function = s.function, .name = p.closures.items[@backingInt(entry)].name.spelling, .cursor = .init(facts), .anons = anon.body.anons, .lexical_path = path, .lexical_entry = entry, .result = spec.result };
         try child.body(anon.body);
@@ -3101,10 +3154,7 @@ const Scan = struct {
         if (captures.next() != null) return s.gap(id, "task capture absent");
         var names: [4]image.Name = undefined;
         for (std.enums.values(Task.Callback), &names) |role, *name| {
-            name.* = .{ .scope = "core task", .spelling = if (s.lexical_entry) |entry|
-                try std.fmt.allocPrintSentinel(p.a, "c{d}.{d}.{s}.{s}", .{ @backingInt(entry), @backingInt(id), @tagName(role), p.linkSpelling(s.function) }, 0)
-            else
-                try std.fmt.allocPrintSentinel(p.a, "{d}.{s}.{s}", .{ @backingInt(id), @tagName(role), p.linkSpelling(s.function) }, 0) };
+            name.* = .{ .scope = "core task", .spelling = try std.fmt.allocPrintSentinel(p.a, "{d}.{s}.{s}", .{ @backingInt(id), @tagName(role), s.ownerSpelling() }, 0) };
         }
         try p.task_index.put(p.a, .{ .function = s.function, .lexical = s.lexical_entry, .site = id }, p.tasks.items.len);
         try p.tasks.append(p.a, .{ .parent = s.function, .body = facts, .lexical = s.lexical_entry, .occurrence = record, .worker = input.call.func, .args = args, .result = result, .error_tag = error_tag, .publication = publication, .bytes = bytes, .names = names });
@@ -3205,10 +3255,7 @@ const Scan = struct {
             const spec = try p.a.dupe(G.Ty, &.{ .ptr, item.? });
             const job: G.Outline = @fromBackingInt(@intCast(p.passes.items.len));
             try p.pass_index.put(p.a, .{ .function = s.function, .lexical = s.lexical_entry, .site = id }, job);
-            const spelling = if (s.lexical_entry) |c|
-                try std.fmt.allocPrintSentinel(p.a, "c{d}_{d}_{s}", .{ @backingInt(c), @backingInt(id), p.linkSpelling(s.function) }, 0)
-            else
-                try std.fmt.allocPrintSentinel(p.a, "{d}_{s}", .{ @backingInt(id), p.linkSpelling(s.function) }, 0);
+            const spelling = try std.fmt.allocPrintSentinel(p.a, "{d}_{s}", .{ @backingInt(id), s.ownerSpelling() }, 0);
             try p.passes.append(p.a, .{
                 .function = s.function,
                 .lexical = s.lexical_entry,

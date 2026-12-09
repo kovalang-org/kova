@@ -27,14 +27,6 @@ pub const Method = struct {
     receiver_index: usize,
 };
 
-pub fn name(a: std.mem.Allocator, index: u32) !image.Name {
-    return .{ .scope = table_scope, .spelling = try std.fmt.allocPrintSentinel(a, "w{d}", .{index}, 0) };
-}
-
-pub fn methodName(a: std.mem.Allocator, index: u32, slot: usize) !image.Name {
-    return .{ .scope = method_scope, .spelling = try std.fmt.allocPrintSentinel(a, "w{d}_{d}", .{ index, slot }, 0) };
-}
-
 pub fn backingCovered(types: V.Types, ty: F.ValueTypeId, writable: bool, owner_home: bool, original_place: bool) bool {
     const shape = V.layout(types, ty) orelse return false;
     if (writable) return shape == .address and shape.address.source == ty.source;

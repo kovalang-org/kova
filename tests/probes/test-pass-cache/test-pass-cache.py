@@ -453,3 +453,124 @@ verdicts(run(cwd='reach'), **reached, renamed='pass')
 verdicts(run(cwd='reach'), **reached, renamed='cached')
 
 print('test passes: cache hits, live inputs, selection, edits by reach, std C, host effects by reach, renames, overrides, corruption and concurrent publication')
+
+# Code added in another file, which sorts first, leaves the passes of the tests that don't reach it:
+# a function with an anonymous function, a test with one (counted before the one the task test spawns
+# in, where a function's isn't), a type, an instance of a generic type and an
+# implementation of an interface. Each would shift a running number that names what the other
+# tests reach (their closures, their types' equality, hash, clone and display, their interface
+# tables, `std::Io`'s included, a task spawned in an anonymous function), so the names come from
+# what they are for instead.
+put('names/kova.toml', 'name = "names"\nversion = "0.1.0"\n')
+put('names/src/lib.kova', '''import std
+
+struct Point implements std::Equality, std::Hash {
+    x: u64,
+    y: u64,
+}
+
+struct Named {
+    name: String,
+    tags: List<String>,
+}
+
+interface Shape {
+    fn (s: Self).area() u64
+}
+
+struct Square implements Shape {
+    side: u64,
+}
+
+fn (s: Square).area() u64 {
+    return s.side * s.side
+}
+
+fn total(s: Shape) u64 {
+    return s.area()
+}
+
+fn apply(x: u64, f: fn(u64) u64) u64 {
+    return f(x)
+}
+
+fn twice(x: u64, k: u64) u64 {
+    return apply(x, fn(y: u64) u64 {
+        return y * 2 + k
+    })
+}
+
+fn square(n: u64) u64 {
+    return n * n
+}
+
+fn apply_io(x: u64, f: fn(u64, std::Io) u64, io: std::Io) u64 {
+    return f(x, io)
+}
+''')
+put('names/src/lib.test.kova', '''import std
+import std::testing
+
+test "closure" {
+    testing::expect_eq(twice(3, 1), 7)
+}
+
+test "keyed" {
+    var m = Map<Point, u64>.new()
+    m->put(Point{ x: 1, y: 2 }, 3)
+    testing::expect_eq(m.get(Point{ x: 1, y: 2 }) ?? 0, 3)
+}
+
+test "cloned" {
+    var tags = List<String>.new()
+    tags->push("a".clone())
+    let n = Named{ name: "n".clone(), tags: own tags }
+    let c: Named = n.clone()
+    testing::expect_eq(c.tags.len(), 1)
+}
+
+test "display" {
+    testing::expect_eq("${Point{ x: 1, y: 2 }}", "Point{ x: 1, y: 2 }")
+}
+
+test "interface" {
+    testing::expect_eq(total(Square{ side: 3 }), 9)
+}
+
+test "task" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let n: u64 = apply_io(5, fn(k: u64, io_task: std::Io) u64 {
+        var parts = List<u64>.new()
+        taskgroup (io_task) {
+            parts->push(spawn square(k))
+        }
+        return parts[0]
+    }, io)
+    testing::expect_eq(n, 25)
+}
+''')
+named = dict.fromkeys(('closure', 'keyed', 'cloned', 'display', 'interface', 'task'), 'cached')
+verdicts(run(cwd='names'), **dict.fromkeys(named, 'pass'))
+verdicts(run(cwd='names'), **named)
+additions = {
+    'a function with an anonymous function': ('fn add(x: u64, f: fn(u64) u64) u64 {\n    return f(x)\n}\n\nfn added(x: u64) u64 {\n'
+                                              '    return add(x, fn(y: u64) u64 {\n        return y + x\n    })\n}\n', 'testing::expect(added(2) == 4)'),
+    'a test with an anonymous function': ('fn add(x: u64, f: fn(u64) u64) u64 {\n    return f(x)\n}\n',
+                                          'let n = add(2, fn(y: u64) u64 {\n        return y + 2\n    })\n    testing::expect(n == 4)'),
+    'a type': ('struct Added implements std::Equality, std::Hash {\n    a: u64,\n}\n\nfn added(x: u64) u64 {\n'
+               '    return Added{ a: x }.a\n}\n', 'testing::expect(added(2) == 2)'),
+    'an instance of a generic type': ('struct Pair<A, B> {\n    a: A,\n    b: B,\n}\n\nfn added(x: u64) u64 {\n'
+                                      '    let p = Pair<u16, u8>{ a: 2, b: 3 }\n    return x + u64(p.a) + u64(p.b)\n}\n', 'testing::expect(added(2) == 7)'),
+    'an implementation of an interface': ('interface Sized {\n    fn (s: Self).size() u64\n}\n\nstruct Crate implements Sized {\n    n: u64,\n}\n\n'
+                                          'fn (b: Crate).size() u64 {\n    return b.n\n}\n\nfn measure(s: Sized) u64 {\n    return s.size()\n}\n\n'
+                                          'fn added(x: u64) u64 {\n    return measure(Crate{ n: x })\n}\n', 'testing::expect(added(2) == 2)'),
+}
+for what, (code, body) in additions.items():
+    lib = put('names/src/aaa.kova', 'import std\n\n' + code)
+    tests = put('names/src/aaa.test.kova', f'import std::testing\n\ntest "added" {{\n    {body}\n}}\n')
+    out = run(cwd='names')
+    assert test_report(out) is not None and {r.name: r.status for r in test_report(out)[1]} == named | {'added': 'pass'}, (what, out)
+    lib.unlink()
+    tests.unlink()
+
+print('test passes: names of closures, recipes, interface tables and tasks hold no running number')
