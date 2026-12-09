@@ -192,19 +192,48 @@ pub fn report(diags: *diag.List, src: *const diag.Source, offset: u32, name: []c
 
 /// Whether code `text` is an operation outside any brackets or string, as `a +% b`.
 fn hasOperator(text: []const u8) bool {
-    var depth: usize = 0;
-    var k: usize = 0;
-    while (k < text.len) : (k += 1) {
-        switch (text[k]) {
-            '"' => k = (lexer.stringEnd(text, k) orelse return false) - 1,
-            '(', '[', '{' => depth += 1,
-            ')', ']', '}' => depth -|= 1,
-            ' ' => if (depth == 0 and k + 1 < text.len and std.mem.indexOfScalar(u8, "+-*/%<>=!&|^", text[k + 1]) != null) return true,
-            else => {},
-        }
-    }
-    return false;
+    var scan: OperatorScan = .{};
+    return scan.next(text) orelse false;
 }
+
+/// `hasOperator` of `before`, `kept` and `after` one after another, where `keeps`: code
+/// kept from the file is an expression, so inside brackets it is read as no operator and
+/// is not read at all.
+fn writesOperator(before: []const u8, kept: []const u8, keeps: bool, after: []const u8) bool {
+    var scan: OperatorScan = .{};
+    if (scan.next(before)) |found| return found;
+    if (keeps and scan.depth == 0) if (scan.next(kept)) |found| return found;
+    return scan.next(after) orelse false;
+}
+
+/// `hasOperator` over code read in parts: whether a part shows an operator outside any
+/// brackets (true) or a string it leaves open (false), or neither yet (null).
+const OperatorScan = struct {
+    depth: usize = 0,
+    /// The part before ended in a space outside any brackets.
+    space: bool = false,
+
+    fn next(s: *OperatorScan, text: []const u8) ?bool {
+        const operators = "+-*/%<>=!&|^";
+        if (s.space and s.depth == 0 and text.len > 0 and std.mem.indexOfScalar(u8, operators, text[0]) != null) return true;
+        s.space = false;
+        var k: usize = 0;
+        while (k < text.len) : (k += 1) {
+            switch (text[k]) {
+                '"' => k = (lexer.stringEnd(text, k) orelse return false) - 1,
+                '(', '[', '{' => s.depth += 1,
+                ')', ']', '}' => s.depth -|= 1,
+                ' ' => if (s.depth == 0) {
+                    if (k + 1 == text.len) {
+                        s.space = true;
+                    } else if (std.mem.indexOfScalar(u8, operators, text[k + 1]) != null) return true;
+                },
+                else => {},
+            }
+        }
+        return null;
+    }
+};
 
 /// Whether code that ends in `before` leaves an operand next: it ends in an operator, but
 /// `=` or another assignment.
@@ -1989,6 +2018,7 @@ pub const Checker = struct {
         try c.warnings.addEdit(c.src, offset, name, message, f.text, f.edit);
         c.warnings.items.items[c.warnings.items.items.len - 1].warning = true;
         c.warnings.items.items[c.warnings.items.items.len - 1].typed_fix = f.typed;
+        c.warnings.items.items[c.warnings.items.items.len - 1].kept = f.kept;
     }
 
     /// A fix that is an edit: `text` in place of the bytes `start..end`, which the fix says
@@ -2023,10 +2053,23 @@ pub const Checker = struct {
         header_fragment: bool = false,
         /// Each `let` and `var` it writes was typed where it was built (see `Fix.typed`).
         typed: bool = false,
+        /// Code of the file the fix keeps as it is, as `x` in `i64.parse(x)` for `atoi(x)`:
+        /// `text` is what it writes before that code and `after` what it writes after, and
+        /// the edit is the pieces around it (see `around`).
+        keep: ?[2]u32 = null,
+        after: []const u8 = "",
 
         /// An edit that writes `text` in place of `e`.
         pub fn of(e: *const ast.Expr, written: []const u8) Edit {
             return .{ .start = e.start, .end = e.end, .text = written };
+        }
+
+        /// An edit that writes `before`, `kept` as it is and `after` in place of `e`. A fix
+        /// of a value nested in its own error, `atoi(atoi(…))`, keeps the code of the next,
+        /// so each fix costs what it writes, not a copy of the code it keeps: errors along
+        /// one long line cost what they cost on short lines.
+        pub fn around(e: *const ast.Expr, before: []const u8, kept: *const ast.Expr, after: []const u8) Edit {
+            return .{ .start = e.start, .end = e.end, .text = before, .keep = .{ kept.start, kept.end }, .after = after };
         }
     };
 
@@ -2042,6 +2085,8 @@ pub const Checker = struct {
         /// Each `let` and `var` it writes was typed where it was built, from the type its
         /// value has (`typed_locals.binding`), so the scan of fixes (`typeFixes`) leaves it.
         typed: bool = false,
+        /// The code of the file `edit` keeps (`diag.Diagnostic.kept`).
+        kept: ?[2]u32 = null,
     };
 
     /// `e` as a fix: "write `…`", its note, then the import and the `io` it needs, each with
@@ -2071,10 +2116,31 @@ pub const Checker = struct {
                 if (r.m == m or std.mem.eql(u8, c.file.modules.last(r.m), c.file.modules.last(m))) break;
             } else try renames.append(c.arena, .{ .m = m, .to = bind });
         }
+        // Code kept that would be written otherwise is written out whole: a module it names
+        // by a last name the fix writes otherwise, a `try` it may start with, a `let`'s
+        // value the fix may write again, or a `let` or `var` of its own, as in an anonymous
+        // function's body, which the fix's words and edit show typed (`typeFixes`).
+        const kept = if (e.keep) |k| file[k[0]..k[1]] else "";
+        if (e.keep != null) {
+            const holds = @import("checker/typed_locals.zig").holds;
+            const declares = holds(kept, "let ") or holds(kept, "var ");
+            const renamed = for (renames.items) |r| {
+                const last = c.file.modules.last(r.m);
+                if (!std.mem.eql(u8, last, r.to) and (try qualifiedBy(c.arena, kept, last)).len > 0) break true;
+            } else false;
+            const value = if (c.statement.untyped_let) |u| e.start == u.value.start and e.end == u.value.end else false;
+            const starts_try = e.text.len < 4 and std.mem.startsWith(u8, "try ", e.text) and std.mem.startsWith(u8, kept, "try "[e.text.len..]);
+            if (renamed or value or starts_try or declares) {
+                e.text = try c.print("{s}{s}{s}", .{ e.text, kept, e.after });
+                e.keep = null;
+                e.after = "";
+            }
+        }
         // Where it names a module whose last name another module the file imports has,
         // and can't tell which it names, it is no edit.
         var unsure: ?*const Rename = null;
         e.text = try c.requalify(e.text, file[e.start..e.end], renames.items, &unsure);
+        e.after = try c.requalify(e.after, file[e.start..e.end], renames.items, &unsure);
         const also = try c.arena.dupe(diag.Piece, e.also);
         for (also) |*p| p.text = try c.requalify(p.text, file[p.start..p.end], renames.items, &unsure);
         e.also = also;
@@ -2098,9 +2164,17 @@ pub const Checker = struct {
             (before.len > 0 and std.mem.indexOfScalar(u8, "*/%", before[before.len - 1]) != null) or (after.len > 0 and (after[0] == '.' or after[0] == '[')) or bitwiseBeside(before, after)
         else
             afterOperator(before) or beforeOperator(after);
-        if (!e.header_fragment and hasOperator(e.text) and wrap) e.text = try c.print("({s})", .{e.text});
+        if (!e.header_fragment and wrap and writesOperator(e.text, kept, e.keep != null, e.after)) {
+            if (e.keep != null) {
+                e.text = try c.print("({s}", .{e.text});
+                e.after = try c.print("{s})", .{e.after});
+            } else e.text = try c.print("({s})", .{e.text});
+        }
         var pieces: std.ArrayList(diag.Piece) = .empty;
-        try pieces.append(c.arena, .{ .start = e.start, .end = e.end, .text = e.text });
+        if (e.keep) |k| {
+            if (e.start < k[0] or e.text.len > 0) try pieces.append(c.arena, .{ .start = e.start, .end = k[0], .text = e.text });
+            if (k[1] < e.end or e.after.len > 0) try pieces.append(c.arena, .{ .start = k[1], .end = e.end, .text = e.after });
+        } else try pieces.append(c.arena, .{ .start = e.start, .end = e.end, .text = e.text });
         try pieces.appendSlice(c.arena, e.also);
         const header = try c.headerEdit(e.io, e.fails);
         // A header that can't take the `io` the code passes leaves it nowhere to be written.
@@ -2126,11 +2200,13 @@ pub const Checker = struct {
             try pieces.append(c.arena, gone.piece);
             unused = try c.print(", and remove `{s}`: nothing else in this file uses `{s}`", .{ gone.line, gone.bind });
         }
-        const words = try c.print("{s}`{s}`{s}{s}{s}{s}", .{ e.lead, e.text, e.note, import, unused, header.text });
+        // Code kept is shown as the renderer cuts it (`List.quote`), not copied whole.
+        const code = if (e.keep != null) try c.diags.quoteParts(&.{ e.text, kept, e.after }) else e.text;
+        const words = try c.print("{s}`{s}`{s}{s}{s}{s}", .{ e.lead, code, e.note, import, unused, header.text });
         // Code with a part left to the writer, as `if x { … }`, or a header fixed from
-        // outside, is no edit.
-        if (std.mem.indexOf(u8, e.text, "…") != null or !header.edit or unsure != null) return .{ .text = words, .typed = e.typed };
-        return .{ .text = words, .edit = pieces.items, .typed = e.typed };
+        // outside, is no edit. Code kept from the file is the writer's own.
+        if (std.mem.indexOf(u8, e.text, "…") != null or std.mem.indexOf(u8, e.after, "…") != null or !header.edit or unsure != null) return .{ .text = words, .typed = e.typed };
+        return .{ .text = words, .edit = pieces.items, .typed = e.typed, .kept = e.keep };
     }
 
     /// A module code a fix writes names by its last name, written `to::` (see `fixOf`).
@@ -2212,6 +2288,7 @@ pub const Checker = struct {
     pub fn reportFix(c: *Checker, offset: u32, name: []const u8, message: []const u8, f: Fix) !void {
         try c.diags.addEdit(c.src, offset, name, message, f.text, f.edit);
         c.diags.items.items[c.diags.items.items.len - 1].typed_fix = f.typed;
+        c.diags.items.items[c.diags.items.items.len - 1].kept = f.kept;
     }
 
     /// Declares parameter `sp` of the body's function, named `name`. One named `_` binds

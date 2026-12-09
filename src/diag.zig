@@ -264,6 +264,10 @@ test "long code in words and lines of detail is shown cut" {
         try writeCode(&built.writer, try list.quote(c));
         try std.testing.expectEqualStrings(whole.written(), built.written());
         try std.testing.expect(whole.written().len <= max_quote);
+        // Built from parts, split anywhere, it is cut alike.
+        for ([_]usize{ 0, 1, c.len / 3, c.len / 2 }) |i| for ([_]usize{ c.len / 2, c.len - @min(c.len, 2), c.len }) |j| if (i <= j) {
+            try std.testing.expectEqualStrings(try list.quote(c), try list.quoteParts(&.{ c[0..i], c[i..j], c[j..] }));
+        };
     }
 }
 
@@ -288,6 +292,10 @@ pub const Diagnostic = struct {
     /// `kova check --fixes` applies each and checks again (see `driver/fixes.zig`). Empty for
     /// a fix that is prose alone, as one that offers two ways.
     edit: []const Piece = &.{},
+    /// Code of its own file that `edit` keeps as it stands between two of its pieces, as
+    /// `x` in `i64.parse(x)` for `atoi(x)`. An edit inside it was made in a context this one
+    /// changes, so `kova check --apply` takes it in a later pass, as one that overlaps.
+    kept: ?[2]u32 = null,
     /// This edit needs an isolated recheck before it can be offered.
     verify_edit: enum { none, compile, numeric_cast } = .none,
     /// Lines shown after the fix, already indented, such as the change the formatter would make.
@@ -347,6 +355,33 @@ pub const List = struct {
     pub fn quote(l: *List, code: []const u8) ![]const u8 {
         if (code.len <= max_quote) return code;
         const start, const end = ends(code);
+        return l.print("{s}…{s}", .{ start, end });
+    }
+
+    /// `quote` of the code `parts` make one after another, copying no more of it than is
+    /// shown: for a fix whose code keeps long code of the file (`Checker.Edit.keep`).
+    pub fn quoteParts(l: *List, parts: []const []const u8) ![]const u8 {
+        var len: usize = 0;
+        for (parts) |p| len += p.len;
+        if (len <= max_quote) return std.mem.concat(l.arena, u8, parts);
+        // `ends` reads no further than `max_quote` bytes from either end.
+        var both: [2 * max_quote]u8 = undefined;
+        var head: usize = 0;
+        for (parts) |p| {
+            const n = @min(p.len, max_quote - head);
+            @memcpy(both[head..][0..n], p[0..n]);
+            head += n;
+        }
+        var tail: usize = 2 * max_quote;
+        var k = parts.len;
+        while (k > 0 and tail > max_quote) {
+            k -= 1;
+            const p = parts[k];
+            const n = @min(p.len, tail - max_quote);
+            tail -= n;
+            @memcpy(both[tail..][0..n], p[p.len - n ..]);
+        }
+        const start, const end = ends(&both);
         return l.print("{s}…{s}", .{ start, end });
     }
 };

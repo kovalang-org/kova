@@ -563,7 +563,13 @@ fn typeFix(c: *Checker, list: *diag.List, k: usize, body_end: bool) !void {
     }
     if (d.detail) |t| try findLets(c.arena, &sites, .{ .in = .detail, .at = 0, .name_end = 0, .text = "" }, t, 0, t.len, true);
     for (d.edit, 0..) |p, i| try findLets(c.arena, &sites, .{ .in = .piece, .piece = i, .at = 0, .name_end = 0, .text = "" }, p.text, 0, p.text.len, true);
-    try changedLets(c, &sites, d.edit);
+    // A `let` of the file the edit changes gets its type only where the words show it with
+    // one, so without a `let` in the words its line isn't read: each error along one long
+    // line would read the whole line again.
+    const in_words = for (sites.items) |s| {
+        if (s.in == .words) break true;
+    } else false;
+    if (in_words) try changedLets(c, &sites, d.edit);
     if (sites.items.len == 0) return;
     const types = try trial(c, sites.items, body_end);
     var words: std.ArrayList(diag.Piece) = .empty;
@@ -618,6 +624,9 @@ fn typeFix(c: *Checker, list: *diag.List, k: usize, body_end: bool) !void {
 /// code in words, any, its statement the rest of the code. The name of `for let`'s, a
 /// loop's item, shows no type. Read as tokens, so a string's or a comment's text holds none.
 fn findLets(arena: Allocator, sites: *std.ArrayList(Site), like: Site, text: []const u8, from: usize, to: usize, lines: bool) !void {
+    // Code without the words isn't read as tokens: a fix's code is often long, as the
+    // code of a value nested in its own error, so this is its cost once per error.
+    if (!holds(text[from..to], "let") and !holds(text[from..to], "var")) return;
     const tokens = (try lexer.tokenize(arena, text[from..to])).tokens;
     for (tokens, 0..) |t, k| {
         if (t.tag != .kw_let and t.tag != .kw_var) continue;
@@ -636,6 +645,15 @@ fn findLets(arena: Allocator, sites: *std.ArrayList(Site), like: Site, text: []c
         s.text = text[i..end];
         try sites.append(arena, s);
     }
+}
+
+/// Whether `code` holds `word`, found by its first byte (`std.mem.indexOf` compares at each).
+pub fn holds(code: []const u8, word: []const u8) bool {
+    var i: usize = 0;
+    while (std.mem.indexOfScalarPos(u8, code, i, word[0])) |at| : (i = at + 1) {
+        if (std.mem.startsWith(u8, code[at..], word)) return true;
+    }
+    return false;
 }
 
 /// Adds to `sites` each untyped `let` or `var` of the file, alone on its line, whose value

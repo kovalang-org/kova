@@ -55,19 +55,18 @@ pub const method_rows = [_]habits.MethodRow{
 
 fn length(c: *Checker, s: Shape) habits.Error!bool {
     if (s.args.len != 1) return false;
-    const x = c.source(s.args[0]);
     const wrap = switch (stripParens(s.args[0]).kind) {
         .unary, .binary, .@"try" => true,
         else => false,
     };
-    try c.reportEdit(s.at, "unknown-function", try c.print("there is no function `{s}`: a length is a function called on the value", .{s.name}), s.edit(try c.print("{s}{s}{s}.len()", .{ if (wrap) "(" else "", x, if (wrap) ")" else "" })));
+    try c.reportEdit(s.at, "unknown-function", try c.print("there is no function `{s}`: a length is a function called on the value", .{s.name}), s.around(if (wrap) "(" else "", s.args[0], if (wrap) ").len()" else ".len()"));
     return true;
 }
 
 fn parseInt(c: *Checker, s: Shape) habits.Error!bool {
     for (s.args) |a| try c.argAlone(a);
     const message = try c.print("there is no function `{s}`: text becomes an integer through `T.parse(text)`, a function on the integer type, as `i64.parse(text)`, which gives null for text that isn't one or doesn't fit", .{s.name});
-    const fix: Checker.Fix = if (s.args.len == 0) .{ .text = "write `i64.parse(text)`" } else try c.fixOf(s.edit(try c.print("i64.parse({s})", .{c.source(s.args[0])})));
+    const fix: Checker.Fix = if (s.args.len == 0) .{ .text = "write `i64.parse(text)`" } else try c.fixOf(s.around("i64.parse(", s.args[0], ")"));
     try c.reportFix(s.at, "unknown-function", message, fix);
     return true;
 }
@@ -75,7 +74,7 @@ fn parseInt(c: *Checker, s: Shape) habits.Error!bool {
 fn move(c: *Checker, s: Shape) habits.Error!bool {
     if (s.args.len != 1) return false;
     try c.argAlone(s.args[0]);
-    try c.reportEdit(s.at, "move-word", try c.print("there is no `{s}`: a value given away is marked `own` where it stands, as in `keep(own x)`", .{try s.what(c)}), s.edit(try c.print("own {s}", .{c.source(s.args[0])})));
+    try c.reportEdit(s.at, "move-word", try c.print("there is no `{s}`: a value given away is marked `own` where it stands, as in `keep(own x)`", .{try s.what(c)}), s.around("own ", s.args[0], ""));
     return true;
 }
 

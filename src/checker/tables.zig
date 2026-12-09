@@ -378,6 +378,25 @@ pub const FileScope = struct {
     last_import: ?u32 = null,
     /// Its unit's (`Unit.typed`).
     typed: ?*@import("typed_locals.zig").Typed = null,
+    /// Where the file uses each module it imports, read once each, when a fix first asks
+    /// (`leftUnused`): read per fix, every error of a long file would read it all again.
+    uses: ?*Uses = null,
+
+    pub const Uses = struct {
+        arena: Allocator,
+        /// The text read: a copy of the scope over other text, as the code the compiler
+        /// writes for a type (`wire.fileOf`), reads its own.
+        src: *const diag.Source,
+        /// By index in `modules`: the offsets `usesOf` gives, in order.
+        of: []?[]const u32,
+
+        pub fn init(arena: Allocator, src: *const diag.Source, modules: usize) !*Uses {
+            const u = try arena.create(Uses);
+            u.* = .{ .arena = arena, .src = src, .of = try arena.alloc(?[]const u32, modules) };
+            @memset(u.of, null);
+            return u;
+        }
+    };
 
     pub const RejectedImport = struct {
         name: []const u8,
@@ -487,16 +506,15 @@ pub const FileScope = struct {
             const at = where orelse continue;
             if (m == Modules.root) continue;
             const bind = f.binds[m] orelse continue;
-            var uses: std.ArrayList(u32) = .empty;
-            try usesOf(arena, file, bind, &uses);
-            if (uses.items.len == 0) continue;
-            var left = uses.items.len;
-            // A piece of another file (`diag.Piece.file`) removes no use of this one's.
-            for (uses.items) |u| for (pieces) |p| if (p.file == null and u >= p.start and u < p.end) {
-                left -= 1;
-                break;
+            const uses = try f.usesOfModule(arena, m, bind);
+            if (uses.len == 0) continue;
+            // The uses the pieces replace, which don't overlap; a piece of another file
+            // (`diag.Piece.file`) removes no use of this one's.
+            var gone: usize = 0;
+            for (pieces) |p| if (p.file == null) {
+                gone += std.sort.lowerBound(u32, uses, p.end, order) - std.sort.lowerBound(u32, uses, p.start, order);
             };
-            if (left > 0) continue;
+            if (gone < uses.len) continue;
             var written: std.ArrayList(u32) = .empty;
             for (pieces) |p| if (p.file == null) try usesOf(arena, p.text, bind, &written);
             if (written.items.len > 0) continue;
@@ -514,6 +532,21 @@ pub const FileScope = struct {
             return .{ .piece = .{ .start = @intCast(start), .end = @intCast(end), .text = "" }, .line = line, .bind = bind };
         }
         return null;
+    }
+
+    /// Where the file uses module `m`, bound to `bind`, in order (see `uses`).
+    fn usesOfModule(f: FileScope, arena: Allocator, m: usize, bind: []const u8) ![]const u32 {
+        const cache = if (f.uses) |u| (if (u.src == f.src) u else null) else null;
+        if (cache) |u| if (u.of[m]) |known| return known;
+        var list: std.ArrayList(u32) = .empty;
+        try usesOf(if (cache) |u| u.arena else arena, f.src.text, bind, &list);
+        std.mem.sort(u32, list.items, {}, std.sort.asc(u32));
+        if (cache) |u| u.of[m] = list.items;
+        return list.items;
+    }
+
+    fn order(a: u32, b: u32) std.math.Order {
+        return std.math.order(a, b);
     }
 
     /// Exchange the import left unused by `replacement` for `line`. Insert at the

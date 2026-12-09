@@ -53,6 +53,8 @@ const Done = struct {
     message: []const u8,
     offset: u32,
     edit: []const diag.Piece,
+    /// The code of `file` the edit keeps (`diag.Diagnostic.kept`).
+    kept: ?[2]u32 = null,
     /// Another diagnostic of its code whose edit overlaps its own waited: one of the two may
     /// be there after the edit, which can't tell which.
     contested: bool = false,
@@ -99,7 +101,7 @@ pub fn run(gpa: Allocator, out: *Writer, codes: []const []const u8, checker: any
             if (!named(codes, d.name) or d.edit.len == 0 or !editable(checked.files, d)) continue;
             const src = fileOf(checked.files, d.file).?;
             const offset = src.line_starts[d.line - 1] + d.col - 1;
-            const done: Done = .{ .file = d.file, .name = d.name, .message = d.message, .offset = offset, .edit = d.edit };
+            const done: Done = .{ .file = d.file, .name = d.name, .message = d.message, .offset = offset, .edit = d.edit, .kept = d.kept };
             if (stillThere(a, done, applied, stuck)) {
                 try still.append(a, done);
                 continue;
@@ -171,12 +173,23 @@ fn editable(files: []const *const diag.Source, d: diag.Diagnostic) bool {
 }
 
 /// Whether two edits change some byte of one file both, or insert at one place:
-/// `applyEdit` can't order two pieces that start at one place.
+/// `applyEdit` can't order two pieces that start at one place. Or one changes code the
+/// other keeps: the edit inside was made for the code around it as it was.
 fn overlap(x: Done, y: Done) bool {
     for (x.edit) |p| for (y.edit) |q| {
         if (!std.mem.eql(u8, p.file orelse x.file, q.file orelse y.file)) continue;
         if (p.start == q.start or (p.start < q.end and q.start < p.end)) return true;
     };
+    return keeps(x, y) or keeps(y, x);
+}
+
+/// Whether a piece of `y` changes or inserts into the code `x` keeps.
+fn keeps(x: Done, y: Done) bool {
+    const k = x.kept orelse return false;
+    for (y.edit) |q| {
+        if (!std.mem.eql(u8, x.file, q.file orelse y.file)) continue;
+        if (q.start < k[1] and @max(q.end, q.start + 1) > k[0]) return true;
+    }
     return false;
 }
 
@@ -206,7 +219,7 @@ fn copy(keep: Allocator, done: []const Done) ![]const Done {
     for (done, out) |d, *o| {
         const edit = try keep.alloc(diag.Piece, d.edit.len);
         for (d.edit, edit) |p, *e| e.* = .{ .start = p.start, .end = p.end, .text = try keep.dupe(u8, p.text), .file = if (p.file) |f| try keep.dupe(u8, f) else null };
-        o.* = .{ .file = try keep.dupe(u8, d.file), .name = try keep.dupe(u8, d.name), .message = try keep.dupe(u8, d.message), .offset = d.offset, .edit = edit, .contested = d.contested };
+        o.* = .{ .file = try keep.dupe(u8, d.file), .name = try keep.dupe(u8, d.name), .message = try keep.dupe(u8, d.message), .offset = d.offset, .edit = edit, .kept = d.kept, .contested = d.contested };
     }
     return out;
 }
@@ -388,4 +401,21 @@ test "a file an edit leaves with a parse error is named broken, one that had one
         \\passes 2, applied 1, left 0
         \\
     , .{ .passes = 2, .applied = 1, .left = 0, .broken = 1 });
+}
+
+test "an edit inside code another keeps waits for its pass" {
+    // `atoi(atoi(s))`: the outer edit keeps `atoi(s)`, 5..12, and writes around it; the
+    // inner one changes it.
+    const outer: Done = .{ .file = "f.kova", .name = "n", .message = "m", .offset = 0, .edit = &.{ .{ .start = 0, .end = 5, .text = "i64.parse(" }, .{ .start = 12, .end = 13, .text = ")" } }, .kept = .{ 5, 12 } };
+    const inner: Done = .{ .file = "f.kova", .name = "n", .message = "m", .offset = 5, .edit = &.{ .{ .start = 5, .end = 10, .text = "i64.parse(" }, .{ .start = 11, .end = 12, .text = ")" } }, .kept = .{ 10, 11 } };
+    try std.testing.expect(overlap(outer, inner) and overlap(inner, outer));
+    // One that inserts at the start of the code kept, or changes it in another file.
+    try std.testing.expect(overlap(outer, .{ .file = "f.kova", .name = "n", .message = "m", .offset = 5, .edit = &.{.{ .start = 5, .end = 5, .text = "x" }} }));
+    try std.testing.expect(!overlap(outer, .{ .file = "g.kova", .name = "n", .message = "m", .offset = 5, .edit = &.{.{ .start = 6, .end = 7, .text = "x" }} }));
+    // Without the code kept, the pieces don't meet.
+    var bare = outer;
+    bare.kept = null;
+    var bare_inner = inner;
+    bare_inner.kept = null;
+    try std.testing.expect(!overlap(bare, bare_inner));
 }

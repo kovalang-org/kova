@@ -219,6 +219,7 @@ pub fn checkImports(arena: Allocator, units: []const Unit, unit: Unit, modules: 
         .c_import = c_import,
         .last_import = if (unit.file.imports.len > 0) unit.file.imports[unit.file.imports.len - 1].start else null,
         .typed = unit.typed,
+        .uses = try @import("tables.zig").FileScope.Uses.init(arena, unit.src, modules.paths.len),
     };
 }
 

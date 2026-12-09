@@ -139,6 +139,12 @@ pub const Shape = struct {
     pub fn edit(s: Shape, text: []const u8) Checker.Edit {
         return .of(s.e, text);
     }
+
+    /// The fix that writes `before`, the code of `kept` as it is and `after` in place of the
+    /// call (see `Checker.Edit.around`).
+    pub fn around(s: Shape, before: []const u8, kept: *const ast.Expr, after: []const u8) Checker.Edit {
+        return .around(s.e, before, kept, after);
+    }
 };
 
 /// A row of `call`: which calls it catches, and the handler that reports them, or returns
