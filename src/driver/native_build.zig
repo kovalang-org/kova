@@ -165,7 +165,7 @@ fn compileWith(a: Allocator, io: Io, env: *std.process.Environ.Map, out: *Io.Wri
     native_cc.writeObject(code, prepared, target, &ns, sanitizer_mode, &object.writer) catch |err| switch (err) {
         error.Unsupported => @panic("core: admitted C object could not be written"),
         error.InvalidImage => {
-            try out.writeAll("error[native-link]: invalid native Kova object\n");
+            try out.writeAll("error[native-link]: cannot write the native Kova object (InvalidImage); report this as a kova bug\n");
             return .failed;
         },
         else => return err,

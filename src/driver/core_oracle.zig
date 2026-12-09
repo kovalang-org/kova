@@ -99,6 +99,20 @@ pub fn compile(a: A, io: Io, env: *std.process.Environ.Map, stderr: *Io.Writer, 
         // system link these undefined function references need a PLT again.
         if (p.system_link and fix.kind == Kind.rel32.tag()) fix.kind = Kind.plt32.tag();
     }
+    // Clang's null and file symbols, and those of sections the image leaves out, are no
+    // symbols of the program, and no fixup names one (above): left as imports, they would
+    // reach the object as nameless globals.
+    const kept = try a.alloc(usize, symbols.len);
+    var count: usize = 0;
+    for (symbols, parsed.symbols, kept) |sym, prop, *at| {
+        at.* = count;
+        if (sym.linkage == .imported and prop.value != .regular) continue;
+        symbols[count] = sym;
+        count += 1;
+    }
+    for (@constCast(parsed.fragment.fixups)) |*fix| fix.symbol = kept[fix.symbol];
+    for (tests) |*t| t.symbol = kept[t.symbol];
+    frags[0].symbols = symbols[0..count];
     return .{ .fragments = frags, .tests = tests };
 }
 

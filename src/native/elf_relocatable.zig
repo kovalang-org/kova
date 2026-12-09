@@ -109,7 +109,7 @@ pub fn write(a: Allocator, fragments: []const image.Fragment, names: Names, w: *
                 .global, .exported => |d| d.name,
                 .imported => unreachable,
             };
-            const label = if (qualified) |n| try names.external(names.context, a, n) else null;
+            const label = if (qualified) |n| try externalName(names, a, n) else null;
             if ((label != null) != external) continue;
             id.* = @intCast(syms.items.len);
             if (qualified) |n| {
@@ -149,7 +149,7 @@ pub fn write(a: Allocator, fragments: []const image.Fragment, names: Names, w: *
             id.* = bound;
             continue;
         }
-        const label = (try names.external(names.context, a, n)) orelse return error.InvalidImage;
+        const label = (try externalName(names, a, n)) orelse return error.InvalidImage;
         const g = try globals.getOrPut(a, label);
         if (!g.found_existing) {
             g.value_ptr.* = @intCast(syms.items.len);
@@ -236,6 +236,13 @@ pub fn write(a: Allocator, fragments: []const image.Fragment, names: Names, w: *
     }
     try w.splatByteAll(0, shoff - cursor);
     for (sections.items) |s| try w.writeAll(std.mem.asBytes(&s.header));
+}
+
+/// `n`'s spelling in the linker's namespace, null for an object-local name. A global symbol
+/// without a name is malformed: GNU ld 2.42 refuses the whole object ("corrupt symbol table").
+fn externalName(names: Names, a: Allocator, n: image.Name) Error!?[:0]const u8 {
+    const label = (try names.external(names.context, a, n)) orelse return null;
+    return if (label.len == 0) error.InvalidImage else label;
 }
 
 /// The ELF relocation type of a fixup kind of `arch`, and the width of its field.
@@ -379,4 +386,33 @@ test "arm64 code takes the address of a function the object doesn't define from 
     };
     var refused: std.Io.Writer.Allocating = .init(a);
     try std.testing.expectError(error.Unsupported, write(a, &.{load}, .{ .arch = .arm64, .context = undefined, .external = external }, &refused.writer));
+}
+
+test "a global without a name is refused, a local without one is written" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const external = struct {
+        fn of(_: *const anyopaque, _: Allocator, n: image.Name) image.Error!?[:0]const u8 {
+            return if (std.mem.eql(u8, n.scope, "C")) n.spelling else null;
+        }
+    }.of;
+    const names: Names = .{ .context = undefined, .external = external };
+    const nameless: image.Name = .{ .scope = "C", .spelling = "" };
+    const code = [_]u8{0xc3}; // ret
+    const local: image.Symbol = .{ .linkage = .{ .local = .{ .section = 0, .size = 1 } } };
+    var f: image.Fragment = .{
+        .sections = &.{.{ .permissions = .code, .bytes = &code }},
+        .symbols = &.{local},
+    };
+    var object: std.Io.Writer.Allocating = .init(a);
+    try write(a, &.{f}, names, &object.writer);
+    for ([_]image.Symbol{
+        .{ .linkage = .{ .imported = nameless } },
+        .{ .linkage = .{ .global = .{ .name = nameless, .range = .{ .section = 0, .size = 1 } } } },
+    }) |global| {
+        f.symbols = &.{ local, global };
+        object.clearRetainingCapacity();
+        try std.testing.expectError(error.InvalidImage, write(a, &.{f}, names, &object.writer));
+    }
 }
