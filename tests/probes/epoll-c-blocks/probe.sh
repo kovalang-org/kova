@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # needs: clang python3 loopback
+# linux-only: Linux's epoll I/O backend and its fixtures (`sys/epoll.h`, `/proc`, GNU ld's `--wrap`)
 # variants: release threaded dev asan tsan
 # fast: release tsan
 set -euo pipefail

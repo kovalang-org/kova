@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # needs: clang python3 loopback
+# linux-only: Linux's epoll I/O backend and its fixtures (`sys/epoll.h`, `/proc`, GNU ld's `--wrap`)
 # c-check: races.c
 # c-check: races.c -DKOVA_INTERNAL_IO_EPOLL
 # variants: dev-threaded dev-plain dev-heap dev-asan dev-tsan

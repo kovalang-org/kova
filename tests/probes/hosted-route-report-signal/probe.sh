@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # needs: python3
+# linux-only: runs what the static musl bundle (`kova-runtime/<arch>-linux-musl`) links, or the hosted runtime `.so`: Linux's alone
 # A run that a signal `kova` forwards ends still writes its route report: `kova` ends by the
 # program's signal only after the report is written.
 set -eu

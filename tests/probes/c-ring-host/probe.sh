@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # needs: clang diff ar
+# linux-only: builds its C library under the checking heap too, which kova builds for Linux alone
 set -e
 kova=$1
 here=$(dirname -- "$(realpath -- "$0")")

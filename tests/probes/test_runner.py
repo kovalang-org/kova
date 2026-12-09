@@ -5,6 +5,8 @@ from contextlib import redirect_stdout
 import io
 import os
 from pathlib import Path
+import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -270,6 +272,31 @@ class DiscoveryTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "bad-fast: unknown tier 'fast'"):
             self.names(None)
 
+    def test_linux_only(self):
+        self.probe('epoll-wait', '# needs: clang\n# linux-only: epoll, Linux\'s alone\n# variants: a b\n')
+        self.probe('mixed', '# variants: plain asan\n# linux-only (asan): wraps `epoll_wait`\n')
+        probes = {p.name: p for p in run.discover(self.root, 'epoll-wait,mixed')}
+        self.assertEqual({name: p.linux_only for name, p in probes.items()},
+                         {'epoll-wait-a': "epoll, Linux's alone", 'epoll-wait-b': "epoll, Linux's alone",
+                          'mixed-plain': None, 'mixed-asan': 'wraps `epoll_wait`'})
+        with patch.object(sys, 'platform', 'linux'):
+            self.assertEqual(run.os_skips(probes.values()), {})
+        with patch.object(sys, 'platform', 'darwin'):
+            self.assertEqual({p.name: why for p, why in run.os_skips(probes.values()).items()},
+                             {'epoll-wait-a': "Linux only: epoll, Linux's alone",
+                              'epoll-wait-b': "Linux only: epoll, Linux's alone", 'mixed-asan': 'Linux only: wraps `epoll_wait`'})
+
+    def test_linux_only_header_errors(self):
+        for header, error in (('# linux-only:\n', 'bad: `# linux-only` says no why'),
+                              ('# linux-only (c): why\n', r'bad: `# linux-only \(…\)` names no variant c'),
+                              ('# linux-only (): why\n', r'bad: `# linux-only \(\)` names no variant'),
+                              ('# linux-only: why\n# linux-only (a): another\n',
+                               'bad: more than one `# linux-only` line covers a')):
+            self.probe('bad', '# variants: a b\n' + header)
+            with self.assertRaisesRegex(ValueError, error):
+                self.names(None)
+            shutil.rmtree(self.root / 'bad')
+
     def test_name_collision(self):
         self.probe('epoll-multi-dev-2', '')
         with self.assertRaisesRegex(ValueError, 'duplicate native probe names'):
@@ -316,6 +343,23 @@ class InventoryTests(unittest.TestCase):
         self.assertEqual(probes, run.discover(root, 'static', static_only=True))
         with self.assertRaisesRegex(ValueError, 'no native probes match'):
             run.discover(root, 'epoll', static_only=True)
+
+    def test_a_probe_that_builds_for_linux_alone_says_so(self):
+        # Each of these fails to build or run on macOS: a probe whose files (its own directory, not its README) use
+        # one declares `# linux-only` for the probe or for the variants that need it, so that the macOS lane skips
+        # them, saying why, instead of failing. A use outside the probe's directory (a shared script) is not seen.
+        linux = re.compile(rb'KOVA_INTERNAL_IO_EPOLL|<sys/(?:epoll|eventfd|signalfd|inotify|prctl)\.h>|<linux/'
+                           rb'|\bmemfd_create\b|-Wl,--wrap|\btaskset\b|\breadelf\b')
+        root = Path(__file__).resolve().parent
+        declared = {p.script.parent for p in run.discover(root, None, listing=True) if p.linux_only}
+        for script in sorted(root.glob('*/probe.sh')):
+            if script.parent in declared:
+                continue
+            for path in sorted(script.parent.rglob('*')):
+                if path.is_file() and path.suffix != '.md' and (found := linux.search(path.read_bytes())):
+                    self.fail(f'{path.relative_to(root)} uses {found[0].decode()}, which only Linux has: add '
+                              f'`# linux-only: why` to the head of {script.relative_to(root)} (or '
+                              '`# linux-only (VARIANT...): why` for the variants that need it)')
 
     def test_task_variants_cover_the_generator(self):
         from runpy import run_path

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # needs: python3 readelf
+# linux-only: runs what the static musl bundle (`kova-runtime/<arch>-linux-musl`) links, or the hosted runtime `.so`: Linux's alone
 # c-check: tasks.c
 # c-check: tasks.c -DCHILD_PANIC=1
 # variants: exit42 tasks child_panic floats numeric_dns process

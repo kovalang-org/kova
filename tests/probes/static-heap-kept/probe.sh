@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# linux-only: runs what the static musl bundle (`kova-runtime/<arch>-linux-musl`) links, or the hosted runtime `.so`: Linux's alone
 # The bundled heap's Kova patch (vendor/mimalloc/README.kova.md): churn, cross-thread free, thread exit
 # and the trees placement (with the host's huge pages and with THP off), against the shipped archive and
 # against the same vendored tree built with MI_DEBUG=3 (its internal assertions abort on a broken

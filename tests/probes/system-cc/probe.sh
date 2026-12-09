@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # needs: cc:cc readelf nm
+# linux-only: reads what only an ELF executable has or the built-in ELF linker writes (readelf, objdump of a symbol, `--internal-symbols`, GNU ld options)
 # A C constructor calls Kova exports before main, by name and via dlsym,
 # and an export calls back through an inline C wrapper.
 set -euo pipefail

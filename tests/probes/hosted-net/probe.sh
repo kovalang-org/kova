@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # needs: cc:cc
+# linux-only: runs what the static musl bundle (`kova-runtime/<arch>-linux-musl`) links, or the hosted runtime `.so`: Linux's alone
 # Check the hosted network ABI.
 set -euo pipefail
 kova=$(realpath "$1")

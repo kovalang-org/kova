@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # needs: taskset clang
+# linux-only: Linux's kernel or C library: `taskset` and CPU affinity
 # c-check: scope.c -DKOVA_LIBRARY=1
 # variants: kova mixed-world foreign scope ping-pong wake-producer
 set -eu

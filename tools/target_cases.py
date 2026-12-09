@@ -51,8 +51,8 @@ as soon as `native` says the pass ended, so that a run cut short (a cap, a kille
 what each finished part cost and the verdicts of the finished passes. `native` is its other side: in the checkout there, after
 remote_run.py built kova, it builds kova, the threaded fixture and the case runner, runs each pass of
 the cases (on Linux in a delegated cgroup scope) and prints the rows, each after its ratchet's name; then the native probes
-(tests/probes/run.py, paired-c-abi among them) but those X86_PROBES and the target's
-`skipped_probes` name, each with why, tools/difftest.py's seeds DIFFTEST_SEEDS, where NATIVE says
+(tests/probes/run.py, paired-c-abi among them) but those X86_PROBES name, each with why, and on macOS those
+whose header says `# linux-only`, tools/difftest.py's seeds DIFFTEST_SEEDS, where NATIVE says
 so the unit tests (`zig build test-units`), and with `--tls` the TLS suites the target runs
 (tools/tls_suites), and prints their verdicts. Each part (the build, each pass, the probes, difftest, the unit
 tests, the TLS suites) prints `target times: TARGET: PART: W s wall, C s CPU` as it ends, a pass's after its
@@ -551,12 +551,11 @@ class Pass:
 
 @dataclass(frozen=True)
 class Native:
-    """What a target's lane runs on its machine: its passes over the cases, in order, the native probes it skips
-    (beside X86_PROBES) and those known to fail there, each with why, whether it runs the unit tests, the TLS
-    suites (tools/tls_suites) it runs when asked."""
+    """What a target's lane runs on its machine: its passes over the cases, in order, the native probes known to
+    fail there, each with why, whether it runs the unit tests, the TLS suites (tools/tls_suites) it runs when
+    asked."""
     passes: tuple
     share: float  # of the machine's CPUs, for the cases at once
-    skipped_probes: dict = field(default_factory=dict)
     known_probe_failures: dict = field(default_factory=dict)
     units: bool = False
     tls: tuple = ()
@@ -566,36 +565,6 @@ class Native:
 
 # Native probes known to fail on a target's machine, each with why, written by hand: the lane runs them and shows
 # their failure, which doesn't fail it; any other failing probe does. One that passes is noted, to be taken out.
-# The native probes that test what only Linux has, each with why: the macOS lane skips them (a probe or a family).
-_ELF = ('reads what only an ELF executable has or the built-in ELF linker writes (readelf, objdump of a symbol, '
-        '`--internal-symbols`, GNU ld options)')
-_STATIC = ('runs what the static musl bundle (`kova-runtime/<arch>-linux-musl`) links, or the hosted runtime `.so`: '
-           'Linux\'s alone')
-_EPOLL = "Linux's epoll I/O backend and its fixtures (`sys/epoll.h`, `/proc`, GNU ld's `--wrap`)"
-_LINUX = "Linux's kernel or C library"
-_SHARED = 'interposes the C library from a `.so` preloaded with LD_PRELOAD (macOS: DYLD_INSERT_LIBRARIES, two-level names)'
-MACOS_PROBES = {
-    'c-ring-host': 'builds its C library under the checking heap too, which kova builds for Linux alone',
-    **dict.fromkeys(('checked-heap', 'drop-control-flow', 'drop-trace', 'inline-operator-trace', 'owned-drop',
-                     'paired-test-io', 'recursive-format', 'recursive-values', 'static-symbols', 'system-cc',
-                     'task-mixed-race', 'task-native-race', 'value-walk-trace', 'written-closure', 'written-hook-drop'),
-                    _ELF),
-    **dict.fromkeys(('hosted-cleanup', 'hosted-net', 'hosted-programs', 'hosted-rest', 'hosted-route-report-signal',
-                     'static-bundle', 'static-heap', 'static-heap-kept', 'static-runtime'), _STATIC),
-    **dict.fromkeys(('verifier-calls', 'epoll-c-blocks', 'epoll-held', 'epoll-http', 'epoll-idle', 'epoll-live',
-                     'epoll-lookup', 'epoll-shared', 'epoll-signal', 'epoll-multi-dev-2-asan', 'epoll-multi-dev-4-asan',
-                     'epoll-multi-release-2-asan', 'epoll-multi-release-4-asan',
-                     'epoll-multi-whitebox-asan-2', 'epoll-multi-whitebox-asan-4', 'epoll-multi-whitebox-release-2',
-                     'epoll-multi-whitebox-release-4', 'epoll-multi-whitebox-tsan-2', 'epoll-multi-whitebox-tsan-4',
-                     'task-pipe-readiness'), _EPOLL),
-    **dict.fromkeys(('allocator-family', 'held-lock', 'launch-state'), _SHARED),
-    'container-drop': f'{_LINUX}: glibc\'s `program_invocation_name`',
-    'cpu-parallelism': f'{_LINUX}: `taskset` and CPU affinity',
-    'cpu-running-slots': f'{_LINUX}: `taskset` and CPU affinity',
-    'task-channel-wake': f'{_LINUX}: `taskset` and CPU affinity',
-    'helper-protocol': f'{_LINUX}: sealed memfd files',
-    'launch-state-stack': f'{_LINUX}: the stack limit `start.zig` raises before `main`',
-}
 MACOS_PROBE_FAILURES = {
 }
 NATIVE = {
@@ -610,7 +579,7 @@ NATIVE = {
                                 "written executables, linked by kova's own Mach-O linker"),
                            Pass('macos-arm64', ('--mode=checked-heap',), '-checked-heap',
                                 'under the checking heap')),
-                          share=0.5, skipped_probes=MACOS_PROBES, known_probe_failures=MACOS_PROBE_FAILURES,
+                          share=0.5, known_probe_failures=MACOS_PROBE_FAILURES,
                           units=True, tls=('wycheproof', 'x509', 'limbo', 'openssl', 'bogo', 'fuzz'),
                           # The suites judge std against Go's crypto/x509 and OpenSSL, whose answers differ between
                           # versions: their expected files are Go 1.26.10's and OpenSSL 3.5's, as the x86-64 host
@@ -725,10 +694,12 @@ IN_PLACE_LANE = in_place_lane(host_target(), os.sysconf('SC_PAGE_SIZE'))
 
 
 def native_probes(target, native, scope, kova, zig, scratch, words=None):
-    """Run every native probe but X86_PROBES and the target's own skips, or those whose name starts with one of
-    `words`; print the verdict; whether it passes."""
+    """Run every native probe but X86_PROBES (and those the runner skips itself, on macOS the `# linux-only` ones),
+    or those whose name starts with one of `words`; print the verdict; whether it passes."""
     timings = scratch / 'probes.tsv'
-    skipped = {**{name: f'x86-64 only: {why}' for name, why in X86_PROBES.items()}, **native.skipped_probes}
+    skipped = {name: f'x86-64 only: {why}' for name, why in X86_PROBES.items()}
+    runner = load_probe_runner()
+    linux_only = {p.name for p in runner.os_skips(runner.discover(PROBES, None, listing=True))}
     ran = subprocess.run([*scope, sys.executable, str(ROOT / 'tests/probes/run.py'), kova, zig, '--jobs=3',
                           f'--timings={timings}', *(f'--skip={name}: {why}' for name, why in skipped.items()),
                           *([f'--filter={",".join(words)}'] if words else [])],
@@ -742,9 +713,10 @@ def native_probes(target, native, scope, kova, zig, scratch, words=None):
     skips = [name for name, s in status.items() if s == 'skipped']
     # Every tool a probe the lane runs needs is on the target's machine: one skipped for a missing tool is a fault
     # of its setup.
-    missing = sorted(name for name in skips if not any(name == f or name.startswith(f + '-') for f in skipped))
+    missing = sorted(name for name in skips
+                     if name not in linux_only and not any(name == f or name.startswith(f + '-') for f in skipped))
     print(f'target probes: {target}: {sum(s == "passed" for s in status.values())} passed, {len(failed)} failed '
-          f'({len(known)} known), {len(skips) - len(missing)} skipped by the table, '
+          f'({len(known)} known), {len(skips) - len(missing)} skipped as x86-64 or Linux only, '
           f'{len(missing)} skipped for a missing tool; paired-c-abi: {status.get("paired-c-abi", "not run")}')
     for name in failed:
         why = native.known_probe_failures.get(name)

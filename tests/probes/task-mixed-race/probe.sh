@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # needs: clang addr2line
+# linux-only: reads what only an ELF executable has or the built-in ELF linker writes (readelf, objdump of a symbol, `--internal-symbols`, GNU ld options)
 # A race between native Kova and instrumented C, in both tiers:
 # ThreadSanitizer must see the native access, read or write. Assert
 # on the report, not on timing or lost updates.

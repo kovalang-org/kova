@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # needs: nm
+# linux-only: runs what the static musl bundle (`kova-runtime/<arch>-linux-musl`) links, or the hosted runtime `.so`: Linux's alone
 set -euo pipefail
 kova=$1
 bundle=$(dirname "$kova")/kova-runtime/$(uname -m)-linux-musl

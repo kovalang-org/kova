@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # needs: awk python3 taskset loopback
+# linux-only: Linux's epoll I/O backend and its fixtures (`sys/epoll.h`, `/proc`, GNU ld's `--wrap`)
 # variants: threaded normal error trace-build
 set -euo pipefail
 here=$(dirname "$(realpath "$0")")

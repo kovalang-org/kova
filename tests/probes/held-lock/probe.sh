@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # needs: cc cc:cc
+# linux-only: interposes the C library from a `.so` preloaded with LD_PRELOAD (macOS: DYLD_INSERT_LIBRARIES, two-level names)
 set -euo pipefail
 output=$(dirname "$(realpath "$0")")/../../../tools/kova_output.py
 kova=$(realpath "$1")

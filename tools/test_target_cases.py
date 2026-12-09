@@ -234,8 +234,6 @@ class NativeProbes(unittest.TestCase):
             timings = Path(next(a for a in argv if a.startswith('--timings='))[len('--timings='):])
             timings.write_text('probe\tstatus\twall_s\tcpu_s\n' + ''.join(f'{n}\t{s}\t1\t1\n' for n, s in statuses.items()))
             self.assertIn('--skip=frame-sharing: x86-64 only: ' + tc.X86_PROBES['frame-sharing'], argv)
-            for name, why in tc.NATIVE[target].skipped_probes.items():
-                self.assertIn(f'--skip={name}: {why}', argv)
             return unittest.mock.Mock(returncode=code)
 
         out = io.StringIO()
@@ -248,7 +246,7 @@ class NativeProbes(unittest.TestCase):
         with patch.dict(tc.NATIVE['linux-arm64'].known_probe_failures, {'old-bug': 'its bug', 'fixed': 'another'}):
             ok, text = self.verdict(statuses)
             self.assertFalse(ok)
-            self.assertIn('target probes: linux-arm64: 1 passed, 2 failed (1 known), 1 skipped by the table, '
+            self.assertIn('target probes: linux-arm64: 1 passed, 2 failed (1 known), 1 skipped as x86-64 or Linux only, '
                           '0 skipped for a missing tool; paired-c-abi: passed', text)
             self.assertIn('FAIL probe broken', text)
             self.assertIn('known failure: probe old-bug: its bug', text)
@@ -258,22 +256,25 @@ class NativeProbes(unittest.TestCase):
             self.assertFalse(ok)
             self.assertIn('FAIL probe needs-tool: skipped for a missing tool', text)
 
-    def test_the_macos_lane_skips_its_table_and_every_skip_says_why(self):
-        native = tc.NATIVE['macos-arm64']
-        skipped = next(iter(native.skipped_probes))
-        ok, text = self.verdict({'paired-c-abi': 'passed', skipped: 'skipped'}, 0, 'macos-arm64')
-        self.assertTrue(ok)
-        self.assertIn('1 passed, 0 failed (0 known), 1 skipped by the table', text)
-        # Each name is a probe or a family the runner knows (it refuses another), and none is both skipped and known
-        # to fail.
+    def test_the_macos_lane_skips_the_probes_their_headers_call_linux_only(self):
+        # epoll-signal says `# linux-only` in its header; nothing in this file names it.
+        statuses = {'paired-c-abi': 'passed', 'epoll-signal-release': 'skipped', 'epoll-multi-ordered': 'skipped'}
+        with patch.object(sys, 'platform', 'darwin'):
+            ok, text = self.verdict(statuses, 0, 'macos-arm64')
+        self.assertFalse(ok)
+        self.assertIn('1 passed, 0 failed (0 known), 1 skipped as x86-64 or Linux only, 1 skipped for a missing tool',
+                      text)
+        self.assertIn('FAIL probe epoll-multi-ordered: skipped for a missing tool', text)
+        # On Linux nothing is Linux only: a skipped epoll-signal is a missing tool.
+        self.assertFalse(self.verdict({'epoll-signal-release': 'skipped'}, 0)[0])
+
+    def test_every_known_failure_names_a_probe(self):
         sys.path.insert(0, str(tc.ROOT / 'tests/probes'))
         import run
         root = tc.ROOT / 'tests/probes'
         probes = run.discover(root, None, listing=True)
-        for target, native in tc.NATIVE.items():
-            run.skips([f'{name}: {why}' for name, why in {**native.skipped_probes, **native.known_probe_failures}.items()],
-                      probes, root)
-            self.assertFalse(native.skipped_probes.keys() & native.known_probe_failures.keys(), target)
+        for native in tc.NATIVE.values():
+            run.skips([f'{name}: {why}' for name, why in native.known_probe_failures.items()], probes, root)
 
 
 def lane_output(returncode=0, stdout=''):

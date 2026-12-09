@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # needs: cc:cc sleep
+# linux-only: runs what the static musl bundle (`kova-runtime/<arch>-linux-musl`) links, or the hosted runtime `.so`: Linux's alone
 # c-check: hosted-rest.c
 # c-check: hosted-rest.c -DKOVA_TRACE=1
 # Check the hosted runtime ABI with a C caller.

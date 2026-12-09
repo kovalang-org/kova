@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # needs: objdump
+# linux-only: reads what only an ELF executable has or the built-in ELF linker writes (readelf, objdump of a symbol, `--internal-symbols`, GNU ld options)
 set -euo pipefail
 kova=$1
 here=$(dirname "$(realpath "$0")")

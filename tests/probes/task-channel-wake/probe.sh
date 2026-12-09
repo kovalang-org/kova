@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # needs: clang taskset
+# linux-only: Linux's kernel or C library: `taskset` and CPU affinity
 set -euo pipefail
 here=$(dirname -- "$(realpath -- "$0")")
 if [[ $(uname -s) != Linux ]]; then exit 0; fi

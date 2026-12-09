@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # needs: clang
+# linux-only: Linux's epoll I/O backend and its fixtures (`sys/epoll.h`, `/proc`, GNU ld's `--wrap`)
 set -euo pipefail
 kova=$1
 here=$(dirname -- "$(realpath -- "$0")")

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # needs: python3 loopback
+# linux-only: Linux's epoll I/O backend and its fixtures (`sys/epoll.h`, `/proc`, GNU ld's `--wrap`)
 # serial
 set -euo pipefail
 here=$(dirname "$(realpath "$0")")

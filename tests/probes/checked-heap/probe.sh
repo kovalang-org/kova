@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # needs: cc:cc
+# linux-only: reads what only an ELF executable has or the built-in ELF linker writes (readelf, objdump of a symbol, `--internal-symbols`, GNU ld options)
 # Each heap bug planted in checked-heap/ fails natively under `--internal-checked-heap` (the runtime's
 # checking heap, runtime/core/checked_heap.h), naming its block's site, in dev and release; the
 # panic's own line (" at …") differs between the two and is cut.

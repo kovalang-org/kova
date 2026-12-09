@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # needs: cc:clang
+# linux-only: Linux's kernel or C library: glibc's `program_invocation_name`
 set -e
 kova=$1
 here=$(dirname -- "$(realpath -- "$0")")

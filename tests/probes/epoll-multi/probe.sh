@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # needs: clang python3
+# linux-only (dev-2-asan dev-4-asan release-2-asan release-4-asan whitebox-asan-2 whitebox-asan-4 whitebox-release-2 whitebox-release-4 whitebox-tsan-2 whitebox-tsan-4): Linux's epoll I/O backend and its fixtures (`sys/epoll.h`, `/proc`, GNU ld's `--wrap`)
 # c-check: workers.c -DKOVA_INTERNAL_IO_EPOLL -DKOVA_INTERNAL_IO_WORKERS=2
 # variants: dev-2-plain dev-2-heap dev-2-asan dev-2-tsan
 # variants: dev-4-plain dev-4-heap dev-4-asan dev-4-tsan

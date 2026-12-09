@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # needs: clang addr2line
+# linux-only: reads what only an ELF executable has or the built-in ELF linker writes (readelf, objdump of a symbol, `--internal-symbols`, GNU ld options)
 # Assert on the report, not on timing or lost updates. Both conflicting
 # native accesses must appear in the stack.
 set -euo pipefail

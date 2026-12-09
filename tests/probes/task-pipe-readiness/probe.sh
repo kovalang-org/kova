@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # needs: clang
+# linux-only: Linux's epoll I/O backend and its fixtures (`sys/epoll.h`, `/proc`, GNU ld's `--wrap`)
 # c-check: readiness.c fallback.c
 # c-check: readiness.c fallback.c -DKOVA_INTERNAL_IO_EPOLL -DKOVA_INTERNAL_IO_AUTO
 # variants: threads epoll threads-tsan epoll-tsan
