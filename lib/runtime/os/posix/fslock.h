@@ -8,10 +8,11 @@
 // task can let go.
 //
 // Every lock held in the process, real or simulated, is in one table, `kova_fslocks`, with
-// the task that opened it: a task that opens a lock on a file it holds already panics, as
-// it would wait for itself. `flock` alone wouldn't tell: two opens of one file in one
-// process are two locks, which wait for each other, as two processes' do. A lock moved to
-// another task stays its opener's here (costs). The lock is the open file's, and every copy of
+// the task that opened it: a task that opens a lock on a file it holds already, with no time
+// limit, panics, as it would wait for itself forever. Under a time limit it waits as for
+// another's lock, and gives up at the limit. `flock` alone wouldn't tell: two opens of one
+// file in one process are two locks, which wait for each other, as two processes' do. A
+// lock moved to another task stays its opener's here (costs). The lock is the open file's, and every copy of
 // the descriptor holds it: a child another thread starts (`posix_spawn`) holds one from its
 // start until its `exec`, where `O_CLOEXEC` closes it, and a child C `fork`s holds one until
 // it closes it. So a release unlocks before it closes, which lets go at once whatever copies
@@ -77,9 +78,14 @@ static void kova_fslock_add(void *world, uint64_t dev, uint64_t ino, int32_t fd,
     kova_fslocks.held[kova_fslocks.held_count++] = (struct kova_fslock){world, dev, ino, fd, kova_fslock_holder_id(), p};
 }
 
-// Panics, at `at`, unless the running task holds no lock on the file `dev`, `ino` of
-// `world`, which it opens by `path`: it would wait for itself.
-static void kova_fslock_check_held(const void *world, uint64_t dev, uint64_t ino, kova_string path, const char *at) {
+// Panics, at `at`, if the running task holds a lock on the file `dev`, `ino` of `world`,
+// which it opens by `path`, and `stop`'s chain has no time limit: it would wait for itself
+// forever. A limit ends that wait as it ends one for another's lock, so the wait goes on
+// and fails with `TimedOut` at the limit. A stop, `stop.after(d)`'s included, is no limit,
+// requested or not (`kova_os_limited`): so whether the open panics depends on the `io`'s
+// chain, never on when another task requests a stop.
+static void kova_fslock_check_held(const void *world, const struct kova_stop *stop, uint64_t dev, uint64_t ino, kova_string path, const char *at) {
+    if (kova_os_limited((void *)stop, at)) return;
     pthread_mutex_lock(&kova_fslocks.lock);
     const size_t i = kova_fslock_find(world, dev, ino);
     if (i == kova_fslocks.held_count || kova_fslocks.held[i].holder != kova_fslock_holder_id()) {
@@ -96,7 +102,7 @@ static void kova_fslock_check_held(const void *world, uint64_t dev, uint64_t ino
         kova_puts(&reason, held);
         kova_puts(&reason, "\", the same file");
     }
-    kova_puts(&reason, ", so it would wait for itself: open the lock once, where the work it guards begins, and do that work under it");
+    kova_puts(&reason, ", so it would wait for itself: open the lock once, where the work it guards begins, and do that work under it, or give this open a time limit, as io.within(0s), to have it fail with TimedOut");
     kova_putc(&reason, 0);
     kova_panic(reason.f_items, at);
 }
@@ -150,7 +156,7 @@ static uint8_t kova_fslock_real(const struct kova_stop *stop, kova_string path, 
         kova_disk_close(fd);
         return kova_os_failure(e);
     }
-    kova_fslock_check_held(NULL, (uint64_t)st.st_dev, (uint64_t)st.st_ino, path, at);
+    kova_fslock_check_held(NULL, stop, (uint64_t)st.st_dev, (uint64_t)st.st_ino, path, at);
     uint64_t ns = KOVA_FSLOCK_FIRST_NS;
 #ifdef KOVA_INTERNAL_IO_EPOLL
     const struct kova_stop *retry_stop = NULL; // An expired io still gets the first try.
@@ -225,7 +231,7 @@ static uint8_t kova_fslock_sim(void *world, const struct kova_stop *stop, kova_s
         kova_os_close(world, fd, at);
         return 6;
     }
-    kova_fslock_check_held(world, 0, node, path, at);
+    kova_fslock_check_held(world, stop, 0, node, path, at);
     char why[512];
     snprintf(why, sizeof why, "waits for the fs::Lock on \"%.*s\", which another task holds", (int)(path.len < 400 ? path.len : 400), (const char *)path.ptr);
     const char *fix = "open locks in one order in every task, and wait for no other task while one is held";

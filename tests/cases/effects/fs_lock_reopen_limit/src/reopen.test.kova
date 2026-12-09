@@ -1,0 +1,159 @@
+import std
+import std::fs
+import std::stdout
+import std::testing
+import std::time
+
+// A task that holds the lock and opens it again under a time limit waits until the limit,
+// as for another's lock, and gives up with `TimedOut`; its first hold stays, so another
+// task's try gives up too, and the lock is free once that hold lets go.
+test "a reopen under a time limit gives up at the limit" (io: std::Io) {
+    let dir: String = try fs::mkdtemp(io)
+    let p = "${dir}/board.lock"
+    hold try fs::Lock.open(p, io) {
+        testing::expect_err(fs::Lock.open(p, io.within(0s)), std::IoError.TimedOut)
+        let start: std::Instant = time::monotonic(io)
+        testing::expect_err(fs::Lock.open(p, io.within(20ms)), std::IoError.TimedOut)
+        testing::expect(time::monotonic(io) - start >= 20ms)
+        taskgroup (io) {
+            try spawn try_once(p, io)
+        }
+    }
+    hold try fs::Lock.open(p, io.within(0s)) {
+        let there: bool = try fs::stat(p, io) != null
+        testing::expect(there)
+    }
+    try fs::remove_tree(dir, io)
+}
+
+fn try_once(p: String, io: std::Io) !std::IoError {
+    testing::expect_err(fs::Lock.open(p, io.within(0s)), std::IoError.TimedOut)
+}
+
+// The same on a simulated world: the wait takes the limit's time of the fake clock, alone
+// on the world and among other tasks, which go on meanwhile.
+test "a reopen under a time limit gives up at the limit, simulated" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let start: std::Instant = time::monotonic(io)
+    hold try fs::Lock.open("board.lock", io) {
+        testing::expect_err(fs::Lock.open("board.lock", io.within(0s)), std::IoError.TimedOut)
+        testing::expect_eq(time::monotonic(io) - start, 0s)
+        testing::expect_err(fs::Lock.open("board.lock", io.within(5s)), std::IoError.TimedOut)
+        testing::expect_eq(time::monotonic(io) - start, 5s)
+        taskgroup (io) {
+            try spawn reopen(start, io)
+            try spawn tick(start, io)
+        }
+    }
+    hold try fs::Lock.open("board.lock", io.within(0s)) {
+        try stdout::print("at ${time::monotonic(io) - start} got it again", io)
+    }
+    testing::expect_eq(sim.stdout(), "at 7s a tick; at 8s the reopen gives up; at 8s got it again")
+}
+
+// Holds the lock, then opens it again with a limit of three seconds.
+fn reopen(start: std::Instant, io: std::Io) !std::IoError {
+    hold try fs::Lock.open("task.lock", io) {
+        testing::expect_err(fs::Lock.open("task.lock", io.within(3s)), std::IoError.TimedOut)
+        try stdout::print("at ${time::monotonic(io) - start} the reopen gives up; ", io)
+    }
+}
+
+fn tick(start: std::Instant, io: std::Io) !std::IoError {
+    try time::sleep(2s, io)
+    try stdout::print("at ${time::monotonic(io) - start} a tick; ", io)
+}
+
+// Under a limit and a stop, in either order, a reopen ends at whichever comes first, as a
+// wait for another's lock does: at the limit when the stop doesn't come, at once when the
+// limit has passed already, and with `Cancelled` when the stop comes first.
+test "a reopen under a limit and a stop ends at the first, simulated" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let start: std::Instant = time::monotonic(io)
+    let never = std::Stop.new()
+    let io_short: std::Io = io.within(1s)
+    hold try fs::Lock.open("board.lock", io) {
+        testing::expect_err(
+            fs::Lock.open("board.lock", io.until(never).within(2s)),
+            std::IoError.TimedOut,
+        )
+        testing::expect_err(
+            fs::Lock.open("board.lock", io.within(2s).until(never)),
+            std::IoError.TimedOut,
+        )
+        testing::expect_eq(time::monotonic(io) - start, 4s)
+        testing::expect_err(fs::Lock.open("board.lock", io_short), std::IoError.TimedOut)
+        testing::expect_eq(time::monotonic(io) - start, 4s)
+        let shutdown = std::Stop.new()
+        taskgroup (io) {
+            try spawn reopen_until(shutdown, start, io)
+            try spawn request_after(1s, shutdown, io)
+        }
+    }
+    testing::expect_eq(sim.stdout(), "at 5s the reopen is cancelled")
+}
+
+// Holds the lock, then opens it again until `shutdown`, with a limit of ten seconds.
+fn reopen_until(shutdown: std::Stop, start: std::Instant, io: std::Io) !std::IoError {
+    hold try fs::Lock.open("task.lock", io) {
+        testing::expect_err(
+            fs::Lock.open("task.lock", io.until(shutdown).within(10s)),
+            std::IoError.Cancelled,
+        )
+        try stdout::print("at ${time::monotonic(io) - start} the reopen is cancelled", io)
+    }
+}
+
+fn request_after(d: std::Duration, shutdown: std::Stop, io: std::Io) !std::IoError {
+    try time::sleep(d, io)
+    shutdown.request()
+}
+
+// A block whose other task fails cancels a reopen's wait under its limit, so the block ends
+// at the failure, not at the limit.
+test "a failing task's block cancels a reopen's wait, simulated" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let start: std::Instant = time::monotonic(io)
+    testing::expect_err(reopen_beside_failure(io), std::IoError.NotFound)
+    testing::expect_eq(time::monotonic(io) - start, 1s)
+}
+
+fn reopen_beside_failure(io: std::Io) !std::IoError {
+    taskgroup (io) {
+        try spawn reopen_cancelled(io)
+        try spawn fail_after(1s, io)
+    }
+}
+
+fn reopen_cancelled(io: std::Io) !std::IoError {
+    hold try fs::Lock.open("board.lock", io) {
+        testing::expect_err(fs::Lock.open("board.lock", io.within(10s)), std::IoError.Cancelled)
+    }
+}
+
+fn fail_after(d: std::Duration, io: std::Io) !std::IoError {
+    try time::sleep(d, io)
+    return std::IoError.NotFound
+}
+
+// On the real OS too, a stop that comes before the limit ends a reopen's wait with
+// `Cancelled`.
+test "a stop ends a reopen's wait before its limit" (io: std::Io) {
+    let dir: String = try fs::mkdtemp(io)
+    let p = "${dir}/task.lock"
+    let shutdown = std::Stop.new()
+    taskgroup (io) {
+        try spawn reopen_real(p, shutdown, io)
+        try spawn request_after(20ms, shutdown, io)
+    }
+    try fs::remove_tree(dir, io)
+}
+
+fn reopen_real(p: String, shutdown: std::Stop, io: std::Io) !std::IoError {
+    hold try fs::Lock.open(p, io) {
+        testing::expect_err(
+            fs::Lock.open(p, io.until(shutdown).within(60s)),
+            std::IoError.Cancelled,
+        )
+    }
+}
