@@ -50,7 +50,8 @@ pub fn object(o: *objects.Objects, a: Allocator, io: Io, words: []const []const 
     const id = (try identity(o, a, io, flags)) orelse return null;
     var h: std.crypto.hash.Blake3 = .init(.{});
     h.update("\x00object-text-v2\x00");
-    c_tools.command(io, o.env, &h, words);
+    // `eligible`: `words[0]` is Apple's driver, run alone.
+    c_tools.command(io, o.env, &h, words, 1);
     h.update(&id);
     h.update(text);
     var key: [16]u8 = undefined;

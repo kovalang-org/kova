@@ -6,8 +6,9 @@
 //! directory through a link named after it, `rough@1.0.0`, to its directory, so the C
 //! compiler's errors name its files as the rest of kova's do.
 //!
-//! Command and source identity find a record. The observed include closure, including
-//! earlier candidates the compiler did not find, must still hold to use its object.
+//! The command and the source's bytes find a record, wherever the checkout is (`firstKey`). The
+//! observed include closure, including earlier candidates the compiler did not find, must still
+//! hold to use its object; a local file's new stamp over the same bytes is written back to it.
 //! Generated sources use their text; their transient primary path
 //! is not a file dependency.
 //!
@@ -157,10 +158,13 @@ pub const Objects = struct {
         defer gate.close(io);
         const m = closure.Artifact.load(arena, io, dir, record, root) orelse return null;
         const moved = !std.mem.eql(u8, root, m.root);
-        if (!try closure.validateObject(io, arena, root, m.observations, moved)) return null;
+        const check = try closure.validateObject(io, arena, root, m.observations, moved);
+        if (check == .stale) return null;
         const name = try std.mem.concat(arena, u8, &.{ m.name, ".o" });
         const path = try o.build.objectPath(arena);
         if (!c_cache.pin(io, dir, name, path)) return null;
+        // New stamps of the same bytes: the next build checks stamps alone again.
+        if (check == .refreshed) m.write(arena, io, dir, record, root) catch {};
         dir.setTimestamps(io, record, .{ .access_timestamp = .now }) catch {};
         const read = try arena.alloc([]const u8, m.read.len);
         for (m.read, read) |p, *r| r.* = try sourcePath(arena, root, s, try p.expand(arena, root));
@@ -494,7 +498,8 @@ fn cleanPreprocess(a: Allocator, io: Io, options: temp.RunOptions, words: []cons
 
 fn firstKey(a: Allocator, env: *const std.process.Environ.Map, io: Io, words: []const []const u8, digest: [32]u8, generated: bool) ![]const u8 {
     var h: std.crypto.hash.Blake3 = .init(.{});
-    c_tools.command(io, env, &h, words);
+    // A key is made only for a trusted driver, `words[0]`, run alone (`trustedDriver`).
+    c_tools.command(io, env, &h, words, 1);
     h.update("\x00object-v9\x00");
     h.update(&.{@intFromBool(generated)});
     h.update(&digest);
@@ -569,6 +574,60 @@ test "a failed object compile reports the same diagnostics with or without obser
     try std.testing.expect(plain == .failed);
     try std.testing.expectEqualStrings(plain.failed, observed.failed);
     try std.testing.expect(std.mem.indexOf(u8, observed.failed, "user compilation failed") != null);
+}
+
+// Two checkouts of a package, each built from its own directory, as `kova build .` there: the
+// second finds the first's object, though the source's path names a file from there. A
+// source given a new stamp with its bytes kept, as `touch` leaves it, is found too, and the
+// record takes the new stamp. One object in all.
+test "checkouts built from their own directories share an object by its source's bytes" {
+    if (!include_trace.supported) return error.SkipZigTest;
+    const io = std.testing.io;
+    var lifetime: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer lifetime.deinit();
+    const a = lifetime.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    var env: std.process.Environ.Map = .init(a);
+    if (!trustedDriver(io, &env, "cc")) return error.SkipZigTest;
+    try env.put("XDG_CACHE_HOME", try std.fs.path.join(a, &.{ root, "cache" }));
+    const home = try Io.Dir.cwd().openDir(io, ".", .{});
+    defer home.close(io);
+    defer std.process.setCurrentDir(io, home) catch {};
+    const argv: []const []const u8 = &.{ "cc", "-O0" };
+    var entry: []const u8 = undefined;
+    for ([_][]const u8{ "one", "two", "one" }, 0..) |checkout, i| {
+        const pkg = try std.fs.path.join(a, &.{ root, checkout });
+        // Each build its own directory, as each `kova build` has.
+        var build: BuildDir = .{ .path = try std.fmt.allocPrint(a, "{s}/build/{d}", .{ root, i }) };
+        try Io.Dir.cwd().createDirPath(io, build.path);
+        if (i < 2) {
+            try Io.Dir.cwd().createDirPath(io, try std.fs.path.join(a, &.{ pkg, "vendor" }));
+            try Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fs.path.join(a, &.{ pkg, "vendor/big.c" }), .data = "int big(void) { return 1; }\n" });
+        } else {
+            const day_ago = Io.Timestamp.now(io, .real).subDuration(.fromSeconds(24 * 60 * 60));
+            try Io.Dir.cwd().setTimestamps(io, try std.fs.path.join(a, &.{ pkg, "vendor/big.c" }), .{ .modify_timestamp = .{ .new = day_ago } });
+        }
+        try std.process.setCurrentPath(io, pkg);
+        var objs: Objects = .init(a, io, &env, &build);
+        const made = try expectBuilt(objs.object(a, io, argv, .{ .dir = pkg, .path = "vendor/big.c" }));
+        try std.testing.expectEqual(i != 0, made.cached);
+        if (i == 0) entry = made.entry.? else try std.testing.expectEqualStrings(entry, made.entry.?);
+    }
+    var objects_dir = try tmp.dir.openDir(io, "cache/kova/obj", .{ .iterate = true });
+    defer objects_dir.close(io);
+    var files = objects_dir.iterate();
+    var record: ?[]const u8 = null;
+    var count: usize = 0;
+    while (try files.next(io)) |file| {
+        if (std.mem.endsWith(u8, file.name, ".o")) count += 1;
+        if (std.mem.endsWith(u8, file.name, ".deps")) record = try a.dupe(u8, file.name);
+    }
+    try std.testing.expectEqual(1, count);
+    const pkg = try std.fs.path.join(a, &.{ root, "one" });
+    const m = closure.Artifact.load(a, io, objects_dir, record.?, pkg).?;
+    try std.testing.expectEqual(closure.Check.held, try closure.validateObject(io, a, pkg, m.observations, false));
 }
 
 const BuiltObject = @FieldType(Object, "built");

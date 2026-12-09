@@ -82,41 +82,57 @@ pub fn validate(io: Io, temp: Allocator, root: []const u8, observations: []Obser
     return true;
 }
 
-/// Across checkouts, validate the same relative lookups, including negative probes. File
-/// contents replace stamps only for relocated files; external inputs still use stamps.
-/// Preserve same-file relationships (include deduplication and pragma once).
-pub fn validateObject(io: Io, a: Allocator, root: []const u8, observations: []Observation, moved: bool) !bool {
-    if (!moved) return validate(io, a, root, observations, false);
+/// Whether an object's record still holds: `stale`, or `held`, or `refreshed` when it holds
+/// with new stamps in `observations` (the record's own checkout, where a local file kept its
+/// bytes under a new stamp), which the caller writes back.
+pub const Check = enum { stale, held, refreshed };
+
+/// Validate the same relative lookups, including negative probes, in the record's checkout
+/// (`moved` false) or another. External inputs and directory listings use stamps. A local
+/// file whose stamp changed, as a `touch`, a branch switched and back or a rebase rewrites
+/// it, holds if its bytes match the recorded digest, and its stamp is refreshed; in another
+/// checkout a local file always proves its bytes (inodes are filesystem-local), and one with
+/// a fixed path or listed directory does not hold. A local search directory holds under a new
+/// inode in either: its lookups are observations of their own. Preserve same-file
+/// relationships (include deduplication and pragma once), which are all an inode decides.
+pub fn validateObject(io: Io, a: Allocator, root: []const u8, observations: []Observation, moved: bool) !Check {
     var forward: std.AutoHashMapUnmanaged(u64, u64) = .empty;
     defer forward.deinit(a);
     var backward: std.AutoHashMapUnmanaged(u64, u64) = .empty;
     defer backward.deinit(a);
-    for (observations) |obs| {
-        if (obs.path.local and (obs.fixed_path or obs.directory_listing)) return false;
+    var refreshed = false;
+    for (observations) |*obs| {
+        if (moved and obs.path.local and (obs.fixed_path or obs.directory_listing)) return .stale;
         const path = try obs.path.expand(a, root);
-        if (!obs.path.local and wire.Path.isWithin(root, path)) return false;
+        if (moved and !obs.path.local and wire.Path.isWithin(root, path)) return .stale;
         const st = Io.Dir.cwd().statFile(io, path, .{}) catch |err| {
             if (err == error.FileNotFound and obs.source == null) continue;
-            return false;
+            return .stale;
         };
-        const old = obs.source orelse return false;
+        const old = obs.source orelse return .stale;
         const stamp = if (obs.directory_listing) Stamp.full(st) else Stamp.observed(st);
-        if (stamp.kind != old.stamp.kind) return false;
-        if (!obs.path.local) {
-            if (!std.meta.eql(stamp, old.stamp)) return false;
-        } else if (stamp.kind != .directory) {
-            const want = old.digest orelse return false;
-            const got = fileDigest(io, path, stamp) catch return false;
-            if (!std.mem.eql(u8, &got, &want)) return false;
+        if (moved or !std.meta.eql(stamp, old.stamp)) {
+            if (stamp.kind != old.stamp.kind) return .stale;
+            if (!obs.path.local or obs.directory_listing) {
+                if (!std.meta.eql(stamp, old.stamp)) return .stale;
+            } else if (stamp.kind != .directory) {
+                const want = old.digest orelse return .stale;
+                const got = fileDigest(io, path, stamp) catch return .stale;
+                if (!std.mem.eql(u8, &got, &want)) return .stale;
+            }
         }
         const f = try forward.getOrPut(a, old.stamp.inode);
-        if (f.found_existing and f.value_ptr.* != stamp.inode) return false;
+        if (f.found_existing and f.value_ptr.* != stamp.inode) return .stale;
         f.value_ptr.* = stamp.inode;
         const b = try backward.getOrPut(a, stamp.inode);
-        if (b.found_existing and b.value_ptr.* != old.stamp.inode) return false;
+        if (b.found_existing and b.value_ptr.* != old.stamp.inode) return .stale;
         b.value_ptr.* = old.stamp.inode;
+        if (!moved and !std.meta.eql(stamp, old.stamp)) {
+            obs.source.?.stamp = stamp;
+            refreshed = true;
+        }
     }
-    return true;
+    return if (refreshed) .refreshed else .held;
 }
 
 pub const Artifact = struct {

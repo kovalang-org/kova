@@ -11,9 +11,13 @@ const compiler_env = [_][]const u8{
     "LD_LIBRARY_PATH", "LD_PRELOAD",
 };
 
-/// The C compiler's command `argv` into `hash`: `compiler_env`, each word, and by its
-/// identity each that names a program on the `PATH`, which stands in for its version.
-pub fn command(io: Io, env: *const std.process.Environ.Map, hash: *std.crypto.hash.Blake3, argv: []const []const u8) void {
+/// The C compiler's command `argv` into `hash`: `compiler_env`, each word, and the identity
+/// of each program among its first `programs` words, the words `$CC` gave it (a wrapper and
+/// its driver; its flags are no programs), which stands in for their version. The other words
+/// are keyed by their text alone: a file one names, as the source, is the caller's to key by
+/// its bytes or to observe, never by a stamp that differs between two checkouts of the same
+/// bytes.
+pub fn command(io: Io, env: *const std.process.Environ.Map, hash: *std.crypto.hash.Blake3, argv: []const []const u8, programs: usize) void {
     for (compiler_env) |name| {
         if (env.get(name)) |v| {
             hash.update(&.{1});
@@ -21,10 +25,10 @@ pub fn command(io: Io, env: *const std.process.Environ.Map, hash: *std.crypto.ha
             hash.update(v);
         } else hash.update(&.{0});
     }
-    for (argv) |word| {
+    for (argv, 0..) |word, i| {
         hash.update(&.{0});
         hash.update(word);
-        if (word.len == 0 or word[0] == '-') continue;
+        if (i >= programs or word.len == 0 or word[0] == '-') continue;
         var buf: [Io.Dir.max_path_bytes]u8 = undefined;
         _ = identity(io, hash, findProgram(io, env, word, &buf) orelse continue);
     }

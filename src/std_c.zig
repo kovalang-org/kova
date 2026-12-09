@@ -318,7 +318,7 @@ const Tree = struct {
         for (calls, 0..) |c, m| if (c) {
             var objs: std.ArrayList([]const u8) = .empty;
             var hash: std.crypto.hash.Blake3 = .init(.{});
-            c_tools.command(io, env, &hash, joiner);
+            c_tools.command(io, env, &hash, joiner, cc.len);
             var cacheable = kept != null;
             for (made, of.items) |o, in| if (in == m) {
                 try objs.append(arena, o.built.path);

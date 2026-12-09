@@ -374,7 +374,7 @@ test "an enumerated compiler search directory invalidates the include closure" {
     const result = try trace.run(.{ .argv = &.{ "/bin/sh", "driver.sh", cc, "-c", "source.c", "-o", "object.o" }, .cwd = .{ .dir = tmp.dir }, .environ_map = &env });
     try std.testing.expect(result.term.success());
     const observations = try trace.finish(root, null, &.{});
-    try std.testing.expect(try closure.validateObject(io, a, root, observations, false));
+    try std.testing.expectEqual(closure.Check.held, try closure.validateObject(io, a, root, observations, false));
     try tmp.dir.createDirPath(io, "choices/2");
-    try std.testing.expect(!try closure.validateObject(io, a, root, observations, false));
+    try std.testing.expectEqual(closure.Check.stale, try closure.validateObject(io, a, root, observations, false));
 }
