@@ -41,7 +41,6 @@ pub const args_rows = [_]habits.ArgsRow{
     .{ .functions = &.{"http::Routes<A>.add"}, .handler = routeAddHabit },
     .{ .functions = &.{"http::serve"}, .handler = serveRecordHabit },
     .{ .functions = &.{ "httptest::call", "httptest::call_and_leave" }, .handler = httptestRequestHabit },
-    .{ .functions = &.{ "http::Headers.put", "http::Headers.add", "http::Response.bytes", "http::ClientRequest.bytes" }, .handler = checkHeaderLiteral },
 };
 
 fn netCall(c: *Checker, s: Shape) habits.Error!bool {
@@ -632,65 +631,6 @@ fn isClientRequest(c: *Checker, module: u32, written: []const u8) bool {
     return std.mem.eql(u8, written[sep + 2 ..], "ClientRequest") and c.file.lookup(written[0..sep]) == module;
 }
 
-/// Rejects literal bytes that cannot be sent in a header. Request-only names
-/// are checked at send time: the same Headers can also hold an answer's lines.
-fn checkHeaderLiteral(c: *Checker, call: habits.Args) habits.Error!bool {
-    if (c.src.in_std) return false;
-    const args = call.args;
-    const bytes = std.mem.eql(u8, call.sig.short, "bytes");
-    if (args.len != call.sig.params.len - @intFromBool(call.receiver != null)) return false;
-    var reported = false;
-    if (!bytes) {
-        const name = args[0].stripParens();
-        const problem: ?HeaderNameProblem = switch (name.kind) {
-            .string => |text| headerNameProblem(text),
-            .interp => |pieces| if (badHeaderPiece(pieces, headerTokenBytes)) not_header_token else null,
-            else => null,
-        };
-        if (problem) |why| {
-            try c.report(name.start, "http-header", why.message, why.fix);
-            reported = true;
-        }
-    }
-    const value = args[if (std.mem.eql(u8, call.sig.name, "http::ClientRequest.bytes")) 2 else 1].stripParens();
-    const bad_value = switch (value.kind) {
-        .string => |text| !headerValueBytes(text),
-        .interp => |pieces| badHeaderPiece(pieces, headerValueBytes),
-        else => false,
-    };
-    if (bad_value) {
-        try c.report(value.start, "http-header", "a header value cannot hold a control byte other than a tab", if (bytes)
-            "give just the media type, such as `\"image/png\"`, without a line break or other control byte"
-        else
-            "write just the value, without a line break or other control byte; put each header on its own line with `put` or `add`");
-        reported = true;
-    }
-    if (reported) for (args) |arg| try c.argAlone(arg);
-    return reported;
-}
-
-const HeaderNameProblem = struct { message: []const u8, fix: []const u8 };
-
-const not_header_token: HeaderNameProblem = .{
-    .message = "a header name must be a nonempty HTTP token",
-    .fix = "write a name such as `\"content-type\"`, with no spaces or colons",
-};
-
-fn headerNameProblem(text: []const u8) ?HeaderNameProblem {
-    if (text.len == 0 or !headerTokenBytes(text)) return not_header_token;
-    if (std.ascii.eqlIgnoreCase(text, "set-cookie")) return .{
-        .message = "`set-cookie` cannot be sent by `put` or `add`",
-        .fix = add_cookie_fix,
-    };
-    for ([_][]const u8{ "content-length", "transfer-encoding", "connection" }) |framing| {
-        if (std.ascii.eqlIgnoreCase(text, framing)) return .{
-            .message = "`std` sends the framing headers itself",
-            .fix = "remove this line; `std` frames the message from how it is sent",
-        };
-    }
-    return null;
-}
-
 /// Go's writer idiom on a named HTTP answer: rewrite both calls in one edit.
 pub fn httpHeaderChain(c: *Checker, e: *const ast.Expr) habits.Error!bool {
     if (c.src.in_std) return false;
@@ -706,26 +646,6 @@ pub fn httpHeaderChain(c: *Checker, e: *const ast.Expr) habits.Error!bool {
     try c.argAlone(header.object);
     for (outer.args) |arg| try c.argAlone(arg);
     try c.reportEdit(header.name.start, "unknown-function", "an HTTP answer carries its headers in a field, not in a writer's `Header()`", .of(e, try c.print("{s}.headers->put({s}, {s})", .{ c.source(header.object), c.source(outer.args[0]), c.source(outer.args[1]) })));
-    return true;
-}
-
-/// Text outside `${…}` is written as-is, regardless of what is inside.
-fn badHeaderPiece(pieces: []const ast.Piece, comptime valid: fn ([]const u8) bool) bool {
-    for (pieces) |piece| if (piece == .bytes and !valid(piece.bytes)) return true;
-    return false;
-}
-
-/// RFC 9110's token bytes, as in std/http's `token`.
-fn headerTokenBytes(text: []const u8) bool {
-    for (text) |b| {
-        if (!std.ascii.isAlphanumeric(b) and std.mem.indexOfScalar(u8, "!#$%&'*+-.^_`|~", b) == null) return false;
-    }
-    return true;
-}
-
-/// RFC 9110's field-value bytes, as in std/http's `plain`.
-fn headerValueBytes(text: []const u8) bool {
-    for (text) |b| if ((b < 32 and b != '\t') or b == 127) return false;
     return true;
 }
 
