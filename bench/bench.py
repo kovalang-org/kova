@@ -12,6 +12,7 @@ import sys
 import time
 
 import build_cost
+import build_job
 from common import (ROOT, capture, cell, chosen, counts, executable, memory, memory_report, pair, perf, ratio, refusal,
                     spread, table, uptime, values)
 import headline_summary
@@ -59,7 +60,8 @@ def native(out, kova, src, name, timed):
     if p.returncode:
         with (out / 'build.log').open('a') as log:
             log.write(p.stdout)
-        raise ValueError(f'{"decline" if p.returncode == 125 else "build failed"} ({p.returncode}): {out / "build.log"}')
+        raise ValueError(('decline: ' if p.returncode == 125 else '')
+                         + build_job.logged_failure(command, p.returncode, out / 'build.log'))
     # Compilers predating published paths wrote the binary in the working directory.
     exe = executable_path(p.stdout, out) if output_flags else out / name
     diagnostics = without_package_banner((out / 'build.log').read_text(), src, out).strip()
@@ -615,12 +617,14 @@ def run_timing(out, conf, previous):
                     except (OSError, ValueError, sp.SubprocessError) as e:
                         r = dict(samples=[], error=f'round {rep}: {e}')
                     rounds.append(r)
-                    failed = (int('error' in r) + sum('error' in s for s in r['samples'])
-                              + sum('error' in s for s in r.get('compile', {}).values()))
+                    errors = build_cost.errors(r)
+                    failed = len(errors)
                     build_blocked += failed
                     build_passes += sum('error' not in s for s in r['samples'])
                     print(f'{build_label(name, tier, k, rep)}: {len(r["samples"])} batches, '
                           f'{failed} blocked or failed', flush=True)
+                    for error in errors:
+                        print(f'bench: {error}', file=sys.stderr, flush=True)
                     if stop(build_label(name, tier, k, rep), r):
                         return 1
         write_report()

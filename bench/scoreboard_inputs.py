@@ -9,6 +9,7 @@ import re
 import shutil
 import subprocess as sp
 
+from build_job import logged_failure
 from common import ROOT, capture
 from lox.oracle import lox_signature
 
@@ -306,7 +307,9 @@ def tools():
 
 def logged(cmd, out, **kw):
     with out.open('w') as log:
-        sp.run(cmd, stdout=log, stderr=sp.STDOUT, check=True, timeout=180, **kw)
+        code = sp.run(cmd, stdout=log, stderr=sp.STDOUT, timeout=180, **kw).returncode
+    if code:
+        raise sp.SubprocessError(logged_failure(cmd, code, out))
 
 
 def binary(exe, **info):

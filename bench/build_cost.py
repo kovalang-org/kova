@@ -15,7 +15,7 @@ import tempfile
 import time
 import tomllib
 
-from build_job import job
+from build_job import job, read_log, with_tail
 from common import ROOT, cell, counts, memory, pair, perf, ratio, table, uptime
 from kova_output import build_output_flags
 import scoreboard_inputs as inputs
@@ -231,10 +231,11 @@ def run_job(info, output, smoke):
     with output.open('w') as log:
         proc = sp.run(info['sandbox'], cwd=info['cwd'], env=info['env'], stdout=sp.PIPE, stderr=log, text=True)
     if proc.returncode:
-        return {'error': f'frozen build worker exit {proc.returncode}; see {output}'}
+        return {'error': with_tail(f'frozen build worker exited {proc.returncode}; see {output}', read_log(output))}
     result = json.loads(proc.stdout)
     if 'error' in result:
-        result['error'] += f'; see {output}'
+        # The worker's build printed to this log; its error names the command only.
+        result['error'] = with_tail(f'{result["error"]}; see {output}', read_log(output))
     return result
 
 
@@ -272,8 +273,8 @@ def worker(path):
         result['error'] = 'build left an unwaited descendant; incomplete process-tree usage'
         print(json.dumps(result))
         return
-    if any('error' in j for j in jobs):
-        result['error'] = f'{sum("error" in j for j in jobs)}/{k} builds failed'
+    if failed := [j['error'] for j in jobs if 'error' in j]:
+        result['error'] = f'{len(failed)}/{k} builds failed: {failed[0]}'
     elif not config['smoke']:
         result.update(user_us=sum(j['user_us'] for j in jobs), sys_us=sum(j['sys_us'] for j in jobs),
                       cpu_us=sum(j['cpu_us'] for j in jobs), peak_kib=memory,
@@ -326,7 +327,10 @@ def scope(script, raw, jobs, smoke):
             proc = delegated_build(parent_group, argv, **opts)
         else:
             proc = sp.run([*SCOPE, *parent, '--', *argv], **opts)
-    return json.loads(proc.stdout) if not proc.returncode else {'error': f'scope exit {proc.returncode}: {raw / "scope.log"}'}
+    if proc.returncode:
+        log = raw / 'scope.log'
+        return {'error': with_tail(f'build scope exited {proc.returncode}; see {log}', read_log(log))}
+    return json.loads(proc.stdout)
 
 
 def lanes(row, tier, k):
@@ -368,12 +372,21 @@ def measure(script, out, conf, row, name, tier, k, rep):
                 result['compile'][lane] = dict(counts(instrument, ('instructions:u',)), argv=list(map(str, cmd)),
                                                env=info['env'], cwd=info['cwd'])
             except (OSError, ValueError, sp.SubprocessError) as e:
-                result['compile'][lane] = {'error': f'{e}; see {raw}'}
+                error = str(e)  # a failed build names its log already
+                result['compile'][lane] = {'error': error if str(raw) in error else f'{error}; see {raw}'}
         if work.exists():
             shutil.rmtree(work)
     result['load_end'] = uptime()
     result['memory_end'] = memory()
     return result
+
+
+def errors(result):
+    """A build round's failures: the round's own, each sample's and each compile instrument's."""
+    return [*([result['error']] if 'error' in result else []),
+            *(f'{s["lane"]} {s["cache"]}: {s["error"]}' for s in result['samples'] if 'error' in s),
+            *(f'{lane} compile instructions: {obs["error"]}' for lane, obs in result.get('compile', {}).items()
+              if 'error' in obs)]
 
 
 def selected_samples(rounds, lane, cache, reps):

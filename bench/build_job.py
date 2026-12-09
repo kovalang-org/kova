@@ -4,9 +4,35 @@ from contextlib import nullcontext
 import json
 import os
 from pathlib import Path
+import shlex
 import subprocess as sp
 import sys
 import time
+
+
+TAIL_LINES = 12
+
+
+def with_tail(head, output):
+    """An error's first line, then the last non-blank lines of what failed printed, indented."""
+    tail = [line for line in output.splitlines() if line.strip()][-TAIL_LINES:]
+    return '\n'.join([head, *('    ' + line for line in tail)])
+
+
+def read_log(log):
+    try:
+        return log.read_text(errors='replace')
+    except OSError:
+        return ''
+
+
+def failure(argv, code, output='', log=None):
+    """A failed command's error: the command, its exit status, where its log is, and the log's last lines."""
+    return with_tail(f'`{shlex.join(map(str, argv))}` exited {code}' + (f'; see {log}' if log else ''), output)
+
+
+def logged_failure(argv, code, log):
+    return failure(argv, code, read_log(log), log)
 
 
 def artifact(path):
@@ -35,7 +61,9 @@ def job(info, output, smoke):
             _, status, usage = os.wait4(p.pid, 0)
             p.returncode = os.waitstatus_to_exitcode(status)
             if p.returncode:
-                return {'error': f'build exit {p.returncode}{where}'}
+                log.flush()
+                return {'error': logged_failure(step['argv'], p.returncode, output) if output else
+                        failure(step['argv'], p.returncode)}
             user += round(usage.ru_utime * 1e6)
             system += round(usage.ru_stime * 1e6)
             rss = max(rss, usage.ru_maxrss)

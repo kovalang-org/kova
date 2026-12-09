@@ -11,7 +11,9 @@ from unittest.mock import Mock, patch
 
 import build_cost as cost
 import build_job
+from build_scale import gen
 import common
+import paired_runs
 from test_scoreboard import board
 
 
@@ -174,6 +176,62 @@ class BuildCostTest(unittest.TestCase):
             exe.touch(mode=0o755)
             info = dict(steps=[dict(argv=['/bin/true'])], cwd=folder, env={}, exe=str(exe))
             self.assertIn('did not refresh', build_job.job(info, root / 'edit.log', True)['error'])
+
+    def test_failed_build_names_its_command_and_output_tail(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            kova = root / 'kova'
+            # A stale package fails at its first error; the build's last lines name it.
+            kova.write_text('#!/bin/sh\nfor i in $(seq 30); do echo "note $i"; done\n'
+                            'echo "error: unknown type void" >&2\necho "1 error" >&2\nexit 1\n')
+            kova.chmod(0o755)
+            (root / 'pkg').mkdir()
+            argv = [str(kova), 'build', '--release', 'pkg']
+            info = dict(steps=[dict(argv=argv)], cwd=folder, env={}, exe=str(root / 'scale'))
+            error = build_job.job(info, root / 'build.log', False)['error']
+            self.assertTrue(error.startswith(f'`{kova} build --release pkg` exited 1; see {root / "build.log"}\n'), error)
+            self.assertTrue(error.endswith('error: unknown type void\n    1 error'), error)
+            self.assertEqual(len(error.splitlines()), 1 + build_job.TAIL_LINES)
+            self.assertNotIn('note 18\n', error)
+            with self.assertRaisesRegex(cost.sp.SubprocessError, r'(?s)exited 1; see .*compile\.log\n.*1 error$'):
+                cost.inputs.logged(argv, root / 'compile.log', cwd=folder)
+            with self.assertRaisesRegex(ValueError, r'(?s)`\S+ build --release \S+/input` exited 1;.*1 error$'):
+                paired_runs.compile_copy(root / 'copy', str(kova), root / 'pkg', env={}, release=True)
+            # Frozen Clang's worker: its build printed to the job's log, from inside the sandbox.
+            worker = ['sh', '-c', 'echo "error: no such file" >&2; echo \'{"error": "`clang` exited 1"}\'']
+            error = cost.run_job(dict(sandbox=worker, cwd=folder, env={}), root / 'clang.log', False)['error']
+            self.assertEqual(error, f'`clang` exited 1; see {root / "clang.log"}\n    error: no such file')
+            error = cost.run_job(dict(sandbox=['sh', '-c', 'echo crashed >&2; exit 3'], cwd=folder, env={}),
+                                 root / 'clang.log', False)['error']
+            self.assertEqual(error, f'frozen build worker exited 3; see {root / "clang.log"}\n    crashed')
+
+    def test_build_round_errors_reach_the_console(self):
+        r = dict(samples=[dict(lane='native', cache='cold', error='1/1 builds failed: `kova build` exited 1')],
+                 compile={'native': {'error': 'perf exited 1'}})
+        self.assertEqual(cost.errors(r), ['native cold: 1/1 builds failed: `kova build` exited 1',
+                                          'native compile instructions: perf exited 1'])
+        self.assertEqual(cost.errors(dict(r, error='round 0: measure exited 1'))[0], 'round 0: measure exited 1')
+
+    def test_generator_replaces_a_stale_package_and_keeps_a_current_one(self):
+        with TemporaryDirectory() as folder:
+            out = Path(folder) / 's10000'
+            self.assertTrue(gen.refresh(out, 10_000, 964).endswith('written'))
+            self.assertTrue(gen.refresh(out, 10_000, 964).endswith('up to date'))
+            # A build's outputs are not the package's sources.
+            (out / 'kova-out/development').mkdir(parents=True)
+            (out / 'kova-out/development/scale').write_bytes(b'\x7fELF')
+            self.assertTrue(gen.refresh(out, 10_000, 964).endswith('up to date'))
+            main = out / 'src/main.kova'
+            main.write_text(main.read_text().replace(') !std::IoError', ') void!std::IoError'))
+            (out / 'src/scale').write_bytes(b'\x7fELF\xff')
+            self.assertTrue(gen.refresh(out, 10_000, 964).endswith('(src/main.kova and 1 more differed); regenerated'))
+            self.assertFalse((out / 'src/scale').exists())
+            self.assertIn(') !std::IoError', main.read_text())
+            other = Path(folder) / 'other'
+            (other / 'src').mkdir(parents=True)
+            with self.assertRaisesRegex(ValueError, 'not a generated build_scale package'):
+                gen.refresh(other, 10_000, 964)
+            self.assertTrue((other / 'src').is_dir())
 
     def test_report_ratios_verdict_scale_and_previous(self):
         def series(**cpu):

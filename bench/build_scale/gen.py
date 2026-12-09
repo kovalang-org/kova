@@ -1,9 +1,14 @@
 #!/usr/bin/env python3
-"""Generate a self-contained, seeded Kova build workload under bench/out/."""
+"""Generate a self-contained, seeded Kova build workload under bench/out/.
+
+Run it again before each measurement by hand: it regenerates a package that differs from what this
+generator writes now, and leaves an identical one alone.
+"""
 
 import argparse
 from pathlib import Path
 import random
+import shutil
 
 OUT = Path(__file__).resolve().parents[1] / "out"
 HEADER = """\
@@ -120,16 +125,49 @@ def sources(size, seed):
         yield f"{name}.test.kova", test
 
 
+MANIFEST = 'name = "scale"\nversion = "0.1.0"\n'
+
+
+def files(lines, seed):
+    """The package's files by relative path."""
+    package = {"kova.toml": MANIFEST, **{f"src/{name}": text for name, text in sources(lines, seed)}}
+    total = sum(text.count("\n") for name, text in package.items() if name.startswith("src/"))
+    assert total == lines, total
+    return package
+
+
 def write_package(output, lines, seed):
     output.mkdir(parents=True)
-    (output / "kova.toml").write_text('name = "scale"\nversion = "0.1.0"\n', encoding="utf-8")
-    total = 0
-    for name, text in sources(lines, seed):
-        path = output / "src" / name
+    for name, text in files(lines, seed).items():
+        path = output / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text, encoding="utf-8")
-        total += text.count("\n")
-    assert total == lines, total
+
+
+def refresh(output, lines, seed):
+    """Write the package at output, replacing an earlier one unless it already holds exactly these files.
+
+    A kept package goes stale when this generator changes and drifts when a development build rewrites
+    its sources; either way it may no longer compile, and a measurement would time the failed build.
+    What a build writes under kova-out/ is not compared. Returns what was done, for the caller to print.
+    """
+    want = files(lines, seed)
+    if not output.exists():
+        write_package(output, lines, seed)
+        return f"{output}: written"
+    manifest = output / "kova.toml"
+    if not manifest.is_file() or manifest.read_text(encoding="utf-8") != MANIFEST:
+        raise ValueError(f"{output} exists and is not a generated build_scale package")
+    have = {name for path in output.rglob("*") if path.is_file()
+            and not (name := path.relative_to(output).as_posix()).startswith("kova-out/")}
+    differ = sorted(name for name in have | want.keys()
+                    if name not in have & want.keys() or (output / name).read_bytes() != want[name].encode())
+    if not differ:
+        return f"{output}: up to date"
+    shutil.rmtree(output)
+    write_package(output, lines, seed)
+    more = f" and {len(differ) - 1} more" if len(differ) > 1 else ""
+    return f"{output}: was stale ({differ[0]}{more} differed); regenerated"
 
 
 def main():
@@ -140,8 +178,11 @@ def main():
     args = parser.parse_args()
     output = args.output.resolve()
     if not output.is_relative_to(OUT.resolve()) or output == OUT.resolve():
-        parser.error("output must be a new subdirectory of bench/out/")
-    write_package(output, args.lines, args.seed)
+        parser.error("output must be a subdirectory of bench/out/")
+    try:
+        print(refresh(output, args.lines, args.seed))
+    except ValueError as e:
+        parser.error(str(e))
 
 
 if __name__ == "__main__":

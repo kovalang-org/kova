@@ -19,6 +19,7 @@ import time
 from tempfile import TemporaryDirectory
 
 import build_cost
+from build_job import failure
 from common import ROOT, capture, counts, memory, memory_report, pair, perf, refusal, table, uptime
 import paired_runs
 import scoreboard_inputs as inputs
@@ -140,9 +141,9 @@ def spelling_diff(base, new, name=None):
 
 
 def compile_runtime(work, kova, source, *, env, release):
-    code, exes = paired_runs.compile_copy(work, kova, source, env=env, release=release)
-    if code or len(exes) != 1:
-        raise ValueError(f'build exit {code}, {len(exes)} executables: {work / "build.log"}')
+    exes = paired_runs.compile_copy(work, kova, source, env=env, release=release)
+    if len(exes) != 1:
+        raise ValueError(f'{len(exes)} executables, not one: {work / "build.log"}')
     return str(exes[0])
 
 
@@ -254,7 +255,8 @@ def counter_stat(stat, cmd, *, cwd, env):
     stderr = ran.stderr.decode(errors='replace').strip()
     if ran.returncode:
         detail = stderr or (stat.read_text(errors='replace').strip() if stat.exists() else '')
-        raise ValueError(f'perf stat exit {ran.returncode}' + (f': {detail}' if detail else ''))
+        # perf stat exits with its command's status: a failed build is no reading.
+        raise ValueError(failure(cmd, ran.returncode, detail))
     try:
         return counts(stat, EVENTS, user_fallback=True), ran.stdout
     except (OSError, ValueError) as e:

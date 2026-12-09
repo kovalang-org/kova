@@ -8,6 +8,7 @@ from pathlib import Path
 import shutil
 import subprocess as sp
 
+from build_job import logged_failure
 import scoreboard_inputs as inputs
 from kova_output import build_output_flags
 from build_scale.gen import write_package
@@ -17,16 +18,19 @@ SCALE_SEED = 964
 
 
 def compile_copy(work, kova, source, *, env, release):
-    """Build a copy of source in work; return the exit code and the executables written there."""
+    """Build a copy of source in work; return the executables written there. A failed build raises with its log's end."""
     work.mkdir(parents=True, exist_ok=True)
     # Dev builds may rewrite sources. Start from independent copies of the same bytes.
     copy = work / 'input'
     shutil.copytree(source, copy)
     env = dict(env, LC_ALL='C', XDG_CACHE_HOME=str(work / 'cache'))
-    with (work / 'build.log').open('wb') as log:
-        result = sp.run([kova, 'build', *(['--release'] if release else []), *build_output_flags(kova), copy], cwd=work, env=env,
-                        stdout=log, stderr=log, timeout=180)
-    return result.returncode, [path for path in work.iterdir() if path.is_file() and os.access(path, os.X_OK)]
+    argv = [kova, 'build', *(['--release'] if release else []), *build_output_flags(kova), copy]
+    log = work / 'build.log'
+    with log.open('wb') as out:
+        code = sp.run(argv, cwd=work, env=env, stdout=out, stderr=out, timeout=180).returncode
+    if code:
+        raise ValueError(logged_failure(argv, code, log))
+    return [path for path in work.iterdir() if path.is_file() and os.access(path, os.X_OK)]
 
 
 def packages(out, rows, bench=inputs.BENCH, write=None):
