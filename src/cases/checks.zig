@@ -139,7 +139,9 @@ pub fn stableDiagnostics(arena: Allocator, name: []const u8, stdout: []const u8)
     const Failure = struct {
         location: []const u8,
         cause: []const u8,
-        gcc: []const u8,
+        /// GCC's wordings of `cause`, which change between its versions: a poisoned name is
+        /// `'labs'` from GCC 15 (`%qs`), `"labs"` before.
+        gcc: []const []const u8,
         include: []const u8 = "",
         note: []const u8 = "",
     };
@@ -148,13 +150,13 @@ pub fn stableDiagnostics(arena: Allocator, name: []const u8, stdout: []const u8)
             .{
                 .location = "c.h:4:2",
                 .cause = "\"this header is not finished\"",
-                .gcc = "#error \"this header is not finished\"",
+                .gcc = &.{"#error \"this header is not finished\""},
                 .include = "In file included from c.h.check.c:2:",
             },
             .{
                 .location = "rough@1.0.0-c.h.check.c:4:26",
                 .cause = "attempt to use a poisoned identifier",
-                .gcc = "attempt to use poisoned 'labs'",
+                .gcc = &.{ "attempt to use poisoned 'labs'", "attempt to use poisoned \"labs\"" },
                 .include = "In file included from rough@1.0.0-c.h.check.c:2:",
                 .note = "rough@1.0.0/c.h:2:20: note: poisoned here",
             },
@@ -163,13 +165,13 @@ pub fn stableDiagnostics(arena: Allocator, name: []const u8, stdout: []const u8)
         .{ ": error[c-source]: ", &.{.{
             .location = "vendor/broken.c:2:2",
             .cause = "this file is not finished",
-            .gcc = "#error this file is not finished",
+            .gcc = &.{"#error this file is not finished"},
         }} }
     else if (std.mem.eql(u8, name, "err_c_source_dep") or std.mem.eql(u8, name, "err_deps_indirect_c"))
         .{ ": error[c-source]: ", &.{.{
             .location = "rough@1.0.0/vendor/rough.c:2:2",
             .cause = "this file is not finished",
-            .gcc = "#error this file is not finished",
+            .gcc = &.{"#error this file is not finished"},
         }} }
     else
         return stdout;
@@ -182,7 +184,11 @@ pub fn stableDiagnostics(arena: Allocator, name: []const u8, stdout: []const u8)
         if (failure.include.len != 0 and std.mem.eql(u8, primary, failure.include)) primary = lines.next() orelse return null;
         const at = std.mem.cutPrefix(u8, primary, failure.location) orelse return null;
         const message = std.mem.cutPrefix(u8, at, ": error: ") orelse return null;
-        if (!std.mem.eql(u8, message, failure.cause) and !std.mem.eql(u8, message, failure.gcc)) return null;
+        const known = std.mem.eql(u8, message, failure.cause) or
+            for (failure.gcc) |gcc| {
+                if (std.mem.eql(u8, message, gcc)) break true;
+            } else false;
+        if (!known) return null;
 
         const kova = while (true) {
             const rest = lines.rest();
@@ -239,6 +245,18 @@ test "header forwarding requires both C reports in order" {
         "rough@1.0.0/c.h:2:20: note: poisoned here\n" ++
         "rough@1.0.0/src/rough.kova:1:8: error[c-header]: dependency hint\n\n";
     try std.testing.expect(try stableDiagnostics(arena, "err_c_compiler", local ++ dep ++ "2 errors\n") != null);
+    // GCC 14 and earlier: the name in double quotes, and GCC 13 has no note.
+    const dep_gcc13 = "rough@1.0.0-c.h.check.c:4:26: error: attempt to use poisoned \"labs\"\n" ++
+        "    4 | _Static_assert(_Generic(&labs, long (*)(long): 1, default: 0), \"\");\n" ++
+        "      |                          ^\n" ++
+        "rough@1.0.0/src/rough.kova:1:8: error[c-header]: dependency hint\n\n";
+    try std.testing.expectEqualStrings(
+        (try stableDiagnostics(arena, "err_c_compiler", local ++ dep ++ "2 errors\n")).?,
+        (try stableDiagnostics(arena, "err_c_compiler", local ++ dep_gcc13 ++ "2 errors\n")).?,
+    );
+    const dep_other = "rough@1.0.0-c.h.check.c:4:26: error: attempt to use poisoned \"abs\"\n" ++
+        "rough@1.0.0/src/rough.kova:1:8: error[c-header]: dependency hint\n\n";
+    try std.testing.expect(try stableDiagnostics(arena, "err_c_compiler", local ++ dep_other ++ "2 errors\n") == null);
     try std.testing.expect(try stableDiagnostics(arena, "err_c_compiler", local ++ "1 error\n") == null);
     try std.testing.expect(try stableDiagnostics(arena, "err_c_compiler", dep ++ local ++ "2 errors\n") == null);
 }
