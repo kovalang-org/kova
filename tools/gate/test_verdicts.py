@@ -5,12 +5,13 @@ import io
 from pathlib import Path
 import json
 import shlex
+import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from batch import (ROOT, Gate, Step, Support, OWNERSHIP_FUZZ_STRIDE, VALUE_FUZZ_SEEDS, VALUE_FUZZ_STRIDE, batch, matrix, matrix_coverage, ownership_fuzz, routing,
+from batch import (ROOT, UNITTESTS, Gate, Step, Support, OWNERSHIP_FUZZ_STRIDE, VALUE_FUZZ_SEEDS, VALUE_FUZZ_STRIDE, batch, matrix, matrix_coverage, ownership_fuzz, routing,
                    soundness_checks, summary_lines, target_cases, value_fuzz)
 import verdicts
 
@@ -103,6 +104,39 @@ class Verdicts(unittest.TestCase):
         self.assertIsNone(verdicts.check(['check cases: 6 of 800 cases (filter: hello), 0 failed'], 6))
         self.assertIsNotNone(verdicts.check(['check cases: 800 cases, 1 failed'], 800))
         self.assertIsNotNone(verdicts.check(['cases: 800 cases, 0 failed'], 800))
+
+    def test_a_folders_modules_run_side_by_side_as_one_unittest_run(self):
+        def run(folder):
+            ran = subprocess.run(UNITTESTS, cwd=folder, capture_output=True, text=True)
+            return ran.returncode, ran.stderr, verdicts.unittest(ran.stderr.splitlines())
+        with TemporaryDirectory(prefix='kova-gate-test.', dir='/var/tmp') as tmp:
+            folder = Path(tmp)
+            (folder / 'test_a.py').write_text(
+                'import unittest\nclass A(unittest.TestCase):\n    def test_a(self): pass\n'
+                '    @unittest.skip("no")\n    def test_skipped(self): pass\n')
+            (folder / 'test_b.py').write_text(
+                'import unittest\nclass B(unittest.TestCase):\n    def test_b(self): pass\n')
+            status, output, verdict = run(folder)
+            self.assertEqual((status, verdict), (0, None), output)
+            self.assertIn('Ran 3 tests in ', output)
+            self.assertTrue(output.endswith('\nOK (skipped=1)\n'), output)
+            (folder / 'test_c.py').write_text(
+                'import unittest\nclass C(unittest.TestCase):\n    def test_c(self): self.assertEqual(1, 2)\n')
+            (folder / 'test_d.py').write_text('raise RuntimeError("broken at import")\n')
+            status, output, verdict = run(folder)
+            self.assertEqual(status, 1)
+            self.assertIsNotNone(verdict)
+            self.assertIn('AssertionError: 1 != 2', output)
+            self.assertIn('RuntimeError: broken at import', output)
+            self.assertTrue(output.endswith('\nFAILED (failures=1, errors=1, skipped=1)\n'), output)
+            self.assertIn('Ran 5 tests in ', output)
+            # A test that ends its worker process: an error, not a module that vanishes.
+            (folder / 'test_e.py').write_text(
+                'import os, unittest\nclass E(unittest.TestCase):\n    def test_e(self): os._exit(0)\n')
+            status, output, verdict = run(folder)
+            self.assertEqual(status, 1)
+            self.assertIsNotNone(verdict)
+            self.assertIn('ERROR: test_e.py: no result, a worker process died', output)
 
     def test_acceptance(self):
         self.assertIsNone(verdicts.acceptance(['{"summary": {"pass": 19, "pending": 0, "fail": 0}}']))

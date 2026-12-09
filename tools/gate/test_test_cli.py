@@ -544,8 +544,7 @@ class Fast(unittest.TestCase):
         planned, notes = steps(Diff(('bench/bench.py',)))
         self.assertEqual((list(planned), notes), (['py-bench'], []))
         step = planned['py-bench']
-        self.assertEqual((step.cwd, step.argv[1:]), (t.ROOT / 'bench',
-                         ['-B', '-m', 'unittest', 'discover', '-s', '.', '-p', 'test_*.py']))
+        self.assertEqual((step.cwd, step.argv), (t.ROOT / 'bench', t.batch.UNITTESTS))
         self.assertEqual(t.short(step), 'unittest in bench')
 
     def test_markdown_change_runs_the_unwrap_check_alone(self):
@@ -766,7 +765,7 @@ class FastRun(unittest.TestCase):
         status, text = self.run_fast([('Ran 12 tests in 0.1s\nOK\n', 0), ('Ran 3 tests in 0.1s\nOK\n', 0)], verbose=True)
         self.assertEqual(status, 0)
         self.assertIn('fast: 1 changed path(s) since bbbbbbbbbbbb\n  tools/gate/batch.py\n', text)
-        self.assertIn(f'fast: py-gate: {sys.executable} -B -m unittest discover', text)
+        self.assertIn(f'fast: py-gate: {sys.executable} -B {t.ROOT}/tools/gate/unittests.py', text)
         self.assertRegex(text, r'py-tools  pass +\d+\.\d s +1\.0 cpu-s  OK')
         self.assertIn('  result: pass', text)
 

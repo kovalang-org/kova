@@ -567,7 +567,7 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
         core_sections, wants_cli, suites = (), False, {}
     for folder, whys in suites.items():
         add('py-' + Path(folder).name, whys[0],
-            [sys.executable, '-B', '-m', 'unittest', 'discover', '-s', '.', '-p', 'test_*.py'], cwd=ROOT / folder,
+            batch.UNITTESTS, cwd=ROOT / folder,
             env={HEAVY_QUEUE_TEST: 'routed'})
     supplemental = [mode for mode in SUPPLEMENTAL if (only is None and mode in extra) or only == mode]
     if HOST_PASSES and (lacking := [mode for mode in supplemental if mode not in HOST_PASSES]):
@@ -836,12 +836,12 @@ def short(step):
     """A step's command without what every step shares: heavy.sh, the verify flag, the summary."""
     if step.run:
         return f'in-process {step.run.__name__}'
+    if step.argv == batch.UNITTESTS:
+        return f'unittest in {step.cwd.relative_to(ROOT)}'
     if step.argv[0] == sys.executable:
         if '--' in step.argv:  # a check of the changed files: the reason names them
             return shlex.join([str(Path(step.argv[2]).relative_to(ROOT)), *step.argv[3:step.argv.index('--')]])
-        if '-m' not in step.argv:
-            return shlex.join([str(Path(step.argv[2]).relative_to(ROOT)), *step.argv[3:]])
-        return f'unittest in {step.cwd.relative_to(ROOT)}'
+        return shlex.join([str(Path(step.argv[2]).relative_to(ROOT)), *step.argv[3:]])
     if step.argv[:3] == zig_fmt_command([]):
         return f'zig fmt --check ({len(step.argv) - 3} files)'
     argv = [str(a) for a in step.argv if a != VERIFY]

@@ -34,6 +34,8 @@ from verdicts import SUMMARY
 
 SOURCE_ROOT = Path(__file__).resolve().parents[2]
 ROOT = SOURCE_ROOT
+# The Python unit tests of the folder it runs in, its modules side by side.
+UNITTESTS = [sys.executable, '-B', str(Path(__file__).with_name('unittests.py'))]
 
 
 def driver_digest():
@@ -1314,8 +1316,7 @@ def python_tests(g):
     failures = []
     for folder in (*routing().GATE_PYTHON, *python_suites(g.config)):
         label, folder = Path(folder).name, ROOT / folder
-        step = g.run(lane, label, [sys.executable, '-B', '-m', 'unittest', 'discover', '-s', folder,
-                                   '-p', 'test_*.py'], cwd=folder)
+        step = g.run(lane, label, UNITTESTS, cwd=folder)
         if errors := [e for e in step.errors() + [verdicts.unittest(step.summary)] if e]:
             g.alarm(lane, label, errors)
         failures += [f'{label}: {e}' for e in errors]
