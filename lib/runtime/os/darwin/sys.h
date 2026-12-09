@@ -325,41 +325,50 @@ KOVA_SYS bool kova_sys_readable(uintptr_t p) {
     return vm_read_overwrite(mach_task_self(), (vm_address_t)p, 1, (vm_address_t)&byte, &n) == KERN_SUCCESS && n == 1;
 }
 
-// `KOVA_SYS_CREATE_FAILURE`: Linux's `EISDIR` for an `O_CREAT` open whose last name, after any
-// links at its end the open follows, is followed by a slash, where macOS gives `ENOTDIR` or
-// `ENOENT`. Its links are read as the open followed them, as far as `MAXSYMLINKS`; any other
-// failure is `e`. Called only once the open has failed: it reads, never opens, so a change to
-// the path meanwhile changes at most which failure.
-KOVA_SYS int kova_sys_create_failure(const char *path, int flags, int e) {
-    if ((flags & O_CREAT) == 0 || (e != ENOTDIR && e != ENOENT)) return e;
+// The call's -1 with `errno` set to `e`.
+static int kova_darwin_refuse(int e) {
+    errno = e;
+    return -1;
+}
+
+// `KOVA_SYS_OPEN`: an `O_CREAT` open never reaches the system with a slash after the path's last
+// name, a link's target's included: Linux's `EISDIR` once the directory above that name can be
+// searched, else that directory's failure. macOS gives `ENOTDIR` or `ENOENT` there, and before
+// macOS 26 follows a link to nothing and makes the file. So the links at the end are followed
+// here, each open with `O_NOFOLLOW` (`ELOOP` at a link), each target read just after, as far as
+// `MAXSYMLINKS`: a link changed meanwhile is followed as it is then, and a slash it has is
+// always seen before any open. `O_EXCL` follows no link at the end. Any other open: the call's.
+KOVA_SYS int kova_sys_open(const char *path, int flags, mode_t mode) {
     char p[PATH_MAX];
     size_t n = strlen(path);
-    if (n >= sizeof p) return e;
+    if ((flags & O_CREAT) == 0 || n >= sizeof p) return open(path, flags, mode);
     memcpy(p, path, n + 1);
-    for (int links = 0; links <= MAXSYMLINKS; links++) {
+    for (int links = 0;; links++) {
         size_t end = n;
         while (end > 0 && p[end - 1] == '/') end--;
         size_t start = end;
         while (start > 0 && p[start - 1] != '/') start--;
-        if (start == end) return e;  // the root
-        if (end < n) {
-            // A slash after the name: `EISDIR`, if the directory above it can be searched.
+        if (end < n && start < end) {
             struct stat st;
             memcpy(p + start, ".", 2);
-            return stat(p, &st) == 0 ? EISDIR : e;
+            return stat(p, &st) == 0 ? kova_darwin_refuse(EISDIR) : -1;
         }
-        // `O_EXCL` follows no link at the end.
-        if ((flags & O_EXCL) != 0) return e;
+        if ((flags & O_EXCL) != 0) return open(p, flags, mode);
+        const int fd = open(p, flags | O_NOFOLLOW, mode);
+        if (fd >= 0 || errno != ELOOP) return fd;
+        // `ELOOP`: a link at the end, or too many on the way to it, which `readlink` meets too.
+        if (links == MAXSYMLINKS) return -1;
         char target[PATH_MAX];
         const ssize_t len = readlink(p, target, sizeof target);
-        if (len <= 0 || (size_t)len >= sizeof target) return e;
+        if (len < 0) return kova_darwin_refuse(errno == EINVAL ? ELOOP : errno);  // EINVAL: no link
+        if (len == 0) return kova_darwin_refuse(ENOENT);
+        if ((size_t)len >= sizeof target) return kova_darwin_refuse(ENAMETOOLONG);
         if (target[0] == '/') start = 0;
-        if (start + (size_t)len >= sizeof p) return e;
+        if (start + (size_t)len >= sizeof p) return kova_darwin_refuse(ENAMETOOLONG);
         memcpy(p + start, target, (size_t)len);
         n = start + (size_t)len;
         p[n] = 0;
     }
-    return e;
 }
 
 // `path` without the slashes after its last name, copied into `out` of `PATH_MAX` bytes:
@@ -382,12 +391,6 @@ static const char *kova_darwin_unslashed(const char *path, char *out) {
 static int kova_darwin_mode(const char *bare) {
     struct stat st;
     return lstat(bare, &st) == 0 ? (int)st.st_mode : 0;
-}
-
-// The call's -1 with `errno` set to `e`.
-static int kova_darwin_refuse(int e) {
-    errno = e;
-    return -1;
 }
 
 KOVA_SYS int kova_sys_mkdir(const char *path, mode_t mode) {

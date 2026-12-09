@@ -123,10 +123,10 @@ static void kova_open_run(void *data) {
                             : how == 0 ? O_RDONLY : O_WRONLY | O_CREAT | write_how;
     const int flags = O_CLOEXEC | mode;
     int fd;
-    do fd = kova_disk_open(job->path, flags, job->mode);
+    do fd = KOVA_SYS_OPEN(job->path, flags, job->mode);
     while (fd < 0 && errno == EINTR);
     if (fd < 0) {
-        job->result = -(int32_t)kova_os_failure(KOVA_SYS_CREATE_FAILURE(job->path, flags, errno));
+        job->result = -(int32_t)kova_os_failure(errno);
         return;
     }
     struct stat st;

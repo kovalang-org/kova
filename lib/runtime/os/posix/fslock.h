@@ -114,10 +114,10 @@ static int32_t kova_fslock_open(kova_string path, uint32_t mode, const char *at)
     char *p = kova_c_path(path, at);
     if (p == NULL) return -4;
     int fd;
-    do fd = kova_disk_open(p, O_RDWR | O_CREAT | O_CLOEXEC, (mode_t)mode);
+    do fd = KOVA_SYS_OPEN(p, O_RDWR | O_CREAT | O_CLOEXEC, (mode_t)mode);
     while (fd < 0 && errno == EINTR);
     if (fd < 0) {
-        const int e = KOVA_SYS_CREATE_FAILURE(p, O_CREAT, errno);
+        const int e = errno;
         free(p);
         return -(int32_t)kova_os_failure(e);
     }

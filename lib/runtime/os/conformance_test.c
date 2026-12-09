@@ -364,6 +364,16 @@ static void test_files(void) {
     CHECK(kova_os_open(text(b), 2, 0666, here) == -8);
     CHECK(kova_os_open(text(b), 3, 0666, here) == -7);  // a new file only: the link isn't followed
     CHECK(kova_os_remove(text(b), here) == 0);
+    // So is a link to nothing followed by a slash, or whose target ends so, and nothing is made
+    // where it leads (macOS before 26 makes it).
+    in_dir(b, sizeof b, "dangling");
+    CHECK(symlink("made", b) == 0);
+    CHECK(kova_os_open(in_dir(c, sizeof c, "dangling/"), 1, 0666, here) == -8);
+    CHECK(kova_os_remove(text(b), here) == 0);
+    CHECK(symlink("made/", b) == 0);
+    CHECK(kova_os_open(text(b), 1, 0666, here) == -8);
+    CHECK(kova_os_remove(text(b), here) == 0);
+    CHECK(stat_kind(in_dir(c, sizeof c, "made"), &size, &mode, &seconds) == 105);
     // Directories: one already there is made, a file in the way exists (7), and one with
     // entries isn't empty (16).
     const kova_string sub = in_dir(b, sizeof b, "sub");

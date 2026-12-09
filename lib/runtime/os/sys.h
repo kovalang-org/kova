@@ -100,11 +100,11 @@ KOVA_SYS void kova_sys_drop_pages(void *p, size_t n);
 // ── Files ───────────────────────────────────────────────────────────────────────────────────
 // `KOVA_SYS_STAT_MTIME`: the `struct stat` field of the modification time, a `struct timespec`
 // (Linux: `st_mtim`; macOS: `st_mtimespec`).
-// `KOVA_SYS_CREATE_FAILURE(path, flags, e)`: the failure `e`, an `errno`, of an `open` of `path`
-// with `flags`, as Linux gives it on every OS. With `O_CREAT`, a path whose last name, after any
-// links at its end the open follows (none with `O_EXCL`), is followed by a slash is `EISDIR`
-// once the directory above that name can be searched, where macOS gives `ENOTDIR` for a file of
-// that name and `ENOENT` for none. Called only when the open failed. Linux: `e`.
+// `KOVA_SYS_OPEN(path, flags, mode)`: `open`, with Linux's answer on every OS. With `O_CREAT`, a
+// path whose last name, after any links at its end the open follows (none with `O_EXCL`), is
+// followed by a slash is `EISDIR` once the directory above that name can be searched, and no
+// file is made, where macOS gives `ENOTDIR` for a file of that name and `ENOENT` for none, and
+// before macOS 26 follows a link to nothing and makes the file it names. Linux: the call.
 // `KOVA_SYS_MKDIR(path, mode)`, `KOVA_SYS_SYMLINK(target, path)`, `KOVA_SYS_UNLINK(path)` and
 // `KOVA_SYS_RENAME(from, to)`: the C library's call, with Linux's answer on every OS. Linux: the
 // call. macOS's differs where a slash follows a path's last name, which then names a directory
