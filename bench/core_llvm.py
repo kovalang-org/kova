@@ -94,9 +94,10 @@ def measure(out, reps):
             lane: statistics.median(a / b for a, b in zip(control, row[lane]['samples_us'], strict=True))
             for lane in ('matched', 'clang')
         }
-        print(key, ' '.join(f'{lane}={v["cpu_ms"]:.2f}ms' for lane, v in row.items() if 'cpu_ms' in v),
-              flush=True)
-        print('  release CPU ratios:', row['release_cpu_ratios'], flush=True)
+        print(key, ' · '.join(f'{inputs.lane_name(lane)} {v["cpu_ms"]:.2f}ms'
+                              for lane, v in row.items() if 'cpu_ms' in v), flush=True)
+        print('  release CPU ratios:', ' · '.join(f'{inputs.lane_name(lane)} {ratio:.3f}'
+                                                  for lane, ratio in row['release_cpu_ratios'].items()), flush=True)
     bench.save(out / 'receipt.json', dict(preparation=prep, reps=reps, results=result))
 
 
