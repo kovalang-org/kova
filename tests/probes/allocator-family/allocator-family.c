@@ -8,17 +8,25 @@ static _Thread_local void *tagged;
 enum { prefix_len = 40171, finished_len = prefix_len + 1 };
 static _Thread_local void *builder;
 static _Thread_local size_t builder_cap;
-void *realloc(void *p, size_t size) {
-    const int first = p == NULL && size == prefix_len + 1 && builder == NULL;
-    const int grow = p != NULL && p == builder;
-    void *next = __libc_realloc(p, size);
-    if (next != NULL && (first || grow)) {
+// The builder's first block holds the prefix and its NUL. The runtime starts a block with
+// malloc, though realloc(NULL) is one too.
+static int builder_starts(const void *p, size_t size) {
+    return p == NULL && size == prefix_len + 1 && builder == NULL;
+}
+static void *track_builder(void *next, size_t size, int first) {
+    if (next != NULL) {
         builder = next;
         builder_cap = size;
         if (first) (void)write(2, "builder allocated\n", 18);
         else (void)write(2, "builder grew\n", 13);
     }
     return next;
+}
+void *realloc(void *p, size_t size) {
+    const int first = builder_starts(p, size);
+    const int grow = p != NULL && p == builder;
+    void *next = __libc_realloc(p, size);
+    return first || grow ? track_builder(next, size, first) : next;
 }
 void *malloc(size_t size) {
     if (size == 48829 && tagged == NULL) {
@@ -27,6 +35,7 @@ void *malloc(size_t size) {
         tagged = raw + 32;
         return tagged;
     }
+    if (builder_starts(NULL, size)) return track_builder(__libc_malloc(size), size, 1);
     return __libc_malloc(size);
 }
 void free(void *p) {

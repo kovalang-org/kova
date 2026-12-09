@@ -7,6 +7,8 @@ here=$(realpath "$(dirname "$0")")
 scratch=$(mktemp -d "${TMPDIR:-/var/tmp}/kova-hosted-rest.XXXXXXXX")
 trap 'rm -rf "$scratch"' EXIT
 read -r -a cc <<< "${CC:-cc}"
+# The hosted runtime whose layouts this compiler sees (`hosted-suffix.h`).
+hosted=$("${cc[@]}" -E -P -I "$here/../../../lib" "$here/../static-runtime/hosted-suffix.h" | tr -d '[:space:]')
 support="$(dirname "$kova")/kova-runtime"
 for mode in dev release; do
     # Match the installed runtime's private task and simulated child layout.
@@ -16,7 +18,7 @@ for mode in dev release; do
     fi
 
     "${cc[@]}" "${flags[@]}" -Wno-psabi -D_GNU_SOURCE -I "$here/../../../lib" "$here/hosted-rest.c" -pthread -lm -Wl,-rpath,"$support" \
-        "$support/libkova-runtime-$mode.so" -o "$scratch/runtime-hosted"
+        "$support/libkova-runtime-$mode$hosted.so" -o "$scratch/runtime-hosted"
     "$scratch/runtime-hosted"
 done
 printf 'hosted rest: process launch, child signal, simulated arguments and signal wakeup, channel completion, deadline narrowing and terminal open run in both tiers\n'

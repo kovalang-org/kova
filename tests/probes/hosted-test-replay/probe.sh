@@ -26,7 +26,7 @@ status=0
 sh -c "$replay" >replayed || status=$?
 [[ $status == 1 ]]
 diff -u <(sed '$d' original) <(sed '$d' replayed)
-! grep -q 'another file' replayed
+[[ $(<replayed) != *'another file'* ]]
 
 run_failed --internal-checked-heap --seed=41 --name='times out' --internal-test-timeout=1
 grep -F 'test timed out' original
@@ -34,9 +34,11 @@ grep -Fx '      seed: 41' original
 replay=$(python3 -B "$output" original replay)
 [[ $replay != *--internal-* && $replay == *' --seed=41 '* && $replay == *"/src/replay.test.kova'" ]]
 
+# A test without a World prints no seed, but its replay hashes with the run's.
 run_failed --seed=7 --name='no world'
+[[ $(<original) != *'seed:'* ]]
 replay=$(python3 -B "$output" original replay)
-[[ $replay == *" --name='no world' "* && $replay != *--seed* ]]
+[[ $replay == *" --name='no world' "* && $replay == *' --seed=7 '* ]]
 status=0
 sh -c "$replay" >replayed || status=$?
 [[ $status == 1 ]]
