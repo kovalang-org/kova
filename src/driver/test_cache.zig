@@ -1,6 +1,7 @@
 //! A pass cache, not a build cache. The driver always checks and emits the selected image.
 //! A test's key is what its helper is sent and runs: the fragments it reaches as sent, its
-//! entry and launch options, the runtime's file and the limits the helper inherits.
+//! entry and launch options, the runtime's file and the limits the helper inherits. A
+//! package's passes are one store entry, its pass set (`Passes`).
 const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -13,6 +14,7 @@ const reach = @import("test_reach.zig");
 
 pub const Cache = struct {
     store: store.Store,
+    passes: Passes,
     base: store.KeyBuilder,
     graph: reach.Graph,
     /// Per fragment of the selection: whether it names a host-dependent function of the
@@ -25,9 +27,10 @@ pub const Cache = struct {
     runtime_file: Io.File,
     runtime_stat: Io.File.Stat,
 
+    /// `package`: the name of the package the tests are of, null for a standalone file.
     /// `graph`: the references between the selection's fragments, null where they can't be
     /// trusted, and every test is sent the whole selection and runs.
-    pub fn open(a: Allocator, io: Io, env: *const std.process.Environ.Map, tests: []const Test, graph: ?reach.Graph, backend: build.IoBackend) !?Cache {
+    pub fn open(a: Allocator, io: Io, env: *const std.process.Environ.Map, package: ?[]const u8, tests: []const Test, graph: ?reach.Graph, backend: build.IoBackend) !?Cache {
         if (std.mem.eql(u8, env.get("KOVA_TEST_FRESH") orelse "", "1")) return null;
         // A loader/allocator override can change what the hosted image executes, and so can
         // the runtime's internal fault injection.
@@ -67,6 +70,8 @@ pub const Cache = struct {
         const len = try reader.interface.streamRemaining(&bytes.writer);
         try bytes.writer.flush();
         if (len != stat.size or !sameFile(stat, try file.stat(io))) return null;
+        // The path still names the file hashed: the tests are sent it, or open it, after this.
+        if (!sameFile(stat, Io.Dir.cwd().statFile(io, path, .{}) catch return null)) return null;
         var base = store.KeyBuilder.init(@import("cache_options").compiler, "test pass", "2");
         // The helper inherits these limits. For example, finite recursion can pass
         // on a large stack and panic on a small one without any change to the image.
@@ -78,12 +83,20 @@ pub const Cache = struct {
         base.add(@tagName(backend));
         base.add(&digest(&bytes.hasher));
         opened = true;
-        return .{ .store = cache, .base = base, .graph = g, .uncacheable = uncacheable, .digests = digests, .runtime_path = path, .runtime_file = file, .runtime_stat = stat };
+        return .{ .store = cache, .passes = .open(a, cache, package), .base = base, .graph = g, .uncacheable = uncacheable, .digests = digests, .runtime_path = path, .runtime_file = file, .runtime_stat = stat };
     }
 
-    pub fn close(c: Cache) void {
-        c.runtime_file.close(c.store.io);
-        c.store.close();
+    /// Writes this run's passes, the new ones and those reused, to the package's set.
+    pub fn close(c: *Cache) void {
+        defer c.store.close();
+        defer c.runtime_file.close(c.store.io);
+        if (!c.passes.write) return;
+        // On Linux the children used this open file, even if an install replaced its path;
+        // on macOS they opened the path, so the path must still name it. An in-place edit,
+        // unlike replacement, may have changed what they read.
+        const after = c.runtime_file.stat(c.store.io) catch return;
+        if (!sameFile(c.runtime_stat, after) or !c.current()) return;
+        c.store.update(c.passes.arena, c.passes.set, Passes.cap * Passes.record, &c.passes, Passes.merged);
     }
 
     fn current(c: Cache) bool {
@@ -93,7 +106,7 @@ pub const Cache = struct {
 
     /// The key of `test_case`'s run, sent `part` with `seed` and `cap`; null where it must run.
     pub fn key(c: Cache, test_case: Test, part: reach.Part, seed: u64, cap: *wire.TestIo) ?store.Key {
-        if (cap.* == .real or !c.current()) return null;
+        if (cap.* == .real) return null;
         for (part.selection) |i| if (c.uncacheable[i]) return null;
         switch (cap.*) {
             .real => return null,
@@ -140,23 +153,154 @@ pub const Cache = struct {
         return c.digests[fragment];
     }
 
-    pub fn has(c: Cache, k: store.Key) bool {
-        var buf: [marker.len]u8 = undefined;
-        var fixed = std.heap.FixedBufferAllocator.init(&buf);
-        const value = c.store.get(fixed.allocator(), k, marker.len) orelse return false;
-        return std.mem.eql(u8, value, marker) and c.current();
+    /// Whether the package's set holds a pass of `k`: the run reuses it.
+    pub fn has(c: *Cache, k: store.Key) bool {
+        return c.passes.reuse(k);
     }
 
-    pub fn remember(c: Cache, k: store.Key) void {
-        // On Linux the child used this open file, even if an install replaced its path;
-        // on macOS it opened the path, so the path must still name it. An in-place edit,
-        // unlike replacement, may have changed what it read.
-        const after = c.runtime_file.stat(c.store.io) catch return;
-        if (sameFile(c.runtime_stat, after) and c.current()) c.store.put(k, marker);
+    /// `k`'s test passed: `close` stores it.
+    pub fn remember(c: *Cache, k: store.Key) void {
+        c.passes.add(k);
     }
 };
 
-const marker = "pass";
+/// A package's passes: one store entry per package name (every standalone file shares one),
+/// never per directory, as a test's key doesn't name the checkout, so a fresh checkout of a
+/// package finds the passes of the checkouts before it. A run reads the set once, before any
+/// test starts, and writes it at most once, at its end, under the store's lock for the
+/// entry, merging its passes into what the entry holds then, so runs writing at once lose
+/// none of each other's. Each pass is kept with when a run last used it, took it or reused
+/// it; past `cap` passes the least recently used go first, and a pass unused for a week
+/// goes. A run writes when it took a pass, or reused one last used `refresh` ago or more, so
+/// a rerun of an unchanged tree writes about once a minute at most, and a pass that runs
+/// keep reusing is never the least recently used for long.
+const Passes = struct {
+    arena: Allocator,
+    /// The set's store key.
+    set: store.Key,
+    /// The set as the run began, sorted by key; empty where the store had none, or none
+    /// this compiler can read.
+    stored: []const Pass,
+    /// The run's passes, taken or reused, which the set gets as used `now`.
+    mine: std.ArrayList(store.Key) = .empty,
+    now: u32,
+    /// Whether `close` writes the set.
+    write: bool = false,
+    /// The most passes the set keeps here: `cap`, or fewer where a quarter of the store's
+    /// shard is smaller.
+    most: usize,
+
+    const Pass = struct {
+        key: store.Key,
+        /// When a run last used it, in seconds since 1970.
+        used: u32,
+    };
+
+    /// A pass as stored: its key, then `used` as 4 bytes, little-endian; the passes in
+    /// ascending order of key, each once.
+    const record = @sizeOf(store.Key) + 4;
+    /// 32,768 passes (1.1 MiB, read by every run of the package and written by those that
+    /// change it): many checkouts' current passes and their recent edits' for a package of
+    /// a few thousand tests.
+    const cap = 1 << 15;
+    const refresh = 60;
+    const week = 7 * 24 * 60 * 60;
+
+    fn open(arena: Allocator, s: store.Store, package: ?[]const u8) Passes {
+        var k = store.KeyBuilder.init(@import("cache_options").compiler, "test passes", "1");
+        k.add(if (package != null) "package" else "standalone");
+        if (package) |name| k.add(name);
+        const set = k.finish();
+        const now = std.math.lossyCast(u32, Io.Clock.real.now(s.io).toSeconds());
+        const stored = decode(arena, s.get(arena, set, cap * record) orelse "") catch &.{};
+        return .{ .arena = arena, .set = set, .stored = stored, .now = now, .most = @min(cap, s.shard_bytes / 4 / record) };
+    }
+
+    fn reuse(p: *Passes, k: store.Key) bool {
+        const i = std.sort.binarySearch(Pass, p.stored, k, order) orelse return false;
+        p.mine.append(p.arena, k) catch return true;
+        if (p.now -| p.stored[i].used >= refresh) p.write = true;
+        return true;
+    }
+
+    fn add(p: *Passes, k: store.Key) void {
+        p.mine.append(p.arena, k) catch return;
+        p.write = true;
+    }
+
+    /// What `close` stores, given what the set's entry holds now.
+    fn merged(p: *Passes, bytes: []const u8) ?[]const u8 {
+        const stored = decode(p.arena, bytes) catch return null;
+        const set = merge(p.arena, stored, p.mine.items, p.now, p.most) catch return null;
+        return encode(p.arena, set) catch null;
+    }
+
+    /// The passes `bytes` holds; none where it isn't a set (a damaged entry is a miss, never
+    /// a pass of a key it doesn't hold).
+    fn decode(arena: Allocator, bytes: []const u8) ![]const Pass {
+        if (bytes.len % record != 0) return &.{};
+        const passes = try arena.alloc(Pass, bytes.len / record);
+        for (passes, 0..) |*pass, i| {
+            const r = bytes[i * record ..][0..record];
+            pass.* = .{ .key = r[0..@sizeOf(store.Key)].*, .used = std.mem.readInt(u32, r[@sizeOf(store.Key)..], .little) };
+            if (i > 0 and !less({}, passes[i - 1].key, pass.key)) return &.{};
+        }
+        return passes;
+    }
+
+    fn encode(arena: Allocator, passes: []const Pass) ![]const u8 {
+        const bytes = try arena.alloc(u8, passes.len * record);
+        for (passes, 0..) |pass, i| {
+            const r = bytes[i * record ..][0..record];
+            r[0..@sizeOf(store.Key)].* = pass.key;
+            std.mem.writeInt(u32, r[@sizeOf(store.Key)..], pass.used, .little);
+        }
+        return bytes;
+    }
+
+    /// `stored`, sorted by key, with `mine`, sorted here, as used `now`, less the passes
+    /// unused for a week; past `most`, the least recently used go, ties by key. A pass
+    /// stamped after `now`, by a clock ahead or one since set back, counts as used `now`, so
+    /// it ages from here and never outlasts the passes runs use after it.
+    fn merge(arena: Allocator, stored: []const Pass, mine: []store.Key, now: u32, most: usize) ![]Pass {
+        std.mem.sort(store.Key, mine, {}, less);
+        var out: std.ArrayList(Pass) = try .initCapacity(arena, stored.len + mine.len);
+        var i: usize = 0;
+        for (mine, 0..) |k, j| {
+            if (j > 0 and std.mem.eql(u8, &mine[j - 1], &k)) continue;
+            while (i < stored.len and less({}, stored[i].key, k)) : (i += 1) keep(&out, stored[i], now);
+            if (i < stored.len and std.mem.eql(u8, &stored[i].key, &k)) i += 1;
+            out.appendAssumeCapacity(.{ .key = k, .used = now });
+        }
+        for (stored[i..]) |pass| keep(&out, pass, now);
+        if (out.items.len <= most) return out.items;
+        std.mem.sort(Pass, out.items, {}, recent);
+        const kept = out.items[0..most];
+        std.mem.sort(Pass, kept, {}, byKey);
+        return kept;
+    }
+
+    fn keep(out: *std.ArrayList(Pass), pass: Pass, now: u32) void {
+        if (now -| pass.used < week) out.appendAssumeCapacity(.{ .key = pass.key, .used = @min(pass.used, now) });
+    }
+
+    fn order(k: store.Key, pass: Pass) std.math.Order {
+        return std.mem.order(u8, &k, &pass.key);
+    }
+
+    fn less(_: void, x: store.Key, y: store.Key) bool {
+        return std.mem.order(u8, &x, &y) == .lt;
+    }
+
+    fn byKey(_: void, x: Pass, y: Pass) bool {
+        return less({}, x.key, y.key);
+    }
+
+    /// The most recently used first, ties by key.
+    fn recent(_: void, x: Pass, y: Pass) bool {
+        return if (x.used != y.used) x.used > y.used else less({}, x.key, y.key);
+    }
+};
 
 /// A matching panic is a pass for this run, but resource exhaustion is not
 /// reproducible: available stack space and operating-system resources can
@@ -212,4 +356,74 @@ fn hostDependent(name: []const u8) bool {
         if (std.mem.eql(u8, name, effect)) return true;
     }
     return false;
+}
+
+test "a pass set past its cap keeps the most recently used passes, and none unused for a week" {
+    var state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer state.deinit();
+    const a = state.allocator();
+    const now = 10 * Passes.week;
+    const k: [7]store.Key = .{ @splat(1), @splat(2), @splat(3), @splat(4), @splat(5), @splat(6), @splat(7) };
+    const stored = [_]Passes.Pass{
+        .{ .key = k[0], .used = now - 100 },
+        .{ .key = k[1], .used = now - 900 },
+        .{ .key = k[2], .used = now - 30 },
+        .{ .key = k[3], .used = now - 200 },
+        .{ .key = k[4], .used = now - 1000 },
+        .{ .key = k[6], .used = now - Passes.week },
+    };
+    // This run reused 2 and took 6; 7 is a week old and goes whatever the room.
+    var mine = [_]store.Key{ k[5], k[1], k[5] };
+    const all = try Passes.merge(a, &stored, &mine, now, 8);
+    try std.testing.expectEqualSlices(Passes.Pass, &.{
+        .{ .key = k[0], .used = now - 100 },
+        .{ .key = k[1], .used = now },
+        .{ .key = k[2], .used = now - 30 },
+        .{ .key = k[3], .used = now - 200 },
+        .{ .key = k[4], .used = now - 1000 },
+        .{ .key = k[5], .used = now },
+    }, all);
+    // At 4, the least recently used go: 5, then 4; 2, stored as used before them, stays, as this run used it.
+    const capped = try Passes.merge(a, &stored, &mine, now, 4);
+    try std.testing.expectEqualSlices(Passes.Pass, &.{
+        .{ .key = k[0], .used = now - 100 },
+        .{ .key = k[1], .used = now },
+        .{ .key = k[2], .used = now - 30 },
+        .{ .key = k[5], .used = now },
+    }, capped);
+    try std.testing.expectEqualSlices(Passes.Pass, capped, try Passes.decode(a, try Passes.encode(a, capped)));
+    // A pass stamped a year ahead counts as used now, then ages: a later run's pass outlasts it.
+    const ahead = [_]Passes.Pass{ .{ .key = k[0], .used = now + 52 * Passes.week }, .{ .key = k[1], .used = now - 5 } };
+    var none: [0]store.Key = .{};
+    const aged = try Passes.merge(a, &ahead, &none, now, 8);
+    try std.testing.expectEqualSlices(Passes.Pass, &.{ .{ .key = k[0], .used = now }, .{ .key = k[1], .used = now - 5 } }, aged);
+    var later = [_]store.Key{k[1]};
+    try std.testing.expectEqualSlices(Passes.Pass, &.{.{ .key = k[1], .used = now + 10 }}, try Passes.merge(a, aged, &later, now + 10, 1));
+}
+
+test "a damaged pass set holds no pass" {
+    var state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer state.deinit();
+    const a = state.allocator();
+    const passes = [_]Passes.Pass{ .{ .key = @splat(1), .used = 5 }, .{ .key = @splat(2), .used = 6 } };
+    const bytes = try Passes.encode(a, &passes);
+    try std.testing.expectEqual(2, (try Passes.decode(a, bytes)).len);
+    // Cut short, or out of order (as no writer leaves it): empty.
+    try std.testing.expectEqual(0, (try Passes.decode(a, bytes[0 .. bytes.len - 1])).len);
+    try std.testing.expectEqual(0, (try Passes.decode(a, try Passes.encode(a, &.{ passes[1], passes[0] }))).len);
+    try std.testing.expectEqual(0, (try Passes.decode(a, try Passes.encode(a, &.{ passes[0], passes[0] }))).len);
+}
+
+test "a run writes the set when it took a pass, or reused one not used for a minute" {
+    var state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer state.deinit();
+    const stored = [_]Passes.Pass{ .{ .key = @splat(1), .used = 1000 - Passes.refresh + 1 }, .{ .key = @splat(2), .used = 1000 - Passes.refresh } };
+    var p: Passes = .{ .arena = state.allocator(), .set = undefined, .stored = &stored, .now = 1000, .most = Passes.cap };
+    try std.testing.expect(!p.reuse(@splat(3)));
+    try std.testing.expect(p.reuse(@splat(1)) and !p.write);
+    try std.testing.expect(p.reuse(@splat(2)) and p.write);
+    p.write = false;
+    p.add(@splat(3));
+    try std.testing.expect(p.write);
+    try std.testing.expectEqualSlices(store.Key, &.{ @splat(1), @splat(2), @splat(3) }, p.mine.items);
 }

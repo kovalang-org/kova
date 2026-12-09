@@ -254,7 +254,8 @@ const Runner = struct {
 
 pub const SelectionSummary = struct { total: usize, path: []const u8 };
 
-pub fn runWithCore(arena: Allocator, io: Io, env: *std.process.Environ.Map, out: *Io.Writer, module: C.Module, dir: []const u8, c: package.CBuild, release: bool, runtime: NativeRuntime, seed: ?u64, fresh: bool, report: *Io.Writer, test_fragments: bool, timeout: ?u32, invocation: test_replay.Invocation, selection: ?SelectionSummary, core: CoreTests, receipt: ?[]RootResult) !u8 {
+/// `package_name`: the name of the package the tests are of, null for a standalone file.
+pub fn runWithCore(arena: Allocator, io: Io, env: *std.process.Environ.Map, out: *Io.Writer, module: C.Module, dir: []const u8, package_name: ?[]const u8, c: package.CBuild, release: bool, runtime: NativeRuntime, seed: ?u64, fresh: bool, report: *Io.Writer, test_fragments: bool, timeout: ?u32, invocation: test_replay.Invocation, selection: ?SelectionSummary, core: CoreTests, receipt: ?[]RootResult) !u8 {
     const tmp = try tempDir(arena, io, env);
     defer tmp.deinit(io, out);
     const tmp_path = if (std.fs.path.isAbsolute(tmp.path)) tmp.path else try Io.Dir.cwd().realPathFileAlloc(io, tmp.path, arena);
@@ -299,12 +300,13 @@ pub fn runWithCore(arena: Allocator, io: Io, env: *std.process.Environ.Map, out:
     // What each in-memory test reaches, from one walk of the selection's references.
     const graph = if (core.code == .hosted and module.tests.len != 0) try test_reach.Graph.init(arena, core.code.hosted.fragments) else null;
     // Oracle images, execution reports and execution controls must exercise the runner.
-    const cache = if (!fresh and !release and runtime == .plain and seed == null and timeout == null and
+    var cache = if (!fresh and !release and runtime == .plain and seed == null and timeout == null and
         !test_fragments and receipt == null and core.code == .hosted and core.code.hosted.entries == null)
-        test_cache.Cache.open(arena, io, env, module.tests, graph, backend) catch null
+        test_cache.Cache.open(arena, io, env, package_name, module.tests, graph, backend) catch null
     else
         null;
-    defer if (cache) |c_pass| c_pass.close();
+    // Writes the run's passes, after its tests have ended or been ended (`runner`'s `defer`).
+    defer if (cache) |*c_pass| c_pass.close();
     // Each test's launch, and whether a pass of it is reused, before any runs.
     const jobs = try arena.alloc(Job, module.tests.len);
     var to_run: std.ArrayList(usize) = .empty;
@@ -313,7 +315,7 @@ pub fn runWithCore(arena: Allocator, io: Io, env: *std.process.Environ.Map, out:
         for (module.tests, jobs, 0..) |t, *job, i| {
             const test_seed = seed orelse nameSeed(t.name);
             job.* = .{ .seed = test_seed, .capability = try testIo(arena, dir, t), .note = if (t.panics != null) try std.fmt.allocPrintSentinel(arena, "{s}/panic-{d}", .{ tmp_path, i }, 0) else null };
-            if (cache) |c_pass| {
+            if (cache) |*c_pass| {
                 job.key = c_pass.key(t, shipper.?.imageOf(.{ .fragment = i, .symbol = 0 }), test_seed, &job.capability);
                 if (job.key) |k| job.cached = c_pass.has(k);
             }
@@ -598,4 +600,5 @@ test {
     _ = @import("../native/system_cc.zig");
     _ = @import("../host/hosted.zig");
     _ = test_reach;
+    _ = test_cache;
 }

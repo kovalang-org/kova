@@ -1,6 +1,7 @@
 //! Machine-local, disposable cache for compiler artifacts. Callers supply a domain, schema
 //! and canonical inputs; the store knows neither compiler targets nor payload formats.
-//! All builds share the quota, including old compiler versions. Readers take no lock.
+//! All builds share the quota, including old compiler versions. Readers take a shard's lock
+//! shared, writers exclusively.
 const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -77,6 +78,13 @@ pub const Store = struct {
         defer lock.close(s.io);
         const file = dir.openFile(s.io, path[3..], .{ .follow_symlinks = false }) catch return null;
         defer file.close(s.io);
+        const data = s.read(file, allocator, key, limit) orelse return null;
+        // Preserve read order even on noatime and relatime mounts.
+        file.setTimestamps(s.io, .{ .access_timestamp = .now }) catch {};
+        return data;
+    }
+
+    fn read(s: Store, file: Io.File, allocator: Allocator, key: Key, limit: usize) ?[]u8 {
         const stat = file.stat(s.io) catch return null;
         if (stat.kind != .file or stat.size < overhead or stat.size - overhead > @min(limit, max_payload)) return null;
         var header: [overhead]u8 = undefined;
@@ -87,10 +95,26 @@ pub const Store = struct {
         if ((file.readPositionalAll(s.io, data, overhead) catch return null) != data.len) return null;
         const valid = checksum(key, data);
         if (!std.mem.eql(u8, &valid, header[tag.len..])) return null;
-        // Preserve read order even on noatime and relatime mounts.
-        file.setTimestamps(s.io, .{ .access_timestamp = .now }) catch {};
         hit = true;
         return data;
+    }
+
+    /// Replace `key`'s entry with what `merge(context, stored)` returns, `stored` being the
+    /// entry as `get` would read it (empty where that is a miss), all under the shard's lock,
+    /// so two writers at once each merge into what the other wrote; null leaves it.
+    /// Failure to cache is not a build failure.
+    pub fn update(s: Store, allocator: Allocator, key: Key, limit: usize, context: anytype, comptime merge: fn (@TypeOf(context), []const u8) ?[]const u8) void {
+        const path = location(key);
+        const dir = s.dir.createDirPathOpen(s.io, path[0..2], .{ .open_options = .{ .iterate = true } }) catch return;
+        defer dir.close(s.io);
+        const lock = dir.createFile(s.io, ".lock", .{ .truncate = false, .lock = .exclusive }) catch return;
+        defer lock.close(s.io);
+        const stored: []const u8 = if (dir.openFile(s.io, path[3..], .{ .follow_symlinks = false })) |file| stored: {
+            defer file.close(s.io);
+            break :stored s.read(file, allocator, key, limit) orelse "";
+        } else |_| "";
+        const data = merge(context, stored) orelse return;
+        if (s.fits(data)) s.write(dir, key, data) catch {};
     }
 
     /// Publish by writing a sibling then renaming. Same-key publishers may replace one
@@ -101,12 +125,22 @@ pub const Store = struct {
     }
 
     fn publish(s: Store, key: Key, data: []const u8) !void {
-        if (data.len > max_payload or data.len + overhead > s.shard_bytes or s.shard_entries == 0) return;
+        if (!s.fits(data)) return;
         const path = location(key);
         const dir = try s.dir.createDirPathOpen(s.io, path[0..2], .{ .open_options = .{ .iterate = true } });
         defer dir.close(s.io);
         const lock = try dir.createFile(s.io, ".lock", .{ .truncate = false, .lock = .exclusive });
         defer lock.close(s.io);
+        try s.write(dir, key, data);
+    }
+
+    fn fits(s: Store, data: []const u8) bool {
+        return data.len <= max_payload and data.len + overhead <= s.shard_bytes and s.shard_entries != 0;
+    }
+
+    /// With `key`'s shard, `dir`, locked.
+    fn write(s: Store, dir: Io.Dir, key: Key, data: []const u8) !void {
+        const path = location(key);
         try s.trim(dir, path[3..], data.len + overhead);
         {
             const file = try dir.createFile(s.io, temporary, .{ .exclusive = true });
@@ -327,4 +361,43 @@ test "concurrent same-key publishers and readers" {
         try testing.expect(std.mem.allEqual(u8, bytes, bytes[0]));
     }
     try group.await(s.io);
+}
+
+fn addMany(s: Store, key: Key, first: u8) void {
+    const Add = struct {
+        arena: Allocator,
+        item: u8,
+
+        fn merged(add: @This(), stored: []const u8) ?[]const u8 {
+            const out = add.arena.alloc(u8, stored.len + 1) catch return null;
+            @memcpy(out[0..stored.len], stored);
+            out[stored.len] = add.item;
+            return out;
+        }
+    };
+    for (first..first + 64) |item| {
+        var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena.deinit();
+        s.update(arena.allocator(), key, max_payload, Add{ .arena = arena.allocator(), .item = @intCast(item) }, Add.merged);
+    }
+}
+
+test "concurrent updates of a key keep every writer's merge" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const s: Store = .{ .dir = tmp.dir, .io = testing.io };
+    const key: Key = @splat(23);
+    var group: Io.Group = .init;
+    defer group.cancel(s.io);
+    try group.concurrent(s.io, addMany, .{ s, key, 0 });
+    try group.concurrent(s.io, addMany, .{ s, key, 64 });
+    try group.await(s.io);
+    const bytes = s.get(testing.allocator, key, max_payload) orelse return error.TestExpectedEntry;
+    defer testing.allocator.free(bytes);
+    var seen: [128]bool = @splat(false);
+    for (bytes) |b| {
+        try testing.expect(!seen[b]);
+        seen[b] = true;
+    }
+    try testing.expectEqual(128, bytes.len);
 }

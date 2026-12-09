@@ -311,13 +311,21 @@ if shutil.which('clang') and LINUX:  # Sanitized code is made on Linux alone.
     verdicts(run(*solo, '--sanitize', CC='clang'), command='pass')
 verdicts(run(*solo, KOVA_CACHE_MIB='0'), command='pass')
 
-# Drop a corrupted pass, then race publishers in the same cache.
+# A damaged pass set holds no pass, then race publishers in the same cache. The package's passes are
+# one store entry: a 41-byte envelope, then 36 bytes a pass (its 32-byte key, when it was last used).
 isolated = dict(XDG_CACHE_HOME=str(work / 'isolated'))
 verdicts(run(*solo, **isolated), command='pass')
 store = work / 'isolated/kova/store-v1'
-[blob] = [p for p in store.glob('??/*') if not p.name.startswith('.') and p.read_bytes().endswith(b'pass')]
+
+
+def pass_set(path):
+    data = path.read_bytes()
+    return len(data) == 41 + 36 and abs(int.from_bytes(data[-4:], 'little') - time.time()) < 3600
+
+
+[blob] = [p for p in store.glob('??/*') if not p.name.startswith('.') and pass_set(p)]
 data = blob.read_bytes()
-blob.write_bytes(data[:-1] + b'x')
+blob.write_bytes(data[:41] + bytes([data[41] ^ 1]) + data[42:])  # a byte of its key
 verdicts(run(*solo, **isolated), command='pass')
 blob.write_bytes(data[:-1])
 verdicts(run(*solo, **isolated), command='pass')
@@ -326,6 +334,22 @@ with ThreadPoolExecutor(2) as workers:
     for output in workers.map(lambda _: run(*solo, **isolated), range(2)):
         assert test_report(output)[1][0].status in ('pass', 'cached'), output
 verdicts(run(*solo, **isolated), command='cached')
+
+# Two checkouts of one package with different tests, each run writing new passes at the same time as
+# the other: a rerun of each finds all of its own.
+together = dict(XDG_CACHE_HOME=str(work / 'together'))
+sides = ('left', 'right')
+for side in sides:
+    put(f'{side}/kova.toml', 'name = "shared"\nversion = "0.1.0"\n')
+for n in range(3):
+    for side in sides:
+        put(f'{side}/src/{side}.test.kova', ''.join(f'test "{side} {n} {i}" {{}}\n' for i in range(8)))
+    names = {side: [f'{side} {n} {i}' for i in range(8)] for side in sides}
+    with ThreadPoolExecutor(2) as workers:
+        for side, output in zip(sides, workers.map(lambda side: run(cwd=side, **together), sides)):
+            verdicts(output, **dict.fromkeys(names[side], 'pass'))
+    for side in sides:
+        verdicts(run(cwd=side, **together), **dict.fromkeys(names[side], 'cached'))
 
 # Change an installation without touching the compiler binary or emitted test image.
 install = work / 'install/kova'
@@ -459,7 +483,7 @@ reach.write_text(reach.read_text().replace('test "beside"', 'test "renamed"'))
 verdicts(run(cwd='reach'), **reached, renamed='pass')
 verdicts(run(cwd='reach'), **reached, renamed='cached')
 
-print('test passes: cache hits, live inputs, selection, edits by reach, std C, host effects by reach, renames, overrides, corruption and concurrent publication')
+print('test passes: cache hits, live inputs, selection, edits by reach, std C, host effects by reach, renames, overrides, corruption, concurrent publication and concurrent sets')
 
 # Code added in another file, which sorts first, leaves the passes of the tests that don't reach it:
 # a function with an anonymous function, a test with one (counted before the one the task test spawns

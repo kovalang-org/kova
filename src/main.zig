@@ -450,6 +450,7 @@ pub fn run(arena: Allocator, io: Io, env: *std.process.Environ.Map, out: *Io.Wri
             .system_link = usesProgramC(module, found.c) or runtime == .sanitized,
             .tests = .{
                 .out = out,
+                .package = if (found.standalone != null) null else found.name orelse "",
                 .link = found.c,
                 .seed = opts.seed,
                 .fresh = opts.fresh or opts.internals.items.len != 0,

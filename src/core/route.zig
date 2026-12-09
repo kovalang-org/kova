@@ -15,6 +15,8 @@ const Action = enum { build, run, tests };
 const test_driver = @import("../driver/run_tests.zig");
 const TestRequest = struct {
     out: *Io.Writer,
+    /// The name of the package the tests are of, null for a standalone file.
+    package: ?[]const u8,
     link: @import("../package.zig").CBuild,
     seed: ?u64,
     fresh: bool,
@@ -339,7 +341,7 @@ pub fn image(a: A, io: Io, env: *std.process.Environ.Map, stderr: *Io.Writer, r:
             .runner = if (r.system_link or p.written_tests) try runnerOf(a, env, r.target) else &.{},
         };
         const fresh = test_request.fresh or p.test_raw_pointers;
-        const status = try test_driver.runWithCore(tmp, io, env, test_request.out, r.module, r.input, test_request.link, r.release, r.runtime, test_request.seed, fresh, stderr, test_request.fragments, test_request.timeout, test_request.replay, test_request.selection, core, receipt.test_results);
+        const status = try test_driver.runWithCore(tmp, io, env, test_request.out, r.module, r.input, test_request.package, test_request.link, r.release, r.runtime, test_request.seed, fresh, stderr, test_request.fragments, test_request.timeout, test_request.replay, test_request.selection, core, receipt.test_results);
         receipt.exit_status = status;
         return status;
     }
