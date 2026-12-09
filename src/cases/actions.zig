@@ -589,7 +589,7 @@ pub fn runCase(r: *Runner, dir: Io.Dir, name: []const u8) !Outcome {
         };
         actual = try std.fmt.allocPrint(arena, "{s}{s}", .{ actual, ran });
     } else |_| {};
-    // A library's host program, under AddressSanitizer, then once for each line of
+    // A library's host program, under AddressSanitizer, or once for each line of
     // `host.txt`.
     if (host_fixture and result.term.success() and r.leaves(.host, &.{})) {
         const library = std.mem.indexOf(u8, expected, "\nlibrary: ") orelse expected.len;
@@ -1600,24 +1600,26 @@ const Host = struct {
     declined: ?[]const u8 = null,
 };
 
-/// The case's C host under AddressSanitizer, then once for each line of `host.txt`: what
+/// The case's C host under AddressSanitizer, or once for each line of `host.txt`, each
+/// sanitizer a run of its own, so a case can split its runs into another case: what
 /// they showed, for the snapshot; the first build's blocker; or `failed`, which `r.out` then
 /// says why.
 fn hostRuns(r: *Runner, case_dir: Io.Dir, run_dir: Io.Dir, env: *const std.process.Environ.Map, name: []const u8) !union(enum) { shown: []const u8, declined: []const u8, failed } {
     const arena = r.arena;
-    var lines: std.ArrayList([]const u8) = .empty;
-    try lines.append(arena, "");
-    if (case_dir.readFileAlloc(r.io, "host.txt", arena, .unlimited)) |text| {
-        var it_lines = std.mem.splitScalar(u8, text, '\n');
-        while (it_lines.next()) |line| if (line.len > 0 and line[0] != '#') try lines.append(arena, line);
-    } else |_| {}
-    var shown: []const u8 = "";
-    for (lines.items) |line| {
-        const thread = std.mem.eql(u8, line, "--sanitize=thread");
-        if (line.len > 0 and !thread) {
-            try r.out.print("FAIL {s}: a line of host.txt is `--sanitize=thread`, or a comment after `#`, and `{s}` is neither\n\n", .{ name, line });
+    const text = case_dir.readFileAlloc(r.io, "host.txt", arena, .unlimited) catch |err| switch (err) {
+        error.FileNotFound => null,
+        else => |e| return e,
+    };
+    const lines = switch (try hostLines(arena, text)) {
+        .runs => |runs| runs,
+        .wrong => |why| {
+            try r.out.print("FAIL {s}: {s}\n\n", .{ name, why });
             return .failed;
-        }
+        },
+    };
+    var shown: []const u8 = "";
+    for (lines) |line| {
+        const thread = std.mem.eql(u8, line, "--sanitize=thread");
         const host = host: {
             const measured = r.startAction(.host, if (thread) line else null);
             defer Runner.Action.finish(measured);
@@ -1631,6 +1633,42 @@ fn hostRuns(r: *Runner, case_dir: Io.Dir, run_dir: Io.Dir, env: *const std.proce
         };
     }
     return .{ .shown = shown };
+}
+
+/// The host's runs `host.txt` names, `--sanitize` alone without one; or what is wrong with
+/// it: no run, a line that is no run, or a run named twice.
+fn hostLines(arena: Allocator, text: ?[]const u8) !union(enum) { runs: []const []const u8, wrong: []const u8 } {
+    const given = text orelse return .{ .runs = &.{"--sanitize"} };
+    var lines: std.ArrayList([]const u8) = .empty;
+    var it = std.mem.splitScalar(u8, given, '\n');
+    while (it.next()) |line| {
+        if (line.len == 0 or line[0] == '#') continue;
+        if (!std.mem.eql(u8, line, "--sanitize") and !std.mem.eql(u8, line, "--sanitize=thread"))
+            return .{ .wrong = try std.fmt.allocPrint(arena, "a line of host.txt is `--sanitize`, `--sanitize=thread`, or a comment after `#`, and `{s}` is none of them", .{line}) };
+        for (lines.items) |seen| if (std.mem.eql(u8, seen, line))
+            return .{ .wrong = try std.fmt.allocPrint(arena, "host.txt names `{s}` twice: delete one, as each run shows the same", .{line}) };
+        try lines.append(arena, line);
+    }
+    if (lines.items.len == 0) return .{ .wrong = "host.txt names no run: add a line `--sanitize` or `--sanitize=thread`, or delete the file to run the host under `--sanitize`" };
+    return .{ .runs = lines.items };
+}
+
+test hostLines {
+    const t = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const none = (try hostLines(arena, null)).runs;
+    try t.expectEqual(1, none.len);
+    try t.expectEqualStrings("--sanitize", none[0]);
+    const both = (try hostLines(arena, "# why\n--sanitize=thread\n\n--sanitize\n")).runs;
+    try t.expectEqual(2, both.len);
+    try t.expectEqualStrings("--sanitize=thread", both[0]);
+    try t.expectEqualStrings("--sanitize", both[1]);
+    try t.expect(std.mem.startsWith(u8, (try hostLines(arena, "")).wrong, "host.txt names no run: "));
+    try t.expect(std.mem.startsWith(u8, (try hostLines(arena, "# only a comment\n")).wrong, "host.txt names no run: "));
+    try t.expectEqualStrings("a line of host.txt is `--sanitize`, `--sanitize=thread`, or a comment after `#`, and `--sanitize=address` is none of them", (try hostLines(arena, "--sanitize=address\n")).wrong);
+    try t.expectEqualStrings("host.txt names `--sanitize` twice: delete one, as each run shows the same", (try hostLines(arena, "--sanitize\n--sanitize=thread\n--sanitize\n")).wrong);
 }
 
 fn hasHost(io: Io, dir: Io.Dir) bool {
