@@ -501,7 +501,10 @@ static uint8_t kova_sim_child_output(struct kova_sim_child *c, const struct kova
     kova_string *into[2] = {out, err};
     for (int k = 0; k < 2; k++) {
         struct kova_sim_pipe *pp = &w->pipes[w->opens[c->kept[k]].pipe];
-        const kova_string held = {(const uint8_t *)pp->data.f_items + pp->pos, pp->data.f_count - pp->pos, 0};
+        // An empty rest takes no offset: a pipe that never held a byte has a null buffer, and
+        // null plus even zero is undefined before C2y.
+        const size_t left = pp->data.f_count - pp->pos;
+        const kova_string held = {left == 0 ? NULL : (const uint8_t *)pp->data.f_items + pp->pos, left, 0};
         kova_drop_string(into[k]);
         *into[k] = kova_clone_string(held, at);
         pp->pos = pp->data.f_count = 0;
