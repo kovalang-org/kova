@@ -1,0 +1,142 @@
+// `times`: what `fs::set_mtime` changes, made in a new directory on the real disk, a line a
+// step: the name and the time set, then each name whose time `stat` gives otherwise after it,
+// with that time, or the error the step gave. Every time set is one every file system keeps
+// whole. The tests give the same table on a simulated disk too.
+import std
+import std::fs
+import std::stdout
+
+// The names watched, under the directory `make` fills: the directory itself, a file, a
+// directory and a file in it, a read-only file; and `link`, a link to `f.txt`, whose own time
+// `lstat` gives.
+const WATCHED: [5]String = [".", "f.txt", "d", "d/in.txt", "ro.txt"]
+
+// Each step, a name and seconds from 1970: a file at times before 1970, at 1970 and at the last
+// second 32 bits hold, a directory, a link, a read-only file, and names where nothing is.
+const NAMES: [10]String = [
+    "f.txt",
+    "f.txt",
+    "f.txt",
+    "d",
+    "link",
+    "ro.txt",
+    "missing",
+    "dangling",
+    "f.txt/x",
+    "f.txt",
+]
+const SECONDS: [10]i64 = [
+    -14182940,
+    0,
+    2147483647,
+    946684799,
+    1580608922,
+    1262304000,
+    1000000000,
+    1000000000,
+    1000000000,
+    1000000000,
+]
+
+// The time every name starts with.
+const MADE: i64 = 1000000000
+
+fn create(p: String, text: String, io: std::Io) !std::IoError {
+    var to = try fs::FileWriter.open(p, fs::IfExists.Fail, io)
+    try to->write(text, io)
+}
+
+// The timestamp `seconds` from 1970, which is in range.
+pub fn at(seconds: i64) std::Timestamp {
+    let t: ?std::Timestamp = std::Timestamp.from_unix_seconds(seconds)
+    if t == null {
+        panic("${seconds} is past a std::Timestamp's range")
+    }
+    return t
+}
+
+// Fills `dir`, which is there and empty, with what `WATCHED` names, each at `MADE`, and
+// `link`, and `dangling`, a link to nothing.
+pub fn make(dir: String, io: std::Io) !std::IoError {
+    try create("${dir}/f.txt", "abc", io)
+    try fs::mkdir("${dir}/d", io)
+    try create("${dir}/d/in.txt", "in", io)
+    try create("${dir}/ro.txt", "ro", io)
+    try fs::chmod("${dir}/ro.txt", 0o444, io)
+    try fs::symlink("f.txt", "${dir}/link", io)
+    try fs::symlink("nowhere", "${dir}/dangling", io)
+    for name in WATCHED {
+        try fs::set_mtime("${dir}/${name}", at(MADE), io)
+    }
+}
+
+// What `stat` gives of each watched name under `dir`, which is there, and last `lstat` of the
+// link.
+fn times(dir: String, io: std::Io) List<std::Timestamp>!std::IoError {
+    var out = List<std::Timestamp>.new()
+    for name in WATCHED {
+        let found: ?fs::Stat = try fs::stat("${dir}/${name}", io)
+        if found == null {
+            panic("nothing is at ${dir}/${name}")
+        }
+        out->push(found.mtime)
+    }
+    let link: ?fs::Stat = try fs::lstat("${dir}/link", io)
+    if link == null {
+        panic("nothing is at ${dir}/link")
+    }
+    out->push(link.mtime)
+    return out
+}
+
+// The names whose time is another in `after` than in `before`, each with its time, or `none`.
+fn changes(before: List<std::Timestamp>, after: List<std::Timestamp>) String {
+    var out = ""
+    for i in 0..<after.len() {
+        if after[i] != before[i] {
+            if out.len() > 0 {
+                out->append(", ")
+            }
+            if i < WATCHED.len() {
+                out->append("${WATCHED[i]} ${after[i]}")
+            } else {
+                out->append("the link itself")
+            }
+        }
+    }
+    if out.len() == 0 {
+        return "none"
+    }
+    return out
+}
+
+// The table of each step under `dir`, which `make` filled; last, a write to `f.txt`, which
+// gives it the clock's time.
+pub fn table(dir: String, io: std::Io) String!std::IoError {
+    var out = ""
+    for i in 0..<NAMES.len() {
+        let before: List<std::Timestamp> = try times(dir, io)
+        let t: std::Timestamp = at(SECONDS[i])
+        let set: !std::IoError = fs::set_mtime("${dir}/${NAMES[i]}", t, io)
+        let after: List<std::Timestamp> = try times(dir, io)
+        out->append("${NAMES[i]} ${t}: ")
+        if set.error != null {
+            out->append("${set.error}, changed ${changes(before, after)}\n")
+        } else {
+            out->append("changed ${changes(before, after)}\n")
+        }
+    }
+    var to = try fs::FileWriter.open("${dir}/f.txt", fs::IfExists.Append, io)
+    try to->write("d", io)
+    let written: List<std::Timestamp> = try times(dir, io)
+    out->append("a write to f.txt: f.txt later than it was set: ${written[1] > at(MADE)}")
+    return out
+}
+
+fn main(io: std::Io) !std::IoError {
+    let dir: String = try fs::mkdtemp(io)
+    try make(dir, io)
+    let made: String = try table(dir, io)
+    try fs::remove_tree(dir, io)
+    try stdout::print("${made}\n", io)
+}

@@ -1,5 +1,5 @@
-// What the tests ask of the OS that `std::fs` doesn't give: who runs them, a hard link, and a
-// file's time set.
+// What the tests ask of the OS that `std::fs` doesn't give: who runs them and a hard link; and a
+// file's time set apart from `std::fs`.
 #include <unistd.h>
 #include <fcntl.h>
 #include <stdint.h>
@@ -10,7 +10,7 @@
 #endif
 
 // Sets the modification time of the file at `path` to `seconds` from 1970 and `nanos` past
-// them, as `std::fs` doesn't (deferred), and gives the seconds the file system kept, which
+// them, apart from `fs::set_mtime`, and gives the seconds the file system kept, which
 // may be fewer where it holds a smaller range; -1 where it fails.
 static inline int64_t set_mtime(const char *path, int64_t seconds, int64_t nanos) {
     const struct timespec times[2] = {{0, UTIME_OMIT}, {(time_t)seconds, (long)nanos}};

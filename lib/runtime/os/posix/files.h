@@ -624,6 +624,19 @@ KOVA_RT_INLINE uint8_t kova_os_chmod(kova_string path, uint32_t mode, const char
     return e == 0 ? 0 : kova_os_failure(e);
 }
 
+// `os::set_mtime(path, seconds, nanos)`: the modification time of what is at `path`, through
+// links, set to `seconds` from 1970 and `nanos` past them, its access time left as it was
+// (`UTIME_OMIT`), and 0, or the failure. The file system keeps it to its own precision and
+// range; only the file's owner may set it, whatever its permission bits.
+KOVA_RT_INLINE uint8_t kova_os_set_mtime(kova_string path, int64_t seconds, uint32_t nanos, const char *at) {
+    char *p = kova_c_path(path, at);
+    if (p == NULL) return 4;
+    const struct timespec times[2] = {{.tv_sec = 0, .tv_nsec = UTIME_OMIT}, {.tv_sec = (time_t)seconds, .tv_nsec = (long)nanos}};
+    const int e = kova_disk_utimensat(AT_FDCWD, p, times, 0) == 0 ? 0 : errno;
+    free(p);
+    return e == 0 ? 0 : kova_os_failure(e);
+}
+
 // `os::mkdtemp(mut text)`: a new directory, `0700`, `tmp.` and six random letters and
 // digits, as `mkdtemp(3)` names it, under `$TMPDIR` where it is set and absolute, else
 // `/tmp`, its path into `*out`, an owned string, and 0, or the failure, with `*out` left as

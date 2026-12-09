@@ -370,6 +370,7 @@ const concepts = [_][2][]const u8{
     .{ "rmdir unlink rmtree remove_all", "remove remove_tree" },
     .{ "symlink_metadata", "lstat" },
     .{ "pread pwrite truncate ftruncate seek", "random_access_file read_at write_at" },
+    .{ "chtime utime utimensat futimen set_modified set_time touch", "set_mtime mtime" },
     .{ "filepath pathbuf path_buf basename dirname filepath_join normpath", "path join base parent" },
     .{ "json marshal unmarshal encode decode stringify json_parse json_stringify dump load", "serialize deserialize serde" },
     .{ "hexlify unhexlify fromhex encode_to_string decode_string", "hex encode decode" },

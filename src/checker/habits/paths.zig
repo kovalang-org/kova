@@ -3,7 +3,7 @@
 //! The block at the end holds the disk's answers, `fs::cwd` and `fs::realpath`, by other
 //! languages' names, and `chdir`, which has none; then the functions on names, `fs::stat`,
 //! `readdir`, `mkdir`, `remove`, `remove_tree`, `rename`, `symlink`, `readlink`,
-//! `same_file`, `chmod` and `mkdtemp`, by theirs, and a mode written in decimal.
+//! `same_file`, `chmod`, `mkdtemp` and `set_mtime`, by theirs, and a mode written in decimal.
 
 const std = @import("std");
 const ast = @import("../../ast.zig");
@@ -440,6 +440,7 @@ const NameJob = enum {
     same_file,
     chmod,
     mkdtemp,
+    set_mtime,
 
     /// Another language's names, and ours, for a job: those no module but a disk's has, then
     /// those another module may have, caught only on a module of files or paths.
@@ -479,7 +480,13 @@ const NameJob = enum {
         .{ "tmpdir", .mkdtemp },             .{ "tmpDir", .mkdtemp },
         .{ "temp_dir", .mkdtemp },           .{ "mkdtemp", .mkdtemp },
         .{ "mkdtempSync", .mkdtemp },        .{ "TemporaryDirectory", .mkdtemp },
-        .{ "gettempdir", .mkdtemp },
+        .{ "gettempdir", .mkdtemp },         .{ "Chtimes", .set_mtime },
+        .{ "utime", .set_mtime },            .{ "utimes", .set_mtime },
+        .{ "utimesSync", .set_mtime },       .{ "utimensat", .set_mtime },
+        .{ "futimens", .set_mtime },         .{ "futimes", .set_mtime },
+        .{ "set_file_mtime", .set_mtime },   .{ "set_file_times", .set_mtime },
+        .{ "set_modified", .set_mtime },     .{ "setTimestamps", .set_mtime },
+        .{ "updateTimes", .set_mtime },
     };
     const shared_jobs = [_]Named{
         .{ "exists", .exists }, .{ "Exists", .exists },
@@ -539,6 +546,7 @@ const NameJob = enum {
             .same_file => "whether two paths name one file is `fs::same_file(a, b, io)`, through links: the same device and inode, false where either names nothing",
             .chmod => "the permission bits are set with `fs::chmod(p, mode, io)`, through links, the mode written in octal, as `0o644`",
             .mkdtemp => "a new temporary directory is made with `fs::mkdtemp(io)`, `0o700`, under `$TMPDIR` or `/tmp`, which gives its path; the program removes it, `fs::remove_tree(dir, io)`",
+            .set_mtime => "a modification time is set with `fs::set_mtime(p, mtime, io)`, through links, a `std::Timestamp`, which `fs::stat` gives back as `mtime`; the access time stays as it was",
         };
     }
 };
@@ -602,7 +610,20 @@ fn walkAdvice(c: *Checker, e: *const ast.Expr, root: []const u8, x: ?[]const u8)
     });
 }
 
-pub const method_rows = [_]habits.MethodRow{.{ .handler = walkMethod }};
+pub const method_rows = [_]habits.MethodRow{ .{ .handler = walkMethod }, .{ .handler = fileTimesMethod } };
+
+/// Rust's `file.set_modified(t)` and `set_times(times)`, Zig's `file.setTimestamps(io, …)` and
+/// `updateTimes`: a time is set on the name, not on an open file.
+fn fileTimesMethod(c: *Checker, m: habits.Method) habits.Error!bool {
+    const info = c.table.types()[m.s];
+    if (m.on_type or !info.src.in_std or !isOneOf(info.name, &.{ "fs::FileReader", "fs::FileWriter", "fs::RandomAccessFile" })) return false;
+    if (!isOneOf(m.name.text, &.{ "set_modified", "set_times", "setTimestamps", "updateTimes" })) return false;
+    for (m.args) |a| try c.argAlone(a);
+    const message = try c.print("`{s}` has no function `{s}`: {s}", .{ info.name, m.name.text, NameJob.set_mtime.what() });
+    const fs = try c.file.fixModule(c.arena, c.file.modules.find("std::fs").?);
+    try c.report(m.name.start, "unknown-function", message, try c.print("set it by the file's path, `{s}::set_mtime(p, mtime, io)`, `mtime` a `std::Timestamp`", .{fs.name}));
+    return true;
+}
 
 fn walkMethod(c: *Checker, m: habits.Method) habits.Error!bool {
     const name = m.name.text;
@@ -677,6 +698,9 @@ fn nameFix(c: *Checker, e: *const ast.Expr, missing: []const u8, at: u32, job: N
         // integer or a literal is.
         .chmod => if (paths.len < 2 or !(types[1].isInt() or std.ascii.isDigit(paths[1][0]))) try c.print("write `{s}::chmod({s}, 0o644, {s})`, the mode in octal", .{ fs.name, p, io }) else null,
         .mkdtemp => null,
+        // Go's `os.Chtimes(p, atime, mtime)` and Python's `os.utime(p, times)` take both times,
+        // Rust's `set_modified` a file, and C's `futimens` a descriptor.
+        .set_mtime => try c.print("write `{s}::set_mtime({s}, mtime, {s})`, `mtime` a `std::Timestamp`, as `time::now({s})`", .{ fs.name, if (paths.len > 0 and types[0] == .string) p else "p", io, io }),
         else => if (paths.len < 1) try c.print("write `{s}::{s}(p, io)`", .{ fs.name, @tagName(job) }) else null,
     };
     if (words) |w| {

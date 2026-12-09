@@ -1090,6 +1090,23 @@ KOVA_RT_INLINE uint8_t kova_os_sim_chmod(void *world, kova_string path, uint32_t
     return 0;
 }
 
+// `os::sim_set_mtime(world, path, seconds, nanos)`: as `os::set_mtime`, on the world's disk,
+// through links, to the nanosecond: the time stays until the next change sets the calendar
+// clock's (`kova_sim_touch`). The world's one user owns every node, so only the walk is
+// checked.
+KOVA_RT_INLINE uint8_t kova_os_sim_set_mtime(void *world, kova_string path, int64_t seconds, uint32_t nanos, const char *at) {
+    struct kova_world *w = kova_sim_here(world, at);
+    struct kova_sim_path p;
+    size_t node, k;
+    const uint8_t failure = kova_sim_resolve(w, path, true, &p, &node, &k, at);
+    kova_bytes_free(p.real);
+    if (failure != 0) return failure;
+    if (w->nodes[node].fixture) return 6;
+    w->nodes[node].mtime_seconds = seconds;
+    w->nodes[node].mtime_nanos = nanos;
+    return 0;
+}
+
 // `os::sim_mkdtemp(world, mut text)`: as `os::mkdtemp`, on the world's disk: a new directory,
 // `0o700`, `/tmp/tmp.` and six letters and digits from the world's seeded generator, a name
 // not taken, that path into `*out`, through a link at `/tmp` too, as the real disk's, and 0,

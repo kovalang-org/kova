@@ -1,0 +1,205 @@
+// `fs::set_mtime`, each a program over a directory `dir` that is there and empty, given an
+// `io`, run on a simulated disk and on the real one, in a directory `fs::mkdtemp` makes, where
+// each must agree; then what only one disk shows: a simulated disk keeps every time to the
+// nanosecond and its clock takes over at the next change, and a real file system keeps what
+// it can.
+import c
+import std
+import std::fs
+import std::ptr
+import std::testing
+import std::time
+
+// When what is at `p`, which is there, last changed.
+fn mtime_of(p: String, io: std::Io) std::Timestamp!std::IoError {
+    let found: ?fs::Stat = try fs::stat(p, io)
+    if found == null {
+        panic("nothing is at ${p}")
+    }
+    return found.mtime
+}
+
+// The timestamp `text` names, which is one.
+fn parsed(text: String) std::Timestamp {
+    let t: ?std::Timestamp = std::Timestamp.parse(text)
+    if t == null {
+        panic("${text} is no timestamp")
+    }
+    return t
+}
+
+// `p` as C takes it, which holds no NUL byte.
+fn c_path(p: String) ptr::CString {
+    let path: ?ptr::CString = ptr::CString.from(p.clone())
+    if path == null {
+        panic("unexpected NUL in ${p}")
+    }
+    return path
+}
+
+// Each step changes the time of what it names alone, through a link the file's and not the
+// link's own; a read-only file's owner sets it; nothing there, a link to nothing and a file
+// before a `/` are errors that change nothing; a write sets the clock's time again.
+fn table_edges(dir: String, io: std::Io) !std::IoError {
+    try make(dir, io)
+    let made: String = try table(dir, io)
+    testing::expect_eq(made, """
+        f.txt 1969-07-20T20:17:40Z: changed f.txt 1969-07-20T20:17:40Z
+        f.txt 1970-01-01T00:00:00Z: changed f.txt 1970-01-01T00:00:00Z
+        f.txt 2038-01-19T03:14:07Z: changed f.txt 2038-01-19T03:14:07Z
+        d 1999-12-31T23:59:59Z: changed d 1999-12-31T23:59:59Z
+        link 2020-02-02T02:02:02Z: changed f.txt 2020-02-02T02:02:02Z
+        ro.txt 2010-01-01T00:00:00Z: changed ro.txt 2010-01-01T00:00:00Z
+        missing 2001-09-09T01:46:40Z: no such file or directory, changed none
+        dangling 2001-09-09T01:46:40Z: no such file or directory, changed none
+        f.txt/x 2001-09-09T01:46:40Z: a part of the path is not a directory, changed none
+        f.txt 2001-09-09T01:46:40Z: changed f.txt 2001-09-09T01:46:40Z
+        a write to f.txt: f.txt later than it was set: true
+        """)
+}
+
+// A directory that can't be searched refuses a time to what is in it, and keeps it.
+fn refused_edges(dir: String, io: std::Io) !std::IoError {
+    try make(dir, io)
+    try fs::chmod("${dir}/d", 0o600, io)
+    testing::expect_err(fs::set_mtime("${dir}/d/in.txt", at(0), io), std::IoError.PermissionDenied)
+    try fs::chmod("${dir}/d", 0o755, io)
+    let kept: std::Timestamp = try mtime_of("${dir}/d/in.txt", io)
+    testing::expect(kept == at(1000000000))
+}
+
+test "each step" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    try fs::mkdir("steps", io)
+    try table_edges("steps", io)
+}
+
+test "each step, on the real disk" (io: std::Io) {
+    let dir: String = try fs::mkdtemp(io)
+    try table_edges(dir, io)
+    try fs::remove_tree(dir, io)
+}
+
+test "a permission refused" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    try fs::mkdir("refused", io)
+    try refused_edges("refused", io)
+}
+
+#c(never_blocks)
+test "a permission refused, on the real disk" (io: std::Io) {
+    // The superuser is refused nothing.
+    if c::geteuid() == 0 {
+        return
+    }
+    let dir: String = try fs::mkdtemp(io)
+    try refused_edges(dir, io)
+    try fs::remove_tree(dir, io)
+}
+
+#c(thread_bound)
+test "another user's file, even one the program may write, on the real disk" (io: std::Io) {
+    // `/tmp` is the superuser's, and anyone may write in it; the superuser, or a user who owns
+    // it, is refused nothing. The time asked for is the one it has, so it changes nothing were
+    // it set.
+    if c::geteuid() == 0 || c::owner_of(c_path("/tmp")) == i64(c::geteuid()) {
+        return
+    }
+    let tmp: std::Timestamp = try mtime_of("/tmp", io)
+    testing::expect_err(fs::set_mtime("/tmp", tmp, io), std::IoError.PermissionDenied)
+}
+
+#c(thread_bound)
+test "the access time stays as it was, on the real disk" (io: std::Io) {
+    let dir: String = try fs::mkdtemp(io)
+    try create("${dir}/f.txt", "", io)
+    let path: ptr::CString = c_path("${dir}/f.txt")
+    testing::expect(c::set_atime(path, 1000000000, 500000000) == 0)
+    let read: i64 = c::atime_of(path)
+    try fs::set_mtime("${dir}/f.txt", at(0), io)
+    testing::expect(c::atime_of(path) == read)
+    try fs::set_mtime("${dir}/f.txt", parsed("2030-01-01T00:00:00.25Z"), io)
+    testing::expect(c::atime_of(path) == read)
+    try fs::remove_tree(dir, io)
+}
+
+test "a simulated disk keeps every time to the nanosecond, until the clock's" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    try fs::mkdir("d", io)
+    var to = try fs::FileWriter.open("d/f.txt", fs::IfExists.Fail, io)
+    let start: std::Timestamp = testing::simulated_start()
+    for text in [
+        "2001-09-09T01:46:40.123456789Z",
+        "0000-01-01T00:00:00Z",
+        "9999-12-31T23:59:59.999999999Z",
+        "1969-12-31T23:59:59.000000001Z",
+    ] {
+        try fs::set_mtime("d/f.txt", parsed(text), io)
+        let kept: std::Timestamp = try mtime_of("d/f.txt", io)
+        testing::expect_eq("${kept}", text)
+    }
+    // A time set changes neither the directory nor the clock, and a wait leaves it.
+    let dir: std::Timestamp = try mtime_of("d", io)
+    testing::expect(dir == start)
+    testing::expect(time::now(io) == start)
+    try time::sleep(1h, io)
+    let slept: std::Timestamp = try mtime_of("d/f.txt", io)
+    testing::expect_eq("${slept}", "1969-12-31T23:59:59.000000001Z")
+    // The next write takes the clock's time, after a wait and after `set_now` too.
+    try to->write("x", io)
+    let written: std::Timestamp = try mtime_of("d/f.txt", io)
+    testing::expect(written == start + 1h)
+    sim.set_now(parsed("2030-06-01T12:00:00Z"))
+    try fs::set_mtime("d/f.txt", start, io)
+    let set: std::Timestamp = try mtime_of("d/f.txt", io)
+    testing::expect(set == start)
+    try to->write("y", io)
+    let later: std::Timestamp = try mtime_of("d/f.txt", io)
+    testing::expect_eq("${later}", "2030-06-01T12:00:00Z")
+}
+
+test "a stopped io sets nothing" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    try create("f.txt", "", io)
+    testing::expect_err(fs::set_mtime("f.txt", at(0), io.within(0s)), std::IoError.TimedOut)
+    let kept: std::Timestamp = try mtime_of("f.txt", io)
+    testing::expect(kept == testing::simulated_start())
+}
+
+test "a real file system keeps the whole seconds of a finer time, before 1970 too" (io: std::Io) {
+    let dir: String = try fs::mkdtemp(io)
+    try create("${dir}/f.txt", "", io)
+    let fine: std::Timestamp = parsed("2001-09-09T01:46:40.123456789Z")
+    try fs::set_mtime("${dir}/f.txt", fine, io)
+    // To the nanosecond on most, to the second or coarser on some; never later.
+    let kept: std::Timestamp = try mtime_of("${dir}/f.txt", io)
+    testing::expect(kept.unix_seconds() == 1000000000 && kept <= fine)
+    // Half a second before 1970 is a second before it and half a second past that.
+    let early: std::Timestamp = parsed("1969-12-31T23:59:59.5Z")
+    try fs::set_mtime("${dir}/f.txt", early, io)
+    let kept_early: std::Timestamp = try mtime_of("${dir}/f.txt", io)
+    testing::expect(kept_early.unix_seconds() == -1 && kept_early <= early)
+    try fs::remove_tree(dir, io)
+}
+
+test "a real file system keeps a time past its range as the end of it, on Linux" (io: std::Io) {
+    if i32(c::CLAMPS_TO_RANGE) == 0 {
+        return
+    }
+    let dir: String = try fs::mkdtemp(io)
+    try create("${dir}/f.txt", "", io)
+    // Each of a std::Timestamp's ends, kept whole or as the end of the file system's range,
+    // which is at least what 32 bits of seconds hold, 1901-12-13T20:45:52Z to
+    // 2038-01-19T03:14:07Z.
+    let last: std::Timestamp = parsed("9999-12-31T23:59:59.999999999Z")
+    try fs::set_mtime("${dir}/f.txt", last, io)
+    let late: std::Timestamp = try mtime_of("${dir}/f.txt", io)
+    testing::expect(late == last || (late >= parsed("2038-01-19T03:14:07Z") && late < last))
+    let first: std::Timestamp = parsed("0000-01-01T00:00:00Z")
+    try fs::set_mtime("${dir}/f.txt", first, io)
+    let early: std::Timestamp = try mtime_of("${dir}/f.txt", io)
+    testing::expect(early == first || (early <= parsed("1901-12-13T20:45:52Z") && early > first))
+    try fs::remove_tree(dir, io)
+}

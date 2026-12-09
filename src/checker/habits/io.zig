@@ -244,7 +244,7 @@ fn standardStreamCall(c: *Checker, s: Shape) habits.Error!bool {
 /// it holds.
 fn fsCall(c: *Checker, s: Shape) habits.Error!bool {
     _ = try c.argsAlone(s.args);
-    try c.report(s.missingAt(), "unknown-function", try s.missing(c), "a file is opened with `fs::FileReader.open(path, io)` to read or `fs::FileWriter.open(path, if_exists, io)` to write, or `fs::Draft.open(path, io)` to replace it whole, or `fs::RandomAccessFile.open(path, if_missing, io)` for offsets, and its own functions read or write it; the functions on names are `fs::stat`, `lstat`, `readdir`, `readlink`, `realpath`, `same_file`, `cwd`, `mkdir`, `mkdtemp`, `remove`, `remove_tree`, `rename`, `symlink` and `chmod`, each taking `io`");
+    try c.report(s.missingAt(), "unknown-function", try s.missing(c), "a file is opened with `fs::FileReader.open(path, io)` to read or `fs::FileWriter.open(path, if_exists, io)` to write, or `fs::Draft.open(path, io)` to replace it whole, or `fs::RandomAccessFile.open(path, if_missing, io)` for offsets, and its own functions read or write it; the functions on names are `fs::stat`, `lstat`, `readdir`, `readlink`, `realpath`, `same_file`, `cwd`, `mkdir`, `mkdtemp`, `remove`, `remove_tree`, `rename`, `symlink`, `chmod` and `set_mtime`, each taking `io`");
     return true;
 }
 
@@ -635,6 +635,7 @@ pub const RawIo = struct {
         .{ .name = "readlink", .module = "std::fs", .call = "`fs::readlink({first}, {x})`", .value = "fs::readlink", .type = "fn(String, std::Io) ?String!std::IoError" },
         .{ .name = "same_file", .module = "std::fs", .call = "`fs::same_file({first}, {second}, {x})`", .value = "fs::same_file", .type = "fn(String, String, std::Io) bool!std::IoError" },
         .{ .name = "chmod", .module = "std::fs", .call = "`fs::chmod({first}, {second}, {x})`", .value = "fs::chmod", .type = "fn(String, u32, std::Io) !std::IoError" },
+        .{ .name = "set_mtime", .module = "std::fs", .call = "`fs::set_mtime({first}, mtime, {x})`", .value = "fs::set_mtime", .type = "fn(String, std::Timestamp, std::Io) !std::IoError" },
         .{ .name = "mkdtemp", .module = "std::fs", .call = "`fs::mkdtemp({x})`", .value = "fs::mkdtemp", .type = "fn(std::Io) String!std::IoError" },
         .{ .name = "draft_open", .module = "std::fs", .call = "`fs::Draft.open({first}, {x})`", .value = "fs::Draft.open", .type = "fn(String, std::Io) fs::Draft!std::IoError" },
         .{ .name = "draft_finish", .module = "std::fs", .call = "`draft.finish({x})`, on an `fs::Draft`", .value = "fs::Draft.finish", .type = "fn(own fs::Draft, std::Io) !std::IoError" },
