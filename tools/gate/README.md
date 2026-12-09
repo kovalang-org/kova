@@ -60,6 +60,8 @@ A whole `full` run on a commit that has a whole `main` run takes each lane `main
 
 `batch.py` is the engine for the committed tiers. It plans the lanes below and validates command verdicts and coverage. Other compiler checks share the installed ReleaseSafe compiler with lowered verification, except Debug units, slow units, and the standalone `check-docs` lane, which uses a Debug build.
 
+No lane runs the compiler as released: the release archives hold a ReleaseFast `kova` ([archive.py](../release/archive.py)), and the [release workflow](../../.github/workflows/release.yml) runs the cases with each archive's own on its platform's runner before it publishes ([cases.py](../release/cases.py)): the ordinary pass on x86-64 Linux, the first pass of the target lane, against its ratchet, on arm64 Linux and macOS. A case that fails only there is the released compiler's own bug, miscompiled or undefined behaviour the safety checks would have stopped, or one of the platform's machine: the macOS check runs on `macos-15`, older than the tiers' `macos-26`. The pass took 416 s wall and 1,528 CPU-s on x86-64 Linux, 176 s and 610 CPU-s on arm64 Linux, and 629 to 1,211 s and 1,560 to 2,642 CPU-s on macOS (3 cores), plus about 2 minutes to set up and build the case runner. It runs after the archives' build, beside the release's `main` tier, whose macOS job takes about as long as both, so it costs the release little wall time and the nightly `full` nothing: a `full` lane would test only an x86-64 build like the released one, a day sooner, and none of the archives themselves.
+
 | Lane | `main` | `full` |
 |---|---|---|
 | `zig-fmt` | Tracked Zig files outside `vendor/` | Same |
