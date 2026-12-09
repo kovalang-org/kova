@@ -1,4 +1,4 @@
-"""The workflow's side of a hosted run: whether a commit is judged, and the job summary."""
+"""The workflow's side of a hosted run: a branch checked as main, and the job summary."""
 
 import json
 from pathlib import Path
@@ -6,48 +6,9 @@ import subprocess
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
-import urllib.error
 
 import workflow
-from workflow import judged_by, keep, red_lanes, summary
-
-
-def job(conclusion, name='x86-64 Linux'):
-    return {'name': name, 'steps': [{'name': 'Checkout', 'conclusion': 'success'}, {'name': 'Run', 'conclusion': conclusion}]}
-
-
-class Judged(unittest.TestCase):
-    def test_only_the_same_job_of_another_whole_main_whose_run_step_ended_judges_the_commit(self):
-        runs = [{'id': 1, 'display_title': 'main', 'html_url': 'one'},
-                {'id': 2, 'display_title': 'main --only cases', 'html_url': 'two'},
-                {'id': 3, 'display_title': 'main', 'html_url': 'three'},
-                {'id': 4, 'display_title': 'main', 'html_url': 'four'}]
-        jobs = {1: [job('cancelled'), job('success', 'arm64 macOS')], 2: [job('success')], 3: [job('skipped')],
-                4: [job('failure'), job('cancelled', 'arm64 macOS')]}
-        self.assertEqual(judged_by(runs, jobs.get, 9, 'x86-64 Linux'), 'four')
-        self.assertIsNone(judged_by(runs, jobs.get, 4, 'x86-64 Linux'))
-        self.assertIsNone(judged_by(runs[:3], jobs.get, 9, 'x86-64 Linux'))
-        self.assertEqual(judged_by(runs, jobs.get, 9, 'arm64 macOS'), 'one')
-        self.assertIsNone(judged_by(runs[1:], jobs.get, 9, 'arm64 macOS'))
-
-    def test_an_api_error_runs_the_commit_rather_than_skip_it_or_fail(self):
-        with TemporaryDirectory(prefix='kova-gate-tests.', dir='/var/tmp') as tmp:
-            out = Path(tmp) / 'output'
-            env = {'GITHUB_REPOSITORY': 'o/r', 'GITHUB_SHA': 'c' * 40, 'WORKFLOW': 'tests.yml', 'JOB': 'x86-64 Linux',
-                   'GITHUB_RUN_ID': '9', 'GITHUB_OUTPUT': str(out)}
-            with (patch.dict('os.environ', env), patch('builtins.print'),
-                  patch.object(workflow, 'api', side_effect=urllib.error.URLError('down'))):
-                self.assertEqual(workflow.judged(), 0)
-            self.assertEqual(out.read_text(), 'skip=false\n')
-
-    def test_only_runs_of_main_are_asked(self):
-        with TemporaryDirectory(prefix='kova-gate-tests.', dir='/var/tmp') as tmp:
-            env = {'GITHUB_REPOSITORY': 'o/r', 'GITHUB_SHA': 'c' * 40, 'WORKFLOW': 'tests.yml', 'JOB': 'x86-64 Linux',
-                   'GITHUB_RUN_ID': '9', 'GITHUB_OUTPUT': str(Path(tmp) / 'output')}
-            with (patch.dict('os.environ', env), patch('builtins.print'),
-                  patch.object(workflow, 'api', return_value={'workflow_runs': []}) as api):
-                workflow.judged()
-            self.assertIn('branch=main&', api.call_args.args[0])
+from workflow import keep, red_lanes, summary
 
 
 class AsMain(unittest.TestCase):

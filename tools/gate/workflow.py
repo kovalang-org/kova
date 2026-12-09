@@ -2,18 +2,10 @@
 """The GitHub Actions workflow's side of a `main` or `full` run (.github/workflows/tests.yml): what the run needs
 around tools/test.py, which plans, runs and judges it.
 
-  tools/gate/workflow.py judged         whether another run's job already judged this commit with a whole `main`
   tools/gate/workflow.py setup DIR      the host's packages (and on Linux its user manager); Zig and Go in DIR;
                                         on another branch, its commit as main (in a GitHub Actions job only)
   tools/gate/workflow.py zig DIR        Zig alone, as setup installs it (the release workflow's build)
   tools/gate/workflow.py report OUT     the job summary, and the artifact's files in OUT
-
-`judged` (a scheduled `main`): GitHub's API through GITHUB_TOKEN lists this workflow's newest 100 runs on GITHUB_SHA
-on main (a run on another branch judges nothing of main's); another run titled `main` (a whole `main`, not `--only`
-or `--at`) whose job named JOB (this one's, as `x86-64 Linux`) ended its Run step passed or failed judged it, so
-this job ends at once. A job that was cancelled or ended this way judged nothing. On a tip unchanged for about two
-days the judging run falls out of those 100, and one more `main` runs. An API error is a warning and the run goes
-on: a redundant run costs less than a commit never judged. Writes `skip=true` or `skip=false` to GITHUB_OUTPUT.
 
 `setup` refuses a run of a lane alone (ONLY) that no job's machine runs (NO_JOB), which every job would find
 not run there and pass with nothing run. Then, on the machine's platform (PLATFORMS): the packages the run needs
@@ -79,47 +71,11 @@ profile bwrap /usr/bin/bwrap flags=(unconfined) {
 BREW = ['coreutils', 'gnu-time', 'openssl@3']
 # GitHub keeps a step summary up to 1 MiB.
 SUMMARY_BYTES = 900_000
-API = 'https://api.github.com'
 
 
 def output(path_variable, line):
     with open(os.environ[path_variable], 'a') as out:
         out.write(line + '\n')
-
-
-def api(path):
-    request = urllib.request.Request(API + path, headers={
-        'Authorization': f'Bearer {os.environ["GITHUB_TOKEN"]}', 'Accept': 'application/vnd.github+json'})
-    with urllib.request.urlopen(request, timeout=30) as response:
-        return json.load(response)
-
-
-def judged_by(runs, jobs, this_run, name):
-    """Whether one of `runs` (the API's run objects) other than `this_run` judged its commit with a whole `main`:
-    its job called `name` ended its Run step passed or failed. `jobs(run_id)`: the API's job objects of a run."""
-    for run in runs:
-        if run['id'] == this_run or run['display_title'] != 'main':
-            continue
-        for job in jobs(run['id']):
-            if job['name'] == name and any(step['name'] == 'Run' and step.get('conclusion') in ('success', 'failure')
-                   for step in job.get('steps') or ()):
-                return run['html_url']
-    return None
-
-
-def judged():
-    repo, sha, workflow = os.environ['GITHUB_REPOSITORY'], os.environ['GITHUB_SHA'], os.environ['WORKFLOW']
-    try:
-        runs = api(f'/repos/{repo}/actions/workflows/{workflow}/runs?head_sha={sha}&branch=main&per_page=100')
-        runs = runs['workflow_runs']
-        by = judged_by(runs, lambda run: api(f'/repos/{repo}/actions/runs/{run}/jobs?per_page=100')['jobs'],
-                       int(os.environ['GITHUB_RUN_ID']), os.environ['JOB'])
-    except (OSError, ValueError, KeyError, TypeError) as error:  # urllib's errors are OSErrors
-        print(f'::warning::could not ask whether {sha} is judged ({error}); running it')
-        by = None
-    print(f'{sha}: judged by {by}' if by else f'{sha}: not judged yet')
-    output('GITHUB_OUTPUT', f'skip={str(bool(by)).lower()}')
-    return 0
 
 
 def fetch(url, sha256, into):
@@ -263,8 +219,6 @@ def report(out):
 
 
 def main(argv):
-    if argv[:1] == ['judged'] and len(argv) == 1:
-        return judged()
     if argv[:1] in (['setup'], ['zig'], ['report']) and len(argv) == 2:
         return {'setup': setup, 'zig': zig, 'report': report}[argv[0]](argv[1])
     raise SystemExit(__doc__)

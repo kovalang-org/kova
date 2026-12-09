@@ -1,19 +1,17 @@
-# The committed tiers on GitHub-hosted runners: `main` every 30 minutes on the tip of main, `full` nightly, either
-# by hand (`tier`, `at`, `only`). A job per machine: x86-64 Linux runs every lane but the target lanes, and arm64
-# Linux and macOS each run their own target lane in place. tools/test.py plans, runs and judges each job's part
-# (tools/gate/README.md); this file only prepares the machine, starts it and keeps its report. A tier is green when
-# all its jobs are. release.yml calls it for `main` on the commit it releases. test.py checks commits of main with
-# main's tools; a run on another branch checks that branch as if it were main. Scheduled runs of a tier run one at a
-# time on each machine; any other run never waits for them.
+# The committed tiers on GitHub-hosted runners, each run started by a dispatch: `tier`, and by hand `at` and `only`. The
+# file has no schedule: a timer outside GitHub starts a tier on the tip of main when that commit has no whole run of the
+# tier yet, `main` every 30 minutes and `full` nightly, with `tick`, which queues them by tier: one at a time on each
+# machine. A job per machine: x86-64 Linux runs every lane but the target lanes, and arm64 Linux and macOS each run
+# their own target lane in place. tools/test.py plans, runs and judges each job's part (tools/gate/README.md); this file
+# only prepares the machine, starts it and keeps its report. A tier is green when all its jobs are. release.yml calls it
+# for `main` on the commit it releases. test.py checks commits of main with main's tools; a run on another branch checks
+# that branch as if it were main.
 name: tests
 run-name: >-
-  ${{ inputs.tier || (github.event.schedule == '13 18 * * *' && 'full') || 'main' }}${{
-  inputs.only && format(' --only {0}', inputs.only) || '' }}${{ inputs.at && format(' --at {0}', inputs.at) || '' }}
+  ${{ inputs.tier || 'main' }}${{ inputs.only && format(' --only {0}', inputs.only) || '' }}${{
+  inputs.at && format(' --at {0}', inputs.at) || '' }}
 
 on:
-  schedule:
-    - cron: '6,36 * * * *'  # main
-    - cron: '13 18 * * *'  # full, 02:13 in UTC+8
   workflow_call:  # release.yml: `main` on the release's commit
   workflow_dispatch:
     inputs:
@@ -28,10 +26,13 @@ on:
       only:
         description: one lane and its prerequisites
         required: false
+      tick:
+        description: join the tier's queue (one at a time on each machine; a newer run replaces one waiting); leave off by hand
+        type: boolean
+        default: false
 
 permissions:
   contents: read
-  actions: read
 
 jobs:
   tests:
@@ -46,13 +47,14 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 360
     concurrency:
-      # The runs of one schedule share a group on each machine, so that two never overlap; any other run (by hand, on
-      # a branch, a release's) has one of its own, so that it never queues behind a scheduled run nor cancels a
-      # pending one.
-      group: ${{ github.event_name == 'schedule' && github.event.schedule || github.run_id }}-${{ matrix.runner }}
+      # The runs with `tick` of a tier share a group on each machine, so that two never overlap (a newer one waits, and
+      # replaces one already waiting), whatever their `at`, `only` or branch; any other run (by hand, on a branch, a
+      # release's, which has no `tick`) has one of its own, so that it never queues behind them nor replaces one that is
+      # waiting.
+      group: ${{ inputs.tick && inputs.tier || github.run_id }}-${{ matrix.runner }}
       cancel-in-progress: false
     env:
-      TIER: ${{ inputs.tier || (github.event.schedule == '13 18 * * *' && 'full') || 'main' }}
+      TIER: ${{ inputs.tier || 'main' }}
       AT: ${{ inputs.at }}
       ONLY: ${{ inputs.only }}
     steps:
@@ -62,26 +64,15 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Skip a commit already judged
-        id: judged
-        if: github.event_name == 'schedule' && env.TIER == 'main'
-        run: python3 tools/gate/workflow.py judged
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-          WORKFLOW: tests.yml
-          JOB: ${{ matrix.name }}
-
       - name: Host tools
-        if: steps.judged.outputs.skip != 'true'
         run: python3 tools/gate/workflow.py setup "$RUNNER_TEMP/toolchains"
 
       - name: Run
-        if: steps.judged.outputs.skip != 'true'
         run: python3 tools/test.py "$TIER" ${AT:+--at "$AT"} ${ONLY:+--only "$ONLY"}
 
       - name: Report
         id: report
-        if: always() && steps.judged.outputs.skip != 'true'
+        if: always()
         run: python3 tools/gate/workflow.py report "$RUNNER_TEMP/report"
 
       - name: Keep the report
