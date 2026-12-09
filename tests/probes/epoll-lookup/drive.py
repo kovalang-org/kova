@@ -1,5 +1,6 @@
 """Unchanged http::serve and http::Client against ephemeral IPv4 loopback."""
 import contextlib
+import errno
 import http.client
 import os
 import select
@@ -34,11 +35,42 @@ def exchange(port, upstream, path, host):
             assert response.status == 201 and response.read() == body
 
 
-def drive(binary, detached):
-    with socket.socket() as upstream, contextlib.ExitStack() as stack:
-        upstream.settimeout(3)
+def upstream_listener(stack):
+    """A listener at 127.0.0.1 whose port is held, unlistened, at ::1 too.
+
+    `localhost` may give ::1 first, and another program's IPv6 listener at the same port
+    number (as NFS's lock daemons keep in the ephemeral range) would take the dial and
+    answer or reset it. Held but not listening, ::1 refuses, and the dial goes on to
+    127.0.0.1 as resolver order has it.
+    """
+    for _ in range(64):
+        upstream = socket.socket()
         upstream.bind(("127.0.0.1", 0))
+        held = None
+        try:
+            held = socket.socket(socket.AF_INET6)
+            held.bind(("::1", upstream.getsockname()[1]))
+        except OSError as e:
+            if held is not None:
+                held.close()
+            if e.errno == errno.EADDRINUSE:
+                upstream.close()
+                continue
+            # No IPv6 loopback: nothing listens there either.
+            if e.errno not in (errno.EAFNOSUPPORT, errno.EADDRNOTAVAIL):
+                raise
+        else:
+            stack.enter_context(held)
+        stack.enter_context(upstream)
+        upstream.settimeout(3)
         upstream.listen()
+        return upstream
+    raise AssertionError("no port free at both loopbacks")
+
+
+def drive(binary, detached):
+    with contextlib.ExitStack() as stack:
+        upstream = upstream_listener(stack)
         app = subprocess.Popen([binary, str(upstream.getsockname()[1])], stdout=subprocess.PIPE)
         stack.callback(app.wait, 3)
         stack.callback(lambda: app.poll() is None and app.kill())
