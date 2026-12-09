@@ -87,8 +87,8 @@ pub const Source = struct {
     /// The text of a 1-based line, without its line ending.
     pub fn lineText(s: Source, line: u32) []const u8 {
         const start = s.line_starts[line - 1];
-        var end = start;
-        while (end < s.text.len and s.text[end] != '\n') end += 1;
+        // The next line starts after this one's newline; the last ends with the text.
+        var end = if (line < s.line_starts.len) s.line_starts[line] - 1 else s.text.len;
         if (end > start and s.text[end - 1] == '\r') end -= 1;
         return s.text[start..end];
     }
@@ -195,6 +195,37 @@ test applyEdit {
     try std.testing.expectEqual(@as(u32, 4), try editedFrom(a, 13, &edit));
 }
 
+test "a long line is shown around its place" {
+    var state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer state.deinit();
+    const a = state.allocator();
+    // The place at byte 400; the cut would start at byte 200, inside the `é`, so it starts
+    // before it; 400 bytes on, it ends in the `y`s. The caret's blank: a space for the `…`
+    // and one for each character shown before the place, the `é` included.
+    const xs: [199]u8 = @splat('x');
+    const ys: [699]u8 = @splat('y');
+    const line = try std.mem.concat(a, u8, &.{ &xs, "é", xs[0..99], &ys });
+    var out: std.Io.Writer.Allocating = .init(a);
+    try renderOne(&out.writer, .{ .name = "n", .file = "f.kova", .line = 1, .col = 401, .line_text = line, .message = "m", .fix = null });
+    const shown = line[199..599];
+    const spaces: [201]u8 = @splat(' ');
+    const caret = try std.mem.concat(a, u8, &.{ &spaces, "^" });
+    try std.testing.expectEqualStrings(try std.mem.concat(a, u8, &.{ "f.kova:1:401: error[n]: m\n    …", shown, "…\n    ", caret, "\n" }), out.written());
+    // Near the end of the line, its last `max_quote` bytes.
+    out.clearRetainingCapacity();
+    try renderOne(&out.writer, .{ .name = "n", .file = "f.kova", .line = 1, .col = 999, .line_text = line, .message = "m", .fix = null });
+    const end_spaces: [400]u8 = @splat(' ');
+    try std.testing.expectEqualStrings(try std.mem.concat(a, u8, &.{ "f.kova:1:999: error[n]: m\n    …", line[599..], "\n    ", &end_spaces, "^\n" }), out.written());
+    // A line of `max_quote` bytes is shown whole.
+    out.clearRetainingCapacity();
+    try renderOne(&out.writer, .{ .name = "n", .file = "f.kova", .line = 1, .col = 1, .line_text = line[0..max_quote], .message = "m", .fix = null });
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "…") == null);
+    // A tab is copied, a wide character takes two spaces, any other one.
+    out.clearRetainingCapacity();
+    try renderOne(&out.writer, .{ .name = "n", .file = "f.kova", .line = 1, .col = 8, .line_text = "\t日é x", .message = "m", .fix = null });
+    try std.testing.expectEqualStrings("f.kova:1:8: error[n]: m\n    \t日é x\n    \t    ^\n", out.written());
+}
+
 pub const module_dot_type = "a type from an imported module uses `::` after the module's name in this file, not `.`";
 
 pub const CastProbe = struct { at: u32, checked: bool = false };
@@ -268,7 +299,50 @@ pub const List = struct {
     pub fn print(l: *List, comptime fmt: []const u8, args: anytype) ![]const u8 {
         return std.fmt.allocPrint(l.arena, fmt, args);
     }
+
+    /// `code`, source a fix quotes, as the fix shows it: whole, or its first `max_quote`
+    /// bytes and `…`, so that no copy of it is longer.
+    pub fn quote(l: *List, code: []const u8) ![]const u8 {
+        if (code.len <= max_quote) return code;
+        return l.print("{s}…", .{code[0..charStart(code, max_quote)]});
+    }
 };
+
+/// The most bytes of source a diagnostic shows: of a longer line (generated code, a file
+/// on one line), the part around its place; of longer code a fix quotes, its start. Each
+/// cut is marked `…`. So an error's text is short however long its line, and errors along
+/// one long line, as in deeply nested code, cost what they cost on short lines.
+pub const max_quote = 400;
+
+/// Writes the blank that `text` takes on a terminal, so a caret after it lines up: a tab
+/// copied, however tabs are shown; a space for each character, two for a wide one (CJK,
+/// Hangul, emoji). A byte that isn't UTF-8 takes a space, as a terminal shows it.
+fn pad(w: *Writer, text: []const u8) !void {
+    var i: usize = 0;
+    while (i < text.len) {
+        const len = std.unicode.utf8ByteSequenceLength(text[i]) catch 1;
+        const whole = len <= text.len - i and std.unicode.utf8ValidateSlice(text[i..][0..len]);
+        const n: usize = if (whole) len else 1;
+        const c: u21 = if (whole) std.unicode.utf8Decode(text[i..][0..n]) catch unreachable else text[i];
+        if (c == '\t') try w.writeByte('\t') else try w.splatByteAll(' ', if (wide(c)) 2 else 1);
+        i += n;
+    }
+}
+
+/// Whether a terminal shows `c` two columns wide: the East Asian wide blocks and emoji.
+fn wide(c: u21) bool {
+    return (c >= 0x1100 and c <= 0x115f) or (c >= 0x2e80 and c <= 0xa4cf and c != 0x303f) or
+        (c >= 0xac00 and c <= 0xd7a3) or (c >= 0xf900 and c <= 0xfaff) or (c >= 0xfe30 and c <= 0xfe4f) or
+        (c >= 0xff00 and c <= 0xff60) or (c >= 0xffe0 and c <= 0xffe6) or (c >= 0x1f300 and c <= 0x1f64f) or
+        (c >= 0x1f900 and c <= 0x1f9ff) or (c >= 0x20000 and c <= 0x3fffd);
+}
+
+/// `i`, or the start of the character of `text` that byte `i` is inside.
+fn charStart(text: []const u8, i: usize) usize {
+    var at = i;
+    while (at > 0 and at < text.len and text[at] & 0xc0 == 0x80) at -= 1;
+    return at;
+}
 
 /// The article before `name` in a message, from how the name is said:
 /// - a name said by its letters takes the article of its first letter's name, "an" before
@@ -419,14 +493,23 @@ pub fn count(w: *Writer, diags: []const Diagnostic) !void {
     if (warnings > 0) try w.print("{d} warning{s}\n", .{ warnings, if (warnings == 1) "" else "s" });
 }
 
-/// Writes `d`: its place, kind, name and message, its line with a caret under the place,
-/// and its fix.
+/// Writes `d`: its place, kind, name and message, its line (at most `max_quote` bytes of
+/// it, around the place) with a caret under the place, and its fix.
 pub fn renderOne(w: *Writer, d: Diagnostic) !void {
     try w.print("{s}:{d}:{d}: {s}[{s}]: {s}\n", .{ d.file, d.line, d.col, if (d.warning) "warning" else "error", d.name, d.message });
-    if (d.line_text.len > 0) try w.print("    {s}", .{d.line_text});
+    const line = d.line_text;
+    const at = @min(d.col - 1, line.len);
+    var start: usize = 0;
+    var end = line.len;
+    if (line.len > max_quote) {
+        // Half before the place, or less when the line ends sooner, so the whole bound shows.
+        start = charStart(line, @min(at -| max_quote / 2, line.len - max_quote));
+        end = charStart(line, @min(line.len, start + max_quote));
+    }
+    if (line.len > 0) try w.print("    {s}{s}{s}", .{ if (start > 0) "…" else "", line[start..end], if (end < line.len) "…" else "" });
     try w.writeAll("\n    ");
-    // Copy tabs so the caret lines up however tabs are shown.
-    for (d.line_text[0..@min(d.col - 1, d.line_text.len)]) |c| try w.writeByte(if (c == '\t') '\t' else ' ');
+    if (start > 0) try w.writeByte(' ');
+    try pad(w, line[start..at]);
     try w.writeAll("^\n");
     if (d.fix) |fix| try w.print("  fix: {s}\n", .{fix});
     if (d.detail) |detail| try w.writeAll(detail);

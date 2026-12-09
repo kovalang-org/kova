@@ -392,7 +392,7 @@ fn defaultLeaves(p: *Parser, lhs: *const Expr, op: Token) Error!?*Expr {
     _ = try p.innerStmt();
     const end = p.tokens[p.pos - 1].end;
     const message = try p.diags.print("`??` gives a value to use when the left side is null, and can't leave: `{s}` is a statement", .{p.text(kw)});
-    const lines = try p.diags.print("        {s}\n", .{p.src.text[kw.start..end]});
+    const lines = try p.diags.print("        {s}\n", .{try p.diags.quote(p.src.text[kw.start..end])});
     try p.reportGuard(op.start, "default-leave", message, lhs, lines, .value, "");
     return try p.newExpr(lhs.start, end, .bad);
 }
@@ -455,7 +455,7 @@ pub fn defaultSide(p: *Parser, e: *const Expr) ![]const u8 {
 /// a `let` or `var` binds its name; one assigned is bound, then assigned. `lead` comes
 /// before the fix.
 pub fn reportGuard(p: *Parser, offset: u32, code: []const u8, message: []const u8, value: *const Expr, lines: []const u8, at: GuardAt, lead: []const u8) !void {
-    const x = p.source(value);
+    const x = try p.diags.quote(p.source(value));
     const into: ?Into = if (at == .value) (if (p.into) |i| (if (i.value_start == value.start) i else null) else null) else null;
     var fix: []const u8 = "bind it with `let` first, and test the name in an `if` on lines of their own, as in:";
     var detail = try p.diags.print("    let y = {s}\n    if y == null {{\n{s}    }}\n", .{ x, lines });
@@ -479,7 +479,7 @@ pub fn reportGuard(p: *Parser, offset: u32, code: []const u8, message: []const u
 /// The lines of `body`, what followed an `else` after a value, as a fix writes them in
 /// the block of an `if`: each indented twice, with nested lines kept deeper.
 fn guardLines(p: *Parser, body: ast.Block, braced: bool) ![]const u8 {
-    const inside = if (braced) p.src.text[body.start + 1 .. body.end] else p.src.text[body.start..body.end];
+    const inside = try p.diags.quote(if (braced) p.src.text[body.start + 1 .. body.end] else p.src.text[body.start..body.end]);
     // The least indent of the lines after the first, which may follow the `{`.
     var base: usize = std.math.maxInt(usize);
     var it = std.mem.splitScalar(u8, inside, '\n');

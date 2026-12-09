@@ -687,6 +687,21 @@ pub fn parseStmt(p: *Parser) Error!ast.Stmt {
     return stmt;
 }
 
+/// Whether the statement after the `defer` at the next token lets go of a lock, as in
+/// `defer l.unlock()`: a word that does so before the end of the line or another `defer`,
+/// which holds a statement of its own. So a line of nested `defer`s is read once.
+fn defersUnlock(p: *Parser) bool {
+    var i = p.pos + 1;
+    while (true) : (i += 1) {
+        const t = p.tokens[i];
+        if (t.tag == .newline or t.tag == .eof) return false;
+        if (t.tag != .ident) continue;
+        const word = p.text(t);
+        if (std.mem.eql(u8, word, "defer") or std.mem.eql(u8, word, "errdefer")) return false;
+        for ([_][]const u8{ "unlock", "Unlock", "release", "Release" }) |w| if (std.mem.eql(u8, word, w)) return true;
+    }
+}
+
 /// A statement, without what ends it: the end of its line in a block, or `,` in an arm
 /// of a `match`.
 pub fn parseStmtBody(p: *Parser) Error!ast.Stmt {
@@ -838,8 +853,7 @@ pub fn parseStmtBody(p: *Parser) Error!ast.Stmt {
             // Go's and Zig's `defer f.close()`: reported, and the rest read as the
             // statement it holds, so it is still checked.
             // A lock let go at the exit, `defer l.unlock()`: held by a block instead.
-            const unlocks = p.lineHasWord("unlock") or p.lineHasWord("Unlock") or p.lineHasWord("release") or p.lineHasWord("Release");
-            if (unlocks) {
+            if (defersUnlock(p)) {
                 try p.report(t.start, "defer", try p.diags.print("there is no `{s}`: a lock is let go at the `}}` of the block that holds it, on every way out", .{p.text(t)}), try p.diags.print("remove the `{s}` line, and hold the lock by a block around the lines that need it: `hold try fs::Lock.open(path, io) {{ … }}` for a file's, `lock m {{ … }}` for a mutex's data", .{p.text(t)}));
             } else try p.report(t.start, "defer", try p.diags.print("there is no `{s}`: a file, as any resource, closes when its owner goes out of scope, and I/O as the function leaves is written out where it leaves, so its error can be handled", .{p.text(t)}), try p.diags.print("remove the `{s}` and what it runs, and let the value close as its scope ends; write work that needs I/O at the exit, such as a rollback, out before each `return` that needs it", .{p.text(t)}));
             _ = p.advance();
