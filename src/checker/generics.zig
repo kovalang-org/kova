@@ -1478,15 +1478,16 @@ pub fn nameIn(text: []const u8, from: u32, name: []const u8) u32 {
 
 /// Reports a function whose first parameter is a struct of the module, which is not
 /// declared on that value: a plain one, or one declared on the type. The fix declares it on
-/// the value and writes each call on the value of its first argument, one edit where every
-/// call is in this file and nothing names the function as a value.
+/// the value, writes each call on the value of its first argument and names it on its type
+/// where it is a value, `Lru.put`, in whichever file of the package each is: one edit, but
+/// where the header holds a comment or type parameters (`headerSpan`).
 pub fn mustAttach(arena: Allocator, diags: *diag.List, units: []const Unit, src: *const diag.Source, f: ast.Fn, type_name: []const u8, receiver: []const u8) !void {
     var value = f.params[0];
     value.type_name.text = receiver;
     const decl: ast.FnHeader = .{ .value = value, .name = f.name.text, .params = f.params[1..], .ret = if (f.ret) |r| r.text else null, .view = if (f.view) |v| v.text else null, .place = f.place, .iterator = f.iterator };
     const calls = try callsOf(arena, units, .{ .name = f.name.text, .owner = if (f.owner) |o| o.text else null, .public = f.public, .arity = f.params.len, .src = src });
     var pieces: std.ArrayList(diag.Piece) = .empty;
-    var held = calls.as_value;
+    var held = false;
     if (headerSpan(src.text, f)) |span| {
         try pieces.append(arena, .{ .start = span[0], .end = span[1], .text = try diags.print("{f}", .{decl}) });
     } else held = true;
@@ -1494,17 +1495,31 @@ pub fn mustAttach(arena: Allocator, diags: *diag.List, units: []const Unit, src:
     for (calls.list.items) |call| {
         const text = try onValue(arena, call, f.name.text, f.params[0].isMut());
         try lines.print(arena, "    {s}:{d}: {s}\n", .{ call.src.name, call.src.lineCol(call.e.start).line, text });
-        if (call.src == src) try onValuePieces(arena, &pieces, call, f.name.text, f.params[0].isMut()) else held = true;
+        try onValuePieces(arena, &pieces, call, if (call.src == src) null else call.src.name, f.name.text, f.params[0].isMut());
+    }
+    // A generic type's function, which no edit declares anew, is named on an instance.
+    const bare = type_name[0 .. std.mem.indexOfScalar(u8, type_name, '<') orelse type_name.len];
+    for (calls.values.items) |v| {
+        const text = try diags.print("{s}{s}{s}{s}.{s}", .{ v.prefix, if (v.prefix.len > 0) "::" else "", bare, if (f.type_params.len > 0) "<…>" else "", f.name.text });
+        try lines.print(arena, "    {s}:{d}: {s}\n", .{ v.src.name, v.src.lineCol(v.e.start).line, text });
+        try pieces.append(arena, .{ .start = v.e.start, .end = v.e.end, .text = text, .file = if (v.src == src) null else v.src.name });
     }
     const message = if (f.owner) |o|
         try diags.print("`{s}.{s}` takes {f} first, so it is declared on that value and called on it, not on the type", .{ o.text, f.name.text, diag.an(type_name) })
     else
         try diags.print("`{s}` takes {f} first, so it is declared on that value and called on it", .{ f.name.text, diag.an(type_name) });
     const public = if (f.public) "pub " else "";
-    if (lines.items.len == 0)
-        try diags.addDetail(src, f.name.start, "attach", message, try diags.print("declare it `{s}{f}`", .{ public, decl }), null)
+    const has_calls = calls.list.items.len > 0;
+    const has_values = calls.values.items.len > 0;
+    const then = if (has_calls and has_values)
+        ", write each call on the value, and name it on its type where it is a value:"
+    else if (has_calls)
+        ", and write each call on the value:"
+    else if (has_values)
+        ", and name it on its type where it is a value:"
     else
-        try diags.addDetail(src, f.name.start, "attach", message, try diags.print("declare it `{s}{f}`, and write each call on the value:", .{ public, decl }), lines.items);
+        "";
+    try diags.addDetail(src, f.name.start, "attach", message, try diags.print("declare it `{s}{f}`{s}", .{ public, decl, then }), if (lines.items.len == 0) null else lines.items);
     if (!held) diags.items.items[diags.items.items.len - 1].edit = pieces.items;
 }
 
@@ -1547,15 +1562,19 @@ fn onValue(arena: Allocator, call: Call, name: []const u8, arrow: bool) ![]const
 }
 
 /// The pieces that write `call` as `onValue` does, around the arguments rather than over
-/// them, so a call inside an argument, itself rewritten, doesn't overlap.
-fn onValuePieces(arena: Allocator, pieces: *std.ArrayList(diag.Piece), call: Call, name: []const u8, arrow: bool) !void {
+/// them, so a call inside an argument, itself rewritten, doesn't overlap; of `file`, where
+/// it isn't the diagnostic's. A call whose arguments stand one a line keeps them so.
+fn onValuePieces(arena: Allocator, pieces: *std.ArrayList(diag.Piece), call: Call, file: ?[]const u8, name: []const u8, arrow: bool) !void {
     const first, const wrap = valueOf(call);
     const dot = try std.fmt.allocPrint(arena, "{s}{s}{s}(", .{ if (wrap) ")" else "", if (arrow) "->" else ".", name });
-    try pieces.append(arena, .{ .start = call.e.start, .end = first.start, .text = if (wrap) "(" else "" });
+    try pieces.append(arena, .{ .start = call.e.start, .end = first.start, .text = if (wrap) "(" else "", .file = file });
     if (call.args.len == 1)
-        try pieces.append(arena, .{ .start = first.end, .end = call.e.end, .text = try std.fmt.allocPrint(arena, "{s})", .{dot}) })
-    else
-        try pieces.append(arena, .{ .start = first.end, .end = call.args[1].start, .text = dot });
+        try pieces.append(arena, .{ .start = first.end, .end = call.e.end, .text = try std.fmt.allocPrint(arena, "{s})", .{dot}), .file = file })
+    else {
+        const gap = call.src.text[first.end..call.args[1].start];
+        const line = if (std.mem.indexOfScalar(u8, gap, '\n')) |k| gap[k..] else "";
+        try pieces.append(arena, .{ .start = first.end, .end = call.args[1].start, .text = try std.fmt.allocPrint(arena, "{s}{s}", .{ dot, line }), .file = file });
+    }
 }
 
 /// A function whose calls a fix finds (see `callsOf`).
@@ -1580,8 +1599,9 @@ pub const Call = struct { src: *const diag.Source, e: *const ast.Expr, args: []c
 /// The calls `callsOf` finds, in the order the files and their code are walked.
 pub const CallsFound = struct {
     list: std.ArrayList(Call) = .empty,
-    /// The function is named as a value, whose type a change to its header changes too.
-    as_value: bool = false,
+    /// Where the function is named as a value, whose type a change to its header changes
+    /// too: `greet`, or `util::greet` in a file whose `prefix` is `util`.
+    values: std.ArrayList(struct { src: *const diag.Source, e: *const ast.Expr, prefix: []const u8 }) = .empty,
 };
 
 /// The calls of `f`, for a fix that changes its header and so each of them: in its module,
@@ -1622,12 +1642,10 @@ const CallWalk = struct {
     pub fn expr(w: *CallWalk, e: *const ast.Expr) error{OutOfMemory}!void {
         const plain = !w.f.on_value and w.f.owner == null;
         switch (e.kind) {
-            .name => |n| if (plain and w.names(n, w.f.name)) {
-                w.calls.as_value = true;
-            },
+            .name => |n| if (plain and w.names(n, w.f.name)) try w.value(e),
             .call => |call| if (plain and w.names(call.callee.text, w.f.name)) try w.add(e, call.args),
             .path_call => |call| if (plain and w.prefix.len > 0 and std.mem.eql(u8, call.module.text, w.prefix) and std.mem.eql(u8, call.name.text, w.f.name)) {
-                if (call.value) w.calls.as_value = true else try w.add(e, call.args);
+                if (call.value) try w.value(e) else try w.add(e, call.args);
             },
             .method_call => |call| if (std.mem.eql(u8, call.name.text, w.f.name)) {
                 const object = stripParens(call.object);
@@ -1638,6 +1656,10 @@ const CallWalk = struct {
             else => {},
         }
         try e.children(w);
+    }
+
+    fn value(w: *CallWalk, e: *const ast.Expr) !void {
+        try w.calls.values.append(w.arena, .{ .src = w.src, .e = e, .prefix = w.prefix });
     }
 
     fn add(w: *CallWalk, e: *const ast.Expr, args: []const *ast.Expr) !void {

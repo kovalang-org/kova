@@ -1735,7 +1735,7 @@ fn passAtCalls(c: *Checker, sig: *const Signature, decl: ast.FnHeader, name: ?[]
         }
         try lines.print(c.arena, "    {s}:{d}: {s}{s}{s}{s}\n", .{ call.src.name, call.src.lineCol(e.start).line, try_word, text[e.start..piece.start], piece.text, text[piece.end..e.end] });
     }
-    return .{ .pieces = pieces.items, .lines = lines.items, .elsewhere = elsewhere, .as_value = calls.as_value, .unsure = unsure };
+    return .{ .pieces = pieces.items, .lines = lines.items, .elsewhere = elsewhere, .as_value = calls.values.items.len > 0, .unsure = unsure };
 }
 
 /// `main`'s header with `io: std::Io` as its last parameter,

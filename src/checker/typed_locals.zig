@@ -600,7 +600,11 @@ fn typeFix(c: *Checker, list: *diag.List, k: usize, body_end: bool) !void {
     } else false;
     if (!changed) return;
     var edit: std.ArrayList(diag.Piece) = .empty;
-    for (d.edit, pieces) |p, more| try edit.append(c.arena, if (more.items.len == 0) p else .{ .start = p.start, .end = p.end, .text = try diag.applyEdit(c.arena, p.text, more.items) });
+    for (d.edit, pieces) |p, more| {
+        var q = p;
+        if (more.items.len > 0) q.text = try diag.applyEdit(c.arena, p.text, more.items);
+        try edit.append(c.arena, q);
+    }
     try edit.appendSlice(c.arena, added.items);
     x.edit = edit.items;
 }
@@ -639,7 +643,8 @@ fn changedLets(c: *Checker, sites: *std.ArrayList(Site), edit: []const diag.Piec
     const none: Site = .{ .in = .words, .at = 0, .name_end = 0, .text = "" };
     var seen: std.ArrayList(usize) = .empty;
     for (edit) |p| {
-        if (p.start > text.len) continue;
+        // A piece of another file (`diag.Piece.file`) changes none of this one's.
+        if (p.file != null or p.start > text.len) continue;
         const start = if (std.mem.lastIndexOfScalar(u8, text[0..p.start], '\n')) |n| n + 1 else 0;
         if (std.mem.indexOfScalar(usize, seen.items, start) != null) continue;
         try seen.append(c.arena, start);
@@ -650,7 +655,7 @@ fn changedLets(c: *Checker, sites: *std.ArrayList(Site), edit: []const diag.Piec
         const local = found.items[0];
         var changes: std.ArrayList(diag.Piece) = .empty;
         const whole = for (edit) |q| {
-            if (q.end <= local.at or q.start > end) continue;
+            if (q.file != null or q.end <= local.at or q.start > end) continue;
             if (q.start <= local.name_end or q.end > end) break false;
             try changes.append(c.arena, .{ .start = q.start - @as(u32, @intCast(start)), .end = q.end - @as(u32, @intCast(start)), .text = q.text });
         } else true;

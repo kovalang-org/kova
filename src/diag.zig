@@ -121,10 +121,27 @@ pub const Piece = struct {
     start: u32,
     end: u32,
     text: []const u8,
+    /// The file it changes, by name, where that isn't the diagnostic's own: a fix that
+    /// changes a function's header writes its calls in other files too.
+    file: ?[]const u8 = null,
 };
 
-/// `text` with each piece of `edit` applied, pieces that don't overlap, in any order.
+/// The pieces of `edit`, a fix of a diagnostic in the file `own`, that change `file`, as
+/// pieces of that file alone (`file` null), for `applyEdit` and `editedFrom`.
+pub fn piecesIn(arena: Allocator, edit: []const Piece, own: []const u8, file: []const u8) ![]const Piece {
+    var out: std.ArrayList(Piece) = .empty;
+    for (edit) |p| if (std.mem.eql(u8, p.file orelse own, file)) {
+        var q = p;
+        q.file = null;
+        try out.append(arena, q);
+    };
+    return out.items;
+}
+
+/// `text` with each piece of `edit` applied, pieces of that one file (see `piecesIn`) that
+/// don't overlap, in any order.
 pub fn applyEdit(arena: Allocator, text: []const u8, edit: []const Piece) ![]const u8 {
+    for (edit) |p| std.debug.assert(p.file == null);
     const sorted = try arena.dupe(Piece, edit);
     std.mem.sort(Piece, sorted, {}, before);
     var out: std.ArrayList(u8) = .empty;
@@ -145,6 +162,7 @@ fn before(_: void, a: Piece, b: Piece) bool {
 /// Where `offset`, of the text `applyEdit` gave, was before `edit`: an offset in a piece's
 /// text is the start of what it replaced.
 pub fn editedFrom(arena: Allocator, offset: u32, edit: []const Piece) !u32 {
+    for (edit) |p| std.debug.assert(p.file == null);
     const sorted = try arena.dupe(Piece, edit);
     std.mem.sort(Piece, sorted, {}, before);
     // How far the text after the pieces so far has moved.
@@ -191,9 +209,9 @@ pub const Diagnostic = struct {
     message: []const u8,
     fix: ?[]const u8,
     /// The fix as a change to the file's text, when it is one: what `fix` says to write,
-    /// with the import and the `io` it names. `kova check --fixes` applies each and checks
-    /// again (see `driver/fixes.zig`). Empty for a fix that is prose alone, as one that offers two
-    /// ways.
+    /// with the import and the `io` it names; a piece that names a file changes that one.
+    /// `kova check --fixes` applies each and checks again (see `driver/fixes.zig`). Empty for
+    /// a fix that is prose alone, as one that offers two ways.
     edit: []const Piece = &.{},
     /// This edit needs an isolated recheck before it can be offered.
     verify_edit: enum { none, compile, numeric_cast } = .none,

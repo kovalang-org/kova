@@ -199,11 +199,11 @@ pub fn readSelectedUnits(arena: Allocator, io: Io, dir: Io.Dir, files: []const p
     return .{ .units = units[0..kept], .lexed = lexed[0..kept], .declared = declared, .needs_deps = needs_deps };
 }
 
-/// Replaces the file `sub_path` in `dir` with `content`, whole or not at all: every file kova
-/// writes for the user goes through it (`replaceWhole`), a rewrite of a source (the formatter,
-/// typed locals, `--apply`: `writeSource`) and what `kova build` makes (`writeOutput`; a file
-/// it made on another file system is streamed in, never held whole: `copyInto`; an executable
-/// it writes as it makes it: `streamOutput`).
+/// Replaces the file `sub_path` in `dir` with `content`, whole or not at all, as every file
+/// kova writes for the user is (`replaceWhole`, `stage`): a rewrite of a source (the
+/// formatter, typed locals, `--apply`: `writeSources`) and what `kova build` makes
+/// (`writeOutput`; a file it made on another file system is streamed in, never held whole:
+/// `copyInto`; an executable it writes as it makes it: `streamOutput`).
 fn writeWhole(io: Io, dir: Io.Dir, sub_path: []const u8, content: Content, new: ?Io.File.Permissions) !void {
     _ = try replaceWhole(io, dir, sub_path, new, content);
 }
@@ -220,15 +220,30 @@ fn writeWhole(io: Io, dir: Io.Dir, sub_path: []const u8, content: Content, new: 
 /// compiler makes its output; with `new` null it must be there.
 fn replaceWhole(io: Io, dir: Io.Dir, sub_path: []const u8, new: ?Io.File.Permissions, filler: anytype) !bool {
     var buf: [std.fs.max_path_bytes]u8 = undefined;
-    const target, const old = try replacedFile(io, dir, sub_path, &buf, new != null);
-    var atomic = try dir.createFileAtomic(io, target, .{ .permissions = old orelse new.?, .replace = true });
+    var atomic = (try stage(io, dir, sub_path, &buf, new, filler)) orelse return false;
     defer atomic.deinit(io);
-    // The mode `createFile` gave went through the umask; `fchmod` doesn't.
-    if (old) |mode| try atomic.file.setPermissions(io, mode);
-    if (!try filler.fill(io, atomic.file)) return false;
-    try atomic.file.sync(io);
     try atomic.replace(io);
     return true;
+}
+
+/// The temporary file `replaceWhole` writes for `sub_path`, filled, synced and closed, not
+/// yet renamed over the file (`replace`, then `deinit`, which alone deletes it): null where
+/// `fill` gives false. `buf` holds its path until then.
+fn stage(io: Io, dir: Io.Dir, sub_path: []const u8, buf: *[std.fs.max_path_bytes]u8, new: ?Io.File.Permissions, filler: anytype) !?Io.File.Atomic {
+    const target, const old = try replacedFile(io, dir, sub_path, buf, new != null);
+    var atomic = try dir.createFileAtomic(io, target, .{ .permissions = old orelse new.?, .replace = true });
+    errdefer atomic.deinit(io);
+    // The mode `createFile` gave went through the umask; `fchmod` doesn't.
+    if (old) |mode| try atomic.file.setPermissions(io, mode);
+    if (!try filler.fill(io, atomic.file)) {
+        atomic.deinit(io);
+        return null;
+    }
+    try atomic.file.sync(io);
+    // `replace` renames it closed or open: closed, files staged together hold no descriptor each.
+    atomic.file.close(io);
+    atomic.file_open = false;
+    return atomic;
 }
 
 /// What `writeWhole` writes: a text, or the file at this path, copied.
@@ -320,10 +335,32 @@ fn writtenIn(arena: Allocator, io: Io, dir: Io.Dir, sub_path: []const u8, shown:
 /// `writeWhole` of the source file `sub_path` in `dir`, which exists: `dir` is the package's
 /// directory `path`, and `name` the file as the diagnostics name it.
 pub fn writeSource(arena: Allocator, io: Io, dir: Io.Dir, path: []const u8, sub_path: []const u8, name: []const u8, text: []const u8) !void {
-    writeWhole(io, dir, sub_path, .{ .text = text }, null) catch |err| {
-        const in = if (std.fs.path.dirname(sub_path)) |d| (if (std.mem.eql(u8, path, ".")) d else try std.fs.path.join(arena, &.{ path, d })) else path;
-        return io_failure.fail(.{ .write_source = .{ .file = name, .dir = writtenIn(arena, io, dir, sub_path, in) } }, err);
-    };
+    return writeSources(arena, io, dir, path, &.{.{ .sub_path = sub_path, .name = name, .text = text }});
+}
+
+/// A source file `writeSources` writes, as `writeSource` takes it.
+pub const NewSource = struct { sub_path: []const u8, name: []const u8, text: []const u8 };
+
+/// `writeSource` of each of `files`, all or none, as an edit that changes several needs:
+/// each new text is written and synced beside its file (`stage`) before any is renamed over
+/// its own, so a failure to write one, a full disk's or a directory's that can't be written,
+/// leaves every file as it was. Only a failed rename, past that, leaves those before it
+/// written.
+pub fn writeSources(arena: Allocator, io: Io, dir: Io.Dir, path: []const u8, files: []const NewSource) !void {
+    const staged = try arena.alloc(Io.File.Atomic, files.len);
+    var made: usize = 0;
+    defer for (staged[0..made]) |*s| s.deinit(io);
+    for (files, staged) |f, *s| {
+        const buf = try arena.create([std.fs.max_path_bytes]u8);
+        s.* = (stage(io, dir, f.sub_path, buf, null, Content{ .text = f.text }) catch |err| return sourceFailed(arena, io, dir, path, f, err)).?;
+        made += 1;
+    }
+    for (files, staged) |f, *s| s.replace(io) catch |err| return sourceFailed(arena, io, dir, path, f, err);
+}
+
+fn sourceFailed(arena: Allocator, io: Io, dir: Io.Dir, path: []const u8, f: NewSource, err: anyerror) anyerror {
+    const in = if (std.fs.path.dirname(f.sub_path)) |d| (if (std.mem.eql(u8, path, ".")) d else std.fs.path.join(arena, &.{ path, d }) catch |e| return e) else path;
+    return io_failure.fail(.{ .write_source = .{ .file = f.name, .dir = writtenIn(arena, io, dir, f.sub_path, in) } }, err);
 }
 
 /// An output at `name`: the file `made` (`moveWhole`, else
@@ -604,6 +641,37 @@ test "a file kova can't write or read is named, with the fix: FileTooBig, NoSpac
     try std.testing.expectEqualStrings("error: can't write `main.kova`, which is left as it was: it would pass the limit on a file's size, `ulimit -f`: raise the limit, as `ulimit -f unlimited`, then run again\n", try got);
     var buf: [8192]u8 = undefined;
     try std.testing.expectEqualStrings(text.items, try tmp.dir.readFile(io, "main.kova", &buf));
+}
+
+test "an edit that changes two files writes both or neither" {
+    if (!host.linux) return error.SkipZigTest;
+    const io = std.testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    // `attach`'s edit changes `add`'s header in main.kova and its calls in main.test.kova,
+    // which stays past the limit on a file's size below (`writeWhole`'s test): main.kova,
+    // written first, would be left with a header its calls no longer match.
+    const main = "struct Acc {\n    total: i64,\n}\n\nfn add(a: mut Acc, n: i64) i64 {\n    a.total += n\n    return a.total\n}\n";
+    var calls: std.ArrayList(u8) = .empty;
+    try calls.appendSlice(arena, "import std::testing\n\ntest \"adds\" {\n    var a = Acc{ total: 0 }\n");
+    for (1..121) |k| try calls.print(arena, "    testing::expect_eq(add(mut a, 1), {d})\n", .{k});
+    try calls.appendSlice(arena, "}\n");
+    try tmp.dir.createDirPath(io, "pkg/src");
+    try tmp.dir.writeFile(io, .{ .sub_path = "pkg/kova.toml", .data = "name = \"pkg\"\nversion = \"0.1.0\"\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "pkg/src/main.kova", .data = main });
+    try tmp.dir.writeFile(io, .{ .sub_path = "pkg/src/main.test.kova", .data = calls.items });
+    var env: std.process.Environ.Map = .init(arena);
+    const pkg = try arena.dupeSentinel(u8, try std.fs.path.join(arena, &.{ root, "pkg" }), 0);
+    const limit: host_process.FileSizeLimit = try .set(4096);
+    const got = failedCli(arena, &env, root, &.{ "kova", "check", "--release", "--apply=attach", pkg });
+    try limit.restore();
+    try std.testing.expectEqualStrings("package pkg at <tmp>/pkg\nerror: can't write `src/main.test.kova`, which is left as it was: it would pass the limit on a file's size, `ulimit -f`: raise the limit, as `ulimit -f unlimited`, then run again\n", try got);
+    try std.testing.expectEqualStrings(main, try tmp.dir.readFileAlloc(io, "pkg/src/main.kova", arena, .unlimited));
+    try std.testing.expectEqualStrings(calls.items, try tmp.dir.readFileAlloc(io, "pkg/src/main.test.kova", arena, .unlimited));
 }
 
 test "a file kova can't write or read is named, with the fix: FileNotFound, IsDir" {

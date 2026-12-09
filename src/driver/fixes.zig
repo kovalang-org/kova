@@ -17,7 +17,9 @@ const diagnoseStd = @import("diagnose.zig").diagnoseStd;
 const diagnoseWith = @import("diagnose.zig").diagnoseWith;
 const isDep = @import("package_io.zig").isDep;
 const openPackage = @import("package_io.zig").openPackage;
-const writeSource = @import("package_io.zig").writeSource;
+const Replaced = @import("package_io.zig").Replaced;
+const NewSource = @import("package_io.zig").NewSource;
+const writeSources = @import("package_io.zig").writeSources;
 const StdInputs = @import("std_units.zig").StdInputs;
 const StdTexts = @import("std_units.zig").StdTexts;
 const carried_texts = @import("std_units.zig").carried_texts;
@@ -56,10 +58,10 @@ pub fn compile(arena: Allocator, io: Io, env: *const std.process.Environ.Map, ou
 
 /// `--fixes`, for the case runner (see `cases.zig`): after `compile` prints what the check
 /// `before` found, for each error or warning whose fix is an edit (`diag.Diagnostic.edit`)
-/// of a file of the package's own, in the order they are printed, checks the package
+/// of files of the package's own, in the order they are printed, checks the package
 /// again, as `before` was but writing nothing, with that edit applied, and prints what the
 /// edit leaves: `fix of main.kova:7:5 [print]: clean`, or the count of errors it leaves, then
-/// each, as a check prints them, but placed in the edited file. An error left is one
+/// each, as a check prints them, but placed in the files as edited. An error left is one
 /// `before` didn't report at the same place, by its name and its place before the edit, so
 /// the one the edit was to fix is among them when it is still there; a new warning counts
 /// too, as a release build rejects it. Diagnostics that share an edit use one recheck,
@@ -94,10 +96,9 @@ fn checkFixes(arena: Allocator, io: Io, env: *const std.process.Environ.Map, out
     };
     for (before.diags, 0..) |d, k| {
         if (d.edit.len == 0 or (out == null and d.verify_edit == .none)) continue;
-        const src = for (before.files) |f| {
-            if (std.mem.eql(u8, f.name, d.file)) break f;
-        } else continue;
+        const src = fileIn(before.files, d.file) orelse continue;
         if (isDep(src)) continue;
+        if (!ownFiles(before.files, d)) continue;
         // The checker gives all diagnostics of one fix the same piece slice. Keep the
         // recheck's memory only until the last report for that slice.
         const r = rechecks.getPtr(.{ .file = d.file.ptr, .pieces = d.edit.ptr, .len = d.edit.len }).?;
@@ -109,7 +110,20 @@ fn checkFixes(arena: Allocator, io: Io, env: *const std.process.Environ.Map, out
         if (r.result == null) {
             io_failure.reset();
             const a = r.state.allocator();
-            const text = try diag.applyEdit(a, src.text, d.edit);
+            // The edit's text of each file it changes, the diagnostic's first.
+            var overlays: std.ArrayList(Replaced) = .empty;
+            const own = try diag.piecesIn(a, d.edit, d.file, d.file);
+            try overlays.append(a, .{ .file = d.file, .text = try diag.applyEdit(a, src.text, own), .edit = own });
+            for (d.edit) |p| {
+                const name = p.file orelse continue;
+                for (overlays.items) |o| {
+                    if (std.mem.eql(u8, o.file, name)) break;
+                } else {
+                    const other = fileIn(before.files, name).?;
+                    const pieces = try diag.piecesIn(a, d.edit, d.file, name);
+                    try overlays.append(a, .{ .file = other.name, .text = try diag.applyEdit(a, other.text, pieces), .edit = pieces });
+                }
+            }
             var found: Found = .{
                 .standalone = original.standalone,
                 .programs = original.programs,
@@ -131,8 +145,8 @@ fn checkFixes(arena: Allocator, io: Io, env: *const std.process.Environ.Map, out
                 probe.* = .{ .at = at + @as(u32, @intCast(inserted)) };
                 break :probe probe;
             } else null;
-            const overlay: @import("package_io.zig").Replaced = .{ .file = d.file, .text = text, .edit = d.edit, .cast_probe = cast_probe };
-            r.result = try diagnoseWith(a, io, env, &discard.writer, path, .report, release, &found, &.{overlay}, false, internals, std_texts, .{ .std_inputs = &inputs });
+            overlays.items[0].cast_probe = cast_probe;
+            r.result = try diagnoseWith(a, io, env, &discard.writer, path, .report, release, &found, overlays.items, false, internals, std_texts, .{ .std_inputs = &inputs });
             io_failure.reset();
         }
         const after = r.result orelse {
@@ -143,9 +157,7 @@ fn checkFixes(arena: Allocator, io: Io, env: *const std.process.Environ.Map, out
         var state: std.heap.ArenaAllocator = .init(arena_backing.allocator);
         defer state.deinit();
         const a = state.allocator();
-        const edited = for (after.files) |f| {
-            if (std.mem.eql(u8, f.name, d.file)) break f;
-        } else {
+        const edited = fileIn(after.files, d.file) orelse {
             if (d.verify_edit == .none) return error.FixUncheckable;
             before.diags[k].edit = &.{};
             continue;
@@ -159,8 +171,11 @@ fn checkFixes(arena: Allocator, io: Io, env: *const std.process.Environ.Map, out
         for (after.diags) |x| {
             var line = x.line;
             var col = x.col;
-            if (std.mem.eql(u8, x.file, d.file)) {
-                const was = src.lineCol(try diag.editedFrom(a, edited.line_starts[x.line - 1] + x.col - 1, d.edit));
+            const pieces = try diag.piecesIn(a, d.edit, d.file, x.file);
+            if (pieces.len > 0) {
+                const was_in = fileIn(before.files, x.file).?;
+                const now_in = fileIn(after.files, x.file).?;
+                const was = was_in.lineCol(try diag.editedFrom(a, now_in.line_starts[x.line - 1] + x.col - 1, pieces));
                 line = was.line;
                 col = was.col;
             }
@@ -217,6 +232,21 @@ fn checkFixes(arena: Allocator, io: Io, env: *const std.process.Environ.Map, out
     }
 }
 
+fn fileIn(files: []const *const diag.Source, name: []const u8) ?*const diag.Source {
+    for (files) |f| if (std.mem.eql(u8, f.name, name)) return f;
+    return null;
+}
+
+/// Whether each file a piece of `d`'s edit names is a file of the package's own: an edit
+/// that changes one of a dependency, or one not checked, isn't tried.
+fn ownFiles(files: []const *const diag.Source, d: diag.Diagnostic) bool {
+    for (d.edit) |p| {
+        const f = fileIn(files, p.file orelse continue) orelse return false;
+        if (isDep(f)) return false;
+    }
+    return true;
+}
+
 /// `kova check --apply=<codes>` (`apply.zig`) on the package in `path`, or on `std`'s own
 /// source where `of_std`: each check is a release build's, which finds every error, and
 /// writes the files it finds unformatted, but with `release`, which writes only the edits,
@@ -265,8 +295,10 @@ pub fn applyFixes(io: Io, env: *const std.process.Environ.Map, out: *Io.Writer, 
             return .{ .diags = d.diags, .files = own.items, .unparsed = unparsed.items };
         }
 
-        pub fn write(p: *@This(), a: Allocator, file: []const u8, text: []const u8) !void {
-            try writeSource(a, p.io, p.dir, p.target.dir, if (p.of_std) file["std/".len..] else file, file, text);
+        pub fn write(p: *@This(), a: Allocator, files: []const apply.Written) !void {
+            const sources = try a.alloc(NewSource, files.len);
+            for (files, sources) |f, *s| s.* = .{ .sub_path = if (p.of_std) f.file["std/".len..] else f.file, .name = f.file, .text = f.text };
+            try writeSources(a, p.io, p.dir, p.target.dir, sources);
         }
     };
     var package_check: Package = .{ .io = io, .env = env, .out = out, .target = target, .build_target = build_target, .dir = dir, .formatting = if (release) .report else .write, .of_std = of_std, .std_texts = std_texts, .internals = internals };

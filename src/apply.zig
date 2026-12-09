@@ -1,21 +1,23 @@
 //! Applies the diagnostic edits selected by `kova check --apply=code,...` (`driver/fixes.zig`).
 //! The edits can rewrite source files even with `--release`.
 //!
-//! A pass checks, takes in each file the edits of the codes named in the order their
-//! diagnostics are printed, each one whose pieces overlap none taken before it (the rest wait
-//! for the next pass), writes the files, and checks again. It stops at a pass that takes
-//! nothing, or once `cap` passes have each taken some, so fixes that make each other's errors
-//! can't loop. A diagnostic of the same code and message at the place an edit of the pass
-//! before started from is still there after its edit, a fix that doesn't fix: it isn't
-//! applied again, and is named.
+//! A pass checks, takes the edits of the codes named in the order their diagnostics are
+//! printed, each one whose pieces overlap none taken before it in any file it changes (the
+//! rest wait for the next pass), writes the files, all or none, and checks again. An edit may change
+//! several files, as one that declares a function anew and writes its calls in a test file.
+//! It stops at a pass that takes nothing, or once `cap` passes have each taken some, so
+//! fixes that make each other's errors can't loop. A diagnostic of the same code and message
+//! at the place an edit of the pass before started from is still there after its edit, a fix
+//! that doesn't fix: it isn't applied again, and is named.
 //!
-//! Prints a line per file with an edit applied, `applied 3 main.kova`, then one per
-//! diagnostic of a code named that is left, `left main.kova:7:5 [loop-order] <why>:
-//! <message>`, `<why>` one of `no edit`, `still there after its edit`, `still there after
-//! 50 passes`, `not a file the edits may change`, then `unparsed main.kova` for a file the
-//! parser found an error in (a declaration it drops may hold more), or `broken main.kova` where
-//! the first check found none there (an edit broke it: a bug of that fix), then `passes 2,
-//! applied 3, left 1`.
+//! Prints a line per file with the count of edits that changed it, `applied 3 main.kova`,
+//! then one per diagnostic of a code named that is left, `left main.kova:7:5 [loop-order]
+//! <why>: <message>`, `<why>` one of `no edit`, `still there after its edit`, `still there
+//! after 50 passes`, `not a file the edits may change` (its own, or one its edit changes),
+//! then `unparsed main.kova` for a file the parser found an error in (a declaration it drops
+//! may hold more), or `broken main.kova` where the first check found none there (an edit
+//! broke it: a bug of that fix), then `passes 2, applied 3, left 1`, the count of edits
+//! applied.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -56,10 +58,13 @@ const Done = struct {
     contested: bool = false,
 };
 
+/// A file of `Checked.files` with the text a pass gives it.
+pub const Written = struct { file: []const u8, text: []const u8 };
+
 /// Runs the passes over what `checker` checks: `checker.check(arena) !?Checked`, null where
-/// nothing was checked (it says why), and `checker.write(arena, file, text) !void`, which
-/// writes a file of `Checked.files`. Each pass has memory of its own, from `gpa`. Null where
-/// a check gave null.
+/// nothing was checked (it says why), and `checker.write(arena, []const Written) !void`,
+/// which writes a pass's files all or none, as an edit may change several. Each pass has
+/// memory of its own, from `gpa`. Null where a check gave null.
 pub fn run(gpa: Allocator, out: *Writer, codes: []const []const u8, checker: anytype) !?Outcome {
     var keep_state: std.heap.ArenaAllocator = .init(gpa);
     defer keep_state.deinit();
@@ -91,8 +96,8 @@ pub fn run(gpa: Allocator, out: *Writer, codes: []const []const u8, checker: any
         // A diagnostic of a code named, with an edit, which waits for a later pass.
         var waiting: std.ArrayList(diag.Diagnostic) = .empty;
         for (checked.diags) |d| {
-            if (!named(codes, d.name) or d.edit.len == 0) continue;
-            const src = fileOf(checked.files, d.file) orelse continue;
+            if (!named(codes, d.name) or d.edit.len == 0 or !editable(checked.files, d)) continue;
+            const src = fileOf(checked.files, d.file).?;
             const offset = src.line_starts[d.line - 1] + d.col - 1;
             const done: Done = .{ .file = d.file, .name = d.name, .message = d.message, .offset = offset, .edit = d.edit };
             if (stillThere(a, done, applied, stuck)) {
@@ -104,7 +109,7 @@ pub fn run(gpa: Allocator, out: *Writer, codes: []const []const u8, checker: any
                 continue;
             }
             var overlaps = false;
-            for (taken.items) |*t| if (std.mem.eql(u8, t.file, d.file) and overlap(t.edit, d.edit)) {
+            for (taken.items) |*t| if (overlap(t.*, done)) {
                 overlaps = true;
                 if (std.mem.eql(u8, t.name, d.name)) t.contested = true;
             };
@@ -123,23 +128,26 @@ pub fn run(gpa: Allocator, out: *Writer, codes: []const []const u8, checker: any
             try out.print("passes {d}, applied {d}, left {d}\n", .{ pass + 1, total, left });
             return .{ .passes = pass + 1, .applied = total, .left = left, .broken = broken };
         }
+        var written: std.ArrayList(Written) = .empty;
         for (checked.files) |src| {
             var pieces: std.ArrayList(diag.Piece) = .empty;
             var n: usize = 0;
-            for (taken.items) |t| if (std.mem.eql(u8, t.file, src.name)) {
-                try pieces.appendSlice(a, t.edit);
-                n += 1;
-            };
+            for (taken.items) |t| {
+                const own = try diag.piecesIn(a, t.edit, t.file, src.name);
+                try pieces.appendSlice(a, own);
+                if (own.len > 0) n += 1;
+            }
             if (n == 0) continue;
-            try checker.write(a, src.name, try diag.applyEdit(a, src.text, pieces.items));
+            try written.append(a, .{ .file = src.name, .text = try diag.applyEdit(a, src.text, pieces.items) });
             const count = try counts.getOrPut(keep, src.name);
             if (!count.found_existing) {
                 count.key_ptr.* = try keep.dupe(u8, src.name);
                 count.value_ptr.* = 0;
             }
             count.value_ptr.* += n;
-            total += n;
         }
+        try checker.write(a, written.items);
+        total += taken.items.len;
         applied = try copy(keep, taken.items);
         stuck = try copy(keep, still.items);
     }
@@ -155,10 +163,18 @@ fn fileOf(files: []const *const diag.Source, name: []const u8) ?*const diag.Sour
     return null;
 }
 
-/// Whether two edits change some byte both, or insert at one place: `applyEdit` can't order
-/// two pieces that start at one place.
-fn overlap(x: []const diag.Piece, y: []const diag.Piece) bool {
-    for (x) |p| for (y) |q| {
+/// Whether `d` and each file a piece of its edit names are files the edits may change.
+fn editable(files: []const *const diag.Source, d: diag.Diagnostic) bool {
+    if (fileOf(files, d.file) == null) return false;
+    for (d.edit) |p| if (fileOf(files, p.file orelse continue) == null) return false;
+    return true;
+}
+
+/// Whether two edits change some byte of one file both, or insert at one place:
+/// `applyEdit` can't order two pieces that start at one place.
+fn overlap(x: Done, y: Done) bool {
+    for (x.edit) |p| for (y.edit) |q| {
+        if (!std.mem.eql(u8, p.file orelse x.file, q.file orelse y.file)) continue;
         if (p.start == q.start or (p.start < q.end and q.start < p.end)) return true;
     };
     return false;
@@ -171,12 +187,12 @@ fn overlap(x: []const diag.Piece, y: []const diag.Piece) bool {
 /// one: the cap stops it.
 fn stillThere(a: Allocator, d: Done, applied: []const Done, stuck: []const Done) bool {
     var edits: std.ArrayList(diag.Piece) = .empty;
-    for (applied) |x| if (std.mem.eql(u8, x.file, d.file)) edits.appendSlice(a, x.edit) catch return false;
+    for (applied) |x| edits.appendSlice(a, diag.piecesIn(a, x.edit, x.file, d.file) catch return false) catch return false;
     const was = diag.editedFrom(a, d.offset, edits.items) catch return false;
     for (stuck) |x| if (same(x, d) and x.offset == was) return true;
     for (applied) |x| if (same(x, d) and !x.contested and std.mem.eql(u8, x.message, d.message)) {
         if (x.offset == was) return true;
-        for (x.edit) |p| if (p.start == was and p.start <= x.offset and x.offset <= p.end) return true;
+        for (x.edit) |p| if (std.mem.eql(u8, p.file orelse x.file, x.file) and p.start == was and p.start <= x.offset and x.offset <= p.end) return true;
     };
     return false;
 }
@@ -189,7 +205,7 @@ fn copy(keep: Allocator, done: []const Done) ![]const Done {
     const out = try keep.alloc(Done, done.len);
     for (done, out) |d, *o| {
         const edit = try keep.alloc(diag.Piece, d.edit.len);
-        for (d.edit, edit) |p, *e| e.* = .{ .start = p.start, .end = p.end, .text = try keep.dupe(u8, p.text) };
+        for (d.edit, edit) |p, *e| e.* = .{ .start = p.start, .end = p.end, .text = try keep.dupe(u8, p.text), .file = if (p.file) |f| try keep.dupe(u8, f) else null };
         o.* = .{ .file = try keep.dupe(u8, d.file), .name = try keep.dupe(u8, d.name), .message = try keep.dupe(u8, d.message), .offset = d.offset, .edit = edit, .contested = d.contested };
     }
     return out;
@@ -203,9 +219,8 @@ fn report(out: *Writer, codes: []const []const u8, checked: Checked, counts: std
     var left: usize = 0;
     for (checked.diags) |d| {
         if (!named(codes, d.name)) continue;
-        const src = fileOf(checked.files, d.file);
-        const why = if (src == null) "not a file the edits may change" else if (d.edit.len == 0) "no edit" else why: {
-            const offset = src.?.line_starts[d.line - 1] + d.col - 1;
+        const why = if (fileOf(checked.files, d.file) == null) "not a file the edits may change" else if (d.edit.len == 0) "no edit" else if (!editable(checked.files, d)) "not a file the edits may change" else why: {
+            const offset = fileOf(checked.files, d.file).?.line_starts[d.line - 1] + d.col - 1;
             for (still) |x| if (std.mem.eql(u8, x.file, d.file) and std.mem.eql(u8, x.name, d.name) and x.offset == offset) break :why "still there after its edit";
             for (waiting) |x| if (std.mem.eql(u8, x.file, d.file) and std.mem.eql(u8, x.name, d.name) and x.line == d.line and x.col == d.col) break :why std.fmt.comptimePrint("still there after {d} passes", .{cap});
             unreachable;
@@ -217,15 +232,16 @@ fn report(out: *Writer, codes: []const []const u8, checked: Checked, counts: std
 }
 
 /// A check of files held in memory, whose diagnostics are each `word` of `rule` at each place
-/// the text holds it: the edit puts `with` in its place, none where `with` is empty. A file
-/// that holds `@` is one the parser found an error in.
+/// the text holds it: the edit puts `with` in its place, none where `with` is empty, and in
+/// place of each `also.word` in the file `also.file`. A file that holds `@` is one the parser
+/// found an error in.
 const Fake = struct {
     arena: Allocator,
     texts: std.StringArrayHashMapUnmanaged([]const u8) = .empty,
     rules: []const Rule,
     checks: usize = 0,
 
-    const Rule = struct { name: []const u8, word: []const u8, with: []const u8, message: []const u8 = "m" };
+    const Rule = struct { name: []const u8, word: []const u8, with: []const u8, message: []const u8 = "m", also: ?struct { file: []const u8, word: []const u8 } = null };
 
     fn check(f: *Fake, a: Allocator) !?Checked {
         f.checks += 1;
@@ -242,8 +258,15 @@ const Fake = struct {
                 var at: usize = 0;
                 while (std.mem.indexOfPos(u8, src.text, at, r.word)) |k| : (at = k + 1) {
                     const start: u32 = @intCast(k);
-                    const pieces = try a.dupe(diag.Piece, &.{.{ .start = start, .end = start + @as(u32, @intCast(r.word.len)), .text = r.with }});
-                    try diags.addEdit(src, start, r.name, r.message, "fix", if (r.with.len == 0) &.{} else pieces);
+                    var pieces: std.ArrayList(diag.Piece) = .empty;
+                    try pieces.append(a, .{ .start = start, .end = start + @as(u32, @intCast(r.word.len)), .text = r.with });
+                    if (r.also) |also| if (f.texts.get(also.file)) |text| {
+                        var from: usize = 0;
+                        while (std.mem.indexOfPos(u8, text, from, also.word)) |j| : (from = j + 1) {
+                            try pieces.append(a, .{ .start = @intCast(j), .end = @intCast(j + also.word.len), .text = r.with, .file = also.file });
+                        }
+                    } else try pieces.append(a, .{ .start = 0, .end = 0, .text = r.with, .file = also.file });
+                    try diags.addEdit(src, start, r.name, r.message, "fix", if (r.with.len == 0) &.{} else pieces.items);
                 }
             }
         }
@@ -251,8 +274,8 @@ const Fake = struct {
         return .{ .diags = diags.items.items, .files = files.items, .unparsed = unparsed.items };
     }
 
-    fn write(f: *Fake, _: Allocator, file: []const u8, text: []const u8) !void {
-        try f.texts.put(f.arena, file, try f.arena.dupe(u8, text));
+    fn write(f: *Fake, _: Allocator, files: []const Written) !void {
+        for (files) |w| try f.texts.put(f.arena, w.file, try f.arena.dupe(u8, w.text));
     }
 };
 
@@ -320,6 +343,38 @@ test "fixes that make each other's errors stop at the cap and are named" {
         \\passes 51, applied 50, left 1
         \\
     , .{ .passes = cap + 1, .applied = cap, .left = 1 });
+}
+
+test "an edit that changes two files is applied in both, and one that changes a file it may not is left" {
+    // `a` → `b` in x.kova, with each `c` of y.kova; `d` → `e`, with a piece of z.kova, which
+    // isn't among the files.
+    var state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer state.deinit();
+    const fake = try testRun(&state, &.{ .{ .name = "both", .word = "a", .with = "b", .also = .{ .file = "y.kova", .word = "c" } }, .{ .name = "both", .word = "d", .with = "e", .also = .{ .file = "z.kova", .word = "c" } } }, &.{ .{ "x.kova", "a d" }, .{ "y.kova", "c c" } }, &.{"both"},
+        \\applied 1 x.kova
+        \\applied 1 y.kova
+        \\left x.kova:1:3 [both] not a file the edits may change: m
+        \\passes 2, applied 1, left 1
+        \\
+    , .{ .passes = 2, .applied = 1, .left = 1 });
+    try std.testing.expectEqualStrings("b d", fake.texts.get("x.kova").?);
+    try std.testing.expectEqualStrings("b b", fake.texts.get("y.kova").?);
+}
+
+test "two edits that meet in a third file land over two passes" {
+    // `a` → `b` in x.kova and `d` → `e` in z.kova, each with the `c` of y.kova: the second
+    // waits, then finds no `c` there.
+    var state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer state.deinit();
+    const fake = try testRun(&state, &.{ .{ .name = "one", .word = "a", .with = "b", .also = .{ .file = "y.kova", .word = "c" } }, .{ .name = "two", .word = "d", .with = "e", .also = .{ .file = "y.kova", .word = "c" } } }, &.{ .{ "x.kova", "a" }, .{ "y.kova", "c" }, .{ "z.kova", "d" } }, &.{ "one", "two" },
+        \\applied 1 x.kova
+        \\applied 1 y.kova
+        \\applied 1 z.kova
+        \\passes 3, applied 2, left 0
+        \\
+    , .{ .passes = 3, .applied = 2, .left = 0 });
+    try std.testing.expectEqualStrings("b", fake.texts.get("y.kova").?);
+    try std.testing.expectEqualStrings("e", fake.texts.get("z.kova").?);
 }
 
 test "a file an edit leaves with a parse error is named broken, one that had one unparsed" {
