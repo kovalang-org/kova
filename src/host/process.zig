@@ -69,15 +69,17 @@ pub fn noCoreDumps() void {
 /// on large blocks come from the heap, whose freed holes below its top stay resident, so a
 /// build's peak memory depends on the order it happened to allocate in. Pinned, a block
 /// of 512 KiB or more is mapped and unmapped on its own, and a heap gives back its top once
-/// 128 KiB of it is free. Not 128 KiB for both, glibc's starting values: scratch arenas
-/// reset per body free and regrow chunks of about 200 KiB, which would then be mapped and
-/// faulted in each time (a 100k-line release build: 2.6 times the page faults). Nor a
-/// trim threshold as high: each thread's heap would keep that much more.
+/// 1 MiB of it is free: twice the mmap threshold, the ratio glibc's own rule keeps. Neither
+/// may be as small as glibc's starting 128 KiB: scratch arenas reset per body free and
+/// regrow chunks of about 200 KiB, which would then be unmapped, or trimmed off the top of
+/// the heap, and faulted in again for every body (a 100k-line release build: 2.3 to 2.8
+/// times the page faults and twice the system time, either way). Nor much larger: each
+/// thread's heap would keep that much more free memory.
 /// Elsewhere (macOS's allocator, musl) there is nothing to set.
 pub fn pinMallocThresholds() void {
     if (comptime !(target.linux and target.libc == .gnu)) return;
     _ = mallopt(M_MMAP_THRESHOLD, 512 * 1024);
-    _ = mallopt(M_TRIM_THRESHOLD, 128 * 1024);
+    _ = mallopt(M_TRIM_THRESHOLD, 1024 * 1024);
 }
 
 // <malloc.h>
