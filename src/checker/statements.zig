@@ -913,6 +913,7 @@ fn onceLocal(c: *Checker, l: ast.Local) !C.Stmt {
     const local = &c.locals.items[i];
     local.once = true;
     local.list = c.list;
+    local.after = c.statement.after;
     local.flow.unset = .{ .why = .declared, .at = l.name.start };
     local.flow.gone = true;
     return .{ .local = .{ .local = i, .value = null } };
@@ -1301,7 +1302,7 @@ fn assignTo(c: *Checker, a: ast.Assign) !?C.Stmt {
     else if (if (c.places.standing) |st| st.value != null else false)
         try c.coerce(c.places.standing.?.value.?, place_type)
     else if (a.op == null)
-        try c.moveResult(a.value, place_type, .{ .into = try c.print("into `{s}`", .{place}), .local = if (path.items.len == 0) place else null, .span = .{ a.target.start, a.value.end }, .to = if (l.once and path.items.len == 0) .let else .owner })
+        try c.moveResult(a.value, place_type, .{ .into = try c.print("into `{s}`", .{place}), .local = if (path.items.len == 0) place else null, .span = .{ a.target.start, a.value.end }, .to = if (l.once and path.items.len == 0) .let else .owner, .names = l.once and path.items.len == 0, .once = l.once and path.items.len == 0 })
     else
         try c.expr(a.value, if (add_byte_list and stripParens(a.value).kind == .int) .u8 else try c.compoundOperandType(a.op.?, place_type, a.value));
     // The place is written after the value is worked out, so a value that moves the

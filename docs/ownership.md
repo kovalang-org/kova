@@ -30,7 +30,7 @@ Whether a type copies or moves follows from its fields. There is no `Copy` marke
 |---|---|---|
 | `var b: T = a`, `x = a`, literal field `a`, argument for an `own` parameter | copy; `a` stays usable | needs `own a` (`own-missing`); `a` is unusable after |
 | `return a` | copy | move, no word |
-| `let b: T = a` | copy | read-only view of `a` (see Views) |
+| `let b: T = a`; `b = a` that gives a `let b: T` declared without a value its value | copy | read-only view of `a` (see Views) |
 | `a.clone()` | `copy-word`: write `a` | deep copy, may allocate |
 
 The compiler writes `.clone()` from the fields. A `std::Cleanup` type, a C handle, and any type holding one get none (`no-clone`) unless the type writes its own `clone` and names `std::Clone` on its line.

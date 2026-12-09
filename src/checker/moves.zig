@@ -167,9 +167,13 @@ pub const Sink = struct {
     /// field of a struct literal, which a view makes a view (`Checker.literalView`); or
     /// anything else that owns its value.
     to: enum { let, @"var", ret, default, field, owner } = .owner,
-    /// A `let` with its value on its line: a place given it without `own` is named, a
-    /// read-only view of it, and nothing moves (see `namePlace`).
+    /// A `let` with its value on its line, or one declared without a value given its
+    /// value here by `=`: a place given it without `own` is named, a read-only view of it,
+    /// and nothing moves (see `namePlace`).
     names: bool = false,
+    /// Of such a `let`, the one declared without a value, given its value in a branch
+    /// (see `refuse`).
+    once: bool = false,
     /// The `own` before such a `let`'s value, `let n = own p.name`: a place that can't be
     /// taken has dropping it, a read-only view of the place, as its first fix (see `refuse`).
     own_let: ?*const ast.Expr = null,
@@ -1416,16 +1420,20 @@ fn either(c: *Checker, first: ?[]const u8, second: ?[]const u8) ![]const u8 {
 /// block gives the name away, which no view can be (see `givenAway`).
 fn refuse(c: *Checker, e: *const ast.Expr, sink: Sink, code: []const u8, message: []const u8, fix: []const u8) !void {
     const g = sink.own_let orelse return c.report(e.start, code, message, fix);
-    if (givenAway(c, sink.local.?)) return c.report(e.start, code, message, fix);
+    // A `let` declared without a value is given away anywhere after its declaration,
+    // past the branch that assigns it.
+    const after = if (!sink.once) c.statement.after else if (c.findLocal(sink.local.?)) |i| c.locals.items[i].after else return c.report(e.start, code, message, fix);
+    if (givenAway(c, sink.local.?, after)) return c.report(e.start, code, message, fix);
     const t = c.src.text;
     const line = try c.print("{s}{s}{s}", .{ t[sink.span[0]..g.start], c.source(g.kind.give), t[g.end..sink.span[1]] });
     try c.reportEdit(e.start, code, message, .{ .start = sink.span[0], .end = sink.span[1], .text = line, .lead = "remove `own`: ", .note = try c.print(", a read-only view of it; or {s}", .{fix}) });
 }
 
-/// Whether `name`, the `let` being checked, is given away in the statements after it in its
-/// block: under `own` (`keep(own n)`, `Pair{ a: own n }`), or returned whole by a function
-/// that returns an owner. Read from the text: a later `let` of the same name counts too.
-fn givenAway(c: *Checker, name: []const u8) bool {
+/// Whether `name`, the `let` being checked, is given away in `after`, the statements after
+/// it in its block: under `own` (`keep(own n)`, `Pair{ a: own n }`), or returned whole by a
+/// function that returns an owner. Read from the text: a later `let` of the same name
+/// counts too.
+fn givenAway(c: *Checker, name: []const u8, after: []const ast.Stmt) bool {
     const Gives = struct {
         name: []const u8,
         owner: bool,
@@ -1448,7 +1456,7 @@ fn givenAway(c: *Checker, name: []const u8) bool {
         }
     };
     var g: Gives = .{ .name = name, .owner = if (c.sig) |s| s.view == null else true };
-    ast.walk(c.statement.after, &g);
+    ast.walk(after, &g);
     return g.found;
 }
 

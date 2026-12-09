@@ -1854,6 +1854,9 @@ pub const Checker = struct {
         /// The statements it is declared in, by their first, for the error when it is
         /// assigned there with no branch between.
         list: ?[*]const ast.Stmt = null,
+        /// For such a `let`: the statements after it in its block, where a fix finds it
+        /// given away (see `moves.refuse`).
+        after: []const ast.Stmt = &.{},
         /// The error at a read where nothing had assigned it, by its index in the list, to
         /// say so if nothing assigns it anywhere.
         read_error: ?usize = null,

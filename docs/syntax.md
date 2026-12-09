@@ -54,7 +54,7 @@ Reserved words, which can't name a field or a local (`reserved-word`): `fn` `let
 | `const NAME: T = v` | Top level only (`local-const`), type always written, value fixed at compile time |
 
 - `let mut x` is `let-mut`: use `var`. Parameters can't be assigned (`assign-parameter`).
-- A `let` may be declared with its type and no value, then assigned once on every path that reaches a read (`unassigned` otherwise).
+- A `let` may be declared with its type and no value, then assigned once on every path that reaches a read (`unassigned` otherwise). The assignment gives it its value as `let x: T = v` does: a place without `own` is a read-only view of it.
 - `_` discards in a pattern or parameter. It binds no value, so using it as an expression is `unknown-name`, not a typed hole.
 - `let _ = f()` is `discard`: call `f()` on its own line. A `T!E` result can't be dropped (`dropped-error`).
 - A `const` value is literals, operators, number conversions and other constants, no calls (`constant-value`). Its type is a number, `bool`, `String`, `std::Duration`, a plain-data struct or enum, or an array of those (`constant-type`). A struct or variant literal gives constant values for its fields, as in `const ORIGIN: Point = Point{ x: 0, y: 0 }` or `const DEFAULT_OP: Op = Op.Add`.

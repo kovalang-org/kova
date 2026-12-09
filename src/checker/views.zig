@@ -769,7 +769,11 @@ fn viewOfTemp(c: *Checker, e: *const ast.Expr, v: *const C.Expr, sink: Sink) !bo
     const name = sink.local orelse return false;
     const y = try c.freshNamed(if (std.mem.eql(u8, name, "items")) "all" else "items");
     const copy = if (try c.withCopy(inner.start, inner.end, sink.span, v.type)) |o| try c.print("; or make an owner: `{s}`", .{o}) else "";
-    try c.report(inner.start, "view-temp", try c.print("`{s}` is a view of `{s}`, a value that nothing names, which is dropped at the end of this statement, so `{s}` can't hold it", .{ x, t, name }), try c.print("name the value first, `let {s} = {s}`, then `let {s} = {s}{s}`{s}", .{ y, try c.letText(root), name, y, c.src.text[root.end..inner.end], copy }));
+    // A `let` declared without a value, in a block outside this one: the value named here
+    // would not outlive it.
+    const outside = sink.once and if (c.findLocal(name)) |i| c.block_start > c.locals.items[i].block_start else false;
+    const first = if (outside) try c.print("name the value beside `{s}`'s declaration", .{name}) else "name the value first";
+    try c.report(inner.start, "view-temp", try c.print("`{s}` is a view of `{s}`, a value that nothing names, which is dropped at the end of this statement, so `{s}` can't hold it", .{ x, t, name }), try c.print("{s}, `let {s} = {s}`, then `{s}{s} = {s}{s}`{s}", .{ first, y, try c.letText(root), if (sink.once) "" else "let ", name, y, c.src.text[root.end..inner.end], copy }));
     return true;
 }
 
@@ -784,10 +788,15 @@ pub fn namedTake(c: *Checker, e: *const ast.Expr) !?[]const u8 {
     const place = c.locals.items[i].views.named orelse return null;
     const p = try c.pathOf(place);
     for (p.fields) |f| if (std.mem.eql(u8, f, item_step)) return null;
-    const l = c.locals.items[p.local orelse return null];
-    if (l.param or l.binding != null or l.loop.item != null or l.loop.counter != null or l.anon.capture) return null;
-    if (l.views.within.len > 0 or l.views.lies.len > 0 or l.views.holds.len > 0) return null;
+    if (!takeable(c.locals.items[p.local orelse return null])) return null;
     return try c.print("own {s}", .{c.source(place)});
+}
+
+/// Whether `l` is a local the function may take with `own`: one it owns, or an `own`
+/// parameter; never a view, a binding or a loop's item.
+fn takeable(l: LocalDecl) bool {
+    if (l.param or l.binding != null or l.loop.item != null or l.loop.counter != null or l.anon.capture) return false;
+    return l.views.within.len == 0 and l.views.lies.len == 0 and l.views.holds.len == 0;
 }
 
 /// What `inner`, a place a `let` names, lies in. A read-only view holds its
@@ -1591,8 +1600,19 @@ pub fn bindView(c: *Checker, i: u32, e: *const ast.Expr, v: *const C.Expr, ws: [
         .place => |q| if (assigned and c.locals.items[q.local.?].block_start > l.block_start) {
             const owner = c.locals.items[q.local.?];
             const assign = try c.copyInto(try c.print("{s} = ", .{l.name}), e, l.type);
-            const fix = if (assign) |a| (try ownerDecl(c, l, a)) orelse try c.print("assign an owner: `{s}`", .{a}) else try c.print("{s}: declare `{s}` in the block of `{s}`", .{ (try c.noCopy(l.type)).?, l.name, owner.name });
-            const message = try c.print("`{s}` is a view of `{s}`, and `{s}`, declared on line {d}, would outlive `{s}`, declared on line {d} in a block inside it", .{ x, q.text, l.name, l.line, owner.name, owner.line });
+            const copy = if (assign) |a| (try ownerDecl(c, l, a)) orelse try c.print("assign an owner: `{s}`", .{a}) else try c.print("{s}: declare `{s}` in the block of `{s}`", .{ (try c.noCopy(l.type)).?, l.name, owner.name });
+            // The local named whole, which the function owns and the `let` can hold as it
+            // is: `s = o` names it, and `s = own o` takes it, which outlives its block.
+            // Not the data a `lock` keeps, nor a list given where a slice is.
+            const whole = stripParens(e).kind == .name and c.findLocal(stripParens(e).kind.name) == q.local.? and takeable(owner) and owner.tasks.locked == null and owner.type == l.type;
+            const fix = if (whole) try c.print("move it in: `{s} = own {s}`; or {s}", .{ l.name, x, copy }) else copy;
+            // A place named, as `s = o` or `s = m[0]`, is what the view lies in.
+            const message = if (std.mem.eql(u8, x, owner.name))
+                try c.print("`{s}`, declared on line {d}, would be a view of `{s}` and outlive it: `{s}` is declared on line {d}, in a block inside it", .{ l.name, l.line, x, x, owner.line })
+            else if (std.mem.eql(u8, x, q.text))
+                try c.print("`{s}`, declared on line {d}, would be a view of `{s}` and outlive `{s}`, declared on line {d} in a block inside it", .{ l.name, l.line, x, owner.name, owner.line })
+            else
+                try c.print("`{s}` is a view of `{s}`, and `{s}`, declared on line {d}, would outlive `{s}`, declared on line {d} in a block inside it", .{ x, q.text, l.name, l.line, owner.name, owner.line });
             // Declaring the `let` in the owner's block fits only if every use of it is in
             // that block: none so far, and none after the block, known at the end of the
             // body (`outlivesFixes`).
@@ -1611,7 +1631,12 @@ pub fn bindView(c: *Checker, i: u32, e: *const ast.Expr, v: *const C.Expr, ws: [
     // Such a `let` that may also be assigned an owner would need to know, when it is
     // dropped, which it holds, and a `T!E` view owns its error.
     if (assigned and l.type.isUnion()) {
-        try c.report(e.start, "not-built", try c.print("`{s}` is declared without a value, and a view that may hold an error, `{s}`, can't be assigned to one yet", .{ l.name, x }), try c.print("bind it where it is declared, as in `let {s} = {s}`, or pass the error up with `try`", .{ l.name, x }));
+        // A result the function owns, named whole (`s = r`), is taken instead.
+        const inner = stripParens(e);
+        const owner = if (inner.kind == .name and c.views.named.contains(inner)) c.findLocal(inner.kind.name) else null;
+        const owned = if (owner) |k| takeable(c.locals.items[k]) and c.locals.items[k].tasks.locked == null else false;
+        const take = if (owned) try c.print("move it in: `{s} = own {s}`; or ", .{ l.name, x }) else "";
+        try c.report(e.start, "not-built", try c.print("`{s}` is declared without a value, and a view that may hold an error, `{s}`, can't be assigned to one yet", .{ l.name, x }), try c.print("{s}bind it where it is declared, as in `let {s} = {s}`, or pass the error up with `try`", .{ take, l.name, x }));
         return;
     }
     const local = &c.locals.items[i];
