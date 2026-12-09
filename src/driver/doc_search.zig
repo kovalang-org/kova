@@ -7,6 +7,15 @@ const Writer = std.Io.Writer;
 const max_hits = 10;
 const preview_lines = 25;
 const synonym_weight = 0.60;
+// BM25 normalizes a body's length against this fixed pivot, not against the corpus's own average: a
+// document's score then rests on its own text and on how many documents hold each query word, so rewording
+// one document (std's or a local package's) can't reorder the matches of a query whose words it neither
+// gains nor loses. Adding or removing a document still moves every score a little, through the query
+// words' idf. 47 is std's average body when the pivot was fixed (79157 words over 1680 documents, the
+// `body_len` sum over std's index); a local package's documents barely moved that average, as std's
+// outnumber them, so this ranks as the average did. Revisit if std's average drifts far from it (below
+// about 30 or above about 70 words): long bodies would then be judged against a length few documents have.
+const pivot_body_len = 47;
 
 pub const Mode = enum { search, miss };
 
@@ -71,10 +80,8 @@ pub const Index = struct {
     text: []const u8 = "",
     terms: []const Term = &.{},
     postings: []const Posting = &.{},
-    total_body_len: Int = @splat(0),
 
     pub fn write(ix: Index, out: *Writer) Writer.Error!void {
-        try out.writeAll(&ix.total_body_len);
         inline for (.{ ix.rows, ix.text, ix.terms, ix.postings }) |table| {
             try out.writeAll(&encode(table.len));
             try out.writeAll(std.mem.sliceAsBytes(table));
@@ -83,9 +90,8 @@ pub const Index = struct {
 
     /// Only reads a trusted blob generated in the same build, not an on-disk cache.
     pub fn read(bytes: []const u8) Index {
-        var rest = bytes[4..];
+        var rest = bytes;
         return .{
-            .total_body_len = bytes[0..4].*,
             .rows = takeTable(Row, &rest),
             .text = takeTable(u8, &rest),
             .terms = takeTable(Term, &rest),
@@ -125,7 +131,6 @@ pub const Builder = struct {
     // Reuse the scratch hash table for each document; duplicate a word only when it
     // first enters the index. The key bytes must not borrow the iterator's buffer.
     counts: std.StringHashMapUnmanaged([4]u8) = .empty,
-    total_body_len: usize = 0,
 
     pub fn add(b: *Builder, doc: Document) Allocator.Error!void {
         var body_len: usize = 0;
@@ -160,7 +165,6 @@ pub const Builder = struct {
             .body_len = encode(body_len),
             .recipe = @intFromBool(doc.recipe),
         });
-        b.total_body_len += body_len;
     }
 
     fn countTerm(b: *Builder, word: []const u8, field: usize) Allocator.Error!void {
@@ -201,7 +205,6 @@ pub const Builder = struct {
             .text = b.text.items,
             .terms = terms,
             .postings = postings.items,
-            .total_body_len = encode(b.total_body_len),
         };
     }
 };
@@ -481,7 +484,6 @@ const Search = struct {
     indexes: [2]Index,
     totals: []Score,
     peak: []f32,
-    avg_body_len: f32,
     lead_weight: f32,
 
     const Postings = [2][]const Posting;
@@ -502,7 +504,7 @@ const Search = struct {
                 const body_len = number(decode(row.body_len));
                 // BM25 saturation (k1 = 1.2) per field. Apply length normalization
                 // to prose only: a longer identifier/signature isn't less relevant.
-                const norm = 0.25 + 0.75 * body_len / s.avg_body_len;
+                const norm = 0.25 + 0.75 * body_len / pivot_body_len;
                 const name_weight: f32 = if (row.recipe != 0) 6.5 else 5;
                 const value = number(@intFromBool(p.counts[0] > 0)) * name_weight + bm25(p.counts[1], 1) * 1.6 + bm25(p.counts[2], norm) + number(@intFromBool(p.counts[3] > 0)) * s.lead_weight;
                 s.peak[offset + doc] = @max(s.peak[offset + doc], factor * value);
@@ -593,7 +595,6 @@ fn ranked(arena: Allocator, base: Index, local: Index, raw_query: []const u8, hi
         .indexes = .{ base, local },
         .totals = try arena.alloc(Score, count),
         .peak = try arena.alloc(f32, count),
-        .avg_body_len = @max(1, (number(decode(base.total_body_len)) + number(decode(local.total_body_len))) / number(count)),
     };
     @memset(s.totals, .{});
     var seen: std.StringHashMapUnmanaged(void) = .empty;
@@ -738,4 +739,26 @@ test "preview cutoff counts non-trailing lines and keeps the result list bounded
     out.clearRetainingCapacity();
     try std.testing.expect(try render(a, ix, .{}, "modulepath", .search, &out.writer));
     try std.testing.expectEqual(max_hits, std.mem.countScalar(u8, out.written(), '\n'));
+}
+
+test "a document's score doesn't move with another document's text" {
+    var state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer state.deinit();
+    const a = state.allocator();
+    const prose: [200][]const u8 = @splat("unrelated prose");
+    var scores: [2][2]f32 = undefined;
+    for (&scores, [_][]const []const u8{ &.{}, &prose }) |*got, other| {
+        var b: Builder = .{ .arena = a };
+        try b.add(.{ .target = "peek", .kind = "function", .summary = "", .name = &.{"peek"} });
+        try b.add(.{ .target = "json", .kind = "function", .summary = "", .name = &.{"json"}, .body = &.{"json body json"} });
+        try b.add(.{ .target = "other", .kind = "section", .summary = "", .name = &.{"other"}, .body = other });
+        var buf: [max_hits]Hit = undefined;
+        const hits = try ranked(a, try b.finish(), .{}, "json peek", &buf);
+        for (got, [_]usize{ 0, 1 }) |*score, id| {
+            score.* = for (hits) |hit| {
+                if (hit.id == id) break hit.score;
+            } else unreachable;
+        }
+    }
+    try std.testing.expectEqual(scores[0], scores[1]);
 }
