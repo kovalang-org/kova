@@ -307,7 +307,7 @@ static kova_string in_dir(char *buf, size_t size, const char *name) {
 static uint8_t stat_kind(kova_string path, uint64_t *size, uint32_t *mode, int64_t *seconds) {
     uint8_t kind = 0;
     uint32_t nanos = 0;
-    const uint8_t r = kova_os_stat(path, &kind, size, mode, seconds, &nanos, here);
+    const uint8_t r = kova_os_stat(path, true, &kind, size, mode, seconds, &nanos, here);
     CHECK(r != 0 || nanos < 1000000000u);
     return r != 0 ? (uint8_t)(100 + r) : kind;
 }

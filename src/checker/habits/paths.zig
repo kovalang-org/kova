@@ -535,7 +535,7 @@ const NameJob = enum {
             .glob => "there is no glob; list one directory with `fs::readdir`, or walk a tree with `fs::Walk`",
             .symlink => "a link is made with `fs::symlink(target, p, io)`, the target first, stored as given; the same link already there is success",
             .readlink => "where a link leads is `fs::readlink(p, io)`, one step, null where `p` is no link or nothing is there",
-            .lstat => "nothing reads a link's own metadata: `fs::stat(p, io)` goes through links, `fs::readlink(p, io)` is null where `p` is no link, and `fs::readdir` gives each entry's own kind, a link's `fs::Kind.Symlink`",
+            .lstat => "what is at a path itself, a link not followed, is `fs::lstat(p, io)`: a link's kind is `fs::Kind.Symlink`; null where nothing is there",
             .same_file => "whether two paths name one file is `fs::same_file(a, b, io)`, through links: the same device and inode, false where either names nothing",
             .chmod => "the permission bits are set with `fs::chmod(p, mode, io)`, through links, the mode written in octal, as `0o644`",
             .mkdtemp => "a new temporary directory is made with `fs::mkdtemp(io)`, `0o700`, under `$TMPDIR` or `/tmp`, which gives its path; the program removes it, `fs::remove_tree(dir, io)`",
@@ -671,7 +671,6 @@ fn nameFix(c: *Checker, e: *const ast.Expr, missing: []const u8, at: u32, job: N
         .glob => try c.print("list one directory, `let entries = try {0s}::readdir(dir, {1s})`, and test each name; for a tree, open `var walk = try {0s}::Walk.open(root, {1s})`, then use `for let e = try walk->next({1s}) {{ … }}` and test each path", .{ fs.name, io }),
         .rename => if (paths.len < 2) try c.print("write `{s}::rename(from, to, io)`", .{fs.name}) else null,
         .symlink => if (paths.len < 2) try c.print("write `{s}::symlink(target, p, io)`, which makes `p` a link to `target`", .{fs.name}) else null,
-        .lstat => try c.print("ask where a link leads, `let target = try {0s}::readlink({1s}, {2s})`, null where `{1s}` is no link; or list its directory, `{0s}::readdir(dir, {2s})`, and read each entry's `kind`", .{ fs.name, p, io }),
         // Go's `os.SameFile(a, b)` takes what `os.Stat` gave, not paths.
         .same_file => if (paths.len < 2 or types[0] != .string or types[1] != .string) try c.print("write `{s}::same_file(a, b, {s})`, given the two paths", .{ fs.name, io }) else null,
         // Rust's `fs::set_permissions(p, perms)` takes a `Permissions`, not the bits, which an

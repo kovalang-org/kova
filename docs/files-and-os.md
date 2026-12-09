@@ -75,7 +75,7 @@ pub fn save(path: String, text: String, io: std::Io) !std::IoError {
 
 ## Directories
 
-- Queries give null when nothing is there. `fs::stat(p, io) ?fs::Stat!std::IoError`: `kind`, `size`, `mode` (9 permission bits), `mtime`; follows links. No `exists`: `try fs::stat(p, io) != null`.
+- Queries give null when nothing is there. `fs::stat(p, io) ?fs::Stat!std::IoError`: `kind`, `size`, `mode` (9 permission bits), `mtime`; follows links. `fs::lstat(p, io)` gives a link at the last name itself, `fs::Kind.Symlink`, a link to nothing too. No `exists`: `try fs::stat(p, io) != null`, or `try fs::lstat(p, io) != null` for a name that may be a link.
 - `fs::readdir(dir, io)` gives `?List<fs::DirEntry>`: `name`, `kind`; sorted, no `.` or `..`.
 - `fs::readlink(p, io)` and `fs::realpath(p, io)` give `?String`; `fs::same_file(a, b, io)`; `fs::cwd(io)` (no `chdir`).
 - `fs::mkdir(p, io)` makes parents; an existing directory is fine. `fs::remove(p, io)`: a file, a link or an empty directory; nothing there is fine. `fs::remove_tree(p, io)` never follows links.

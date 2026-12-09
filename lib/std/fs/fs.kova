@@ -17,7 +17,9 @@
 // - on macOS `/tmp`, `/var` and `/etc` are links into `/private`;
 // - on macOS's file system by default, names that differ only by case, or by how Unicode
 //   composes a letter, are one name;
-// - on macOS a draft has a name (`Draft`).
+// - on macOS a draft has a name (`Draft`);
+// - a link's own mode, which `lstat` gives, is `0o777` on Linux and on a simulated disk, and
+//   on macOS what the umask left.
 import std
 import std::os
 
@@ -339,7 +341,7 @@ pub enum Kind implements std::Equality {
     File,
     // A directory.
     Dir,
-    // A symbolic link, which only a listing shows: every other call goes through it.
+    // A symbolic link, which only `lstat` and a listing show: every other call goes through it.
     Symlink,
     // A device, a pipe or a socket.
     Other,
@@ -359,7 +361,7 @@ fn Kind.of(n: u8) Kind {
 // `0o644`, which `chmod` sets, and when its contents last changed: a file's at a write or a
 // truncation, a directory's as a name in it is added, removed or renamed.
 pub struct Stat implements std::Equality {
-    // File type (resolved through symlinks).
+    // File type: resolved through symlinks by `stat`, the link's own by `lstat`.
     pub kind: Kind,
     // File size in bytes.
     pub size: u64,
@@ -378,16 +380,33 @@ pub struct DirEntry implements std::Equality {
     pub kind: Kind,
 }
 
-// What is at `p`, through links, so its kind is never `Symlink`; null where nothing is
-// there: a part missing, or a part before the last no directory. So whether something is
-// there is `try fs::stat(p, io) != null`; a permission refused stays an error.
+// What is at `p`, through links, so its kind is never `Symlink` (`lstat` gives a link itself);
+// null where nothing is there: a part missing, or a part before the last no directory. So
+// whether something is there is `try fs::stat(p, io) != null`; a permission refused stays an
+// error.
 pub fn stat(p: String, io: std::Io) ?Stat!std::IoError {
+    return try stat_named(p, true, io)
+}
+
+// What is at `p` itself: as `stat`, but a link at its last name is given, as `Kind.Symlink`,
+// not followed, so a link to nothing is there. A link before the last name is followed, and so
+// is one a `/` follows, which names what the link leads to. Null where nothing is there, as
+// `stat`'s. So whether a name is there, a link or not, is `try fs::lstat(p, io) != null`, and a
+// directory, not a link to one, has `Kind.Dir`. A link's size is the length of its target; its
+// mode is `0o777` on Linux and on a simulated disk, and on macOS what the umask left when it
+// was made, as `0o755`.
+pub fn lstat(p: String, io: std::Io) ?Stat!std::IoError {
+    return try stat_named(p, false, io)
+}
+
+// `stat`'s, or, where `follow` is false, `lstat`'s.
+fn stat_named(p: String, follow: bool, io: std::Io) ?Stat!std::IoError {
     try stopped(io)
     var size: u64 = 0
     var mode: u32 = 0
     var seconds: i64 = 0
     var nanos: u32 = 0
-    let kind: u8 = try io.stat(p, mut size, mut mode, mut seconds, mut nanos)
+    let kind: u8 = try io.stat(p, follow, mut size, mut mode, mut seconds, mut nanos)
     if kind == 0 {
         return null
     }

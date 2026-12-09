@@ -851,13 +851,15 @@ KOVA_FN void kova_sim_stat_fields(const struct kova_sim_node *n, uint8_t *kind, 
     *nanos = n->mtime_nanos;
 }
 
-// `os::sim_stat(world, path, mut kind, mut size, mut mode, mut seconds, mut nanos)`: as
-// `os::stat`, on the world's disk, through links. A directory's size is 0.
-KOVA_RT_INLINE uint8_t kova_os_sim_stat(void *world, kova_string path, uint8_t *kind, uint64_t *size, uint32_t *mode, int64_t *seconds, uint32_t *nanos, const char *at) {
+// `os::sim_stat(world, path, follow, mut kind, mut size, mut mode, mut seconds, mut nanos)`: as
+// `os::stat`, on the world's disk: through a link at the last name with `follow` or a slash
+// after it. A directory's size is 0, a link's its target's length.
+KOVA_RT_INLINE uint8_t kova_os_sim_stat(void *world, kova_string path, bool follow, uint8_t *kind, uint64_t *size, uint32_t *mode, int64_t *seconds, uint32_t *nanos, const char *at) {
     struct kova_world *w = kova_sim_here(world, at);
     struct kova_sim_path p;
     size_t node, k;
-    const uint8_t failure = kova_sim_resolve(w, path, true, &p, &node, &k, at);
+    const bool slash = path.len > 0 && path.ptr[path.len - 1] == '/';
+    const uint8_t failure = kova_sim_resolve(w, path, follow || slash, &p, &node, &k, at);
     kova_bytes_free(p.real);
     if (failure != 0) return kova_sim_nothing(failure) ? 5 : failure;
     kova_sim_stat_fields(&w->nodes[node], kind, size, mode, seconds, nanos);

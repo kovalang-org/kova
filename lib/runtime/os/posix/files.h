@@ -214,15 +214,18 @@ KOVA_FN void kova_stat_fields(const struct stat *st, uint8_t *kind, uint64_t *si
     *nanos = (uint32_t)st->KOVA_SYS_STAT_MTIME.tv_nsec;
 }
 
-// `os::stat(path, mut kind, mut size, mut mode, mut seconds, mut nanos)`: what is at `path`,
-// through links, its kind (`kova_os_kind`), size, nine permission bits and modification time,
-// to the nanosecond, into the five, and 0, or the failure: 5 where nothing is there, `ENOENT`, or a
+// `os::stat(path, follow, mut kind, mut size, mut mode, mut seconds, mut nanos)`: what is at
+// `path`, through a link at its last name with `follow`, else that link itself, as `lstat`, but
+// where a slash follows the name, which names what the link leads to on every OS, as on Linux;
+// its kind (`kova_os_kind`), size, nine permission bits and modification time, to the
+// nanosecond, into the five, and 0, or the failure: 5 where nothing is there, `ENOENT`, or a
 // part before the last is no directory, `ENOTDIR`.
-KOVA_RT_INLINE uint8_t kova_os_stat(kova_string path, uint8_t *kind, uint64_t *size, uint32_t *mode, int64_t *seconds, uint32_t *nanos, const char *at) {
+KOVA_RT_INLINE uint8_t kova_os_stat(kova_string path, bool follow, uint8_t *kind, uint64_t *size, uint32_t *mode, int64_t *seconds, uint32_t *nanos, const char *at) {
     char *p = kova_c_path(path, at);
     if (p == NULL) return 4;
     struct stat st;
-    const int r = kova_disk_stat(p, &st);
+    const bool slash = path.len > 0 && path.ptr[path.len - 1] == '/';
+    const int r = follow || slash ? kova_disk_stat(p, &st) : kova_disk_fstatat(AT_FDCWD, p, &st, AT_SYMLINK_NOFOLLOW);
     const int e = errno;
     free(p);
     if (r != 0) return e == ENOTDIR ? 5 : kova_os_failure(e);

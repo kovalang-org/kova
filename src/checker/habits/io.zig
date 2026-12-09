@@ -244,7 +244,7 @@ fn standardStreamCall(c: *Checker, s: Shape) habits.Error!bool {
 /// it holds.
 fn fsCall(c: *Checker, s: Shape) habits.Error!bool {
     _ = try c.argsAlone(s.args);
-    try c.report(s.missingAt(), "unknown-function", try s.missing(c), "a file is opened with `fs::FileReader.open(path, io)` to read or `fs::FileWriter.open(path, if_exists, io)` to write, or `fs::Draft.open(path, io)` to replace it whole, or `fs::RandomAccessFile.open(path, if_missing, io)` for offsets, and its own functions read or write it; the functions on names are `fs::stat`, `readdir`, `readlink`, `realpath`, `same_file`, `cwd`, `mkdir`, `mkdtemp`, `remove`, `remove_tree`, `rename`, `symlink` and `chmod`, each taking `io`");
+    try c.report(s.missingAt(), "unknown-function", try s.missing(c), "a file is opened with `fs::FileReader.open(path, io)` to read or `fs::FileWriter.open(path, if_exists, io)` to write, or `fs::Draft.open(path, io)` to replace it whole, or `fs::RandomAccessFile.open(path, if_missing, io)` for offsets, and its own functions read or write it; the functions on names are `fs::stat`, `lstat`, `readdir`, `readlink`, `realpath`, `same_file`, `cwd`, `mkdir`, `mkdtemp`, `remove`, `remove_tree`, `rename`, `symlink` and `chmod`, each taking `io`");
     return true;
 }
 

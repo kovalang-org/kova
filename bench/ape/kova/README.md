@@ -51,7 +51,7 @@ Lines that are neither blank nor comments, program and tests counted apart; Go's
 | | program | tests |
 | --- | --- | --- |
 | Go original | 2,910 (25 files) | 3,700 (15 files) |
-| Kova port | 3,674 (25 files) | 4,094 (16 files) |
+| Kova port | 3,669 (25 files) | 4,094 (16 files) |
 
 Counted with `grep -hvE '^\s*(//|$)' FILES | wc -l`. Go: program = the `*.go` files outside `e2e/` that aren't `*_test.go`; tests = the `*_test.go` files outside `e2e/`. Kova: tests = `src/**/*.test.kova`; program = the other `src/**/*.kova` files, less the 255 such lines of the five embedded Markdown files in `src/framework/framework.kova`, which the original and the Rust port keep in `.md` files outside their count.
 

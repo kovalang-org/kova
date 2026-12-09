@@ -368,6 +368,7 @@ const concepts = [_][2][]const u8{
     .{ "write_file writefile write_all atomic_write atomicfile", "file_writer file_draft" },
     .{ "makedir mkdirall mkdir_all", "mkdir" },
     .{ "rmdir unlink rmtree remove_all", "remove remove_tree" },
+    .{ "symlink_metadata", "lstat" },
     .{ "pread pwrite truncate ftruncate seek", "random_access_file read_at write_at" },
     .{ "filepath pathbuf path_buf basename dirname filepath_join normpath", "path join base parent" },
     .{ "json marshal unmarshal encode decode stringify json_parse json_stringify dump load", "serialize deserialize serde" },

@@ -366,8 +366,8 @@ PATH_OUT_BRIDGE(readlink)
 TWO_PATH_BRIDGE(rename)
 TWO_PATH_BRIDGE(symlink)
 #undef TWO_PATH_BRIDGE
-OS_BRIDGE(uint8_t, stat, (const kova_string *p, uint8_t *kind, uint64_t *size, uint32_t *mode, int64_t *seconds, uint32_t *nanos, const char *at),
-          (*p, kind, size, mode, seconds, nanos, at))
+OS_BRIDGE(uint8_t, stat, (const kova_string *p, bool follow, uint8_t *kind, uint64_t *size, uint32_t *mode, int64_t *seconds, uint32_t *nanos, const char *at),
+          (*p, follow, kind, size, mode, seconds, nanos, at))
 OS_BRIDGE(uint8_t, same_file, (const kova_string *a, const kova_string *b, bool *out, const char *at), (*a, *b, out, at))
 OS_BRIDGE(uint8_t, chmod, (const kova_string *p, uint32_t mode, const char *at), (*p, mode, at))
 OS_BRIDGE(int32_t, draft_open, (const kova_string *p, bool private_file, int32_t *dir, kova_string *name, kova_string *temp, const char *at),
@@ -391,8 +391,8 @@ OS_BRIDGE(uint8_t, file_lock, (void *world, void *stop, const kova_string *path,
 // world's turn and stop handling in the same runtime entry points as C.
 OS_BRIDGE(int32_t, sim_open, (void *world, const kova_string *p, uint8_t how, const char *at), (world, *p, how, at))
 OS_BRIDGE(uint8_t, sim_chmod, (void *world, const kova_string *p, uint32_t mode, const char *at), (world, *p, mode, at))
-OS_BRIDGE(uint8_t, sim_stat, (void *world, const kova_string *p, uint8_t *kind, uint64_t *size, uint32_t *mode, int64_t *seconds, uint32_t *nanos, const char *at),
-          (world, *p, kind, size, mode, seconds, nanos, at))
+OS_BRIDGE(uint8_t, sim_stat, (void *world, const kova_string *p, bool follow, uint8_t *kind, uint64_t *size, uint32_t *mode, int64_t *seconds, uint32_t *nanos, const char *at),
+          (world, *p, follow, kind, size, mode, seconds, nanos, at))
 #define SIM_PATH_BRIDGE(name) OS_BRIDGE(uint8_t, sim_##name, (void *world, const kova_string *p, const char *at), (world, *p, at))
 SIM_PATH_BRIDGE(mkdir)
 SIM_PATH_BRIDGE(remove)

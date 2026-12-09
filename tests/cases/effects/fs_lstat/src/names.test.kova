@@ -1,0 +1,141 @@
+// `fs::lstat` beside `fs::stat`, each a program over a directory `dir` that is there and empty,
+// given an `io`, run on a simulated disk and on the real one, in a directory `fs::mkdtemp`
+// makes, where each must agree.
+import c
+import std
+import std::fs
+import std::testing
+
+// `lstat` gives a link at the last name itself, a link to nothing too, and follows one before
+// it, or one a `/` follows; `stat` follows every link. Nothing there is null to both.
+fn table_edges(dir: String, io: std::Io) !std::IoError {
+    try make(dir, io)
+    let made: String = try table(dir, io)
+    testing::expect_eq(made, """
+        file: stat File 3, lstat File 3
+        dir: stat Dir, lstat Dir
+        to_file: stat File 3, lstat Symlink 4
+        to_dir: stat Dir, lstat Symlink 3
+        dangling: stat -, lstat Symlink 7
+        missing: stat -, lstat -
+        missing/x: stat -, lstat -
+        file/x: stat -, lstat -
+        to_dir/plain: stat File 2, lstat File 2
+        to_dir/inner: stat File 3, lstat Symlink 7
+        to_dir/: stat Dir, lstat Dir
+        to_file/: stat -, lstat -
+        dangling/: stat -, lstat -
+        to_dir/.: stat Dir, lstat Dir
+        to_dir/..: stat Dir, lstat Dir
+        """)
+}
+
+// A link's own mode is its, not its target's: `chmod` goes through the link to the file and
+// leaves the link as it was made, `0o777`, or under the umask where `umasked`, as a new
+// directory is.
+fn own_edges(dir: String, umasked: bool, io: std::Io) !std::IoError {
+    try make(dir, io)
+    let made: ?fs::Stat = try fs::stat("${dir}/dir", io)
+    if made == null {
+        panic("nothing is at ${dir}/dir")
+    }
+    let link_mode: u32
+    if umasked {
+        link_mode = made.mode
+    } else {
+        link_mode = 0o777
+    }
+    try fs::chmod("${dir}/to_file", 0o600, io)
+    let followed: ?fs::Stat = try fs::stat("${dir}/to_file", io)
+    let itself: ?fs::Stat = try fs::lstat("${dir}/to_file", io)
+    if followed == null || itself == null {
+        panic("nothing is at ${dir}/to_file")
+    }
+    testing::expect(followed.kind == fs::Kind.File)
+    testing::expect_eq(followed.mode, 0o600)
+    testing::expect(itself.kind == fs::Kind.Symlink)
+    testing::expect_eq(itself.mode, link_mode)
+}
+
+// A permission refused stays an error, as `stat`'s: a directory that can't be searched hides
+// what is in it, but not a link to it.
+fn refused_edges(dir: String, io: std::Io) !std::IoError {
+    try make(dir, io)
+    try fs::chmod("${dir}/dir", 0o600, io)
+    testing::expect_err(fs::lstat("${dir}/dir/plain", io), std::IoError.PermissionDenied)
+    testing::expect_err(fs::lstat("${dir}/to_dir/inner", io), std::IoError.PermissionDenied)
+    let link: ?fs::Stat = try fs::lstat("${dir}/to_dir", io)
+    testing::expect(link != null && link.kind == fs::Kind.Symlink)
+    try fs::chmod("${dir}/dir", 0o755, io)
+}
+
+test "stat and lstat of each name" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    try fs::mkdir("names", io)
+    try table_edges("names", io)
+}
+
+test "stat and lstat of each name, on the real disk" (io: std::Io) {
+    let dir: String = try fs::mkdtemp(io)
+    try table_edges(dir, io)
+    try fs::remove_tree(dir, io)
+}
+
+test "a link's own mode" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    try fs::mkdir("own", io)
+    try own_edges("own", false, io)
+}
+
+test "a link's own mode, on the real disk" (io: std::Io) {
+    let dir: String = try fs::mkdtemp(io)
+    try own_edges(dir, i32(c::LINK_MODE_UMASKED) == 1, io)
+    try fs::remove_tree(dir, io)
+}
+
+test "a permission refused" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    try fs::mkdir("refused", io)
+    try refused_edges("refused", io)
+}
+
+#c(never_blocks)
+test "a permission refused, on the real disk" (io: std::Io) {
+    // The superuser is refused nothing.
+    if c::geteuid() == 0 {
+        return
+    }
+    let dir: String = try fs::mkdtemp(io)
+    try refused_edges(dir, io)
+    try fs::remove_tree(dir, io)
+}
+
+// A link to itself is there to `lstat`, which doesn't follow it, and past the most links a path
+// walks through, `Other`, to `stat`, and to `lstat` too where it is followed, before a `/` or
+// a name; a link's size is its target's length, a long one too; an empty path names nothing.
+fn loop_edges(dir: String, io: std::Io) !std::IoError {
+    try fs::symlink("loop", "${dir}/loop", io)
+    let itself: ?fs::Stat = try fs::lstat("${dir}/loop", io)
+    testing::expect(itself != null && itself.kind == fs::Kind.Symlink && itself.size == 4)
+    testing::expect_err(fs::stat("${dir}/loop", io), std::IoError.Other)
+    testing::expect_err(fs::lstat("${dir}/loop/", io), std::IoError.Other)
+    testing::expect_err(fs::lstat("${dir}/loop/x", io), std::IoError.Other)
+    try fs::symlink("t/".repeat(500), "${dir}/long", io)
+    let long: ?fs::Stat = try fs::lstat("${dir}/long", io)
+    testing::expect(long != null && long.kind == fs::Kind.Symlink && long.size == 1000)
+    testing::expect(try fs::stat("${dir}/long", io) == null)
+    testing::expect(try fs::lstat("", io) == null)
+    testing::expect(try fs::stat("", io) == null)
+}
+
+test "a link loop, a long target and an empty path" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    try fs::mkdir("loops", io)
+    try loop_edges("loops", io)
+}
+
+test "a link loop, a long target and an empty path, on the real disk" (io: std::Io) {
+    let dir: String = try fs::mkdtemp(io)
+    try loop_edges(dir, io)
+    try fs::remove_tree(dir, io)
+}
