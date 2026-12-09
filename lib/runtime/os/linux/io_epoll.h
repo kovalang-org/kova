@@ -687,8 +687,7 @@ static void kova_io_retire(struct kova_io_worker *w, struct kova_io_wait *wait) 
         if (a->next != NULL) a->next->link = a->link;
         kova_io_sync_fd(w, a->fd, false, "a block's wait");
     }
-    kova_wait_end(&wait->waiter);
-    if (wait->waiter.owner != NULL) kova_wake_retire(&wait->waiter);
+    kova_wait_retire(&wait->waiter);
     if (wait->socket_waits != NULL) __atomic_sub_fetch(wait->socket_waits, 1, __ATOMIC_RELAXED);
     wait->armed = false;
     if (wait->fiber != NULL) kova_io_run(wait->fiber);
@@ -918,8 +917,7 @@ static void kova_io_park_fds(const int *fds, size_t count, uint32_t interests, u
     return;
 
 not_armed:
-    kova_wait_end(&wait.waiter);
-    kova_wake_retire(&wait.waiter);
+    kova_wait_retire(&wait.waiter);
     errno = saved;
 }
 
@@ -928,25 +926,22 @@ static void kova_io_park_until(int fd, uint32_t interests, unsigned *socket_wait
     kova_io_park_fds(&fd, fd < 0 ? 0 : 1, interests, socket_waits, stop, until, false, at);
 }
 
-// Park for one source notification or stop. The caller holds `lock` from
-// checking its predicate through registration, and gets it back before
-// checking again. A notification between unlock and suspend is sticky. The
-// publisher may still ring a retired wait until we clear the subscription
-// under `lock`, but never after this stack (or its worker's wake fd) goes away.
+// The epoll park of a source subscription: suspend until the dispatcher retires
+// the wait, at a notification, a stop or its time.
+static bool kova_io_park_source(struct kova_waiter *me, const struct kova_stop *stop, const char *at) {
+    (void)stop; // The dispatcher reads the waiter's own.
+    struct kova_io_wait *wait = (void *)((char *)me - offsetof(struct kova_io_wait, waiter));
+    kova_io_suspend(kova_io_owner, wait, at);
+    return true;
+}
+
+// `kova_park_source` on this worker. The publisher may still ring the retired
+// wait until the subscription is cleared under `lock`, but never after this
+// stack (or its worker's wake fd) goes away.
 static void kova_io_park_notified(struct kova_word_lock *lock, struct kova_waiter **subscription, const struct kova_stop *stop, const char *at) {
     const int saved = errno;
-    struct kova_io_worker *w = kova_io_owner;
-    struct kova_io_wait wait = {.fiber = kova_io_current, .waiter = {.owner = &w->wake, .active = true}, .until = UINT64_MAX};
-    if (kova_wait_begin(&wait.waiter, stop) == 0) {
-        *subscription = &wait.waiter;
-        kova_word_lock_drop(lock);
-        kova_io_suspend(w, &wait, at);
-        kova_word_lock_take(lock);
-        *subscription = NULL;
-    } else {
-        kova_wait_end(&wait.waiter);
-        kova_wake_retire(&wait.waiter);
-    }
+    struct kova_io_wait wait = {.fiber = kova_io_current, .waiter = {.owner = &kova_io_owner->wake, .active = true}, .until = UINT64_MAX};
+    kova_park_source(lock, subscription, &wait.waiter, stop, kova_io_park_source, at);
     errno = saved;
 }
 

@@ -238,6 +238,15 @@ __attribute__((unused)) static void kova_wait_end(struct kova_waiter *me) {
     me->links.used = 0;
 }
 
+// Ends a wait for good: no stop links it, and an epoll waiter never reenters its
+// worker's inbox. A second call does nothing.
+static void kova_wait_retire(struct kova_waiter *me) {
+    kova_wait_end(me);
+#ifdef KOVA_INTERNAL_IO_EPOLL
+    if (me->owner != NULL) kova_wake_retire(me);
+#endif
+}
+
 static void kova_park_note(struct kova_waiter *me, uint64_t until) {
     if (until != UINT64_MAX && until <= kova_mono()) return;
     // Hand off the CPU slot even if a notification beat us here, just as
@@ -255,14 +264,43 @@ static void kova_park_note(struct kova_waiter *me, uint64_t until) {
     kova_cpu_resume(cpu);
 }
 
+// The one source subscription, for both transports. Enter and return with the
+// source lock held: the caller checked its predicate under it and checks again
+// after this hint (or its stop or deadline). `me`, prepared by its transport so
+// that a notification already finds it, is linked to the stops, then published
+// in `*subscription` while the lock is released for `park`. A publisher can
+// notify between release and park; the notification is sticky, so `park`
+// returns at once. The source can reach `me` until the subscription is cleared
+// under the lock, and a stop until `me` retires: the threads' park leaves it
+// for after, the dispatcher retires an epoll wait before its park returns
+// (`park` gives true), and a retired waiter ignores a late notification.
+static void kova_park_source(struct kova_word_lock *lock, struct kova_waiter **subscription, struct kova_waiter *me,
+                             const struct kova_stop *stop,
+                             bool (*park)(struct kova_waiter *, const struct kova_stop *, const char *), const char *at) {
+    if (kova_wait_begin(me, stop) == 0) {
+        *subscription = me;
+        kova_word_lock_drop(lock);
+        const bool retired = park(me, stop, at);
+        kova_word_lock_take(lock);
+        *subscription = NULL;
+        if (retired) return;
+    }
+    kova_wait_retire(me);
+}
+
+// The threads' park: on the waiter's word, its CPU slot handed off meanwhile.
+static bool kova_park_note_source(struct kova_waiter *me, const struct kova_stop *stop, const char *at) {
+    (void)at;
+    kova_park_note(me, kova_stop_until(stop));
+    return false;
+}
+
 #ifdef KOVA_INTERNAL_IO_EPOLL
 static void kova_io_park_notified(struct kova_word_lock *lock, struct kova_waiter **subscription, const struct kova_stop *stop, const char *at);
 #endif
 
-// Enter and return with the source lock held. The caller checked its predicate
-// under this lock and retries it after this hint (or stop/deadline). A publisher
-// can notify between release and park; neither kind of waiter loses that wake.
-// For sources and stops only. Waits involving OS descriptors use the fd path.
+// `kova_park_source` on this thread's transport. For sources and stops only;
+// waits involving OS descriptors use the fd path.
 __attribute__((unused)) static void kova_park_notified(struct kova_word_lock *lock, struct kova_waiter **subscription, const struct kova_stop *stop, const char *at) {
 #ifdef KOVA_INTERNAL_IO_EPOLL
     if (kova_io_group != NULL) {
@@ -270,17 +308,10 @@ __attribute__((unused)) static void kova_park_notified(struct kova_word_lock *lo
         return;
     }
 #endif
-    (void)at;
     struct kova_waiter *me = &kova_me;
+    // A notification from here on sets the word, not the fd.
     __atomic_store_n(&me->note, KOVA_NOTE_IDLE, __ATOMIC_RELAXED);
-    if (kova_wait_begin(me, stop) == 0) {
-        *subscription = me;
-        kova_word_lock_drop(lock);
-        kova_park_note(me, kova_stop_until(stop));
-        kova_word_lock_take(lock);
-        *subscription = NULL;
-    }
-    kova_wait_end(me);
+    kova_park_source(lock, subscription, me, stop, kova_park_note_source, at);
     // Neither the source nor a stop publisher can still be using the word.
     __atomic_store_n(&me->note, KOVA_NOTE_FD, __ATOMIC_RELAXED);
 }

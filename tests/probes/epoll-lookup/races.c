@@ -10,7 +10,7 @@ static const char site[] = "lookup race fixture";
 static pthread_mutex_t gate = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t changed = PTHREAD_COND_INITIALIZER;
 static const char *scenario;
-static unsigned entered, published, freed;
+static unsigned entered, published, freed, subscribed;
 static bool released;
 static struct addrinfo *owned;
 static _Thread_local struct kova_word_lock *publishing;
@@ -56,6 +56,12 @@ int __wrap_getaddrinfo(const char *host, const char *service, const struct addri
     pthread_mutex_lock(&gate);
     entered++;
     pthread_cond_broadcast(&changed);
+#ifndef KOVA_INTERNAL_IO_EPOLL
+    // The first lookup completes only once its caller has published its
+    // subscription and unlocked, before it parks (see `dropped`).
+    if (strcmp(scenario, "errors") == 0 && entered == 1)
+        while (subscribed == 0) pthread_cond_wait(&changed, &gate);
+#endif
     int err;
     if (strcmp(host, "hold.fixture") == 0) {
         while (!released) pthread_cond_wait(&changed, &gate);
@@ -109,6 +115,15 @@ static void dropped(struct kova_word_lock *lock) {
             assert(w->fiber != kova_io_current);
         before_suspend = forced = true;
     }
+#else
+    if (lock != publishing && __atomic_load_n(&kova_me.note, __ATOMIC_RELAXED) == KOVA_NOTE_IDLE &&
+        strcmp(scenario, "errors") == 0 && !forced) {
+        // The caller's unlock between publishing its subscription and parking:
+        // the helper completes now, and the park must not lose its notification.
+        struct kova_lookup *l = (void *)((char *)lock - offsetof(struct kova_lookup, lock));
+        assert(l->waiter == &kova_me && !l->done);
+        before_suspend = forced = true;
+    }
 #endif
     const bool just_published = lock == publishing;
     kova_word_lock_release(lock);
@@ -119,20 +134,14 @@ static void dropped(struct kova_word_lock *lock) {
         pthread_cond_broadcast(&changed);
         pthread_mutex_unlock(&gate);
     }
-    if (before_suspend) await(&published, 1);
-}
-
-#ifndef KOVA_INTERNAL_IO_EPOLL
-int __real_eventfd(unsigned int count, int flags);
-int __wrap_eventfd(unsigned int count, int flags) {
-    // The stock caller has submitted the job but hasn't made its waiter.
-    if (!forced) {
+    if (before_suspend) {
+        pthread_mutex_lock(&gate);
+        subscribed++;
+        pthread_cond_broadcast(&changed);
+        pthread_mutex_unlock(&gate);
         await(&published, 1);
-        forced = true;
     }
-    return __real_eventfd(count, flags);
 }
-#endif
 
 #ifdef KOVA_INTERNAL_IO_EPOLL
 static unsigned workers;

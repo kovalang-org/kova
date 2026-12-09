@@ -246,18 +246,12 @@ static uint8_t kova_lookup_finish(struct kova_lookup *l, struct kova_word_lock *
 static uint8_t kova_lookup_threaded(const char *host, const char *service, int flags, const struct kova_stop *stop, struct addrinfo **found, const char *at) {
     struct kova_lookup *l = kova_lookup_new(host, service, flags, at);
     kova_thread_go(kova_lookup_main, l, at);
-    struct kova_waiter *me = kova_waiter_mine(at);
-    int r = kova_wait_begin(me, stop);
+    int r = kova_stop_reason(stop);
     kova_word_lock_take(&l->lock);
     while (!l->done && r == 0) {
-        l->waiter = me;
-        kova_word_lock_drop(&l->lock);
-        kova_park(me, kova_stop_until(stop));
+        kova_park_notified(&l->lock, &l->waiter, stop, at);
         r = kova_stop_reason(stop);
-        kova_word_lock_take(&l->lock);
-        l->waiter = NULL;
     }
-    kova_wait_end(me);
     return kova_lookup_finish(l, &l->lock, r, found);
 }
 

@@ -51,14 +51,14 @@ if [[ -z ${2:-} || $2 == races ]]; then
             asan) options+=(-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer) ;;
             tsan) options+=(-fsanitize=thread -fno-omit-frame-pointer) ;;
         esac
-        extra_wrap=-Wl,--wrap=clock_gettime,--wrap=pthread_create
-        if [[ $mode == threaded ]]; then extra_wrap=-Wl,--wrap=eventfd; fi
+        extra_wrap=(-Wl,--wrap=clock_gettime,--wrap=pthread_create)
+        if [[ $mode == threaded ]]; then extra_wrap=(); fi
         build $cc -std=gnu11 -O2 -fno-optimize-sibling-calls -fstack-clash-protection -ffp-contract=off \
-            ${options[@]+"${options[@]}"} -I. "$fixture/races.c" "$wrap" "$extra_wrap" -pthread -lm -o races
+            ${options[@]+"${options[@]}"} -I. "$fixture/races.c" "$wrap" ${extra_wrap[@]+"${extra_wrap[@]}"} -pthread -lm -o races
         run ./races errors
         run ./races addresses
         if [[ $mode == threaded ]]; then
-            echo 'PASS threaded completion before registration, resolver errors, address order and stock stop checkpoints'
+            echo 'PASS threaded completion between publication and park, resolver errors, address order and stock stop checkpoints'
             continue
         fi
         for scenario in cancel expire cancel-claim expire-claim; do
