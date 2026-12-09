@@ -64,7 +64,7 @@ class PrivateReferences(unittest.TestCase):
                        'saved["ref"]', "\"grape\"", "'spikes in CPU use'", "'dry run'", '"spikes\' xyz',
                        'stage 2 of the parser', 'a batch of 11 tasks', 'shape/vector',
                        '0xD5, T123_value, x86_64', r'\u{D800}', 'sanitizer thread T0:',
-                       'signed URLs for Amazon S' '3'):
+                       'signed URLs for Amazon S' '3', 'bench/ap' 'e/rust/'):
             with self.subTest(sample=sample):
                 self.assertEqual(list(refs.matches(sample, refs.PRIVATE_SCAN)), [])
         for sample in ('BRIE' 'F', 'questio' 'n 12', 'questio' 'ns 64a', 'tests/case' 's/err',
@@ -101,6 +101,15 @@ class PrivateReferences(unittest.TestCase):
         self.assertEqual(list(refs.scan(self.root)), [])
         self.write('benchmarks/item', note, add=False)
         self.assertEqual(list(refs.scan(self.root)), [('benchmarks/item', 1, 'task ID', note[4:])])
+
+    def test_ported_program_is_its_own_vocabulary_but_its_readme_is_ours(self):
+        note, port = 'See ' + 'T' + '123', 'bench/ap' + 'e/rust/'
+        leak = '/' + 'home/x'
+        self.write(port + 'src/task.rs', f'{note} in ' + 'ap' + 'e/tasks\n' + leak + '\n')
+        self.write(port + 'framework/text.md', f'{note}\n{leak}\n')
+        self.write(port + 'README.md', note)
+        self.assertEqual(sorted(refs.scan(self.root)), [
+            (port + 'README.md', 1, 'task ID', note[4:]), (port + 'src/task.rs', 2, 'absolute path', leak[:6])])
 
     def test_vendored_notes_patches_and_marked_edits_are_ours(self):
         note = 'See ' + 'T' + '123'

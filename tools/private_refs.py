@@ -14,6 +14,13 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 EXEMPT_FILES = {'tools/difftest-expected.jsonl'}  # Frozen results, not prose.
 VENDORED_TREES = ('vendor/', 'lib/std/math/musl/', 'lib/std/password_kdf/monocypher/')
+# Ports of a third-party task board, one per language under bench/ap[e]/. The board's own vocabulary shares the
+# forms of task and decision IDs and the name of a private directory: in a port's files those rules don't apply, the
+# rest do. The text a port embeds (framework/) is the original's, byte for byte, and is skipped whole. READMEs are
+# ours, checked in full.
+PORTED_TREE = re.compile(r'bench/ap[e]/[^/]+/')
+PORTED_TEXT = re.compile(r'bench/ap[e]/[^/]+/framework/')
+PORTED_VOCABULARY = frozenset({'task ID', 'decision ID', 'private directory', 'quoted private directory'})
 # Under vendor/, what Kova writes is public too: each package's notes and carried patches in whole, and in
 # the third-party files the edits marked with Kova's name.
 VENDOR_NOTES = re.compile(r'vendor/[^/]+/(?:README[^/]*\.md|patches/.*)')
@@ -30,7 +37,8 @@ PRIVATE = {
     'decision ID': r'(?<!\\u\{)\bD[0-9]{1,3}\b',
     'step ID': r'\b(?!(?<=Amazon )S[3]\b)S[0-9]{1,3}[a-z]?\b',
     'batch ID': r'\bB[0-9]{2}\b',
-    'private directory': COMPONENT + r'(?:ap[e]|re[f]|dryru[n]|spike[s]|agent-lang-w[t])/',
+    # bench/ap[e]/ holds the ported task board (PORTED_TREE), a public directory.
+    'private directory': COMPONENT + r'(?:(?<!bench/)ap[e]|re[f]|dryru[n]|spike[s]|agent-lang-w[t])/',
     # A bare `ref` is also a Git ref or a reference in the compiler, not necessarily a path.
     'quoted private directory': r'''(?P<dir_quote>["'`])(?:ap[e]|dryru[n]|spike[s]|agent-lang-w[t])(?P=dir_quote)''',
     'absolute path': r'(?<![\w./])/(?:hom[e]|var/tm[p])/',
@@ -128,7 +136,8 @@ def scan(root, paths=None):
     """Every tracked file's findings; with `paths`, only those files' and what a Zig file among them embeds
     (a new embed makes its target public whole)."""
     names = [name for name in tracked(root)
-             if name not in EXEMPT_FILES and (not name.startswith(VENDORED_TREES) or name.startswith('vendor/'))]
+             if name not in EXEMPT_FILES and (not name.startswith(VENDORED_TREES) or name.startswith('vendor/'))
+             and not PORTED_TEXT.match(name)]
     # Literal embeds outside the standard library, runtime and guides are relative
     # to their Zig source file. Generated modules and third-party inputs are not tracked here.
     zig = {name: contents(root, name) for name in names
@@ -145,6 +154,7 @@ def scan(root, paths=None):
             text = LOCAL_POINTER.sub(lambda block: '\n' * block[0].count('\n'), text, count=1)
         whole = name.startswith(STD_TREES) or name in embedded
         edits_only = name.startswith('vendor/') and not VENDOR_NOTES.fullmatch(name)
+        ported = PORTED_TREE.match(name) and not posixpath.basename(name).startswith('README')
         for number, line in enumerate(text.split('\n'), 1):
             if edits_only and not VENDOR_EDIT.search(line):
                 continue
@@ -152,7 +162,8 @@ def scan(root, paths=None):
             if name == 'src/checker/c_macros.txt' and MACRO_NAME.fullmatch(line):
                 continue
             for rule, token in matches(line, PRIVATE_SCAN, code=name.endswith(('.zig', '.kova'))):
-                yield name, number, rule, token
+                if not (ported and rule in PORTED_VOCABULARY):
+                    yield name, number, rule, token
             if whole:
                 literals = (line,)
             elif name in zig:

@@ -71,8 +71,9 @@ import time
 #   python  `fast`, and the batch's python-tests beside GATE_PYTHON: folders of Python unit tests
 #   gate    main: lanes beyond the always-on checks (GATE_ALWAYS)
 C_ABI = ('c_library', 'export', 'cabi')
-# Hand-written Markdown outside docs/ (check_docs.py checks docs/): not generated or vendored.
-MARKDOWN = (r'(?!docs/|vendor/|src/MAP\.md$|lib/std/password_kdf/monocypher/'
+# Hand-written Markdown outside docs/ (check_docs.py checks docs/): not generated or vendored, nor the text a
+# ported program embeds byte for byte.
+MARKDOWN = (r'(?!docs/|vendor/|src/MAP\.md$|lib/std/password_kdf/monocypher/|bench/ap[e]/[^/]+/framework/'
             r'|AGENTS\.md$).*\.md$')
 RUNTIME_LANES = frozenset({'sanitized-runtime', 'written-static', 'runtime-probes'})
 CORE_SOURCE = r'(?:src/core/.*\.zig$|src/driver/(?:core_oracle|diagnose)\.zig$|src/(?:main|facts|value_types|checked_walk)\.zig$)'
