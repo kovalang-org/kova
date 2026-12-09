@@ -18,6 +18,21 @@ SCHEMA = 'L3:0=fffe\nMB:0=1024\n'
 UNITS = {'user.slice': '0-8,10-11', 'system.slice': '', 'init.scope': '0-11', 'machine.slice': '0-9'}
 LIMITS = {5: (2_500_000, 3_500_000), 11: (4_200_000, 4_900_000)}
 VM = 'proc/sys/vm'
+# Shimmed helpers run on this clock: only their own sleeps advance it, so a stall can't
+# fire a timeout early and waiting one out costs no wall time.
+VIRTUAL_TIME = '''
+class VirtualTime:
+    now = 0.0
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+
+time = VirtualTime()
+'''
 
 
 def buddyinfo(normal_free):
@@ -430,8 +445,8 @@ Host.mount, Host.mount_info = mount, mount_info
                 self.assertEqual(result.stdout, 'accepted\n')
                 self.assertIn(reason, result.stderr)
                 self.assertEqual(path.stat().st_mtime_ns, before)
-                self.assertEqual(self.helper('status').stdout, 'lease-v1 off\n')
-                self.assert_restored()
+                self.assert_restored()  # no journal: what status reads as off
+        self.assertEqual(self.helper('status').stdout, 'lease-v1 off\n')
 
     def test_resctrl_evidence_does_not_follow_symlinks(self):
         root = self.root / RES
@@ -505,9 +520,12 @@ Host.mount, Host.mount_info = mount, mount_info
 
     def with_helper_shim(self, shim):
         script = (TOOLS / 'bench-mode.sh').read_text()
+        # The shim's clock reaches only calls through the module: a bound import would wait in wall time.
+        self.assertIn('\nimport time\n', script)
+        self.assertNotRegex(script, r'from time import|import time as')
         hook = '\ndef main():'
         self.assertIn(hook, script)
-        helper = self.write('bench-mode-shim.sh', script.replace(hook, '\n' + shim + hook, 1))
+        helper = self.write('bench-mode-shim.sh', script.replace(hook, '\n' + VIRTUAL_TIME + shim + hook, 1))
         helper.chmod(0o700)
         return helper
 
@@ -707,7 +725,7 @@ def apply_late_requests():
         script = (TOOLS / 'heavy.sh').read_text()
         key = 'cap_seconds = 10 * 60 if hold_tests or not quiet else 2 * 60 * 60'
         self.assertEqual(script.count(key), 1)
-        short = self.write('heavy-short.sh', script.replace(key, 'cap_seconds = 1'))
+        short = self.write('heavy-short.sh', script.replace(key, 'cap_seconds = 0.1'))
         short.chmod(0o700)
         self.command(short, 'measure', '--', 'sleep', '60', code=124)
         self.assert_sudo('status on')
