@@ -1,0 +1,120 @@
+import std
+import std::testing
+import std::x509
+
+test "a chain verifies for each of its names, at the simulated world's time" {
+    let chain: List<x509::Certificate> = try x509::parse_pem("${pem(LEAF)}${pem(INTERMEDIATE)}")
+    let roots: List<x509::Certificate> = try x509::parse_pem(pem(ROOT))
+    try x509::verify(chain, roots, "example.com", testing::simulated_start())
+    try x509::verify(chain, roots, "www.example.com", testing::simulated_start())
+    try x509::verify(chain, roots, "WWW.Example.COM", testing::simulated_start())
+    try x509::verify(chain, roots, "192.0.2.1", testing::simulated_start())
+    try x509::verify(chain, roots, "2001:db8:0::1", testing::simulated_start())
+}
+
+test "a name the certificate doesn't list is CertificateWrongName" {
+    let chain: List<x509::Certificate> = try x509::parse_pem("${pem(LEAF)}${pem(INTERMEDIATE)}")
+    let roots: List<x509::Certificate> = try x509::parse_pem(pem(ROOT))
+    let wrong: !std::IoError = x509::verify(chain, roots, "example.org", testing::simulated_start())
+    testing::expect_err(wrong, std::IoError.CertificateWrongName)
+    testing::expect_eq(
+        "${wrong.error}",
+        "the peer's certificate is for another name: connect by a name it lists",
+    )
+    // `*` stands for one label; an address is matched against the addresses alone; the
+    // subject's common name, `example.com` here too, is never read.
+    let deeper: !std::IoError = x509::verify(
+        chain,
+        roots,
+        "a.b.example.com",
+        testing::simulated_start(),
+    )
+    testing::expect_err(deeper, std::IoError.CertificateWrongName)
+    let address: !std::IoError = x509::verify(chain, roots, "192.0.2.2", testing::simulated_start())
+    testing::expect_err(address, std::IoError.CertificateWrongName)
+    let longer: !std::IoError = x509::verify(
+        chain,
+        roots,
+        "example.com.evil",
+        testing::simulated_start(),
+    )
+    testing::expect_err(longer, std::IoError.CertificateWrongName)
+}
+
+test "outside the certificate's validity is CertificateExpired" {
+    let chain: List<x509::Certificate> = try x509::parse_pem("${pem(LEAF)}${pem(INTERMEDIATE)}")
+    let roots: List<x509::Certificate> = try x509::parse_pem(pem(ROOT))
+    let expired: !std::IoError = x509::verify(chain, roots, "example.com", chain[0].not_after + 1s)
+    testing::expect_err(expired, std::IoError.CertificateExpired)
+    testing::expect_eq(
+        "${expired.error}",
+        "the peer's certificate is expired or not yet valid: the peer must renew it, or this machine's clock is wrong",
+    )
+    let early: !std::IoError = x509::verify(chain, roots, "example.com", chain[0].not_before - 1s)
+    testing::expect_err(early, std::IoError.CertificateExpired)
+    // Both ends are in it, to the nanosecond.
+    try x509::verify(chain, roots, "example.com", chain[0].not_after)
+    try x509::verify(chain, roots, "example.com", chain[0].not_before)
+    testing::expect_err(
+        x509::verify(chain, roots, "example.com", chain[0].not_after + 1ns),
+        std::IoError.CertificateExpired,
+    )
+    testing::expect_err(
+        x509::verify(chain, roots, "example.com", chain[0].not_before - 1ns),
+        std::IoError.CertificateExpired,
+    )
+}
+
+test "an expired intermediate is CertificateExpired, unless another links the chain" {
+    let roots: List<x509::Certificate> = try x509::parse_pem(pem(ROOT))
+    let old: List<x509::Certificate> = try x509::parse_pem("${pem(LEAF)}${pem(OLD_INTERMEDIATE)}")
+    let expired: !std::IoError = x509::verify(old, roots, "example.com", testing::simulated_start())
+    testing::expect_err(expired, std::IoError.CertificateExpired)
+    // The current one beside it, in any order: the search finds the chain through it.
+    let both: List<x509::Certificate> = try x509::parse_pem(
+        "${pem(LEAF)}${pem(OLD_INTERMEDIATE)}${pem(INTERMEDIATE)}",
+    )
+    try x509::verify(both, roots, "example.com", testing::simulated_start())
+}
+
+test "a chain to no trusted root is CertificateUntrusted" {
+    let chain: List<x509::Certificate> = try x509::parse_pem("${pem(LEAF)}${pem(INTERMEDIATE)}")
+    let roots: List<x509::Certificate> = try x509::parse_pem(pem(ROOT))
+    let others: List<x509::Certificate> = try x509::parse_pem(pem(OTHER_ROOT))
+    let untrusted: !std::IoError = x509::verify(
+        chain,
+        others,
+        "example.com",
+        testing::simulated_start(),
+    )
+    testing::expect_err(untrusted, std::IoError.CertificateUntrusted)
+    testing::expect_eq(
+        "${untrusted.error}",
+        "the peer's certificate doesn't chain to a trusted root: trust its root, if it is the program's own, or have the peer send its intermediates",
+    )
+    // The intermediate missing, or no certificate at all.
+    let alone: List<x509::Certificate> = try x509::parse_pem(pem(LEAF))
+    testing::expect_err(
+        x509::verify(alone, roots, "example.com", testing::simulated_start()),
+        std::IoError.CertificateUntrusted,
+    )
+    let none = List<x509::Certificate>.new()
+    testing::expect_err(
+        x509::verify(none, roots, "example.com", testing::simulated_start()),
+        std::IoError.CertificateUntrusted,
+    )
+}
+
+test "a signature changed by one bit is CertificateUntrusted" {
+    let roots: List<x509::Certificate> = try x509::parse_pem(pem(ROOT))
+    let intermediate: List<x509::Certificate> = try x509::parse_pem(pem(INTERMEDIATE))
+    var tampered: List<u8> = intermediate[0].raw().clone()
+    tampered[tampered.len() - 1] ^= 1
+    var chain: List<x509::Certificate> = try x509::parse_pem(pem(LEAF))
+    let changed = try x509::Certificate.parse(tampered)
+    chain->push(own changed)
+    testing::expect_err(
+        x509::verify(chain, roots, "example.com", testing::simulated_start()),
+        std::IoError.CertificateUntrusted,
+    )
+}

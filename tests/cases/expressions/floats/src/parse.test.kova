@@ -1,0 +1,127 @@
+import std
+import std::ascii
+import std::testing
+
+enum ParseError implements std::Error, std::Equality {
+    BadNumber {
+        at: usize,
+    },
+}
+
+// A number of `src` starting at `start`, as a JSON parser reads one: the bytes a number may
+// hold are found first, and `f64.parse` says whether they are one.
+fn number_at(src: String, start: usize) f64!ParseError {
+    var end: usize = start
+    for (
+        end < src.len()
+        && (
+            ascii::is_digit(src[end])
+            || src[end] == '-'
+            || src[end] == '.'
+            || src[end] == 'e'
+            || src[end] == 'E'
+            || src[end] == '+'
+        )
+    ) {
+        end += 1
+    }
+    let val: ?f64 = f64.parse(src[start..<end])
+    if val == null {
+        return ParseError.BadNumber{ at: start }
+    }
+    return val
+}
+
+fn round_trips(x: f64) bool {
+    return f64.parse("${x}") == x
+}
+
+// `f64.parse` takes `-?digits(.digits)?([eE][+-]?digits)?`.
+test "text in the grammar gives its value" {
+    testing::expect(f64.parse("0") == 0 && f64.parse("007") == 7 && f64.parse("1.5") == 1.5)
+    testing::expect(f64.parse("-12.5e3") == -12500 && f64.parse("2.5E-3") == 0.0025)
+    testing::expect(
+        f64.parse("1e5") == 100000 && f64.parse("1e+5") == 100000 && f64.parse("1E05") == 100000,
+    )
+    // Negative zero keeps its sign.
+    let z = f64.parse("-0.0") ?? 1
+    let one: f64 = 1
+    testing::expect(z == 0 && one / z < 0)
+    testing::expect(
+        f64.parse("0.1") == 0.1
+        && f64.parse("123456789012345678901234567890") == 1.2345678901234568e29,
+    )
+}
+
+// The result is correctly rounded, as a literal is.
+test "the result rounds to the nearest value" {
+    testing::expect(f64.parse("9007199254740993") == 9007199254740992)
+    testing::expect(
+        f64.parse("9007199254740993.000000000000000000000000000000001") == 9007199254740994,
+    )
+    testing::expect(f64.parse("0.30000000000000004") == 0.30000000000000004)
+    testing::expect(f64.parse("0.30000000000000004") != 0.3)
+}
+
+test "a float reads back from `${x}`" {
+    let zero: f64 = 0
+    let third = f64(1) / 3
+    testing::expect(
+        round_trips(0.1) && round_trips(third) && round_trips(-2.5) && round_trips(zero),
+    )
+    testing::expect(
+        round_trips(1e300) && round_trips(1.7976931348623157e308) && round_trips(1e-310),
+    )
+    testing::expect(
+        round_trips(5e-324) && round_trips(123456.789) && round_trips(1e16) && round_trips(1e-5),
+    )
+    // An infinity and NaN print as `inf` and `nan`, which are no numbers.
+    testing::expect(f64.parse("${one_over(zero)}") == null && f64.parse("${zero / zero}") == null)
+}
+
+fn one_over(x: f64) f64 {
+    return 1 / x
+}
+
+test "text outside the grammar is null" {
+    testing::expect(f64.parse("") == null && f64.parse("-") == null && f64.parse("--1") == null)
+    testing::expect(f64.parse(" 1") == null && f64.parse("1 ") == null && f64.parse("\n1") == null)
+    testing::expect(f64.parse("+1") == null && f64.parse("1.") == null && f64.parse(".5") == null)
+    testing::expect(f64.parse("1e") == null && f64.parse("1e+") == null && f64.parse("e5") == null)
+    testing::expect(f64.parse("1.5.2") == null && f64.parse("1e5.0") == null)
+    testing::expect(f64.parse("1e5e5") == null && f64.parse("1.5f") == null)
+    testing::expect(
+        f64.parse("inf") == null && f64.parse("-inf") == null && f64.parse("infinity") == null,
+    )
+    testing::expect(f64.parse("nan") == null && f64.parse("NaN") == null)
+    testing::expect(f64.parse("0x10") == null && f64.parse("0x1p3") == null)
+    testing::expect(f64.parse("1_000") == null && f64.parse("1,5") == null)
+    // A digit outside ASCII, the fullwidth one.
+    testing::expect(f64.parse("\u{FF11}") == null && f64.parse("1\0") == null)
+}
+
+// Past the largest `f64` is null, where a literal doesn't compile; below the smallest
+// rounds to a subnormal or to 0, as a literal does.
+test "overflow is null, and underflow rounds" {
+    testing::expect(f64.parse("1.7976931348623157e308") == 1.7976931348623157e308)
+    testing::expect(f64.parse("1.7976931348623158e308") == 1.7976931348623157e308)
+    testing::expect(f64.parse("1.7976931348623159e308") == null && f64.parse("1e309") == null)
+    testing::expect(f64.parse("-1e400") == null && f64.parse("1e99999999999999999999") == null)
+    testing::expect(f64.parse("1e-400") == 0 && f64.parse("-1e-400") == 0)
+    testing::expect(f64.parse("1e-310") == 1e-310 && f64.parse("1e-310") != 0)
+    testing::expect(f64.parse("4.9e-324") == 5e-324 && f64.parse("2.4e-324") == 0)
+    testing::expect(f64.parse("0e99999999999999999999") == 0)
+    testing::expect(f64.parse("1e-99999999999999999999") == 0)
+}
+
+test "a number inside a longer text" {
+    let src = "[12.5e1, -3, 1.e2]"
+    testing::expect(f64.parse(src[1..<7]) == 125)
+    let a: f64 = try number_at(src, 1)
+    let b: f64 = try number_at(src, 9)
+    testing::expect(a == 125 && b == -3)
+    testing::expect(number_at(src, 13).error == ParseError.BadNumber{ at: 13 })
+    // A text longer than the copy kept on the stack.
+    let long = "0.000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001e126"
+    testing::expect(f64.parse(long) == 1 && f64.parse(long.clone()) == 1)
+}

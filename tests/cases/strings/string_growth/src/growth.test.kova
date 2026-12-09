@@ -1,0 +1,144 @@
+import c
+import std::ptr
+import std::testing
+
+const SEP: u8 = ':'
+
+#c(never_blocks)
+fn c_length(text: own String) usize {
+    let checked: ?ptr::CString = ptr::CString.from(own text)
+    if checked == null {
+        panic("expected text with no interior NUL")
+    }
+    return c::strlen(checked)
+}
+
+test "literal changes copy the bytes and keep a trailing NUL" {
+    let original = "left"
+    var out: String = "left"
+    let source = " right "
+    out->append(source.trim())
+    out->push(out[0])
+    out->push(SEP)
+    let digit: u8 = 3
+    out->push('0' + digit)
+    out->push(source[1])
+    let byte: ?u8 = source.get(2)
+    match byte {
+        null => panic("expected a byte")
+        'x' => panic("unexpected byte")
+        _ => out->push(byte)
+    }
+    testing::expect_eq(out, "leftrightl:3ri")
+    testing::expect_eq(original, "left")
+    testing::expect_eq(c_length(own out), 14)
+}
+
+test "shrink a literal without modifying its storage" {
+    let original = "abc"
+    var prefix: String = "abc"
+    prefix->keep_first(2)
+    testing::expect_eq(prefix, "ab")
+    testing::expect_eq(prefix->pop(), 'b')
+    testing::expect_eq(original, "abc")
+    testing::expect_eq(c_length(own prefix), 1)
+
+    var popped: String = "abc"
+    testing::expect_eq(popped->pop(), 'c')
+    testing::expect_eq(popped, "ab")
+    testing::expect_eq(c_length(own popped), 2)
+}
+
+#c(never_blocks)
+test "empty and unchanged literals and empty list transfer do not allocate" {
+    var empty: String = ""
+    var single: String = "a"
+    var text: String = "abc"
+    let list = List<u8>.new()
+    var allocated = List<u8>.new()
+    allocated->append("abc")
+    allocated->drop_first(3)
+    let before: u64 = c::allocation_count()
+    empty->append("")
+    empty->clear()
+    let nothing: ?u8 = empty->pop()
+    text->reserve(0)
+    text->keep_first(text.len())
+    let one: ?u8 = single->pop()
+    let transferred = String.from(own list)
+    let transferred_with_room = String.from(own allocated)
+    let unchanged: bool = text == "abc"
+    text->clear()
+    let after: u64 = c::allocation_count()
+    testing::expect_eq(after, before)
+    testing::expect(unchanged && empty == "" && single == "" && text == "")
+    testing::expect_eq(nothing, null)
+    testing::expect_eq(one, 'a')
+    testing::expect_eq(c_length(own transferred), 0)
+    testing::expect_eq(c_length(own transferred_with_room), 0)
+}
+
+#c(never_blocks)
+test "reserve is additional room and shrinking keeps it" {
+    var out: String = "a"
+    let before: u64 = c::allocation_count()
+    // Exactly 256 bytes including the NUL. The checked heap catches a truncated drop test.
+    out->reserve(254)
+    let reserved: u64 = c::allocation_count()
+    if c::counting_allocations() {
+        testing::expect_eq(reserved, before + 1)
+    }
+    for _ in 0..<254 {
+        out->append(".")
+    }
+    testing::expect_eq(c::allocation_count(), reserved)
+    testing::expect_eq(out.len(), 255)
+    testing::expect(out.starts_with("a."))
+    out->clear()
+    testing::expect_eq(out, "")
+    out->append("xy")
+    out->keep_first(1)
+    testing::expect_eq(out->pop(), 'x')
+    testing::expect_eq(c::allocation_count(), reserved)
+    testing::expect_eq(c_length(own out), 0)
+}
+
+test "grow beyond the first allocation and drop the result" {
+    var out: String = ""
+    for i in 0..<300 {
+        out->append("xy")
+        testing::expect_eq(out.len(), 2 * (i + 1))
+    }
+    testing::expect_eq(out, "xy".repeat(300))
+}
+
+test "clone a whole view to change it without changing its owner" {
+    var owner: String = ""
+    owner->append("grown")
+    let whole: String = owner.trim_prefix("missing")
+    var copy: String = whole.clone()
+    copy->append("!")
+    testing::expect_eq(whole, "grown")
+    testing::expect_eq(copy, "grown!")
+}
+
+test "keep_first past the length panics" panics "keep_first(4) is out of range for a length of 3" {
+    var out: String = "abc"
+    out->keep_first(4)
+}
+
+test "reserve includes the terminator in its overflow check" panics "out of memory" {
+    var out: String = ""
+    out->reserve(usize.MAX)
+}
+
+fn slot(texts: mut List<String>) mut String in texts {
+    return texts[0]
+}
+
+test "a writable result changes the String in its owner" {
+    var texts = List<String>.from(["start"])
+    let text: mut String = mut slot(mut texts)
+    text->append("!")
+    testing::expect_eq(texts[0], "start!")
+}

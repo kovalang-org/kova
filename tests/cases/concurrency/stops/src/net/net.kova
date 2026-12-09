@@ -1,0 +1,120 @@
+// A stand-in for a network (no `std` home yet): a listener whose connections arrive a set
+// time apart, and a connection whose client sends its lines a set time apart, then closes
+// its end or stays idle, and takes a set time to read each reply. Every wait goes through
+// the `io` the call is given; a connection's write to standard error what each read and
+// write ends with.
+import std
+import std::stderr
+import std::time
+
+pub struct Listener {
+    pub arriving: List<Connection>,
+    pub next: usize,
+    // Once every connection has arrived, the listener closes, and `accept` fails at once;
+    // else it waits for one that never comes.
+    pub closes: bool,
+}
+
+pub enum AcceptError implements std::Error, std::Equality {
+    // The listener has closed, or the wait for the next connection failed.
+    Closed,
+}
+
+// The next connection, once it has arrived, `arrives` after the one before.
+pub fn (listener: mut Listener)->accept(io: std::Io) Connection!AcceptError {
+    if listener.next == listener.arriving.len() {
+        if listener.closes {
+            return AcceptError.Closed
+        }
+        // No connection comes: the wait ends only by a stop.
+        if time::sleep(1h, io).error != null {
+            return AcceptError.Closed
+        }
+        return AcceptError.Closed
+    }
+    let next: usize = listener.next
+    if time::sleep(listener.arriving[next].arrives, io).error != null {
+        return AcceptError.Closed
+    }
+    listener.next += 1
+    return listener.arriving[next].clone()
+}
+
+pub struct Connection {
+    pub name: String,
+    // How long after the connection before it the client connects.
+    pub arrives: std::Duration,
+    // What the client sends, each line a set time after the one before.
+    pub lines: List<Line>,
+    // After its lines, the client keeps the connection open and sends nothing more.
+    pub idles: bool,
+    // How long the client takes to read each reply.
+    pub reads: std::Duration,
+}
+
+pub struct Line {
+    pub after: std::Duration,
+    pub text: String,
+}
+
+// A connection's two directions.
+pub struct Halves {
+    pub reader: ReadHalf,
+    pub writer: WriteHalf,
+}
+
+pub struct ReadHalf implements std::Reader {
+    name: String,
+    lines: List<Line>,
+    next: usize,
+    idles: bool,
+}
+
+pub struct WriteHalf implements std::Writer {
+    name: String,
+    reads: std::Duration,
+}
+
+pub fn (conn: own Connection).split() Halves {
+    return Halves{
+        reader: ReadHalf{
+            name: conn.name.clone(),
+            lines: own conn.lines,
+            next: 0,
+            idles: conn.idles,
+        },
+        writer: WriteHalf{ name: own conn.name, reads: conn.reads },
+    }
+}
+
+// The client's next line and its `\n`, once sent; null once it has closed its end.
+pub fn (from: mut ReadHalf)->read(buf: mut []u8, io: std::Io) ?[]u8!std::IoError in buf {
+    if from.next == from.lines.len() && !from.idles {
+        return null
+    }
+    let wait: std::Duration
+    if from.next < from.lines.len() {
+        wait = from.lines[from.next].after
+    } else {
+        wait = 1h
+    }
+    let waited: !std::IoError = time::sleep(wait, io)
+    if waited.error != null {
+        stderr::print("${from.name}: its read: ${waited.error}\n", io)
+        return waited.error
+    }
+    let sent = "${from.lines[from.next].text}\n"
+    buf[..<sent.len()] = sent
+    from.next += 1
+    return buf[..<sent.len()]
+}
+
+// The reply, once the client has read it.
+pub fn (to: mut WriteHalf)->write(bytes: []u8, io: std::Io) !std::IoError {
+    let waited: !std::IoError = time::sleep(to.reads, io)
+    if waited.error != null {
+        stderr::print("${to.name}: its write: ${waited.error}\n", io)
+        return waited.error
+    }
+    stderr::print("${to.name}: got ${String.over(bytes).trim()}\n", io)
+}

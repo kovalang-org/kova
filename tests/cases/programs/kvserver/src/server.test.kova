@@ -1,0 +1,136 @@
+import std
+import std::net
+import std::testing
+import std::time
+
+// The test's own peer: a client on the network the test runs on.
+struct Client {
+    input: std::BufferedReader<net::ReadHalf>,
+    output: net::WriteHalf,
+}
+
+fn Client.open(port: u16, io: std::Io) Client!std::IoError {
+    let conn = try net::Connection.open("127.0.0.1:${port}", io)
+    let halves: net::Halves = (own conn).split()
+    return Client{
+        input: std::BufferedReader<net::ReadHalf>.new(own halves.reader),
+        output: own halves.writer,
+    }
+}
+
+fn (c: mut Client)->send(line: String, io: std::Io) !std::IoError {
+    try c.output->write("${line}\n", io)
+}
+
+fn (c: mut Client)->expect(want: String, io: std::Io) !std::IoError {
+    let got: ?String = try c.input->read_line(1024, io)
+    testing::expect_eq(got, want)
+}
+
+fn (c: mut Client)->expect_closed(io: std::Io) !std::IoError {
+    let got: ?String = try c.input->read_line(1024, io)
+    testing::expect(got == null)
+}
+
+test "protocol" {
+    let db = std::Mutex<Store>.new(Store.new())
+    testing::expect_eq(execute("SET a 5", db).text, "OK")
+    testing::expect_eq(execute("GET a", db).text, "OK 5")
+    testing::expect_eq(execute("INCR a", db).text, "OK 6")
+    testing::expect_eq(execute("INCR fresh", db).text, "OK 1")
+    testing::expect_eq(execute("SET s hello world", db).text, "OK")
+    testing::expect_eq(execute("GET s", db).text, "OK hello world")
+    testing::expect_eq(execute("INCR s", db).text, "ERR value is not an integer")
+    testing::expect_eq(execute("DEL a", db).text, "OK")
+    testing::expect_eq(execute("DEL a", db).text, "NIL")
+    testing::expect_eq(execute("GET", db).text, "ERR usage: GET key")
+    testing::expect_eq(execute("SET onlykey", db).text, "ERR usage: SET key value")
+    testing::expect_eq(execute("FROB x", db).text, "ERR unknown command")
+    testing::expect_eq(execute("STATS", db).text, "OK keys=2 commands=13 connections=0")
+    testing::expect(execute("QUIT", db).close)
+}
+
+test "incr refuses to overflow" {
+    let db = std::Mutex<Store>.new(Store.new())
+    testing::expect_eq(execute("SET n 9223372036854775807", db).text, "OK")
+    testing::expect_eq(execute("INCR n", db).text, "ERR increment would overflow")
+    testing::expect_eq(execute("GET n", db).text, "OK 9223372036854775807")
+}
+
+// Each network test runs `serve` in a block of its own and ends it the way a real server ends:
+// with a signal.
+test "malformed commands keep the connection open" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let listener = try net::Listener.open("127.0.0.1:0", io)
+    let port: u16 = listener.port()
+    let shutdown = std::Stop.on([std::Signal.Interrupt, std::Signal.Terminate], io)
+    taskgroup (io) {
+        spawn serve(own listener, shutdown, io)
+        var client = try Client.open(port, io)
+        try client->send("BOGUS", io)
+        try client->expect("ERR unknown command", io)
+        try client->send("SET k v", io)
+        try client->expect("OK", io)
+        try client->send("STATS", io)
+        try client->expect("OK keys=1 commands=3 connections=1", io)
+        try client->send("QUIT", io)
+        try client->expect("OK bye", io)
+        try client->expect_closed(io)
+        sim.signal(std::Signal.Interrupt)
+    }
+}
+
+test "idle connection closes after 30 seconds" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let listener = try net::Listener.open("127.0.0.1:0", io)
+    let port: u16 = listener.port()
+    let shutdown = std::Stop.on([std::Signal.Interrupt, std::Signal.Terminate], io)
+    taskgroup (io) {
+        spawn serve(own listener, shutdown, io)
+        var client = try Client.open(port, io)
+        try time::sleep(25s, io)
+        try client->send("SET k v", io)  // 25 s of silence is within the limit
+        try client->expect("OK", io)
+        testing::expect_err(client.input->read_line(1024, io.within(29s)), std::IoError.TimedOut)  // still open at 29 s
+        try client->expect_closed(io.within(2s))  // and closed by 31 s
+        sim.signal(std::Signal.Interrupt)
+    }
+}
+
+test "a signal stops accepting, closes idle clients and ends serve" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let listener = try net::Listener.open("127.0.0.1:0", io)
+    let port: u16 = listener.port()
+    let shutdown = std::Stop.on([std::Signal.Interrupt, std::Signal.Terminate], io)
+    taskgroup (io) {
+        spawn serve(own listener, shutdown, io)
+        var client = try Client.open(port, io)
+        try client->send("INCR hits", io)
+        try client->expect("OK 1", io)
+        sim.signal(std::Signal.Terminate)
+        try client->expect_closed(io.within(2s))  // at once: its session reads until the shutdown
+    }  // serve has returned, and its listener is closed
+    testing::expect_err(net::Connection.open("127.0.0.1:${port}", io), std::IoError.Refused)
+}
+
+// The real OS: a client on a port the OS picks; the test ends the server by requesting its stop.
+test "serves a client on the real network" (io: std::Io) {
+    let listener = try net::Listener.open("127.0.0.1:0", io)
+    let port: u16 = listener.port()
+    let shutdown = std::Stop.new()
+    let io_client: std::Io = io.within(10s)  // a server that doesn't answer fails the test, not hangs it
+    taskgroup (io) {
+        spawn serve(own listener, shutdown, io)
+        var client = try Client.open(port, io_client)
+        try client->send("SET k v", io_client)
+        try client->expect("OK", io_client)
+        try client->send("INCR n", io_client)
+        try client->expect("OK 1", io_client)
+        try client->send("STATS", io_client)
+        try client->expect("OK keys=2 commands=3 connections=1", io_client)
+        try client->send("QUIT", io_client)
+        try client->expect("OK bye", io_client)
+        try client->expect_closed(io_client)
+        shutdown.request()
+    }
+}

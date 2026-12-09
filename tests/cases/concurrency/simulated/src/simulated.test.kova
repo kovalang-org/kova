@@ -1,0 +1,101 @@
+import std
+import std::env
+import std::fs
+import std::stderr
+import std::stdout
+import std::testing
+
+// Each mode of `fs::FileWriter`, on the simulated disk.
+test "a file is written in each mode and read back" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var first = try fs::FileWriter.open("log.txt", fs::IfExists.Fail, io)
+    try first->write("one\n", io)
+    try first.sync(io)
+    var again = try fs::FileWriter.open("log.txt", fs::IfExists.Append, io)
+    try again->write("two\n", io)
+    var from = try fs::FileReader.open("log.txt", io)
+    let both: String = try from->read_all(1024 * 1024, io)
+    testing::expect_eq(both, "one\ntwo\n")
+    let rest: String = try from->read_all(1024 * 1024, io)
+    testing::expect_eq(rest, "")
+    testing::expect_err(
+        fs::FileWriter.open("log.txt", fs::IfExists.Fail, io),
+        std::IoError.AlreadyExists,
+    )
+    var emptied = try fs::FileWriter.open("log.txt", fs::IfExists.Truncate, io)
+    try emptied->write("three\n", io)
+    var reread = try fs::FileReader.open("log.txt", io)
+    let third: String = try reread->read_all(1024 * 1024, io)
+    testing::expect_eq(third, "three\n")
+}
+
+// A simulated world has no environment but what the test sets: the machine's isn't seen.
+test "an environment variable is faked" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    testing::expect(env::get("HOME", io) == null)
+    sim.set_env("WORDFREQ_TOP", "2")
+    let top: ?String = env::get("WORDFREQ_TOP", io)
+    if top == null {
+        panic("set_env set nothing")
+    }
+    testing::expect_eq(top, "2")
+}
+
+test "standard error is kept apart from standard output" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    stderr::print("warning\n", io)
+    try stdout::print("out\n", io)
+    testing::expect_eq(sim.stderr(), "warning\n")
+    testing::expect_eq(sim.stdout(), "out\n")
+}
+
+// A test may make its own world, with a seed of its choosing.
+test "a world a test makes is its own" (sim: testing::World) {
+    let sim_other = testing::World.new(7)
+    let io_other: std::Io = sim_other.io()
+    try stdout::print("here\n", io_other)
+    testing::expect_eq(sim_other.stdout(), "here\n")
+    testing::expect_eq(sim.stdout(), "")
+}
+
+// Fails on purpose: the report shows the seed its world was made with.
+test "a failed simulated test shows its seed" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    try stdout::print("1  b  2\n", io)
+    testing::expect_eq(sim.stdout(), "1  a  2\n")
+}
+
+// A file of one world used through another's `io` panics, naming both.
+test "a file a simulated world opened, used through the real OS" (io: std::Io) {
+    let sim = testing::World.new(1)
+    let io_sim: std::Io = sim.io()
+    var to = try fs::FileWriter.open("words.txt", fs::IfExists.Fail, io_sim)
+    try to->write("b a b\n", io)
+}
+
+test "a file the real OS opened, used through a simulated world" (io: std::Io) {
+    let sim = testing::World.new(1)
+    var from = try fs::FileReader.open("/dev/null", io)
+    let io_sim: std::Io = sim.io()
+    let text: String = try from->read_all(1024 * 1024, io_sim)
+    testing::expect_eq(text, "")
+}
+
+test "a file of one simulated world, used through another" (sim: testing::World) {
+    let sim_other = testing::World.new(2)
+    let io_other: std::Io = sim_other.io()
+    var to = try fs::FileWriter.open("words.txt", fs::IfExists.Fail, io_other)
+    let io: std::Io = sim.io()
+    try to->write("b a b\n", io)
+}
+
+// A world dropped while a file it opened is still open panics, naming the file.
+fn open_in_own_world() fs::FileWriter!std::IoError {
+    let sim = testing::World.new(3)
+    let io: std::Io = sim.io()
+    return try fs::FileWriter.open("kept.txt", fs::IfExists.Fail, io)
+}
+
+test "a SimulatedIo dropped before a file it opened" {
+    try open_in_own_world()
+}

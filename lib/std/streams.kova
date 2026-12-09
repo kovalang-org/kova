@@ -1,0 +1,357 @@
+// `std::Reader`, `std::Writer` and the buffered types over them: a stream is anything that
+// reads or writes bytes through `io`, as a file does, and a buffered type owns one.
+// The buffered types are generic, so a program that names
+// neither carries none of their code.
+import std
+import std::os
+
+// What reads bytes in pieces, as an `fs::FileReader` does.
+pub interface Reader {
+    // Puts the next bytes in `buf` and gives the filled prefix, at least one byte, or null at the end of
+    // the stream. A `buf` of no bytes panics.
+    fn (from: mut Self)->read(buf: mut []u8, io: std::Io) ?[]u8!std::IoError in buf
+}
+
+// What writes bytes, as an `fs::FileWriter` does.
+pub interface Writer {
+    // Writes all of `bytes`, or returns the error.
+    fn (to: mut Self)->write(bytes: []u8, io: std::Io) !std::IoError
+}
+
+// Lines and bytes read from the stream it owns, `R`, through a buffer: a line with
+// `input->read_line(longest, io)`, bytes with `input->read(mut buf, io)`, which gives those
+// the buffer holds first. The buffer starts at 4096 bytes and grows as a line needs or to
+// keep the bytes of an interrupted `read_all`. A failure sticks, a line too
+// long or a whole read too large included: every later read returns it. `std::IoError.Cancelled`
+// and `TimedOut` don't: they say the `io` the call went through stopped, not that the
+// stream failed, so bytes not yet given to the caller stay in the reader.
+pub struct BufferedReader<R: Reader> implements Reader {
+    from: R,
+    // The bytes read from the stream: those from `start` to `end`, `end` left out, are part of
+    // no line given yet. A line given is a view of bytes before `start`, which move only in
+    // a later call, when no line is borrowed.
+    data: List<u8>,
+    start: usize,
+    end: usize,
+    // The stream gave its end.
+    ended: bool,
+    failed: ?std::IoError,
+}
+
+// A reader of `stream`, which it owns from now on.
+pub fn BufferedReader<R>.new(stream: own R) BufferedReader<R> {
+    return BufferedReader<R>{
+        from: own stream,
+        data: List<u8>.filled(4096, 0),
+        start: 0,
+        end: 0,
+        ended: false,
+        failed: null,
+    }
+}
+
+// Whether it holds nothing past what it gave, and its stream has neither ended nor failed
+// (`std`'s own): `std::http`'s client keeps such a connection for the next request.
+fn (input: BufferedReader<R>).drained() bool {
+    return input.start == input.end && !input.ended && input.failed == null
+}
+
+// Whether a read that stopped had already buffered part of the next line.
+fn (input: BufferedReader<R>).has_buffered() bool {
+    return input.start < input.end
+}
+
+// Waits for a byte without consuming it (`std`'s own), so HTTP can measure an
+// exchange without including the time a keep-alive connection waits for the next one.
+fn (input: mut BufferedReader<R>)->has_input(longest: usize, io: std::Io) bool {
+    if !input.has_buffered() && !input.ended && input.failed == null {
+        if input->fill(longest, io).error != null {
+            return false
+        }
+    }
+    return input.has_buffered()
+}
+
+// The stream it reads, to look at (`std`'s own): `std::http`'s wire finds its TLS
+// connection through it.
+fn (input: BufferedReader<R>).source() R in input {
+    return input.from
+}
+
+// The next line, without its `\n` or a `\r` before it; the last may have no `\n`. Null at
+// the end of the stream. A line of more than `longest` bytes, its `\n` not counted and a
+// `\r` before it counted, is `std::IoError.LineTooLong`: a peer that never sends a newline
+// can't fill memory. A `longest` of 0 panics. The line is a view of the reader's buffer, not
+// a copy: `line.clone()` keeps one past the next read.
+pub fn (input: mut BufferedReader<R>)->read_line(
+    longest: usize,
+    io: std::Io,
+) ?String!std::IoError in input {
+    if longest == 0 {
+        panic("input->read_line(0, io), whose longest line is 0 bytes, reads no line: give the longest line a peer may send, as 4096")
+    }
+    try input.ready("input->read_line", io)
+    // The bytes after `input.start` searched for a `\n` so far.
+    var seen: usize = 0
+    for {
+        let at: usize = input.start + seen
+        let i: usize = at + os::find_byte(input.data[at..<input.end], '\n')
+        if i != input.end {
+            if i - input.start > longest {
+                return input->fail(std::IoError.LineTooLong)
+            }
+            return input->take(i, i + 1)
+        }
+        seen = input.end - input.start
+        if seen > longest {
+            return input->fail(std::IoError.LineTooLong)
+        }
+        if input.ended {
+            if seen == 0 {
+                return null
+            }
+            return input->take(input.end, input.end)
+        }
+        try input->fill(longest, io)
+    }
+}
+
+// Whether the line just returned ended with LF, checked before the next read.
+fn (input: BufferedReader<R>).last_line_had_lf() bool {
+    let next: usize = input.start
+    return next > 0 && input.data[next - 1] == 10
+}
+
+// Whether the last line ended with CRLF, checked before the next read. HTTP uses this
+// for Location: a bare LF must not silently truncate a redirect target.
+fn (input: BufferedReader<R>).last_line_had_crlf() bool {
+    let next: usize = input.start
+    return next >= 2 && input.data[next - 2] == 13 && input.data[next - 1] == 10
+}
+
+// Puts the next bytes in `buf` and gives the filled prefix, at least one byte, or null at the end of the
+// stream: the bytes the buffer holds first, as those after the lines `read_line` gave, then
+// the stream's own, read straight into `buf`. A `buf` of no bytes panics.
+#must_use
+pub fn (input: mut BufferedReader<R>)->read(buf: mut []u8, io: std::Io) ?[]u8!std::IoError in buf {
+    if buf.len() == 0 {
+        panic("input->read(mut buf, io) with a `buf` of no bytes, which can hold none: give it room, as `List<u8>.filled(4096, 0)`")
+    }
+    try input.ready("input->read", io)
+    if input.start < input.end {
+        var n: usize = input.end - input.start
+        if n > buf.len() {
+            n = buf.len()
+        }
+        buf[0..<n] = input.data[input.start..<(input.start + n)]
+        input.start += n
+        return buf[..<n]
+    }
+    if input.ended {
+        return null
+    }
+    let got: ?[]u8!IoError = input.from->read(mut buf, io)
+    if got.error != null {
+        return input->fail(got.error)
+    }
+    if got == null {
+        input.ended = true
+        return null
+    }
+    return got
+}
+
+// Grows a result holding the remaining bytes, buffered ones first, or gives `TooLarge` past `limit`, never a prefix.
+pub fn (input: mut BufferedReader<R>)->read_all(limit: usize, io: std::Io) String!std::IoError {
+    try input.ready("input->read_all", io)
+    var out = List<u8>.new()
+    var buf = [4096]u8.filled(0)
+    for {
+        let left: usize = limit - out.len()
+        var room: usize = buf.len()
+        if left < room {
+            room = left + 1
+        }
+        let piece: ?[]u8!IoError = input->read(mut buf[..<room], io)
+        if piece.error != null {
+            if (
+                (piece.error == std::IoError.Cancelled || piece.error == std::IoError.TimedOut)
+                && out.len() > 0
+            ) {
+                // No result was given. Put the bytes already read ahead of any unread ones.
+                out->append_copies(input.data[input.start..<input.end])
+                input.start = 0
+                input.end = out.len()
+                if input.end <= input.data.len() {
+                    input.data[..<input.end] = out
+                } else {
+                    input.data = own out
+                }
+            }
+            return piece.error
+        }
+        if piece == null {
+            return String.from(own out)
+        }
+        if piece.len() > left {
+            return input->fail(std::IoError.TooLarge)
+        }
+        out->append_copies(piece)
+    }
+}
+
+// The compiler selects std's own check for an HTTP body or a buffered reader over one.
+// This hook is private; Reader gains no requirement.
+fn BufferedReader<R>.check_reader_time(_: R, _: String, _: std::Io) {}
+
+fn (input: BufferedReader<R>).check_read_time(call: String, io: std::Io) {
+    BufferedReader<R>.check_reader_time(input.from, call, io)
+}
+
+// After checking for a required time limit, fails with a sticky error or the reason `io`
+// stopped, whatever the buffer holds.
+fn (input: BufferedReader<R>).ready(call: String, io: std::Io) !std::IoError {
+    input.check_read_time(call, io)
+    let failed: ?IoError = input.failed
+    if failed != null {
+        return failed
+    }
+    try std::IoError.of(os::stopped(io.stop()))
+}
+
+// The failure `e`, kept for every later call unless it says only that the `io` stopped.
+fn (input: mut BufferedReader<R>)->fail(e: std::IoError) std::IoError {
+    if e != std::IoError.Cancelled && e != std::IoError.TimedOut {
+        input.failed = e
+    }
+    return e
+}
+
+// Reads more of the stream, after the bytes the buffer holds, at most `longest` of them:
+// room is made first by moving them to the front, or with none to gain there, by growing
+// the buffer, to at most one byte past `longest`.
+fn (input: mut BufferedReader<R>)->fill(longest: usize, io: std::Io) !std::IoError {
+    if input.end == input.data.len() {
+        let held: usize = input.end - input.start
+        if input.start > 0 {
+            input.data[0..<held] = input.data[input.start..<input.end]
+            input.start = 0
+            input.end = held
+        } else {
+            var size: usize = held * 2
+            if size > longest {
+                size = longest + 1
+            }
+            // A list made at its size, not grown to it, holds no more than that.
+            var grown = List<u8>.filled(size, 0)
+            grown[0..<held] = input.data[0..<held]
+            input.data = own grown
+        }
+    }
+    let got: ?[]u8!IoError = input.from->read(mut input.data[input.end..], io)
+    if got.error != null {
+        return input->fail(got.error)
+    }
+    if got == null {
+        input.ended = true
+        return
+    }
+    input.end += got.len()
+}
+
+// The line from `input.start` to `stop`, `stop` left out, without a `\r` at its end; the
+// next starts at `next`.
+fn (input: mut BufferedReader<R>)->take(stop: usize, next: usize) String in input {
+    let from: usize = input.start
+    var line_end: usize = stop
+    if line_end > from && input.data[line_end - 1] == 13 {
+        line_end -= 1
+    }
+    input.start = next
+    return String.over(input.data[from..<line_end])
+}
+
+// Bytes written to the stream it owns, `W`, through a buffer of 4096 bytes: a write that
+// fits is kept, and `flush` writes what is kept. It ends with `(own out).finish(io)`, which
+// writes what it holds and gives the stream back, or `(own out).discard()`, which drops both;
+// the compiler checks that a local one does (`unfinished-writer`), but on a path that
+// leaves by an error, where its drop discards what it holds, with no panic. A failure
+// sticks: every later `write`, `flush` or `finish` returns it, as a stream can't carry on
+// with a gap in it.
+#used_up(
+    finish,
+    discard,
+    what: "a buffered writer",
+    lost: "the bytes it holds would be dropped with no line to say so",
+    fix: "`try (own {x}).finish(io)` writes what it holds and gives the stream back, and `(own {x}).discard()` drops what it holds on purpose",
+    fix_without_try: "`(own {x}).discard()` drops what it holds on purpose; to write it, `let ended = (own {x}).finish(io)`, then test `ended.error`",
+    again: "to write what it holds and go on writing, call `try {x}->flush(io)` on line {line} instead, which keeps the writer",
+    partial: "flush",
+    partial_note: "the `flush` on line {line} doesn't end it, as a write may follow one",
+    renew: "a writer to another stream",
+    fix_stream: "`let {y} = try (own {x}).finish(io)` writes what it holds and gives the stream back, which is ended in turn: {stream}; or `(own {x}).discard()` drops what it holds and the stream on purpose",
+)
+pub struct BufferedWriter<W: Writer> implements Writer {
+    to: W,
+    data: List<u8>,
+    failed: ?std::IoError,
+}
+
+// A writer to `stream`, which it owns from now on: `(own out).finish(io)` gives it back.
+pub fn BufferedWriter<W>.new(stream: own W) BufferedWriter<W> {
+    var data = List<u8>.new()
+    data->reserve(4096)
+    return BufferedWriter<W>{ to: own stream, data: own data, failed: null }
+}
+
+// Copies small writes into the buffer; writes of at least 4096 bytes bypass it after pending bytes.
+pub fn (out: mut BufferedWriter<W>)->write(bytes: []u8, io: std::Io) !std::IoError {
+    let failed: ?IoError = out.failed
+    if failed != null {
+        return failed
+    }
+    if out.data.len() + bytes.len() > 4096 {
+        try out->flush(io)
+    }
+    if bytes.len() >= 4096 {
+        let wrote: !IoError = out.to->write(bytes, io)
+        if wrote.error != null {
+            out.failed = wrote.error
+            return wrote.error
+        }
+        return
+    }
+    out.data->append_copies(bytes)
+}
+
+// Writes all the buffer holds to the stream, and keeps the writer: for a stream that goes
+// on, as a reply on a connection.
+pub fn (out: mut BufferedWriter<W>)->flush(io: std::Io) !std::IoError {
+    let failed: ?IoError = out.failed
+    if failed != null {
+        return failed
+    }
+    if out.data.len() == 0 {
+        return
+    }
+    let wrote: !IoError = out.to->write(out.data, io)
+    if wrote.error != null {
+        out.failed = wrote.error
+        return wrote.error
+    }
+    out.data->clear()
+}
+
+// Ends the writer: writes all the buffer holds, and gives the stream back, as
+// `let file = try (own out).finish(io)`, then `try file.sync(io)`. On a failure the stream is
+// dropped with the writer.
+pub fn (out: own BufferedWriter<W>).finish(io: std::Io) W!std::IoError {
+    try out->flush(io)
+    return out.to
+}
+
+// Ends the writer on purpose without writing what the buffer holds: that is dropped here,
+// and the writer and its stream at the `}`.
+pub fn (out: own BufferedWriter<W>).discard() {
+    out.data->clear()
+}

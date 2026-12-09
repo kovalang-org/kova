@@ -1,0 +1,76 @@
+// A raw client, written over `net::Connection` as a test writes one: it sends the bytes of
+// requests and reads the answers back as text, a line each, without its `\r`.
+import std
+import std::net
+
+// One connection to the server.
+pub struct Client {
+    input: std::BufferedReader<net::ReadHalf>,
+    output: net::WriteHalf,
+}
+
+pub fn Client.open(address: String, io: std::Io) Client!std::IoError {
+    let conn = try net::Connection.open(address, io)
+    let halves: net::Halves = (own conn).split()
+    return Client{
+        input: std::BufferedReader<net::ReadHalf>.new(own halves.reader),
+        output: own halves.writer,
+    }
+}
+
+// Sends `bytes`, one or more requests or part of one.
+pub fn (c: mut Client)->send(bytes: String, io: std::Io) !std::IoError {
+    try c.output->write(bytes, io)
+}
+
+// The next answer, its head a line each and its body after an empty line; empty once the
+// server has closed the connection. A `HEAD`'s answer has no body.
+pub fn (c: mut Client)->answer(head_only: bool, io: std::Io) String!std::IoError {
+    var out = ""
+    var length: usize = 0
+    for let line = try c.input->read_line(4096, io) {
+        out->append("${line}\n")
+        if line.len() == 0 {
+            break
+        }
+        if line.starts_with("content-length: ") {
+            length = usize.parse(line.trim_prefix("content-length: ")) ?? 0
+        }
+    }
+    if head_only {
+        return out
+    }
+    var body = List<u8>.filled(length, 0)
+    var got: usize = 0
+    for got < length {
+        let n: ?[]u8 = try c.input->read(mut body[got..], io)
+        if n == null {
+            break
+        }
+        got += n.len()
+    }
+    out->append("${String.from(own body)}")
+    return out
+}
+
+// Sends one request on a connection of its own, and gives the answer.
+pub fn ask(address: String, request: String, io: std::Io) String!std::IoError {
+    var c = try Client.open(address, io)
+    try c->send(request, io)
+    return try c->answer(false, io)
+}
+
+// Each request on a connection of its own, and the answers.
+fn asks(address: String, requests: []String, io: std::Io) List<String>!std::IoError {
+    var got = List<String>.new()
+    for r in requests {
+        let a: String = try ask(address, r, io)
+        got->push(own a)
+    }
+    return got
+}
+
+// A `POST` of `chunks`, framed as chunks.
+fn chunked(chunks: String) String {
+    return "POST /items HTTP/1.1\r\nhost: shop\r\ntransfer-encoding: chunked\r\n\r\n${chunks}"
+}

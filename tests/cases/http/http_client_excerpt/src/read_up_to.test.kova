@@ -1,0 +1,99 @@
+import std
+import std::http
+import std::net
+import std::testing
+
+test "read_up_to takes a 502 excerpt without losing the rest" (sim: testing::World) {
+    let padding = String.from(List<u8>.filled(5000, 'x'))
+    let plan: [_]String = [
+        "HTTP/1.1 502 Bad Gateway\r\ncontent-length: 5010\r\n\r\nupstream: ${padding}",
+    ]
+    let io: std::Io = sim.io()
+    try run_excerpt(plan, check_excerpt, io)
+}
+
+fn check_excerpt(client: http::Client, io: std::Io) !std::IoError {
+    var response: http::ClientResponse = try client.send(
+        http::ClientRequest.new(http::Method.Get, "http://peer/"),
+        io,
+    )
+    testing::expect_eq(response.status, 502)
+    testing::expect_eq(try response.body->read_up_to(0, io), "")
+    testing::expect_eq(try response.body->read_up_to(8, io), "upstream")
+    var first = List<u8>.filled(1, 0)
+    let piece: ?[]u8 = try response.body->read(mut first, io)
+    if piece == null {
+        return std::IoError.UnexpectedEof
+    }
+    testing::expect_eq(piece[0], ':')
+    let rest: String = try response.body->read_up_to(8000, io)
+    testing::expect_eq(rest, " ${String.from(List<u8>.filled(5000, 'x'))}")
+    testing::expect_eq(try response.body->read_up_to(5, io), "")
+}
+
+test "read_up_to crosses chunk boundaries and leaves the rest for read_all" (sim: testing::World) {
+    let plan: [_]String = [
+        "HTTP/1.1 502 Bad Gateway\r\ntransfer-encoding: chunked\r\n\r\n3\r\nabc\r\n3\r\ndef\r\n0\r\n\r\n",
+    ]
+    let io: std::Io = sim.io()
+    try run_excerpt(plan, check_chunks, io)
+}
+
+fn check_chunks(client: http::Client, io: std::Io) !std::IoError {
+    var response: http::ClientResponse = try client.send(
+        http::ClientRequest.new(http::Method.Get, "http://peer/"),
+        io,
+    )
+    testing::expect_eq(try response.body->read_up_to(4, io), "abcd")
+    testing::expect_eq(try response.body->read_all(2, io), "ef")
+}
+
+test "read_up_to still reports a body that ends early" (sim: testing::World) {
+    let plan: [_]String = ["HTTP/1.1 502 Bad Gateway\r\ncontent-length: 10\r\n\r\nabc"]
+    let io: std::Io = sim.io()
+    try run_excerpt(plan, check_truncation, io)
+}
+
+fn check_truncation(client: http::Client, io: std::Io) !std::IoError {
+    var response: http::ClientResponse = try client.send(
+        http::ClientRequest.new(http::Method.Get, "http://peer/"),
+        io,
+    )
+    let got: String!std::IoError = response.body->read_up_to(4, io)
+    testing::expect_eq(got.error, std::IoError.BadResponse)
+}
+
+test "read_up_to stops at its bound without waiting for the rest; a later read can time out" (
+    sim: testing::World,
+) {
+    let plan: [_]String = ["HTTP/1.1 502 Bad Gateway\r\ncontent-length: 6\r\n\r\nabc", "~def"]
+    let io: std::Io = sim.io()
+    try run_excerpt(plan, check_excerpt_wait, io)
+}
+
+fn check_excerpt_wait(client: http::Client, io: std::Io) !std::IoError {
+    var response: http::ClientResponse = try client.send(
+        http::ClientRequest.new(http::Method.Get, "http://peer/"),
+        io,
+    )
+    testing::expect_eq(try response.body->read_up_to(3, io.within(2s)), "abc")
+    let stopped: String!std::IoError = response.body->read_up_to(3, io.within(2s))
+    testing::expect_eq(stopped.error, std::IoError.TimedOut)
+    testing::expect_eq(try response.body->read_up_to(3, io), "def")
+}
+
+fn run_excerpt(
+    plan: []String,
+    check: fn(http::Client, std::Io) !std::IoError,
+    io: std::Io,
+) !std::IoError {
+    var listener = try net::Listener.open("peer:80", io)
+    let client = http::Client.new(http::ClientConfig.standard())
+    let io_request: std::Io = io.within(30s)
+    let accepted: u32
+    taskgroup (io_request) {
+        accepted = try spawn peer(mut listener, plan, io_request)
+        try check(client, io_request)
+    }
+    testing::expect_eq(accepted, 1)
+}

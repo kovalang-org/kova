@@ -1,0 +1,105 @@
+import std
+import std::testing
+
+enum Lang implements std::Equality, std::Hash {
+    Kova,
+    Zig,
+}
+
+struct Counts {
+    files: usize,
+    code: usize,
+}
+
+fn count_files(n: usize) Map<Lang, Counts>!std::IoError {
+    var counts = Map<Lang, Counts>.new()
+    counts->put(Lang.Kova, Counts{ files: n, code: 10 * n })
+    counts->put(Lang.Zig, Counts{ files: n + 1, code: 0 })
+    return counts
+}
+
+fn collect(partial: mut List<Map<Lang, Counts>>, cpu: std::Cpu) !std::IoError {
+    taskgroup (cpu) {
+        for n in 1..=4 {
+            partial->push(try spawn count_files(n))
+        }
+    }
+}
+
+test "CPU workers publish owned maps in spawn order" (io: std::Io) {
+    let cpu = io.cpu()
+    var partial = List<Map<Lang, Counts>>.new()
+    try collect(mut partial, cpu)
+    testing::expect_eq(partial.len(), 4)
+    for i in 0..<partial.len() {
+        let kova: ?Counts = partial[i].get(Lang.Kova)
+        let zig: ?Counts = partial[i].get(Lang.Zig)
+        if kova == null || zig == null {
+            panic("a worker did not publish both counts")
+        }
+        testing::expect_eq(kova.files, i + 1)
+        testing::expect_eq(kova.code, 10 * (i + 1))
+        testing::expect_eq(zig.files, i + 2)
+    }
+}
+
+fn fail_worker() Map<Lang, Counts>!std::IoError {
+    return std::IoError.Other
+}
+
+fn must_not_start(ticket: own String) Map<Lang, Counts>!std::IoError {
+    let owned: String = own ticket
+    panic("cancelled worker ran with ${owned}")
+}
+
+fn failed_batch(partial: mut List<Map<Lang, Counts>>, cpu: std::Cpu) !std::IoError {
+    taskgroup (cpu, limit: 1) {
+        partial->push(try spawn count_files(7))
+        partial->push(try spawn fail_worker())
+        for i in 0..<3 {
+            partial->push(try spawn must_not_start("ticket ${i}"))
+        }
+    }
+}
+
+test "the first task error suppresses publication and discards queued owners" (io: std::Io) {
+    let cpu = io.cpu()
+    var partial = List<Map<Lang, Counts>>.new()
+    testing::expect_err(failed_batch(mut partial, cpu), std::IoError.Other)
+    testing::expect_eq(partial.len(), 0)
+}
+
+fn wait_until_cancelled(
+    started: std::Stop,
+    ended: std::Stop,
+    cpu: std::Cpu,
+) Map<Lang, Counts>!std::IoError {
+    started.request()
+    for !cpu.cancelled() {}
+    ended.request()
+    return try count_files(8)
+}
+
+fn crossed_batch(
+    partial: mut List<Map<Lang, Counts>>,
+    ticket: usize,
+    ended: std::Stop,
+    cpu: std::Cpu,
+) usize!std::IoError {
+    let started = std::Stop.new()
+    taskgroup (cpu, limit: 1) {
+        partial->push(try spawn wait_until_cancelled(started, ended, cpu))
+        for !started.requested() {}
+        partial->push(try spawn must_not_start("queued ${ticket}"))
+        return 42
+    }
+}
+
+test "a crossed return stops a running worker, joins it and discards its result" (io: std::Io) {
+    let cpu = io.cpu()
+    let ended = std::Stop.new()
+    var partial = List<Map<Lang, Counts>>.new()
+    testing::expect_eq(try crossed_batch(mut partial, 9, ended, cpu), 42)
+    testing::expect(ended.requested())
+    testing::expect_eq(partial.len(), 0)
+}

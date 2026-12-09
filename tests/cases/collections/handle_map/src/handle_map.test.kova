@@ -1,0 +1,169 @@
+import std
+import std::mem
+import std::testing
+
+test "add, read through a handle, remove: new, len, get" {
+    var m = std::HandleMap<u64>.new()
+    testing::expect(m.len() == 0)
+    let a: std::Handle<u64> = m->add(10)
+    let b: std::Handle<u64> = m->add(20)
+    testing::expect(m.len() == 2 && m.at(a) == 10 && m.at(b) == 20)
+    testing::expect(m.get(a) == 10 && a != b)
+    testing::expect(m->remove(a) == 10 && m.len() == 1)
+    testing::expect(m.get(a) == null && m.at(b) == 20)
+}
+
+test "m->at(h) is assigned, changed and borrowed in place" {
+    var m = std::HandleMap<u64>.new()
+    let a: std::Handle<u64> = m->add(1)
+    let b: std::Handle<u64> = m->add(2)
+    m->at(a).* = 5
+    m->at(a).* += 1
+    add(mut m->at(a), m.at(b))
+    testing::expect(m.at(a) == 8 && m.at(b) == 2)
+    var lists = std::HandleMap<List<u64>>.new()
+    let l: std::Handle<List<u64>> = lists->add(List<u64>.new())
+    lists->at(l)->push(4)
+    lists->at(l)[0] += 1
+    testing::expect(lists.at(l).len() == 1 && lists.at(l)[0] == 5)
+    let old: List<u64> = mem::replace(mut lists->at(l), List<u64>.from([7, 8]))
+    testing::expect(old.len() == 1 && lists.at(l).len() == 2)
+}
+
+fn add(a: mut u64, b: u64) {
+    a.* += b
+}
+
+test "a removed value's slot is used again, and its old handle is stale" {
+    var m = std::HandleMap<String>.new()
+    let a: std::Handle<String> = m->add("a".clone())
+    let kept: std::Handle<String> = a
+    let b: std::Handle<String> = m->add("b".clone())
+    m->remove(a)
+    let c: std::Handle<String> = m->add("c".clone())
+    testing::expect(m.len() == 2 && m.at(c) == "c" && m.at(b) == "b")
+    // `c` has the slot `a` had, with the next generation, so `kept` reaches nothing.
+    testing::expect(c != kept && m.get(kept) == null)
+}
+
+test "contains: whether a handle reaches a value, false once it is removed" {
+    var m = std::HandleMap<String>.new()
+    let a: std::Handle<String> = m->add("a".clone())
+    let b: std::Handle<String> = m->add("b".clone())
+    testing::expect(m.contains(a) && m.contains(b))
+    m->remove(a)
+    testing::expect(!m.contains(a) && m.contains(b))
+    // The slot `a` had is used again, with the next generation.
+    let c: std::Handle<String> = m->add("c".clone())
+    testing::expect(m.contains(c) && !m.contains(a))
+    // A handle past the slots of a smaller handle map.
+    var q = std::HandleMap<String>.new()
+    q->add("d".clone())
+    testing::expect(!q.contains(b))
+}
+
+test "a handle map owns its values, and drops those left in it" {
+    var m = std::HandleMap<List<String>>.new()
+    m->reserve(3)
+    for i in 0..<u32(100) {
+        let h: std::Handle<List<String>> = m->add(List<String>.from(["x", "y"]))
+        if i % 3 == 0 {
+            let gone: List<String> = m->remove(h)
+            testing::expect(gone.len() == 2)
+        }
+    }
+    testing::expect(m.len() == 66)
+}
+
+test "a handle is plain data: copied, compared, held in an optional" {
+    var m = std::HandleMap<u8>.new()
+    let a: std::Handle<u8> = m->add(1)
+    var last: ?std::Handle<u8> = null
+    testing::expect(last == null)
+    last = a
+    testing::expect(last == a && last != m->add(2))
+    m->at(last).* = 9
+    testing::expect(m.at(a) == 9)
+}
+
+test "a handle is a map's key, and a removed value's handle stays one" {
+    var m = std::HandleMap<String>.new()
+    var seen = Map<std::Handle<String>, u32>.new()
+    let a: std::Handle<String> = m->add("a".clone())
+    let b: std::Handle<String> = m->add("b".clone())
+    seen->put(a, 1)
+    seen->put(b, 2)
+    seen->at(a).* += 10
+    testing::expect(seen.at(a) == 11 && seen.at(b) == 2)
+    m->remove(a)
+    let c: std::Handle<String> = m->add("c".clone())
+    testing::expect(seen.get(c) == null && seen.contains(a) && seen.len() == 2)
+}
+
+test "a graph of nodes that link each other in a cycle" {
+    var g = std::HandleMap<Node>.new()
+    let a: std::Handle<Node> = g->add(
+        Node{ name: "a".clone(), edges: List<std::Handle<Node>>.new() },
+    )
+    let b: std::Handle<Node> = g->add(
+        Node{ name: "b".clone(), edges: List<std::Handle<Node>>.new() },
+    )
+    let c: std::Handle<Node> = g->add(
+        Node{ name: "c".clone(), edges: List<std::Handle<Node>>.new() },
+    )
+    link(mut g, a, b)
+    link(mut g, b, c)
+    link(mut g, c, a)
+    testing::expect(reach(g, a, 0) == 1 && reach(g, a, 1) == 2 && reach(g, a, 5) == 3)
+    testing::expect(g.at(g.at(g.at(a).edges[0]).edges[0]).name == "c")
+}
+
+test "handle maps are cloned, and equal when the same handles reach equal values" {
+    var a = std::HandleMap<String>.new()
+    let h: std::Handle<String> = a->add("x".clone())
+    let i: std::Handle<String> = a->add("y".clone())
+    var b: std::HandleMap<String> = a.clone()
+    testing::expect(a == b && b.at(h) == "x" && b.at(i) == "y")
+    b->at(h).* = "z".clone()
+    testing::expect(a != b && a.at(h) == "x")
+    b->at(h).* = "x".clone()
+    b->remove(i)
+    testing::expect(a != b)
+    let hs = List<std::Handle<String>>.from([h, i])
+    testing::expect(count_equal(a, hs, "y".clone()) == 1)
+    // Only the values handles reach count: not the slots a removal left empty.
+    var c = std::HandleMap<String>.new()
+    c->add("x".clone())
+    a->remove(i)
+    testing::expect(a == c && c == a)
+    c->add("y".clone())
+    testing::expect(a != c && c != a)
+}
+
+test "values deep through handle maps are dropped" {
+    let o: Owner = nested_maps(100000)
+    testing::expect(o.owners.len() == 1)
+}
+
+test "a stale handle panics at m.at(h)" {
+    var m = std::HandleMap<u64>.new()
+    let h: std::Handle<u64> = m->add(1)
+    m->remove(h)
+    m->at(h).* += 1
+}
+
+test "a stale handle panics at remove" {
+    var m = std::HandleMap<u64>.new()
+    let h: std::Handle<u64> = m->add(1)
+    m->remove(h)
+    m->remove(h)
+}
+
+test "a handle of another handle map panics" {
+    var m = std::HandleMap<u64>.new()
+    var q = std::HandleMap<u64>.new()
+    m->add(1)
+    let h: std::Handle<u64> = m->add(2)
+    q->add(3)
+    testing::expect(q.at(h) == 2)
+}

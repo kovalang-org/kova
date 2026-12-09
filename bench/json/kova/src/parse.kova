@@ -1,0 +1,311 @@
+// parse.kova: text to Json, with the byte offset and kind of the first error.
+import std
+import std::ascii
+
+// A struct, since every error has its byte offset; `kind` says what went wrong there.
+struct ParseError implements std::Error, std::Equality {
+    at: usize,
+    kind: ParseErrorKind,
+}
+
+enum ParseErrorKind implements std::Equality {
+    UnexpectedEnd,
+    Unexpected {
+        got: u8,
+    },
+    BadEscape,
+    BadSurrogate,
+    BadNumber,
+    TooDeep,
+}
+
+// Parses one JSON document. Arrays and objects may nest at most max_depth deep.
+fn parse(src: String, max_depth: u32) Json!ParseError {
+    var pos: usize = 0
+    let doc: Json = try parse_value(src, mut pos, max_depth)
+    skip_ws(src, mut pos)
+    if pos < src.len() {
+        return unexpected(src, pos)
+    }
+    return doc
+}
+
+fn parse_value(src: String, pos: mut usize, depth_left: u32) Json!ParseError {
+    skip_ws(src, mut pos)
+    let b: ?u8 = src.get(pos)
+    if b == null {
+        return ParseError{ at: pos, kind: ParseErrorKind.UnexpectedEnd }
+    }
+    match b {
+        '{' => return try parse_object(src, mut pos, depth_left)
+        '[' => return try parse_array(src, mut pos, depth_left)
+        '"' => {
+            let s: String = try parse_string(src, mut pos)
+            return Json.Str{ val: own s }
+        }
+        't' => {
+            try expect_word(src, mut pos, "true")
+            return Json.Bool{ val: true }
+        }
+        'f' => {
+            try expect_word(src, mut pos, "false")
+            return Json.Bool{ val: false }
+        }
+        'n' => {
+            try expect_word(src, mut pos, "null")
+            return Json.Null
+        }
+        _ => {
+            if b == '-' || ascii::is_digit(b) {
+                return try parse_number(src, mut pos)
+            }
+            return ParseError{ at: pos, kind: ParseErrorKind.Unexpected{ got: b } }
+        }
+    }
+}
+
+fn parse_array(src: String, pos: mut usize, depth_left: u32) Json!ParseError {
+    if depth_left == 0 {
+        return ParseError{ at: pos, kind: ParseErrorKind.TooDeep }
+    }
+    pos.* += 1
+    var items = List<Json>.new()
+    skip_ws(src, mut pos)
+    if eat(src, mut pos, ']') {
+        return Json.Arr{ items: own items }
+    }
+    for {
+        let item: Json = try parse_value(src, mut pos, depth_left - 1)
+        items->push(own item)
+        skip_ws(src, mut pos)
+        if eat(src, mut pos, ']') {
+            return Json.Arr{ items: own items }
+        }
+        if !eat(src, mut pos, ',') {
+            return unexpected(src, pos)
+        }
+    }
+}
+
+fn parse_object(src: String, pos: mut usize, depth_left: u32) Json!ParseError {
+    if depth_left == 0 {
+        return ParseError{ at: pos, kind: ParseErrorKind.TooDeep }
+    }
+    pos.* += 1
+    var members = List<Member>.new()
+    skip_ws(src, mut pos)
+    if eat(src, mut pos, '}') {
+        return Json.Obj{ members: own members }
+    }
+    for {
+        skip_ws(src, mut pos)
+        let key: String = try parse_string(src, mut pos)
+        skip_ws(src, mut pos)
+        if !eat(src, mut pos, ':') {
+            return unexpected(src, pos)
+        }
+        let val: Json = try parse_value(src, mut pos, depth_left - 1)
+        members->push(Member{ key: own key, val: own val })
+        skip_ws(src, mut pos)
+        if eat(src, mut pos, '}') {
+            return Json.Obj{ members: own members }
+        }
+        if !eat(src, mut pos, ',') {
+            return unexpected(src, pos)
+        }
+    }
+}
+
+fn parse_string(src: String, pos: mut usize) String!ParseError {
+    if !eat(src, mut pos, '"') {
+        return unexpected(src, pos)
+    }
+    var out = ""
+    for {
+        let start: usize = pos
+        var at: usize = start
+        for at < src.len() {
+            let b: u8 = src[at]
+            if b == '"' || b == '\\' {
+                break
+            }
+            if b < 0x20 {
+                return ParseError{ at: at, kind: ParseErrorKind.Unexpected{ got: b } }
+            }
+            at += 1
+        }
+        if at == src.len() {
+            return ParseError{ at: at, kind: ParseErrorKind.UnexpectedEnd }
+        }
+        // Copy unescaped runs at once, and clone a string with no escapes directly.
+        let run: String = src[start..<at]
+        let end: bool = src[at] == '"'
+        pos.* = at + 1
+        if end && out.len() == 0 {
+            return run.clone()
+        }
+        out->append(run)
+        if end {
+            return out
+        }
+        let e: ?u8 = src.get(pos)
+        if e == null {
+            return ParseError{ at: pos, kind: ParseErrorKind.UnexpectedEnd }
+        }
+        pos.* += 1
+        match e {
+            '"' => out->append("\"")
+            '\\' => out->append("\\")
+            '/' => out->append("/")
+            'b' => out->append("\x08")
+            'f' => out->append("\x0C")
+            'n' => out->append("\n")
+            'r' => out->append("\r")
+            't' => out->append("\t")
+            'u' => {
+                let cp: u32 = try parse_unicode(src, mut pos, at)
+                push_utf8(mut out, cp)
+            }
+            _ => return ParseError{ at: at, kind: ParseErrorKind.BadEscape }
+        }
+    }
+}
+
+// After "\u": four hex digits, or a surrogate pair written as two escapes. at is the first backslash.
+fn parse_unicode(src: String, pos: mut usize, at: usize) u32!ParseError {
+    let hi: u32 = try hex4(src, mut pos)
+    if hi >= 0xdc00 && hi <= 0xdfff {
+        return ParseError{ at: at, kind: ParseErrorKind.BadSurrogate }
+    }
+    if hi < 0xd800 || hi > 0xdbff {
+        return hi
+    }
+    if !eat(src, mut pos, '\\') || !eat(src, mut pos, 'u') {
+        return ParseError{ at: at, kind: ParseErrorKind.BadSurrogate }
+    }
+    let lo: u32 = try hex4(src, mut pos)
+    if lo < 0xdc00 || lo > 0xdfff {
+        return ParseError{ at: at, kind: ParseErrorKind.BadSurrogate }
+    }
+    return 0x10000 + ((hi - 0xd800) << 10) + (lo - 0xdc00)
+}
+
+fn hex4(src: String, pos: mut usize) u32!ParseError {
+    var v: u32 = 0
+    for _ in 0..<4 {
+        let b: ?u8 = src.get(pos)
+        if b == null {
+            return ParseError{ at: pos, kind: ParseErrorKind.UnexpectedEnd }
+        }
+        let d: ?u32 = hex_digit(b)
+        if d == null {
+            return ParseError{ at: pos, kind: ParseErrorKind.BadEscape }
+        }
+        v = v * 16 + d
+        pos.* += 1
+    }
+    return v
+}
+
+fn hex_digit(b: u8) ?u32 {
+    match b {
+        '0'..='9' => return u32(b - '0')
+        'a'..='f' => return u32(b - 'a') + 10
+        'A'..='F' => return u32(b - 'A') + 10
+        _ => return null
+    }
+}
+
+fn push_utf8(out: mut String, cp: u32) {
+    if cp < 0x80 {
+        out->push(u8(cp))
+    } else if cp < 0x800 {
+        out->push(u8(0xc0 | (cp >> 6)))
+        out->push(u8(0x80 | (cp & 0x3f)))
+    } else if cp < 0x10000 {
+        out->push(u8(0xe0 | (cp >> 12)))
+        out->push(u8(0x80 | ((cp >> 6) & 0x3f)))
+        out->push(u8(0x80 | (cp & 0x3f)))
+    } else {
+        out->push(u8(0xf0 | (cp >> 18)))
+        out->push(u8(0x80 | ((cp >> 12) & 0x3f)))
+        out->push(u8(0x80 | ((cp >> 6) & 0x3f)))
+        out->push(u8(0x80 | (cp & 0x3f)))
+    }
+}
+
+// The grammar is checked here so errors point at the offending byte; the conversion is std's.
+fn parse_number(src: String, pos: mut usize) Json!ParseError {
+    let start: usize = pos
+    eat(src, mut pos, '-')
+    if !eat(src, mut pos, '0') {
+        if skip_digits(src, mut pos) == 0 {
+            return unexpected(src, pos)
+        }
+    }
+    if eat(src, mut pos, '.') {
+        if skip_digits(src, mut pos) == 0 {
+            return unexpected(src, pos)
+        }
+    }
+    if eat(src, mut pos, 'e') || eat(src, mut pos, 'E') {
+        if !eat(src, mut pos, '+') {
+            eat(src, mut pos, '-')
+        }
+        if skip_digits(src, mut pos) == 0 {
+            return unexpected(src, pos)
+        }
+    }
+    let val: ?f64 = f64.parse(src[start..<pos])
+    if val == null {
+        return ParseError{ at: start, kind: ParseErrorKind.BadNumber }
+    }
+    return Json.Num{ val: val }
+}
+
+fn skip_digits(src: String, pos: mut usize) usize {
+    let start: usize = pos
+    for pos < src.len() && ascii::is_digit(src[pos]) {
+        pos.* += 1
+    }
+    return pos - start
+}
+
+fn skip_ws(src: String, pos: mut usize) {
+    for pos < src.len() {
+        let b: u8 = src[pos]
+        if b != ' ' && b != '\t' && b != '\n' && b != '\r' {
+            return
+        }
+        pos.* += 1
+    }
+}
+
+// Consumes want if it is the next byte.
+fn eat(src: String, pos: mut usize, want: u8) bool {
+    if pos < src.len() && src[pos] == want {
+        pos.* += 1
+        return true
+    }
+    return false
+}
+
+fn unexpected(src: String, pos: usize) ParseError {
+    if pos < src.len() {
+        return ParseError{ at: pos, kind: ParseErrorKind.Unexpected{ got: src[pos] } }
+    }
+    return ParseError{ at: pos, kind: ParseErrorKind.UnexpectedEnd }
+}
+
+fn expect_word(src: String, pos: mut usize, word: String) !ParseError {
+    for w in word.bytes() {
+        let b: ?u8 = src.get(pos)
+        if b == null {
+            return ParseError{ at: pos, kind: ParseErrorKind.UnexpectedEnd }
+        }
+        if b != w {
+            return ParseError{ at: pos, kind: ParseErrorKind.Unexpected{ got: b } }
+        }
+        pos.* += 1
+    }
+}

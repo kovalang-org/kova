@@ -1,0 +1,240 @@
+import c
+import std
+import std::ptr
+
+// Fields aligned 1, 32, 64 and 1: the record is aligned 64 and its fields keep theirs.
+struct Nested {
+    prefix: u8,
+    x: c::struct_w32,
+    y: c::struct_w64,
+    suffix: u8,
+}
+
+struct Boxed {
+    lead: u8,
+    value: indirect c::struct_w64,
+}
+
+enum Slot {
+    Empty,
+    Full {
+        tag: u8,
+        w: c::struct_w64,
+    },
+}
+
+enum Fail implements std::Error {
+    Bad,
+}
+
+struct Node implements std::Cleanup {
+    count: Ptr<u64>,
+    value: c::struct_w64,
+    children: List<Node>,
+}
+
+#c(never_blocks)
+fn (node: mut Node)->cleanup() {
+    if !c::w64_at(node.value, 41) {
+        panic("a node's record moved off its alignment before its cleanup")
+    }
+    ptr::write(node.count, ptr::read(node.count) + 1)
+}
+
+fn w64(n: u64) c::struct_w64 {
+    var w = c::struct_w64.zero()
+    w.n = n
+    return w
+}
+
+fn maybe(n: u64) ?c::struct_w64 {
+    if n == 0 {
+        return null
+    }
+    return w64(n)
+}
+
+fn made(n: u64) c::struct_w64!Fail {
+    if n == 0 {
+        return Fail.Bad
+    }
+    return w64(n)
+}
+
+#c(never_blocks)
+fn at(w: c::struct_w64, n: u64) bool {
+    return c::w64_at(w, n)
+}
+
+fn invoke(check: fn() bool) bool {
+    return check()
+}
+
+// Each frame holds an exposed byte and a record C fills; the sum checks every level kept both.
+#c(never_blocks)
+fn deep(n: u64, b: u8) u64 {
+    var odd: u8 = b
+    c::bump(mut odd)
+    var w = c::struct_w64.zero()
+    if !c::w64_fill(mut w, n, 1) {
+        panic("a recursive frame's record is off its alignment")
+    }
+    if n == 0 {
+        return w.n + u64(odd)
+    }
+    return deep(n - 1, odd) + w.n
+}
+
+#c(never_blocks)
+fn chain(count: Ptr<u64>) {
+    let value: c::struct_w64 = w64(41)
+    var node = Node{ count: count, value: value, children: List<Node>.new() }
+    for _ in 0..<32 {
+        var children = List<Node>.new()
+        children->push(own node)
+        node = Node{ count: count, value: value, children: own children }
+    }
+}
+
+#c(never_blocks)
+fn main(io: std::Io) {
+    // A byte-aligned exposed slot first, so the records' slots need padding.
+    var byte: u8 = 0
+    c::bump(mut byte)
+    var w = c::struct_w64.zero()
+    if !c::w64_zero(w) || !c::w64_fill(mut w, 5, 7) || !c::w64_at(w, 5) || w.tag != 7 {
+        panic("a local record is off its alignment or lost its bytes")
+    }
+    var copy: c::struct_w64 = w
+    copy.n = 6
+    if !c::w64_at(copy, 6) || !c::w64_at(w, 5) || copy.tag != 7 {
+        panic("a copied record is off its alignment or shares its bytes")
+    }
+    w = c::struct_w64.zero()
+    if !c::w64_zero(w) {
+        panic("zero() left bytes behind")
+    }
+
+    var items = [4]c::struct_w64.filled(c::struct_w64.zero())
+    for i in 0..<4 {
+        if !c::w64_fill(mut items[i], u64(i) + 10, u8(i)) {
+            panic("an array item is off its alignment")
+        }
+    }
+    for i in 0..<3 {
+        if (
+            !c::w64_at(ptr::of(items[i]), u64(i) + 10)
+            || !c::w64_next(ptr::of(items[i]), ptr::of(items[i + 1]))
+            || items[i].tag != u8(i)
+        ) {
+            panic("an array's stride is not its record's size")
+        }
+    }
+
+    var x = c::struct_w32.zero()
+    x.n = 3
+    x.tag = 4
+    var nested: [_]Nested = [
+        Nested{ prefix: byte, x: x, y: copy, suffix: 9 },
+        Nested{ prefix: byte, x: x, y: copy, suffix: 9 },
+    ]
+    nested[1].y.n = 8
+    for i in 0..<2 {
+        if (
+            !c::w32_at(ptr::of(nested[i].x), 3)
+            || nested[i].x.tag != 4
+            || nested[i].prefix != 1
+            || nested[i].suffix != 9
+        ) {
+            panic("a record field inside a larger record is off its alignment")
+        }
+    }
+    if (
+        !c::w64_at(ptr::of(nested[0].y), 6)
+        || !c::w64_at(ptr::of(nested[1].y), 8)
+        || !c::w64_fill(mut nested[1].y, 11, 2)
+        || nested[1].y.n != 11
+    ) {
+        panic("an aggregate holding records lost their alignment across its stride")
+    }
+
+    // Enough pushes to move the backing several times.
+    var list = List<c::struct_w64>.new()
+    for i in 0..<48 {
+        list->push(w64(u64(i)))
+    }
+    for i in 0..<47 {
+        if (
+            !c::w64_at(ptr::of(list[i]), u64(i))
+            || !c::w64_next(ptr::of(list[i]), ptr::of(list[i + 1]))
+        ) {
+            panic("a list's backing is off its items' alignment")
+        }
+    }
+
+    let boxed = Boxed{ lead: 1, value: w64(37) }
+    if !c::w64_at(ptr::of(boxed.value), 37) || boxed.lead != 1 {
+        panic("an indirect box is off its payload's alignment")
+    }
+
+    let s = Slot.Full{ tag: 1, w: copy }
+    match s {
+        Slot.Full => {
+            if !c::w64_at(s.w, 6) || s.tag != 1 {
+                panic("a variant payload is off its alignment")
+            }
+        }
+        Slot.Empty => panic("a variant lost its tag")
+    }
+    let o: ?c::struct_w64 = maybe(12)
+    if o == null || maybe(0) != null || !c::w64_at(o, 12) {
+        panic("an optional record lost its presence or its alignment")
+    }
+    let r: c::struct_w64!Fail = made(13)
+    if r.error != null || made(0).error == null || !c::w64_at(r, 13) {
+        panic("an error union of a record lost its tag or its alignment")
+    }
+    if (
+        !invoke(fn() bool {
+            return at(copy, 6)
+        })
+    ) {
+        panic("a captured record is off its alignment")
+    }
+
+    let sum: c::struct_w64 = c::w_sum(1, 2, 3, 4, 5, 6, 7, x, copy, 8)
+    if !c::w64_at(sum, 1 + 4 + 9 + 16 + 25 + 36 + 49 + 3 + 6 + 8 + 4 + 7) {
+        panic("records passed on the stack are off their alignment")
+    }
+
+    var page = c::struct_wpage.zero()
+    if !c::wpage_zero(page) {
+        panic("a page-aligned local is off its alignment or not zero")
+    }
+    page.n = 99
+    let next: c::struct_wpage = c::wpage_next(page)
+    if !c::wpage_at(next, 100) || !c::wpage_at(page, 99) {
+        panic("a page-aligned record passed by value is off its alignment")
+    }
+    var pages = List<c::struct_wpage>.new()
+    pages->push(next)
+    pages->push(page)
+    if !c::wpage_at(ptr::of(pages[0]), 100) || !c::wpage_at(ptr::of(pages[1]), 99) {
+        panic("a list of page-aligned records is off their alignment")
+    }
+
+    if deep(9, 0) != 45 + 10 {
+        panic("a recursive frame lost a record or a byte")
+    }
+    var count: u64 = 0
+    let counter: Ptr<u64> = ptr::of(mut count)
+    chain(counter)
+    if ptr::read(counter) != 33 {
+        panic("a deferred cleanup skipped a node")
+    }
+    c::bump(mut byte)
+    if byte != 2 {
+        panic("the byte slot beside the records changed")
+    }
+    frames(io)
+}

@@ -1,0 +1,135 @@
+import std::testing
+
+// The end of its scope. `fd` is a `let`: its drop changes it all the same, as its last use.
+fn (o: mut Opened)->read_one() u32 {
+    let fd: Fd = o->open()
+    return fd.n
+}
+
+test "the end of its scope, a let included" {
+    var o = Opened.new()
+    testing::expect(o->read_one() == 1)
+    testing::expect(o.closed() == 1)
+}
+
+fn (o: mut Opened)->early(stop: bool) u32 {
+    let fd: Fd = o->open()
+    if stop {
+        return 0
+    }
+    return fd.n
+}
+
+test "a return" {
+    var o = Opened.new()
+    testing::expect(o->early(true) == 0)
+    testing::expect(o->early(false) == 2)
+    testing::expect(o.closed() == 2)
+}
+
+fn busy() !Refused {
+    return Refused.Busy
+}
+
+fn (o: mut Opened)->connect() u32!Refused {
+    let fd: Fd = o->open()
+    try busy()
+    return fd.n
+}
+
+test "a try" {
+    var o = Opened.new()
+    let connected: u32!Refused = o->connect()
+    testing::expect(connected.error != null)
+    testing::expect(o.closed() == 1)
+}
+
+test "a break, and each pass" {
+    var o = Opened.new()
+    for _ in 0..<10 {
+        let fd: Fd = o->open()
+        if fd.n == 3 {
+            break
+        }
+    }
+    testing::expect(o.closed() == 3)
+}
+
+fn serve(name: String, fd: own Fd) u32 {
+    return u32(name.len()) + fd.n
+}
+
+test "a move into a callee, which closes it" {
+    var o = Opened.new()
+    let fd: Fd = o->open()
+    testing::expect(o.closed() == 0)
+    testing::expect(serve("db", own fd) == 3)
+    testing::expect(o.closed() == 1)
+}
+
+test "a move into a list, which closes each" {
+    var o = Opened.new()
+    var fds = List<Fd>.new()
+    for _ in 0..<4 {
+        fds->push(o->open())
+    }
+    testing::expect(o.closed() == 0)
+    let last: ?Fd = fds->pop()
+    testing::expect(o.closed() == 0)
+    fds->clear()
+    testing::expect(o.closed() == 3)
+    testing::expect(!o.is_closed(4))
+    testing::expect(last != null)
+}
+
+fn (o: mut Opened)->open_if(yes: bool) ?Fd {
+    if yes {
+        return o->open()
+    }
+    return null
+}
+
+test "a new value" {
+    var o = Opened.new()
+    var fd: Fd = o->open()
+    fd = o->open()
+    testing::expect(o.is_closed(1))
+    testing::expect(!o.is_closed(2))
+    testing::expect(fd.n == 2)
+    var maybe: ?Fd = o->open_if(true)
+    testing::expect(maybe != null)
+    maybe = o->open_if(false)
+    testing::expect(o.closed() == 2)
+    testing::expect(maybe == null)
+}
+
+fn keep(name: String, conn: own Conn, slot: Slot) u32 {
+    var kept: Conn = own conn
+    kept.name = name.clone()
+    match slot {
+        Slot.Empty => return 0
+        Slot.Open => return kept.fd.n + slot.fd.n
+    }
+}
+
+test "a field and a variant" {
+    var o = Opened.new()
+    let conn = Conn{ name: "db", fd: o->open() }
+    testing::expect(keep("both", own conn, Slot.Open{ fd: o->open() }) == 3)
+    testing::expect(o.closed() == 2)
+}
+
+// Taken out of a variant, it closes once, where it is dropped.
+fn (s: own Slot).take() ?Fd {
+    match s {
+        Slot.Empty => return null
+        Slot.Open => return s.fd
+    }
+}
+
+test "taken out of a variant" {
+    var o = Opened.new()
+    let fd: ?Fd = Slot.Open{ fd: o->open() }.take()
+    testing::expect(o.closed() == 0)
+    testing::expect(fd != null)
+}

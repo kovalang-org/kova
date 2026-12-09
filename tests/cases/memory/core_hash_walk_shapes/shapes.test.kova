@@ -1,0 +1,245 @@
+import std
+import std::testing
+
+// A derived hash that walks a recursive value gives the hash the same recipes give a value of
+// the same shape that does not hold itself, so a map finds a key however deep it is.
+
+// Two boxed members in one variant, a plain field between and after them.
+enum Tree implements std::Equality, std::Hash {
+    Leaf {
+        v: u32,
+    },
+    Fork {
+        l: indirect Tree,
+        mid: String,
+        r: indirect Tree,
+        tail: u8,
+    },
+}
+
+enum Leaf implements std::Equality, std::Hash {
+    Leaf {
+        v: u32,
+    },
+}
+
+enum Top implements std::Equality, std::Hash {
+    Leaf {
+        v: u32,
+    },
+    Fork {
+        l: Leaf,
+        mid: String,
+        r: Leaf,
+        tail: u8,
+    },
+}
+
+fn leaf(v: u32) Tree {
+    return Tree.Leaf{ v: v }
+}
+
+test "two boxed members mix in order, as the same shape held inline" {
+    let t = Tree.Fork{ l: leaf(1), mid: "m".clone(), r: leaf(2), tail: 9 }
+    let same = Top.Fork{ l: Leaf.Leaf{ v: 1 }, mid: "m".clone(), r: Leaf.Leaf{ v: 2 }, tail: 9 }
+    let swapped = Tree.Fork{ l: leaf(2), mid: "m".clone(), r: leaf(1), tail: 9 }
+    testing::expect(t.hash() == same.hash() && swapped.hash() != t.hash())
+}
+
+fn spine(n: u32, left: bool) Tree {
+    var t: Tree = leaf(0)
+    for i in 0..<n {
+        if left {
+            t = Tree.Fork{ l: own t, mid: "x".clone(), r: leaf(i), tail: u8(i % 200) }
+        } else {
+            t = Tree.Fork{ l: leaf(i), mid: "x".clone(), r: own t, tail: u8(i % 200) }
+        }
+    }
+    return t
+}
+
+test "deep spines on either side key a map" {
+    var m = Map<Tree, u32>.new()
+    m->put(spine(20000, true), 1)
+    m->put(spine(20000, false), 2)
+    m->put(leaf(5), 3)
+    testing::expect(m.get(spine(20000, true)) == 1 && m.get(spine(20000, false)) == 2)
+    testing::expect(m.get(leaf(5)) == 3 && m.get(spine(20001, true)) == null && m.len() == 3)
+}
+
+// Mutual recursion through an optional, with fields before and after.
+struct A implements std::Equality, std::Hash {
+    x: u16,
+    b: ?B,
+    y: bool,
+}
+
+struct B implements std::Equality, std::Hash {
+    a: indirect A,
+    k: [3]u8,
+}
+
+struct OuterA implements std::Equality, std::Hash {
+    x: u16,
+    b: ?OuterB,
+    y: bool,
+}
+
+struct OuterB implements std::Equality, std::Hash {
+    a: InnerA,
+    k: [3]u8,
+}
+
+struct InnerA implements std::Equality, std::Hash {
+    x: u16,
+    b: ?InnerB,
+    y: bool,
+}
+
+struct InnerB implements std::Equality, std::Hash {
+    a: u8,
+}
+
+fn alternate(n: u32) A {
+    var a = A{ x: 1, b: null, y: false }
+    for i in 0..<n {
+        a = A{ x: u16(i % 60000), b: B{ a: own a, k: [1, 2, u8(i % 7)] }, y: i % 2 == 0 }
+    }
+    return a
+}
+
+test "mutual recursion through an optional hashes as the same shape held inline and keys a set" {
+    let a = A{ x: 3, b: B{ a: A{ x: 1, b: null, y: false }, k: [1, 2, 3] }, y: true }
+    let same = OuterA{
+        x: 3,
+        b: OuterB{ a: InnerA{ x: 1, b: null, y: false }, k: [1, 2, 3] },
+        y: true,
+    }
+    testing::expect(a.hash() == same.hash())
+    var s = Set<A>.new()
+    for n in 0..<u32(20) {
+        s->add(alternate(n))
+    }
+    s->add(alternate(20000))
+    testing::expect(s.len() == 21 && s.contains(alternate(19)) && s.contains(alternate(20000)))
+    testing::expect(!s.contains(alternate(20)) && !s.contains(alternate(20001)))
+}
+
+// A run of items, one of them boxed, then other fields.
+struct Row implements std::Equality, std::Hash {
+    items: [3]Cell,
+    none: [0]Cell,
+    names: [2]String,
+    after: u64,
+}
+
+enum Cell implements std::Equality, std::Hash {
+    No,
+    Yes {
+        r: indirect Row,
+    },
+}
+
+struct InnerRow implements std::Equality, std::Hash {
+    items: [3]NoCell,
+    none: [0]NoCell,
+    names: [2]String,
+    after: u64,
+}
+
+enum NoCell implements std::Equality, std::Hash {
+    No,
+}
+
+enum OuterCell implements std::Equality, std::Hash {
+    No,
+    Yes {
+        r: InnerRow,
+    },
+}
+
+struct OuterRow implements std::Equality, std::Hash {
+    items: [3]OuterCell,
+    none: [0]OuterCell,
+    names: [2]String,
+    after: u64,
+}
+
+test "a run of walked items hashes as the same run held inline" {
+    let inner = Row{
+        items: [Cell.No, Cell.No, Cell.No],
+        none: [],
+        names: ["a".clone(), "b".clone()],
+        after: 4,
+    }
+    let row = Row{
+        items: [Cell.No, Cell.Yes{ r: own inner }, Cell.No],
+        none: [],
+        names: ["c".clone(), "d".clone()],
+        after: 5,
+    }
+    let held = InnerRow{
+        items: [NoCell.No, NoCell.No, NoCell.No],
+        none: [],
+        names: ["a".clone(), "b".clone()],
+        after: 4,
+    }
+    let same = OuterRow{
+        items: [OuterCell.No, OuterCell.Yes{ r: own held }, OuterCell.No],
+        none: [],
+        names: ["c".clone(), "d".clone()],
+        after: 5,
+    }
+    testing::expect(row.hash() == same.hash())
+}
+
+// A generic type that holds itself.
+struct Chain<V> implements std::Equality if V: std::Equality, std::Hash if V: std::Hash {
+    v: V,
+    next: ?Link<V>,
+}
+
+struct Link<V> implements std::Equality if V: std::Equality, std::Hash if V: std::Hash {
+    c: indirect Chain<V>,
+}
+
+struct OuterChain<V> implements std::Equality if V: std::Equality, std::Hash if V: std::Hash {
+    v: V,
+    next: ?OuterLink<V>,
+}
+
+struct OuterLink<V> implements std::Equality if V: std::Equality, std::Hash if V: std::Hash {
+    c: InnerChain<V>,
+}
+
+struct InnerChain<V> implements std::Equality if V: std::Equality, std::Hash if V: std::Hash {
+    v: V,
+    next: ?InnerLink,
+}
+
+struct InnerLink implements std::Equality, std::Hash {
+    c: u8,
+}
+
+fn chain(n: u32, v: String) Chain<String> {
+    var c = Chain<String>{ v: v.clone(), next: null }
+    for _ in 0..<n {
+        c = Chain<String>{ v: v.clone(), next: Link<String>{ c: own c } }
+    }
+    return c
+}
+
+test "a generic chain hashes as the same shape held inline and keys a set" {
+    let c = Chain<String>{
+        v: "x".clone(),
+        next: Link<String>{ c: Chain<String>{ v: "y".clone(), next: null } },
+    }
+    let same = OuterChain<String>{
+        v: "x".clone(),
+        next: OuterLink<String>{ c: InnerChain<String>{ v: "y".clone(), next: null } },
+    }
+    testing::expect(c.hash() == same.hash())
+    var s = Set<Chain<String>>.new()
+    s->add(chain(20000, "q"))
+    testing::expect(s.contains(chain(20000, "q")) && !s.contains(chain(19999, "q")))
+}

@@ -1,0 +1,54 @@
+# Native probes
+
+If a Kova test file and `expected.txt` can show the behavior, add a [case](../cases/). Use a probe for what the snapshot cannot show, such as binary bytes, symbols, C hosts, or launch state. Put source-level rejection diagnostics in cases, including those for borrow and move rules. The [case format](../cases/README.md) describes how to select the checking heap and sanitizers.
+
+From the repository root, with the host test gate:
+
+```sh
+"$H" test -- zig build native-probes -Dfilter=iterator,held
+"$H" test -- zig build native-probes -Djobs=2
+"$H" test -- zig build native-probes -Dprobe-tier=fast
+"$H" test -- zig build native-probes -Dprobe-list=true
+```
+
+For a focused check, run just the probe families that cover the changed code. `-Dprobe-list=true` includes opt-in probes and runs nothing. `-Dprobe-tier=fast` (`run.py --tier=fast`) leaves out the heavy probes and the epoll matrix's extra rows, which only the full tier, the default, runs; `--list --tier=full` marks them `(tier: full)`. `-Dfilter` takes comma-separated probe name prefixes; every prefix must match. `-Djobs` defaults to 2; use 1 on an overloaded host and at most 3. The probes share the enclosing `heavy.sh` admission and CPU/memory limits; `test` has no token, and workers do not acquire tokens of their own. The runner prints results in name order, then the ten slowest by wall time. `zig-out/native-probes.tsv` records each verdict and wall and CPU seconds (user + system, including reaped children). Use `-Dprobe-timings=/path/to/probes.tsv` to keep a separate receipt. With an already installed compiler:
+
+```sh
+"$H" test -- python3 tests/probes/run.py /absolute/path/to/kova "$(command -v zig)" \
+    --filter=iterator,held --jobs=2 --timings=/path/to/probes.tsv
+```
+
+`zig build native-probes` runs on x86-64 Linux. On arm64 Linux and on macOS, the target lanes (`tools/target_cases.py`, in the arm64 VM and on the Mac) run `run.py` natively over every probe but those that test what only x86-64 has, such as its instructions (`X86_PROBES`), and on macOS those that test what only Linux has (`MACOS_PROBES`: epoll, ELF, the static musl bundle, sanitizers); each skip says why and goes to `--skip 'NAME: why'` (a probe, a variant or a whole family), and each target's `known_probe_failures` names those that fail there today, each with why. A probe that reads the machine (its system call numbers, its C runtime bundle `kova-runtime/<arch>-linux-musl`, its disassembly) asks `uname -m` rather than assuming x86-64; one whose Linux check has no macOS counterpart (a build with no C compiler, `--sanitize`) keeps that row behind `uname -s` (`sys.platform`) and runs the rest there.
+
+Direct runs of threaded probes need `kova-threads` beside `kova` (`zig build install kova-threads`). The ordinary compiler selects I/O automatically; `kova-threads` runs only the threaded variants. A local run can supply `KOVA_PROBE_RELEASE` to select a separate compiler for the epoll checking-heap, ASan and TSan variants. On x86-64 Linux with a musl host or target, only `static-runtime` is available.
+
+## Families
+
+| Change | Probe prefixes for `-Dfilter=` |
+|---|---|
+| User iterators, their captures, continuations and exits | `iterator` |
+| Held views and resources, lock identities and operands | `held,guarded-strlen` |
+| Tasks, publication and child detach | `task,child-pid-detach` |
+| Task scheduling, group cancellation, deadlines or simulated ordering ([opt-in stress matrix](tasks-matrix/README.md)) | `tasks` |
+| Epoll I/O, workers and resolver | `epoll` |
+| Stand-in ELF, runtime archive closure and execution | `static-runtime` |
+| Written ELF function symbols | `static-symbols` |
+| Views, addressable places and function results | `nullable,nested-,view-` |
+| Closures, interfaces and function values | `generic-code` |
+| C ABI and OS linking | `c-,overaligned,paired-c-abi,system-cc` |
+| The bundled heap (`vendor/mimalloc`, `bundleHeap`), on every mimalloc bump | `static-heap,overaligned,allocator` |
+| Drops, allocation, clone, recursive values and helpers | `allocator,checked-heap,container-drop,drop-,owned-drop,recursive,value-walk` |
+| Formatting, fixed arrays and vectors | `tags-format,lanes` |
+| Frame layout: homes, spill slots and places shared across live ranges | `frame-sharing` |
+| How deep code may nest: the parser's limit, and code at it in both tiers | `nesting` |
+| Hosted, written and sanitized execution, I/O and launch | `decline,helper-protocol,hosted,launch-state,main-,nonblocking,paired-test-io,ptr-,static-io,tty-,written` |
+
+## Add a probe
+
+Add a directory named `<family>-<subject>` with its fixtures and `probe.sh`. No registry. The runner invokes the script with Bash and three absolute arguments: installed `kova`, `zig`, and the probe's private scratch directory. The working directory and `TMPDIR` are that scratch directory. A run-private `XDG_CACHE_HOME` lets probes reuse cached compiler inputs; use a probe-private cache when testing cache behaviour. The runner sets `KOVA_TEST_FRESH=1` so probes execute their tests; a probe testing the pass cache explicitly unsets it. Copy inputs to scratch before editing them. Write outputs to scratch, never beside the fixture files. The runner sets `RLIMIT_CORE` to 1 byte, which Linux treats as no core at all, not even for a piped handler such as systemd-coredump, which a dying program would otherwise wait for; do not set it to 0 in a probe.
+
+`# variants: name1 name2` gives each variant a `directory-name` result and passes its suffix as a fourth argument. Repeat the line for longer lists. `# opt-in: tasks` requires a matching filter starting with `tasks`, so the broader `task` filter still selects only the routine task probes. An opt-in probe is on no run list: neither the default run nor `tools/test.py fast` runs it when its files change; run it by hand with its filter.
+
+At the top of `probe.sh`, put `# needs: tool1 tool2` (blank for no extra tools). Use `tool1|tool2` for alternatives and `cc:clang` or `cc:cc` for the first word of `$CC`, with the named default if unset. A missing tool skips the probe by name. `loopback` requires an IPv4 loopback bind; none of the epoll probes needs internet access. `# tier: full` keeps a heavy probe, every variant, out of the fast tier. `# fast: name1 name2` keeps a variant probe's other variants out of it: an epoll fixture names one plain row and one TSan row, and the dev, heap and ASan rows run in the full tier. `# serial` means no other probe from this invocation may run beside it. The watchdog gives each probe 150 s (with a 5 s kill grace); split a slow probe, do not raise the cap. On macOS the probes run under its bash, 3.2: expand an array that may be empty as `${a[@]+"${a[@]}"}` (3.2 calls `"${a[@]}"` of an empty one unbound), and use no `mapfile`, `{fd}` redirections or GNU-only options (`head -n -1`, `sed -i`). Bash 3.2 ends a script at such an error with its EXIT trap's status, often 0, so `run.py` fails a probe whose log shows bash's `unbound variable` or `bad substitution` error, whatever its status.
+
+Assert on exit status and program output, not backend counters. A deliberate native decline checks exit 125 and the blocker text. Keep checking-heap, sanitizer and ELF checks when moving tests.

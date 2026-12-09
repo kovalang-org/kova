@@ -1,0 +1,629 @@
+// `std::fs`: files, and the names on the disk. A `FileReader` reads and a `FileWriter` writes
+// through a position; a `RandomAccessFile` reads and writes at offsets. The functions on names
+// follow POSIX conventions with some exceptions: `stat` returns null for a missing path,
+// and `mkdir` succeeds if the directory already exists. Failable calls return `std::IoError`.
+// A file closes when its owner goes out of scope: there is no `close`, and an
+// error closing it is discarded, so code that needs to know the data reached the disk calls
+// `sync` first. A file keeps the world of the `Io` that opened it, where it is closed, and is
+// used only through an `io` of that world.
+// A call through an `io` that has stopped fails with `std::IoError.Cancelled`, or `TimedOut`
+// past its deadline, and does nothing.
+// A call gives Linux's answer on every OS, as on a simulated disk, but where the OS or its
+// file system decides:
+// - a path walks through at most 40 links on Linux and on a simulated disk, 32 on macOS, past
+//   which a call fails with `Other`;
+// - a path holds at most 4,095 bytes on Linux, 1,023 on macOS, and a link's target as many,
+//   and any number on a simulated disk; a longer one is `Other`;
+// - on macOS `/tmp`, `/var` and `/etc` are links into `/private`;
+// - on macOS's file system by default, names that differ only by case, or by how Unicode
+//   composes a letter, are one name;
+// - on macOS a draft has a name (`Draft`).
+import std
+import std::os
+
+// What opening a `FileWriter` does with a file already at the path. A missing file is
+// created, with the permissions the OS gives by default.
+pub enum IfExists implements std::Equality {
+    // The file is emptied when it is opened.
+    Truncate,
+    // The file is kept, and every write goes to its end.
+    Append,
+    // The open fails with `std::IoError.AlreadyExists`.
+    Fail,
+}
+
+// A file opened to read. Reading moves its position, so a file that is read is a `var`.
+pub struct FileReader implements std::Cleanup, std::Reader {
+    fd: i32,
+    world: Ptr<u8>,
+}
+
+// A file opened to write. Writing moves its position, so a file that is written is a `var`.
+pub struct FileWriter implements std::Cleanup, std::Writer {
+    fd: i32,
+    world: Ptr<u8>,
+}
+
+// Opens the file at `p` to read. A directory fails here, with `IsDir`.
+pub fn FileReader.open(p: String, io: std::Io) FileReader!std::IoError {
+    try stopped(io)
+    let fd: i32 = try io.file_open(p, 0)
+    return FileReader{ fd: fd, world: io.world() }
+}
+
+// The rest of the file, to its end, which holds any bytes: content that isn't text is
+// read through `text.bytes()`. Past `limit` bytes, gives `TooLarge`, not a prefix.
+// A regular file's size may set initial room; the buffer grows if needed.
+pub fn (from: mut FileReader)->read_all(limit: usize, io: std::Io) String!std::IoError {
+    os::same_world(from.world, io.world())
+    try stopped(io)
+    return try io.file_read_all(mut from.fd, limit)
+}
+
+// Puts the next bytes of the file in `buf` and gives the filled prefix, at least one byte, or null at its
+// end. A `buf` of no bytes panics: it can hold none.
+#must_use
+pub fn (from: mut FileReader)->read(buf: mut []u8, io: std::Io) ?[]u8!std::IoError in buf {
+    os::same_world(from.world, io.world())
+    if buf.len() == 0 {
+        panic("from->read(mut buf, io) with a `buf` of no bytes, which can hold none: give it room, as `List<u8>.filled(4096, 0)`")
+    }
+    try stopped(io)
+    let got: i64 = os::read(from.world, io.stop(), mut from.fd, mut buf)
+    if got == 0 {
+        return null
+    }
+    if got > 0 {
+        return buf[..<usize(got)]
+    }
+    // A failure, or the stop's reason, as standard input waited for stops.
+    try std::IoError.of(u8(-got))
+    return std::IoError.Other
+}
+
+// Fills `buf` at `offset` without moving the file's position. An early end gives
+// `UnexpectedEof` after filling whatever prefix was read; a pipe or terminal gives `Other`.
+// A buffer of no bytes succeeds without reading.
+pub fn (from: FileReader).read_exact_at(offset: u64, buf: mut []u8, io: std::Io) !std::IoError {
+    os::same_world(from.world, io.world())
+    try stopped(io)
+    try std::IoError.of(os::read_exact_at(from.world, io.stop(), from.fd, offset, mut buf))
+}
+
+// The open file's metadata, even if its name is removed or now leads to another file.
+pub fn (from: FileReader).stat(io: std::Io) Stat!std::IoError {
+    return try open_stat(from.world, from.fd, io)
+}
+
+// Whether the file is a terminal, as standard input is where a person runs the program at
+// one, and isn't from a pipe or a file: a body is read from it only when one was piped in.
+// False where it is closed, and on a simulated world.
+pub fn (from: FileReader).is_tty(io: std::Io) bool {
+    os::same_world(from.world, io.world())
+    return os::is_tty(from.world, from.fd)
+}
+
+// Closes the file.
+fn (from: mut FileReader)->cleanup() {
+    os::close(from.world, from.fd)
+}
+
+// Opens the file at `p` to write, doing with a file already there what `if_exists` says.
+// The directory it is in must be there.
+pub fn FileWriter.open(p: String, if_exists: IfExists, io: std::Io) FileWriter!std::IoError {
+    try stopped(io)
+    let how: u8
+    match if_exists {
+        IfExists.Truncate => how = 1
+        IfExists.Append => how = 2
+        IfExists.Fail => how = 3
+    }
+    let fd: i32 = try io.file_open(p, how)
+    return FileWriter{ fd: fd, world: io.world() }
+}
+
+// Writes all of `bytes`, or returns the error. A `String` is passed as it is: `to->write(text, io)`.
+pub fn (to: mut FileWriter)->write(bytes: []u8, io: std::Io) !std::IoError {
+    os::same_world(to.world, io.world())
+    try stopped(io)
+    try io.file_write(mut to.fd, bytes)
+}
+
+// Returns once what was written has reached the disk: nothing else reports that it did.
+pub fn (to: FileWriter).sync(io: std::Io) !std::IoError {
+    os::same_world(to.world, io.world())
+    try stopped(io)
+    try io.file_sync(to.fd)
+}
+
+// The open file's metadata, even if its name is removed or now leads to another file.
+pub fn (to: FileWriter).stat(io: std::Io) Stat!std::IoError {
+    return try open_stat(to.world, to.fd, io)
+}
+
+// Whether the file is a terminal, as standard output is where a person runs the program at
+// one, and isn't into a pipe or a file: colours are written only for a person. False where
+// it is closed, and on a simulated world.
+pub fn (to: FileWriter).is_tty(io: std::Io) bool {
+    os::same_world(to.world, io.world())
+    return os::is_tty(to.world, to.fd)
+}
+
+// Closes the file.
+fn (to: mut FileWriter)->cleanup() {
+    os::close(to.world, to.fd)
+}
+
+// What opening a `RandomAccessFile` does if the file isn't there.
+pub enum IfMissing implements std::Equality {
+    // The open fails with `std::IoError.NotFound`.
+    Fail,
+    // The file is created, with the permissions the OS gives by default.
+    Create,
+}
+
+// A regular file opened for both reading and writing, with no position to move.
+pub struct RandomAccessFile implements std::Cleanup {
+    fd: i32,
+    world: Ptr<u8>,
+}
+
+// Opens a regular file without emptying it. A directory gives `IsDir`; other kinds give
+// `Other`. The directory containing the file must be there.
+pub fn RandomAccessFile.open(
+    p: String,
+    if_missing: IfMissing,
+    io: std::Io,
+) RandomAccessFile!std::IoError {
+    try stopped(io)
+    let how: u8
+    match if_missing {
+        IfMissing.Fail => how = 4
+        IfMissing.Create => how = 5
+    }
+    let fd: i32 = try io.file_open(p, how)
+    return RandomAccessFile{ fd: fd, world: io.world() }
+}
+
+// Fills `buf` at `offset`, or gives `UnexpectedEof` after filling whatever prefix was read.
+// A buffer of no bytes succeeds without reading.
+pub fn (f: RandomAccessFile).read_exact_at(offset: u64, buf: mut []u8, io: std::Io) !std::IoError {
+    os::same_world(f.world, io.world())
+    try stopped(io)
+    try std::IoError.of(os::read_exact_at(f.world, io.stop(), f.fd, offset, mut buf))
+}
+
+// Writes all of `bytes` at `offset`, or returns an error. An error may leave a prefix written.
+pub fn (f: mut RandomAccessFile)->write_at(offset: u64, bytes: []u8, io: std::Io) !std::IoError {
+    os::same_world(f.world, io.world())
+    try stopped(io)
+    try std::IoError.of(os::write_at(f.world, io.stop(), mut f.fd, offset, bytes))
+}
+
+// Sets the file's size in bytes, cutting its tail or extending the file with zeros.
+pub fn (f: mut RandomAccessFile)->set_size(n: u64, io: std::Io) !std::IoError {
+    os::same_world(f.world, io.world())
+    try stopped(io)
+    try std::IoError.of(os::set_size(f.world, io.stop(), mut f.fd, n))
+}
+
+// Returns once what was written has reached the disk: nothing else reports that it did.
+pub fn (f: RandomAccessFile).sync(io: std::Io) !std::IoError {
+    os::same_world(f.world, io.world())
+    try stopped(io)
+    try io.file_sync(f.fd)
+}
+
+// The open file's metadata, even if its name is removed or now leads to another file.
+pub fn (f: RandomAccessFile).stat(io: std::Io) Stat!std::IoError {
+    return try open_stat(f.world, f.fd, io)
+}
+
+fn (f: mut RandomAccessFile)->cleanup() {
+    os::close(f.world, f.fd)
+}
+
+// A file replaced whole: what is written to it becomes the file at its path only at
+// `try (own draft).finish(io)`, at once, so a reader sees the old file or the new one, never a
+// part of it, after a crash too. It ends with
+// `finish` or `discard`, which leaves the file as it was, and the compiler checks that a
+// local one does (`unfinished-writer`), but on a path that leaves by an error, where its
+// drop discards it. Under a buffered writer, `let draft = try (own out).finish(io)`, then
+// `try (own draft).finish(io)`.
+// Where the file system has no file without a name, on macOS and on NFS, a draft is a
+// hidden file beside the one it replaces, `.<name>.<random>.draft`, until it ends: a listing
+// shows it, its directory isn't empty meanwhile, and a crash leaves it there.
+#used_up(
+    finish,
+    discard,
+    what: "an `fs::Draft`",
+    lost: "the file at its path would be left as it was, and what was written to it dropped, with no line to say so",
+    fix: "`try (own {x}).finish(io)` puts what was written in place of the file, and `(own {x}).discard()` drops it on purpose, leaving the file as it was",
+    fix_without_try: "`(own {x}).discard()` drops it on purpose, leaving the file as it was; to put it in place, `let ended = (own {x}).finish(io)`, then test `ended.error`",
+    renew: "a draft of another file",
+)
+pub struct Draft implements std::Cleanup, std::Writer {
+    fd: i32,
+    // The directory the file goes in, held open, and its name there.
+    dir: i32,
+    name: String,
+    // The hidden file it is, `.<name>.<random>.draft`, where the file system has no file
+    // without a name; else empty.
+    temp: String,
+    world: Ptr<u8>,
+    private_file: bool,
+}
+
+// A draft of the file at `p`, written beside it, in its directory: through links to the
+// file `p` reaches, as `IfExists.Truncate` writes. Nothing at `p` changes until `finish`.
+// A directory at `p` fails with `IsDir`; a device, a pipe or a socket with `Other`, as a
+// rename would put a file in its place: one is written as it goes, with `IfExists.Truncate`.
+pub fn Draft.open(p: String, io: std::Io) Draft!std::IoError {
+    return try open_draft(p, false, io)
+}
+
+// A draft for a secret, with mode `0o600` before any bytes are written and when finished,
+// whatever the replaced file's mode. A symlink at `p` is replaced, not written through.
+pub fn Draft.open_private(p: String, io: std::Io) Draft!std::IoError {
+    return try open_draft(p, true, io)
+}
+
+fn open_draft(p: String, private_file: bool, io: std::Io) Draft!std::IoError {
+    try stopped(io)
+    var dir: i32 = -1
+    var name = ""
+    var temp = ""
+    let fd: i32 = try io.draft_open(p, private_file, mut dir, mut name, mut temp)
+    return Draft{
+        fd: fd,
+        dir: dir,
+        name: own name,
+        temp: own temp,
+        world: io.world(),
+        private_file: private_file,
+    }
+}
+
+// Writes all of `bytes` to the draft, or returns the error: the file at its path doesn't
+// change.
+pub fn (draft: mut Draft)->write(bytes: []u8, io: std::Io) !std::IoError {
+    os::same_world(draft.world, io.world())
+    try stopped(io)
+    try io.file_write(mut draft.fd, bytes)
+}
+
+// Ends the draft: puts what was written in place of the file at its path, at once, and
+// returns once it is on the disk. An ordinary draft takes the mode of the file it replaces
+// (a new file has the default, `0o666` under the umask); a private draft keeps `0o600`.
+// It syncs the bytes, renames them over the name and syncs the directory. A hard link to the
+// old file keeps the old bytes, and the file's owner becomes the writer. On a failure the
+// file is as it was, or, where only the directory's sync failed, replaced but not yet sure
+// to be on the disk.
+pub fn (draft: own Draft).finish(io: std::Io) !std::IoError {
+    os::same_world(draft.world, io.world())
+    try stopped(io)
+    try io.draft_finish(draft.fd, draft.dir, draft.name, draft.private_file, mut draft.temp)
+}
+
+// Ends the draft on purpose without putting it in place: what was written is dropped, and
+// the file at its path stays as it was.
+pub fn (draft: own Draft).discard() {}
+
+// Closes the draft, dropping what was written unless `finish` put it in place.
+fn (draft: mut Draft)->cleanup() {
+    os::draft_drop(draft.world, draft.fd, draft.dir, draft.temp)
+}
+
+// The working directory, as the user reached it: `$PWD` where it is absolute and names the
+// directory `.` names, the same device and inode, as a shell keeps it through a link; else
+// the OS's, every link resolved. A path the user gave is made absolute with
+// `path::resolve(p, try fs::cwd(io))`. There is no way to change it: a path is resolved
+// against a directory instead.
+pub fn cwd(io: std::Io) String!std::IoError {
+    try stopped(io)
+    return try io.cwd()
+}
+
+// `p` absolute, clean, with every link resolved, resolved against the working directory
+// where it is relative; null where a part of it is missing, or a part before the last is no
+// directory. Whether two paths name one file isn't whether their real paths are equal: a
+// hard link or a bind mount has two.
+pub fn realpath(p: String, io: std::Io) ?String!std::IoError {
+    try stopped(io)
+    return try io.realpath(p)
+}
+
+// What a name on the disk refers to.
+pub enum Kind implements std::Equality {
+    // A regular file.
+    File,
+    // A directory.
+    Dir,
+    // A symbolic link, which only a listing shows: every other call goes through it.
+    Symlink,
+    // A device, a pipe or a socket.
+    Other,
+}
+
+// The kind `std::os` numbers from 1.
+fn Kind.of(n: u8) Kind {
+    match n {
+        1 => return Kind.File
+        2 => return Kind.Dir
+        3 => return Kind.Symlink
+        _ => return Kind.Other
+    }
+}
+
+// What `stat` gives about a file: its kind, its size in bytes, its nine permission bits, as
+// `0o644`, which `chmod` sets, and when its contents last changed: a file's at a write or a
+// truncation, a directory's as a name in it is added, removed or renamed.
+pub struct Stat implements std::Equality {
+    // File type (resolved through symlinks).
+    pub kind: Kind,
+    // File size in bytes.
+    pub size: u64,
+    // Nine POSIX permission bits, such as `0o644`.
+    pub mode: u32,
+    // Last modification timestamp.
+    pub mtime: std::Timestamp,
+}
+
+// A name in a directory, as `readdir` lists it, and the kind of the entry itself: a link's is
+// `Kind.Symlink`.
+pub struct DirEntry implements std::Equality {
+    // Entry filename within the directory.
+    pub name: String,
+    // Kind of the directory entry itself (not following symlinks).
+    pub kind: Kind,
+}
+
+// What is at `p`, through links, so its kind is never `Symlink`; null where nothing is
+// there: a part missing, or a part before the last no directory. So whether something is
+// there is `try fs::stat(p, io) != null`; a permission refused stays an error.
+pub fn stat(p: String, io: std::Io) ?Stat!std::IoError {
+    try stopped(io)
+    var size: u64 = 0
+    var mode: u32 = 0
+    var seconds: i64 = 0
+    var nanos: u32 = 0
+    let kind: u8 = try io.stat(p, mut size, mut mode, mut seconds, mut nanos)
+    if kind == 0 {
+        return null
+    }
+    let mtime: std::Timestamp = file_time(seconds, nanos)
+    return Stat{ kind: Kind.of(kind), size: size, mode: mode, mtime: mtime }
+}
+
+// What the descriptor's inode holds, not what a name points to now.
+fn open_stat(world: Ptr<u8>, fd: i32, io: std::Io) Stat!std::IoError {
+    os::same_world(world, io.world())
+    try stopped(io)
+    var kind: u8 = 0
+    var size: u64 = 0
+    var mode: u32 = 0
+    var seconds: i64 = 0
+    var nanos: u32 = 0
+    try std::IoError.of(
+        os::file_stat(world, io.stop(), fd, mut kind, mut size, mut mode, mut seconds, mut nanos),
+    )
+    return Stat{ kind: Kind.of(kind), size: size, mode: mode, mtime: file_time(seconds, nanos) }
+}
+
+// A file's time as a `std::Timestamp`. One outside its range, years 0 to 9999, which a file
+// system may hold, is the nearest end of it (provisional).
+fn file_time(seconds: i64, nanos: u32) std::Timestamp {
+    if seconds < -62167219200 {
+        return std::Timestamp{ seconds: -62167219200, nanos: 0 }
+    }
+    if seconds > 253402300799 {
+        return std::Timestamp{ seconds: 253402300799, nanos: 999999999 }
+    }
+    return std::Timestamp{ seconds: seconds, nanos: nanos }
+}
+
+// What the directory `dir` holds, sorted by the bytes of the names, without `.` and `..`,
+// each entry with its own kind, a link's `Symlink`; null where nothing is there, as `stat`'s.
+// A file is `NotDir`. A listing where missing is empty is `try fs::readdir(dir, io) ??
+// List<fs::DirEntry>.new()`.
+pub fn readdir(dir: String, io: std::Io) ?List<DirEntry>!std::IoError {
+    try stopped(io)
+    let listed: ?String = try io.readdir(dir)
+    if listed == null {
+        return null
+    }
+    // Each entry is its kind, its name and a NUL (`os::readdir`).
+    var entries = List<DirEntry>.new()
+    var start: usize = 0
+    for start < listed.len() {
+        let end: usize = start + os::find_byte(listed[start..], 0)
+        let name: String = listed[(start + 1)..<end].clone()
+        entries->push(DirEntry{ name: own name, kind: Kind.of(listed[start]) })
+        start = end + 1
+    }
+    return entries
+}
+
+// Makes `p` a directory, and each missing directory above it, with the OS's default
+// permissions, `0o777` under the umask. A directory already there, through a link too, is
+// success; anything else at a part is `AlreadyExists`.
+pub fn mkdir(p: String, io: std::Io) !std::IoError {
+    try stopped(io)
+    try io.mkdir(p)
+}
+
+// Removes the file, the link (not its target) or the empty directory at `p`. Nothing there
+// is success; a directory with entries is `NotEmpty`, and a link to a directory followed by
+// `/`, which names the directory, `NotDir`.
+pub fn remove(p: String, io: std::Io) !std::IoError {
+    try stopped(io)
+    try io.remove(p)
+}
+
+// Removes `p` and everything under it, never through a link: a link in the tree is removed,
+// not what it leads to. Nothing there is success. A failure, as a directory that can't be
+// read, leaves the rest removed, and the first is given at the end, as Go's `RemoveAll`. A
+// path whose clean form is `/`, `.` or `..` panics: removing one is a bug, never input to
+// honour. One whose last name is `.` or `..` fails with `Other` and removes nothing, as
+// Go's `RemoveAll`, as `rm` refuses it.
+pub fn remove_tree(p: String, io: std::Io) !std::IoError {
+    // What `path::clean(p)` keeps: the names a `..` hasn't taken off, and the `..`s that climb
+    // above where a relative `p` starts.
+    let rooted: bool = p.starts_with("/")
+    var names: usize = 0
+    var climbs: usize = 0
+    // The last name is `.` or `..`.
+    var dotted = false
+    for part in p.split("/") {
+        if part.len() == 0 {
+            continue
+        }
+        dotted = part == "." || part == ".."
+        if part == "." {
+            continue
+        }
+        if part != ".." {
+            names += 1
+        } else if names > 0 {
+            names -= 1
+        } else if !rooted {
+            climbs += 1
+        }
+    }
+    if names == 0 && (rooted || climbs <= 1) {
+        panic("fs::remove_tree(\"${p}\") names the root, the working directory or the one above it: removing one is a bug, as an empty name before a `/`, never input to honour")
+    }
+    try stopped(io)
+    if dotted {
+        return std::IoError.Other
+    }
+    try io.remove_tree(p)
+}
+
+// Renames `from` to `to`, as POSIX's `rename`: a file or an empty directory at `to` is
+// replaced at once, and a link is renamed, not its target. Across devices it fails with
+// `Other`: a move there is a copy.
+pub fn rename(from: String, to: String, io: std::Io) !std::IoError {
+    try stopped(io)
+    try io.rename(from, to)
+}
+
+// Makes `p` a link to `target`, the target first, as `ln -s`, stored as given: a relative
+// target is read from `p`'s directory when the link is followed. A link at `p` to `target`
+// already is success; anything else at `p` is `AlreadyExists`.
+pub fn symlink(target: String, p: String, io: std::Io) !std::IoError {
+    try stopped(io)
+    try io.symlink(target, p)
+}
+
+// The target of the link at `p` as the link holds it, one step, not followed further; null
+// where `p` is no link or nothing is there.
+pub fn readlink(p: String, io: std::Io) ?String!std::IoError {
+    try stopped(io)
+    return try io.readlink(p)
+}
+
+// Whether `a` and `b` name one file, through links: the same device and inode, which a hard
+// link or a bind mount doesn't fool, as two real paths would; false where either names
+// nothing.
+pub fn same_file(a: String, b: String, io: std::Io) bool!std::IoError {
+    try stopped(io)
+    return try io.same_file(a, b)
+}
+
+// Sets the nine permission bits of what `p` names, through links, to `mode`, written in
+// octal, as `0o644`. A mode past `0o777` panics: setuid, setgid and sticky wait for a
+// program that needs them.
+pub fn chmod(p: String, mode: u32, io: std::Io) !std::IoError {
+    if mode > 0o777 {
+        panic("fs::chmod(\"${p}\", 0o${mode:o}) sets bits past the nine permission bits, 0o777: setuid (0o4000), setgid (0o2000) and sticky (0o1000) wait for a program that needs them")
+    }
+    try stopped(io)
+    try io.chmod(p, mode)
+}
+
+// Makes a new directory, `0o700`, with a random name, under `$TMPDIR` where it is set and
+// absolute, else `/tmp`, and gives its path. Nothing removes it but the program, with
+// `try fs::remove_tree(dir, io)`: removing a tree is I/O, which no cleanup does.
+pub fn mkdtemp(io: std::Io) String!std::IoError {
+    try stopped(io)
+    return try io.mkdtemp()
+}
+
+// Fails with `Cancelled` or `TimedOut` once `io` stops.
+fn stopped(io: std::Io) !std::IoError {
+    try std::IoError.of(os::stopped(io.stop()))
+}
+
+// The file descriptor of the file, used through `io`, which must be of its world:
+// `std::process` gives it to a child as its standard input.
+fn (from: FileReader).descriptor(io: std::Io) i32 {
+    os::same_world(from.world, io.world())
+    return from.fd
+}
+
+// The file descriptor of the file, as a reader's: `std::process` gives it to a child as its
+// standard output or error.
+fn (to: FileWriter).descriptor(io: std::Io) i32 {
+    os::same_world(to.world, io.world())
+    return to.fd
+}
+
+// The file whose descriptor, `fd`, of the world of `io`, `std::process` opened: an end of a
+// `process::Pipe`.
+fn FileReader.of_descriptor(fd: i32, io: std::Io) FileReader {
+    return FileReader{ fd: fd, world: io.world() }
+}
+
+// `FileReader.of_descriptor`'s, to write.
+fn FileWriter.of_descriptor(fd: i32, io: std::Io) FileWriter {
+    return FileWriter{ fd: fd, world: io.world() }
+}
+
+// The program's standard input, as a file to read, as `std::BufferedReader` reads it a line at
+// a time. Dropping it leaves the stream open.
+pub fn FileReader.stdin(io: std::Io) FileReader {
+    return FileReader{ fd: 0, world: io.world() }
+}
+
+// The program's standard output, as a file to write, as `std::BufferedWriter` writes it.
+// Dropping it leaves the stream open. `stdout::print` writes to it too, unbuffered, so
+// what it prints comes before what a buffered writer still holds.
+pub fn FileWriter.stdout(io: std::Io) FileWriter {
+    return FileWriter{ fd: 1, world: io.world() }
+}
+
+// The program's standard error, as a file to write. Dropping it leaves the stream open.
+pub fn FileWriter.stderr(io: std::Io) FileWriter {
+    return FileWriter{ fd: 2, world: io.world() }
+}
+
+// An exclusive advisory lock on a file, shared across processes. It is held until dropped,
+// so it can be held by a block, `hold try fs::Lock.open(path, io) {
+// … }`, and released at its `}` and on every other way out; the kernel releases it too
+// when the process ends, however it ends. It binds only the programs that take it: a
+// program that writes the file without it isn't stopped.
+pub struct Lock implements std::Cleanup {
+    fd: i32,
+    world: Ptr<u8>,
+}
+
+// Opens the file at `p`, made empty where missing with the default permissions, and waits
+// for its exclusive lock, which no other `Lock` holds, in this process or another. The file
+// stays: a removed one would let a program lock a new file while another holds the old.
+// The wait is `io`'s: `io.within(30s)` gives up with `TimedOut`, and `io.within(0s)` tries
+// the lock once, so a time limit passed already still tries; a stop ends the wait with
+// `Cancelled`, and one cancelled already does nothing. A task that holds a lock on the same
+// file already panics, as a `std::Mutex` locked twice does, rather than wait for itself.
+// A lock dropped where it is opened, on its line or read only for its `error`, is caught
+// by its type, held only for its drop.
+pub fn Lock.open(p: String, io: std::Io) Lock!std::IoError {
+    var fd: i32 = 0
+    try std::IoError.of(os::file_lock(io.world(), io.stop(), p, mut fd))
+    return Lock{ fd: fd, world: io.world() }
+}
+
+// Releases the lock, and closes the file.
+fn (l: mut Lock)->cleanup() {
+    os::file_unlock(l.world, l.fd)
+}

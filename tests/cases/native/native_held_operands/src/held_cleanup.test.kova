@@ -1,0 +1,96 @@
+import std
+import std::ptr
+import std::testing
+
+// A replaced held owner runs its cleanup once, in place, in the order C does.
+struct Part implements std::Cleanup {
+    log: Ptr<u32>,
+    digit: u32,
+    bytes: String,
+}
+
+fn Part.new(log: Ptr<u32>, digit: u32) Part {
+    return Part{
+        log: log,
+        digit: digit,
+        bytes: "owned bytes long enough to allocate on the heap".clone(),
+    }
+}
+
+fn (p: mut Part)->cleanup() {
+    ptr::write(p.log, ptr::read(p.log) *% 10 +% p.digit)
+}
+
+struct Parts {
+    part: Part,
+    parts: List<Part>,
+    maybe: ?Part,
+}
+
+fn replace_held(at: Ptr<u32>) {
+    let m = std::Mutex<Parts>.new(
+        Parts{
+            part: Part.new(at, 1),
+            parts: List<Part>.from([Part.new(at, 2), Part.new(at, 3)]),
+            maybe: null,
+        },
+    )
+    lock mut m {
+        m.part = Part.new(at, 4)
+        m.parts[0] = Part.new(at, 5)
+        m.parts->swap(0, 1)
+        m.maybe = Part.new(at, 6)
+        m.maybe = null
+    }
+    testing::expect(ptr::read(at) == 126)
+}
+
+test "a held owner with a cleanup hook replaced in place runs it once" {
+    var log: u32 = 0
+    replace_held(ptr::of(mut log))
+    // Then the mutex's own cleanup: part (4), parts in order (3, 5).
+    testing::expect(log == 126435)
+}
+
+struct Item {
+    key: String,
+    n: u64,
+}
+
+struct Pool {
+    xs: List<Item>,
+}
+
+fn long(text: String) String {
+    return "${text}: a String long enough to need its own heap allocation"
+}
+
+// Each held index fetches the item pointer again: a push may move the items.
+test "held items are indexed again after the list grows" {
+    let m = std::Mutex<Pool>.new(Pool{ xs: List<Item>.from([Item{ key: long("a"), n: 1 }]) })
+    var total: u64 = 0
+    lock mut m {
+        for r in 0..<64 {
+            if m.xs[0].key == long("a") {
+                total += m.xs[0].n
+            }
+            m.xs->push(Item{ key: long("b"), n: u64(r) })
+            m.xs[0].n += 1
+            let last: usize = m.xs.len() - 1
+            m.xs->swap(1, last)
+        }
+        for it in mut m.xs {
+            it.key = long("c")
+        }
+    }
+    var seen: u64 = 0
+    lock m {
+        for it in m.xs {
+            if it.key == long("c") {
+                seen += 1
+            }
+        }
+        testing::expect(m.xs.len() == 65 && m.xs[0].n == 65)
+    }
+    testing::expect(total == 64 * 65 / 2 && seen == 65)
+}

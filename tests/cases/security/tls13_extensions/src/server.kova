@@ -1,0 +1,232 @@
+// A fake peer that goes past the ServerHello: it answers the client's X25519 share with its
+// own, derives the handshake's traffic secrets from the two (RFC 8446, 7.1), written here
+// apart from `std::tls`'s key schedule, through `std::crypto` alone, and seals the messages
+// a test gives it as the server's encrypted flight. It can't sign, so no handshake it begins
+// completes (question TLS-f): each ends in the alert the client sends, which it opens.
+import std
+import std::crypto
+import std::net
+import std::tls
+import std::x509
+
+// The server's X25519 private key: fixed, as nothing it protects is secret.
+fn server_key() crypto::Secret {
+    return crypto::Secret.from([32]u8.filled(5))
+}
+
+// The client's X25519 share in its ClientHello record, `hello`, the last of its key shares.
+fn client_share(hello: []u8) [32]u8 {
+    let at: usize = find(hello, KEY_SHARES) + KEY_SHARES_LEN - 32
+    var share = [32]u8.filled(0)
+    share[..] = hello[at..<(at + 32)]
+    return share
+}
+
+// Where `bytes` first holds `part`; a ClientHello without it panics.
+fn find(bytes: []u8, part: []u8) usize {
+    for i in 0..=(bytes.len() - part.len()) {
+        if bytes[i..<(i + part.len())] == part {
+            return i
+        }
+    }
+    panic("the ClientHello holds no X25519 key share")
+}
+
+// The ServerHello record that answers `hello`: TLS 1.3, ChaCha20-Poly1305, the server's
+// X25519 share.
+fn keyed_hello(hello: []u8) List<u8> {
+    var extensions = List<u8>.new()
+    for v in [u16(43), 2, 0x0304, 51, 36, 0x001d, 32] {
+        put16(mut extensions, v)
+    }
+    extensions->append(server_key().x25519_public())
+    return server_hello(hello, 0x0303, 0x1303, extensions)
+}
+
+// HKDF-Expand-Label with SHA-256 (RFC 8446, 7.1).
+fn expand(secret: crypto::Secret, label: String, context: []u8, n: usize) crypto::Secret {
+    var info = List<u8>.new()
+    put16(mut info, u16(n))
+    info->push(u8(6 + label.len()))
+    info->append("tls13 ")
+    info->append(label)
+    info->push(u8(context.len()))
+    info->append(context)
+    return secret.hkdf_expand(crypto::HashAlgorithm.Sha256, info, n)
+}
+
+// The handshake traffic secret of `label`, "s hs traffic" or "c hs traffic", of the
+// exchange the ClientHello record `hello` began and `keyed_hello` answered.
+fn handshake_traffic(hello: []u8, label: String) crypto::Secret {
+    let shared: crypto::Secret!crypto::CryptoError = server_key().x25519(client_share(hello))
+    if shared.error != null {
+        panic("the client's share is of low order")
+    }
+    var transcript: List<u8> = hello[5..].clone()
+    transcript->append(keyed_hello(hello)[5..])
+    return traffic(shared, transcript, label)
+}
+
+// The handshake traffic secret of `label` of the (EC)DHE secret `shared` and `transcript`,
+// the handshake messages through the ServerHello.
+fn traffic(shared: crypto::Secret, transcript: []u8, label: String) crypto::Secret {
+    let hash = crypto::HashAlgorithm.Sha256
+    let zeros = List<u8>.filled(32, 0)
+    let early = crypto::Secret.from(zeros).hkdf_extract(hash, zeros)
+    let derived: crypto::Secret = expand(early, "derived", crypto::sha256(""), 32)
+    let secret: crypto::Secret = shared.hkdf_extract(hash, derived.bytes())
+    return expand(secret, label, crypto::sha256(transcript), 32)
+}
+
+// One direction's record key (RFC 8446, 5.2, 5.3): records sealed or opened under it, the
+// nonce of each its IV XORed with its number.
+struct Sealer {
+    key: crypto::AeadKey,
+    iv: crypto::Secret,
+    next: u64,
+}
+
+fn Sealer.new(secret: crypto::Secret) Sealer {
+    let bytes: crypto::Secret = expand(secret, "key", "", 32)
+    let key: crypto::AeadKey!crypto::CryptoError = crypto::AeadKey.new(
+        crypto::AeadAlgorithm.ChaCha20Poly1305,
+        bytes.bytes(),
+    )
+    if key.error != null {
+        panic("a ChaCha20-Poly1305 key runs everywhere")
+    }
+    return Sealer{ key: own key, iv: expand(secret, "iv", "", 12), next: 0 }
+}
+
+// The next record's nonce.
+fn (s: mut Sealer)->nonce() [12]u8 {
+    var nonce = [12]u8.filled(0)
+    nonce[..] = s.iv.bytes()
+    for i in 0..<8 {
+        nonce[11 - i] ^= u8((s.next >> u64(8 * i)) & 0xff)
+    }
+    s.next += 1
+    return nonce
+}
+
+// The next record, of `content` and its type `content_type`, sealed.
+fn (s: mut Sealer)->seal(content_type: u8, content: []u8) List<u8> {
+    var inner: List<u8> = content.clone()
+    inner->push(content_type)
+    let length: usize = inner.len() + 16
+    let header: [_]u8 = [u8(23), 3, 3, u8(length >> 8), u8(length & 0xff)]
+    var out = List<u8>.from(header)
+    let nonce: [12]u8 = s->nonce()
+    out->append(s.key.seal(nonce, header, inner))
+    return out
+}
+
+// The ServerHello that answers `hello`, then each of `records`, handshake bytes, sealed as
+// a record of its own under the server's handshake key.
+fn flight(hello: []u8, records: []List<u8>) List<u8> {
+    var out: List<u8> = keyed_hello(hello)
+    var sealer = Sealer.new(handshake_traffic(hello, "s hs traffic"))
+    for r in records {
+        out->append(sealer->seal(22, r))
+    }
+    return out
+}
+
+// The client's change_cipher_spec record, which it sends before its first record under a
+// key.
+const CLIENT_CCS: [6]u8 = [20, 3, 3, 0, 1, 1]
+
+// The client's first record under a key after its ClientHello, `hello`, in `rest`, past
+// the change_cipher_spec before it, opened under its handshake key: its content, then its
+// type; or "unopened", where no change_cipher_spec comes first too.
+fn client_sent(hello: []u8, whole: []u8) List<u8> {
+    var sealer = Sealer.new(handshake_traffic(hello, "c hs traffic"))
+    if whole.len() < 6 || whole[..<6] != CLIENT_CCS {
+        return "unopened".bytes().clone()
+    }
+    let rest: []u8 = whole[6..]
+    if rest.len() < 5 {
+        return "unopened".bytes().clone()
+    }
+    let end: usize = 5 + ((usize(rest[3]) << 8) | usize(rest[4]))
+    if rest.len() < end {
+        return "unopened".bytes().clone()
+    }
+    let nonce: [12]u8 = sealer->nonce()
+    let opened: List<u8>!crypto::CryptoError = sealer.key.open(nonce, rest[..<5], rest[5..<end])
+    if opened.error != null {
+        return "unopened".bytes().clone()
+    }
+    return opened
+}
+
+// The handshake message of type `kind` with `body` (RFC 8446, 4).
+fn handshake_message(kind: u8, body: []u8) List<u8> {
+    var out = List<u8>.from([
+        kind,
+        u8(body.len() >> 16),
+        u8((body.len() >> 8) & 0xff),
+        u8(body.len() & 0xff),
+    ])
+    out->append(body)
+    return out
+}
+
+// EncryptedExtensions holding `extensions`.
+fn encrypted_extensions(extensions: []u8) List<u8> {
+    var body = List<u8>.new()
+    put16(mut body, u16(extensions.len()))
+    body->append(extensions)
+    return handshake_message(8, body)
+}
+
+// What a connection to a fake peer came to: the client's outcome, its ClientHello record,
+// what it sent after it, and its first record of that opened, as `client_sent` gives it.
+struct Seen {
+    outcome: String,
+    hello: List<u8>,
+    rest: List<u8>,
+    sent: List<u8>,
+}
+
+// Connects for `name`, trusting `root`, to a peer at numbers.example that answers the
+// ClientHello with `answer`, run on this task.
+fn against(answer: fn([]u8) List<u8>, name: String, root: []String, io: std::Io) Seen!std::IoError {
+    var listener = try net::Listener.open("numbers.example:443", io)
+    let heard: Heard
+    let outcome: String
+    taskgroup (io) {
+        outcome = spawn connect_trusting("numbers.example:443", name, root, io)
+        heard = try peer(mut listener, answer, io)
+    }
+    let sent: List<u8> = client_sent(heard.hello, heard.rest)
+    return Seen{
+        outcome: own outcome,
+        hello: own heard.hello,
+        rest: own heard.rest,
+        sent: own sent,
+    }
+}
+
+// Connects to `address` and shakes hands for `name`, trusting `root`: `shaken`, or the
+// error's kind and text.
+fn connect_trusting(address: String, name: String, root: []String, io: std::Io) String {
+    let roots: tls::Roots!x509::ParseError = tls::Roots.parse_pem(pem(root))
+    if roots.error != null {
+        return "roots: ${roots.error.kind}"
+    }
+    let conn: net::Connection!std::IoError = net::Connection.open(address, io)
+    if conn.error != null {
+        return "${conn.error:?}"
+    }
+    let secure: tls::Connection!std::IoError = tls::Connection.client(own conn, name, roots, io)
+    if secure.error != null {
+        return "${secure.error:?}: ${secure.error}"
+    }
+    return "shaken"
+}
+
+// The content of the fatal alert of `code`, then its type, as `client_sent` opens it.
+fn sealed_alert(code: u8) List<u8> {
+    return List<u8>.from([u8(2), code, 21])
+}

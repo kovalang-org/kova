@@ -1,0 +1,274 @@
+// `http::Routes<A>`: the table of a server's routes, each a method, a pattern and its
+// handler. The table lists the server's endpoints in one place.
+import std
+import std::math
+
+// The routes of a server whose handlers are given the program's own value, of type `A`.
+pub struct Routes<A> {
+    list: List<Route<A>>,
+}
+
+// A method, a pattern and the handler `serve` runs for a request they match.
+struct Route<A> {
+    method: Method,
+    pattern: String,
+    parts: List<Part>,
+    handler: fn(own Request, A, std::Io) Response!std::IoError,
+}
+
+// A literal or a capture name between two `/`.
+struct Part {
+    text: String,
+    kind: PartKind,
+}
+
+enum PartKind implements std::Equality {
+    Literal,
+    Parameter,
+    Tail,
+}
+
+// A table with no routes: every request is answered 404.
+pub fn Routes<A>.new() Routes<A> {
+    return Routes<A>{ list: List<Route<A>>.new() }
+}
+
+// Adds a route: a request of `method` whose path matches `pattern` runs `handler`. A
+// pattern starts with `/`; text matches a decoded path segment. A part `{name}` matches
+// a nonempty segment; a final `{name...}` matches the rest after its preceding `/`, even
+// if empty. `req.parameter("name")` gives either capture. A route that matches a
+// strict subset of another's requests wins; overlapping routes with no such winner
+// panic at add. So do a missing leading `/`, malformed braces, a nonfinal `{name...}`,
+// and a name used twice.
+pub fn (table: mut Routes<A>)->add(
+    method: Method,
+    pattern: String,
+    handler: own fn(own Request, A, std::Io) Response!std::IoError,
+) {
+    let parts: List<Part> = parts_of(pattern)
+    for r in table.list {
+        if method.conflicts(parts, r.method, r.parts) {
+            panic("table->add(${method}, `${pattern}`, …): conflicts with ${r.method} `${r.pattern}`: both match some of the same requests and neither is more specific; remove one or change the patterns so they are disjoint or one matches a strict subset")
+        }
+    }
+    table.list->push(
+        Route<A>{ method: method, pattern: pattern.clone(), parts: own parts, handler: handler },
+    )
+}
+
+// The parts of `pattern`, which panics where it is malformed.
+fn parts_of(pattern: String) List<Part> {
+    if !pattern.starts_with("/") {
+        panic("table->add(method, `${pattern}`, handler): a pattern is a path, which starts with `/`; the method is the first argument, as `table->add(http::Method.Get, \"/items/{id}\", get_item)`")
+    }
+    var parts = List<Part>.new()
+    var end: usize = 0
+    for text in pattern[1..].split("/") {
+        end += 1 + text.len()
+        let kind: PartKind = part_kind(text)
+        let name: String = part_text(text, kind)
+        if (
+            name.contains("{")
+            || name.contains("}")
+            || (kind != PartKind.Literal && name.len() == 0)
+        ) {
+            panic("table->add(method, `${pattern}`, handler): `${text}` is not a part: a `{name}` is a whole part between two `/`, as `/items/{id}`")
+        }
+        if kind == PartKind.Tail && end != pattern.len() {
+            panic("table->add(method, `${pattern}`, handler): `${text}` captures the rest of the path: move it to the end of the pattern, or write `{${name}}` to capture one segment")
+        }
+        if kind != PartKind.Literal {
+            for p in parts {
+                if p.kind != PartKind.Literal && p.text == name {
+                    panic("table->add(method, `${pattern}`, handler): the pattern names `{${name}}` twice: give each part its own name")
+                }
+            }
+        }
+        parts->push(Part{ text: name.clone(), kind: kind })
+    }
+    return parts
+}
+
+fn part_kind(text: String) PartKind {
+    if text.starts_with("{") && text.ends_with("}") {
+        if text.ends_with("...}") {
+            return PartKind.Tail
+        }
+        return PartKind.Parameter
+    }
+    return PartKind.Literal
+}
+
+fn part_text(text: String, kind: PartKind) String in text {
+    match kind {
+        PartKind.Literal => return text[0..]
+        PartKind.Parameter => return text[1..<(text.len() - 1)]
+        PartKind.Tail => return text[1..<(text.len() - 4)]
+    }
+}
+
+// For overlapping routes, each constraint can narrow one side. If both sides are
+// narrower somewhere (or neither is), there is no strict subset and the routes conflict.
+fn (a_method: Method).conflicts(a: []Part, b_method: Method, b: []Part) bool {
+    var a_narrower: bool = a_method == Method.Head && b_method == Method.Get
+    var b_narrower: bool = b_method == Method.Head && a_method == Method.Get
+    if a_method != b_method && !a_narrower && !b_narrower {
+        return false
+    }
+    for i in 0..<math::min(a.len(), b.len()) {
+        let left: Part = a[i]
+        let right: Part = b[i]
+        if left.kind == PartKind.Tail || right.kind == PartKind.Tail {
+            // A tail accepts every suffix starting here, even the empty segment.
+            a_narrower = a_narrower || left.kind != PartKind.Tail
+            b_narrower = b_narrower || right.kind != PartKind.Tail
+            return a_narrower == b_narrower
+        }
+        if left.kind == PartKind.Literal && right.kind == PartKind.Literal {
+            if left.text != right.text {
+                return false
+            }
+        } else if left.kind == PartKind.Literal {
+            if left.text == "" {
+                return false
+            }
+            a_narrower = true
+        } else if right.kind == PartKind.Literal {
+            if right.text == "" {
+                return false
+            }
+            b_narrower = true
+        }
+    }
+    return a.len() == b.len() && a_narrower == b_narrower
+}
+
+// Route `i`, read in place.
+fn (table: Routes<A>).route(i: usize) Route<A> in table {
+    return table.list[i]
+}
+
+// Whether route `r`'s pattern matches the path whose parts are `path`.
+fn (r: Route<A>).matches(path: []String) bool {
+    let count: usize = r.parts.len()
+    if path.len() < count || (path.len() > count && r.parts[count - 1].kind != PartKind.Tail) {
+        return false
+    }
+    for i, part in r.parts {
+        match part.kind {
+            PartKind.Literal => {
+                if part.text != path[i] {
+                    return false
+                }
+            }
+            PartKind.Parameter => {
+                if path[i].len() == 0 {
+                    return false
+                }
+            }
+            PartKind.Tail => return true
+        }
+    }
+    return true
+}
+
+// Registration rules out conflicts. For two matching routes of the same method,
+// the first differing kind therefore suffices to find the strict subset.
+fn (a: Route<A>).before(b: Route<A>) bool {
+    for i in 0..<math::min(a.parts.len(), b.parts.len()) {
+        let left: PartKind = a.parts[i].kind
+        let right: PartKind = b.parts[i].kind
+        if left != right {
+            return left == PartKind.Literal || right == PartKind.Tail
+        }
+    }
+    return false
+}
+
+// Captures of a matched route, using the already decoded segments.
+fn (r: Route<A>).parameters(path: []String) List<Field> {
+    var params = List<Field>.new()
+    for i, part in r.parts {
+        match part.kind {
+            PartKind.Literal => continue
+            PartKind.Parameter => {
+                params->push(Field{ name: part.text.clone(), value: path[i].clone() })
+            }
+            PartKind.Tail => {
+                params->push(Field{ name: part.text.clone(), value: path[i..].join("/") })
+            }
+        }
+    }
+    return params
+}
+
+// What the table holds for a request: the route that runs, and the methods of every
+// route that matches the path, which a 405 or an `OPTIONS` lists.
+struct Lookup {
+    route: ?usize,
+    allowed: [7]bool,
+}
+
+// The route for `method` and the path whose parts are `path`. A `HEAD` with no route of its
+// own runs `GET`'s, and `std` sends no body.
+fn (table: Routes<A>).lookup(method: Method, path: []String) Lookup {
+    var found = Lookup{ route: null, allowed: [false, false, false, false, false, false, false] }
+    var get: ?usize = null
+    for i, r in table.list {
+        if !r.matches(path) {
+            continue
+        }
+        found.allowed[r.method.index()] = true
+        if r.method == Method.Get {
+            get = table.better(get, i)
+        }
+        if r.method == method {
+            found.route = table.better(found.route, i)
+        }
+    }
+    if found.route == null && method == Method.Head {
+        found.route = get
+    }
+    return found
+}
+
+// Of route `i` and the route `best`, if any, the one that wins.
+fn (table: Routes<A>).better(best: ?usize, i: usize) usize {
+    if best == null || table.list[i].before(table.list[best]) {
+        return i
+    }
+    return best
+}
+
+// The methods a lookup found, as an `allow` header lists them: `HEAD` where `GET` is, and
+// `OPTIONS`, which `std` answers.
+fn allow_of(allowed: [7]bool) String {
+    var out = ""
+    for m in Method.all() {
+        let i: usize = m.index()
+        let listed: bool = (
+            allowed[i] || (m == Method.Head && allowed[Method.Get.index()]) || m == Method.Options
+        )
+        if !listed {
+            continue
+        }
+        if out.len() > 0 {
+            out->append(", ")
+        }
+        out->append(m.wire())
+    }
+    return out
+}
+
+// Its place in `Method.all()`.
+fn (m: Method).index() usize {
+    match m {
+        Method.Get => return 0
+        Method.Head => return 1
+        Method.Post => return 2
+        Method.Put => return 3
+        Method.Delete => return 4
+        Method.Patch => return 5
+        Method.Options => return 6
+    }
+}

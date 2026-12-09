@@ -1,0 +1,154 @@
+// The shared machinery for the base32 and base64 alphabets of RFC 4648.
+import std
+
+pub enum Alphabet implements std::Equality {
+    Base32,
+    Base64,
+    Base64Url,
+}
+
+const BASE32: String = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+const BASE64: String = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+const BASE64URL: String = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+
+pub fn encode(bytes: []u8, alphabet: Alphabet) String {
+    let width: u16 = alphabet.width()
+    let group: u8 = alphabet.group()
+    let digits: String = alphabet.digits()
+    let mask: u16 = (u16(1) << width) - 1
+    var out = ""
+    // Whole groups first, so the size calculation never multiplies the input by eight.
+    let group_bytes = usize(u16(group) * width / 8)
+    let tail: usize = bytes.len() % group_bytes
+    let last_group: usize = (tail * 8 + usize(width) - 1) / usize(width)
+    let padding: bool = alphabet != Alphabet.Base64Url && tail != 0
+    var size: usize = bytes.len() / group_bytes * usize(group)
+    if padding {
+        size += usize(group)
+    } else {
+        size += last_group
+    }
+    out->reserve(size)
+    // The low `bits` of `acc` are the part not yet written.
+    var acc: u16 = 0
+    var bits: u16 = 0
+    for b in bytes {
+        acc = (acc << 8) | u16(b)
+        bits += 8
+        for bits >= width {
+            bits -= width
+            out->push(digits[usize((acc >> bits) & mask)])
+        }
+        acc &= (u16(1) << bits) - 1
+    }
+    if bits != 0 {
+        out->push(digits[usize(acc << (width - bits))])
+    }
+    if padding {
+        for _ in last_group..<usize(group) {
+            out->append("=")
+        }
+    }
+    return out
+}
+
+pub fn decode(text: []u8, alphabet: Alphabet) List<u8>!std::DecodeError {
+    let width: u16 = alphabet.width()
+    let group: u8 = alphabet.group()
+    var out = List<u8>.new()
+    var acc: u16 = 0
+    var bits: u16 = 0
+    var count: u8 = 0
+    var padded = false
+    var last: usize = 0
+    for i, b in text {
+        if alphabet == Alphabet.Base64 && (b == '\r' || b == '\n') {
+            continue
+        }
+        if b == '=' {
+            if count == 0 || count == group || bits >= width {
+                return std::DecodeError.BadByte{ at: i, byte: b }
+            }
+            if acc != 0 {
+                return std::DecodeError.BadByte{ at: last, byte: text[last] }
+            }
+            padded = true
+            count += 1
+            continue
+        }
+        let digit: ?u8 = alphabet.value(b)
+        if padded || digit == null {
+            return std::DecodeError.BadByte{ at: i, byte: b }
+        }
+        last = i
+        acc = (acc << width) | u16(digit)
+        bits += width
+        if bits >= 8 {
+            bits -= 8
+            out->push(u8(acc >> bits))
+            acc &= (u16(1) << bits) - 1
+        }
+        count += 1
+        if count == group {
+            count = 0
+        }
+    }
+    // A legal short group has fewer leftover bits than would make a whole digit.
+    if (padded && count != group) || bits >= width {
+        return std::DecodeError.Truncated
+    }
+    if acc != 0 {
+        return std::DecodeError.BadByte{ at: last, byte: text[last] }
+    }
+    return out
+}
+
+fn (a: Alphabet).width() u16 {
+    if a == Alphabet.Base32 {
+        return 5
+    }
+    return 6
+}
+
+fn (a: Alphabet).group() u8 {
+    if a == Alphabet.Base32 {
+        return 8
+    }
+    return 4
+}
+
+fn (a: Alphabet).digits() String {
+    match a {
+        Alphabet.Base32 => return BASE32
+        Alphabet.Base64 => return BASE64
+        Alphabet.Base64Url => return BASE64URL
+    }
+}
+
+fn (a: Alphabet).value(b: u8) ?u8 {
+    if b >= 'A' && b <= 'Z' {
+        return b - 'A'
+    }
+    if a == Alphabet.Base32 {
+        if b >= 'a' && b <= 'z' {
+            return b - 'a'
+        }
+        if b >= '2' && b <= '7' {
+            return b - '2' + 26
+        }
+        return null
+    }
+    if b >= 'a' && b <= 'z' {
+        return b - 'a' + 26
+    }
+    if b >= '0' && b <= '9' {
+        return b - '0' + 52
+    }
+    if (a == Alphabet.Base64 && b == '+') || (a == Alphabet.Base64Url && b == '-') {
+        return 62
+    }
+    if (a == Alphabet.Base64 && b == '/') || (a == Alphabet.Base64Url && b == '_') {
+        return 63
+    }
+    return null
+}

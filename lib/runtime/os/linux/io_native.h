@@ -1,0 +1,235 @@
+#ifdef KOVA_INTERNAL_IO_EPOLL
+// FIFO for space in the native queue. A waiting stack subscribes under
+// the pool lock. There is no job to retire when a stop wins at admission.
+struct kova_io_submitter {
+    struct kova_io_submitter *prev, *next;
+    struct kova_waiter *waiter;
+};
+
+struct kova_io_submitters {
+    struct kova_io_submitter *first, *last;
+};
+
+// The cap bounds native resources, not opaque syscall or C dependencies.
+#define KOVA_NATIVE_QUEUE 8
+static const size_t kova_native_threads = 512;
+static const time_t kova_native_idle_seconds = 30;
+
+struct kova_io_job {
+    void (*run)(void *);
+    void *data;
+    const struct kova_stop *stop;
+    int error;
+    bool detached, claimed, done;
+    struct kova_waiter *waiter;
+};
+
+KOVA_STATE struct {
+    struct kova_word_lock lock;
+    // Bumped under the lock for each job queued; an idle helper sleeps on it.
+    uint32_t work;
+    struct kova_io_job *jobs[KOVA_NATIVE_QUEUE];
+    size_t count, threads, running;
+    struct kova_io_submitters submitters;
+} kova_native;
+
+static void kova_io_submit_space(void) {
+    struct kova_io_submitter *first = kova_native.submitters.first;
+    if (kova_native.count < KOVA_NATIVE_QUEUE && first != NULL && first->waiter != NULL)
+        kova_notify(first->waiter);
+}
+
+// Under the pool lock: both claiming and withdrawing release a queue slot.
+static void kova_io_job_remove(size_t i) {
+    --kova_native.count;
+    memmove(kova_native.jobs + i, kova_native.jobs + i + 1, (kova_native.count - i) * sizeof *kova_native.jobs);
+    kova_native.jobs[kova_native.count] = NULL;
+    kova_io_submit_space();
+}
+
+static void kova_io_withdraw(struct kova_io_job *job) {
+    for (size_t i = 0; i < kova_native.count; i++) {
+        if (kova_native.jobs[i] != job) continue;
+        kova_io_job_remove(i);
+        return;
+    }
+    // A helper already discarded the stopped job.
+}
+
+static void *kova_io_native_worker(void *unused) {
+    (void)unused;
+    kova_word_lock_take(&kova_native.lock);
+    for (;;) {
+        if (kova_native.count == 0) {
+            // Keep helpers warm across bursts, not for the process's high water.
+            const uint64_t idle = kova_mono() + (uint64_t)kova_native_idle_seconds * 1000000000u;
+            for (uint64_t now = kova_mono(); kova_native.count == 0 && now < idle; now = kova_mono()) {
+                const uint32_t seen = __atomic_load_n(&kova_native.work, __ATOMIC_RELAXED);
+                const struct timespec left = {(time_t)((idle - now) / 1000000000u), (long)((idle - now) % 1000000000u)};
+                kova_word_lock_drop(&kova_native.lock);
+                syscall(SYS_futex, &kova_native.work, FUTEX_WAIT_PRIVATE, seen, &left, NULL, 0);
+                kova_word_lock_take(&kova_native.lock);
+            }
+            if (kova_native.count == 0) break;
+        }
+        struct kova_io_job *job = kova_native.jobs[0];
+        kova_io_job_remove(0);
+        // A stopped caller cannot return until it regains the lock. It is
+        // subscribed to the stop, so discarding needs no completion wake.
+        if (kova_stop_reason(job->stop) != 0) continue;
+        job->claimed = true;
+        void (*run)(void *) = job->run;
+        void *data = job->data;
+        const int initial_errno = job->error;
+        if (job->detached) job = NULL; // The queue record can now go away.
+        kova_native.running++;
+        kova_word_lock_drop(&kova_native.lock);
+
+        errno = initial_errno;
+        run(data);
+        const int saved = errno;
+
+        kova_word_lock_take(&kova_native.lock);
+        kova_native.running--;
+        if (job != NULL) {
+            job->error = saved;
+            job->done = true;
+            if (job->waiter != NULL) kova_notify(job->waiter);
+        }
+    }
+    // Coordinate retirement with submission: either this helper sees the
+    // job or the next submitter sees the free slot and can replace it.
+    kova_native.threads--;
+    kova_word_lock_drop(&kova_native.lock);
+    kova_waiter_close();
+    return NULL;
+}
+
+// Enqueue under the lock, growing by one if no helper is free for this job.
+static uint8_t kova_io_submit(struct kova_io_job *job, const char *at) {
+    struct kova_io_submitters *line = &kova_native.submitters;
+    int stopped = kova_stop_reason(job->stop);
+    if (stopped == 0 && (line->first != NULL || kova_native.count == KOVA_NATIVE_QUEUE)) {
+        struct kova_io_submitter me = {.prev = line->last};
+        if (me.prev != NULL) me.prev->next = &me;
+        else line->first = &me;
+        line->last = &me;
+        while ((stopped = kova_stop_reason(job->stop)) == 0 &&
+               (line->first != &me || kova_native.count == KOVA_NATIVE_QUEUE))
+            kova_io_park_notified(&kova_native.lock, &me.waiter, job->stop, at);
+        if (me.prev != NULL) me.prev->next = me.next;
+        else line->first = me.next;
+        if (me.next != NULL) me.next->prev = me.prev;
+        else line->last = me.prev;
+        if (stopped != 0) kova_io_submit_space();
+    }
+    if (stopped != 0) return (uint8_t)stopped;
+    if (kova_native.threads < kova_native_threads && kova_native.running + kova_native.count >= kova_native.threads) {
+        pthread_attr_t attr;
+        if (pthread_attr_init(&attr) != 0 || pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED) != 0)
+            kova_panic("the system can't configure a native I/O helper thread", at);
+        pthread_t id;
+        if (pthread_create(&id, &attr, kova_io_native_worker, NULL) != 0)
+            kova_panic("the system can't start a native I/O helper thread", at);
+        pthread_attr_destroy(&attr);
+        kova_native.threads++;
+    }
+    kova_native.jobs[kova_native.count++] = job;
+    __atomic_add_fetch(&kova_native.work, 1, __ATOMIC_RELAXED);
+    kova_sys_address_wake(&kova_native.work, 1);
+    kova_io_submit_space();
+    return 0;
+}
+
+// The mutex publishes both directions, including accesses to caller memory
+// (also under TSan). A stop can prevent dispatch, not undo a claimed syscall
+// or release its borrow. A claimed job waits for completion, not for stop.
+static uint8_t kova_io_borrow_until(void (*run)(void *), void *data, const struct kova_stop *stop, const char *at) {
+    struct kova_io_job job = {.run = run, .data = data, .stop = stop, .error = errno};
+    kova_word_lock_take(&kova_native.lock);
+    uint8_t stopped = kova_io_submit(&job, at);
+    if (stopped == 0) {
+        while (!job.done) {
+            if (!job.claimed && (stopped = (uint8_t)kova_stop_reason(stop)) != 0) {
+                kova_io_withdraw(&job);
+                break;
+            }
+            kova_io_park_notified(&kova_native.lock, &job.waiter, job.claimed ? NULL : stop, at);
+        }
+    }
+    kova_word_lock_drop(&kova_native.lock);
+    errno = job.error;
+    return stopped;
+}
+
+static void kova_io_borrow_call(void (*run)(void *), void *data, const char *at) {
+    (void)kova_io_borrow_until(run, data, NULL, at);
+}
+
+static inline void *kova_lock_id(void *task);
+
+struct kova_io_c_work {
+    void (*run)(void *);
+    void *args;
+    const char *at;
+    void *lock_owner;
+    const struct kova_rw_hold *read_holds;
+#ifdef KOVA_TRACE
+    struct kova_trace_jump trace;
+#endif
+};
+
+// The caller cannot leave its lexical locks while borrowed work runs. Keep
+// this separately from the helper's scheduler state and its own holds.
+KOVA_STATE _Thread_local const struct kova_io_c_work *kova_io_c_current;
+
+static void kova_io_c_run(void *data) {
+    const struct kova_io_c_work *work = data;
+    const int saved = errno;
+    kova_stack_start();
+    errno = saved;
+    // Do not install the caller's task or dispatcher on this native thread.
+    // Nested wrappers and synchronous callbacks already run here.
+    const char *outer = kova_caller;
+    kova_caller = work->at;
+#ifdef KOVA_TRACE
+    // The trace goes on from the callback's frames to the caller's (`core/trace.h`).
+    struct kova_frame *trace = kova_top;
+    struct kova_trace_jump jump = work->trace;
+    kova_top = &jump.frame;
+#endif
+    kova_io_c_current = work;
+    work->run(work->args);
+    kova_io_c_current = NULL;
+    const int result_errno = errno;
+    kova_waiter_close();
+    errno = result_errno;
+#ifdef KOVA_TRACE
+    kova_top = trace;
+#endif
+    kova_caller = outer;
+}
+
+KOVA_RT_INLINE bool kova_io_c_active(void) {
+    // The native root of a real group can drive dispatch while it waits, too.
+    return kova_io_group != NULL && kova_sim_now == NULL;
+}
+
+KOVA_RT_INLINE void kova_io_c_call(void (*run)(void *), void *args, const char *at) {
+    struct kova_io_c_work work = {.run = run, .args = args, .at = at,
+                                  .lock_owner = kova_lock_id(kova_task_now), .read_holds = kova_rw_holds,
+#ifdef KOVA_TRACE
+                                  .trace = KOVA_TRACE_HERE(),
+#endif
+    };
+    kova_io_borrow_call(kova_io_c_run, &work, at);
+}
+#endif
+
+KOVA_FN bool kova_io_native_active(void) {
+#ifdef KOVA_INTERNAL_IO_EPOLL
+    return kova_io_group != NULL;
+#else
+    return false;
+#endif
+}

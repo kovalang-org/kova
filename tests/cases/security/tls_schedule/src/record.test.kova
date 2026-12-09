@@ -1,0 +1,234 @@
+// `std::tls`'s record layer: records sealed and opened under ChaCha20-Poly1305 with keys of
+// RFC 8448's client application secret, the bytes as Python's `cryptography` seals them
+// (whose AES-128-GCM records of that secret are RFC 8448's); padding, the inner content type,
+// the record limits and the sequence number's.
+import std::crypto
+import std::testing
+import std::tls
+
+// RFC 8448 3's client application traffic secret.
+const CLIENT_APPLICATION: String = "9e40646ce79a7f9dc05af8889bce6552875afa0b06df0087f792ebb7c17504a5"
+
+// The key of that secret, which the client writes with and the server reads with.
+fn client_key() tls::RecordKey {
+    return tls::RecordKey.new(
+        tls::Suite.ChaCha20Poly1305Sha256,
+        crypto::Secret.from(unhex(CLIENT_APPLICATION)),
+    )
+}
+
+// The 50 bytes of RFC 8448's application data, `00` to `31`.
+fn payload() List<u8> {
+    var out = List<u8>.new()
+    for i in 0..<50 {
+        out->push(u8(i))
+    }
+    return out
+}
+
+// What `cryptography` seals: the payload as application data, record 0, with no padding;
+// then a close_notify alert, `01 00`, as record 1, with 3 bytes of padding.
+const FIRST: String = "17030300431fd0486e9713f060eaebc04aadd9df0a5448b51a6675c2deacc5c3f774203c979cf2e49f999bcf33e553e632e48ba372130aed733b75a8db3a214bd3cadf535cc92bd5"
+const SECOND: String = "17030300165751bb25b11781c78dca3d17aa4a375e586f9ce615b5"
+
+// The header of `record`, as read.
+fn header(record: []u8) [5]u8 {
+    var out = [5]u8.filled(0)
+    out[..] = record[..<5]
+    return out
+}
+
+test "records sealed with the key and IV of a traffic secret, nonces from 0" {
+    var writer: tls::RecordKey = client_key()
+    testing::expect_eq(hex(writer.iv.bytes()), "5b78923dee08579033e523d9")
+    testing::expect_eq(hex(writer->seal(23, payload(), 0)), FIRST)
+    testing::expect_eq(hex(writer->seal(21, [u8(1), 0], 3)), SECOND)
+    testing::expect_eq(writer.next, 2)
+}
+
+test "records opened: content, its type, the padding stripped" {
+    var reader: tls::RecordKey = client_key()
+    let first: List<u8> = unhex(FIRST)
+    let opened: tls::Opened = try reader->open(header(first), first[5..])
+    testing::expect_eq(opened.content_type, 23)
+    testing::expect_eq(hex(opened.content), hex(payload()))
+    let second: List<u8> = unhex(SECOND)
+    let alert: tls::Opened = try reader->open(header(second), second[5..])
+    testing::expect_eq(alert.content_type, 21)
+    testing::expect_eq(hex(alert.content), "0100")
+    testing::expect_eq(reader.next, 2)
+}
+
+test "a record changed, of another key, or out of order doesn't open" {
+    let first: List<u8> = unhex(FIRST)
+    var changed: List<u8> = first.clone()
+    changed[20] ^= 1
+    var reader: tls::RecordKey = client_key()
+    testing::expect_err(reader->open(header(changed), changed[5..]), tls::Refused.BadRecordMac)
+    // The header is the additional data.
+    var relabelled: List<u8> = first.clone()
+    relabelled[2] = 0x01
+    var fresh: tls::RecordKey = client_key()
+    testing::expect_err(fresh->open(header(relabelled), relabelled[5..]), tls::Refused.BadRecordMac)
+    var other = tls::RecordKey.new(
+        tls::Suite.ChaCha20Poly1305Sha256,
+        crypto::Secret.from([32]u8.filled(7)),
+    )
+    testing::expect_err(other->open(header(first), first[5..]), tls::Refused.BadRecordMac)
+    // The second record first: its nonce is record 1's.
+    let second: List<u8> = unhex(SECOND)
+    testing::expect_err(fresh->open(header(second), second[5..]), tls::Refused.BadRecordMac)
+}
+
+test "a header is refused past 2^14 + 256 bytes sealed, 2^14 plain, or of no type TLS has" {
+    let sealed = try tls::Header.parse([u8(23), 3, 3, 0x41, 0x00], false)
+    testing::expect_eq(sealed.length, 16640)
+    testing::expect_err(
+        tls::Header.parse([u8(23), 3, 3, 0x41, 0x01], false),
+        tls::Refused.RecordOverflow,
+    )
+    let plain = try tls::Header.parse([u8(22), 3, 1, 0x40, 0x00], false)
+    testing::expect_eq(plain.content_type, 22)
+    testing::expect_eq(plain.length, 16384)
+    testing::expect_err(
+        tls::Header.parse([u8(22), 3, 3, 0x40, 0x01], false),
+        tls::Refused.RecordOverflow,
+    )
+    testing::expect_err(
+        tls::Header.parse([u8(21), 3, 3, 0xff, 0xff], false),
+        tls::Refused.RecordOverflow,
+    )
+    testing::expect_err(
+        tls::Header.parse([u8(24), 3, 3, 0, 5], false),
+        tls::Refused.UnexpectedMessage,
+    )
+    testing::expect_err(
+        tls::Header.parse([u8(19), 3, 3, 0, 5], false),
+        tls::Refused.UnexpectedMessage,
+    )
+    testing::expect_err(
+        tls::Header.parse([u8(0), 3, 3, 0, 5], false),
+        tls::Refused.UnexpectedMessage,
+    )
+}
+
+test "a body past 2^14 + 256 bytes is refused before it is opened" {
+    var reader: tls::RecordKey = client_key()
+    let body = List<u8>.filled(16641, 0)
+    testing::expect_err(reader->open([u8(23), 3, 3, 0x41, 0x01], body), tls::Refused.RecordOverflow)
+    testing::expect_eq(reader.next, 0)
+}
+
+// A record of `inner`, a TLSInnerPlaintext as is, sealed under `k` as its next record: what
+// `seal` won't make.
+fn sealed_as_is(k: mut tls::RecordKey, inner: []u8) List<u8> {
+    let length: usize = inner.len() + 16
+    var record = List<u8>.from([u8(23), 3, 3, u8(length >> 8), u8(length & 0xff)])
+    record->append(k.key.seal(k.nonce(), record, inner))
+    k.next += 1
+    return record
+}
+
+test "a record that opens to more than 2^14 + 1 bytes, its content, type and padding, is refused" {
+    var writer: tls::RecordKey = client_key()
+    var reader: tls::RecordKey = client_key()
+    var most = List<u8>.filled(16385, 0)
+    most[16384] = 23
+    let fits: List<u8> = sealed_as_is(mut writer, most)
+    let opened: tls::Opened = try reader->open(header(fits), fits[5..])
+    testing::expect_eq(opened.content.len(), 16384)
+    // One byte of padding more.
+    let over: List<u8> = sealed_as_is(mut writer, List<u8>.filled(16386, 23))
+    testing::expect_err(reader->open(header(over), over[5..]), tls::Refused.RecordOverflow)
+}
+
+test "a record that opens to padding alone has no type" {
+    var writer: tls::RecordKey = client_key()
+    let zeros: List<u8> = sealed_as_is(mut writer, List<u8>.filled(20, 0))
+    var reader: tls::RecordKey = client_key()
+    testing::expect_err(reader->open(header(zeros), zeros[5..]), tls::Refused.UnexpectedMessage)
+    let empty: List<u8> = sealed_as_is(mut writer, "")
+    testing::expect_err(reader->open(header(empty), empty[5..]), tls::Refused.UnexpectedMessage)
+}
+
+test "the most a record holds: 2^14 bytes of content, or of content and padding" {
+    var writer: tls::RecordKey = client_key()
+    var reader: tls::RecordKey = client_key()
+    let full: List<u8> = writer->seal(23, List<u8>.filled(16384, 9), 0)
+    testing::expect_eq(full.len(), 5 + 16384 + 1 + 16)
+    let parsed = try tls::Header.parse(header(full), false)
+    testing::expect_eq(parsed.length, 16401)
+    let opened: tls::Opened = try reader->open(header(full), full[5..])
+    testing::expect_eq(opened.content.len(), 16384)
+    let padded: List<u8> = writer->seal(22, "hi", 16382)
+    let hi: tls::Opened = try reader->open(header(padded), padded[5..])
+    testing::expect_eq(String.from(own hi.content), "hi")
+    testing::expect_eq(hi.content_type, 22)
+    let empty: List<u8> = writer->seal(23, "", 0)
+    let nothing: tls::Opened = try reader->open(header(empty), empty[5..])
+    testing::expect_eq(nothing.content.len(), 0)
+}
+
+test "content past 2^14 bytes panics: the writer splits it" panics "tls::RecordKey.seal of 16385 bytes and 0 of padding" {
+    var writer: tls::RecordKey = client_key()
+    writer->seal(23, List<u8>.filled(16385, 0), 0)
+}
+
+test "padding past what a record holds panics" panics "tls::RecordKey.seal of 1 bytes and 16384 of padding" {
+    var writer: tls::RecordKey = client_key()
+    writer->seal(23, "a", 16384)
+}
+
+test "the nonce is the IV with the sequence number XORed into its last 8 bytes" {
+    var k: tls::RecordKey = client_key()
+    testing::expect_eq(hex(k.nonce()), "5b78923dee08579033e523d9")
+    k.next = 1
+    testing::expect_eq(hex(k.nonce()), "5b78923dee08579033e523d8")
+    k.next = 0xfffffffffffffffe
+    testing::expect_eq(hex(k.nonce()), "5b78923d11f7a86fcc1adc27")
+}
+
+test "a ChaCha20-Poly1305 key seals and opens records numbered up to 2^64 - 2, and no more" {
+    var writer: tls::RecordKey = client_key()
+    var reader: tls::RecordKey = client_key()
+    writer.next = 0xfffffffffffffffd
+    testing::expect(!writer.due())
+    writer.next = 0xfffffffffffffffe
+    reader.next = 0xfffffffffffffffe
+    // Its last record: the one a writer seals its KeyUpdate in.
+    testing::expect(writer.due())
+    let last: List<u8> = writer->seal(23, "last", 0)
+    let opened: tls::Opened = try reader->open(header(last), last[5..])
+    testing::expect_eq(String.from(own opened.content), "last")
+    // A record the peer sent past it, as a record of another key: refused before it is read.
+    testing::expect_err(reader->open(header(last), last[5..]), tls::Refused.TooManyRecords)
+}
+
+test "a key past its last record panics as it seals: the writer updates it when due" panics "tls::RecordKey.seal past the key's last record" {
+    var writer: tls::RecordKey = client_key()
+    writer.next = 0xffffffffffffffff
+    writer->seal(23, "one more", 0)
+}
+
+test "a key updated is the next traffic secret's (RFC 8446, 7.2), from record 0" {
+    // HKDF-Expand-Label(secret, "traffic upd", "", 32), then its IV, worked out apart, with
+    // Python's hmac.
+    var k: tls::RecordKey = client_key()
+    k.next = 5
+    let updated: tls::RecordKey = k.updated()
+    testing::expect_eq(updated.next, 0)
+    testing::expect_eq(
+        hex(updated.secret.bytes()),
+        "fcdfcc72725aaee48bf64e4fd8b749cdbdbab39d90da0b26e2245ca6ea167207",
+    )
+    testing::expect_eq(hex(updated.iv.bytes()), "5dfb2c5938c3379b6cc5d1f2")
+}
+
+test "a protected record of an outer type other than application data is refused unopened" {
+    let first: List<u8> = unhex(FIRST)
+    var reader: tls::RecordKey = client_key()
+    var typed: [5]u8 = header(first)
+    typed[0] = tls::HANDSHAKE
+    testing::expect_err(reader->open(typed, first[5..]), tls::Refused.UnexpectedMessage)
+    testing::expect_eq(reader.next, 0)
+}

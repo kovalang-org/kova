@@ -1,0 +1,103 @@
+import std
+import std::ptr
+import std::stdout
+import c
+
+struct Counter implements std::Cleanup, std::AnyThread {
+    raw: Ptr<i32>,
+}
+
+#c(blocks)
+fn Counter.open() Counter {
+    let raw: ?Ptr<i32> = c::new_counter()
+    if raw == null {
+        panic("allocation failed")
+    }
+    return Counter{ raw: raw }
+}
+
+#c(blocks)
+fn (counter: mut Counter)->cleanup() {
+    c::free(counter.raw)
+}
+
+#c(blocks)
+fn (counter: mut Counter)->add() {
+    c::add_stamp(counter.raw)
+}
+
+#c(never_blocks)
+fn (counter: Counter).get() i32 {
+    return c::get_counter(counter.raw)
+}
+
+#c(blocks)
+fn stamped<T: std::AnyThread>(stamp: i32, value: own T) T {
+    c::set_stamp(stamp)
+    return value
+}
+
+#c(never_blocks)
+export fn callback_stamp() i32 {
+    return c::read_stamp()
+}
+
+#c(blocks)
+fn call_back() i32 {
+    return c::run_callback(callback_stamp)
+}
+
+#c(never_blocks)
+fn indirect_stamp(read: c::stamp_fn) i32 {
+    if read == null {
+        panic("missing stamp reader")
+    }
+    return ptr::call(read)
+}
+
+#c(never_blocks)
+fn verify_in_place(stamp: i32) {
+    var counter: Counter = stamped(stamp, Counter.open())
+    counter->add()
+    if (
+        counter.get() != stamp || call_back() != stamp || indirect_stamp(c::stamp_reader()) != stamp
+    ) {
+        panic("a marked call did not run in place")
+    }
+}
+
+#c(never_blocks)
+fn mark_caller(stamp: i32) {
+    c::set_stamp(stamp)
+}
+
+#c(blocks)
+fn blocking_body(stamp: i32) bool {
+    let in_place: bool = c::read_stamp() == stamp
+    // Nested marked calls and the C callback share the wrapper's thread.
+    verify_in_place(-stamp)
+    return in_place
+}
+
+fn check_io_marks(stamp: i32) bool {
+    mark_caller(stamp)
+    let in_place: bool = blocking_body(stamp)
+    let after: i32 = callback_stamp()
+    if (in_place && after != -stamp) || (!in_place && after != stamp) {
+        panic("a #c(never_blocks) call did not see the caller's stamp")
+    }
+    return in_place
+}
+
+fn main(io: std::Io) !std::IoError {
+    let cpu = io.cpu()
+    verify_in_place(11)
+    let in_place: bool
+    taskgroup (io) {
+        in_place = spawn check_io_marks(21)
+    }
+    taskgroup (cpu) {
+        spawn verify_in_place(31)
+    }
+    try stdout::print("I/O task ran #c(blocks) in place: ${in_place}\n", io)
+}

@@ -1,0 +1,91 @@
+import std
+import std::http
+import std::net
+import std::testing
+import std::time
+
+const STREAM_BODY: String = "{\"model\":\"fake\",\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}]}"
+
+struct UpstreamTest {
+    fake: App,
+    abandoned: std::Stop,
+}
+
+fn observed_chat(
+    req: own http::Request,
+    state: UpstreamTest,
+    io: std::Io,
+) http::Response!std::IoError {
+    return try chat(own req, state.fake, io)
+}
+
+fn observe(e: http::Exchange, state: UpstreamTest, _: std::Io) {
+    if e.status == 200 && !e.complete {
+        state.abandoned.request()
+    }
+}
+
+test "proxy streams an arbitrary route and cancels the in-process upstream" (sim: testing::World) {
+    let done = std::Stop.new()
+    let state = UpstreamTest{
+        fake: App{
+            config: Config{ tokens: 2, interval_ms: 1000, .. },
+            client: http::Client.new(http::ClientConfig.standard()),
+        },
+        abandoned: std::Stop.new(),
+    }
+    let relay = App{
+        config: Config{ upstream: "http://upstream.test", .. },
+        client: http::Client.new(http::ClientConfig.standard()),
+    }
+    let io: std::Io = sim.io()
+    var upstream = try net::Listener.open("upstream.test:80", io)
+    var downstream = try net::Listener.open("proxy.test:80", io)
+    var table = http::Routes<UpstreamTest>.new()
+    table->add(http::Method.Patch, "/extra/v1/chat", observed_chat)
+    let checked: !std::IoError
+    taskgroup (io) {
+        spawn http::serve(mut upstream, own table, state, http::Limits{ .. }, done, observe, io)
+        spawn serve(mut downstream, relay, done, io)
+        checked = spawn verify_proxy(done, state.abandoned, io)
+    }
+    testing::expect(checked.error == null)
+}
+
+fn verify_proxy(done: std::Stop, abandoned: std::Stop, io: std::Io) !std::IoError {
+    let checked: !std::IoError = check_proxy(abandoned, io)
+    done.request()
+    if checked.error != null {
+        return checked.error
+    }
+}
+
+fn check_proxy(abandoned: std::Stop, io: std::Io) !std::IoError {
+    // Token two comes at 1 s. Receiving the first two events within half of that proves
+    // they were not buffered until the full reply. Dropping the body closes its socket.
+    try first_events(io.within(500ms))
+    let io_abandon: std::Io = io.until(abandoned)
+    let io_stopped: std::Io = io_abandon.within(300ms)
+    let waited: !std::IoError = time::sleep(300ms, io_stopped)
+    testing::expect(waited.error != null && abandoned.requested())
+}
+
+fn first_events(io: std::Io) !std::IoError {
+    let client = http::Client.new(http::ClientConfig.standard())
+    let request = http::ClientRequest.bytes(
+        http::Method.Patch,
+        "http://proxy.test/extra/v1/chat",
+        "application/json",
+        STREAM_BODY,
+    )
+    let response: http::ClientResponse = try client.send(request, io)
+    testing::expect_eq(response.status, 200)
+    testing::expect_eq(response.headers.first("content-type"), "text/event-stream")
+    var reader = std::BufferedReader<http::Body>.new(own response.body)
+    let role: ?String = try reader->read_line(2048, io)
+    testing::expect(role != null && role.contains("\"role\":\"assistant\""))
+    let separator: ?String = try reader->read_line(2048, io)
+    testing::expect_eq(separator, "")
+    let first: ?String = try reader->read_line(2048, io)
+    testing::expect(first != null && first.contains("\"content\":\" cloud\""))
+}

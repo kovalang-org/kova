@@ -1,0 +1,399 @@
+// `std::process`: other programs, run from this one. What to
+// run is a `Command`, plain data that holds no resource; `command.run(stdin, io)` starts it,
+// keeps what it writes to its standard output and error, and waits for its end, which is
+// data, an `Exit`: whether an exit is a failure is the program's to say. A `Child` runs
+// beside this program, its streams where `Child.open` says, until it is waited for, and is
+// ended by its drop unless it was detached. To read several streams at once, use one task
+// per stream: `kova doc concurrency#task-groups`. The two-pipe recipe is in
+// `kova doc files-and-os#processes`.
+import std
+import std::ascii
+import std::fs
+import std::os
+
+// What to run: plain data with public fields, made by `Command.new(program, args)`. `run`
+// borrows it, so a retry runs the same value, and `${command}` names it in an error after.
+pub struct Command implements std::Format {
+    // With a `/`: a path, read from `cwd`; else looked up in the `PATH` of the child's
+    // environment, its changes applied, in its absolute entries only.
+    pub program: String,
+    // What follows the program: the child's `args[0]` is `program` as given.
+    pub args: List<String>,
+    // Changes to this program's environment, which the child starts with.
+    pub env: Env,
+    // The child's working directory; null: this program's.
+    pub cwd: ?String,
+    // False from `new`; true: the child leads a process group of its own, which a stopped
+    // `io` ends whole, with what it started.
+    pub own_group: bool,
+}
+
+// A command that runs `program` with `args`, both copied, in this program's environment and
+// working directory, in its process group.
+pub fn Command.new(program: String, args: []String) Command {
+    var copied = List<String>.new()
+    copied->reserve(args.len())
+    for a in args {
+        copied->push(a.clone())
+    }
+    return Command{
+        program: program.clone(),
+        args: own copied,
+        env: Env{ steps: List<String>.new(), values: List<String>.new() },
+        cwd: null,
+        own_group: false,
+    }
+}
+
+// The program and its arguments as a line a POSIX shell would run, each word quoted where it
+// needs to be, as `git log '--format=%H %s'`.
+fn (c: Command).format(out: mut String) {
+    quote(c.program, true, mut out)
+    for a in c.args {
+        out->append(" ")
+        quote(a, false, mut out)
+    }
+}
+
+// `word` as one word of a POSIX shell's line: as it is where every byte is one no shell
+// reads, else in single quotes, each `'` in it written `'\''`; `''` where it is empty. The
+// `first` word is quoted where it holds `=` too, which a shell would read as `NAME=value`.
+fn quote(word: String, first: bool, out: mut String) {
+    var plain: bool = word.len() > 0
+    for b in word.bytes() {
+        if !(ascii::is_letter(b) || ascii::is_digit(b) || is_plain(b)) || (first && b == '=') {
+            plain = false
+        }
+    }
+    if plain {
+        out->append(word)
+        return
+    }
+    out->append("'")
+    for b in word.bytes() {
+        if b == '\'' {
+            out->append("'\\''")
+        } else {
+            out->push(b)
+        }
+    }
+    out->append("'")
+}
+
+// Whether `b`, no letter or digit, means nothing to a shell anywhere in a word.
+fn is_plain(b: u8) bool {
+    for plain in "_-./,:@%+=".bytes() {
+        if b == plain {
+            return true
+        }
+    }
+    return false
+}
+
+// Changes to this program's environment that a child starts with, applied in order as it
+// starts, in Map's words. This program's own environment never changes.
+pub struct Env {
+    // Each change, as `os::process_start` takes it: `+` and the name for `put`, `-` and the
+    // name for `remove`, `*` for `clear`.
+    steps: List<String>,
+    // `put`'s value at the place of its step; empty at another's.
+    values: List<String>,
+}
+
+// The child gets the variable `name` set to `value`, both copied.
+pub fn (e: mut Env)->put(name: String, value: String) {
+    e.steps->push("+${name}")
+    e.values->push(value.clone())
+}
+
+// The child doesn't get the variable `name`: unset, which an empty value isn't.
+pub fn (e: mut Env)->remove(name: String) {
+    e.steps->push("-${name}")
+    e.values->push("")
+}
+
+// The child starts from no variables: those put after are all it gets.
+pub fn (e: mut Env)->clear() {
+    e.steps->push("*")
+    e.values->push("")
+}
+
+// Where a child's standard input comes from.
+pub enum Stdin {
+    // The null device: nothing to read.
+    Empty,
+    // A read-only regular file with no name that holds the bytes, at its start.
+    Bytes {
+        bytes: String,
+    },
+    // The file, moved in, and closed here once the child has started.
+    File {
+        file: fs::FileReader,
+    },
+}
+
+// Where a child's standard output goes.
+pub enum Stdout {
+    // The null device: what it writes is dropped.
+    Discard,
+    // The file, moved in, and closed here once the child has started.
+    File {
+        file: fs::FileWriter,
+    },
+}
+
+// Where a child's standard error goes.
+pub enum Stderr {
+    // The null device: what it writes is dropped.
+    Discard,
+    // The file, moved in, and closed here once the child has started.
+    File {
+        file: fs::FileWriter,
+    },
+    // Where its standard output goes, the two in the order it writes them (`2>&1`).
+    Stdout,
+}
+
+// A pipe: what is written to `writer` is read from `reader`, once. Its ends move apart, one
+// given to a child, as its `Stdin.File` or `Stdout.File`, the other kept, or each to a child
+// of its own (`a | b`). An end is closed by its scope, as any file: the writer's close is
+// the reader's end.
+pub struct Pipe {
+    // The readable end of the pipe.
+    pub reader: fs::FileReader,
+    // The writable end of the pipe.
+    pub writer: fs::FileWriter,
+}
+
+// A new pipe. Each end is given to no child but the one it is given to as a standard
+// stream.
+pub fn Pipe.open(io: std::Io) Pipe!std::IoError {
+    try std::IoError.of(os::stopped(io.stop()))
+    var reader: i32 = -1
+    var writer: i32 = -1
+    try std::IoError.of(os::process_pipe(io.world(), mut reader, mut writer))
+    return Pipe{
+        reader: fs::FileReader.of_descriptor(reader, io),
+        writer: fs::FileWriter.of_descriptor(writer, io),
+    }
+}
+
+// What `run` gives: how the child ended, and all it wrote to its standard output and error.
+pub struct Output implements std::Equality {
+    // How the child process terminated.
+    pub exit: Exit,
+    // All bytes written to the child's standard output.
+    pub stdout: String,
+    // All bytes written to the child's standard error.
+    pub stderr: String,
+}
+
+// How a child ended: `out.exit == process::Exit.Exited{ code: 0 }` reads a success.
+pub enum Exit implements std::Equality, std::Format {
+    // It returned, or called `exit`, with the code.
+    Exited {
+        code: u32,
+    },
+    // A signal ended it. For a shell-style status, use `128 + u32(s.number())` with the signal `s`.
+    Killed {
+        signal: std::Signal,
+    },
+}
+
+// "exit code 1", "killed by SIGKILL".
+fn (e: Exit).format(out: mut String) {
+    match e {
+        Exit.Exited => out->append("exit code ${e.code}")
+        Exit.Killed => out->append("killed by ${e.signal}")
+    }
+}
+
+// Starts the command, keeps what it writes to its standard output and standard error, both
+// drained together, and returns once it has ended, with all its pipes held then, without
+// waiting for a program it started that still holds one. Fails only where it couldn't start
+// or the wait failed: `std::IoError.UnknownProgram` for a name on no entry of the `PATH`,
+// `NotFound` for a path where nothing is, `Other` for a NUL in what it runs or a name of the
+// environment that is empty or holds `=`. A stopped `io` ends the child, and its group where
+// `own_group`, by `SIGKILL`, and fails with `Cancelled` or `TimedOut`.
+#must_use
+pub fn (c: Command).run(stdin: own Stdin, io: std::Io) Output!std::IoError {
+    try std::IoError.of(os::stopped(io.stop()))
+    // Its standard output and error go to pipes the child's record keeps.
+    let child = try Child.started(c, own stdin, -3, -3, io)
+    var code: u32 = 0
+    var signal: u8 = 0
+    var out = ""
+    var err = ""
+    try std::IoError.of(
+        os::process_output(
+            io.world(),
+            io.stop(),
+            child.state,
+            mut code,
+            mut signal,
+            mut out,
+            mut err,
+        ),
+    )
+    return Output{ exit: Exit.of(code, signal), stdout: own out, stderr: own err }
+}
+
+// How a child ended, as `std::os` gives it: the number of the signal that ended it, else its
+// exit code.
+fn Exit.of(code: u32, signal: u8) Exit {
+    if signal != 0 {
+        return Exit.Killed{ signal: std::Signal.of_number(signal) }
+    }
+    return Exit.Exited{ code: code }
+}
+
+// A program running beside this one. It is ended by its drop, by `SIGKILL`, its group where
+// `own_group`, unless it has ended or was detached: no child outlives its handle unless a
+// line says so. A drop never waits: `std`'s reaper takes the end of a child let go of, so
+// none is left a zombie. To read several streams at once, use one task per stream:
+// `kova doc concurrency#task-groups` and `kova doc files-and-os#processes`.
+pub struct Child implements std::Cleanup {
+    // Its record, `os::process_start`'s.
+    state: Ptr<u8>,
+    world: Ptr<u8>,
+}
+
+// Starts the command beside this program, its standard input, output and error where the
+// three say, and gives it, running. A file given is closed here once it has started, so in
+// `a | b` the pipe's write end lives only in `a`. Fails as `run` does where it can't start;
+// a stopped `io` starts nothing.
+#must_use
+pub fn Child.open(
+    c: Command,
+    stdin: own Stdin,
+    stdout: own Stdout,
+    stderr: own Stderr,
+    io: std::Io,
+) Child!std::IoError {
+    try std::IoError.of(os::stopped(io.stop()))
+    return try Child.started(c, own stdin, stdout.descriptor(io), stderr.descriptor(io), io)
+}
+
+// The command started, as `os::process_start` takes its standard output and error, `out`
+// and `err`; `stdin` is dropped here, its file closed, once the child has started.
+fn Child.started(c: Command, stdin: own Stdin, out: i32, err: i32, io: std::Io) Child!std::IoError {
+    match stdin {
+        Stdin.Empty => return try c.launched(0, -1, "", out, err, io)
+        Stdin.Bytes => return try c.launched(1, -1, stdin.bytes, out, err, io)
+        Stdin.File => return try c.launched(2, stdin.file.descriptor(io), "", out, err, io)
+    }
+}
+
+// `os::process_start` of the command, its standard input as it takes it.
+fn (c: Command).launched(
+    kind: u8,
+    fd: i32,
+    bytes: String,
+    out: i32,
+    err: i32,
+    io: std::Io,
+) Child!std::IoError {
+    var failure: u8 = 0
+    let state: Ptr<u8> = os::process_start(
+        io.world(),
+        c.program,
+        c.args,
+        c.env.steps,
+        c.env.values,
+        c.cwd != null,
+        c.cwd.clone() ?? "",
+        c.own_group,
+        kind,
+        fd,
+        bytes,
+        out,
+        err,
+        mut failure,
+    )
+    try std::IoError.of(failure)
+    return Child{ state: state, world: io.world() }
+}
+
+// Its file's descriptor, or -1 for the null device.
+fn (s: Stdout).descriptor(io: std::Io) i32 {
+    match s {
+        Stdout.Discard => return -1
+        Stdout.File => return s.file.descriptor(io)
+    }
+}
+
+// Its file's descriptor, -1 for the null device, or -2 for where its standard output goes.
+fn (s: Stderr).descriptor(io: std::Io) i32 {
+    match s {
+        Stderr.Discard => return -1
+        Stderr.File => return s.file.descriptor(io)
+        Stderr.Stdout => return -2
+    }
+}
+
+// Waits for the child's end, and gives how it ended; again after it has, the same. A wait
+// its `io` stops leaves the child running, to wait for again, signal, or let the drop end:
+// `Cancelled` or `TimedOut`. `io.within(0s)` asks once whether it has ended.
+pub fn (c: mut Child)->wait(io: std::Io) Exit!std::IoError {
+    os::same_world(c.world, io.world())
+    var code: u32 = 0
+    var signal: u8 = 0
+    try std::IoError.of(os::child_wait(c.world, io.stop(), mut c.state, mut code, mut signal))
+    return Exit.of(code, signal)
+}
+
+// Sends the child the signal `s`, through its `pidfd`, so a process that took its pid since
+// is never reached, or to its group where `own_group`. A child that has ended takes it as
+// nothing, so a signal after a wait that timed out has no race.
+pub fn (c: Child).signal(s: std::Signal, io: std::Io) !std::IoError {
+    os::same_world(c.world, io.world())
+    try std::IoError.of(os::stopped(io.stop()))
+    try std::IoError.of(os::child_signal(c.world, c.state, s.number()))
+}
+
+// Lets the child live on: it isn't ended by the drop, and `std`'s reaper takes its end
+// whenever it comes, so no zombie is left.
+pub fn (c: own Child).detach() {
+    os::child_detach(c.world, c.state)
+}
+
+// Its process id, for a log line.
+pub fn (c: Child).pid() u32 {
+    return os::child_pid(c.world, c.state)
+}
+
+// Ends the child, unless it has ended or was detached (see `Child`).
+fn (c: mut Child)->cleanup() {
+    os::child_drop(c.world, c.state)
+}
+
+// This program's process id, for a log line. On a simulated world, a fixed number, the same
+// every run.
+pub fn pid(io: std::Io) u32 {
+    return os::process_pid(io.world())
+}
+
+// This program's own file, absolute, with every link resolved, for a program that runs
+// itself again or finds what was installed beside it. On a simulated world,
+// `testing::SIMULATED_EXECUTABLE`.
+pub fn executable(io: std::Io) String!std::IoError {
+    try std::IoError.of(os::stopped(io.stop()))
+    var path = ""
+    try std::IoError.of(os::process_executable(io.world(), mut path))
+    return path
+}
+
+// The path `run` would start for `name`, looked up in this program's `PATH` as a command's
+// program is in its child's; null where no entry has it. A name with a `/` is a path, given
+// back where a file this program may run is there.
+pub fn find_program(name: String, io: std::Io) ?String!std::IoError {
+    try std::IoError.of(os::stopped(io.stop()))
+    let none = List<String>.new()
+    var path = ""
+    let failure: u8 = os::process_find(io.world(), name, none, none, mut path)
+    if failure == 17 {
+        return null
+    }
+    try std::IoError.of(failure)
+    return path
+}

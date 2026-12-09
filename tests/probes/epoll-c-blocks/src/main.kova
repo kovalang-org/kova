@@ -1,0 +1,184 @@
+import c
+import std
+import std::crypto
+import std::http
+import std::net
+import std::ptr
+import std::testing
+import std::time
+
+fn main(io: std::Io) !std::IoError {
+    // The HTTP handler is the first code to open a CPU group.
+    try exercise(true, io)
+    let cpu = io.cpu()
+    taskgroup (cpu) {
+        spawn verify_native()
+    }
+}
+
+#c(never_blocks)
+fn verify_native() {
+    c::fixture_seed()
+    testing::expect_eq(stamp(), 71)
+}
+
+#c(blocks)
+fn stamp() i32 {
+    return c::fixture_stamp()
+}
+
+fn exercise(check_std: bool, io: std::Io) !std::IoError {
+    let shutdown = std::Stop.on([std::Signal.Terminate], io)
+    try run_group(shutdown, check_std, io)
+    drained()
+}
+
+fn run_group(shutdown: std::Stop, check_std: bool, io: std::Io) !std::IoError {
+    var listener = try net::Listener.open("127.0.0.1:0", io)
+    ready(listener.port())
+    let io_scoped: std::Io = io.until(shutdown)
+    taskgroup (io) {
+        testing::expect_eq(root_call(), 29)
+        spawn serve(mut listener, shutdown, io)
+        for id in 0..<11 {
+            spawn run_job(u32(id), io_scoped)
+        }
+        if check_std {
+            spawn run_std_job()
+        }
+        testing::expect(time::sleep(30s, io_scoped).error == std::IoError.Cancelled)
+        stopping()
+        return
+    }
+}
+
+fn serve(listener: mut net::Listener, shutdown: std::Stop, io: std::Io) {
+    var routes = http::Routes<u8>.new()
+    routes->add(http::Method.Get, "/ping", ping)
+    http::serve(mut listener, routes, 0, http::Limits{ .. }, shutdown, record, io)
+}
+
+#c(never_blocks)
+fn ping(_: http::Request, _: u8, io: std::Io) http::Response!std::IoError {
+    let cpu = io.cpu()
+    testing::expect_eq(blur([1, 4, 7], thread_id(), cpu), 4)
+    c::fixture_pending()
+    testing::expect_eq(c::fixture_call_inline_stack(), 41)
+    let callback: export fn(i32) i32 = native_callback
+    testing::expect_eq(ptr::call(callback, 0), 41)
+    return http::Response.text(200, "pong\n")
+}
+
+fn record(exchange: http::Exchange, _: u8, _: std::Io) {
+    testing::expect(exchange.complete && exchange.status == 200 && exchange.server_fault == null)
+}
+
+struct Token implements std::Cleanup {
+    id: u32,
+}
+
+#c(blocks)
+fn (token: mut Token)->cleanup() {
+    c::fixture_cleanup(token.id)
+}
+
+enum GateError implements std::Error, std::Equality {
+    Refused {
+        text: String,
+    },
+}
+
+#c(blocks)
+fn gated<T: std::AnyThread>(
+    id: u32,
+    byte: mut u8,
+    _: own T,
+    validate: own fn() bool,
+) String!GateError {
+    c::fixture_begin(id)
+    testing::expect_eq(c::fixture_block(mut byte), 42)
+    testing::expect(validate())
+    if id % 2 != 0 {
+        return GateError.Refused{ text: "error ${id}" }
+    }
+    return "result ${id}"
+}
+
+#c(blocks)
+export fn native_callback(value: i32) i32 {
+    if value == 0 {
+        return c::fixture_inline_stack()
+    }
+    return c::fixture_callback(value)
+}
+
+#c(blocks)
+fn nested() i32 {
+    return c::fixture_nested()
+}
+
+fn check() bool {
+    return invoke_check(verify_nested)
+}
+
+fn invoke_check(validate: fn() bool) bool {
+    return validate()
+}
+
+fn verify_nested() bool {
+    return nested() == 17
+}
+
+fn run_job(id: u32, io: std::Io) {
+    var byte: u8 = '?'
+    if id % 2 == 0 {
+        let result: String!GateError = gated(id, mut byte, Token{ id: id }, check)
+        if result.error != null {
+            panic("expected a result")
+        }
+        testing::expect(result == "result ${id}")
+    } else {
+        let call: fn(u32, mut u8, own Token, own fn() bool) String!GateError = gated
+        let result: String!GateError = call(id, mut byte, Token{ id: id }, check)
+        testing::expect(result.error == GateError.Refused{ text: "error ${id}" })
+    }
+    testing::expect_eq(byte, '!')
+    testing::expect(time::sleep(0ns, io).error == std::IoError.Cancelled)
+    finished()
+}
+
+// The fixture interposes the C symbol, so this shared std wrapper blocks on
+// the same input as the program's own wrappers instead of hashing.
+fn run_std_job() {
+    testing::expect_eq(crypto::sha256("probe"), [32]u8.filled('X'))
+}
+
+#c(never_blocks)
+fn ready(port: u16) {
+    c::fixture_ready(port)
+}
+
+#c(never_blocks)
+fn stopping() {
+    c::fixture_stopping()
+}
+
+#c(never_blocks)
+fn drained() {
+    c::fixture_drained()
+}
+
+#c(never_blocks)
+fn finished() {
+    c::fixture_finished()
+}
+
+#c(never_blocks)
+fn root_call() i32 {
+    return root_block()
+}
+
+#c(blocks)
+fn root_block() i32 {
+    return c::fixture_root_call()
+}

@@ -1,0 +1,135 @@
+import std
+import std::http
+import std::net
+import std::testing
+import std::time
+import notes::db
+
+// On the real OS, at 127.0.0.1, port 0: eight tasks, each on a thread of its own, add eight
+// notes each at once. Their handlers meet in one connection, and the `lock mut` around each
+// call keeps them out of it together, under ThreadSanitizer too (tests.txt).
+test "eight clients at once on the real network, one connection" (io: std::Io) {
+    var listener = try net::Listener.open("127.0.0.1:0", io)
+    let base = "http://127.0.0.1:${listener.port()}"
+    let shutdown = std::Stop.new()
+    let db_stop = std::Stop.new()
+    let app = try App.open(":memory:", db_stop.after(0s))
+    let done = std::Stop.new()
+    let io_db: std::Io = io.until(shutdown.after(1s)).until(done)
+    let got: String
+    taskgroup (io) {
+        spawn serve_notes(mut listener, app, shutdown, done, io)
+        spawn request_db_stop(db_stop, io_db)
+        got = try spawn add_all(base, shutdown, io)
+    }
+    testing::expect_eq(got, "200 64 notes")
+}
+
+fn serve_notes(
+    listener: mut net::Listener,
+    app: App,
+    shutdown: std::Stop,
+    done: std::Stop,
+    io: std::Io,
+) {
+    http::serve(
+        mut listener,
+        routes(),
+        app,
+        http::Limits{ .. },
+        shutdown,
+        http::report_faults_to_stderr,
+        io,
+    )
+    done.request()
+}
+
+// The wait ends at the grace cutoff, on completion, or when the group cancels this Io
+// on error or early exit. C sees only the explicit request.
+fn request_db_stop(stop: std::Stop, io: std::Io) {
+    for time::sleep(1h, io).error == null {}
+    stop.request()
+}
+
+fn add_all(base: String, shutdown: std::Stop, io: std::Io) String!std::IoError {
+    let client = http::Client.new(http::ClientConfig.standard())
+    let io_timed: std::Io = io.within(30s)
+    taskgroup (io) {
+        for t in 0..<8 {
+            try spawn add_eight(base, t, client, io_timed)
+        }
+    }
+    var response: http::ClientResponse = try client.send(
+        http::ClientRequest.new(http::Method.Get, "${base}/notes"),
+        io_timed,
+    )
+    let body: String = try response.body->read_all(64, io_timed)
+    shutdown.request()
+    return "${response.status} ${body}"
+}
+
+fn add_eight(base: String, task: usize, client: http::Client, io: std::Io) !std::IoError {
+    for i in 0..<8 {
+        var response: http::ClientResponse = try client.send(
+            http::ClientRequest.text(
+                http::Method.Post,
+                "${base}/notes",
+                "note ${i} of task ${task}",
+            ),
+            io,
+        )
+        testing::expect_eq(response.status, 201)
+        try response.body->read_all(64, io)
+    }
+}
+
+// The query's first row requests shutdown from inside SQLite. The query cannot end on
+// its own and only the other task can request the stop polled by its progress callback.
+test "a query in progress ends at its stop, requested on another thread" (io: std::Io) {
+    let shutdown = std::Stop.new()
+    let db_stop = std::Stop.new()
+    let app = try App.open(":memory:", db_stop.after(0s))
+    let done = std::Stop.new()
+    let cutoff: std::Stop = shutdown.after(1s)
+    let io_db: std::Io = io.until(cutoff).until(done)
+    taskgroup (io) {
+        spawn app.check_endless(own shutdown, cutoff, done, io)
+        spawn request_db_stop(db_stop, io_db)
+    }
+}
+
+test "a failed sibling releases the DB stop waiter" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let shutdown = std::Stop.new()
+    let db_stop = std::Stop.new()
+    let start: std::Instant = time::monotonic(io)
+    testing::expect_err(
+        fail_while_waiting(db_stop, io.until(shutdown.after(1s))),
+        std::IoError.TimedOut,
+    )
+    testing::expect(!shutdown.requested() && db_stop.requested())
+    testing::expect_eq(time::monotonic(io) - start, 1ms)
+}
+
+fn fail_while_waiting(db_stop: std::Stop, io: std::Io) !std::IoError {
+    let io_fail: std::Io = io.within(1ms)
+    taskgroup (io) {
+        spawn request_db_stop(db_stop, io)
+        try spawn time::sleep(1h, io_fail)
+    }
+}
+
+fn (app: App).check_endless(
+    shutdown: own std::Stop,
+    cutoff: std::Stop,
+    done: std::Stop,
+    io: std::Io,
+) {
+    let ended: !db::DbError
+    lock mut app.db {
+        ended = app.db->endless(own shutdown)
+    }
+    done.request()
+    testing::expect_err(ended, db::DbError.Stopped)
+    testing::expect(io.until(cutoff).cancelled())
+}

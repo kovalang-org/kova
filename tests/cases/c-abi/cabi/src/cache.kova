@@ -1,0 +1,126 @@
+// cache.kova: a byte-string cache that C code holds behind an opaque handle.
+//
+// The C API the compiler writes to cabi.h (c-abi.md "Being called from C"), with what NULL means:
+//
+//   typedef struct Cache Cache;
+//
+//   Cache   *cabi_cache_new(size_t cap);                                   /* NULL if cap is 0 */
+//   int32_t  cabi_cache_put(Cache *cache, const char *key, size_t key_len,
+//                           const char *val, size_t val_len);
+//   int32_t  cabi_cache_get(const Cache *cache, const char *key, size_t key_len,
+//                           uint8_t *buf, size_t buf_len, size_t *val_len);
+//   int32_t  cabi_cache_remove(Cache *cache, const char *key, size_t key_len);
+//   size_t   cabi_cache_size(const Cache *cache);
+//   void     cabi_cache_free(Cache *cache);                                /* NULL is allowed */
+//   uint32_t cabi_crc32(const uint8_t *data, size_t data_len);
+//
+// Return codes: the `export const`s below, which cabi.h defines under the same names. A NULL cache
+// where one is expected panics at the entry point, which ends the host (c-abi.md, Costs accepted).
+//
+// Ownership: put copies the key and the value, so the caller may free its buffers at once. get copies
+// the value into the caller's buffer and always writes its length to *val_len, so a caller can ask for
+// the length first with buf = NULL and buf_len = 0. The caller never holds a pointer into the cache, so
+// no later call can invalidate anything it holds. Every cache from cabi_cache_new must reach
+// cabi_cache_free exactly once. A cache must not be used from two threads at once.
+import std
+import std::checksum
+
+// The call did what it says.
+export const CABI_OK: i32 = 0
+// No value is stored under the key.
+export const CABI_NOT_FOUND: i32 = -1
+// The cache holds as many keys as it can, and the key is a new one.
+export const CABI_FULL: i32 = -2
+// The caller's buffer is shorter than the value, whose length is in *val_len.
+export const CABI_TOO_SMALL: i32 = -3
+
+enum CacheError implements std::Error, std::Equality {
+    NotFound,
+    Full,
+}
+
+struct Cache {
+    entries: Map<String, String>,
+    cap: usize,
+}
+
+fn Cache.new(cap: usize) Cache {
+    var entries = Map<String, String>.new()
+    entries->reserve(cap)
+    return Cache{ entries: own entries, cap: cap }
+}
+
+// A new key in a full cache is refused; replacing the value of a present key always succeeds.
+fn (c: mut Cache)->put(key: String, val: String) !CacheError {
+    if c.entries.len() == c.cap && !c.entries.contains(key) {
+        return CacheError.Full
+    }
+    c.entries->put(key.clone(), val.clone())
+}
+
+fn (c: Cache).get(key: String) ?String in c {
+    return c.entries.get(key)
+}
+
+fn (c: mut Cache)->remove(key: String) !CacheError {
+    if c.entries->remove(key) == null {
+        return CacheError.NotFound
+    }
+}
+
+fn (c: Cache).len() usize {
+    return c.entries.len()
+}
+
+fn (e: CacheError).status() i32 {
+    match e {
+        CacheError.NotFound => return CABI_NOT_FOUND
+        CacheError.Full => return CABI_FULL
+    }
+}
+
+export fn cabi_cache_new(cap: usize) ?Cache {
+    if cap == 0 {
+        return null
+    }
+    return Cache.new(cap)
+}
+
+export fn cabi_cache_put(cache: mut Cache, key: String, val: String) i32 {
+    let stored: !CacheError = cache->put(key, val)
+    if stored.error != null {
+        return stored.error.status()
+    }
+    return CABI_OK
+}
+
+export fn cabi_cache_get(cache: Cache, key: String, buf: mut []u8, val_len: mut usize) i32 {
+    let val: ?String = cache.get(key)
+    if val == null {
+        return CABI_NOT_FOUND
+    }
+    val_len.* = val.len()
+    if val.len() > buf.len() {
+        return CABI_TOO_SMALL
+    }
+    buf[..<val.len()] = val
+    return CABI_OK
+}
+
+export fn cabi_cache_remove(cache: mut Cache, key: String) i32 {
+    let removed: !CacheError = cache->remove(key)
+    if removed.error != null {
+        return removed.error.status()
+    }
+    return CABI_OK
+}
+
+export fn cabi_cache_size(cache: Cache) usize {
+    return cache.len()
+}
+
+export fn cabi_cache_free(cache: own ?Cache) {}  // dropped here: the cache, its keys and values
+
+export fn cabi_crc32(data: []u8) u32 {
+    return checksum::crc32(data)
+}

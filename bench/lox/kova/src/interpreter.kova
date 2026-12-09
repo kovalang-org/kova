@@ -1,0 +1,330 @@
+import std
+import std::stdout
+import std::time
+
+enum Fault implements std::Error, std::Equality {
+    Runtime,
+    Output,
+}
+
+struct Machine {
+    heap: Heap,
+    env: usize,
+    globals: usize,
+    message: String,
+    line: usize,
+    this_name: usize,
+    super_name: usize,
+    init_name: usize,
+}
+
+fn Machine.new(p: mut Program) Machine {
+    var h = Heap.new()
+    let globals: usize = h->allocate(ObjKind.Env, 0, 0, 0)
+    h.objects[globals].entries->put(p->intern("clock"), Value.Clock)
+    return Machine{
+        heap: own h,
+        env: globals,
+        globals: globals,
+        message: "",
+        line: 0,
+        this_name: p->intern("this"),
+        super_name: p->intern("super"),
+        init_name: p->intern("init"),
+    }
+}
+
+fn (m: mut Machine)->fail(line: usize, message: String) Fault {
+    m.line = line
+    m.message = message.clone()
+    return Fault.Runtime
+}
+
+fn (m: Machine).ancestor(depth: usize) usize {
+    var env: usize = m.env
+    for _ in 0..<depth {
+        env = m.heap.objects[env].link
+    }
+    return env
+}
+
+fn (m: Machine).location(n: Node) usize {
+    if n.depth == null {
+        return m.globals
+    }
+    return m.ancestor(n.depth)
+}
+
+fn (m: mut Machine)->lookup(p: Program, n: Node) Value!Fault {
+    let env: usize = m.location(n)
+    let value: ?Value = m.heap.objects[env].entries.get(n.name)
+    if value != null {
+        return value
+    }
+    return m->fail(n.line, "Undefined variable '${p.strings[n.name]}'.")
+}
+
+fn (m: Machine).display(p: Program, v: Value) String {
+    match v {
+        Value.Nil => return "nil"
+        Value.Bool => return "${v.value}"
+        Value.Number => return number_text(v.value)
+        Value.Text => return p.strings[v.id].clone()
+        Value.Clock => return "<native fn>"
+        Value.Ref => {
+            let obj: Object = m.heap.objects[v.id]
+            match obj.kind {
+                ObjKind.Function => return "<fn ${p.strings[p.nodes[obj.node].name]}>"
+                ObjKind.Class => return p.strings[p.nodes[obj.node].name].clone()
+                _ => return "${p.strings[p.nodes[m.heap.objects[obj.link].node].name]} instance"
+            }
+        }
+    }
+}
+
+fn (m: mut Machine)->sequence(p: mut Program, first: usize, io: std::Io) ?Value!Fault {
+    var at: usize = first
+    for at != 0 {
+        let ret: ?Value = try m->execute(mut p, at, io)
+        if ret != null {
+            return ret
+        }
+        at = p.nodes[at].next
+    }
+    return null
+}
+
+fn (m: mut Machine)->in_env(p: mut Program, first: usize, env: usize, io: std::Io) ?Value!Fault {
+    let previous: usize = m.env
+    m.heap.roots->push(Value.Ref{ id: previous })
+    m.env = env
+    let result: ?Value!Fault = m->sequence(mut p, first, io)
+    m.env = previous
+    m.heap.roots->pop()
+    if result.error != null {
+        return result.error
+    }
+    return result
+}
+
+fn (m: mut Machine)->execute(p: mut Program, id: usize, io: std::Io) ?Value!Fault {
+    if id == 0 {
+        return null
+    }
+    m.heap->collect(m.env, m.globals)
+    let n: Node = p.nodes[id]
+    match n.tag {
+        Tag.Expr => try m->eval(mut p, n.a, io)
+        Tag.Print => {
+            let value: Value = try m->eval(mut p, n.a, io)
+            if stdout::print("${m.display(p, value)}\n", io).error != null {
+                return Fault.Output
+            }
+        }
+        Tag.Var => {
+            let value: Value = try m->eval(mut p, n.a, io)
+            m.heap.objects[m.env].entries->put(n.name, value)
+        }
+        Tag.Block => {
+            let env: usize = m.heap->allocate(ObjKind.Env, m.env, 0, 0)
+            return try m->in_env(mut p, n.a, env, io)
+        }
+        Tag.If => {
+            let condition: Value = try m->eval(mut p, n.a, io)
+            if condition.truth() {
+                return try m->execute(mut p, n.b, io)
+            }
+            return try m->execute(mut p, n.c, io)
+        }
+        Tag.While => {
+            for {
+                if n.a != 0 {
+                    let condition: Value = try m->eval(mut p, n.a, io)
+                    if !condition.truth() {
+                        break
+                    }
+                }
+                let ret: ?Value = try m->execute(mut p, n.b, io)
+                if ret != null {
+                    return ret
+                }
+            }
+        }
+        Tag.Function => {
+            let f: usize = m.heap->allocate(ObjKind.Function, m.env, id, 0)
+            m.heap.objects[m.env].entries->put(n.name, Value.Ref{ id: f })
+        }
+        Tag.Class => try m->create_class(mut p, id, n, io)
+        Tag.Return => return try m->eval(mut p, n.a, io)
+        _ => {}
+    }
+    return null
+}
+
+fn (m: mut Machine)->eval(p: mut Program, id: usize, io: std::Io) Value!Fault {
+    if id == 0 {
+        return Value.Nil
+    }
+    let n: Node = p.nodes[id]
+    match n.tag {
+        Tag.Literal => return n.literal
+        Tag.Variable, Tag.This => return try m->lookup(p, n)
+        Tag.Assign => {
+            let value: Value = try m->eval(mut p, n.a, io)
+            let env: usize = m.location(n)
+            if n.depth == null && m.heap.objects[env].entries.get(n.name) == null {
+                return m->fail(n.line, "Undefined variable '${p.strings[n.name]}'.")
+            }
+            m.heap.objects[env].entries->put(n.name, value)
+            return value
+        }
+        Tag.Unary => {
+            let v: Value = try m->eval(mut p, n.a, io)
+            if n.token == Kind.Bang {
+                return Value.Bool{ value: !v.truth() }
+            }
+            if n.token != Kind.Minus {
+                return v
+            }
+            match v {
+                Value.Number => return Value.Number{ value: -v.value }
+                _ => return m->fail(n.line, "Operand must be a number.")
+            }
+        }
+        Tag.Logical => {
+            let a: Value = try m->eval(mut p, n.a, io)
+            if a.truth() == (n.token == Kind.Or) {
+                return a
+            }
+            return try m->eval(mut p, n.b, io)
+        }
+        Tag.Binary => {
+            let a: Value = try m->eval(mut p, n.a, io)
+            m.heap.roots->push(a)
+            let b: Value!Fault = m->eval(mut p, n.b, io)
+            m.heap.roots->pop()
+            if b.error != null {
+                return b.error
+            }
+            return try m->binary(mut p, n, a, b)
+        }
+        Tag.Call => return try m->call(mut p, n, io)
+        Tag.Get, Tag.Set => return try m->property(mut p, n, io)
+        Tag.Super => return try m->super_method(p, n)
+        _ => return Value.Nil
+    }
+}
+
+fn (m: mut Machine)->binary(p: mut Program, n: Node, a: Value, b: Value) Value!Fault {
+    if n.token == Kind.EqualEqual {
+        return Value.Bool{ value: a == b }
+    }
+    if n.token == Kind.BangEqual {
+        return Value.Bool{ value: a != b }
+    }
+    match a {
+        Value.Number => {
+            match b {
+                Value.Number => {
+                    match n.token {
+                        Kind.Plus => return Value.Number{ value: a.value + b.value }
+                        Kind.Minus => return Value.Number{ value: a.value - b.value }
+                        Kind.Star => return Value.Number{ value: a.value * b.value }
+                        Kind.Slash => return Value.Number{ value: a.value / b.value }
+                        Kind.Greater => return Value.Bool{ value: a.value > b.value }
+                        Kind.GreaterEqual => return Value.Bool{ value: a.value >= b.value }
+                        Kind.Less => return Value.Bool{ value: a.value < b.value }
+                        Kind.LessEqual => return Value.Bool{ value: a.value <= b.value }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+        Value.Text => {
+            match b {
+                Value.Text => {
+                    if n.token == Kind.Plus {
+                        let sum = "${p.strings[a.id]}${p.strings[b.id]}"
+                        return Value.Text{ id: p->intern(sum) }
+                    }
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    if n.token == Kind.Plus {
+        return m->fail(n.line, "Operands must be two numbers or two strings.")
+    }
+    return m->fail(n.line, "Operands must be numbers.")
+}
+
+fn (m: mut Machine)->call(p: mut Program, n: Node, io: std::Io) Value!Fault {
+    let base: usize = m.heap.roots.len()
+    let result: Value!Fault = m->call_rooted(mut p, n, base, io)
+    for m.heap.roots.len() > base {
+        m.heap.roots->pop()
+    }
+    if result.error != null {
+        return result.error
+    }
+    return result
+}
+
+fn (m: mut Machine)->call_rooted(p: mut Program, n: Node, base: usize, io: std::Io) Value!Fault {
+    let callee: Value = try m->eval(mut p, n.a, io)
+    m.heap.roots->push(callee)
+    var arg: usize = n.b
+    for arg != 0 {
+        let value: Value = try m->eval(mut p, arg, io)
+        m.heap.roots->push(value)
+        arg = p.nodes[arg].next
+    }
+    match callee {
+        Value.Clock => {
+            try m->check_arity(n, 0)
+            let now: std::Timestamp = time::now(io)
+            return Value.Number{
+                value: f64(now.unix_seconds()) + f64(now.subsecond() / 1ms) / 1000.0,
+            }
+        }
+        Value.Ref => {
+            let kind: ObjKind = m.heap.objects[callee.id].kind
+            if kind == ObjKind.Function {
+                try m->check_arity(n, p.nodes[m.heap.objects[callee.id].node].c)
+                return try m->invoke(mut p, callee.id, base + 1, io)
+            }
+            if kind == ObjKind.Class {
+                return try m->construct(mut p, n, callee.id, base + 1, io)
+            }
+        }
+        _ => {}
+    }
+    return m->fail(n.line, "Can only call functions and classes.")
+}
+
+fn (m: mut Machine)->check_arity(n: Node, arity: usize) !Fault {
+    if n.c != arity {
+        return m->fail(n.line, "Expected ${arity} arguments but got ${n.c}.")
+    }
+}
+
+fn (m: mut Machine)->invoke(p: mut Program, id: usize, args: usize, io: std::Io) Value!Fault {
+    let node: Node = p.nodes[m.heap.objects[id].node]
+    let receiver: usize = m.heap.objects[id].receiver
+    let env: usize = m.heap->allocate(ObjKind.Env, m.heap.objects[id].link, 0, 0)
+    var position: usize = args
+    var param: usize = node.a
+    for param != 0 {
+        let value: Value = m.heap.roots[position]
+        m.heap.objects[env].entries->put(p.nodes[param].name, value)
+        position += 1
+        param = p.nodes[param].next
+    }
+    let value: ?Value = try m->in_env(mut p, node.b, env, io)
+    if receiver != 0 && node.name == m.init_name {
+        return Value.Ref{ id: receiver }
+    }
+    return value ?? Value.Nil
+}

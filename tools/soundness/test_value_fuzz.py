@@ -1,0 +1,132 @@
+"""Checks for the self-checking program generator; run with python3 -B tools/soundness/test_value_fuzz.py."""
+
+import hashlib
+import inspect
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import value_fuzz as vf  # noqa: E402
+
+# The seeds the gate's short run covers (tools/gate/batch.py, VALUE_FUZZ_SEEDS).
+GATE = range(1000)
+
+
+class ValueFuzzTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tags = {seed: vf.program(seed).tags() for seed in GATE}
+
+    def test_a_seed_replays_whatever_the_hash_seed(self):
+        def generate(hash_seed):
+            return subprocess.check_output(
+                [sys.executable, '-B', '-c', 'import value_fuzz as v; print([v.source(i) for i in range(64)])'],
+                cwd=Path(__file__).resolve().parent, env=dict(os.environ, PYTHONHASHSEED=hash_seed))
+
+        self.assertEqual(generate('1'), generate('2'))
+
+    def test_the_stamp_covers_the_random_source(self):
+        want = Path(vf.__file__).read_bytes() + inspect.getsource(vf.Random).encode()
+        self.assertEqual(hashlib.sha256(want).hexdigest()[:12], vf.STAMP)
+
+    def test_seeds_differ(self):
+        self.assertEqual(64, len({vf.source(i) for i in range(64)}))
+
+    def test_the_model_reads_std_as_documented(self):
+        self.assertEqual(vf.lines_of("a\n\nb\n"), ["a", "", "b"])
+        self.assertEqual(vf.lines_of("a\nb"), ["a", "b"])
+        self.assertEqual(vf.lines_of(""), [])
+        self.assertEqual(vf.lines_of("\n"), [""])
+
+    def test_every_axis_is_reached_in_the_gate_seeds(self):
+        units = [t for ts in self.tags.values() for t in ts]
+        seen = lambda key: {x for t in units for x in (t[key] if isinstance(t[key], list) else [t[key]])}  # noqa: E731
+        self.assertLessEqual(set(vf.SOURCES) | {"bag", "bag_list"}, seen("inner"))
+        self.assertLessEqual(set(vf.CONTEXTS), seen("context"))
+        self.assertLessEqual({"range", "list", "lines", "entries", "useriter", "set"}, seen("outer"))
+        self.assertLessEqual(set(vf.ACTS) | {"optmut_pre", "return_view"}, seen("acts"))
+        self.assertLessEqual({"loop", "find"} | {"value:" + w for w in vf.VALUE_DECLS}, seen("unit"))
+        self.assertEqual({"fn", "test"}, seen("placement"))
+        self.assertEqual({True, False}, seen("main"))
+        self.assertEqual({True, False}, seen("reads_outer"))
+
+    def test_known_native_gaps_are_asked_in_the_gate_seeds(self):
+        # Shapes valid programs declined natively before; each must stay in the short run.
+        shapes = {
+            "a writable optional get before a user iterator loop":
+                lambda t: "optmut_pre" in t["acts"] and "useriter" in (t["inner"], t["outer"]),
+            "an optional struct stored inside a lines or split loop":
+                lambda t: {"best_lit", "best_own"} & set(t["acts"]) and t["inner"] in ("lines", "split"),
+            "a map loop inside a range loop reading its index":
+                lambda t: t["outer"] == "range" and t["inner"] in ("entries", "values") and t["reads_outer"],
+            "a map view call under a lock":
+                lambda t: t["context"] in ("lock", "lockmut", "rwlock", "rwlockmut")
+                and {"get_scalar", "at_push", "merge"} & set(t["acts"]) and t["state"],
+            "a spawn in a String iterator loop": lambda t: t["context"] == "spawn" and t["inner"] in ("lines", "split"),
+            "a view returned from a user iterator loop": lambda t: t["unit"] == "find" and t["inner"] == "bag",
+        }
+        for name, asks in shapes.items():
+            with self.subTest(name):
+                self.assertTrue(any(asks(t) for ts in self.tags.values() for t in ts))
+
+    def test_programs_render_and_smaller_steps_keep_their_model(self):
+        for seed in range(300):
+            prog = vf.program(seed)
+            files = vf.render(prog)
+            self.assertEqual(set(files), {"main.kova", "p.test.kova"})
+            self.assertIn("testing::expect_eq(", files["p.test.kova"])
+            for text in files.values():
+                self.assertEqual(bool(re.search(r"\bstd::(?!testing)", text)), text.startswith("import std\n"), seed)
+            for smaller in vf.smaller(prog):
+                vf.render(smaller)
+
+    def test_signatures(self):
+        self.assertEqual(vf.signature(125, 'm.kova:1:2: native test blocked in f: a reason\tp.test.kova "t"\n', "test"),
+                         "decline: a reason")
+        self.assertEqual(vf.signature(1, 'FAIL  p.test.kova "u"\n      panic: expect_eq failed: got "1", want "2" '
+                                         'at p.test.kova:3:5\n', "test"), "wrong-value")
+        self.assertEqual(vf.signature(1, "", "run"), "wrong-value")
+        self.assertEqual(vf.signature(0, "1 test: 1 passed, 0 failed\n", "test"), "pass")
+        two = ('m.kova:1:2: native test blocked in f: first\tp.test.kova "t"\n'
+               'm.kova:3:2: native test blocked in g: second\tp.test.kova "u"\n')
+        # a sanitizer's report is a finding, whatever else declined
+        self.assertNotIn("decline", vf.signature(125, two + "==1==ERROR: AddressSanitizer: heap-use-after-free\n", "test"))
+        self.assertEqual(vf.declines_in(two), ["first", "second"])
+
+    def test_a_known_decline_hides_no_other(self):
+        known = {"first": "repro"}
+        two = ('m.kova:1:2: native test blocked in f: std iterator: first\tp.test.kova "t"\n'
+               'm.kova:3:2: native test blocked in g: second\tp.test.kova "u"\n')
+        sig = vf.signature(125, two, "test")
+        self.assertEqual(sig, "decline: std iterator: first")
+        self.assertEqual((vf.sort_run(sig, two, known).cls, vf.sort_run(sig, two, known).sig),
+                         ("FINDING", "decline: second"))
+        self.assertEqual(vf.sort_run(sig, two, known | {"second": "repro"}).cls, "declined")
+        # the decline set: a program's recorded reason alone
+        self.assertEqual(vf.recorded(sig, two, "std iterator: first")[0], "CHANGED")
+        one = two.splitlines()[0] + "\n"
+        self.assertEqual(vf.recorded(vf.signature(125, one, "test"), one, "std iterator: first")[0], "known")
+
+    def test_a_map_of_lists_shows_every_value(self):
+        self.assertEqual(vf.digest_model("lists", {"k": [3, 4], "j": []}), "lists=k:3.4.,j:,;")
+        self.assertIn('        d->append("${z}.")', vf.digest_lines("lists", "lists"))
+
+    def test_a_ring_starts_at_its_head_modulo_its_slots(self):
+        d = vf.Data(text="", csv="", xs=[], ring=["a", "b"], head=3, m={}, set=[], n=0)
+        self.assertEqual([it.s for it in vf.items("useriter", d)], ["b", "a"])
+
+    def test_each_recorded_decline_is_one_reason_and_a_test(self):
+        # The set may be empty, its directory gone.
+        for d in sorted(vf.DECLINES.iterdir() if vf.DECLINES.is_dir() else ()):
+            with self.subTest(d.name):
+                self.assertEqual(len((d / "decline.txt").read_text().splitlines()), 1)
+                self.assertTrue(list(d.rglob("*.test.kova")))
+
+
+if __name__ == '__main__':
+    unittest.main()

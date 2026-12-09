@@ -1,0 +1,436 @@
+// The targets of `std::x509`: a certificate's DER parsed, PEM text parsed, a chain verified.
+// Each case draws its input from the real ones, mutates it with its generator, and runs it:
+// any outcome but a panic or a sanitizer's report is a pass.
+import std
+import std::random
+import std::testing
+import std::x509
+
+// One certificate of the inputs, mutated one to four times, through its tree or as bytes,
+// another certificate the donor of the pieces taken.
+fn mutated_der(rng: mut random::PredictableGenerator, inputs: Inputs) List<u8> {
+    var der: List<u8> = inputs.ders[below(mut rng, inputs.ders.len())].clone()
+    let donor: []u8 = inputs.ders[below(mut rng, inputs.ders.len())]
+    for _ in 0..<(1 + below(mut rng, 4)) {
+        if one_in(mut rng, 4) {
+            der = mutate_bytes(mut rng, der, donor)
+        } else {
+            der = mutate_der(mut rng, der, donor)
+        }
+    }
+    return der
+}
+
+// `x509::Certificate.parse` of a mutated certificate; one that parses is then checked for a
+// name and verified as its own root, which reads what parsing kept.
+fn parse_case(rng: mut random::PredictableGenerator, inputs: Inputs) String {
+    let der: List<u8> = mutated_der(mut rng, inputs)
+    let parsed: x509::Certificate!x509::ParseError = x509::Certificate.parse(der)
+    if parsed.error != null {
+        return "${parsed.error.kind:?}"
+    }
+    let names: [_]String = [
+        "example.com",
+        "*.example.com",
+        "127.0.0.1",
+        "::1",
+        "a.b.c.d.e.f.g.h.i.j.k.l",
+    ]
+    var name: String = names[below(mut rng, names.len())].clone()
+    if one_in(mut rng, 2) {
+        name = own_name(mut rng, parsed) ?? own name
+    }
+    let chain: [_]x509::Certificate = [parsed.clone()]
+    let verified: !std::IoError = x509::verify(chain, chain, name, testing::simulated_start())
+    if verified.error != null {
+        return "parsed, ${verified.error:?}"
+    }
+    return "parsed, verified"
+}
+
+// `x509::parse_pem` of a few of the bundle's blocks, or of a mutated certificate written as
+// PEM, with text between them and the text mutated as PEM's lines go wrong.
+fn pem_case(rng: mut random::PredictableGenerator, inputs: Inputs) String {
+    var text = List<u8>.new()
+    for _ in 0..<(1 + below(mut rng, 3)) {
+        if one_in(mut rng, 3) {
+            text->append("-----BEGIN CERTIFICATE-----\n")
+            text->append(base64_lines(mutated_der(mut rng, inputs)))
+            text->append("-----END CERTIFICATE-----\n")
+        } else {
+            text->append(inputs.blocks[below(mut rng, inputs.blocks.len())])
+            text->push('\n')
+        }
+        if one_in(mut rng, 4) {
+            text->append("# a comment\n\n")
+        }
+    }
+    for _ in 0..<below(mut rng, 4) {
+        if one_in(mut rng, 2) {
+            text = mutate_bytes(mut rng, text, "")
+        } else {
+            text = pem_mutated(mut rng, text)
+        }
+    }
+    let parsed: List<x509::Certificate>!x509::ParseError = x509::parse_pem(String.from(own text))
+    if parsed.error != null {
+        return "${parsed.error.kind:?}"
+    }
+    return "${parsed.len()} certificates"
+}
+
+// `text` with one of the pieces PEM reads put in, or a line end taken out.
+fn pem_mutated(rng: mut random::PredictableGenerator, text: []u8) List<u8> {
+    let pieces: [_]String = [
+        "-----BEGIN CERTIFICATE-----\n",
+        "-----END CERTIFICATE-----\n",
+        "-----BEGIN PRIVATE KEY-----\n",
+        "-----END PRIVATE KEY-----\n",
+        "-----BEGIN ",
+        "-----END ",
+        "-----\n",
+        "Proc-Type: 4,ENCRYPTED\n",
+        "\r\n",
+        "\n",
+        "=",
+        "==\n",
+        " ",
+        "\t",
+        "\x00",
+    ]
+    let at: usize = below(mut rng, text.len() + 1)
+    if one_in(mut rng, 4) {
+        // A line end taken out, joining two lines.
+        var i: usize = at
+        for i < text.len() && text[i] != '\n' {
+            i += 1
+        }
+        if i < text.len() {
+            return spliced(text, i, i + 1, "")
+        }
+        return text.clone()
+    }
+    return spliced(text, at, at, pieces[below(mut rng, pieces.len())])
+}
+
+// `x509::verify` of a limbo case's chain mutated: a certificate's DER mutated where the
+// result still parses; intermediates repeated, taken out, reordered, a root or another
+// case's certificate put among them; the name or the time changed. Three cases in four the
+// chain is first put under the fuzzer's keys (`sign.kova`), and a certificate mutated or put
+// in is signed again, so the mutation reaches what is checked after its signature: the
+// issuer's key usage and path length, a mutated intermediate's name constraints, a leaf's
+// names under them.
+fn verify_case(rng: mut random::PredictableGenerator, inputs: Inputs) String {
+    var k: usize = below(mut rng, inputs.chains.len())
+    if inputs.others.len() > 0 && one_in(mut rng, 2) {
+        k = inputs.others[below(mut rng, inputs.others.len())]
+    }
+    var chain: List<List<u8>> = inputs.chains[k].chain.clone()
+    var roots: List<List<u8>> = inputs.chains[k].roots.clone()
+    var name: String = inputs.chains[k].name.clone()
+    var now: i64 = inputs.chains[k].now
+    let signed: bool = !one_in(mut rng, 4)
+    if signed {
+        chain = inputs.signer.all_rewritten(chain)
+        roots = inputs.signer.all_rewritten(roots)
+    }
+    // A certificate the peer sent was mutated: the outcome says so.
+    var mutated = false
+    for _ in 0..<(1 + below(mut rng, 4)) {
+        let way: usize = below(mut rng, 11)
+        if way <= 2 && chain.len() > 0 {
+            // An intermediate mutated mostly, the peer's own less often.
+            var i: usize = below(mut rng, chain.len())
+            if chain.len() > 1 && !one_in(mut rng, 4) {
+                i = 1 + below(mut rng, chain.len() - 1)
+            }
+            let was: List<u8> = chain[i].clone()
+            chain[i] = parsing_mutation(mut rng, chain[i], inputs)
+            if signed {
+                chain[i] = inputs.signer.resigned(chain[i]) ?? chain[i].clone()
+            }
+            mutated = mutated || chain[i] != was
+        } else if way == 3 && roots.len() > 0 {
+            let i: usize = below(mut rng, roots.len())
+            roots[i] = parsing_mutation(mut rng, roots[i], inputs)
+            if signed {
+                roots[i] = inputs.signer.resigned(roots[i]) ?? roots[i].clone()
+            }
+        } else if way == 4 && chain.len() > 1 {
+            // An intermediate repeated, each copy's signature changed, so that the search
+            // checks each: its budget of signatures.
+            let i: usize = 1 + below(mut rng, chain.len() - 1)
+            for _ in 0..<(1 + below(mut rng, 120)) {
+                chain->push(signature_changed(mut rng, chain[i]))
+            }
+        } else if way == 5 {
+            // Another case's certificate, or a root, among the intermediates.
+            var piece: List<u8> = inputs.ders[below(mut rng, inputs.ders.len())].clone()
+            if roots.len() > 0 && one_in(mut rng, 2) {
+                piece = roots[below(mut rng, roots.len())].clone()
+            } else if signed {
+                piece = inputs.signer.rewritten(piece)
+            }
+            chain->push(own piece)
+        } else if way == 6 && chain.len() > 1 {
+            let i: usize = below(mut rng, chain.len() - 1)
+            let j: usize = 1 + below(mut rng, chain.len() - 1)
+            if one_in(mut rng, 2) {
+                let was: List<u8> = chain[i].clone()
+                chain[i] = chain[j].clone()
+                chain[j] = own was
+            } else {
+                chain = removed(chain, j)
+            }
+        } else if way == 7 {
+            name = name_mutated(mut rng, name)
+        } else if way >= 9 && chain.len() > 0 {
+            // A name changed (`name_changed`): of the peer's own mostly, else of an
+            // intermediate, a name constraint's among them.
+            let i: usize
+            if chain.len() > 1 && one_in(mut rng, 4) {
+                i = 1 + below(mut rng, chain.len() - 1)
+            } else {
+                i = 0
+            }
+            let was: List<u8> = chain[i].clone()
+            chain[i] = name_mutation(mut rng, chain[i])
+            if signed {
+                chain[i] = inputs.signer.resigned(chain[i]) ?? chain[i].clone()
+            }
+            mutated = mutated || chain[i] != was
+        } else {
+            let shifts: [_]i64 = [
+                i64(-1),
+                1,
+                -86400 * 365 * 10,
+                86400 * 365 * 10,
+                0x7fffffffffffffff,
+                -0x7fffffffffffffff,
+            ]
+            now = now +% shifts[below(mut rng, shifts.len())]
+        }
+    }
+    var parsed_chain = List<x509::Certificate>.new()
+    for der in chain {
+        let c: x509::Certificate!x509::ParseError = x509::Certificate.parse(der)
+        if c.error == null {
+            parsed_chain->push(own c)
+        }
+    }
+    // A name the peer's certificate has, mostly: a name not its own ends the verification
+    // before the search, as most of bettertls's cases do.
+    if parsed_chain.len() > 0 && !one_in(mut rng, 4) {
+        name = own_name(mut rng, parsed_chain[0]) ?? own name
+    }
+    var parsed_roots = List<x509::Certificate>.new()
+    for der in roots {
+        let c: x509::Certificate!x509::ParseError = x509::Certificate.parse(der)
+        if c.error == null {
+            parsed_roots->push(own c)
+        }
+    }
+    let verified: !std::IoError = x509::verify(parsed_chain, parsed_roots, name, at_seconds(now))
+    var outcome = "verified"
+    if verified.error != null {
+        outcome = "${verified.error:?}"
+    }
+    if mutated {
+        outcome = "mutated, ${outcome}"
+    }
+    if !constrained(parsed_chain) && !constrained(parsed_roots) {
+        return outcome
+    }
+    // Name constraints are compared once a path's signatures reach a root: where the
+    // verification passes, or fails only for the time or the name, they were compared and
+    // held (on the path or not); where it is untrusted, and passes with every constraint
+    // taken away, they refused it.
+    if verified.error == std::IoError.CertificateUntrusted {
+        let freed: !std::IoError = x509::verify(
+            unconstrained(parsed_chain),
+            unconstrained(parsed_roots),
+            name,
+            at_seconds(now),
+        )
+        if freed.error != std::IoError.CertificateUntrusted {
+            return "${outcome}, refused by name constraints"
+        }
+        return outcome
+    }
+    if (
+        verified.error == null
+        || verified.error == std::IoError.CertificateExpired
+        || verified.error == std::IoError.CertificateWrongName
+    ) {
+        return "${outcome}, name constraints held"
+    }
+    return outcome
+}
+
+// Whether a certificate of `certs` has name constraints on DNS names or IP addresses.
+fn constrained(certs: []x509::Certificate) bool {
+    for c in certs {
+        let n: usize = c.permitted_dns.len() + c.excluded_dns.len() + c.permitted_ips.len()
+        if n + c.excluded_ips.len() > 0 {
+            return true
+        }
+    }
+    return false
+}
+
+// `certs` with their name constraints on DNS names and IP addresses taken away.
+fn unconstrained(certs: []x509::Certificate) List<x509::Certificate> {
+    var out = List<x509::Certificate>.new()
+    for c in certs {
+        var freed: x509::Certificate = c.clone()
+        freed.permitted_dns = List<String>.new()
+        freed.excluded_dns = List<String>.new()
+        freed.permitted_ips = List<x509::IpRange>.new()
+        freed.excluded_ips = List<x509::IpRange>.new()
+        out->push(own freed)
+    }
+    return out
+}
+
+// One of the names `c` is for, a DNS name or an IP address as text; null where it has none.
+fn own_name(rng: mut random::PredictableGenerator, c: x509::Certificate) ?String {
+    let n: usize = c.dns_names.len() + c.ip_addresses.len()
+    if n == 0 {
+        return null
+    }
+    let i: usize = below(mut rng, n)
+    if i < c.dns_names.len() {
+        return c.dns_names[i].clone()
+    }
+    return ip_text(c.ip_addresses[i - c.dns_names.len()])
+}
+
+// The address `ip`, 4 or 16 bytes, as text: dotted, or 8 groups of hex.
+fn ip_text(ip: []u8) String {
+    var out = ""
+    if ip.len() == 4 {
+        out->append("${ip[0]}.${ip[1]}.${ip[2]}.${ip[3]}")
+        return out
+    }
+    let hex = "0123456789abcdef"
+    for i in 0..<ip.len() {
+        if i > 0 && i % 2 == 0 {
+            out->append(":")
+        }
+        out->push(hex[usize(ip[i] >> 4)])
+        out->push(hex[usize(ip[i] & 15)])
+    }
+    return out
+}
+
+// `der` mutated through its tree until it parses, up to 8 tries; else as it was.
+fn parsing_mutation(rng: mut random::PredictableGenerator, der: []u8, inputs: Inputs) List<u8> {
+    let donor: []u8 = inputs.ders[below(mut rng, inputs.ders.len())]
+    for _ in 0..<8 {
+        let tried: List<u8> = mutate_der(mut rng, der, donor)
+        let parsed: x509::Certificate!x509::ParseError = x509::Certificate.parse(tried)
+        if parsed.error == null {
+            return tried
+        }
+    }
+    return der.clone()
+}
+
+// `der` with one of its names changed (`name_changed`) where the result still parses, up to
+// 8 tries; else as it was.
+fn name_mutation(rng: mut random::PredictableGenerator, der: []u8) List<u8> {
+    let read: ?Tree = read_tree(der)
+    if read == null {
+        return der.clone()
+    }
+    for _ in 0..<8 {
+        var tree: Tree = read.clone()
+        if !name_changed(mut rng, mut tree) {
+            return der.clone()
+        }
+        let tried: List<u8> = tree.der()
+        if x509::Certificate.parse(tried).error == null {
+            return tried
+        }
+    }
+    return der.clone()
+}
+
+// `der` with a byte of its last 16, inside its signature, changed: it parses as before and
+// its signature fails.
+fn signature_changed(rng: mut random::PredictableGenerator, der: []u8) List<u8> {
+    var out: List<u8> = der.clone()
+    if out.len() > 16 {
+        out[out.len() - 1 - below(mut rng, 16)] ^= u8(1 + below(mut rng, 255))
+    }
+    return out
+}
+
+fn removed(list: []List<u8>, i: usize) List<List<u8>> {
+    var out = List<List<u8>>.new()
+    for k, item in list {
+        if k != i {
+            out->push(item.clone())
+        }
+    }
+    return out
+}
+
+// `name` changed as a name a server is asked for goes wrong: a label added or cut, a
+// wildcard, an IP address's spellings, a byte mutated.
+fn name_mutated(rng: mut random::PredictableGenerator, name: String) String {
+    let names: [_]String = [
+        "*.example.com",
+        "example.com.",
+        ".example.com",
+        "a..example.com",
+        "xn--bcher-kva.example",
+        "127.0.0.1",
+        "::ffff:127.0.0.1",
+        "0x7f.1",
+        "[::1]",
+        "",
+        ".",
+        "1:2:3:4:5:6:7:8:9",
+        ":::",
+        "1::2::3",
+        "::ffff:1.2.3.4.5",
+        "1:2:3:4:5:6:1.2.3.4",
+        "fffff::",
+        "::1.2.3",
+        "256.1.1.1",
+        "01.1.1.1",
+        "1.1.1.1.",
+    ]
+    let way: usize = below(mut rng, 4)
+    if way == 0 {
+        return names[below(mut rng, names.len())].clone()
+    }
+    if way == 1 {
+        return "a.${name}"
+    }
+    if way == 2 {
+        let dot: ?usize = name.index_of(".")
+        if dot != null {
+            return "*${name[dot..]}"
+        }
+        return name.clone()
+    }
+    return String.from(mutate_bytes(mut rng, name, ".-*:0f"))
+}
+
+// `seconds` from 1970 as a timestamp; seconds past the range give its nearest end, year 0 or
+// year 9999, so a shift by an `i64`'s extreme verifies at both.
+fn at_seconds(seconds: i64) std::Timestamp {
+    var s: i64 = seconds
+    if s < -62167219200 {
+        s = -62167219200
+    } else if s > 253402300799 {
+        s = 253402300799
+    }
+    let t: ?std::Timestamp = std::Timestamp.from_unix_seconds(s)
+    if t == null {
+        panic("${s} is past a timestamp's range")
+    }
+    return t
+}

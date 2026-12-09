@@ -1,0 +1,171 @@
+// Items an array literal borrows: a place is read where it lies, a new value is dropped
+// when the statement ends, and the array owns none of them. `filled` clones its one value
+// into each item, each then dropped on its own.
+import std
+import std::testing
+
+struct Pair {
+    a: String,
+    b: String,
+}
+
+struct Holder {
+    names: List<String>,
+    pair: ?Pair,
+}
+
+enum Missing implements std::Error {
+    Gone,
+}
+
+fn pair(a: String, b: String) Pair {
+    return Pair{ a: a.clone(), b: b.clone() }
+}
+
+fn bytes(n: u8) List<u8> {
+    var xs = List<u8>.new()
+    for i in 0..<n {
+        xs->push(i)
+    }
+    return xs
+}
+
+fn maybe_pair(ok: bool) Pair!Missing {
+    if !ok {
+        return Missing.Gone
+    }
+    return pair("m", "mm")
+}
+
+fn sizes(pairs: []Pair) usize {
+    var n: usize = 0
+    for p in pairs {
+        n += p.a.len() * 10 + p.b.len()
+    }
+    return n
+}
+
+fn lengths(lists: []List<u8>) usize {
+    var n: usize = 0
+    for xs in lists {
+        n = n * 10 + xs.len()
+    }
+    return n
+}
+
+fn present(items: []?Pair) usize {
+    var n: usize = 0
+    for item in items {
+        if item != null {
+            n += item.a.len()
+        }
+    }
+    return n
+}
+
+fn holders(hs: []Holder) usize {
+    var n: usize = 0
+    for h in hs {
+        n += h.names.len()
+        if h.pair != null {
+            n += h.pair.b.len()
+        }
+    }
+    return n
+}
+
+fn early(ok: bool) usize!Missing {
+    let kept: Pair = pair("k", "kk")
+    return sizes([kept, pair("x", "y"), try maybe_pair(ok)])
+}
+
+test "records an array literal borrows" {
+    let p: Pair = pair("aa", "b")
+    testing::expect_eq(sizes([p, pair("ccc", "dd"), Pair{ a: "${p.a}!", b: p.b }]), 21 + 32 + 31)
+    testing::expect(p.a == "aa" && p.b == "b")
+    var n: usize = 0
+    for q in [p, pair("e", "")] {
+        n += q.a.len()
+    }
+    testing::expect_eq(n, 3)
+}
+
+test "lists, absent arms and nested owners an array literal borrows" {
+    let xs: List<u8> = bytes(2)
+    testing::expect_eq(lengths([xs, bytes(3), List<u8>.new()]), 230)
+    testing::expect_eq(xs.len(), 2)
+    let p: ?Pair = pair("four", "")
+    testing::expect_eq(present([p, null, pair("seven..", "x")]), 11)
+    let h = Holder{ names: List<String>.from(["a".clone(), "b".clone()]), pair: null }
+    testing::expect_eq(holders([h, Holder{ names: List<String>.new(), pair: pair("", "xyz") }]), 5)
+    var total: usize = 0
+    for row in [["${xs.len()}", "b"], [p.a, "cc"]] {
+        for s in row {
+            total += s.len()
+        }
+    }
+    testing::expect_eq(total, 1 + 1 + 4 + 2)
+}
+
+test "a failed try in a later item drops the earlier ones" {
+    testing::expect(early(false).error != null)
+    let ok: usize!Missing = early(true)
+    if ok.error == null {
+        testing::expect_eq(ok, 12 + 11 + 12)
+    }
+}
+
+test "filled clones its value into each item" {
+    var lists = [3]List<u8>.filled(bytes(2))
+    lists[1]->push(9)
+    testing::expect(lists[0].len() == 2 && lists[1].len() == 3 && lists[2].len() == 2)
+    let p: Pair = pair("x", "yy")
+    var pairs = [12]Pair.filled(p)
+    pairs[11].a = "changed".clone()
+    testing::expect(pairs[0].a == "x" && pairs[11].a == "changed" && pairs[5].b == "yy")
+    testing::expect(p.a == "x")
+    let none = [2]?Pair.filled(null)
+    testing::expect(none[0] == null && none[1] == null)
+    let rows = [2][2]String.filled(["s".clone(), "t".clone()])
+    testing::expect(rows[1][0] == "s" && rows[0][1] == "t")
+    let holder = [2]Holder.filled(
+        Holder{ names: List<String>.from(["n".clone()]), pair: pair("q", "r") },
+    )
+    testing::expect(holder[1].names[0] == "n" && holder[0].pair != null)
+}
+
+fn fill_or_fail(ok: bool) usize!Missing {
+    let filled = [4]Pair.filled(try maybe_pair(ok))
+    return filled[3].b.len()
+}
+
+test "a failed try in the value filled makes nothing" {
+    testing::expect(fill_or_fail(false).error != null)
+    let n: usize!Missing = fill_or_fail(true)
+    testing::expect(n.error == null)
+}
+
+struct Refusal implements std::Error {
+    why: String,
+    at: u32,
+}
+
+fn refused(why: String, fail: bool) u32!Refusal {
+    if fail {
+        return Refusal{ why: why.clone(), at: 7 }
+    }
+    return 1
+}
+
+test "the errors of two results, borrowed side by side" {
+    let a: u32!Refusal = refused("first", true)
+    let b: u32!Refusal = refused("second", true)
+    let c: u32!Refusal = refused("third", false)
+    var n: usize = 0
+    for got in [a.error, b.error, c.error] {
+        if got != null {
+            n += got.why.len() + usize(got.at)
+        }
+    }
+    testing::expect_eq(n, 5 + 7 + 6 + 7)
+}

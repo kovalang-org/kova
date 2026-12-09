@@ -1,0 +1,125 @@
+// One `serialize` and one `deserialize` for every nesting of list, set
+// and a program's `Page<T>`.
+import std::json
+import std::serde
+import std::testing
+
+fn o(id: u64, item: String) Order {
+    return Order{ id: id, item: item.clone() }
+}
+
+fn orders() List<Order> {
+    return List<Order>.from([o(1, "pen"), o(2, "ink")])
+}
+
+test "List<Order> both ways" {
+    let text: String = try json::serialize(orders())
+    testing::expect_eq(text, "[{\"id\":1,\"item\":\"pen\"},{\"id\":2,\"item\":\"ink\"}]")
+    testing::expect_eq(try json::deserialize<List<Order>>(own text), orders())
+    let none: List<Order> = try json::deserialize<List<Order>>(" [ ] ")
+    testing::expect_eq(none.len(), 0)
+}
+
+// A read that `fault` refuses at `path`.
+fn refused<T: serde::Deserialize>(text: own String, fault: serde::Fault, path: String) {
+    let got: T!serde::DocumentError = json::deserialize<T>(own text)
+    if got.error == null {
+        panic("read, where a refusal was expected: ${fault} at ${path:?}")
+    }
+    testing::expect_eq(got.error.fault, fault)
+    testing::expect_eq(got.error.path, path)
+}
+
+test "an item's error names its index in the list" {
+    refused<List<Order>>(
+        "[{\"id\":1,\"item\":\"pen\"},{\"id\":true}]",
+        serde::Fault.ExpectedInteger,
+        "[1].id",
+    )
+}
+
+test "List<Page<Order>> both ways" {
+    var pages = List<Page<Order>>.new()
+    pages->push(Page<Order>{ items: orders(), next: "c2" })
+    pages->push(Page<Order>{ items: List<Order>.new(), .. })
+    let text: String = try json::serialize(pages)
+    testing::expect_eq(
+        text,
+        "[{\"items\":[{\"id\":1,\"item\":\"pen\"},{\"id\":2,\"item\":\"ink\"}],\"next\":\"c2\"},{\"items\":[],\"next\":null}]",
+    )
+    testing::expect_eq(try json::deserialize<List<Page<Order>>>(own text), pages)
+}
+
+test "Page<List<Order>> both ways" {
+    var lists = List<List<Order>>.new()
+    lists->push(orders())
+    let page = Page<List<Order>>{ items: own lists, .. }
+    let text: String = try json::serialize(page)
+    testing::expect_eq(
+        text,
+        "{\"items\":[[{\"id\":1,\"item\":\"pen\"},{\"id\":2,\"item\":\"ink\"}]],\"next\":null}",
+    )
+    testing::expect_eq(try json::deserialize<Page<List<Order>>>(own text), page)
+}
+
+test "Set<Tag> both ways; an item read twice is refused" {
+    var tags = Set<Tag>.new()
+    tags->add(Tag{ name: "x" })
+    tags->add(Tag{ name: "y" })
+    let text: String = try json::serialize(tags)
+    testing::expect_eq(text, "[\"x\",\"y\"]")
+    testing::expect_eq(try json::deserialize<Set<Tag>>(own text), tags)
+    refused<Set<Tag>>("[\"x\",\"x\"]", serde::Fault.Duplicate, "[1]")
+}
+
+test "a page whose items only read is read" {
+    let page: Page<Seen> = try json::deserialize<Page<Seen>>("{\"items\":[1,2]}")
+    testing::expect_eq(page.items.len(), 2)
+    testing::expect_eq(page.items[1], Seen{ id: 2 })
+}
+
+test "a tree that holds itself through a list, both ways, and ==" {
+    var kids = List<Tree<Order>>.new()
+    kids->push(Tree<Order>{ value: o(2, "ink"), kids: List<Tree<Order>>.new() })
+    let tree = Tree<Order>{ value: o(1, "pen"), kids: own kids }
+    let text: String = try json::serialize(tree)
+    testing::expect_eq(
+        text,
+        "{\"value\":{\"id\":1,\"item\":\"pen\"},\"kids\":[{\"value\":{\"id\":2,\"item\":\"ink\"},\"kids\":[]}]}",
+    )
+    let back: Tree<Order> = try json::deserialize<Tree<Order>>(own text)
+    testing::expect(back == tree)
+    testing::expect(back != Tree<Order>{ value: o(1, "pen"), kids: List<Tree<Order>>.new() })
+}
+
+// An open generic body: `List<T>` is a `serde::Serialize` where `T` is.
+fn save<T: serde::Serialize>(xs: List<T>) String!serde::SerializeError {
+    return try json::serialize(xs)
+}
+
+fn save_forest<T: serde::Serialize>(xs: List<Tree<T>>) String!serde::SerializeError {
+    return try json::serialize(xs)
+}
+
+fn load<T: serde::Deserialize>(text: own String) List<T>!serde::DocumentError {
+    return try json::deserialize<List<T>>(own text)
+}
+
+test "in a generic body, through its type parameter's constraint" {
+    testing::expect_eq(try save(orders()), try json::serialize(orders()))
+    let forest = List<Tree<Tag>>.from([
+        Tree<Tag>{ value: Tag{ name: "a" }, kids: List<Tree<Tag>>.new() },
+    ])
+    testing::expect_eq(try save_forest(forest), "[{\"value\":\"a\",\"kids\":[]}]")
+    testing::expect_eq(try load<Tag>("[\"q\"]"), List<Tag>.from([Tag{ name: "q" }]))
+}
+
+// An interface value: a `List<Tag>` is borrowed as a `serde::Serialize`.
+fn shown(x: serde::Serialize) String!serde::SerializeError {
+    return try json::serialize_indented(x, 2)
+}
+
+test "as an interface value" {
+    let tags = List<Tag>.from([Tag{ name: "a" }, Tag{ name: "b" }])
+    testing::expect_eq(try shown(tags), "[\n  \"a\",\n  \"b\"\n]")
+}

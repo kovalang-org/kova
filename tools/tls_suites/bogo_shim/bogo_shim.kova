@@ -1,0 +1,308 @@
+// bogo_shim: `std::tls`'s side of BoGo, BoringSSL's TLS test runner (bogo.sh). The runner
+// starts it once a test with the test's flags, as it starts BoringSSL's `bssl_shim`: it
+// connects to the runner at `-port`, sends `-shim-id`, shakes hands as a client trusting the
+// root of `-trust-cert` for the name `-host-name`, else `test`, the runner's certificates',
+// then sends back each byte the runner sends, XORed with 0xff, until the runner's
+// close_notify, and sends its own. A failure prints its `std::IoError` on standard error,
+// which the runner's `ErrorMap` (bogo_config.json) reads, and exits 1. A flag this client
+// can't honour exits 89, the runner's "unimplemented": the test is skipped; the flag goes on
+// a line of the file `BOGO_SHIM_UNIMPLEMENTED` names, if set, for bogo.sh's counts.
+import std
+import std::env
+import std::fs
+import std::net
+import std::stderr
+import std::stdout
+import std::tls
+import std::x509
+
+// The runner's code for a test this shim can't run.
+const UNIMPLEMENTED: u8 = 89
+
+// The name the runner's certificates are for, where `-host-name` names none. The shim
+// uses only the public TLS API: the certificate must match the requested name.
+// No call
+// refuses a chain its roots sign, so a test with `-verify-fail` is unimplemented.
+const RUNNER_NAME: String = "test"
+
+// The flags this shim takes that take no value; each other takes one. Not taken:
+// `-expect-hrr`, `-expect-no-hrr` and `-expect-curve-id`, which ask what the public API
+// doesn't tell, whether the server asked for a retry, and the group agreed; `-key-update`,
+// a KeyUpdate of the shim's own, which no call sends (one goes when the server asks, or
+// before the key's record limit).
+const SWITCHES: [13]String = [
+    "-ipv6",
+    "-shim-writes-first",
+    // `-shim-writes-first`, whose write BoringSSL's shim leaves unfinished until it has
+    // read: this one's write is done before it reads.
+    "-read-with-unfinished-write",
+    "-shim-shuts-down",
+    // The stream ended with no close_notify, `Reset`, fails the test.
+    "-check-close-notify",
+    // This client always verifies, and its verification is the only one there is.
+    "-verify-peer",
+    "-use-custom-verify-callback",
+    "-expect-verify-result",
+    // BoringSSL's choice among its own calls, of which this API has one: nonblocking I/O,
+    // and the handshake at the first read or write. Each test with either has a twin
+    // without it.
+    "-async",
+    "-implicit-handshake",
+    // What this client does anyway: it offers TLS 1.3 and 1.2, none older. Not taken:
+    // `-no-tls13`, `-no-tls12`, which it offers always, and `-no-legacy-server-connect`, as it
+    // takes a TLS 1.2 server that sends no renegotiation_info (it renegotiates never, as Go).
+    "-no-tls11",
+    "-no-tls1",
+    // TLS 1.2's extended master secret used, which the API doesn't show: the runner passes
+    // it only where its side requires the extension, and the server's Finished verifies only
+    // where both sides made the master secret alike (and in TLS 1.3, which has no other).
+    "-expect-extended-master-secret",
+]
+
+// The flags this shim takes, with a value, where the value is what this client does: a
+// highest version of TLS 1.3 (772), a lowest at or below TLS 1.2 (769 to 771: it takes none
+// below 1.2 anyway); `-expect-version`, any, as the server chooses between the two this
+// client offers, and the runner checks the version agreed; `-curves`, once a group, where they are this client's groups in its order,
+// X25519MLKEM768 (4588), X25519 (29), P-256 (23), some left out, the first one whose share
+// it sends; `-verify-prefs`, once a scheme, where each is one this client takes in a
+// CertificateVerify; the runner's port, id, root and name. A list of groups or schemes
+// shorter than this client's is taken: the client offers the rest too, and sends both its
+// shares, which a test sees only where it checks the offer itself (`bogo_config.json`
+// disables each such by name, with why).
+const SETTINGS: [9]String = [
+    "-port",
+    "-shim-id",
+    "-trust-cert",
+    "-host-name",
+    "-max-version",
+    "-min-version",
+    "-expect-version",
+    "-curves",
+    "-verify-prefs",
+]
+
+// The groups this client offers, in its order, as `-curves` names them; the first two are
+// those whose shares it sends.
+const CURVES: [3]String = ["4588", "29", "23"]
+
+// The signature schemes this client takes in a CertificateVerify, as `-verify-prefs` names
+// them: ECDSA P-256 and P-384, RSA-PSS with SHA-256, 384 and 512.
+const VERIFY_SCHEMES: [5]String = ["1027", "1283", "2052", "2053", "2054"]
+
+// A flag this shim can't honour, with its value where the value is what it can't.
+struct Unimplemented implements std::Error {
+    flag: String,
+}
+
+// The test as the runner's flags describe it.
+struct Test {
+    port: String,
+    shim_id: u64,
+    ipv6: bool,
+    trust_cert: String,
+    host_name: String,
+    writes_first: bool,
+    shuts_down: bool,
+    check_close_notify: bool,
+}
+
+fn main(args: []String, io: std::Io) u8!std::IoError {
+    if args.len() == 2 && args[1] == "-is-handshaker-supported" {
+        try stdout::print("No\n", io)
+        return 0
+    }
+    let parsed: Test!Unimplemented = parse(args)
+    if parsed.error != null {
+        try note(parsed.error.flag, io)
+        return UNIMPLEMENTED
+    }
+    let ran: !std::IoError = parsed.run(io)
+    if ran.error != null {
+        stderr::print("error ${ran.error:?}: ${ran.error}\n", io)
+        return 1
+    }
+    return 0
+}
+
+// The test `args` describe, or the first flag of them this shim can't honour, with its value
+// where the value is what it can't. The kinds of test this client has no side for come
+// first, each counted as itself.
+fn parse(args: []String) Test!Unimplemented {
+    for kind in ["-server", "-dtls", "-quic"] {
+        if holds(args, kind) {
+            return Unimplemented{ flag: kind.clone() }
+        }
+    }
+    var spec = Test{
+        port: "",
+        shim_id: 0,
+        ipv6: false,
+        trust_cert: "",
+        host_name: RUNNER_NAME.clone(),
+        writes_first: false,
+        shuts_down: false,
+        check_close_notify: false,
+    }
+    var curves = List<String>.new()
+    var i: usize = 1
+    for i < args.len() {
+        let flag: String = args[i].clone()
+        i += 1
+        if holds(SWITCHES, flag) {
+            if flag == "-ipv6" {
+                spec.ipv6 = true
+            } else if flag == "-shim-writes-first" || flag == "-read-with-unfinished-write" {
+                spec.writes_first = true
+            } else if flag == "-shim-shuts-down" {
+                spec.shuts_down = true
+            } else if flag == "-check-close-notify" {
+                spec.check_close_notify = true
+            }
+            continue
+        }
+        if !holds(SETTINGS, flag) || i == args.len() {
+            return Unimplemented{ flag: own flag }
+        }
+        let value: String = args[i].clone()
+        i += 1
+        if flag == "-port" {
+            spec.port = own value
+        } else if flag == "-shim-id" {
+            spec.shim_id = u64.parse(value) ?? 0
+        } else if flag == "-trust-cert" {
+            spec.trust_cert = own value
+        } else if flag == "-host-name" {
+            spec.host_name = own value
+        } else if flag == "-curves" {
+            curves->push(own value)
+        } else if flag == "-verify-prefs" {
+            if !holds(VERIFY_SCHEMES, value) {
+                return Unimplemented{ flag: "${flag} ${value}" }
+            }
+        } else if flag == "-min-version" {
+            if !holds(["769", "770", "771"], value) {
+                return Unimplemented{ flag: "${flag} ${value}" }
+            }
+        } else if flag == "-expect-version" {
+            continue
+        } else if value != "772" {
+            return Unimplemented{ flag: "${flag} ${value}" }
+        }
+    }
+    if !in_order(curves) {
+        let named: String = curves.join(" ")
+        return Unimplemented{ flag: "-curves ${named}" }
+    }
+    // After its own close_notify, the shim would read the runner's: `close` ends the
+    // connection, with no half of it left to read.
+    if spec.shuts_down && spec.check_close_notify {
+        return Unimplemented{ flag: "-check-close-notify -shim-shuts-down" }
+    }
+    return spec
+}
+
+// Whether `curves` are groups of `CURVES`, in its order, the first one whose share the client
+// sends, or none.
+fn in_order(curves: []String) bool {
+    if curves.len() > 0 && !holds(CURVES[..<2], curves[0]) {
+        return false
+    }
+    var at: usize = 0
+    for curve in curves {
+        for at < CURVES.len() && CURVES[at] != curve {
+            at += 1
+        }
+        if at == CURVES.len() {
+            return false
+        }
+        at += 1
+    }
+    return true
+}
+
+// Whether `list` holds `s`.
+fn holds(list: []String, s: String) bool {
+    for item in list {
+        if item == s {
+            return true
+        }
+    }
+    return false
+}
+
+// Adds `flag` to the file `BOGO_SHIM_UNIMPLEMENTED` names, where it is set.
+fn note(flag: String, io: std::Io) !std::IoError {
+    let path: ?String = env::get("BOGO_SHIM_UNIMPLEMENTED", io)
+    if path == null || path.len() == 0 {
+        return
+    }
+    var file = try fs::FileWriter.open(path, fs::IfExists.Append, io)
+    try file->write("${flag}\n", io)
+}
+
+// Runs the test: the connection, the handshake, then the echo, as `bssl_shim`'s.
+fn (spec: Test).run(io: std::Io) !std::IoError {
+    let roots: tls::Roots = try spec.roots(io)
+    let address: String
+    if spec.ipv6 {
+        address = "[::1]:${spec.port}"
+    } else {
+        address = "127.0.0.1:${spec.port}"
+    }
+    var conn = try net::Connection.open(address, io)
+    var id = List<u8>.new()
+    for shift in [_]u64([0, 8, 16, 24, 32, 40, 48, 56]) {
+        id->push(u8((spec.shim_id >> shift) & 0xff))
+    }
+    try conn->write(id, io)
+    var secure = try tls::Connection.client(own conn, spec.host_name, roots, io)
+    if spec.writes_first {
+        try secure->write("hello", io)
+    }
+    if !spec.shuts_down {
+        // 512 bytes a read, as `bssl_shim`, so a record may take more than one.
+        var buf = List<u8>.filled(512, 0)
+        for {
+            let got: ?[]u8!std::IoError = secure->read(mut buf, io)
+            if got.error == std::IoError.Reset && !spec.check_close_notify {
+                // The stream ended with no close_notify: `bssl_shim` stops there too, unless
+                // asked to check for one.
+                return
+            }
+            if got.error != null {
+                return got.error
+            }
+            if got == null {
+                break
+            }
+            var reply: List<u8> = got.clone()
+            for j in 0..<got.len() {
+                reply[j] = reply[j] ^ 0xff
+            }
+            try secure->write(reply, io)
+        }
+    }
+    try (own secure).close(io)
+}
+
+// The roots the test trusts: the runner's, of `-trust-cert`; where it names none, as for the
+// runner's certificate that is no certificate, one root of none of its chains, `OTHER_ROOT`.
+fn (spec: Test).roots(io: std::Io) tls::Roots!std::IoError {
+    let pem: String
+    if spec.trust_cert.len() > 0 {
+        var file = try fs::FileReader.open(spec.trust_cert, io)
+        pem = try file->read_all(64 << 20, io)
+    } else {
+        pem = OTHER_ROOT
+    }
+    let roots: tls::Roots!x509::ParseError = tls::Roots.parse_pem(pem)
+    if roots.error != null {
+        stderr::print("roots: ${roots.error.kind} at ${roots.error.at}\n", io)
+        return std::IoError.Other
+    }
+    return roots
+}
+
+// A root none of the runner's chains lead to: the Kova Numbers Root in
+// tests/cases/security/tls13_flight/numbers.kova, a self-signed P-256 key.
+const OTHER_ROOT: String = "-----BEGIN CERTIFICATE-----\nMIIBaTCCAQ+gAwIBAgIBATAKBggqhkjOPQQDAjAcMRowGAYDVQQDExFBcmFuIE51\nbWJlcnMgUm9vdDAeFw0yNTAxMDEwMDAwMDBaFw0zMDAxMDEwMDAwMDBaMBwxGjAY\nBgNVBAMTEUFyYW4gTnVtYmVycyBSb290MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcD\nQgAEnpf+GvSnntZxTKxHsM+uMRlKlGxFFgnzuyLfCqAYFagAxTFMxCGnhoz9b9uS\nTIpyyybcJ8CrHt4sqJ1LszNnjKNCMEAwDgYDVR0PAQH/BAQDAgIEMA8GA1UdEwEB\n/wQFMAMBAf8wHQYDVR0OBBYEFI/NVPuh36lIvPnWbBr/LOqSFYjjMAoGCCqGSM49\nBAMCA0gAMEUCIG/5dhXtMIReBAqwxc03YGaYbVuA+84Rq51iASIxf96YAiEA6wAB\nrwiQ4Y0EpQDcC+iBPj1/y+wZPnUYfQOSYW/DohQ=\n-----END CERTIFICATE-----\n"

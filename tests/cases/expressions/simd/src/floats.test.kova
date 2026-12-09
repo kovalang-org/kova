@@ -1,0 +1,90 @@
+// `std::simd`'s functions of floats, lane by lane, each as `std::math`'s of one number.
+import std::math
+import std::simd
+import std::testing
+
+// The bits of each lane, so a zero's sign and a NaN's payload count.
+fn bits(v: f32x4) [4]u32 {
+    var lanes: [4]f32 = [0.0, 0.0, 0.0, 0.0]
+    v.store(mut lanes)
+    return [
+        f32.to_bits(lanes[0]),
+        f32.to_bits(lanes[1]),
+        f32.to_bits(lanes[2]),
+        f32.to_bits(lanes[3]),
+    ]
+}
+
+test "sqrt, floor, ceil, round and trunc of each lane" {
+    let v = f32x4.load([4.0, -2.5, 2.5, -0.0])
+    testing::expect_eq(
+        "${simd::sqrt(f32x4.load([4.0, 2.0, 0.25, -0.0]))}",
+        "[2.0, 1.4142135, 0.5, -0.0]",
+    )
+    testing::expect(math::is_nan(simd::sqrt(v).sum()))
+    testing::expect_eq("${simd::floor(v)}", "[4.0, -3.0, 2.0, -0.0]")
+    testing::expect_eq("${simd::ceil(v)}", "[4.0, -2.0, 3.0, -0.0]")
+    testing::expect_eq("${simd::round(v)}", "[4.0, -3.0, 3.0, -0.0]")
+    testing::expect_eq("${simd::trunc(v)}", "[4.0, -2.0, 2.0, -0.0]")
+    testing::expect_eq("${simd::ceil(f32x4.filled(-0.5))}", "[-0.0, -0.0, -0.0, -0.0]")
+    let w = f64x4.load([1e300, -1.5, 0.49999999999999994, 9.0])
+    testing::expect_eq("${simd::round(w)}", "[1e300, -2.0, 0.0, 9.0]")
+    testing::expect_eq("${simd::sqrt(f64x2.load([9.0, 2.0]))}", "[3.0, 1.4142135623730951]")
+}
+
+test "abs and copysign take the sign, a zero's and a NaN's too" {
+    let nan = f32.from_bits(0xFFC0_0001)
+    let v = f32x4.load([-0.0, -f32.INF, nan, 3.5])
+    let want_abs: [4]u32 = [0x0000_0000, 0x7F80_0000, 0x7FC0_0001, 0x4060_0000]
+    testing::expect(bits(simd::abs(v)) == want_abs)
+    let signs = f32x4.load([-1.0, 0.0, -0.0, nan])
+    let want_copy: [4]u32 = [0x8000_0000, 0x7F80_0000, 0xFFC0_0001, 0xC060_0000]
+    testing::expect(bits(simd::copysign(v, signs)) == want_copy)
+    testing::expect_eq("${simd::abs(f64x2.load([-2.0, 0.5]))}", "[2.0, 0.5]")
+}
+
+// `0.1 * 10.0 - 1.0` rounds the product first, to exactly 1.0; fused, the error of `0.1` shows.
+test "fma rounds once" {
+    let a = f64x2.filled(0.1)
+    let b = f64x2.filled(10.0)
+    let c = f64x2.filled(-1.0)
+    testing::expect_eq("${a * b + c}", "[0.0, 0.0]")
+    testing::expect_eq("${simd::fma(a, b, c)}", "[5.551115123125783e-17, 5.551115123125783e-17]")
+    testing::expect_eq(
+        "${simd::fma(f32x8.filled(2.0), f32x8.filled(3.0), f32x8.filled(1.0))}",
+        "[7.0, 7.0, 7.0, 7.0, 7.0, 7.0, 7.0, 7.0]",
+    )
+}
+
+// `math::min` and `math::max`'s rules in each lane: of equal lanes, `min` gives `a`'s and
+// `max` `b`'s, so a zero's sign follows the order; a NaN in either is passed on, of two
+// `min`'s second and `max`'s first.
+test "min and max pass a NaN on and keep the order's zero" {
+    let nan_a = f32.from_bits(0x7FC0_0001)
+    let nan_b = f32.from_bits(0xFFC0_0002)
+    let a = f32x4.load([nan_a, 1.0, nan_a, 0.0])
+    let b = f32x4.load([2.0, nan_b, nan_b, -0.0])
+    let want_min: [4]u32 = [0x7FC0_0001, 0xFFC0_0002, 0xFFC0_0002, 0x0000_0000]
+    let want_max: [4]u32 = [0x7FC0_0001, 0xFFC0_0002, 0x7FC0_0001, 0x8000_0000]
+    testing::expect(bits(simd::min(a, b)) == want_min)
+    testing::expect(bits(simd::max(a, b)) == want_max)
+    let zeros_min: [4]u32 = [0x8000_0000, 0x8000_0000, 0x8000_0000, 0x8000_0000]
+    testing::expect(bits(simd::min(f32x4.filled(-0.0), f32x4.filled(0.0))) == zeros_min)
+    testing::expect(bits(simd::max(f32x4.filled(0.0), f32x4.filled(-0.0))) == zeros_min)
+    // Each lane as `math::min` gives it.
+    let xs: [_]f32 = [nan_a, 1.0, nan_a, 0.0]
+    let ys: [_]f32 = [2.0, nan_b, nan_b, -0.0]
+    var lanes: [4]f32 = [0.0, 0.0, 0.0, 0.0]
+    simd::min(a, b).store(mut lanes)
+    for i in 0..<4 {
+        testing::expect_eq(f32.to_bits(lanes[i]), f32.to_bits(math::min(xs[i], ys[i])))
+    }
+    simd::max(a, b).store(mut lanes)
+    for i in 0..<4 {
+        testing::expect_eq(f32.to_bits(lanes[i]), f32.to_bits(math::max(xs[i], ys[i])))
+    }
+    testing::expect_eq(
+        "${simd::max(f64x4.load([1.0, -3.0, 8.0, 2.0]), f64x4.filled(2.0))}",
+        "[2.0, 2.0, 8.0, 2.0]",
+    )
+}

@@ -1,0 +1,272 @@
+import std
+import std::testing
+
+// Review variants: untried fallible place bindings (one owner per arm on match,
+// early return, own and panic), a plain-data success copy, and caller-prepared
+// zero-sized and nullable owning places.
+
+enum Gone implements std::Error {
+    Missing {
+        text: String,
+    },
+}
+
+struct Crate {
+    grid: [3]String,
+    notes: List<String>,
+    tag: ?String,
+}
+
+fn new_crate() Crate {
+    return Crate{
+        grid: [
+            "first long heap allocation for an array element".clone(),
+            "second long heap allocation for an array element".clone(),
+            "third long heap allocation for an array element".clone(),
+        ],
+        notes: List<String>.from(["an independently allocated note on the heap".clone()]),
+        tag: "an independently allocated tag on the heap".clone(),
+    }
+}
+
+fn (c: mut Crate)->lookup(ok: bool) mut Crate!Gone in c {
+    if ok {
+        return c
+    }
+    return Gone.Missing{ text: "a separately allocated failure from lookup".clone() }
+}
+
+fn (c: mut Crate)->notes_of(ok: bool) mut List<String>!Gone in c {
+    if ok {
+        return c.notes
+    }
+    return Gone.Missing{ text: "a separately allocated failure from notes".clone() }
+}
+
+fn (c: mut Crate)->tag_of(ok: bool) mut ?String!Gone in c {
+    if ok {
+        return c.tag
+    }
+    return Gone.Missing{ text: "a separately allocated failure from tag".clone() }
+}
+
+fn (c: Crate).fetch_grid(ok: bool) [3]String!Gone in c {
+    if ok {
+        return c.grid
+    }
+    return Gone.Missing{ text: "a separately allocated failure from grid".clone() }
+}
+
+fn (c: mut Crate)->run_lookup(ok: bool) bool {
+    let r: Crate!Gone = c->lookup(ok)
+    match r.error {
+        null => return r.grid[2].starts_with("third")
+        Gone.Missing => return r.error.text.ends_with("lookup")
+    }
+}
+
+fn (c: mut Crate)->run_notes(ok: bool, early: bool) bool {
+    let r: List<String>!Gone = c->notes_of(ok)
+    if early {
+        return true
+    }
+    if r.error != null {
+        match r.error {
+            Gone.Missing => return r.error.text.ends_with("notes")
+        }
+    }
+    return r[0].starts_with("an independently")
+}
+
+fn (c: mut Crate)->run_tag(ok: bool) bool {
+    let r: ?String!Gone = c->tag_of(ok)
+    if r.error != null {
+        let e: Gone = own r.error
+        match e {
+            Gone.Missing => return e.text.ends_with("tag")
+        }
+    }
+    if r == null {
+        return false
+    }
+    return r.starts_with("an independently")
+}
+
+test "untried writable fallible bindings keep one owner in both arms" {
+    var c: Crate = new_crate()
+    testing::expect(c->run_lookup(true) && c->run_lookup(false))
+    testing::expect(c->run_notes(true, false) && c->run_notes(false, false))
+    testing::expect(c->run_notes(true, true) && c->run_notes(false, true))
+    testing::expect(c->run_tag(true) && c->run_tag(false))
+    testing::expect(c.grid[0].starts_with("first") && c.notes.len() == 1 && c.tag != null)
+}
+
+test "held success array does not copy its owners" {
+    let c: Crate = new_crate()
+    let r: [3]String!Gone = c.fetch_grid(true)
+    if r.error == null {
+        testing::expect(r[0].starts_with("first"))
+    }
+    let f: [3]String!Gone = c.fetch_grid(false)
+    testing::expect(f.error != null)
+    testing::expect(c.grid[2].starts_with("third"))
+}
+
+test "panic with held success" panics "abort success" {
+    var c: Crate = new_crate()
+    let r: Crate!Gone = c->lookup(true)
+    testing::expect(r.error == null)
+    panic("abort success")
+}
+
+test "panic with owned failure" panics "abort error" {
+    var c: Crate = new_crate()
+    let r: List<String>!Gone = c->notes_of(false)
+    testing::expect(r.error != null)
+    panic("abort error")
+}
+
+struct Pixel {
+    color: [3]u8,
+    at: [2]u32,
+}
+
+enum Bad implements std::Error {
+    Why {
+        text: String,
+    },
+}
+
+fn first_pixel(pixels: List<Pixel>, fail: bool) Pixel!Bad in pixels {
+    if fail || pixels.len() == 0 {
+        return Bad.Why{ text: "a heap-allocated reason for the failure".clone() }
+    }
+    return pixels[0]
+}
+
+fn scribble() u32 {
+    var a = [64]u32.filled(7)
+    for i in 0..<64 {
+        a[i] = a[i] * 5 + u32(i)
+    }
+    return a[3] - a[3]
+}
+
+fn copied_pixel(pixels: mut List<Pixel>, fail: bool, early: bool) u32 {
+    let r: Pixel!Bad = first_pixel(pixels, fail)
+    pixels[0].color[0] = 99
+    pixels[0].at[1] = 77
+    if early {
+        return 5
+    }
+    if r.error != null {
+        match r.error {
+            Bad.Why => testing::expect(r.error.text.starts_with("a heap-allocated"))
+        }
+        return 0
+    }
+    testing::expect(scribble() == 0)
+    return u32(r.color[0]) + r.at[1]
+}
+
+test "a plain-data success is a copy; the error has one owner" {
+    var pixels = List<Pixel>.from([Pixel{ color: [1, 2, 3], at: [4, 6] }])
+    testing::expect(copied_pixel(mut pixels, false, false) == 7)
+    pixels[0] = Pixel{ color: [1, 2, 3], at: [4, 6] }
+    testing::expect(copied_pixel(mut pixels, true, false) == 0)
+    testing::expect(copied_pixel(mut pixels, true, true) == 5)
+    testing::expect(copied_pixel(mut pixels, false, true) == 5)
+}
+
+test "a copied error survives to a panic" panics "abort copied" {
+    var pixels = List<Pixel>.from([Pixel{ color: [1, 2, 3], at: [4, 6] }])
+    let r: Pixel!Bad = first_pixel(pixels, true)
+    pixels[0].color[0] = 9
+    testing::expect(r.error != null)
+    panic("abort copied")
+}
+
+struct EmptyCell implements std::Equality {}
+
+struct Owner {
+    count: u32,
+    last: EmptyCell,
+    none: [0]u32,
+    name: String,
+}
+
+fn (o: mut Owner)->cell(present: bool) ?mut EmptyCell in o {
+    o.count += 1
+    if present {
+        return o.last
+    }
+    return null
+}
+
+fn (o: mut Owner)->whole() mut EmptyCell in o {
+    o.count += 10
+    return o.last
+}
+
+fn (o: mut Owner)->nothing() mut [0]u32 in o {
+    o.count += 100
+    return o.none
+}
+
+fn (o: mut Owner)->relay_whole() mut EmptyCell in o {
+    return o->whole()
+}
+
+fn (o: mut Owner)->name_of(present: bool) ?mut String in o {
+    if present {
+        return o.name
+    }
+    return null
+}
+
+fn (o: mut Owner)->relay_name(present: bool) ?mut String in o {
+    return o->name_of(present)
+}
+
+fn new_owner() Owner {
+    return Owner{
+        count: 0,
+        last: EmptyCell{},
+        none: [],
+        name: "a heap-allocated name of the owner".clone(),
+    }
+}
+
+test "zero-sized places through copied reads and writable lets" {
+    var o: Owner = new_owner()
+    let a: EmptyCell = o->relay_whole()
+    let b: [0]u32 = o->nothing()
+    let w: mut EmptyCell = mut o->whole()
+    w.* = EmptyCell{}
+    let n: ?EmptyCell = o->cell(false)
+    let m: ?mut EmptyCell = mut o->cell(true)
+    if m != null {
+        m.* = EmptyCell{}
+    }
+    testing::expect(a == EmptyCell{} && b.len() == 0 && n == null && o.count == 122)
+}
+
+test "a nullable relayed owning place is read once and replaced in place" {
+    var o: Owner = new_owner()
+    let copy: ?String = o->relay_name(true)
+    testing::expect(copy != null && copy.starts_with("a heap"))
+    let none: ?String = o->relay_name(false)
+    testing::expect(none == null)
+    let place: ?mut String = mut o->relay_name(true)
+    if place != null {
+        place.* = "a replacement heap-allocated name".clone()
+    }
+    testing::expect(o.name.starts_with("a replacement"))
+}
+
+test "panic while a zero-sized place is bound" panics "abort place" {
+    var o: Owner = new_owner()
+    let w: mut EmptyCell = mut o->whole()
+    w.* = EmptyCell{}
+    panic("abort place")
+}

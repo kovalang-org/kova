@@ -1,0 +1,91 @@
+import std
+// What BoGo, BoringSSL's TLS test runner (`zig build tls-suites -Dsuite=bogo`), found, each
+// shown here by a fake peer: the record the first ClientHello goes in, the
+// change_cipher_spec before the client's first record under a key, an alert's too, and the
+// shape of a CertificateRequest's extensions.
+import std::net
+import std::testing
+
+test "the first ClientHello's record names TLS 1.0, as Go's and BoringSSL's" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var listener = try net::Listener.open("example.com:443", io)
+    let heard: Heard
+    let outcome: String
+    taskgroup (io) {
+        heard = try spawn peer(mut listener, handshake_failure, io)
+        outcome = spawn connect("example.com:443", "example.com", io)
+    }
+    testing::expect_eq(outcome, FAILED)
+    testing::expect(heard.hello[..<3] == [u8(22), 3, 1])
+}
+
+test "the change_cipher_spec goes before the client's first record under a key, an alert's too" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    let seen: Seen = try against(alpn, "numbers.example", NUMBERS_ROOT, io)
+    testing::expect_eq(seen.outcome, FAILED)
+    testing::expect(seen.rest[..<6] == CLIENT_CCS)
+    testing::expect_eq(seen.sent, sealed_alert(110))
+}
+
+test "a CertificateRequest's certificate_authorities of no names: decode_error" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    let seen: Seen = try against(no_authorities, "numbers.example", NUMBERS_ROOT, io)
+    testing::expect_eq(seen.outcome, FAILED)
+    testing::expect_eq(seen.sent, sealed_alert(50))
+}
+
+fn no_authorities(hello: []u8) List<u8> {
+    return request(hello, extension(47, [u8(0), 0]))
+}
+
+test "a CertificateRequest's certificate_authorities with bytes after its names: decode_error" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    let seen: Seen = try against(authorities_and_more, "numbers.example", NUMBERS_ROOT, io)
+    testing::expect_eq(seen.outcome, FAILED)
+    testing::expect_eq(seen.sent, sealed_alert(50))
+}
+
+fn authorities_and_more(hello: []u8) List<u8> {
+    return request(hello, extension(47, [u8(0), 4, 0, 2, 0x30, 0, 0]))
+}
+
+test "a CertificateRequest's name of no bytes, or signature_algorithms of no schemes: decode_error" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    let name: Seen = try against(empty_name, "numbers.example", NUMBERS_ROOT, io)
+    testing::expect_eq(name.outcome, FAILED)
+    testing::expect_eq(name.sent, sealed_alert(50))
+    let schemes: Seen = try against(no_schemes, "numbers.example", NUMBERS_ROOT, io)
+    testing::expect_eq(schemes.outcome, FAILED)
+    testing::expect_eq(schemes.sent, sealed_alert(50))
+}
+
+fn empty_name(hello: []u8) List<u8> {
+    return request(hello, extension(47, [u8(0), 2, 0, 0]))
+}
+
+fn no_schemes(hello: []u8) List<u8> {
+    var body = List<u8>.from([u8(0)])
+    let extensions: List<u8> = extension(13, [u8(0), 0])
+    put16(mut body, u16(extensions.len()))
+    body->append(own extensions)
+    return flight(hello, [no_extensions(), handshake_message(13, body)])
+}
+
+// The ServerHello, EncryptedExtensions, then a CertificateRequest of no context whose
+// extensions are `signature_algorithms`, of ECDSA P-256 with SHA-256, and `more`.
+fn request(hello: []u8, more: []u8) List<u8> {
+    var extensions: List<u8> = extension(13, [u8(0), 2, 0x04, 0x03])
+    extensions->append(more)
+    var body = List<u8>.from([u8(0)])
+    put16(mut body, u16(extensions.len()))
+    body->append(own extensions)
+    return flight(hello, [no_extensions(), handshake_message(13, body)])
+}

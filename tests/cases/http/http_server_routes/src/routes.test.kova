@@ -1,0 +1,86 @@
+import std
+import std::http
+import std::httptest
+import std::testing
+
+fn relay(_: http::Request, _: bool, _: std::Io) http::Response!std::IoError {
+    return http::Response.empty(200)
+}
+
+test "an unmatched path reaches the relay" (sim: testing::World) {
+    var table = http::Routes<bool>.new()
+    table->add(http::Method.Get, "/{rest...}", relay)
+    let req = http::ClientRequest.new(http::Method.Get, "http://proxy.test/v1/models")
+    let io: std::Io = sim.io()
+    let answer: httptest::Recorded = try httptest::call(table, false, req, io)
+    testing::expect_eq(answer.status, 200)
+}
+
+fn tail(req: http::Request, _: bool, _: std::Io) http::Response!std::IoError {
+    return http::Response.text(200, req.parameter("rest").clone())
+}
+
+fn item_tail(req: http::Request, _: bool, _: std::Io) http::Response!std::IoError {
+    return http::Response.text(200, "${req.parameter("id")}:${req.parameter("rest")}")
+}
+
+fn item(req: http::Request, _: bool, _: std::Io) http::Response!std::IoError {
+    return http::Response.text(200, "item:${req.parameter("id")}")
+}
+
+fn exact_item(_: http::Request, _: bool, _: std::Io) http::Response!std::IoError {
+    return http::Response.text(200, "exact")
+}
+
+fn route_answer(
+    table: http::Routes<bool>,
+    path: String,
+    io: std::Io,
+) httptest::Recorded!std::IoError {
+    let req = http::ClientRequest.new(http::Method.Get, "http://proxy.test${path}")
+    return try httptest::call(table, false, req, io)
+}
+
+test "a root tail can be empty, and decoded tails keep segment separators" (sim: testing::World) {
+    var table = http::Routes<bool>.new()
+    table->add(http::Method.Get, "/{rest...}", tail)
+    table->add(http::Method.Get, "/items/{id}/{rest...}", item_tail)
+    let paths: [_]String = [
+        "/",
+        "/single",
+        "/items/42/",
+        "/items/42/a%2Fb/c%252Fd/?q=1",
+        "/items/42",
+    ]
+    let expected_bodies: [_]String = ["", "single", "42:", "42:a/b/c%2Fd/", "items/42"]
+    let io: std::Io = sim.io()
+    for i, path in paths {
+        let answer: httptest::Recorded = try route_answer(table, path, io)
+        testing::expect_eq(answer.status, 200)
+        testing::expect_eq(answer.body, expected_bodies[i])
+    }
+}
+
+test "exact and single-segment routes win over a tail in either registration order" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    for tail_first in [false, true] {
+        var table = http::Routes<bool>.new()
+        if tail_first {
+            table->add(http::Method.Get, "/items/{rest...}", tail)
+        }
+        table->add(http::Method.Get, "/items/new", exact_item)
+        table->add(http::Method.Get, "/items/{id}", item)
+        if !tail_first {
+            table->add(http::Method.Get, "/items/{rest...}", tail)
+        }
+        let paths: [_]String = ["/items/new", "/items/42", "/items/42/meta", "/items/"]
+        let expected_bodies: [_]String = ["exact", "item:42", "42/meta", ""]
+        for i, path in paths {
+            let answer: httptest::Recorded = try route_answer(table, path, io)
+            testing::expect_eq(answer.status, 200)
+            testing::expect_eq(answer.body, expected_bodies[i])
+        }
+    }
+}

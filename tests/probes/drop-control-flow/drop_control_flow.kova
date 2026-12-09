@@ -1,0 +1,139 @@
+import std
+import std::mem
+import std::ptr
+
+struct Mark implements std::Cleanup {
+    log: Ptr<u64>,
+    digit: u64,
+    text: String,
+}
+
+fn (m: mut Mark)->cleanup() {
+    ptr::write(m.log, ptr::read(m.log) * 10 + m.digit)
+}
+
+fn (m: Mark).check(digit: u64) {
+    if m.digit != digit {
+        panic("unexpected marker")
+    }
+}
+
+fn mark(log: Ptr<u64>, digit: u64) Mark {
+    return Mark{ log: log, digit: digit, text: "owned".clone() }
+}
+
+enum Chain {
+    Empty,
+    End {
+        mark: Mark,
+    },
+    Link {
+        child: indirect Chain,
+    },
+}
+
+fn (seed: own Chain).nest(depth: u64) Chain {
+    var out: Chain = own seed
+    for _ in u64(0)..<depth {
+        out = Chain.Link{ child: own out }
+    }
+    return out
+}
+
+struct Hook implements std::Cleanup {
+    log: Ptr<u64>,
+    nested: Chain,
+    after: ?Mark,
+    stop: bool,
+}
+
+fn (h: mut Hook)->cleanup() {
+    ptr::write(h.log, 1)
+    mem::replace(mut h.nested, Chain.Empty)
+    if h.stop {
+        if ptr::read(h.log) != 12 {
+            panic("reentrant drop out of order")
+        }
+        panic("cleanup stopped")
+    }
+}
+
+enum Outer {
+    End {
+        hook: Hook,
+    },
+    Link {
+        child: indirect Outer,
+    },
+}
+
+fn reentrant(log: Ptr<u64>, stop: bool) {
+    let later: Mark = mark(log, 4)
+    later.check(4)
+    var out = Outer.End{
+        hook: Hook{
+            log: log,
+            nested: Chain.End{ mark: mark(log, 2) }.nest(100),
+            after: mark(log, 3),
+            stop: stop,
+        },
+    }
+    for _ in 0..<100 {
+        out = Outer.Link{ child: own out }
+    }
+}
+
+struct Pair {
+    before: Mark,
+    taken: Mark,
+    after: Mark,
+}
+
+struct Crate {
+    part: indirect Pair,
+}
+
+enum Failure implements std::Error, std::Equality {
+    Stopped,
+}
+
+fn fail() !Failure {
+    return Failure.Stopped
+}
+
+fn exits(log: Ptr<u64>, take: bool) !Failure {
+    for i in u64(1)..=2 {
+        let loop: Mark = mark(log, i)
+        loop.check(i)
+        if i == 1 {
+            continue
+        }
+        break
+    }
+    let outer: Mark = mark(log, 6)
+    outer.check(6)
+    let box = Crate{ part: Pair{ before: mark(log, 3), taken: mark(log, 4), after: mark(log, 5) } }
+    if take {
+        let part: Mark = own box.part.taken
+        part.check(4)
+        try fail()
+    }
+    return
+}
+
+fn main(args: []String) {
+    var digits: u64 = 0
+    let log: Ptr<u64> = ptr::of(mut digits)
+    reentrant(log, args.len() > 1)
+    if ptr::read(log) != 1234 {
+        panic("reentrant drop out of order")
+    }
+    ptr::write(log, 0)
+    if exits(log, true).error != Failure.Stopped || ptr::read(log) != 124356 {
+        panic("try or partly moved drop out of order")
+    }
+    ptr::write(log, 0)
+    if exits(log, false).error != null || ptr::read(log) != 123456 {
+        panic("return drop out of order")
+    }
+}

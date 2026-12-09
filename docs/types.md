@@ -1,0 +1,188 @@
+---
+id: types
+title: Types
+section: language
+summary: Integer and float types, overflow and wrapping, conversions, structs and defaults, enums, type aliases, arrays and slices
+aliases: [numbers, integers, floats, bool, overflow, wrapping, cast, conversion, struct, fields, defaults, enum, union, tagged-union, variant, alias, array, slice]
+section_aliases:
+  numbers: ["types#integers"]
+---
+
+# Types
+
+- [Numbers](#numbers): Pick an integer or float width; ordinary integer overflow panics.
+- [Scalar math](#scalar-math): Use numeric methods for wraparound and scalar math.
+- [Geometry vectors](#geometry-vectors): Work with points, directions and colors using named components.
+- [Conversions](#conversions): Write conversions explicitly; check whether one can fail.
+- [Structs](#structs): Declare records with `struct`, then construct them with named fields.
+- [Enums](#enums): Declare cases and their payloads with `enum`.
+- [Type aliases](#type-aliases): Give an existing type another spelling with `type`.
+- [Arrays and slices](#arrays-and-slices): `[N]T` is a fixed array, `[]T` a borrowed slice, `List<T>` a growable owner.
+
+Built-in types need no import: the numbers, `bool`, `String`, `[N]T`, `[]T`, `?T`, `List<T>`, `Map<K, V>`, `Set<T>`, and the raw pointers `Ptr<T>` and `AnyPtr` (`kova doc c-abi`). Copy or move: `kova doc ownership#plain-data`. Optionals and `T!E`: `kova doc errors`.
+
+## Numbers
+
+- Integers `i8` `i16` `i32` `i64` `isize` `u8` `u16` `u32` `u64` `usize`; floats `f32` `f64`. Lengths and indices are `usize`; `usize` and `isize` are pointer-width.
+- No implicit conversion, not even `u8` to `u64`: mixing them is `type-mismatch`, fixed with `u64(a)`.
+- Integer `+` `-` `*` and unary `-` panic on overflow; `/` and `%` on a zero divisor (and `T.MIN / -1`); `<<` `>>` on a negative shift count or one at least the bit width.
+- Integer arithmetic that provably overflows is rejected at the failing step, even inside a function: `u64.MAX + 1`, `-i8.MIN`, and `LIMIT + 100` with `const LIMIT: u8 = 200` do not compile. A later step that would bring the result back into range does not make the overflow valid.
+- Bits shifted out are dropped; `>>` on a signed integer keeps the sign. `/` truncates toward zero and `%` takes the sign of the left side. The shift count has the type of the value shifted: `h << u64(n)`.
+- Unary `-` needs a signed or float type (`unsigned-negation`).
+- `+%` `-%` `*%` (and `+%=` `-%=` `*%=`) wrap instead of panicking; integers only.
+- `math::checked_add`, `checked_sub`, `checked_mul`, `checked_div` return `?T`, null where the operator would panic.
+- Floats are IEEE with no checks: dividing by zero gives an infinity or NaN. Float `%` is C's `fmod`.
+- Test NaN with `math::is_nan(x)`; `x != x` and `x == f64.NAN` are `nan-test`.
+- Constants: integers have `T.MIN` and `T.MAX`; `f32` and `f64` have `MAX`, `EPSILON`, `INF` and `NAN`. Negative infinity is `-f64.INF`; there is no `f64.MIN`. Constant arithmetic that isn't finite, as `1.0 / 0.0`, is `not-finite`.
+- Floats have no `std::Hash`, so they can't be `Map` keys or `Set` items.
+
+```kova
+import std::math
+import std::testing
+
+fn fnv1a(bytes: []u8) u64 {
+    var h: u64 = 0xcbf29ce484222325
+    for b in bytes {
+        h ^= u64(b)
+        h *%= 0x100000001b3
+    }
+    return h
+}
+
+test "wrapping and checked arithmetic" {
+    testing::expect_eq(fnv1a("a"), 0xaf63dc4c8601ec8c)
+    testing::expect_eq(math::checked_mul(u64.MAX, 2), null)
+}
+```
+
+## Scalar math
+
+Import `std::math` for scalar math: `sqrt`, `floor` and `fma` take either float type; `sin`, `log` and `pow` take `f64`. Reductions over items belong to the slice (`kova doc types#arrays-and-slices`). For `math::pow(x, 2.0)` the compiler asks for `x * x` instead.
+
+The transcendental functions use musl's math library and are not guaranteed correctly rounded. See the function's API entry for its accuracy bound, for example `kova doc math::pow`. Compare numerical results with a tolerance, not by assuming the last bit.
+
+## Geometry vectors
+
+Import `std::math` for `Vector2<T>`, `Vector3<T>` and `Vector4<T>`. They are plain-data structs with fields `x`, `y`, `z` and `w` as applicable. Their fields have C struct layout in that order with the alignment of `T`; `Vector3<f32>` has no fourth lane. For packed arithmetic see `kova doc simd-vectors`.
+
+```kova
+import std::math
+
+pub type Vec3 = math::Vector3<f64>
+
+const UP: Vec3 = Vec3{ x: 0.0, y: 1.0, z: 0.0 }
+
+pub fn height_after(origin: Vec3, velocity: Vec3, seconds: f64) f64 {
+    let position: Vec3 = origin + velocity * seconds
+    return position.dot(UP)
+}
+```
+
+- Vectors of the same type add, subtract and multiply component by component. `v * k` and `k * v` scale each component by `k` of type `T`. Unary `-` needs signed components; division by a vector or scalar needs floats.
+- Equality compares the components. A vector with a NaN does not equal itself. Integer vectors can be `Map` keys; floats and float vectors cannot.
+- Use `Vec3.filled(0.0)` for a zero vector, `v.length_squared()` to skip the square root, and `v.normalized()` for a unit direction. Normalizing a zero float vector gives NaN in every component. For a different component type, write a literal and convert each field explicitly.
+- The cross product is three-dimensional. Reflection and refraction work on two- and three-dimensional float vectors with a unit surface normal. Refraction takes a unit incident direction and returns null on total internal reflection.
+
+## Conversions
+
+Conversions are called on the target type. A number has no methods: write `f64.to_bits(x)`, not `x.to_bits()` (`no-function`).
+
+| Form | Gives | Out of range |
+|---|---|---|
+| `T(x)` | `T`, number to number; a float to an integer drops the fraction | panics |
+| `T.checked(x)` | `?T`, on integer types and `f32` | `null` |
+| `T.wrap(x)` | `T`, integer to integer, keeps the low bits | wraps |
+
+- `T.checked` rejects a literal (`checked-literal`): use the literal directly when it fits. An out-of-range `u8(300)` is `literal-range`; `u8.wrap(300)` is `wrap-literal` (the fix writes the wrapped value).
+- `f64(x)` never fails, so there is no `f64.checked`.
+- `bool` to an integer: `u32(b)` is 1 or 0; to a float: `f64(u8(b))`. A number to `bool`: `n != 0`.
+- `T.parse(s)` returns `?T` for every number type. Integer parsing accepts decimal digits with an optional leading `-`. For unsigned types, a leading `-` is accepted only for zero: `u64.parse("-0")` returns `0`, but `u64.parse("-1")` returns `null`. Spaces, `+`, `_`, prefixes and out-of-range values also give `null`. Unsigned types also have `T.parse_hex(s)` and `T.parse_octal(s)`, with no prefix.
+- Float bits: `f64.to_bits(x) u64` and `f64.from_bits(n)`; `f32` pairs with `u32`.
+- Byte order: `T.from_little_endian(bytes)`, `T.from_big_endian(bytes)`, `T.to_little_endian(n)`, `T.to_big_endian(n)` for `u16` `u32` `u64` `i16` `i32` `i64` `f32` `f64`. A read takes exactly `T`'s size from a `[]u8` or `[N]u8` (a wrong length panics, or is `byte-order-length` when known); a write gives `[N]u8`.
+
+## Structs
+
+- A literal gives every field (`missing-field`), in declaration order (`field-order`), as `name: value`. No shorthand `P{ x }` and no `..other` update (`struct-update`).
+- A field default is a constant (`constant-value`): a number, `bool`, string, duration, array, `null` for an optional, or an enum variant with constant fields. A literal that leaves defaulted fields out ends with `..` (`missing-defaults`); `..` with nothing to fill is `redundant-defaults`.
+- A field without `pub` is visible only in its module; a literal compiles only where every field is visible (`private-field`), so other modules call a function such as `T.new(...)`.
+- `let p` is deeply immutable: `p.x = 1` needs `var p`.
+- Functions are declared the way they are called: `fn T.new(...) T` (`T.new(...)`), `fn (p: T).f()` (`p.f()`), `fn (p: mut T)->f()` (`p->f()`), `fn (p: own T).f()` (`(own p).f()`). Write the type's name, not `Self` (`self-type`). Which functions must be declared on a type (`attach`): `kova doc modules#modules`.
+- `==` and `!=` need `implements std::Equality`; the compiler writes `==` from the fields unless the type writes one. `std::Hash` requires `std::Equality` (`missing-interface`). `<` and the other comparisons need `implements std::Order` and a written `<`. Interfaces: `kova doc generics#interfaces`.
+
+```kova
+import std
+import std::testing
+
+struct Version implements std::Equality, std::Order {
+    major: u32,
+    minor: u32 = 0,
+}
+
+fn (a: Version) < (b: Version) bool {
+    return a.major < b.major || (a.major == b.major && a.minor < b.minor)
+}
+
+test "versions compare" {
+    let new = Version{ major: 2, .. }
+    testing::expect(Version{ major: 1, minor: 9 } < new)
+    testing::expect(new == Version{ major: 2, minor: 0 })
+}
+```
+
+```kova error[field-order]
+pub struct Point {
+    pub x: i32,
+    pub y: i32,
+}
+
+pub fn Point.origin() Point {
+    return Point{ y: 0, x: 0 }
+}
+```
+
+The memory layout of an ordinary struct is unspecified. Use C-layout types at a C boundary (`kova doc c-abi#c-types-and-handles`), not a guess about the order or padding of ordinary fields.
+
+## Enums
+
+A closed tagged union with at least one variant. A variant has no payload, or named fields; no tuple variants.
+
+- Variants are always qualified: `Shape.Dot`, `Shape.Circle{ radius: 1.0 }` (`bare-variant`).
+- A variant's fields are read inside a `match` arm for that variant (`enum-field`): `kova doc control-flow#match`.
+- Variant fields take no `pub` (`misplaced-pub`) and no defaults.
+- An enum doesn't convert to a number. `==` needs `implements std::Equality`, as for structs.
+- A recursive variant needs an `indirect` field: `kova doc ownership#recursive-data`.
+
+## Type aliases
+
+`type Scores = List<u32>` gives an existing concrete type a second name; values of the two are interchangeable, and `Scores.new()` works. An alias takes no type parameters and has no functions of its own (`alias-attach`).
+
+## Arrays and slices
+
+- `[N]T` is a fixed-length value holding its items inline; `N` is a literal or a constant. Build it with a literal or `[N]T.filled(x)`. `[_]T` takes a literal's length, in a `let`, `var`, `const` or conversion only.
+- An array of plain data copies (`.clone()` on it is `copy-word`); an array of owners moves.
+- `[]T` is a read-only view of items another value holds; `mut []T` is a writable one. A `[N]T` or a `List<T>` passes as a slice with no conversion (with `mut` for `mut []T`), and a `String` as a `[]u8`.
+- Ranges: `xs[a..<b]`, `xs[a..=b]`, `xs[..<b]`, `xs[a..]`. Indexing and slicing panic out of bounds.
+- `dst[a..<b] = src` copies plain-data items over the run, `dst[..] = src` over all of `dst` (elsewhere `xs[..]` is `whole-slice`: write `xs`). The lengths must match (`run-length` when both are known, else a panic).
+- A slice can't be a field (`view-field`) or a `var` (`view-var`). A function returns one only as a view into a parameter, `fn tail(xs: []T) []T in xs` (`slice-return` without `in`); a writable slice can't be returned.
+- `.clone()` on a slice gives a `List<T>`. Slice and list methods: `kova doc collections`. What `xs[i]` binds: `kova doc ownership#views`.
+
+```kova
+import std::testing
+
+fn zero(xs: mut []u32) {
+    for x in mut xs {
+        x.* = 0
+    }
+}
+
+test "slices" {
+    var block: [4]u32 = [1, 2, 3, 4]
+    zero(mut block[..<2])
+    block[2..] = [10, 20]
+    testing::expect_eq(block, [_]u32([0, 0, 10, 20]))
+}
+```
+
+- For a slice, `=` copies into a range; compound assignments such as `buf[..<n] += xs` are `run-op`. Change individual items in a loop instead.
+- A float slice's `sum()` accumulates eight partial sums (item `i` into partial `i % 8`), then combines them by halving. This fixed order may round differently from a left-to-right loop. See also `kova doc simd-vectors`.
+- An `own []T` parameter takes the items of an owned array or list, not its storage. Pass the whole run onward, as `List<T>.from(items)` does. You can read individual items, but you can't take or change individual items, borrow them with `mut`, or bind the run to a `let`. For concrete plain data use `[]T`, not `own []T`.

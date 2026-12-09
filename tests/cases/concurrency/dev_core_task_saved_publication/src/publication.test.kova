@@ -1,0 +1,161 @@
+import std
+import std::testing
+
+fn value(n: usize) usize {
+    return n
+}
+
+fn label(n: usize) String {
+    return "label ${n}"
+}
+
+enum Failure implements std::Error {
+    Bad {
+        message: String,
+    },
+}
+
+fn checked(n: usize) usize!Failure {
+    if n == 3 {
+        return Failure.Bad{ message: "three".clone() }
+    }
+    return n
+}
+
+struct Stats {
+    total: usize,
+    names: List<String>,
+}
+
+enum Tray {
+    Empty,
+    Full {
+        counts: List<usize>,
+    },
+}
+
+test "a reduction adds each result at the join, in spawn order" (io: std::Io) {
+    let cpu = io.cpu()
+    var total: usize = 100
+    var product: usize = 1
+    taskgroup (cpu) {
+        for j in 1..<5 {
+            total += spawn value(j)
+            product *= spawn value(j)
+        }
+    }
+    testing::expect_eq(total, 110)
+    testing::expect_eq(product, 24)
+}
+
+test "each spawn saves its own index, evaluated on the spawn line" (io: std::Io) {
+    let cpu = io.cpu()
+    var sums: [3]usize = [0, 0, 0]
+    var items = List<usize>.from([7, 7, 7, 7])
+    taskgroup (cpu) {
+        for j in 0..<6 {
+            sums[j % 3] += spawn value(j)
+        }
+        for k in (0..<4).reversed() {
+            items[k] = spawn value(k * 10)
+        }
+    }
+    testing::expect(sums == [3, 5, 7])
+    testing::expect(items == [0, 10, 20, 30])
+}
+
+test "owned results replace live items and fields in place" (io: std::Io) {
+    let cpu = io.cpu()
+    var names = List<String>.from(["a".clone(), "b".clone(), "c".clone()])
+    var stats = Stats{ total: 5, names: List<String>.new() }
+    taskgroup (cpu) {
+        for k in 0..<3 {
+            names[k] = spawn label(k)
+            stats.names->push(spawn label(k + 10))
+        }
+        stats.total += spawn value(37)
+    }
+    testing::expect(names == ["label 0", "label 1", "label 2"])
+    testing::expect(stats.names == ["label 10", "label 11", "label 12"])
+    testing::expect_eq(stats.total, 42)
+}
+
+test "a method publishes into a selected payload and an item" (io: std::Io) {
+    let cpu = io.cpu()
+    var tray = Tray.Full{ counts: List<usize>.new() }
+    var lists = List<List<usize>>.from([List<usize>.new(), List<usize>.new()])
+    match tray {
+        Tray.Full => {
+            taskgroup (cpu) {
+                for n in 0..<4 {
+                    tray.counts->push(spawn value(n))
+                    lists[n % 2]->push(spawn value(n * 100))
+                }
+            }
+            testing::expect(tray.counts == [0, 1, 2, 3])
+        }
+        Tray.Empty => testing::expect(false)
+    }
+    testing::expect(lists[0] == [0, 200])
+    testing::expect(lists[1] == [100, 300])
+}
+
+fn reduce_until_error(totals: mut [2]usize, names: mut List<String>, cpu: std::Cpu) !Failure {
+    taskgroup (cpu, limit: 1) {
+        for j in 0..<5 {
+            totals[j % 2] += try spawn checked(j)
+            names->push(spawn label(j))
+        }
+    }
+}
+
+fn leave_early(totals: mut [2]usize, names: mut List<String>, cpu: std::Cpu) usize {
+    taskgroup (cpu) {
+        for j in 0..<4 {
+            totals[j % 2] += spawn value(j)
+            names->push(spawn label(j))
+        }
+        return 9
+    }
+}
+
+test "a failed or crossed group publishes nothing and drops its results" (io: std::Io) {
+    let cpu = io.cpu()
+    var totals: [2]usize = [1, 1]
+    var names = List<String>.from(["kept".clone()])
+    testing::expect(reduce_until_error(mut totals, mut names, cpu).error != null)
+    testing::expect(totals == [1, 1])
+    testing::expect(names == ["kept"])
+    testing::expect_eq(leave_early(mut totals, mut names, cpu), 9)
+    testing::expect(totals == [1, 1])
+    testing::expect(names == ["kept"])
+}
+
+test "a reduction past the type's range panics at the join" (
+    io: std::Io,
+) panics "integer overflow" {
+    let cpu = io.cpu()
+    var total: u8 = 250
+    let seen: usize
+    taskgroup (cpu) {
+        total += spawn small(3)
+        seen = spawn value(1)
+        total += spawn small(9)
+    }
+    testing::expect_eq(u64(total) + u64(seen), 0)
+}
+
+fn small(n: u8) u8 {
+    return n
+}
+
+test "an index past the end panics at the join" (io: std::Io) panics "index" {
+    let cpu = io.cpu()
+    var sums: [2]usize = [0, 0]
+    taskgroup (cpu) {
+        for j in 0..<3 {
+            sums[j] = spawn value(j)
+        }
+    }
+    testing::expect_eq(sums[0], 1)
+}

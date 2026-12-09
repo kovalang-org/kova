@@ -1,0 +1,333 @@
+// `List<T>`: a list of values of `T`, which it owns, in one allocation on the heap.
+// Of its `capacity` slots, `gap` are before `items`, then `count` hold live items. `xs[i]`,
+// `for x in xs` and the bounds check of each are the compiler's, which knows the fields
+// `items` and `count`. `List<u8>` shares its four-field layout with the runtime
+// byte buffer. Build text with `String`; use `List<u8>` for byte buffers. The functions that read, `len`,
+// `get`, `swap`, `sort` and the rest, are a slice's, which a list is borrowed as.
+import std
+import std::ptr
+import std::serde
+
+// A growable heap-allocated list owning its elements of type `T`.
+pub struct List<T> implements
+    std::Cleanup,
+    std::Clone if T: std::Clone,
+    std::Equality if T: std::Equality,
+    serde::Serialize if T: serde::Serialize,
+    serde::Deserialize if T: serde::Deserialize,
+{
+    items: Ptr<T>,
+    count: usize,
+    capacity: usize,
+    gap: usize,
+}
+
+// An empty list, which allocates nothing.
+pub fn List<T>.new() List<T> {
+    return List<T>{ items: ptr::nowhere(), count: 0, capacity: 0, gap: 0 }
+}
+
+// A list of the items, as `List<u32>.from([1, 2])`. An array, a literal or a list given
+// whole moves in; a borrowed slice of plain data is copied, so `List<u8>.from(s)` copies a
+// `String`'s bytes; a borrowed slice of owners is given as `names.clone()`.
+pub fn List<T>.from(items: own []T) List<T> {
+    var out = List<T>.new()
+    out->append(own items)
+    return out
+}
+
+// The room after the live items. The gap also counts toward the capacity.
+fn (xs: List<T>).tail_room() usize {
+    return xs.capacity -% xs.count -% xs.gap
+}
+
+fn (xs: List<T>).allocation() Ptr<T> {
+    return ptr::sub(xs.items, xs.gap)
+}
+
+// Doubles the room unless `least` needs more or doubling wraps.
+fn (xs: List<T>).grown_room(least: usize) usize {
+    var room: usize = xs.capacity *% 2
+    if room < xs.capacity {
+        room = xs.capacity
+    }
+    if room < least {
+        room = least
+    }
+    if room < 4 {
+        room = 4
+    }
+    return room
+}
+
+// Moves the live run to a fresh allocation, leaving `gap` slots at its front.
+fn (xs: mut List<T>)->move_allocation(room: usize, gap: usize) {
+    let empty: Ptr<T> = ptr::nowhere()
+    let to: Ptr<T> = ptr::add(ptr::resize(empty, room), gap)
+    ptr::copy(to, xs.items, xs.count)
+    ptr::free(xs.allocation())
+    xs.items = to
+    xs.capacity = room
+    xs.gap = gap
+}
+
+// Makes room for `n` more items at the back, so the next `n` pushes don't allocate.
+// Moving the run to the start pays for itself with at least `count` slots already freed.
+pub fn (xs: mut List<T>)->reserve(n: usize) {
+    if xs.tail_room() < n {
+        xs->make_tail_room(n)
+    }
+}
+
+// Called only when there isn't room at the back.
+fn (xs: mut List<T>)->make_tail_room(n: usize) {
+    let least: usize = xs.count + n
+    if xs.gap >= xs.count && least <= xs.capacity {
+        let base: Ptr<T> = xs.allocation()
+        ptr::copy(base, xs.items, xs.count)
+        xs.items = base
+        xs.gap = 0
+        return
+    }
+    let room: usize = xs.grown_room(least)
+    if xs.gap == 0 {
+        xs.items = ptr::resize(xs.items, room)
+        xs.capacity = room
+    } else {
+        xs->move_allocation(room, 0)
+    }
+}
+
+// Adds `x` after the last item.
+pub fn (xs: mut List<T>)->push(x: own T) {
+    if xs.count +% xs.gap == xs.capacity {
+        xs->make_tail_room(1)
+    }
+    ptr::move_in(ptr::add(xs.items, xs.count), own x)
+    // count < capacity.
+    xs.count +%= 1
+}
+
+// Adds the items to the end, in order. An array, a literal or a list given whole moves
+// in: the list is consumed, and its allocation stays the caller's, which frees it. A
+// borrowed slice of plain data is copied: `bytes->append(s)` puts a `String`'s bytes on a
+// `List<u8>`, `xs->append(ys[2..])` copies those numbers. A borrowed slice of owners is
+// given as `names.clone()`.
+pub fn (xs: mut List<T>)->append(items: own []T) {
+    if items.count == 0 {
+        return
+    }
+    xs->reserve(items.count)
+    ptr::adopt_run(xs, items)
+}
+
+// Adds a copy of each item after the last, for plain data only, whose copy is its clone,
+// as one C `memmove`, with no check per item.
+fn (xs: mut List<T>)->append_copies(items: []T) {
+    if items.count == 0 {
+        return
+    }
+    xs->reserve(items.count)
+    ptr::copy(ptr::add(xs.items, xs.count), items.items, items.count)
+    // reserve made it fit the capacity.
+    xs.count +%= items.count
+}
+
+// Takes the last item out, or gives null when there is none.
+pub fn (xs: mut List<T>)->pop() ?T {
+    if xs.count == 0 {
+        return null
+    }
+    // 0 < count.
+    xs.count -%= 1
+    return ptr::move_out(ptr::add(xs.items, xs.count))
+}
+
+// Takes the first item out without moving the rest, or gives null when there is none.
+pub fn (xs: mut List<T>)->pop_first() ?T {
+    if xs.count == 0 {
+        return null
+    }
+    let first: T = ptr::move_out(xs.items)
+    xs.items = ptr::add(xs.items, 1)
+    xs.gap +%= 1
+    xs.count -%= 1
+    return first
+}
+
+// Drops every item and keeps the room, so the next pushes don't allocate until they pass it.
+// Its work is one step for each item, and none when `T` has nothing to drop.
+pub fn (xs: mut List<T>)->clear() {
+    if ptr::drops(xs.items) {
+        for i in 0..<xs.count {
+            ptr::move_out(ptr::add(xs.items, i))
+        }
+    }
+    xs.count = 0
+    if xs.gap != 0 {
+        xs.items = xs.allocation()
+        xs.gap = 0
+    }
+}
+
+// Keeps the first `n` items and drops the rest, keeping the room. Its work is one step for
+// each item dropped, and a store of the count alone when `T` has nothing to drop. An `n`
+// past the length panics.
+pub fn (xs: mut List<T>)->keep_first(n: usize) {
+    if n > xs.count {
+        panic("keep_first(${n}) is out of range for a length of ${xs.count}")
+    }
+    if ptr::drops(xs.items) {
+        for i in n..<xs.count {
+            ptr::move_out(ptr::add(xs.items, i))
+        }
+    }
+    xs.count = n
+}
+
+// Drops the first `n` items and advances the start, without moving the rest or freeing
+// the room. An `n` past the length panics.
+pub fn (xs: mut List<T>)->drop_first(n: usize) {
+    if n > xs.count {
+        panic("drop_first(${n}) is out of range for a length of ${xs.count}")
+    }
+    if n == 0 {
+        return
+    }
+    if ptr::drops(xs.items) {
+        for i in 0..<n {
+            ptr::move_out(ptr::add(xs.items, i))
+        }
+    }
+    // n <= count, so the start stays in the allocation or one past it.
+    xs.items = ptr::add(xs.items, n)
+    xs.gap +%= n
+    xs.count -%= n
+}
+
+// Puts `x` at position `i`, shifting the shorter side by one place. `i` may be the
+// length, which puts `x` at the end, as `push` does; an `i` past it panics.
+pub fn (xs: mut List<T>)->insert_at(i: usize, x: own T) {
+    if i > xs.count {
+        panic("insert_at(${i}) is out of range for a length of ${xs.count}")
+    }
+    let after: usize = xs.count -% i
+    if i == 0 || i < after {
+        if xs.gap == 0 {
+            // Reallocate with front room. Spare slots at the back can pay for the copy
+            // without growing the capacity, e.g. when taking the last item after each prepend.
+            let room: usize
+            if xs.tail_room() <= xs.count {
+                room = xs.grown_room(xs.count + 1)
+            } else {
+                room = xs.capacity
+            }
+            // Round up: even one slot of spare room makes a front gap.
+            let spare: usize = room -% xs.count
+            xs->move_allocation(room, spare -% spare / 2)
+        }
+        let to: Ptr<T> = ptr::sub(xs.items, 1)
+        ptr::copy(to, xs.items, i)
+        xs.items = to
+        xs.gap -%= 1
+    } else {
+        xs->reserve(1)
+        ptr::copy(ptr::add(xs.items, i +% 1), ptr::add(xs.items, i), after)
+    }
+    ptr::move_in(ptr::add(xs.items, i), own x)
+    xs.count +%= 1
+}
+
+// Takes the item at position `i` out and gives it back, shifting the shorter side by a
+// place. An `i` at the length or past it panics.
+pub fn (xs: mut List<T>)->remove_at(i: usize) T {
+    if i >= xs.count {
+        panic("remove_at(${i}) is out of range for a length of ${xs.count}")
+    }
+    let at: Ptr<T> = ptr::add(xs.items, i)
+    let item: T = ptr::move_out(at)
+    xs.count -%= 1
+    let after: usize = xs.count -% i
+    if i < after {
+        let to: Ptr<T> = ptr::add(xs.items, 1)
+        ptr::copy(to, xs.items, i)
+        xs.items = to
+        xs.gap +%= 1
+    } else {
+        ptr::copy(at, ptr::add(at, 1), after)
+    }
+    return item
+}
+
+// Keeps the items `keep` is true for, in their order, and drops the rest, keeping the room: one
+// pass, each item kept moved forward once, and no drop step when `T` has nothing to drop.
+pub fn (xs: mut List<T>)->keep_where(keep: fn(T) bool) {
+    var kept: usize = 0
+    for i in 0..<xs.count {
+        // kept <= i < count.
+        if keep(ptr::item(xs.items, i)) {
+            if kept != i {
+                ptr::move_in(ptr::add(xs.items, kept), ptr::move_out(ptr::add(xs.items, i)))
+            }
+            kept +%= 1
+        } else if ptr::drops(xs.items) {
+            ptr::move_out(ptr::add(xs.items, i))
+        }
+    }
+    xs.count = kept
+}
+
+// Drops each item, then frees the allocation.
+fn (xs: mut List<T>)->cleanup() {
+    xs->clear()
+    ptr::free(xs.items)
+}
+
+// A copy of the list, with a clone of each item.
+pub fn (xs: List<T: std::Clone>).clone() List<T> {
+    let all: []T = xs
+    return all.clone()
+}
+
+// Whether `a` and `b` hold equal items in the same order.
+fn (a: List<T: std::Equality>) == (b: List<T>) bool {
+    let all_a: []T = a
+    let all_b: []T = b
+    return all_a == all_b
+}
+
+// A list of `n` items, each a copy of `x`.
+pub fn List<T: std::Clone>.filled(n: usize, x: T) List<T> {
+    var out = List<T>.new()
+    out->reserve(n)
+    if !ptr::drops(out.items) {
+        // Reserve bounds both paths. A byte fill is only valid for a uniform representation.
+        if !ptr::try_fill_bytes(out.items, n, x) {
+            for i in 0..<n {
+                ptr::move_in(ptr::add(out.items, i), x.clone())
+            }
+        }
+        out.count = n
+        return out
+    }
+    for _ in 0..<n {
+        out->push(x.clone())
+    }
+    return out
+}
+
+// A list: its items in order, each written by its own `serialize`.
+pub fn (xs: List<T: serde::Serialize>).serialize(s: mut serde::Serializer) !serde::SerializeError {
+    try s->begin_list(xs.len())
+    for item in xs {
+        try item.serialize(mut s)
+    }
+    try s->end_list()
+}
+
+// A list, each item read by its own `deserialize`; an item's error names its index.
+pub fn List<T: serde::Deserialize>.deserialize(
+    d: mut serde::Deserializer,
+) List<T>!serde::DeserializeError {
+    return try serde::list(mut d, T.deserialize)
+}

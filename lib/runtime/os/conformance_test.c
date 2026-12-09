@@ -1,0 +1,834 @@
+// The OS layer's conformance suite: a host program around the whole runtime, one translation unit
+// as a program's, that checks what `os/sys.h` promises of each OS and what the thick interface
+// gives `std`: waits on an address, the wakeup and process-exit events, threads, clocks, memory,
+// entropy, files, processes, the controlling terminal, the HTTP disconnect watcher, failure codes
+// and signals; and the
+// processor's fiber switch (`arch/`). Each check is of the contract, never of one OS's way to keep
+// it, so the same suite runs on every OS and processor the runtime supports, built as the
+// development and the release runtime are, with each I/O backend.
+#include "object.c"
+
+#include <limits.h>
+#include <stdio.h>
+
+static const char *const here = "the conformance suite";
+static int checks, failures;
+
+#define CHECK(ok) check((ok), #ok, __LINE__)
+static void check(bool ok, const char *what, int line) {
+    checks++;
+    if (ok) return;
+    failures++;
+    fprintf(stderr, "conformance_test.c:%d: failed: %s\n", line, what);
+}
+
+#define MS 1000000u
+
+// Whether `fd` is readable within `ms` milliseconds.
+static bool readable(int fd, int ms) {
+    struct pollfd p = {fd, POLLIN, 0};
+    int n;
+    do n = poll(&p, 1, ms);
+    while (n < 0 && errno == EINTR);
+    return n == 1 && (p.revents & POLLIN) != 0;
+}
+
+static bool cloexec(int fd) {
+    const int flags = fcntl(fd, F_GETFD);
+    return flags >= 0 && (flags & FD_CLOEXEC) != 0;
+}
+
+static bool nonblocking(int fd) {
+    const int flags = fcntl(fd, F_GETFL);
+    return flags >= 0 && (flags & O_NONBLOCK) != 0;
+}
+
+static void pause_ms(unsigned ms) {
+    struct timespec t = {ms / 1000, (long)(ms % 1000) * 1000000L};
+    while (nanosleep(&t, &t) != 0 && errno == EINTR) {
+    }
+}
+
+static kova_string text(const char *s) {
+    return KOVA_STRING(s, strlen(s));
+}
+
+static bool same(kova_string s, const char *t) {
+    return s.len == strlen(t) && memcmp(s.ptr, t, s.len) == 0;
+}
+
+// ── Wait on an address ──────────────────────────────────────────────────────────────────────
+struct address_waiter {
+    uint32_t word;
+    uint32_t woke;
+};
+
+static void *address_wait_main(void *p) {
+    struct address_waiter *a = p;
+    while (__atomic_load_n(&a->word, __ATOMIC_ACQUIRE) == 0) kova_sys_address_wait(&a->word, 0);
+    __atomic_store_n(&a->woke, 1, __ATOMIC_RELEASE);
+    return NULL;
+}
+
+static void test_address(void) {
+    uint32_t word = 1;
+    // A word that doesn't read `expected` ends the wait at once.
+    kova_sys_address_wait(&word, 0);
+    kova_sys_address_wait_until(&word, 0, UINT64_MAX);
+    // A deadline ends it; a wake may come early with nothing changed, so wait again.
+    const uint64_t start = kova_mono(), until = start + 20 * MS;
+    while (kova_mono() < until) kova_sys_address_wait_until(&word, 1, until);
+    CHECK(kova_mono() - start < 5000 * MS);
+    // A wake with no one asleep wakes no one.
+    kova_sys_address_wake(&word, INT_MAX);
+    struct address_waiter a = {0, 0};
+    pthread_t id;
+    CHECK(pthread_create(&id, NULL, address_wait_main, &a) == 0);
+    pause_ms(10);
+    __atomic_store_n(&a.word, 1, __ATOMIC_RELEASE);
+    kova_sys_address_wake(&a.word, 1);
+    CHECK(pthread_join(id, NULL) == 0);
+    CHECK(a.woke == 1);
+}
+
+// ── Wakeup ──────────────────────────────────────────────────────────────────────────────────
+static void *wakeup_post_main(void *p) {
+    pause_ms(10);
+    kova_sys_wakeup_post(*(int *)p);
+    return NULL;
+}
+
+static void test_wakeup(void) {
+    int fd = kova_sys_wakeup_new();
+    CHECK(fd >= 0);
+    if (fd < 0) return;
+    CHECK(cloexec(fd));
+    CHECK(nonblocking(fd));
+    CHECK(!readable(fd, 0));
+    kova_sys_wakeup_post(fd);
+    kova_sys_wakeup_post(fd);
+    CHECK(readable(fd, 0));
+    kova_sys_wakeup_drain(fd);
+    CHECK(!readable(fd, 0));
+    // A post from another thread wakes a `poll` already waiting.
+    pthread_t id;
+    CHECK(pthread_create(&id, NULL, wakeup_post_main, &fd) == 0);
+    CHECK(readable(fd, 5000));
+    CHECK(pthread_join(id, NULL) == 0);
+    kova_sys_wakeup_drain(fd);
+    CHECK(!readable(fd, 0));
+    close(fd);
+}
+
+// ── Process exit as a waitable event ────────────────────────────────────────────────────────
+static void test_process_event(void) {
+    pid_t pid = fork();
+    if (pid == 0) _exit(3);
+    CHECK(pid > 0);
+    if (pid < 0) return;
+    int event = kova_sys_process_event(pid);
+    if (event >= 0) {
+        CHECK(cloexec(event));
+        CHECK(readable(event, 5000));
+    }
+    int status = 0;
+    CHECK(waitpid(pid, &status, 0) == pid);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 3);
+    if (event >= 0) close(event);
+    // A child that has ended, its end not yet taken: readable at once.
+    pid = fork();
+    if (pid == 0) _exit(4);
+    CHECK(pid > 0);
+    if (pid < 0) return;
+    siginfo_t ended;
+    CHECK(waitid(P_PID, (id_t)pid, &ended, WEXITED | WNOWAIT) == 0);
+    event = kova_sys_process_event(pid);
+    if (event >= 0) {
+        CHECK(cloexec(event));
+        CHECK(readable(event, 0));
+        CHECK(readable(event, 0));
+    }
+    CHECK(waitpid(pid, &status, 0) == pid);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 4);
+    if (event >= 0) close(event);
+    // A signal sent through the event reaches the child.
+    pid = fork();
+    if (pid == 0) {
+        for (;;) pause();
+    }
+    CHECK(pid > 0);
+    if (pid < 0) return;
+    event = kova_sys_process_event(pid);
+    const uint8_t terminate = kova_os_signal_number(1, here);
+    CHECK(kova_sys_process_signal(event, pid, terminate) == 0);
+    CHECK(waitpid(pid, &status, 0) == pid);
+    CHECK(WIFSIGNALED(status) && WTERMSIG(status) == terminate);
+    if (event >= 0) close(event);
+}
+
+// ── Threads ─────────────────────────────────────────────────────────────────────────────────
+struct thread_arg {
+    int pipe[2];
+    pid_t id;
+    uintptr_t frame, top;
+};
+
+// A thread's stack's top is above its frames, and its stack below it is mapped.
+static uintptr_t stack_top_checked(void) {
+    const uintptr_t frame = (uintptr_t)__builtin_frame_address(0), top = kova_sys_stack_top();
+    if (top > frame) (void)*(volatile const char *)(top - 1);
+    return top;
+}
+
+static void *thread_main(void *p) {
+    struct thread_arg *a = p;
+    a->id = kova_sys_thread_id();
+    a->frame = (uintptr_t)__builtin_frame_address(0);
+    a->top = stack_top_checked();
+    char c;
+    while (read(a->pipe[0], &c, 1) < 0 && errno == EINTR) {
+    }
+    return NULL;
+}
+
+static void test_threads(void) {
+    const pid_t me = kova_sys_thread_id();
+    CHECK(me > 0);
+    CHECK(kova_sys_thread_id() == me);
+    const uintptr_t frame = (uintptr_t)__builtin_frame_address(0), top = stack_top_checked();
+    CHECK(top > frame);
+    struct thread_arg a = {{-1, -1}, 0, 0, 0};
+    CHECK(kova_sys_pipe(a.pipe) == 0);
+    pthread_t id;
+    CHECK(pthread_create(&id, NULL, thread_main, &a) == 0);
+    // A thread that runs isn't joined.
+    CHECK(kova_sys_thread_try_join(id) == EBUSY);
+    CHECK(write(a.pipe[1], "x", 1) == 1);
+    // One that has ended is.
+    int r = EBUSY;
+    for (int tries = 0; r == EBUSY && tries < 500; tries++) {
+        r = kova_sys_thread_try_join(id);
+        if (r == EBUSY) pause_ms(10);
+    }
+    CHECK(r == 0);
+    if (r == EBUSY) CHECK(pthread_join(id, NULL) == 0);
+    CHECK(a.id > 0 && a.id != me);
+    CHECK(a.top > a.frame && a.top != top);
+    close(a.pipe[0]);
+    close(a.pipe[1]);
+    const size_t cpus = kova_sys_affinity_count(0);
+    const long configured = sysconf(_SC_NPROCESSORS_CONF);
+    CHECK(cpus == 0 || configured <= 0 || cpus <= (size_t)configured);
+    CHECK(kova_sys_affinity_count(me) == cpus);
+}
+
+// ── Clocks ──────────────────────────────────────────────────────────────────────────────────
+static void test_clocks(void) {
+    const uint64_t a = kova_mono();
+    pause_ms(10);
+    const uint64_t b = kova_mono();
+    CHECK(b - a >= 10 * MS && b - a < 5000 * MS);
+    CHECK(kova_os_clock(NULL, here) >= b);
+    int64_t seconds = 0;
+    const uint32_t nanos = kova_os_wall(NULL, &seconds, here);
+    CHECK(nanos < 1000000000u);
+    // After 2020 and before 2200.
+    CHECK(seconds > 1577836800 && seconds < 7258118400);
+}
+
+// ── Memory ──────────────────────────────────────────────────────────────────────────────────
+static void test_memory(void) {
+    const size_t len = 64 * 1024;
+    uint8_t *stack = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | KOVA_SYS_MAP_STACK, -1, 0);
+    CHECK(stack != MAP_FAILED);
+    if (stack != MAP_FAILED) {
+        stack[0] = 1;
+        stack[len - 1] = 2;
+        CHECK(stack[0] + stack[len - 1] == 3);
+        // A page that can't be read is told from one that can, without a fault, where the
+        // system says; one unmapped then too. `errno` is kept.
+        const size_t page = (size_t)sysconf(_SC_PAGESIZE);
+        CHECK(mprotect(stack, page, PROT_NONE) == 0);
+        errno = EINTR;
+        CHECK(kova_sys_readable((uintptr_t)stack + page) && errno == EINTR);
+        const bool says = !kova_sys_readable((uintptr_t)stack + page - 1);
+        CHECK(errno == EINTR);
+        CHECK(munmap(stack, len) == 0);
+        if (says) CHECK(!kova_sys_readable((uintptr_t)stack + page));
+    }
+    for (size_t n = 1; n <= 1 << 20; n *= 7) {
+        void *p = malloc(n);
+        CHECK(p != NULL && kova_sys_usable_size(p) >= n);
+        free(p);
+    }
+    // A large block the heap moves keeps its bytes where the old one's pages are given back
+    // (`heap_growth.h`), aligned as asked, and the heap serves those pages again.
+    for (int round = 0; round < 2; round++) {
+        size_t n = (size_t)5 << 20;
+        uint8_t *p = kova_heap_grow(NULL, n, 16);
+        CHECK(p != NULL);
+        for (size_t i = 0; i < n; i += 4093) p[i] = (uint8_t)(i * 7 + round);
+        for (int step = 0; step < 3; step++) {
+            uint8_t *q = kova_heap_grow(p, n * 2, step == 2 ? 4096 : 16);
+            CHECK(q != NULL);
+#ifdef KOVA_HEAP_MOVE_MIN
+            CHECK(step < 2 || ((uintptr_t)q & 4095) == 0);
+#endif
+            for (size_t i = 0; i < n; i += 4093) CHECK(q[i] == (uint8_t)(i * 7 + round));
+            for (size_t i = (n + 4092) / 4093 * 4093; i < n * 2; i += 4093) q[i] = (uint8_t)(i * 7 + round);
+            p = q;
+            n *= 2;
+        }
+        free(p);
+    }
+}
+
+// ── Entropy ─────────────────────────────────────────────────────────────────────────────────
+static void test_entropy(void) {
+    // More than one call's share, and an odd length.
+    static uint8_t a[1001], b[1001];
+    CHECK(kova_secure_fill(a, sizeof a) == 0);
+    CHECK(kova_secure_fill(b, sizeof b) == 0);
+    CHECK(memcmp(a, b, sizeof a) != 0);
+    size_t zeros = 0;
+    for (size_t i = 0; i < sizeof a; i++) zeros += a[i] == 0;
+    CHECK(zeros < 100);
+    CHECK(strlen(KOVA_SYS_ENTROPY_CALL) > 0);
+}
+
+// ── Files ───────────────────────────────────────────────────────────────────────────────────
+static char dir[512];
+
+static kova_string in_dir(char *buf, size_t size, const char *name) {
+    snprintf(buf, size, "%s/%s", dir, name);
+    return text(buf);
+}
+
+static uint8_t stat_kind(kova_string path, uint64_t *size, uint32_t *mode, int64_t *seconds) {
+    uint8_t kind = 0;
+    uint32_t nanos = 0;
+    const uint8_t r = kova_os_stat(path, &kind, size, mode, seconds, &nanos, here);
+    CHECK(r != 0 || nanos < 1000000000u);
+    return r != 0 ? (uint8_t)(100 + r) : kind;
+}
+
+static void test_files(void) {
+    kova_string made = {0};
+    CHECK(kova_os_mkdtemp(&made, here) == 0);
+    if (made.len == 0 || made.len >= sizeof dir) return;
+    memcpy(dir, made.ptr, made.len);
+    dir[made.len] = 0;
+    kova_drop_string(&made);
+    char a[600], b[600], c[600];
+    const kova_string file = in_dir(a, sizeof a, "file");
+    // Create, refused where it exists (`how` 3).
+    int32_t fd = kova_os_open(file, 3, here);
+    CHECK(fd >= 3);
+    if (fd < 3) return;
+    CHECK(cloexec(fd));
+    CHECK(kova_os_file_write(NULL, fd, (const uint8_t *)"hello", 5, here) == 0);
+    kova_os_close(NULL, fd, here);
+    CHECK(kova_os_open(file, 3, here) == -7);
+    fd = kova_os_open(file, 0, here);
+    CHECK(fd >= 3);
+    kova_string got = {0};
+    CHECK(kova_os_read_all(NULL, &fd, 1 << 20, &got, here) == 0);
+    CHECK(same(got, "hello"));
+    kova_drop_string(&got);
+    kova_os_close(NULL, fd, here);
+    // Its kind, size, permissions under the umask and modification time.
+    uint64_t size = 0;
+    uint32_t mode = 0;
+    int64_t seconds = 0, now = 0;
+    kova_os_wall(NULL, &now, here);
+    const mode_t mask = umask(022);
+    umask(mask);
+    CHECK(stat_kind(file, &size, &mode, &seconds) == 1);
+    CHECK(size == 5 && mode == (0666 & ~(uint32_t)mask));
+    CHECK(seconds > now - 60 && seconds < now + 60);
+    CHECK(stat_kind(text(dir), &size, &mode, &seconds) == 2);
+    // Failures, by Kova's codes: nothing there (5), a directory (8), not a directory (9).
+    CHECK(stat_kind(in_dir(b, sizeof b, "missing"), &size, &mode, &seconds) == 105);
+    CHECK(stat_kind(in_dir(b, sizeof b, "file/below"), &size, &mode, &seconds) == 105);
+    CHECK(kova_os_open(in_dir(b, sizeof b, "missing"), 0, here) == -5);
+    CHECK(kova_os_open(text(dir), 0, here) == -8);
+    CHECK(kova_os_open(in_dir(b, sizeof b, "file/below"), 0, here) == -9);
+    // A name to create followed by a slash is a directory's (8), whether a file has the name or
+    // none has, and through a link whose target ends so; a file above the name is not (9).
+    CHECK(kova_os_open(in_dir(b, sizeof b, "file/"), 5, here) == -8);
+    CHECK(kova_os_open(in_dir(b, sizeof b, "file/"), 3, here) == -8);
+    CHECK(kova_os_open(in_dir(b, sizeof b, "missing/"), 1, here) == -8);
+    CHECK(kova_os_open(in_dir(b, sizeof b, "file/below/"), 5, here) == -9);
+    in_dir(b, sizeof b, "slashed");
+    CHECK(symlink("file/", b) == 0);
+    CHECK(kova_os_open(text(b), 2, here) == -8);
+    CHECK(kova_os_open(text(b), 3, here) == -7);  // a new file only: the link isn't followed
+    CHECK(kova_os_remove(text(b), here) == 0);
+    // Directories: one already there is made, a file in the way exists (7), and one with
+    // entries isn't empty (16).
+    const kova_string sub = in_dir(b, sizeof b, "sub");
+    CHECK(kova_os_mkdir(sub, here) == 0);
+    CHECK(kova_os_mkdir(sub, here) == 0);
+    CHECK(kova_os_mkdir(file, here) == 7);
+    fd = kova_os_open(in_dir(c, sizeof c, "sub/inner"), 1, here);
+    CHECK(fd >= 3);
+    kova_os_close(NULL, fd, here);
+    CHECK(kova_os_remove(sub, here) == 16);
+    // A last name followed by a slash names a directory, and a link with the name is never
+    // followed: it is made already where anything has the name (7); a link there to an empty
+    // directory isn't removed or renamed, nor is the directory (9), and a file isn't renamed to
+    // a name followed by a slash (9), nor a directory onto the link (9); a dangling one isn't
+    // followed to make its target (7). A directory followed by a slash is renamed and removed.
+    // A last name `..` is a directory with entries (16), and an empty target names nothing (5).
+    char d[600];
+    CHECK(kova_os_mkdir(in_dir(c, sizeof c, "file/"), here) == 7);
+    CHECK(kova_os_symlink(text("sub"), in_dir(c, sizeof c, "file/"), here) == 7);
+    CHECK(kova_os_mkdir(in_dir(c, sizeof c, "sub/empty"), here) == 0);
+    in_dir(c, sizeof c, "to_empty");
+    CHECK(symlink("sub/empty", c) == 0);
+    CHECK(kova_os_remove(in_dir(c, sizeof c, "to_empty/"), here) == 9);
+    CHECK(kova_os_rename(in_dir(c, sizeof c, "to_empty/"), in_dir(d, sizeof d, "moved"), here) == 9);
+    CHECK(stat_kind(in_dir(c, sizeof c, "sub/empty"), &size, &mode, &seconds) == 2);
+    CHECK(kova_os_rename(file, in_dir(c, sizeof c, "missing/"), here) == 9);
+    CHECK(kova_os_mkdir(in_dir(c, sizeof c, "sub/other"), here) == 0);
+    CHECK(kova_os_rename(in_dir(c, sizeof c, "sub/other"), in_dir(d, sizeof d, "to_empty/"), here) == 9);
+    CHECK(stat_kind(in_dir(c, sizeof c, "sub/empty"), &size, &mode, &seconds) == 2);
+    CHECK(kova_os_rename(in_dir(c, sizeof c, "sub/other/"), in_dir(d, sizeof d, "sub/again/"), here) == 0);
+    CHECK(kova_os_remove(in_dir(c, sizeof c, "sub/again//"), here) == 0);
+    CHECK(stat_kind(in_dir(c, sizeof c, "sub/again"), &size, &mode, &seconds) == 105);
+    in_dir(c, sizeof c, "dangling");
+    CHECK(symlink("sub/made", c) == 0);
+    CHECK(kova_os_mkdir(in_dir(c, sizeof c, "dangling/"), here) == 7);
+    CHECK(stat_kind(in_dir(c, sizeof c, "sub/made"), &size, &mode, &seconds) == 105);
+    CHECK(kova_os_remove(in_dir(c, sizeof c, "dangling"), here) == 0);
+    CHECK(kova_os_remove(in_dir(c, sizeof c, "sub/empty/.."), here) == 16);
+    CHECK(kova_os_symlink(text(""), in_dir(c, sizeof c, "nothing"), here) == 5);
+    CHECK(kova_os_remove(in_dir(c, sizeof c, "to_empty"), here) == 0);
+    CHECK(kova_os_remove_tree(sub, here) == 0);
+    CHECK(stat_kind(sub, &size, &mode, &seconds) == 105);
+    // Rename, then permission denied (6) where the user isn't the superuser.
+    const kova_string moved = in_dir(c, sizeof c, "moved");
+    CHECK(kova_os_rename(file, moved, here) == 0);
+    CHECK(stat_kind(file, &size, &mode, &seconds) == 105);
+    CHECK(kova_os_chmod(moved, 0, here) == 0);
+    if (geteuid() != 0) CHECK(kova_os_open(moved, 0, here) == -6);
+    // A descriptor's file, opened anew through `kova_sys_fd_dir`: at its start and read-only,
+    // and given a name of its own.
+    const char *fds = kova_sys_fd_dir();
+    if (fds != NULL) {
+        CHECK(fds[0] == '/');
+        fd = kova_os_open(in_dir(b, sizeof b, "named"), 3, here);
+        CHECK(fd >= 3);
+        CHECK(kova_os_file_write(NULL, fd, (const uint8_t *)"abc", 3, here) == 0);
+        char self[64];
+        CHECK((size_t)snprintf(self, sizeof self, "%s/%d", fds, fd) < sizeof self);
+        const int again = open(self, O_RDONLY | O_CLOEXEC);
+        CHECK(again >= 0);
+        char back[4] = {0};
+        CHECK(read(again, back, sizeof back) == 3 && memcmp(back, "abc", 3) == 0);
+        CHECK(write(again, "d", 1) < 0);
+        close(again);
+        const kova_string linked = in_dir(c, sizeof c, "linked");
+        CHECK(linkat(AT_FDCWD, self, AT_FDCWD, c, AT_SYMLINK_FOLLOW) == 0);
+        bool one = false;
+        CHECK(kova_os_same_file(text(b), linked, &one, here) == 0 && one);
+        kova_os_close(NULL, fd, here);
+    }
+    CHECK(kova_os_remove_tree(text(dir), here) == 0);
+    // The system's errors, by Kova's codes and words.
+    CHECK(kova_os_failure(ENOENT) == 5 && kova_os_failure(EACCES) == 6 && kova_os_failure(EEXIST) == 7);
+    CHECK(kova_os_failure(EISDIR) == 8 && kova_os_failure(ENOTDIR) == 9 && kova_os_failure(ENOTEMPTY) == 16);
+    CHECK(kova_os_failure(ENOSPC) == 1 && kova_os_failure(EBADF) == 2 && kova_os_failure(EIO) == 3);
+    CHECK(strcmp(kova_failure_text(kova_os_failure(ENOENT)), "no such file or directory") == 0);
+    CHECK(strcmp(kova_failure_text(kova_os_failure(EINVAL)), "the system call failed") == 0);
+}
+
+// ── Pipes and anonymous files ───────────────────────────────────────────────────────────────
+static void test_pipes(void) {
+    int ends[2];
+    CHECK(kova_sys_pipe(ends) == 0);
+    CHECK(cloexec(ends[0]) && cloexec(ends[1]));
+    CHECK(write(ends[1], "ab", 2) == 2);
+    char got[2] = {0};
+    CHECK(read(ends[0], got, 2) == 2 && got[0] == 'a' && got[1] == 'b');
+    close(ends[0]);
+    close(ends[1]);
+    const int fd = kova_sys_anon_file();
+    if (fd < 0) return;
+    CHECK(cloexec(fd));
+    CHECK(write(fd, "abc", 3) == 3);
+    kova_sys_anon_file_seal(fd);
+    // Read-only for good.
+    CHECK(write(fd, "d", 1) < 0);
+    char back[3] = {0};
+    CHECK(pread(fd, back, 3, 0) == 3 && memcmp(back, "abc", 3) == 0);
+    close(fd);
+}
+
+// ── A pipe read with a stop ─────────────────────────────────────────────────────────────────
+// Readiness reserves no bytes: another reader of a pipe can take those that ended a wait for
+// them. What it leaves, a pipe with no bytes and a writer, must not hold a read past its stop.
+// A deadline's can end it on every OS; where `kova_sys_pipe_stoppable` says a request's can,
+// one made 100 ms in does too.
+struct pipe_cancel {
+    struct kova_stop *stop;
+    int done;
+};
+
+static void *pipe_cancel_later(void *p) {
+    struct pipe_cancel *c = p;
+    if (!readable(c->done, 100)) kova_stop_cancel(c->stop, KOVA_CANCELLED, NULL);
+    return NULL;
+}
+
+static void pipe_read_stop(bool cancel) {
+    int ends[2], done[2];
+    CHECK(pipe(ends) == 0 && pipe(done) == 0);
+    const uint64_t start = kova_mono();
+    struct kova_stop stop = {.until = cancel ? UINT64_MAX : start + 100 * MS, .due = KOVA_TIMED_OUT};
+    CHECK(cancel || kova_sys_pipe_stoppable(&stop));
+    if (kova_sys_pipe_stoppable(&stop)) {
+        struct pipe_cancel c = {&stop, done[0]};
+        pthread_t canceller;
+        if (cancel) CHECK(pthread_create(&canceller, NULL, pipe_cancel_later, &c) == 0);
+        // The caller waits again after a read that ends without bytes or a reason.
+        char byte;
+        uint8_t stopped = 0;
+        ssize_t n;
+        do {
+            n = kova_sys_pipe_read(ends[0], &byte, 1, &stop, &stopped);
+            if (n < 0 && stopped == 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+                stopped = (uint8_t)kova_wait_fd(ends[0], POLLIN, &stop, here);
+                continue;
+            }
+            break;
+        } while (stopped == 0 && kova_mono() - start < 2000 * MS);
+        CHECK(n < 0 && stopped == (cancel ? KOVA_CANCELLED : KOVA_TIMED_OUT));
+        CHECK(kova_mono() - start < 600 * MS);
+        CHECK(!nonblocking(ends[0]));
+        CHECK(write(done[1], "x", 1) == 1);
+        if (cancel) CHECK(pthread_join(canceller, NULL) == 0);
+    }
+    close(ends[0]);
+    close(ends[1]);
+    close(done[0]);
+    close(done[1]);
+}
+
+static void test_pipe_stops(void) {
+    pipe_read_stop(false);
+    pipe_read_stop(true);
+}
+
+// ── Processes ───────────────────────────────────────────────────────────────────────────────
+// A child of `sh -c script`, its standard output captured, its standard input the descriptor
+// `in` of this program, or the null device for -1.
+static void *start_sh_from(const char *script, int in) {
+    kova_string path = {0};
+    CHECK(kova_os_process_find(NULL, text("sh"), NULL, 0, NULL, 0, &path, here) == 0);
+    if (path.len == 0) return NULL;
+    CHECK(path.ptr[0] == '/');
+    const kova_string args[] = {text("-c"), text(script)};
+    uint8_t failure = 0;
+    void *child = kova_os_process_start(NULL, path, args, 2, NULL, 0, NULL, 0, false, (kova_string){0}, false, in < 0 ? 0 : 2, in, NULL, 0, -3, -1, &failure, here);
+    CHECK(failure == 0 && child != NULL);
+    kova_drop_string(&path);
+    return child;
+}
+
+static void *start_sh(const char *script) {
+    return start_sh_from(script, -1);
+}
+
+static void test_processes(void) {
+    void *child = start_sh("echo out; exit 3");
+    if (child != NULL) {
+        uint32_t code = 0;
+        uint8_t signal_number = 0;
+        kova_string out = {0}, err = {0};
+        CHECK(kova_os_process_output(NULL, NULL, child, &code, &signal_number, &out, &err, here) == 0);
+        CHECK(code == 3 && signal_number == 0);
+        CHECK(same(out, "out\n"));
+        kova_drop_string(&out);
+        kova_drop_string(&err);
+        kova_os_child_drop(NULL, child, here);
+    }
+    child = start_sh("exec sleep 30");
+    if (child != NULL) {
+        const uint8_t terminate = kova_os_signal_number(1, here);
+        CHECK(kova_os_child_pid(NULL, child, here) > 0);
+        CHECK(kova_os_child_signal(NULL, child, terminate, here) == 0);
+        uint32_t code = 7;
+        uint8_t signal_number = 0;
+        CHECK(kova_os_child_wait(NULL, NULL, &child, &code, &signal_number, here) == 0);
+        CHECK(code == 0 && signal_number == terminate);
+        kova_os_child_drop(NULL, child, here);
+    }
+    kova_string none = {0};
+    CHECK(kova_os_process_find(NULL, text("no-such-program-anywhere"), NULL, 0, NULL, 0, &none, here) == KOVA_UNKNOWN_PROGRAM);
+    // A child given this program's standard input as its own starts, open or closed here.
+    for (int closed = 0; closed < 2; closed++) {
+        const int saved = closed ? fcntl(0, F_DUPFD_CLOEXEC, 3) : -1;
+        if (closed) close(0);
+        child = start_sh_from("exit 0", 0);
+        if (closed && saved >= 0) {
+            dup2(saved, 0);
+            close(saved);
+        }
+        if (child == NULL) continue;
+        uint32_t code = 7;
+        uint8_t signal_number = 0;
+        CHECK(kova_os_child_wait(NULL, NULL, &child, &code, &signal_number, here) == 0);
+        CHECK(code == 0 && signal_number == 0);
+        kova_os_child_drop(NULL, child, here);
+    }
+#ifdef POSIX_SPAWN_CLOEXEC_DEFAULT
+    // Where the system closes in a child every descriptor it isn't given, it does so for one
+    // without close-on-exec too.
+    int open_here[2];
+    CHECK(pipe(open_here) == 0);
+    char script[64];
+    snprintf(script, sizeof script, "if true >&%d; then echo open; else echo closed; fi", open_here[1]);
+    child = start_sh(script);
+    if (child != NULL) {
+        uint32_t code = 0;
+        uint8_t signal_number = 0;
+        kova_string out = {0}, err = {0};
+        CHECK(kova_os_process_output(NULL, NULL, child, &code, &signal_number, &out, &err, here) == 0);
+        CHECK(same(out, "closed\n"));
+        kova_drop_string(&out);
+        kova_drop_string(&err);
+        kova_os_child_drop(NULL, child, here);
+    }
+    close(open_here[0]);
+    close(open_here[1]);
+#endif
+}
+
+// This program's own file (`kova_sys_executable`, through `os::process_executable`): absolute,
+// every link resolved, the file `argv[0]` names.
+static void test_executable(const char *argv0) {
+    kova_string path = {0};
+    CHECK(kova_os_process_executable(NULL, &path, here) == 0);
+    if (path.len == 0) return;
+    CHECK(path.ptr[0] == '/' && path.ptr[path.len] == 0);
+    char *resolved = realpath((const char *)path.ptr, NULL);
+    CHECK(resolved != NULL && same(path, resolved));
+    free(resolved);
+    bool one = false;
+    CHECK(kova_os_same_file(path, text(argv0), &one, here) == 0 && one);
+    kova_drop_string(&path);
+}
+
+// ── The controlling terminal ────────────────────────────────────────────────────────────────
+// POSIX's, which a C library may declare only for a newer X/Open than the runtime asks for.
+int posix_openpt(int flags);
+int grantpt(int fd);
+int unlockpt(int fd);
+char *ptsname(int fd);
+
+// Whether the terminal's descriptor `fd` is one `poll` waits on: readable once a line is typed
+// at the pseudo-terminal's other side, `master`. Reads the line.
+static bool tty_waits(int fd, int master) {
+    if (write(master, "x\n", 2) != 2 || !readable(fd, 5000)) return false;
+    char line[8];
+    return read(fd, line, sizeof line) > 0;
+}
+
+// In a session of its own, on a pseudo-terminal: the terminal opens as a descriptor `poll` waits
+// on, or not at all. So too where its device's name can't be opened, as after `su` to another
+// user, whose device is the login's: then from a standard stream open on it, else not at all.
+static void tty_session(int master, const char *name) {
+    CHECK(setsid() > 0);
+    const int slave = open(name, O_RDWR | O_NOCTTY);
+    CHECK(slave >= 0 && ioctl(slave, TIOCSCTTY, 0) == 0);
+    // No echo: macOS's last close of the terminal waits for output that nobody reads.
+    struct termios mode;
+    CHECK(tcgetattr(slave, &mode) == 0);
+    mode.c_lflag &= ~(tcflag_t)ECHO;
+    CHECK(tcsetattr(slave, TCSANOW, &mode) == 0);
+    int fd = kova_sys_tty_open();
+    CHECK(fd >= 0 && cloexec(fd) && tty_waits(fd, master));
+    if (fd >= 0) close(fd);
+    struct stat st;
+    CHECK(stat(name, &st) == 0);
+    CHECK(chmod(name, 0) == 0);
+    fd = kova_sys_tty_open();
+    CHECK(fd < 0 || tty_waits(fd, master));
+    if (fd >= 0) close(fd);
+    CHECK(dup2(slave, 0) == 0);
+    fd = kova_sys_tty_open();
+    CHECK(fd > 2 && cloexec(fd) && tty_waits(fd, master));
+    if (fd >= 0) close(fd);
+    CHECK(chmod(name, st.st_mode & 07777) == 0);
+}
+
+static void test_terminal(void) {
+    const int master = posix_openpt(O_RDWR | O_NOCTTY);
+    CHECK(master >= 0 && grantpt(master) == 0 && unlockpt(master) == 0);
+    const char *name = master >= 0 ? ptsname(master) : NULL;
+    CHECK(name != NULL);
+    if (name == NULL) return;
+    fflush(stderr);
+    const pid_t pid = fork();
+    if (pid == 0) {
+        tty_session(master, name);
+        _exit(failures != 0);
+    }
+    CHECK(pid > 0);
+    int status = 0;
+    CHECK(pid > 0 && waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    close(master);
+}
+
+// ── The HTTP disconnect watcher ─────────────────────────────────────────────────────────────
+static void test_hangup(void) {
+    int pair[2];
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
+    void *gone = kova_os_stop_new(here);
+    kova_sys_hangup_watch(pair[0], gone, here);
+    // Bytes the peer sends, left unread, are not its end.
+    CHECK(write(pair[1], "x", 1) == 1);
+    pause_ms(50);
+    CHECK(!kova_os_stop_requested(gone, here));
+    // Its end is, behind the unread bytes.
+    close(pair[1]);
+    for (int tries = 0; tries < 500 && !kova_os_stop_requested(gone, here); tries++) pause_ms(10);
+    CHECK(kova_os_stop_requested(gone, here));
+    kova_sys_hangup_unwatch(pair[0], here);
+    close(pair[0]);
+    kova_os_stop_drop(gone, here);
+    // A socket unwatched before anything happens to it.
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
+    gone = kova_os_stop_new(here);
+    kova_sys_hangup_watch(pair[0], gone, here);
+    kova_sys_hangup_unwatch(pair[0], here);
+    close(pair[1]);
+    pause_ms(50);
+    CHECK(!kova_os_stop_requested(gone, here));
+    close(pair[0]);
+    kova_os_stop_drop(gone, here);
+}
+
+// ── Signals ─────────────────────────────────────────────────────────────────────────────────
+static void test_signals(void) {
+    const uint8_t last = kova_os_signal_last(here);
+    CHECK(last >= 31 && last <= KOVA_SIGNALS);
+    uint64_t seen = 0;
+    for (uint8_t i = 0; i < sizeof kova_signal_numbers; i++) {
+        const uint8_t n = kova_os_signal_number(i, here);
+        CHECK(n >= 1 && n <= last && (seen >> (n - 1) & 1) == 0);
+        if (n >= 1 && n <= 64) seen |= UINT64_C(1) << (n - 1);
+    }
+    // A signal of the OS requests the stop that lists it (`std::Stop.on`), `User1`.
+    const uint8_t user1 = kova_os_signal_number(8, here);
+    void *stop = kova_os_stop_on(NULL, UINT64_C(1) << (user1 - 1), here);
+    CHECK(!kova_os_stop_requested(stop, here));
+    CHECK(raise(user1) == 0);
+    for (int tries = 0; tries < 500 && !kova_os_stop_requested(stop, here); tries++) pause_ms(10);
+    CHECK(kova_os_stop_requested(stop, here));
+    kova_os_stop_drop(stop, here);
+}
+
+// ── The fiber switch (the epoll backend's) ──────────────────────────────────────────────────
+#ifdef KOVA_INTERNAL_IO_EPOLL
+#include <fenv.h>
+
+// Fibers in a ring, each switching to the next, many times: every value a fiber holds across a
+// switch (in the callee-saved registers, integer and floating-point, at -O2), and its rounding
+// mode, must come back as it left them, however many other fibers ran in between.
+enum { FIBERS = 64, FIBER_ROUNDS = 1000, FIBER_STACK = 64 << 10 };
+static struct kova_fiber_context fiber_main, fiber_context[FIBERS];
+static int fibers_started, fiber_rounds, fiber_bad, fiber_bad_entries;
+static const int fiber_rounding[4] = {FE_TONEAREST, FE_UPWARD, FE_DOWNWARD, FE_TOWARDZERO};
+static struct {
+    uint64_t ints[12];
+    double floats[8];
+} fiber_values[FIBERS];
+
+#define FIBER_INTS(X) X(0) X(1) X(2) X(3) X(4) X(5) X(6) X(7) X(8) X(9) X(10) X(11)
+#define FIBER_FLOATS(X) X(0) X(1) X(2) X(3) X(4) X(5) X(6) X(7)
+#define FIBER_LOAD_INT(k) const uint64_t i##k = ints[k];
+#define FIBER_LOAD_FLOAT(k) const double f##k = floats[k];
+#define FIBER_SAME_INT(k) same = same && i##k == ints[k];
+#define FIBER_SAME_FLOAT(k) same = same && f##k == floats[k];
+
+// One round of fiber `i`: fresh values, read through `volatile` so that each is loaded once
+// before the switch and must survive it, never recomputed after it.
+__attribute__((noinline)) static void fiber_round(int i, int round) {
+    for (int k = 0; k < 12; k++) fiber_values[i].ints[k] = (uint64_t)(i * FIBER_ROUNDS + round) * 0x9e3779b97f4a7c15u + (uint64_t)k;
+    for (int k = 0; k < 8; k++) fiber_values[i].floats[k] = (double)(i * FIBER_ROUNDS + round) + k / 8.0;
+    const volatile uint64_t *ints = fiber_values[i].ints;
+    const volatile double *floats = fiber_values[i].floats;
+    FIBER_INTS(FIBER_LOAD_INT)
+    FIBER_FLOATS(FIBER_LOAD_FLOAT)
+    kova_fiber_swap(&fiber_context[i], &fiber_context[(i + 1) % FIBERS], false);
+    bool same = fegetround() == fiber_rounding[i % 4];
+    FIBER_INTS(FIBER_SAME_INT)
+    FIBER_FLOATS(FIBER_SAME_FLOAT)
+    fiber_bad += !same;
+    fiber_rounds++;
+}
+
+__attribute__((noreturn)) static void fiber_entry(void) {
+    // Fibers start in ring order: the first by the suite, each next by the one before it.
+    const int i = fibers_started++;
+    // Entered as by a call, its frame 16-byte aligned, and with nowhere to return to, which ends
+    // a frame walk or an unwinder.
+    fiber_bad_entries += ((uintptr_t)__builtin_frame_address(0) & 15) != 0 || __builtin_return_address(0) != NULL;
+    fesetround(fiber_rounding[i % 4]);
+    for (int round = 0; round < FIBER_ROUNDS; round++) fiber_round(i, round);
+    // Done: the next fiber finishes its last round, and the last fiber returns to the suite.
+    kova_fiber_swap(&fiber_context[i], i + 1 < FIBERS ? &fiber_context[i + 1] : &fiber_main, true);
+    abort();
+}
+
+static void test_fibers(void) {
+    if (!kova_fiber_abi_supported()) {
+        printf("os conformance: fiber switch not run (a shadow stack or split stacks are on)\n");
+        return;
+    }
+    char *stacks = aligned_alloc(64, (size_t)FIBERS * FIBER_STACK);
+    CHECK(stacks != NULL);
+    if (stacks == NULL) return;
+    for (int i = 0; i < FIBERS; i++)
+        fiber_context[i] = kova_fiber_enter(stacks + (size_t)i * FIBER_STACK, FIBER_STACK, fiber_entry);
+    kova_fiber_swap(&fiber_main, &fiber_context[0], false);
+    CHECK(fibers_started == FIBERS);
+    CHECK(fiber_rounds == FIBERS * FIBER_ROUNDS);
+    CHECK(fiber_bad == 0);
+    CHECK(fiber_bad_entries == 0);
+    CHECK(fegetround() == FE_TONEAREST);
+    free(stacks);
+}
+#else
+static void test_fibers(void) {
+}
+#endif
+
+int main(int argc, char **argv) {
+    (void)argc;
+    kova_start();
+    test_address();
+    test_wakeup();
+    test_process_event();
+    test_threads();
+    test_clocks();
+    test_memory();
+    test_entropy();
+    test_files();
+    test_pipes();
+    test_pipe_stops();
+    test_processes();
+    test_executable(argv[0]);
+    test_terminal();
+    test_hangup();
+    test_signals();
+    test_fibers();
+    if (failures != 0) {
+        fprintf(stderr, "os conformance: %d of %d checks failed\n", failures, checks);
+        return 1;
+    }
+    printf("os conformance: %d checks passed\n", checks);
+    return 0;
+}

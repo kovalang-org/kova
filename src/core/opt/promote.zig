@@ -1,0 +1,865 @@
+//! Turn closed frame cells into SSA: discover disjoint cells, place live
+//! parameters at iterated dominance frontiers, and rename along the
+//! dominator tree. A failed analysis budget leaves the graph untouched.
+const std = @import("std");
+const G = @import("../graph.zig");
+const Ix = @import("../index.zig");
+const L = @import("../liveness.zig");
+const Rebuild = @import("rebuild.zig");
+const V = @import("../values.zig");
+const A = std.mem.Allocator;
+const spend = Ix.spend;
+const none = Ix.unset;
+const Error = A.Error || error{WorkLimit};
+const max_work = 256 * 1024;
+
+pub const Counts = struct {
+    cells: u32 = 0,
+    params: u32 = 0,
+    mixed_slots: u32 = 0,
+    pressure_cells: u32 = 0,
+    bounded: u32 = 0,
+};
+
+pub fn run(a: A, g: *const G.Graph, ix: *Ix.Index, counts: *Counts) A.Error!?G.Graph {
+    if (g.slots.items.len == 0) return null;
+    var left: usize = max_work;
+    var local: Counts = .{};
+    const out = plan(a, g, ix, &local, &left) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.WorkLimit => {
+            counts.bounded += 1;
+            return null;
+        },
+    };
+    inline for (@typeInfo(Counts).@"struct".field_names) |f| @field(counts, f) += @field(local, f);
+    return out;
+}
+
+const Slot = struct {
+    first: u32 = none,
+    last: u32 = none,
+    cells: G.Range = .{ .start = 0, .len = 0 },
+    blocked: bool = false,
+};
+const Span = struct {
+    offset: u32,
+    len: u32,
+
+    fn overlaps(x: Span, y: Span) bool {
+        return x.offset < y.offset + y.len and y.offset < x.offset + x.len;
+    }
+    fn covers(x: Span, y: Span) bool {
+        return x.offset <= y.offset and y.offset + y.len <= x.offset + x.len;
+    }
+};
+const Access = struct {
+    block: G.Block,
+    slot: u32,
+    span: Span,
+    ty: ?G.Ty = null,
+    next: u32 = none,
+    kind: union(enum) { load, store, literal: u64, fill: u8, bulk, argument_copy },
+
+    fn defines(x: Access, cell: Cell) bool {
+        return x.span.covers(cell.span);
+    }
+
+    fn bits(x: Access, cell: Cell) u64 {
+        return switch (x.kind) {
+            .literal => |raw| raw >> @as(u6, @intCast((cell.span.offset - x.span.offset) * 8)),
+            .fill => |byte| @as(u64, byte) * 0x0101_0101_0101_0101,
+            else => unreachable,
+        } & mask(cell.ty);
+    }
+};
+const AccessKind = @FieldType(Access, "kind");
+const Cell = struct {
+    slot: u32,
+    span: Span,
+    ty: G.Ty,
+    kept: bool = false,
+    zero: bool = false,
+    value: ?G.Value = null,
+};
+const Params = struct {
+    ids: [G.max_params]u32 = undefined,
+    len: u8 = 0,
+
+    fn slice(p: *const Params) []const u32 {
+        return p.ids[0..p.len];
+    }
+    fn append(p: *Params, id: u32) void {
+        p.ids[p.len] = id;
+        p.len += 1;
+    }
+};
+const Planner = struct {
+    a: A,
+    g: *const G.Graph,
+    ix: *const Ix.Index,
+    left: *usize,
+    slots: []Slot,
+    by_inst: []u32,
+    accesses: std.ArrayList(Access) = .empty,
+    cells: std.ArrayList(Cell) = .empty,
+
+    fn record(p: *Planner, block: G.Block, i: usize, pointer: G.Value, bytes: u32, ty: ?G.Ty, kind: @FieldType(Access, "kind"), pinned: bool) A.Error!void {
+        const id = p.ix.slot_root[n(pointer)];
+        if (id == none or p.ix.slot_use[id] != .closed) return;
+        const slot = &p.slots[id];
+        const size = p.g.slots.items[id].size;
+        const offset = p.ix.slotOffset(pointer) orelse {
+            slot.blocked = true;
+            return;
+        };
+        if (bytes == 0 or offset > size or bytes > size - offset or pinned) {
+            slot.blocked = true;
+            return;
+        }
+        const k: u32 = @intCast(p.accesses.items.len);
+        try p.accesses.append(p.a, .{ .block = block, .slot = id, .span = .{ .offset = @intCast(offset), .len = bytes }, .ty = ty, .kind = kind });
+        if (slot.last == none) slot.first = k else p.accesses.items[slot.last].next = k;
+        slot.last = k;
+        p.by_inst[i] = k;
+    }
+
+    /// `slot_root` already proves the base; if this bounded walk cannot
+    /// determine its offset, keep *all* the accesses to that slot in memory.
+    fn literal(p: *const Planner, value: G.Value) ?u64 {
+        return switch ((p.ix.op(value) orelse return null).*) {
+            .iconst, .fconst => |x| x,
+            .pnull => 0,
+            else => null,
+        };
+    }
+
+    fn collect(p: *Planner) A.Error!void {
+        const pinned = try Ix.shapeUses(p.ix, p.a);
+        for (p.ix.rpo) |b| {
+            const block = p.g.basic(b);
+            for (p.g.insts.items[block.start..][0..block.count], block.start..) |inst, i| switch (inst.op) {
+                .load => |l| {
+                    const r = inst.result.?;
+                    const ty = p.g.ty(r);
+                    try p.record(b, i, l.pointer, ty.bytes(), ty, .load, pinned[n(r)]);
+                },
+                .store => |s| {
+                    const ty = p.g.ty(s.value);
+                    try p.record(b, i, s.pointer, ty.bytes(), ty, if (p.literal(s.value)) |raw| .{ .literal = raw } else .store, false);
+                },
+                .mem_copy => |c| {
+                    try p.record(b, i, c.src, c.bytes, null, .bulk, false);
+                    const kind: AccessKind = if (c.bytes <= 64) .bulk else for (p.g.input_homes.items) |home| {
+                        if (home.address == c.src and home.bytes == c.bytes) break .argument_copy;
+                    } else .bulk;
+                    try p.record(b, i, c.dest, c.bytes, null, kind, false);
+                },
+                .mem_fill => |f| try p.record(b, i, f.dest, f.bytes, null, if (p.literal(f.byte)) |byte| .{ .fill = @truncate(byte) } else .bulk, false),
+                else => {},
+            };
+        }
+    }
+
+    fn slotCells(p: *const Planner, slot: *const Slot) []Cell {
+        return p.cells.items[slot.cells.start..][0..slot.cells.len];
+    }
+
+    fn discover(p: *Planner, counts: *Counts) Error!bool {
+        var changed = false;
+        for (p.slots, 0..) |*slot, id| {
+            if (slot.blocked or slot.first == none) continue;
+            slot.cells.start = @intCast(p.cells.items.len);
+            // Only loads and nonliteral stores determine the cell layout.
+            // A literal write then defines every cell it fully covers.
+            var k = slot.first;
+            var mixed = false;
+            while (k != none) : (k = p.accesses.items[k].next) {
+                const x = p.accesses.items[k];
+                if (x.kind != .load and x.kind != .store) continue;
+                const ty = x.ty.?;
+                const cells = p.slotCells(slot);
+                try spend(p.left, cells.len);
+                for (cells) |*cell| {
+                    if (!x.span.overlaps(cell.span)) continue;
+                    if (x.span.offset == cell.span.offset and x.span.len == cell.span.len) {
+                        if (cellType(cell.ty, ty, p.g.trace != .none)) |t| {
+                            cell.ty = t;
+                            break;
+                        }
+                    }
+                    mixed = true;
+                    break;
+                } else {
+                    try p.cells.append(p.a, .{ .slot = @intCast(id), .span = x.span, .ty = ty });
+                    slot.cells.len += 1;
+                }
+                if (mixed) break;
+            }
+            k = slot.first;
+            while (!mixed and k != none) : (k = p.accesses.items[k].next) {
+                const x = p.accesses.items[k];
+                if (x.kind == .load or x.kind == .store) continue;
+                if (x.kind == .argument_copy) {
+                    if (k != slot.first or x.span.offset != 0 or x.span.len != p.g.slots.items[id].size or
+                        !p.onlyReadsAfter(x)) slot.blocked = true;
+                    continue;
+                }
+                if (x.kind == .bulk) slot.blocked = true;
+                const cells = p.slotCells(slot);
+                // The emitter scans these same cell ranges again.
+                try spend(p.left, cells.len * 2);
+                for (cells) |cell| {
+                    if (!x.span.overlaps(cell.span)) continue;
+                    if (!x.defines(cell) or (x.kind == .bulk and x.span.len != cell.span.len) or
+                        (x.kind != .bulk and !representable(cell.ty, x.bits(cell))))
+                    {
+                        mixed = true;
+                        break;
+                    }
+                }
+            }
+            if (mixed) counts.mixed_slots += 1;
+            if (mixed or slot.blocked) {
+                slot.blocked = true;
+                p.cells.shrinkRetainingCapacity(slot.cells.start);
+                slot.cells.len = 0;
+            } else changed = true;
+        }
+        return changed;
+    }
+
+    fn onlyReadsAfter(p: *const Planner, copy: Access) bool {
+        var k = copy.next;
+        while (k != none) : (k = p.accesses.items[k].next) {
+            const read = p.accesses.items[k];
+            if (read.kind != .load or !p.ix.dominates(copy.block, read.block)) return false;
+        }
+        return true;
+    }
+
+    fn cellFor(p: *const Planner, x: Access) *Cell {
+        for (p.slotCells(&p.slots[x.slot])) |*cell| if (cell.span.offset == x.span.offset) return cell;
+        unreachable;
+    }
+};
+
+/// Byte copies use unsigned lanes. A float and its exact bits can share
+/// one cell, with a float value at joins regardless of access order; so can
+/// a pointer and a word, as a pointer (a string's pointer, written as one,
+/// copied as a word).
+fn cellType(x: G.Ty, y: G.Ty, traced: bool) ?G.Ty {
+    if (std.meta.eql(x, y) or (x.isFloat() and std.meta.eql(x.floatBits(), y))) return x;
+    if (y.isFloat() and std.meta.eql(y.floatBits(), x)) return y;
+    if ((x == .ptr and std.meta.eql(y, G.word)) or (y == .ptr and std.meta.eql(x, G.word))) return .ptr;
+    // Development splices expose copies of signed record fields as unsigned
+    // loads and stores. Equal-width integer views differ only in interpretation.
+    if (traced and x == .int and y == .int and x.int.bits == y.int.bits) return if (x.int.signed) y else x;
+    return null;
+}
+
+fn plan(a: A, g: *const G.Graph, ix: *Ix.Index, counts: *Counts, left: *usize) Error!?G.Graph {
+    try spend(left, g.insts.items.len + g.blocks.items.len + g.slots.items.len);
+    try ix.analyse(a);
+    if (std.mem.indexOfScalar(Ix.SlotUse, ix.slot_use, .closed) == null) return null;
+    var p: Planner = .{ .a = a, .g = g, .ix = ix, .left = left, .slots = try a.alloc(Slot, g.slots.items.len), .by_inst = try a.alloc(u32, g.insts.items.len) };
+    @memset(p.slots, .{});
+    @memset(p.by_inst, none);
+    try p.collect();
+    if (!try p.discover(counts)) return null;
+
+    const params = try a.alloc(Params, g.blocks.items.len);
+    @memset(params, .{});
+    try place(&p, params, counts);
+    const keep = try a.alloc(bool, p.slots.len);
+    var edited = false;
+    for (p.slots, keep, ix.slot_use) |*slot, *yes, kind| {
+        yes.* = kind != .closed or slot.blocked;
+        if (yes.* or slot.first == none) continue;
+        const cells = p.slotCells(slot);
+        for (cells) |cell| {
+            if (cell.kept) yes.* = true else {
+                edited = true;
+                counts.cells += 1;
+            }
+        }
+        // Write-only literal stores need no SSA definitions.
+        if (cells.len == 0) edited = true;
+    }
+    if (!edited) return null;
+    return try emit(&p, params, keep);
+}
+
+const Mark = packed struct(u8) { live: bool = false, def: bool = false, param: bool = false, pad: u5 = 0 };
+const Work = std.ArrayList(G.Block);
+
+fn frontiers(p: *const Planner) Error![]Work {
+    const out = try p.a.alloc(Work, p.g.blocks.items.len);
+    @memset(out, .empty);
+    for (p.ix.rpo) |b| {
+        const preds = p.ix.preds(b);
+        if (preds.len < 2) continue;
+        for (preds) |pred| {
+            if (!p.ix.reachable(pred)) continue;
+            var x = pred;
+            while (x != p.ix.idom[n(b)]) : (x = p.ix.idom[n(x)]) {
+                try spend(p.left, 1);
+                const df = &out[n(x)];
+                if (df.getLastOrNull() == b) break;
+                try df.append(p.a, b);
+            }
+        }
+    }
+    return out;
+}
+
+fn place(p: *Planner, params: []Params, counts: *Counts) Error!void {
+    if (p.cells.items.len == 0) return;
+    const marks = try p.a.alloc(Mark, params.len);
+    @memset(marks, .{});
+    var touched: Work = .empty;
+    var live: Work = .empty;
+    var defs: Work = .empty;
+    var joins: Work = .empty;
+    var df: ?[]Work = null;
+    for (try priorities(p)) |rank| {
+        const cell = &p.cells.items[rank.cell];
+        defer {
+            for (touched.items) |b| marks[n(b)] = .{};
+            touched.clearRetainingCapacity();
+            live.clearRetainingCapacity();
+            defs.clearRetainingCapacity();
+            joins.clearRetainingCapacity();
+        }
+        var k = p.slots[cell.slot].first;
+        while (k != none) : (k = p.accesses.items[k].next) {
+            try spend(p.left, 1);
+            const x = p.accesses.items[k];
+            if (!x.defines(cell.*)) continue;
+            const m = try touch(p.a, marks, &touched, x.block);
+            if (x.kind == .load) {
+                if (m.def or m.live) continue;
+                m.live = true;
+                try live.append(p.a, x.block);
+            } else if (!m.def) {
+                m.def = true;
+                try defs.append(p.a, x.block);
+            }
+        }
+        if (live.items.len == 0) continue;
+        while (live.pop()) |b| {
+            const preds = p.ix.preds(b);
+            try spend(p.left, preds.len);
+            for (preds) |pred| {
+                if (!p.ix.reachable(pred)) continue;
+                const m = try touch(p.a, marks, &touched, pred);
+                if (m.live or m.def) continue;
+                m.live = true;
+                try live.append(p.a, pred);
+            }
+        }
+        cell.zero = marks[0].live;
+        if (cell.zero and !marks[0].def) try defs.append(p.a, .entry);
+        if (df == null) df = try frontiers(p);
+        const placed = fits: {
+            while (defs.pop()) |from| {
+                const frontier = df.?[n(from)].items;
+                try spend(p.left, frontier.len);
+                for (frontier) |b| {
+                    const m = &marks[n(b)];
+                    if (!m.live or m.param) continue;
+                    if (params[n(b)].len + p.g.basic(b).params.len == G.max_params) break :fits false;
+                    m.param = true;
+                    try joins.append(p.a, b);
+                    if (!m.def) try defs.append(p.a, b);
+                }
+            }
+            break :fits true;
+        };
+        if (placed) {
+            for (joins.items) |b| params[n(b)].append(rank.cell);
+            counts.params += @intCast(joins.items.len);
+        } else {
+            cell.kept = true;
+            counts.pressure_cells += 1;
+        }
+    }
+}
+
+fn touch(a: A, marks: []Mark, touched: *Work, b: G.Block) A.Error!*Mark {
+    const m = &marks[n(b)];
+    if (@as(u8, @bitCast(m.*)) == 0) try touched.append(a, b);
+    return m;
+}
+
+const Rank = struct {
+    cell: u32,
+    weight: u64 = 0,
+
+    fn heavier(_: void, x: Rank, y: Rank) bool {
+        return x.weight > y.weight or (x.weight == y.weight and x.cell < y.cell);
+    }
+};
+
+fn priorities(p: *const Planner) Error![]Rank {
+    const order = try p.a.alloc(Rank, p.cells.items.len);
+    for (order, 0..) |*r, i| r.* = .{ .cell = @intCast(i) };
+    // Without possible pressure, neither loop analysis nor sorting can help.
+    if (order.len <= G.max_params) {
+        for (p.ix.rpo) |b| {
+            if (order.len + p.g.basic(b).params.len > G.max_params) break;
+        } else return order;
+    }
+    const depth = try Ix.loopDepth(p.ix, p.a, p.left);
+    for (order, p.cells.items) |*r, cell| {
+        var k = p.slots[cell.slot].first;
+        while (k != none) : (k = p.accesses.items[k].next) {
+            try spend(p.left, 1);
+            const x = p.accesses.items[k];
+            if (x.defines(cell)) r.weight +|= L.weight(depth[n(x.block)]);
+        }
+    }
+    std.mem.sortUnstable(Rank, order, {}, Rank.heavier);
+    return order;
+}
+
+const Undo = struct { cell: *Cell, value: ?G.Value };
+const UndoList = std.ArrayList(Undo);
+
+fn define(a: A, undo: *UndoList, cell: *Cell, value: G.Value) A.Error!void {
+    try undo.append(a, .{ .cell = cell, .value = cell.value });
+    cell.value = value;
+}
+
+fn emit(p: *Planner, params: []const Params, keep: []const bool) A.Error!G.Graph {
+    const a = p.a;
+    var w = try Rebuild.Writer.init(a, p.g, p.ix.rpo.len, keep);
+    for (p.ix.rpo) |b| {
+        var tys: [G.max_params]G.Ty = undefined;
+        const ids = params[n(b)].slice();
+        for (ids, tys[0..ids.len]) |id, *ty| ty.* = p.cells.items[id].ty;
+        try w.addBlock(b, tys[0..ids.len]);
+    }
+    for (p.cells.items) |*cell| if (cell.zero and !cell.kept) {
+        cell.value = try w.g.emit(cell.ty, literalOp(cell.ty, 0));
+    };
+
+    // The index's nested intervals give dominator preorder. Block IDs are
+    // allocated in RPO, but emitting in tree order permits sparse undo:
+    // each store or parameter changes only its own cell's reaching value.
+    const preorder = try a.alloc(G.Block, p.ix.rpo.len);
+    for (p.ix.rpo) |b| preorder[p.ix.dom[n(b)].enter - 1] = b;
+    const Frame = struct { block: G.Block, start: usize };
+    var stack: std.ArrayList(Frame) = .empty;
+    var undo: UndoList = .empty;
+    for (preorder) |b| {
+        while (stack.items.len != 0 and !p.ix.dominates(stack.items[stack.items.len - 1].block, b)) {
+            const frame = stack.pop().?;
+            while (undo.items.len > frame.start) {
+                const saved = undo.pop().?;
+                saved.cell.value = saved.value;
+            }
+        }
+        try stack.append(a, .{ .block = b, .start = undo.items.len });
+        const into = w.m.block(b);
+        if (b != .entry) w.g.begin(into);
+        const basic = p.g.basic(b);
+        for (params[n(b)].slice(), basic.params.len..) |id, j| try define(a, &undo, &p.cells.items[id], w.g.param(into, j));
+        for (p.g.insts.items[basic.start..][0..basic.count], basic.start..) |*inst, i| {
+            if (inst.result) |r| {
+                const root = p.ix.slot_root[n(r)];
+                if (root != none and !keep[root]) continue;
+            }
+            const k = p.by_inst[i];
+            if (k != none and !try rewrite(p, &w, &undo, inst.*, p.accesses.items[k])) continue;
+            try w.write(inst.result, &inst.op);
+        }
+        var buf: [2]G.Block = undefined;
+        var values: [2][G.max_params]G.Value = undefined;
+        var args: [2][]const G.Value = .{ &.{}, &.{} };
+        for (Ix.successors(basic.term.?, &buf), 0..) |to, j| {
+            const ids = params[n(to)].slice();
+            for (ids, values[j][0..ids.len]) |id, *arg| arg.* = p.cells.items[id].value.?;
+            args[j] = values[j][0..ids.len];
+        }
+        try w.end(basic.term.?, args);
+    }
+    return w.finish();
+}
+
+/// Update the renamed cells; return whether memory still needs the operation.
+fn rewrite(p: *const Planner, w: *Rebuild.Writer, undo: *UndoList, inst: G.Inst, x: Access) A.Error!bool {
+    const slot = &p.slots[x.slot];
+    if (slot.blocked) return true;
+    switch (x.kind) {
+        .load, .store => {
+            const cell = p.cellFor(x);
+            if (cell.kept) return true;
+            if (x.kind == .load) {
+                w.bind(inst.result.?, try view(&w.g, x.ty.?, cell.value.?));
+            } else {
+                const v = try view(&w.g, cell.ty, w.m.value(inst.op.store.value));
+                try define(p.a, undo, cell, v);
+            }
+            return false;
+        },
+        .literal, .fill => {
+            var keep = false;
+            for (p.slotCells(slot)) |*cell| {
+                if (!x.defines(cell.*)) continue;
+                if (cell.kept) {
+                    keep = true;
+                    continue;
+                }
+                const v = if (x.ty != null and std.meta.eql(x.ty.?, cell.ty) and x.span.len == cell.span.len)
+                    w.m.value(inst.op.store.value)
+                else
+                    try w.g.emit(cell.ty, literalOp(cell.ty, x.bits(cell.*)));
+                try define(p.a, undo, cell, v);
+            }
+            return keep;
+        },
+        .argument_copy => {
+            // Read exactly the demanded lanes, at the old snapshot point;
+            // later calls and writes may still change the original bytes.
+            const src = w.m.value(inst.op.mem_copy.src);
+            for (p.slotCells(slot)) |*cell| {
+                std.debug.assert(!cell.kept); // the sole definition dominates all reads
+                const ptr = try V.itemAddress(&w.g, src, cell.span.offset);
+                try define(p.a, undo, cell, try V.read(&w.g, cell.ty, ptr));
+            }
+            return false;
+        },
+        .bulk => unreachable,
+    }
+}
+
+fn view(g: *G.Graph, ty: G.Ty, value: G.Value) A.Error!G.Value {
+    const from = g.ty(value);
+    if (std.meta.eql(ty, from)) return value;
+    return g.emit(ty, if (ty == .int and from == .int) .{ .convert = value } else .{ .bitcast = value });
+}
+
+fn mask(ty: G.Ty) u64 {
+    return @as(u64, std.math.maxInt(u64)) >> @as(u6, @intCast(64 - ty.bytes() * 8));
+}
+
+fn representable(ty: G.Ty, bits: u64) bool {
+    return switch (ty) {
+        .ptr => bits == 0,
+        .bool_ => bits <= 1,
+        else => true,
+    };
+}
+
+fn literalOp(ty: G.Ty, bits: u64) G.Op {
+    return switch (ty) {
+        .ptr => .pnull,
+        .f32, .f64 => .{ .fconst = bits },
+        .bool_ => .{ .iconst = bits },
+        .int => |int| .{ .iconst = if (int.signed and bits >> @as(u6, @intCast(int.bits - 1)) != 0) bits | ~mask(ty) else bits },
+    };
+}
+
+fn n(id: anytype) u32 {
+    return @backingInt(id);
+}
+
+const testing = std.testing;
+const Verify = @import("../verify.zig");
+
+fn promoted(g: *const G.Graph, counts: *Counts) !?G.Graph {
+    try Verify.body(g, &.{}, &.{}, 0, 0, 0);
+    var fault: Ix.Fault = .{};
+    var ix = try Ix.build(g.a, g, &fault);
+    const out = try run(g.a, g, &ix, counts);
+    if (out) |edited| try Verify.body(&edited, &.{}, &.{}, 0, 0, 0);
+    return out;
+}
+
+fn addr(g: *G.Graph, bytes: u32) !G.Value {
+    return g.emit(.ptr, .{ .slot_addr = try g.slot(bytes, 8) });
+}
+
+fn store(g: *G.Graph, pointer: G.Value, value: G.Value) !void {
+    try g.effect(.{ .store = .{ .pointer = pointer, .value = value } });
+}
+
+fn load(g: *G.Graph, pointer: G.Value, ty: G.Ty) !G.Value {
+    return g.emit(ty, .{ .load = .{ .pointer = pointer } });
+}
+
+test "pruned promotion splits a branch to a live join and supplies the typed entry zero" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var g = try G.Graph.init(arena.allocator(), .{ .params = &.{ .bool_, G.word }, .result = G.word });
+    const cell = try addr(&g, 8);
+    const killed = try addr(&g, 8);
+    const arm = try g.block();
+    const join = try g.block();
+    g.end(.{ .branch = .{ .cond = @fromBackingInt(0), .yes = arm, .no = join } });
+    g.begin(arm);
+    try store(&g, cell, @fromBackingInt(1));
+    try store(&g, killed, @fromBackingInt(1));
+    g.end(.{ .jump = .{ .to = join } });
+    g.begin(join);
+    try store(&g, killed, @fromBackingInt(1));
+    _ = try load(&g, killed, G.word);
+    g.end(.{ .ret = try load(&g, cell, G.word) });
+    var counts: Counts = .{};
+    const out = (try promoted(&g, &counts)).?;
+    try testing.expectEqual(@as(u32, 2), counts.cells);
+    try testing.expectEqual(@as(u32, 1), counts.params);
+    try testing.expectEqual(@as(usize, 0), out.slots.items.len);
+    const edge = out.basic(out.basic(.entry).term.?.branch.no).term.?.jump;
+    try testing.expectEqual(out.insts.items[0].result.?, edge.args[0]);
+    try testing.expectEqual(@as(u64, 0), out.insts.items[0].op.iconst);
+    try testing.expectEqual(out.param(edge.to, 0), out.basic(edge.to).term.?.ret.?);
+}
+
+test "loop header keeps the lightest of nine live cells in memory" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var g = try G.Graph.init(arena.allocator(), .{ .params = &.{.bool_}, .result = G.word });
+    var cells: [G.max_params + 1]G.Value = undefined;
+    const one = try g.emit(G.word, .{ .iconst = 1 });
+    for (&cells) |*cell| {
+        cell.* = try addr(&g, 8);
+        try store(&g, cell.*, one);
+    }
+    const head = try g.block();
+    const body = try g.block();
+    const exit = try g.block();
+    g.end(.{ .jump = .{ .to = head } });
+    g.begin(head);
+    var counters: [cells.len]G.Value = undefined;
+    for (cells, &counters) |cell, *value| value.* = try load(&g, cell, G.word);
+    g.end(.{ .branch = .{ .cond = @fromBackingInt(0), .yes = body, .no = exit } });
+    g.begin(body);
+    for (cells, counters) |cell, value| try store(&g, cell, try g.emit(G.word, .{ .arithmetic = .{ .op = .add, .operands = .{ value, one } } }));
+    // Extra use makes the last cell hotter; the tie among the others is stable.
+    _ = try load(&g, cells[cells.len - 1], G.word);
+    g.end(.{ .jump = .{ .to = head } });
+    g.begin(exit);
+    g.end(.{ .ret = counters[counters.len - 1] });
+    var counts: Counts = .{};
+    const out = (try promoted(&g, &counts)).?;
+    try testing.expectEqual(@as(u32, G.max_params), counts.params);
+    try testing.expectEqual(@as(u32, 1), counts.pressure_cells);
+    try testing.expectEqual(@as(usize, 1), out.slots.items.len);
+    for (out.blocks.items) |block| if (block.term.? == .ret) {
+        const header = out.basic(.entry).term.?.jump.to;
+        try testing.expectEqual(out.param(header, 0), block.term.?.ret.?);
+    };
+}
+
+test "a branch back edge into a loop header gets a jump block; two edges from one block need no parameter" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var g = try G.Graph.init(arena.allocator(), .{ .params = &.{.bool_}, .result = G.word });
+    const cell = try addr(&g, 8);
+    try store(&g, cell, try g.emit(G.word, .{ .iconst = 0 }));
+    const head = try g.block();
+    const exit = try g.block();
+    const join = try g.block();
+    g.end(.{ .jump = .{ .to = head } });
+    g.begin(head);
+    const next = try g.emit(G.word, .{ .arithmetic = .{ .op = .add, .operands = .{ try load(&g, cell, G.word), try g.emit(G.word, .{ .iconst = 1 }) } } });
+    try store(&g, cell, next);
+    const more = try g.emit(.bool_, .{ .compare = .{ .op = .lt, .operands = .{ next, try g.emit(G.word, .{ .iconst = 10 }) } } });
+    g.end(.{ .branch = .{ .cond = more, .yes = head, .no = exit } });
+    g.begin(exit);
+    g.end(.{ .branch = .{ .cond = @fromBackingInt(0), .yes = join, .no = join } });
+    g.begin(join);
+    g.end(.{ .ret = try load(&g, cell, G.word) });
+    var counts: Counts = .{};
+    const out = (try promoted(&g, &counts)).?;
+    try testing.expectEqual(@as(u32, 1), counts.params);
+    try testing.expectEqual(@as(usize, 0), out.slots.items.len);
+    const loop = out.basic(.entry).term.?.jump.to;
+    try testing.expectEqual(@as(u32, 1), out.basic(loop).params.len);
+    const latch = out.basic(loop).term.?.branch;
+    const back = out.basic(latch.yes).term.?.jump;
+    try testing.expectEqual(loop, back.to);
+    try testing.expectEqual(@as(usize, 0), out.basic(latch.yes).count);
+    const twice = out.basic(latch.no).term.?.branch;
+    try testing.expectEqual(twice.yes, twice.no);
+    try testing.expectEqual(@as(u32, 0), out.basic(twice.yes).params.len);
+    // The join returns the value the loop computed, not a parameter of its own.
+    try testing.expectEqual(back.args[0], out.basic(twice.yes).term.?.ret.?);
+}
+
+test "exact float copy lanes meet at a typed join without a round trip through bits" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    for ([_]G.Ty{ .f32, .f64 }) |ty| try expectFloatCopyJoin(arena.allocator(), ty);
+}
+
+fn expectFloatCopyJoin(a: A, ty: G.Ty) !void {
+    var g = try G.Graph.init(a, .{ .params = &.{ .bool_, ty, ty }, .result = ty });
+    const source = try addr(&g, ty.bytes());
+    const snapshot = try addr(&g, ty.bytes());
+    try store(&g, source, @fromBackingInt(1));
+    try store(&g, snapshot, try load(&g, source, ty.floatBits()));
+    const arm = try g.block();
+    const join = try g.block();
+    g.end(.{ .branch = .{ .cond = @fromBackingInt(0), .yes = arm, .no = join } });
+    g.begin(arm);
+    try store(&g, snapshot, @fromBackingInt(2));
+    g.end(.{ .jump = .{ .to = join } });
+    g.begin(join);
+    g.end(.{ .ret = try load(&g, snapshot, ty) });
+
+    var counts: Counts = .{};
+    const out = (try promoted(&g, &counts)).?;
+    try testing.expectEqual(@as(u32, 2), counts.cells);
+    try testing.expectEqual(@as(u32, 1), counts.params);
+    try testing.expectEqual(@as(usize, 0), out.slots.items.len);
+    const edge = out.basic(out.basic(.entry).term.?.branch.no).term.?.jump;
+    try testing.expectEqual(ty, out.ty(out.param(edge.to, 0)));
+
+    const Simplify = @import("simplify.zig");
+    var fault: Ix.Fault = .{};
+    var ix = try Ix.build(g.a, &out, &fault);
+    var simplified: Simplify.Counts = .{};
+    const folded = (try Simplify.run(g.a, &out, &ix, .{}, &simplified)).?;
+    try Verify.body(&folded, &.{}, &.{}, 0, 0, 0);
+    for (folded.insts.items) |inst| try testing.expect(inst.op != .bitcast);
+}
+
+test "a pointer written as a pointer and copied as a word stays a pointer" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var g = try G.Graph.init(arena.allocator(), .{ .params = &.{.ptr}, .result = .ptr });
+    const source = try addr(&g, 8);
+    const snapshot = try addr(&g, 8);
+    try store(&g, source, @fromBackingInt(0));
+    try store(&g, snapshot, try load(&g, source, G.word));
+    g.end(.{ .ret = try load(&g, snapshot, .ptr) });
+
+    var counts: Counts = .{};
+    const out = (try promoted(&g, &counts)).?;
+    try testing.expectEqual(@as(usize, 0), out.slots.items.len);
+    const Simplify = @import("simplify.zig");
+    var fault: Ix.Fault = .{};
+    var ix = try Ix.build(g.a, &out, &fault);
+    var simplified: Simplify.Counts = .{};
+    const folded = (try Simplify.run(g.a, &out, &ix, .{}, &simplified)) orelse out;
+    try Verify.body(&folded, &.{}, &.{}, 0, 0, 0);
+    try testing.expectEqual(@as(G.Value, @fromBackingInt(0)), folded.basic(.entry).term.?.ret.?);
+}
+
+test "float lanes cannot subsume shifted, wider, or bulk accesses" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    for ([_]enum { shifted, wider, bulk }{ .shifted, .wider, .bulk }) |kind| {
+        const bits = if (kind == .shifted) G.Ty.floatBits(.f32) else G.word;
+        var g = try G.Graph.init(arena.allocator(), .{ .params = &.{ .f32, .f64, bits, .ptr }, .result = bits });
+        const slot = try addr(&g, 16);
+        const high = try V.itemAddress(&g, slot, 8);
+        switch (kind) {
+            .shifted => {
+                try store(&g, slot, @fromBackingInt(0));
+                try store(&g, try V.itemAddress(&g, slot, 2), @fromBackingInt(2));
+            },
+            .wider => {
+                // The word spans two f32 fields.
+                try store(&g, slot, @fromBackingInt(0));
+                try store(&g, try V.itemAddress(&g, slot, 4), @fromBackingInt(0));
+            },
+            .bulk => {
+                try store(&g, slot, @fromBackingInt(1));
+                try store(&g, high, @fromBackingInt(1));
+                try g.effect(.{ .mem_copy = .{ .dest = @fromBackingInt(3), .src = slot, .bytes = 16 } });
+            },
+        }
+        g.end(.{ .ret = try load(&g, slot, bits) });
+        var counts: Counts = .{};
+        try testing.expect(try promoted(&g, &counts) == null);
+        try testing.expectEqual(@as(u32, 1), counts.mixed_slots);
+    }
+}
+
+test "wide literal store supplies little-endian bytes but a wide dynamic store keeps the slot" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    for ([_]bool{ false, true }) |literal| {
+        const i8_: G.Ty = .{ .int = .{ .bits = 8, .signed = true } };
+        var g = try G.Graph.init(arena.allocator(), .{ .params = &.{G.word}, .result = i8_ });
+        const cell = try addr(&g, 8);
+        const initial = if (literal) try g.emit(G.word, .{ .iconst = 0xfe01 }) else @as(G.Value, @fromBackingInt(0));
+        try store(&g, cell, initial);
+        const one = try g.emit(G.word, .{ .iconst = 1 });
+        const field = try g.emit(.ptr, .{ .ptr_add = .{ cell, one } });
+        _ = try load(&g, cell, .bool_);
+        g.end(.{ .ret = try load(&g, field, i8_) });
+        var counts: Counts = .{};
+        const out = try promoted(&g, &counts);
+        if (literal) {
+            try testing.expectEqual(@as(u32, 2), counts.cells);
+            var fault: Ix.Fault = .{};
+            const ix = try Ix.build(g.a, &out.?, &fault);
+            try testing.expectEqual(@as(u64, @bitCast(@as(i64, -2))), ix.constant(out.?.basic(.entry).term.?.ret.?).?);
+        } else {
+            try testing.expectEqual(@as(u32, 1), counts.mixed_slots);
+            try testing.expect(out == null);
+        }
+    }
+}
+
+test "a projection beyond the offset walk keeps the entire slot in memory" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var g = try G.Graph.init(arena.allocator(), .{ .params = &.{G.word}, .result = G.word });
+    const cell = try addr(&g, 8);
+    try store(&g, cell, @fromBackingInt(0));
+    const zero = try g.emit(G.word, .{ .iconst = 0 });
+    var indirect = cell;
+    for (0..20) |_| indirect = try g.emit(.ptr, .{ .ptr_add = .{ indirect, zero } });
+    try store(&g, indirect, zero);
+    g.end(.{ .ret = try load(&g, cell, G.word) });
+    var counts: Counts = .{};
+    try testing.expect(try promoted(&g, &counts) == null);
+}
+
+test "promotion folds a cleanup flag at a join that simplify alone cannot fold" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var g = try G.Graph.init(arena.allocator(), .{ .params = &.{ .bool_, .ptr }, .result = null });
+    const flag = try addr(&g, 1);
+    const set = try g.emit(.bool_, .{ .iconst = 1 });
+    try store(&g, flag, set);
+    const arm = try g.block();
+    const dispatch = try g.block();
+    const drop = try g.block();
+    const done = try g.block();
+    g.end(.{ .branch = .{ .cond = @fromBackingInt(0), .yes = arm, .no = dispatch } });
+    g.begin(arm);
+    try store(&g, @fromBackingInt(1), set);
+    g.end(.{ .jump = .{ .to = dispatch } });
+    g.begin(dispatch);
+    g.end(.{ .branch = .{ .cond = try load(&g, flag, .bool_), .yes = drop, .no = done } });
+    g.begin(drop);
+    const pointer = try g.emit(.ptr, .pnull);
+    try g.effect(.{ .runtime_call = .{ .callee = .free, .args = try g.a.dupe(G.Value, &.{pointer}) } });
+    g.end(.{ .jump = .{ .to = done } });
+    g.begin(done);
+    g.end(.{ .ret = null });
+
+    const Simplify = @import("simplify.zig");
+    var fault: Ix.Fault = .{};
+    var ix = try Ix.build(g.a, &g, &fault);
+    var before: Simplify.Counts = .{};
+    const initial = try Simplify.run(g.a, &g, &ix, .{}, &before);
+    try testing.expectEqual(@as(u32, 0), before.resolved);
+    var counts: Counts = .{};
+    const out = (try promoted(if (initial) |*edited| edited else &g, &counts)).?;
+    ix = try Ix.build(g.a, &out, &fault);
+    var after: Simplify.Counts = .{};
+    const folded = (try Simplify.run(g.a, &out, &ix, .{}, &after)).?;
+    try Verify.body(&folded, &.{}, &.{}, 0, 0, 0);
+    try testing.expectEqual(@as(u32, 1), after.resolved);
+    var calls: usize = 0;
+    for (folded.insts.items) |inst| calls += @intFromBool(inst.op == .runtime_call);
+    try testing.expectEqual(@as(usize, 1), calls);
+}

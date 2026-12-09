@@ -1,0 +1,131 @@
+// The language's own types through their lines in `std` (`std/builtin.kova`): `String`, the
+// numbers, `bool` and `?T` at the top and as items, `Set<String>` and `Map<String, V>`, with no
+// type around them, written and read back equal as JSON and as MessagePack.
+import std
+import std::hex
+import std::json
+import std::serde
+import std::testing
+import wire::msgpack
+
+// `v` written as JSON's `want`, and read back equal from JSON and from MessagePack.
+fn both_ways<T: serde::Serialize & serde::Deserialize & std::Equality>(v: T, want: String) {
+    let text: String!serde::SerializeError = json::serialize(v)
+    if text.error != null {
+        panic("json::serialize: ${text.error}")
+    }
+    testing::expect_eq(text.clone(), want)
+    let back: T!serde::DocumentError = json::deserialize<T>(own text)
+    if back.error != null {
+        panic("json::deserialize: ${back.error}")
+    }
+    testing::expect(back == v)
+    let bytes: List<u8>!serde::SerializeError = msgpack::serialize(v)
+    if bytes.error != null {
+        panic("msgpack::serialize: ${bytes.error}")
+    }
+    let again: T!serde::DocumentError = msgpack::deserialize<T>(own bytes)
+    if again.error != null {
+        panic("msgpack::deserialize: ${again.error}")
+    }
+    testing::expect(again == v)
+}
+
+// JSON's `text`, and it packed as MessagePack, refused with `fault` at `path` in both.
+fn refused_in_both<T: serde::Deserialize>(text: String, fault: serde::Fault, path: String) {
+    let as_json: T!serde::DocumentError = json::deserialize<T>(text.clone())
+    let as_msgpack: T!serde::DocumentError = msgpack::deserialize<T>(pack(text))
+    for got in [as_json.error, as_msgpack.error] {
+        if got == null {
+            panic("read, where a refusal was expected: ${fault} at ${path:?}")
+        }
+        testing::expect_eq(got.fault, fault)
+        testing::expect_eq(got.path, path)
+    }
+}
+
+fn line_of(sku: String, qty: u32) Line {
+    return Line{ sku: sku.clone(), qty: qty, adjustment: -1, ratio: 0.5 }
+}
+
+test "String, the numbers and bool at the top" {
+    both_ways("ada", "\"ada\"")
+    both_ways(true, "true")
+    both_ways(u16(7), "7")
+    both_ways(i64(-3), "-3")
+    both_ways(u64(18446744073709551615), "18446744073709551615")
+    both_ways(f64(1.5), "1.5")
+    both_ways(f32(0.25), "0.25")
+    both_ways(usize(9), "9")
+    both_ways(isize(-9), "-9")
+}
+
+test "lists and sets of built-in types, the bytes MessagePack writes" {
+    let names = List<String>.from(["ada", "bo"])
+    both_ways(names.clone(), "[\"ada\",\"bo\"]")
+    testing::expect_eq(hex::encode(try msgpack::serialize(names)), "92a3616461a2626f")
+    both_ways(List<u32>.from([1, 20, 300]), "[1,20,300]")
+    both_ways(List<?u32>.from([1, null, 3]), "[1,null,3]")
+    both_ways(
+        List<List<String>>.from([List<String>.from(["a"]), List<String>.new()]),
+        "[[\"a\"],[]]",
+    )
+    var tags = Set<String>.new()
+    tags->add("x")
+    tags->add("y")
+    both_ways(tags, "[\"x\",\"y\"]")
+}
+
+test "?T at the top and as an item: a value and null" {
+    let some: ?Line = line_of("A-1", 7)
+    both_ways(some, "{\"sku\":\"A-1\",\"qty\":7,\"adjustment\":-1,\"ratio\":0.5}")
+    let none: ?Line = null
+    both_ways(none, "null")
+    let text: ?String = "hi"
+    both_ways(text, "\"hi\"")
+    both_ways(
+        List<?Line>.from([line_of("B-2", 1), null]),
+        "[{\"sku\":\"B-2\",\"qty\":1,\"adjustment\":-1,\"ratio\":0.5},null]",
+    )
+}
+
+test "maps with text keys at the top, in the order the keys were put" {
+    var lines = Map<String, Line>.new()
+    lines->put("b", line_of("B-2", 2))
+    lines->put("a", line_of("A-1", 1))
+    let written: String = try json::serialize(lines)
+    testing::expect(written.starts_with("{\"b\":{\"sku\":\"B-2\""))
+    both_ways(lines, written)
+    var scores = Map<String, List<i64>>.new()
+    scores->put("k", List<i64>.from([-1, 2]))
+    both_ways(scores, "{\"k\":[-1,2]}")
+    both_ways(Map<String, bool>.new(), "{}")
+}
+
+test "refusals inside a built-in root, at their paths, in both formats" {
+    refused_in_both<List<u32>>("[1, 4294967296]", serde::Fault.IntegerRange, "[1]")
+    refused_in_both<Set<String>>("[\"x\", \"x\"]", serde::Fault.Duplicate, "[1]")
+    refused_in_both<Map<String, u32>>("{\"a\": 1, \"a\": 2}", serde::Fault.Duplicate, "a")
+    refused_in_both<Map<String, u32>>("{\"a\": 1, \"b\": true}", serde::Fault.ExpectedInteger, "b")
+    refused_in_both<Map<String, List<?u16>>>(
+        "{\"k\": [1, \"z\"]}",
+        serde::Fault.ExpectedInteger,
+        "k[1]",
+    )
+    refused_in_both<?String>("7", serde::Fault.ExpectedText, "")
+}
+
+fn save_list<T: serde::Serialize>(xs: List<T>) String!serde::SerializeError {
+    return try json::serialize(xs)
+}
+
+fn load_list<T: serde::Deserialize>(text: own String) List<T>!serde::DocumentError {
+    return try json::deserialize<List<T>>(own text)
+}
+
+test "generic bodies given built-in types" {
+    let text: String = try save_list(List<String>.from(["ada"]))
+    testing::expect_eq(text.clone(), "[\"ada\"]")
+    testing::expect(try load_list<String>(own text) == List<String>.from(["ada"]))
+    testing::expect(try load_list<?f64>("[null, 2.5]") == List<?f64>.from([null, 2.5]))
+}

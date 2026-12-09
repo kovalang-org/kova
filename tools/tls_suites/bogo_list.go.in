@@ -1,0 +1,140 @@
+// bogo.sh adds this file to BoGo's runner package for its build alone (`go test -overlay`),
+// so the fetched tree stays as fetched; `ADD_TESTS` becomes the runner's own `init*()` and
+// `add*Tests()` calls, read from its `main`.
+//
+// TestKovaList reads bogo_config.json (`-shim-config`) and writes the config the runner
+// runs with (`-kova-config`): bogo_config.json's, with each test its `Unreachable` rules
+// name added to `DisabledTests` by name. A rule names a client test over TLS whose runner
+// side this client can't agree with, so the test can't reach what it tests and would pass
+// or fail on that alone: a version (`Versions`, by the runner's name of it), but where the
+// test expects the client to refuse that version, which it reaches, groups with none of
+// X25519MLKEM768, X25519 and P-256 (`NoGroup`).
+// A pattern of `DisabledTests` that names the test goes before a rule; two that do fail
+// the listing: one reason a test.
+//
+// It prints each test, a line each, tab-separated: NAME SIDE PROTOCOL VERSION DISABLED
+// ERROR ALERT. SIDE is `client` (the shim is the client) or `server`; PROTOCOL `TLS`,
+// `DTLS` or `QUIC`; VERSION the one the test expects, else the highest the runner's side
+// takes (its `MaxVersion`, else TLS 1.3), as the runner names it (`TLS13`, `TLS12`, …);
+// DISABLED why it is disabled, or `-`; ERROR the error it expects of the shim, BoringSSL's
+// (`:DECODE_ERROR:`); ALERT what it expects of the runner's side (`remote error: …`, the
+// alert the shim sent): each `-` where it expects none.
+package runner
+
+import (
+	"encoding/json"
+	"flag"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+)
+
+var kovaConfig = flag.String("kova-config", "", "The config file TestKovaList writes for the runner.")
+
+type kovaRules struct {
+	Unreachable struct {
+		Versions map[string]string
+		NoGroup  string
+	}
+}
+
+func TestKovaList(t *testing.T) {
+	encoded, err := os.ReadFile(*shimConfigFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rules kovaRules
+	if err := json.Unmarshal(encoded, &shimConfig); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(encoded, &rules); err != nil {
+		t.Fatal(err)
+	}
+	tmpDir = t.TempDir()
+	ADD_TESTS
+	patterns := shimConfig.DisabledTests
+	shimConfig.DisabledTests = map[string]string{}
+	for pattern, reason := range patterns {
+		shimConfig.DisabledTests[pattern] = reason
+	}
+	for i := range testCases {
+		test := &testCases[i]
+		side := "client"
+		if test.testType == serverTest {
+			side = "server"
+		}
+		version := test.expectations.version
+		if version == 0 {
+			version = test.config.maxVersion()
+		}
+		name := fmt.Sprintf("%04x", version)
+		if version == VersionSSL30 {
+			name = "SSL3"
+		}
+		for _, v := range tlsVersions {
+			if v.version == version || v.versionDTLS == version {
+				name = v.name
+			}
+		}
+		disabled, by := "-", ""
+		for pattern, reason := range patterns {
+			if matched, _ := filepath.Match(pattern, test.name); matched {
+				if by != "" {
+					t.Errorf("%s: disabled by two patterns, %q and %q: one reason a test", test.name, by, pattern)
+				}
+				disabled, by = reason, pattern
+			}
+		}
+		if by == "" && side == "client" && test.protocol == tls {
+			if reason := rules.unreachable(test, name); reason != "" {
+				disabled = reason
+				shimConfig.DisabledTests[escapePattern(test.name)] = reason
+			}
+		}
+		fmt.Printf("%s\t%s\t%s\t%s\t%s\t%s\t%s\n", test.name, side, test.protocol, name, disabled, orNone(test.expectedError), orNone(test.expectedLocalError))
+	}
+	config, err := json.MarshalIndent(shimConfig, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(*kovaConfig, config, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The reason `test`, at the runner's version `version`, can't reach what it tests, or "".
+func (r *kovaRules) unreachable(test *testCase, version string) string {
+	if reason, ok := r.Unreachable.Versions[version]; ok && !refusesVersion(test) {
+		return reason
+	}
+	if curves := test.config.CurvePreferences; curves != nil && !slices.ContainsFunc(curves, offered) {
+		return r.Unreachable.NoGroup
+	}
+	return ""
+}
+
+// Whether this client offers `curve`.
+func offered(curve CurveID) bool {
+	return curve == CurveX25519MLKEM768 || curve == CurveX25519 || curve == CurveP256
+}
+
+// Whether `test` expects the client to refuse the runner's version, or offer none it takes,
+// as a TLS 1.3 client does every other.
+func refusesVersion(test *testCase) bool {
+	return test.expectedError == ":UNSUPPORTED_PROTOCOL:" || strings.Contains(test.expectedLocalError, "protocol version")
+}
+
+// `name` as a pattern that matches it alone.
+func escapePattern(name string) string {
+	return strings.NewReplacer(`\`, `\\`, `*`, `\*`, `?`, `\?`, `[`, `\[`).Replace(name)
+}
+
+func orNone(s string) string {
+	if s == "" {
+		return "-"
+	}
+	return s
+}

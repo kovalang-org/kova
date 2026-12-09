@@ -1,0 +1,464 @@
+//! Run native tests and report verdicts, including expected panics.
+
+const std = @import("std");
+const arena_backing = @import("../arena_backing.zig");
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+const native_protocol = @import("../native/report.zig");
+const native_target = @import("../native/machine.zig");
+const io_backend = @import("../io_backend.zig");
+const C = @import("../checked.zig");
+const package = @import("../package.zig");
+const temp = @import("../host/temp.zig");
+const objects = @import("../objects.zig");
+const io_failure = @import("../io_failure.zig");
+const launch = @import("../host/launch.zig");
+const lifeline = @import("../host/lifeline.zig");
+const crash_note = @import("../host/crash_note.zig");
+const run = @import("../main.zig").run;
+const NativeRuntime = @import("c_build.zig").NativeRuntime;
+const compileNativeCc = @import("native_build.zig").compileNativeCc;
+const linkNativeExecutable = @import("native_build.zig").linkNativeExecutable;
+const usesProgramC = @import("native_build.zig").usesProgramC;
+const tempDir = @import("package_io.zig").tempDir;
+const test_replay = @import("test_replay.zig");
+const test_cache = @import("test_cache.zig");
+const TestIo = @import("../native/wire.zig").TestIo;
+
+/// The seed of the simulated world of the test named `name`: 64-bit FNV-1a of the name, so
+/// it stays the same from run to run, and a cached pass stays valid.
+fn nameSeed(name: []const u8) u64 {
+    var h: u64 = 0xcbf29ce484222325;
+    for (name) |b| h = (h ^ b) *% 0x100000001b3;
+    return h;
+}
+
+/// How a test that expects a panic, `test "…" panics "…"`, ended, for its report.
+const PanicOutcome = enum { pass, no_panic, other_message, sanitizer, signal };
+
+/// How a test that expects a panic whose message starts with `want` ended: `term`, with
+/// `panicked`, the message its panic wrote apart from standard error, if any, and `stderr`.
+/// It passes only on a panic with that message, and no sanitizer's report, which a race
+/// that ThreadSanitizer reports before the panic would be.
+fn panicOutcome(want: []const u8, term: std.process.Child.Term, panicked: ?[]const u8, stderr: []const u8) PanicOutcome {
+    // UndefinedBehaviorSanitizer's report is `file.c:12:5: runtime error: …`.
+    for ([_][]const u8{ "ERROR: AddressSanitizer", "ERROR: LeakSanitizer", "WARNING: ThreadSanitizer", ": runtime error: " }) |report| {
+        if (std.mem.indexOf(u8, stderr, report) != null) return .sanitizer;
+    }
+    if (panicked) |m| if (m.len > 0) return if (std.mem.startsWith(u8, m, want)) .pass else .other_message;
+    return if (term == .exited) .no_panic else .signal;
+}
+
+test panicOutcome {
+    const abort: std.process.Child.Term = .{ .signal = .ABRT };
+    const ok: std.process.Child.Term = .{ .exited = 0 };
+    try std.testing.expectEqual(.pass, panicOutcome("the handle", abort, "the handle is stale", ""));
+    try std.testing.expectEqual(.pass, panicOutcome("the handle is stale", abort, "the handle is stale", "panic: other at x.kova:1:1\n"));
+    try std.testing.expectEqual(.other_message, panicOutcome("is stale", abort, "the handle is stale", ""));
+    try std.testing.expectEqual(.other_message, panicOutcome("the handle is stale!", abort, "the handle is stale", ""));
+    // The test wrote the line itself: no panic.
+    try std.testing.expectEqual(.no_panic, panicOutcome("the handle", ok, null, "panic: the handle is stale at x.kova:1:1\n"));
+    try std.testing.expectEqual(.no_panic, panicOutcome("the handle", .{ .exited = 1 }, "", ""));
+    try std.testing.expectEqual(.signal, panicOutcome("the handle", .{ .signal = .SEGV }, null, ""));
+    try std.testing.expectEqual(.sanitizer, panicOutcome("the handle", abort, "the handle is stale", "WARNING: ThreadSanitizer: data race (pid=1)\n"));
+    try std.testing.expectEqual(.sanitizer, panicOutcome("the handle", .{ .exited = 1 }, null, "==1==ERROR: AddressSanitizer: heap-use-after-free\n"));
+    try std.testing.expectEqual(.sanitizer, panicOutcome("the handle", .{ .exited = 1 }, null, "fixture.c:9:5: runtime error: signed integer overflow\n"));
+}
+
+/// The byte a test binary starts each `debug_print` line with, on its standard error
+/// (`KOVA_DEBUG_MARK` in `runtime/core/core.h`): a passing test shows those lines, and only those. A
+/// line the test writes itself that starts with the byte shows too: the mark keeps the order
+/// of a failing test's lines, which a stream of their own would lose.
+const debug_mark = 0x1e;
+
+/// `runner`: the words of the command that runs an executable for another target here, as
+/// `qemu-aarch64-static`; none for the host's.
+fn runWrittenTest(a: Allocator, io: Io, exe: []const u8, runner: []const []const u8, index: []const u8, cap: TestIo, note: ?[:0]const u8, timeout: ?u32) !std.process.RunResult {
+    const seed_arg = if (cap == .simulated) try std.fmt.allocPrint(a, "{d}", .{cap.simulated.seed}) else "0";
+    const args = [_][]const u8{ exe, index, seed_arg, note orelse "", if (cap == .simulated) cap.simulated.testdata else "" };
+    const argv = args[0..if (cap == .simulated) 5 else if (note != null) 4 else 3];
+    // The test dies with `kova`, as an in-memory one does.
+    const line = if (runner.len == 0 and launch.relaying()) try lifeline.ofThisProcess(io) else null;
+    return temp.run(a, io, .{
+        .argv = if (runner.len != 0) try launch.runnerArgs(a, runner, exe, argv) else if (launch.relaying()) try launch.fileArgs(a, exe, argv, line) else argv,
+        .cwd = if (cap == .real) .{ .path = cap.real } else .inherit,
+        .test_timeout = timeout,
+        .inherit = if (line) |l| l.file() else null,
+        .program = true,
+    });
+}
+
+fn testIo(a: Allocator, dir: []const u8, t: C.Test, seed: u64) !TestIo {
+    if (t.io == .none) return .none;
+    const module_dir = try std.fs.path.join(a, &.{ dir, std.fs.path.dirname(t.file) orelse "." });
+    return switch (t.io) {
+        .none => unreachable,
+        .real => .{ .real = try a.dupeSentinel(u8, module_dir, 0) },
+        .simulated => .{ .simulated = .{ .seed = seed, .testdata = try std.fmt.allocPrintSentinel(a, "{s}/testdata", .{module_dir}, 0) } },
+    };
+}
+
+/// Run admitted native tests in separate child processes. If system linking is needed,
+/// link the test executable once. The sanitizer mode applies to both linked C and Kova code.
+/// A failing test shows what it wrote; a passing one shows only its `debug_print` lines.
+/// Expected panics are checked against the runtime's panic note (`panicOutcome`). Simulated
+/// I/O uses the command-line seed if given, or one derived from the test name.
+pub const CoreTests = struct {
+    /// What the tests are built for.
+    target: @import("../target.zig").Target,
+    code: union(enum) {
+        hosted: struct {
+            fragments: []const @import("../native/image.zig").Fragment,
+            machine: native_target.Machine,
+            entries: ?[]const @import("../native/image.zig").Ref,
+        },
+        system: @import("native_build.zig").CoreCode,
+        /// One static executable for every root, selected by index.
+        written: struct {
+            fragments: []const @import("../native/image.zig").Fragment,
+            machine: native_target.Machine,
+        },
+    },
+    built: *?bool,
+    /// What runs a written or system-linked image for another target here
+    /// (`runWrittenTest`); none for the host's.
+    runner: []const []const u8 = &.{},
+};
+
+pub const RootResult = enum { not_started, timed_out, pass, expected_panic, fail };
+
+const Outcome = union(enum) {
+    timed_out,
+    ran: struct { result: std.process.RunResult, fragments: usize },
+};
+
+pub const SelectionSummary = struct { total: usize, path: []const u8 };
+
+pub fn runWithCore(arena: Allocator, io: Io, env: *std.process.Environ.Map, out: *Io.Writer, module: C.Module, dir: []const u8, c: package.CBuild, release: bool, runtime: NativeRuntime, seed: ?u64, fresh: bool, report: *Io.Writer, test_fragments: bool, timeout: ?u32, invocation: test_replay.Invocation, selection: ?SelectionSummary, core: CoreTests, receipt: ?[]RootResult) !u8 {
+    const tmp = try tempDir(arena, io, env);
+    defer tmp.deinit(io, out);
+    const tmp_path = if (std.fs.path.isAbsolute(tmp.path)) tmp.path else try Io.Dir.cwd().realPathFileAlloc(io, tmp.path, arena);
+    const panic_path = try std.fmt.allocPrintSentinel(arena, "{s}/panic", .{tmp_path}, 0);
+    const native_exe = try std.fs.path.join(arena, &.{ tmp_path, "tests" });
+    std.debug.assert((runtime == .sanitized or usesProgramC(module, c)) == (core.code == .system));
+    core.built.* = false;
+    const eligibility = try io_backend.select(arena, module, .tests, core.target);
+    // A written image links every root once, before running any test children.
+    const written: ?usize = if (module.tests.len == 0) null else switch (core.code) {
+        .hosted => null,
+        .system => |code| built: {
+            var link: std.heap.ArenaAllocator = .init(arena_backing.allocator);
+            defer link.deinit();
+            var build: objects.BuildDir = .{ .path = tmp.path };
+            // C's link errors are the build's: on stdout, with the checker's.
+            switch (try compileNativeCc(link.allocator(), io, env, out, module, c, release, &build, native_exe, core.target, .tests, runtime, code)) {
+                .declined => @panic("core: an admitted test image was declined during linking"),
+                .failed => return 1,
+                .built => |b| {
+                    core.built.* = true;
+                    break :built b.fragments;
+                },
+            }
+        },
+        // A Mach-O keeps its symbol table, which changes no code or data, so a crash names
+        // the test's functions (`crash_note`).
+        .written => |image| switch (try linkNativeExecutable(arena, io, env, report, image.machine, image.fragments, native_exe, release, eligibility.runtimeBackend(), runtime == .checked_heap, image.machine.target.objectFormat() == .macho, .copy)) {
+            .built => built: {
+                core.built.* = true;
+                break :built image.fragments.len;
+            },
+            .failed => return 1,
+            .declined => |why| {
+                try native_protocol.writeBlocked(report, .@"test", why);
+                try report.writeByte('\n');
+                return native_protocol.decline_status;
+            },
+        },
+    };
+    try eligibility.note(out);
+    const backend = eligibility.runtimeBackend();
+    // Oracle images, execution reports and execution controls must exercise the runner.
+    const cache = if (!fresh and !release and runtime == .plain and seed == null and timeout == null and
+        !test_fragments and receipt == null and core.code == .hosted and core.code.hosted.entries == null)
+        test_cache.Cache.open(arena, io, env, module.tests, core.code.hosted.fragments, backend) catch null
+    else
+        null;
+    defer if (cache) |c_pass| c_pass.close();
+    var native_fragments: usize = 0;
+    var passed: usize = 0;
+    var cached: usize = 0;
+    for (module.tests, 0..) |t, i| {
+        const test_seed = seed orelse nameSeed(t.name);
+        const replay_seed = if (t.io == .simulated) test_seed else null;
+        var capability = try testIo(arena, dir, t, test_seed);
+        const key = if (cache) |c_pass| c_pass.key(t, i, test_seed, &capability) else null;
+        if (key) |k| {
+            if (cache.?.has(k)) {
+                try out.print("cached  {s} \"{s}\"\n", .{ t.file, t.name });
+                cached += 1;
+                passed += 1;
+                core.built.* = true;
+                continue;
+            }
+        }
+        if (t.panics != null) Io.Dir.cwd().deleteFile(io, panic_path) catch |err| switch (err) {
+            error.FileNotFound => {},
+            else => |e| return io_failure.fail(.{ .temp = panic_path }, e),
+        };
+        const note = if (t.panics != null) panic_path else null;
+        const index = try std.fmt.allocPrint(arena, "{d}", .{i});
+        const crashes = crash_note.mark();
+        const native: Outcome = native_entry: {
+            if (written) |fragments| {
+                const result = runWrittenTest(arena, io, native_exe, core.runner, index, capability, note, timeout) catch |err| switch (err) {
+                    error.Timeout => break :native_entry .timed_out,
+                    else => return err,
+                };
+                break :native_entry .{ .ran = .{ .result = result, .fragments = fragments } };
+            }
+            const image = core.code.hosted;
+            core.built.* = true;
+            const program: native_target.Program = .{ .target = image.machine, .image = .{ .fragments = image.fragments, .entry = if (image.entries) |refs| refs[i] else .{ .fragment = i, .symbol = 0 } } };
+            const hosted = @import("../host/hosted.zig");
+            const runtime_file = if (key != null) cache.?.runtime_file else null;
+            const result = hosted.launchTest(arena, io, program, if (release) .release else .dev, runtime == .checked_heap, .{
+                .note = note,
+                .capability = capability,
+                .backend = backend,
+            }, timeout, runtime_file) catch |err| switch (err) {
+                error.Timeout => break :native_entry .timed_out,
+                else => return err,
+            };
+            break :native_entry .{ .ran = .{ .result = result, .fragments = image.fragments.len } };
+        };
+        const result = switch (native) {
+            .ran => |r| ran: {
+                if (test_fragments) native_fragments = r.fragments;
+                break :ran r.result;
+            },
+            .timed_out => {
+                if (receipt) |rows| rows[i] = .timed_out;
+                try out.print("FAIL  {s} \"{s}\"\n      test timed out\n", .{ t.file, t.name });
+                try test_replay.write(arena, out, invocation, t.file, t.name, replay_seed);
+                continue;
+            },
+        };
+        const panicked = if (note) |path| Io.Dir.cwd().readFileAlloc(io, path, arena, .unlimited) catch |err| switch (err) {
+            error.FileNotFound => null,
+            else => |e| return io_failure.fail(.{ .temp = path }, e),
+        } else null;
+        const outcome = if (t.panics) |want| panicOutcome(want.text, result.term, panicked, result.stderr) else null;
+        const pass = if (outcome) |o| o == .pass else result.term.success();
+        if (receipt) |rows| rows[i] = if (!pass) .fail else if (outcome != null) .expected_panic else .pass;
+        if (pass) {
+            passed += 1;
+            try out.print("pass  {s} \"{s}\"\n", .{ t.file, t.name });
+            // Its `debug_print` lines, and nothing else it wrote.
+            var lines = std.mem.tokenizeScalar(u8, result.stderr, '\n');
+            var printed = false;
+            while (lines.next()) |line| if (line[0] == debug_mark) {
+                printed = true;
+                try out.print("      {s}\n", .{line[1..]});
+            };
+            if (key) |k| {
+                if (!printed and test_cache.reusablePanic(panicked)) cache.?.remember(k);
+            }
+            continue;
+        }
+        try out.print("FAIL  {s} \"{s}\"\n", .{ t.file, t.name });
+        if (outcome) |o| {
+            try out.print("      wanted a panic whose message starts with {s}; ", .{t.panics.?.written});
+            switch (o) {
+                .pass => unreachable,
+                .no_panic => try out.writeAll("it ended with no panic\n"),
+                .other_message => try out.writeAll("its panic's message doesn't start with that\n"),
+                .sanitizer => try out.writeAll("a sanitizer reported an error\n"),
+                .signal => try out.print("it ended by signal {d}, with no panic\n", .{@backingInt(result.term.signal)}),
+            }
+        }
+        var lines = std.mem.tokenizeScalar(u8, result.stdout, '\n');
+        while (lines.next()) |line| try out.print("      {s}\n", .{line});
+        lines = std.mem.tokenizeScalar(u8, result.stderr, '\n');
+        while (lines.next()) |line| try out.print("      {s}\n", .{if (line[0] == debug_mark) line[1..] else line});
+        if (outcome == null and result.stdout.len == 0 and result.stderr.len == 0) switch (result.term) {
+            .exited => |code| try out.print("      exited with code {d}\n", .{code}),
+            .signal => |sig| try out.print("      killed by signal {d}\n", .{@backingInt(sig)}),
+            else => try out.writeAll("      stopped\n"),
+        };
+        // Where it crashed, on macOS, where no crash report is written.
+        if (result.term == .signal) try crash_note.writeSince(out, crashes, "      ");
+        try test_replay.write(arena, out, invocation, t.file, t.name, replay_seed);
+    }
+    const total = module.tests.len;
+    if (test_fragments) try report.print("native selected test: {d} emitted fragments\n", .{native_fragments});
+    if (selection) |scope| {
+        try out.print("{d} of {d} tests ({s}): {d} passed", .{ total, scope.total, scope.path, passed });
+        if (total != passed) try out.print(", {d} failed", .{total - passed});
+    } else try out.print("{d} test{s}: {d} passed, {d} failed", .{ total, if (total == 1) "" else "s", passed, total - passed });
+    if (cached != 0) try out.print(", {d} cached", .{cached});
+    try out.writeByte('\n');
+    return if (passed != total) 1 else 0;
+}
+
+test {
+    if (@import("test_options").slow) _ = slow_tests;
+}
+
+/// End-to-end tests of a second or more each: `zig build test-slow` runs them, `zig build test`
+/// leaves them out (`build.zig`).
+const slow_tests = struct {
+    // A `crypto::Secret`'s bytes are zeros when they are freed: its `cleanup` wipes them before
+    // the `List` that holds them frees them (design/security.md, Cryptography), and so are an `AeadKey`'s,
+    // a `Secret`. No Kova test can read freed memory, so a package's C wraps the program's `free`
+    // (`$CC` with `-Wl,--wrap=free`) and reads the secret's bytes as they go, and counts the
+    // blocks freed that still hold a key's bytes, 32 of 0xa5: one, the plain `List` of them the
+    // test frees, and none of the key's. So too a forged AES-GCM record's plaintext, which Vale
+    // decrypts before it compares the tag: 32 zeros under a bad tag open to the keystream at that
+    // nonce, which the blocks freed hold once, the sealed 32 zeros the test frees, and not the
+    // plaintext `open` drops (where the CPU has AES-GCM); and an AES-256 key, 32 of 0x3c, whose
+    // expanded bytes, kept for every seal and open, begin with it: no block freed holds it. With
+    // no `cc` the test is skipped.
+    test "a crypto::Secret's cleanup wipes its bytes before they are freed" {
+        if (!@import("../host/target.zig").linux) return error.SkipZigTest;
+        const io = std.testing.io;
+        var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        for ([_][2][]const u8{
+            .{ "kova.toml", "name = \"wipe\"\nversion = \"0.1.0\"\n\n[c]\nsources = [\"probe.c\"]\n" },
+            .{ "c.h", "#include <stddef.h>\n#include <stdint.h>\nvoid probe_watch(const uint8_t *p, size_t n);\nint32_t probe_wiped(void);\nint32_t probe_keys_freed(void);\nint32_t probe_aes_keys_freed(void);\nvoid probe_keystream(const uint8_t *p);\nint32_t probe_keystreams_freed(void);\n" },
+            .{
+                "probe.c",
+                \\#define _GNU_SOURCE
+                \\#include "c.h"
+                \\
+                \\#include <malloc.h>
+                \\#include <string.h>
+                \\
+                \\void __real_free(void *p);
+                \\
+                \\static const uint8_t *watched;
+                \\static size_t watched_n;
+                \\static int32_t wiped = -1;
+                \\static int32_t keys_freed = 0;
+                \\static int32_t aes_keys_freed = 0;
+                \\static uint8_t keystream[32];
+                \\static int32_t keystream_set = 0;
+                \\static int32_t keystreams_freed = 0;
+                \\
+                \\void probe_watch(const uint8_t *p, size_t n) {
+                \\    watched = p;
+                \\    watched_n = n;
+                \\}
+                \\
+                \\int32_t probe_wiped(void) {
+                \\    return wiped;
+                \\}
+                \\
+                \\int32_t probe_keys_freed(void) {
+                \\    return keys_freed;
+                \\}
+                \\
+                \\int32_t probe_aes_keys_freed(void) {
+                \\    return aes_keys_freed;
+                \\}
+                \\
+                \\void probe_keystream(const uint8_t *p) {
+                \\    memcpy(keystream, p, sizeof keystream);
+                \\    keystream_set = 1;
+                \\}
+                \\
+                \\int32_t probe_keystreams_freed(void) {
+                \\    return keystreams_freed;
+                \\}
+                \\
+                \\void __wrap_free(void *p) {
+                \\    uint8_t key[32];
+                \\    memset(key, 0xa5, sizeof key);
+                \\    if (p != NULL && memmem(p, malloc_usable_size(p), key, sizeof key) != NULL) keys_freed++;
+                \\    memset(key, 0x3c, sizeof key);
+                \\    if (p != NULL && memmem(p, malloc_usable_size(p), key, sizeof key) != NULL) aes_keys_freed++;
+                \\    if (p != NULL && keystream_set && memmem(p, malloc_usable_size(p), keystream, sizeof keystream) != NULL) keystreams_freed++;
+                \\    if (p != NULL && p == watched) {
+                \\        wiped = 1;
+                \\        for (size_t i = 0; i < watched_n; i++) if (watched[i] != 0) wiped = 0;
+                \\        watched = NULL;
+                \\    }
+                \\    __real_free(p);
+                \\}
+                \\
+            },
+            .{
+                "src/wipe.test.kova",
+                \\import c
+                \\import std::crypto
+                \\import std::testing
+                \\
+                \\#c(never_blocks)
+                \\fn keep() {
+                \\    let secret = crypto::Secret.from("not all zeros")
+                \\    c::probe_watch(secret.bytes(), secret.bytes().len())
+                \\}
+                \\
+                \\fn plain() {
+                \\    let bytes = List<u8>.filled(32, 0xa5)
+                \\    testing::expect_eq(bytes.len(), 32)
+                \\}
+                \\
+                \\fn seal() !crypto::CryptoError {
+                \\    let key = try crypto::AeadKey.new(crypto::AeadAlgorithm.ChaCha20Poly1305, [32]u8.filled(0xa5))
+                \\    testing::expect_eq(key.seal([12]u8.filled(0), "", "x").len(), 17)
+                \\}
+                \\
+                \\#c(never_blocks)
+                \\fn forge() !crypto::CryptoError {
+                \\    let key = try crypto::AeadKey.new(crypto::AeadAlgorithm.Aes256Gcm, [32]u8.filled(0x3c))
+                \\    let keystream: List<u8> = key.seal([12]u8.filled(0), "", [32]u8.filled(0))
+                \\    c::probe_keystream(keystream)
+                \\    testing::expect_err(
+                \\        key.open([12]u8.filled(0), "", [48]u8.filled(0)),
+                \\        crypto::CryptoError.BadTag,
+                \\    )
+                \\}
+                \\
+                \\#c(never_blocks)
+                \\test "wiped" {
+                \\    keep()
+                \\    testing::expect(c::probe_wiped() == 1)
+                \\    plain()
+                \\    testing::expect(c::probe_keys_freed() == 1)
+                \\    try seal()
+                \\    testing::expect(c::probe_keys_freed() == 1)
+                \\    if crypto::aes_gcm_available() {
+                \\        try forge()
+                \\        testing::expect(c::probe_keystreams_freed() == 1)
+                \\        testing::expect(c::probe_aes_keys_freed() == 0)
+                \\    }
+                \\}
+                \\
+            },
+        }) |f| {
+            if (std.fs.path.dirname(f[0])) |d| try tmp.dir.createDirPath(io, d);
+            try tmp.dir.writeFile(io, .{ .sub_path = f[0], .data = f[1] });
+        }
+        const dir = try tmp.dir.realPathFileAlloc(io, ".", arena);
+        var env: std.process.Environ.Map = .init(arena);
+        try env.put("XDG_CACHE_HOME", try std.fmt.allocPrint(arena, "{s}/cache", .{dir}));
+        try env.put("CC", "cc -Wl,--wrap=free");
+        var out: Io.Writer.Allocating = .init(arena);
+        const code = run(arena, io, &env, &out.writer, &out.writer, &.{ "kova", "test", dir }) catch |err| switch (err) {
+            error.FileNotFound => return error.SkipZigTest,
+            else => |e| return e,
+        };
+        try std.testing.expectStringEndsWith(out.written(), "pass  src/wipe.test.kova \"wiped\"\n1 test: 1 passed, 0 failed\n");
+        try std.testing.expectEqual(0, code);
+    }
+};
+
+test {
+    _ = @import("../native/machine.zig");
+    _ = @import("../native/system_cc.zig");
+    _ = @import("../host/hosted.zig");
+}

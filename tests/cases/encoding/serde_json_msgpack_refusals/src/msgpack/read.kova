@@ -1,0 +1,268 @@
+// MessagePack's `serde::Deserializer`: encoding only. A frame per open container holds the
+// items or entries still to come; a container ends when they are used up, and depth is the
+// number of frames.
+import std::math
+import std::serde
+
+struct Reader implements serde::Deserializer {
+    body: List<u8>,
+    settings: serde::DeserializeOptions,
+    pos: usize,
+    // Where the last value, key, item or end reached began (`offset`); a container's end is
+    // the byte after its last value.
+    last: usize,
+    // A frame per open container: its items, or its entries, still to come.
+    left: List<usize>,
+}
+
+fn Reader.new(body: own List<u8>, settings: serde::DeserializeOptions) Reader {
+    return Reader{ body: own body, settings: settings, pos: 0, last: 0, left: List<usize>.new() }
+}
+
+// Containers that may still open below the cursor.
+fn (r: Reader).depth_left() u32 {
+    let open = u32(r.left.len())
+    let limit: u32 = r.settings.max_depth()
+    if open >= limit {
+        return 0
+    }
+    return limit - open
+}
+
+fn (r: Reader).finish() !serde::DeserializeError {
+    if r.pos != r.body.len() {
+        return fault_at(serde::Fault.TrailingData, r.pos)
+    }
+}
+
+fn (r: mut Reader)->options() serde::DeserializeOptions {
+    return r.settings
+}
+
+fn (r: mut Reader)->offset() usize {
+    return r.last
+}
+
+// The next value's tag, read, if it is of `kind`; else `expected` at the value.
+fn (r: mut Reader)->expect(kind: serde::Kind, expected: serde::Fault) u8!serde::DeserializeError {
+    r.last = r.pos
+    let tag: u8 = try byte(r.body, mut r.pos)
+    if try kind_of(tag, r.last) != kind {
+        return fault_at(expected, r.last)
+    }
+    return tag
+}
+
+fn (r: mut Reader)->enter(kind: serde::Kind, expected: serde::Fault) !serde::DeserializeError {
+    let tag: u8 = try r->expect(kind, expected)
+    if r.depth_left() == 0 {
+        return fault_at(serde::Fault.Depth, r.last)
+    }
+    r.left->push(try count(r.body, mut r.pos, tag))
+}
+
+fn (r: mut Reader)->begin_struct() !serde::DeserializeError {
+    try r->enter(serde::Kind.Object, serde::Fault.ExpectedObject)
+}
+
+fn (r: mut Reader)->begin_map() !serde::DeserializeError {
+    try r->enter(serde::Kind.Object, serde::Fault.ExpectedObject)
+}
+
+fn (r: mut Reader)->begin_list() !serde::DeserializeError {
+    try r->enter(serde::Kind.List, serde::Fault.ExpectedList)
+}
+
+// True before an item or entry, false where the open container's count is used up, which
+// leaves it.
+fn (r: mut Reader)->next() bool {
+    let top: usize = r.left.len() - 1
+    r.last = r.pos
+    if r.left[top] == 0 {
+        r.left->pop()
+        return false
+    }
+    r.left[top] -= 1
+    return true
+}
+
+fn (r: mut Reader)->next_item() bool!serde::DeserializeError {
+    return r->next()
+}
+
+fn (r: mut Reader)->next_key() ?String!serde::DeserializeError {
+    if !r->next() {
+        return null
+    }
+    let key: Span = try key_span(r.body, mut r.pos)
+    return String.over(r.body[key.start..<key.end]).clone()
+}
+
+// The key's bytes compared in place: a `String` is made for an unknown key alone.
+fn (r: mut Reader)->next_key_in(keys: []String) ?serde::Key!serde::DeserializeError {
+    if !r->next() {
+        return null
+    }
+    let key: Span = try key_span(r.body, mut r.pos)
+    let raw = String.over(r.body[key.start..<key.end])
+    for i, name in keys {
+        if raw == name {
+            return serde::Key{ index: i, .. }
+        }
+    }
+    return serde::Key{ index: keys.len(), unknown: raw.clone() }
+}
+
+fn (r: mut Reader)->read_null() !serde::DeserializeError {
+    try r->expect(serde::Kind.Null, serde::Fault.ExpectedNull)
+}
+
+fn (r: mut Reader)->read_bool() bool!serde::DeserializeError {
+    return try r->expect(serde::Kind.Bool, serde::Fault.ExpectedBool) == 0xc3
+}
+
+fn (r: mut Reader)->read_int() i64!serde::DeserializeError {
+    let tag: u8 = try r->expect(serde::Kind.Integer, serde::Fault.ExpectedInteger)
+    let n: Integer = try integer(r.body, mut r.pos, tag)
+    if !n.signed && n.bits > u64(i64.MAX) {
+        return fault_at(serde::Fault.IntegerRange, r.last)
+    }
+    return i64.wrap(n.bits)
+}
+
+fn (r: mut Reader)->read_uint() u64!serde::DeserializeError {
+    let tag: u8 = try r->expect(serde::Kind.Integer, serde::Fault.ExpectedInteger)
+    let n: Integer = try integer(r.body, mut r.pos, tag)
+    if n.signed && i64.wrap(n.bits) < 0 {
+        return fault_at(serde::Fault.IntegerRange, r.last)
+    }
+    return n.bits
+}
+
+// The next number's tag, read: a float or an integer, as JSON's float reads accept an integer.
+fn (r: mut Reader)->number() u8!serde::DeserializeError {
+    r.last = r.pos
+    let tag: u8 = try byte(r.body, mut r.pos)
+    let kind: serde::Kind = try kind_of(tag, r.last)
+    if kind != serde::Kind.Float && kind != serde::Kind.Integer {
+        return fault_at(serde::Fault.ExpectedNumber, r.last)
+    }
+    return tag
+}
+
+// An `f64` past `f32`'s range is `NumberRange`; an `f64` in it, or an integer, is rounded once.
+fn (r: mut Reader)->read_f32() f32!serde::DeserializeError {
+    let tag: u8 = try r->number()
+    if tag == 0xca {
+        return f32.from_bits(u32(try word(r.body, mut r.pos, 4)))
+    }
+    if tag == 0xcb {
+        let value = f64.from_bits(try word(r.body, mut r.pos, 8))
+        if !fits_f32(value) {
+            return fault_at(serde::Fault.NumberRange, r.last)
+        }
+        return f32(value)
+    }
+    let n: Integer = try integer(r.body, mut r.pos, tag)
+    if n.signed {
+        return f32(i64.wrap(n.bits))
+    }
+    return f32(n.bits)
+}
+
+fn (r: mut Reader)->read_f64() f64!serde::DeserializeError {
+    let tag: u8 = try r->number()
+    if tag == 0xca {
+        return f64(f32.from_bits(u32(try word(r.body, mut r.pos, 4))))
+    }
+    if tag == 0xcb {
+        return f64.from_bits(try word(r.body, mut r.pos, 8))
+    }
+    let n: Integer = try integer(r.body, mut r.pos, tag)
+    if n.signed {
+        return f64(i64.wrap(n.bits))
+    }
+    return f64(n.bits)
+}
+
+// An integer as its decimal digits; a float, which has no spelling here, as the shortest
+// decimal that reads back to it at its width. NaN and the infinities have none: `NumberRange`.
+fn (r: mut Reader)->read_number_text() String!serde::DeserializeError {
+    let tag: u8 = try r->number()
+    if tag == 0xca {
+        let value = f32.from_bits(u32(try word(r.body, mut r.pos, 4)))
+        if !math::is_finite(value) {
+            return fault_at(serde::Fault.NumberRange, r.last)
+        }
+        return "${value}"
+    }
+    if tag == 0xcb {
+        let value = f64.from_bits(try word(r.body, mut r.pos, 8))
+        if !math::is_finite(value) {
+            return fault_at(serde::Fault.NumberRange, r.last)
+        }
+        return "${value}"
+    }
+    let n: Integer = try integer(r.body, mut r.pos, tag)
+    if n.signed {
+        return "${i64.wrap(n.bits)}"
+    }
+    return "${n.bits}"
+}
+
+fn (r: mut Reader)->read_text() String!serde::DeserializeError {
+    r.last = r.pos
+    let s: Span = try text_span(r.body, mut r.pos, serde::Fault.ExpectedText)
+    return String.over(r.body[s.start..<s.end]).clone()
+}
+
+// `bin` alone: a text is not bytes.
+fn (r: mut Reader)->read_bytes() List<u8>!serde::DeserializeError {
+    let tag: u8 = try r->expect(serde::Kind.Bytes, serde::Fault.ExpectedBytes)
+    let s: Span = try payload(r.body, mut r.pos, tag)
+    return r.body[s.start..<s.end].clone()
+}
+
+fn (r: mut Reader)->peek() serde::Kind!serde::DeserializeError {
+    r.last = r.pos
+    var pos: usize = r.pos
+    return try kind_of(try byte(r.body, mut pos), r.pos)
+}
+
+fn (r: mut Reader)->skip() !serde::DeserializeError {
+    r.last = r.pos
+    try skip(r.body, mut r.pos, r.depth_left())
+}
+
+// Scans ahead on a copy of the cursor: the map itself counts as one level. Moves `last`
+// alone: to the tag's value, or to the map's end where it has none.
+fn (r: mut Reader)->look_tag(name: String) ?String!serde::DeserializeError {
+    let src: []u8 = r.body
+    var pos: usize = r.pos
+    let tag: u8 = try byte(src, mut pos)
+    if try kind_of(tag, r.pos) != serde::Kind.Object {
+        return fault_at(serde::Fault.ExpectedObject, r.pos)
+    }
+    let left: u32 = r.depth_left()
+    if left == 0 {
+        return fault_at(serde::Fault.Depth, r.pos)
+    }
+    let n: usize = try count(src, mut pos, tag)
+    for _ in 0..<n {
+        let key: Span = try key_span(src, mut pos)
+        if String.over(src[key.start..<key.end]) == name {
+            r.last = pos
+            let s: Span = try text_span(src, mut pos, serde::Fault.ExpectedText)
+            return String.over(src[s.start..<s.end]).clone()
+        }
+        try skip(src, mut pos, left - 1)
+    }
+    r.last = pos
+    return null
+}
+
+// 0x1.ffffffp127, the first magnitude that rounds to `f32`'s infinity, and past it.
+fn fits_f32(v: f64) bool {
+    let overflow: f64 = 3.4028235677973366e38
+    return !math::is_finite(v) || (v > -overflow && v < overflow)
+}

@@ -1,0 +1,261 @@
+// What a task borrows stays borrowed until the `}` of the block its `spawn` is in
+// (design/concurrency.md, Starting a task): read-only to any number of tasks, or with `mut`
+// to one; `own x` gives a task a value of its own, which it passes to its function and drops.
+import std
+import std::testing
+import gallery::images
+
+fn total(xs: List<u64>) u64 {
+    var sum: u64 = 0
+    for x in xs {
+        sum += x
+    }
+    return sum
+}
+
+fn first(xs: []u64) u64 {
+    return xs[0]
+}
+
+fn size(text: String) usize {
+    return text.len()
+}
+
+fn exclaim(text: mut String) usize {
+    text.* = "${text}!"
+    return text.len()
+}
+
+fn zero_first(xs: mut []u64) u64 {
+    xs[0] = 0
+    return xs[0] + xs[1]
+}
+
+fn bump(n: mut u64, by: u64) {
+    n.* += by
+}
+
+fn fill(xs: mut List<u64>, n: u64) {
+    for i in 0..<n {
+        xs->push(i)
+    }
+}
+
+test "a list many tasks borrow at once changes after the `}`" (io: std::Io) {
+    var numbers = List<u64>.from([1, 2, 3, 4])
+    var each = List<u64>.new()
+    taskgroup (io) {
+        for _ in 0..<8 {
+            each->push(spawn total(numbers))
+        }
+        each->push(spawn first(numbers[2..]))
+        testing::expect_eq(numbers[0], 1)  // `numbers` is still borrowed: it is read, not changed
+    }
+    testing::expect_eq(each.len(), 9)
+    testing::expect_eq(each[0] + each[8], numbers[0] + 12)
+    numbers->push(5)  // the tasks have ended
+    testing::expect_eq(total(numbers), 15)
+}
+
+struct Shelf {
+    name: String,
+    counts: List<u64>,
+}
+
+test "a field, an item, and a view made in the block, of values outside it" (io: std::Io) {
+    let shelf = Shelf{ name: "  books  ", counts: List<u64>.from([3, 4]) }
+    let shelves = List<Shelf>.from([Shelf{ name: "a", counts: List<u64>.from([9]) }])
+    var sizes = List<usize>.new()
+    taskgroup (io) {
+        sizes->push(spawn size(shelf.name))
+        sizes->push(spawn size(shelves[0].name))
+        let trimmed: String = shelf.name.trim()  // lies in `shelf`: the task borrows `shelf.name`
+        sizes->push(spawn size(trimmed))
+        for s in shelves {
+            let inner: String = s.name.trim()
+            sizes->push(spawn size(inner))
+        }
+    }
+    testing::expect(sizes == [9, 1, 5, 1])
+    let sum: u64
+    taskgroup (io) {
+        sum = spawn total(shelf.counts)
+    }
+    testing::expect_eq(sum, 7)
+}
+
+test "a value borrowed with `mut` is the task's to change until the `}`" (io: std::Io) {
+    var count: u64 = 1
+    var seen = List<u64>.new()
+    var last = List<u64>.new()
+    taskgroup (io) {
+        spawn bump(mut count, 2)
+        spawn fill(mut seen, 3)
+        spawn last->push(9)  // the list a `->` call is made on is borrowed so too
+    }
+    testing::expect_eq(count, 3)
+    testing::expect_eq(seen, List<u64>.from([0, 1, 2]))
+    testing::expect_eq(last, List<u64>.from([9]))
+}
+
+enum Tray implements std::Equality {
+    Empty,
+    Full {
+        counts: List<u64>,
+    },
+}
+
+test "a narrowed variant field is borrowed with the value matched" (io: std::Io) {
+    var tray = Tray.Full{ counts: List<u64>.new() }
+    match tray {
+        Tray.Full => {
+            taskgroup (io) {
+                spawn fill(mut tray.counts, 2)
+            }
+            taskgroup (io) {
+                for n in 0..<3 {
+                    tray.counts->push(spawn shelf_total(u64(n)))  // each pass writes it at the `}`
+                }
+            }
+        }
+        Tray.Empty => {}
+    }
+    testing::expect_eq(tray, Tray.Full{ counts: List<u64>.from([0, 1, 0, 1, 2]) })
+}
+
+fn shelf_total(n: u64) u64 {
+    return n
+}
+
+test "`own x`: a value made in the block, or a temporary, is the task's" (io: std::Io) {
+    var sums = List<u64>.new()
+    taskgroup (io) {
+        for n in 1..=u64(3) {
+            var part = List<u64>.new()
+            fill(mut part, n)
+            sums->push(spawn total(own part))  // the task drops it
+        }
+        sums->push(spawn total(own List<u64>.from([10, 20])))
+        sums->push(spawn first(own List<u64>.from([7, 8])))  // kept as a list, borrowed as a slice
+    }
+    testing::expect(sums == [0, 1, 3, 30, 7])
+    var sizes = List<usize>.new()
+    taskgroup (io) {
+        sizes->push(spawn size(own "${shelf_count() * 12}"))
+        sizes->push(spawn size("four"))  // a literal is borrowed bare: its bytes outlive the task
+    }
+    testing::expect(sizes == [3, 4])
+    // A value the task changes is its own too, and goes with it.
+    taskgroup (io) {
+        spawn fill(own List<u64>.new(), 4)
+    }
+    // A list or an array of its own, borrowed with `mut` as a slice.
+    var zeroed = List<u64>.new()
+    taskgroup (io) {
+        zeroed->push(spawn zero_first(own [_]u64([5, 6])))
+        zeroed->push(spawn zero_first(own List<u64>.from([5, 7])))
+    }
+    // A string literal taken with `mut` is no borrow: the task changes a copy of its own.
+    taskgroup (io) {
+        sizes->push(spawn exclaim(own "four"))
+    }
+    testing::expect(sizes == [3, 4, 5])
+    testing::expect(zeroed == [6, 7])
+}
+
+fn apply(n: u64, f: fn(u64) u64) u64 {
+    return f(n)
+}
+
+fn double(n: u64) u64 {
+    return n * 2
+}
+
+test "a declared function is copied into the task" (io: std::Io) {
+    var applied = List<u64>.new()
+    taskgroup (io) {
+        applied->push(spawn apply(21, double))
+        let f: fn(u64) u64 = double
+        applied->push(spawn apply(5, f))
+    }
+    testing::expect(applied == [42, 10])
+}
+
+test "a task's borrow lasts until the `}` of the block the `spawn` is in" (io: std::Io) {
+    var numbers = List<u64>.from([1, 2])
+    let outer: u64
+    taskgroup (io) {
+        outer = spawn total(numbers)
+        let inner: u64
+        taskgroup (io) {
+            inner = spawn total(numbers)
+        }
+        testing::expect_eq(inner, 3)
+    }
+    testing::expect_eq(outer, 3)
+    numbers->push(3)
+    testing::expect_eq(numbers.len(), 3)
+}
+
+test "the block borrows the capability in the header until its `}`" {
+    var sim = testing::World.new(1)
+    var sums = List<u64>.new()
+    let seeds: [2]u64 = [1, 2]
+    for n in seeds {
+        let io_sim: std::Io = sim.io()
+        taskgroup (io_sim) {
+            sums->push(spawn shelf_total(n))
+            sums->push(spawn shelf_total(n))
+        }
+        sim = testing::World.new(n + 1)
+    }
+    testing::expect(sums == [1, 1, 2, 2])
+}
+
+// Leaves the block while its tasks may still read `numbers`: the block waits for them
+// before `numbers` is dropped, and writes nothing.
+fn early(numbers: own List<u64>, io: std::Io) u64 {
+    var each = List<u64>.new()
+    taskgroup (io) {
+        for _ in 0..<4 {
+            each->push(spawn total(numbers))
+        }
+        if numbers.len() > 0 {
+            return numbers[0]
+        }
+    }
+    return each[0]
+}
+
+test "leaving the block early waits for the tasks" (io: std::Io) {
+    testing::expect_eq(early(List<u64>.from([4, 5]), io), 4)
+}
+
+const SHELF_LABEL: String = "shelf"
+
+test "a string literal and a constant are borrowed bare, in a loop too" (io: std::Io) {
+    var sizes = List<usize>.new()
+    taskgroup (io) {
+        for _ in 0..<u64(2) {
+            sizes->push(spawn size("page"))
+        }
+        sizes->push(spawn size(SHELF_LABEL))
+        sizes->push(spawn size(""))
+    }
+    testing::expect(sizes == [4, 4, 5, 0])
+}
+
+// A constant written with its module is a constant too, and an item of a constant lies
+// in it: both are borrowed bare.
+test "another module's constant, and an item of a constant, are borrowed bare" (io: std::Io) {
+    var sizes = List<usize>.new()
+    taskgroup (io) {
+        sizes->push(spawn size(images::PLACEHOLDER))
+        sizes->push(spawn size(images::PLACEHOLDER_SIZES[1]))
+    }
+    testing::expect(sizes == [8, 5])
+}
+
+fn shelf_count() u64 {
+    return 12
+}

@@ -1,0 +1,119 @@
+import std
+import std::testing
+
+// A struct literal that holds a view is a view of what its views lie in: returned through
+// `in`, bound with `let`, read, compared and passed to a call; `.clone()` makes an owner.
+struct Pair implements std::Equality {
+    key: String,
+    value: String,
+}
+
+// `line` split at the first `sep`, each side trimmed: two views into `line`.
+fn split(line: String, sep: String) ?Pair in line {
+    let at: ?std::Cut = line.cut(sep)
+    if at == null {
+        return null
+    }
+    return Pair{ key: at.before.trim(), value: at.after.trim() }
+}
+
+// A literal bound with `let` first, then returned: still a view into `line`.
+fn halves(line: String) Pair in line {
+    let half: usize = line.len() / 2
+    let p = Pair{ key: line[..<half], value: line[half..] }
+    return p
+}
+
+// Only reads it.
+fn (p: Pair).width() usize {
+    return p.key.len() + p.value.len()
+}
+
+enum Mark {
+    Named {
+        name: String,
+    },
+    Unnamed,
+}
+
+struct Span {
+    pair: Pair,
+    line: u32,
+    note: ?String,
+    mark: Mark,
+}
+
+test "a function returns a struct of two views, and a chain reads down its fields" {
+    let line: String = " host = example.org:8080 ".clone()
+    let kv: ?Pair = split(line, "=")
+    if kv == null {
+        testing::expect(false)
+        return
+    }
+    testing::expect(kv.key == "host" && kv.value == "example.org:8080")
+    let port: ?Pair = split(kv.value, ":")
+    if port == null {
+        testing::expect(false)
+        return
+    }
+    testing::expect(port.key == "example.org" && port.value == "8080")
+    testing::expect(split(port.value, ":") == null)
+    testing::expect(split(line, "=") == kv)
+}
+
+test "a literal of views bound with let, compared, passed and read" {
+    let text: String = "  left|right  ".clone()
+    let p = Pair{ key: text.trim()[..<4], value: text.trim()[5..] }
+    testing::expect(p.key == "left" && p.value == "right")
+    testing::expect(p.width() == 9)
+    testing::expect(p == Pair{ key: "left", value: "right" })
+    testing::expect(Pair{ key: text[..<2], value: "" }.width() == 2)
+    let h: Pair = halves(text)
+    testing::expect(h.key == "  left|" && h.value == "right  ")
+}
+
+test "a literal of views inside another, with plain data and literals beside them" {
+    let src: String = "a=b".clone()
+    let s = Span{
+        pair: Pair{ key: src[..<1], value: src[2..] },
+        line: 7,
+        note: null,
+        mark: Mark.Unnamed,
+    }
+    testing::expect(s.pair.key == "a" && s.pair.value == "b" && s.line == 7 && s.note == null)
+    let t = Span{ pair: s.pair, line: s.line + 1, note: "x", mark: Mark.Named{ name: "n" } }
+    testing::expect(t.pair == s.pair && t.note == "x")
+}
+
+test "clone makes an owner, which is stored; the owner changes after the last read" {
+    var line: String = "k: v".clone()
+    var kept = List<Pair>.new()
+    let kv: ?Pair = split(line, ":")
+    if kv != null {
+        kept->push(kv.clone())
+        kept->push(Pair{ key: kv.key.clone(), value: "w".clone() })
+    }
+    line = "changed".clone()
+    testing::expect(
+        kept.len() == 2 && kept[0].key == "k" && kept[0].value == "v" && kept[1].value == "w",
+    )
+    testing::expect(line == "changed")
+}
+
+fn (p: Pair).key_len() usize {
+    return p.key.len()
+}
+
+// A view of such a struct is a copy, as a `String`'s is, so one bound inside the block is
+// borrowed by a task; what it lies in stays borrowed until the `}`.
+test "a literal of views bound in a taskgroup is borrowed by a task" (io: std::Io) {
+    let line: String = "abcd".clone()
+    var got = List<usize>.new()
+    taskgroup (io) {
+        for i in 0..<3 {
+            let p = Pair{ key: line[usize(i)..], value: "" }
+            got->push(spawn p.key_len())
+        }
+    }
+    testing::expect(got == [4, 3, 2])
+}

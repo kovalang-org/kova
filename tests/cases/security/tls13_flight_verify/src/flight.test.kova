@@ -1,0 +1,75 @@
+import std
+// `tls::Connection.client` against a fake peer that goes past the ServerHello
+// (`server.kova`): the ServerHello's own checks, then each message of the server's encrypted
+// flight wrong in one way, and messages split across records or out of order. Each fails
+// with its `std::IoError`, after the alert that says why.
+import std::testing
+
+const FAILED: String = "std::IoError.TlsFailed: the TLS connection failed: the peer requires a client certificate or renegotiation (this client supports neither), speaks neither TLS 1.3 nor 1.2, offers nothing this client does, or sent what doesn't verify"
+
+// EncryptedExtensions with nothing in it.
+fn no_extensions() List<u8> {
+    return encrypted_extensions("")
+}
+
+// The ServerHello, then a peer's flight up to its CertificateVerify of `scheme`, whose
+// signature is no signature.
+fn up_to_verify(hello: []u8, scheme: u16) List<u8> {
+    return flight(
+        hello,
+        [no_extensions(), certificate("", leaf(), ""), certificate_verify(scheme, [u8(1)])],
+    )
+}
+
+test "Finished in place of the Certificate, or of the CertificateVerify: unexpected_message" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    for answer in [finished_first, finished_unverified] {
+        let seen: Seen = try against(answer, "numbers.example", NUMBERS_ROOT, io)
+        testing::expect_eq(seen.outcome, FAILED)
+        testing::expect_eq(seen.sent, sealed_alert(10))
+    }
+}
+
+fn finished_first(hello: []u8) List<u8> {
+    return flight(hello, [no_extensions(), finished()])
+}
+
+fn finished_unverified(hello: []u8) List<u8> {
+    return flight(hello, [no_extensions(), certificate("", leaf(), ""), finished()])
+}
+
+test "a CertificateVerify of P-384's or PKCS#1 v1.5's scheme by a P-256 key: illegal_parameter" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    for answer in [p384_scheme, pkcs1_scheme, pss_scheme] {
+        let seen: Seen = try against(answer, "numbers.example", NUMBERS_ROOT, io)
+        testing::expect_eq(seen.outcome, FAILED)
+        testing::expect_eq(seen.sent, sealed_alert(47))
+    }
+}
+
+fn p384_scheme(hello: []u8) List<u8> {
+    return up_to_verify(hello, 0x0503)
+}
+
+fn pkcs1_scheme(hello: []u8) List<u8> {
+    return up_to_verify(hello, 0x0401)
+}
+
+fn pss_scheme(hello: []u8) List<u8> {
+    return up_to_verify(hello, 0x0804)
+}
+
+test "a CertificateVerify whose signature doesn't verify: decrypt_error" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let seen: Seen = try against(p256_scheme, "numbers.example", NUMBERS_ROOT, io)
+    testing::expect_eq(seen.outcome, FAILED)
+    testing::expect_eq(seen.sent, sealed_alert(51))
+}
+
+fn p256_scheme(hello: []u8) List<u8> {
+    return up_to_verify(hello, 0x0403)
+}

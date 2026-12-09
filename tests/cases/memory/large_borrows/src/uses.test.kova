@@ -1,0 +1,219 @@
+import std
+import std::testing
+
+// What a body does with a borrow held by address: assign a call's result over the value the
+// call borrows, read it from an anonymous function, and use a `?T` held as the `T`'s
+// address or NULL every way an optional is used. An array of numbers stays a copy however
+// large: a call may borrow it with `mut` and read-only too.
+
+// 32 bytes, with `==` and `hash`: C passes a borrow of it by address.
+struct Wide implements std::Equality, std::Hash {
+    a: u64,
+    b: u64,
+    c: u64,
+    d: u64,
+}
+
+fn Wide.of(n: u64) Wide {
+    return Wide{ a: n, b: n + 1, c: n + 2, d: n + 3 }
+}
+
+fn (w: Wide).turned() Wide {
+    return Wide{ a: w.b, b: w.c, c: w.d, d: w.a }
+}
+
+struct Halves {
+    l: Wide,
+    r: Wide,
+}
+
+fn (w: Wide).halves() Halves {
+    return Halves{ l: w.turned(), r: Wide.of(w.a) }
+}
+
+fn wrapped(s: String) Named {
+    return Named{ name: "<${s}>", n: u64(s.len()) }
+}
+
+test "a call's result assigned over the value it borrows" {
+    var w = Wide.of(1)
+    w = w.turned()
+    testing::expect_eq(w.a, 2)
+    testing::expect_eq(w.d, 1)
+    var h = Halves{ l: Wide.of(1), r: Wide.of(5) }
+    h = h.l.halves()
+    testing::expect_eq(h.l.a, 2)
+    testing::expect_eq(h.r.a, 1)
+    h.r = h.l.halves().l
+    testing::expect_eq(h.r.a, 3)
+    var named = Named{ name: "abc".clone(), n: 0 }
+    named = wrapped(named.name)
+    testing::expect(named.name == "<abc>")
+    testing::expect_eq(named.n, 3)
+}
+
+fn applied(f: fn(u64) u64, n: u64) u64 {
+    return f(n)
+}
+
+fn both(f: fn(?Wide, ?String) u64, w: ?Wide, s: ?String) u64 {
+    return f(w, s)
+}
+
+// Each parameter but `n` is held by address, and the anonymous functions read them all.
+fn captured(n: u64, w: Wide, o: ?Wide, s: String, os: ?String) u64 {
+    return applied(
+        fn(k: u64) u64 {
+            var t: u64 = k + w.a + u64(s.len())
+            if o != null {
+                t += o.d
+            }
+            t += applied(
+                fn(m: u64) u64 {
+                    return m + w.b
+                },
+                0,
+            )
+            t += both(
+                fn(p: ?Wide, q: ?String) u64 {
+                    var r: u64 = 0
+                    if p != null {
+                        r += p.c
+                    }
+                    if q != null {
+                        r += u64(q.len())
+                    }
+                    return r
+                },
+                o,
+                os,
+            )
+            return t
+        },
+        n,
+    )
+}
+
+test "an anonymous function reads borrows held by address" {
+    let w = Wide.of(1)
+    let o: ?Wide = Wide.of(10)
+    let none: ?Wide = null
+    let os: ?String = "abc".clone()
+    let no_s: ?String = null
+    testing::expect_eq(captured(1, w, o, "ab", os), 1 + 1 + 2 + 13 + 2 + 12 + 3)
+    testing::expect_eq(captured(1, w, none, "ab", no_s), 1 + 1 + 2 + 2)
+    testing::expect_eq(captured(1, w, null, "", null), 1 + 1 + 2)
+}
+
+fn shown(x: ?Wide) String {
+    return "${x}"
+}
+
+fn same(x: ?Wide, y: ?Wide) bool {
+    return x == y
+}
+
+fn hashed(x: ?Wide) u64 {
+    if x == null {
+        return 0
+    }
+    return x.hash()
+}
+
+fn a_or_seven(x: ?Wide) u64 {
+    return (x ?? Wide.of(7)).a
+}
+
+fn copied(x: ?Wide) ?Wide {
+    return x
+}
+
+fn deep_shown(x: ??Wide) String {
+    return "${x}"
+}
+
+fn deep_same(x: ??Wide, y: ??Wide) bool {
+    return x == y
+}
+
+fn inner_a(x: ??Wide) u64 {
+    if x != null {
+        return a_or_seven(x)
+    }
+    return 1000
+}
+
+fn counted(x: ?Wide) usize {
+    var xs = List<?Wide>.new()
+    xs->push(x)
+    xs->push(null)
+    var n: usize = 0
+    for v in xs {
+        if v != null {
+            n += 1
+        }
+    }
+    return n
+}
+
+fn looked_up(x: ?Wide) u64 {
+    var m = Map<Wide, u64>.new()
+    if x != null {
+        m->put(x, 5)
+        return m.at(x)
+    }
+    return 0
+}
+
+test "a borrowed optional held by address, used every way" {
+    let x: ?Wide = Wide.of(1)
+    let n: ?Wide = null
+    testing::expect(shown(x) == shown(Wide.of(1)))
+    testing::expect(shown(n) == "null")
+    testing::expect(same(x, Wide.of(1)))
+    testing::expect(same(n, null))
+    testing::expect(!same(x, n))
+    testing::expect_eq(hashed(x), hashed(Wide.of(1)))
+    testing::expect_eq(a_or_seven(x), 1)
+    testing::expect_eq(a_or_seven(n), 7)
+    testing::expect(copied(x) == x)
+    testing::expect(copied(n) == null)
+    let dn: ??Wide = n
+    let dd: ??Wide = null
+    testing::expect(deep_shown(dn) == "null")
+    testing::expect(deep_shown(dd) == "null")
+    testing::expect(!deep_same(dn, dd))
+    testing::expect(deep_same(dn, n))
+    testing::expect(deep_same(null, dd))
+    testing::expect_eq(inner_a(dn), 7)
+    testing::expect_eq(inner_a(dd), 1000)
+    testing::expect_eq(inner_a(x), 1)
+    testing::expect_eq(counted(x), 1)
+    testing::expect_eq(counted(n), 0)
+    testing::expect_eq(looked_up(x), 5)
+}
+
+fn set_then_read(xs: mut [4]u64, ys: [4]u64) u64 {
+    xs[0] = 100
+    return ys[0]
+}
+
+fn bumped(xs: mut [4]u64) u64 {
+    xs[0] += 1
+    return 0
+}
+
+fn first_plus(ys: [4]u64, n: u64) u64 {
+    return ys[0] + n
+}
+
+test "an array of numbers is copied as its turn comes, however large" {
+    var a: [4]u64 = [1, 2, 3, 4]
+    testing::expect_eq(set_then_read(mut a, a), u64(1))
+    testing::expect_eq(a[0], u64(100))
+    testing::expect_eq(first_plus(a, bumped(mut a)), u64(100))
+    testing::expect_eq(a[0], u64(101))
+    let f: fn(mut [4]u64, [4]u64) u64 = set_then_read
+    a[0] = 5
+    testing::expect_eq(f(mut a, a), u64(5))
+}

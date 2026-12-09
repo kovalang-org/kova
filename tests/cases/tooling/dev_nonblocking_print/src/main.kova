@@ -1,0 +1,116 @@
+import c
+import std
+import std::fs
+import std::process
+import std::ptr
+import std::stderr
+import std::stdout
+import std::testing
+import std::time
+
+fn main(args: []String, io: std::Io) u8!std::IoError {
+    if args.len() == 1 {
+        try check_pipe("setup-out", io)
+        try check_pipe("setup-err", io)
+        try check_stop(io)
+        try stdout::print("stdout and stderr kept every byte; stop cancelled the write\n", io)
+        return 0
+    }
+    match args[1] {
+        "out" => try stdout::print(payload(), io)
+        "err" => stderr::print(payload(), io)
+        "stop" => return try cancelled_write(io)
+        _ => launch(args[0], args[1])
+    }
+    return 0
+}
+
+#c(thread_bound)
+fn launch(exe: String, mode: String) {
+    let path: ?ptr::CString = ptr::CString.from(exe.clone())
+    if path == null {
+        panic("missing executable path")
+    }
+    let kind: i32
+    if mode == "setup-out" {
+        kind = 0
+    } else if mode == "setup-err" {
+        kind = 1
+    } else {
+        kind = 2
+    }
+    c::exec_with_nonblocking_output(path, kind)
+}
+
+// Four pipes' worth and a few bytes more.
+fn payload() String {
+    var bytes = ""
+    for n in 0..<(4 * pipe_size() + 7) {
+        bytes->push('a' + u8(n % 23))
+    }
+    return bytes
+}
+
+fn check_pipe(mode: String, io: std::Io) !std::IoError {
+    let exe: String = try process::executable(io)
+    let pipe = try process::Pipe.open(io)
+    var child = try process::Child.open(
+        process::Command.new(exe, [mode.clone()]),
+        process::Stdin.Empty,
+        process::Stdout.File{ file: own pipe.writer },
+        process::Stderr.Stdout,
+        io,
+    )
+    // Delay the first read and then drain one page at a time. The payload is
+    // larger than the whole pipe and its pattern changes across page boundaries.
+    var reader: fs::FileReader = own pipe.reader
+    var buf = [4096]u8.filled(0)
+    var got = List<u8>.new()
+    for {
+        try time::sleep(20ms, io)
+        let piece: ?[]u8 = try reader->read(mut buf, io.within(5s))
+        if piece == null {
+            break
+        }
+        got->append(piece)
+    }
+    testing::expect_eq(try child->wait(io.within(5s)), process::Exit.Exited{ code: 0 })
+    testing::expect(String.over(got) == payload())
+}
+
+fn cancelled_write(io: std::Io) u8!std::IoError {
+    let stop = std::Stop.on([std::Signal.Terminate], io)
+    try stdout::print(payload()[0..<pipe_size()].clone(), io)
+    stderr::print("ready\n", io)
+    if stdout::print("no room", io.until(stop)).error == std::IoError.Cancelled {
+        return 0
+    }
+    return 1
+}
+
+fn check_stop(io: std::Io) !std::IoError {
+    let exe: String = try process::executable(io)
+    let out = try process::Pipe.open(io)
+    let err = try process::Pipe.open(io)
+    var child = try process::Child.open(
+        process::Command.new(exe, ["setup-stop"]),
+        process::Stdin.Empty,
+        process::Stdout.File{ file: own out.writer },
+        process::Stderr.File{ file: own err.writer },
+        io,
+    )
+    var ready = std::BufferedReader<fs::FileReader>.new(own err.reader)
+    testing::expect_eq(try ready->read_line(32, io.within(5s)), "ready")
+    // Leave stdout full and its reader open until the child has stopped.
+    testing::expect_err(child->wait(io.within(50ms)), std::IoError.TimedOut)
+    try child.signal(std::Signal.Terminate, io)
+    testing::expect_eq(try child->wait(io.within(5s)), process::Exit.Exited{ code: 0 })
+    var reader: fs::FileReader = own out.reader
+    let sent: String = try reader->read_all(pipe_size(), io.within(5s))
+    testing::expect(sent == payload()[0..<pipe_size()])
+}
+
+#c(never_blocks)
+fn pipe_size() usize {
+    return usize(c::pipe_bytes())
+}

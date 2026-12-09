@@ -1,0 +1,83 @@
+import std
+import std::fs
+import std::stdout
+import std::time
+import std::tty
+
+fn main(args: []String, io: std::Io) !std::IoError {
+    var terminal = try tty::Terminal.open(io)
+    if args[1] == "secret" {
+        try password(mut terminal, io)
+    } else if args[1] == "stop-before" {
+        let stop = std::Stop.on([std::Signal.Interrupt], io)
+        hold try tty::Raw.open(mut terminal, io) {
+            try stopped(mut terminal, stop, io)
+        }
+    } else {
+        hold try tty::Raw.open(mut terminal, io) {
+            if args[1] == "stop-inside" {
+                let stop = std::Stop.on([std::Signal.Interrupt], io)
+                try stopped(mut terminal, stop, io)
+            } else if args[1] == "secret-in-raw" {
+                var other = try tty::Terminal.open(io)
+                try password(mut other, io)
+            } else if args[1] == "pipe" || args[1] == "panic" || args[1] == "oom" {
+                var other = try tty::Terminal.open(io)
+                hold try tty::Raw.open(mut other, io) {
+                    taskgroup (io) {
+                        try spawn die_on_input(args[1], io)
+                        try key(mut other, io)
+                    }
+                }
+            } else {
+                try key(mut terminal, io)
+            }
+        }
+    }
+}
+
+// The driver never types on the PTY for these cases. This task reads a
+// separate pipe so it can end the program while the raw key read is pending.
+fn die_on_input(mode: String, io: std::Io) !std::IoError {
+    var input = fs::FileReader.stdin(io)
+    var buf = [1]u8.filled(0)
+    let got: ?[]u8 = try input->read(mut buf, io)
+    if got == null {
+        panic("expected a trigger")
+    }
+    if mode == "pipe" {
+        try stdout::print("the reader is gone\n", io)
+    } else if mode == "oom" {
+        var xs = List<u8>.new()
+        xs->reserve(1 << 60)
+    } else {
+        panic("panic during raw read")
+    }
+}
+
+fn password(terminal: mut tty::Terminal, io: std::Io) !std::IoError {
+    try terminal->write("password: ", io)
+    let secret: ?String = try terminal->read_secret(128, io)
+    if secret == null {
+        panic("expected a password")
+    }
+}
+
+fn stopped(terminal: mut tty::Terminal, stop: std::Stop, io: std::Io) !std::IoError {
+    try terminal->write("waiting for a signal", io)
+    let asleep: !std::IoError = time::sleep(1h, io.until(stop))
+    if asleep.error != std::IoError.Cancelled {
+        panic("the first signal did not request the stop")
+    }
+    try terminal->write("stop requested; ", io)
+    try key(mut terminal, io)
+}
+
+fn key(terminal: mut tty::Terminal, io: std::Io) !std::IoError {
+    var buf = [1]u8.filled(0)
+    try terminal->write("press a key: ", io)
+    let got: ?[]u8 = try terminal->read(mut buf, io)
+    if got == null {
+        panic("expected a key")
+    }
+}

@@ -1,0 +1,138 @@
+import std
+import std::testing
+
+// The receiver and result use both the integer and SSE register banks.
+struct RegisterHook implements std::Cleanup, std::Clone {
+    amount: f64,
+    number: u32,
+}
+
+fn (_: mut RegisterHook)->cleanup() {}
+
+fn (x: RegisterHook).clone() RegisterHook {
+    return RegisterHook{ amount: x.amount + 1.0, number: x.number + 2 }
+}
+
+// A large receiver is borrowed by address. The hook initializes the result
+// in place, including its new String owner.
+struct MemoryHook implements std::Cleanup, std::Clone {
+    label: String,
+    number: u32,
+}
+
+fn (_: mut MemoryHook)->cleanup() {}
+
+fn (x: MemoryHook).clone() MemoryHook {
+    return MemoryHook{ label: x.label.clone(), number: x.number + 1 }
+}
+
+struct Crate {
+    item: indirect MemoryHook,
+}
+
+fn duplicate(x: ?RegisterHook) ?RegisterHook {
+    return x.clone()
+}
+
+test "clone hooks replace the layout copy for direct, tagged, List and boxed values" {
+    let r = RegisterHook{ amount: 10.0, number: 20 }
+    let r2: RegisterHook = r.clone()
+    testing::expect(r.amount == 10.0 && r.number == 20)
+    testing::expect(r2.amount == 11.0 && r2.number == 22)
+    let maybe: ?RegisterHook = own r2
+    let copy: ?RegisterHook = duplicate(maybe)
+    if copy != null {
+        testing::expect(copy.amount == 12.0 && copy.number == 24)
+    } else {
+        testing::expect(false)
+    }
+    let nothing: ?RegisterHook = null
+    testing::expect(duplicate(nothing) == null)
+
+    var values = List<MemoryHook>.new()
+    values->push(MemoryHook{ label: "first".clone(), number: 20 })
+    values->push(MemoryHook{ label: "second".clone(), number: 30 })
+    let cloned: List<MemoryHook> = values.clone()
+    values->clear()
+    testing::expect(cloned[0].label == "first" && cloned[0].number == 21)
+    testing::expect(cloned[1].label == "second" && cloned[1].number == 31)
+
+    let boxed = Crate{ item: MemoryHook{ label: "boxed".clone(), number: 40 } }
+    let copied: Crate = boxed.clone()
+    testing::expect(boxed.item.number == 40 && copied.item.number == 41)
+    testing::expect(copied.item.label == "boxed")
+}
+
+struct Leaf implements std::Cleanup, std::Clone {
+    text: String,
+    visits: u32,
+}
+
+fn (_: mut Leaf)->cleanup() {}
+
+fn (x: Leaf).clone() Leaf {
+    return Leaf{ text: x.text.clone(), visits: x.visits + 1 }
+}
+
+struct Outer implements std::Cleanup, std::Clone {
+    child: Leaf,
+    visits: u32,
+}
+
+fn (_: mut Outer)->cleanup() {}
+
+fn (x: Outer).clone() Outer {
+    return Outer{ child: x.child.clone(), visits: x.visits + 1 }
+}
+
+struct Branch {
+    first: Outer,
+    second: indirect Outer,
+}
+
+fn generic_clone<T: std::Clone>(x: T) T {
+    return x.clone()
+}
+
+iterator numbers() u32 {
+    yield 3
+    yield 5
+}
+
+test "nested hooks are reentrant, including through a box and nested List" {
+    var values = List<List<Branch>>.new()
+    var inner = List<Branch>.new()
+    inner->push(
+        Branch{
+            first: Outer{ child: Leaf{ text: "first".clone(), visits: 1 }, visits: 2 },
+            second: Outer{ child: Leaf{ text: "second".clone(), visits: 3 }, visits: 4 },
+        },
+    )
+    values->push(own inner)
+    let copy: List<List<Branch>> = generic_clone(values)
+    values->clear()
+    testing::expect(copy[0][0].first.child.text == "first" && copy[0][0].first.child.visits == 2)
+    testing::expect(copy[0][0].second.child.text == "second" && copy[0][0].second.child.visits == 4)
+    testing::expect(copy[0][0].first.visits == 3 && copy[0][0].second.visits == 5)
+}
+
+test "an outlined iterator pass clones and drops its hooked values" {
+    for value in numbers() {
+        let original = Leaf{ text: "loop".clone(), visits: value }
+        let copy: Leaf = generic_clone(original)
+        testing::expect(copy.text == "loop" && copy.visits == value + 1)
+    }
+}
+
+struct Unclonable implements std::Cleanup {
+    id: u32,
+}
+
+fn (_: mut Unclonable)->cleanup() {}
+
+test "an empty List can hold a value without a clone" {
+    var copy = List<Unclonable>.new()
+    testing::expect(copy.len() == 0)
+    copy->push(Unclonable{ id: 1 })
+    testing::expect(copy[0].id == 1)
+}

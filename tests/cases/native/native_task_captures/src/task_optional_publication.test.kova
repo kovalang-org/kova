@@ -1,0 +1,104 @@
+import std
+import std::testing
+
+enum OptionalPublicationError implements std::Error, std::Equality {
+    Stop,
+}
+
+struct OptionalPublicationOwner implements std::Cleanup {
+    done: std::Stop,
+}
+
+fn (v: mut OptionalPublicationOwner)->cleanup() {
+    testing::expect(!v.done.requested())
+    v.done.request()
+}
+
+fn optional_publication_value(done: own std::Stop) OptionalPublicationOwner {
+    return OptionalPublicationOwner{ done: own done }
+}
+
+fn fallible_optional_publication(
+    done: own std::Stop,
+    reject_publication: bool,
+) OptionalPublicationOwner!OptionalPublicationError {
+    if reject_publication {
+        return OptionalPublicationError.Stop
+    }
+    return optional_publication_value(own done)
+}
+
+fn late_optional_publication(
+    done: own std::Stop,
+    reject_publication: bool,
+    io: std::Io,
+) !OptionalPublicationError {
+    let result: ?OptionalPublicationOwner
+    taskgroup (io) {
+        result = try spawn fallible_optional_publication(own done, reject_publication)
+    }
+    testing::expect(result != null && !result.done.requested())
+}
+
+test "joined result first initializes an optional owner" (sim: testing::World) {
+    let done = std::Stop.new()
+    let seen: std::Stop = done.after(0s)
+    let io: std::Io = sim.io()
+    testing::expect(late_optional_publication(own done, false, io).error == null)
+    testing::expect(seen.requested())
+
+    let not_installed = std::Stop.new()
+    let still_vacant: std::Stop = not_installed.after(0s)
+    testing::expect_err(
+        late_optional_publication(own not_installed, true, io),
+        OptionalPublicationError.Stop,
+    )
+    testing::expect(!still_vacant.requested())
+}
+
+test "joined result installs into a mutable optional with no old owner" (sim: testing::World) {
+    let filled = std::Stop.new()
+    let saw_fill: std::Stop = filled.after(0s)
+    let io: std::Io = sim.io()
+    if true {
+        var slot: ?OptionalPublicationOwner = null
+        testing::expect(slot == null)
+        taskgroup (io) {
+            slot = spawn optional_publication_value(own filled)
+        }
+        testing::expect(slot != null && !slot.done.requested())
+    }
+    testing::expect(saw_fill.requested())
+}
+
+fn replace_optional_input(
+    slot: mut ?OptionalPublicationOwner,
+    incoming: own std::Stop,
+    reject_publication: bool,
+    io: std::Io,
+) !OptionalPublicationError {
+    taskgroup (io) {
+        slot.* = try spawn fallible_optional_publication(own incoming, reject_publication)
+    }
+}
+
+test "joined replacement through mut drops the old owner only on success" (sim: testing::World) {
+    let old_value = std::Stop.new()
+    let rejected_value = std::Stop.new()
+    let new_value = std::Stop.new()
+    let saw_old_value: std::Stop = old_value.after(0s)
+    let saw_rejected_value: std::Stop = rejected_value.after(0s)
+    let saw_new_value: std::Stop = new_value.after(0s)
+    let io: std::Io = sim.io()
+    if true {
+        var slot: ?OptionalPublicationOwner = optional_publication_value(own old_value)
+        testing::expect_err(
+            replace_optional_input(mut slot, own rejected_value, true, io),
+            OptionalPublicationError.Stop,
+        )
+        testing::expect(!saw_old_value.requested() && !saw_rejected_value.requested())
+        testing::expect(replace_optional_input(mut slot, own new_value, false, io).error == null)
+        testing::expect(slot != null && !slot.done.requested() && saw_old_value.requested())
+    }
+    testing::expect(saw_new_value.requested())
+}

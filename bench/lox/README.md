@@ -1,0 +1,25 @@
+# Lox benchmark
+
+## Guest work contract
+
+All three ports scan, parse and resolve the script, then tree-walk it. Resolution records lexical depth, not a variable slot: evaluation follows parent links to the scope and looks up the symbol in its map. Each property read probes fields before walking the class chain for a method. A method access binds the receiver, and a call evaluates arguments left to right and creates a fresh invocation scope for a guest function. A class call searches for `init` once (including inherited methods), checks arity before allocating the instance, then binds and calls that same initializer if present. No target, slot or result is cached across guest operations.
+
+Intern guest names and literal text when building the tree, and intern the result of each string concatenation. One interpreter-lifetime hash table maps full text to symbols, with an indexed list for the reverse lookup. Each intern takes a content lookup (expected O(text length)), and a miss inserts the text for reuse, including across REPL inputs. Go shares immutable string backing between the table and list, Rust shares `Rc<str>`, and Kova clones into each container. Go and Rust use predefined IDs for the implicit names; Kova also looks up `this` when parsing it and interns some diagnostic spellings during resolution. Environment, field and method maps use symbol keys. `==` and `!=` on strings compare IDs in constant time; distinct equal literals and concatenations get the same ID.
+
+Interning is a reasonable choice for a tree-walking interpreter, not a requirement of Lox or the only idiomatic port. It avoids repeated name hashing by content and lets every lane copy small symbols as text values. Go keeps ordinary `any` values; Rust does not need to clone `Rc<str>` on guest reads. The tradeoff is hashing at construction and retaining even unique concatenation results until the interpreter exits, not just until the last guest reference dies.
+
+`equality` measures mixed-value evaluation and equality dispatch. `string_equality` measures repeated variable lookup and guest string equality under that representation, **not byte comparison throughput**. The eight 64-byte strings with a common prefix are distinct symbols; a pair of aliases or a pair of independently constructed equal strings both compare by ID. The timed inputs discard the results to avoid charging for printing or accumulating booleans. The untimed equality check observes both outcomes, including signed zero, NaN, object identity, concatenated strings and a closure reached through a bound method.
+
+### What the lanes do not match
+
+- **Setup.** Kova's resolver searches a flat list of active bindings (linear in the number of bindings scanned); Go and Rust probe one hash map per scope searched. They record the same lexical depths. Setup is included in the score, so this is a port difference even though it does not recur on each evaluation.
+- **Maps and allocation.** At runtime a name read makes one expected constant-time hash map query after following the resolved depth; class-chain search probes one such map per class visited. A local assignment or field write uses one map update; a global assignment also checks for an undefined name. New keys can incur different internal work: Kova's `Map.put` searches for the key before placing a new entry, and the native maps differ in probing, growth and storage. A binding creates a receiver scope and a bound closure in each lane. ASTs, values, scopes, closures and instances have different physical layouts: Kova uses indexed records and tagged values, Rust uses enums and shared declarations, and Go uses pointers and `any`. The same guest objects do not mean the same host allocation count.
+- **Liveness.** Go traces host pointers and leaves roots to its runtime. Kova and Rust trace reusable guest heap slots at statement boundaries. Kova roots values including scalars, holds call arguments on that same stack and saves the previous scope on scope entry. Rust roots object IDs only, explicitly saves the caller at calls and uses a temporary vector for arguments (no backing allocation for zero arguments); Go passes an argument slice. These and the different error transports are included in the score; it is not an isolated compiler comparison.
+
+Compare `zoo_batch` in CPU time per completed addition (6,000 per smoke batch, 60,000 per full batch), not raw duration. The output check verifies the reported sum against the completed batch count before the scoreboard divides CPU time by that sum.
+
+## Checks
+
+From the repository root, run `python3 bench/bench.py "$out" --kova "$kova" --smoke --only lox`. Add `--full` in a separate output directory to check both sizes without timing. For the companion equality check, run `python3 bench/lox/oracle.py EXE...` with the lane executables listed under `packages.lox.lanes` in `$out/prepare.json`.
+
+The frozen Clang and matched C lanes use the captured Kova interpreter, which also interns text and performs one initializer search per class call. The Go and Rust ports build from live source; the archived scripts and output expectations are unchanged.

@@ -1,0 +1,228 @@
+// The JSON doors: `req->read_json<T>(limit, io)` refuses as `read_form` does, 415, 413 or
+// 400 with the fault as the body; `http::Response.json(status, value)` writes a value, and a
+// value JSON can't hold is a 500 and a server fault.
+import std
+import std::http
+import std::httptest
+import std::serde
+import std::testing
+
+fn json_routes() http::Routes<bool> {
+    var table = http::Routes<bool>.new()
+    table->add(http::Method.Post, "/lines", post_line)
+    table->add(http::Method.Post, "/caught", caught)
+    table->add(http::Method.Get, "/unwritable", unwritable)
+    table->add(http::Method.Get, "/passthrough", passthrough)
+    return table
+}
+
+fn post_line(req: mut http::Request, _: bool, io: std::Io) http::Response!std::IoError {
+    let line: Line = try req->read_json<Line>(64, io)
+    return http::Response.json(201, line)
+}
+
+// A handler that catches the refusal answers it itself: it sees `std::IoError.Other`.
+fn caught(req: mut http::Request, _: bool, io: std::Io) http::Response!std::IoError {
+    let line: Line!std::IoError = req->read_json<Line>(64, io)
+    if line.error != null {
+        return http::Response.text(422, "${line.error:?}")
+    }
+    return http::Response.json(200, line)
+}
+
+fn unwritable(_: http::Request, _: bool, _: std::Io) http::Response!std::IoError {
+    return http::Response.json(200, Line{ sku: String.over([0xff]).clone(), qty: 1 })
+}
+
+fn passthrough(_: http::Request, _: bool, _: std::Io) http::Response!std::IoError {
+    let text = "{\"sku\": \"made elsewhere\"}"
+    return http::Response.bytes(200, "application/json", text)
+}
+
+// {"sku":"ab-1","qty":2}: a SKU of letters, digits and `-`, refused with its text.
+struct Line implements serde::Serialize, serde::Deserialize {
+    sku: String,  // #key("sku")
+    qty: u32,  // #key("qty")
+}
+
+fn Line.deserialize(d: mut serde::Deserializer) Line!serde::DeserializeError {
+    try d->begin_struct()
+    let keys: [_]String = ["sku", "qty"]
+    var seen: u64 = 0
+    var sku: ?String = null
+    var qty: ?u32 = null
+    for let index = try serde::next_field(mut d, keys, mut seen, 0b11) {
+        match index {
+            0 => sku = try serde::field(mut d, keys[0], read_sku)
+            1 => qty = try serde::field(mut d, keys[1], u32.deserialize)
+            _ => panic("next_field returned an index past the keys")
+        }
+    }
+    return Line{ sku: serde::take(own sku), qty: serde::take(qty) }
+}
+
+fn read_sku(d: mut serde::Deserializer) String!serde::DeserializeError {
+    let text: String = try d->read_text()
+    for b in text.bytes() {
+        if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-') {
+            return serde::invalid("not a SKU: ${text}")
+        }
+    }
+    return text
+}
+
+fn (v: Line).serialize(s: mut serde::Serializer) !serde::SerializeError {
+    try s->begin_struct(2)
+    try s->field("sku")
+    try s->write_text(v.sku)
+    try s->field("qty")
+    try s->write_uint(u64(v.qty))
+    try s->end_struct()
+}
+
+fn post(content_type: String, body: own String, io: std::Io) httptest::Recorded!std::IoError {
+    var request = http::ClientRequest.text(http::Method.Post, "http://shop.test/lines", own body)
+    request.headers->put("content-type", content_type)
+    return try httptest::call(json_routes(), false, request, io)
+}
+
+test "read_json reads application/json and +json types, any case, parameters ignored" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    for content_type in [
+        "application/json",
+        "Application/JSON; charset=utf-8",
+        "application/merge-patch+json",
+    ] {
+        let got: httptest::Recorded = try post(content_type, "{\"sku\": \"ab-1\", \"qty\": 2}", io)
+        testing::expect_eq(got.status, 201)
+        testing::expect(got.headers.first("content-type") == "application/json")
+        testing::expect_eq(got.body, "{\"sku\":\"ab-1\",\"qty\":2}")
+    }
+}
+
+test "read_json: another media type is 415, past the limit 413, each with no body" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    for content_type in [
+        "text/plain",
+        "application/x-www-form-urlencoded",
+        "application/jsonx",
+        "text/json",
+    ] {
+        let got: httptest::Recorded = try post(content_type, "{\"sku\": \"ab-1\", \"qty\": 2}", io)
+        testing::expect_eq(got.status, 415)
+        testing::expect_eq(got.body, "")
+        testing::expect(got.exchange.server_fault == null)
+    }
+    let none: httptest::Recorded = try httptest::call(
+        json_routes(),
+        false,
+        http::ClientRequest.new(http::Method.Post, "http://shop.test/lines"),
+        io,
+    )
+    testing::expect_eq(none.status, 415)
+    let sku: String = "a".repeat(64)
+    let long = "{\"sku\": \"${sku}\", \"qty\": 2}"
+    let large: httptest::Recorded = try post("application/json", own long, io)
+    testing::expect_eq(large.status, 413)
+    testing::expect_eq(large.body, "")
+    testing::expect(large.exchange.server_fault == null)
+}
+
+test "read_json: a document the type can't read is 400, the fault, its path and byte the body" (
+    sim: testing::World,
+) {
+    let cases: [_][2]String = [
+        ["{\"sku\": \"ab-1\", \"qty\": \"2\"}", "qty: expected an integer (byte 23)"],
+        ["{\"sku\": \"ab-1\"}", "qty: missing required key (byte 14)"],
+        ["{\"sku\": \"ab-1\", \"qty\": 2, \"qty\": 3}", "qty: repeated key (byte 26)"],
+        ["{\"sku\": \"ab-1\", \"qty\": 5000000000}", "qty: integer out of range (byte 23)"],
+        ["[1]", "expected an object (byte 0)"],
+        ["{\"sku\": \"ab-1\", \"qty\": 2", "invalid syntax (byte 24)"],
+        ["", "expected an object (byte 0)"],
+    ]
+    let io: std::Io = sim.io()
+    for c in cases {
+        let got: httptest::Recorded = try post("application/json", c[0].clone(), io)
+        testing::expect_eq(got.status, 400)
+        testing::expect(got.headers.first("content-type") == "text/plain; charset=utf-8")
+        testing::expect_eq(got.body, c[1])
+        testing::expect(got.exchange.server_fault == null)
+    }
+}
+
+test "read_json's 400 escapes the control characters a fault quotes" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let got: httptest::Recorded = try post(
+        "application/json",
+        "{\"sku\": \"a\\nb\\u0007\\t\", \"qty\": 2}",
+        io,
+    )
+    testing::expect_eq(got.status, 400)
+    testing::expect_eq(got.body, "sku: not a SKU: a\\nb\\x07\\t (byte 8)")
+}
+
+test "a handler that catches read_json's refusal sees std::IoError.Other and answers itself" (
+    sim: testing::World,
+) {
+    var request = http::ClientRequest.bytes(
+        http::Method.Post,
+        "http://shop.test/caught",
+        "application/json",
+        "{}",
+    )
+    let io: std::Io = sim.io()
+    let got: httptest::Recorded = try httptest::call(json_routes(), false, request, io)
+    testing::expect_eq(got.status, 422)
+    testing::expect_eq(got.body, "std::IoError.Other")
+    request = http::ClientRequest.text(http::Method.Post, "http://shop.test/caught", "{}")
+    let typed: httptest::Recorded = try httptest::call(json_routes(), false, request, io)
+    testing::expect_eq(typed.status, 422)
+}
+
+test "Response.json of a value JSON can't hold is a 500 with no body, and a server fault" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    let got: httptest::Recorded = try httptest::call(
+        json_routes(),
+        false,
+        http::ClientRequest.new(http::Method.Get, "http://shop.test/unwritable"),
+        io,
+    )
+    testing::expect_eq(got.status, 500)
+    testing::expect_eq(got.body, "")
+    testing::expect(got.exchange.complete)
+    testing::expect(
+        got.exchange.server_fault
+        == "http::serve: GET /unwritable: http::Response.json(200, …) could not write its value: text that isn't valid UTF-8, and was answered 500",
+    )
+}
+
+test "JSON text made elsewhere goes as it is through Response.bytes" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let got: httptest::Recorded = try httptest::call(
+        json_routes(),
+        false,
+        http::ClientRequest.new(http::Method.Get, "http://shop.test/passthrough"),
+        io,
+    )
+    testing::expect(got.headers.first("content-type") == "application/json")
+    testing::expect_eq(got.body, "{\"sku\": \"made elsewhere\"}")
+}
+
+test "read_json's 400 escapes C1 controls, U+0080 to U+009F, byte by byte, and keeps other text" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    let got: httptest::Recorded = try post(
+        "application/json",
+        "{\"sku\": \"\\u009b31m\\u0085\u{a0}é\", \"qty\": 2}",
+        io,
+    )
+    testing::expect_eq(got.status, 400)
+    testing::expect_eq(got.body, "sku: not a SKU: \\xC2\\x9B31m\\xC2\\x85\u{a0}é (byte 8)")
+}

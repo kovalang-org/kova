@@ -1,0 +1,368 @@
+// The calendar: `time::DateTime`, a timestamp's fields at an offset from UTC, and
+// `time::Weekday`. A timestamp has no year: `DateTime.from(t,
+// offset)` gives the fields at an offset the line names, `0s` for UTC itself, and
+// `dt.timestamp()` gives them back. The caller supplies the offset; there is no time-zone lookup. The proleptic Gregorian arithmetic below is `std`'s one home of it:
+// `std::Timestamp`'s text and `std::der`'s times call it.
+import std
+
+// A date and a time of day at `offset` from UTC, as RFC 3339 writes one,
+// `2026-11-20T13:41:18+08:00`: `month` and `day` from 1, `hour` 0 to 23, `minute` and
+// `second` 0 to 59, `nanosecond` below 10^9, `offset` whole minutes up to ±23 h 59 min. A
+// literal names each field, so a month and a day can't trade places; one that names no
+// moment exists until `timestamp()` gives null. `${dt}` is RFC 3339 at its offset, `Z` for
+// `0s`; `${dt:?}` its literal, each field. `==` compares field by field, so one moment at
+// two offsets is two values.
+pub struct DateTime implements std::Equality, std::Format {
+    // Proleptic Gregorian year.
+    pub year: i32,
+    // Month of the year (1 to 12).
+    pub month: u8,
+    // Day of the month (1 to 31).
+    pub day: u8,
+    // Hour of the day (0 to 23).
+    pub hour: u8,
+    // Minute of the hour (0 to 59).
+    pub minute: u8,
+    // Second of the minute (0 to 59).
+    pub second: u8,
+    // Fractional nanosecond within the second (0 to 999_999_999).
+    pub nanosecond: u32,
+    // UTC offset in whole minutes (east positive, up to +/- 23h 59m).
+    pub offset: std::Duration,
+}
+
+// A day of the week, in ISO 8601's order, from Monday.
+pub enum Weekday implements std::Equality {
+    // Monday (ISO day 1).
+    Monday,
+    // Tuesday (ISO day 2).
+    Tuesday,
+    // Wednesday (ISO day 3).
+    Wednesday,
+    // Thursday (ISO day 4).
+    Thursday,
+    // Friday (ISO day 5).
+    Friday,
+    // Saturday (ISO day 6).
+    Saturday,
+    // Sunday (ISO day 7).
+    Sunday,
+}
+
+const NANOS_PER_SECOND: i64 = 1000000000
+
+// The fields of `t` at `offset` from UTC, east positive, as `8h` for `+08:00`: `0s` gives
+// UTC's. An offset not in whole minutes or past ±23 h 59 min panics: it is the program's,
+// never a peer's, which `parse` checks.
+pub fn DateTime.from(t: std::Timestamp, offset: std::Duration) DateTime {
+    let minutes: ?i64 = whole_minutes(offset)
+    if minutes == null {
+        panic("time::DateTime.from at the offset ${offset}: an offset from UTC is whole minutes, up to ±23h59min")
+    }
+    // Days and the second of the day at the offset, both rounded toward the past.
+    let local: i64 = t.unix_seconds() + minutes * 60
+    var days: i64 = local / 86400
+    var second: i64 = local % 86400
+    if second < 0 {
+        days -= 1
+        second += 86400
+    }
+    let date: Civil = civil_from_days(days)
+    return DateTime{
+        year: i32(date.year),
+        month: u8(date.month),
+        day: u8(date.day),
+        hour: u8(second / 3600),
+        minute: u8(second / 60 % 60),
+        second: u8(second % 60),
+        nanosecond: u32(t.subsecond() / 1ns),
+        offset: offset,
+    }
+}
+
+// The moment the fields name; null where a field is out of range, the date doesn't exist
+// (30 February), or the moment is outside a timestamp's range. Never moved onto another
+// date: `DateTime{ …, day: 32 }` is null, not 1 February.
+pub fn (dt: DateTime).timestamp() ?std::Timestamp {
+    if (
+        !dt.exists()
+        || dt.hour > 23
+        || dt.minute > 59
+        || dt.second > 59
+        || i64(dt.nanosecond) >= NANOS_PER_SECOND
+    ) {
+        return null
+    }
+    let minutes: ?i64 = whole_minutes(dt.offset)
+    if minutes == null {
+        return null
+    }
+    let days: i64 = days_from_civil(i64(dt.year), i64(dt.month), i64(dt.day))
+    let seconds: i64 = (
+        days * 86400 + i64(dt.hour) * 3600 + i64(dt.minute) * 60 + i64(dt.second) - minutes * 60
+    )
+    let t: ?std::Timestamp = std::Timestamp.from_unix_seconds(seconds)
+    if t == null {
+        return null
+    }
+    return t + i64(dt.nanosecond) * 1ns
+}
+
+// The day of the week of its date, at its offset. A date that doesn't exist (30 February)
+// panics: `timestamp()` tells one first.
+pub fn (dt: DateTime).weekday() Weekday {
+    if !dt.exists() {
+        panic("time::DateTime.weekday of ${dt.year:04}-${dt.month:02}-${dt.day:02}, a date that doesn't exist: `dt.timestamp()` is null for one, so it tells one first")
+    }
+    // 1970-01-01 was a Thursday, 3 days after a Monday.
+    var k: i64 = (days_from_civil(i64(dt.year), i64(dt.month), i64(dt.day)) + 3) % 7
+    if k < 0 {
+        k += 7
+    }
+    match k {
+        0 => return Weekday.Monday
+        1 => return Weekday.Tuesday
+        2 => return Weekday.Wednesday
+        3 => return Weekday.Thursday
+        4 => return Weekday.Friday
+        5 => return Weekday.Saturday
+        _ => return Weekday.Sunday
+    }
+}
+
+// Whether its date is one of the calendar's: a month 1 to 12 and a day in it.
+fn (dt: DateTime).exists() bool {
+    return (
+        dt.month >= 1
+        && dt.month <= 12
+        && dt.day >= 1
+        && i64(dt.day) <= days_in_month(i64(dt.year), i64(dt.month))
+    )
+}
+
+// RFC 3339 5.6 exactly, as `std::Timestamp.parse` reads it, keeping the offset:
+// `YYYY-MM-DD`, `T`, `t` or a space, `HH:MM:SS`, an optional `.` and 1 to 9 digits, then `Z`,
+// `z` or `±HH:MM`, `-00:00` read as UTC, `0s`. Null for any other text: a leap second
+// (`:60`), a date that doesn't exist, whitespace around it, a moment outside a timestamp's
+// range.
+pub fn DateTime.parse(text: String) ?DateTime {
+    let n: usize = text.len()
+    if n < 20 || text[4] != '-' || text[7] != '-' || text[13] != ':' || text[16] != ':' {
+        return null
+    }
+    if text[10] != 'T' && text[10] != 't' && text[10] != ' ' {
+        return null
+    }
+    let year: i64 = digits(text, 0, 4)
+    let month: i64 = digits(text, 5, 2)
+    let day: i64 = digits(text, 8, 2)
+    let hour: i64 = digits(text, 11, 2)
+    let minute: i64 = digits(text, 14, 2)
+    let second: i64 = digits(text, 17, 2)
+    if year < 0 || month < 0 || day < 0 || hour < 0 || minute < 0 || second < 0 {
+        return null
+    }
+    // The fraction: a `.` and 1 to 9 digits, scaled to nanoseconds.
+    var at: usize = 19
+    var nanos: i64 = 0
+    if text[at] == '.' {
+        at += 1
+        var scale: i64 = NANOS_PER_SECOND
+        for at < n && text[at] >= '0' && text[at] <= '9' {
+            if scale == 1 {
+                return null
+            }
+            scale /= 10
+            nanos += i64(text[at] - '0') * scale
+            at += 1
+        }
+        if scale == NANOS_PER_SECOND {
+            return null
+        }
+    }
+    // The offset: `Z`, `z`, or `+HH:MM` or `-HH:MM`, the text's end.
+    var offset_minutes: i64 = 0
+    if at + 1 == n && (text[at] == 'Z' || text[at] == 'z') {
+        offset_minutes = 0
+    } else if at + 6 == n && (text[at] == '+' || text[at] == '-') && text[at + 3] == ':' {
+        let hours: i64 = digits(text, at + 1, 2)
+        let minutes: i64 = digits(text, at + 4, 2)
+        if hours < 0 || hours > 23 || minutes < 0 || minutes > 59 {
+            return null
+        }
+        offset_minutes = hours * 60 + minutes
+        if text[at] == '-' {
+            offset_minutes = -offset_minutes
+        }
+    } else {
+        return null
+    }
+    if month > 12 || day > 31 || hour > 23 || minute > 59 || second > 59 {
+        return null
+    }
+    let dt = DateTime{
+        year: i32(year),
+        month: u8(month),
+        day: u8(day),
+        hour: u8(hour),
+        minute: u8(minute),
+        second: u8(second),
+        nanosecond: u32(nanos),
+        offset: offset_minutes * 1min,
+    }
+    if dt.timestamp() == null {
+        return null
+    }
+    return dt
+}
+
+// `offset` in minutes; null where it isn't whole minutes or is past ±23 h 59 min, the
+// most RFC 3339 writes.
+fn whole_minutes(offset: std::Duration) ?i64 {
+    let minutes: i64 = offset / 1min
+    if minutes * 1min != offset || minutes > 1439 || minutes < -1439 {
+        return null
+    }
+    return minutes
+}
+
+// The number the `count` ASCII digits at `at` write; -1 where one isn't a digit.
+fn digits(text: String, at: usize, count: usize) i64 {
+    var v: i64 = 0
+    for i in at..<(at + count) {
+        let b: u8 = text[i]
+        if b < '0' || b > '9' {
+            return -1
+        }
+        v = v * 10 + i64(b - '0')
+    }
+    return v
+}
+
+// RFC 3339 at its offset, as `2026-11-20T13:41:18+08:00`, `Z` for `0s`: a fraction of a
+// second only where it isn't 0, the shortest that reads back exactly, `.5`, `.000001`. A
+// literal that names no moment is written field by field all the same, and doesn't read
+// back: an offset not in whole minutes by its whole minutes.
+fn (dt: DateTime).format(out: mut String) {
+    // A year outside RFC 3339's four digits, as `DateTime.from` gives near either end of a
+    // timestamp's range, is ISO 8601's expanded year, a sign and four digits or more:
+    // `-0001`, `+10000`.
+    if dt.year < 0 {
+        out->append("-")
+    } else if dt.year > 9999 {
+        out->append("+")
+    }
+    let year = i64(dt.year)
+    let magnitude: i64
+    if year < 0 {
+        magnitude = -year
+    } else {
+        magnitude = year
+    }
+    out->append(
+        "${magnitude:04}-${dt.month:02}-${dt.day:02}T${dt.hour:02}:${dt.minute:02}:${dt.second:02}",
+    )
+    if dt.nanosecond != 0 {
+        // A literal's 10^9 or more, every digit, as the field is.
+        var places: usize = 9
+        var n: u32 = dt.nanosecond
+        if i64(n) >= NANOS_PER_SECOND {
+            places = 10
+        }
+        for places <= 9 && n % 10 == 0 {
+            n /= 10
+            places -= 1
+        }
+        let fraction = "${dt.nanosecond:09}"
+        out->append(".")
+        out->append(fraction[0..<places])
+    }
+    var minutes: i64 = dt.offset / 1min
+    if minutes == 0 {
+        out->append("Z")
+        return
+    }
+    if minutes < 0 {
+        out->append("-")
+        minutes = -minutes
+    } else {
+        out->append("+")
+    }
+    out->append("${minutes / 60:02}:${minutes % 60:02}")
+}
+
+// A date, as `civil_from_days` gives it.
+struct Civil {
+    year: i64,
+    month: i64,
+    day: i64,
+}
+
+// The date `days` from 1970-01-01, proleptic Gregorian, any year (Howard Hinnant's
+// `civil_from_days`): a year that starts on 1 March, so a leap day ends it. An era is 400
+// years, 146,097 days.
+fn civil_from_days(days: i64) Civil {
+    let z: i64 = days + 719468
+    var era: i64 = z / 146097
+    if z < 0 && z % 146097 != 0 {
+        era -= 1
+    }
+    let day_of_era: i64 = z - era * 146097
+    let leap_days: i64 = day_of_era / 1460 - day_of_era / 36524 + day_of_era / 146096
+    let year_of_era: i64 = (day_of_era - leap_days) / 365
+    let day_of_year: i64 = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100)
+    let shifted_month: i64 = (5 * day_of_year + 2) / 153
+    let day: i64 = day_of_year - (153 * shifted_month + 2) / 5 + 1
+    let month: i64
+    if shifted_month >= 10 {
+        month = shifted_month - 9
+    } else {
+        month = shifted_month + 3
+    }
+    var year: i64 = year_of_era + era * 400
+    if month <= 2 {
+        year += 1
+    }
+    return Civil{ year: year, month: month, day: day }
+}
+
+// Days from 1970-01-01 to the date, proleptic Gregorian, any year, negative before it
+// (Howard Hinnant's `days_from_civil`).
+fn days_from_civil(year: i64, month: i64, day: i64) i64 {
+    var y: i64 = year
+    if month <= 2 {
+        y -= 1
+    }
+    let era: i64
+    if y < 0 {
+        era = (y - 399) / 400
+    } else {
+        era = y / 400
+    }
+    let year_of_era: i64 = y - (era * 400)
+    let m: i64
+    if month > 2 {
+        m = month - 3
+    } else {
+        m = month + 9
+    }
+    let day_of_year: i64 = (((153 * m) + 2) / 5) + day - 1
+    let day_of_era: i64 = (
+        (year_of_era * 365) + (year_of_era / 4) - (year_of_era / 100) + day_of_year
+    )
+    return (era * 146097) + day_of_era - 719468
+}
+
+// The days of `month`, 1 to 12, of `year`: February's 29 in a leap year.
+fn days_in_month(year: i64, month: i64) i64 {
+    if month == 2 {
+        if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 {
+            return 29
+        }
+        return 28
+    }
+    if month == 4 || month == 6 || month == 9 || month == 11 {
+        return 30
+    }
+    return 31
+}

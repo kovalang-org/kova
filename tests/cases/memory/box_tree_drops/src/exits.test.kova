@@ -1,0 +1,208 @@
+// Owners are dropped once on every way out, in order; trees in a list or a map, and a deep
+// tree whose nodes hold parts, drop without a deep stack.
+
+import std
+import std::ptr
+import std::testing
+
+struct Row {
+    name: String,
+    tags: List<u32>,
+    note: ?String,
+    left: indirect Leaf,
+}
+
+struct Leaf {
+    text: String,
+}
+
+enum Shape {
+    Empty,
+    Named {
+        name: String,
+    },
+    Pair {
+        a: String,
+        b: List<u8>,
+    },
+}
+
+enum Bad implements std::Error {
+    Nope,
+}
+
+fn row(n: u64) Row {
+    let note: ?String
+    if n % 2 == 0 {
+        note = "note ${n}"
+    } else {
+        note = null
+    }
+    return Row{
+        name: "row ${n} with a heap name",
+        tags: List<u32>.from([u32(1), 2, 3]),
+        note: own note,
+        left: Leaf{ text: "leaf ${n}" },
+    }
+}
+
+fn shape(n: u64) Shape {
+    if n % 3 == 0 {
+        return Shape.Empty
+    }
+    if n % 3 == 1 {
+        return Shape.Named{ name: "named ${n}" }
+    }
+    return Shape.Pair{ a: "a ${n}", b: List<u8>.from("bytes") }
+}
+
+fn fails(n: u64) u64!Bad {
+    if n == 3 {
+        return Bad.Nope
+    }
+    return n
+}
+
+fn early(n: u64) usize!Bad {
+    let r: Row = row(n)
+    let s: Shape = shape(n)
+    if n == 1 {
+        return r.name.len()
+    }
+    let k: u64 = try fails(n)
+    let t: Shape = shape(k + 1)
+    match t {
+        Shape.Pair => return t.a.len() + r.tags.len()
+        _ => {}
+    }
+    match s {
+        Shape.Named => return s.name.len()
+        _ => return 0
+    }
+}
+
+fn taken(n: u64) String {
+    var r: Row = row(n)
+    let name: String = own r.name
+    r.name = "again ${n}"
+    let leaf_text: String = own r.left.text
+    r.left.text = "x"
+    return "${name}${leaf_text}"
+}
+
+test "drops on every exit" {
+    var total: usize = 0
+    for n in u64(0)..<12 {
+        let r: Row = row(n)
+        if n == 9 {
+            break
+        }
+        if n == 5 {
+            continue
+        }
+        let got: usize!Bad = early(n)
+        if got.error == null {
+            total += got
+        }
+        total += r.tags.len()
+        var s: Shape = shape(n)
+        s = shape(n + 1)
+        match s {
+            Shape.Named => total += s.name.len()
+            _ => {}
+        }
+        total += taken(n).len()
+    }
+    testing::expect(total > 0)
+}
+
+enum Grove {
+    Leaf {
+        part: indirect Part,
+    },
+    Node {
+        left: indirect Grove,
+        mid: Part,
+        right: indirect Grove,
+    },
+}
+
+struct Forest {
+    first: Part,
+    trees: List<Grove>,
+    last: Part,
+}
+
+test "a list of trees drops in order" {
+    var log: u64 = 0
+    let at: Ptr<u64> = ptr::of(mut log)
+    if true {
+        var trees = List<Grove>.new()
+        trees->push(
+            Grove.Node{
+                left: Grove.Leaf{ part: Part{ log: at, digit: 2 } },
+                mid: Part{ log: at, digit: 3 },
+                right: Grove.Leaf{ part: Part{ log: at, digit: 4 } },
+            },
+        )
+        trees->push(Grove.Leaf{ part: Part{ log: at, digit: 5 } })
+        let f = Forest{
+            first: Part{ log: at, digit: 1 },
+            trees: own trees,
+            last: Part{ log: at, digit: 6 },
+        }
+        testing::expect(f.trees.len() == 2 && ptr::read(at) == 0)
+    }
+    testing::expect(ptr::read(at) == 123456)
+}
+
+fn (t: Grove).leaves() u32 {
+    match t {
+        Grove.Leaf => return 1
+        Grove.Node => return t.left.leaves() + t.right.leaves()
+    }
+}
+
+fn deep(n: u32, at: Ptr<u64>) Grove {
+    var t = Grove.Leaf{ part: Part{ log: at, digit: 1 } }
+    for _ in u32(0)..<n {
+        t = Grove.Node{
+            left: own t,
+            mid: Part{ log: at, digit: 2 },
+            right: Grove.Leaf{ part: Part{ log: at, digit: 3 } },
+        }
+    }
+    return t
+}
+
+test "a deep tree with parts drops" {
+    var log: u64 = 0
+    let at: Ptr<u64> = ptr::of(mut log)
+    if true {
+        let t: Grove = deep(300_000, at)
+        match t {
+            Grove.Node => testing::expect(true)
+            _ => testing::expect(false)
+        }
+    }
+    if true {
+        let small: Grove = deep(2, at)
+        ptr::write(at, 0)
+        testing::expect(small.leaves() == 3)
+    }
+    testing::expect_eq(ptr::read(at), 12323)
+}
+
+test "a map of trees drops each tree once" {
+    var log: u64 = 0
+    let at: Ptr<u64> = ptr::of(mut log)
+    if true {
+        var m = Map<String, Grove>.new()
+        for i in u32(0)..<50 {
+            m->put("key ${i}", deep(i % 7, at))
+        }
+        let gone: ?Grove = m->remove("key 3")
+        testing::expect(gone != null && m.len() == 49)
+    }
+    testing::expect(ptr::read(at) != 0)
+}

@@ -1,0 +1,238 @@
+// Release may store only the tag of an absent wide optional when nothing
+// reads its payload before a whole overwrite. Each test reads the value
+// some other way: a whole copy, raw bytes, a task, a closure or a field.
+import std
+import std::ptr
+import std::testing
+
+struct Row implements std::Equality {
+    a: f64,
+    b: f64,
+    c: f64,
+    d: f64,
+    e: f64,
+    f: f64,
+    g: f64,
+    h: f64,
+    i: f64,
+}
+
+struct Holder {
+    tag: u8,
+    opt: ?Row,
+}
+
+enum Fault implements std::Error, std::Equality {
+    Bad,
+}
+
+fn row(x: f64) Row {
+    return Row{ a: x, b: x, c: x, d: x, e: x, f: x, g: x, h: x, i: x }
+}
+
+fn (r: Row).shift(delta: f64) ?Row {
+    if r.a < 0.0 {
+        return null
+    }
+    return Row{
+        a: r.a + delta,
+        b: r.b + delta,
+        c: r.c + delta,
+        d: r.d + delta,
+        e: r.e + delta,
+        f: r.f + delta,
+        g: r.g + delta,
+        h: r.h + delta,
+        i: r.i + delta,
+    }
+}
+
+fn (r: Row).nested() ??Row {
+    if r.a < -5.0 {
+        return null
+    }
+    return r.shift(1.0)
+}
+
+fn zero_bytes(p: Ptr<u8>, n: usize) bool {
+    for i in 0..<n {
+        if ptr::read(ptr::add(p, i)) != 0 {
+            return false
+        }
+    }
+    return true
+}
+
+fn rows() [4]Row {
+    return [row(1.0), row(-1.0), row(2.0), row(-1.0)]
+}
+
+test "a hit then a miss copied whole into a var has a zero payload" {
+    var bad: u32 = 0
+    for r in rows() {
+        let s: ?Row = r.shift(0.5)
+        if s == null {
+            var copy: ?Row = s
+            let p: Ptr<u8> = ptr::cast(ptr::of(mut copy))
+            if !zero_bytes(p, 80) {
+                bad += 1
+            }
+        }
+    }
+    testing::expect_eq(bad, 0)
+}
+
+test "misses pushed into a list compare equal to null" {
+    var xs = List<?Row>.new()
+    for r in rows() {
+        let s: ?Row = r.shift(0.5)
+        xs->push(s)
+    }
+    testing::expect(xs[1] == null && xs[3] == null && xs[0] != null)
+    testing::expect(xs[1] == xs[3])
+    let p: Ptr<u8> = ptr::cast(ptr::of(mut xs[3]))
+    testing::expect(zero_bytes(p, 80))
+}
+
+test "the last value seen survives a later miss" {
+    var last: ?Row = null
+    var misses: u32 = 0
+    for r in rows() {
+        let s: ?Row = r.shift(0.5)
+        if s == null {
+            misses += 1
+            continue
+        }
+        last = s
+    }
+    testing::expect(misses == 2 && last != null && last.a == 2.5)
+}
+
+fn read_back(f: fn() bool) bool {
+    return f()
+}
+
+test "a closure captures a miss after a hit" {
+    var all: bool = true
+    for r in rows() {
+        let s: ?Row = r.shift(0.5)
+        let absent: bool = read_back(fn() bool {
+            return s == null
+        })
+        all = all && absent == (r.a < 0.0)
+    }
+    testing::expect(all)
+}
+
+fn relay<T>(value: own T) T {
+    return value
+}
+
+test "tasks receive copies of misses and hits" (sim: testing::World) {
+    let cpu: std::Cpu = sim.io().cpu()
+    var got: [4]?Row = [4]?Row.filled(null)
+    taskgroup (cpu) {
+        for i in 0..<4 {
+            let s: ?Row = rows()[i].shift(0.5)
+            got[i] = spawn relay(s)
+        }
+    }
+    testing::expect(got[0] != null && got[1] == null && got[2] != null && got[3] == null)
+    let p: Ptr<u8> = ptr::cast(ptr::of(mut got[3]))
+    testing::expect(zero_bytes(p, 80))
+}
+
+test "a miss in a struct field and a nested optional" {
+    var h = Holder{ tag: 1, opt: null }
+    var outer: u32 = 0
+    for r in rows() {
+        h.opt = r.shift(0.5)
+        let n: ??Row = r.nested()
+        if n == null {
+            outer += 1
+        } else if n == null {
+            outer += 10
+        }
+    }
+    testing::expect(h.opt == null && outer == 20)
+    let p: Ptr<u8> = ptr::cast(ptr::of(mut h.opt))
+    testing::expect(zero_bytes(p, 80))
+}
+
+fn (r: Row).checked(fail: bool) f64!Fault {
+    let s: ?Row = r.shift(0.5)
+    if s == null {
+        if fail {
+            return Fault.Bad
+        }
+        return 0.0
+    }
+    return s.a
+}
+
+test "an error path between the miss and the exit" {
+    var total: f64 = 0.0
+    for r in rows() {
+        let x: f64!Fault = r.checked(false)
+        if x.error != null {
+            total += 100.0
+        } else {
+            total += x
+        }
+        let y: f64!Fault = r.checked(true)
+        if y.error != null {
+            total += 100.0
+        } else {
+            total += y
+        }
+    }
+    testing::expect(total == 208.0)
+}
+
+test "re-testing the tag after a miss" {
+    var hits: f64 = 0.0
+    var misses: u32 = 0
+    for r in rows() {
+        let s: ?Row = r.shift(0.5)
+        if s == null {
+            misses += 1
+        }
+        if s != null {
+            hits += s.a + s.i
+        }
+    }
+    testing::expect(misses == 2 && hits == 1.5 + 1.5 + 2.5 + 2.5)
+}
+
+test "a miss compared with another optional" {
+    var same: u32 = 0
+    let none: ?Row = null
+    for r in rows() {
+        let s: ?Row = r.shift(0.5)
+        if s == none {
+            same += 1
+        }
+    }
+    testing::expect(same == 2)
+}
+
+test "float payload bits pass through a loop whose misses store only the tag" {
+    let nan: f64 = f64.from_bits(0x7ff8_0000_0000_0042)
+    var r: Row = row(1.0)
+    r.g = nan
+    r.h = -0.0
+    let all: [_]Row = [r, row(-1.0), r, row(-1.0)]
+    var last: ?Row = null
+    for x in all {
+        let s: ?Row = x.shift(-0.0)
+        if s == null {
+            continue
+        }
+        last = s
+    }
+    if last == null {
+        panic("expected a hit")
+    }
+    testing::expect(f64.to_bits(last.g) == 0x7ff8_0000_0000_0042)
+    testing::expect(f64.to_bits(last.h) == 0x8000_0000_0000_0000)
+}

@@ -1,0 +1,114 @@
+import std::math
+import std::simd
+import std::testing
+
+fn add(a: u64x4, b: u64x4) u64x4 {
+    return a +% b
+}
+
+fn carry(a: u64x4, b: u64x4, c: u64x4, d: u64x4) u64x4 {
+    let x: u64x4 = a +% b
+    let y: u64x4 = a +% c
+    let z: u64x4 = b +% c
+    let q: u64x4 = c +% d
+    let r: u64x4 = d +% a
+    return add(x, y) +% (z +% q) +% r
+}
+
+test "256 bit ABI and vector spills" {
+    let v: u64x4 = carry(u64x4.filled(1), u64x4.filled(2), u64x4.filled(3), u64x4.filled(4))
+    testing::expect(v.sum() == 96)
+}
+
+fn five(a: u64x4, b: u64x4, c: u64x4, d: u64x4, e: u64x4) u64x4 {
+    return a +% b -% c +% d *% e
+}
+
+test "overflowing the XMM argument bank passes a whole vector on the stack" {
+    let v: u64x4 = five(
+        u64x4.filled(1),
+        u64x4.filled(2),
+        u64x4.filled(3),
+        u64x4.filled(4),
+        u64x4.filled(5),
+    )
+    testing::expect(v.sum() == 80)
+}
+
+test "select or compare both chunks" {
+    let a = u8x32.filled(128)
+    let b = u8x32.filled(127)
+    let m = mask8x32.lanes_below(17)
+    testing::expect(((a > b) & m).count() == 17)
+    testing::expect((~m).count() == 15)
+    testing::expect(m.select(a, b).sum() == 4081)
+    testing::expect((a <= b).any() == false)
+    testing::expect((b < a).all())
+}
+
+test "exact scalar and vector math" {
+    let x = f64x4.filled(-0.5)
+    let y: f64x4 = simd::ceil(x)
+    testing::expect(f64.to_bits(y.min()) == 0x8000000000000000)
+    testing::expect(math::round_even(f64(3.5)) == 4.0)
+    testing::expect(math::sqrt(f64(4.0)) == 2.0)
+    testing::expect(math::is_nan(f64.NAN))
+}
+
+test "mask overflow" panics "`mask16x8.lanes_below` takes a count of at most 8 lanes" {
+    testing::expect(mask16x8.lanes_below(9).any())
+}
+
+test "sum overflow" panics "integer overflow: the sum of the lanes of `u64x4`" {
+    testing::expect(u64x4.filled(u64.MAX / 2).sum() == 0)
+}
+
+fn negate(a: i16x16, b: i16x16) i16x16 {
+    return simd::abs(a) -% b
+}
+
+test "packed saturation and scalar fallback" {
+    let a: i8x32 = simd::saturating_add(i8x32.filled(126), i8x32.filled(3))
+    let b: u32x8 = simd::saturating_sub(u32x8.filled(1), u32x8.filled(3))
+    let c: i64x4 = simd::saturating_add(i64x4.filled(i64.MIN), i64x4.filled(-1))
+    testing::expect(a.sum() == 4064)
+    testing::expect(b.sum() == 0)
+    testing::expect(c.max() == i64.MIN)
+    testing::expect((u32x8.filled(u32.MAX) *% u32x8.filled(u32.MAX)).sum() == 8)
+    testing::expect((i8x32.filled(-64) >> i8x32.filled(2)).sum() == -512)
+}
+
+test "min and max keep NaN payloads and tie signs" {
+    let a = f32x8.filled(f32.from_bits(0x7fc00001))
+    let b = f32x8.filled(f32.from_bits(0x7fc00002))
+    let c: f32x8 = simd::min(a, b)
+    let d: f32x8 = simd::max(a, b)
+    let z = f64x4.filled(0.0)
+    let n = f64x4.filled(-0.0)
+    let lo: f64x4 = simd::min(n, z)
+    let hi: f64x4 = simd::max(n, z)
+    testing::expect(f32.to_bits(c.min()) == 0x7fc00002)
+    testing::expect(f32.to_bits(d.max()) == 0x7fc00001)
+    testing::expect(f64.to_bits(lo.min()) == 0x8000000000000000)
+    testing::expect(f64.to_bits(hi.max()) == 0)
+    testing::expect((a != b).all())
+    testing::expect(!(a <= b).any())
+}
+
+test "rounded separately unless there is an explicit fma" {
+    let a = f32x8.filled(f32.from_bits(0x3f800001))
+    let b = f32x8.filled(f32.from_bits(0x3f7ffffe))
+    let c = f32x8.filled(-1.0)
+    let fused: f32x8 = simd::fma(a, b, c)
+    testing::expect((a * b + c).sum() == 0.0)
+    testing::expect(f32.to_bits(fused.min()) == 0xa8800000)
+}
+
+test "invalid shift in signed lanes" panics "shift amount out of range" {
+    testing::expect((i8x32.filled(1) >> i8x32.filled(-1)).min() == 0)
+}
+
+// The paired runner compares the actual diagnostic, not just a panic prefix.
+test "signed abs names its caller and preserves the trace" {
+    testing::expect(negate(i16x16.filled(i16.MIN), i16x16.filled(1)).max() == 0)
+}

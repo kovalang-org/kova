@@ -1,0 +1,86 @@
+import std
+import std::http
+import std::net
+import std::testing
+
+// A head's lines as `std` cuts them: a field's name ends at its first `:`, and the request
+// line holds two single spaces.
+
+test "a field's value may hold a colon; a line with no colon, no name, a space before the colon, or folded is 400" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    let got: List<String> = try heads_served(
+        [
+            "GET /items/1 HTTP/1.1\r\nhost: shop\r\nx-note:  a: b \r\n\r\n",
+            "GET /items/1 HTTP/1.1\r\nhost: shop\r\nx-note\r\n\r\n",
+            "GET /items/1 HTTP/1.1\r\nhost: shop\r\n: x\r\n\r\n",
+            "GET /items/1 HTTP/1.1\r\nhost : shop\r\n\r\n",
+            "GET /items/1 HTTP/1.1\r\nhost: shop\r\ncontent-length : 0\r\n\r\n",
+            "GET /items/1 HTTP/1.1\r\nhost: shop\r\nx-note: a\r\n b\r\n\r\n",
+        ],
+        io,
+    )
+    testing::expect_eq(
+        got[0],
+        "HTTP/1.1 200 OK\ncontent-type: text/plain; charset=utf-8\ncontent-length: 6\n\nitem 1",
+    )
+    for i in 1..<got.len() {
+        testing::expect_eq(
+            got[i],
+            "HTTP/1.1 400 Bad Request\ncontent-length: 0\nconnection: close\n\n",
+        )
+    }
+    testing::expect_eq(got.len(), 6)
+}
+
+test "a request line of two single spaces, else 400" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let got: List<String> = try heads_served(
+        [
+            "GET /items/1 HTTP/1.1\r\nhost: shop\r\n\r\n",
+            "GET  /items/1 HTTP/1.1\r\nhost: shop\r\n\r\n",
+            "GET /items/1\r\nhost: shop\r\n\r\n",
+            "GET /items/1 HTTP/1.1 \r\nhost: shop\r\n\r\n",
+            "GET /items/1  HTTP/1.1\r\nhost: shop\r\n\r\n",
+        ],
+        io,
+    )
+    testing::expect_eq(
+        got[0],
+        "HTTP/1.1 200 OK\ncontent-type: text/plain; charset=utf-8\ncontent-length: 6\n\nitem 1",
+    )
+    for i in 1..<got.len() {
+        testing::expect_eq(
+            got[i],
+            "HTTP/1.1 400 Bad Request\ncontent-length: 0\nconnection: close\n\n",
+        )
+    }
+    testing::expect_eq(got.len(), 5)
+}
+
+// Serves the shop on a new listener while a raw client sends each of `requests` on a
+// connection of its own, and gives the answers.
+fn heads_served(requests: []String, io: std::Io) List<String>!std::IoError {
+    var listener = try net::Listener.open("127.0.0.1:0", io)
+    let address = "127.0.0.1:${listener.port()}"
+    let shutdown = std::Stop.new()
+    let app = App{ waits: std::Mutex<List<String>>.new(List<String>.new()) }
+    let got: List<String>!std::IoError
+    taskgroup (io) {
+        spawn http::serve(
+            mut listener,
+            own routes(),
+            app,
+            http::Limits{ .. },
+            shutdown,
+            http::report_faults_to_stderr,
+            io,
+        )
+        got = spawn asks_then_stop(address, requests, shutdown, io)
+    }
+    if got.error != null {
+        return got.error
+    }
+    return got
+}

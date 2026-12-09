@@ -1,0 +1,67 @@
+// Kept connections are found by scheme, host and port: one kept from `http://shop:443` is
+// never what an `https://shop` request goes over, which shakes hands on a new one.
+import std
+import std::http
+import std::net
+import std::testing
+
+test "a connection kept for http://shop:443 is not https://shop's" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var listener = try net::Listener.open("shop:443", io)
+    let shutdown = std::Stop.new()
+    let client = http::Client.new(http::ClientConfig.standard())
+    let got: String
+    taskgroup (io) {
+        spawn http::serve(
+            mut listener,
+            own plain_routes(),
+            Plain{},
+            http::Limits{ .. },
+            shutdown,
+            http::report_faults_to_stderr,
+            io,
+        )
+        got = spawn plain_then_secure(client, shutdown, io)
+    }
+    testing::expect_eq(got, "200 items, then std::IoError.TlsFailed")
+}
+
+// A GET of `http://shop:443/items`, read whole, so its connection is kept; then one of
+// `https://shop/items`; then the server's shutdown.
+fn plain_then_secure(client: http::Client, shutdown: std::Stop, io: std::Io) String {
+    let plain: String = read_whole(client, "http://shop:443/items", io)
+    let secure: String = read_whole(client, "https://shop/items", io)
+    shutdown.request()
+    return "${plain}, then ${secure}"
+}
+
+// The status and body of a GET of `url`, or the error's kind.
+fn read_whole(client: http::Client, url: String, io: std::Io) String {
+    let got: String!std::IoError = read_once(client, url, io.within(5s))
+    if got.error != null {
+        return "${got.error:?}"
+    }
+    return got
+}
+
+fn read_once(client: http::Client, url: String, io: std::Io) String!std::IoError {
+    var response: http::ClientResponse = try client.send(
+        http::ClientRequest.new(http::Method.Get, url.clone()),
+        io,
+    )
+    let body: String = try response.body->read_all(1024, io)
+    return "${response.status} ${body}"
+}
+
+// A plain HTTP server, at port 443.
+struct Plain {}
+
+fn plain_routes() http::Routes<Plain> {
+    var table = http::Routes<Plain>.new()
+    table->add(http::Method.Get, "/items", plain_items)
+    return table
+}
+
+fn plain_items(_: http::Request, _: Plain, _: std::Io) http::Response!std::IoError {
+    return http::Response.text(200, "items")
+}

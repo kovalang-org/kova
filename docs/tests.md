@@ -1,0 +1,213 @@
+---
+id: tests
+title: Tests and Simulation
+section: language
+summary: .test.kova files, testdata fixtures, test headers, testing::World simulated worlds, seeds, expect assertions, panic tests, debug_print
+aliases: [test, testing, unit-test, assert, expect, mock, fake, stub, simulation, world, seed, deterministic, panic, should_panic, debug_print, dbg]
+---
+
+# Tests and Simulation
+
+- [Test files](#test-files): Put tests in `.test.kova` files; narrow by path or exact name, or use `--list`.
+- [Cached passes](#cached-passes): `cached` is a reused pass; force a fresh run with `--no-cache`.
+- [Simulated worlds](#simulated-worlds): Take `testing::World` to run against simulated I/O, including files you create.
+- [Seeds](#seeds): Use the printed seed to replay a simulated failure.
+- [Assertions](#assertions): Use `expect_eq` for values; test an optional for null before reading its fields.
+- [Panic tests](#panic-tests): Use `panics "prefix"` for a test that must abort with that message.
+- [Debug printing](#debug-printing): `debug_print` writes to real stderr even with simulated I/O.
+
+## Test files
+
+- Tests live in `*.test.kova` files beside the code. A `test` block in any other file is `test-placement`.
+- A test file belongs to its module and sees private declarations. Ordinary files can't refer to anything declared in a test file.
+- Test names are unique within a module (`duplicate-test`).
+- Each test that executes runs in its own process. A standalone `example.test.kova` runs with `kova test example.test.kova`.
+
+At the package root, `kova test` runs every test, including those under `cmd/`. Pass a directory under `src/` or a non-test `.kova` file there to select the module and its descendants. Pass `cmd/` to select all command tests, or `cmd/<name>/` or a non-test `.kova` file there for one program. A `.test.kova` path selects tests in just that file. From inside a module or command, the working directory is already that selection.
+
+Use `kova test src/cache --name='a cache hit'` to keep only tests with the exact name. The same name in different eligible modules runs in each of them. Names aren't patterns. A narrowed selection with no matches exits 1; a whole package with no tests succeeds. The summary shows how many tests were selected out of those eligible by path.
+
+Add `--list` to see what a selection would run without building or running it. Each line is `file: name`. Paths are relative to the package root, or just the file name for a standalone test file. Split at the first `: `, even if the test name contains another. Lines are ordered by file, then by declaration order; only line breaks in names are escaped (`\r` or `\n`).
+
+A failed test prints a `replay:` command. Run it from the same working directory to rerun just that test. It keeps the release and sanitizer flags, and includes the seed only for a test that takes `testing::World`.
+
+| Header | Gets |
+|---|---|
+| `test "name" { }` | No `std::Io`. C calls and `debug_print` still reach the real OS |
+| `test "name" (sim: testing::World) { }` | A fresh simulated world; I/O goes through `sim.io()` |
+| `test "name" (io: std::Io) { }` | The real OS, for integration tests |
+
+- Any other parameter type is `test-parameter`.
+- A test returns no value; a bare `return` passes. The body may `try` any error type; an error that leaves fails the test. The report names the failing `try` and prints the error as a literal (`E.Bad{ at: 3 }`). In development it also prints the recorded error trace before the replay command (see `kova doc errors#error-traces`).
+
+**Fixture files.** Keep fixtures in `testdata/` beside the module's `.test.kova` files. Kova never compiles or formats anything in that folder, including invalid `.kova` files you use as inputs.
+
+- A test taking `std::Io` runs with its module's folder as its working directory, so `testdata/input.json` works no matter where you start `kova test`.
+- A test taking `testing::World` starts with a read-only copy of the module's fixture files and directories at `/work/testdata`, also reachable as `testdata/input.json`. Symbolic links keep their target text; the runner never follows them on the host, and a link to a target outside the copied tree resolves to nothing in the simulation. Write temporary files elsewhere in the simulated world, for example under `/tmp`.
+
+## Cached passes
+
+Development runs can reuse passing results of tests that take no `std::Io` and don't reach host-dependent operations like `debug_print`, C calls, or raw-pointer operations in package code. A simulated test with a `testdata` entry always runs. Kova still checks and compiles the selection: an edit to the resulting test image can invalidate all of its cached passes, even in tests the edit didn't touch.
+
+A cached result says `cached` instead of `pass`; the cached count is part of the passed total. Use `kova test --no-cache` to run every selected test without reading or writing cached passes. Release, explicit seeds, and sanitizers always run fresh. Failures and panics caused by resource exhaustion are never cached.
+
+## Simulated worlds
+
+A `testing::World` simulates disk, network, clocks, randomness, environment, processes, signals and terminal, with tasks run in seeded turns. `sim` is read-only and `std::AnyThread`; call its methods with `.`. `testing::World.new(seed)` makes one yourself.
+
+A fresh world: cwd `/work` (`testing::SIMULATED_CWD`); disk holds `/`, `/work` and `/tmp` before any fixtures; `PATH` is `/usr/bin:/bin` (`testing::SIMULATED_PATH`); `process::executable(io)` is `/work/program` (not on disk); `time::now(io)` starts at `testing::simulated_start()`, 2026-01-01T00:00:00Z; `cpu.parallelism()` is 3.
+
+| Method | Effect |
+|---|---|
+| `sim.io()` | The world's root `std::Io`. It has no time limit |
+| `sim.stdout()`, `sim.stderr()` | Copy of everything written to that stream so far |
+| `sim.set_stdin(text)` | What standard input holds |
+| `sim.set_env(name, value)` | Sets an environment variable |
+| `sim.set_program(path, f)` | Installs an executable at `path` that runs `f: fn([]String, std::Io) u8!std::IoError` like `main` |
+| `sim.set_terminal(size)` | Makes the standard streams and `/dev/tty` a terminal of that `tty::Size` |
+| `sim.set_now(t)` | Sets the calendar clock only; no timer fires |
+| `sim.set_parallelism(n)` | Sets `cpu.parallelism()`; 0 panics |
+| `sim.signal(s)` | Requests each `std::Stop.on` that lists `s`; if none holds it, signals the target's OS ignores by default (such as `WindowChange`; on macOS also SIGIO and SIGINFO) do nothing, and other signals panic. Signals that cannot be held are refused |
+
+- Make writable files with the ordinary `std::fs` calls. `testing::World.new(seed)` starts without test data; only the runner supplies it.
+- Time moves only when every task waits: the clock jumps to the next wake-up (a sleep or a deadline). Sleeps cost no real time and give exact durations. A wait nothing can end panics with `a deadlock: ...`.
+- TCP and HTTP run in-memory on the world's network: `kova doc network#testing-tcp` and `kova doc http-tls#testing-handlers`.
+
+```kova
+import std
+import std::process
+import std::stdout
+import std::testing
+
+fn fake_git(_: []String, io: std::Io) u8!std::IoError {
+    try stdout::print("git version 2.47.0\n", io)
+    return 0
+}
+
+test "git runs from PATH" (sim: testing::World) {
+    sim.set_program("/usr/bin/git", fake_git)
+    let cmd = process::Command.new("git", ["--version"])
+    let out: process::Output = try cmd.run(process::Stdin.Empty, sim.io())
+    testing::expect_eq(out.stdout, "git version 2.47.0\n")
+}
+```
+
+Use the same `fs` API as production to put a file on the simulated disk. The writer is dropped at the end of the helper. Nothing is written to the host's `/tmp`.
+
+```kova
+import std
+import std::fs
+import std::testing
+
+fn write_input(path: String, io: std::Io) !std::IoError {
+    var file = try fs::FileWriter.open(path, fs::IfExists.Fail, io)
+    try file->write("ready\n", io)
+}
+
+test "read a file written in the test" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let path: String = "/tmp/input.txt"
+    try write_input(path, io)
+    var file = try fs::FileReader.open(path, io)
+    testing::expect_eq(try file->read_all(64, io), "ready\n")
+}
+```
+
+## Seeds
+
+- Each simulated test's seed is derived from its name, so every run of an unchanged test behaves the same.
+- The seed decides task turn order, the bytes `std::random` gives, and `fs::mkdtemp` names. It never changes a time on the fake clock, and it never makes a call fail.
+- A failed or timed-out simulated test prints its seed. `--seed=N` applies to every world the runner creates (not to `testing::World.new(seed)`); try several seeds to shake out ordering bugs.
+
+## Assertions
+
+A failed check panics; the report names the line of the call.
+
+| Call | Passes when | On failure shows |
+|---|---|---|
+| `testing::expect(c)` | `c` is true | `expect failed` only |
+| `testing::expect_eq(got, want)` | `got == want` (`std::Equality`) | both values as literals |
+| `testing::expect_err(result, want)` | `result` holds the error `want` (`E: std::Error & std::Equality`) | a value, or the other error |
+| `testing::expect_near(got, want, tol)` | `got == want` or `abs(got - want) <= tol` (`f64`); a NaN fails | both values and the difference |
+| `testing::expect_wire(value, json)` | `value` writes exactly `json` and reads back equal | the failed stage |
+
+- Prefer `expect_eq` over `expect(a == b)`: only `expect_eq` shows the values.
+- Both arguments of `expect_eq` share one type `T`, inferred from them. Two untyped literals give `type-argument-unknown`: write `testing::expect_eq(u32(1 + 1), 2)`.
+- To check fields of a `?Record`, bind it once and use `if r == null { panic("expected a record") }`. The compiler knows the surviving value is a record; `testing::expect(r != null)` does not narrow it.
+- `expect_near` panics on a negative or NaN tolerance. `expect_wire`: `kova doc json-and-serde#wire-tests`.
+
+```kova
+import std
+import std::testing
+
+enum ParseError implements std::Error, std::Equality {
+    Empty,
+    BadNumber,
+}
+
+fn parse_port(text: String) u16!ParseError {
+    if text.len() == 0 {
+        return ParseError.Empty
+    }
+    let port: ?u16 = u16.parse(text)
+    if port == null {
+        return ParseError.BadNumber
+    }
+    return port
+}
+
+test "parse_port" {
+    testing::expect_eq(try parse_port("8080"), 8080)
+    testing::expect_err(parse_port("http"), ParseError.BadNumber)
+}
+
+struct Address {
+    port: u16,
+}
+
+fn parse_address(text: String) ?Address {
+    let r: u16!ParseError = parse_port(text)
+    if r.error != null {
+        return null
+    }
+    return Address{ port: r }
+}
+
+test "check a field of an optional record" {
+    let r: ?Address = parse_address("8080")
+    if r == null {
+        panic("expected an address")
+    }
+    testing::expect_eq(r.port, 8080)
+}
+```
+
+## Panic tests
+
+A panic can't be caught. A test that must panic says so after any parameter: `panics "start of message"`.
+
+- It passes only if the test panics with a message starting with the string (the text after `panic: ` and before ` at file:line`). Returning, an error leaving, or another message fails it.
+- An empty string or a `${...}` in it is `test-panics`.
+- A deadlock in a simulated world is a panic too.
+
+```kova
+import std
+import std::testing
+
+test "a full channel with no receiver deadlocks" (sim: testing::World) panics "a deadlock" {
+    let ch = std::Channel<u64>.new(1)
+    try ch.sender.send(1, sim.io())
+    try ch.sender.send(2, sim.io())
+}
+```
+
+## Debug printing
+
+`debug_print(expr)` is a built-in statement: no import, no `io`. It writes `file:line: expr = value` (value as a literal), or `file:line: text` for a string literal, to the real standard error, even in a simulated world (not to `sim.stderr()`). `kova test` shows these lines under each test, passed or failed. Every `--release` command rejects it:
+
+```kova error[debug-print-release]
+pub fn next_id(last: u32) u32 {
+    debug_print(last)
+    return last + 1
+}
+```

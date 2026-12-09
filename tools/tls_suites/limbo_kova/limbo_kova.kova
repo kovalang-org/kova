@@ -1,0 +1,85 @@
+// limbo_kova: `std::x509`'s side of the x509-limbo suite (limbo.sh). Reads the lines
+// `limbo.py lines` writes, verifies each case's peer certificate with `x509::verify` for its
+// name at its time, and prints `ID SUCCESS`, or `ID FAILURE: WHY`. A trusted or an
+// intermediate certificate that doesn't parse is left out, as Go's `AppendCertsFromPEM`
+// leaves it; a peer's that doesn't is the case's failure.
+import std
+import std::fs
+import std::stdout
+import std::x509
+
+fn main(args: []String, io: std::Io) u8!std::IoError {
+    if args.len() != 2 {
+        try stdout::print("usage: limbo_kova LINES_TXT\n", io)
+        return 2
+    }
+    var file = try fs::FileReader.open(args[1], io)
+    let text: String = try file->read_all(64 << 20, io)
+    var out = ""
+    for line in text.lines() {
+        let fields: List<String> = words(line)
+        if fields.len() < 6 || fields[2] == "skip" {
+            continue
+        }
+        out->append("${fields[0]} ${outcome(fields)}\n")
+    }
+    try stdout::print(out, io)
+    return 0
+}
+
+// What `x509::verify` makes of the case whose fields, as `limbo.py` writes them, are `f`.
+fn outcome(f: []String) String {
+    // limbo.py writes a Python datetime's seconds, years 1 to 9999: a time that isn't one is
+    // the harness's bug, never a case's verdict.
+    let seconds: ?i64 = i64.parse(f[2])
+    if seconds == null {
+        panic("case ${f[0]}: the time ${f[2]} isn't seconds")
+    }
+    let now: ?std::Timestamp = std::Timestamp.from_unix_seconds(seconds)
+    if now == null {
+        panic("case ${f[0]}: the time ${f[2]} is outside a timestamp's range")
+    }
+    let count = usize.parse(f[4]) ?? 0
+    var roots = List<x509::Certificate>.new()
+    for i in 5..<(5 + count) {
+        let parsed: x509::Certificate!x509::ParseError = parse(f[i])
+        if parsed.error == null {
+            roots->push(own parsed)
+        }
+    }
+    let peer: x509::Certificate!x509::ParseError = parse(f[5 + count])
+    if peer.error != null {
+        return "FAILURE: the peer's certificate doesn't parse: ${peer.error.kind} at ${peer.error.at}"
+    }
+    var chain = List<x509::Certificate>.from([own peer])
+    for i in (6 + count)..<f.len() {
+        let parsed: x509::Certificate!x509::ParseError = parse(f[i])
+        if parsed.error == null {
+            chain->push(own parsed)
+        }
+    }
+    let verified: !std::IoError = x509::verify(chain, roots, f[3], now)
+    if verified.error != null {
+        return "FAILURE: ${verified.error}"
+    }
+    return "SUCCESS"
+}
+
+// The certificate whose DER `base64` holds.
+fn parse(base64: String) x509::Certificate!x509::ParseError {
+    let certificates: List<x509::Certificate> = try x509::parse_pem(
+        "-----BEGIN CERTIFICATE-----\n${base64}\n-----END CERTIFICATE-----\n",
+    )
+    if certificates.len() != 1 {
+        return x509::ParseError{ at: 0, kind: x509::ParseErrorKind.BadPem }
+    }
+    return certificates[0].clone()
+}
+
+fn words(line: String) List<String> {
+    var out = List<String>.new()
+    for w in line.words() {
+        out->push(w.clone())
+    }
+    return out
+}

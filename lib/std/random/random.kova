@@ -1,0 +1,156 @@
+// `std::random`: use live `io` where prediction would break security or fairness.
+// Simulated `io` replays those calls for tests; never issue live credentials with it.
+// For games, simulations and retry jitter, construct a PredictableGenerator once.
+import std
+import std::hex
+import std::os
+
+// Fills all of buf from the OS's secure generator through live io, or the world's
+// seeded byte stream through simulated io. An empty fill does nothing; a nonempty
+// simulated fill is one switch point. On the OS it may block and is not cancellable.
+// Panics on OS failure rather than falling back to a predictable source.
+pub fn fill(buf: mut []u8, io: std::Io) {
+    os::fill_entropy(io.world(), mut buf)
+}
+
+// A seed for PredictableGenerator. Fresh means another draw, not unique or secret.
+pub fn seed(io: std::Io) u64 {
+    return draw_word(io)
+}
+
+fn draw_word(io: std::Io) u64 {
+    var buf = [8]u8.filled(0)
+    fill(mut buf, io)
+    return u64.from_little_endian(buf)
+}
+
+// A uniform integer in [0, n) through io. Panics unless n is positive.
+// For n == 1, no draw.
+pub fn below<T: std::Integer>(n: T, io: std::Io) T {
+    if n <= 0 {
+        panic("random::below needs a positive bound")
+    }
+    if n == 1 {
+        return 0
+    }
+    let span = u64.wrap(n)
+    let cutoff: u64 = reject_below(span)
+    for {
+        let word: u64 = draw_word(io)
+        if word >= cutoff {
+            return T.wrap(word % span)
+        }
+    }
+}
+
+// Discard 2^64 mod span words, leaving an exact multiple of span.
+fn reject_below(span: u64) u64 {
+    return (0 -% span) % span
+}
+
+// An opaque token: 128 bits as 32 lowercase hex digits. Use live io for secrets.
+// For a prescribed length or encoding, use fill and the encoder for that format.
+pub fn token(io: std::Io) String {
+    var buf = [16]u8.filled(0)
+    fill(mut buf, io)
+    return hex::encode(buf)
+}
+
+// A local, predictable stream. Even with a fresh seed, never use it for secrets.
+// A copy repeats the stream. Give each task an explicit seed drawn by its parent.
+// A seed replays on the same toolchain and target, not necessarily after an upgrade.
+// A generator of numbers: xoshiro256**, its four words set from the seed by SplitMix64,
+// today.
+pub struct PredictableGenerator {
+    a: u64,
+    b: u64,
+    c: u64,
+    d: u64,
+}
+
+// A generator that draws from the `seed`. Two made from one seed draw the same
+// numbers.
+pub fn PredictableGenerator.new(seed: u64) PredictableGenerator {
+    var s: u64 = seed
+    let a: u64 = split_mix(mut s)
+    let b: u64 = split_mix(mut s)
+    let c: u64 = split_mix(mut s)
+    let d: u64 = split_mix(mut s)
+    return PredictableGenerator{ a: a, b: b, c: c, d: d }
+}
+
+// The next word of this generator, over the full `u64` range.
+pub fn (rng: mut PredictableGenerator)->next_u64() u64 {
+    let n: u64 = rotate(rng.b *% 5, 7) *% 9
+    let t: u64 = rng.b << 17
+    rng.c ^= rng.a
+    rng.d ^= rng.b
+    rng.b ^= rng.c
+    rng.a ^= rng.d
+    rng.c ^= t
+    rng.d = rotate(rng.d, 45)
+    return n
+}
+
+// A uniform integer in [0, n). Panics unless n is positive. For n == 1, no draw.
+pub fn (rng: mut PredictableGenerator)->below<T: std::Integer>(n: T) T {
+    if n <= 0 {
+        panic("random::PredictableGenerator.below needs a positive bound")
+    }
+    if n == 1 {
+        return 0
+    }
+    let span = u64.wrap(n)
+    let cutoff: u64 = reject_below(span)
+    for {
+        let word: u64 = rng->next_u64()
+        if word >= cutoff {
+            return T.wrap(word % span)
+        }
+    }
+}
+
+// A draw in [0, 1), in steps of 2^-24, from the word's high 24 bits.
+pub fn (rng: mut PredictableGenerator)->next_f32() f32 {
+    return f32(rng->next_u64() >> 40) / 16777216.0
+}
+
+// A draw in [0, 1), in steps of 2^-53, from the word's high 53 bits.
+pub fn (rng: mut PredictableGenerator)->next_f64() f64 {
+    return f64(rng->next_u64() >> 11) / 9007199254740992.0
+}
+
+// In-place Fisher–Yates: moves items, including those that cannot be copied.
+// Fewer than two items take no draw.
+pub fn (rng: mut PredictableGenerator)->shuffle<T>(xs: mut []T) {
+    var left: usize = xs.len()
+    for left > 1 {
+        let j: usize = rng->below(left)
+        left -= 1
+        if j != left {
+            xs->swap(left, j)
+        }
+    }
+}
+
+// A uniform view into xs, or null for an empty slice. A singleton takes no draw.
+pub fn (rng: mut PredictableGenerator)->choose<T>(xs: []T) ?T in xs {
+    if xs.len() == 0 {
+        return null
+    }
+    return xs[rng->below(xs.len())]
+}
+
+// SplitMix64: the next of the numbers `s` steps through.
+fn split_mix(s: mut u64) u64 {
+    s.* = s +% 0x9e3779b97f4a7c15
+    var z: u64 = s
+    z = (z ^ (z >> 30)) *% 0xbf58476d1ce4e5b9
+    z = (z ^ (z >> 27)) *% 0x94d049bb133111eb
+    return z ^ (z >> 31)
+}
+
+// `x` rotated left by `k` bits, `k` from 1 to 63.
+fn rotate(x: u64, k: u64) u64 {
+    return (x << k) | (x >> (64 - k))
+}

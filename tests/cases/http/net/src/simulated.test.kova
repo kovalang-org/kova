@@ -1,0 +1,250 @@
+import std
+import std::net
+import std::testing
+import std::time
+import network::signals
+
+// A server task echoes the lines a client task sends; a listener at port 0 gets the first
+// port the system gives, 49152 on a simulated world.
+test "echo: a server task sends back each line a client task sends" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var listener = try net::Listener.open("127.0.0.1:0", io)
+    testing::expect_eq(listener.port(), 49152)
+    let address = "127.0.0.1:${listener.port()}"
+    let got: String
+    taskgroup (io) {
+        try spawn echo(mut listener, io)
+        got = try spawn client(address, "hello\nworld\n", io)
+    }
+    testing::expect_eq(got, "|hello|world")
+}
+
+// concurrency.md's `serve` and `handle`: a handler for each client that connects, the three
+// at once; the loop ends as its accept fails, once the clients are done.
+test "serve: a task for each connection that arrives" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var listener = try net::Listener.open("127.0.0.1:0", io)
+    let address = "127.0.0.1:${listener.port()}"
+    let done = std::Stop.new()
+    let io_serving: std::Io = io.until(done)
+    let replies: List<String>
+    taskgroup (io) {
+        spawn serve(mut listener, own App{ greeting: "hi" }, io_serving)
+        replies = try spawn greet_all(address, done, io)
+    }
+    testing::expect_eq(replies.len(), 3)
+    testing::expect_eq(replies[0], "hi, ann")
+    testing::expect_eq(replies[1], "hi, bob")
+    testing::expect_eq(replies[2], "hi, cy")
+}
+
+// Three clients at once, each in a task of its own; then the server may stop.
+fn greet_all(address: String, done: std::Stop, io: std::Io) List<String>!std::IoError {
+    var replies = List<String>.new()
+    taskgroup (io) {
+        replies->push(try spawn greet(address, "ann", io))
+        replies->push(try spawn greet(address, "bob", io))
+        replies->push(try spawn greet(address, "cy", io))
+    }
+    done.request()
+    return replies
+}
+
+// Sends `name`, and gives the reply.
+fn greet(address: String, name: String, io: std::Io) String!std::IoError {
+    let conn = try net::Connection.open(address, io)
+    let halves: net::Halves = (own conn).split()
+    var output: net::WriteHalf = own halves.writer
+    try output->write("${name}\n", io)
+    var input = std::BufferedReader<net::ReadHalf>.new(own halves.reader)
+    let reply: ?String = try input->read_line(4096, io)
+    if reply == null {
+        return ""
+    }
+    return reply.clone()
+}
+
+// The Signals `session`: a client that sends one command, then nothing, is let go thirty
+// seconds after its reply, on the fake clock; the signal at a minute ends the accept loop.
+test "session: an idle client is let go after thirty seconds" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var listener = try net::Listener.open("127.0.0.1:0", io)
+    let address = "127.0.0.1:${listener.port()}"
+    let shutdown = std::Stop.new()
+    let idle: std::Duration
+    taskgroup (io) {
+        spawn signals::serve(mut listener, own signals::App{ greeting: "hi" }, shutdown, io)
+        spawn signal(60s, shutdown, io)
+        idle = try spawn idle_client(address, io)
+    }
+    testing::expect_eq(idle, 30s)
+}
+
+// The signal at five seconds ends the idle session at once, and the accept loop.
+test "session: the signal ends an idle session at once" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var listener = try net::Listener.open("127.0.0.1:0", io)
+    let address = "127.0.0.1:${listener.port()}"
+    let shutdown = std::Stop.new()
+    let start: std::Instant = time::monotonic(io)
+    let idle: std::Duration
+    taskgroup (io) {
+        spawn signals::serve(mut listener, own signals::App{ greeting: "hi" }, shutdown, io)
+        spawn signal(5s, shutdown, io)
+        idle = try spawn idle_client(address, io)
+    }
+    testing::expect_eq(idle, 5s)
+    testing::expect_eq(time::monotonic(io) - start, 5s)
+}
+
+// The signal, a task that requests `shutdown` `after` from its start, as the OS requests
+// `std::Stop.on`'s.
+fn signal(after: std::Duration, shutdown: std::Stop, io: std::Io) {
+    if time::sleep(after, io).error == null {
+        shutdown.request()
+    }
+}
+
+// Sends one command, reads its reply, then sends nothing and waits for the server to end the
+// connection: how long it waited.
+fn idle_client(address: String, io: std::Io) std::Duration!std::IoError {
+    let conn = try net::Connection.open(address, io)
+    let halves: net::Halves = (own conn).split()
+    var output: net::WriteHalf = own halves.writer
+    try output->write("ann\n", io)
+    var input = std::BufferedReader<net::ReadHalf>.new(own halves.reader)
+    let reply: ?String = try input->read_line(4096, io)
+    testing::expect(reply == "hi, ann")
+    let start: std::Instant = time::monotonic(io)
+    let next: ?String = try input->read_line(4096, io)
+    testing::expect(next == null)
+    return time::monotonic(io) - start
+}
+
+test "a connection where nothing listens is refused" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    testing::expect_err(net::Connection.open("127.0.0.1:80", io), std::IoError.Refused)
+}
+
+// Provisional: a listener opened at a name makes the name exist in the world;
+// a name no listener was opened at is unknown, and `localhost` is `127.0.0.1`.
+test "a name exists once a listener is opened at it" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    testing::expect_err(net::Connection.open("example.com:80", io), std::IoError.UnknownHost)
+    var peer = try net::Listener.open("example.com:80", io)
+    testing::expect_eq(peer.port(), 80)
+    var conn = try net::Connection.open("example.com:80", io)
+    var accepted: net::Connection = try peer->accept(io)
+    try conn->write("ping\n", io)
+    var buf = List<u8>.filled(16, 0)
+    let got: ?[]u8 = try accepted->read(mut buf, io)
+    testing::expect(got != null && got.len() == 5)
+    testing::expect_err(net::Connection.open("example.com:81", io), std::IoError.Refused)
+    testing::expect_err(net::Listener.open("example.com:80", io), std::IoError.AddressInUse)
+    let local = try net::Listener.open("localhost:0", io)
+    let numbered: net::Connection!std::IoError = net::Connection.open(
+        "127.0.0.1:${local.port()}",
+        io,
+    )
+    testing::expect(numbered.error == null)
+}
+
+// An address is `"host:port"`, an IPv6 host in brackets: any other text fails, as input does.
+test "a malformed address fails with Other" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    testing::expect_err(net::Connection.open("example.com", io), std::IoError.Other)
+    testing::expect_err(net::Connection.open("::1:80", io), std::IoError.Other)
+    testing::expect_err(net::Listener.open(":80", io), std::IoError.Other)
+    testing::expect_err(net::Listener.open("127.0.0.1:65536", io), std::IoError.Other)
+    let v6 = try net::Listener.open("[::1]:0", io)
+    testing::expect_eq(v6.port(), 49152)
+}
+
+// A peer that closes mid-line: the part it sent is the last line, then the end; a write to
+// the peer that has gone is `Reset`.
+test "a peer that closes mid-line" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var listener = try net::Listener.open("127.0.0.1:0", io)
+    let conn = try net::Connection.open("127.0.0.1:${listener.port()}", io)
+    let accepted: net::Connection = try listener->accept(io)
+    try answer_and_close(own accepted, "partial", io)
+    let halves: net::Halves = (own conn).split()
+    var input = std::BufferedReader<net::ReadHalf>.new(own halves.reader)
+    let last: ?String = try input->read_line(4096, io)
+    testing::expect(last == "partial")
+    let end: ?String = try input->read_line(4096, io)
+    testing::expect(end == null)
+    var output: net::WriteHalf = own halves.writer
+    testing::expect_err(output->write("more\n", io), std::IoError.Reset)
+}
+
+// A peer that lets go of only its half that reads still holds the connection: a write to it
+// succeeds, its bytes unread, as on the real OS; once the peer has closed, a write is `Reset`.
+test "a peer that drops only its reader" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var listener = try net::Listener.open("127.0.0.1:0", io)
+    var conn = try net::Connection.open("127.0.0.1:${listener.port()}", io)
+    let accepted: net::Connection = try listener->accept(io)
+    let halves: net::Halves = (own accepted).split()
+    let unused: net::WriteHalf = own halves.writer
+    stop_reading(own halves.reader)
+    try conn->write("unread\n", io)
+    close_writer(own unused)
+    testing::expect_err(conn->write("more\n", io), std::IoError.Reset)
+}
+
+fn stop_reading(_: own net::ReadHalf) {}
+
+fn close_writer(_: own net::WriteHalf) {}
+
+// Writes `text` and closes the connection.
+fn answer_and_close(conn: own net::Connection, text: String, io: std::Io) !std::IoError {
+    try conn->write(text, io)
+}
+
+// A connection whose halves are each given to a task of their own, `own`: the writer's task
+// ends what it sends, and the reader's reads to the end.
+test "the halves of a connection on two tasks" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var listener = try net::Listener.open("127.0.0.1:0", io)
+    let address = "127.0.0.1:${listener.port()}"
+    let conn = try net::Connection.open(address, io)
+    let halves: net::Halves = (own conn).split()
+    let got: String
+    taskgroup (io) {
+        try spawn echo(mut listener, io)
+        try spawn send(own halves.writer, "one\ntwo\n", io)
+        got = try spawn read_all(own halves.reader, io)
+    }
+    testing::expect_eq(got, "one\ntwo\n")
+}
+
+// Every byte the peer sends, to the end.
+fn read_all(from: own net::ReadHalf, io: std::Io) String!std::IoError {
+    var buf = List<u8>.filled(3, 0)
+    var all = List<u8>.new()
+    for {
+        let got: ?[]u8 = try from->read(mut buf, io)
+        if got == null {
+            return String.from(own all)
+        }
+        all->append(got)
+    }
+}
+
+// A read through an `io` with a time limit, on the fake clock: the limit ends the wait, and
+// the bytes that come later are still there for the next read.
+test "a read's time limit" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var listener = try net::Listener.open("127.0.0.1:0", io)
+    var conn = try net::Connection.open("127.0.0.1:${listener.port()}", io)
+    var accepted: net::Connection = try listener->accept(io)
+    var buf = List<u8>.filled(16, 0)
+    let start: std::Instant = time::monotonic(io)
+    let failed: ?[]u8!std::IoError = conn->read(mut buf, io.within(2s))
+    testing::expect_eq(failed.error, std::IoError.TimedOut)
+    testing::expect_eq(time::monotonic(io) - start, 2s)
+    try accepted->write("late", io)
+    let got: ?[]u8 = try conn->read(mut buf, io)
+    testing::expect(got != null && got.len() == 4)
+}

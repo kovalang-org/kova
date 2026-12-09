@@ -1,0 +1,46 @@
+// design/samples.md's `fetch_all` and `thumbnails`, as written but for their imports: each
+// URL and each page's body is borrowed by its task until the block's `}`, with no clone.
+import std
+import std::http
+import gallery::images
+
+fn fetch_all(urls: []String, client: http::Client, io: std::Io) List<Page>!std::IoError {
+    var pages = List<Page>.new()
+    taskgroup (io) {  // a thread for each fetch
+        for url in urls {
+            pages->push(try spawn fetch(url, client, io))  // borrows url and client until the `}`: no clone
+        }
+    }  // the first error cancels the rest and returns; else the pages, in spawn order
+    return pages
+}
+
+fn thumbnails(urls: []String, client: http::Client, io: std::Io) List<images::Image>!std::IoError {
+    let cpu = io.cpu()
+    let photos: List<Page> = try fetch_all(urls, client, io)  // network: runs on io
+    var thumbs = List<images::Image>.new()
+    taskgroup (cpu) {  // compute: runs on the pool, one thread per core
+        for photo in photos {
+            if photo.status == 200 {  // a status is data: a 404's body is no photo
+                thumbs->push(spawn images::resize(photo.body))  // borrows the body; resize can't fail
+            }
+        }
+    }
+    return thumbs
+}
+
+// A page as `fetch` gives it: a 404 is a page too, and its status says so.
+struct Page {
+    url: String,
+    status: u16,
+    body: String,
+}
+
+// design/concurrency.md's `fetch`: the page at `url`, its head and its body within five
+// seconds.
+fn fetch(url: String, client: http::Client, io: std::Io) Page!std::IoError {
+    let io_request: std::Io = io.within(5s)  // five seconds from here, for the head and the body
+    let request = http::ClientRequest.new(http::Method.Get, url.clone())
+    var response: http::ClientResponse = try client.send(request, io_request)  // returns at the head
+    let body: String = try response.body->read_all(1024 * 1024, io_request)
+    return Page{ url: url.clone(), status: response.status, body: own body }
+}

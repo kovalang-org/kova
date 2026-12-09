@@ -1,0 +1,86 @@
+import c
+import std
+import std::mem
+import std::ptr
+import std::testing
+
+// A struct of ours that holds a `c::` type is an owner on every target.
+struct Entry {
+    at: c::time_t,
+    count: u32,
+}
+
+fn (e: own Entry).listed() List<Entry> {
+    var all = List<Entry>.new()
+    all->push(own e)
+    return all
+}
+
+test "a struct of numbers that holds a c::time_t is given with own, and moves" {
+    let e = Entry{ at: 40, count: 2 }
+    let moved: Entry = own e
+    let all: List<Entry> = (own moved).listed()
+    testing::expect(all[0].at + i64(all[0].count) == 42)
+}
+
+// A `c::` type whose author says it may go to another thread.
+struct Clock implements std::AnyThread {
+    id: c::clockid_t,
+}
+
+#c(never_blocks)
+fn (k: Clock).now() i64 {
+    var ts = c::struct_timespec.zero()
+    c::clock_gettime(k.id, mut ts)
+    return ts.tv_sec
+}
+
+test "one that says std::AnyThread goes to another task" (io: std::Io) {
+    let k = Clock{ id: c::CLOCK_MONOTONIC }
+    var out = List<i64>.new()
+    taskgroup (io) {
+        out->push(spawn k.now())
+    }
+    testing::expect(out[0] >= 0)
+}
+
+// An `indirect` field stays at one address: borrowed, swapped and assigned in place.
+struct Timer {
+    started: indirect c::struct_timespec,
+}
+
+#c(never_blocks)
+test "an indirect C struct keeps its address through mem::swap, mem::replace, = and a move" {
+    var a = Timer{ started: c::struct_timespec.zero() }
+    var b = Timer{ started: c::struct_timespec.zero() }
+    let at: Ptr<c::struct_timespec> = ptr::of(mut a.started)
+    c::clock_gettime(c::CLOCK_MONOTONIC, mut a.started)
+    b.started.tv_sec = -1
+    mem::swap(mut a.started, mut b.started)
+    testing::expect(ptr::of(mut a.started) == at && a.started.tv_sec == -1)
+    let old: c::struct_timespec = mem::replace(mut a.started, c::struct_timespec.zero())
+    testing::expect(ptr::of(mut a.started) == at && old.tv_sec == -1)
+    a.started = old
+    let moved: Timer = own a
+    var kept: Timer = own moved
+    testing::expect(ptr::of(mut kept.started) == at && kept.started.tv_sec == -1)
+}
+
+// The same for a struct of our own.
+struct Count {
+    n: u32,
+}
+
+struct Counter {
+    count: indirect Count,
+}
+
+test "an indirect field of our own type keeps its address too" {
+    var a = Counter{ count: Count{ n: 1 } }
+    var b = Counter{ count: Count{ n: 2 } }
+    let at: Ptr<u32> = ptr::of(mut a.count.n)
+    mem::swap(mut a.count, mut b.count)
+    a.count = Count{ n: 3 }
+    let old: Count = mem::replace(mut a.count, Count{ n: 4 })
+    testing::expect(ptr::of(mut a.count.n) == at && a.count.n == 4 && old.n == 3 && b.count.n == 1)
+}

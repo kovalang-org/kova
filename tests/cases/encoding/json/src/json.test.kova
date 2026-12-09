@@ -1,0 +1,123 @@
+import std::testing
+
+test "compact round trip keeps text and key order" {
+    let src = """{"b":[1,-2.5,true,false,null],"a":{"s":"x\\ny\\"z\\u0001"},"e":[]}"""
+    let doc: Json = try parse(src, 64)
+    testing::expect_eq(doc.to_text(), src)
+    let again: Json = try parse(doc.to_text(), 64)
+    testing::expect_eq(again.to_text(), src)
+    let escapes = "[\"\\b\\f\\n\\r\\t\\\\\\\"\\u001f\"]"
+    let escaped: Json = try parse(escapes, 64)
+    testing::expect_eq(escaped.to_text(), escapes)
+}
+
+test "pretty output" {
+    let doc: Json = try parse(""" { "a" : [ 1 , 2 ] , "b" : { } } """, 64)
+    testing::expect_eq(doc.to_pretty_text(2), "{\n  \"a\": [\n    1,\n    2\n  ],\n  \"b\": {}\n}")
+}
+
+test "unicode escapes and surrogate pairs" {
+    let doc: Json = try parse("\"\\u00e9\\ud83d\\ude00/\\/\"", 64)
+    testing::expect_eq(doc.to_text(), "\"é😀//\"")
+    testing::expect_err(
+        parse("\"\\ude00\"", 64),
+        ParseError{ at: 1, kind: ParseErrorKind.BadSurrogate },
+    )
+    testing::expect_err(
+        parse("\"\\ud83d x\"", 64),
+        ParseError{ at: 1, kind: ParseErrorKind.BadSurrogate },
+    )
+    testing::expect_err(
+        parse("\"\\ud83d\\u0041\"", 64),
+        ParseError{ at: 1, kind: ParseErrorKind.BadSurrogate },
+    )
+    testing::expect_err(
+        parse("\"\\u12g4\"", 64),
+        ParseError{ at: 5, kind: ParseErrorKind.BadEscape },
+    )
+}
+
+test "numbers" {
+    let doc: Json = try parse("[0,-0.5,1e3,2E-2,123456789]", 64)
+    testing::expect_eq(doc.to_text(), "[0,-0.5,1000,0.02,123456789]")
+    testing::expect_err(
+        parse("01", 64),
+        ParseError{ at: 1, kind: ParseErrorKind.Unexpected{ got: '1' } },
+    )
+    testing::expect_err(parse("-", 64), ParseError{ at: 1, kind: ParseErrorKind.UnexpectedEnd })
+    testing::expect_err(
+        parse("1.e5", 64),
+        ParseError{ at: 2, kind: ParseErrorKind.Unexpected{ got: 'e' } },
+    )
+    testing::expect_err(parse("[1e400]", 64), ParseError{ at: 1, kind: ParseErrorKind.BadNumber })
+    let zero: f64 = 0.0
+    let inf = Json.Num{ val: 1.0 / zero }
+    testing::expect_eq(inf.to_text(), "null")
+    let nan = Json.Num{ val: zero / zero }
+    testing::expect_eq(nan.to_text(), "null")
+    let big: Json = try parse("[1e300,-2.5e-7,1234567890123456,-1e15]", 64)
+    testing::expect_eq(big.to_text(), "[1e300,-2.5e-7,1234567890123456,-1000000000000000]")
+}
+
+test "syntax errors report position and kind" {
+    testing::expect_err(
+        parse("[1,]", 64),
+        ParseError{ at: 3, kind: ParseErrorKind.Unexpected{ got: ']' } },
+    )
+    testing::expect_err(
+        parse("{\"a\" 1}", 64),
+        ParseError{ at: 5, kind: ParseErrorKind.Unexpected{ got: '1' } },
+    )
+    testing::expect_err(parse("\"abc", 64), ParseError{ at: 4, kind: ParseErrorKind.UnexpectedEnd })
+    testing::expect_err(parse("tru", 64), ParseError{ at: 3, kind: ParseErrorKind.UnexpectedEnd })
+    testing::expect_err(
+        parse("[1] x", 64),
+        ParseError{ at: 4, kind: ParseErrorKind.Unexpected{ got: 'x' } },
+    )
+    testing::expect_err(parse("\"\\q\"", 64), ParseError{ at: 1, kind: ParseErrorKind.BadEscape })
+}
+
+test "every error gives its position" {
+    testing::expect_eq(error_at("[true, nul]", 64), 10)
+    testing::expect_eq(error_at("[1, 2", 64), 5)
+    testing::expect_eq(error_at("[\"a\\q\"]", 64), 3)
+    testing::expect_eq(error_at("[\"\\udc00\"]", 64), 2)
+    testing::expect_eq(error_at("[1, -1e400]", 64), 4)
+    testing::expect_eq(error_at("{\"a\": [1]}", 1), 6)
+}
+
+fn error_at(src: String, max_depth: u32) usize {
+    let got: Json!ParseError = parse(src, max_depth)
+    if got.error == null {
+        panic("${src} parsed, and it is not JSON")
+    }
+    return got.error.at
+}
+
+test "depth limit" {
+    let ok: Json = try parse("[[[1]]]", 3)
+    testing::expect_eq(ok.to_text(), "[[[1]]]")
+    testing::expect_err(parse("[[[[1]]]]", 3), ParseError{ at: 3, kind: ParseErrorKind.TooDeep })
+}
+
+test "get follows a path without copying" {
+    let doc: Json = try parse("""{"users":[{"name":"ann"},{"name":"bob"}]}""", 64)
+    let name: ?Json = doc.get("users.1.name")
+    if name == null {
+        panic("users.1.name is in the document")
+    }
+    testing::expect_eq(name.to_text(), "\"bob\"")
+    testing::expect(doc.get("users.2.name") == null)
+    testing::expect(doc.get("users.x") == null)
+    testing::expect(doc.get("users.0.name.first") == null)
+}
+
+test "set creates intermediate objects and replaces in place" {
+    var doc: Json = try parse("""{"list":[1,2]}""", 64)
+    try doc->set("a.b.c", Json.Num{ val: 1 })
+    try doc->set("list.1", Json.Str{ val: "two" })
+    try doc->set("a.b.c", Json.Bool{ val: false })
+    testing::expect_eq(doc.to_text(), """{"list":[1,"two"],"a":{"b":{"c":false}}}""")
+    testing::expect_err(doc->set("list.5", Json.Null), PathError.BadIndex{ segment: "5" })
+    testing::expect_err(doc->set("list.0.x", Json.Null), PathError.NotContainer{ segment: "x" })
+}

@@ -1,0 +1,278 @@
+// A `String`'s `==`: the same bytes.
+KOVA_FN bool kova_eq_string(kova_string a, kova_string b) {
+    return a.len == b.len && (a.len == 0 || memcmp(a.ptr, b.ptr, a.len) == 0);
+}
+
+// Bytes in order: the first byte that differs decides, and a prefix comes first.
+KOVA_FN int kova_cmp_string(kova_string a, kova_string b) {
+    size_t n = a.len < b.len ? a.len : b.len;
+    int d = n == 0 ? 0 : memcmp(a.ptr, b.ptr, n);
+    if (d != 0) return d;
+    return a.len < b.len ? -1 : a.len > b.len;
+}
+
+KOVA_FN void kova_drop_string(kova_string *v) {
+    if (v->cap != 0) free((void *)v->ptr);
+}
+
+// The bytes and the NUL after them, copied to the heap.
+KOVA_FN kova_string kova_clone_string(kova_string v, const char *at) {
+    const size_t cap = v.len + 1;
+    uint8_t *p = kova_alloc(cap, at);
+    if (v.len > 0) memcpy(p, v.ptr, v.len);
+    p[v.len] = 0;
+    return (kova_string){p, v.len, cap};
+}
+
+// A writable descriptor is an owner, never a view. With no allocation yet,
+// copy the literal's bytes instead of resizing or writing its static storage.
+KOVA_FN void kova_string_reserve(kova_string *s, size_t n, const char *at) {
+    if (n == 0) return;
+    if (n >= SIZE_MAX - s->len) kova_panic("out of memory", at);
+    size_t least = s->len + n + 1;
+    if (least <= s->cap) return;
+    size_t cap = s->cap <= SIZE_MAX / 2 ? s->cap * 2 : s->cap;
+    if (cap < 4) cap = 4;
+    if (cap < least) cap = least;
+    uint8_t *p = kova_resize(s->cap == 0 ? NULL : (void *)s->ptr, cap, 1, at);
+    if (s->cap == 0) {
+        if (s->len != 0) memcpy(p, s->ptr, s->len);
+        p[s->len] = 0;
+    }
+    s->ptr = p;
+    s->cap = cap;
+}
+
+KOVA_RT_INLINE void kova_os_string_reserve(kova_string *s, size_t n, const char *at) {
+    kova_string_reserve(s, n, at);
+}
+
+// The append call borrows its source independently of its writable destination.
+KOVA_FN void kova_string_append(kova_string *s, const uint8_t *bytes, size_t n, const char *at) {
+    if (n == 0) return;
+    kova_string_reserve(s, n, at);
+    uint8_t *p = (uint8_t *)s->ptr;
+    memcpy(p + s->len, bytes, n);
+    s->len += n;
+    p[s->len] = 0;
+}
+
+KOVA_RT_INLINE void kova_os_string_append(kova_string *s, const kova_string *text, const char *at) {
+    kova_string_append(s, text->ptr, text->len, at);
+}
+
+KOVA_RT_INLINE void kova_os_string_push(kova_string *s, uint8_t b, const char *at) {
+    kova_string_append(s, &b, 1, at);
+}
+
+KOVA_RT_INLINE void kova_os_string_keep_first(kova_string *s, size_t n, const char *at) {
+    if (n == s->len) return;
+    if (s->cap != 0) {
+        ((uint8_t *)s->ptr)[n] = 0;
+        s->len = n;
+    } else if (n == 0) {
+        *s = KOVA_STRING("", 0);
+    } else {
+        uint8_t *p = kova_alloc(n + 1, at);
+        memcpy(p, s->ptr, n);
+        p[n] = 0;
+        *s = (kova_string){p, n, n + 1};
+    }
+}
+
+// The items, or bytes, from `start` up to `end`, not included, that a slice names.
+typedef struct {
+    size_t start;
+    size_t end;
+} kova_range;
+
+// A slice out of range (see `kova_slice_range`): `out` when a bound is past the length,
+// else the start is after the end.
+KOVA_RT_COLD kova_slice_fail(size_t len, bool has_start, size_t a, bool has_end, size_t b, bool inclusive, bool out, const char *at) {
+    char range[64] = "";
+    if (has_start) snprintf(range, sizeof range, "%zu", a);
+    const size_t n = strlen(range);
+    if (has_end) {
+        snprintf(range + n, sizeof range - n, "%s%zu", inclusive ? "..=" : "..<", b);
+    } else {
+        snprintf(range + n, sizeof range - n, "..");
+    }
+    char reason[128];
+    if (out) {
+        snprintf(reason, sizeof reason, "slice [%s] is out of range for a length of %zu", range, len);
+    } else {
+        snprintf(reason, sizeof reason, "slice [%s] starts after its end", range);
+    }
+    kova_panic(reason, at);
+}
+
+// The range `[a..<b]`, or `[a..=b]` when `inclusive`, names in a run of `len` items or
+// bytes. A bound left out, as in `[..<b]` and `[a..]`, has `has_` false: the start is then
+// 0, and the end the length. A bound past the length, or a start past the end, panics with
+// the slice as written and the length.
+KOVA_FN kova_range kova_slice_range(size_t len, bool has_start, size_t a, bool has_end, size_t b, bool inclusive, const char *at) {
+    const size_t start = has_start ? a : 0;
+    size_t end = len;
+    bool out = start > len;
+    if (has_end) {
+        // `b + 1` is worked out only below the length, where it can't overflow.
+        out = inclusive ? b >= len : b > len;
+        if (!out) end = inclusive ? b + 1 : b;
+    }
+    if (out || start > end) kova_slice_fail(len, has_start, a, has_end, b, inclusive, out, at);
+    return (kova_range){start, end};
+}
+
+// Unicode Table 3-7. Decode the first unit of a nonempty byte run. A broken unit
+// consumes the longest prefix that could start a valid sequence, or one byte if
+// even the lead is invalid. A literal U+FFFD is valid, unlike a substituted one.
+struct kova_utf8_unit {
+    uint32_t code_point;
+    unsigned length;
+    bool valid;
+};
+
+KOVA_FN struct kova_utf8_unit kova_utf8_decode(const uint8_t *p, size_t n) {
+    const uint8_t lead = p[0];
+    if (lead < 0x80) return (struct kova_utf8_unit){lead, 1, true};
+    unsigned len;
+    uint32_t cp;
+    uint8_t lo = 0x80, hi = 0xBF;
+    if (lead >= 0xC2 && lead <= 0xDF) {
+        len = 2;
+        cp = lead & 0x1F;
+    } else if (lead >= 0xE0 && lead <= 0xEF) {
+        len = 3;
+        cp = lead & 0x0F;
+        if (lead == 0xE0) lo = 0xA0;
+        if (lead == 0xED) hi = 0x9F;
+    } else if (lead >= 0xF0 && lead <= 0xF4) {
+        len = 4;
+        cp = lead & 0x07;
+        if (lead == 0xF0) lo = 0x90;
+        if (lead == 0xF4) hi = 0x8F;
+    } else {
+        return (struct kova_utf8_unit){0xFFFD, 1, false};
+    }
+    for (unsigned k = 1; k < len; k++) {
+        if (k >= n || p[k] < lo || p[k] > hi) return (struct kova_utf8_unit){0xFFFD, k, false};
+        cp = (cp << 6) | (p[k] & 0x3F);
+        lo = 0x80;
+        hi = 0xBF;
+    }
+    return (struct kova_utf8_unit){cp, len, true};
+}
+
+KOVA_FN size_t kova_utf8_length(const uint8_t *p, size_t n) {
+    const struct kova_utf8_unit unit = kova_utf8_decode(p, n);
+    return unit.valid ? unit.length : 0;
+}
+
+KOVA_FN size_t kova_utf8_count(const uint8_t *p, size_t n) {
+    size_t count = 0;
+    for (size_t i = 0; i < n; count++) i += kova_utf8_decode(p + i, n - i).length;
+    return count;
+}
+
+KOVA_RT_INLINE size_t kova_os_utf8_count(const uint8_t *p, size_t n, const char *at) {
+    (void)at;
+    return kova_utf8_count(p, n);
+}
+
+KOVA_RT_INLINE size_t kova_os_utf8_first_invalid(const uint8_t *p, size_t n, const char *at) {
+    (void)at;
+    for (size_t i = 0; i < n;) {
+        const struct kova_utf8_unit unit = kova_utf8_decode(p + i, n - i);
+        if (!unit.valid) return i;
+        i += unit.length;
+    }
+    return n;
+}
+
+KOVA_RT_INLINE uint32_t kova_os_utf8_decode(const uint8_t *p, size_t n, size_t *length, const char *at) {
+    (void)at;
+    const struct kova_utf8_unit unit = kova_utf8_decode(p, n);
+    *length = unit.length;
+    return unit.code_point;
+}
+
+// Formatting appends to the same NUL-terminated String that a written format receives.
+KOVA_FN void kova_text_put(kova_string *out, const void *bytes, size_t len) {
+    kova_string_append(out, bytes, len, "a value being formatted");
+}
+
+KOVA_FN void kova_text_puts(kova_string *out, const char *s) { kova_text_put(out, s, strlen(s)); }
+KOVA_FN void kova_text_putc(kova_string *out, char c) { kova_text_put(out, &c, 1); }
+
+// Two uppercase hex digits. The byte-list callers add their own escape prefix.
+KOVA_FN void kova_hex_byte(char pair[2], uint8_t b) {
+    const char *digits = "0123456789ABCDEF";
+    pair[0] = digits[b >> 4];
+    pair[1] = digits[b & 0xf];
+}
+
+// Writes a string as the language writes it as a literal, so it reads back as the same
+// bytes: `"`, `\` and `${` are escaped, UTF-8 is written as it is, and any other byte
+// outside printable ASCII is `\xNN`. It is how a failed test shows a string, and how the
+// compiler's `format` of a struct, an enum or a list writes one it holds.
+KOVA_FN void kova_lit_string(kova_string *o, kova_string v) {
+    kova_text_putc(o, '"');
+    for (size_t i = 0; i < v.len; i++) {
+        const uint8_t c = v.ptr[i];
+        const size_t utf8 = c >= 0x80 ? kova_utf8_length(v.ptr + i, v.len - i) : 0;
+        if (utf8 > 0) {
+            kova_text_put(o, v.ptr + i, utf8);
+            i += utf8 - 1;
+            continue;
+        }
+        switch (c) {
+        case '"': kova_text_puts(o, "\\\""); break;
+        case '\\': kova_text_puts(o, "\\\\"); break;
+        case '\n': kova_text_puts(o, "\\n"); break;
+        case '\r': kova_text_puts(o, "\\r"); break;
+        case '\t': kova_text_puts(o, "\\t"); break;
+        case 0: kova_text_puts(o, "\\0"); break;
+        case '$':
+            kova_text_puts(o, i + 1 < v.len && v.ptr[i + 1] == '{' ? "\\$" : "$");
+            break;
+        default:
+            if (c >= 0x20 && c < 0x7F) {
+                kova_text_putc(o, (char)c);
+            } else {
+                char escaped[4] = {'\\', 'x'};
+                kova_hex_byte(escaped + 2, c);
+                kova_text_put(o, escaped, sizeof escaped);
+            }
+        }
+    }
+    kova_text_putc(o, '"');
+}
+
+// The words of `std::IoError`'s `format` for the failure `code`, as `IoError.of` reads it, and
+// "the system call failed", `Other`'s, for any code it doesn't name: what the runtime writes
+// itself for a failure of the OS, so the words are Kova's on every OS and C library, never
+// `strerror`'s. The OS layer gives the code of a failure (`kova_os_failure`).
+KOVA_FN const char *kova_failure_text(uint8_t code) {
+    static const char *const words[] = {
+        [1] = "no space left on the device",
+        [2] = "the stream is not open",
+        [3] = "the device failed",
+        [5] = "no such file or directory",
+        [6] = "permission denied",
+        [7] = "the file already exists",
+        [8] = "it is a directory",
+        [9] = "a part of the path is not a directory",
+        [10] = "cancelled: the `io` it went through has stopped",
+        [11] = "timed out: the time limit of the `io` it went through has passed",
+        [12] = "the connection was refused: nothing listens at the address",
+        [13] = "the connection was reset by the peer",
+        [14] = "the address is already in use",
+        [15] = "no host has the name",
+        [16] = "the directory is not empty",
+        [17] = "no program of that name is on the PATH",
+        [18] = "longer than the limit of the read",
+        [19] = "unexpected end of file or stream",
+    };
+    const char *w = code < sizeof words / sizeof *words ? words[code] : NULL;
+    return w != NULL ? w : "the system call failed";
+}

@@ -1,0 +1,50 @@
+// design/concurrency.md's Signals `serve` and `session`, as written: the accept loop waits
+// through `io.until(shutdown)`, a session reads its client's next command through
+// `io.until(shutdown).within(30 s)` and writes through `io.within(10 s)`, the sessions' `io`
+// stops ten seconds after `shutdown` happens, and the body requests it once accepting ends.
+import std
+import std::net
+
+pub struct App {
+    pub greeting: String,
+}
+
+pub fn serve(listener: mut net::Listener, app: App, shutdown: std::Stop, io: std::Io) {
+    let cutoff: std::Stop = shutdown.after(10s)  // happens ten seconds after shutdown does
+    let io_sessions: std::Io = io.until(cutoff)
+    taskgroup (io) {
+        for {
+            let conn: net::Connection!std::IoError = listener->accept(io.until(shutdown))  // fails once shutdown has happened
+            if conn.error != null {
+                break
+            }
+            spawn session(own conn, app, shutdown, io_sessions)
+        }
+        shutdown.request()  // accepting has ended, by the signal or not
+    }  // every session has ended, or was stopped at the cutoff
+}
+
+fn session(conn: own net::Connection, app: App, shutdown: std::Stop, io: std::Io) {
+    let halves: net::Halves = (own conn).split()
+    var input = std::BufferedReader<net::ReadHalf>.new(own halves.reader)
+    var output: net::WriteHalf = own halves.writer
+    for {
+        // The next command: thirty seconds, or until shutdown.
+        let line: ?String!std::IoError = input->read_line(4096, io.until(shutdown).within(30s))
+        if line.error != null {
+            return
+        }
+        if line == null {
+            return  // the client closed its end
+        }
+        let reply: String = execute(line, app)
+        // Not joined to shutdown: a reply in progress is finished.
+        if output->write("${reply}\n", io.within(10s)).error != null {
+            return
+        }
+    }
+}
+
+fn execute(line: String, app: App) String {
+    return "${app.greeting}, ${line}"
+}

@@ -1,0 +1,1221 @@
+#!/usr/bin/env python3
+"""Kova's one test entry point (tools/gate/README.md, "tools/test.py").
+
+  fast   A budgeted check of what the working-tree change can break, on any branch: a typical compiler
+         change about 60 s wall and 150 CPU-s beside other work, a tools or docs change about 30 s, since
+         everyone who changes the code runs it. In it: the build, lints, units, the cases and lanes the
+         change routes to, and small fixed samples where a change can reach every case (kova check,
+         linux-arm64). Not in it: whatever hunts for bugs the change didn't aim at (the differential, the
+         fuzzers, the native probes, whole-corpus sweeps), which `main` and `full` run on a schedule. A
+         commit that adds to fast or widens a step states the step's measured cost and what it catches that
+         the scheduled runs would catch too late (tools/gate/README.md, "Working-tree checks"). It runs on a
+         Mac too, its cases as the macOS lane's passes; what checks x86-64 Linux alone says it didn't run.
+  main   Whole-corpus checks and diff-routed lanes on a commit of main.
+  full   Every lane on a commit of main.
+
+main and full run from the main checkout only, one at a time per repository: a second run waits.
+
+Use --dry-run to show the plan or -v for commands and detailed output.
+Don't wrap this script in heavy.sh: checks take their own tokens.
+"""
+
+import argparse
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from contextlib import contextmanager
+import fcntl
+import hashlib
+import io
+import json
+import os
+import platform
+from dataclasses import dataclass, field
+from functools import partial
+from pathlib import Path
+import re
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+# ── Routing: which change runs which check ───────────────────────────────────────────────────
+# The single table for fast and the batch engine. A route matches a
+# changed path (from the repository root) by `paths`, from its start; with `lines`, only where
+# an added or removed line of that path matches too. `\1` in `cases` and `probes` is the
+# path's first group.
+#   cases   `fast`: case name filters for its scoped case run
+#   case_globs  `fast`: fixture globs under tests/cases; select the containing cases
+#   probes  `fast`: native-probes name prefixes, for a change to a probe's own files alone (its directory, the
+#           case source it builds); a change a probe checks from outside routes main's native-probes instead
+#   fast    `fast`: extra checks: 'units' (Zig unit tests, of the changed areas: unit_filters), 'api' (std/API.txt),
+#           'value-fuzz' (soundness/value_fuzz.py, seeds FAST_VALUE_SEEDS: a change to the generator itself),
+#           'checked-heap', 'sanitized-runtime', 'written-static' (those modes over the routed and changed cases),
+#           'cli-smoke' (one item per CLI-output consumer), 'check' (`kova check` of target_cases.sample over
+#           every case, and the changed and routed cases; main's kova-check checks every case),
+#           'docs' (check_docs.py), 'markdown' (unwrap_md.py --check on the route's paths), 'std-check' (std's own source),
+#           'host-lint' (host_lint.py: host code only under src/host/),
+#           'runtime-layout' (runtime_layout.py: OS and processor code where they belong),
+#           'runtime-conformance' (runtime_conformance.py: the runtime's C suite on this host, for
+#           aarch64 Linux under qemu-user where it is installed, and for aarch64 macOS built only),
+#           'std-c-names' (std_c_names.py --check: each std module's names header is current),
+#           'heap-names' (heap_names.py --check: the macOS runtime heap's names header is current),
+#           'heavy-queue' (gate/check_heavy.py: heavy.sh's queue, on a private one),
+#           'linux-arm64' (the target lane under qemu-user: a fixed sample of the cases its ratchet names as
+#           passing, target_cases.sample, 3 a subject, and those the diff touches or --filter adds; the
+#           whole ratchet runs in main's linux-arm64 lane and on 'linux-arm64 corpus'),
+#           'linux-arm64 cases' (those the diff touches or --filter adds alone),
+#           'linux-arm64 corpus' (the same over every case)
+#   python  `fast`, and the batch's python-tests beside GATE_PYTHON: folders of Python unit tests
+#   gate    main: lanes beyond the always-on checks (GATE_ALWAYS)
+C_ABI = ('c_library', 'export', 'cabi')
+# Hand-written Markdown outside docs/ (check_docs.py checks docs/): not generated or vendored.
+MARKDOWN = (r'(?!docs/|vendor/|src/MAP\.md$|lib/std/password_kdf/monocypher/'
+            r'|(?:src/)?AGENTS\.md$).*\.md$')
+RUNTIME_LANES = frozenset({'sanitized-runtime', 'written-static', 'runtime-probes'})
+CORE_SOURCE = r'(?:src/core/.*\.zig$|src/driver/(?:core_oracle|diagnose)\.zig$|src/(?:main|facts|value_types|checked_walk)\.zig$)'
+# Writers of the build/test/diagnostic contract, not the whole driver or checker.
+CLI_OUTPUT = (r'src/(?:(?:main|diag|io_failure|core/route|native/report)\.zig|driver/'
+              r'(?:cli|target|diagnose|test_selection|test_replay|run_tests|core_oracle|programs|'
+              r'build_outputs|library|link_report|native_build)\.zig)$')
+
+
+@dataclass(frozen=True)
+class Route:
+    why: str
+    paths: str
+    lines: str | None = None
+    cases: tuple = ()
+    case_globs: tuple = ()
+    probes: tuple = ()
+    fast: frozenset = frozenset()
+    python: tuple = ()
+    gate: frozenset = frozenset()
+
+
+# The Python unit-test folders the batch python-tests lane runs; `fast` runs them for a tools change.
+GATE_PYTHON = ('tools/gate', 'tools')
+ROUTES = (
+    Route('compiler source', r'(?:src/|lib/|vendor/|build(?:_runtime)?\.zig)(?!.*\.md$)', fast=frozenset({'units'}),
+          gate=frozenset({'value-fuzz'})),
+    # What a program for arm64 Linux is made of: a sample of the cases that pass there, so they keep passing.
+    Route('code generation or std', r'(?:src/(?:core|lower|opt|native)(?:/|\.zig$)|lib/std/)(?!.*\.md$)', fast=frozenset({'linux-arm64'})),
+    # What decides how a program for arm64 Linux is built and judged: every case, to find new passes too.
+    Route('arm64 code or its case lane', r'(?:src/(?:native/arm64/|core/emit_arm64\.zig|native/elf\.zig|target\.zig'
+          r'|cases(?:/|\.zig))|tests/targets/|tools/target_cases\.py$)', fast=frozenset({'linux-arm64 corpus'})),
+    Route('docs', r'(?:docs/.*\.md$|src/.*\.zig$|tools/(?:check_docs(?:_integration)?|test_check_docs|unwrap_md)\.py$)',
+          fast=frozenset({'docs'})),
+    Route('markdown', MARKDOWN, fast=frozenset({'markdown'})),
+    Route('runtime layout check', r'tools/(?:test_)?runtime_layout\.py$', fast=frozenset({'runtime-layout'})),
+    Route('std C names', r'(?:lib/std/.*\.(?:c|h|S|inc)|lib/std/kova\.toml|tools/std_c_names\.py)$',
+          fast=frozenset({'std-c-names'})),
+    # Each std module's C, built for programs and libraries; a library's object keeps its exports alone.
+    Route('std C', r'(?:lib/std/.*\.(?:c|h|S|inc)|lib/std/kova\.toml|src/(?:std_c|cflags)\.zig)$',
+          cases=('crypto', 'math', 'password')),
+    Route('library symbols', r'src/driver/(?:library|elf_keep)\.zig$', cases=C_ABI),
+    # Whether a warm build reuses every C object: a flag the cache refuses recompiles all C each build.
+    Route('C object cache', r'src/(?:objects(?:_text)?|cflags|c_cache|c_tools|c_include_closure|host/c_include_trace'
+          r'|driver/native_build)\.zig$', gate=frozenset({'native-probes'})),
+    # Where C calls and entries are placed: the probe that pairs Kova and C across every shape.
+    Route('C calling convention', r'src/core/(?:abi(?:/|\.zig$)|foreign\.zig$|c_entry\.zig$)', cases=C_ABI,
+          gate=frozenset({'native-probes'})),
+    Route('runtime conformance suite', r'tools/runtime_conformance\.py$', fast=frozenset({'runtime-conformance'})),
+    # The heap the macOS runtime links under names of its own.
+    Route('macOS runtime heap', r'(?:vendor/mimalloc/|tools/heap_names\.py$)',
+          fast=frozenset({'heap-names', 'runtime-conformance'})),
+    Route('host isolation', r'(?:src/.*\.zig|tools/host_lint\.py)$', fast=frozenset({'host-lint'})),
+    Route('tools', r'(?:tools|tests/probes)/.*\.py$', python=GATE_PYTHON),
+    # The host queue's own test (about 15 s, mostly waiting): fast's tools/gate suite leaves it to this route.
+    Route('host queue', r'tools/(?:heavy\.sh|gate/(?:check|test)_heavy\.py)$', fast=frozenset({'heavy-queue'})),
+    Route('probe tools and fixtures', r'tests/probes/', python=('tests/probes',)),
+    Route('soundness tools', r'tools/soundness/.*\.py$', python=('tools/soundness',)),
+    Route('self-checking programs', r'tools/soundness/(?:value_fuzz\.py$|declines/)', fast=frozenset({'value-fuzz'}),
+          gate=frozenset({'value-fuzz'})),
+    # A case's change can't change another case's outcome: the target lane runs the changed cases alone.
+    Route('case', r'tests/cases/[^/]+/([^/]+)/', cases=(r'\1',), fast=frozenset({'checked-heap', 'linux-arm64 cases'})),
+    Route('command line and package lookup', r'src/(?:main\.zig|driver/(?:cli|target|doc)\.zig)$',
+          fast=frozenset({'api'}), gate=frozenset({'native-probes'})),
+    # buildSearchIndex uses docTopicsModule's top-level Markdown and loadStdEmbedded's Kova sources.
+    # Match whole std files: declarations as well as comments affect search and lookup.
+    Route('doc lookup and search', r'(?s)(?:src/(?:api|doc_index_gen|driver/doc(?:_search|_topics)?)\.zig'
+          r'|docs/[^/]*\.md|lib/std/.*\.kova)\Z', case_globs=('*/*/docs.txt', '*/*/expected-doc.txt')),
+    Route('CLI output contract', CLI_OUTPUT + r'|tools/(?:kova_output|cli_smoke)\.py$',
+          fast=frozenset({'cli-smoke'})),
+    Route('build outputs', r'src/driver/(?:build_outputs|library)\.zig$', gate=frozenset({'native-probes'})),
+    Route('package initialization', r'src/(?:package|driver/(?:cli|init))\.zig$', gate=frozenset({'native-probes'})),
+    Route('Git dependencies', r'src/(?:deps|package|driver/(?:add|cli))\.zig$',
+          cases=('deps', 'err_manifest', 'doc_deps', 'doc_written_deps', 'doc_written_partial_deps'),
+          gate=frozenset({'native-probes'})),
+    Route('native probe', r'tests/probes/([^/]+)/', probes=(r'\1',)),
+    # These probes build and execute the same source that the cases run hosted.
+    *(Route(f'{probe} written fixture', rf'tests/cases/{case}/(?:src/)?main\.kova$', probes=(probe,))
+      for case, probe in (
+          ('generics/dev_generic_function_value', 'generic-code-value'),
+          ('memory/dev_nested_view_error_union', 'nested-view-error-union'),
+          ('memory/dev_nullable_writable_place', 'nullable-writable-place'),
+      )),
+    Route('std', r'lib/std/', cases=('err_module_names', 'err_internals'), fast=frozenset({'api'})),
+    Route('std source', r'lib/std/.*\.kova$', fast=frozenset({'std-check'})),
+    Route('CRC tables', r'lib/std/checksum/tables\.kova\Z', cases=('crc_tables',)),
+    Route('std public signature', r'lib/std/.*\.kova$', lines=r'\s*pub\b', fast=frozenset({'check'})),
+    Route('std export fn', r'lib/std/', lines=r'.*\bexport fn\b', cases=C_ABI),
+    # Compile the runtime as C with warnings as errors: tty-fatal covers the C library
+    # and program layouts, epoll-shared covers epoll with and without sanitizers.
+    Route('runtime', r'lib/runtime/', cases=C_ABI, gate=RUNTIME_LANES,
+          fast=frozenset({'checked-heap', 'sanitized-runtime', 'written-static', 'runtime-layout',
+                           'runtime-conformance'})),
+    Route('value walks', r'src/(?:core/(?:clone|display|drop|translate|values|walk)|checker/(?:format|operators))\.zig$',
+          gate=frozenset({'runtime-probes'})),
+    Route('link or std I/O', r'(?:src/native/(?:static_)?link|lib/std/(?:net|io|fs|task|process)\b)', gate=RUNTIME_LANES),
+    Route('lowering, optimiser or native', r'src/(?:lower|opt|native|host)(?:/|\.zig$)', gate=frozenset({'native-probes'})),
+    # Syntax, formatting and diagnostic handling can all change the check verdict.
+    Route('front end', r'src/(?:parser(?:/.*)?|lexer|ast|format|doc|diag|driver/(?:diagnose|fixes))\.zig$',
+          fast=frozenset({'check'})),
+    Route('checker', r'src/checker(?:/|\.zig$)', fast=frozenset({'check'})),
+    Route('move, view or spawn rules', r'src/checker/(?:moves|views|concurrency|held)\.zig$',
+          gate=frozenset({'ownership-fuzz'})),
+    Route('crypto, x509 or tls', r'lib/std/(?:crypto|x509|tls)/', gate=frozenset({'tls-suites'})),
+    Route('bench', r'bench/', python=('bench',), gate=frozenset({'bench'})),
+)
+# Checks that run on every whole main or full run.
+GATE_ALWAYS = ('debug-units', 'python-tests', 'kova-check', 'zig-fmt', 'release-build',
+               'cases', 'cases-diagnostics', 'difftest', 'checking-heap', 'test-slow', 'check-docs', 'core', 'linux-arm64',
+               'macos-arm64')
+# Lanes that main routes by change and full always includes.
+GATE_TRIGGERED = ('native-probes', 'sanitized-runtime', 'written-static', 'runtime-probes',
+                  'ownership-fuzz', 'value-fuzz', 'tls-suites', 'bench')
+FULL_ONLY = ('native-accept', 'release-units', 'hand-probes', 'matrix', 'release-compile',
+             'core-acceptance', 'core-lox', 'facts', 'facts-probes', 'facts-matrix', 'facts-value', 'linux-arm64-16k')
+SUPPLEMENTAL = ('checked-heap', 'sanitized-runtime', 'written-static')
+FAST_ONLY = ('units', 'cases', 'difftest', 'value-fuzz', 'probes', 'check', 'docs', 'private-refs',
+             'host-lint', 'runtime-layout', 'runtime-conformance', 'std-c-names', 'heap-names', 'heavy-queue',
+             'zig-fmt', 'std-check', 'core', 'cli-smoke',
+             *SUPPLEMENTAL, 'linux-arm64')  # the last, each target lane (target_cases.TARGETS)
+# The native probes of the runtime lanes: the runtime, its I/O, heap and task support, launch.
+RUNTIME_PROBES = ('static-', 'epoll-', 'hosted-', 'checked-heap', 'task-', 'child-pid-detach', 'launch-state',
+                  'allocator-family', 'nonblocking-panic', 'tty-fatal', 'system-cc', 'c-ring-host',
+                  'value-walk-growth-oom')
+# A detached branch commit can run a single lane only for changes to that lane's own tooling.
+# Routine inputs (compiler and runtime sources, case packages) don't authorize a whole lane.
+RUNNER_CODE = r'(?:src/cases(?:/[^/]+)?\.zig$|tools/gate/chunks\.py$)'
+BUILD_CODE = r'build(?:_runtime)?\.zig(?:\.zon)?$'
+LANE_PATHS = {
+    'debug-units': BUILD_CODE,
+    'python-tests': r'(?:tools/.*\.py$|bench/test_.*\.py$|tests/probes/test_.*\.py$)',
+    'kova-check': RUNNER_CODE,
+    'release-build': BUILD_CODE,
+    'case-containment': r'(?:src/cases(?:\.zig|/pool\.zig)$|tools/(?:heavy\.sh|gate/check_containment\.py)$)',
+    'threaded-fixture': BUILD_CODE,
+    'case-classes': RUNNER_CODE,
+    **dict.fromkeys(('cases', 'cases-diagnostics', 'checking-heap', 'sanitized-runtime',
+                     'written-static', 'release-compile'), RUNNER_CODE),
+    'difftest': r'tools/difftest[^/]*\.(?:py|jsonl)$',
+    'test-slow': BUILD_CODE,
+    'check-docs': r'tools/check_docs\.py$',
+    'zig-fmt': r'tools/(?:test\.py|gate/batch\.py)$',
+    'native-probes': r'tests/probes/.*\.(?:py|sh)$',
+    'release-units': BUILD_CODE,
+    'native-accept': r'bench/native_accept\.py$',
+    'bench': r'tools/gate/extras\.py$',
+    'tls-suites': r'tools/tls_suites/.*\.(?:sh|py)$',
+    'hand-probes': r'tools/soundness/(?:(?:driver|run|packs|packed|slices)\.py$|probes/)',
+    'ownership-fuzz': r'tools/soundness/(?:fuzz|driver)\.py$',
+    'value-fuzz': r'tools/soundness/(?:value_fuzz\.py$|declines/)',
+    'matrix': r'tools/soundness/(?:gen|run|driver|packs|packed|slices|kinds|views|moves|drops|same_call)\.py$',
+    'core': r'tools/core_(?:(?:lint|check)\.py$|cases/)',
+    'core-acceptance': r'tools/core_acceptance\.(?:py|json)$',
+    'core-lox': r'(?:tools/core_lox\.py$|bench/scoreboard_inputs\.py$)',
+    **dict.fromkeys(('facts', 'facts-probes', 'facts-matrix', 'facts-value'), r'tools/facts_check\.py$'),
+    **dict.fromkeys(('linux-arm64', 'linux-arm64-16k', 'macos-arm64'),
+                    r'(?:tools/(?:target_cases|remote_run)\.py$|tests/targets/)'),
+}
+# ─────────────────────────────────────────────────────────────────────────────────────────────
+
+ROOT = Path(__file__).resolve().parents[1]
+GATE = ROOT / 'tools/gate'
+HEAVY = str(ROOT / 'tools/heavy.sh')
+sys.dont_write_bytecode = True
+sys.path[:0] = [str(GATE), str(ROOT / 'tools')]
+from core_check import routed_sections  # noqa: E402
+from chunks import CASE_JOBS, case_paths, case_rows, check_rows, diagnostic_only, select, stage_cases  # noqa: E402
+from verdicts import SUMMARY, UNITS, build as build_verdict, cases as case_verdict, excerpt, target_skips  # noqa: E402
+import batch  # noqa: E402
+from target_cases import (DELEGATED, NATIVE, TARGETS, RUNNER as target_runner, check as target_check,  # noqa: E402
+                          host_target, missing_cross_c_tools, main_checkout, read_ratchet, recordable,
+                          sample as target_sample, CHECK_SAMPLE_PER_SUBJECT, TARGET_SAMPLE_PER_SUBJECT)
+
+# Whether this is x86-64 Linux, the development host: then fast's commands queue in heavy.sh, which shares the host
+# and gives the case runner the cgroup it needs. heavy.sh is that host's (its CPU split, slice and bench lease);
+# elsewhere the commands run directly, on another Linux in a delegated scope of their own, which the case runner
+# needs there too, and a Mac shared by several callers takes its turns in remote_run.py.
+X86_LINUX = host_target() == 'linux-x86_64'
+OTHER_LINUX_SCOPE = DELEGATED if platform.system() == 'Linux' and not X86_LINUX else []
+# The steps that check what x86-64 Linux alone has: on another machine they don't run, and say why.
+X86_LINUX_STEPS = {
+    'core': "x86-64 Linux's core route, against its LLVM oracle",
+    'cli-smoke': 'what the lanes read of the command line, through the core oracle',
+    'heavy-queue': 'heavy.sh, the queue of the x86-64 Linux host',
+    'python': "the tools' unit tests, written for the x86-64 Linux host most of the tools serve",
+    'probes': "the native probes, x86-64 Linux's programs and expectations (`zig build native-probes` skips them "
+              'elsewhere)',
+}
+
+
+def lane_passes(lane):
+    """A target's lane's passes (target_cases.Native), by the `fast` step that runs each on its machine: `cases` the
+    first, a supplemental mode's step the pass in that mode."""
+    return {'cases': lane.passes[0], **{flag.removeprefix('--mode='): p for p in lane.passes[1:]
+                                        for flag in p.flags if flag.startswith('--mode=')}}
+
+
+# Where this machine is another target's (the Mac), its lane's passes: each judged against its ratchet over the cases
+# it ran, as the lane judges it, since cases there pass as their ratchet says, not all of them; a supplemental mode
+# the lane has no pass in doesn't run there. Empty on x86-64 Linux.
+HOST_PASSES = lane_passes(NATIVE[host_target()]) if host_target() in NATIVE else {}
+
+# `fast`'s fixed self-checking programs: a regression set, the same seeds each run. Known declines pass.
+FAST_VALUE_SEEDS = '0..199'
+FAST_VALUE_JOBS = 6
+# Set for fast's Python suites: tools/gate/test_heavy.py then leaves heavy.sh's queue to the 'heavy-queue' step.
+HEAVY_QUEUE_TEST = 'KOVA_HEAVY_QUEUE_TEST'
+VERIFY = '-Dverify-lowered=true'
+# The unit tests that read std's sources as data: `std_units`, `std_c`, `std_reach`; `api`; `doc`, `doc_search`, ...
+STD_UNIT_TESTS = ('std_', 'api.', 'doc')
+# Over this many changed paths, `fast`'s private-reference check scans the whole snapshot: an argument list's bound.
+PRIVATE_REFS_PATHS = 2000
+
+
+def git(*args, cwd=ROOT, env=None):
+    return subprocess.run(['git', *args], cwd=cwd, env=env, check=True, text=True, stdout=subprocess.PIPE).stdout
+
+
+@dataclass
+class Changes:
+    """A diff between trees, which may include a temporary working-tree snapshot."""
+    base: str
+    paths: tuple
+    worktree: bool
+    end: str
+    env: dict | None = None
+    edits: dict = field(default_factory=dict, init=False)
+
+    def lines(self, path):
+        if path not in self.edits:
+            diff = git('diff', '--no-ext-diff', '--no-textconv', '-U0', '--no-color', self.base, self.end,
+                       '--', path, env=self.env)
+            self.edits[path] = [line[1:] for line in diff.splitlines()
+                                if line[:1] in '+-' and not line.startswith(('+++', '---'))]
+        return self.edits[path]
+
+
+def changes(base, *, worktree, end, env=None):
+    paths = git('diff', '--name-only', '--no-renames', '-z', base, end, env=env).split('\0')
+    return Changes(base, tuple(sorted(filter(None, paths))), worktree, end, env)
+
+
+def matches(changed):
+    """Each route that applies, with the paths that make it apply, in table order."""
+    found = []
+    for route in ROUTES:
+        hits = []
+        for path in changed.paths:
+            m = re.match(route.paths, path)
+            if m and (route.lines is None or any(re.match(route.lines, line) for line in changed.lines(path))):
+                hits.append(m)
+        if hits:
+            found.append((route, hits))
+    return found
+
+
+def reason(route, hits):
+    more = f', +{len(hits) - 1} more' if len(hits) > 1 else ''
+    return f'{route.why} ({hits[0].string}{more})'
+
+
+def gate_lanes(changed, *, full=False):
+    """The diff-routed and full-only lanes, with the reason for each."""
+    if full:
+        return {lane: ['full'] for lane in (*GATE_TRIGGERED, *FULL_ONLY)}
+    lanes = {}
+    for route, hits in matches(changed):
+        for lane in sorted(route.gate):
+            lanes.setdefault(lane, []).append(reason(route, hits))
+    return lanes
+
+
+def python_suites(changed, *, full=False):
+    """The routes' Python unit-test folders, each with why; with `full`, every one."""
+    if full:
+        return {folder: ['full'] for route in ROUTES for folder in route.python}
+    suites = {}
+    for route, hits in matches(changed):
+        for folder in route.python:
+            suites.setdefault(folder, []).append(reason(route, hits))
+    return suites
+
+
+# ── fast ─────────────────────────────────────────────────────────────────────────────
+
+@dataclass
+class Step:
+    name: str
+    why: str
+    argv: list | None = None
+    run: object = None  # in-process check: returns (ok, summary line)
+    cwd: Path = ROOT
+    passing: tuple = (0,)  # the exit statuses that pass
+    prepare: object = None
+    validate: object = None
+    after: tuple = ()  # the steps that must pass before this one starts, where the plan has them
+    env: dict | None = None  # added to the environment
+
+
+# The steps that run the compiler or the case runner `build` installs: they start once `build` passed.
+# Every other step starts at once, beside `build`, a `zig build` step too (docs, difftest, probes, cases):
+# Zig's cache builds an artifact two of them need once, and the install replaces a file whole.
+AFTER_BUILD = frozenset({'std-check', 'api', 'core', 'cli-smoke', 'value-fuzz', 'check', *SUPPLEMENTAL, *TARGETS})
+
+
+def routable_probe(name):
+    """A live probe that isn't opt-in: an opt-in probe runs only when named by hand. `name` is a
+    probe's directory under tests/probes, or one of its variants, as `warm-object-cache-system`."""
+    script = ROOT / 'tests/probes' / name / 'probe.sh'
+    while not script.is_file():
+        if '-' not in name:
+            return False
+        name = name.rsplit('-', 1)[0]
+        script = ROOT / 'tests/probes' / name / 'probe.sh'
+    with script.open() as source:
+        for line in source:
+            line = line.strip()
+            if line.startswith('# opt-in:'):
+                return False
+            if line and not line.startswith('#'):
+                return True
+    return True
+
+
+def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snapshot_checks=False, update=False):
+    """The steps `fast` runs for `changed`, and the routes behind them."""
+    routes = matches(changed)
+    cases, touched, probes, extra = list(filters), set(), [], {}
+    for route, hits in routes:
+        for template in route.cases:
+            names = [m.expand(template) for m in hits]
+            if route.why == 'case':
+                touched.update(names)
+            else:
+                cases.extend(names)
+        cases.extend(path.parent.name for pattern in route.case_globs
+                     for path in (ROOT / 'tests/cases').glob(pattern) if path.is_file())
+        for template in route.probes:
+            probes += [m.expand(template) for m in hits]
+        for check in route.fast:
+            extra.setdefault(check, reason(route, hits))
+    routed_filters = [c for c in cases if c]
+    cases = sorted(set(filters) if update else set(routed_filters) | touched)
+    probes = sorted(p for p in set(probes) if routable_probe(p))
+    heavy = queued('test')
+    steps, notes = [], []
+
+    def add(name, why, argv=None, run=None, cwd=ROOT, passing=(0,), prepare=None, validate=None, env=None):
+        if only in (None, name) or (name == 'build' and only in (
+                'check', 'cases', 'std-check', 'value-fuzz', 'core', 'cli-smoke', *SUPPLEMENTAL, *TARGETS)):
+            # A host pass runs the installed runner.
+            after = name in AFTER_BUILD or name in HOST_PASSES
+            steps.append(Step(name, why, argv, run, cwd, passing, prepare, validate,
+                              after=('build',) if after else (), env=env))
+
+    def host_pass(name, why, case_pass, where, names, report, *flags, prepare=None):
+        """The step `name`: `case_pass` of this machine's lane over `names` in `where`, judged by its ratchet."""
+        add(name, why, [*queued('cases'), 'zig-out/bin/cases', 'zig-out/bin/kova', str(where), *case_pass.flags, *flags,
+                        f'--jobs={CASE_JOBS}', f'--report={report}'],
+            passing=(0, 1, 125), prepare=prepare,  # a failed or declined case is its ratchet's to judge
+            validate=partial(target_verdict, case_pass.ratchet, report, update and recordable(case_pass.ratchet, False),
+                             names, (), qemu=False))
+
+    def existing_paths(check):
+        return [m.string for route, hits in routes if check in route.fast
+                for m in hits if (ROOT / m.string).is_file()]
+
+    if snapshot_checks and changed.paths:
+        # The changed files; main's python-tests lane scans every file. A change to the rules scans every file here too.
+        n = len(changed.paths)
+        if 'tools/private_refs.py' in changed.paths or n > PRIVATE_REFS_PATHS:
+            why, paths = 'all files in the snapshot', []
+        else:
+            why, paths = f'{n} changed file{"s" * (n != 1)}', ['--', *changed.paths]
+        add('private-refs', why, [sys.executable, '-B', str(ROOT / 'tools/private_refs.py'), '--strict', *paths])
+    if snapshot_checks:
+        # The whole tree, not just changed files, so unformatted code can't land unnoticed; it takes well under a second.
+        if zig_files := snapshot_zig_files():
+            add('zig-fmt', 'all Zig files in the snapshot outside vendor/', zig_fmt_command(zig_files))
+    if markdown := existing_paths('markdown'):
+        add('markdown', extra['markdown'],
+            [sys.executable, '-B', str(ROOT / 'tools/unwrap_md.py'), '--check', *markdown], cwd=ROOT)
+    if 'host-lint' in extra or only == 'host-lint':
+        add('host-lint', extra.get('host-lint', '--only=host-lint'),
+            [sys.executable, '-B', str(ROOT / 'tools/host_lint.py')])
+    if 'runtime-layout' in extra or only == 'runtime-layout':
+        add('runtime-layout', extra.get('runtime-layout', '--only=runtime-layout'),
+            [sys.executable, '-B', str(ROOT / 'tools/runtime_layout.py')])
+    if 'std-c-names' in extra or only == 'std-c-names':
+        add('std-c-names', extra.get('std-c-names', '--only=std-c-names'),
+            [sys.executable, '-B', str(ROOT / 'tools/std_c_names.py'), '--check'])
+    if 'heap-names' in extra or only == 'heap-names':
+        add('heap-names', extra.get('heap-names', '--only=heap-names'),
+            [sys.executable, '-B', str(ROOT / 'tools/heap_names.py'), '--check'])
+    if ('heavy-queue' in extra or only == 'heavy-queue') and X86_LINUX:
+        add('heavy-queue', extra.get('heavy-queue', '--only=heavy-queue'),
+            [sys.executable, '-B', str(ROOT / 'tools/gate/check_heavy.py')])
+    if 'runtime-conformance' in extra or only == 'runtime-conformance':
+        add('runtime-conformance', extra.get('runtime-conformance', '--only=runtime-conformance'),
+            [sys.executable, '-B', str(ROOT / 'tools/runtime_conformance.py'), 'host', 'aarch64-linux-musl', 'aarch64-macos'])
+    if 'units' in extra or only == 'units':
+        picked_units = unit_filters(changed.paths)
+        why = extra.get('units', '--only=units') + (f': tests named {", ".join(picked_units)}' if picked_units else '')
+        add('units', why, [*heavy, 'zig', 'build', 'test-units', VERIFY, *(f'-Dunit-filter={f}' for f in picked_units),
+                           '--summary', 'line'],
+            validate=lambda picked: [error] if (error := build_verdict(picked, units=True)) else [])
+    wants_check = 'check' in extra or only == 'check'
+    wants_docs = 'docs' in extra or only == 'docs'
+    wants_cli = 'cli-smoke' in extra or only == 'cli-smoke'
+    wants_fuzz = 'value-fuzz' in extra or only == 'value-fuzz'
+    core_change = any(re.match(CORE_SOURCE, path) for path in changed.paths)
+    core_sections = routed_sections(changed.paths, shared_change=core_change) if only in (None, 'core') else ()
+    suites = python_suites(changed)
+    if not X86_LINUX:
+        wanted = (('core', 'core', core_sections), ('cli-smoke', 'cli-smoke', wants_cli),
+                  ('heavy-queue', 'heavy-queue', 'heavy-queue' in extra or only == 'heavy-queue'),
+                  ('probes', 'probes', probes),
+                  (', '.join('py-' + Path(folder).name for folder in suites), 'python', suites))
+        notes += [f'not run: {names}: {X86_LINUX_STEPS[key]}; main checks it' for names, key, on in wanted if on]
+        core_sections, wants_cli, suites = (), False, {}
+    for folder, whys in suites.items():
+        add('py-' + Path(folder).name, whys[0],
+            [sys.executable, '-B', '-m', 'unittest', 'discover', '-s', '.', '-p', 'test_*.py'], cwd=ROOT / folder,
+            env={HEAVY_QUEUE_TEST: 'routed'})
+    supplemental = [mode for mode in SUPPLEMENTAL if (only is None and mode in extra) or only == mode]
+    if HOST_PASSES and (lacking := [mode for mode in supplemental if mode not in HOST_PASSES]):
+        notes.append(f'not run: {", ".join(lacking)}: {HOST_PASSES["cases"].target}\'s lane has no such pass; '
+                     'main runs it on x86-64 Linux')
+        supplemental = [mode for mode in supplemental if mode in HOST_PASSES]
+    scoped_paths = {}
+    if cases and supplemental:
+        paths = case_paths(ROOT)
+        scoped_paths = {name: paths[name] for name in (touched | select(paths, routed_filters)) & paths.keys()
+                        if not diagnostic_only(paths[name])}
+    # Each target lane that runs: its cases' names, or None for every case.
+    targets = {}
+    for target in TARGETS:
+        if only not in (None, target):
+            continue
+        paths = case_paths(ROOT)
+        if update and filters:
+            targets[target] = sorted(select(paths, filters))
+        elif update or f'{target} corpus' in extra:
+            targets[target] = None
+        elif target in extra or only == target:
+            ratchet = read_ratchet(target).passing & paths.keys()
+            picked = target_sample(ratchet, paths, TARGET_SAMPLE_PER_SUBJECT)
+            targets[target] = sorted((picked | touched | select(paths, routed_filters)) & paths.keys())
+        elif f'{target} cases' in extra:
+            targets[target] = sorted((touched | select(paths, routed_filters)) & paths.keys())
+    needs_build = scoped_paths if only in SUPPLEMENTAL else (cases or targets or 'api' in extra or wants_check or wants_fuzz)
+    if only == 'std-check':
+        needs_build = 'std-check' in extra
+    elif only == 'cli-smoke':
+        needs_build = False
+    if core_sections and (only == 'core' or not needs_build) and only != 'cli-smoke':
+        add('build', 'kova for the core route', [*heavy, 'zig', 'build', 'install', VERIFY, '--summary', 'line'])
+    elif needs_build and only != 'core':
+        runner = [] if only == 'std-check' else ['cases-runner']
+        add('build', 'kova' + (' and the case runner' if runner else '') + ' for the checks below',
+            [*heavy, 'zig', 'build', 'install', *runner, VERIFY, '--summary', 'line'])
+    elif wants_cli and (not wants_docs or only == 'cli-smoke'):
+        add('build', 'kova for the CLI output smoke', [*heavy, 'zig', 'build', 'install', VERIFY, '--summary', 'line'])
+    if 'std-check' in extra:
+        # The compiler checks all of std together, including users of changed modules.
+        add('std-check', extra['std-check'],
+            [*heavy, 'zig-out/bin/kova', 'check', '--release', '--std=lib/std', 'lib/std'])
+    if cases and 'cases' in HOST_PASSES:
+        host_pass('cases', 'cases: ' + ', '.join(sorted(set(cases))), HOST_PASSES['cases'], 'tests/cases',
+                  sorted(select(case_paths(ROOT), cases)), scratch / 'cases.jsonl',
+                  '--filter=' + ','.join(cases), *(['--update'] if update else []))
+    elif cases:
+        add('cases', 'cases: ' + ', '.join(sorted(set(cases))),
+            [*heavy, 'zig', 'build', 'cases', VERIFY, '-Dfilter=' + ','.join(cases),
+             *(['-Dupdate=true'] if update else []), f'-Djobs={CASE_JOBS}', '--summary', 'line'])
+    if scoped_paths:
+        scoped_dir = scratch / 'supplemental-cases'
+        staging = threading.Lock()  # the modes' steps run at once and share one copy
+
+        def stage():
+            with staging:
+                if not scoped_dir.exists():
+                    stage_cases(scoped_paths, scoped_dir, sorted(scoped_paths))
+
+        for mode in supplemental:
+            why = extra.get(mode, f'--only={mode}') + ': ' + ', '.join(sorted(scoped_paths))
+            report = scratch / (mode + '.jsonl')
+            if mode in HOST_PASSES:
+                host_pass(mode, why, HOST_PASSES[mode], scoped_dir, sorted(scoped_paths), report, prepare=stage)
+                continue
+            add(mode, why, [*queued('cases'), 'zig-out/bin/cases', 'zig-out/bin/kova', str(scoped_dir),
+                           f'--mode={mode}', f'--jobs={CASE_JOBS}', f'--report={report}'],
+                prepare=stage, validate=partial(supplemental_verdict, mode, report, scoped_paths))
+    for target, names in targets.items():
+        why = (extra.get(f'{target} corpus') or extra.get(target) or extra.get(f'{target} cases') or f'--only={target}') + (
+            ': every case' if names is None else ': ' + (', '.join(names) or 'no case'))
+        emulator = shutil.which(TARGETS[target])
+        if emulator is None:
+            # Never a pass: the line says the lane didn't run.
+            def not_run(emulator=TARGETS[target]):
+                return True, f'not run: no {emulator} on the PATH'
+            add(target, why, run=not_run)
+            continue
+        if names == []:
+            continue
+        report = scratch / (target + '.jsonl')
+        where = Path('tests/cases') if names is None else scratch / (target + '-cases')
+
+        def stage(names=names, where=where):
+            if names is not None and not where.exists():
+                stage_cases(case_paths(ROOT), where, names)
+
+        add(target, why, [*queued('cases'), 'env', f'{target_runner}={TARGETS[target]}', 'zig-out/bin/cases',
+                          'zig-out/bin/kova', str(where), '--mode=written-static', f'--target={target}',
+                          f'--jobs={CASE_JOBS}', f'--report={report}'],
+            passing=(0, 1), prepare=stage,
+            validate=partial(target_verdict, target, report, update, names, missing_cross_c_tools()))
+    if 'api' in extra:
+        add('api', extra['api'], run=check_api)
+    if core_sections:
+        add('core', 'sections: ' + ', '.join(core_sections),
+            [*heavy, 'sh', '-c', '"$0" -B tools/core_lint.py && exec "$0" -B tools/core_check.py "$@"', sys.executable,
+             'zig-out/bin/kova', str(scratch / 'core'), '--sections', ','.join(core_sections), '--jobs', '3'])
+    if wants_docs:
+        add('docs', extra.get('docs', '--only=docs'),
+            [*heavy, 'zig', 'build', 'check-docs', VERIFY, '--summary', 'line'])
+    # check-docs itself depends on install. A CLI-only diff doesn't need a second build command.
+    if wants_cli:
+        add('cli-smoke', extra.get('cli-smoke', '--only=cli-smoke'),
+            [*heavy, sys.executable, '-B', 'tools/cli_smoke.py', 'zig-out/bin/kova', str(scratch / 'cli-smoke')])
+    if 'difftest' in extra or only == 'difftest':
+        add('difftest', extra.get('difftest', '--only=difftest'),
+            [*heavy, 'zig', 'build', 'difftest', VERIFY, '-Dseeds=0..127', '--summary', 'line'])
+    if wants_fuzz:
+        # Exit 2: only declines the decline set records.
+        add('value-fuzz', extra.get('value-fuzz', '--only=value-fuzz'),
+            [*heavy, sys.executable, '-B', str(ROOT / 'tools/soundness/value_fuzz.py'), 'run',
+             '--seeds', FAST_VALUE_SEEDS, '-j', str(FAST_VALUE_JOBS), '--kova', str(ROOT / 'zig-out/bin/kova'),
+             '--out', str(scratch / 'value-fuzz')], passing=(0, 2))
+    if probes and X86_LINUX:
+        add('probes', 'probes: ' + ', '.join(probes),
+            [*heavy, 'zig', 'build', 'native-probes', VERIFY, '-Dfilter=' + ','.join(probes), '--summary', 'line'])
+    if wants_check:
+        # The target lanes' fixed sample of every subject, and the changed and routed cases; main's kova-check
+        # lane checks every case.
+        # Picked when the step starts: reading every case's sources takes about a second.
+        paths = case_paths(ROOT)
+        where = scratch / 'check-cases'
+
+        def stage():
+            if not where.exists():
+                picked = target_sample(paths.keys(), paths, CHECK_SAMPLE_PER_SUBJECT)
+                names = (picked | touched | select(paths, routed_filters)) & paths.keys()
+                stage_cases(paths, where, sorted(names))
+
+        add('check', f'{extra.get("check", "--only=check")}: a sample of each subject, and the changed and routed cases',
+            [*queued('cases'), 'zig-out/bin/cases', 'zig-out/bin/kova', str(where), '--mode=check',
+             f'--jobs={CASE_JOBS}', f'--report={scratch / "check.jsonl"}'], prepare=stage)
+    if only in SUPPLEMENTAL and not scoped_paths:
+        notes.append('no executable cases routed; rerun this command with --filter=CASE')
+    if only == 'cases' and not cases:
+        notes.append('no cases: none changed or routed; rerun this command with --filter=CASE')
+    elif 'units' in extra and not cases and only is None:
+        notes.append('no cases routed: rerun this command with --filter=CASE')
+    if only == 'probes' and not probes:
+        notes.append('no native probes routed: no remaining probe has changed files')
+    if only == 'core' and not core_sections:
+        notes.append('no core sections routed by changed paths')
+    if only == 'std-check' and 'std-check' not in extra:
+        notes.append('no changed standard library sources to check')
+    return routes, steps, notes
+
+
+def queued(token):
+    """A command's prefix to take a heavy.sh `token` on x86-64 Linux (X86_LINUX); on another Linux, the delegated
+    cgroup scope heavy.sh would give; else none."""
+    return [HEAVY, token, '--'] if X86_LINUX else OTHER_LINUX_SCOPE
+
+
+def unit_filters(paths):
+    """The Zig unit tests `fast` runs for a change to `paths`, as name filters; empty: every test. A test's name
+    starts with its file's path under src/ (`core.verify.test.…`), so a change to compiler source runs its own area's
+    tests (`core.` for anything under src/core/), and Zig builds only the code they reach: a fifth of the whole test
+    build for src/core. A change to std's sources runs the tests that read them as data (its file list, C and reach,
+    its public names, its docs). The tests of other areas that reach the change through the compiler, and a change
+    elsewhere (the runtime, vendor/, the build script) or to an area without tests of its own, run every test;
+    main's debug-units lane runs every test on every run."""
+    filters = set()
+    for path in paths:
+        if not any('units' in route.fast and re.match(route.paths, path) for route in ROUTES):
+            continue
+        if path.startswith('lib/std/'):
+            filters.update(STD_UNIT_TESTS)
+            continue
+        area = re.match(r'src/(\w+)(?:/|\.zig$)', path)
+        if area is None or not has_unit_tests(area[1]):
+            return []
+        filters.add(area[1] + '.')
+    return sorted(filters)
+
+
+def has_unit_tests(area):
+    sources = [ROOT / 'src' / f'{area}.zig', *(ROOT / 'src' / area).rglob('*.zig')]
+    return any(re.search(r'^\s*test\b', path.read_text(errors='replace'), re.M) for path in sources if path.is_file())
+
+
+def snapshot_zig_files():
+    """The regular Zig files `fast` snapshots (tracked or new, not ignored) outside vendor/, as `main` checks."""
+    listed = git('ls-files', '-z', '--cached', '--others', '--exclude-standard', '--', '*.zig', ':(exclude)vendor/**')
+    return sorted(path for path in listed.split('\0')
+                  if path and (ROOT / path).is_file() and not (ROOT / path).is_symlink())
+
+
+def zig_fmt_command(paths):
+    return ['zig', 'fmt', '--check', *('./' + path for path in paths)]
+
+
+def supplemental_verdict(mode, report, paths, lines):
+    try:
+        rows = case_rows(report, paths)
+    except (OSError, ValueError) as exc:
+        return [str(exc)]
+    return case_verdict(lines, mode, len(paths)) + check_rows(rows, mode, target_skips(lines))
+
+
+def target_verdict(target, report, record, names, missing, lines, qemu=True):
+    """A target lane's verdict, under qemu-user (else on the target's machine, `qemu` false), against its ratchet
+    (target_cases.py) over the cases it ran, `names` (None: every case); with `record`, its new passes are written
+    down. `missing`: the tools to build a program with C for the target this host lacks; a case refused for one is
+    not run, and says so. The judgement's lines go to the step's log; its failures fail the step."""
+    if not report.is_file():
+        return [f'{target}: the case runner wrote no report']
+    judged = io.StringIO()
+    failed = target_check(target, report, qemu=qemu, record=record, scope=names, missing=missing, out=judged)
+    lines = judged.getvalue().splitlines()
+    if record:
+        print(judged.getvalue(), end='', flush=True)
+    else:
+        print(''.join(f'  {line}\n' for line in lines if line.startswith('not run: ')), end='', flush=True)
+    return [line for line in lines if failed and line.startswith('FAIL')] or (['FAIL ' + lines[0]] if failed else [])
+
+
+def check_api():
+    kova = ROOT / 'zig-out/bin/kova'
+    ran = subprocess.run([kova, 'doc', '--list'], cwd=ROOT / 'lib/std', text=True,
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    if ran.returncode == 0 and ran.stdout == (ROOT / 'lib/std/API.txt').read_text():
+        return True, 'API.txt: current'
+    return False, ('API.txt: stale; from the repository root: '
+                   '(cd lib/std && ../../zig-out/bin/kova doc --list > API.txt)')
+
+
+def print_changes(title, changed, routes):
+    print(f'{title}: {len(changed.paths)} changed path(s) since {changed.base[:12]}')
+    for path in changed.paths[:12]:
+        print(f'  {path}')
+    if len(changed.paths) > 12:
+        print(f'  ... +{len(changed.paths) - 12} more')
+    for route, hits in routes:
+        print(f'  route: {reason(route, hits)}')
+
+
+def headline(title, changed, routes, target):
+    """One line: base to target, how many paths changed, and the routes they matched."""
+    n = len(changed.paths)
+    names = ', '.join(route.why for route, _ in routes) or 'no routes'
+    return f'{title}  {changed.base[:12]}→{target} ({n} file{"s" * (n != 1)}: {names})'
+
+
+def target(changed):
+    """HEAD, or `worktree` where `changed` includes uncommitted edits."""
+    if changed.worktree and changed.end != git('rev-parse', 'HEAD^{tree}').strip():
+        return 'worktree'
+    return git('rev-parse', '--short=12', 'HEAD').strip()
+
+
+def show(argv):
+    return shlex.join(map(str, argv)).replace(HEAVY, '$H')
+
+
+def short(step):
+    """A step's command without what every step shares: heavy.sh, the verify flag, the summary."""
+    if step.run:
+        return f'in-process {step.run.__name__}'
+    if step.argv[0] == sys.executable:
+        if '--' in step.argv:  # a check of the changed files: the reason names them
+            return shlex.join([str(Path(step.argv[2]).relative_to(ROOT)), *step.argv[3:step.argv.index('--')]])
+        if '-m' not in step.argv:
+            return shlex.join([str(Path(step.argv[2]).relative_to(ROOT)), *step.argv[3:]])
+        return f'unittest in {step.cwd.relative_to(ROOT)}'
+    if step.argv[:3] == zig_fmt_command([]):
+        return f'zig fmt --check ({len(step.argv) - 3} files)'
+    argv = [str(a) for a in step.argv if a != VERIFY]
+    argv = argv[3:] if argv[0] == HEAVY else argv
+    if argv[0] == sys.executable:
+        argv = [str(Path(a).relative_to(ROOT)) if a.startswith(f'{ROOT}/') else a for a in argv[2:]]
+    return shlex.join(argv).replace(' --summary line', '')
+
+
+def tally(lines):
+    """A step's summary lines in a few words: what passed of what ran; None if they don't say."""
+    text = '\n'.join(lines)
+    for pattern, render in (
+            (r'\S+ outcomes: (\d+) passed, (\d+) not yet, (\d+) failed',
+             lambda m: f'{m[1]} passed, {m[2]} not yet, {m[3]} known wrong' if m[3] != '0' else f'{m[1]} passed, {m[2]} not yet'),
+            (r'cases: (\d+)(?: of \d+)? cases?\b.*?, (\d+) failed', lambda m: f'{int(m[1]) - int(m[2])}/{m[1]}'),
+            (UNITS, lambda m: f'{m[1]}/{m[2]}' + (f', {m[3]} skipped' if m[3] else '')),
+            (r'difftest: (\d+) seeds', lambda m: f'{m[1]} seeds'),
+            (r'value-fuzz: generator \S+, seeds \S+: (\d+) programs, (\d+) passed, (\d+) declined',
+             lambda m: f'{m[2]} passed, {m[3]} known declines of {m[1]}'),
+            # The docs step also runs Python fixtures; keep its corpus block count.
+            (r'check_docs: \d+ files, (\d+) blocks checked, 0 failed', lambda m: f'{m[1]} blocks'),
+            (r'Ran (\d+) tests? in', lambda m: f'{m[1]} tests')):
+        if m := re.search(pattern, text):
+            return render(m)
+    return None
+
+
+class Commands:
+    """The commands a `fast` run has started, each in a process group of its own, so that a red step
+    or an interrupt stops the rest."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.running = set()
+        self.stopped = False
+
+    def call(self, argv, **options):
+        """`argv`'s exit status and the CPU time it and the descendants it waited for took; None
+        if the run has stopped."""
+        with self.lock:
+            if self.stopped:
+                return None
+            child = subprocess.Popen(argv, start_new_session=True, **options)
+            self.running.add(child)
+        try:
+            _, status, usage = os.wait4(child.pid, 0)
+        finally:
+            with self.lock:
+                self.running.discard(child)
+        child.returncode = os.waitstatus_to_exitcode(status)
+        return child.returncode, usage.ru_utime + usage.ru_stime
+
+    def stop(self):
+        with self.lock:
+            self.stopped = True
+            for child in self.running:
+                try:
+                    os.killpg(child.pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+
+
+@dataclass
+class Row:
+    name: str
+    ok: bool
+    seconds: float
+    summary: str
+    count: str | None
+    cpu: float = 0.0
+    rc: int | None = None
+
+
+def run_step(step, commands, scratch, title, verbose, index_env):
+    """One step to its row; None if the run had stopped before it started."""
+    begun = time.monotonic()
+    log = scratch / f'{step.name}.log'
+    if step.prepare:
+        step.prepare()
+    if step.run:
+        if commands.stopped:
+            return None
+        ok, summary = step.run()
+        log.write_text(summary + '\n')
+        return Row(step.name, ok, time.monotonic() - begun, summary,
+                   summary if summary.startswith('not run') else None)
+    if verbose:
+        print(f'{title}: {step.name}: {show(step.argv)}', flush=True)
+    with log.open('w') as out:
+        ran = commands.call(step.argv, cwd=step.cwd, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
+                            env=index_env if step.name == 'private-refs' else {**os.environ, **step.env} if step.env else None)
+    if ran is None:
+        return None
+    rc, cpu = ran
+    lines = log.read_text(errors='replace').splitlines()
+    picked = [line.strip() for line in lines if SUMMARY.match(line)]
+    # The checker's own verdict, else zig's build summary, else the last line.
+    summary = ([p for p in picked if not p.startswith('Build Summary:')] or picked or lines or [''])[-1].strip()
+    ok = rc in step.passing
+    if not ok:
+        summary = f'exit {rc}: {summary}'
+    elif step.validate and (errors := step.validate(picked)):
+        ok, summary = False, errors[0]
+        with log.open('a') as out:
+            out.write('\n'.join(errors) + '\n')
+    return Row(step.name, ok, time.monotonic() - begun, summary, tally(picked), cpu, rc)
+
+
+def run_steps(title, changed, routes, steps, notes, scratch, verbose=False, index_env=None):
+    """Each step as soon as the steps it comes after have passed, the others alongside; the first red
+    stops the rest, which count as not run."""
+    if verbose:
+        print_changes(title, changed, routes)
+        if not steps:
+            print(f'{title}: nothing to check')
+    else:
+        print(headline(title, changed, routes, target(changed)), flush=True)
+    started = time.monotonic()
+    planned = {step.name for step in steps}
+    pending, running, rows, failed = list(steps), {}, {}, None
+    commands = Commands()
+    with ThreadPoolExecutor(max_workers=max(len(steps), 1)) as pool:
+        try:
+            while pending or running:
+                if failed is None:
+                    for step in [s for s in pending if all(d in rows or d not in planned for d in s.after)]:
+                        pending.remove(step)
+                        running[pool.submit(run_step, step, commands, scratch, title, verbose, index_env)] = step
+                if not running:
+                    break
+                done, _ = wait(running, return_when=FIRST_COMPLETED)
+                for future in done:
+                    step = running.pop(future)
+                    row = future.result()
+                    # After a red step, a step that ends red was stopped: not run.
+                    if row is None or (failed is not None and not row.ok):
+                        continue
+                    rows[step.name] = row
+                    if not row.ok:
+                        failed = row
+                        commands.stop()
+        except BaseException:
+            commands.stop()
+            raise
+    total = time.monotonic() - started
+    finished = [rows[step.name] for step in steps if step.name in rows]
+    unrun = [step.name for step in steps if step.name not in rows]
+    cpu = sum(row.cpu for row in finished)
+    if failed:
+        log = scratch / f'{failed.name}.log'
+        if failed.name == 'private-refs':
+            print(log.read_text(errors='replace'), end='')  # its findings, whole
+        elif verbose:
+            print(''.join(f'  {line}\n' for line in log.read_text(errors='replace').splitlines()[-40:]), end='')
+        else:
+            print(f'FAIL {failed.name}{f" (exit {failed.rc})" if failed.rc is not None else ""}  log: {log}')
+            print(''.join(f'  {line}\n' for line in excerpt(log, 30, pick=None)), end='')
+    parts = [f'{row.name} {row.seconds:.1f}s' + (f' ({row.count})' if row.count else '') for row in finished]
+    pass_line = ' · '.join([f'PASS {total:.1f}s (cpu {cpu:.0f}s)', *(parts or ['nothing to check'])])
+    if verbose:
+        print(f'\n{title} receipt (base {changed.base[:12]}, head {git("rev-parse", "--short=12", "HEAD").strip()}'
+              f'{" + working tree" if changed.worktree else ""}):')
+        for row in finished:
+            print(f'  {row.name:<9} {"pass" if row.ok else "FAIL":<4} {row.seconds:7.1f} s  {row.cpu:7.1f} cpu-s  {row.summary}')
+        for name in unrun:
+            print(f'  {name:<9} not run (after {failed.name} failed)')
+        for note in notes:
+            print(f'  note: {note}')
+        print(f'  result: {"FAIL; logs: " + str(scratch) if failed else "pass"}')
+        if not failed:
+            print(pass_line)
+    elif failed:
+        print(f'FAIL {total:.1f}s · {failed.name} failed{", not run: " + ", ".join(unrun) if unrun else ""}'
+              f' (logs: {scratch})')
+    else:
+        print(pass_line)
+        for note in notes:
+            print(f'note: {note}')
+    return None if failed else '\n'.join([pass_line, *(f'note: {note}' for note in notes)])
+
+
+def dry_run(title, changed, routes, steps, notes, verbose=False):
+    if verbose:
+        print_changes(f'{title} (dry run)', changed, routes)
+        for step in steps:
+            what = show(step.argv) if step.argv else f'in-process {step.run.__name__}'
+            print(f'  step {step.name}: {what}\n        why: {step.why}')
+    else:
+        print(headline(f'{title} (dry run)', changed, routes, target(changed)))
+        for step in steps:
+            print(f'  step {step.name}: {short(step)} ({step.why})')
+    if not steps:
+        print('  nothing to check')
+    for note in notes:
+        print(f'  note: {note}')
+    return 0
+
+
+def receipt_root():
+    return Path(git('rev-parse', '--path-format=absolute', '--git-common-dir').strip()) / 'kova-test'
+
+
+def worktree_tree(scratch):
+    # Keep transient trees/blobs as well as the temporary index out of the repository.
+    objects = scratch / 'objects'
+    objects.mkdir(exist_ok=True)
+    alternate = git('rev-parse', '--path-format=absolute', '--git-path', 'objects').strip()
+    env = dict(os.environ, GIT_INDEX_FILE=str(scratch / 'index'), GIT_OBJECT_DIRECTORY=str(objects),
+               GIT_ALTERNATE_OBJECT_DIRECTORIES=alternate)
+    (scratch / 'index').unlink(missing_ok=True)
+    tracked = subprocess.check_output(['git', 'ls-files', '--stage', '-z'], cwd=ROOT)
+    subprocess.run(['git', 'update-index', '-z', '--index-info'], cwd=ROOT, env=env, input=tracked, check=True)
+    git('add', '-A', env=env)
+    return git('write-tree', env=env).strip(), env
+
+
+def fast(args):
+    plan = dict(filters=args.filter or (), only=args.only, snapshot_checks=True, update=args.update)
+    base = git('merge-base', '--', args.base, 'HEAD').strip()
+    scratch = Path(tempfile.mkdtemp(prefix='kova-fast.', dir='/var/tmp'))
+    keep_logs = False
+    try:
+        tree, env = worktree_tree(scratch)
+        if not args.dry_run and not args.update:
+            key = hashlib.sha256(json.dumps([tree, base, plan['filters'], args.only]).encode()).hexdigest()
+            receipt = receipt_root() / 'fast' / key
+            if receipt.is_file():
+                # The pass line, then its notes (what didn't run and why).
+                line, *notes = receipt.read_text().rstrip().split('\n')
+                print('\n'.join([line + ' · saved', *notes]))
+                return 0
+        changed = changes(base, worktree=True, end=tree, env=env)
+        if args.dry_run:
+            return dry_run('fast', changed, *fast_plan(changed, **plan), verbose=args.verbose)
+        result = run_steps('fast', changed, *fast_plan(changed, scratch=scratch, **plan), scratch,
+                           verbose=args.verbose, index_env=env)
+        if result is None:
+            keep_logs = True
+            return 1
+        # A check that rewrites an input did not check a single working-tree snapshot.
+        if not args.update and worktree_tree(scratch)[0] == tree:
+            receipt.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(mode='w', dir=receipt.parent, delete=False) as out:
+                out.write(result + '\n')
+            Path(out.name).replace(receipt)
+        return 0
+    finally:
+        if keep_logs:
+            shutil.rmtree(scratch / 'objects', ignore_errors=True)
+            for staged in scratch.glob('*-cases'):  # the cases the steps ran on copies of
+                shutil.rmtree(staged, ignore_errors=True)
+            (scratch / 'index').unlink(missing_ok=True)
+        else:
+            shutil.rmtree(scratch)
+
+
+# ── main and full ───────────────────────────────────────────────────────────────────────────
+
+MAIN_REF = 'refs/heads/main'
+
+
+def commit(revision):
+    return subprocess.check_output(['git', 'rev-parse', '--verify', '--end-of-options', f'{revision}^{{commit}}'],
+                                   cwd=ROOT, text=True, stderr=subprocess.DEVNULL).strip()
+
+
+def ancestor(sha, tip):
+    return subprocess.run(['git', 'merge-base', '--is-ancestor', sha, tip], cwd=ROOT).returncode == 0
+
+
+def green_base(ref, tip):
+    try:
+        return commit(ref)
+    except subprocess.CalledProcessError:
+        # No green run yet: compare with the oldest commit, which is not marked green.
+        return git('rev-list', '--first-parent', '--max-parents=0', tip).splitlines()[0]
+
+
+@contextmanager
+def detached(sha):
+    with tempfile.TemporaryDirectory(prefix='kova-test.', dir='/var/tmp') as scratch:
+        checkout = Path(scratch) / 'source'
+        try:
+            git('worktree', 'add', '--quiet', '--detach', str(checkout), sha)
+            yield checkout
+        finally:
+            if (checkout / '.git').is_file():
+                git('worktree', 'remove', '--force', str(checkout))
+
+
+# A run checks a commit, never a working tree, and one lock serialises every run in the repository:
+# started from a linked worktree, it checks nothing of that tree's own and only queues.
+REFUSED = ('main and full run only from the main checkout, not from a linked worktree (--dry-run works anywhere).\n'
+           'Check your own work with `python3 tools/test.py fast` (narrow it with --filter CASE or --only STEP) '
+           'and `kova test <case dir>`;\n'
+           'the whole-corpus and heavy lanes run on main after the change lands. '
+           'Report this refusal; do not work around it (retry loops, flock, another checkout).')
+
+
+@contextmanager
+def run_lock(root, holder, *, wait):
+    """The repository's one main/full run lock, `holder` written into it while held.
+
+    A busy lock prints its holder, then waits; without `wait`, yields None instead."""
+    with (root / 'run.lock').open('a+') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            lock.seek(0)
+            running = lock.read().strip() or 'starting a run'
+            if not wait:
+                print('test.py: already running: ' + running, file=sys.stderr)
+                yield None
+                return
+            print('test.py: waiting for the running check: ' + running, file=sys.stderr, flush=True)
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        lock.seek(0)
+        lock.truncate()
+        lock.write(holder + '\n')
+        lock.flush()
+        try:
+            yield lock
+        finally:
+            lock.seek(0)
+            lock.truncate()
+
+
+def integrated(args):
+    tier, only = args.command, args.only
+    if not (args.dry_run or main_checkout()):
+        raise ValueError(REFUSED)
+    tip = commit(MAIN_REF)
+    if args.branch:
+        try:
+            sha = commit(args.branch)
+        except subprocess.CalledProcessError:
+            raise ValueError(f'not a commit: {args.branch}') from None
+    else:
+        try:
+            sha = commit(args.at) if args.at else tip
+        except subprocess.CalledProcessError:
+            raise ValueError(f'not a commit: {args.at}') from None
+        if not ancestor(sha, tip):
+            if not only:
+                raise ValueError(f'{sha} is not an ancestor of main; use --branch {args.at} for a whole branch check')
+            merge_base = git('merge-base', tip, sha).strip()
+            branch_diff = changes(merge_base, worktree=False, end=sha)
+            if not any(re.match(LANE_PATHS[only], path) for path in branch_diff.paths):
+                raise ValueError(f'{sha} is not an ancestor of main and does not change the tooling for {only}')
+    root = receipt_root()
+    suffix = f'-{only}' if only else '-branch' if args.branch else ''
+    directory = root / tier / (sha + suffix)
+    ref = f'refs/kova-test/{tier}-green'
+    report = directory / 'REPORT.md'
+    saved = directory / 'result'
+
+    def prepare():
+        if (directory / 'plan.json').is_file():
+            config = batch.read_plan(directory, sha)
+            changed = changes(config['base'], worktree=False, end=sha)
+        else:
+            base = green_base(ref, tip)
+            previous = root / tier / base / 'ordinary-cases.jsonl'
+            changed = changes(base, worktree=False, end=sha)
+            config = batch.configure(tier, only, changed, previous, branch=bool(args.branch))
+            if config['full'] and not only:
+                config['lane_order'] = batch.timed_lane_order(batch.green_full_receipts(root))
+            main = root / 'main' / sha
+            # A whole `full` takes the lanes `main` already passed on this commit, planned the same.
+            if tier == 'full' and not (only or args.branch) and (main / 'plan.json').is_file():
+                if reuse := batch.reuse(config, batch.Support.at(sha), main):
+                    config['reuse'] = reuse
+        return config, changed
+
+    if args.dry_run:
+        config, changed = prepare()
+        batch.print_plan(config, batch.Support.at(sha), changed, sha=sha, verbose=args.verbose)
+        return 0
+
+    root.mkdir(parents=True, exist_ok=True)
+    with run_lock(root, f'{tier} {sha}; report: {report}', wait=not args.no_wait) as lock:
+        if lock is None:
+            return 75
+        # A run that waited may find this commit already judged.
+        if saved.is_file():
+            if batch.compatible_verdicts(directory) is not None:
+                verdict = saved.read_text().strip()
+                print(f'{verdict.upper()} · saved; report: {report}')
+                return int(verdict != 'pass')
+            # Replan without old lane passes, and don't pair the old result with the new verdicts.
+            (directory / 'plan.json').unlink(missing_ok=True)
+            saved.unlink()
+        config, changed = prepare()
+        with detached(sha) as checkout, batch.in_checkout(checkout):
+            verdict = batch.execute(directory, config, changed, sha, lock.fileno(), verbose=args.verbose)
+        if verdict == 'pass' and not only and not args.branch:
+            git('update-ref', ref, sha)
+        if verdict != 'incomplete':
+            batch.write(saved, verdict + '\n')
+        return int(verdict != 'pass')
+
+
+def interrupt(_signum, _frame):
+    raise KeyboardInterrupt
+
+
+def options(text):
+    parts = [p for p in text.split(',') if p]
+    if not parts:
+        raise argparse.ArgumentTypeError('expected comma-separated case-name substrings')
+    return parts
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest='command', required=True)
+    fast_parser = sub.add_parser('fast', help='Debug checks for what changed in the working tree')
+    fast_parser.add_argument('--base', default='main', help='compare with the merge base of this ref (default: main)')
+    fast_parser.add_argument('--filter', type=options, metavar='CASE[,CASE...]', help='add cases to those routed by the diff')
+    fast_parser.add_argument('--only', choices=FAST_ONLY, help='run this check alone')
+    fast_parser.add_argument('-Dupdate=true', dest='update', action='store_true',
+                             help='regenerate snapshots for the explicit --filter with --only cases; with --only '
+                                  'TARGET, record the cases that pass there')
+    main_parser = sub.add_parser('main', help='whole-corpus and diff-routed checks on a commit of main')
+    full_parser = sub.add_parser('full', help='every lane on a commit of main')
+    for tier, parser in [('main', main_parser), ('full', full_parser)]:
+        source = parser.add_mutually_exclusive_group()
+        source.add_argument('--at', metavar='SHA', help='commit to check (default: tip of main)')
+        source.add_argument('--branch', metavar='REF', help='run every lane on this commit, which need not be on main')
+        parser.add_argument('--only', choices=batch.available_lanes(tier), help='run this lane and its prerequisites')
+        parser.add_argument('--no-wait', action='store_true', help='exit 75 instead of waiting while another run holds the lock')
+    for parser in (fast_parser, main_parser, full_parser):
+        parser.add_argument('--dry-run', action='store_true', help='print the plan and why; run no checks')
+        parser.add_argument('-v', '--verbose', action='store_true', help='show commands and detailed output')
+    args = p.parse_args(argv)
+    if args.command == 'fast':
+        if args.update and not ((args.only == 'cases' and args.filter) or args.only in TARGETS):
+            fast_parser.error('-Dupdate=true requires --only cases and --filter CASE[,CASE...], '
+                              'or --only TARGET (its passing cases, those --filter selects or every case)')
+        return fast(args)
+    if args.branch and args.only:
+        p.error('--branch runs every lane and cannot take --only')
+    return integrated(args)
+
+
+if __name__ == '__main__':
+    from no_core_dumps import no_core_dumps
+    no_core_dumps()  # for every check and program it starts
+    signal.signal(signal.SIGTERM, interrupt)
+    try:
+        raise SystemExit(main())
+    except KeyboardInterrupt:
+        raise SystemExit('test.py: interrupted') from None
+    except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+        raise SystemExit(f'test.py: {exc}')

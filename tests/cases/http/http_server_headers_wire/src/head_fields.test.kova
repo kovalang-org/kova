@@ -1,0 +1,109 @@
+import std
+import std::http
+import std::net
+import std::testing
+import std::time
+
+const REQUEST_START: String = "GET /items/1 HTTP/1.1\r\nHost: shop\r\n"
+
+test "request field names and values reject invalid tokens and control bytes" (
+    sim: testing::World,
+) {
+    let got: List<String> = try heads_served(
+        [
+            "${REQUEST_START}x(note): value\r\n\r\n",
+            "${REQUEST_START}x-note: a\rb\r\n\r\n",
+            "${REQUEST_START}x-note: a\x00b\r\n\r\n",
+            "${REQUEST_START}x-note: a\x7fb\r\n\r\n",
+        ],
+        sim.io(),
+    )
+    for reply in got {
+        testing::expect(reply.starts_with("HTTP/1.1 400 "))
+    }
+}
+
+test "the request head budget includes field lines and leaves room to read the empty line" (
+    sim: testing::World,
+) {
+    let start = "${REQUEST_START}X-Note: "
+    let fill = String.from(List<u8>.filled(65536 - start.len() - 4, 'x'))
+    let got: List<String> = try heads_served(
+        [
+            "${start}${fill}\r\n\r\n",
+            "${start}${fill}x\r\n\r\n",
+            "${start}${fill}xx\r\n\r\n",
+            "${start}${fill}xxxx\r\n\r\n",
+            "${start}${fill}x\n\n",
+            "${start}${fill}xx\n\n",
+        ],
+        sim.io(),
+    )
+    // One byte of budget suffices for the final CR; read_line doesn't count LF.
+    testing::expect(got[0].starts_with("HTTP/1.1 200 "))
+    testing::expect(got[1].starts_with("HTTP/1.1 200 "))
+    testing::expect(got[2].starts_with("HTTP/1.1 431 "))
+    testing::expect(got[3].starts_with("HTTP/1.1 431 "))
+    // An LF-only field still costs as much as a CRLF-terminated field.
+    testing::expect(got[4].starts_with("HTTP/1.1 200 "))
+    testing::expect(got[5].starts_with("HTTP/1.1 431 "))
+}
+
+test "request framing rejects duplicate lengths, mixed framing and unsupported encodings" (
+    sim: testing::World,
+) {
+    let got: List<String> = try heads_served(
+        [
+            "${REQUEST_START}Content-Length: 0\r\ncontent-length: 0\r\n\r\n",
+            "${REQUEST_START}content-length: 0\r\ntransfer-encoding: chunked\r\n\r\n",
+            "${REQUEST_START}transfer-encoding: gzip\r\n\r\n",
+            "${REQUEST_START}transfer-encoding: chunked\r\ntransfer-encoding: chunked\r\n\r\n",
+        ],
+        sim.io(),
+    )
+    testing::expect(got[0].starts_with("HTTP/1.1 400 "))
+    testing::expect(got[1].starts_with("HTTP/1.1 400 "))
+    testing::expect(got[2].starts_with("HTTP/1.1 501 "))
+    testing::expect(got[3].starts_with("HTTP/1.1 501 "))
+}
+
+test "a timeout during request fields closes without a reply" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var listener = try net::Listener.open("127.0.0.1:0", io)
+    let address = "127.0.0.1:${listener.port()}"
+    let shutdown = std::Stop.new()
+    let app = App{ waits: std::Mutex<List<String>>.new(List<String>.new()) }
+    taskgroup (io) {
+        spawn http::serve(
+            mut listener,
+            own routes(),
+            app,
+            http::Limits{ head_time: 1s, .. },
+            shutdown,
+            http::report_faults_to_stderr,
+            io,
+        )
+        try spawn unfinished_heads(address, shutdown, io)
+    }
+}
+
+fn unfinished_heads(address: String, shutdown: std::Stop, io: std::Io) !std::IoError {
+    let result: !std::IoError = check_unfinished_heads(address, io.within(2s))
+    shutdown.request()
+    if result.error != null {
+        return result.error
+    }
+}
+
+fn send_and_close(writer: own net::WriteHalf, bytes: String, io: std::Io) !std::IoError {
+    var output: net::WriteHalf = own writer
+    try output->write(bytes, io)
+}
+
+fn check_unfinished_heads(address: String, io: std::Io) !std::IoError {
+    let partial = "${REQUEST_START}X-Note: partial"
+    let start: std::Instant = time::monotonic(io)
+    let stalled: String = try ask(address, partial, io)
+    testing::expect_eq(stalled, "")
+    testing::expect_eq(time::monotonic(io) - start, 1s)
+}

@@ -1,0 +1,212 @@
+// MessagePack's forms at their edges, cross-checked with msgpack-python 1.2: each length at
+// the last size of a form and the first of the next, every extension form skipped, a map
+// with keys of any kind skipped, `f32`'s range read from an `f64`.
+import std
+import std::hex
+import std::serde
+import std::testing
+import wire::msgpack
+
+fn hex_bytes(text: String) List<u8> {
+    let bytes: List<u8>!std::DecodeError = hex::decode(text)
+    if bytes.error != null {
+        panic("not hex: ${text}")
+    }
+    return bytes
+}
+
+// The first `n` hex digits of what `v` is written as, and `v` read back.
+fn head(v: serde::Serialize, n: usize) String {
+    let bytes: List<u8>!serde::SerializeError = msgpack::serialize(v)
+    if bytes.error != null {
+        panic("msgpack::serialize: ${bytes.error}")
+    }
+    return hex::encode(bytes[0..<(n / 2)])
+}
+
+struct Blob implements serde::Serialize, serde::Deserialize {
+    bytes: List<u8>,
+}
+
+fn (v: Blob).serialize(s: mut serde::Serializer) !serde::SerializeError {
+    try s->write_bytes(v.bytes)
+}
+
+struct Text implements serde::Serialize, serde::Deserialize {
+    text: String,
+}
+
+fn (v: Text).serialize(s: mut serde::Serializer) !serde::SerializeError {
+    try s->write_text(v.text)
+}
+
+// A list of `n` nulls, or a map of `n` keys each holding null.
+struct Nulls implements serde::Serialize, serde::Deserialize {
+    n: usize,
+    map: bool,
+}
+
+fn (v: Nulls).serialize(s: mut serde::Serializer) !serde::SerializeError {
+    if v.map {
+        try s->begin_map(v.n)
+        for i in 0..<v.n {
+            try s->field("${i}")
+            try s->write_null()
+        }
+        return try s->end_map()
+    }
+    try s->begin_list(v.n)
+    for _ in 0..<v.n {
+        try s->write_null()
+    }
+    try s->end_list()
+}
+
+fn Text.deserialize(d: mut serde::Deserializer) Text!serde::DeserializeError {
+    return Text{ text: try d->read_text() }
+}
+
+fn Blob.deserialize(d: mut serde::Deserializer) Blob!serde::DeserializeError {
+    return Blob{ bytes: try d->read_bytes() }
+}
+
+fn Nulls.deserialize(d: mut serde::Deserializer) Nulls!serde::DeserializeError {
+    let kind: serde::Kind = try d->peek()
+    var n: usize = 0
+    if kind == serde::Kind.List {
+        try d->begin_list()
+        for try d->next_item() {
+            try d->read_null()
+            n += 1
+        }
+        return Nulls{ n: n, map: false }
+    }
+    try d->begin_map()
+    for try d->next_key() != null {
+        try d->read_null()
+        n += 1
+    }
+    return Nulls{ n: n, map: true }
+}
+
+// A length and the first bytes it is written with.
+struct Edge {
+    n: usize,
+    want: String,
+}
+
+fn round<T: serde::Deserialize>(v: serde::Serialize) T {
+    let bytes: List<u8>!serde::SerializeError = msgpack::serialize(v)
+    if bytes.error != null {
+        panic("msgpack::serialize: ${bytes.error}")
+    }
+    let back: T!serde::DocumentError = msgpack::deserialize<T>(own bytes)
+    if back.error != null {
+        panic("msgpack::deserialize: ${back.error}")
+    }
+    return back
+}
+
+test "MessagePack: each length at the edge of its form, written and read" {
+    for e in [
+        Edge{ n: 31, want: "bf" },
+        Edge{ n: 32, want: "d920" },
+        Edge{ n: 255, want: "d9ff" },
+        Edge{ n: 256, want: "da0100" },
+        Edge{ n: 65535, want: "daffff" },
+        Edge{ n: 65536, want: "db00010000" },
+    ] {
+        let v = Text{ text: "x".repeat(e.n) }
+        testing::expect_eq(head(v, e.want.len()), e.want)
+        testing::expect_eq(round<Text>(v).text.len(), e.n)
+    }
+    for e in [
+        Edge{ n: 0, want: "c400" },
+        Edge{ n: 255, want: "c4ff" },
+        Edge{ n: 256, want: "c50100" },
+        Edge{ n: 65535, want: "c5ffff" },
+        Edge{ n: 65536, want: "c600010000" },
+    ] {
+        let v = Blob{ bytes: List<u8>.filled(e.n, 7) }
+        testing::expect_eq(head(v, e.want.len()), e.want)
+        testing::expect_eq(round<Blob>(v).bytes.len(), e.n)
+    }
+    for e in [
+        Edge{ n: 15, want: "9f" },
+        Edge{ n: 16, want: "dc0010" },
+        Edge{ n: 65535, want: "dcffff" },
+        Edge{ n: 65536, want: "dd00010000" },
+    ] {
+        let list = Nulls{ n: e.n, map: false }
+        testing::expect_eq(head(list, e.want.len()), e.want)
+        testing::expect_eq(round<Nulls>(list).n, e.n)
+    }
+    for e in [
+        Edge{ n: 15, want: "8f" },
+        Edge{ n: 16, want: "de0010" },
+        Edge{ n: 65535, want: "deffff" },
+        Edge{ n: 65536, want: "df00010000" },
+    ] {
+        let map = Nulls{ n: e.n, map: true }
+        testing::expect_eq(head(map, e.want.len()), e.want)
+        testing::expect_eq(round<Nulls>(map).n, e.n)
+    }
+}
+
+test "MessagePack: every extension form skipped, and one cut short refused" {
+    // {"x": <extension of type 1>, "orders": []}
+    for ext in [
+        "d40102",
+        "d501${"02".repeat(2)}",
+        "d601${"02".repeat(4)}",
+        "d701${"02".repeat(8)}",
+        "d801${"02".repeat(16)}",
+        "c70001",
+        "c70301${"02".repeat(3)}",
+        "c8000301${"02".repeat(3)}",
+        "c90000000301${"02".repeat(3)}",
+        "92d40102c70001",
+    ] {
+        let batch: Batch = try msgpack::deserialize<Batch>(
+            hex_bytes("82a178${ext}a66f726465727390"),
+        )
+        testing::expect_eq(batch.orders.len(), 0)
+    }
+    // An ext 32 of 2^32 - 1 bytes in 6.
+    let cut: Batch!serde::DocumentError = msgpack::deserialize<Batch>(
+        hex_bytes("82a178c9ffffffff01"),
+    )
+    testing::expect_eq("${cut.error}", "x: invalid syntax (byte 8)")
+}
+
+test "MessagePack: an f64 read as f32 at the edge of f32's range" {
+    testing::expect_eq(
+        (try msgpack::deserialize<Single>(hex_bytes("cb47efffffe0000000"))).value,
+        f32.MAX,
+    )
+    for past in ["cb47effffff0000000", "cbc7effffff0000000"] {
+        let got: Single!serde::DocumentError = msgpack::deserialize<Single>(hex_bytes(past))
+        testing::expect_eq("${got.error}", "number out of range (byte 0)")
+    }
+    testing::expect_eq(
+        (try msgpack::deserialize<Single>(hex_bytes("cb7ff0000000000000"))).value,
+        f32.INF,
+    )
+}
+
+test "MessagePack: a map whose keys aren't text is skipped, never read" {
+    // {"x": {1: [2], [3]: 4}, "orders": []}
+    let batch: Batch = try msgpack::deserialize<Batch>(
+        hex_bytes("82a17882019102910304a66f726465727390"),
+    )
+    testing::expect_eq(batch.orders.len(), 0)
+    // {"x": {[[…]]: 0}}, 64 deep, then 65: a key counts depth as a value does.
+    let limit: Batch!serde::DocumentError = msgpack::deserialize<Batch>(
+        hex_bytes("81a17881${"91".repeat(61)}9000"),
+    )
+    testing::expect_eq("${limit.error}", "orders: missing required key (byte 67)")
+    let deep: Batch!serde::DocumentError = msgpack::deserialize<Batch>(
+        hex_bytes("81a17881${"91".repeat(62)}9000"),
+    )
+    testing::expect_eq("${deep.error}", "x: nested too deep (byte 66)")
+}

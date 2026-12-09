@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# needs: objdump
+set -euo pipefail
+kova=$1
+here=$(dirname "$(realpath "$0")")
+cd "$3"
+cp "$here/main.kova" app.kova
+"$kova" build --release --internal-symbols --out-dir=. app.kova
+[[ $(./app) == '22 true' ]]
+for name in sum first_miss; do
+    objdump -d --no-show-raw-insn --disassemble="app::$name" app > "$name.asm"
+    grep -Fq "<app::$name>:" "$name.asm"
+    if grep -Eq '[[:space:]]callq?[[:space:]].*<app::Row.shift>' "$name.asm"; then
+        echo "$name: Row.shift stayed out of line" >&2
+        exit 1
+    fi
+done
+# The tag-only traversal needs no fill. The other loop copies the absent
+# value out through its result ABI and must keep the fill inside the loop,
+# as well as its own fill when the loop finishes without an early return.
+if grep -Eq '[[:space:]]callq?[[:space:]].*<memset>' sum.asm; then
+    echo 'sum: a miss still clears the optional payload' >&2
+    exit 1
+fi
+if [[ $(grep -Ec '[[:space:]]callq?[[:space:]].*<memset>' first_miss.asm) != 2 ]]; then
+    echo 'first_miss: expected both whole-result fills' >&2
+    exit 1
+fi

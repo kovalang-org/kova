@@ -1,0 +1,215 @@
+import std
+import std::http
+import std::net
+import std::testing
+import std::time
+
+// A handler that answers with the body unread: `std` waits for none of it, so a client that
+// sends the head and waits has the answer at once, which says the connection closes.
+
+test "an answer with the body unread goes at once to a client that waits to send it" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    let start: std::Instant = time::monotonic(io)
+    let got: List<String> = try Upload.Length.answers(io)
+    testing::expect_eq(
+        got[0],
+        "HTTP/1.1 413 Content Too Large\ncontent-type: text/plain; charset=utf-8\ncontent-length: 7\nconnection: close\n\nno room",
+    )
+    testing::expect_eq(got[1], "")
+    testing::expect_eq(time::monotonic(io) - start, 0ms)
+}
+
+test "the same for a body in chunks" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let start: std::Instant = time::monotonic(io)
+    let got: List<String> = try Upload.Chunks.answers(io)
+    testing::expect_eq(
+        got[0],
+        "HTTP/1.1 413 Content Too Large\ncontent-type: text/plain; charset=utf-8\ncontent-length: 7\nconnection: close\n\nno room",
+    )
+    testing::expect_eq(got[1], "")
+    testing::expect_eq(time::monotonic(io) - start, 0ms)
+}
+
+// A body that came with the head is read past, and the connection goes on.
+test "a body that came with the head: the connection goes on" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let got: List<String> = try Upload.Whole.answers(io)
+    testing::expect_eq(
+        got[0],
+        "HTTP/1.1 413 Content Too Large\ncontent-type: text/plain; charset=utf-8\ncontent-length: 7\n\nno room",
+    )
+    testing::expect_eq(
+        got[1],
+        "HTTP/1.1 413 Content Too Large\ncontent-type: text/plain; charset=utf-8\ncontent-length: 7\nconnection: close\n\nno room",
+    )
+}
+
+// The same for a body in chunks: its chunks' lines are read past too, to the second request.
+test "a body in chunks that came with the head: the connection goes on" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let got: List<String> = try Upload.WholeChunks.answers(io)
+    testing::expect_eq(
+        got[0],
+        "HTTP/1.1 413 Content Too Large\ncontent-type: text/plain; charset=utf-8\ncontent-length: 7\n\nno room",
+    )
+    testing::expect_eq(
+        got[1],
+        "HTTP/1.1 413 Content Too Large\ncontent-type: text/plain; charset=utf-8\ncontent-length: 7\nconnection: close\n\nno room",
+    )
+}
+
+// A stream opened with the body unread: its head says the connection closes.
+test "a stream with the body unread says the connection closes" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let got: List<String> = try Upload.Stream.answers(io)
+    testing::expect_eq(got[0], "HTTP/1.1 200 OK\ntransfer-encoding: chunked\nconnection: close\n\n")
+}
+
+// On the real OS, the client's wait held to 5 s, where the server's limit for a body idle
+// is 30 s.
+test "an answer with the body unread goes at once on the real network" (io: std::Io) {
+    let got: List<String> = try Upload.Length.answers(io)
+    testing::expect_eq(
+        got[0],
+        "HTTP/1.1 413 Content Too Large\ncontent-type: text/plain; charset=utf-8\ncontent-length: 7\nconnection: close\n\nno room",
+    )
+    testing::expect_eq(got[1], "")
+}
+
+// A body of 16 MiB, more than the sockets hold, sent whole before the client reads: the
+// close is staged, so the client's writes all go and it gets the answer, not a reset.
+test "a client that sends the whole body before it reads gets the answer" (io: std::Io) {
+    let got: List<String> = try Upload.Big.answers(io)
+    testing::expect_eq(
+        got[0],
+        "HTTP/1.1 413 Content Too Large\ncontent-type: text/plain; charset=utf-8\ncontent-length: 7\nconnection: close\n\nno room",
+    )
+    testing::expect_eq(got[1], "")
+}
+
+// What the client sends.
+enum Upload {
+    // The head of a body of 1 MiB, by its length; then it waits.
+    Length,
+    // The head of a body in chunks; then it waits.
+    Chunks,
+    // A head and its body of 3 bytes, at once, twice, the second asking to close.
+    Whole,
+    // The same, the first body in chunks.
+    WholeChunks,
+    // The head of a body of 16 MiB and the body, at once.
+    Big,
+    // The head of a body for a handler that answers with a stream.
+    Stream,
+}
+
+// Serves the uploads on a new listener while a raw client sends `upload`, and gives the
+// answer it read, then what followed it: empty where the server closed the connection.
+fn (upload: Upload).answers(io: std::Io) List<String>!std::IoError {
+    var listener = try net::Listener.open("127.0.0.1:0", io)
+    let address = "127.0.0.1:${listener.port()}"
+    let shutdown = std::Stop.new()
+    let app = App{ waits: std::Mutex<List<String>>.new(List<String>.new()) }
+    let got: List<String>!std::IoError
+    taskgroup (io) {
+        spawn http::serve(
+            mut listener,
+            own uploads(),
+            app,
+            http::Limits{ .. },
+            shutdown,
+            http::report_faults_to_stderr,
+            io,
+        )
+        got = spawn upload_then_stop(address, upload, shutdown, io)
+    }
+    if got.error != null {
+        return got.error
+    }
+    return got
+}
+
+fn upload_then_stop(
+    address: String,
+    upload: Upload,
+    shutdown: std::Stop,
+    io: std::Io,
+) List<String>!std::IoError {
+    let got: List<String>!std::IoError = send_upload(address, upload, io.within(5s))
+    shutdown.request()
+    if got.error != null {
+        return got.error
+    }
+    return got
+}
+
+fn send_upload(address: String, upload: Upload, io: std::Io) List<String>!std::IoError {
+    var c = try Client.open(address, io)
+    match upload {
+        Upload.Length => {
+            try c->send(
+                "PUT /uploads HTTP/1.1\r\nhost: shop\r\ncontent-length: 1048576\r\n\r\n",
+                io,
+            )
+        }
+        Upload.Chunks => {
+            try c->send(
+                "PUT /uploads HTTP/1.1\r\nhost: shop\r\ntransfer-encoding: chunked\r\n\r\n",
+                io,
+            )
+        }
+        Upload.Whole => {
+            try c->send(
+                "PUT /uploads HTTP/1.1\r\nhost: shop\r\ncontent-length: 3\r\n\r\nabcPUT /uploads HTTP/1.1\r\nhost: shop\r\ncontent-length: 3\r\nconnection: close\r\n\r\nabc",
+                io,
+            )
+        }
+        Upload.WholeChunks => {
+            try c->send(
+                "PUT /uploads HTTP/1.1\r\nhost: shop\r\ntransfer-encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\nPUT /uploads HTTP/1.1\r\nhost: shop\r\ncontent-length: 3\r\nconnection: close\r\n\r\nabc",
+                io,
+            )
+        }
+        Upload.Big => {
+            let body = String.from(List<u8>.filled(16777216, 'x'))
+            try c->send(
+                "PUT /uploads HTTP/1.1\r\nhost: shop\r\ncontent-length: 16777216\r\n\r\n${body}",
+                io,
+            )
+        }
+        Upload.Stream => {
+            try c->send(
+                "PUT /streams HTTP/1.1\r\nhost: shop\r\ncontent-length: 1048576\r\n\r\n",
+                io,
+            )
+        }
+    }
+    var got = List<String>.new()
+    for _ in 0..<2 {
+        let a: String = try c->answer(false, io)
+        got->push(own a)
+    }
+    return got
+}
+
+fn uploads() http::Routes<App> {
+    var table = http::Routes<App>.new()
+    table->add(http::Method.Put, "/uploads", no_room)
+    table->add(http::Method.Put, "/streams", streams_unread)
+    return table
+}
+
+// Answers at the head, the body unread.
+fn no_room(_: http::Request, _: App, _: std::Io) http::Response!std::IoError {
+    return http::Response.text(413, "no room")
+}
+
+// Answers with a stream, the body unread.
+fn streams_unread(req: own http::Request, _: App, io: std::Io) http::Response!std::IoError {
+    var out = try http::Stream.open(own req, 200, http::Headers.new(), io)
+    try out->write("streamed", io)
+    return try (own out).finish(io)
+}

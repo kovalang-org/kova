@@ -1,0 +1,64 @@
+// The client's side: `tls::Connection.client` against the fake peer at tls12.example, then
+// "ping", the peer's answer read to its close_notify, and close.
+import std
+import std::net
+import std::tls
+import std::x509
+
+// Connects for `name`, trusting `root`, to a peer at tls12.example that serves `plan`, run on
+// this task.
+fn (plan: Plan).against(name: String, root: []String, io: std::Io) Seen!std::IoError {
+    var listener = try net::Listener.open("tls12.example:443", io)
+    let heard: String
+    let outcome: String
+    taskgroup (io) {
+        outcome = spawn connect(name, root, io)
+        heard = try serve(mut listener, plan, io)
+    }
+    return Seen{ outcome: own outcome, heard: own heard }
+}
+
+// The handshake for `name`, trusting `root`, then "ping" and what comes back: `shaken, read
+// TEXT`, or the failure's kind and where it came.
+fn connect(name: String, root: []String, io: std::Io) String {
+    let roots: tls::Roots!x509::ParseError = tls::Roots.parse_pem(pem(root))
+    if roots.error != null {
+        return "roots: ${roots.error.kind}"
+    }
+    let conn: net::Connection!std::IoError = net::Connection.open("tls12.example:443", io)
+    if conn.error != null {
+        return "${conn.error:?}"
+    }
+    var secure: tls::Connection!std::IoError = tls::Connection.client(own conn, name, roots, io)
+    if secure.error != null {
+        return "${secure.error:?}"
+    }
+    let wrote: !std::IoError = secure->write("ping", io)
+    if wrote.error != null {
+        return "write: ${wrote.error:?}"
+    }
+    var read = List<u8>.new()
+    var buf = List<u8>.filled(64, 0)
+    for {
+        let got: ?[]u8!std::IoError = secure->read(mut buf, io)
+        if got.error != null {
+            return "read: ${got.error:?}"
+        }
+        if got == null {
+            break
+        }
+        read->append(got)
+    }
+    let closed: !std::IoError = (own secure).close(io)
+    if closed.error != null {
+        return "close: ${closed.error:?}"
+    }
+    return "shaken, read ${String.from(own read)}"
+}
+
+// What a whole handshake and exchange looks like from the peer's side: the client's key
+// share, its change_cipher_spec and Finished, its "ping", its close_notify.
+const WHOLE: String = "key exchange, ccs, finished, data ping, warning 0"
+
+// The client's side of a whole one.
+const SHAKEN: String = "shaken, read pong"

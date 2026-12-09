@@ -1,0 +1,99 @@
+import std
+import std::testing
+import std::time
+
+enum Failure implements std::Error, std::Equality {
+    Task,
+    Body,
+}
+
+fn fail_task() !Failure {
+    return Failure.Task
+}
+
+fn fail_body() !Failure {
+    return Failure.Body
+}
+
+fn must_not_start() {
+    panic("ran a cancelled pending task")
+}
+
+fn sleep_until_cancelled(io: std::Io) {
+    let waited: !std::IoError = time::sleep(1h, io)
+    testing::expect(waited.error != null)
+    // A stopped capability stays stopped, rather than merely losing one wait.
+    let again: !std::IoError = time::sleep(1h, io)
+    testing::expect(again.error != null)
+}
+
+fn cancel_with_return(io: std::Io) u32!Failure {
+    taskgroup (io, limit: 1) {
+        spawn sleep_until_cancelled(io)
+        spawn must_not_start()
+        testing::expect(time::sleep(1ns, io).error == null)
+        return 37
+    }
+}
+
+fn return_after_task_failure(io: std::Io) u32!Failure {
+    taskgroup (io) {
+        try spawn fail_task()
+        testing::expect(time::sleep(1ns, io).error == null)
+        return 42
+    }
+}
+
+fn body_error_after_task_failure(io: std::Io) !Failure {
+    taskgroup (io) {
+        try spawn fail_task()
+        testing::expect(time::sleep(1ns, io).error == null)
+        try fail_body()
+    }
+}
+
+test "return cancels started and queued tasks and keeps the original value" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    testing::expect_eq(try cancel_with_return(io), 37)
+    testing::expect_eq(try return_after_task_failure(io), 42)
+}
+
+test "a try leaving a group keeps the body error instead of its first task failure" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    testing::expect_err(body_error_after_task_failure(io), Failure.Body)
+}
+
+test "continue and break cross an inner hold and group, but not the outer hold" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    loop_exits(io)
+}
+
+fn loop_exits(io: std::Io) {
+    let outer = std::Mutex<u32>.new(0)
+    let inner = std::Mutex<u32>.new(0)
+    lock mut outer {
+        for i in 0..<3 {
+            taskgroup (io) {
+                spawn sleep_until_cancelled(io)
+                lock mut inner {
+                    inner.* += 1
+                    if i == 0 {
+                        continue
+                    }
+                    break
+                }
+            }
+        }
+        outer.* += 1
+    }
+    lock inner {
+        testing::expect_eq(inner, 2)
+    }
+    lock outer {
+        testing::expect_eq(outer, 1)
+    }
+}

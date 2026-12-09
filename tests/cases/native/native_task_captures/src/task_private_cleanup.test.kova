@@ -1,0 +1,95 @@
+import std
+import std::stderr
+import std::testing
+import std::time
+
+struct PrivateReceipt implements std::Cleanup {
+    closed: std::Stop,
+}
+
+fn (r: mut PrivateReceipt)->cleanup() {
+    if r.closed.requested() {
+        panic("private receipt dropped twice")
+    }
+    r.closed.request()
+}
+
+enum PrivateFailure implements std::Error, std::Equality {
+    Stop,
+}
+
+fn cancel_private(io: std::Io) !PrivateFailure {
+    testing::expect(time::sleep(1ns, io).error == null)
+    return PrivateFailure.Stop
+}
+
+fn replace_until_cancelled(
+    marker: String,
+    receipt: mut PrivateReceipt,
+    next: own PrivateReceipt,
+    io: std::Io,
+) {
+    receipt.* = own next
+    testing::expect(!receipt.closed.requested())
+    testing::expect(time::sleep(1h, io).error != null)
+    testing::expect(!receipt.closed.requested())
+    stderr::print(marker, io)
+}
+
+fn skip_private(_: mut []PrivateReceipt) {
+    panic("queued private capture ran")
+}
+
+fn cancel_with_private_arguments(
+    before: own std::Stop,
+    after: own std::Stop,
+    pending_stop: own std::Stop,
+    io: std::Io,
+) !PrivateFailure {
+    let receipt = PrivateReceipt{ closed: own before }
+    let pending_receipts = List<PrivateReceipt>.from([PrivateReceipt{ closed: own pending_stop }])
+    taskgroup (io, limit: 2) {
+        spawn replace_until_cancelled(
+            "worker observed cancellation\n",
+            own receipt,
+            PrivateReceipt{ closed: own after },
+            io,
+        )
+        try spawn cancel_private(io)
+        spawn skip_private(own pending_receipts)
+    }
+}
+
+test "cancelling drops a running task's replacement and a queued task's original once" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    let before = std::Stop.new()
+    let after = std::Stop.new()
+    let pending_stop = std::Stop.new()
+    let watch_before: std::Stop = before.after(0s)
+    let watch_after: std::Stop = after.after(0s)
+    let watch_skipped: std::Stop = pending_stop.after(0s)
+    testing::expect_err(
+        cancel_with_private_arguments(own before, own after, own pending_stop, io),
+        PrivateFailure.Stop,
+    )
+    testing::expect_eq(sim.stderr(), "worker observed cancellation\n")
+    testing::expect(
+        watch_before.requested() && watch_after.requested() && watch_skipped.requested(),
+    )
+}
+
+fn panic_after_private_replacement(text: mut String) {
+    text.* = "${text}!"
+    testing::expect_eq(text, "original!")
+    panic("task panicked after private replacement")
+}
+
+test "a panic after replacing a private argument is fatal" (
+    io: std::Io,
+) panics "task panicked after private replacement" {
+    taskgroup (io) {
+        spawn panic_after_private_replacement(own "original")
+    }
+}

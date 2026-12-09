@@ -1,0 +1,254 @@
+// The json benchmark: generate a document of user records (~20 MB of text), parse it, walk it
+// counting what it holds, and write it back out. json.kova, parse.kova and write.kova are tests/cases/encoding/json's,
+// less the functions this program doesn't call.
+import std::testing
+
+fn run_json() !ParseError {
+    var random = Random{ state: 2463534242 }
+    let text: String = random->users(45_000).to_text()
+    let doc: Json = try parse(text, 64)
+    var stats = Stats.zero()
+    stats->add(doc)
+    // Compact output is canonical, so writing what was parsed gives back the same text.
+    testing::expect(doc.to_text() == text)
+    testing::expect_eq(stats.checksum(), 111_208_837_418_525)
+}
+
+// xorshift32, the generator every version of this benchmark shares.
+struct Random {
+    state: u32,
+}
+
+fn (random: mut Random)->next() u32 {
+    var x: u32 = random.state
+    x ^= x << 13
+    x ^= x >> 17
+    x ^= x << 5
+    random.state = x
+    return x
+}
+
+// A draw from 0 to n - 1.
+fn (random: mut Random)->below(n: u32) u32 {
+    return random->next() % n
+}
+
+// A draw from lo to hi - 1.
+fn (random: mut Random)->between(lo: i64, hi: i64) i64 {
+    return lo + i64(random->below(u32(hi - lo)))
+}
+
+// An amount of money, a whole number of cents from lo to hi - 1.
+fn (random: mut Random)->cents(lo: i64, hi: i64) f64 {
+    return f64(random->between(lo, hi)) / 100.0
+}
+
+// An array of count user records, ids from 1.
+fn (random: mut Random)->users(count: u32) Json {
+    var items = List<Json>.new()
+    for id in 1..=count {
+        items->push(random->user(id))
+    }
+    return Json.Arr{ items: own items }
+}
+
+// One record. The fields are drawn in the order they are written, as every version does.
+fn (random: mut Random)->user(id: u32) Json {
+    let first: String = random->word()
+    let last: String = random->word()
+    var fields = List<Member>.new()
+    fields->push(Member{ key: "id", val: number(id) })
+    fields->push(Member{ key: "name", val: Json.Str{ val: "${first} ${last}" } })
+    fields->push(Member{ key: "email", val: Json.Str{ val: "${first}.${last}@example.com" } })
+    fields->push(Member{ key: "age", val: number(18 + random->below(60)) })
+    fields->push(Member{ key: "active", val: Json.Bool{ val: random->below(4) != 0 } })
+    fields->push(Member{ key: "score", val: Json.Num{ val: random->cents(0, 10_000) } })
+    fields->push(
+        Member{ key: "balance", val: Json.Num{ val: random->cents(-1_000_000, 1_000_000) } },
+    )
+    let manager: Json
+    if random->below(4) == 0 {
+        manager = Json.Null
+    } else {
+        manager = number(1 + random->below(id))
+    }
+    fields->push(Member{ key: "manager", val: own manager })
+    var tags = List<Json>.new()
+    for _ in 0..<random->below(5) {
+        tags->push(Json.Str{ val: random->word() })
+    }
+    fields->push(Member{ key: "tags", val: Json.Arr{ items: own tags } })
+    fields->push(Member{ key: "address", val: random->address() })
+    fields->push(Member{ key: "notes", val: Json.Str{ val: random->sentence() } })
+    var history = List<Json>.new()
+    for _ in 0..<random->below(4) {
+        history->push(random->event())
+    }
+    fields->push(Member{ key: "history", val: Json.Arr{ items: own history } })
+    return Json.Obj{ members: own fields }
+}
+
+fn (random: mut Random)->address() Json {
+    let street = "${1 + random->below(9999)} ${random->word()} street"
+    let city: String = random->word()
+    let zip = "${10_000 + random->below(90_000)}"
+    // Degrees to five places, about a metre.
+    let lat = f64(random->between(-9_000_000, 9_000_000)) / 100_000.0
+    let lng = f64(random->between(-18_000_000, 18_000_000)) / 100_000.0
+    var geo = List<Member>.new()
+    geo->push(Member{ key: "lat", val: Json.Num{ val: lat } })
+    geo->push(Member{ key: "lng", val: Json.Num{ val: lng } })
+    var fields = List<Member>.new()
+    fields->push(Member{ key: "street", val: Json.Str{ val: own street } })
+    fields->push(Member{ key: "city", val: Json.Str{ val: own city } })
+    fields->push(Member{ key: "zip", val: Json.Str{ val: own zip } })
+    fields->push(Member{ key: "geo", val: Json.Obj{ members: own geo } })
+    return Json.Obj{ members: own fields }
+}
+
+// Something the user did: a purchase or a refund has an amount, anything else a null one.
+fn (random: mut Random)->event() Json {
+    var fields = List<Member>.new()
+    fields->push(Member{ key: "at", val: number(1_600_000_000 + random->below(100_000_000)) })
+    let action: u32 = random->below(4)
+    fields->push(Member{ key: "action", val: Json.Str{ val: action_name(action) } })
+    let amount: Json
+    if action >= 2 {
+        amount = Json.Num{ val: random->cents(1, 50_000) }
+    } else {
+        amount = Json.Null
+    }
+    fields->push(Member{ key: "amount", val: own amount })
+    return Json.Obj{ members: own fields }
+}
+
+fn action_name(action: u32) String {
+    match action {
+        0 => return "login"
+        1 => return "logout"
+        2 => return "purchase"
+        _ => return "refund"
+    }
+}
+
+fn number(n: u32) Json {
+    return Json.Num{ val: f64(n) }
+}
+
+// A lowercase word of two to four syllables.
+fn (random: mut Random)->word() String {
+    let consonants = "bcdfghjklmnprstvz"
+    let vowels = "aeiou"
+    var out = ""
+    let syllables: u32 = 2 + random->below(3)
+    out->reserve(usize(syllables) * 2)
+    for _ in 0..<syllables {
+        out->push(consonants[usize(random->below(17))])
+        out->push(vowels[usize(random->below(5))])
+    }
+    return out
+}
+
+// Four to fifteen words and a full stop. A few words are quoted or follow a backslash, and a
+// few breaks are a newline or a tab, so the writer has escapes to write.
+fn (random: mut Random)->sentence() String {
+    var out = ""
+    let words: u32 = 4 + random->below(12)
+    for i in 0..<words {
+        if i > 0 {
+            match random->below(16) {
+                0 => out->append("\n")
+                1 => out->append("\t")
+                _ => out->append(" ")
+            }
+        }
+        let w: String = random->word()
+        match random->below(16) {
+            0 => out->append("\"${w}\"")
+            1 => out->append("\\${w}")
+            _ => out->append(w)
+        }
+    }
+    out->append(".")
+    return out
+}
+
+// What the walk counts. None of it depends on the order of an object's keys or on how a float
+// is written, which differ between JSON libraries.
+struct Stats {
+    nulls: u64,
+    trues: u64,
+    falses: u64,
+    numbers: u64,
+    strings: u64,
+    arrays: u64,
+    objects: u64,
+    string_bytes: u64,  // of values and keys
+    number_sum: i64,  // of each number cut to an integer
+}
+
+fn Stats.zero() Stats {
+    return Stats{
+        nulls: 0,
+        trues: 0,
+        falses: 0,
+        numbers: 0,
+        strings: 0,
+        arrays: 0,
+        objects: 0,
+        string_bytes: 0,
+        number_sum: 0,
+    }
+}
+
+fn (s: mut Stats)->add(j: Json) {
+    match j {
+        Json.Null => s.nulls += 1
+        Json.Bool => {
+            if j.val {
+                s.trues += 1
+            } else {
+                s.falses += 1
+            }
+        }
+        Json.Num => {
+            s.numbers += 1
+            s.number_sum += i64(j.val)
+        }
+        Json.Str => {
+            s.strings += 1
+            s.string_bytes += u64(j.val.len())
+        }
+        Json.Arr => {
+            s.arrays += 1
+            for item in j.items {
+                s->add(item)
+            }
+        }
+        Json.Obj => {
+            s.objects += 1
+            for m in j.members {
+                s.string_bytes += u64(m.key.len())
+                s->add(m.val)
+            }
+        }
+    }
+}
+
+// Each count times its own prime, so two counts that trade places change the sum.
+fn (s: Stats).checksum() i64 {
+    let counts: u64 = (
+        s.nulls
+        + 3 * s.trues
+        + 5 * s.falses
+        + 7 * s.numbers
+        + 11 * s.strings
+        + 13 * s.arrays
+        + 17 * s.objects
+    )
+    return i64(counts + s.string_bytes) + s.number_sum
+}
+
+fn main() {
+    testing::expect(run_json().error == null)
+}

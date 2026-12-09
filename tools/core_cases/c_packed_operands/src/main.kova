@@ -1,0 +1,93 @@
+import c
+import std
+import std::ptr
+
+struct Stop implements std::Error {
+    code: u32,
+}
+
+fn at(calls: mut u32, i: usize) usize {
+    calls.* += 1
+    return i
+}
+
+fn amount(stop: bool) u32!Stop {
+    if stop {
+        return Stop{ code: 9 }
+    }
+    return 5
+}
+
+// An operand after the packed borrow exits early: C is not called, and the
+// field keeps its value.
+#c(never_blocks)
+fn bump_by(h: mut c::struct_header, stop: bool) !Stop {
+    c::bump(mut h.len, try amount(stop))
+}
+
+#c(never_blocks)
+fn packed_fields() {
+    var h = c::struct_header.zero()
+    h.tag = 1
+    h.len = 7
+    // C gets an aligned copy; the field holds C's write once the call returns.
+    if c::bump(mut h.len, 3) != 7 || h.len != 10 || h.tag != 1 {
+        panic("a packed field borrowed with mut")
+    }
+    var f = c::struct_frame.zero()
+    f.kind = 3
+    f.inner.len = 100
+    f.stamp = 0x1122334455667788
+    c::swap_pair(mut f.inner.len, mut f.stamp)
+    if f.inner.len != 0x55667788 || f.stamp != 100 || f.kind != 3 || f.inner.tag != 0 {
+        panic("two nested packed fields in one call")
+    }
+    var hs = [3]c::struct_header.filled(c::struct_header.zero())
+    var calls: u32 = 0
+    c::bump(mut hs[at(mut calls, 1)].len, 4)
+    if calls != 1 || hs[1].len != 4 || hs[0].len != 0 || hs[2].len != 0 {
+        panic("a packed field of an item, its index evaluated once")
+    }
+    let ten: export fn(mut u32) = c::add_ten
+    ptr::call(ten, mut h.len)
+    if h.len != 20 {
+        panic("a packed field through a function pointer")
+    }
+    let done: !Stop = bump_by(mut h, false)
+    if done.error != null || h.len != 25 {
+        panic("the call after its operands")
+    }
+    let stopped: !Stop = bump_by(mut h, true)
+    if stopped.error == null || stopped.error.code != 9 || h.len != 25 {
+        panic("an operand's early exit")
+    }
+}
+
+#c(never_blocks)
+fn counted() {
+    let sum: export fn([]u32) u64 = c::sum_words
+    let length: export fn(String) usize = c::text_length
+    let raise: export fn(mut []u32) = c::raise_words
+    var words = [3]u32.filled(4)
+    var none = List<u32>.new()
+    if (
+        ptr::call(sum, words) != 12
+        || ptr::call(sum, none) != 0
+        || ptr::call(sum, words[1..<1]) != 0
+    ) {
+        panic("a slice as its address and count")
+    }
+    if ptr::call(length, "packed") != 6 || ptr::call(length, "") != 0 {
+        panic("a String as its address and count")
+    }
+    ptr::call(raise, mut words)
+    ptr::call(raise, mut none)
+    if words[0] != 5 || words[2] != 5 || none.len() != 0 {
+        panic("a writable slice as its address and count")
+    }
+}
+
+fn main() {
+    packed_fields()
+    counted()
+}

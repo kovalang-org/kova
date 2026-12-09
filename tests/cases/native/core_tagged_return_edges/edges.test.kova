@@ -1,0 +1,185 @@
+import std
+import std::ptr
+import std::testing
+
+enum Fault implements std::Error, std::Equality {
+    Bad,
+}
+
+struct ContextFault implements std::Error {
+    after: u8,
+    cause: Fault,
+}
+
+enum Leaf {
+    Small {
+        byte: u8,
+        word: u16,
+    },
+    Wide {
+        word: u64,
+    },
+}
+
+struct Receiver {
+    n: u8,
+    result: Leaf,
+}
+
+fn (r: mut Receiver)->advance(fail: bool) u16!Fault {
+    r.n += 1
+    if fail {
+        return Fault.Bad
+    }
+    match r.result {
+        Leaf.Small => return r.result.word
+        Leaf.Wide => return u16(r.result.word) + 9
+    }
+}
+
+fn (r: mut Receiver)->construct(fail: bool) Leaf!Fault {
+    return Leaf.Small{ byte: r.n, word: try r->advance(fail) }
+}
+
+fn (r: mut Receiver)->relay(fail: bool) Leaf!Fault {
+    return try r->construct(fail)
+}
+
+fn (r: mut Receiver)->replace(fail: bool) !Fault {
+    r.result = try r->relay(fail)
+}
+
+fn (r: mut Receiver)->mapped_failure() !ContextFault {
+    let replaced: !Fault = r->replace(true)
+    if replaced.error != null {
+        return ContextFault{ after: r.n, cause: replaced.error }
+    }
+}
+
+fn (v: Leaf).check(a: u8) {
+    match v {
+        Leaf.Small => testing::expect(v.byte == a && v.word == 17)
+        Leaf.Wide => panic("missing construction")
+    }
+}
+
+test "aliased assignment waits for the whole result and failure maps the original error" {
+    var r = Receiver{ n: 3, result: Leaf.Wide{ word: 8 } }
+    try r->replace(false)
+    r.result.check(3)
+    let result: !ContextFault = r->mapped_failure()
+    if result.error == null {
+        panic("missing failure")
+    }
+    testing::expect(result.error.after == 5 && result.error.cause == Fault.Bad)
+    r.result.check(3)
+}
+
+struct Reset implements std::Cleanup {
+    byte: Ptr<u8>,
+}
+
+fn (r: mut Reset)->cleanup() {
+    testing::expect(ptr::read(r.byte) == 4)
+    ptr::write(r.byte, 99)
+}
+
+fn (r: mut Receiver)->before_cleanup(fail: bool) Leaf!Fault {
+    let reset = Reset{ byte: ptr::of(mut r.n) }
+    testing::expect(ptr::read(reset.byte) == 3)
+    return try r->relay(fail)
+}
+
+test "exit cleanup reads post-call state and cannot change the secured value" {
+    var r = Receiver{ n: 3, result: Leaf.Wide{ word: 8 } }
+    (try r->before_cleanup(false)).check(3)
+    testing::expect(r.n == 99)
+    r.n = 3
+    testing::expect_err(r->before_cleanup(true), Fault.Bad)
+    testing::expect(r.n == 99)
+}
+
+fn recurse(level: u8, mode: u8) ??Leaf!Fault {
+    if level != 0 {
+        return try recurse(level - 1, mode)
+    }
+    if mode == 0 {
+        return Fault.Bad
+    }
+    if mode == 1 {
+        return null
+    }
+    let leaf: ?Leaf
+    if mode == 2 {
+        leaf = null
+    } else {
+        leaf = Leaf.Small{ byte: 9, word: 17 }
+    }
+    return leaf
+}
+
+fn apply(f: fn(u8) ??Leaf!Fault, mode: u8) ??Leaf!Fault {
+    return try f(mode)
+}
+
+fn worker(level: u8, mode: u8) ??Leaf!Fault {
+    return try recurse(level, mode)
+}
+
+test "recursive and closure results keep both optional levels" {
+    let steps: u8 = 3
+    for mode in 0..<4 {
+        let result: ??Leaf!Fault = apply(
+            fn(m: u8) ??Leaf!Fault {
+                return try recurse(steps, m)
+            },
+            u8(mode),
+        )
+        if result.error != null {
+            testing::expect(mode == 0 && result.error == Fault.Bad)
+            continue
+        }
+        if result == null {
+            testing::expect(mode == 1)
+            continue
+        }
+        let inner: ?Leaf = result
+        if inner == null {
+            testing::expect(mode == 2)
+            continue
+        }
+        testing::expect(mode == 3)
+        inner.check(9)
+    }
+}
+
+test "worker output survives join" (io: std::Io) {
+    let out: ??Leaf
+    taskgroup (io) {
+        out = try spawn worker(3, 3)
+    }
+    if out == null {
+        panic("absent task result")
+    }
+    let inner: ?Leaf = out
+    if inner == null {
+        panic("absent task payload")
+    }
+    inner.check(9)
+}
+
+fn abort_first() u8 {
+    panic("first field failed")
+}
+
+fn abort_second() u16 {
+    panic("second field failed")
+}
+
+fn with_panics() Leaf!Fault {
+    return Leaf.Small{ byte: abort_first(), word: abort_second() }
+}
+
+test "direct writes do not change first panic" panics "first field failed" {
+    try with_panics()
+}

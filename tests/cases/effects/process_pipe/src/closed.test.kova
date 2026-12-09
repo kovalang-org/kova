@@ -1,0 +1,79 @@
+import std
+import std::fs
+import std::process
+import std::stderr
+import std::stdout
+import std::testing
+
+fn without_reader(io: std::Io) fs::FileWriter!std::IoError {
+    let pipe = try process::Pipe.open(io)
+    return pipe.writer
+}
+
+fn write_without_reader(io: std::Io) !std::IoError {
+    var writer: fs::FileWriter = try without_reader(io)
+    try writer->write("", io)
+    testing::expect_err(writer->write("x", io), std::IoError.Other)
+    testing::expect_err(writer->write("x", io.within(1s)), std::IoError.Other)
+}
+
+test "a writer with no reader on the OS" (io: std::Io) {
+    try write_without_reader(io)
+}
+
+test "a simulated writer with no reader" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    try write_without_reader(io)
+}
+
+fn print_stdout(_: []String, io: std::Io) u8!std::IoError {
+    try stdout::print("x", io)
+    return 17
+}
+
+fn write_stdout(_: []String, io: std::Io) u8!std::IoError {
+    var out = fs::FileWriter.stdout(io)
+    try out->write("x", io.within(1s))
+    return 17
+}
+
+fn write_stderr(_: []String, io: std::Io) u8!std::IoError {
+    stderr::print("x", io)
+    var err = fs::FileWriter.stderr(io)
+    if err->write("x", io).error == std::IoError.Other {
+        return 17
+    }
+    return 18
+}
+
+test "a simulated child with no stdout reader dies by SIGPIPE" (sim: testing::World) {
+    sim.set_program("/bin/print", print_stdout)
+    sim.set_program("/bin/write", write_stdout)
+    let io: std::Io = sim.io()
+    for program in ["print", "write"] {
+        var child = try process::Child.open(
+            process::Command.new(program, []),
+            process::Stdin.Empty,
+            process::Stdout.File{ file: try without_reader(io) },
+            process::Stderr.Discard,
+            io,
+        )
+        testing::expect_eq(
+            try child->wait(io.within(1s)),
+            process::Exit.Killed{ signal: std::Signal.BrokenPipe },
+        )
+    }
+}
+
+test "a simulated child with no stderr reader can handle the error" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    sim.set_program("/bin/write", write_stderr)
+    var child = try process::Child.open(
+        process::Command.new("write", []),
+        process::Stdin.Empty,
+        process::Stdout.Discard,
+        process::Stderr.File{ file: try without_reader(io) },
+        io,
+    )
+    testing::expect_eq(try child->wait(io.within(1s)), process::Exit.Exited{ code: 17 })
+}

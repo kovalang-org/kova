@@ -1,0 +1,89 @@
+// `tls::Roots`: the certificates a client trusts, as roots of the chains servers send: the
+// system's, a program's own, or both.
+import std
+import std::fs
+import std::x509
+
+// The files a system keeps its roots in, one bundle of PEM each, as Go's `crypto/x509` lists
+// them for Linux: Debian, Ubuntu, Gentoo; Fedora and RHEL 6; openSUSE; OpenELEC; CentOS and
+// RHEL 7; Alpine. The first that opens is read.
+const BUNDLES: [6]String = [
+    "/etc/ssl/certs/ca-certificates.crt",
+    "/etc/pki/tls/certs/ca-bundle.crt",
+    "/etc/ssl/ca-bundle.pem",
+    "/etc/pki/tls/cacert.pem",
+    "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+    "/etc/ssl/cert.pem",
+]
+
+// The line that ends a certificate's block of PEM.
+const PEM_END: String = "-----END CERTIFICATE-----"
+
+// Certificates trusted as roots: a server's chain must lead to one of them.
+pub struct Roots {
+    certificates: List<x509::Certificate>,
+}
+
+// The system's roots: the bundle `SSL_CERT_FILE` names, where it is set, else the first of
+// the files the systems keep theirs in that opens (as Go). A certificate of the bundle that
+// doesn't parse is left out, as Go leaves it. No bundle is `NotFound`.
+pub fn Roots.system(io: std::Io) Roots!std::IoError {
+    var roots = Roots{ certificates: List<x509::Certificate>.new() }
+    let chosen: ?String = io.env("SSL_CERT_FILE")
+    if chosen != null && chosen.len() > 0 {
+        let text: String = try read_file(chosen, io)
+        roots->add_bundle(text)
+        return roots
+    }
+    for path in BUNDLES {
+        let text: String!std::IoError = read_file(path, io)
+        if text.error == null {
+            roots->add_bundle(text)
+            return roots
+        }
+    }
+    return std::IoError.NotFound
+}
+
+// The text of the file at `path`.
+fn read_file(path: String, io: std::Io) String!std::IoError {
+    var file = try fs::FileReader.open(path, io)
+    return try file->read_all(16 << 20, io)
+}
+
+// The certificates of `text`, PEM, as a program's own root, which `x509::parse_pem` reads:
+// a block that doesn't parse is its error, and so is text with no certificate, as an empty
+// file, `x509::ParseErrorKind.BadPem` at 0.
+pub fn Roots.parse_pem(text: String) Roots!x509::ParseError {
+    var roots = Roots{ certificates: List<x509::Certificate>.new() }
+    try roots->add_pem(text)
+    return roots
+}
+
+// Adds the certificates of `text`, PEM, as `parse_pem` reads it: a program's own root beside
+// the system's.
+pub fn (roots: mut Roots)->add_pem(text: String) !x509::ParseError {
+    let certificates: List<x509::Certificate> = try x509::parse_pem(text)
+    if certificates.len() == 0 {
+        return x509::ParseError{ at: 0, kind: x509::ParseErrorKind.BadPem }
+    }
+    roots.certificates->append(own certificates)
+}
+
+// Adds each certificate of the bundle `text` that parses, block by block.
+fn (roots: mut Roots)->add_bundle(text: String) {
+    // Where the text after the last block read starts.
+    var start: usize = 0
+    for {
+        let found: ?usize = text[start..].index_of(PEM_END)
+        if found == null {
+            return
+        }
+        let end: usize = start + found + PEM_END.len()
+        let parsed: List<x509::Certificate>!x509::ParseError = x509::parse_pem(text[start..<end])
+        if parsed.error == null {
+            roots.certificates->append(own parsed)
+        }
+        start = end
+    }
+}

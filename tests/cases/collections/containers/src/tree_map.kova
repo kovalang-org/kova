@@ -1,0 +1,234 @@
+// tree_map.kova: an ordered map as an unbalanced binary search tree.
+// Nodes live in a std::HandleMap and link by handle: parent links make the structure cyclic.
+// `entries` walks it in key order; a handle is also the plain-data cursor of a walk the caller
+// steps (`first` and `next`) and of the walk over the values as places (`next_value`).
+import std
+
+struct Entry<K, V> {
+    key: K,
+    val: V,
+    left: ?std::Handle<Entry<K, V>>,
+    right: ?std::Handle<Entry<K, V>>,
+    parent: ?std::Handle<Entry<K, V>>,
+}
+
+struct TreeMap<K: std::Order, V> {
+    nodes: std::HandleMap<Entry<K, V>>,
+    root: ?std::Handle<Entry<K, V>>,
+}
+
+// A position in a walk. Plain data: it holds no borrow of the map.
+struct MapCursor<K, V> {
+    at: ?std::Handle<Entry<K, V>>,
+}
+
+fn TreeMap<K, V>.new() TreeMap<K, V> {
+    return TreeMap<K, V>{ nodes: std::HandleMap<Entry<K, V>>.new(), root: null }
+}
+
+fn (m: TreeMap<K, V>).len() usize {
+    return m.nodes.len()
+}
+
+// Inserts the pair, or replaces the value if the key is already present.
+fn (m: mut TreeMap<K, V>)->insert(key: own K, val: own V) {
+    var parent: ?std::Handle<Entry<K, V>> = null
+    var cur: ?std::Handle<Entry<K, V>> = m.root
+    var went_left = false
+    for cur != null {
+        parent = cur
+        if key < m.nodes.at(cur).key {
+            cur = m.nodes.at(cur).left
+            went_left = true
+        } else if m.nodes.at(cur).key < key {
+            cur = m.nodes.at(cur).right
+            went_left = false
+        } else {
+            m.nodes->at(cur).val = own val
+            return
+        }
+    }
+    let h: std::Handle<Entry<K, V>> = m.nodes->add(
+        Entry<K, V>{ key: own key, val: own val, left: null, right: null, parent: parent },
+    )
+    if parent == null {
+        m.root = h
+    } else if went_left {
+        m.nodes->at(parent).left = h
+    } else {
+        m.nodes->at(parent).right = h
+    }
+}
+
+// The value stored under `key`, or null; `->get` hands out the place to change.
+#also_mut
+fn (m: TreeMap<K, V>).get(key: K) ?V in m {
+    let h: ?std::Handle<Entry<K, V>> = m.handle_of(key)
+    if h == null {
+        return null
+    }
+    return m.nodes.at(h).val
+}
+
+// The value stored under `key`, writable through `->at`. Panics if the key is absent.
+#also_mut
+fn (m: TreeMap<K, V>).at(key: K) V in m {
+    let h: ?std::Handle<Entry<K, V>> = m.handle_of(key)
+    if h == null {
+        panic("no entry for the key; `insert` adds one")
+    }
+    return m.nodes.at(h).val
+}
+
+fn (m: TreeMap<K, V>).contains(key: K) bool {
+    return m.handle_of(key) != null
+}
+
+// Removes the key and hands back its value.
+fn (m: mut TreeMap<K, V>)->remove(key: K) ?V {
+    let h: ?std::Handle<Entry<K, V>> = m.handle_of(key)
+    if h == null {
+        return null
+    }
+    let l: ?std::Handle<Entry<K, V>> = m.nodes.at(h).left
+    let r: ?std::Handle<Entry<K, V>> = m.nodes.at(h).right
+    if l == null {
+        m->transplant(h, r)
+    } else if r == null {
+        m->transplant(h, l)
+    } else {
+        let s: std::Handle<Entry<K, V>> = m.leftmost(r)  // the successor: it has no left child
+        if m.nodes.at(s).parent != h {
+            let s_right: ?std::Handle<Entry<K, V>> = m.nodes.at(s).right
+            m->transplant(s, s_right)
+            m.nodes->at(s).right = r
+            m.nodes->at(r).parent = s
+        }
+        m->transplant(h, s)
+        m.nodes->at(s).left = l
+        m.nodes->at(l).parent = s
+    }
+    let e: Entry<K, V> = m.nodes->remove(h)
+    return e.val
+}
+
+fn (m: TreeMap<K, V>).smallest() ?K in m {
+    if m.root == null {
+        return null
+    }
+    return m.nodes.at(m.leftmost(m.root)).key
+}
+
+fn (m: TreeMap<K, V>).largest() ?K in m {
+    if m.root == null {
+        return null
+    }
+    var h: std::Handle<Entry<K, V>> = m.root
+    for {
+        let r: ?std::Handle<Entry<K, V>> = m.nodes.at(h).right
+        if r == null {
+            return m.nodes.at(h).key
+        }
+        h = r
+    }
+}
+
+// Each entry in key order, a view of the map: `for e in m.entries()`. The parent links lead
+// back up, so the walk needs no stack.
+iterator (m: TreeMap<K, V>).entries() Entry<K, V> in m {
+    if m.root == null {
+        return
+    }
+    var h: ?std::Handle<Entry<K, V>> = m.leftmost(m.root)
+    for h != null {
+        yield m.nodes.at(h)
+        h = m.successor(h)
+    }
+}
+
+// A walk in key order the caller steps: `var pos = m.first()`, then `m.next(mut pos)` until null.
+// Kept beside `entries` for two maps walked side by side, as a merge does, each a step at a time.
+fn (m: TreeMap<K, V>).first() MapCursor<K, V> {
+    if m.root == null {
+        return MapCursor<K, V>{ at: null }
+    }
+    return MapCursor<K, V>{ at: m.leftmost(m.root) }
+}
+
+fn (m: TreeMap<K, V>).next(pos: mut MapCursor<K, V>) ?Entry<K, V> in m {
+    let h: ?std::Handle<Entry<K, V>> = pos.at
+    if h == null {
+        return null
+    }
+    pos.at = m.successor(h)
+    return m.nodes.at(h)
+}
+
+// A walk of the values in key order, each a place the caller changes where it lies:
+// `for let v = mut m->next_value(mut pos)`. The keys and links stay the map's. A position, not
+// an iterator: an iterator's item is a view or a value, never a place the body writes.
+fn (m: mut TreeMap<K, V>)->next_value(pos: mut MapCursor<K, V>) ?mut V in m {
+    let h: ?std::Handle<Entry<K, V>> = pos.at
+    if h == null {
+        return null
+    }
+    pos.at = m.successor(h)
+    return m.nodes->at(h).val
+}
+
+fn (m: TreeMap<K, V>).handle_of(key: K) ?std::Handle<Entry<K, V>> {
+    var cur: ?std::Handle<Entry<K, V>> = m.root
+    for cur != null {
+        if key < m.nodes.at(cur).key {
+            cur = m.nodes.at(cur).left
+        } else if m.nodes.at(cur).key < key {
+            cur = m.nodes.at(cur).right
+        } else {
+            return cur
+        }
+    }
+    return null
+}
+
+fn (m: TreeMap<K, V>).leftmost(from: std::Handle<Entry<K, V>>) std::Handle<Entry<K, V>> {
+    var h: std::Handle<Entry<K, V>> = from
+    for {
+        let l: ?std::Handle<Entry<K, V>> = m.nodes.at(h).left
+        if l == null {
+            return h
+        }
+        h = l
+    }
+}
+
+fn (m: TreeMap<K, V>).successor(h: std::Handle<Entry<K, V>>) ?std::Handle<Entry<K, V>> {
+    let r: ?std::Handle<Entry<K, V>> = m.nodes.at(h).right
+    if r != null {
+        return m.leftmost(r)
+    }
+    var child: std::Handle<Entry<K, V>> = h
+    var up: ?std::Handle<Entry<K, V>> = m.nodes.at(h).parent
+    for up != null {
+        if m.nodes.at(up).left == child {
+            return up
+        }
+        child = up
+        up = m.nodes.at(up).parent
+    }
+    return null
+}
+
+// Puts `v` where `u` was under u's parent. u's own links are left for the caller.
+fn (m: mut TreeMap<K, V>)->transplant(u: std::Handle<Entry<K, V>>, v: ?std::Handle<Entry<K, V>>) {
+    let p: ?std::Handle<Entry<K, V>> = m.nodes.at(u).parent
+    if p == null {
+        m.root = v
+    } else if m.nodes.at(p).left == u {
+        m.nodes->at(p).left = v
+    } else {
+        m.nodes->at(p).right = v
+    }
+    if v != null {
+        m.nodes->at(v).parent = p
+    }
+}

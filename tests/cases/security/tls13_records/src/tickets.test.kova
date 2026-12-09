@@ -1,0 +1,90 @@
+import std
+// NewSessionTickets read for their shape and dropped (RFC 8446, 4.6.1), as this client
+// resumes no session; an empty handshake record after the handshake, and a change_cipher_spec
+// sealed, which goes only unprotected (5).
+import std::testing
+
+// A NewSessionTicket of the ticket `opaque` and `extensions`, its type first, as `sealed`
+// takes it: its lifetime, age_add and a nonce of one byte before them, then `trailing`.
+fn new_ticket(opaque: []u8, extensions: []u8, trailing: []u8) List<u8> {
+    var body = List<u8>.from([u8(0), 0, 0x1c, 0x20, 1, 2, 3, 4, 1, 0])
+    body->push(u8(opaque.len() >> 8))
+    body->push(u8(opaque.len() & 0xff))
+    body->append(opaque)
+    body->push(u8(extensions.len() >> 8))
+    body->push(u8(extensions.len() & 0xff))
+    body->append(extensions)
+    body->append(trailing)
+    var out = List<u8>.from([u8(22), 4, 0, u8(body.len() >> 8), u8(body.len() & 0xff)])
+    out->append(own body)
+    return out
+}
+
+// The early_data extension of a ticket: its type, its length, 4, and max_early_data_size.
+const EARLY_DATA: [8]u8 = [0, 42, 0, 4, 0, 0, 0x40, 0]
+
+test "a ticket's early_data once and extensions this client doesn't know: dropped, the data after" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    var extensions = List<u8>.from([u8(0xfa), 0xfa, 0, 2, 1, 2])
+    extensions->append(EARLY_DATA)
+    // An extension of a type this client knows from another message: passed over too.
+    extensions->append([u8(0), 51, 0, 0])
+    let seen: Exchange = try exchange(
+        [new_ticket([u8(7)], extensions, []), of(23, "hi"), of(21, [u8(1), 0])],
+        io,
+    )
+    testing::expect_eq(seen.read, "hi, then the end")
+    testing::expect_eq(seen.sent.len(), 0)
+}
+
+test "an empty ticket: TlsFailed, after decode_error" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let seen: Exchange = try exchange([new_ticket([], [], [])], io)
+    testing::expect_eq(seen.read, ", then std::IoError.TlsFailed")
+    testing::expect_eq(seen.sent, alerted(2, 50))
+}
+
+test "a ticket's early_data of 3 bytes, or bytes after its extensions: TlsFailed, after decode_error" (
+    sim: testing::World,
+) {
+    let short: List<u8> = new_ticket([u8(7)], [u8(0), 42, 0, 3, 0, 0, 0x40], [])
+    let trailing: List<u8> = new_ticket([u8(7)], [], [u8(0)])
+    let io: std::Io = sim.io()
+    for message in [short, trailing] {
+        let seen: Exchange = try exchange([message.clone()], io)
+        testing::expect_eq(seen.read, ", then std::IoError.TlsFailed")
+        testing::expect_eq(seen.sent, alerted(2, 50))
+    }
+}
+
+test "a ticket with an extension twice: TlsFailed, after illegal_parameter" (sim: testing::World) {
+    var twice = List<u8>.from(EARLY_DATA)
+    twice->append(EARLY_DATA)
+    let unknown_twice = List<u8>.from([u8(0xfa), 0xfa, 0, 0, 0xfa, 0xfa, 0, 0])
+    let io: std::Io = sim.io()
+    for extensions in [twice, unknown_twice] {
+        let seen: Exchange = try exchange([new_ticket([u8(7)], extensions, [])], io)
+        testing::expect_eq(seen.read, ", then std::IoError.TlsFailed")
+        testing::expect_eq(seen.sent, alerted(2, 47))
+    }
+}
+
+test "an empty handshake record after the handshake: TlsFailed, after unexpected_message" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    let seen: Exchange = try exchange([of(23, "hi"), of(22, [])], io)
+    testing::expect_eq(seen.read, "hi, then std::IoError.TlsFailed")
+    testing::expect_eq(seen.sent, alerted(2, 10))
+}
+
+test "a change_cipher_spec sealed under the key: TlsFailed, after unexpected_message" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    let seen: Exchange = try exchange([of(23, "hi"), of(20, [u8(1)])], io)
+    testing::expect_eq(seen.read, "hi, then std::IoError.TlsFailed")
+    testing::expect_eq(seen.sent, alerted(2, 10))
+}

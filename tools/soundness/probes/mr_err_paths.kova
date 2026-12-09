@@ -1,0 +1,127 @@
+// expect: accept on the error path no address is used: a compound change whose right side ran, an index after the call, a field that owns heap, a value moved in, a name bound in a loop whose `try` fails on a later pass; the owned error passes up once (memory.md, Names for places)
+import std
+import std::testing
+
+struct Gone implements std::Error {
+    why: String,
+}
+
+struct Item {
+    n: u32,
+    name: String,
+    xs: List<u32>,
+}
+
+struct Bag {
+    items: List<Item>,
+    calls: u32,
+}
+
+fn mk(n: u32) Item {
+    return Item{
+        n: n,
+        name: "an item name long enough for the heap ${n}",
+        xs: List<u32>.from([1, 2, 3]),
+    }
+}
+
+fn (b: mut Bag)->at(i: usize) mut Item!Gone in b {
+    b.calls += 1
+    if i >= b.items.len() {
+        return Gone{ why: "no item ${i} in a bag of ${b.items.len()}, long enough for the heap" }
+    }
+    return b.items[i]
+}
+
+fn (b: mut Bag)->grow() u32 {
+    for _ in 0..<20 {
+        b.items->push(mk(9))
+    }
+    return 1
+}
+
+fn side(log: mut List<String>) u32 {
+    log->push("side ran, a string long enough to be on the heap")
+    return 5
+}
+
+fn (b: mut Bag)->add(i: usize, log: mut List<String>) !Gone {
+    try b->at(i).n += side(mut log)
+}
+
+fn (b: mut Bag)->add_grow(i: usize) !Gone {
+    try b->at(i).n += b->grow()
+}
+
+fn (b: mut Bag)->set_item(i: usize, j: usize) !Gone {
+    try b->at(i).xs[j] = 7
+}
+
+fn (b: mut Bag)->set_name(i: usize) !Gone {
+    try b->at(i).name = "a renamed item, long enough for the heap ${i}"
+}
+
+fn (b: mut Bag)->put_own(i: usize) !Gone {
+    let it = mk(4)
+    try b->at(i).* = own it
+}
+
+fn (b: mut Bag)->loop_bind(upto: usize) !Gone {
+    for i in 0..<upto {
+        let e = mut try b->at(i)
+        e.n += 1
+        e.xs->push(9)
+    }
+}
+
+test "compound with side effect, error path" {
+    var b = Bag{ items: List<Item>.from([mk(1)]), calls: 0 }
+    var log = List<String>.new()
+    let r = b->add(3, mut log)
+    testing::expect(r.error != null && log.len() == 1 && b.calls == 1)
+    try b->add(0, mut log)
+    testing::expect(b.items[0].n == 6 && log.len() == 2)
+}
+
+test "grow on the right, then the call" {
+    var b = Bag{ items: List<Item>.from([mk(1)]), calls: 0 }
+    try b->add_grow(0)
+    testing::expect(b.items[0].n == 2 && b.items.len() == 21)
+    let r = b->add_grow(100)
+    testing::expect(r.error != null && b.items.len() == 41)
+}
+
+test "index after the call, error path first" {
+    var b = Bag{ items: List<Item>.from([mk(1)]), calls: 0 }
+    let r = b->set_item(5, 99)
+    testing::expect(r.error != null)
+    try b->set_item(0, 2)
+    testing::expect(b.items[0].xs[2] == 7)
+}
+
+test "a field owning heap, error path" {
+    var b = Bag{ items: List<Item>.from([mk(1)]), calls: 0 }
+    let r = b->set_name(5)
+    testing::expect(r.error != null)
+    if r.error != null {
+        testing::expect(r.error.why.len() > 10)
+    }
+    try b->set_name(0)
+    testing::expect(b.items[0].name.len() > 10)
+}
+
+test "own moved in, error path" {
+    var b = Bag{ items: List<Item>.from([mk(1)]), calls: 0 }
+    let r = b->put_own(5)
+    testing::expect(r.error != null)
+    try b->put_own(0)
+    testing::expect(b.items[0].n == 4)
+}
+
+test "bound in a loop, fails on a later pass" {
+    var b = Bag{ items: List<Item>.from([mk(1), mk(2)]), calls: 0 }
+    let r = b->loop_bind(4)
+    testing::expect(
+        r.error != null && b.items[0].n == 2 && b.items[1].n == 3 && b.items[1].xs.len() == 4,
+    )
+}

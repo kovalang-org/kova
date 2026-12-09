@@ -1,0 +1,390 @@
+// wycheproof_kova: `std::crypto`'s side of the Wycheproof suite (wycheproof.sh). Reads the
+// lines `wycheproof.py lines` writes, one test each, runs each through `std::crypto`, and
+// prints `NAME accepted`, `NAME rejected: WHY`, or `NAME wrong: WHAT` where it accepted the
+// input and gave another output than Wycheproof's.
+import std
+import std::crypto
+import std::fs
+import std::stdout
+
+fn main(args: []String, io: std::Io) u8!std::IoError {
+    if args.len() != 2 {
+        try stdout::print("usage: wycheproof_kova LINES_TXT\n", io)
+        return 2
+    }
+    var file = try fs::FileReader.open(args[1], io)
+    let text: String = try file->read_all(64 << 20, io)
+    var out = ""
+    for line in text.lines() {
+        let fields: List<String> = words(line)
+        // A skipped test is the report's, from its line alone.
+        if fields.len() < 3 || fields[2] == "skip" {
+            continue
+        }
+        out->append("${fields[0]} ${outcome(fields)}\n")
+    }
+    try stdout::print(out, io)
+    return 0
+}
+
+// What `std::crypto` makes of the test whose fields, as `wycheproof.py` writes them, are
+// `f`: its name, its result, its kind, then the kind's fields.
+fn outcome(f: []String) String {
+    let kind: String = f[2].clone()
+    if kind == "aead" {
+        return aead(
+            crypto::AeadAlgorithm.ChaCha20Poly1305,
+            unhex(f[3]),
+            unhex(f[4]),
+            unhex(f[5]),
+            unhex(f[6]),
+            unhex(f[7]),
+            unhex(f[8]),
+        )
+    }
+    if kind == "aes-gcm" {
+        if !crypto::aes_gcm_available() {
+            return "rejected: this machine has no AES-GCM (crypto::aes_gcm_available())"
+        }
+        let key: List<u8> = unhex(f[3])
+        let aes: crypto::AeadAlgorithm
+        if key.len() == 16 {
+            aes = crypto::AeadAlgorithm.Aes128Gcm
+        } else {
+            aes = crypto::AeadAlgorithm.Aes256Gcm
+        }
+        return aead(aes, key, unhex(f[4]), unhex(f[5]), unhex(f[6]), unhex(f[7]), unhex(f[8]))
+    }
+    if kind == "x25519" {
+        return x25519(unhex(f[3]), unhex(f[4]), unhex(f[5]))
+    }
+    if kind == "ecdh-p256" {
+        return ecdh_p256(unhex(f[3]), unhex(f[4]), unhex(f[5]))
+    }
+    if kind.starts_with("ecdsa-") {
+        return ecdsa(kind, unhex(f[3]), unhex(f[4]), unhex(f[5]))
+    }
+    if kind.starts_with("rsa-pkcs1-") {
+        return rsa(kind, unhex(f[3]), unhex(f[4]), unhex(f[5]), unhex(f[6]))
+    }
+    if kind.starts_with("rsa-pss-") {
+        return rsa(kind, unhex(f[3]), unhex(f[4]), unhex(f[6]), unhex(f[7]))
+    }
+    if kind.starts_with("hmac-") {
+        return hmac(hash_of(kind), unhex(f[3]), unhex(f[4]), unhex(f[5]), usize.parse(f[6]) ?? 0)
+    }
+    if kind.starts_with("hkdf-") {
+        return hkdf(
+            hash_of(kind),
+            unhex(f[3]),
+            unhex(f[4]),
+            unhex(f[5]),
+            usize.parse(f[6]) ?? 0,
+            unhex(f[7]),
+        )
+    }
+    if kind == "mlkem" {
+        return mlkem(unhex(f[3]), unhex(f[4]), unhex(f[5]), unhex(f[6]))
+    }
+    if kind == "mlkem-keygen" {
+        return mlkem_keygen(unhex(f[3]), unhex(f[4]), unhex(f[5]))
+    }
+    if kind == "mlkem-decaps" {
+        return mlkem_decaps(crypto::Secret.from(unhex(f[3])), unhex(f[4]), unhex(f[5]))
+    }
+    panic("wycheproof_kova knows no test of kind `${kind}`")
+}
+
+// The hash a kind ends with, `-sha1`, `-sha256`, `-sha384` or `-sha512`.
+fn hash_of(kind: String) crypto::HashAlgorithm {
+    if kind.ends_with("-sha1") {
+        return crypto::HashAlgorithm.Sha1
+    }
+    let bits: String = kind[(kind.len() - 3)..]
+    if bits == "384" {
+        return crypto::HashAlgorithm.Sha384
+    }
+    if bits == "512" {
+        return crypto::HashAlgorithm.Sha512
+    }
+    return crypto::HashAlgorithm.Sha256
+}
+
+// ECDSA over P-256 or P-384, as the kind names it: the signature, DER, or P1363's `r` then
+// `s` (the `Raw` algorithms), verifies under the key of the uncompressed `point`.
+fn ecdsa(kind: String, point: []u8, msg: []u8, sig: []u8) String {
+    let p384: bool = kind.starts_with("ecdsa-p384-") || kind.starts_with("ecdsa-p1363-p384-")
+    let size: usize
+    if p384 {
+        size = 48
+    } else {
+        size = 32
+    }
+    if point.len() != 1 + 2 * size || point[0] != 0x04 {
+        return "rejected: a point of ${point.len()} bytes, not uncompressed, which crypto::PublicKey's x and y can't hold"
+    }
+    let x: []u8 = point[1..<(1 + size)]
+    let y: []u8 = point[(1 + size)..]
+    var key: crypto::PublicKey!crypto::CryptoError = crypto::PublicKey.p256(x, y)
+    if p384 {
+        key = crypto::PublicKey.p384(x, y)
+    }
+    if key.error != null {
+        return "rejected: ${key.error:?}"
+    }
+    let hash: crypto::HashAlgorithm = hash_of(kind)
+    var alg = crypto::SignatureAlgorithm.EcdsaSha256Der
+    if hash == crypto::HashAlgorithm.Sha384 {
+        alg = crypto::SignatureAlgorithm.EcdsaSha384Der
+    } else if hash == crypto::HashAlgorithm.Sha512 {
+        alg = crypto::SignatureAlgorithm.EcdsaSha512Der
+    }
+    if kind.starts_with("ecdsa-p1363-") {
+        alg = crypto::SignatureAlgorithm.EcdsaSha256Raw
+        if hash == crypto::HashAlgorithm.Sha384 {
+            alg = crypto::SignatureAlgorithm.EcdsaSha384Raw
+        } else if hash == crypto::HashAlgorithm.Sha512 {
+            alg = crypto::SignatureAlgorithm.EcdsaSha512Raw
+        }
+    }
+    let verified: !crypto::CryptoError = key.verify(alg, msg, sig)
+    if verified.error != null {
+        return "rejected: ${verified.error:?}"
+    }
+    return "accepted"
+}
+
+// RSA, PKCS#1 v1.5 or PSS with a salt of the hash's length (`wycheproof.py` skips other
+// salts): the signature verifies under the modulus and the exponent `e`, big-endian.
+fn rsa(kind: String, n: []u8, e: []u8, msg: []u8, sig: []u8) String {
+    if e.len() > 8 {
+        return "rejected: an exponent of ${e.len()} bytes, which the u64 of crypto::PublicKey.rsa can't hold"
+    }
+    var exponent: u64 = 0
+    for b in e {
+        exponent = (exponent << 8) | u64(b)
+    }
+    let key: crypto::PublicKey!crypto::CryptoError = crypto::PublicKey.rsa(n, exponent)
+    if key.error != null {
+        return "rejected: ${key.error:?}"
+    }
+    let hash: crypto::HashAlgorithm = hash_of(kind)
+    var alg = crypto::SignatureAlgorithm.RsaPkcs1Sha256
+    if kind.starts_with("rsa-pss-") {
+        alg = crypto::SignatureAlgorithm.RsaPssSha256
+        if hash == crypto::HashAlgorithm.Sha384 {
+            alg = crypto::SignatureAlgorithm.RsaPssSha384
+        } else if hash == crypto::HashAlgorithm.Sha512 {
+            alg = crypto::SignatureAlgorithm.RsaPssSha512
+        }
+    } else if hash == crypto::HashAlgorithm.Sha384 {
+        alg = crypto::SignatureAlgorithm.RsaPkcs1Sha384
+    } else if hash == crypto::HashAlgorithm.Sha512 {
+        alg = crypto::SignatureAlgorithm.RsaPkcs1Sha512
+    }
+    let verified: !crypto::CryptoError = key.verify(alg, msg, sig)
+    if verified.error != null {
+        return "rejected: ${verified.error:?}"
+    }
+    return "accepted"
+}
+
+// An AEAD, ChaCha20-Poly1305 or AES-GCM: the ciphertext and tag open to the message, which
+// seals to them.
+fn aead(
+    cipher: crypto::AeadAlgorithm,
+    key: []u8,
+    iv: []u8,
+    aad: []u8,
+    msg: []u8,
+    ct: []u8,
+    tag: []u8,
+) String {
+    if iv.len() != 12 {
+        return "rejected: a nonce of ${iv.len()} bytes, which the [12]u8 of seal and open can't hold"
+    }
+    var nonce = [12]u8.filled(0)
+    nonce[..] = iv
+    let k: crypto::AeadKey!crypto::CryptoError = crypto::AeadKey.new(cipher, key)
+    if k.error != null {
+        return "rejected: ${k.error:?}"
+    }
+    var sealed: List<u8> = ct.clone()
+    sealed->append(tag)
+    let opened: List<u8>!crypto::CryptoError = k.open(nonce, aad, sealed)
+    if opened.error != null {
+        return "rejected: ${opened.error:?}"
+    }
+    if opened != msg {
+        return "wrong: opens to ${hex(opened)}"
+    }
+    let again: List<u8> = k.seal(nonce, aad, msg)
+    if again != sealed {
+        return "wrong: seals to ${hex(again)}"
+    }
+    return "accepted"
+}
+
+// X25519: the shared secret of the private key and the peer's public key.
+fn x25519(private: []u8, public: []u8, shared: []u8) String {
+    if public.len() != 32 {
+        return "rejected: a public key of ${public.len()} bytes, which the [32]u8 of x25519 can't hold"
+    }
+    var peer = [32]u8.filled(0)
+    peer[..] = public
+    let key = crypto::Secret.from(private)
+    let got: crypto::Secret!crypto::CryptoError = key.x25519(peer)
+    if got.error != null {
+        return "rejected: ${got.error:?}"
+    }
+    if !crypto::constant_time_equal(got.bytes(), shared) {
+        return "wrong: the shared secret is ${hex(got.bytes())}"
+    }
+    return "accepted"
+}
+
+// P-256 ECDH: the shared secret of the private key and the peer's point, as a key share
+// sends it, is Wycheproof's.
+fn ecdh_p256(private: []u8, public: []u8, shared: []u8) String {
+    if public.len() != 65 {
+        return "rejected: a public key of ${public.len()} bytes, which the [65]u8 of p256 can't hold"
+    }
+    var peer = [65]u8.filled(0)
+    peer[..] = public
+    let key = crypto::Secret.from(private)
+    let got: crypto::Secret!crypto::CryptoError = key.p256(peer)
+    if got.error != null {
+        return "rejected: ${got.error:?}"
+    }
+    if !crypto::constant_time_equal(got.bytes(), shared) {
+        return "wrong: the shared secret is ${hex(got.bytes())}"
+    }
+    return "accepted"
+}
+
+// HMAC: the tag, its first `bits` bits, of the message under the key.
+fn hmac(hash: crypto::HashAlgorithm, key: []u8, msg: []u8, tag: []u8, bits: usize) String {
+    let secret = crypto::Secret.from(key)
+    // A tag of the hash's length is checked as a program checks one; a truncated one, which
+    // `verify_hmac` refuses, against as much of the full tag.
+    if bits / 8 == hash.digest_length() {
+        if secret.verify_hmac(hash, msg, tag).error == null {
+            return "accepted"
+        }
+        return "rejected: the tag differs"
+    }
+    let full: List<u8> = secret.hmac(hash, msg)
+    if crypto::constant_time_equal(full[..<(bits / 8)], tag) {
+        return "accepted"
+    }
+    return "rejected: the tag differs"
+}
+
+// HKDF: Extract, then Expand to `size` bytes. A size past 255 hashes is the caller's mistake,
+// a panic of `hkdf_expand`'s, so it is refused here.
+fn hkdf(
+    hash: crypto::HashAlgorithm,
+    ikm: []u8,
+    salt: []u8,
+    info: []u8,
+    size: usize,
+    okm: []u8,
+) String {
+    if size > 255 * hash.digest_length() {
+        return "rejected: an output of ${size} bytes, which 255 hashes of ${hash.digest_length()} bytes can't hold: hkdf_expand panics past them"
+    }
+    let secret = crypto::Secret.from(ikm)
+    let got: crypto::Secret = secret.hkdf(hash, salt, info, size)
+    if !crypto::constant_time_equal(got.bytes(), okm) {
+        return "wrong: the output is ${hex(got.bytes())}"
+    }
+    return "accepted"
+}
+
+// ML-KEM-768: the key pair of `seed`, d then z, whose encapsulation key is `ek`, and the
+// shared secret of the ciphertext `c` under it.
+fn mlkem(seed: []u8, ek: []u8, c: []u8, shared: []u8) String {
+    if seed.len() != 64 {
+        return mlkem_seed(seed)
+    }
+    let keys: crypto::MlKem768Keys = crypto::Secret.from(seed).mlkem768_keys()
+    if keys.public != ek {
+        return "wrong: the encapsulation key's SHA-256 is ${hex(crypto::sha256(keys.public))}"
+    }
+    return mlkem_decaps(keys.private, c, shared)
+}
+
+// ML-KEM-768: the key pair of `seed`, d then z, is `ek` and `dk`.
+fn mlkem_keygen(seed: []u8, ek: []u8, dk: []u8) String {
+    if seed.len() != 64 {
+        return mlkem_seed(seed)
+    }
+    let keys: crypto::MlKem768Keys = crypto::Secret.from(seed).mlkem768_keys()
+    if keys.public != ek {
+        return "wrong: the encapsulation key's SHA-256 is ${hex(crypto::sha256(keys.public))}"
+    }
+    if !crypto::constant_time_equal(keys.private.bytes(), dk) {
+        return "wrong: the decapsulation key's SHA-256 is ${hex(crypto::sha256(keys.private.bytes()))}"
+    }
+    return "accepted"
+}
+
+fn mlkem_seed(seed: []u8) String {
+    return "rejected: a seed of ${seed.len()} bytes, which ML-KEM-768's d then z, 64 bytes, can't hold: mlkem768_keys panics on another length"
+}
+
+// ML-KEM-768: the shared secret of the decapsulation key `key` and the ciphertext `c`.
+fn mlkem_decaps(key: crypto::Secret, c: []u8, shared: []u8) String {
+    if c.len() != 1088 {
+        return "rejected: a ciphertext of ${c.len()} bytes, which the [1088]u8 of mlkem768 can't hold"
+    }
+    var ciphertext = [1088]u8.filled(0)
+    ciphertext[..] = c
+    let got: crypto::Secret!crypto::CryptoError = key.mlkem768(ciphertext)
+    if got.error != null {
+        return "rejected: ${got.error:?}"
+    }
+    if !crypto::constant_time_equal(got.bytes(), shared) {
+        return "wrong: the shared secret is ${hex(got.bytes())}"
+    }
+    return "accepted"
+}
+
+// The words of `line`.
+fn words(line: String) List<String> {
+    var out = List<String>.new()
+    for w in line.words() {
+        out->push(w.clone())
+    }
+    return out
+}
+
+// The bytes of lowercase hex, two digits each; `-` is none.
+fn unhex(text: String) List<u8> {
+    var out = List<u8>.new()
+    if text == "-" {
+        return out
+    }
+    var i: usize = 0
+    for i + 1 < text.len() {
+        out->push(digit(text[i]) * 16 + digit(text[i + 1]))
+        i += 2
+    }
+    return out
+}
+
+fn digit(ch: u8) u8 {
+    if ch >= 'a' {
+        return ch - 'a' + 10
+    }
+    return ch - '0'
+}
+
+// The bytes in lowercase hex, two digits each.
+fn hex(bytes: []u8) String {
+    var out = ""
+    for b in bytes {
+        out->append("${b:02x}")
+    }
+    return out
+}

@@ -1,0 +1,113 @@
+import std
+import std::stderr
+import std::testing
+import std::time
+
+enum PublishFailure implements std::Error {
+    Bad,
+}
+
+fn made() String {
+    return "published".clone()
+}
+
+fn publish_fail() !PublishFailure {
+    return PublishFailure.Bad
+}
+
+fn withheld(result_first: bool, io: std::Io) !PublishFailure {
+    let result: String
+    taskgroup (io, limit: 1) {
+        if !result_first {
+            try spawn publish_fail()
+        }
+        result = spawn made()
+        if result_first {
+            try spawn publish_fail()
+        }
+    }
+    testing::expect_eq(result, "published")
+}
+
+test "the joining task owns the published result" (sim: testing::World) {
+    let result: String
+    let io: std::Io = sim.io()
+    taskgroup (io) {
+        result = spawn made()
+    }
+    testing::expect_eq(result, "published")
+}
+
+test "a failed join leaves both completed and skipped results with the group" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    testing::expect(withheld(true, io).error != null)
+    testing::expect(withheld(false, io).error != null)
+}
+
+fn parked_publisher(io: std::Io) String {
+    let result: String = made()
+    testing::expect(time::sleep(1h, io).error != null)
+    stderr::print("publisher observed stop\n", io)
+    return result
+}
+
+fn fail_after_park(io: std::Io) !PublishFailure {
+    testing::expect(time::sleep(1ns, io).error == null)
+    return PublishFailure.Bad
+}
+
+fn cancelled_publication(io: std::Io) !PublishFailure {
+    let result: String
+    taskgroup (io) {
+        result = spawn parked_publisher(io)
+        try spawn fail_after_park(io)
+    }
+    testing::expect_eq(result, "published")
+}
+
+test "a sibling error stops the running publisher and the group drops its result" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    testing::expect(cancelled_publication(io).error != null)
+    testing::expect_eq(sim.stderr(), "publisher observed stop\n")
+}
+
+fn own_task_error() String!PublishFailure {
+    return PublishFailure.Bad
+}
+
+fn failed_publication(io: std::Io) !PublishFailure {
+    let result: String
+    taskgroup (io) {
+        result = try spawn own_task_error()
+    }
+    testing::expect_eq(result, "published")
+}
+
+test "a failed publishing task leaves its caller cell vacant" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    testing::expect(failed_publication(io).error != null)
+}
+
+struct PublishedParts {
+    head: String,
+    tail: String,
+}
+
+fn published_parts() PublishedParts {
+    return PublishedParts{ head: "head".clone(), tail: "tail".clone() }
+}
+
+test "whole publication into a late binding with per-part cleanup" (sim: testing::World) {
+    let parts: PublishedParts
+    let io: std::Io = sim.io()
+    taskgroup (io) {
+        parts = spawn published_parts()
+    }
+    let head: String = own parts.head
+    testing::expect_eq(head, "head")
+    testing::expect_eq(parts.tail, "tail")
+}

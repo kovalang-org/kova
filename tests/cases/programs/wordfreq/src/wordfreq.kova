@@ -1,0 +1,201 @@
+// wordfreq: counts the words in a text file and prints the most frequent ones.
+//
+//     wordfreq <file> <top-n>
+//
+// A word is a run of ASCII letters, digits and apostrophes, lowercased (ASCII only).
+import std
+import std::ascii
+import std::fs
+import std::stdout
+
+const MAX_TOP: usize = 999999999
+
+struct Stats {
+    counts: Map<String, u64>,
+    lines: u64,
+    words: u64,
+    longest_line: usize,
+}
+
+struct WordCount {
+    word: String,
+    count: u64,
+}
+
+enum AppError implements std::Error, std::Equality, std::Format {
+    Usage,
+    BadCount {
+        text: String,
+    },
+    Read {
+        path: String,
+        cause: std::IoError,
+    },
+    Write {
+        cause: std::IoError,
+    },
+}
+
+// What `main` prints to standard error when it returns the error.
+fn (e: AppError).format(out: mut String) {
+    match e {
+        AppError.Usage => out->append("usage: wordfreq <file> <top-n>")
+        AppError.BadCount => {
+            out->append("wordfreq: <top-n> must be from 1 to ${MAX_TOP}, got \"${e.text}\"")
+        }
+        AppError.Read => out->append("wordfreq: can't read ${e.path}: ${e.cause}")
+        AppError.Write => out->append("wordfreq: can't write the report: ${e.cause}")
+    }
+}
+
+fn main(args: []String, io: std::Io) !AppError {
+    try run(args, io)
+}
+
+// args[0] is the program name, as in C.
+fn run(args: []String, io: std::Io) !AppError {
+    if args.len() != 3 {
+        return AppError.Usage
+    }
+    let n: usize = try parse_count(args[2])
+    let text: String!std::IoError = read_file(args[1], io)
+    if text.error != null {
+        return AppError.Read{ path: args[1].clone(), cause: text.error }
+    }
+    let report: String = count_text(text).report(n)
+    let printed: !std::IoError = stdout::print(report, io)
+    if printed.error != null {
+        return AppError.Write{ cause: printed.error }
+    }
+}
+
+fn read_file(path: String, io: std::Io) String!std::IoError {
+    var from = try fs::FileReader.open(path, io)
+    return try from->read_all(1024 * 1024, io)
+}
+
+fn parse_count(text: String) usize!AppError {
+    let n: ?usize = usize.parse(text)
+    if n == null || n == 0 || n > MAX_TOP {
+        return AppError.BadCount{ text: text.clone() }
+    }
+    return n
+}
+
+// Called on lowercased text, so 'A'..='Z' never reaches it.
+fn is_word_byte(b: u8) bool {
+    match b {
+        'a'..='z', '0'..='9', '\'' => return true
+        _ => return false
+    }
+}
+
+fn Stats.new() Stats {
+    return Stats{ counts: Map<String, u64>.new(), lines: 0, words: 0, longest_line: 0 }
+}
+
+fn (st: mut Stats)->add_word(word: String) {
+    st.words += 1
+    // One lookup: in place, and the key is cloned only the first time.
+    let n: ?mut u64 = mut st.counts->get(word)
+    if n == null {
+        st.counts->put(word.clone(), 1)
+    } else {
+        n.* += 1
+    }
+}
+
+fn (st: mut Stats)->end_line(len: usize) {
+    st.lines += 1
+    if len > st.longest_line {
+        st.longest_line = len
+    }
+}
+
+// Lengths are in bytes. A final line with no newline still counts; a '\r' before
+// the newline is not part of the line.
+fn count_text(text: String) Stats {
+    var st = Stats.new()
+    let lower: String = ascii::lower(text)
+    var start: usize = 0
+    var in_word = false
+    var line_len: usize = 0
+    for i in 0..<lower.len() {
+        let b: u8 = lower[i]
+        if is_word_byte(b) {
+            if !in_word {
+                start = i
+                in_word = true
+            }
+        } else if in_word {
+            st->add_word(lower[start..<i])
+            in_word = false
+        }
+        if b == '\n' {
+            st->end_line(line_len)
+            line_len = 0
+        } else if b != '\r' {
+            line_len += 1
+        }
+    }
+    if in_word {
+        st->add_word(lower[start..])
+    }
+    if line_len > 0 {
+        st->end_line(line_len)
+    }
+    return st
+}
+
+// Most frequent first; a tie goes to the word that sorts first.
+fn rank(counts: Map<String, u64>) List<WordCount> {
+    var ranked = List<WordCount>.new()
+    ranked->reserve(counts.len())
+    for e in counts.entries() {
+        ranked->push(WordCount{ word: e.key.clone(), count: e.value })
+    }
+    ranked->sort_by(fn(a: WordCount, b: WordCount) bool {
+        if a.count != b.count {
+            return a.count > b.count
+        }
+        return a.word < b.word
+    })
+    return ranked
+}
+
+fn percent(count: u64, total: u64) f64 {
+    return f64(count) * 100.0 / f64(total)
+}
+
+// One line per ranked word, then a summary line. Columns are as wide as their
+// widest cell; the first row holds the largest count and percentage.
+fn (st: Stats).report(n: usize) String {
+    let ranked: List<WordCount> = rank(st.counts)
+    let shown: usize
+    if n < ranked.len() {
+        shown = n
+    } else {
+        shown = ranked.len()
+    }
+    let top: []WordCount = ranked[..<shown]
+
+    var out = ""
+    if shown > 0 {
+        let rank_w: usize = "${shown}".len()
+        let count_w: usize = "${top[0].count}".len()
+        let pct_w: usize = "${percent(top[0].count, st.words):.1}".len()
+        var word_w: usize = 0
+        for wc in top {
+            if wc.word.len() > word_w {
+                word_w = wc.word.len()
+            }
+        }
+        for i, wc in top {
+            out->append("${i + 1:>rank_w$}  ${wc.word:<word_w$}  ${wc.count:>count_w$}")
+            out->append("  ${percent(wc.count, st.words):>pct_w$.1}%\n")
+        }
+    }
+    out->append("words: ${st.words}  unique: ${st.counts.len()}  lines: ${st.lines}")
+    out->append("  longest line: ${st.longest_line}\n")
+    return out
+}

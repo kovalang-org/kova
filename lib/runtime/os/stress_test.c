@@ -1,0 +1,480 @@
+// The runtime's stress suite: tasks that hand data to each other, through the runtime's own
+// hand-offs, as fast as they can for a time, each check of data the hand-off must make visible.
+// A processor that reorders memory, as an arm64 one does, shows an order missing from a
+// hand-off as data read stale; x86-64 shows few such misses, so the suite's verdict is the
+// arm64 one, on the hardware: an emulator runs on its host's order. A wake that a hand-off loses
+// hangs the suite, which its runner ends as a failure.
+//
+// Each pattern runs on an `io` group, whose tasks are fibers on the epoll workers or threads,
+// as the build's I/O backend is, and on a `cpu` group, whose tasks run on the CPU pool:
+// - a channel passes records between producers and consumers, buffered and unbuffered;
+// - two tasks pass a record back and forth through unbuffered channels, each parking each time;
+// - a group's `}` reads what its tasks wrote;
+// - a task writes, then requests a `std::Stop` or fails its group, and the tasks it stops,
+//   parked in a receive or polling, read what it wrote: polling, with no lock between them;
+// - tasks change data under a `std::Mutex` and a `std::ReadWriteMutex`, and readers check it.
+//
+//   stress_test [SECONDS]   (default 2; 0 runs one round)
+#include "object.c"
+
+#include <stdio.h>
+
+static const char *const here = "the stress suite";
+static unsigned failures;
+
+#define CHECK(ok) check((ok), #ok, __LINE__)
+static void check(bool ok, const char *what, int line) {
+    if (ok) return;
+    if (__atomic_fetch_add(&failures, 1, __ATOMIC_RELAXED) < 20) fprintf(stderr, "stress_test.c:%d: failed: %s\n", line, what);
+}
+
+// ── Records: words that only make sense together ─────────────────────────────────────────────
+struct rec {
+    uint64_t w[6];
+    // Written by the task that took the record, read once its group has ended.
+    uint64_t ack;
+};
+
+static uint64_t word(uint64_t seed, int k) {
+    return seed * 0x9e3779b97f4a7c15u + (uint64_t)k;
+}
+
+static void fill(struct rec *r, uint64_t seed) {
+    for (int k = 0; k < 6; k++) r->w[k] = word(seed, k);
+}
+
+static bool whole(const struct rec *r, uint64_t seed) {
+    for (int k = 0; k < 6; k++) {
+        if (r->w[k] != word(seed, k)) return false;
+    }
+    return true;
+}
+
+// Each round's records differ from every earlier round's, so a stale read is a wrong one.
+static uint64_t round_seed;
+
+// ── Tasks, as compiled code starts them ──────────────────────────────────────────────────────
+static void *root_cap[2];
+
+struct job {
+    bool (*fn)(struct job *);
+    void *test;
+    size_t index;
+    // The capability, narrowed by the group: its stop ends with the group's.
+    void **cap;
+};
+
+static bool job_run(void *payload, void *result, const char *at) {
+    (void)result;
+    (void)at;
+    struct job *j = payload;
+    return j->fn(j);
+}
+
+#if defined(KOVA_TRACE) && defined(KOVA_INTERNAL_IO_EPOLL)
+static const struct kova_io_site job_site = {.fn = "stress", .at = "stress_test.c"};
+#define JOB_SITE ((void *)&job_site)
+#else
+#define JOB_SITE NULL
+#endif
+
+static struct kova_group *open_group(bool io) {
+    return kova_core_group_open(root_cap, SIZE_MAX, io, here);
+}
+
+static void spawn(struct kova_group *g, bool (*fn)(struct job *), void *test, size_t index) {
+    const struct job j = {.fn = fn, .test = test, .index = index, .cap = root_cap};
+    const size_t caps[1] = {offsetof(struct job, cap)};
+#ifdef KOVA_TRACE
+    void *r = kova_native_task_prepare(g, &j, sizeof j, caps, 1, here, 0, 0, 16, 0);
+#else
+    void *r = kova_native_task_prepare(g, &j, sizeof j, caps, 1, here, 0, 0, 16);
+#endif
+    kova_native_task_enqueue(g, r, job_run, here, JOB_SITE, NULL, NULL, NULL, 0, 0);
+}
+
+// Waits for the group's tasks and ends it: whether a task failed.
+static bool end_group(struct kova_group *g) {
+    kova_native_group_wait(g);
+    const bool failed = kova_native_group_failed(g, 0) != 0;
+    kova_native_group_close(g);
+    return failed;
+}
+
+static void *stop_of(struct job *j) {
+    return j->cap[1];
+}
+
+// A channel's end, dropped; the last frees the channel.
+static void drop_end(void *chan, bool sender) {
+    if (kova_os_chan_drop(chan, sender, here)) kova_os_chan_free(chan, here);
+}
+
+// Sends `r` as `std` does: into the slot the send gives, under the channel's lock.
+static bool send_rec(void *chan, struct rec **ring, struct rec *r, void *stop) {
+    const size_t slot = kova_os_chan_send(chan, NULL, stop, here);
+    if (slot == 0) return false;
+    ring[slot - 1] = r;
+    return kova_os_chan_sent(chan, NULL, stop, here);
+}
+
+static struct rec *receive_rec(void *chan, struct rec **ring, void *stop) {
+    const size_t slot = kova_os_chan_receive(chan, NULL, stop, here);
+    if (slot == 0) return NULL;
+    struct rec *r = ring[slot - 1];
+    kova_os_chan_received(chan, true, here);
+    return r;
+}
+
+// ── A channel between producers and consumers ────────────────────────────────────────────────
+enum { PRODUCERS = 3, CONSUMERS = 3, MESSAGES = 1500, ROOM = 4 };
+
+static struct {
+    void *chan;
+    struct rec *ring[ROOM];
+    struct rec recs[PRODUCERS][MESSAGES];
+    size_t got[CONSUMERS];
+    uint64_t seed;
+} pass;
+
+static uint64_t pass_seed(size_t producer, size_t k) {
+    return pass.seed + producer * MESSAGES + k;
+}
+
+static bool pass_produce(struct job *j) {
+    for (size_t k = 0; k < MESSAGES; k++) {
+        struct rec *r = &pass.recs[j->index][k];
+        fill(r, pass_seed(j->index, k));
+        CHECK(send_rec(pass.chan, pass.ring, r, stop_of(j)));
+    }
+    drop_end(pass.chan, true);
+    return false;
+}
+
+static bool pass_consume(struct job *j) {
+    struct rec *r;
+    while ((r = receive_rec(pass.chan, pass.ring, stop_of(j))) != NULL) {
+        const size_t producer = (size_t)(r - &pass.recs[0][0]) / MESSAGES;
+        const size_t k = (size_t)(r - &pass.recs[0][0]) % MESSAGES;
+        CHECK(whole(r, pass_seed(producer, k)));
+        r->ack = r->w[0] + 1;
+        pass.got[j->index]++;
+    }
+    drop_end(pass.chan, false);
+    return false;
+}
+
+static void test_pass(bool io, size_t room) {
+    pass.seed = round_seed;
+    round_seed += PRODUCERS * MESSAGES;
+    pass.chan = kova_os_chan_new(room, here);
+    for (size_t i = 1; i < PRODUCERS; i++) kova_os_chan_clone(pass.chan, true, here);
+    for (size_t i = 1; i < CONSUMERS; i++) kova_os_chan_clone(pass.chan, false, here);
+    for (size_t i = 0; i < CONSUMERS; i++) pass.got[i] = 0;
+    struct kova_group *g = open_group(io);
+    for (size_t i = 0; i < CONSUMERS; i++) spawn(g, pass_consume, NULL, i);
+    for (size_t i = 0; i < PRODUCERS; i++) spawn(g, pass_produce, NULL, i);
+    CHECK(!end_group(g));
+    size_t got = 0;
+    for (size_t i = 0; i < CONSUMERS; i++) got += pass.got[i];
+    CHECK(got == PRODUCERS * MESSAGES);
+    for (size_t i = 0; i < PRODUCERS; i++) {
+        for (size_t k = 0; k < MESSAGES; k++) CHECK(pass.recs[i][k].ack == word(pass_seed(i, k), 0) + 1);
+    }
+}
+
+static void test_pass_buffered(bool io) {
+    test_pass(io, ROOM);
+}
+
+static void test_pass_unbuffered(bool io) {
+    test_pass(io, 0);
+}
+
+// ── A record passed back and forth, each wait a park ─────────────────────────────────────────
+enum { VOLLEYS = 2000 };
+
+static struct {
+    void *there, *back;
+    struct rec *ring_there[1], *ring_back[1];
+    struct rec ball[2];
+    uint64_t seed;
+} rally;
+
+static bool rally_serve(struct job *j) {
+    for (size_t k = 0; k < VOLLEYS; k++) {
+        struct rec *r = &rally.ball[k % 2];
+        fill(r, rally.seed + 2 * k);
+        CHECK(send_rec(rally.there, rally.ring_there, r, stop_of(j)));
+        struct rec *back = receive_rec(rally.back, rally.ring_back, stop_of(j));
+        CHECK(back == r && whole(back, rally.seed + 2 * k + 1));
+    }
+    drop_end(rally.there, true);
+    drop_end(rally.back, false);
+    return false;
+}
+
+static bool rally_return(struct job *j) {
+    struct rec *r;
+    for (size_t k = 0; (r = receive_rec(rally.there, rally.ring_there, stop_of(j))) != NULL; k++) {
+        CHECK(whole(r, rally.seed + 2 * k));
+        fill(r, rally.seed + 2 * k + 1);
+        CHECK(send_rec(rally.back, rally.ring_back, r, stop_of(j)));
+    }
+    drop_end(rally.there, false);
+    drop_end(rally.back, true);
+    return false;
+}
+
+static void test_rally(bool io) {
+    rally.seed = round_seed;
+    round_seed += 2 * VOLLEYS;
+    rally.there = kova_os_chan_new(0, here);
+    rally.back = kova_os_chan_new(0, here);
+    struct kova_group *g = open_group(io);
+    spawn(g, rally_return, NULL, 0);
+    spawn(g, rally_serve, NULL, 0);
+    CHECK(!end_group(g));
+}
+
+// ── A group's `}` reads what its tasks wrote ─────────────────────────────────────────────────
+enum { JOINERS = 16, JOINS = 20 };
+
+static struct rec joined[JOINERS];
+static uint64_t join_seed;
+
+static bool join_write(struct job *j) {
+    fill(&joined[j->index], join_seed + j->index);
+    return false;
+}
+
+static void test_join(bool io) {
+    for (int n = 0; n < JOINS; n++) {
+        join_seed = round_seed;
+        round_seed += JOINERS;
+        struct kova_group *g = open_group(io);
+        for (size_t i = 0; i < JOINERS; i++) spawn(g, join_write, NULL, i);
+        CHECK(!end_group(g));
+        for (size_t i = 0; i < JOINERS; i++) CHECK(whole(&joined[i], join_seed + i));
+    }
+}
+
+// ── A stop and what was written before it ────────────────────────────────────────────────────
+enum { STOPPED = 6 };
+
+static struct {
+    void *stop; // A `std::Stop`.
+    void *chan; // No task sends on it: a receive ends only by a stop.
+    struct rec *ring[1];
+    struct rec before;
+    uint64_t seed;
+} halt;
+
+static bool halt_request(struct job *j) {
+    (void)j;
+    fill(&halt.before, halt.seed);
+    kova_os_stop_request(halt.stop, here);
+    return false;
+}
+
+// Parked in a receive through `io.until(stop)`'s stop.
+static bool halt_wait(struct job *j) {
+    void *until = kova_os_until(NULL, stop_of(j), halt.stop, here);
+    CHECK(receive_rec(halt.chan, halt.ring, until) == NULL);
+    CHECK(kova_stop_reason(until) == KOVA_CANCELLED);
+    kova_os_stop_drop(until, here);
+    CHECK(whole(&halt.before, halt.seed));
+    return false;
+}
+
+static void test_halt_parked(bool io) {
+    halt.seed = round_seed++;
+    halt.stop = kova_os_stop_new(here);
+    halt.chan = kova_os_chan_new(0, here);
+    for (size_t i = 1; i < STOPPED; i++) kova_os_chan_clone(halt.chan, false, here);
+    struct kova_group *g = open_group(io);
+    for (size_t i = 0; i < STOPPED; i++) spawn(g, halt_wait, NULL, i);
+    spawn(g, halt_request, NULL, 0);
+    CHECK(!end_group(g));
+    for (size_t i = 0; i < STOPPED; i++) drop_end(halt.chan, false);
+    drop_end(halt.chan, true);
+    kova_os_stop_drop(halt.stop, here);
+}
+
+// Polled: a task requests stops in turn, each once it has written its record, and pollers
+// follow close behind, each reading a record once its stop reads requested. No lock passes
+// between them: the reason's release and acquire alone order the record, and many stops a
+// round give a missing order many chances to show.
+enum { POLLERS = 3, POLLS = 2000 };
+
+static struct {
+    void *stop[POLLS];
+    struct rec rec[POLLS];
+    uint64_t seed;
+} polled;
+
+static bool poll_request(struct job *j) {
+    (void)j;
+    for (size_t i = 0; i < POLLS; i++) {
+        fill(&polled.rec[i], polled.seed + i);
+        kova_os_stop_request(polled.stop[i], here);
+    }
+    return false;
+}
+
+static bool poll_follow(struct job *j) {
+    (void)j;
+    for (size_t i = 0; i < POLLS; i++) {
+        while (!kova_os_stop_requested(polled.stop[i], here)) kova_spin();
+        CHECK(whole(&polled.rec[i], polled.seed + i));
+    }
+    return false;
+}
+
+// Each poller holds a thread: only where tasks are threads.
+static void test_halt_polled(bool io) {
+#ifdef KOVA_INTERNAL_IO_EPOLL
+    if (io) return;
+#endif
+    polled.seed = round_seed;
+    round_seed += POLLS;
+    for (size_t i = 0; i < POLLS; i++) polled.stop[i] = kova_os_stop_new(here);
+    struct kova_group *g = open_group(io);
+    for (size_t i = 0; i < POLLERS; i++) spawn(g, poll_follow, NULL, i);
+    spawn(g, poll_request, NULL, 0);
+    CHECK(!end_group(g));
+    for (size_t i = 0; i < POLLS; i++) kova_os_stop_drop(polled.stop[i], here);
+}
+
+// A task that fails cancels its group: the tasks parked in it read what it wrote first.
+static bool halt_fail(struct job *j) {
+    (void)j;
+    fill(&halt.before, halt.seed);
+    return true;
+}
+
+static bool halt_cancelled(struct job *j) {
+    CHECK(receive_rec(halt.chan, halt.ring, stop_of(j)) == NULL);
+    CHECK(kova_stop_reason(stop_of(j)) == KOVA_CANCELLED);
+    CHECK(whole(&halt.before, halt.seed));
+    return false;
+}
+
+static void test_cancel(bool io) {
+    halt.seed = round_seed++;
+    halt.chan = kova_os_chan_new(0, here);
+    for (size_t i = 1; i < STOPPED; i++) kova_os_chan_clone(halt.chan, false, here);
+    struct kova_group *g = open_group(io);
+    for (size_t i = 0; i < STOPPED; i++) spawn(g, halt_cancelled, NULL, i);
+    spawn(g, halt_fail, NULL, 0);
+    CHECK(end_group(g));
+    for (size_t i = 0; i < STOPPED; i++) drop_end(halt.chan, false);
+    drop_end(halt.chan, true);
+}
+
+// ── Mutexes ──────────────────────────────────────────────────────────────────────────────────
+enum { LOCKERS = 8, LOCKS = 3000 };
+
+// Under the lock, `rec` is whole for `n`.
+static struct {
+    void *mutex;
+    struct rec rec;
+    uint64_t n, seed;
+} guarded;
+
+static bool mutex_add(struct job *j) {
+    (void)j;
+    for (int k = 0; k < LOCKS; k++) {
+        kova_mutex_lock(guarded.mutex, here);
+        CHECK(whole(&guarded.rec, guarded.seed + guarded.n));
+        guarded.n++;
+        fill(&guarded.rec, guarded.seed + guarded.n);
+        kova_mutex_unlock(guarded.mutex);
+    }
+    return false;
+}
+
+static void test_mutex(bool io) {
+    guarded.mutex = kova_os_mutex_new(here);
+    guarded.seed = round_seed;
+    round_seed += LOCKERS * LOCKS + 1;
+    guarded.n = 0;
+    fill(&guarded.rec, guarded.seed);
+    struct kova_group *g = open_group(io);
+    for (size_t i = 0; i < LOCKERS; i++) spawn(g, mutex_add, NULL, i);
+    CHECK(!end_group(g));
+    CHECK(guarded.n == LOCKERS * LOCKS);
+    CHECK(whole(&guarded.rec, guarded.seed + guarded.n));
+    kova_os_mutex_free(guarded.mutex, here);
+}
+
+// Even tasks write, odd ones read.
+static bool rwmutex_use(struct job *j) {
+    for (int k = 0; k < LOCKS; k++) {
+        if (j->index % 2 == 0) {
+            kova_rwmutex_lock(guarded.mutex, here);
+            CHECK(whole(&guarded.rec, guarded.seed + guarded.n));
+            guarded.n++;
+            fill(&guarded.rec, guarded.seed + guarded.n);
+            kova_rwmutex_unlock(guarded.mutex);
+        } else {
+            struct kova_rw_hold h = {.state = guarded.mutex};
+            kova_rwmutex_lock_shared(&h, here);
+            CHECK(whole(&guarded.rec, guarded.seed + guarded.n));
+            kova_rwmutex_unlock_shared(&h);
+        }
+    }
+    return false;
+}
+
+static void test_rwmutex(bool io) {
+    guarded.mutex = kova_os_rwmutex_new(here);
+    guarded.seed = round_seed;
+    round_seed += LOCKERS / 2 * LOCKS + 1;
+    guarded.n = 0;
+    fill(&guarded.rec, guarded.seed);
+    struct kova_group *g = open_group(io);
+    for (size_t i = 0; i < LOCKERS; i++) spawn(g, rwmutex_use, NULL, i);
+    CHECK(!end_group(g));
+    CHECK(guarded.n == LOCKERS / 2 * LOCKS);
+    kova_os_rwmutex_free(guarded.mutex, here);
+}
+
+// ── The run ──────────────────────────────────────────────────────────────────────────────────
+static const struct {
+    const char *name;
+    void (*run)(bool io);
+} tests[] = {
+    {"channel", test_pass_buffered},
+    {"unbuffered channel", test_pass_unbuffered},
+    {"rally", test_rally},
+    {"join", test_join},
+    {"stop parked", test_halt_parked},
+    {"stop polled", test_halt_polled},
+    {"cancel", test_cancel},
+    {"mutex", test_mutex},
+    {"rwmutex", test_rwmutex},
+};
+
+int main(int argc, char **argv) {
+    kova_start();
+    const double seconds = argc > 1 ? atof(argv[1]) : 2;
+    const uint64_t start = kova_mono();
+    const uint64_t until = start + (uint64_t)(seconds * 1e9);
+    unsigned long rounds = 0;
+    do {
+        for (size_t i = 0; i < sizeof tests / sizeof tests[0]; i++) {
+            tests[i].run(true);
+            tests[i].run(false);
+        }
+        rounds++;
+    } while (kova_mono() < until && failures == 0);
+    const double took = (double)(kova_mono() - start) / 1e9;
+    if (failures != 0) {
+        fprintf(stderr, "runtime stress: %u checks failed in %lu rounds, %.1f s\n", failures, rounds, took);
+        return 1;
+    }
+    printf("runtime stress: %lu round%s of %zu patterns on io and cpu groups in %.1f s passed\n", rounds,
+           rounds == 1 ? "" : "s", sizeof tests / sizeof tests[0], took);
+    return 0;
+}

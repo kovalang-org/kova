@@ -1,0 +1,128 @@
+// Each test writes in a new directory of its own, which `fs::mkdtemp` makes, and removes it
+// at its end.
+import std
+import std::fs
+import std::testing
+
+// Writes `text` to the file at `path`, as `mode` says.
+fn put(path: String, text: String, mode: fs::IfExists, io: std::Io) !std::IoError {
+    var to = try fs::FileWriter.open(path, mode, io)
+    try to->write(text, io)
+}
+
+test "each mode" (io: std::Io) {
+    let dir: String = try fs::mkdtemp(io)
+    let path = "${dir}/modes.txt"
+    // `New` creates a missing file, and refuses one that is there.
+    try put(path, "one\n", fs::IfExists.Fail, io)
+    testing::expect_err(
+        fs::FileWriter.open(path, fs::IfExists.Fail, io),
+        std::IoError.AlreadyExists,
+    )
+    // `Truncate` empties it as it opens.
+    try put(path, "two\n", fs::IfExists.Truncate, io)
+    let replaced: String = try read_file(path, io)
+    testing::expect_eq(replaced, "two\n")
+    // `Append` keeps it, and writes at its end.
+    try put(path, "three\n", fs::IfExists.Append, io)
+    let appended: String = try read_file(path, io)
+    testing::expect_eq(appended, "two\nthree\n")
+    // Each creates a missing file.
+    try put("${dir}/truncated.txt", "t", fs::IfExists.Truncate, io)
+    try put("${dir}/appended.txt", "a", fs::IfExists.Append, io)
+    let created: String = try read_file("${dir}/appended.txt", io)
+    testing::expect_eq(created, "a")
+    try fs::remove_tree(dir, io)
+}
+
+test "a path fails where it is opened" (io: std::Io) {
+    let dir: String = try fs::mkdtemp(io)
+    testing::expect_err(fs::FileReader.open("${dir}/missing.txt", io), std::IoError.NotFound)
+    testing::expect_err(
+        fs::FileWriter.open("${dir}/no/such.txt", fs::IfExists.Truncate, io),
+        std::IoError.NotFound,
+    )
+    // A directory fails at the open, not at the first read.
+    testing::expect_err(fs::FileReader.open(dir, io), std::IoError.IsDir)
+    testing::expect_err(fs::FileWriter.open(dir, fs::IfExists.Append, io), std::IoError.IsDir)
+    try put("${dir}/plain.txt", "", fs::IfExists.Truncate, io)
+    testing::expect_err(fs::FileReader.open("${dir}/plain.txt/inside.txt", io), std::IoError.NotDir)
+    try fs::remove_tree(dir, io)
+}
+
+test "bytes: a literal's, a list's, and back" (io: std::Io) {
+    let dir: String = try fs::mkdtemp(io)
+    let path = "${dir}/bytes.bin"
+    var to = try fs::FileWriter.open(path, fs::IfExists.Truncate, io)
+    try to->write("x\n", io)
+    // A list of bytes, and a slice of one, go as they are: they aren't text.
+    let raw = List<u8>.from([0, 255, 10])
+    try to->write(raw, io)
+    try to->write(raw[1..], io)
+    try to.sync(io)
+    var from = try fs::FileReader.open(path, io)
+    let all: String = try from->read_all(1024 * 1024, io)
+    testing::expect_eq(all.bytes().clone(), List<u8>.from([120, 10, 0, 255, 10, 255, 10]))
+    // `read_all` gives the rest of the file: none is left.
+    let rest: String = try from->read_all(1024 * 1024, io)
+    testing::expect_eq(rest, "")
+    try fs::remove_tree(dir, io)
+}
+
+test "an empty file reads as an empty string" (io: std::Io) {
+    let dir: String = try fs::mkdtemp(io)
+    let path = "${dir}/empty.txt"
+    try put(path, "", fs::IfExists.Fail, io)
+    let text: String = try read_file(path, io)
+    testing::expect_eq(text, "")
+    try fs::remove_tree(dir, io)
+}
+
+test "copy_config, then read_file" (io: std::Io) {
+    let dir: String = try fs::mkdtemp(io)
+    try put("${dir}/app.conf", "name = app\n", fs::IfExists.Truncate, io)
+    try copy_config("${dir}/app.conf", "${dir}/app.copy", io)
+    let copy: String = try read_file("${dir}/app.copy", io)
+    testing::expect_eq(copy, "name = app\n")
+    testing::expect_err(
+        copy_config("${dir}/none.conf", "${dir}/app.copy", io),
+        std::IoError.NotFound,
+    )
+    try fs::remove_tree(dir, io)
+}
+
+test "load names the path in its error" (io: std::Io) {
+    let dir: String = try fs::mkdtemp(io)
+    try put("${dir}/good.conf", "  files\n", fs::IfExists.Truncate, io)
+    let good: Config = try load("${dir}/good.conf", io)
+    testing::expect_eq(good.name, "files")
+    let missing: Config!ConfigError = load("${dir}/none.conf", io)
+    testing::expect_eq(
+        "${missing.error}",
+        "cannot read ${dir}/none.conf: no such file or directory",
+    )
+    try put("${dir}/empty.conf", "\n", fs::IfExists.Truncate, io)
+    let empty: Config!ConfigError = load("${dir}/empty.conf", io)
+    testing::expect_eq("${empty.error}", "the configuration is empty")
+    try fs::remove_tree(dir, io)
+}
+
+// What `main` writes when it returns one.
+test "the I/O errors of a path" {
+    testing::expect_eq("${std::IoError.NotFound}", "no such file or directory")
+    testing::expect_eq("${std::IoError.PermissionDenied}", "permission denied")
+    testing::expect_eq("${std::IoError.AlreadyExists}", "the file already exists")
+    testing::expect_eq("${std::IoError.IsDir}", "it is a directory")
+    testing::expect_eq("${std::IoError.NotDir}", "a part of the path is not a directory")
+}
+
+test "transfer rolls back on the failure path" (io: std::Io) {
+    let dir: String = try fs::mkdtemp(io)
+    let path = "${dir}/journal.txt"
+    var db = try Db.open(path, 10, io)
+    try db->transfer(4, io)
+    testing::expect_err(db->transfer(7, io), DbError.Insufficient)
+    let journal: String = try read_file(path, io)
+    testing::expect_eq(journal, "begin\nmoved 4\ncommit\nbegin\nrollback\n")
+    try fs::remove_tree(dir, io)
+}

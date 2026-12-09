@@ -1,0 +1,244 @@
+// Records built where their one use writes them: over
+// 256 bytes (rep paths) at a heap store, a return and direct, virtual and indirect
+// stack arguments beside register ones; a failing later argument; a value rebuilt
+// from moves out of itself; user iterators.
+import std
+import std::stdout
+
+enum Bad implements std::Error {
+    Parse,
+}
+
+struct Obj {
+    tag: u8,
+    s: String,
+    n: usize,
+    on: bool,
+}
+
+struct Pair {
+    left: Obj,
+    k: u16,
+    right: Obj,
+}
+
+// Over 256 bytes: rep stos/movs paths (rdi, rsi, rcx) at each destination.
+struct Big {
+    a: u8,
+    words: [40]u64,
+    s: String,
+    b: u16,
+    inner: Obj,
+    c: bool,
+}
+
+interface Sink {
+    fn (k: Self).take(x: u64, b: own Big, y: u64) u64
+}
+
+struct Counter implements Sink {
+    base: u64,
+}
+
+fn (k: Counter).take(x: u64, b: own Big, y: u64) u64 {
+    return k.base + x + y + (own b).finish()
+}
+
+fn via(k: Sink, x: u64, b: own Big, y: u64) u64 {
+    return k.take(x, own b, y)
+}
+
+fn parse(text: String) usize!Bad {
+    if text == "x" {
+        return Bad.Parse
+    }
+    return text.len()
+}
+
+fn (b: Big).total() u64 {
+    var sum: u64 = 0
+    for w in b.words {
+        sum += w
+    }
+    if b.c {
+        sum += 1000
+    }
+    return sum + u64(b.a) + u64(b.b) + u64(b.s.len()) + u64(b.inner.n) + u64(b.inner.s.len())
+}
+
+fn (b: own Big).finish() u64 {
+    let mine: Big = own b
+    return mine.total()
+}
+
+fn make_big(a: u8, w: u64, s: own String, t: own String, n: usize) Big {
+    return Big{
+        a: a,
+        words: [40]u64.filled(w),
+        s: own s,
+        b: 300,
+        inner: Obj{ tag: a, s: own t, n: n, on: false },
+        c: true,
+    }
+}
+
+// Many register arguments around a stack argument built in place.
+fn take_many(p: u64, q: u64, b: own Big, r: u64, s: u64, t: u64, u: u64, v: u64, w: u64) u64 {
+    return p + q + r + s + t + u + v + w + (own b).finish()
+}
+
+fn other(x: u64) u64 {
+    // A call between: its own outgoing area is the caller's too.
+    return take_many(x, x, make_big(1, 1, "o".clone(), "p".clone(), 2), x, x, x, x, x, x)
+}
+
+fn arg_try(s: own String, text: String) u64!Bad {
+    return take_many(
+        1,
+        2,
+        Big{
+            a: 1,
+            words: [40]u64.filled(0),
+            s: own s,
+            b: 2,
+            inner: Obj{ tag: 0, s: "i".clone(), n: 1, on: true },
+            c: false,
+        },
+        u64(try parse(text)),
+        3,
+        4,
+        5,
+        6,
+        7,
+    )
+}
+
+fn main(args: []String, io: std::Io) u8!std::IoError {
+    let ys = List<u64>.from([1, 2])
+    let seed = u64(args.len()) + 6
+    // I: through user iterators.
+    let src = Source{ count: 6 }
+    let f: Obj = src.find(9)
+    let g: Obj = src.find(100)
+    let pl: Plain = src.find_plain(15)
+    var total: usize = 0
+    var kept = List<Obj>.new()
+    for o in src.objs() {
+        total += o.n
+        kept->push(Obj{ tag: o.tag, s: o.s.clone(), n: o.n + 1, on: o.on })
+    }
+    try stdout::print(
+        "I ${f.tag} ${f.s} ${f.n} ${f.on} ${g.s} ${pl.a} ${pl.b} ${pl.c} ${total} ${kept[5].s} ${kept[5].n}\n",
+        io,
+    )
+    // A: the new value is built from moves out of the old one at the same place.
+    var p = Pair{
+        left: Obj{ tag: 1, s: "L".clone(), n: 10, on: true },
+        k: 5,
+        right: Obj{ tag: 2, s: "R".clone(), n: 20, on: false },
+    }
+    p = Pair{ left: own p.right, k: p.k + 1, right: own p.left }
+    try stdout::print("A ${p.left.s} ${p.left.n} ${p.k} ${p.right.s} ${p.right.n}\n", io)
+    // B: big records at a heap store, a return, a direct, virtual and indirect stack argument.
+    var bigs = List<Big>.new()
+    bigs->push(make_big(u8(seed), seed, "first".clone(), "in".clone(), 3))
+    bigs[0] = make_big(
+        u8(seed + 1),
+        seed + 1,
+        "second".clone(),
+        "in2".clone(),
+        usize(bigs[0].words[39]),
+    )
+    try stdout::print(
+        "B1 ${bigs[0].a} ${bigs[0].words[0]} ${bigs[0].s} ${bigs[0].inner.n} ${bigs[0].c}\n",
+        io,
+    )
+    let direct: u64 = take_many(
+        seed,
+        seed + 1,
+        Big{
+            a: u8(seed),
+            words: [40]u64.filled(seed),
+            s: "d".clone(),
+            b: 7,
+            inner: Obj{ tag: 1, s: "x".clone(), n: 9, on: true },
+            c: true,
+        },
+        other(seed),
+        seed,
+        seed,
+        seed,
+        seed,
+        ys[1],
+    )
+    try stdout::print("B2 ${direct}\n", io)
+    let virt: u64 = via(
+        Counter{ base: 100 },
+        seed,
+        Big{
+            a: 3,
+            words: [40]u64.filled(2),
+            s: "v".clone(),
+            b: 4,
+            inner: Obj{ tag: 5, s: "vv".clone(), n: 6, on: false },
+            c: false,
+        },
+        ys[0],
+    )
+    try stdout::print("B3 ${virt}\n", io)
+    let fin: fn(own Big) u64 = Big.finish
+    let ind: u64 = fin(
+        Big{
+            a: 9,
+            words: [40]u64.filled(seed),
+            s: "f".clone(),
+            b: 1,
+            inner: Obj{ tag: 2, s: "ff".clone(), n: 3, on: true },
+            c: true,
+        },
+    )
+    try stdout::print("B4 ${ind}\n", io)
+    // C: an error in a later argument drops the built-before record once.
+    let e: u64!Bad = arg_try("gone".clone(), "x")
+    let ok: u64!Bad = arg_try("kept".clone(), "abc")
+    if ok.error != null {
+        return 3
+    }
+    try stdout::print("C ${e.error != null} ${ok}\n", io)
+    // D: a local slot store of a big record, read back.
+    var local: Big = make_big(1, 2, "l".clone(), "m".clone(), 4)
+    local = Big{
+        a: local.a + 1,
+        words: [40]u64.filled(local.words[3] + 1),
+        s: "l2".clone(),
+        b: local.b,
+        inner: Obj{ tag: 0, s: local.s.clone(), n: local.inner.n, on: true },
+        c: false,
+    }
+    try stdout::print("D ${local.total()}\n", io)
+    // E: a temporary passed where a view is taken, beside a stack argument.
+    let viewed: u64 = look(
+        seed,
+        Big{
+            a: 2,
+            words: [40]u64.filled(seed + 2),
+            s: "e".clone(),
+            b: 3,
+            inner: Obj{ tag: 1, s: "ee".clone(), n: 4, on: true },
+            c: true,
+        },
+        Pair{
+            left: Obj{ tag: 1, s: "pl".clone(), n: 1, on: true },
+            k: 9,
+            right: Obj{ tag: 2, s: "pr".clone(), n: 2, on: false },
+        },
+    )
+    try stdout::print("E ${viewed}\n", io)
+    return 0
+}
+
+fn look(x: u64, b: Big, p: own Pair) u64 {
+    var q: Pair = own p
+    q.k += 1
+    return x + b.total() + u64(q.k) + u64(q.left.s.len())
+}

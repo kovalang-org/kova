@@ -1,0 +1,622 @@
+// Core runtime operations that can fail take the source location to report when they panic.
+
+#include <errno.h>
+#include <float.h>
+#include <signal.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+// Clang warns about an unused static function even when it is inline.
+#define KOVA_FN static inline __attribute__((unused))
+
+// State private to the runtime object.
+#define KOVA_STATE __attribute__((unused)) static
+
+// A check's failure calls a `cold` function that doesn't return, which is enough for the C
+// compiler to lay out the path that passes as the straight one: `__builtin_expect` on each
+// check costs ~2% of the build at gcc -O2 and changes no layout, only a few instructions. Each
+// failure that formats its message does so in a cold function of its own, out of line, so a
+// function that checks stays small enough to inline.
+#define KOVA_COLD __attribute__((noreturn, cold, noinline, unused)) static void
+
+// Whether a panic is under way. A task panics on a thread of its own, and the first to
+// panic ends the process: another that panics meanwhile waits for that, so one panic is
+// printed.
+KOVA_STATE int kova_panicking;
+
+// The panic this thread prints, if any, at `kova_panic_at`, and its reason until its line is
+// printed: one met near the end of the stack may overflow it as it prints, and `kova_on_fault`
+// then prints the rest on the alternate stack, as `kova_panic` can't be entered twice.
+KOVA_STATE _Thread_local const char *kova_panic_at;
+KOVA_STATE _Thread_local const char *kova_panic_reason;
+KOVA_STATE _Thread_local struct kova_diag kova_panic_diag;
+
+// Where a test's panic writes its message (`test "…" panics "…"`), separate from standard
+// error so ordinary output cannot pass the test. NULL when no panic is expected.
+KOVA_RT_STATE const char *kova_panic_path;
+
+// Writes the message of a panic to `kova_panic_path`, if it is set, in place of what it held,
+// as a signal handler may.
+__attribute__((unused)) static void kova_panic_note(const char *reason) {
+    if (kova_panic_path == NULL) return;
+    const int fd = open(kova_panic_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd < 0) return;
+    for (size_t done = 0, n = strlen(reason); done < n;) {
+        const ssize_t k = write(fd, reason + done, n - done);
+        if (k <= 0) break;
+        done += (size_t)k;
+    }
+    close(fd);
+}
+
+// Development runtime variants define `KOVA_TRACE` and include `trace.h`.
+#ifdef KOVA_TRACE
+// Records only the runtime makes, which a trace merges by their stack addresses with the
+// frames it walks (`trace.h`): a run of an iterative cleanup's hidden `std` calls, and where a
+// helper thread's work goes on, on the stack that handed it over (`fn` a marker for both).
+struct kova_frame {
+    struct kova_frame *up;
+    // The function's name, as the trace prints it; NULL for a function of `std`.
+    const char *fn;
+    const char *at;
+};
+struct kova_trace_jump {
+    struct kova_frame frame;
+    uintptr_t fp, lo, hi;
+};
+// One chain per native thread; the internal fiber slice saves it on suspension. Native code
+// never reads it.
+KOVA_STATE _Thread_local struct kova_frame *kova_top;
+KOVA_RT void kova_trace(struct kova_diag *d, const char *at);
+__attribute__((noreturn)) KOVA_RT void kova_trace_overflow(void);
+static uintptr_t kova_trace_hi(uintptr_t lo);
+static const char kova_trace_jump_marker;
+// Where the calling function's frame is, for a helper thread's trace to go on there.
+#define KOVA_TRACE_HERE()                                                                        \
+    ((struct kova_trace_jump){{kova_top, &kova_trace_jump_marker, NULL},                          \
+                              (uintptr_t)__builtin_frame_address(0), (uintptr_t)__builtin_frame_address(0), \
+                              kova_trace_hi((uintptr_t)__builtin_frame_address(0))})
+// Where a stack overflow interrupted the thread, for the trace to start (`kova_on_fault`): its
+// registers, a `struct kova_fault_regs` of each processor's own (`arch/*/fault.h`), which reads
+// them from a signal's context and, where the fault came before the function made its frame,
+// finds the return address its caller's line is at (`trace.h`).
+KOVA_STATE _Thread_local const struct kova_fault_regs *kova_fault;
+// The top of this thread's stack, above every frame of it, with all below mapped down to its
+// frames (`kova_sys_stack_top`), noted as it first runs the program's code or a lookup; 0 on
+// a thread the runtime didn't start, or where the system won't say.
+KOVA_STATE _Thread_local uintptr_t kova_stack_hi;
+#endif
+
+// Exits that skip drops put back the mode a `tty::Terminal` changed (`tty.h`).
+// A panic does it before printing, so its message reads as the terminal showed it before.
+__attribute__((unused)) static void kova_tty_put_back(void);
+
+// A runtime invariant, not a user panic. Preserve the trap's SIGILL status.
+__attribute__((noreturn, cold, noinline, unused)) KOVA_RT void kova_invariant_trap(void) {
+    kova_tty_put_back();
+    __builtin_trap();
+}
+
+KOVA_FN void kova_panic_line(const char *reason, const char *at) {
+    struct kova_diag *d = &kova_panic_diag;
+    if (d->failed) return;
+    KOVA_DIAG_RECORD(d, kova_diag_text("panic: "), kova_diag_text(reason),
+                     kova_diag_text(at != NULL ? " at " : ""),
+                     kova_diag_text(at != NULL ? at : ""), kova_diag_text("\n"));
+}
+
+// Stops the program: a check that failed, or `panic("reason")`, the panic a writer asks for.
+// A development build prints the stack trace after the panic's line.
+__attribute__((noreturn, cold, noinline, unused)) KOVA_RT void kova_panic(const char *reason, const char *at) {
+    if (__atomic_exchange_n(&kova_panicking, 1, __ATOMIC_SEQ_CST)) for (;;) pause();
+    kova_panic_reason = reason;
+    kova_panic_at = at;
+    kova_panic_note(reason);
+    kova_tty_put_back();
+    kova_panic_line(reason, at);
+    kova_panic_reason = NULL;
+#ifdef KOVA_TRACE
+    kova_trace(&kova_panic_diag, at);
+#endif
+    kova_sys_abort();
+}
+
+// The line of the latest call through a function value, or before a drop that reaches `std`,
+// which a function of `std` reached so panics at: the mistake is the caller's. A call by name
+// passes its line instead. Each thread has its own slot.
+KOVA_RT_STATE _Thread_local const char *kova_caller = "(unknown)";
+
+// The task the thread runs, its record; NULL outside every task, as in `main` or a test
+// (see `kova_sim_here`).
+KOVA_RT_STATE _Thread_local void *kova_task_now;
+
+struct kova_group;
+struct kova_world;
+struct kova_turn;
+
+#ifdef KOVA_INTERNAL_IO_EPOLL
+struct kova_fiber_guard {
+    uintptr_t lo;
+    size_t size;
+};
+KOVA_STATE _Thread_local const struct kova_fiber_guard *volatile kova_io_guard;
+#endif
+
+// A CPU runnable is either an unstarted task or a suspended stack waiting for a slot.
+struct kova_cpu_ready {
+    struct kova_cpu_ready *next;
+    struct kova_task *task;
+    uint64_t queued_at;
+};
+
+struct kova_cpu_slots;
+KOVA_FN struct kova_cpu_slots *kova_cpu_pause(void);
+KOVA_FN void kova_cpu_resume(struct kova_cpu_slots *cpu);
+KOVA_FN void kova_cpu_switch(void);
+
+// A task: the record the compiler writes for a `spawn` line starts with this, and the
+// arguments and the result follow it. The runtime of tasks, `group.h`, runs it; it is here
+// because a simulated world (`sim.h`) starts its tasks too.
+struct kova_task {
+    // Calls the task's function with the arguments of the record, keeps its result there,
+    // and sets `failed` when the result is an error.
+    void (*run)(struct kova_task *);
+    // Drops the result where its block's `}` didn't write it; NULL for a result that needs
+    // no drop.
+    void (*drop)(struct kova_task *);
+    // Drops the owned arguments of a task that never started.
+    void (*discard)(struct kova_task *);
+    const char *at;
+    struct kova_group *group;
+    // The group's next task, in the order they were spawned.
+    struct kova_task *next;
+    // The next task in its group's pending queue.
+    struct kova_task *queued;
+    struct kova_cpu_ready cpu_ready;
+    // The simulated world whose turns it runs in, and its place in them; NULL on a real
+    // `io` or `cpu`.
+    struct kova_world *world;
+    struct kova_turn *turn;
+    // The process of the world it is a task of, `struct kova_sim_proc` (`sim.h`): the
+    // spawner's, given as it starts; NULL for the world's own.
+    void *proc;
+    // Its number, which no other task has, given at its first use; 0 until then
+    // (`kova_task_id`, `sim.h`). Relaxed: it publishes nothing, and a compare-exchange settles
+    // a race to give it.
+    uint64_t id;
+#ifdef KOVA_TRACE
+    struct kova_error_log *error_log;
+#endif
+    bool failed;
+    // The block's `}` wrote the result, or the task never started.
+    bool taken;
+    // Its group keeps it, listed, until its block's `}` writes its result: its line has a
+    // place. Any other is freed as it ends, but the first to fail (`kova_task_finish`).
+    bool kept;
+};
+
+// `os::task_thread(job)`: defined by `group.h`, after the functions of the world that call it.
+KOVA_RT void kova_os_task_thread(void *job, const char *at);
+
+// Reject casts to a pointer of greater alignment even on targets permitting unaligned loads.
+#ifdef __clang__
+#pragma clang diagnostic error "-Wcast-align"
+#else
+#pragma GCC diagnostic error "-Wcast-align"
+#pragma GCC diagnostic error "-Wcast-align=strict"
+#endif
+// The value of an `indirect` field is on the heap. Running out of memory is a panic.
+__attribute__((unused, malloc)) KOVA_RT void *kova_alloc(size_t size, const char *at) {
+    // Even a zero-byte value needs a non-null pointer that can be freed.
+    void *p = malloc(size == 0 ? 1 : size);
+    if (p == NULL) kova_panic("out of memory", at);
+    return p;
+}
+
+// Try to move the allocation at `p`, or start one for NULL, with room for `n`
+// items. Overflow and allocation failure both leave `p` alone.
+KOVA_FN __attribute__((always_inline)) void *kova_try_resize_items(void *p, size_t n, size_t size, const char *at) {
+    (void)at; // The checking heap's realloc uses the site; libc's does not.
+    if (size != 0 && n > SIZE_MAX / size) return NULL;
+    const size_t bytes = n * size == 0 ? 1 : n * size;
+    // A first allocation, as a list's first push: malloc takes a shorter path than realloc's.
+    if (p == NULL) return malloc(bytes);
+    return realloc(p, bytes);
+}
+
+__attribute__((unused)) KOVA_RT void *kova_resize(void *p, size_t n, size_t size, const char *at) {
+    void *q = kova_try_resize_items(p, n, size, at);
+    if (q == NULL) kova_panic("out of memory", at);
+    return q;
+}
+
+#ifdef KOVA_TRACE
+// Read at startup, before any user code, never on the walk path.
+KOVA_STATE enum { KOVA_WALK_OOM_OFF, KOVA_WALK_OOM_FIRST, KOVA_WALK_OOM_LATER } kova_walk_oom;
+#endif
+
+KOVA_COLD kova_walk_stack_oom(void *p, const char *at) {
+    // The old scratch buffer still belongs to this walk. Nothing unwinds on
+    // panic, so release it here; the values the walk was visiting are untouched.
+    free(p);
+    kova_panic("out of memory", at);
+}
+
+// Only value-walk and cleanup stacks use this entry. In development a probe can
+// fail the inline-to-heap move or the next heap growth, independently of other allocations.
+__attribute__((unused)) KOVA_RT void *kova_walk_stack_resize(void *p, size_t n, size_t size, const char *at) {
+#ifdef KOVA_TRACE
+    if (kova_walk_oom != KOVA_WALK_OOM_OFF &&
+        kova_walk_oom == (p == NULL ? KOVA_WALK_OOM_FIRST : KOVA_WALK_OOM_LATER))
+        kova_walk_stack_oom(p, at);
+#endif
+    void *q = kova_try_resize_items(p, n, size, at);
+    if (q == NULL) kova_walk_stack_oom(p, at);
+    return q;
+}
+
+// `xs[i]` of a `List`: an index past the last item panics with the numbers.
+KOVA_RT_COLD kova_index_fail(size_t i, size_t len, const char *at) {
+    char reason[96];
+    snprintf(reason, sizeof reason, "index %zu is out of range for a length of %zu", i, len);
+    kova_panic(reason, at);
+}
+
+// `ptr::copy(to, from, count)`, `std`'s own: `n` bytes, `count` items, from `from` to `to`,
+// which may overlap. None skips the call: C's `memmove` takes no null pointer, an empty
+// list's, even for no bytes.
+KOVA_FN void kova_copy(void *to, const void *from, size_t n) {
+    if (n != 0) memmove(to, from, n);
+}
+
+// `xs[a..<b] = src`: a run of `count` items given `n`.
+KOVA_RT_COLD kova_copy_run_fail(size_t count, size_t n, const char *fix, const char *at) {
+    char reason[512];
+    snprintf(reason, sizeof reason, "a run of %zu item%s is given %zu: a copy needs a run of as many items as it copies, as `%s`", count, count == 1 ? "" : "s", n, fix);
+    kova_panic(reason, at);
+}
+
+// `os::find_byte(bytes, b)`: the index of the first `b` in the `count` bytes
+// at `items`, or `count` when there is none.
+KOVA_RT_INLINE size_t kova_os_find_byte(const uint8_t *items, size_t count, uint8_t b, const char *at) {
+    (void)at;
+    return kova_find_byte(items, count, b);
+}
+
+// `os::find(bytes, part)`: where the first match of the `n` bytes at `part`, one or more,
+// starts in the `count` at `items`, or `count` when there is none. `kova_find_byte` for one
+// byte, `memmem` for more.
+KOVA_RT_INLINE size_t kova_os_find(const uint8_t *items, size_t count, const uint8_t *part, size_t n, const char *at) {
+    (void)at;
+    if (count < n) return count;
+    if (n == 1) return kova_find_byte(items, count, part[0]);
+    const uint8_t *p = memmem(items, count, part, n);
+    return p == NULL ? count : (size_t)(p - items);
+}
+
+// `os::find_last(bytes, part)`: where the last match starts, else `count`. A loop for one
+// byte (`memrchr` is GNU's alone); for more, Go's `LastIndex`: a rolling hash of the window
+// from the end, compared with the part's where the hashes agree, linear in `count` but for
+// collisions. The hash is `uint32_t`, whose overflow wraps, as Go's does.
+KOVA_RT_INLINE size_t kova_os_find_last(const uint8_t *items, size_t count, const uint8_t *part, size_t n, const char *at) {
+    (void)at;
+    if (count < n) return count;
+    if (n == 1) {
+        for (size_t i = count; i > 0; i--)
+            if (items[i - 1] == part[0]) return i - 1;
+        return count;
+    }
+    const uint32_t prime = 16777619u;
+    uint32_t want = 0, pow = 1, sq = prime;
+    for (size_t i = n; i > 0; i--) want = want * prime + part[i - 1];
+    for (size_t i = n; i > 0; i >>= 1) {
+        if (i & 1) pow *= sq;
+        sq *= sq;
+    }
+    const size_t last = count - n;
+    uint32_t h = 0;
+    for (size_t i = count; i > last; i--) h = h * prime + items[i - 1];
+    if (h == want && memcmp(items + last, part, n) == 0) return last;
+    for (size_t i = last; i > 0; i--) {
+        h = h * prime + items[i - 1] - pow * items[i - 1 + n];
+        if (h == want && memcmp(items + i - 1, part, n) == 0) return i - 1;
+    }
+    return count;
+}
+
+// A `String`: `len` bytes at `ptr`. Literals and heap strings end in a NUL that `len`
+// doesn't count; a view need not. `cap` counts the allocation in bytes, including room
+// for the NUL, or is zero when there is nothing to free. Even an empty String has a
+// non-null `ptr`, so `?String` uses a null pointer instead of an extra tag. The compiler writes
+// this layout, so its integers are fixed-width, as in every struct it shares with the runtime.
+typedef struct {
+    const uint8_t *ptr;
+    uint64_t len;
+    uint64_t cap;
+} kova_string;
+
+_Static_assert(offsetof(kova_string, cap) == 16 && sizeof(kova_string) == 24,
+    "native String descriptor ABI");
+
+// A string literal, whose bytes `s`, of length `n`, C ends with a NUL.
+#define KOVA_STRING(s, n) ((kova_string){(const uint8_t *)(s), (n), 0})
+
+// `ptr::read_string(p)`: the bytes at `p` up to its NUL, copied into a string that owns
+// them; all zeros, a `?String`'s null, for `NULL`.
+__attribute__((unused)) static kova_string kova_read_string(const void *p) {
+    if (p == NULL) return (kova_string){0};
+    size_t n = strlen(p);
+    uint8_t *b = kova_resize(NULL, n + 1, 1, "a string read from C");
+    memcpy(b, p, n + 1);
+    return (kova_string){b, n, n + 1};
+}
+
+// The seed for standard library hashing. Programs set it at startup; libraries initialize
+// it on the first call to `kova_os_hash_seed`.
+KOVA_STATE uint64_t kova_hash_seed;
+
+// Test binaries prefix `debug_print` lines with `KOVA_DEBUG_MARK` so the runner can show
+// them even when a test passes and its ordinary output is hidden.
+KOVA_RT_STATE bool kova_testing;
+#define KOVA_DEBUG_MARK '\x1e'
+
+// A stack overflow is a panic. Each stack ends in a guard page; a frame larger than a page
+// probes each page on entry (`-fstack-clash-protection`) so it cannot skip the guard. Each
+// thread running program code or a lookup handles SIGSEGV and SIGBUS on an alternate stack,
+// unless a sanitizer supplies one. Keeping the alternate stack out of thread-local storage
+// avoids clearing that memory at thread startup. Its size is the OS's (`os/sys.h`).
+#define KOVA_ALT_STACK KOVA_SYS_ALT_STACK
+
+// The main thread's alternate stack, touched only if a handler runs on it.
+KOVA_STATE char kova_alt_main[KOVA_ALT_STACK];
+
+// The top of this thread's stack, near enough: where its frames were as it first ran the
+// program's code or a lookup (start-up, `kova_stack_start`); 0 on a thread that hasn't.
+KOVA_RT_STATE _Thread_local uintptr_t kova_stack_top;
+
+// A worker may run both tasks and lookups. This names only the active lookup (`net.h`).
+KOVA_STATE _Thread_local volatile sig_atomic_t kova_in_dns_lookup;
+
+// How far below its top a fault is on a thread's stack: the stack's limit, which a thread's
+// stack is no larger than by default, and 1 MiB below it, the most the kernel leaves free
+// below the main thread's; with no limit, 1 GiB.
+KOVA_STATE uintptr_t kova_stack_reach;
+
+// Whether this thread has no alternate stack yet, as a sanitizer gives each.
+__attribute__((unused)) static bool kova_alt_none(void) {
+    stack_t now;
+    return sigaltstack(NULL, &now) == 0 && (now.ss_flags & SS_DISABLE);
+}
+
+// Another thread's alternate stack is mapped as it first runs a task or lookup, and
+// unmapped as it ends, by the destructor of its value of this key: a thread ends only when
+// many others are idle, and a new one may start.
+KOVA_STATE pthread_key_t kova_alt_key;
+KOVA_STATE pthread_once_t kova_alt_once = PTHREAD_ONCE_INIT;
+KOVA_STATE bool kova_alt_keyed;
+
+__attribute__((unused)) static void kova_alt_unmap(void *sp) {
+    const stack_t off = {.ss_sp = NULL, .ss_size = 0, .ss_flags = SS_DISABLE};
+    sigaltstack(&off, NULL);
+    munmap(sp, KOVA_ALT_STACK);
+}
+
+__attribute__((unused)) static void kova_alt_key_make(void) {
+    kova_alt_keyed = pthread_key_create(&kova_alt_key, kova_alt_unmap) == 0;
+}
+
+// Notes this thread's stack's top, and gives it an alternate stack, unless it has one.
+__attribute__((noinline, unused)) KOVA_RT void kova_stack_set(void) {
+    kova_stack_top = (uintptr_t)__builtin_frame_address(0);
+#ifdef KOVA_TRACE
+    kova_stack_hi = kova_sys_stack_top();
+#endif
+    if (!kova_alt_none() || pthread_once(&kova_alt_once, kova_alt_key_make) != 0 || !kova_alt_keyed) return;
+    void *sp = mmap(NULL, KOVA_ALT_STACK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | KOVA_SYS_MAP_STACK, -1, 0);
+    if (sp == MAP_FAILED) return;
+    const stack_t s = {.ss_sp = sp, .ss_size = KOVA_ALT_STACK, .ss_flags = 0};
+    if (sigaltstack(&s, NULL) != 0 || pthread_setspecific(kova_alt_key, sp) != 0) kova_alt_unmap(sp);
+}
+
+// As a task or lookup starts: a reused thread keeps what its first job set.
+__attribute__((always_inline, unused)) static inline void kova_stack_start(void) {
+    if (__builtin_expect(kova_stack_top == 0, 0)) kova_stack_set();
+}
+
+// A stack overflow's panic. A development build traces the innermost call (`trace.h`),
+// except in a DNS lookup, which has no Kova frames. Without a trace, only write and abort (`kova_sys_abort`).
+__attribute__((noreturn, unused)) KOVA_RT void kova_panic_overflow(void) {
+#ifdef KOVA_TRACE
+    if (!kova_in_dns_lookup) kova_trace_overflow();
+#endif
+    if (__atomic_exchange_n(&kova_panicking, 1, __ATOMIC_SEQ_CST)) for (;;) pause();
+    const char *reason = kova_in_dns_lookup      ? "stack overflow in a DNS lookup"
+                         : kova_task_now != NULL ? "stack overflow in a task (a development build names the line)"
+                         : kova_testing          ? "stack overflow in the test (a development build names the line)"
+                                                 : "stack overflow in main (a development build names the line)";
+    kova_panic_note(reason);
+    kova_tty_put_back();
+    kova_panic_line(reason, NULL);
+    kova_sys_abort();
+}
+
+// ThreadSanitizer keeps its own call stack for each thread and fiber: 64Ki entries with no
+// end check. Under `--sanitize=thread` each native call pushes one (`native_tsan.h`), so a
+// recursion of small frames on a 16 MiB stack ran past it before reaching the guard page,
+// overwriting TSan's own state with return addresses: TSan's next event then faulted off the
+// stack, and the process died by SIGSEGV instead of this panic. Native calls count their
+// depth and panic as a stack overflow past 32Ki, leaving the other half for the runtime's,
+// C's and the sanitizer's own entries. A fiber keeps its own count (`io_epoll.h`).
+#ifdef __has_feature
+#if __has_feature(thread_sanitizer)
+#define KOVA_CALL_DEPTH_MAX 32768u
+KOVA_STATE _Thread_local unsigned kova_call_depth;
+#endif
+#endif
+
+// What handled SIGSEGV and SIGBUS before start-up: a fault that isn't a stack overflow
+// goes there.
+KOVA_STATE struct sigaction kova_fault_old[2];
+
+// A fault on this thread's stack, below its top, is a stack overflow, a panic; one while the
+// thread prints a panic prints the rest of that panic (`kova_panic_at`). Any other fault is
+// given back to what handled it before, as the instruction runs again.
+__attribute__((unused)) static void kova_on_fault(int sig, siginfo_t *info, void *context) {
+    (void)context;
+    const uintptr_t addr = (uintptr_t)info->si_addr;
+#ifdef KOVA_TRACE
+    // A panic's trace starts where the fault interrupted the thread: in the program, or, as
+    // the thread printed a panic, in the runtime's own frames, which a trace walks past.
+    struct kova_fault_regs regs;
+    if (kova_fault == NULL && context != NULL) {
+        KOVA_FAULT_REGISTERS(context, regs);
+        regs.floor = 0;
+        kova_fault = &regs;
+    }
+#endif
+#ifdef KOVA_CHECKED_HEAP
+    kova_heap_fault(addr);
+#endif
+#ifdef KOVA_INTERNAL_IO_EPOLL
+    const struct kova_fiber_guard *guard = kova_io_guard;
+#endif
+    const bool overflow =
+#ifdef KOVA_INTERNAL_IO_EPOLL
+        guard != NULL ? addr - guard->lo < guard->size :
+#endif
+        kova_stack_top != 0 && addr < kova_stack_top && kova_stack_top - addr <= kova_stack_reach;
+    if (overflow) {
+#ifdef KOVA_TRACE
+        // The stack pointer may already be below the stack's lowest readable page: C built
+        // without page probes, as a sanitizer's runtime is, moves it down a whole frame before
+        // the frame's first store faults. A trace that read from there would fault again in
+        // this handler, and the process would die by SIGSEGV instead of the panic. The trace
+        // reads nothing below the lowest readable page above the fault, every frame and the
+        // rest of the stack being above it: the page just above, where the frame was of a page
+        // or less or probed each page, else one the system says can be read.
+        if (kova_fault == &regs) {
+            const uintptr_t page = (uintptr_t)sysconf(_SC_PAGESIZE), hi = kova_trace_hi(addr);
+            regs.floor = (addr | (page - 1)) + 1;
+            while (regs.floor < hi && !kova_sys_readable(regs.floor)) regs.floor += page;
+        }
+#endif
+        if (kova_panic_at == NULL) kova_panic_overflow();
+        kova_tty_put_back();
+        if (kova_panic_reason != NULL) {
+            // The note may be what overflowed: it is written again, whole.
+            kova_panic_note(kova_panic_reason);
+            kova_panic_line(kova_panic_reason, kova_panic_at);
+        }
+#ifdef KOVA_TRACE
+        kova_trace(&kova_panic_diag, kova_panic_at);
+#endif
+        kova_sys_abort();
+    }
+#ifdef KOVA_TRACE
+    kova_fault = NULL;
+#endif
+    sigaction(sig, &kova_fault_old[sig == SIGBUS], NULL);
+}
+
+// Whether `SIGPIPE` was ignored before start-up ignored it, as under `nohup`'s kin: a child
+// `std::process` starts gets it ignored too, else as the default (`process.h`).
+KOVA_STATE bool kova_sigpipe_ignored;
+
+// What start-up does before `main`, or a test, runs. A write to a pipe its reader closed
+// gives `EPIPE` instead; the stream write loop ends the program only for stdout. `SIGCHLD`
+// ignored by whoever started it, which would have the system take every child's end
+// unread, is given back its default, so `std::process` reads how a child ended (Go's
+// runtime catches it alike). A stack overflow is a panic, on the alternate stack.
+__attribute__((unused)) KOVA_RT void kova_start(void) {
+    KOVA_SYS_START();
+#ifdef KOVA_TRACE
+    const char *walk_fault = getenv("KOVA_INTERNAL_WALK_GROWTH_OOM");
+    if (walk_fault != NULL && strcmp(walk_fault, "first") == 0) kova_walk_oom = KOVA_WALK_OOM_FIRST;
+    else if (walk_fault != NULL && strcmp(walk_fault, "later") == 0) kova_walk_oom = KOVA_WALK_OOM_LATER;
+    else kova_walk_oom = KOVA_WALK_OOM_OFF;
+#endif
+    // Ordinary programs leave dumpability alone.
+    if (kova_testing) kova_sys_test_undumpable();
+    kova_sigpipe_ignored = signal(SIGPIPE, SIG_IGN) == SIG_IGN;
+    struct sigaction child;
+    if (sigaction(SIGCHLD, NULL, &child) == 0 && child.sa_handler == SIG_IGN) signal(SIGCHLD, SIG_DFL);
+    struct rlimit limit;
+    const bool bounded = getrlimit(RLIMIT_STACK, &limit) == 0 && limit.rlim_cur != RLIM_INFINITY;
+    kova_stack_reach = (bounded ? (uintptr_t)limit.rlim_cur : (uintptr_t)1 << 30) + ((uintptr_t)1 << 20);
+    kova_stack_top = (uintptr_t)__builtin_frame_address(0);
+#ifdef KOVA_TRACE
+    kova_stack_hi = kova_sys_stack_top();
+#endif
+    if (kova_alt_none()) {
+        const stack_t s = {.ss_sp = kova_alt_main, .ss_size = KOVA_ALT_STACK, .ss_flags = 0};
+        sigaltstack(&s, NULL);
+    }
+    struct sigaction a;
+    memset(&a, 0, sizeof a);
+    a.sa_sigaction = kova_on_fault;
+    a.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    sigemptyset(&a.sa_mask);
+    sigaction(SIGSEGV, &a, &kova_fault_old[0]);
+    sigaction(SIGBUS, &a, &kova_fault_old[1]);
+}
+
+// 64 of the system's random bits for the hash seed, read once; where it gives none, as under
+// a filter that refuses the call, the clock, the process id and an address, which ASLR moves,
+// stand in for them: the seed only spreads keys. `random::fill` has no such fallback
+// (`kova_secure_fill`).
+KOVA_FN uint64_t kova_system_entropy(void) {
+    uint64_t bits;
+    if (getentropy(&bits, sizeof bits) != 0) {
+        struct timespec now;
+        clock_gettime(CLOCK_REALTIME, &now);
+        bits = ((uint64_t)now.tv_sec * 1000000000u + (uint64_t)now.tv_nsec) ^ ((uint64_t)getpid() << 32) ^ (uint64_t)(uintptr_t)&now;
+    }
+    return bits;
+}
+
+// Start-up reads the hash seed after `kova_start` where the program can hash: the system's
+// random bits.
+__attribute__((unused)) KOVA_RT void kova_start_hash(void) {
+    // Read into a local: with its address never taken, the C compiler knows no store
+    // through a pointer changes `kova_hash_seed`, and keeps it in a register in a loop.
+    const uint64_t seed = kova_system_entropy();
+    kova_hash_seed = seed;
+}
+
+// A library (`KOVA_LIBRARY`) has no start-up: C may call it first from
+// any thread, and two at once, so the seed is read once, by the first hash, and the flag,
+// set after it, is read with acquire, so a thread that sees it sees the seed.
+#ifdef KOVA_LIBRARY
+KOVA_STATE pthread_once_t kova_hash_once = PTHREAD_ONCE_INIT;
+KOVA_STATE bool kova_hash_ready;
+
+__attribute__((cold, noinline, unused)) static void kova_hash_first(void) {
+    pthread_once(&kova_hash_once, kova_start_hash);
+    __atomic_store_n(&kova_hash_ready, true, __ATOMIC_RELEASE);
+}
+#endif
+
+// The count of `kova_os_next_id`'s calls so far, from any thread: a static, so a library, which
+// has no start-up, needs none either.
+KOVA_STATE uint32_t kova_next_id;
+
+// The count of calls before this one, times 2^32 / the golden ratio (Fibonacci hashing), so
+// the first call gives 0 and ids next to each other differ in their high bits.
+KOVA_RT_INLINE uint32_t kova_os_next_id(const char *at) {
+    (void)at;
+    return __atomic_fetch_add(&kova_next_id, 1, __ATOMIC_RELAXED) * 2654435769u;
+}
+
+// Compiled code reads it as a pure value: once per body, outside its loops.
+KOVA_RT_INLINE uint64_t kova_os_hash_seed(void) {
+#ifdef KOVA_LIBRARY
+    if (__builtin_expect(!__atomic_load_n(&kova_hash_ready, __ATOMIC_ACQUIRE), 0)) kova_hash_first();
+#endif
+    return kova_hash_seed;
+}
+

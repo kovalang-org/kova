@@ -1,0 +1,110 @@
+import std
+// `tls::Connection.client` against peers that answer its X25519MLKEM768 key share
+// (draft-ietf-tls-ecdhe-mlkem): a share of another length, or whose X25519 key is of low
+// order, is refused; a ciphertext not made for the client's key is rejected by ML-KEM
+// implicitly, with a secret the peer doesn't share, so the peer's flight doesn't open. A
+// HelloRetryRequest for the hybrid, whose share was sent, and a ServerHello of P-256, whose
+// share wasn't, are refused.
+import std::net
+import std::testing
+import std::crypto
+
+// The ServerHello record that answers `hello` with the hybrid's share `share`.
+fn hybrid_hello(hello: []u8, share: []u8) List<u8> {
+    var extensions = List<u8>.new()
+    for v in [u16(43), 2, 0x0304, 51, u16(4 + share.len()), 0x11ec, u16(share.len())] {
+        put16(mut extensions, v)
+    }
+    extensions->append(share)
+    return server_hello(hello, 0x0303, 0x1303, extensions)
+}
+
+// A hybrid share: a ciphertext of `n` bytes, then the X25519 key `x25519`.
+fn share_of(n: usize, x25519: []u8) List<u8> {
+    var out = List<u8>.filled(n, 7)
+    out->append(x25519)
+    return out
+}
+
+fn short_share(hello: []u8) List<u8> {
+    return hybrid_hello(hello, share_of(1087, server_key().x25519_public()))
+}
+
+fn long_share(hello: []u8) List<u8> {
+    return hybrid_hello(hello, share_of(1089, server_key().x25519_public()))
+}
+
+fn low_order_share(hello: []u8) List<u8> {
+    return hybrid_hello(hello, share_of(1088, [32]u8.filled(0)))
+}
+
+test "a ServerHello's X25519MLKEM768 share of another length, or of an X25519 key of low order: illegal_parameter" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    for answer in [short_share, long_share, low_order_share] {
+        var listener = try net::Listener.open("example.com:443", io)
+        let heard: Heard
+        let outcome: String
+        taskgroup (io) {
+            heard = try spawn peer(mut listener, answer, io)
+            outcome = spawn connect("example.com:443", "example.com", io)
+        }
+        testing::expect_eq(outcome, FAILED)
+        testing::expect_eq(heard.rest, alert(47))
+    }
+}
+
+// The hybrid's ServerHello with a ciphertext of the right length made for no key, then a
+// record of the flight.
+fn foreign_ciphertext(hello: []u8) List<u8> {
+    var out: List<u8> = hybrid_hello(hello, share_of(1088, server_key().x25519_public()))
+    out->append(record(23, List<u8>.filled(40, 1)))
+    return out
+}
+
+test "a ciphertext not made for the client's key: a secret the peer doesn't share, so its flight doesn't open, bad_record_mac" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    let seen: Seen = try against(foreign_ciphertext, "numbers.example", NUMBERS_ROOT, io)
+    testing::expect_eq(seen.outcome, FAILED)
+    // The change_cipher_spec, then the alert sealed under the client's handshake key: 2
+    // bytes, its type, and the tag, 16.
+    testing::expect_eq(seen.rest[..<6].clone(), List<u8>.from(CLIENT_CCS))
+    testing::expect_eq(seen.rest[6..<11].clone(), List<u8>.from([u8(23), 3, 3, 0, 19]))
+    testing::expect_eq(seen.rest.len(), 6 + 5 + 19)
+}
+
+fn for_hybrid(hello: []u8) List<u8> {
+    return retry_request(hello, retry_extensions(0x11ec, ""))
+}
+
+test "a HelloRetryRequest for X25519MLKEM768, whose share was sent: illegal_parameter" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    try expect_refused(for_hybrid, alert(47), io)
+}
+
+// A ServerHello with the server's P-256 share: a group offered, whose share the client sends
+// only where a HelloRetryRequest asks for it.
+fn unasked_p256(hello: []u8) List<u8> {
+    let public: [65]u8!crypto::CryptoError = server_p256().p256_public()
+    if public.error != null {
+        panic("the server's P-256 key isn't one")
+    }
+    var extensions = List<u8>.new()
+    for v in [u16(43), 2, 0x0304, 51, 69, 0x0017, 65] {
+        put16(mut extensions, v)
+    }
+    extensions->append(public)
+    return server_hello(hello, 0x0303, 0x1303, extensions)
+}
+
+test "a ServerHello of P-256, offered but its share not sent, with no HelloRetryRequest: illegal_parameter" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    try expect_refused(unasked_p256, alert(47), io)
+}

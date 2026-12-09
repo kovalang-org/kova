@@ -1,0 +1,153 @@
+import std
+import std::fs
+import std::testing
+
+fn file(p: String, text: String, io: std::Io) !std::IoError {
+    var out = try fs::FileWriter.open(p, fs::IfExists.Fail, io)
+    try out->write(text, io)
+}
+
+fn entry(walk: mut fs::Walk, p: String, kind: fs::Kind, depth: usize, io: std::Io) !std::IoError {
+    let e: ?fs::WalkEntry = try walk->next(io)
+    if e == null {
+        panic("expected entry ${p}")
+    }
+    testing::expect_eq(e.path, p)
+    testing::expect_eq(e.kind, kind)
+    testing::expect_eq(e.depth, depth)
+}
+
+// `B` sorts before `a`, by bytes. No two names differ by case alone: a file system may fold
+// case, as macOS's does by default.
+fn order(dir: String, io: std::Io) !std::IoError {
+    try fs::mkdir("${dir}/tree/B", io)
+    try file("${dir}/tree/z", "xyz", io)
+    try fs::symlink("..", "${dir}/tree/B/loop", io)
+    try file("${dir}/tree/B/b", "hello", io)
+    try file("${dir}/tree/é", "", io)
+    try file("${dir}/tree/aa", "", io)
+    try file("${dir}/tree/a", "", io)
+    try fs::symlink("tree/B", "${dir}/alias", io)
+
+    // Cleaning `alias/..` would point at `dir`, not `tree`.
+    let root = "${dir}//alias/../"
+    var walk = try fs::Walk.open(root, io)
+    walk->skip_children()  // before the first step it does nothing
+    let first: ?fs::WalkEntry = try walk->next(io)
+    if first == null {
+        panic("expected the first directory")
+    }
+    testing::expect_eq(first.path, "${root}B")
+    testing::expect_eq(first.kind, fs::Kind.Dir)
+    testing::expect_eq(first.depth, 1)
+    try entry(mut walk, "${root}B/b", fs::Kind.File, 2, io)
+    walk->skip_children()  // after a file it does nothing
+    try entry(mut walk, "${root}B/loop", fs::Kind.Symlink, 2, io)
+    try entry(mut walk, "${root}a", fs::Kind.File, 1, io)
+    try entry(mut walk, "${root}aa", fs::Kind.File, 1, io)
+    try entry(mut walk, "${root}z", fs::Kind.File, 1, io)
+    try entry(mut walk, "${root}é", fs::Kind.File, 1, io)
+    testing::expect(try walk->next(io) == null)
+    testing::expect_eq(first.path, "${root}B")  // kept past exhaustion
+    walk->skip_children()
+    testing::expect(try walk->next(io.within(0s)) == null)
+
+    // A link at the last component of the root is followed too.
+    var linked = try fs::Walk.open("${dir}/alias", io)
+    try entry(mut linked, "${dir}/alias/b", fs::Kind.File, 1, io)
+    try entry(mut linked, "${dir}/alias/loop", fs::Kind.Symlink, 1, io)
+    testing::expect(try linked->next(io) == null)
+
+    let files: List<FileInfo> = try scan(root, io)
+    testing::expect_eq(files.len(), 2)
+    testing::expect_eq(files[0].path, "${root}B/b")
+    testing::expect_eq(files[0].size, 5)
+    testing::expect_eq(files[1].path, "${root}z")
+    testing::expect_eq(files[1].size, 3)
+}
+
+test "unreadable directories, skip and stop" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let dir = "failure"
+    try fs::mkdir("${dir}/a", io)
+    try file("${dir}/a/hidden", "", io)
+    try file("${dir}/z", "", io)
+    try fs::chmod("${dir}/a", 0o000, io)
+    testing::expect_err(fs::Walk.open("${dir}/missing", io), std::IoError.NotFound)
+    testing::expect_err(fs::Walk.open("${dir}/z", io), std::IoError.NotDir)
+    testing::expect_err(fs::Walk.open(dir, io.within(0s)), std::IoError.TimedOut)
+    testing::expect_err(fs::Walk.open("${dir}/a", io), std::IoError.PermissionDenied)
+
+    var walk = try fs::Walk.open(dir, io)
+    try entry(mut walk, "${dir}/a", fs::Kind.Dir, 1, io)
+    testing::expect_err(walk->next(io), std::IoError.PermissionDenied)
+    try entry(mut walk, "${dir}/z", fs::Kind.File, 1, io)
+    testing::expect(try walk->next(io) == null)
+
+    var skipped = try fs::Walk.open(dir, io)
+    try entry(mut skipped, "${dir}/a", fs::Kind.Dir, 1, io)
+    skipped->skip_children()
+    skipped->skip_children()
+    try entry(mut skipped, "${dir}/z", fs::Kind.File, 1, io)
+    testing::expect(try skipped->next(io) == null)
+
+    var stopped = try fs::Walk.open(dir, io)
+    try entry(mut stopped, "${dir}/a", fs::Kind.Dir, 1, io)
+    testing::expect_err(stopped->next(io.within(0s)), std::IoError.TimedOut)
+    testing::expect(try stopped->next(io) == null)
+}
+
+fn swap(dir: String, io: std::Io) !std::IoError {
+    try fs::mkdir("${dir}/root/a", io)
+    try file("${dir}/root/z", "", io)
+    try fs::mkdir("${dir}/outside", io)
+    try file("${dir}/outside/secret", "", io)
+
+    var walk = try fs::Walk.open("${dir}/root", io)
+    try entry(mut walk, "${dir}/root/a", fs::Kind.Dir, 1, io)
+    try fs::remove("${dir}/root/a", io)
+    try fs::symlink("../outside", "${dir}/root/a", io)
+    // The swap is between two steps, not a race. Linux's openat with O_NOFOLLOW |
+    // O_DIRECTORY gives ENOTDIR for the replacement; neither disk enters it.
+    testing::expect_err(walk->next(io), std::IoError.NotDir)
+    try entry(mut walk, "${dir}/root/z", fs::Kind.File, 1, io)
+    testing::expect(try walk->next(io) == null)
+
+    // A rename of the open parent does not redirect descent to a new root.
+    try fs::remove("${dir}/root/a", io)
+    try fs::mkdir("${dir}/root/a", io)
+    try file("${dir}/root/a/original", "", io)
+    var held = try fs::Walk.open("${dir}/root", io)
+    try entry(mut held, "${dir}/root/a", fs::Kind.Dir, 1, io)
+    try fs::rename("${dir}/root", "${dir}/moved", io)
+    try fs::mkdir("${dir}/root/a", io)
+    try file("${dir}/root/a/replacement", "", io)
+    try entry(mut held, "${dir}/root/a/original", fs::Kind.File, 2, io)
+    // Drop mid-walk, with two directories still open.
+}
+
+test "a sorted pre-order scan, links and path spelling on the real disk" (io: std::Io) {
+    let dir: String = try fs::mkdtemp(io)
+    try order(dir, io)
+    try fs::remove_tree(dir, io)
+}
+
+test "a sorted pre-order scan, links and path spelling on the simulated disk" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    try fs::mkdir("tree_scan", io)
+    try order("tree_scan", io)
+}
+
+test "swapping a child or renaming its parent on the real disk" (io: std::Io) {
+    let dir: String = try fs::mkdtemp(io)
+    try swap(dir, io)
+    try fs::remove_tree(dir, io)
+}
+
+test "swapping a child or renaming its parent on the simulated disk" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    try fs::mkdir("swap_test", io)
+    try swap("swap_test", io)
+}

@@ -1,0 +1,453 @@
+// ECDSA over P-384, verification only: fiat-crypto's verified arithmetic modulo the field's
+// prime p and the group's order n, through vendored fiat-crypto arithmetic, and on it, here, inversion,
+// the group law and the verification. Every input is public (a key, a message, a
+// signature), so the code takes a time and a path that depend on them; nothing here signs
+// or holds a secret.
+import c
+
+// P-384's group order n (FIPS 186-5; SP 800-186, 3.2.1.4), six limbs of 64 bits, the least
+// significant first, as every number here is.
+const P384_N: [6]u64 = [
+    0xecec196accc52973,
+    0x581a0db248b0a77a,
+    0xc7634d81f4372ddf,
+    0xffffffffffffffff,
+    0xffffffffffffffff,
+    0xffffffffffffffff,
+]
+
+// p - 2 and n - 2: a number to that power is its inverse (Fermat).
+const P384_P_MINUS_2: [6]u64 = [
+    0x00000000fffffffd,
+    0xffffffff00000000,
+    0xfffffffffffffffe,
+    0xffffffffffffffff,
+    0xffffffffffffffff,
+    0xffffffffffffffff,
+]
+const P384_N_MINUS_2: [6]u64 = [
+    0xecec196accc52971,
+    0x581a0db248b0a77a,
+    0xc7634d81f4372ddf,
+    0xffffffffffffffff,
+    0xffffffffffffffff,
+    0xffffffffffffffff,
+]
+
+// The curve's b, of y² = x³ - 3x + b, and its generator G.
+const P384_B: [6]u64 = [
+    0x2a85c8edd3ec2aef,
+    0xc656398d8a2ed19d,
+    0x0314088f5013875a,
+    0x181d9c6efe814112,
+    0x988e056be3f82d19,
+    0xb3312fa7e23ee7e4,
+]
+const P384_GX: [6]u64 = [
+    0x3a545e3872760ab7,
+    0x5502f25dbf55296c,
+    0x59f741e082542a38,
+    0x6e1d3b628ba79b98,
+    0x8eb1c71ef320ad74,
+    0xaa87ca22be8b0537,
+]
+const P384_GY: [6]u64 = [
+    0x7a431d7c90ea0e5f,
+    0x0a60b1ce1d7e819d,
+    0xe9da3113b5f0b8c0,
+    0xf8f41dbd289a147c,
+    0x5d9e98bf9292dc29,
+    0x3617de4a96262c6f,
+]
+
+const ZERO: [6]u64 = [0, 0, 0, 0, 0, 0]
+const ONE: [6]u64 = [1, 0, 0, 0, 0, 0]
+
+// Whether r and s, `r_bytes` and `s_bytes`, 48 bytes each, big-endian, are an ECDSA signature
+// over P-384 (FIPS 186-5) of `message`, hashed with `hash`, under the key whose point's x
+// then y are `point`, as `PublicKey.p384` checked it.
+fn p384_verify(
+    point: []u8,
+    hash: HashAlgorithm,
+    message: []u8,
+    r_bytes: []u8,
+    s_bytes: []u8,
+) !CryptoError {
+    let q = try P384Point.affine(point[..<48], point[48..])
+    let r: [6]u64 = limbs_48(r_bytes)
+    let s: [6]u64 = limbs_48(s_bytes)
+    let r_scalar: ?P384Scalar = P384Scalar.from(r)
+    let s_scalar: ?P384Scalar = P384Scalar.from(s)
+    if r == ZERO || s == ZERO || r_scalar == null || s_scalar == null {
+        return CryptoError.BadSignature
+    }
+    // The hash's leftmost 384 bits, as a number, reduced modulo n: one subtraction, as n is
+    // above 2^383.
+    let digest: List<u8> = hash.digest(message)
+    var e_bytes = [48]u8.filled(0)
+    if digest.len() >= 48 {
+        e_bytes[0..] = digest[..<48]
+    } else {
+        e_bytes[(48 - digest.len())..] = digest[0..]
+    }
+    var e: [6]u64 = limbs_48(e_bytes)
+    if !below(e, P384_N) {
+        e = minus(e, P384_N)
+    }
+    let w: P384Scalar = s_scalar.invert()
+    let u1: [6]u64 = P384Scalar.reduced(e).mul(w).value()
+    let u2: [6]u64 = r_scalar.mul(w).value()
+    let sum = P384Point.generator().combined(u1, q, u2)
+    if sum.z.limbs == ZERO {
+        return CryptoError.BadSignature
+    }
+    // x, below p, modulo n: one subtraction, as p is below 2n.
+    var x: [6]u64 = sum.x.mul(sum.z.invert()).value()
+    if !below(x, P384_N) {
+        x = minus(x, P384_N)
+    }
+    if x != r {
+        return CryptoError.BadSignature
+    }
+}
+
+// A number modulo p in Montgomery's form, as fiat's arithmetic takes and gives it: below p,
+// as only `from` and the arithmetic make one.
+struct P384Field {
+    limbs: [6]u64,
+}
+
+// `limbs` in Montgomery's form; null where they aren't below p.
+#c(never_blocks)
+fn P384Field.from(limbs: [6]u64) ?P384Field {
+    var out = P384Field{ limbs: ZERO }
+    if c::kova_crypto_p384_to_montgomery(limbs, mut out.limbs) != 0 {
+        return null
+    }
+    return out
+}
+
+// One of this file's constants, below p, in Montgomery's form.
+fn P384Field.constant(limbs: [6]u64) P384Field {
+    let out: ?P384Field = P384Field.from(limbs)
+    if out == null {
+        panic("crypto: a P-384 constant isn't below p")
+    }
+    return out
+}
+
+// The number, out of Montgomery's form.
+#c(never_blocks)
+fn (a: P384Field).value() [6]u64 {
+    var out = [6]u64.filled(0)
+    c::kova_crypto_p384_from_montgomery(a.limbs, mut out)
+    return out
+}
+
+#c(never_blocks)
+fn (a: P384Field).mul(b: P384Field) P384Field {
+    var out = P384Field{ limbs: ZERO }
+    c::kova_crypto_p384_mul(a.limbs, b.limbs, mut out.limbs)
+    return out
+}
+
+#c(never_blocks)
+fn (a: P384Field).square() P384Field {
+    var out = P384Field{ limbs: ZERO }
+    c::kova_crypto_p384_square(a.limbs, mut out.limbs)
+    return out
+}
+
+#c(never_blocks)
+fn (a: P384Field).add(b: P384Field) P384Field {
+    var out = P384Field{ limbs: ZERO }
+    c::kova_crypto_p384_add(a.limbs, b.limbs, mut out.limbs)
+    return out
+}
+
+#c(never_blocks)
+fn (a: P384Field).sub(b: P384Field) P384Field {
+    var out = P384Field{ limbs: ZERO }
+    c::kova_crypto_p384_sub(a.limbs, b.limbs, mut out.limbs)
+    return out
+}
+
+// 1 / `a`, as `a` to the power p - 2; 0 for 0.
+fn (a: P384Field).invert() P384Field {
+    var out = P384Field.constant(ONE)
+    for i in 0..<384 {
+        out = out.square()
+        if bit(P384_P_MINUS_2, 383 - i) {
+            out = out.mul(a)
+        }
+    }
+    return out
+}
+
+// A number modulo n in Montgomery's form, as `P384Field` is modulo p.
+struct P384Scalar {
+    limbs: [6]u64,
+}
+
+// `limbs` in Montgomery's form; null where they aren't below n.
+#c(never_blocks)
+fn P384Scalar.from(limbs: [6]u64) ?P384Scalar {
+    var out = P384Scalar{ limbs: ZERO }
+    if c::kova_crypto_p384_scalar_to_montgomery(limbs, mut out.limbs) != 0 {
+        return null
+    }
+    return out
+}
+
+// `limbs`, below n, in Montgomery's form.
+fn P384Scalar.reduced(limbs: [6]u64) P384Scalar {
+    let out: ?P384Scalar = P384Scalar.from(limbs)
+    if out == null {
+        panic("crypto: a P-384 scalar isn't below n")
+    }
+    return out
+}
+
+#c(never_blocks)
+fn (a: P384Scalar).value() [6]u64 {
+    var out = [6]u64.filled(0)
+    c::kova_crypto_p384_scalar_from_montgomery(a.limbs, mut out)
+    return out
+}
+
+#c(never_blocks)
+fn (a: P384Scalar).mul(b: P384Scalar) P384Scalar {
+    var out = P384Scalar{ limbs: ZERO }
+    c::kova_crypto_p384_scalar_mul(a.limbs, b.limbs, mut out.limbs)
+    return out
+}
+
+#c(never_blocks)
+fn (a: P384Scalar).square() P384Scalar {
+    var out = P384Scalar{ limbs: ZERO }
+    c::kova_crypto_p384_scalar_square(a.limbs, mut out.limbs)
+    return out
+}
+
+// 1 / `a`, as `a` to the power n - 2; 0 for 0.
+fn (a: P384Scalar).invert() P384Scalar {
+    var out = P384Scalar.reduced(ONE)
+    for i in 0..<384 {
+        out = out.square()
+        if bit(P384_N_MINUS_2, 383 - i) {
+            out = out.mul(a)
+        }
+    }
+    return out
+}
+
+// A point of the curve in projective coordinates, (X : Y : Z) for the affine (X/Z, Y/Z); the
+// point at infinity, the group's zero, is (0 : 1 : 0). The group law is complete (Renes,
+// Costello and Batina, "Complete addition formulas for prime order elliptic curves", 2015,
+// algorithms 4 and 6, for a = -3, as Go's `crypto/internal/fips140/nistec` has them): it
+// adds any two points, a point to itself, to its negation or to zero, with no case of its
+// own.
+struct P384Point {
+    x: P384Field,
+    y: P384Field,
+    z: P384Field,
+}
+
+// The point whose affine coordinates are `x` and `y`, 48 bytes each, big-endian;
+// `CryptoError.BadKey` where one isn't below p or the point isn't on the curve. One that is, is
+// of the group: P-384's cofactor is 1.
+fn P384Point.affine(x: []u8, y: []u8) P384Point!CryptoError {
+    let fx: ?P384Field = P384Field.from(limbs_48(x))
+    let fy: ?P384Field = P384Field.from(limbs_48(y))
+    if fx == null || fy == null {
+        return CryptoError.BadKey
+    }
+    // y² = x³ - 3x + b
+    let three_x: P384Field = fx.add(fx).add(fx)
+    let right: P384Field = fx.square().mul(fx).sub(three_x).add(P384Field.constant(P384_B))
+    if fy.square().limbs != right.limbs {
+        return CryptoError.BadKey
+    }
+    return P384Point{ x: fx, y: fy, z: P384Field.constant(ONE) }
+}
+
+fn P384Point.generator() P384Point {
+    return P384Point{
+        x: P384Field.constant(P384_GX),
+        y: P384Field.constant(P384_GY),
+        z: P384Field.constant(ONE),
+    }
+}
+
+fn P384Point.zero() P384Point {
+    return P384Point{
+        x: P384Field{ limbs: ZERO },
+        y: P384Field.constant(ONE),
+        z: P384Field{ limbs: ZERO },
+    }
+}
+
+// `u1` times this point plus `u2` times `q`, the numbers out of Montgomery's form, 4 bits at
+// a time from the top: four doublings, then the multiple of each point its 4 bits name,
+// from a table of 0 to 15 times it (fixed windows, Shamir's trick: 384 doublings and at
+// most 220 additions).
+fn (g: P384Point).combined(u1: [6]u64, q: P384Point, u2: [6]u64) P384Point {
+    let g_times: List<P384Point> = g.multiples()
+    let q_times: List<P384Point> = q.multiples()
+    var sum = P384Point.zero()
+    for i in 0..<96 {
+        sum = sum.double().double().double().double()
+        let at: usize = 380 - 4 * i
+        let a: usize = nibble(u1, at)
+        let b: usize = nibble(u2, at)
+        if a != 0 {
+            sum = sum.add(g_times[a])
+        }
+        if b != 0 {
+            sum = sum.add(q_times[b])
+        }
+    }
+    return sum
+}
+
+// 0 to 15 times this point.
+fn (p: P384Point).multiples() List<P384Point> {
+    var out = List<P384Point>.from([P384Point.zero(), p])
+    for i in 2..<16 {
+        out->push(out[i - 1].add(p))
+    }
+    return out
+}
+
+// This point plus `q` (algorithm 4).
+fn (p: P384Point).add(q: P384Point) P384Point {
+    let b = P384Field.constant(P384_B)
+    var t0: P384Field = p.x.mul(q.x)
+    var t1: P384Field = p.y.mul(q.y)
+    var t2: P384Field = p.z.mul(q.z)
+    var t3: P384Field = p.x.add(p.y)
+    var t4: P384Field = q.x.add(q.y)
+    t3 = t3.mul(t4)
+    t4 = t0.add(t1)
+    t3 = t3.sub(t4)
+    t4 = p.y.add(p.z)
+    var x3: P384Field = q.y.add(q.z)
+    t4 = t4.mul(x3)
+    x3 = t1.add(t2)
+    t4 = t4.sub(x3)
+    x3 = p.x.add(p.z)
+    var y3: P384Field = q.x.add(q.z)
+    x3 = x3.mul(y3)
+    y3 = t0.add(t2)
+    y3 = x3.sub(y3)
+    var z3: P384Field = b.mul(t2)
+    x3 = y3.sub(z3)
+    z3 = x3.add(x3)
+    x3 = x3.add(z3)
+    z3 = t1.sub(x3)
+    x3 = t1.add(x3)
+    y3 = b.mul(y3)
+    t1 = t2.add(t2)
+    t2 = t1.add(t2)
+    y3 = y3.sub(t2)
+    y3 = y3.sub(t0)
+    t1 = y3.add(y3)
+    y3 = t1.add(y3)
+    t1 = t0.add(t0)
+    t0 = t1.add(t0)
+    t0 = t0.sub(t2)
+    t1 = t4.mul(y3)
+    t2 = t0.mul(y3)
+    y3 = x3.mul(z3)
+    y3 = y3.add(t2)
+    x3 = t3.mul(x3)
+    x3 = x3.sub(t1)
+    z3 = t4.mul(z3)
+    t1 = t3.mul(t0)
+    z3 = z3.add(t1)
+    return P384Point{ x: x3, y: y3, z: z3 }
+}
+
+// This point plus itself (algorithm 6).
+fn (p: P384Point).double() P384Point {
+    let b = P384Field.constant(P384_B)
+    var t0: P384Field = p.x.square()
+    let t1: P384Field = p.y.square()
+    var t2: P384Field = p.z.square()
+    var t3: P384Field = p.x.mul(p.y)
+    t3 = t3.add(t3)
+    var z3: P384Field = p.x.mul(p.z)
+    z3 = z3.add(z3)
+    var y3: P384Field = b.mul(t2)
+    y3 = y3.sub(z3)
+    var x3: P384Field = y3.add(y3)
+    y3 = x3.add(y3)
+    x3 = t1.sub(y3)
+    y3 = t1.add(y3)
+    y3 = x3.mul(y3)
+    x3 = x3.mul(t3)
+    t3 = t2.add(t2)
+    t2 = t2.add(t3)
+    z3 = b.mul(z3)
+    z3 = z3.sub(t2)
+    z3 = z3.sub(t0)
+    t3 = z3.add(z3)
+    z3 = z3.add(t3)
+    t3 = t0.add(t0)
+    t0 = t3.add(t0)
+    t0 = t0.sub(t2)
+    t0 = t0.mul(z3)
+    y3 = y3.add(t0)
+    t0 = p.y.mul(p.z)
+    t0 = t0.add(t0)
+    z3 = t0.mul(z3)
+    x3 = x3.sub(z3)
+    z3 = t0.mul(t1)
+    z3 = z3.add(z3)
+    z3 = z3.add(z3)
+    return P384Point{ x: x3, y: y3, z: z3 }
+}
+
+// Whether bit `i` of `limbs` is set.
+fn bit(limbs: [6]u64, i: usize) bool {
+    return ((limbs[i / 64] >> u64(i % 64)) & 1) == 1
+}
+
+// Bits `i` to `i + 3` of `limbs`, `i` a multiple of 4, as a number.
+fn nibble(limbs: [6]u64, i: usize) usize {
+    return usize((limbs[i / 64] >> u64(i % 64)) & 0xf)
+}
+
+// The 48 bytes `bytes`, a big-endian number, as limbs.
+fn limbs_48(bytes: []u8) [6]u64 {
+    var out = [6]u64.filled(0)
+    for i in 0..<48 {
+        out[i / 8] = out[i / 8] | (u64(bytes[47 - i]) << u64((i % 8) * 8))
+    }
+    return out
+}
+
+// Whether `a` is below `b`.
+fn below(a: [6]u64, b: [6]u64) bool {
+    for i in 0..<6 {
+        if a[5 - i] != b[5 - i] {
+            return a[5 - i] < b[5 - i]
+        }
+    }
+    return false
+}
+
+// `a` minus `b`, `b` not above `a`.
+fn minus(a: [6]u64, b: [6]u64) [6]u64 {
+    var out = [6]u64.filled(0)
+    var borrow: u64 = 0
+    for i in 0..<6 {
+        out[i] = a[i] -% b[i] -% borrow
+        if a[i] < b[i] || (a[i] == b[i] && borrow == 1) {
+            borrow = 1
+        } else {
+            borrow = 0
+        }
+    }
+    return out
+}

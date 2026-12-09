@@ -1,0 +1,88 @@
+import std
+import std::http
+import std::net
+import std::testing
+
+// The server on the simulated network beside four clients at once: each adds a note
+// and reads it back by its rowid, in a task of its own; then one counts them.
+test "four clients at once add notes through one connection, and read each back" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    var listener = try net::Listener.open("notes:80", io)
+    let shutdown = std::Stop.new()
+    // This case finishes its queries before shutdown, so there's no DB grace to preserve.
+    let app = try App.open(":memory:", shutdown.after(0s))
+    let got: List<String>
+    taskgroup (io) {
+        spawn http::serve(
+            mut listener,
+            own routes(),
+            app,
+            http::Limits{ .. },
+            shutdown,
+            http::report_faults_to_stderr,
+            io,
+        )
+        got = try spawn clients(shutdown, io)
+    }
+    testing::expect_eq(got[0], "ann")
+    testing::expect_eq(got[1], "bob")
+    testing::expect_eq(got[2], "cy")
+    testing::expect_eq(got[3], "dee")
+    testing::expect_eq(got[4], "200 4 notes")
+    testing::expect_eq(got[5], "404 ")
+    testing::expect_eq(got[6], "404 ")
+}
+
+// What each client read back, the count, a rowid with no note and one that isn't a number;
+// then the shutdown.
+fn clients(shutdown: std::Stop, io: std::Io) List<String>!std::IoError {
+    let client = http::Client.new(http::ClientConfig.standard())
+    let io_timed: std::Io = io.within(5s)
+    let ann: String
+    let bob: String
+    let cy: String
+    let dee: String
+    taskgroup (io) {
+        ann = try spawn add_and_read(client, "ann", io_timed)
+        bob = try spawn add_and_read(client, "bob", io_timed)
+        cy = try spawn add_and_read(client, "cy", io_timed)
+        dee = try spawn add_and_read(client, "dee", io_timed)
+    }
+    var got = List<String>.new()
+    got->push(own ann)
+    got->push(own bob)
+    got->push(own cy)
+    got->push(own dee)
+    for path in ["/notes", "/notes/9", "/notes/nine"] {
+        let answer: String = try get(client, path, io_timed)
+        got->push(own answer)
+    }
+    shutdown.request()
+    return got
+}
+
+// Adds `text` as a note, and reads back the note of the rowid the server answered.
+fn add_and_read(client: http::Client, text: String, io: std::Io) String!std::IoError {
+    var added: http::ClientResponse = try client.send(
+        http::ClientRequest.text(http::Method.Post, "http://notes/notes", text.clone()),
+        io,
+    )
+    let id: String = try added.body->read_all(64, io)
+    var read: http::ClientResponse = try client.send(
+        http::ClientRequest.new(http::Method.Get, "http://notes/notes/${id}"),
+        io,
+    )
+    return try read.body->read_all(256, io)
+}
+
+// The status and the body of a GET of `path`.
+fn get(client: http::Client, path: String, io: std::Io) String!std::IoError {
+    var response: http::ClientResponse = try client.send(
+        http::ClientRequest.new(http::Method.Get, "http://notes${path}"),
+        io,
+    )
+    let body: String = try response.body->read_all(256, io)
+    return "${response.status} ${body}"
+}

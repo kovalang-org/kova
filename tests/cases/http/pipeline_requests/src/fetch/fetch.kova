@@ -1,0 +1,86 @@
+// One URL, fetched with a time limit on each request and retried with exponential backoff plus jitter.
+import std
+import std::http
+import std::random
+import std::time
+
+const MAX_RETRIES: u32 = 3
+const REQUEST_LIMIT: std::Duration = 5s
+const BACKOFF_BASE: std::Duration = 200ms
+const JITTER_SPAN: std::Duration = 100ms
+const MAX_BODY: usize = 16 * 1024 * 1024
+
+pub struct Page {
+    pub status: u16,
+    pub body: String,
+}
+
+pub enum FetchError implements std::Error, std::Equality, std::Format {
+    Io {
+        cause: std::IoError,
+    },
+    // A 5xx: the server failed, so the request is worth another try.
+    Status {
+        code: u16,
+    },
+}
+
+pub fn (e: FetchError).format(out: mut String) {
+    match e {
+        FetchError.Io => out->append("${e.cause}")
+        FetchError.Status => out->append("status ${e.code}")
+    }
+}
+
+// The wait before retry number `retry` (1-based): base * 2^(retry-1), plus a jitter under
+// `JITTER_SPAN`, in whole milliseconds, drawn from `rng`.
+fn backoff(retry: u32, rng: mut random::PredictableGenerator) std::Duration {
+    let jitter: std::Duration = rng->below(JITTER_SPAN / 1ms) * 1ms
+    return BACKOFF_BASE * i64(u64(1) << u64(retry - 1)) + jitter
+}
+
+// `attempts` counts every request made, so the caller can report it on success and on failure.
+// `seed` seeds this fetch's own generator, so its jitter doesn't depend on which task ran first.
+// Once the time limit of `io` has passed, a failure is the last: every retry would fail at once.
+pub fn get_with_retry(
+    url: String,
+    seed: u64,
+    attempts: mut u32,
+    client: http::Client,
+    io: std::Io,
+) Page!FetchError {
+    var rng = random::PredictableGenerator.new(seed)
+    for {
+        attempts.* += 1
+        let page: Page!FetchError = get_once(url, client, io)
+        if page.error == null {
+            return page
+        }
+        if attempts > MAX_RETRIES || io.timed_out() {
+            return page.error
+        }
+        let slept: !std::IoError = time::sleep(backoff(attempts, mut rng), io)
+        if slept.error != null {
+            return FetchError.Io{ cause: slept.error }  // the time limit passed while waiting
+        }
+    }
+}
+
+// One request: its head and its body within `REQUEST_LIMIT`. A 5xx is a failure; any other
+// status is a page.
+fn get_once(url: String, client: http::Client, io: std::Io) Page!FetchError {
+    let io_request: std::Io = io.within(REQUEST_LIMIT)
+    let request = http::ClientRequest.new(http::Method.Get, url.clone())
+    var response: http::ClientResponse!std::IoError = client.send(request, io_request)
+    if response.error != null {
+        return FetchError.Io{ cause: response.error }
+    }
+    if response.status >= 500 {
+        return FetchError.Status{ code: response.status }
+    }
+    let body: String!std::IoError = response.body->read_all(MAX_BODY, io_request)
+    if body.error != null {
+        return FetchError.Io{ cause: body.error }
+    }
+    return Page{ status: response.status, body: own body }
+}

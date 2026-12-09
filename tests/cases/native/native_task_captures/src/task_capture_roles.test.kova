@@ -1,0 +1,179 @@
+import std
+import std::testing
+
+struct Pair {
+    first: u32,
+    second: u32,
+}
+
+fn (pair: Pair).total() u32 {
+    return pair.first + pair.second
+}
+
+fn sum(xs: []u32) u32 {
+    var result: u32 = 0
+    for x in xs {
+        result += x
+    }
+    return result
+}
+
+fn take_text(s: String, bytes: []u8) bool {
+    return s.len() == 3 && bytes.len() == 4
+}
+
+fn run_callback(f: fn(u32) u32, n: u32) u32 {
+    return f(n)
+}
+
+fn twice(n: u32) u32 {
+    return n * 2
+}
+
+fn spawn_on(io: std::Io) u32 {
+    let n: u32
+    taskgroup (io) {
+        n = spawn run_callback(twice, 21)
+    }
+    return n
+}
+
+test "task record snapshots plain aggregate data on enqueue" (io: std::Io) {
+    var pair = Pair{ first: 40, second: 2 }
+    let n: u32
+    taskgroup (io) {
+        n = spawn pair.total()
+        pair.second = 100
+    }
+    testing::expect_eq(n, 42)
+    testing::expect_eq(pair.second, 100)
+}
+
+test "whole read adapters pin arrays and lists through group close" (io: std::Io) {
+    let array: [2]u32 = [20, 22]
+    let list = List<u32>.from([19, 23])
+    let n: u32
+    let m: u32
+    taskgroup (io) {
+        n = spawn sum(array)
+        m = spawn sum(list)
+    }
+    testing::expect_eq(n, 42)
+    testing::expect_eq(m, 42)
+}
+
+test "a static text capture and its whole bytes view need no owner" (io: std::Io) {
+    let ok: bool
+    taskgroup (io) {
+        ok = spawn take_text("abc", "abcd")
+    }
+    testing::expect(ok)
+}
+
+test "a named callback and a concrete capability cross the group without parent temporaries" (
+    sim: testing::World,
+) {
+    let n: u32
+    let io: std::Io = sim.io()
+    taskgroup (io) {
+        n = spawn spawn_on(io)
+    }
+    testing::expect_eq(n, 42)
+}
+
+// The task parks at an empty block before it reads the List its caller
+// drops at return: the drop must come after the group's join.
+fn late_sum(xs: []u32, io: std::Io) u32 {
+    taskgroup (io) {}
+    return sum(xs)
+}
+
+fn scoped_sum(n: u32, io: std::Io) u32 {
+    let list = List<u32>.from([n, n + 1])
+    let total: u32
+    taskgroup (io) {
+        total = spawn late_sum(list, io)
+    }
+    return total
+}
+
+test "a List a task borrows is dropped only after the group joins" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    testing::expect_eq(scoped_sum(20, io) + scoped_sum(1, io), 44)
+}
+
+fn checked_stop(stop: std::Stop) {
+    testing::expect(!stop.requested())
+}
+
+fn skipped_stop(_: std::Stop) {
+    panic("a cancelled pending task ran")
+}
+
+fn cancel_stop_borrows(stop: std::Stop, io: std::Io) {
+    taskgroup (io, limit: 1) {
+        // The caller keeps its simulated turn until it cancels: neither the
+        // admitted task nor the pending one should enter its body.
+        spawn skipped_stop(stop)
+        spawn skipped_stop(stop)
+        return
+    }
+}
+
+test "a by-value cleanup borrow is not dropped by run or discard" (sim: testing::World) {
+    let stop = std::Stop.new()
+    let io: std::Io = sim.io()
+    taskgroup (io) {
+        spawn checked_stop(stop)
+    }
+    testing::expect(!stop.requested())
+    cancel_stop_borrows(stop, io)
+    stop.request()
+    testing::expect(stop.requested())
+}
+
+const WORDS: [2]String = ["four", "five"]
+
+fn words(xs: []String) {
+    testing::expect_eq(xs[0], "four")
+    testing::expect_eq(xs[1], "five")
+}
+
+struct TaskViews {
+    first: String,
+    second: String,
+}
+
+fn (pair: TaskViews).width() usize {
+    return pair.first.len() + pair.second.len()
+}
+
+test "record copies checked views, not the frame holding their descriptors" (sim: testing::World) {
+    let text: String = "abcd".clone()
+    var sizes = List<usize>.new()
+    let io: std::Io = sim.io()
+    taskgroup (io, limit: 1) {
+        spawn words(WORDS)
+        for i in 0..<3 {
+            let pair = TaskViews{ first: text[usize(i)..], second: "tail" }
+            sizes->push(spawn pair.width())
+        }
+    }
+    testing::expect(sizes == [8, 7, 6])
+}
+
+fn cancel_retained(io: std::Io) {
+    taskgroup (io, limit: 1) {
+        spawn skipped_stop(own std::Stop.new())
+        spawn skipped_stop(own std::Stop.new())
+        return
+    }
+}
+
+test "the record drops an owner lent by value, on run or discard" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    taskgroup (io) {
+        spawn checked_stop(own std::Stop.new())
+    }
+    cancel_retained(io)
+}

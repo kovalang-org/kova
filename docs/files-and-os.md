@@ -1,0 +1,254 @@
+---
+id: files-and-os
+title: Files, Paths, Flags, Env, and Processes
+section: recipes
+summary: std::fs, std::path, std::flags, std::env, std::process and std::tty, each with a recipe
+aliases: [file, files, fs, read, write, filesystem, stream, lines, readline, stdin, buffered, draft, atomic, lock, flock, walk, dir, mkdir, symlink, tempdir, path, join, flags, cli, args, argv, getopt, env, environment, getenv, process, subprocess, exec, command, pipe, shell, tty, terminal, password, raw mode]
+section_aliases:
+  reading-files: ["files-and-os#files"]
+---
+
+# Files, Paths, Flags, Env, and Processes
+
+- [Reading files](#reading-files): Open a `FileReader`; bound a whole-file read with a byte limit.
+- [Reading lines](#reading-lines): Use a `BufferedReader` for line-by-line input; clone a line to keep it.
+- [Writing files](#writing-files): Open a `FileWriter` or use a `Draft` to replace a file.
+- [Directories](#directories): Stat, list or walk directories; use `try` to stop a walk on error.
+- [Paths](#paths): `std::path` manipulates `/`-separated names without touching disk.
+- [Flags](#flags): Parse command arguments with `flags::Parser`.
+- [Environment](#environment): Read the environment through `io`; edit a child's through its command.
+- [Processes](#processes): Run a subprocess without a shell by default.
+- [Terminals](#terminals): Open a terminal with `std::tty`.
+
+Every call here that touches the OS takes `io` last (`kova doc io#capabilities`); its errors are `std::IoError` (`kova doc io#ioerror`). `std::path` and `std::flags` are pure. A path is a plain `String`.
+
+## Reading files
+
+- `fs::` functions act on names, a file's methods on contents. No `fs::read` or `fs::read_to_string` (`file-habit`): `var f = try fs::FileReader.open(path, io)`, which fails with `NotFound`, `IsDir`, ...
+- `f->read_all(limit, io) String!std::IoError`: reads the remaining bytes into memory. For a whole file, give the largest file size you accept, in bytes. More than `limit` gives `TooLarge`, not a prefix. A regular file's size can guide the initial allocation; the buffer grows if needed. Use a `read` loop to avoid holding the whole file.
+- `f->read(mut buf, io) ?[]u8!std::IoError in buf`: the filled part of `buf` (at least one byte), null at the end; loop with `for let piece = try f->read(mut buf, io) { ... }`. Dropping its result is `dropped-result`.
+- `f.read_exact_at(offset, mut buf, io)` (else `UnexpectedEof`), `f.stat(io)`. No `close`: dropping closes. Code over any byte source takes `input: mut std::Reader`.
+
+## Reading lines
+
+- `std::BufferedReader<fs::FileReader>.new(own file)`; `input->read_line(longest, io) ?String!std::IoError in input`: the next line without `\n` (or `\r\n`), the last one even with no `\n`, then null. Longer than `longest` bytes is `LineTooLong`.
+- The line is a view into the buffer, valid until the next read: keep it with `.clone()`; reading again while it is in use is `borrowed`. `??` on it is `view-store`: test it for null instead.
+- A read error, `LineTooLong` or `TooLarge` repeats on every later read. `Cancelled` and `TimedOut` don't stick.
+- `input->read` and `input->read_all` also work. For a small file, `read_all` then `text.lines()` is simpler.
+
+```kova
+import std
+import std::fs
+
+pub fn matching_lines(path: String, prefix: String, io: std::Io) List<String>!std::IoError {
+    var input = std::BufferedReader<fs::FileReader>.new(try fs::FileReader.open(path, io))
+    var kept = List<String>.new()
+    for let line = try input->read_line(64 * 1024, io) {
+        if line.starts_with(prefix) {
+            kept->push(line.clone())
+        }
+    }
+    return kept
+}
+```
+
+## Writing files
+
+- `fs::FileWriter.open(path, if_exists, io)` creates a missing file. `fs::IfExists.Truncate` empties an existing one, `.Append` writes at its end, `.Fail` fails with `AlreadyExists`. `w->write(bytes, io)` writes all or fails; `w.sync(io)` waits for the disk. No `flush`, no `close`.
+- `std::BufferedWriter<W>.new(own w)` buffers any `std::Writer`; `out->flush(io)`. It must end in `try (own out).finish(io)` (returns `W`) or `(own out).discard()`, else `unfinished-writer`. After a failed write every later one fails. Writes smaller than 4096 bytes copy into the buffer, flushing first if they won't fit. A write of at least 4096 bytes goes straight to the underlying writer after any pending bytes; it isn't copied into that buffer.
+- `fs::Draft.open(path, io)` replaces a file whole, crash-safe: write, then `try (own draft).finish(io)` or `(own draft).discard()` (same `unfinished-writer` rule). Keeps the old file's mode; writes through a symlink. `fs::Draft.open_private` makes it `0o600` and replaces a symlink instead: use it for secrets.
+- `fs::RandomAccessFile.open(path, fs::IfMissing.Create, io)` (or `.Fail`): `read_exact_at`, `->write_at(offset, bytes, io)`, `->set_size(n, io)`, `sync`, `stat`. No position, no `seek`.
+- `hold try fs::Lock.open(path, io) { ... }`: an exclusive `flock` on `path` (created if missing) until the `}` (`kova doc ownership#cleanup`). `io.within(30s)` bounds the wait, `io.within(0s)` is a try-lock. Advisory: it binds only programs that take it.
+
+```kova
+import std
+import std::fs
+
+pub fn save(path: String, text: String, io: std::Io) !std::IoError {
+    hold try fs::Lock.open("${path}.lock", io.within(30s)) {
+        var draft = try fs::Draft.open(path, io)
+        try draft->write(text, io)
+        try (own draft).finish(io)
+    }
+}
+```
+
+## Directories
+
+- Queries give null when nothing is there. `fs::stat(p, io) ?fs::Stat!std::IoError`: `kind`, `size`, `mode` (9 permission bits), `mtime`; follows links. No `exists`: `try fs::stat(p, io) != null`.
+- `fs::readdir(dir, io)` gives `?List<fs::DirEntry>`: `name`, `kind`; sorted, no `.` or `..`.
+- `fs::readlink(p, io)` and `fs::realpath(p, io)` give `?String`; `fs::same_file(a, b, io)`; `fs::cwd(io)` (no `chdir`).
+- `fs::mkdir(p, io)` makes parents; an existing directory is fine. `fs::remove(p, io)`: a file, a link or an empty directory; nothing there is fine. `fs::remove_tree(p, io)` never follows links.
+- `fs::rename(from, to, io)` (POSIX), `fs::symlink(target, p, io)`, `fs::chmod(p, 0o640, io)` (a decimal mode is `decimal-mode`), `fs::mkdtemp(io)` (a new `0o700` directory you remove yourself).
+- `fs::Walk.open(root, io)`, `walk->next(io)`: `?fs::WalkEntry!std::IoError`, sorted pre-order, null at the end. Each entry has `path`, `kind` and `depth`; the root itself isn't yielded. `walk->skip_children()` right after a directory skips its contents. A symlink at the root is followed; links below it aren't, even if one replaces a directory during the walk.
+- `Walk.open` fails if it can't open or list the root. For a child directory, `next` gives the entry first. If opening or listing it then fails, `next` reports the error once and skips its descendants. Use `try` to stop at the first error, as below, or test the result's `.error` and report it with `walk.failed_path()` before stepping again. That path is a view; clone it if you need to keep it. `Cancelled` and `TimedOut` have no failed path and end the walk; later calls return null.
+
+```kova
+import std
+import std::fs
+import std::path
+
+pub fn source_files(root: String, io: std::Io) List<String>!std::IoError {
+    var found = List<String>.new()
+    var walk = try fs::Walk.open(root, io)
+    for let e = try walk->next(io) {
+        if e.kind == fs::Kind.Dir && path::basename(e.path) == ".git" {
+            walk->skip_children()
+        } else if e.kind == fs::Kind.File && path::extension(e.path) == "kova" {
+            found->push(e.path.clone())
+        }
+    }
+    return found
+}
+```
+
+## Paths
+
+`std::path` is lexical (no `io`, no disk), `/`-separated, and never returns an empty path.
+
+| Call | Result | Example |
+|---|---|---|
+| `path::dirname(p)` | `String in p` | `"a/b.md"` to `"a"`; `"b.md"` to `"."` |
+| `path::basename(p)` | `String in p` | `"a/b/"` to `"b"` |
+| `path::extension(p)` | `?String in p` | `"a.tar.gz"` to `"gz"`; `".bashrc"` to null |
+| `path::trim_extension(p)` | `String in p` | `"a/b.tar.gz"` to `"a/b.tar"` |
+| `path::clean(p)` | `String` | `"a//./b/../c/"` to `"a/c"` |
+| `path::is_absolute(p)` | `bool` | |
+| `path::within(p, dir)` | `bool` | whole names: `within("src2", "src")` is false |
+| `path::relative(p, dir)` | `?String` | `relative("a/b", "a/c")` is `"../b"` |
+| `path::resolve(p, dir)` | `String` | `p` if absolute, else under `dir`; cleaned |
+| `path::matches(pattern, name)` | `bool!path::PatternError` | glob against the whole name without cleaning it |
+| `for d in path::ancestors(p)` | `String in p` | `"a/b"`, `"a"`, `"."` |
+
+- To apply a glob to a path's last component, use `try path::matches("*.kova", path::basename(p))`. `*` and `?` never match `/`; `?` matches one UTF-8 code point. For ranges, negation, escapes, and malformed patterns, see `kova doc path::matches`.
+- No `path::join`: `"${dir}/${name}"`, or `path::resolve(b, a)` when `b` may be absolute. Extensions have no dot: `== ".md"` is `dotted-extension`.
+- Absolute path: `path::resolve(p, try fs::cwd(io))`. `within` is lexical; to confine untrusted paths, compare `fs::realpath` results.
+
+## Flags
+
+- `flags::Parser.with_program(args)` skips `args[0]`; `.without_program(args)` doesn't.
+- `parser->next() ?flags::Argument!flags::FlagError` gives `Argument.Flag{ name }` or `Argument.Positional{ value }`. In the `Flag` arm, `arg.name` includes the leading dashes: match `"-o"` or `"--out"`, not `"o"` or `"out"`. `-vo` comes one flag at a time. After `--` all are positional.
+- `parser->value()`: the attached value (`--out=x`, `-ox`, `-o=x`) or else the next argument, even `-5`; `MissingValue` if none. `parser->attached_value() ?String` never takes the next argument. An unread attached value is `UnexpectedValue`. `parser->remaining()`: the rest, verbatim.
+- Your errors: `UnknownFlag{ flag }`, `InvalidValue{ flag, value, message }`, `UnexpectedArgument{ value }`, `Invalid{ message }`. A positional `-10` must come after `--`.
+
+```kova
+import std::flags
+
+pub struct Options {
+    out: String,
+    files: List<String>,
+}
+
+pub fn parse_args(args: []String) Options!flags::FlagError {
+    var parser = flags::Parser.with_program(args)
+    var opts = Options{ out: "-", files: List<String>.new() }
+    for let arg = try parser->next() {
+        match arg {
+            flags::Argument.Positional => opts.files->push(own arg.value)
+            flags::Argument.Flag => {
+                match arg.name {
+                    "-o", "--out" => opts.out = try parser->value()
+                    _ => return flags::FlagError.UnknownFlag{ flag: own arg.name }
+                }
+            }
+        }
+    }
+    return opts
+}
+```
+
+## Environment
+
+- `env::get(name, io) ?String`, `env::all(io) Map<String, String>`. Read-only: no `setenv`; set a child's on its command (`cmd.env`). Tests: `sim.set_env(name, value)`.
+
+## Processes
+
+Set your program's own exit status by returning it from `main` (`kova doc io#main`).
+
+- `var cmd = process::Command.new(program, args)`; fields `env` (`cmd.env->put(k, v)`, `->remove`, `->clear`), `cwd: ?String`, `own_group: bool`. No shell: `Command.new("sh", ["-c", script])`. `"${cmd}"` is shell-quoted.
+- A `program` with `/` is a path, else looked up on the child's `PATH` (`UnknownProgram`).
+- `cmd.run(stdin, io) process::Output!std::IoError`: runs to the end, keeps all of `stdout` and `stderr`. `exit` is `Exit.Exited{ code }` or `Exit.Killed{ signal }`; a non-zero exit is data, not an error. If `io` stops, the child is killed and `run` fails: bound it with `io.within(d)`.
+- If `s` is the signal in `Exit.Killed`, `${s}` writes its C name (e.g. `SIGTERM`), or `signal 34` for `Other{ number: 34 }`. For a shell-style exit status, use `128 + u32(s.number())`: `Exit.Killed{ signal: std::Signal.Terminate }` gives 143.
+- Streams: `process::Stdin.Empty`, `.Bytes{ bytes }`, `.File{ file }`; `process::Stdout.Discard`, `.File{ file }`; `process::Stderr.Discard`, `.File{ file }`, `.Stdout` (`2>&1`). A file given is moved in.
+- `process::Child.open(cmd, stdin, stdout, stderr, io)` runs alongside: `child->wait(io) process::Exit!std::IoError`, `child.signal(sig, io)`, `child.pid()`, `(own child).detach()`. Dropping a running `Child` kills it.
+- `process::Pipe.open(io)` gives `reader` and `writer` files. Tests fake programs: `sim.set_program(path, fn)`.
+
+```kova
+import std
+import std::process
+
+pub enum GitError implements std::Error {
+    Start {
+        cause: std::IoError,
+    },
+    Failed {
+        exit: process::Exit,
+        stderr: String,
+    },
+}
+
+// git exits 1 when the branch is missing: an answer, not a failure.
+pub fn branch_exists(name: String, io: std::Io) bool!GitError {
+    let git = process::Command.new("git", ["rev-parse", "-q", "--verify", "refs/heads/${name}"])
+    let out: process::Output!std::IoError = git.run(process::Stdin.Empty, io.within(10s))
+    if out.error != null {
+        return GitError.Start{ cause: out.error }
+    }
+    if out.exit == process::Exit.Exited{ code: 0 } {
+        return true
+    }
+    if out.exit == process::Exit.Exited{ code: 1 } {
+        return false
+    }
+    return GitError.Failed{ exit: out.exit, stderr: out.stderr.trim().clone() }
+}
+```
+
+### Read stdout and stderr together
+
+When you manage the child's pipes yourself, drain both before waiting. A child can fill either pipe and block before it closes the other. Use one reader per stream in a `taskgroup (io)` rather than polling file descriptors; see `kova doc concurrency#concurrent-streams`.
+
+This example collects up to 64 KiB from each pipe. For live output, replace `read_all` with a `read` loop in each task and handle each piece as it arrives. The readers and `wait` share one deadline. With `own_group` set, dropping the child on error kills its process group.
+
+```kova
+import std
+import std::fs
+import std::process
+import std::testing
+
+fn collect(input: own fs::FileReader, io: std::Io) String!std::IoError {
+    var stream: fs::FileReader = own input
+    return try stream->read_all(65536, io)
+}
+
+fn main(io: std::Io) !std::IoError {
+    let io_child: std::Io = io.within(5s)
+    var cmd = process::Command.new("/bin/sh", ["-c", "printf out; printf err >&2"])
+    cmd.own_group = true
+    let out_pipe = try process::Pipe.open(io_child)
+    let err_pipe = try process::Pipe.open(io_child)
+    var child = try process::Child.open(
+        cmd,
+        process::Stdin.Empty,
+        process::Stdout.File{ file: own out_pipe.writer },
+        process::Stderr.File{ file: own err_pipe.writer },
+        io_child,
+    )
+    let out: String
+    let err: String
+    taskgroup (io_child) {
+        out = try spawn collect(own out_pipe.reader, io_child)
+        err = try spawn collect(own err_pipe.reader, io_child)
+    }
+    let exit: process::Exit = try child->wait(io_child)
+    testing::expect_eq(exit, process::Exit.Exited{ code: 0 })
+    testing::expect_eq(out, "out")
+    testing::expect_eq(err, "err")
+}
+```
+
+## Terminals
+
+- `f.is_tty(io)` on a `fs::FileReader` or `fs::FileWriter`. `tty::Terminal.open(io)` opens `/dev/tty` (`NotFound` without one); a `std::Reader` and `std::Writer`. `t.size(io)` gives `tty::Size{ columns, rows }`. `t->read_line(longest, io)` and `t->read_secret(longest, io)` (unechoed) return `?String`, null at Ctrl-D.
+- `hold try tty::Raw.open(mut t, io) { ... }`: keys as pressed; restored at the `}`, on panic (by the runtime), and on `SIGHUP`, `SIGINT`, `SIGQUIT` or `SIGTERM`. End raw output lines with `\r\n`.
+- Tests: `sim.set_terminal(size)`, then `sim.set_stdin` types and `sim.stdout()` shows the screen.

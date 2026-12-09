@@ -1,0 +1,65 @@
+// `fs::cwd` and `fs::realpath` on the real disk: a path made absolute against the working
+// directory, and one with every link resolved, null where a part of it is missing.
+import std
+import std::fs
+import std::path
+import std::testing
+
+// The real path of `p`, which is there.
+fn real(p: String, io: std::Io) String!std::IoError {
+    let found: ?String = try fs::realpath(p, io)
+    if found == null {
+        panic("${p} is missing")
+    }
+    return found
+}
+
+test "a path made absolute against the working directory" (io: std::Io) {
+    let cwd: String = try fs::cwd(io)
+    testing::expect(path::is_absolute(cwd))
+    let full: String = path::resolve("./testdata/config.txt", cwd)
+    let text: String = try read_file(full, io)
+    testing::expect_eq(text, "name = files\n")
+    // The working directory is where `.` is, though it may name it through a link.
+    let here: String = try real(".", io)
+    let there: String = try real(cwd, io)
+    testing::expect_eq(there, here)
+    let config: String = try real("testdata/config.txt", io)
+    testing::expect_eq(config, "${here}/testdata/config.txt")
+}
+
+test "realpath resolves each link, and `..` after one on the disk" (io: std::Io) {
+    let dir: String = try fs::mkdtemp(io)
+    // The temporary directory may be reached through a link of its own.
+    let base: String = try real(dir, io)
+    try put("${dir}/target.txt", "", fs::IfExists.Truncate, io)
+    try fs::symlink("target.txt", "${dir}/link.txt", io)
+    let through: String = try real("${dir}/link.txt", io)
+    testing::expect_eq(through, "${base}/target.txt")
+    // `jump` leads to `sub/deep`, so `jump/..` is `sub` on the disk, where the text says `.`.
+    try fs::mkdir("${dir}/sub/deep", io)
+    try fs::symlink("sub/deep", "${dir}/jump", io)
+    let up: String = try real("${dir}/jump/..", io)
+    testing::expect_eq(up, "${base}/sub")
+    testing::expect_eq(path::clean("${dir}/jump/.."), path::clean(dir))
+    try fs::remove_tree(dir, io)
+}
+
+test "realpath is null where a part is missing" (io: std::Io) {
+    let dir: String = try fs::mkdtemp(io)
+    try put("${dir}/plain.txt", "", fs::IfExists.Truncate, io)
+    try fs::symlink("gone.txt", "${dir}/dangling.txt", io)
+    for p in [
+        "${dir}/none.txt",
+        "${dir}/none/x.txt",
+        "${dir}/plain.txt/x",
+        "${dir}/dangling.txt",
+        "",
+    ] {
+        let found: ?String = try fs::realpath(p, io)
+        testing::expect(found == null)
+    }
+    // A NUL names no file C can reach: an error, not an answer.
+    testing::expect_err(fs::realpath("${dir}/a\0b", io), std::IoError.Other)
+    try fs::remove_tree(dir, io)
+}

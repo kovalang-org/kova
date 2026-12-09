@@ -1,0 +1,57 @@
+// Every way a draft ends, by a failure at `open` or at `finish` too, closes what it opened
+// and leaves nothing beside the file: the process's descriptors, counted in
+// `/proc/self/fd`, are as many after as before.
+import std
+import std::fs
+import std::testing
+
+fn descriptors(io: std::Io) usize!std::IoError {
+    let listed: ?List<fs::DirEntry> = try fs::readdir("/proc/self/fd", io)
+    return (own listed ?? List<fs::DirEntry>.new()).len()
+}
+
+fn names(dir: String, io: std::Io) usize!std::IoError {
+    let listed: ?List<fs::DirEntry> = try fs::readdir(dir, io)
+    return (own listed ?? List<fs::DirEntry>.new()).len()
+}
+
+fn abandon(p: String, io: std::Io) !std::IoError {
+    var draft = try fs::Draft.open(p, io)
+    try draft->write("half", io)
+    return std::IoError.Other
+}
+
+fn each_end(dir: String, io: std::Io) !std::IoError {
+    try fs::mkdir("${dir}/d", io)
+    var to = try fs::FileWriter.open("${dir}/f.txt", fs::IfExists.Truncate, io)
+    try to->write("old", io)
+    try fs::symlink("loop", "${dir}/loop", io)
+    for _ in 0..<20 {
+        testing::expect_err(fs::Draft.open("${dir}/d", io), std::IoError.IsDir)
+        testing::expect_err(fs::Draft.open("${dir}/f.txt/", io), std::IoError.NotDir)
+        testing::expect_err(fs::Draft.open("${dir}/none/x", io), std::IoError.NotFound)
+        testing::expect_err(fs::Draft.open("${dir}/loop", io), std::IoError.Other)
+        testing::expect_err(fs::Draft.open("/dev/null", io), std::IoError.Other)
+        let late = try fs::Draft.open("${dir}/late", io)
+        try fs::mkdir("${dir}/late", io)
+        testing::expect_err((own late).finish(io), std::IoError.IsDir)
+        try fs::remove("${dir}/late", io)
+        testing::expect_err(abandon("${dir}/f.txt", io), std::IoError.Other)
+        var kept = try fs::Draft.open("${dir}/f.txt", io)
+        try kept->write("new", io)
+        try (own kept).finish(io)
+        let dropped = try fs::Draft.open("${dir}/f.txt", io)
+        (own dropped).discard()
+    }
+}
+
+test "no descriptor or file left by a draft" (io: std::Io) {
+    let dir: String = try fs::mkdtemp(io)
+    let before: usize = try descriptors(io)
+    try each_end(dir, io)
+    let after: usize = try descriptors(io)
+    testing::expect_eq(after, before)
+    let left: usize = try names(dir, io)
+    testing::expect_eq(left, 3)
+    try fs::remove_tree(dir, io)
+}

@@ -1,0 +1,236 @@
+// A fake TLS server on the simulated network, as `tests/cases/security/tls13`'s: it answers the client's
+// X25519 share with its own, derives the handshake's traffic secrets through `std::crypto`
+// alone, and seals the flight a test gives it. It can't sign, so no handshake completes
+// (question TLS-f): each ends in the alert the client sends, which it opens.
+import std
+import std::crypto
+import std::net
+import std::x509
+
+// What a peer heard: the client's first record, its ClientHello, and what came after it, the
+// alert it ended the connection with among it.
+struct Heard {
+    hello: List<u8>,
+    rest: List<u8>,
+}
+
+// Accepts one connection, reads the ClientHello record, sends what `answer` makes of it, then
+// reads what the client sends until it closes.
+fn peer(listener: mut net::Listener, answer: fn([]u8) List<u8>, io: std::Io) Heard!std::IoError {
+    var conn: net::Connection = try listener->accept(io)
+    let hello: List<u8> = try read_record(mut conn, io)
+    try conn->write(answer(hello), io)
+    var rest = List<u8>.new()
+    var buf = List<u8>.filled(4096, 0)
+    for {
+        let got: ?[]u8 = try conn->read(mut buf, io)
+        if got == null {
+            return Heard{ hello: own hello, rest: own rest }
+        }
+        rest->append(got.clone())
+    }
+}
+
+// Reads one record whole: its header, then as many bytes as the header says.
+fn read_record(conn: mut net::Connection, io: std::Io) List<u8>!std::IoError {
+    var bytes = List<u8>.new()
+    var buf = List<u8>.filled(1, 0)
+    for bytes.len() < 5 || bytes.len() < 5 + ((usize(bytes[3]) << 8) | usize(bytes[4])) {
+        let got: ?[]u8 = try conn->read(mut buf, io)
+        if got == null {
+            return std::IoError.Reset
+        }
+        bytes->push(got[0])
+    }
+    return bytes
+}
+
+// The flight of a server whose CertificateVerify doesn't verify: the ServerHello, then
+// EncryptedExtensions, the leaf for numbers.example and a CertificateVerify of
+// ecdsa_secp256r1_sha256 whose signature is no signature. A client that doesn't trust the
+// leaf's root stops at the Certificate, unknown_ca; one that does, at the CertificateVerify,
+// decrypt_error.
+fn unsigned_flight(hello: []u8) List<u8> {
+    var out: List<u8> = keyed_hello(hello)
+    var sealer = Sealer.new(handshake_traffic(hello, "s hs traffic"))
+    out->append(sealer->seal(22, handshake_message(8, [u8(0), 0])))
+    out->append(sealer->seal(22, certificate(leaf())))
+    out->append(sealer->seal(22, handshake_message(15, [u8(4), 3, 0, 1, 1])))
+    return out
+}
+
+// The alert the client sent after its ClientHello, `hello`, in `rest`, opened under its
+// handshake key past the change_cipher_spec before it: `alert N`, or `unopened`.
+fn client_alert(hello: []u8, rest: []u8) String {
+    if rest.len() < 11 || rest[..<6] != [u8(20), 3, 3, 0, 1, 1] {
+        return "unopened"
+    }
+    let sealed: []u8 = rest[6..]
+    let end: usize = 5 + ((usize(sealed[3]) << 8) | usize(sealed[4]))
+    if sealed.len() < end {
+        return "unopened"
+    }
+    var sealer = Sealer.new(handshake_traffic(hello, "c hs traffic"))
+    let nonce: [12]u8 = sealer->nonce()
+    let opened: List<u8>!crypto::CryptoError = sealer.key.open(nonce, sealed[..<5], sealed[5..<end])
+    if opened.error != null || opened.len() != 3 || opened[2] != 21 {
+        return "unopened"
+    }
+    return "alert ${opened[1]}"
+}
+
+// The server's X25519 private key: fixed, as nothing it protects is secret.
+fn server_key() crypto::Secret {
+    return crypto::Secret.from([32]u8.filled(5))
+}
+
+// The client's X25519 share in its ClientHello record, `hello`.
+fn client_share(hello: []u8) [32]u8 {
+    let part: [_]u8 = [u8(0), 0x1d, 0, 32]
+    for i in 0..=(hello.len() - part.len()) {
+        if hello[i..<(i + part.len())] == part {
+            var share = [32]u8.filled(0)
+            share[..] = hello[(i + 4)..<(i + 36)]
+            return share
+        }
+    }
+    panic("the ClientHello holds no X25519 key share")
+}
+
+// The ServerHello record that answers `hello`: TLS 1.3, ChaCha20-Poly1305, the server's
+// X25519 share, the session ID echoed.
+fn keyed_hello(hello: []u8) List<u8> {
+    var body = List<u8>.new()
+    put16(mut body, 0x0303)
+    body->append(List<u8>.filled(32, 7))
+    // The record's header, the message's, the version and the random come before the
+    // session ID: 5 + 4 + 2 + 32 bytes.
+    let id_len = usize(hello[43])
+    body->append(hello[43..<(44 + id_len)])
+    put16(mut body, 0x1303)
+    body->push(0)
+    var extensions = List<u8>.new()
+    for v in [u16(43), 2, 0x0304, 51, 36, 0x001d, 32] {
+        put16(mut extensions, v)
+    }
+    extensions->append(server_key().x25519_public())
+    put16(mut body, u16(extensions.len()))
+    body->append(own extensions)
+    var out = List<u8>.from([u8(22), 3, 3, 0, 0])
+    out->append(handshake_message(2, body))
+    let n: usize = out.len() - 5
+    out[3] = u8(n >> 8)
+    out[4] = u8(n & 0xff)
+    return out
+}
+
+// HKDF-Expand-Label with SHA-256 (RFC 8446, 7.1).
+fn expand(secret: crypto::Secret, label: String, context: []u8, n: usize) crypto::Secret {
+    var info = List<u8>.new()
+    put16(mut info, u16(n))
+    info->push(u8(6 + label.len()))
+    info->append("tls13 ")
+    info->append(label)
+    info->push(u8(context.len()))
+    info->append(context)
+    return secret.hkdf_expand(crypto::HashAlgorithm.Sha256, info, n)
+}
+
+// The handshake traffic secret of `label`, "s hs traffic" or "c hs traffic", of the exchange
+// the ClientHello record `hello` began and `keyed_hello` answered.
+fn handshake_traffic(hello: []u8, label: String) crypto::Secret {
+    let shared: crypto::Secret!crypto::CryptoError = server_key().x25519(client_share(hello))
+    if shared.error != null {
+        panic("the client's share is of low order")
+    }
+    var transcript: List<u8> = hello[5..].clone()
+    transcript->append(keyed_hello(hello)[5..])
+    let hash = crypto::HashAlgorithm.Sha256
+    let zeros = List<u8>.filled(32, 0)
+    let early = crypto::Secret.from(zeros).hkdf_extract(hash, zeros)
+    let derived: crypto::Secret = expand(early, "derived", crypto::sha256(""), 32)
+    let secret: crypto::Secret = shared.hkdf_extract(hash, derived.bytes())
+    return expand(secret, label, crypto::sha256(transcript), 32)
+}
+
+// One direction's record key (RFC 8446, 5.2, 5.3), the nonce of each record its IV XORed
+// with its number.
+struct Sealer {
+    key: crypto::AeadKey,
+    iv: crypto::Secret,
+    next: u64,
+}
+
+fn Sealer.new(secret: crypto::Secret) Sealer {
+    let bytes: crypto::Secret = expand(secret, "key", "", 32)
+    let key: crypto::AeadKey!crypto::CryptoError = crypto::AeadKey.new(
+        crypto::AeadAlgorithm.ChaCha20Poly1305,
+        bytes.bytes(),
+    )
+    if key.error != null {
+        panic("a ChaCha20-Poly1305 key runs everywhere")
+    }
+    return Sealer{ key: own key, iv: expand(secret, "iv", "", 12), next: 0 }
+}
+
+// The next record's nonce.
+fn (s: mut Sealer)->nonce() [12]u8 {
+    var nonce = [12]u8.filled(0)
+    nonce[..] = s.iv.bytes()
+    for i in 0..<8 {
+        nonce[11 - i] ^= u8((s.next >> u64(8 * i)) & 0xff)
+    }
+    s.next += 1
+    return nonce
+}
+
+// The next record, of `content` and its type `content_type`, sealed.
+fn (s: mut Sealer)->seal(content_type: u8, content: []u8) List<u8> {
+    var inner: List<u8> = content.clone()
+    inner->push(content_type)
+    let length: usize = inner.len() + 16
+    let header: [_]u8 = [u8(23), 3, 3, u8(length >> 8), u8(length & 0xff)]
+    var out = List<u8>.from(header)
+    let nonce: [12]u8 = s->nonce()
+    out->append(s.key.seal(nonce, header, inner))
+    return out
+}
+
+// The handshake message of type `kind` with `body` (RFC 8446, 4).
+fn handshake_message(kind: u8, body: []u8) List<u8> {
+    var out = List<u8>.from([
+        kind,
+        u8(body.len() >> 16),
+        u8((body.len() >> 8) & 0xff),
+        u8(body.len() & 0xff),
+    ])
+    out->append(body)
+    return out
+}
+
+// A Certificate of no request context and the one entry `der`, with no extensions.
+fn certificate(der: []u8) List<u8> {
+    var entry = List<u8>.new()
+    entry->push(0)
+    put16(mut entry, u16(der.len()))
+    entry->append(der)
+    put16(mut entry, 0)
+    var body = List<u8>.from([u8(0), 0])
+    put16(mut body, u16(entry.len()))
+    body->append(own entry)
+    return handshake_message(11, body)
+}
+
+// The DER of the leaf for numbers.example.
+fn leaf() List<u8> {
+    let parsed: List<x509::Certificate>!x509::ParseError = x509::parse_pem(pem(NUMBERS_LEAF))
+    if parsed.error != null {
+        panic("NUMBERS_LEAF doesn't parse")
+    }
+    return parsed[0].raw().clone()
+}
+
+fn put16(out: mut List<u8>, v: u16) {
+    out->push(u8(v >> 8))
+    out->push(u8(v & 0xff))
+}

@@ -1,0 +1,118 @@
+import c
+import std
+import std::ptr
+import std::testing
+
+struct Counter {
+    n: u32,
+}
+
+// Through a pointer of a type no `c.h` could declare: C passes the `Counter`.
+export fn bump(counter: mut Counter, by: u32) u32 {
+    counter.n += by
+    return counter.n
+}
+
+// Text and a buffer, each a pointer and a length in C.
+export fn copy_into(text: String, out: mut []u8) usize {
+    for i in 0..<text.len() {
+        if i < out.len() {
+            out[i] = text[i]
+        }
+    }
+    return text.len()
+}
+
+export fn count_bytes(seen: mut usize, data: []u8) {
+    seen.* += data.len()
+}
+
+#c(never_blocks)
+test "an export fn type with one of our types, called as the export fn it describes" {
+    let f: export fn(mut Counter, u32) u32 = bump
+    var counter = Counter{ n: 1 }
+    testing::expect(ptr::call(f, mut counter, 3) == 4)
+    testing::expect(counter.n == 4)
+    var out = [3]u8.filled(0)
+    let g: export fn(String, mut []u8) usize = copy_into
+    testing::expect(ptr::call(g, "ring", mut out) == 4)
+    testing::expect(out[2] == 110)
+}
+
+#c(never_blocks)
+test "an export fn type and C's of the same signature meet, both ways" {
+    var seen: usize = 0
+    let theirs: c::ring_on_full_fn = count_bytes
+    let ours: ?export fn(?AnyPtr, []u8) = theirs
+    if ours != null {
+        ptr::call(ours, ptr::of(mut seen), "abc")
+    }
+    let again: c::ring_on_full_fn = ours
+    if again != null {
+        let bytes: []u8 = "de"
+        ptr::call(again, ptr::of(mut seen), ptr::of(bytes[0]), bytes.len())
+    }
+    testing::expect(seen == 5)
+}
+
+#c(blocks)
+test "a C function as an export fn type, and a list of them" {
+    let release: export fn(?AnyPtr) = c::free
+    ptr::call(release, c::malloc(8))
+    var seen: usize = 0
+    var each = List<export fn(mut usize, []u8)>.new()
+    each->push(count_bytes)
+    each->push(count_bytes)
+    for f in each {
+        ptr::call(f, mut seen, "xy")
+    }
+    testing::expect(seen == 4)
+}
+
+struct Clock {
+    ticks: u32,
+    on_tick: ?export fn(mut Clock),
+}
+
+export fn tick(clock: mut Clock) {
+    clock.ticks += 1
+}
+
+// The pointer is read before the value that holds it is borrowed: a function pointer is a
+// primitive, copied as its turn comes.
+#c(thread_bound)
+fn (clock: mut Clock)->advance() {
+    if clock.on_tick != null {
+        ptr::call(clock.on_tick, mut clock)
+    }
+}
+
+test "a pointer in a field, called with the value that holds it" {
+    var clock = Clock{ ticks: 0, on_tick: tick }
+    clock->advance()
+    clock->advance()
+    testing::expect(clock.ticks == 2)
+}
+
+fn (clock: mut Clock)->advance_twice() {
+    clock->advance()
+    clock->advance()
+}
+
+#c(thread_bound)
+fn run_once(f: export fn(mut Clock), clock: mut Clock) {
+    ptr::call(f, mut clock)
+}
+
+// An `export fn` type is tied to no thread: a struct holding one, and one alone, go to a task.
+test "a pointer of an export fn type goes to another task" (io: std::Io) {
+    var a = Clock{ ticks: 0, on_tick: tick }
+    var b = Clock{ ticks: 0, on_tick: null }
+    let f: export fn(mut Clock) = tick
+    taskgroup (io) {
+        spawn a->advance_twice()
+        spawn run_once(f, mut b)
+    }
+    testing::expect(a.ticks == 2)
+    testing::expect(b.ticks == 1)
+}

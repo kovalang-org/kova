@@ -1,0 +1,108 @@
+import std
+
+enum Failure implements std::Error {
+    Bad,
+}
+
+fn collect_run(items: own []String) List<String> {
+    return List<String>.from(own items)
+}
+
+fn total(items: own []String) usize {
+    let owned: List<String> = collect_run(own items)
+    var n: usize = 0
+    for s in owned {
+        n += s.len()
+    }
+    return n
+}
+
+fn not_invoked(items: own []String) {
+    let owned: List<String> = collect_run(own items)
+    panic("cancelled task invoked with ${owned.len()} items")
+}
+
+fn parked(started: std::Stop, ended: std::Stop, cpu: std::Cpu) {
+    started.request()
+    for !cpu.cancelled() {}
+    ended.request()
+}
+
+fn bad_count() usize!Failure {
+    return Failure.Bad
+}
+
+fn total_plus(items: own []String, extra: usize) usize {
+    return total(own items) + extra
+}
+
+// A forwarded run's remaining items reach the worker from the record.
+fn forwarded(items: own []String, cpu: std::Cpu) usize {
+    let n: usize
+    taskgroup (cpu) {
+        n = spawn total(own items)
+    }
+    return n
+}
+
+// An owned array's items reach the worker from the record.
+fn invoked(cpu: std::Cpu) bool {
+    let n: usize
+    let arr: [2]String = ["ab".clone(), "c".clone()]
+    taskgroup (cpu) {
+        n = spawn total(own arr)
+    }
+    let list = List<String>.from(["ab".clone(), "cde".clone()])
+    return n == 3 && forwarded(own list, cpu) == 5
+}
+
+// Cancelled before they start, the records drop what they hold.
+fn cancel_array(ended: std::Stop, cpu: std::Cpu) {
+    let started = std::Stop.new()
+    let arr: [2]String = ["ab".clone(), "c".clone()]
+    taskgroup (cpu, limit: 1) {
+        spawn parked(started, ended, cpu)
+        for !started.requested() {}
+        spawn not_invoked(own arr)
+        return
+    }
+}
+
+fn cancel_forward(items: own []String, ended: std::Stop, cpu: std::Cpu) {
+    let started = std::Stop.new()
+    taskgroup (cpu, limit: 1) {
+        spawn parked(started, ended, cpu)
+        for !started.requested() {}
+        spawn not_invoked(own items)
+        return
+    }
+}
+
+// A later operand fails before the record takes the array.
+fn later_operand(cpu: std::Cpu) usize!Failure {
+    let arr: [2]String = ["ab".clone(), "c".clone()]
+    let n: usize
+    taskgroup (cpu) {
+        n = spawn total_plus(own arr, try bad_count())
+    }
+    return n
+}
+
+fn run(cpu: std::Cpu) bool {
+    let first = std::Stop.new()
+    cancel_array(first, cpu)
+    let second = std::Stop.new()
+    let list = List<String>.from(["ab".clone(), "cde".clone()])
+    cancel_forward(own list, second, cpu)
+    return (
+        invoked(cpu) && first.requested() && second.requested() && later_operand(cpu).error != null
+    )
+}
+
+fn main(io: std::Io) u8 {
+    let cpu = io.cpu()
+    if run(cpu) {
+        return 0
+    }
+    return 1
+}

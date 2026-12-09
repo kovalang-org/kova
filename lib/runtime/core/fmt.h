@@ -1,0 +1,254 @@
+KOVA_FN void kova_fmt_bool(kova_string *o, bool v) { kova_text_puts(o, v ? "true" : "false"); }
+
+// A decoration rewrites what was written from `start` on. A written `format` can change
+// its whole destination, so one that cut text before `start` stops here, before any read.
+KOVA_FN void kova_written_from(const kova_string *o, size_t start) {
+    if (start > o->len) kova_panic("a `format` removed text written before its value", "a value being formatted");
+}
+
+// The characters written from `start` on, each a UTF-8 code point.
+KOVA_FN size_t kova_chars_from(const kova_string *o, size_t start) {
+    kova_written_from(o, start);
+    if (start == o->len) return 0;
+    return kova_utf8_count((const uint8_t *)o->ptr + start, o->len - start);
+}
+
+// Room for `n` more items of `len` bytes, of a width as large as a `usize` holds.
+KOVA_FN void kova_pad_room(kova_string *o, size_t n, size_t len) {
+    if (n > (SIZE_MAX - o->len) / len) kova_panic("out of memory", "a value being formatted");
+    kova_string_reserve(o, n * len, "a value being formatted");
+}
+
+// A width: pads what was written from `start` on to `width` characters, each a UTF-8 code
+// point, with `fill`, a code point of `len` bytes, after it (`how` 0), before it (1), or on
+// both sides, the extra one after (2), as Rust's `<`, `>` and `^`.
+KOVA_FN void kova_pad(kova_string *o, size_t start, size_t width, int how, const char *fill, size_t len) {
+    const size_t chars = kova_chars_from(o, start);
+    if (chars >= width) return;
+    const size_t n = width - chars, before = how == 0 ? 0 : how == 1 ? n : n / 2;
+    kova_pad_room(o, n, len);
+    uint8_t *b = (uint8_t *)o->ptr;
+    memmove(b + start + before * len, b + start, o->len - start);
+    for (size_t i = 0; i < before; i++) memcpy(b + start + i * len, fill, len);
+    o->len += before * len;
+    for (size_t i = before; i < n; i++, o->len += len) memcpy(b + o->len, fill, len);
+    b[o->len] = 0;
+}
+
+// `0` before a width: pads the number written from `start` on to `width` characters with
+// zeros after its sign and the `prefix` bytes of its `0x`, as Rust does, `nan` too.
+KOVA_FN void kova_pad_zeros(kova_string *o, size_t start, size_t width, size_t prefix) {
+    const size_t chars = kova_chars_from(o, start);
+    if (chars >= width) return;
+    const size_t n = width - chars;
+    kova_pad_room(o, n, 1);
+    uint8_t *b = (uint8_t *)o->ptr;
+    size_t at = start + prefix;
+    if (b[start] == '-' || b[start] == '+') at++;
+    memmove(b + at + n, b + at, o->len - at);
+    memset(b + at, '0', n);
+    o->len += n;
+    b[o->len] = 0;
+}
+
+// `+`: a `+` before the number written from `start` on, unless it starts with `-` or is `nan`.
+KOVA_FN void kova_plus(kova_string *o, size_t start) {
+    kova_written_from(o, start);
+    if (((uint8_t *)o->ptr)[start] == '-' || ((uint8_t *)o->ptr)[start] == 'n') return;
+    kova_string_reserve(o, 1, "a value being formatted");
+    uint8_t *b = (uint8_t *)o->ptr;
+    memmove(b + start + 1, b + start, o->len - start);
+    b[start] = '+';
+    o->len++;
+    b[o->len] = 0;
+}
+
+// `.p$` of a number: places from a name, at most 100, as places written as a literal are.
+KOVA_FN int kova_places(size_t n, const char *at) {
+    if (n > 100) {
+        char reason[96];
+        snprintf(reason, sizeof reason, "%zu places after the point are more than 100", n);
+        kova_panic(reason, at);
+    }
+    return (int)n;
+}
+
+// `${s:.3}`: the first `n` characters of `s`, each a UTF-8 code point, as Rust's `{:.3}`.
+KOVA_FN void kova_fmt_chars(kova_string *o, kova_string s, size_t n) {
+    size_t i = 0;
+    for (; i < s.len && n > 0; n--) i += kova_utf8_decode(s.ptr + i, s.len - i).length;
+    kova_text_put(o, s.ptr, i);
+}
+
+// An integer, `-` first when `neg`, then the digits of `mag` in base 10.
+KOVA_FN void kova_fmt_int(kova_string *o, bool neg, uint64_t mag) {
+    char buf[24];
+    size_t n = sizeof buf;
+    do {
+        buf[--n] = (char)('0' + mag % 10);
+        mag /= 10;
+    } while (mag != 0);
+    if (neg) buf[--n] = '-';
+    kova_text_put(o, buf + n, sizeof buf - n);
+}
+
+KOVA_FN void kova_fmt_i64(kova_string *o, int64_t v) {
+    kova_fmt_int(o, v < 0, v < 0 ? -(uint64_t)v : (uint64_t)v);
+}
+
+KOVA_FN void kova_fmt_u64(kova_string *o, uint64_t v) { kova_fmt_int(o, false, v); }
+
+// `x`, `X`, `o` and `b` of an unsigned integer, and `p` of a raw pointer: the digits of `v`
+// in base 16, 8 or 2, in uppercase with `how & 1`, after `0x`, `0o` or `0b` with `how & 2`.
+KOVA_FN void kova_fmt_radix(kova_string *o, uint64_t v, unsigned base, int how) {
+    const char *digits = how & 1 ? "0123456789ABCDEF" : "0123456789abcdef";
+    char buf[66];
+    size_t n = sizeof buf;
+    do {
+        buf[--n] = digits[v % base];
+        v /= base;
+    } while (v != 0);
+    if (how & 2) {
+        buf[--n] = base == 16 ? 'x' : base == 8 ? 'o' : 'b';
+        buf[--n] = '0';
+    }
+    kova_text_put(o, buf + n, sizeof buf - n);
+}
+
+// `x?` and `X?`: while it isn't 0, an integer in a literal form is written in hex, a signed
+// one as its bits, as Rust's `{:x?}`: 4, with what `kova_fmt_radix` takes, 1 for uppercase and
+// 2 for `0x` (`#x?`). One for each thread, as each formats on its own.
+KOVA_STATE _Thread_local int kova_lit_hex;
+
+// A new line and `depth` levels of four spaces.
+KOVA_FN void kova_indent(kova_string *o, size_t depth) {
+    kova_text_putc(o, '\n');
+    for (size_t i = 0; i < depth; i++) kova_text_put(o, "    ", 4);
+}
+
+// `#?`: the literal form written from `start` on, laid out over lines as Rust's `{:#?}`:
+// after `{` or `[` a new line, four spaces deeper; after each `, ` a new line; before `}` or
+// `]`, `,` and a new line, four spaces shallower. `Name{}` and `[]` stay, and nothing inside
+// quotes, escapes included, `<…>`, `(…)` or an array type, `[3]u8`, breaks. One pass over the one-line form, which is
+// the compiler's too, so no formatter needs a second variant.
+KOVA_FN void kova_pretty(kova_string *o, size_t start) {
+    kova_written_from(o, start);
+    const size_t len = o->len - start;
+    uint8_t *text = kova_alloc(len + 1, "a value being formatted");
+    memcpy(text, (uint8_t *)o->ptr + start, len);
+    kova_os_string_keep_first(o, start, "a value being formatted");
+    size_t depth = 0, flat = 0;
+    for (size_t i = 0; i < len; i++) {
+        const uint8_t c = text[i], next = i + 1 < len ? text[i + 1] : 0;
+        if (c == '"') {
+            size_t j = i + 1;
+            while (j < len && text[j] != '"') j += text[j] == '\\' ? 2 : 1;
+            j = j < len ? j + 1 : len;
+            kova_text_put(o, text + i, j - i);
+            i = j - 1;
+            continue;
+        }
+        if (c == '[') {
+            // An array or a slice type, `[3]u8` and `[]u8`, as a function's `fn() [3]u8`:
+            // a type follows its `]`, where a list's is followed by `,`, ` `, `]` or `:`.
+            size_t j = i + 1;
+            while (j < len && text[j] >= '0' && text[j] <= '9') j++;
+            const uint8_t after = j + 1 < len ? text[j + 1] : 0;
+            if (j < len && text[j] == ']' && (((after | 0x20) >= 'a' && (after | 0x20) <= 'z') || after == '_' || after == '[' || after == '?' || after == '*')) {
+                kova_text_put(o, text + i, j + 1 - i);
+                i = j;
+                continue;
+            }
+        }
+        if (c == '(' || c == '<') {
+            flat++;
+        } else if ((c == ')' || c == '>') && flat > 0) {
+            flat--;
+        } else if (flat == 0 && (c == '{' || c == '[')) {
+            kova_text_putc(o, (char)c);
+            if (next == (c == '{' ? '}' : ']')) {
+                kova_text_putc(o, (char)next);
+                i++;
+                continue;
+            }
+            kova_indent(o, ++depth);
+            if (next == ' ') i++;
+            continue;
+        } else if (flat == 0 && depth > 0 && c == ',' && next == ' ') {
+            kova_text_putc(o, ',');
+            kova_indent(o, depth);
+            i++;
+            continue;
+        } else if (flat == 0 && depth > 0 && ((c == ' ' && next == '}') || c == ']')) {
+            kova_text_putc(o, ',');
+            kova_indent(o, --depth);
+            if (c == ' ') i++;
+            kova_text_putc(o, (char)text[i]);
+            continue;
+        }
+        kova_text_putc(o, (char)c);
+    }
+    free(text);
+}
+
+// `e` and `E` of an integer, as Rust's `LowerExp` writes one (`core::fmt::num`): `-` when
+// `neg`, the digits of `n` with one before the point and no zeros at the end, then the
+// exponent, `1.234e3`; with `places` >= 0, that many after the point, rounded to the
+// nearest, a tie to the even digit.
+KOVA_FN void kova_fmt_exp_int(kova_string *o, bool neg, uint64_t n, int places, bool upper) {
+    int exp = 0, added = 0, cut = 0;
+    for (; n % 10 == 0 && n >= 10; exp++) n /= 10;
+    if (places >= 0) {
+        int digits = 0;
+        for (uint64_t t = n; t >= 10; t /= 10) digits++;
+        added = places > digits ? places - digits : 0;
+        cut = digits > places ? digits - places : 0;
+    }
+    for (int i = 1; i < cut; i++, exp++) n /= 10;
+    if (cut != 0) {
+        const uint64_t rem = n % 10;
+        n /= 10;
+        exp++;
+        // The digits cut before `rem` hold no zero last, so with them a 5 is past the tie.
+        if (rem > 5 || (rem == 5 && (n % 2 != 0 || cut > 1))) {
+            n++;
+            uint64_t p10 = 1;
+            while (p10 <= n / 10) p10 *= 10;
+            if (n == p10 && n >= 10) {
+                n /= 10;
+                exp++;
+            }
+        }
+    }
+    char buf[24];
+    size_t at = sizeof buf;
+    do {
+        buf[--at] = (char)('0' + n % 10);
+        n /= 10;
+    } while (n != 0);
+    exp += (int)(sizeof buf - at) - 1;
+    if (neg) kova_text_putc(o, '-');
+    kova_text_putc(o, buf[at]);
+    if (at + 1 < sizeof buf || added > 0) kova_text_putc(o, '.');
+    kova_text_put(o, buf + at + 1, sizeof buf - at - 1);
+    for (int i = 0; i < added; i++) kova_text_putc(o, '0');
+    kova_text_putc(o, upper ? 'E' : 'e');
+    kova_fmt_int(o, exp < 0, (uint64_t)(exp < 0 ? -exp : exp));
+}
+
+// `debug_print(…)`: its line, which ends in `\n`, on the real standard error, in one write
+// in a program; in a test, each line marked, one a value's newline starts too.
+__attribute__((unused)) KOVA_RT void kova_debug_print(kova_string line) {
+    struct kova_diag d = {0};
+    if (!kova_testing) {
+        kova_diag_write(&d, line.ptr, line.len);
+        return;
+    }
+    size_t from = 0;
+    for (size_t i = 0; i < line.len && !d.failed; i++) {
+        if (line.ptr[i] != '\n') continue;
+        const char mark = KOVA_DEBUG_MARK;
+        KOVA_DIAG_RECORD(&d, kova_diag_bytes(&mark, 1), kova_diag_bytes(line.ptr + from, i + 1 - from));
+        from = i + 1;
+    }
+}

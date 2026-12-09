@@ -1,0 +1,302 @@
+// `std::HandleMap<T>`: values of `T`, which it owns, each reached by the `Handle<T>` `add` gave
+// for it. The values are in one allocation on the heap, each in a slot beside the slot's
+// generation. A slot a removal empties is used again by a later `add`, with the next
+// generation, so a handle to the value removed no longer matches it: `m.at(h)` with it panics,
+// and `m.get(h)` gives null. `clear` empties every slot at once, and a later `add` uses each
+// again with a generation past those it had.
+//
+// Each handle map has a salt of its own, which every generation it stores and gives is
+// xor'd with, so a handle of another handle map, of the same `T`, almost always panics too:
+// not when its slot's generations in the two maps, xor'd, equal the two salts xor'd, which
+// takes very many reuses of one slot. The first handle map of a run has salt 0.
+// A clone has the salt of its original, so a handle used on a clone, once both have changed,
+// can still reach a value silently.
+import std
+import std::os
+import std::ptr
+
+// A value in a handle map: the position of its slot, and the generation the slot had when the
+// value was added, as the map stores it. Plain data, copied without a word, and a map's key.
+// Its `==` and `hash` are the compiler's, from these fields, which hold no `T`: a handle
+// compares and hashes whatever its handle map holds.
+pub struct Handle<T> implements std::Equality, std::Hash {
+    index: u32,
+    generation: u32,
+}
+
+// A generational arena storing values of `T` addressed by `Handle<T>`.
+pub struct HandleMap<T> implements
+    std::Cleanup,
+    std::Clone if T: std::Clone,
+    std::Equality if T: std::Equality,
+    std::Format,
+{
+    // Every slot a value was ever added in. A slot below `used` holds a value while its
+    // generation is odd; one at or past `used` holds none, whatever its generation.
+    slots: List<HandleEntry<T>>,
+    // The slots below it have been used since the map was new or last cleared; the next `add`
+    // with no slot to use again from `free` takes the slot at `used`, or a new one.
+    used: usize,
+    // The first slot below `used` that a removal emptied, plus one, or 0 when there is none:
+    // the last removed. Each such slot's `handle.index` is the one after it.
+    free: u32,
+    count: usize,
+    // Even, so a generation xor'd with it keeps its parity, and the step from even to odd is
+    // still `+ 1`: each slot stores its generation ^ salt. A step that may carry, as from odd
+    // to even, takes the salt off first, and puts it back after.
+    salt: u32,
+}
+
+// A value of a handle map and its handle, read in place: each item of `m.entries()`, and each
+// slot of the handle map. A slot's value is there only while the slot holds one (see
+// `HandleMap`), so a slot is never dropped, cloned or written whole: the handle map drops and
+// clones the values its slots hold.
+pub struct HandleEntry<T> implements std::Equality if T: std::Equality {
+    // While the slot holds a value, the handle `add` gave for it: the slot's position, and its
+    // generation, odd, xor the handle map's salt. While it holds none, its `index` is the next
+    // slot that can be used again, as `free` is, and a generation that can't grow again is 0
+    // (the salt, stored): the slot is never used again.
+    pub handle: Handle<T>,
+    // The value stored in this slot.
+    pub value: T,
+}
+
+// An empty handle map, which allocates nothing, with a salt no other handle map of the run
+// has (until 2^31 of them).
+pub fn HandleMap<T>.new() HandleMap<T> {
+    return HandleMap<T>{
+        slots: List<HandleEntry<T>>.new(),
+        used: 0,
+        free: 0,
+        count: 0,
+        salt: os::next_id() << 1,
+    }
+}
+
+// The number of values.
+pub fn (m: HandleMap<T>).len() usize {
+    return m.count
+}
+
+// Writes the values in brackets, each after its handle, in the order of their slots:
+// `[std::Handle<String>{ index: 0, generation: 1 }: "a"]`.
+fn (m: HandleMap<T>).format(out: mut String) {
+    out->append("[")
+    var first = true
+    for i in 0..<m.used {
+        if m.slots[i].handle.generation % 2 == 1 {
+            if !first {
+                out->append(", ")
+            }
+            first = false
+            out->append("${m.slots[i].handle}: ${m.slots[i].value:?}")
+        }
+    }
+    out->append("]")
+}
+
+// Makes room for `n` more values, so the next `n` adds don't allocate.
+pub fn (m: mut HandleMap<T>)->reserve(n: usize) {
+    m.slots->reserve(n)
+}
+
+// Puts `x` in the handle map, and gives the handle that reaches it.
+pub fn (m: mut HandleMap<T>)->add(x: own T) Handle<T> {
+    // Each value has a slot.
+    m.count +%= 1
+    if m.free != 0 {
+        // A slot a removal emptied: i < used, and its generation even, below the largest. The
+        // salt is even, so the step to odd is `+ 1` on the stored generation too.
+        let i = usize(m.free -% 1)
+        m.free = ptr::item(m.slots.items, i).handle.index
+        let h = Handle<T>{
+            index: u32.wrap(i),
+            generation: ptr::item(m.slots.items, i).handle.generation +% 1,
+        }
+        m.slots[i].handle = h
+        ptr::move_in(ptr::of(mut m.slots[i].value), own x)
+        return h
+    }
+    // A slot past `used` that a handle map cleared: its handles have its generation when it
+    // held a value then, odd, or the one before when a removal had emptied it, even.
+    for m.used < m.slots.len() {
+        // i < the count of slots, below 2^32: each slot is added past `u32(m.used)` below.
+        let i: usize = m.used
+        m.used +%= 1
+        let g: u32 = ptr::item(m.slots.items, i).handle.generation ^ m.salt
+        if g == 4294967295 {
+            m.slots[i].handle.generation = m.salt
+        } else if g != 0 {
+            // g is below the largest, which is odd.
+            let h = Handle<T>{ index: u32.wrap(i), generation: (g +% 1 +% g % 2) ^ m.salt }
+            m.slots[i].handle = h
+            ptr::move_in(ptr::of(mut m.slots[i].value), own x)
+            return h
+        }
+    }
+    let index = u32(m.used)
+    // used < 2^32.
+    m.used +%= 1
+    let h = Handle<T>{ index: index, generation: 1 ^ m.salt }
+    m.slots->push(HandleEntry<T>{ handle: h, value: own x })
+    return h
+}
+
+// Takes the value of `h` out, and gives it back. Its slot is used again by a later `add`,
+// and `h`, with every copy of it, is stale. A stale handle panics.
+pub fn (m: mut HandleMap<T>)->remove(h: Handle<T>) T {
+    return m->take_slot(h, m.slot_of(h))
+}
+
+// Keeps the entries `keep` passes, in slot order. Handles to dropped values become stale.
+pub fn (m: mut HandleMap<T>)->keep_where(keep: fn(HandleEntry<T>) bool) {
+    for i in 0..<m.used {
+        if m.generation_at(i) % 2 == 1 && !keep(m.slots[i]) {
+            let h: Handle<T> = m.slots[i].handle
+            m->take_slot(h, i)
+        }
+    }
+}
+
+fn (m: mut HandleMap<T>)->take_slot(h: Handle<T>, i: usize) T {
+    let g: u32 = h.generation ^ m.salt
+    if g == 4294967295 {
+        m.slots[i].handle.generation = m.salt
+    } else {
+        // The generation is odd, below the largest.
+        m.slots[i].handle.generation = (g +% 1) ^ m.salt
+        m.slots[i].handle.index = m.free
+        m.free = h.index + 1
+    }
+    // The value was counted.
+    m.count -%= 1
+    return ptr::move_out(ptr::of(mut m.slots[i].value))
+}
+
+// Drops every value and keeps the room, so the next adds use the same slots. Every handle
+// given before is stale. Its work is one step for each slot used since the map was new or
+// last cleared, and none when `T` has nothing to drop.
+pub fn (m: mut HandleMap<T>)->clear() {
+    if ptr::drops(m.slots.items) {
+        for i in 0..<m.used {
+            if m.slots[i].handle.generation % 2 == 1 {
+                ptr::move_out(ptr::of(mut m.slots[i].value))
+            }
+        }
+    }
+    m.used = 0
+    m.free = 0
+    m.count = 0
+}
+
+// Whether `h` reaches a value in `m`: false once that value is removed.
+pub fn (m: HandleMap<T>).contains(h: Handle<T>) bool {
+    let i = usize(h.index)
+    // i < used <= the count of slots, once the first test holds.
+    return i < m.used && m.generation_at(i) == h.generation
+}
+
+// The value of `h`, a view into `m`, writable through `->at`. A stale handle panics, as one of another handle map does.
+#also_mut
+pub fn (m: HandleMap<T>).at(h: Handle<T>) T in m {
+    return m.slots[m.slot_of(h)].value
+}
+
+// The value of `h`, or null when `h` is stale; `->get` hands out the place to change.
+#also_mut
+pub fn (m: HandleMap<T>).get(h: Handle<T>) ?T in m {
+    let i = usize(h.index)
+    // i < used <= the count of slots, once the first test fails.
+    if i >= m.used || m.generation_at(i) != h.generation {
+        return null
+    }
+    return m.slots[i].value
+}
+
+// Each value with its handle, in the order of their slots: `for e in m.entries()`, `e.handle`
+// and `e.value`, read in place.
+pub iterator (m: HandleMap<T>).entries() HandleEntry<T> in m {
+    for i in 0..<m.used {
+        if m.generation_at(i) % 2 == 1 {
+            yield m.slots[i]
+        }
+    }
+}
+
+// The slot of `h`, which holds its value. A stale handle panics, as one of another handle map
+// does.
+fn (m: HandleMap<T>).slot_of(h: Handle<T>) usize {
+    let i = usize(h.index)
+    // i < used <= the count of slots, once the first test fails.
+    if i >= m.used || m.generation_at(i) != h.generation {
+        if i >= m.slots.len() {
+            panic("the handle is not of this handle map")
+        }
+        panic("the handle is stale, or another handle map's")
+    }
+    return i
+}
+
+// The generation of slot `i`, unchecked: the caller proves `i` below the count of slots.
+fn (m: HandleMap<T>).generation_at(i: usize) u32 {
+    return ptr::item(m.slots.items, i).handle.generation
+}
+
+// Drops each value, then frees the allocation.
+fn (m: mut HandleMap<T>)->cleanup() {
+    m->clear()
+    // No slot is dropped as a whole: the list frees its allocation alone.
+    m.slots.count = 0
+}
+
+// A copy of the handle map, with a clone of each value, which the same handles reach: it has
+// the same salt.
+pub fn (m: HandleMap<T: std::Clone>).clone() HandleMap<T> {
+    var out = HandleMap<T>{
+        slots: List<HandleEntry<T>>.new(),
+        used: m.used,
+        free: m.free,
+        count: m.count,
+        salt: m.salt,
+    }
+    out.slots->reserve(m.slots.len())
+    // Each slot's value is written only where it holds one.
+    out.slots.count = m.slots.len()
+    for i in 0..<m.slots.len() {
+        out.slots[i].handle = m.slots[i].handle
+        if i < m.used && m.slots[i].handle.generation % 2 == 1 {
+            let x: T = m.slots[i].value.clone()
+            ptr::move_in(ptr::of(mut out.slots[i].value), own x)
+        }
+    }
+    return out
+}
+
+// Whether `a` and `b` hold equal values in the same slots, with the same generations, and `b`
+// no more: two handle maps given the same adds and removes are equal, though their salts
+// differ, so a generation of `a` is one of `b` xor'd with both salts.
+fn (a: HandleMap<T: std::Equality>) == (b: HandleMap<T>) bool {
+    if a.count != b.count {
+        return false
+    }
+    for i in 0..<a.used {
+        let g: u32 = a.slots[i].handle.generation
+        if g % 2 == 1 {
+            let hb = Handle<T>{ index: u32(i), generation: g ^ a.salt ^ b.salt }
+            if !b.contains(hb) || a.slots[i].value != b.at(hb) {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+// Each live value in slot order, writable in `for v in mut m->values()`.
+#also_mut
+pub iterator (m: HandleMap<T>).values() T in m {
+    for i in 0..<m.used {
+        if m.generation_at(i) % 2 == 1 {
+            yield m.slots[i].value
+        }
+    }
+}

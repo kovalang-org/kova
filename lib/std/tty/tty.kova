@@ -1,0 +1,160 @@
+// `std::tty`: the person at the terminal. `Terminal.open(io)`
+// is the controlling terminal, `/dev/tty`, whatever the standard streams are, as ssh, sudo
+// and git ask for a password with standard input a pipe; with none, as for a service or a CI
+// job, it fails with `NotFound`. A line is read by the terminal's own line discipline, in
+// the mode it needs, which `read_line` and `read_secret` set and put back, so one terminal
+// asks for a user name and then a password. Keys as they are pressed are read inside
+// `hold try tty::Raw.open(mut terminal, io) { … }`, which puts the mode back at its end.
+// A simulated world has one once a test says `sim.set_terminal(size)`: before,
+// `Terminal.open` is `NotFound` there. Whether a standard stream is a terminal is
+// `f.is_tty(io)` on its `fs` file.
+import std
+import std::os
+import std::ptr
+
+// The controlling terminal, both ways: a `std::Reader` of the keys typed, a `std::Writer` of
+// what is shown. Reading and writing it change it, so a terminal that is used is a `var`.
+// It closes when it is dropped.
+pub struct Terminal implements std::Cleanup, std::Reader, std::Writer {
+    fd: i32,
+    world: Ptr<u8>,
+}
+
+// A terminal's size, in characters.
+pub struct Size implements std::Equality {
+    // Terminal width in character columns.
+    pub columns: u16,
+    // Terminal height in character rows.
+    pub rows: u16,
+}
+
+// Raw mode, held by a block: keys reach `t->read(mut buf, io)` as they are pressed, none
+// echoed, and Ctrl-C is a key (3), as is every other. The mode found is put back at the
+// block's `}` and on every other way out; on a panic, the runtime puts back the mode it first
+// found on the terminal. It holds its own copy of the terminal's descriptor.
+pub struct Raw implements std::Cleanup {
+    fd: i32,
+    world: Ptr<u8>,
+    mode: Ptr<u8>,
+}
+
+// What `os::tty_read_line` gives at the end of the keys, Ctrl-D, and for a line too long.
+const ENDED: u8 = 200
+const TOO_LONG: u8 = 201
+
+// Opens the controlling terminal, `/dev/tty`, to read and write. With none, as for a
+// service, a CI job, or a program started by `setsid`, it fails with `NotFound`, as it does
+// on a simulated world before `sim.set_terminal`. On macOS, whose `/dev/tty` can't be waited
+// on with a time limit or a stop, it opens the terminal's own device: where that is another
+// user's, as after `su`, and no standard stream is open on it to read and write, it fails with
+// `PermissionDenied`.
+pub fn Terminal.open(io: std::Io) Terminal!std::IoError {
+    try std::IoError.of(os::stopped(io.stop()))
+    var fd: i32 = 0
+    try std::IoError.of(os::tty_open(io.world(), mut fd))
+    return Terminal{ fd: fd, world: io.world() }
+}
+
+// The terminal's size, as the window it is in has it now: 0 for each where the terminal
+// doesn't know, as a serial line.
+pub fn (t: Terminal).size(io: std::Io) Size!std::IoError {
+    os::same_world(t.world, io.world())
+    try std::IoError.of(os::stopped(io.stop()))
+    var columns: u16 = 0
+    var rows: u16 = 0
+    try std::IoError.of(os::tty_size(t.world, t.fd, mut columns, mut rows))
+    return Size{ columns: columns, rows: rows }
+}
+
+// The next line typed, echoed as it is typed, edited by the terminal (a backspace erases),
+// without its `\n`; null at the end, Ctrl-D at its start. A line of more than `longest`
+// bytes is read whole and is `std::IoError.LineTooLong`. It is read in the terminal's line
+// mode, which it sets, inside a `Raw` too, and puts back the mode it found. A `longest` of
+// 0 panics.
+pub fn (t: mut Terminal)->read_line(longest: usize, io: std::Io) ?String!std::IoError {
+    return try t->line(false, longest, io)
+}
+
+// The next line typed, as `read_line` reads it, but not echoed, for a password: what is
+// shown stays as it was, the `\n` too, so the program writes its own. Ctrl-C is read, not
+// sent: the mode is put back, then the program gets `SIGINT`, as it would have, so no
+// handler is installed and a host's signals are left alone.
+pub fn (t: mut Terminal)->read_secret(longest: usize, io: std::Io) ?String!std::IoError {
+    return try t->line(true, longest, io)
+}
+
+// `read_line`, or with `secret` `read_secret`.
+fn (t: mut Terminal)->line(secret: bool, longest: usize, io: std::Io) ?String!std::IoError {
+    os::same_world(t.world, io.world())
+    if longest == 0 && secret {
+        panic("t->read_secret(0, io), whose longest line is 0 bytes, reads no line: give the longest secret a person may type, as 1024")
+    }
+    if longest == 0 {
+        panic("t->read_line(0, io), whose longest line is 0 bytes, reads no line: give the longest line a person may type, as 1024")
+    }
+    try std::IoError.of(os::stopped(io.stop()))
+    var line = ""
+    let got: u8 = os::tty_read_line(t.world, io.stop(), mut t.fd, secret, longest, mut line)
+    if got == ENDED {
+        return null
+    }
+    if got == TOO_LONG {
+        return std::IoError.LineTooLong
+    }
+    try std::IoError.of(got)
+    return line
+}
+
+// Puts the next bytes typed in `buf` and gives the filled prefix, at least one byte, or null at the end:
+// in the terminal's line mode, a line at a time, once its `\n` is typed; inside a `Raw`,
+// each key as it is pressed. A `buf` of no bytes panics.
+#must_use
+pub fn (t: mut Terminal)->read(buf: mut []u8, io: std::Io) ?[]u8!std::IoError in buf {
+    os::same_world(t.world, io.world())
+    if buf.len() == 0 {
+        panic("t->read(mut buf, io) with a `buf` of no bytes, which can hold none: give it room, as `List<u8>.filled(16, 0)`")
+    }
+    try std::IoError.of(os::stopped(io.stop()))
+    let got: i64 = os::tty_read(t.world, io.stop(), mut t.fd, mut buf)
+    if got == 0 {
+        return null
+    }
+    if got > 0 {
+        return buf[..<usize(got)]
+    }
+    try std::IoError.of(u8(-got))
+    return std::IoError.Other
+}
+
+// Shows all of `bytes`, or returns the error. A `String` is passed as it is: `t->write(text, io)`.
+pub fn (t: mut Terminal)->write(bytes: []u8, io: std::Io) !std::IoError {
+    os::same_world(t.world, io.world())
+    try std::IoError.of(os::stopped(io.stop()))
+    if os::real(t.world) {
+        try std::IoError.of(os::tty_write(io.stop(), t.fd, bytes))
+    } else {
+        try io.file_write(mut t.fd, bytes)
+    }
+}
+
+// Closes the terminal.
+fn (t: mut Terminal)->cleanup() {
+    os::tty_close(t.world, t.fd)
+}
+
+// Puts the terminal in raw mode until the block that holds it ends, `hold try
+// tty::Raw.open(mut terminal, io) { … }`. `read_line` and `read_secret` inside it still read
+// a line, each in its own mode.
+pub fn Raw.open(t: mut Terminal, io: std::Io) Raw!std::IoError {
+    os::same_world(t.world, io.world())
+    try std::IoError.of(os::stopped(io.stop()))
+    var fd: i32 = 0
+    var mode: Ptr<u8> = ptr::nowhere()
+    try std::IoError.of(os::tty_raw(t.world, mut t.fd, mut fd, mut mode))
+    return Raw{ fd: fd, world: t.world, mode: mode }
+}
+
+// Puts back the mode `Raw.open` found, and closes its copy of the descriptor.
+fn (r: mut Raw)->cleanup() {
+    os::tty_put_back(r.world, r.fd, r.mode)
+}

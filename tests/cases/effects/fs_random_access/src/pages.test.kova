@@ -1,0 +1,75 @@
+import std
+import std::fs
+import std::testing
+
+fn expect_page(f: fs::RandomAccessFile, offset: u64, want: []u8, io: std::Io) !std::IoError {
+    var page = [4]u8.filled(0)
+    try f.read_exact_at(offset, mut page, io)
+    for i in 0..<page.len() {
+        testing::expect_eq(page[i], want[i])
+    }
+}
+
+fn page_store(io: std::Io) !std::IoError {
+    let dir: String = try fs::mkdtemp(io)
+    let path = "${dir}/pages"
+    testing::expect_err(
+        fs::RandomAccessFile.open(path, fs::IfMissing.Fail, io),
+        std::IoError.NotFound,
+    )
+    testing::expect_err(
+        fs::RandomAccessFile.open(dir, fs::IfMissing.Create, io),
+        std::IoError.IsDir,
+    )
+    testing::expect_err(
+        fs::RandomAccessFile.open("${dir}/missing/file", fs::IfMissing.Create, io),
+        std::IoError.NotFound,
+    )
+    var f = try fs::RandomAccessFile.open(path, fs::IfMissing.Create, io)
+    testing::expect_eq((try f.stat(io)).size, 0)
+    try f->write_at(0, "headtailxx", io)
+    var pages = try fs::RandomAccessFile.open(path, fs::IfMissing.Create, io)
+    // Neither open nor a positional write to the first page disturbs what follows it.
+    testing::expect_eq((try pages.stat(io)).size, 10)
+    try pages->write_at(0, "HEAD", io)
+    var short = [4]u8.filled(0)
+    testing::expect_err(pages.read_exact_at(8, mut short, io), std::IoError.UnexpectedEof)
+    testing::expect_eq(short[0], 'x')
+    testing::expect_eq(short[1], 'x')
+    testing::expect_eq("${std::IoError.UnexpectedEof}", "unexpected end of file or stream")
+    try pages.read_exact_at(u64.MAX, mut short[..<0], io)
+    try pages->set_size(8, io)
+    try pages.sync(io)
+    let valid: fs::Stat = try pages.stat(io)
+    testing::expect_eq(valid.kind, fs::Kind.File)
+    testing::expect_eq(valid.size, 8)
+    taskgroup (io) {
+        try spawn expect_page(pages, 0, "HEAD", io)
+        try spawn expect_page(pages, 4, "tail", io)
+    }
+    // The link and both creation policies reach the same inode without emptying it.
+    try fs::symlink("pages", "${dir}/link", io)
+    let linked = try fs::RandomAccessFile.open("${dir}/link", fs::IfMissing.Fail, io)
+    testing::expect_eq(try linked.stat(io), valid)
+    try pages->set_size(10, io)
+    try pages->write_at(11, "!", io)
+    let extended: [4]u8 = [0, 0, 0, '!']
+    try expect_page(linked, 8, extended, io)
+    testing::expect_err(pages->set_size(u64.MAX, io), std::IoError.NoSpace)
+    testing::expect_err(pages->write_at(u64.MAX, "!", io), std::IoError.NoSpace)
+    testing::expect_err(pages.read_exact_at(u64.MAX, mut short, io), std::IoError.Other)
+    testing::expect_err(pages->write_at(0, "!", io.within(0s)), std::IoError.TimedOut)
+    try expect_page(linked, 0, "HEAD", io)
+    try fs::remove_tree(dir, io)
+}
+
+test "page store: overwrite a page, cut a torn tail, sync and share positional reads" (
+    io: std::Io,
+) {
+    try page_store(io)
+}
+
+test "the same page store on a simulated disk" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    try page_store(io)
+}

@@ -1,0 +1,162 @@
+// What the OS itself decides on the real disk, each OS's answer from `c.h`: the rest of
+// `std::fs` agrees on every OS and on a simulated disk (`fs_names_simulated`,
+// `fs_draft_simulated`).
+import c
+import std
+import std::fs
+import std::testing
+
+fn create(p: String, text: String, io: std::Io) !std::IoError {
+    var to = try fs::FileWriter.open(p, fs::IfExists.Fail, io)
+    try to->write(text, io)
+}
+
+fn read(p: String, io: std::Io) String!std::IoError {
+    var from = try fs::FileReader.open(p, io)
+    return try from->read_all(1024 * 1024, io)
+}
+
+// The names `dir` holds, each a directory's with a `/`.
+fn listing(dir: String, io: std::Io) String!std::IoError {
+    let listed: ?List<fs::DirEntry> = try fs::readdir(dir, io)
+    if listed == null {
+        panic("nothing is at ${dir}")
+    }
+    var out = ""
+    for e in listed {
+        if e.kind == fs::Kind.Dir {
+            out->append(" ${e.name}/")
+        } else {
+            out->append(" ${e.name}")
+        }
+    }
+    return out
+}
+
+// `p` with every link resolved, where something is there.
+fn real_path(p: String, io: std::Io) String!std::IoError {
+    let found: ?String = try fs::realpath(p, io)
+    if found == null {
+        panic("nothing is at ${p}")
+    }
+    return found
+}
+
+// A chain of `n` links to a file, `l1` to `l<n>`: the last is read, and one more is `Other`,
+// the OS's `ELOOP`.
+fn chain_edges(dir: String, n: usize, io: std::Io) !std::IoError {
+    try create("${dir}/f.txt", "end", io)
+    try fs::symlink("f.txt", "${dir}/l1", io)
+    for i in 2..<(n + 2) {
+        try fs::symlink("l${i - 1}", "${dir}/l${i}", io)
+    }
+    let last: String = try read("${dir}/l${n}", io)
+    testing::expect_eq(last, "end")
+    testing::expect_err(fs::stat("${dir}/l${n + 1}", io), std::IoError.Other)
+    testing::expect_err(fs::FileReader.open("${dir}/l${n + 1}", io), std::IoError.Other)
+}
+
+// The links are counted over the whole walk: `half` to a directory, then `half` to a file in
+// it, and no more.
+fn count_edges(dir: String, half: usize, io: std::Io) !std::IoError {
+    try fs::mkdir("${dir}/c", io)
+    try create("${dir}/c/y.txt", "y", io)
+    try fs::symlink("c", "${dir}/c1", io)
+    for i in 2..<(half + 1) {
+        try fs::symlink("c${i - 1}", "${dir}/c${i}", io)
+    }
+    try fs::symlink("y.txt", "${dir}/c/f1", io)
+    for i in 2..<(half + 2) {
+        try fs::symlink("f${i - 1}", "${dir}/c/f${i}", io)
+    }
+    let all: String = try read("${dir}/c${half}/f${half}", io)
+    testing::expect_eq(all, "y")
+    testing::expect_err(fs::stat("${dir}/c${half}/f${half + 1}", io), std::IoError.Other)
+}
+
+// Where the OS has a file without a name (Linux's `O_TMPFILE`), a draft is one until `finish`:
+// no listing shows it, and its directory is empty meanwhile, so it can be removed, which fails
+// the `finish`. Where it hasn't (macOS), a draft is a hidden file beside the one it replaces,
+// `.<name>.<random>.draft`, until `finish` or `discard`: a listing shows it, and its
+// directory isn't empty meanwhile.
+test "a draft's name until finish, on the real disk" (io: std::Io) {
+    let unnamed: bool = i32(c::DRAFT_NAMED) == 0
+    let dir: String = try fs::mkdtemp(io)
+    try create("${dir}/f.txt", "old", io)
+    var draft = try fs::Draft.open("${dir}/f.txt", io)
+    try draft->write("new", io)
+    let meanwhile: String = try listing(dir, io)
+    if unnamed {
+        testing::expect_eq(meanwhile, " f.txt")
+    } else {
+        testing::expect(meanwhile.starts_with(" .f.txt.") && meanwhile.ends_with(".draft f.txt"))
+        testing::expect_eq(meanwhile.len(), " .f.txt..draft f.txt".len() + 16)
+    }
+    (own draft).discard()
+    let after: String = try listing(dir, io)
+    testing::expect_eq(after, " f.txt")
+    try fs::mkdir("${dir}/d", io)
+    let held = try fs::Draft.open("${dir}/d/x.txt", io)
+    if unnamed {
+        try fs::remove("${dir}/d", io)
+        testing::expect_err((own held).finish(io), std::IoError.NotFound)
+    } else {
+        testing::expect_err(fs::remove("${dir}/d", io), std::IoError.NotEmpty)
+        try (own held).finish(io)
+        let made: String = try listing("${dir}/d", io)
+        testing::expect_eq(made, " x.txt")
+    }
+    try fs::remove_tree(dir, io)
+}
+
+// A walk through a path follows the OS's most links, 40 on Linux, 32 on macOS, counted over
+// the whole walk, and fails past them.
+test "the most links a walk follows, on the real disk" (io: std::Io) {
+    let dir: String = try fs::mkdtemp(io)
+    try chain_edges(dir, c::MOST_LINKS, io)
+    try count_edges(dir, c::MOST_LINKS / 2, io)
+    try fs::remove_tree(dir, io)
+}
+
+// `/tmp` through a link to `/` is `/tmp`'s real path: itself on Linux, `/private/tmp` on macOS.
+test "/tmp through a link to /, on the real disk" (io: std::Io) {
+    let dir: String = try fs::mkdtemp(io)
+    try fs::symlink("/", "${dir}/root", io)
+    let tmp: String = try real_path("${dir}/root/tmp", io)
+    testing::expect_eq(tmp, c::REAL_TMP)
+    try fs::remove_tree(dir, io)
+}
+
+// A link's target holds the OS's most bytes, 4,095 on Linux, 1,023 on macOS; one longer is
+// `Other`.
+test "the longest link target, on the real disk" (io: std::Io) {
+    let dir: String = try fs::mkdtemp(io)
+    var long = ""
+    for _ in 0..<c::LONGEST_TARGET {
+        long->append("x")
+    }
+    let held: String = long
+    try fs::symlink(held, "${dir}/longest", io)
+    let back: ?String = try fs::readlink("${dir}/longest", io)
+    testing::expect(back != null && back == held)
+    testing::expect_err(fs::symlink("${held}x", "${dir}/longer", io), std::IoError.Other)
+    try fs::remove_tree(dir, io)
+}
+
+// A path holds the OS's most bytes, 4,095 on Linux, 1,023 on macOS, `/`s it repeats too; one
+// longer is `Other`.
+test "the longest path, on the real disk" (io: std::Io) {
+    let dir: String = try fs::mkdtemp(io)
+    try create("${dir}/f.txt", "f", io)
+    var long: String = dir.clone()
+    for long.len() + "/f.txt".len() < c::LONGEST_PATH {
+        long->append("/")
+    }
+    long->append("/f.txt")
+    let held: String = long
+    testing::expect_eq(held.len(), c::LONGEST_PATH)
+    let back: String = try read(held, io)
+    testing::expect_eq(back, "f")
+    testing::expect_err(fs::stat("/${held}", io), std::IoError.Other)
+    try fs::remove_tree(dir, io)
+}

@@ -1,0 +1,73 @@
+import std
+import std::testing
+import std::time
+
+test "taskgroup commits ordered results and discards skipped inputs and unwritten results" (
+    io: std::Io,
+) {
+    var values = List<u64>.new()
+    var borrowed: u64 = 10
+    let release = std::Stop.new()
+    let queued = std::Stop.new()
+    taskgroup (io, limit: 2) {
+        values->push(spawn slow(mut borrowed, release, io))
+        values->push(spawn fast(queued, io))
+        values->push(spawn last(release))
+        queued.request()
+    }
+    testing::expect_eq(borrowed, 11)
+    testing::expect_eq(values.len(), 3)
+    testing::expect_eq(values[0], 11)
+    testing::expect_eq(values[1], 22)
+    testing::expect_eq(values[2], 33)
+
+    let channel = std::Channel<usize>.new(1)
+    var kept: ?std::Sender<usize> = null
+    testing::expect_err(fail_group(own channel.sender, mut kept, io), std::IoError.Other)
+    testing::expect(kept == null && channel.receiver.receive(io) == null)
+}
+
+fn slow(n: mut u64, release: std::Stop, io: std::Io) u64 {
+    testing::expect_err(time::sleep(1h, io.until(release)), std::IoError.Cancelled)
+    n.* += 1
+    return n
+}
+
+fn fast(queued: std::Stop, io: std::Io) u64 {
+    testing::expect_err(time::sleep(1h, io.until(queued)), std::IoError.Cancelled)
+    return 22
+}
+
+fn last(release: std::Stop) u64 {
+    release.request()
+    return 33
+}
+
+fn fail_group(
+    out: own std::Sender<usize>,
+    kept: mut ?std::Sender<usize>,
+    io: std::Io,
+) !std::IoError {
+    let started = std::Stop.new()
+    taskgroup (io, limit: 2) {
+        kept.* = spawn hold_sender(out.clone(), started, io)
+        try spawn fail(started, io)
+        spawn must_skip(own out)
+    }
+}
+
+fn hold_sender(out: own std::Sender<usize>, started: std::Stop, io: std::Io) ?std::Sender<usize> {
+    started.request()
+    testing::expect_err(time::sleep(1h, io), std::IoError.Cancelled)
+    return out
+}
+
+fn fail(started: std::Stop, io: std::Io) !std::IoError {
+    testing::expect_err(time::sleep(1h, io.until(started)), std::IoError.Cancelled)
+    return std::IoError.Other
+}
+
+fn must_skip(out: own std::Sender<usize>) {
+    (own out).close()
+    panic("a cancelled pending task started")
+}

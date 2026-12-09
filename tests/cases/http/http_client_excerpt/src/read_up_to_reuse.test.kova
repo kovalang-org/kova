@@ -1,0 +1,42 @@
+import std
+import std::http
+import std::net
+import std::testing
+
+test "dropping a 502 excerpt with bytes unread closes its connection" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    try check_excerpt_reuse(3, 2, io)
+}
+
+test "reading a fixed-length 502 excerpt to its end lets the next request reuse the connection" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    try check_excerpt_reuse(6, 1, io)
+}
+
+fn check_excerpt_reuse(n: usize, connections: u32, io: std::Io) !std::IoError {
+    let plan: [_]String = [
+        "HTTP/1.1 502 Bad Gateway\r\ncontent-length: 6\r\n\r\nabcdef",
+        ok("next"),
+    ]
+    var listener = try net::Listener.open("peer:80", io)
+    let client = http::Client.new(http::ClientConfig.standard())
+    let io_request: std::Io = io.within(5s)
+    let accepted: u32
+    taskgroup (io_request) {
+        accepted = try spawn peer(mut listener, plan, io_request)
+        try fetch_excerpt(n, client, io_request)
+        testing::expect_eq(try once(http::Method.Get, client, io_request), "200 next")
+    }
+    testing::expect_eq(accepted, connections)
+}
+
+fn fetch_excerpt(n: usize, client: http::Client, io: std::Io) !std::IoError {
+    var response: http::ClientResponse = try client.send(
+        http::ClientRequest.new(http::Method.Get, "http://peer/"),
+        io,
+    )
+    testing::expect_eq(response.status, 502)
+    testing::expect_eq(try response.body->read_up_to(n, io), "abcdef"[..<n])
+}

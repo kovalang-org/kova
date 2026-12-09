@@ -1,0 +1,113 @@
+import std
+import std::ptr
+import std::testing
+
+struct Stamp implements std::Cleanup {
+    counter: Ptr<u32>,
+    digit: u32,
+}
+
+fn (s: mut Stamp)->cleanup() {
+    ptr::write(s.counter, ptr::read(s.counter) *% 10 +% s.digit)
+}
+
+struct TwoLists {
+    left: List<Stamp>,
+    right: List<Stamp>,
+}
+
+fn drop_lists(counter: Ptr<u32>) {
+    var stamps = List<Stamp>.new()
+    for digit in u32(1)..<6 {
+        stamps->push(Stamp{ counter: counter, digit: digit })
+    }
+    stamps->pop()
+    stamps->pop_first()
+    // Swap with the last live item, then remove that last item.
+    stamps->swap(0, 2)
+    stamps->pop()
+    testing::expect(ptr::read(counter) == 512)
+    var right = List<Stamp>.new()
+    right->push(Stamp{ counter: counter, digit: 9 })
+    let lists = TwoLists{ left: own stamps, right: own right }
+    let moved: List<Stamp> = own lists.left
+    testing::expect(moved.len() == 2)
+}
+
+test "owning List: pop, swap and pop, nonzero gap, partial move" {
+    var order: u32 = 0
+    let counter: Ptr<u32> = ptr::of(mut order)
+    drop_lists(counter)
+    testing::expect(ptr::read(counter) == 512439)
+}
+
+enum Nest {
+    Leaf {
+        stamp: Stamp,
+    },
+    Branch {
+        children: List<Nest>,
+    },
+}
+
+fn drop_nest(counter: Ptr<u32>) {
+    var root = Nest.Leaf{ stamp: Stamp{ counter: counter, digit: 1 } }
+    for _ in 0..<20_000 {
+        var children = List<Nest>.new()
+        children->push(own root)
+        root = Nest.Branch{ children: own children }
+    }
+    match root {
+        Nest.Branch => {}
+        Nest.Leaf => panic("lost nested list")
+    }
+}
+
+test "recursive owning List cleanup has a bounded stack" {
+    var order: u32 = 0
+    let counter: Ptr<u32> = ptr::of(mut order)
+    drop_nest(counter)
+    testing::expect(ptr::read(counter) == 1)
+}
+
+test "owning Map: rehash moves only live values and cleanup skips holes" {
+    var order: u32 = 0
+    let counter: Ptr<u32> = ptr::of(mut order)
+    if true {
+        var map = Map<u64, Stamp>.new()
+        map->put(1, Stamp{ counter: counter, digit: 1 })
+        map->put(2, Stamp{ counter: counter, digit: 2 })
+        map->put(3, Stamp{ counter: counter, digit: 3 })
+        map->remove(2)
+        map->reserve(100)
+        testing::expect(ptr::read(counter) == 2)
+        map->put(4, Stamp{ counter: counter, digit: 4 })
+        map->put(5, Stamp{ counter: counter, digit: 5 })
+        map->remove(4)
+        testing::expect(ptr::read(counter) == 24)
+    }
+    testing::expect(ptr::read(counter) == 24135)
+}
+
+fn drop_branching_nest(counter: Ptr<u32>) {
+    var root = Nest.Leaf{ stamp: Stamp{ counter: counter, digit: 1 } }
+    for i in 0..<128 {
+        var children = List<Nest>.new()
+        children->push(own root)
+        if i == 1 {
+            children->push(Nest.Leaf{ stamp: Stamp{ counter: counter, digit: 2 } })
+        }
+        root = Nest.Branch{ children: own children }
+    }
+    match root {
+        Nest.Branch => {}
+        Nest.Leaf => panic("lost nested list")
+    }
+}
+
+test "a deferred List counts its own drop before descending again" {
+    var order: u32 = 0
+    let counter: Ptr<u32> = ptr::of(mut order)
+    drop_branching_nest(counter)
+    testing::expect(ptr::read(counter) == 21)
+}

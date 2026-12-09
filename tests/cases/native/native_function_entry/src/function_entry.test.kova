@@ -1,0 +1,240 @@
+import std
+import std::testing
+
+struct Wide {
+    a: u64,
+    b: u64,
+    c: u64,
+}
+
+struct Mixed {
+    a: f64,
+    b: u64,
+}
+
+fn keep<T>(x: own T) T {
+    return x
+}
+
+fn hand<T>(x: own T, f: fn(own T) T) T {
+    return f(own x)
+}
+
+fn through_closure<T>(x: own T, check: bool) T {
+    return hand(own x, fn(y: own T) T {
+        if !check {
+            panic("wrong context")
+        }
+        return y
+    })
+}
+
+test "function entry binds a concrete copy after erasing plain own" {
+    let w = Wide{ a: 8, b: 13, c: 21 }
+    let named: fn(Wide) Wide = keep
+    testing::expect(named(w).c == 21)
+    testing::expect(through_closure(w, true).b == 13)
+    testing::expect(w.a == 8)
+    let m = Mixed{ a: 1.5, b: 23 }
+    let mixed: fn(Mixed) Mixed = keep
+    testing::expect(mixed(m).a == 1.5)
+    testing::expect(through_closure(m, true).b == 23)
+    testing::expect(through_closure(u32(42), true) == 42)
+    testing::expect(through_closure("real owner".clone(), true) == "real owner")
+}
+
+fn add_offset(n: u32) u32 {
+    return n + 2
+}
+
+fn apply_step(step: fn(u32) u32, value: u32) u32 {
+    return step(value)
+}
+
+fn relay_step(run: fn(fn(u32) u32, u32) u32, step: fn(u32) u32) u32 {
+    return run(step, 10)
+}
+
+test "borrowed function pair and owned function word cross nested calls" {
+    let offset: u32 = 32
+    testing::expect(
+        relay_step(apply_step, fn(n: u32) u32 {
+            return n + offset
+        })
+        == 42,
+    )
+    let adapt: fn(own fn(u32) u32, u32) u32 = apply_step
+    testing::expect(adapt(add_offset, 40) == 42)
+    let save: fn(own fn(u32) u32) fn(u32) u32 = keep
+    let saved: fn(u32) u32 = save(add_offset)
+    testing::expect(saved(40) == 42)
+    let forwarded: fn(u32) u32 = through_closure(saved, true)
+    testing::expect(forwarded(40) == 42)
+}
+
+fn (w: mut Wide)->update(value: u64) {
+    w.b = value
+}
+
+fn (w: mut Wide)->apply_update(f: fn(mut Wide, u64), value: u64) {
+    f(mut w, value)
+}
+
+test "mut function entry updates the caller place, not a snapshot" {
+    var w = Wide{ a: 8, b: 13, c: 21 }
+    let f: fn(mut Wide, u64) = Wide.update
+    f(mut w, 42)
+    testing::expect(w.b == 42)
+    w->apply_update(
+        fn(out: mut Wide, value: u64) {
+            out.c = value
+        },
+        w.a,
+    )
+    testing::expect(w.c == 8)
+}
+
+struct Ticket implements std::Cleanup {
+    closed: std::Stop,
+    text: String,
+}
+
+fn (t: mut Ticket)->cleanup() {
+    if t.closed.requested() {
+        panic("ticket dropped twice")
+    }
+    t.closed.request()
+}
+
+enum RequestError implements std::Error, std::Equality {
+    Rejected,
+}
+
+fn (t: Ticket).read_ticket(reject: bool) String!RequestError {
+    testing::expect(!t.closed.requested())
+    if reject {
+        return RequestError.Rejected
+    }
+    return t.text.clone()
+}
+
+fn (t: mut Ticket)->edit_ticket() u32 {
+    t.text = "edited".clone()
+    return u32(t.text.len())
+}
+
+fn relay_ticket(
+    f: fn(own Ticket, bool) String!RequestError,
+    t: own Ticket,
+    reject: bool,
+) String!RequestError {
+    return try f(own t, reject)
+}
+
+test "owned to borrowed adapters drop once after success and error" {
+    let read: fn(own Ticket, bool) String!RequestError = Ticket.read_ticket
+    let edit: fn(own Ticket) u32 = Ticket.edit_ticket
+    let success = std::Stop.new()
+    let watch_success: std::Stop = success.after(0s)
+    let text: String = try relay_ticket(
+        read,
+        Ticket{ closed: own success, text: "kept".clone() },
+        false,
+    )
+    testing::expect(text == "kept" && watch_success.requested())
+    let failure = std::Stop.new()
+    let watch_failure: std::Stop = failure.after(0s)
+    let result: String!RequestError = read(
+        Ticket{ closed: own failure, text: "error".clone() },
+        true,
+    )
+    testing::expect(result.error == RequestError.Rejected && watch_failure.requested())
+    let change = std::Stop.new()
+    let watch_change: std::Stop = change.after(0s)
+    testing::expect(edit(Ticket{ closed: own change, text: "before".clone() }) == 6)
+    testing::expect(watch_change.requested())
+}
+
+test "genuine owner passes through a named and anonymous entry without early drop" {
+    let token = std::Stop.new()
+    let watch: std::Stop = token.after(0s)
+    if true {
+        let f: fn(own Ticket) Ticket = keep
+        let t: Ticket = f(Ticket{ closed: own token, text: "owner".clone() })
+        let out: Ticket = through_closure(own t, true)
+        testing::expect(out.text == "owner" && !watch.requested())
+    }
+    testing::expect(watch.requested())
+}
+
+fn before<T: std::Order>(a: T, b: T) bool {
+    return a < b
+}
+
+struct Ranked implements std::Order {
+    rank: u64,
+    padding: [3]u64,
+}
+
+fn (a: Ranked) < (b: Ranked) bool {
+    return a.rank < b.rank
+}
+
+test "comparators of built-in and declared order have the ordinary entry ABI" {
+    let number: fn(f64, f64) bool = before
+    testing::expect(number(1.5, 2.25) && !number(2.25, 1.5))
+    let text: fn(String, String) bool = before
+    testing::expect(text("", "a") && text("a", "aé") && !text("é", "a"))
+    testing::expect(!text("same", "same"))
+    let a = Ranked{ rank: 7, padding: [0, 0, 0] }
+    let b = Ranked{ rank: 8, padding: [0, 0, 0] }
+    let ranked: fn(Ranked, Ranked) bool = before
+    testing::expect(ranked(a, b) && !ranked(b, a))
+}
+
+interface Tally {
+    fn (t: Self).get() u64
+    fn (t: mut Self)->set(n: u64)
+}
+
+struct Count implements Tally {
+    n: u64,
+}
+
+fn (c: Count).get() u64 {
+    return c.n
+}
+
+fn (c: mut Count)->set(n: u64) {
+    c.n = n
+}
+
+fn inspect(t: Tally, get: fn(Tally) u64) u64 {
+    return get(t)
+}
+
+fn change_count(t: mut Tally, set: fn(mut Tally, u64)) {
+    set(mut t, 42)
+}
+
+test "function-type entries use the checked interface read pair and mut receiver" {
+    var count = Count{ n: 8 }
+    testing::expect(inspect(count, Tally.get) == 8)
+    change_count(mut count, Tally.set)
+    testing::expect(count.n == 42)
+}
+
+fn choose_wide(choose: bool, w: ?Wide) ?Wide {
+    if choose {
+        return w
+    }
+    return null
+}
+
+test "tagged wide arguments and results have separate storage" {
+    let f: fn(bool, ?Wide) ?Wide = choose_wide
+    let w = Wide{ a: 8, b: 13, c: 21 }
+    let maybe: ?Wide = f(true, w)
+    testing::expect(maybe != null && maybe.b == 13)
+    testing::expect(f(false, w) == null)
+}

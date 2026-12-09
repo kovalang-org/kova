@@ -1,0 +1,167 @@
+// wav.kova: reads the header and chunk list of a RIFF/WAVE file held in memory. Nothing is copied:
+// the sample data is returned as a view into the caller's bytes.
+import std
+
+const PCM: u16 = 1
+const IEEE_FLOAT: u16 = 3
+
+enum WavError implements std::Error, std::Equality {
+    Truncated {
+        at: usize,
+    },
+    NotRiff,
+    NotWave,
+    BadRiffSize {
+        declared: u32,
+        actual: usize,
+    },
+    ChunkOverrun {
+        at: usize,
+        size: u32,
+    },
+    BadFmtSize {
+        size: u32,
+    },
+    MissingFmt,
+    MissingData,
+    UnsupportedEncoding {
+        code: u16,
+    },
+    BadBlockAlign {
+        expected: u32,
+        got: u16,
+    },
+    BadByteRate {
+        expected: u64,
+        got: u32,
+    },
+    PartialFrame {
+        size: u32,
+        block_align: u16,
+    },
+}
+
+// The 16-byte body of a "fmt " chunk, read a field at a time (little-endian, no padding in the file).
+struct FmtChunk {
+    audio_format: u16,
+    channels: u16,
+    sample_rate: u32,
+    byte_rate: u32,
+    block_align: u16,
+    bits_per_sample: u16,
+}
+
+struct Chunk {
+    id: [4]u8,
+    offset: usize,  // of the chunk body within the file
+    size: u32,
+}
+
+struct Wav {
+    format: FmtChunk,
+    chunks: List<Chunk>,
+    data: Chunk,
+}
+
+fn le16(b: []u8, at: usize) u16 {
+    return u16.from_little_endian(b[at..<(at + 2)])
+}
+
+fn le32(b: []u8, at: usize) u32 {
+    return u32.from_little_endian(b[at..<(at + 4)])
+}
+
+// The fields at their offsets in the chunk body; the caller has checked that 16 bytes are there.
+fn fmt_chunk(b: []u8, at: usize) FmtChunk {
+    return FmtChunk{
+        audio_format: le16(b, at),
+        channels: le16(b, at + 2),
+        sample_rate: le32(b, at + 4),
+        byte_rate: le32(b, at + 8),
+        block_align: le16(b, at + 12),
+        bits_per_sample: le16(b, at + 14),
+    }
+}
+
+fn id_is(b: []u8, at: usize, id: String) bool {
+    for i in 0..<4 {
+        if b[at + i] != id[i] {
+            return false
+        }
+    }
+    return true
+}
+
+fn parse(b: []u8) Wav!WavError {
+    if b.len() < 12 {
+        return WavError.Truncated{ at: b.len() }
+    }
+    if !id_is(b, 0, "RIFF") {
+        return WavError.NotRiff
+    }
+    if !id_is(b, 8, "WAVE") {
+        return WavError.NotWave
+    }
+    let riff_size: u32 = le32(b, 4)
+    if usize(riff_size) > b.len() - 8 {
+        return WavError.BadRiffSize{ declared: riff_size, actual: b.len() }
+    }
+    let end = usize(riff_size) + 8
+
+    var chunks = List<Chunk>.new()
+    var fmt: ?FmtChunk = null
+    var data: ?Chunk = null
+    var at: usize = 12
+    for at < end {
+        if end - at < 8 {
+            return WavError.Truncated{ at: at }
+        }
+        let size: u32 = le32(b, at + 4)
+        let body: usize = at + 8
+        if usize(size) > end - body {
+            return WavError.ChunkOverrun{ at: at, size: size }
+        }
+        let chunk = Chunk{ id: [b[at], b[at + 1], b[at + 2], b[at + 3]], offset: body, size: size }
+        if id_is(b, at, "fmt ") {
+            if size < 16 {
+                return WavError.BadFmtSize{ size: size }
+            }
+            fmt = fmt_chunk(b, body)
+        } else if id_is(b, at, "data") {
+            data = chunk
+        }
+        chunks->push(chunk)
+        at = body + usize(size) + usize(size & 1)  // chunk bodies are padded to an even length
+    }
+
+    if fmt == null {
+        return WavError.MissingFmt
+    }
+    if data == null {
+        return WavError.MissingData
+    }
+    if fmt.audio_format != PCM && fmt.audio_format != IEEE_FLOAT {
+        return WavError.UnsupportedEncoding{ code: fmt.audio_format }
+    }
+    let align = u32(fmt.channels) * u32(fmt.bits_per_sample) / 8
+    if align == 0 || align != u32(fmt.block_align) {
+        return WavError.BadBlockAlign{ expected: align, got: fmt.block_align }
+    }
+    let rate = u64(fmt.sample_rate) * u64(align)  // u64: a hostile header can't overflow it
+    if rate != u64(fmt.byte_rate) {
+        return WavError.BadByteRate{ expected: rate, got: fmt.byte_rate }
+    }
+    if data.size % align != 0 {
+        return WavError.PartialFrame{ size: data.size, block_align: fmt.block_align }
+    }
+    return Wav{ format: fmt, chunks: own chunks, data: data }
+}
+
+// The sample data, as a view into the bytes `w` was parsed from.
+fn (w: Wav).samples(file: []u8) []u8 in file {
+    return file[w.data.offset..<(w.data.offset + usize(w.data.size))]
+}
+
+fn (w: Wav).frames() u32 {
+    return w.data.size / u32(w.format.block_align)
+}

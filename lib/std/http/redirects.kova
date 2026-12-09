@@ -1,0 +1,237 @@
+import std
+import std::ascii
+import std::os
+
+// Sends a request as `send` does, but follows at most 10 redirects (301, 302, 303, 307,
+// 308). A 303 other than for HEAD, or a 301 or 302 for POST, becomes a GET without the
+// body or its headers. On another origin (scheme, host or port), only a bodyless GET
+// or HEAD can go, and only accept, accept-language, user-agent and range go with it.
+// The next hop can't restore headers stripped on an earlier one. Never goes from HTTPS
+// to HTTP. A missing, invalid or refused hop, or an 11th redirect, is `RedirectFailed`.
+// Every hop shares `io_timed`'s limit. The answer's `url` is the final URL.
+#must_use
+pub fn (client: Client).send_following_redirects(
+    request: ClientRequest,
+    io_timed: std::Io,
+) ClientResponse!std::IoError {
+    timed("client.send_following_redirects", io_timed)
+    var target: Target = try target_of(request.url)
+    var next: ClientRequest = request.clone()
+    var hops: usize = 0
+    for {
+        let answer: ClientResponse = try client.send_to(next, target, true, io_timed)
+        let status: u16 = answer.status
+        if !redirect_status(status) {
+            return answer
+        }
+        if hops == 10 {
+            return std::IoError.RedirectFailed
+        }
+        let location: String = try answer.headers.redirect_location()
+        let url: String = try resolve_redirect(next.url, target, location)
+        let to: Target!std::IoError = target_of(url)
+        // Use the ASCII spelling of a DNS host (an A-label for IDNA); do not turn a
+        // percent-encoded authority into a differently spelled destination.
+        if (
+            to.error != null
+            || (target.secure && !to.secure)
+            || to.name.contains("%")
+            || !os::net_redirect_address(to.address)
+        ) {
+            return std::IoError.RedirectFailed
+        }
+        if (
+            (status == 303 && next.method != Method.Head)
+            || ((status == 301 || status == 302) && next.method == Method.Post)
+        ) {
+            next.method = Method.Get
+            next.content = ""
+            next.with_body = false
+            next.headers->remove_body_headers()
+        }
+        if target.key != to.key {
+            if (next.method != Method.Get && next.method != Method.Head) || next.with_body {
+                return std::IoError.RedirectFailed
+            }
+            next.headers = next.headers.redirect_headers()
+        }
+        next.url = own url
+        target = own to
+        hops += 1
+        // The intermediate body goes out of scope without another read. An unread one
+        // closes its connection; an already empty one can have given it back to the pool.
+    }
+}
+
+fn redirect_status(status: u16) bool {
+    return status == 301 || status == 302 || status == 303 || status == 307 || status == 308
+}
+
+// `Location` is a single URI-reference, not a comma-separated list.
+fn (headers: Headers).redirect_location() String!std::IoError {
+    var found: ?String = null
+    for value in headers.values("location") {
+        if found != null || value.len() == 0 {
+            return std::IoError.RedirectFailed
+        }
+        found = value.clone()
+    }
+    if found == null {
+        return std::IoError.RedirectFailed
+    }
+    return found
+}
+
+fn (headers: mut Headers)->remove_body_headers() {
+    var i: usize = headers.lines.len()
+    for i > 0 {
+        i -= 1
+        let name: String = headers.lines[i].field.name
+        if (
+            name.starts_with("content-")
+            || name == "digest"
+            || name == "repr-digest"
+            || name == "last-modified"
+        ) {
+            headers.lines->remove_at(i)
+        }
+    }
+}
+
+// Allowlist, not a list of known credentials: a program can put secrets in other fields.
+fn (headers: Headers).redirect_headers() Headers {
+    var kept = Headers.new()
+    for line in headers.entries() {
+        let name: String = line.name
+        if (
+            name == "accept" || name == "accept-language" || name == "user-agent" || name == "range"
+        ) {
+            kept->append_line(line.name.clone(), line.value)
+        }
+    }
+    return kept
+}
+
+// RFC 3986 resolution, with the HTTP rule that an absent fragment inherits the previous
+// URL's fragment. Resolve paths without decoding escapes, merging query or fragment into
+// the path, or collapsing empty segments. The result still goes through `target_of`.
+fn resolve_redirect(base_url: String, base: Target, location: String) String!std::IoError {
+    let hash: usize = location.index_of("#") ?? location.len()
+    let query: usize = location[..<hash].index_of("?") ?? hash
+    let path: String = location[..<query]
+    let suffix: String = location[query..<hash]
+    let fragment: String
+    if hash == location.len() {
+        let old_hash: usize = base_url.index_of("#") ?? base_url.len()
+        fragment = base_url[old_hash..].clone()
+    } else {
+        fragment = location[hash..].clone()
+    }
+    if !uri_bytes(suffix, "/?:@") || !uri_bytes(fragment.trim_prefix("#"), "/?:@") {
+        return std::IoError.RedirectFailed
+    }
+
+    var scheme = "http"
+    if base.secure {
+        scheme = "https"
+    }
+    var authority: String = base.host.clone()
+    var route: String = path.clone()
+    let first_slash: usize = path.index_of("/") ?? path.len()
+    let colon: ?usize = path[..<first_slash].index_of(":")
+    if colon != null {
+        scheme = ascii::lower(path[..<colon])
+        if scheme != "http" && scheme != "https" {
+            return std::IoError.RedirectFailed
+        }
+        route = path[(colon + 1)..].clone()
+        if !route.starts_with("//") {
+            return std::IoError.RedirectFailed
+        }
+    }
+    if route.starts_with("//") {
+        let after: String = route[2..]
+        let end: usize = after.index_of("/") ?? after.len()
+        authority = after[..<end].clone()
+        route = after[end..].clone()
+        if !uri_bytes(authority, ":[]") {
+            return std::IoError.RedirectFailed
+        }
+    } else if route.len() == 0 {
+        if suffix.len() == 0 {
+            return "${scheme}://${authority}${base.path}${fragment}"
+        }
+        let end: usize = base.path.index_of("?") ?? base.path.len()
+        route = base.path[..<end].clone()
+    } else if !route.starts_with("/") {
+        let end: usize = base.path.index_of("?") ?? base.path.len()
+        let last: usize = base.path[..<end].last_index_of("/") ?? 0
+        route = "${base.path[..<(last + 1)]}${route}"
+    }
+    if !uri_bytes(route, "/:@") {
+        return std::IoError.RedirectFailed
+    }
+    return "${scheme}://${authority}${without_dot_segments(route)}${suffix}${fragment}"
+}
+
+// RFC 3986 unreserved, sub-delimiters, percent triplets, and a component's own delimiters.
+fn uri_bytes(text: String, extra: String) bool {
+    var i: usize = 0
+    for i < text.len() {
+        let b: u8 = text[i]
+        i += 1
+        if b == '%' {
+            if (
+                text.len() - i < 2
+                || !ascii::is_hex_digit(text[i])
+                || !ascii::is_hex_digit(text[i + 1])
+            ) {
+                return false
+            }
+            i += 2
+        } else if !ascii::is_letter(b) && !ascii::is_digit(b) && !uri_punctuation(b, extra) {
+            return false
+        }
+    }
+    return true
+}
+
+fn uri_punctuation(b: u8, extra: String) bool {
+    for c in "-._~!$&'()*+,;=".bytes() {
+        if b == c {
+            return true
+        }
+    }
+    for c in extra.bytes() {
+        if b == c {
+            return true
+        }
+    }
+    return false
+}
+
+// `path` is rooted or empty. A trailing `.` or `..` leaves a trailing slash.
+fn without_dot_segments(path: String) String {
+    if path.len() == 0 {
+        return ""
+    }
+    var parts = List<String>.new()
+    for segment in path[1..].split("/") {
+        if segment == ".." {
+            parts->pop()
+        } else if segment != "." {
+            parts->push(segment.clone())
+        }
+    }
+    if path.ends_with("/.") || path.ends_with("/..") {
+        parts->push("")
+    }
+    var out = ""
+    if parts.len() == 0 {
+        out->append("/")
+    }
+    for part in parts {
+        out->append("/${part}")
+    }
+    return out
+}

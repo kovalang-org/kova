@@ -1,0 +1,86 @@
+import std
+import std::http
+import std::net
+import std::testing
+
+test "sized uploads reuse a clean connection, but an overrun closes even a reused one" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    let io_test: std::Io = io.within(5s)
+    var listener = try net::Listener.open("peer:80", io_test)
+    let client = http::Client.new(http::ClientConfig.standard())
+    taskgroup (io_test) {
+        try spawn reuse_peer(mut listener, io_test)
+        try spawn reuse_upload(client, io_test)
+    }
+}
+
+fn reuse_upload(client: http::Client, io: std::Io) !std::IoError {
+    let first = http::ClientRequest.new(http::Method.Put, "http://peer/first")
+    var out = try http::ClientStream.open_with_length(client, first, 3, io)
+    testing::expect_eq(try out->write("one", io), http::Upload.Sent)
+    let accepted: http::ClientResponse = try (own out).finish(io)
+    testing::expect_eq(accepted.status, 201)
+
+    let second = http::ClientRequest.new(http::Method.Put, "http://peer/second")
+    var reused = try http::ClientStream.open_with_length(client, second, 3, io)
+    testing::expect_eq(try reused->write("two", io), http::Upload.Sent)
+    let extra: http::Upload!std::IoError = reused->write("extra", io)
+    testing::expect_eq(extra.error, std::IoError.TooLarge)
+
+    // Do not finish or discard until the follow-up has got its response on a fresh wire.
+    let next: http::ClientResponse = try client.send(
+        http::ClientRequest.new(http::Method.Get, "http://peer/next"),
+        io,
+    )
+    testing::expect_eq(next.status, 204)
+    let failed: http::ClientResponse!std::IoError = (own reused).finish(io)
+    testing::expect_eq(failed.error, std::IoError.TooLarge)
+}
+
+fn reuse_peer(listener: mut net::Listener, io: std::Io) !std::IoError {
+    let conn: net::Connection = try listener->accept(io)
+    let halves: net::Halves = (own conn).split()
+    var input = std::BufferedReader<net::ReadHalf>.new(own halves.reader)
+    var output: net::WriteHalf = own halves.writer
+    try read_reuse_head(mut input, "PUT /first HTTP/1.1", io)
+    var piece = List<u8>.filled(3, 0)
+    var have: usize = 0
+    for have < piece.len() {
+        let read: ?[]u8 = try input->read(mut piece[have..], io)
+        if read == null {
+            return std::IoError.UnexpectedEof
+        }
+        have += read.len()
+    }
+    testing::expect_eq(String.from(own piece), "one")
+    try output->write("HTTP/1.1 201 Created\r\ncontent-length: 0\r\n\r\n", io)
+
+    try read_reuse_head(mut input, "PUT /second HTTP/1.1", io)
+    testing::expect_eq(try rest_of(mut input, io), "two")
+
+    let fresh: net::Connection = try listener->accept(io)
+    let fresh_halves: net::Halves = (own fresh).split()
+    var fresh_input = std::BufferedReader<net::ReadHalf>.new(own fresh_halves.reader)
+    var fresh_output: net::WriteHalf = own fresh_halves.writer
+    try read_reuse_head(mut fresh_input, "GET /next HTTP/1.1", io)
+    try fresh_output->write("HTTP/1.1 204 No Content\r\nconnection: close\r\n\r\n", io)
+}
+
+fn read_reuse_head(
+    input: mut std::BufferedReader<net::ReadHalf>,
+    expected: String,
+    io: std::Io,
+) !std::IoError {
+    testing::expect_eq(try input->read_line(1024, io), expected)
+    for {
+        let line: ?String = try input->read_line(1024, io)
+        if line == null {
+            return std::IoError.UnexpectedEof
+        }
+        if line == "" {
+            return
+        }
+    }
+}

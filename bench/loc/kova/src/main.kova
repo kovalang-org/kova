@@ -1,0 +1,190 @@
+import std
+import std::env
+import std::fs
+import std::path
+import std::stderr
+import std::stdout
+
+struct Row {
+    lang: Lang,
+    counts: Counts,
+}
+
+fn hidden(name: String) bool {
+    return name.starts_with(".") && name != "." && name != ".."
+}
+
+fn excluded(name: String) bool {
+    return hidden(name) || name == "node_modules" || name == "target" || name == "zig-out"
+}
+
+struct Job {
+    file: String,
+    lang: Lang,
+}
+
+fn count_file(file: String, lang: Lang, io: std::Io) Counts!std::IoError {
+    var from = try fs::FileReader.open(file, io)
+    let bytes: String = try from->read_all(usize.MAX, io)
+    return lang.count(bytes)
+}
+
+fn add_counts(totals: mut Map<Lang, Counts>, lang: Lang, counts: Counts) {
+    let c: ?mut Counts = mut totals->get(lang)
+    if c != null {
+        c->add(counts)
+    } else {
+        totals->put(lang, counts)
+    }
+}
+
+fn worker(jobs: std::Receiver<Job>, io: std::Io) Map<Lang, Counts>!std::IoError {
+    var totals = Map<Lang, Counts>.new()
+    var failed: ?std::IoError = null
+    for let job = jobs.receive(io) {
+        let counted: Counts!std::IoError = count_file(job.file, job.lang, io)
+
+        if counted.error != null {
+            // Keep draining so an error can't strand the sender in a full queue.
+            if failed == null {
+                failed = counted.error
+            }
+        } else {
+            add_counts(mut totals, job.lang, counted)
+        }
+    }
+    if failed != null {
+        return failed
+    }
+    return totals
+}
+
+// Strip terminal slashes for the root link check without resolving . or .. .
+fn root_name(root: String) String in root {
+    var end: usize = root.len()
+    for end > 1 && root[end - 1] == '/' {
+        end -= 1
+    }
+    return root[..<end]
+}
+
+// Own the sender so the workers reach end of stream before the group's join.
+fn walk_roots(roots: List<String>, out: own std::Sender<Job>, io: std::Io) !std::IoError {
+    for root in roots {
+        let dir: String = root_name(root)
+        if try fs::readlink(dir, io) != null {
+            continue
+        }
+        var walk = try fs::Walk.open(dir, io)
+        for let entry = try walk->next(io) {
+            let name: String = path::basename(entry.path)
+            if entry.kind == fs::Kind.Dir && excluded(name) {
+                walk->skip_children()
+            }
+            if entry.kind != fs::Kind.File || hidden(name) {
+                continue
+            }
+            let lang: ?Lang = language(name)
+            if lang != null {
+                let job = Job{ file: own entry.path, lang: lang }
+                if out.send(own job, io).error != null {
+                    panic("loc: job channel closed while walking")
+                }
+            }
+        }
+    }
+}
+
+fn collect(roots: List<String>, workers: usize, io: std::Io) List<Row>!std::IoError {
+    let jobs = std::Channel<Job>.new(256)
+    var partial = List<Map<Lang, Counts>>.new()
+    // Counting is CPU-parallel work, so the workers run on `cpu` (one per usable CPU); they take `io` to read.
+    // The walk stays on the caller's I/O task: it mostly waits on the disk and on a full queue.
+    let cpu = io.cpu()
+    taskgroup (cpu) {
+        for _ in 0..<workers {
+            partial->push(try spawn worker(jobs.receiver, io))
+        }
+        try walk_roots(roots, own jobs.sender, io)
+    }
+    var totals = Map<Lang, Counts>.new()
+    for local in partial {
+        for e in local.entries() {
+            add_counts(mut totals, e.key, e.value)
+        }
+    }
+    var rows = List<Row>.new()
+    for e in totals.entries() {
+        rows->push(Row{ lang: e.key, counts: e.value })
+    }
+    rows->sort_by(fn(a: Row, b: Row) bool {
+        if a.counts.code != b.counts.code {
+            return a.counts.code > b.counts.code
+        }
+        return a.lang.name() < b.lang.name()
+    })
+    return rows
+}
+
+fn json_row(out: mut String, name: String, c: Counts) {
+    out->append(
+        "{\"language\":\"${name}\",\"files\":${c.files},\"blank\":${c.blank},\"comment\":${c.comment},\"code\":${c.code}}",
+    )
+}
+
+fn table_row(out: mut String, name: String, c: Counts) {
+    out->append("${name}\t${c.files}\t${c.blank}\t${c.comment}\t${c.code}\n")
+}
+
+fn render(rows: List<Row>, json: bool) String {
+    var out = ""
+    var total = Counts{ .. }
+    if json {
+        out->append("[")
+        for row in rows {
+            total->add(row.counts)
+            json_row(mut out, row.lang.name(), row.counts)
+            out->append(",")
+        }
+        json_row(mut out, "Total", total)
+        out->append("]\n")
+    } else {
+        out->append("Language\tFiles\tBlank\tComment\tCode\n")
+        for row in rows {
+            total->add(row.counts)
+            table_row(mut out, row.lang.name(), row.counts)
+        }
+        table_row(mut out, "Total", total)
+    }
+    return out
+}
+
+fn main(args: []String, io: std::Io) u8!std::IoError {
+    var roots = List<String>.new()
+    var json = false
+    for arg in args[1..] {
+        if arg == "--json" {
+            json = true
+        } else {
+            roots->push(arg.clone())
+        }
+    }
+    if roots.len() == 0 {
+        stderr::print("usage: loc [--json] DIR…\n", io)
+        return 2
+    }
+    let cpu = io.cpu()
+    var workers: usize = cpu.parallelism()
+    let setting: ?String = env::get("LOC_WORKERS", io)
+    if setting != null {
+        let n: ?usize = usize.parse(setting)
+        if n == null || n == 0 {
+            stderr::print("loc: LOC_WORKERS must be a positive integer\n", io)
+            return 2
+        }
+        workers = n
+    }
+    let rows: List<Row> = try collect(roots, workers, io)
+    try stdout::print(render(rows, json), io)
+    return 0
+}

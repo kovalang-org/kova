@@ -1,0 +1,522 @@
+"""Tests for gate lane selection and result validation."""
+
+from contextlib import redirect_stdout
+import io
+from pathlib import Path
+import json
+import shlex
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+from batch import (ROOT, Gate, Step, Support, OWNERSHIP_FUZZ_STRIDE, VALUE_FUZZ_SEEDS, VALUE_FUZZ_STRIDE, batch, matrix, matrix_coverage, ownership_fuzz, routing,
+                   soundness_checks, summary_lines, value_fuzz)
+import verdicts
+
+
+PROBE_PASS = 'native-probes: 200 passed, 0 failed, 0 skipped'
+EPOLL_PASSES = list(verdicts.EPOLL_PASSES.elements())
+
+
+def sequential(g, jobs, needs, stops):
+    """batch.dispatch one job at a time, in the first order that keeps `needs`."""
+    done = set()
+    while len(done) < len(jobs):
+        lane = next(lane for lane in jobs if lane not in done and needs[lane] <= done)
+        done.add(lane)
+        if not jobs[lane]() and lane in stops:
+            raise ValueError(stops[lane])
+
+
+class Verdicts(unittest.TestCase):
+    def test_missing_duplicate_and_red_summary(self):
+        self.assertIsNotNone(verdicts.build(['install success']))
+        self.assertIsNotNone(verdicts.build(['Build Summary: 4/4 steps succeeded'], units=True))
+        self.assertIsNotNone(verdicts.build(['Build Summary: 3/4 steps succeeded']))
+        green = 'Build Summary: 4/4 steps succeeded; 12/12 tests passed'
+        self.assertIsNone(verdicts.build([green], units=True))
+        self.assertIsNotNone(verdicts.build([green, 'Build Summary: partial'], units=True))
+
+    def test_units_pass_with_skips_counted_and_fail_otherwise(self):
+        build = lambda tail: verdicts.build([f'Build Summary: 4/4 steps succeeded; {tail}'], units=True)  # noqa: E731
+        self.assertIsNone(build('11/12 tests passed (1 skipped)'))
+        for red in ('10/12 tests passed (1 skipped)', '11/12 tests passed (1 failed)', '11/12 tests passed',
+                    '10/12 tests passed (1 skipped, 1 failed)', '11/12 tests passed (1 crashed)', '0/1 tests passed (1 skipped)'):
+            self.assertIsNotNone(build(red), red)
+
+    def test_cases_counts_and_skips(self):
+        self.assertFalse(verdicts.cases(['checked-heap cases: 3 cases, 0 failed'], 'checked-heap', 3))
+        self.assertTrue(verdicts.cases(['checked-heap cases: 2 cases, 0 failed'], 'checked-heap', 3))
+        self.assertTrue(verdicts.cases(['cases: 3 cases, 0 failed', 'cases: 3 cases, 1 failed'], None, 3))
+        self.assertTrue(verdicts.cases(['cases: 3 cases, 0 failed', 'skip foo: missing cc'], None, 3))
+
+    def test_cases_skipped_by_their_targets_mark_are_green_and_counted(self):
+        total = 'cases: 3 cases, 0 failed'
+        mark = 'skip mac: the build is for `linux-x86_64`, not `macos-arm64`, which its `needs.txt` names; expected.txt kept'
+        absent = 'skip zlib: the C compiler finds no `zlib.h`, which its `needs.txt` names; expected.txt kept'
+        count = lambda n: f'cases: {n} case(s) skipped for missing prerequisites, named above'  # noqa: E731
+        self.assertFalse(verdicts.cases([total, mark, count(1)], None, 3))
+        self.assertFalse(verdicts.cases([total, mark, mark.replace('mac', 'mac2'), count(2)], None, 3))
+        for lines in ([total, absent, count(1)], [total, mark, absent, count(2)], [total, mark],
+                      [total, mark, count(2)], [total, count(1)], [total, mark, count(1), count(1)]):
+            with self.subTest(lines=lines):
+                self.assertTrue(verdicts.cases(lines, None, 3))
+
+    def test_written_static_requires_one_total_and_one_outcome_verdict(self):
+        total = 'written-static cases: 48 cases, 0 failed'
+        outcomes = 'written-static cases: 7 passed, 0 declined, 0 failed, 41 not run'
+        actions = 'written-static actions: 9 passed, 0 declined, 0 failed, 3 not run; 4 musl, 5 glibc-linked'
+        self.assertEqual(verdicts.cases([total, outcomes, actions], 'written-static', 48), [])
+        for lines in ([total, actions], [outcomes, actions], [total, outcomes],
+                      [total, total, actions], [total, outcomes, outcomes, actions],
+                      [total, outcomes, 'written-static cases: partial', actions],
+                      [total, outcomes.replace('41 not run', '40 not run'), actions]):
+            with self.subTest(lines=lines):
+                self.assertTrue(verdicts.cases(lines, 'written-static', 48))
+
+    def test_probes_timing_line_is_not_a_second_verdict(self):
+        costs = 'native-probes: 1.00 s wall, 1.23 s CPU; timings: zig-out/native-probes.tsv'
+        self.assertIsNone(verdicts.probes([*EPOLL_PASSES, costs, PROBE_PASS]))
+        self.assertIsNotNone(verdicts.probes([*EPOLL_PASSES, costs]))
+        self.assertIsNotNone(verdicts.probes([*EPOLL_PASSES, costs, PROBE_PASS, PROBE_PASS]))
+        for red in ('199 passed, 1 failed, 0 skipped', '199 passed, 0 failed, 1 skipped'):
+            self.assertIsNotNone(verdicts.probes([*EPOLL_PASSES, costs, f'native-probes: {red}']))
+
+    def test_probes_require_each_epoll_receipt_exactly_once(self):
+        self.assertEqual(len(set(EPOLL_PASSES)), 26)
+        self.assertIsNone(verdicts.probes([*reversed(EPOLL_PASSES), PROBE_PASS]))
+        first, second, *rest = EPOLL_PASSES
+        for lines in ([], [second, *rest], [second, second, *rest], [*EPOLL_PASSES, first],
+                      [first.replace(': pass', ': fail'), second, *rest],
+                      [*EPOLL_PASSES, 'epoll: lookup release 4 workers plain: pass']):
+            with self.subTest(count=len(lines), first=lines[:1]):
+                self.assertIsNotNone(verdicts.probes([*lines, PROBE_PASS]))
+
+    def test_unittest_and_check_sweep(self):
+        self.assertIsNone(verdicts.unittest(['Ran 56 tests in 0.4s', 'OK']))
+        self.assertIsNone(verdicts.unittest(['Ran 3 tests in 0.1s', 'OK (skipped=1)']))
+        for lines in (['Ran 0 tests in 0.0s', 'OK'], ['Ran 3 tests in 0.1s', 'FAILED (failures=1)'], ['OK']):
+            self.assertIsNotNone(verdicts.unittest(lines), lines)
+        self.assertTrue(all(verdicts.SUMMARY.match(line) for line in ('Ran 3 tests in 0.1s', 'OK', 'FAILED (errors=1)')))
+        self.assertIsNone(verdicts.check(['check cases: 800 cases, 0 failed'], 800))
+        self.assertIsNone(verdicts.check(['check cases: 6 of 800 cases (filter: hello), 0 failed'], 6))
+        self.assertIsNotNone(verdicts.check(['check cases: 800 cases, 1 failed'], 800))
+        self.assertIsNotNone(verdicts.check(['cases: 800 cases, 0 failed'], 800))
+
+    def test_acceptance(self):
+        self.assertIsNone(verdicts.acceptance(['{"summary": {"pass": 19, "pending": 0, "fail": 0}}']))
+        self.assertIsNotNone(verdicts.acceptance(['{"summary": {"pass": 18, "pending": 1, "fail": 0}}']))
+
+
+class Receipts(unittest.TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory(prefix='kova-gate-test.', dir='/var/tmp')
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        gate = self.root / 'heavy'
+        gate.write_text('#!/bin/sh\nshift 2\nexec "$@"\n')
+        gate.chmod(0o755)
+        self.enterContext(patch('batch.HEAVY', str(gate)))
+        self.out = self.enterContext(redirect_stdout(io.StringIO()))
+
+    def driver(self, verbose=False):
+        g = Gate(self.root, {'ownership_fuzz': False, 'tls_suites': False},
+                 'commit', verbose=verbose)
+        g.tools = {'zig': Path('/usr/bin/zig')}
+        return g
+
+    def run_batch(self, g, support, checks):
+        with (patch('batch.git', side_effect=[f'100644 {"a" * 40} 0\tsrc/main.zig\0', 'tests/cases/programs/hello/expected.txt\0', '']),
+              patch('batch.Support.at', return_value=support),
+              patch('batch.dispatch', side_effect=sequential),
+              patch('batch.python_tests', return_value=True), patch('batch.kova_check', return_value=True),
+              patch('batch.case_classes', return_value={}) as classes,
+              patch('batch.CaseLanes') as cases,
+              patch.object(g, 'check', side_effect=checks) as check,
+              patch('batch.soundness_checks') as soundness):
+            cases.return_value.run.return_value = {'cases': {}, 'cases-diagnostics': {}}
+            batch(g)
+        return check, classes, soundness
+
+    def test_committed_zig_format_checks_regular_files_only(self):
+        g = self.driver()
+        g.config.update(base='base', only='zig-fmt', lanes={}, heap_filter=[])
+        blob = 'a' * 40
+        index = f'100644 {blob} 0\t copy.zig\0' f'120000 {blob} 0\tlink.zig\0' f'100755 {blob} 0\ttool.zig\0'
+        with (patch('batch.git', return_value=index) as git,
+              patch('batch.Support.at', return_value=Support(False, False)),
+              patch.object(g, 'check', return_value=True) as check):
+            batch(g)
+        git.assert_called_once_with('ls-files', '--stage', '-z', '--', '*.zig', ':(exclude)vendor/**')
+        self.assertEqual(check.call_args.args, ('zig-fmt', ['zig', 'fmt', '--check', './ copy.zig', './tool.zig']))
+
+    def test_full_batch_uses_one_verified_install_and_one_unfiltered_probe_run(self):
+        g = self.driver()
+        g.config.update(base='base', full=True, lanes=routing().gate_lanes(None, full=True),
+                        heap_filter=[], sanitized_filter=[], tls_suites=True)
+        (g.prefix / 'bin').mkdir(parents=True)
+        (g.prefix / 'bin/stale').touch()
+        checks, classes, soundness = self.run_batch(g, Support(test_slow=False, probe_tier=False), lambda *a, **k: True)
+        # The builds install side by side into one folder, emptied before any starts.
+        self.assertFalse((g.prefix / 'bin/stale').exists())
+
+        self.assertEqual(checks.call_args_list[0].args, ('zig-fmt', ['zig', 'fmt', '--check', './src/main.zig']))
+        (install,) = [call for call in checks.call_args_list if call.args[0] == 'release-build']
+        self.assertEqual(install.args, ('release-build', ['zig', 'build', 'install', 'cases-runner',
+                         '--summary', 'all', '-p', g.prefix, '-Doptimize=ReleaseSafe',
+                         '-Dverify-lowered=true']))
+        self.assertIsNone(install.kwargs['prepare'])
+        self.assertEqual(install.kwargs['kind'], 'build')
+        self.assertIsNone(install.kwargs.get('suite_cap'))
+        debug = g.tmp / 'debug'
+        units = {'debug-units': ['zig', 'build', 'test-units', 'install', 'cases-runner', '--summary', 'all',
+                                 '-p', debug, '-Doptimize=Debug'],
+                 'threaded-fixture': ['zig', 'build', 'kova-threads', '--summary', 'all', '-p', g.prefix,
+                                      '-Doptimize=ReleaseSafe', '-Dverify-lowered=true'],
+                 'release-units': ['zig', 'build', 'test-units', '--summary', 'all', '-p', g.prefix,
+                                   '-Doptimize=ReleaseSafe', '-Dverify-lowered=true']}
+        kova = g.prefix / 'bin/kova'
+        for call in checks.call_args_list:
+            lane, argv = call.args
+            if lane in units:
+                self.assertEqual(argv, units.pop(lane))
+                # An optimized compile of every unit test dominates release-units: a build's cap, not a suite's.
+                self.assertEqual((call.kwargs['kind'], call.kwargs.get('suite_cap')), ('test' if lane == 'debug-units' else 'build', None))
+            elif lane not in {'zig-fmt', 'release-build', 'case-containment'}:
+                self.assertIn(kova, argv, lane)
+        self.assertFalse(units)
+        self.assertEqual(classes.call_args.args, (g, g.prefix, {'hello'}))
+        self.assertEqual(soundness.call_args.args[:2], (g, kova))
+        self.assertIn('hand-probes', soundness.call_args.args[3])
+
+        (probe,) = [call for call in checks.call_args_list if call.args[0] == 'native-probes']
+        timings = g.artifacts / 'native-probes/probes.tsv'
+        self.assertEqual(probe.args[1], [sys.executable, ROOT / 'tests/probes/run.py',
+                                        kova, g.tools['zig'], '--jobs=3', f'--timings={timings}'])
+        self.assertEqual(probe.kwargs['env'], {'KOVA_PROBE_RELEASE': str(kova)})
+        self.assertEqual(probe.kwargs['evidence'], (timings,))
+        green = 'Build Summary: 1/1 steps succeeded'
+        validate = probe.kwargs['validate']
+        self.assertFalse(any(validate([green, PROBE_PASS, *EPOLL_PASSES])))
+        self.assertTrue(any(validate([green, PROBE_PASS])))
+
+    def test_runtime_trigger_runs_the_fast_runtime_probes_and_slow_units_where_offered(self):
+        g = self.driver()
+        g.config.update(base='base', lanes={'runtime-probes': ['runtime']}, heap_filter=[], sanitized_filter=[])
+        checks, _, _ = self.run_batch(g, Support(test_slow=True, probe_tier=True), lambda *a, **k: True)
+        (probe,) = [call for call in checks.call_args_list if call.args[0] == 'native-probes']
+        self.assertEqual(probe.args[1][-2:], ['--tier=fast', '--filter=' + ','.join(routing().RUNTIME_PROBES)])
+        self.assertFalse(any(probe.kwargs['validate'](['Build Summary: 1/1 steps succeeded', PROBE_PASS])))
+        (slow,) = [call for call in checks.call_args_list if call.args[0] == 'test-slow']
+        self.assertEqual(slow.args[1][:3], ['zig', 'build', 'test-slow'])
+        self.assertEqual(slow.kwargs['kind'], 'test')
+        self.assertNotIn('release-units', [call.args[0] for call in checks.call_args_list])
+
+    def test_batch_refuses_to_dispatch_without_cgroup_v2(self):
+        g = self.driver()
+        g.config.update(base='base', lanes={}, heap_filter=[], sanitized_filter=[])
+        with (patch('batch.git', side_effect=[f'100644 {"a" * 40} 0\tsrc/main.zig\0', 'tests/cases/programs/hello/expected.txt\0', '']),
+              patch('batch.Support.at', return_value=Support(test_slow=False, probe_tier=False)),
+              patch('batch.dispatch', side_effect=sequential),
+              patch('batch.python_tests', return_value=True), patch('batch.kova_check', return_value=True),
+              patch.object(g, 'check', side_effect=lambda lane, *a, **k: lane != 'case-containment') as checks,
+              self.assertRaisesRegex(ValueError, 'delegated cgroup v2 containment required')):
+            batch(g)
+        self.assertEqual([call.args[0] for call in checks.call_args_list],
+                         ['zig-fmt', 'debug-units', 'release-build', 'case-containment'])
+        validate = checks.call_args.kwargs['validate']
+        self.assertFalse(any(validate(['cases: cgroup v2 containment ready'])))
+        self.assertTrue(any(validate(['cases: delegated cgroup v2 required'])))
+
+    def test_exit_status_required_even_with_green_summary(self):
+        g = self.driver()
+        for rc in (1, 124, 137):
+            self.assertFalse(g.check(f'exit-{rc}', ['sh', '-c', f'echo "Build Summary: 1/1 steps succeeded"; exit {rc}'],
+                                     validate=lambda lines: [verdicts.build(lines)]))
+        self.assertFalse(g.check('no-summary', ['true'], validate=lambda lines: [verdicts.build(lines)]))
+        # Each red command says so as it ends: its exit, log and why, never the command line.
+        lines = self.out.getvalue().splitlines()
+        self.assertEqual(lines[:2], [f'FAIL exit-1/run (exit 1)  log: {g.artifacts / "exit-1/run.log"}',
+                                     '  Build Summary: 1/1 steps succeeded'])
+        self.assertIn('FAIL no-summary/run (exit 0)  log: ', lines[-2])
+        self.assertIn('expected one Build Summary: verdict, got 0', lines[-1])
+
+    def test_build_wall_cap_wraps_the_command_after_admission(self):
+        g = self.driver()
+        g.run('release-build', 'run', ['true'], kind='build')
+        log = g.artifacts / 'release-build/run.log'
+        cmd = shlex.split(log.read_text().splitlines()[0][2:])
+        self.assertEqual(cmd[:3], ['nice', '-n', '19'])
+        self.assertEqual(cmd[4:7], ['build', '--', '/usr/bin/time'])
+        self.assertEqual(cmd[12:], ['timeout', '--verbose', '--kill-after=8s', '1h', 'true'])
+
+    def test_build_wall_cap_stops_a_stalled_command(self):
+        g = self.driver()
+        with patch('batch.BUILD_WALL_CAP', '0.05s'):
+            step = g.run('release-build', 'run', ['sleep', '1'], kind='build')
+        self.assertEqual(step.rc, 124)
+        self.assertIn('sending signal TERM', (g.artifacts / 'release-build/run.log').read_text())
+
+    def test_a_passing_command_prints_nothing_unless_verbose(self):
+        self.assertTrue(self.driver().check('quiet', ['true'], validate=lambda _: []))
+        self.assertEqual(self.out.getvalue(), '')
+        g = self.driver(verbose=True)
+        self.assertTrue(g.check('loud', ['true'], validate=lambda _: []))
+        log = g.artifacts / 'loud/run.log'
+        self.assertEqual(self.out.getvalue(), f'loud/run: test (log: {log})\nloud/run: exit 0\n')
+
+    def test_excerpt_prefers_failure_lines_else_the_tail(self):
+        log = self.root / 'x.log'
+        log.write_text('$ cmd\nnoise\n\nFAIL  hello\nmore\nerror[E1]: bad\nthread 9 panic: oops\nlast\n')
+        self.assertEqual(verdicts.excerpt(log, 2), ['error[E1]: bad', 'thread 9 panic: oops'])
+        self.assertEqual(verdicts.excerpt(log, 9), ['FAIL  hello', 'error[E1]: bad', 'thread 9 panic: oops'])
+        self.assertEqual(verdicts.excerpt(log, 2, pick=None), ['thread 9 panic: oops', 'last'])
+        log.write_text('$ cmd\nfirst\nsecond\n')
+        self.assertEqual(verdicts.excerpt(log, 5), ['first', 'second'])
+
+    def test_fresh_check_cannot_accept_leftover_evidence(self):
+        evidence = self.root / 'probe.tsv'
+        g = self.driver()
+        self.assertTrue(g.check('test', ['true'], validate=lambda _: [], evidence=(evidence,),
+                                prepare=lambda: evidence.write_text('prior invocation\n')))
+        retry = self.driver()
+        self.assertFalse(retry.check('test', ['true'], validate=lambda _: [], evidence=(evidence,)))
+        self.assertTrue(retry.failed('test'))
+
+    def test_matrix_rejects_inconsistent_coverage_receipts(self):
+        receipts = self.root
+        (receipts / 'plan.json').write_text(json.dumps({'rows': ['a']}))
+        for change, error in (
+            ({'covered': []}, 'missing rows'),
+            ({'missing': ['a']}, 'missing rows'),
+            ({'covered': ['a', 'a']}, 'duplicate rows'),
+            ({'unexpected': ['stray']}, 'unexpected rows'),
+            ({'unexpected_runs': ['stray']}, 'unexpected rows'),
+            ({'covered': ['a', 'stray']}, 'unexpected rows'),
+            ({'rows': {'a': {'outcome': 'fail'}}}, 'non-passing rows'),
+        ):
+            with self.subTest(change=change):
+                (receipts / 'coverage.json').write_text(json.dumps({
+                    'covered': ['a'], 'missing': [], 'unexpected': [], 'unexpected_runs': [],
+                    'rows': {'a': {'outcome': 'pass'}}, **change,
+                }))
+                self.assertIn(error, matrix_coverage(receipts)[0])
+
+    def test_whole_matrix_generates_then_runs_and_checks_every_row(self):
+        for generated, outcome, ok in ((0, 'pass', True), (0, 'fail', False), (1, 'pass', False)):
+            with self.subTest(generated=generated, outcome=outcome):
+                g = self.driver()
+                receipts = g.artifacts / 'matrix-receipts'
+                programs = g.tmp / 'matrix'
+
+                def run(lane, label, argv, **kwargs):
+                    self.assertEqual(lane, 'matrix')
+                    if label == 'merge':
+                        (receipts / 'coverage.json').write_text(json.dumps({
+                            'covered': ['a', 'z'], 'missing': [], 'unexpected': [], 'unexpected_runs': [],
+                            'rows': {'a': {'outcome': 'pass'}, 'z': {'outcome': outcome}}}))
+                    elif label.startswith('token-'):
+                        receipts.mkdir(exist_ok=True)
+                        (receipts / 'plan.json').write_text(json.dumps({'rows': ['a', 'z'], 'slice_size': 1}))
+                    rc = {'generate': generated, 'token-0': 75, 'token-1': 0, 'merge': int(outcome != 'pass')}[label]
+                    return Step(lane, label, rc, 1, 1, ['verdict: 2 rows; 1.00 s wall; 1.00 s child CPU'])
+
+                serial = {}
+                with patch.object(g, 'run', side_effect=run) as commands:
+                    soundness_checks(g, Path('/kova'), serial, {'matrix'})
+                    self.assertEqual(list(serial), ['matrix'])
+                    self.assertEqual(serial['matrix'](), ok)
+                calls = commands.call_args_list
+                self.assertEqual(calls[0].args[2], [sys.executable, '-B', ROOT / 'tools/soundness/gen.py', programs])
+                if generated:
+                    self.assertEqual(len(calls), 1)
+                else:
+                    self.assertEqual([call.args[1] for call in calls], ['generate', 'token-0', 'token-1', 'merge'])
+                    self.assertEqual(calls[1].args[2][2:6], [programs, '--receipts', receipts, '--slice'])
+                    self.assertEqual(calls[1].args[2][6], 'next')
+                    self.assertEqual(calls[1].kwargs, {'kind': 'cases', 'suite_cap': True})
+                self.assertEqual(g.failed('matrix'), not ok)
+
+    def test_hand_probes_preserve_receipts_without_accepting_red_or_incomplete_runs(self):
+        for rc, missing in ((0, 0), (1, 0), (75, None), (124, None), (0, 1)):
+            with self.subTest(rc=rc, missing=missing):
+                g = self.driver()
+                g.config.update(base='main', slowest=1)
+                work = g.tmp / 'hand-probes'
+                kova = g.prefix / 'bin/kova'
+                tools = self.root / 'tools/soundness'
+                tools.mkdir(parents=True, exist_ok=True)
+                programs = '2 programs: ' + ('expected-reject 1, pass 1' if rc == 0 else 'fail 1, pass 1')
+                coverage = f'coverage: {2 - (missing or 0)} covered, {missing} missing, 0 unexpected, 0 unexpected_runs, 1 groups'
+                (tools / 'run.py').write_text(f'''
+from pathlib import Path
+import sys
+assert sys.argv[1:] == {[str(tools / 'probes'), '--work', str(work), '--kova', str(kova), '--seconds', '560', '-j', '2']!r}
+work = Path(sys.argv[3])
+logs = work / '.receipts/logs'
+logs.mkdir(parents=True)
+if {rc}:
+    (logs / 'probe.out').write_text('probe output')
+if {missing!r} is not None:
+    (work / 'coverage.json').write_text('{{}}')
+    (work / 'results.tsv').write_text('results')
+    print({coverage!r} + '; ' + str(work / 'coverage.json'))
+    print({programs!r})
+raise SystemExit({rc})
+''')
+                serial = {}
+                with patch('batch.ROOT', self.root):
+                    soundness_checks(g, kova, serial, {'hand-probes'})
+                passed = rc == 0 and missing == 0
+                self.assertEqual(serial['hand-probes'](), passed)
+                self.assertEqual(g.failed('hand-probes'), not passed)
+                artifacts = g.artifacts / 'hand-probes'
+                self.assertIn(' cases -- ', (artifacts / 'run.log').read_text())
+                self.assertIn('timeout --verbose --kill-after=8s 30m', (artifacts / 'run.log').read_text())
+                g.report()
+                if missing is not None:
+                    self.assertTrue((artifacts / 'coverage.json').is_file())
+                    self.assertTrue((artifacts / 'results.tsv').is_file())
+                    self.assertIn(programs, (self.root / 'REPORT.md').read_text())
+                if rc:
+                    self.assertEqual((artifacts / 'logs/probe.out').read_text(), 'probe output')
+
+    def test_ownership_fuzz_blocks_on_findings_not_declines(self):
+        verdict = ('fuzz: generator abc, seeds 0..9: 10 programs, 4 accepted (pass 2, unsupported 2), '
+                   '{findings} findings; 9 CPU-s, 300 s wall')
+        declines = ['fuzz: native declines (not findings): 2 programs, 1 reasons',
+                    'fuzz: declined 2 (seed 3): native spawn read borrow needs an addressable backing place']
+        for rc, findings, ok in ((0, 0, True), (2, 0, True), (1, 1, False), (2, 1, False), (1, 0, False),
+                                   (3, 0, False)):
+            with self.subTest(rc=rc, findings=findings):
+                # A stand-in fuzz.py: its summary and exit status, through the real command runner.
+                tools = self.root / f'tools-{rc}-{findings}'
+                tools.mkdir()
+                lines = [verdict.format(findings=findings), *declines, 'fuzz: the next run starts at --start 10']
+                (tools / 'fuzz.py').write_text(f'print(*{lines!r}, sep="\\n")\nraise SystemExit({rc})\n')
+                g = self.driver()
+                g.config.update(base='main', slowest=1)
+                self.assertEqual(ownership_fuzz(g, Path('/kova'), tools, 1), ok)
+                self.assertEqual(g.failed('ownership-fuzz'), not ok)
+                g.report()
+                report = (self.root / 'REPORT.md').read_text()
+                self.assertIn(f'### ownership-fuzz: {"pass" if ok else "FAIL"}', report)
+                for line in lines:
+                    self.assertIn(line, report)
+
+    def test_ownership_fuzz_chunks_run_side_by_side_each_from_its_own_seed(self):
+        # A stand-in fuzz.py: each chunk waits for the other two to start, then reports its seeds.
+        tools = self.root / 'tools-side-by-side'
+        tools.mkdir()
+        (tools / 'fuzz.py').write_text(
+            'import pathlib, sys, time\n'
+            'a = int(sys.argv[sys.argv.index("--start") + 1])\n'
+            f'marks = pathlib.Path({str(self.root)!r})\n'
+            '(marks / f"started-{a}").touch()\n'
+            'deadline = time.monotonic() + 5\n'
+            'while len(list(marks.glob("started-*"))) < 3:\n'
+            '    if time.monotonic() > deadline:\n'
+            '        raise SystemExit(9)\n'
+            '    time.sleep(0.01)\n'
+            f'findings = int(a == {OWNERSHIP_FUZZ_STRIDE})\n'
+            'print(f"fuzz: generator abc, seeds {a}..{a + 9}: 10 programs, 4 accepted (pass 4), {findings} findings; '
+            '9 CPU-s, 300 s wall")\n'
+            'print(f"fuzz: the next run starts at --start {a + 10}")\n'
+            'raise SystemExit(findings)\n')
+        g = self.driver()
+        g.config.update(base='main', slowest=1)
+        self.assertFalse(ownership_fuzz(g, Path('/kova'), tools, 3))
+        verdict, failures = g.verdicts['ownership-fuzz']
+        self.assertEqual(verdict, 'FAIL')
+        self.assertTrue(failures and all(f.startswith('chunk-2: ') for f in failures), failures)
+        g.report()
+        report = (self.root / 'REPORT.md').read_text()
+        for i in range(3):
+            self.assertIn(f'seeds {i * OWNERSHIP_FUZZ_STRIDE}..{i * OWNERSHIP_FUZZ_STRIDE + 9}', report)
+
+    def test_value_fuzz_blocks_on_findings_slips_and_changed_declines_not_known_declines(self):
+        last = int(VALUE_FUZZ_SEEDS.split('..')[1])
+        verdict = (f'value-fuzz: generator abc, seeds 0..{last}: {last + 1} programs, 5 passed, 2 declined (known), '
+                   '{findings} findings, {slips} slips; 9 CPU-s, 30 s wall')
+        known = 'value-fuzz: declined 2 (seed 3): decline: a reason (repro: declines/a_shape)'
+        for rc, findings, slips, declines_rc, ok in ((0, 0, 0, 0, True), (2, 0, 0, 0, True), (1, 1, 0, 0, False),
+                                                     (3, 0, 1, 0, False), (2, 0, 0, 1, False), (1, 0, 0, 0, False)):
+            with self.subTest(rc=rc, findings=findings, slips=slips, declines_rc=declines_rc):
+                # A stand-in value_fuzz.py: the decline set's summary, then the run's, through the real runner.
+                tools = self.root / f'tools-{rc}-{findings}-{slips}-{declines_rc}'
+                tools.mkdir()
+                lines = [verdict.format(findings=findings, slips=slips), known,
+                         f'value-fuzz: the next run starts at --start {last + 1}']
+                set_line = f'declines: 31 programs: {31 - declines_rc} declined as recorded, {declines_rc} not; 3 CPU-s, 2 s wall'
+                (tools / 'value_fuzz.py').write_text(
+                    'import sys\n'
+                    f'if sys.argv[1] == "declines":\n    print({set_line!r})\n    raise SystemExit({declines_rc})\n'
+                    f'print(*{lines!r}, sep="\\n")\nraise SystemExit({rc})\n')
+                g = self.driver()
+                g.config.update(base='main', slowest=1)
+                self.assertEqual(value_fuzz(g, Path('/kova'), tools, 0), ok)
+                self.assertEqual(g.failed('value-fuzz'), not ok)
+                g.report()
+                report = (self.root / 'REPORT.md').read_text()
+                self.assertIn(f'### value-fuzz: {"pass" if ok else "FAIL"}', report)
+                self.assertIn(set_line, report)
+
+    def test_full_value_fuzz_starts_at_a_seed_that_moves_each_day(self):
+        import datetime
+        from batch import plan, value_fuzz_start
+        day = datetime.date(2026, 12, 3)
+        start = value_fuzz_start(day)
+        self.assertNotEqual(start, value_fuzz_start(day + datetime.timedelta(days=1)))
+        cfg = {'base': 'base', 'lanes': {'value-fuzz': ['full']}, 'full': True,
+               'value_fuzz_start': start}
+        self.assertIn(f'from seeds {start}, {start + VALUE_FUZZ_STRIDE};',
+                      plan(cfg, Support(test_slow=True, probe_tier=True))['value-fuzz'][1])
+        # A stand-in value_fuzz.py whose run reports the seeds it was given.
+        tools = self.root / 'tools-start'
+        tools.mkdir()
+        (tools / 'value_fuzz.py').write_text(
+            'import sys\n'
+            'if sys.argv[1] == "declines":\n'
+            '    print("declines: 0 programs: 0 declined as recorded, 0 not; 1 CPU-s, 1 s wall")\n'
+            '    raise SystemExit(0)\n'
+            'a = int(sys.argv[sys.argv.index("--start") + 1])\n'
+            'print(f"value-fuzz: generator abc, seeds {a}..{a + 9}: 10 programs, 10 passed, 0 declined (known), '
+            '0 findings, 0 slips; 1 CPU-s, 1 s wall")\n'
+            'print(f"value-fuzz: the next run starts at --start {a + 10}")\n')
+        g = self.driver()
+        g.config.update(base='main', slowest=1)
+        self.assertTrue(value_fuzz(g, Path('/kova'), tools, 2, start))
+        g.report()
+        report = (self.root / 'REPORT.md').read_text()
+        self.assertIn(f'seeds {start}..{start + 9}', report)
+        # The chunks run side by side, the second from its own seed.
+        self.assertIn(f'seeds {start + VALUE_FUZZ_STRIDE}..{start + VALUE_FUZZ_STRIDE + 9}', report)
+
+    def test_matrix_stops_on_stall_but_progress_resets_the_count(self):
+        g = self.driver()
+        summary = [
+            ['verdict: 0 rows; 559.00 s wall; 0.00 s child CPU'],
+            ['execution: 1 group-mode receipts; 559.00 s wall; 0.01 s child CPU'],
+            [],  # No phase report when the token stops during preparation.
+            ['execution: 0 group-mode receipts; 559.00 s wall; 0.00 s child CPU'],
+        ]
+        steps = [Step('matrix', 'generate', 0, 1, 1, [])]
+        steps += [Step('matrix', f'token-{i}', 75, 560, 1, lines) for i, lines in enumerate(summary)]
+        with patch.object(g, 'run', side_effect=steps) as commands:
+            self.assertFalse(matrix(g, Path('/kova'), Path('/tools')))
+        self.assertEqual([call.args[1] for call in commands.call_args_list], [s.label for s in steps])
+        self.assertIn('no new matrix receipts in two consecutive incomplete tokens',
+                      (self.root / 'matrix/failed').read_text())
+
+    def test_previous_pass_never_supplies_a_verdict(self):
+        flag = self.root / 'flag'
+        flag.touch()
+        argv = ['test', '-f', flag]
+        self.assertTrue(self.driver().check('external', argv, validate=lambda _: []))
+        flag.unlink()
+        self.assertFalse(self.driver().check('external', argv, validate=lambda _: []))
+
+
+if __name__ == '__main__':
+    unittest.main()

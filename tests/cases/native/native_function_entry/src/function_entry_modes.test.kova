@@ -1,0 +1,190 @@
+import std
+import std::testing
+
+struct WideSample {
+    a: u64,
+    b: u64,
+    c: u64,
+}
+
+fn (x: WideSample).sum(extra: u64) u64 {
+    return x.a + x.b + x.c + extra
+}
+
+fn apply_sample(f: fn(WideSample, u64) u64, x: WideSample) u64 {
+    return f(x, 2)
+}
+
+fn apply_mutation(f: fn(mut WideSample), x: mut WideSample) {
+    f(mut x)
+}
+
+fn (x: mut WideSample)->advance() {
+    x.b += x.a
+}
+
+fn replace<T>(out: mut T, value: own T) {
+    out.* = own value
+}
+
+fn private_copy<T>(x: own T, replacement: own T) T {
+    return apply_owned(own x, own replacement, fn(a: own T, b: own T) T {
+        replace(mut a, own b)
+        return a
+    })
+}
+
+fn apply_owned<T>(x: own T, replacement: own T, f: fn(own T, own T) T) T {
+    return f(own x, own replacement)
+}
+
+fn triple(x: u64) u64 {
+    return x * 3
+}
+
+fn next(x: u64) u64 {
+    return x + 1
+}
+
+fn call_replacing(f: fn(mut fn(u64) u64, own fn(u64) u64), slot: mut fn(u64) u64) {
+    f(mut slot, triple)
+}
+
+test "address carriers preserve writes and isolate a substituted plain own" {
+    var x = WideSample{ a: 5, b: 12, c: 23 }
+    testing::expect(apply_sample(WideSample.sum, x) == 42)
+    apply_mutation(WideSample.advance, mut x)
+    testing::expect(x.b == 17)
+    let y = WideSample{ a: 1, b: 2, c: 3 }
+    let copy: WideSample = private_copy(x, y)
+    testing::expect(copy.a == 1 && copy.b == 2 && copy.c == 3)
+    testing::expect(x.a == 5 && x.b == 17 && x.c == 23)
+    var f: fn(u64) u64 = next
+    call_replacing(replace, mut f)
+    testing::expect(f(14) == 42)
+}
+
+struct ReviewTicket implements std::Cleanup {
+    token: std::Stop,
+    text: String,
+}
+
+fn (t: mut ReviewTicket)->cleanup() {
+    testing::expect(!t.token.requested())
+    t.token.request()
+}
+
+fn (t: ReviewTicket).measure(step: fn(String) u64) u64 {
+    return step(t.text)
+}
+
+fn run_measure(
+    f: fn(own ReviewTicket, fn(String) u64) u64,
+    t: own ReviewTicket,
+    step: fn(String) u64,
+) u64 {
+    return f(own t, step)
+}
+
+test "named adapter forwards a borrowed callback pair alongside a consumed owner" {
+    let token = std::Stop.new()
+    let watch: std::Stop = token.after(0s)
+    let add: u64 = 39
+    let n: u64 = run_measure(
+        ReviewTicket.measure,
+        ReviewTicket{ token: own token, text: "a\0b".clone() },
+        fn(s: String) u64 {
+            return u64(s.len()) + add
+        },
+    )
+    testing::expect(n == 42 && watch.requested())
+}
+
+enum SampleError implements std::Equality, std::Error {
+    Rejected,
+}
+
+fn result_sample(reject: bool, x: WideSample) WideSample!SampleError {
+    if reject {
+        return SampleError.Rejected
+    }
+    return x
+}
+
+fn relay_result(
+    f: fn(bool, WideSample) WideSample!SampleError,
+    reject: bool,
+    x: WideSample,
+) WideSample!SampleError {
+    return try f(reject, x)
+}
+
+fn make_optional(f: fn(?WideSample) ?WideSample, x: ?WideSample) ?WideSample {
+    return f(x)
+}
+
+test "wide tagged results and borrowed optional arguments cross callback entries" {
+    let x = WideSample{ a: 5, b: 14, c: 23 }
+    let ok: WideSample = try relay_result(result_sample, false, x)
+    testing::expect(ok.a == 5 && ok.b == 14 && ok.c == 23)
+    let bad: WideSample!SampleError = relay_result(result_sample, true, x)
+    testing::expect(bad.error == SampleError.Rejected)
+    let n: u64 = 42
+    let maybe: ?WideSample = make_optional(
+        fn(w: ?WideSample) ?WideSample {
+            if w != null {
+                return WideSample{ a: w.a, b: n, c: w.c }
+            }
+            return null
+        },
+        x,
+    )
+    testing::expect(maybe != null && maybe.a == 5 && maybe.b == 42 && maybe.c == 23)
+}
+
+fn same_text_order(f: fn(String, String) bool, a: String, b: String, want: bool) {
+    testing::expect(f(a, b) == want && (a < b) == want)
+}
+
+test "a generic comparator matches less than on unsigned bytes, prefixes and unordered floats" {
+    let text: fn(String, String) bool = before
+    same_text_order(text, "", "", false)
+    same_text_order(text, "", "a", true)
+    same_text_order(text, "a", "a\0", true)
+    same_text_order(text, "a\0z", "a\0x", false)
+    same_text_order(text, "\x7F", "é", true)
+    same_text_order(text, "é", "e\u{301}", false)
+    let number: fn(f64, f64) bool = before
+    testing::expect(!number(f64.NAN, 1.0) && !number(1.0, f64.NAN))
+    testing::expect(!number(-0.0, 0.0) && !number(0.0, -0.0))
+}
+
+fn forward<T>(value: own T, f: fn(own T) T) T {
+    return f(own value)
+}
+
+fn via_owner<T>(value: own T, go: bool) T {
+    return forward(own value, fn(arg: own T) T {
+        if !go {
+            panic("wrong context")
+        }
+        return arg
+    })
+}
+
+fn relay_optional_ticket(value: own ?ReviewTicket) ?ReviewTicket {
+    return via_owner(own value, true)
+}
+
+test "owner in a tagged argument transfers only its live payload" {
+    let token = std::Stop.new()
+    let watch: std::Stop = token.after(0s)
+    if true {
+        let result: ?ReviewTicket = relay_optional_ticket(
+            ReviewTicket{ token: own token, text: "live".clone() },
+        )
+        testing::expect(result != null && result.text == "live" && !watch.requested())
+    }
+    testing::expect(watch.requested())
+    testing::expect(relay_optional_ticket(null) == null)
+}

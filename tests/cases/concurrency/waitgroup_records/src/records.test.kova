@@ -1,0 +1,112 @@
+import std
+import std::testing
+
+// An error that owns its text, so a failure that isn't the block's error is dropped.
+struct Failed implements std::Error {
+    why: String,
+}
+
+fn square(n: u64) u64 {
+    return n * n
+}
+
+fn count(done: std::Mutex<u64>) {
+    lock mut done {
+        done.* += 1
+    }
+}
+
+fn check(n: u64) !Failed {
+    if n % 10 == 7 {
+        return Failed{ why: "${n} ends in 7" }
+    }
+}
+
+// Tasks that write no place are freed as they end, between those whose results the `}`
+// writes: every write still lands, in the order the tasks were spawned.
+fn mixed(done: std::Mutex<u64>, io: std::Io) List<u64> {
+    var got = List<u64>.new()
+    taskgroup (io) {
+        for i in 0..<200 {
+            spawn count(done)
+            if i % 3 == 0 {
+                got->push(spawn square(u64(i)))
+            }
+        }
+    }
+    return got
+}
+
+test "the writes land in spawn order among tasks freed as they end" (io: std::Io) {
+    let done = std::Mutex<u64>.new(0)
+    let got: List<u64> = mixed(done, io)
+    lock done {
+        testing::expect_eq(done, 200)
+    }
+    testing::expect_eq(got.len(), 67)
+    for k, x in got {
+        testing::expect_eq(x, square(u64(k * 3)))
+    }
+}
+
+test "the writes land in spawn order on a simulated world" (sim: testing::World) {
+    let done = std::Mutex<u64>.new(0)
+    let io: std::Io = sim.io()
+    let got: List<u64> = mixed(done, io)
+    lock done {
+        testing::expect_eq(done, 200)
+    }
+    testing::expect_eq(got.len(), 67)
+    testing::expect_eq(got[66], 39204)
+}
+
+// Many tasks under `try` fail: the first in time is the block's error, kept to the `}`;
+// the others' errors are dropped as their tasks end.
+fn check_all(io: std::Io) !Failed {
+    taskgroup (io) {
+        for i in 0..<100 {
+            try spawn check(u64(i))
+        }
+    }
+}
+
+test "the first failure is kept for the `}`, the others dropped" (io: std::Io) {
+    let r: !Failed = check_all(io)
+    if r.error == null {
+        panic("no task failed")
+    }
+}
+
+test "the first failure in seeded order is the block's error" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let r: !Failed = check_all(io)
+    if r.error == null {
+        panic("no task failed")
+    }
+    testing::expect_eq(r.error.why, "57 ends in 7")
+}
+
+fn checked(n: u64) u64!Failed {
+    try check(n)
+    return n
+}
+
+// A failure whose line writes a place: its record is kept to the `}` with the others, and
+// so is the error, whoever was first.
+fn checked_all(io: std::Io) List<u64>!Failed {
+    var got = List<u64>.new()
+    taskgroup (io) {
+        for i in 0..<100 {
+            try spawn check(u64(i) * 10 + 1)
+            got->push(try spawn checked(u64(i)))
+        }
+    }
+    return got
+}
+
+test "a failure whose line writes a place is the block's error" (io: std::Io) {
+    let r: List<u64>!Failed = checked_all(io)
+    if r.error == null {
+        panic("no task failed")
+    }
+}

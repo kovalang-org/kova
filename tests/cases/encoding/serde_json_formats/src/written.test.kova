@@ -1,0 +1,192 @@
+// Shapes the fixture types don't have, each read by the `deserialize` the compiler writes, as
+// JSON and, packed, as MessagePack: read, then written again as JSON, the same text; and its
+// refusals, the same fault at the same path in both.
+import std::json
+import std::serde
+import std::testing
+import wire::msgpack
+
+// Containers inside containers and optionals, read in place; `usize` and `isize`; defaults
+// that aren't null.
+pub struct Shapes implements serde::Serialize, serde::Deserialize {
+    pub grid: List<List<?u32>> #key("grid"),
+    pub maybe: ?List<String> #key("maybe"),
+    pub groups: Map<String, List<Line>> #key("groups"),
+    pub count: usize #key("count"),
+    pub delta: isize = -1 #key("delta"),
+    pub label: String = "none" #key("label"),
+    pub level: Level = Level.Low #key("level"),
+    pub blob: ?List<u8> = null #key("blob"),
+}
+
+pub enum Level implements serde::Serialize, serde::Deserialize {
+    Low #value("low"),
+    High #value("high"),
+}
+
+// A generic wire struct with marks: its `deserialize` is written once for every `T`.
+pub struct Envelope<T> implements
+    serde::Serialize if T: serde::Serialize,
+    serde::Deserialize if T: serde::Deserialize,
+{
+    pub data: List<T> #key("data"),
+    pub cursor: ?T = null #key("cursor"),
+}
+
+// A variant's fields: an indirect one, a `serde::Presence`, an optional without a default.
+#key("kind")
+pub enum Node implements serde::Serialize, serde::Deserialize {
+    Pair #value("pair") {
+        left: indirect Node #key("left"),
+        note: serde::Presence<String> #key("note"),
+        weight: ?f32 #key("weight"),
+    },
+    Leaf #value("leaf"),
+}
+
+pub struct Nothing implements serde::Serialize, serde::Deserialize {}
+
+// `v` as JSON.
+fn json_of(v: serde::Serialize) String {
+    let text: String!serde::SerializeError = json::serialize(v)
+    if text.error != null {
+        panic("not written: ${text.error}")
+    }
+    return text
+}
+
+// `text` read as a `T`, as JSON and packed as MessagePack, and each written again as JSON:
+// `text` again.
+fn read_back<T: serde::Serialize & serde::Deserialize>(text: String) {
+    let as_json: T!serde::DocumentError = json::deserialize<T>(text.clone())
+    if as_json.error != null {
+        panic("JSON not read: ${as_json.error}: ${text}")
+    }
+    testing::expect_eq(json_of(as_json), text)
+    let as_msgpack: T!serde::DocumentError = msgpack::deserialize<T>(pack(text))
+    if as_msgpack.error != null {
+        panic("MessagePack not read: ${as_msgpack.error}: ${text}")
+    }
+    testing::expect_eq(json_of(as_msgpack), text)
+}
+
+fn expect_fault(got: ?serde::DocumentError, fault: serde::Fault, path: String) {
+    if got == null {
+        panic("read, where a refusal was expected: ${fault} at ${path:?}")
+    }
+    testing::expect_eq(got.fault, fault)
+    testing::expect_eq(got.path, path)
+}
+
+// `text` refused as JSON and, packed, as MessagePack, with `fault` at `path`.
+fn refused_written<T: serde::Deserialize>(text: String, fault: serde::Fault, path: String) {
+    let as_json: T!serde::DocumentError = json::deserialize<T>(text.clone())
+    expect_fault(as_json.error, fault, path)
+    let as_msgpack: T!serde::DocumentError = msgpack::deserialize<T>(pack(text))
+    expect_fault(as_msgpack.error, fault, path)
+}
+
+test "containers in containers, usize and isize, defaults that aren't null" {
+    read_back<Shapes>(
+        "{\"grid\":[[1,null],[]],\"maybe\":[\"a\"],\"groups\":{\"g\":[{\"sku\":\"A\",\"qty\":1,\"adjustment\":-2,\"ratio\":0.5}]},\"count\":3,\"delta\":-7,\"label\":\"x\",\"level\":\"high\",\"blob\":\"AQL/\"}",
+    )
+    read_back<Shapes>(
+        "{\"grid\":[],\"maybe\":null,\"groups\":{},\"count\":0,\"delta\":-1,\"label\":\"none\",\"level\":\"low\",\"blob\":null}",
+    )
+    let absent: Shapes = try json::deserialize<Shapes>(
+        "{\"grid\":[],\"maybe\":null,\"groups\":{},\"count\":0}",
+    )
+    testing::expect(absent.delta == -1 && absent.label == "none" && absent.blob == null)
+    testing::expect_eq(json_of(absent.level), "\"low\"")
+}
+
+test "a generic struct, a variant's fields, a struct of no fields" {
+    read_back<Envelope<Level>>("{\"data\":[\"low\",\"high\"],\"cursor\":\"high\"}")
+    read_back<Envelope<Line>>("{\"data\":[],\"cursor\":null}")
+    read_back<Node>(
+        "{\"kind\":\"pair\",\"left\":{\"kind\":\"pair\",\"left\":{\"kind\":\"leaf\"},\"note\":null,\"weight\":null},\"note\":\"n\",\"weight\":1.5}",
+    )
+    // A late tag, and a `serde::Presence` absent: `Absent`, left out again.
+    let late: Node = try msgpack::deserialize<Node>(
+        pack("{\"left\":{\"kind\":\"leaf\"},\"weight\":2.5,\"kind\":\"pair\"}"),
+    )
+    testing::expect_eq(
+        json_of(late),
+        "{\"kind\":\"pair\",\"left\":{\"kind\":\"leaf\"},\"weight\":2.5}",
+    )
+    read_back<Nothing>("{}")
+    let ignored: Nothing = try msgpack::deserialize<Nothing>(pack("{\"x\":1}"))
+    testing::expect_eq(json_of(ignored), "{}")
+}
+
+test "refusals inside what is read in place, at their paths" {
+    refused_written<Shapes>(
+        "{\"grid\":[[1,\"x\"]],\"maybe\":null,\"groups\":{},\"count\":0}",
+        serde::Fault.ExpectedInteger,
+        "grid[0][1]",
+    )
+    refused_written<Shapes>(
+        "{\"grid\":[],\"maybe\":[\"a\",2],\"groups\":{},\"count\":0}",
+        serde::Fault.ExpectedText,
+        "maybe[1]",
+    )
+    refused_written<Shapes>(
+        "{\"grid\":[],\"maybe\":null,\"groups\":{\"a.b\":[{\"sku\":\"A\"}]},\"count\":0}",
+        serde::Fault.Missing,
+        "groups[\"a.b\"][0].qty",
+    )
+    refused_written<Shapes>(
+        "{\"grid\":[],\"maybe\":null,\"groups\":{},\"count\":-1}",
+        serde::Fault.IntegerRange,
+        "count",
+    )
+    refused_written<Shapes>(
+        "{\"grid\":[],\"maybe\":null,\"groups\":{},\"count\":0,\"level\":\"mid\"}",
+        serde::Fault.UnknownTag,
+        "level",
+    )
+    refused_written<Shapes>(
+        "{\"grid\":[],\"maybe\":null,\"groups\":{},\"count\":0,\"label\":null}",
+        serde::Fault.ExpectedText,
+        "label",
+    )
+    refused_written<Shapes>(
+        "{\"grid\":[],\"groups\":{},\"count\":0}",
+        serde::Fault.Missing,
+        "maybe",
+    )
+    refused_written<Envelope<Level>>(
+        "{\"data\":[\"low\",\"mid\"]}",
+        serde::Fault.UnknownTag,
+        "data[1]",
+    )
+    refused_written<Node>(
+        "{\"kind\":\"pair\",\"left\":{\"kind\":\"twig\"},\"weight\":null}",
+        serde::Fault.UnknownTag,
+        "left.kind",
+    )
+    refused_written<Node>(
+        "{\"kind\":\"pair\",\"left\":{\"kind\":\"leaf\"},\"note\":3,\"weight\":null}",
+        serde::Fault.ExpectedText,
+        "note",
+    )
+    refused_written<Node>(
+        "{\"kind\":\"pair\",\"left\":{\"kind\":\"leaf\"}}",
+        serde::Fault.Missing,
+        "weight",
+    )
+    refused_written<Node>("{\"kind\":\"leaf\",\"kind\":\"leaf\"}", serde::Fault.Duplicate, "kind")
+}
+
+// A `serde::Presence` with no default: its key may be absent all the same.
+pub struct Patch implements serde::Serialize, serde::Deserialize {
+    pub note: serde::Presence<String> #key("note"),
+}
+
+test "a serde::Presence with no default: absent, null and a value" {
+    read_back<Patch>("{}")
+    read_back<Patch>("{\"note\":null}")
+    read_back<Patch>("{\"note\":\"n\"}")
+    let absent: Patch = try json::deserialize<Patch>("{}")
+    testing::expect(intent(absent.note) == "keep")
+}

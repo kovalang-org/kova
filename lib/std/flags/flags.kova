@@ -1,0 +1,214 @@
+// Command-line conventions only: the caller decides which flags and values to accept.
+// For a usage recipe, see `kova doc files-and-os#flags`.
+import std
+import std::mem
+import std::utf8
+
+// Incremental command-line flag and positional argument parser.
+pub struct Parser {
+    args: List<String>,
+    pending: ?Pending,
+    ended: bool,
+}
+
+// A flag returned by next(), whose value has not been read. The raw token is
+// kept so a short cluster can continue, or report its original spelling.
+struct Pending {
+    name: String,
+    token: String,
+    rest: usize,
+}
+
+// One parsed token yielded by `Parser->next`.
+pub enum Argument implements std::Equality {
+    // A long (`--name`) or short (`-x`) flag token.
+    Flag {
+        name: String,
+    },
+    // A non-flag positional argument.
+    Positional {
+        value: String,
+    },
+}
+
+// Error returned while parsing or validating command-line flags.
+pub enum FlagError implements std::Error, std::Equality, std::Format {
+    // A flag requiring a value had none.
+    MissingValue {
+        flag: String,
+    },
+    // A boolean flag was given an inline `=value`.
+    UnexpectedValue {
+        flag: String,
+        value: String,
+    },
+    // An unrecognized flag name was encountered.
+    UnknownFlag {
+        flag: String,
+    },
+    // A flag value failed caller validation or parsing.
+    InvalidValue {
+        flag: String,
+        value: String,
+        message: String,
+    },
+    // A positional argument was not expected.
+    UnexpectedArgument {
+        value: String,
+    },
+    // A caller-defined validation failure.
+    Invalid {
+        message: String,
+    },
+}
+
+fn (e: FlagError).format(out: mut String) {
+    match e {
+        FlagError.MissingValue => out->append("missing value for ${e.flag:?}")
+        FlagError.UnexpectedValue => out->append("unexpected value ${e.value:?} for ${e.flag:?}")
+        FlagError.UnknownFlag => out->append("unknown flag ${e.flag:?}")
+        FlagError.InvalidValue => {
+            out->append("invalid value ${e.value:?} for ${e.flag:?}: ${e.message}")
+        }
+        FlagError.UnexpectedArgument => out->append("unexpected argument ${e.value:?}")
+        FlagError.Invalid => out->append(e.message)
+    }
+}
+
+// Copies main's arguments, skipping its program name if present.
+pub fn Parser.with_program(args: []String) Parser {
+    if args.len() == 0 {
+        return Parser.without_program(args)
+    }
+    return Parser.without_program(args[1..])
+}
+
+// Copies a slice of arguments with no program name.
+pub fn Parser.without_program(args: []String) Parser {
+    var copied = List<String>.new()
+    copied->reserve(args.len())
+    for arg in args {
+        copied->push(arg.clone())
+    }
+    return Parser{ args: own copied, pending: null, ended: false }
+}
+
+// Whether next() has consumed the `--` that ends flag parsing.
+pub fn (parser: Parser).flags_ended() bool {
+    return parser.ended
+}
+
+// Steps a flag or positional. A flag's name includes its leading dashes.
+pub fn (parser: mut Parser)->next() ?Argument!FlagError {
+    let pending: ?Pending = mem::replace(mut parser.pending, null)
+    if pending != null && pending.rest < pending.token.len() {
+        if pending.token[pending.rest] == '=' {
+            return (own pending).unexpected()
+        }
+        return try parser->short_flag(own pending.token, pending.rest)
+    }
+    for let token = parser.args->pop_first() {
+        if parser.ended || token.len() < 2 || token[0] != '-' {
+            return Argument.Positional{ value: own token }
+        }
+        if token == "--" {
+            parser.ended = true
+            continue
+        }
+        if token[1] != '-' {
+            return try parser->short_flag(own token, 1)
+        }
+        let end: usize = token.index_of("=") ?? token.len()
+        if end == 2 {
+            return FlagError.UnknownFlag{ flag: own token }
+        }
+        let name: String = token[..<end].clone()
+        return parser->flag(own name, own token, end)
+    }
+    return null
+}
+
+fn (parser: mut Parser)->short_flag(token: own String, start: usize) ?Argument!FlagError {
+    let bytes: []u8 = token
+    if bytes[start] == '=' || bytes[start] == '-' {
+        return FlagError.UnknownFlag{ flag: own token }
+    }
+    let unit: ?utf8::Decoded = utf8::get(bytes, start)
+    if unit == null {
+        panic("short flag starts past the end of its token")
+    }
+    var width: usize = unit.encoded_length
+    // The UTF-8 decoder groups broken prefixes. Flags step one raw byte instead.
+    if (
+        unit.code_point == utf8::REPLACEMENT_CHARACTER
+        && width > 1
+        && !utf8::is_valid(bytes[start..<(start + width)])
+    ) {
+        width = 1
+    }
+    let end: usize = start + width
+    let name: String = "-${token[start..<end]}"
+    return parser->flag(own name, own token, end)
+}
+
+fn (parser: mut Parser)->flag(name: own String, token: own String, rest: usize) Argument {
+    let result = Argument.Flag{ name: name.clone() }
+    parser.pending = Pending{ name: own name, token: own token, rest: rest }
+    return result
+}
+
+// Takes the attached value, or the next raw argument even if it starts with `-`.
+// Call at most once, only for the flag just returned by next().
+pub fn (parser: mut Parser)->value() String!FlagError {
+    let pending: Pending = parser->take_pending("value")
+    if pending.rest < pending.token.len() {
+        return pending.suffix()
+    }
+    let raw: ?String = parser.args->pop_first()
+    if raw == null {
+        return FlagError.MissingValue{ flag: own pending.name }
+    }
+    return raw
+}
+
+// Takes an attached value only, leaving the next raw argument alone.
+// Call at most once, only for the flag just returned by next().
+pub fn (parser: mut Parser)->attached_value() ?String {
+    let pending: Pending = parser->take_pending("attached_value")
+    if pending.rest == pending.token.len() {
+        return null
+    }
+    return pending.suffix()
+}
+
+fn (parser: mut Parser)->take_pending(method: String) Pending {
+    let pending: ?Pending = mem::replace(mut parser.pending, null)
+    if pending == null {
+        panic("flags::Parser->${method}() requires a Flag from next() whose value has not been read")
+    }
+    return pending
+}
+
+// With an unread suffix this reports that value instead of draining. Either way
+// the last flag is cleared. A drain preserves any `--` for a child command.
+pub fn (parser: mut Parser)->remaining() List<String>!FlagError {
+    let pending: ?Pending = mem::replace(mut parser.pending, null)
+    if pending != null && pending.rest < pending.token.len() {
+        return (own pending).unexpected()
+    }
+    return mem::replace(mut parser.args, List<String>.new())
+}
+
+fn (pending: own Pending).unexpected() FlagError {
+    let value: String = pending.suffix()
+    return FlagError.UnexpectedValue{ flag: own pending.name, value: own value }
+}
+
+// Only called with a nonempty suffix; a leading `=` is the separator, not the value.
+fn (pending: Pending).suffix() String {
+    var start: usize = pending.rest
+    if pending.token[start] == '=' {
+        start += 1
+    }
+    return pending.token[start..].clone()
+}

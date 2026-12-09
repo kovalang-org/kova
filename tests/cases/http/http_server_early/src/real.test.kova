@@ -1,0 +1,78 @@
+import std
+import std::http
+import std::net
+import std::testing
+
+// On the real OS, at 127.0.0.1, port 0: one GET, then the shutdown.
+test "one GET on the real network" (io: std::Io) {
+    var listener = try net::Listener.open("127.0.0.1:0", io)
+    let address = "127.0.0.1:${listener.port()}"
+    let shutdown = std::Stop.new()
+    let app = App{ waits: std::Mutex<List<String>>.new(List<String>.new()) }
+    let got: String
+    taskgroup (io) {
+        spawn http::serve(
+            mut listener,
+            own routes(),
+            app,
+            http::Limits{ .. },
+            shutdown,
+            http::report_faults_to_stderr,
+            io,
+        )
+        got = try spawn get_once(address, shutdown, io)
+    }
+    testing::expect_eq(
+        got,
+        "HTTP/1.1 200 OK\ncontent-type: text/plain; charset=utf-8\ncontent-length: 7\n\nitem 42",
+    )
+}
+
+fn get_once(address: String, shutdown: std::Stop, io: std::Io) String!std::IoError {
+    let got: String!std::IoError = ask(address, "GET /items/42 HTTP/1.1\r\nhost: shop\r\n\r\n", io)
+    shutdown.request()
+    if got.error != null {
+        return got.error
+    }
+    return got
+}
+
+// A head of 16 MiB, more than the sockets hold, refused 431 once 64 KiB of it are read: `std` closes its side and reads
+// on, so the client, still sending, gets the answer and not a reset.
+test "a refusal on the real network reaches a client still sending" (io: std::Io) {
+    var listener = try net::Listener.open("127.0.0.1:0", io)
+    let address = "127.0.0.1:${listener.port()}"
+    let shutdown = std::Stop.new()
+    let app = App{ waits: std::Mutex<List<String>>.new(List<String>.new()) }
+    let got: String
+    taskgroup (io) {
+        spawn http::serve(
+            mut listener,
+            own routes(),
+            app,
+            http::Limits{ .. },
+            shutdown,
+            http::report_faults_to_stderr,
+            io,
+        )
+        got = try spawn too_long(address, shutdown, io)
+    }
+    testing::expect_eq(
+        got,
+        "HTTP/1.1 431 Request Header Fields Too Large\ncontent-length: 0\nconnection: close\n\n",
+    )
+}
+
+fn too_long(address: String, shutdown: std::Stop, io: std::Io) String!std::IoError {
+    let cookie = String.from(List<u8>.filled(16777216, 'x'))
+    let got: String!std::IoError = ask(
+        address,
+        "GET /items/42 HTTP/1.1\r\nhost: shop\r\ncookie: ${cookie}\r\n\r\n",
+        io,
+    )
+    shutdown.request()
+    if got.error != null {
+        return got.error
+    }
+    return got
+}

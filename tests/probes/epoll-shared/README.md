@@ -1,0 +1,5 @@
+# Shared real waits
+
+Run `zig build native-probes -Dfilter=epoll-shared` from the repository root on x86-64 Linux. The probe uses Clang to compile a C runtime fixture with epoll in optimized, ASan+UBSan, and TSan modes. Every execution is bounded; TSan runs with wake-fd synchronization disabled.
+
+The fixture controls registration and progress rather than using sleep as proof of a park. It checks native publication before the fiber switch and with a parked arm, stop-wake coalescing without changing individual native wakes or grace/deadline reasons, and a grace cutoff armed after the dispatcher decides to sleep indefinitely. A ready socket progresses before a chain of source wakes drains. It checks mixed channel receivers, close/stop retraction versus the last transfer, a third task releasing a parked lock holder, distinct lock IDs for roots, and RW reader batches across a native writer. A one-slot CPU scheduler checks joins both before registration and after park, native join-help, native I/O fallback, and completion after cancellation cleanup. The separate `channels_retraction` case exercises owned value cleanup and slot reuse in native Kova code.

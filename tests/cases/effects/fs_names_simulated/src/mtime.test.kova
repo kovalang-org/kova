@@ -1,0 +1,235 @@
+// `fs::Stat.mtime` on a simulated disk, whose times come from the world's calendar clock, so
+// a test sets one with `sim.set_now`: a file's changes at a write and a truncation, a
+// directory's as a name in it is added, removed or renamed, and neither at a `chmod`.
+import std
+import std::fs
+import std::testing
+import std::time
+
+// The calendar time a simulated world starts at, which a world's first nodes are made at.
+fn start() std::Timestamp {
+    return testing::simulated_start()
+}
+
+// When what is at `p`, which is there, last changed.
+fn mtime_of(p: String, io: std::Io) std::Timestamp!std::IoError {
+    let found: ?fs::Stat = try fs::stat(p, io)
+    if found == null {
+        panic("nothing is at ${p}")
+    }
+    return found.mtime
+}
+
+test "a file's time: made, written, truncated, and not by chmod" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let made: std::Timestamp = try mtime_of("/", io)
+    testing::expect(made == start())
+    try create("a.txt", "one", io)
+    let created: std::Timestamp = try mtime_of("a.txt", io)
+    testing::expect(created == start())
+    sim.set_now(start() + 1h)
+    var to = try fs::FileWriter.open("a.txt", fs::IfExists.Append, io)
+    let opened: std::Timestamp = try mtime_of("a.txt", io)
+    testing::expect(opened == start())
+    try to->write(" two", io)
+    let written: std::Timestamp = try mtime_of("a.txt", io)
+    testing::expect(written == start() + 1h)
+    testing::expect_eq("${written}", "2026-01-01T01:00:00Z")
+    // Nothing written changes nothing.
+    sim.set_now(start() + 2h)
+    try to->write("", io)
+    let empty: std::Timestamp = try mtime_of("a.txt", io)
+    testing::expect(empty == start() + 1h)
+    try fs::chmod("a.txt", 0o600, io)
+    let moded: std::Timestamp = try mtime_of("a.txt", io)
+    testing::expect(moded == start() + 1h)
+    // A truncation changes the file, though nothing is written after it.
+    try fs::FileWriter.open("a.txt", fs::IfExists.Truncate, io)
+    let truncated: std::Timestamp = try mtime_of("a.txt", io)
+    testing::expect(truncated == start() + 2h)
+    // A wait moves the calendar clock on from where it was set.
+    try time::sleep(90s, io)
+    try to->write("three", io)
+    let waited: std::Timestamp = try mtime_of("a.txt", io)
+    testing::expect(waited == start() + 2h + 90s)
+    // A clock set back is what the next write takes.
+    sim.set_now(start() - 24h)
+    try to->write("four", io)
+    let back: std::Timestamp = try mtime_of("a.txt", io)
+    testing::expect_eq("${back}", "2025-12-31T00:00:00Z")
+}
+
+test "a directory's time: a name in it added, removed or renamed" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    try fs::mkdir("d/e", io)
+    sim.set_now(start() + 1h)
+    try create("d/f.txt", "", io)
+    let added: std::Timestamp = try mtime_of("d", io)
+    testing::expect(added == start() + 1h)
+    let file: std::Timestamp = try mtime_of("d/f.txt", io)
+    testing::expect(file == start() + 1h)
+    // Under it, and above it, nothing changes.
+    let below: std::Timestamp = try mtime_of("d/e", io)
+    testing::expect(below == start())
+    let above: std::Timestamp = try mtime_of(".", io)
+    testing::expect(above == start())
+    // A file written changes the file alone.
+    sim.set_now(start() + 2h)
+    var to = try fs::FileWriter.open("d/f.txt", fs::IfExists.Append, io)
+    try to->write("x", io)
+    let written: std::Timestamp = try mtime_of("d", io)
+    testing::expect(written == start() + 1h)
+    sim.set_now(start() + 3h)
+    try fs::rename("d/f.txt", "d/g.txt", io)
+    let renamed: std::Timestamp = try mtime_of("d", io)
+    testing::expect(renamed == start() + 3h)
+    // A rename keeps the file's own time, and changes both directories.
+    let kept: std::Timestamp = try mtime_of("d/g.txt", io)
+    testing::expect(kept == start() + 2h)
+    sim.set_now(start() + 4h)
+    try fs::rename("d/g.txt", "d/e/g.txt", io)
+    let from: std::Timestamp = try mtime_of("d", io)
+    testing::expect(from == start() + 4h)
+    let into: std::Timestamp = try mtime_of("d/e", io)
+    testing::expect(into == start() + 4h)
+    sim.set_now(start() + 5h)
+    try fs::symlink("e", "d/link", io)
+    let linked: std::Timestamp = try mtime_of("d", io)
+    testing::expect(linked == start() + 5h)
+    // Through a link, as `stat` goes.
+    let through: std::Timestamp = try mtime_of("d/link", io)
+    testing::expect(through == start() + 4h)
+    sim.set_now(start() + 6h)
+    try fs::remove("d/link", io)
+    let removed: std::Timestamp = try mtime_of("d", io)
+    testing::expect(removed == start() + 6h)
+    sim.set_now(start() + 7h)
+    try fs::mkdir("d/new", io)
+    let made: std::Timestamp = try mtime_of("d", io)
+    testing::expect(made == start() + 7h)
+    let new: std::Timestamp = try mtime_of("d/new", io)
+    testing::expect(new == start() + 7h)
+    // What is there already changes nothing: `mkdir`, `remove` and `symlink` of the state
+    // there, and a rename onto itself.
+    sim.set_now(start() + 8h)
+    try fs::mkdir("d/new", io)
+    try fs::remove("d/missing", io)
+    try fs::symlink("e", "d/e/link", io)
+    try fs::symlink("e", "d/e/link", io)
+    try fs::rename("d/new", "d/new", io)
+    try fs::chmod("d", 0o700, io)
+    let same: std::Timestamp = try mtime_of("d", io)
+    testing::expect(same == start() + 7h)
+}
+
+test "a draft keeps the time of its last write; finish changes its directory" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    try fs::mkdir("d", io)
+    try create("d/f.txt", "old", io)
+    sim.set_now(start() + 1h)
+    var draft = try fs::Draft.open("d/f.txt", io)
+    try draft->write("new", io)
+    sim.set_now(start() + 2h)
+    try (own draft).finish(io)
+    let file: std::Timestamp = try mtime_of("d/f.txt", io)
+    testing::expect(file == start() + 1h)
+    let dir: std::Timestamp = try mtime_of("d", io)
+    testing::expect(dir == start() + 2h)
+}
+
+test "a file written after a wait moved the calendar past 9999 has the last time" (
+    sim: testing::World,
+) {
+    let last: ?std::Timestamp = std::Timestamp.from_unix_seconds(253402300799)
+    if last == null {
+        panic("9999-12-31T23:59:59Z is in range")
+    }
+    sim.set_now(last)
+    let io: std::Io = sim.io()
+    try time::sleep(2s, io)
+    try create("late.txt", "", io)
+    let late: std::Timestamp = try mtime_of("late.txt", io)
+    testing::expect_eq("${late}", "9999-12-31T23:59:59.999999999Z")
+}
+
+// Waits long enough that either disk's clock shows a later time after it: the simulated
+// calendar moves by the span, the real disk's clock by a tick, a few milliseconds at most.
+fn tick(io: std::Io) !std::IoError {
+    try time::sleep(20ms, io)
+}
+
+// The edges of `fs::Stat.mtime` as times before and after, a program over a directory `dir`
+// that is there and empty, run on both disks, which must agree: a wait before each step,
+// so what it changes shows a later time and what it doesn't the same one.
+fn mtime_edges(dir: String, io: std::Io) !std::IoError {
+    try fs::mkdir("${dir}/d", io)
+    try fs::mkdir("${dir}/e", io)
+    try create("${dir}/d/f.txt", "one", io)
+    let made: std::Timestamp = try mtime_of("${dir}/d/f.txt", io)
+    let d_made: std::Timestamp = try mtime_of("${dir}/d", io)
+    // A write changes the file, not its directory; nothing written and `chmod` change nothing.
+    try tick(io)
+    var to = try fs::FileWriter.open("${dir}/d/f.txt", fs::IfExists.Append, io)
+    try to->write(" two", io)
+    let written: std::Timestamp = try mtime_of("${dir}/d/f.txt", io)
+    testing::expect(written > made)
+    try tick(io)
+    try to->write("", io)
+    try fs::chmod("${dir}/d/f.txt", 0o600, io)
+    let same: std::Timestamp = try mtime_of("${dir}/d/f.txt", io)
+    testing::expect(same == written)
+    // A truncation changes an empty file too.
+    try tick(io)
+    try fs::FileWriter.open("${dir}/d/f.txt", fs::IfExists.Truncate, io)
+    let truncated: std::Timestamp = try mtime_of("${dir}/d/f.txt", io)
+    testing::expect(truncated > same)
+    try tick(io)
+    try fs::FileWriter.open("${dir}/d/f.txt", fs::IfExists.Truncate, io)
+    let again: std::Timestamp = try mtime_of("${dir}/d/f.txt", io)
+    testing::expect(again > truncated)
+    let d_written: std::Timestamp = try mtime_of("${dir}/d", io)
+    testing::expect(d_written == d_made)
+    // A draft keeps its last write's time; `finish` changes its directory's alone.
+    try tick(io)
+    var draft = try fs::Draft.open("${dir}/d/f.txt", io)
+    try draft->write("three", io)
+    try tick(io)
+    try (own draft).finish(io)
+    let drafted: std::Timestamp = try mtime_of("${dir}/d/f.txt", io)
+    let d_finished: std::Timestamp = try mtime_of("${dir}/d", io)
+    testing::expect(drafted > again && drafted < d_finished)
+    // A rename changes both directories, not the file, nor a directory it moves.
+    try tick(io)
+    try fs::rename("${dir}/d/f.txt", "${dir}/e/f.txt", io)
+    let moved: std::Timestamp = try mtime_of("${dir}/e/f.txt", io)
+    testing::expect(moved == drafted)
+    let d_renamed: std::Timestamp = try mtime_of("${dir}/d", io)
+    testing::expect(d_renamed > d_finished)
+    let e_renamed: std::Timestamp = try mtime_of("${dir}/e", io)
+    testing::expect(e_renamed > d_finished)
+    try tick(io)
+    try fs::rename("${dir}/e", "${dir}/d/e", io)
+    let e_moved: std::Timestamp = try mtime_of("${dir}/d/e", io)
+    testing::expect(e_moved == e_renamed)
+    // What is there already, and a rename onto itself, change nothing.
+    try tick(io)
+    let d_before: std::Timestamp = try mtime_of("${dir}/d", io)
+    try fs::mkdir("${dir}/d/e", io)
+    try fs::remove("${dir}/d/missing", io)
+    try fs::rename("${dir}/d/e", "${dir}/d/e", io)
+    let d_after: std::Timestamp = try mtime_of("${dir}/d", io)
+    testing::expect(d_after == d_before)
+}
+
+test "mtime's edges" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    try fs::mkdir("mtime", io)
+    try mtime_edges("mtime", io)
+}
+
+test "mtime's edges, on the real disk" (io: std::Io) {
+    let dir: String = try fresh("mtime", io)
+    try mtime_edges(dir, io)
+}

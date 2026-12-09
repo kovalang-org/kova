@@ -1,0 +1,249 @@
+// The test every format on the walk passes: a reader counts depth itself, so a value nested
+// to the limit is read and one level more is `serde::Fault.Depth`, whoever's code reads it:
+// written code, a hand-written type around written code, a skipped key, a tag looked up;
+// and a fault the type side finds names a byte, as the format's own faults do.
+import std::json
+import std::serde
+import std::testing
+
+// A list of lists, `[[[]]]`: a container a level.
+pub struct Tree implements serde::Serialize, serde::Deserialize {
+    pub children: List<Tree>,
+}
+
+// `depth` containers, one inside the other.
+pub fn Tree.nested(depth: usize) Tree {
+    var tree = Tree{ children: List<Tree>.new() }
+    for _ in 1..<depth {
+        var children = List<Tree>.new()
+        children->push(own tree)
+        tree = Tree{ children: own children }
+    }
+    return tree
+}
+
+pub fn (v: Tree).depth() usize {
+    var deepest: usize = 0
+    for child in v.children {
+        let d: usize = child.depth()
+        if d > deepest {
+            deepest = d
+        }
+    }
+    return deepest + 1
+}
+
+pub fn (v: Tree).serialize(s: mut serde::Serializer) !serde::SerializeError {
+    try v.children.serialize(mut s)
+}
+
+pub fn Tree.deserialize(d: mut serde::Deserializer) Tree!serde::DeserializeError {
+    return Tree{ children: try serde::list(mut d, Tree.deserialize) }
+}
+
+// {"known": 1, "extra": <tree>}, read as `Known`, which skips `extra`.
+struct Wide implements serde::Serialize {
+    extra: Tree,
+}
+
+fn (v: Wide).serialize(s: mut serde::Serializer) !serde::SerializeError {
+    try s->begin_struct(2)
+    try s->field("known")
+    try s->write_uint(1)
+    try s->field("extra")
+    try v.extra.serialize(mut s)
+    try s->end_struct()
+}
+
+// {"extra": <tree>, "type": "invoice"}, read as a `Payment`, whose tag comes after the tree.
+struct LateTag implements serde::Serialize {
+    extra: Tree,
+}
+
+fn (v: LateTag).serialize(s: mut serde::Serializer) !serde::SerializeError {
+    try s->begin_struct(2)
+    try s->field("extra")
+    try v.extra.serialize(mut s)
+    try s->field("type")
+    try s->write_text("invoice")
+    try s->end_struct()
+}
+
+// {"text": "", "children": [{"text": "", "children": [ … ]}]}: `comments` comments, each an
+// object and a list.
+fn chain(comments: usize) Comment {
+    var comment = Comment{ text: "", children: List<Comment>.new() }
+    for _ in 1..<comments {
+        var children = List<Comment>.new()
+        children->push(own comment)
+        comment = Comment{ text: "", children: own children }
+    }
+    return comment
+}
+
+// {"known": 1, …}, its other keys skipped.
+pub struct Known implements serde::Deserialize {
+    known: u64,
+}
+
+pub fn Known.deserialize(d: mut serde::Deserializer) Known!serde::DeserializeError {
+    try d->begin_struct()
+    let keys: [_]String = ["known"]
+    var seen: u64 = 0
+    var value: ?u64 = null
+    for let index = try serde::next_field(mut d, keys, mut seen, 0b1) {
+        match index {
+            0 => value = try serde::field(mut d, keys[0], u64.deserialize)
+            _ => panic("next_field returned an index past the keys")
+        }
+    }
+    return Known{ known: serde::take(value) }
+}
+
+// {"known": 1, "extra": …} has no key `absent`: `Missing`, a fault the type side finds.
+pub struct Absent implements serde::Deserialize {}
+
+pub fn Absent.deserialize(d: mut serde::Deserializer) Absent!serde::DeserializeError {
+    try d->begin_struct()
+    let keys: [1]String = ["absent"]
+    var seen: u64 = 0
+    for let index = try serde::next_field(mut d, keys, mut seen, 0b1) {
+        panic("next_field found the key `absent` at ${index}, which the input doesn't hold")
+    }
+    return Absent{}
+}
+
+// {"known": 1, …}: `known`'s value refused after a look at it, and after reading it. Both
+// name the value's start, not the cursor, which a read has moved past it.
+pub struct RefusePeeked implements serde::Deserialize {}
+
+pub fn RefusePeeked.deserialize(d: mut serde::Deserializer) RefusePeeked!serde::DeserializeError {
+    try d->begin_struct()
+    try d->next_key_in(["known"])
+    try d->peek()
+    return serde::invalid("refused after a look")
+}
+
+pub struct RefuseRead implements serde::Deserialize {}
+
+pub fn RefuseRead.deserialize(d: mut serde::Deserializer) RefuseRead!serde::DeserializeError {
+    try d->begin_struct()
+    try d->next_key_in(["known"])
+    try d->read_uint()
+    return serde::invalid("refused after a read")
+}
+
+fn expect_depth(e: ?serde::DocumentError) {
+    if e == null {
+        panic("read, where the depth limit should have refused it")
+    }
+    testing::expect_eq(e.fault, serde::Fault.Depth)
+}
+
+// `write` is a format's entry point, and each `read_…` its entry point for that type, as
+// `json::deserialize<Tree>`. `deepen` adds raw containers at the one empty list in each
+// fixture; an ordinary writer cannot produce the over-limit inputs.
+pub fn expect_depth_limit<W>(
+    write: fn(serde::Serialize) W,
+    deepen: fn(W, usize) W,
+    deepen_note: fn(W) W,
+    read_tree: fn(own W) Tree!serde::DocumentError,
+    read_known: fn(own W) Known!serde::DocumentError,
+    read_payment: fn(own W) Payment!serde::DocumentError,
+    read_invoice: fn(own W) Invoice!serde::DocumentError,
+) !serde::DocumentError {
+    let limit: usize = 64
+    testing::expect_eq((try read_tree(write(Tree.nested(limit)))).depth(), limit)
+    expect_depth(read_tree(deepen(write(Tree.nested(limit)), 1)).error)
+    expect_depth(read_tree(deepen(write(Tree.nested(limit)), 4000 - limit)).error)
+    // The struct is a level: the tree inside it may be one less.
+    testing::expect_eq((try read_known(write(Wide{ extra: Tree.nested(limit - 1) }))).known, 1)
+    expect_depth(read_known(deepen(write(Wide{ extra: Tree.nested(limit - 1) }), 1)).error)
+    testing::expect_eq(
+        try read_payment(write(LateTag{ extra: Tree.nested(limit - 1) })),
+        Payment.Invoice,
+    )
+    expect_depth(read_payment(deepen(write(LateTag{ extra: Tree.nested(limit - 1) }), 1)).error)
+    // A hand-written `Invoice` around written `Comment`s: 1, and 2 a comment.
+    let fits = Invoice{
+        to: Email{ text: "ada@example.com" },
+        total: Decimal{ text: "1" },
+        note: chain(31),
+    }
+    testing::expect_eq((try read_invoice(write(fits))).note.text.len(), 0)
+    expect_depth(read_invoice(deepen_note(write(fits))).error)
+}
+
+// A fault the type side finds names a byte too: the format's entry point returns every error
+// through `serde::locate`, and `offset()` has moved past the start to the struct's end; a
+// value refused after it is read is named by its start, as one refused after a look.
+pub fn expect_located<W>(
+    write: fn(serde::Serialize) W,
+    read_absent: fn(own W) Absent!serde::DocumentError,
+    read_peeked: fn(own W) RefusePeeked!serde::DocumentError,
+    read_refused: fn(own W) RefuseRead!serde::DocumentError,
+) {
+    let absent: Absent!serde::DocumentError = read_absent(write(Wide{ extra: Tree.nested(1) }))
+    let e: ?serde::DocumentError = absent.error
+    if e == null {
+        panic("read, where the key `absent` should have been missing")
+    }
+    testing::expect_eq(e.fault, serde::Fault.Missing)
+    let at: usize = e.offset
+    if at == 0 {
+        panic("a missing key named the input's first: ${e}")
+    }
+    let looked: RefusePeeked!serde::DocumentError = read_peeked(
+        write(Wide{ extra: Tree.nested(1) }),
+    )
+    let peeked: ?serde::DocumentError = looked.error
+    let refused: RefuseRead!serde::DocumentError = read_refused(
+        write(Wide{ extra: Tree.nested(1) }),
+    )
+    let read_first: ?serde::DocumentError = refused.error
+    if peeked == null || read_first == null {
+        panic("read, where the type refused the value")
+    }
+    let value_at: usize = peeked.offset
+    if value_at == 0 {
+        panic("a value looked at named the input's first: ${peeked}")
+    }
+    testing::expect_eq(read_first.offset, value_at)
+}
+
+// {"a": 1, "a": 2}: a key written twice.
+pub struct Twice implements serde::Serialize {}
+
+pub fn (_: Twice).serialize(s: mut serde::Serializer) !serde::SerializeError {
+    try s->begin_struct(2)
+    try s->field("a")
+    try s->write_uint(1)
+    try s->field("a")
+    try s->write_uint(2)
+    try s->end_struct()
+}
+
+// A `json::Value` is read through `peek`, on any format: the depth limit holds for it, and a
+// key it reads twice is `Duplicate` at that key, a byte past the first one's.
+pub fn expect_value<W>(
+    write: fn(serde::Serialize) W,
+    deepen: fn(W, usize) W,
+    read_value: fn(own W) json::Value!serde::DocumentError,
+) !serde::DocumentError {
+    let limit: usize = 64
+    try read_value(write(Tree.nested(limit)))
+    expect_depth(read_value(deepen(write(Tree.nested(limit)), 1)).error)
+    expect_depth(read_value(deepen(write(Tree.nested(limit)), 4000 - limit)).error)
+    // Keep the result bound so its error is available after this statement.
+    let twice: json::Value!serde::DocumentError = read_value(write(Twice{}))
+    let e: ?serde::DocumentError = twice.error
+    if e == null {
+        panic("read, where the key `a` is repeated")
+    }
+    testing::expect_eq(e.fault, serde::Fault.Duplicate)
+    testing::expect_eq(e.path, "a")
+    let at: usize = e.offset
+    if at <= 1 {
+        panic("a repeated key named no byte, or the first key's: ${e}")
+    }
+}

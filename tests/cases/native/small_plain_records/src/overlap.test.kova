@@ -1,0 +1,95 @@
+import std
+import std::testing
+
+// The word-built records again, where the word's other fields could be hurt: `f32` fields
+// (negated, from bits, beside a `u32`), a record rebuilt from its own fields in place (`r = R{
+// a: r.b, b: r.a }`, in a local and in a list slot), and a `[8]u8` of eight one-byte fields.
+
+struct Vec implements std::Equality {
+    x: f32,
+    y: f32,
+}
+
+struct Mark implements std::Equality {
+    w: f32,
+    n: u32,
+}
+
+struct Pack implements std::Equality {
+    a: u8,
+    b: i8,
+    c: u16,
+    d: i32,
+}
+
+// Values the optimiser can't see through: each is read from a list.
+fn hashed() List<u32> {
+    var xs = List<u32>.new()
+    for i in 0..<8 {
+        xs->push(u32(i) *% 2654435761 +% 12345)
+    }
+    return xs
+}
+
+fn vec(x: f32, y: f32) Vec {
+    return Vec{ x: x, y: y }
+}
+
+test "f32 fields: negated, from bits, beside a u32" {
+    let xs: List<u32> = hashed()
+    let fx = f32(xs[1] % 1000) / 8.0
+    let fy: f32 = -f32(xs[2] % 1000) / 4.0
+    let v: Vec = vec(fx, fy)
+    let n = Vec{ x: -v.y, y: -v.x }
+    let b = Vec{ x: f32.from_bits(xs[3] | 0x80000000), y: 1.5 }
+    testing::expect(v.x == fx && v.y == fy && n.x == -fy && n.y == -fx && v != n)
+    testing::expect(f32.to_bits(b.x) == (xs[3] | 0x80000000) && b.y == 1.5)
+    let m = Mark{ w: -fx, n: xs[4] }
+    testing::expect(m.w == -fx && m.n == xs[4])
+    var vs = List<Vec>.new()
+    vs->push(n)
+    vs->push(Vec{ x: v.x, y: -2.0 })
+    testing::expect(vs[0] == n && vs[1].y == -2.0 && vs[1].x == fx)
+    testing::expect("${vs[1]}" == "Vec{ x: ${fx}, y: -2.0 }")
+}
+
+test "a record rebuilt from its own fields, in a local and in a list slot" {
+    let xs: List<u32> = hashed()
+    var p = Pack{ a: u8.wrap(xs[1]), b: i8.wrap(xs[2]), c: u16.wrap(xs[3]), d: i32.wrap(xs[4]) }
+    let was: Pack = p
+    p = Pack{ a: u8.wrap(p.b), b: i8.wrap(p.a), c: u16.wrap(p.d), d: i32(p.c) }
+    testing::expect(p.a == u8.wrap(was.b) && p.b == i8.wrap(was.a))
+    testing::expect(p.c == u16.wrap(was.d) && p.d == i32(was.c))
+    var v = Vec{ x: f32(xs[5] % 100), y: -0.5 }
+    v = Vec{ x: v.y, y: v.x }
+    testing::expect(v.x == -0.5 && v.y == f32(xs[5] % 100))
+    var ps = List<Pack>.new()
+    ps->push(was)
+    ps[0] = Pack{ a: ps[0].a +% 1, b: ps[0].b, c: ps[0].c, d: ps[0].d -% 1 }
+    ps[0] = Pack{ a: u8.wrap(ps[0].c), b: -1, c: u16(ps[0].a), d: ps[0].d }
+    testing::expect(ps[0].a == u8.wrap(was.c) && ps[0].b == -1)
+    testing::expect(ps[0].c == u16(was.a +% 1) && ps[0].d == was.d -% 1)
+}
+
+test "an [8]u8 of eight one-byte fields" {
+    let xs: List<u32> = hashed()
+    let a: [8]u8 = [
+        u8.wrap(xs[0]),
+        u8.wrap(xs[1]),
+        255,
+        u8.wrap(xs[3]),
+        0,
+        u8.wrap(xs[5]),
+        u8.wrap(xs[6]),
+        u8.wrap(xs[7]),
+    ]
+    var sum: u32 = 0
+    for i in 0..<8 {
+        sum +%= u32(a[i]) << u32(i % 4 * 8)
+    }
+    var want: u32 = 255 << 16
+    for i in [_]usize([0, 1, 3, 5, 6, 7]) {
+        want +%= u32(u8.wrap(xs[i])) << u32(i % 4 * 8)
+    }
+    testing::expect(sum == want && a[2] == 255 && a[4] == 0)
+}

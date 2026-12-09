@@ -1,0 +1,561 @@
+"""Scoreboard fixtures, lane builds, and semantic checks."""
+
+from decimal import Decimal, DecimalException
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess as sp
+
+from common import ROOT, capture
+from lox.oracle import lox_signature
+
+BENCH = ROOT / 'bench'
+FROZEN = BENCH / 'frozen'
+FROZEN_MAINS = ('sort', 'map', 'lru', 'trees', 'json', 'sieve', 'set')
+# Standalone mains check the same output in every lane and have no frozen graph.
+STANDALONE_OUTPUTS = {
+    'raytrace-main': dict(expected='200 112 5089453943324736248\n', work=200 * 112 * 4),
+    'nbody-main': dict(expected='-0.169075164\n-0.169083134\n', work=5_000_000),
+    'spectralnorm-main': dict(expected='1.274224153\n30417.857888383\n', work=40 * 3200**2),
+    'mandelbrot-main': dict(expected_sha256='903950a93b36af655e34a80d30b59177e20d8fd22886db375e87c8f21083d592',
+                           work=3001**2),
+}
+# Workloads with a live handwritten C runtime target: aim, maximum (Kova CPU / C CPU).
+C_CPU_TARGETS = {'raytrace-main': (1.5, 2.0)}
+STANDALONE_MAINS = tuple(row.removesuffix('-main') for row in STANDALONE_OUTPUTS)
+CHECKSUM_MAINS = (*FROZEN_MAINS, *STANDALONE_MAINS)
+LOX_INPUTS = ('binary_trees', 'equality', 'fib', 'instantiation', 'invocation', 'method_call',
+              'properties', 'string_equality', 'trees', 'zoo', 'zoo_batch')
+LOX_ROWS = tuple(f'lox/{name}/{size}' for name in LOX_INPUTS for size in ('smoke', 'full'))
+
+LOC = {'5000': 'synthetic-smoke', '200000': 'synthetic-full', 'zig-std': 'zig-std', 'zig-lib': 'zig'}
+REFERENCES = ('clang', 'c-handwritten', 'matched', 'go', 'rust')
+MATCHED_RUNTIME = ('crt1.o', 'libkova-heap.a', 'libc.a', 'libzigc.a', 'libcompiler_rt.a')
+TEXT_WORK = {'lines': 3_360_000, 'split': 18_462_606, 'words': 21_822_600}
+CHECKSUM_WORK = dict(sort=10_000_000, map=9_000_000, lru=10_000_000, trees=68_332_206,
+                     json=45_000, sieve=200_000_000, set=9_000_000)
+# Single-file ports qualified against the scoreboard's fixed inputs and checksums.
+HANDWRITTEN = {
+    'sort': 'fa358eaf0e4aab570bd06f79470e903292a7ecde598b3935c58c06b4e1693445',
+    'map': 'd95bb81e418f3b15735503db92d0e8db8512eeb20d6972d1da1328ea9a1dcdba',
+    'lru': '98a2caae563b6e168665cdbb4761d2e223a3f78e6008d272ce0fc828678257b2',
+    'trees': 'e87fe97b0fbe86789a48233537901a52a4291bc9443418f26e58f5e1007e9326',
+    'sieve': 'ec742488ef4a905c5a57a492d8984fe7c1d52080871f8eac1d5f1ae884b467a9',
+    'raytrace': '6a0e6d8c9dc5e855065565e5b8d05757b8052159eac41c63a16aca526fcf3961',
+    'nbody': '34d90512ef5c10b04892bc2c7b78ebae73165fa0d43650242eec2d75d3377122',
+    'spectralnorm': '40d8ed83a631a7e5d90df07a6867bc27fcb1f77165fca2ffbd8f8acad8b948c9',
+    'mandelbrot': '6973054d2dd44fdac4eab04dc341e7e19f00210429eb8a85edfd26998a09ce49',
+}
+STANDALONE_CFLAGS = ('--no-default-config', '-march=x86-64', '-O2', '-ffp-contract=off', '-lm')
+# Use the baseline ISA even if the local toolchain is configured for a newer CPU.
+PORT_ENV = dict.fromkeys(STANDALONE_MAINS, {
+    'go': {'GOAMD64': 'v1'},
+    'rust': {'RUSTFLAGS': '-Ctarget-cpu=x86-64', 'RUSTC_WRAPPER': '', 'RUSTC_WORKSPACE_WRAPPER': ''},
+})
+REL_CFLAGS = ('-std=gnu11', '-O2', '-fstack-clash-protection', '-ffp-contract=off',
+              '--param=max-inline-insns-single=200', '--param=max-inline-insns-auto=30',
+              '-Wno-unused-command-line-argument')
+
+
+class NotComparable(ValueError):
+    pass
+
+
+def packages():
+    """Yield (source directory, executable name, action names), once per build."""
+    for name in CHECKSUM_MAINS:
+        yield BENCH / name / 'kova', name, [f'{name}-main']
+    yield BENCH / 'lox/kova', 'lox', LOX_ROWS
+    yield BENCH / 'loc/kova', 'loc', [f'loc/{case}' for case in LOC]
+    yield BENCH / 'text_walks/kova', 'text_walks', [f'text_walks/{mode}' for mode in TEXT_WORK]
+
+
+def select(only, full):
+    """Rows by exact name, or a package's rows in the mode's set: the default leaves out Lox full inputs
+    and every LOC tree but the 5,000-file one."""
+    mains = [f'{name}-main' for name in CHECKSUM_MAINS]
+    all_rows = [*mains, *LOX_ROWS,
+                *(f'loc/{key}' for key in LOC), *(f'text_walks/{key}' for key in TEXT_WORK)]
+    mode_rows = all_rows if full else [k for k in all_rows if not k.endswith('/full') and
+                                       (not k.startswith('loc/') or k == 'loc/5000')]
+    if not only:
+        return mode_rows
+    selected = set()
+    for name in only:
+        matches = [k for k in all_rows if k in (name, f'{name}-main')] or [
+            k for k in mode_rows if k.startswith(name + '/')]
+        if not matches:
+            raise ValueError(f'unknown row or package {name!r}; rows: {", ".join(all_rows)}')
+        selected.update(matches)
+    return [k for k in all_rows if k in selected]
+
+
+def action_key(key):
+    parts = key.split('/')
+    if parts[0] == 'lox':
+        return f'lox-{parts[2]}-{parts[1]}'
+    if parts[0] == 'loc':
+        return f'loc-{LOC[parts[1]]}-w1'
+    if parts[0] == 'text_walks':
+        return f'text-{parts[1]}'
+    return key
+
+
+def digest(path):
+    with open(path, 'rb') as f:
+        return hashlib.file_digest(f, 'sha256').hexdigest()
+
+
+def file_hashes(path, pattern='*'):
+    return {str(p.relative_to(path)): digest(p) for p in sorted(path.rglob(pattern)) if p.is_file()}
+
+
+def verify(path, expected):
+    if digest(path) != expected:
+        raise ValueError(f'SHA-256 mismatch: {path}')
+
+
+def require_static(exe):
+    elf = capture('readelf', '-lWd', exe)
+    if re.search(r'\b(?:INTERP|NEEDED)\b', elf):
+        raise ValueError(f'not statically linked: {exe}')
+    return elf
+
+
+def frozen_archive():
+    archive = FROZEN / 'final-c.tar.zst'
+    if archive.is_file():
+        return archive
+    shared = Path(capture('git', '-C', ROOT, 'rev-parse', '--path-format=absolute', '--git-common-dir'))
+    archive_in_main = shared.parent / archive.relative_to(ROOT)
+    if archive_in_main.is_file():
+        return archive_in_main
+    raise FileNotFoundError(
+        f'{archive} missing; fetch it with: '
+        'gh release download frozen-c-reference -p final-c.tar.zst -D bench/frozen')
+
+
+def open_frozen(out, keys, references, build_graphs=(), build_keys=()):
+    archive = frozen_archive()
+    verify(archive, (FROZEN / 'final-c.tar.zst.sha256').read_text().split()[0])
+    tar = ['tar', '-I', 'zstd']
+    raw = sp.check_output([*tar, '-xOf', archive, 'final/manifest.json'])
+    (out / 'frozen-manifest.json').write_bytes(raw)
+    m = json.loads(raw)
+    if m['format'] != 3 or m['canonical'] != 'clang':
+        raise ValueError('unexpected frozen manifest')
+    actions = [m['actions'][action_key(k)] for k in keys]
+    paths = set()
+    for a in actions:
+        if 'input' in a:
+            paths.add('oracle/' + a['input'])
+        if a['kind'] == 'loc':
+            paths.add('oracle/fixtures/' + a['expected'])
+    if references:
+        for graph in {a['graph'] for a in actions}:
+            paths.add(f'graphs/{graph}/clang/stored')
+            paths.add(c_source(graph, m).as_posix())
+        paths.add('oracle/hash-entropy.so')
+    for graph in {*build_graphs, *(m['actions'][action_key(k)]['graph'] for k in build_keys)}:
+        paths.add(f'graphs/{graph}/clang/tree')
+    # Tar consumes descendants when selecting a directory; do not ask for a child twice.
+    paths = {p for p in paths if not any(str(parent) in paths for parent in Path(p).parents)}
+    if paths:
+        sp.run([*tar, '-xf', archive, '-C', out, *('final/' + p for p in sorted(paths))], check=True)
+    final = out / 'final'
+    directories = tuple(p + '/' for p in paths if (final / p).is_dir())
+    expected = {name: sha for name, sha in m['files'].items() if name in paths or name.startswith(directories)}
+    expected_links = {name: target for name, target in m['links'].items()
+                      if name in paths or name.startswith(directories)}
+    for p in final.rglob('*'):
+        name = str(p.relative_to(final))
+        if p.is_symlink():
+            if expected_links.pop(name, None) != os.readlink(p):
+                raise ValueError(f'unexpected fixture symlink: {p}')
+        elif p.is_file():
+            verify(p, expected.pop(name))
+    if expected or expected_links:
+        raise ValueError(f'missing frozen files: {list(expected or expected_links)[:3]}')
+    return m
+
+
+def c_source(graph, m):
+    steps = [s for s in m['graphs'][graph]['clang']['steps'] if s.get('kind') == 'compile']
+    if len(steps) != 1 or 'main.c' not in steps[0]['argv']:
+        raise ValueError(f'{graph}: matched C only supports captured single-TU main graphs')
+    return Path('graphs', graph, 'clang/tree', steps[0]['cwd'], 'main.c')
+
+
+# Only these exact source changes may be compared against the captured C build.
+# Each affected row still has to pass the captured oracle.
+SOURCE_CHANGES = {
+    'sort-main': ({'main.kova': '4b854b40ea7f1e19a13ffe2eb8f0901bc7a213fcd23a9bd59f51f4ee0c09cae2'},
+                  'the comparator sort is spelled sort_by; same comparator and stable sort'),
+    'map-main': ({'main.kova': 'dcaa7d2373fa5a07f4fbb52624b1c4a01cb6be5dd35cacc91b5cbf0579ba08d2'},
+                 'key pairs using keys.chunks(2), with unchanged removals'),
+    'trees-main': ({'trees.kova': 'e36e3c4e7465254cd503bcca59d3d81b6fe52f2ed9fd71e1f2744ecbaae9451d'},
+                   'loop and match syntax differ from the capture'),
+    'json-main': ({'json.kova': '47e3a5a86d0b7097086bf7fc2920f28bcf999ab35b15d375b1e1af9fe13b5550',
+                   'main.kova': '544d7c9b624704e4a81f9088034a18a895187163311f67146ae6f00e43314583',
+                   'parse.kova': '3924536d5bff6aaa8666fa4ae2e884e413c190c38979b4789e726f5e0b6a38e6',
+                   'write.kova': '5bfc0b331be9d2c33d7c7d9b1d31ec6ad20a629a00830a9b47273b6ccfe56fa5'},
+                  'match syntax, range bounds, result spelling, byte indexing and the byte-to-string constructor name differ from the capture; strings are built in place and unescaped runs copied whole'),
+    'sieve-main': ({'main.kova': 'cdd3942fc45ed0a713010c1ec0e881ec63d478081619af3626f663763deae45a'},
+                   'three-part loops as condition loops'),
+    'set-main': ({'main.kova': '454ef93c60cc1d56e222568fbbed2415ca2cc7b7ea63427cdb663ab2ae5210be'},
+                 'range bounds parenthesised'),
+    'loc': ({'src/count.kova': 'ebc8d37066f6fc21f8a9539ca8dc135f701f5b7a9a1f0064f898f5acaead657f',
+             'src/main.kova': 'a25c0279076a3ad6d0b26a847916fabba55097da7d01a357ec0e585a414fee1d'},
+            'worker task group, match syntax, the byte-to-string constructor name and the comparator sort spelled sort_by differ from the capture; text uses growable String builders'),
+    'lox': ({'src/classes.kova': '97388c92b42b3ff63f6497722c8f78e7cac294e18a70c166627669d5d3ebf923',
+             'src/interpreter.kova': '734ec1a0fb1cbee9b86e9a42953db74dc6e09d44c387473a44a932577d3b056a',
+             'src/interpreter.test.kova': 'cd0ae1d2e53b84ef6b0a78f10e14e51eb27a6c64abad914363de569488f68a1f',
+             'src/main.kova': '951d6aa396074a660ef094521f2b693165826d28c96354fe65980fa36697fa1d',
+             'src/number.kova': 'f15fe418cb48e1af582e56689110bcc07e5d44619de03dd626d0bd2b1d21ff19',
+             'src/parser.kova': 'af8a7d4d985b112a27282e16d78fb7accfc5970a7ca4a1063266f423c509a65f',
+             'src/resolver.kova': '30a8c73bf93974fc551ca474c545eaa17097c5e23373d86ac9350356b99f6f4d',
+             'src/scanner.kova': '0c8f302bd38f6a4eec77562eea16cd70894a73342045cbc05f475a48fcbc08a8',
+             'src/value.kova': 'e01cd7af38d11000e37ae8fd02576ff75bf75e63f8ca206d62ce9f0df3cbba2d'},
+            'match and result spelling, parenthesized range bounds, direct byte indexing, branch-initialized lets and declared equality'),
+    'text-walks': ({'main.kova': '2c0b682e703a67dacb7fbcd4d15faccb4e9a29b9d8ff79e36d1e23e84b735f26'},
+                   'fixture comment and growable String text builder'),
+    'llm_server': ({'src/main.kova': 'fe03a27d3bc8d026a4a931a8305b209e9534a296f30a5e84542d33001aaa7e9c',
+                    'src/proxy.test.kova': '2076bba8cbdccb2c43df46b01e91b5de1cb60ce01a1e9d3794f1e800d4d4067c',
+                    'src/server.kova': '0ad653411b7380a03a79fdca1e1a213044d8bf17660cd77d471738ae24440591',
+                    'src/server.test.kova': '8540376e8069822a3d62f0084beaaf820aa925b9d104c011144b5e3735528e82'},
+                   'HTTP header accessor, JSON error type, match syntax, test I/O and test result spelling differ from the capture; text uses growable String builders'),
+}
+
+
+def require_frozen_source(m, graph, source):
+    """Refuse a Kova application that differs from the frozen capture, unless SOURCE_CHANGES allows exactly that
+    drift; return the report label for an allowed drift, else None."""
+    # Check the application, not std: the compiler and std are under test. The
+    # quiet mains in particular rely on their own assertions at runtime.
+    captured = m['graphs'][graph]['clang']['capture']['argv'][-1].split('/source/', 1)[1]
+    prefix = f'graphs/{graph}/clang/tree/source/{captured}/'
+    expected = {p.removeprefix(prefix): sha for p, sha in m['files'].items()
+                if p.startswith(prefix) and p.endswith('.kova')}
+    # Flat captures name files from the root module; packaged sources put that module in src/.
+    if all('/' not in p for p in expected):
+        source = {p.removeprefix('src/'): sha for p, sha in source.items()}
+    changed = sorted(p for p in source.keys() | expected.keys() if source.get(p) != expected.get(p))
+    allowed, reason = SOURCE_CHANGES.get(graph, ({}, None))
+    refused = [p for p in changed if p not in allowed or allowed[p] != source.get(p)]
+    if not expected or refused:
+        raise ValueError(f'{graph}: Kova application differs from frozen capture: {", ".join(refused or changed)}')
+    return f'source changed since capture: {", ".join(changed)} ({reason})' if changed else None
+
+
+def marked(name, changed):
+    """A summary-table cell for a row whose ratios rest on an allowed source change (require_frozen_source's label)."""
+    return f'{name} (source changed since capture)' if changed else name
+
+
+def runtime(kova):
+    return Path(kova).parent / 'kova-runtime/x86_64-linux-musl'
+
+
+def matched_runtime(kova):
+    return {name: digest(runtime(kova) / name) for name in MATCHED_RUNTIME}
+
+
+def reference_source(package, lane):
+    """The checkout directory a C or port lane builds from, or None if the package has none."""
+    src = BENCH / package / ('c' if lane == 'c-handwritten' else lane)
+    return src if src.is_dir() else None
+
+
+def compiler_info(kova):
+    bundle = runtime(kova)
+    archives = sorted([*bundle.glob('*.a'), *bundle.glob('crt1.o')])
+    return {'path': str(kova), 'sha256': digest(kova), 'runtime': {p.name: digest(p) for p in archives}}
+
+
+def provenance(out, m):
+    return {'git': m['source_git'], 'manifest': digest(out / 'frozen-manifest.json'),
+            'archive': (FROZEN / 'final-c.tar.zst.sha256').read_text().split()[0],
+            'toolchains': m['toolchains'], 'seed': m['hash_entropy']['bytes']}
+
+
+def tools():
+    cpu = [line for line in capture('lscpu').splitlines() if not line.startswith('CPU(s) scaling MHz:')]
+    result = {'kernel': capture('uname', '-srvmo'), 'cpu': '\n'.join(cpu),
+              'build_affinity': sorted(os.sched_getaffinity(0)), 'measurement_cpu': 5}
+    policy = Path('/sys/devices/system/cpu/cpu5/cpufreq')
+    result['cpu_policy'] = {name: p.read_text().strip() for name in
+                            ('scaling_governor', 'scaling_min_freq', 'scaling_max_freq', 'energy_performance_preference')
+                            if (p := policy / name).is_file()}
+    # Counter collection is optional; even a broken perf must not stop preparation.
+    if shutil.which('perf'):
+        try:
+            version = sp.check_output(['perf', '--version'], stderr=sp.DEVNULL, text=True, timeout=5).strip()
+            if version:
+                result['perf'] = version.splitlines()[0]
+        except (OSError, sp.SubprocessError):
+            pass
+    for tool, flag in [('zig', 'version'), ('go', 'version'), ('rustc', '--version'), ('cargo', '--version'),
+                       ('ldd', '--version'), ('clang', '--version'), ('cc', '--version')]:
+        if shutil.which(tool):
+            result[tool] = capture(tool, flag).splitlines()[0]
+    return result
+
+
+def logged(cmd, out, **kw):
+    with out.open('w') as log:
+        sp.run(cmd, stdout=log, stderr=sp.STDOUT, check=True, timeout=180, **kw)
+
+
+def binary(exe, **info):
+    return {'exe': str(exe), 'sha256': digest(exe), **info}
+
+
+def matched(out, package, graph, m, kova):
+    source = out / 'final' / c_source(graph, m)
+    dest = package / 'matched'
+    dest.mkdir()
+    exe, obj, linkmap = (dest / n for n in ('program', 'main.o', 'link.map'))
+    step = next(s for s in m['graphs'][graph]['clang']['steps'] if s.get('kind') == 'compile')
+    flags = [a for a in step['argv'][:step['argv'].index('-c')] if not a.startswith('--param=')]
+    cc = ['zig', 'cc', '-target', 'x86_64-linux-musl', '-fno-pic', '-fno-pie', *flags, '-c', str(source), '-o', str(obj)]
+    bundle = runtime(kova)
+    crt, *libs = (bundle / name for name in MATCHED_RUNTIME)
+    link = ['zig', 'ld.lld', '-static', '-nostdlib', '--gc-sections', '-Map=' + str(linkmap), '-o', str(exe),
+            str(crt), str(obj), *map(str, libs)]
+    env = dict(os.environ, LC_ALL='C', ZIG_LOCAL_CACHE_DIR=str(dest / 'zig-local'),
+               ZIG_GLOBAL_CACHE_DIR=str(out / 'zig-cache'))
+    logged(cc, dest / 'cc.log', env=env)
+    logged(link, dest / 'link.log', env=env)
+    require_static(exe)
+    nm = capture('nm', '--defined-only', exe)
+    (dest / 'symbols').write_text(nm + '\n')
+    symbols = {p[2]: p[0] for s in nm.splitlines() if len(p := s.split()) == 3}
+    bind = linkmap.read_text()
+    if ('malloc' not in symbols or not any(symbols.get(alias) == symbols['malloc'] for alias in ('mi_malloc', 'c.malloc'))
+            or not re.search(r'libkova-heap\.a\([^\n]+\):\(\.text[^\n]*\)[^\n]*\n(?:[^\n]*\n){0,12}[^\n]*\bmalloc\b', bind)):
+        raise ValueError(f'malloc not proven to use the shipped heap: {linkmap}')
+    return binary(exe, build=[cc, link], runtime=matched_runtime(kova),
+                  io=m['graphs'][graph]['clang']['io_backend'])
+
+
+def port(package, src, lane):
+    dest = package / lane
+    dest.mkdir()
+    home = Path.home()
+    env = dict(PATH=os.environ['PATH'], LC_ALL='C', GOTOOLCHAIN='local', GOPROXY='off', GOSUMDB='off',
+               GOENV='off', GOCACHE=str(package.parent.parent / 'go-cache'))
+    env.update({k: os.environ[k] for k in ('RUSTUP_HOME', 'CARGO_HOME') if k in os.environ})
+    # Rustup needs HOME. The lockfile and offline flag disallow a dependency resolution over the network.
+    env.update(HOME=str(home), CARGO_TARGET_DIR=str(dest / 'target'), CGO_ENABLED='0')
+    env.update(PORT_ENV.get(package.name, {}).get(lane, {}))
+    if lane == 'go':
+        exe = dest / 'program'
+        cmd = ['go', 'build', '-p', '2', '-trimpath', '-o', str(exe), '.']
+    else:
+        exe = dest / 'target/release' / re.search(r'^name = "([^"]+)"', (src / 'Cargo.toml').read_text(), re.M)[1]
+        cmd = ['cargo', 'build', '--release', '--locked', '--offline', '-j2']
+    logged(cmd, dest / 'build.log', env=env, cwd=src)
+    return binary(exe, build=cmd, build_env=env, source=file_hashes(src))
+
+
+def handwritten_flags(name):
+    return STANDALONE_CFLAGS if name in STANDALONE_MAINS else REL_CFLAGS
+
+
+def handwritten(package, src, host_inputs):
+    source = file_hashes(src)
+    want = HANDWRITTEN.get(package.name)
+    if not want or source != {'main.c': want}:
+        raise NotComparable('C port source is not qualified for this scoreboard input')
+    dest = package / 'c-handwritten'
+    dest.mkdir()
+    exe = dest / 'program'
+    cmd = ['clang', '-o', str(exe), str(src / 'main.c'), *handwritten_flags(package.name)]
+    env = dict(PATH=os.environ['PATH'], LC_ALL='C')
+    logged(cmd, dest / 'build.log', env=env)
+    return binary(exe, build=cmd, build_env=env, source=source, host=verify_host(exe, host_inputs),
+                  hash_entropy='none: deterministic unkeyed hash' if package.name in ('map', 'lru') else 'none')
+
+
+def prepare_lanes(out, package, graph, m, lanes, errors, excluded, kova, wanted):
+    seed = m['hash_entropy']['bytes'] if graph else None
+    hashed = bool(graph and m['graphs'][graph]['clang']['hash_return_address'] is not None)
+    if hashed:
+        for lane in ('native', 'base'):
+            if lane in lanes:
+                lanes[lane].update(seed=seed, entropy='getrandom8')
+    for lane in wanted:
+        try:
+            src = reference_source(package.name, lane)
+            if lane not in ('clang', 'matched') and src is None:
+                raise ValueError(f'{package.name}: missing {lane} port')
+            if lane == 'clang':
+                exe = out / f'final/graphs/{graph}/clang/stored'
+                verified = verify_host(exe, m['host_inputs'])
+                b = binary(exe, host=verified, io=m['graphs'][graph]['clang']['io_backend'])
+                site = m['graphs'][graph]['clang']['hash_return_address']
+                if site is not None:
+                    b.update(seed=seed, site=site, interposer=str(out / 'final/oracle/hash-entropy.so'))
+            elif lane == 'c-handwritten':
+                b = handwritten(package, src, m['host_inputs'] if graph else None)
+            elif lane == 'matched':
+                b = matched(out, package, graph, m, kova)
+                if hashed:
+                    b.update(seed=seed, entropy='getrandom8')
+            else:
+                b = port(package, src, lane)
+                if graph:
+                    if lane == 'go':
+                        b.update(seed=seed * 2, entropy='aux')
+                    else:
+                        seed_rust(out, b, seed * 2, required=hashed)
+            lanes[lane] = b
+        except NotComparable as e:
+            (excluded if graph else errors)[lane] = str(e)
+        except (KeyError, OSError, ValueError, sp.SubprocessError) as e:
+            errors[lane] = str(e)
+
+
+def verify_host(exe, host_inputs):
+    elf = capture('readelf', '-lW', exe)
+    if not (interp := re.search(r'\[Requesting program interpreter: (/[^\]]+)\]', elf)):
+        raise ValueError(f'{exe}: no ELF interpreter')
+    loader = interp[1]
+    def host_digest(path):
+        if host_inputs is None:
+            return digest(Path(path))
+        if path not in host_inputs:
+            raise ValueError(f'{exe}: unpinned dynamic dependency: {path}')
+        verify(Path(path), host_inputs[path])
+        return host_inputs[path]
+
+    verified = {loader: host_digest(loader)}
+    listing = sp.check_output([loader, '--list', str(exe)], text=True, env={'LC_ALL': 'C'})
+    for line in listing.splitlines():
+        item = line.strip().split(' => ')[-1].split()[0]
+        if item == 'linux-vdso.so.1':
+            continue
+        if not item.startswith('/'):
+            raise ValueError(f'{exe}: unresolved dynamic dependency: {line.strip()}')
+        verified[item] = host_digest(item)
+    return verified
+
+
+def build_launcher(out):
+    exe = out / 'seed-launch'
+    logged(['cc', '-O2', '-Wall', '-Wextra', '-Werror', str(Path(__file__).with_name('scoreboard_seed.c')),
+            '-o', str(exe)], out / 'seed-launch.log')
+    return binary(exe)
+
+
+def seed_rust(out, binary, seed, *, required):
+    symbols = capture('nm', '-S', '--defined-only', '--demangle', binary['exe'])
+    if 'std::sys::random::linux::hashmap_random_keys' not in symbols:
+        if required:
+            raise ValueError('expected Rust hash entropy but its symbol is not identifiable')
+        return
+    match = re.search(r'^([0-9a-f]+) ([0-9a-f]+) [Tt] std::sys::random::linux::getrandom$', symbols, re.M)
+    if not match:
+        raise ValueError('Rust hash entropy site is not identifiable for this toolchain')
+    start, size = (int(n, 16) for n in match.groups())
+    shim = out / 'rust-seed.so'
+    if not shim.exists():
+        logged(['cc', '-O2', '-Wall', '-Wextra', '-Werror', '-shared', '-fPIC',
+                str(Path(__file__).with_name('scoreboard_rust_seed.c')), '-o', str(shim), '-ldl'],
+               out / 'rust-seed.log')
+    binary.update(seed=seed, rust_shim=str(shim), hash_range=[f'{start:x}', f'{start + size:x}'])
+
+
+def launch(launcher, exe, argv, binary, log, env):
+    if 'rust_shim' in binary:
+        path = log.with_suffix('.seed')
+        path.touch(exist_ok=False)
+        lo, hi = binary['hash_range']
+        env = dict(env, SCORE_PRELOAD=binary['rust_shim'], SCORE_HASH_START=lo, SCORE_HASH_END=hi,
+                   SCORE_HASH_EXE=exe, SCORE_HASH_BYTES=binary['seed'], SCORE_HASH_LOG=str(path))
+    if 'interposer' in binary:
+        just = log.with_suffix('.seed')
+        just.touch(exist_ok=False)
+        env = dict(env, SCORE_PRELOAD=binary['interposer'], FROZEN_HASH_SITE=binary['site'], FROZEN_HASH_EXE=exe,
+                   FROZEN_HASH_BYTES=binary['seed'], FROZEN_HASH_LOG=str(just))
+    return [launcher, binary.get('entropy', 'none'), binary.get('seed', '0' * 16),
+            str(log.with_suffix('.seed')), exe, *argv], env
+
+
+def verify_seed(binary, log):
+    if 'seed' in binary:
+        seed = bytes.fromhex(binary['seed'])
+        observed = log.with_suffix('.seed').read_bytes()
+        count, rem = divmod(len(observed), len(seed))
+        if rem or not count or observed != seed * count or (count != 1 and 'rust_shim' not in binary):
+            raise ValueError(f'pinned entropy was not observed: {log}.seed')
+        return count
+    return 0
+
+
+def action(out, m, key):
+    if key in STANDALONE_OUTPUTS:
+        return dict(kind='checksum', graph=key, argv=[], **STANDALONE_OUTPUTS[key])
+    a = m['actions'][action_key(key)].copy()
+    a['argv'] = a.get('argv', [])
+    if 'input' in a:
+        path = out / 'final/oracle' / a['input']
+        a['argv'] = [str(path)]
+        if path.is_dir():
+            files = {k: v for k, v in m['files'].items() if k.startswith('oracle/' + a['input'] + '/')}
+            a['input_sha256'] = hashlib.sha256(json.dumps(files, sort_keys=True).encode()).hexdigest()
+        else:
+            a['input_sha256'] = digest(path)
+    if a['kind'] == 'loc':
+        a['expected'] = (out / 'final/oracle/fixtures' / a['expected']).read_text()
+    return a
+
+
+def warm_fixture(action):
+    if action['kind'] == 'loc':
+        for root, dirs, files in os.walk(action['argv'][0]):
+            dirs[:] = [n for n in dirs if not n.startswith('.') and n not in ('node_modules', 'target', 'zig-out')]
+            for name in files:
+                if not name.startswith('.') and (path := Path(root) / name).is_file():
+                    with path.open('rb') as f:
+                        while f.read(1 << 20):
+                            pass
+
+
+def oracle(a, lane, output):
+    if a['kind'] == 'checksum':
+        if 'expected_sha256' in a:
+            actual, expected = hashlib.sha256(output).hexdigest(), a['expected_sha256']
+        else:
+            actual, expected = output, a['expected'].encode()
+        if actual != expected:
+            raise ValueError(f'{lane}: output failed checksum oracle: {actual[:240]!r} != {expected!r}')
+        return a['work']
+    text = output.decode()
+    if a['kind'] == 'quiet':
+        want = f"{a['checksum']}\n" if lane in ('go', 'rust', 'c-handwritten') else ''
+        if text == want:
+            return CHECKSUM_WORK[a['graph'].removesuffix('-main')]
+        if lane == 'c-handwritten':
+            raise NotComparable(f'C port checksum {text[:80]!r} differs from scoreboard {want!r}')
+    elif a['kind'] == 'text':
+        if re.fullmatch(fr"{a['checksum']} [0-9]+\n", text):
+            return TEXT_WORK[a['argv'][0]]
+    elif a['kind'] == 'loc':
+        if text == a['expected']:
+            total = next(row.split('\t') for row in text.splitlines() if row.startswith('Total\t'))
+            return int(total[1])
+    elif a['kind'] == 'lox':
+        name, rows = a['benchmark'], text.splitlines()
+        want_rows = 6 if name in ('equality', 'string_equality') else 3 if name == 'zoo_batch' else len(a['expected']) + 1
+        if len(rows) == want_rows:
+            try:
+                if (lox_signature(output, name, a['size']) == a['expected'] and
+                        (name != 'zoo' or Decimal(rows[0]) == Decimal(a['expected'][0]))):
+                    return int(Decimal(rows[0])) if name == 'zoo_batch' else 1
+            except (DecimalException, IndexError, ValueError) as e:
+                raise ValueError(f'{lane}: malformed Lox output: {text[:240]!r}') from e
+    raise ValueError(f'{lane}: output failed {a["kind"]} oracle: {text[:240]!r}')

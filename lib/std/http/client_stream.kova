@@ -1,0 +1,176 @@
+// A request whose body is produced over time, the mirror of `http::Stream`.
+import std
+import std::mem
+
+// The outcome of a client stream's write. `Refused` means the peer ended the sending;
+// stop producing the body and use `finish` to get the answer (or the connection error).
+pub enum Upload implements std::Equality {
+    // The chunk was written to the connection.
+    Sent,
+    // The peer closed or rejected the upload before all chunks were sent.
+    Refused,
+}
+
+// A request's body sent as it is produced. It ends with `finish` or `discard`, and the
+// compiler checks that a local one does (`unfinished-writer`), except on a path that
+// leaves by an error, which cuts it. A client stream is never sent again.
+#used_up(
+    finish,
+    discard,
+    what: "an `http::ClientStream`",
+    lost: "its body would end short, with no line to say so",
+    fix: "`let response = try (own {x}).finish(io)` ends the body and gives the answer, and `(own {x}).discard()` gives the stream up on purpose",
+    fix_without_try: "`(own {x}).discard()` gives the stream up on purpose; to end the body, `let response = (own {x}).finish(io)`, then test `response.error`",
+)
+pub struct ClientStream {
+    // A handle on the client, which the connection goes back to once the answer is read.
+    client: Client,
+    going: ?Outgoing,  // null after an overrun closed the connection
+    remaining: ?u64,  // null for chunked framing
+    head_only: bool,
+    url: String,
+    key: String,
+}
+
+// Sends the head of `request`, which `new` made, to its URL, chunked, and gives the stream to
+// send the body through. Each wait is held to `io_timed`, which must have a time limit
+// somewhere on its chain, as `io.within(10s)`: one with none panics, before anything goes
+// out. A request made with a body, even an empty one, panics. The URL and the headers are
+// refused as `send` refuses them.
+pub fn ClientStream.open(
+    client: Client,
+    request: ClientRequest,
+    io_timed: std::Io,
+) ClientStream!std::IoError {
+    timed("http::ClientStream.open", io_timed)
+    return try ClientStream.start(client, request, null, "open(client, request, io)", io_timed)
+}
+
+// Like `open`, but sends `content-length: length` and writes the body without chunk framing.
+// A write past `length` gives `TooLarge` without sending the piece and closes the connection;
+// Later writes and `finish` also give `TooLarge`. Otherwise, `finish` before `length` gives
+// `UnexpectedEof`. An already heard refusal takes precedence.
+pub fn ClientStream.open_with_length(
+    client: Client,
+    request: ClientRequest,
+    length: u64,
+    io_timed: std::Io,
+) ClientStream!std::IoError {
+    timed("http::ClientStream.open_with_length", io_timed)
+    return try ClientStream.start(
+        client,
+        request,
+        length,
+        "open_with_length(client, request, length, io)",
+        io_timed,
+    )
+}
+
+fn ClientStream.start(
+    client: Client,
+    request: ClientRequest,
+    length: ?u64,
+    call: String,
+    io: std::Io,
+) ClientStream!std::IoError {
+    if request.with_body {
+        panic("http::ClientStream.${call} with a request constructed with a body, empty or not: a client stream's body is what its writes send: make the request with `http::ClientRequest.new(method, url)`, and give its body to `out->write`")
+    }
+    let target: Target = try target_of(request.url)
+    try request.headers.check_send(true)
+    var head: String = request.head_lines(target)
+    if length == null {
+        head->append("transfer-encoding: chunked\r\n\r\n")
+    } else {
+        head->append("content-length: ${length}\r\n\r\n")
+    }
+    var reused = false
+    let wire: Wire = try client.connect(target, io.world(), false, mut reused, io)
+    var going = Outgoing.on(own wire, client.head_size)
+    try going->put(head, io)
+    return ClientStream{
+        client: client.clone(),
+        going: own going,
+        remaining: length,
+        head_only: request.method == Method.Head,
+        url: request.url.clone(),
+        key: target.key.clone(),
+    }
+}
+
+// Sends `bytes` as one chunk, or as raw bytes after `open_with_length`. An empty piece sends
+// nothing. Once the peer has answered 400 or more, or closed, this gives `Refused` and
+// subsequent writes send nothing. A stop of `io_timed` midway fails, and so does every later
+// write and `finish`.
+#must_use
+pub fn (out: mut ClientStream)->write(bytes: []u8, io_timed: std::Io) Upload!std::IoError {
+    timed("client_stream->write", io_timed)
+    if out.going == null {
+        return std::IoError.TooLarge
+    }
+    let failed: ?std::IoError = out.going.failed
+    if failed != null {
+        return failed
+    }
+    if out.going.refused {
+        return Upload.Refused
+    }
+    if bytes.len() == 0 {
+        return Upload.Sent
+    }
+    let remaining: ?u64 = out.remaining
+    if remaining != null {
+        let count = u64(bytes.len())
+        if count > remaining {
+            // Drop the connection here, even if the caller handles the error and keeps `out`.
+            mem::replace(mut out.going, null)
+            return std::IoError.TooLarge
+        }
+        try out.going->put(bytes, io_timed)
+        out.remaining = remaining - count
+    } else {
+        var chunk = List<u8>.new()
+        chunk->reserve(bytes.len() + 20)
+        chunk->append("${bytes.len():x}\r\n")
+        chunk->append_copies(bytes)
+        chunk->append("\r\n")
+        try out.going->put(chunk, io_timed)
+    }
+    if out.going.refused {
+        return Upload.Refused
+    }
+    return Upload.Sent
+}
+
+// Ends the body and gives the response, at its head, as `send` does: the answer that came
+// while the body went, or the next. A peer that closed with no answer is
+// `std::IoError.Reset`.
+#must_use
+pub fn (out: own ClientStream).finish(io_timed: std::Io) ClientResponse!std::IoError {
+    timed("client_stream.finish", io_timed)
+    var stream: ClientStream = own out
+    let taken: ?Outgoing = mem::replace(mut stream.going, null)
+    if taken == null {
+        return std::IoError.TooLarge
+    }
+    var going: Outgoing = own taken
+    let remaining: ?u64 = stream.remaining
+    if remaining == null {
+        try going->put("0\r\n\r\n", io_timed)
+    } else if remaining != 0 && !going.refused && going.failed == null {
+        return std::IoError.UnexpectedEof
+    }
+    var silent = true
+    return try (own going).response(
+        stream.client,
+        stream.head_only,
+        stream.url,
+        stream.key,
+        mut silent,
+        io_timed,
+    )
+}
+
+// Gives the stream up: the connection closes with the body unfinished, which the peer sees
+// end early.
+pub fn (out: own ClientStream).discard() {}

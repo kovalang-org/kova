@@ -1,0 +1,89 @@
+import c
+import std
+import std::testing
+
+struct Guard implements std::Cleanup {
+    id: u32,
+}
+
+#c(never_blocks)
+fn (g: mut Guard)->cleanup() {
+    c::record_drop(g.id)
+}
+
+iterator inner() Guard {
+    let held = Guard{ id: 2 }
+    testing::expect(held.id == 2)
+    yield Guard{ id: 1 }
+    panic("the inner iterator must stop at the first yield")
+}
+
+iterator delegator() Guard {
+    let held = Guard{ id: 3 }
+    testing::expect(held.id == 3)
+    for item in inner() {
+        yield item
+    }
+}
+
+enum Exit implements std::Equality {
+    Break,
+    Return,
+    Error,
+}
+
+enum Failed implements std::Error, std::Equality {
+    Stop,
+}
+
+fn check(n: u32, route: Exit) u32!Failed {
+    if route == Exit.Error {
+        return Failed.Stop
+    }
+    return n
+}
+
+fn apply(n: u32, f: fn(u32) u32!Failed) u32!Failed {
+    return try f(n)
+}
+
+fn (route: Exit).leave() u32!Failed {
+    let last = Guard{ id: 4 }
+    for item in delegator() {
+        let value: u32 = try apply(2, fn(n: u32) u32!Failed {
+            return try apply(n, fn(k: u32) u32!Failed {
+                return try check(k + item.id + last.id, route)
+            })
+        })
+        if route == Exit.Break {
+            break
+        }
+        return value + last.id
+    }
+    return last.id
+}
+
+#c(never_blocks)
+fn (route: Exit).exercise() {
+    let result: u32!Failed = route.leave()
+    testing::expect(c::take_drop_order() == 1234)
+    if route == Exit.Error {
+        testing::expect_err(result, Failed.Stop)
+    } else if route == Exit.Return {
+        testing::expect(result.error == null && result == 11)
+    } else {
+        testing::expect(result.error == null && result == 4)
+    }
+}
+
+test "break unwinds the pass, producer, delegator and caller in order" {
+    Exit.Break.exercise()
+}
+
+test "return unwinds the pass, producer, delegator and caller in order" {
+    Exit.Return.exercise()
+}
+
+test "try unwinds the pass, producer, delegator and caller in order" {
+    Exit.Error.exercise()
+}

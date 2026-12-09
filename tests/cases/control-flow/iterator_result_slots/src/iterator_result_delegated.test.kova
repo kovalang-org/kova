@@ -1,0 +1,99 @@
+import std
+import std::ptr
+import std::testing
+
+struct Checkpoint implements std::Cleanup, std::Error {
+    log: Ptr<u32>,
+    digit: u32,
+    text: String,
+}
+
+fn (p: mut Checkpoint)->cleanup() {
+    ptr::write(p.log, ptr::read(p.log) * 10 + p.digit)
+}
+
+iterator leaf(text: String, log: Ptr<u32>, mode: u8) String in text {
+    let marker = Checkpoint{ log: log, digit: 2, text: "leaf marker".clone() }
+    if marker.text.len() != 0 && mode == 4 {
+        panic("producer stopped before yield")
+    }
+    yield text
+    if mode != 0 {
+        panic("producer resumed after exit")
+    }
+}
+
+iterator delegate(text: String, log: Ptr<u32>, mode: u8) String in text {
+    for item in leaf(text, log, mode) {
+        yield item
+    }
+}
+
+iterator enclosing(text: String, log: Ptr<u32>, mode: u8) String in text {
+    let marker = Checkpoint{ log: log, digit: 3, text: "enclosing marker".clone() }
+    for item in delegate(text, log, mode) {
+        if marker.text.len() != 0 {
+            yield item
+        }
+    }
+}
+
+fn maybe_error(mode: u8, log: Ptr<u32>) !Checkpoint {
+    if mode == 3 {
+        return Checkpoint{ log: log, digit: 5, text: "owned failure".clone() }
+    }
+}
+
+fn select(source: String, log: Ptr<u32>, mode: u8) String!Checkpoint in source {
+    let marker = Checkpoint{ log: log, digit: 4, text: "caller marker".clone() }
+    for item in enclosing(source, log, mode) {
+        let consumer = Checkpoint{ log: log, digit: 1, text: item.clone() }
+        if mode == 5 && consumer.text.len() != 0 {
+            panic("consumer stopped during yield")
+        }
+        if mode == 1 {
+            break
+        }
+        try maybe_error(mode, log)
+        if mode == 2 {
+            return item
+        }
+    }
+    if marker.text.len() == 0 {
+        panic("unexpected empty marker")
+    }
+    return "fallback"
+}
+
+fn check_error(source: String, log: Ptr<u32>) {
+    let result: String!Checkpoint = select(source, log, 3)
+    if result.error == null {
+        panic("lost the error tag")
+    }
+    let problem: Checkpoint = own result.error
+    testing::expect(problem.text == "owned failure" && ptr::read(log) == 1234)
+}
+
+test "continuation returns a borrowed item or transfers the one owned error" {
+    let source: String = "backed by the caller".clone()
+    var digits: u32 = 0
+    let log: Ptr<u32> = ptr::of(mut digits)
+    testing::expect((try select(source, log, 0)) == "fallback" && ptr::read(log) == 1234)
+    ptr::write(log, 0)
+    testing::expect((try select(source, log, 1)) == "fallback" && ptr::read(log) == 1234)
+    ptr::write(log, 0)
+    testing::expect((try select(source, log, 2)) == source && ptr::read(log) == 1234)
+    ptr::write(log, 0)
+    check_error(source, log)
+    testing::expect(ptr::read(log) == 12345 && source == "backed by the caller")
+}
+
+test "producer panic through delegation" panics "producer stopped before yield" {
+    var log: u32 = 0
+    testing::expect((try select("producer", ptr::of(mut log), 4)) == "fallback")
+}
+
+test "consumer panic through delegation" panics "consumer stopped during yield" {
+    var log: u32 = 0
+    testing::expect((try select("consumer", ptr::of(mut log), 5)) == "fallback")
+}

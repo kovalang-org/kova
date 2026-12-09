@@ -1,0 +1,172 @@
+import std
+import std::ascii
+
+// A line of an HTTP message's head. The name is in lower case.
+pub struct Header implements std::Equality {
+    // Lower-case HTTP header field name.
+    pub name: String,
+    // Header field value.
+    pub value: String,
+}
+
+// Only add_cookie can mark a line as a valid Set-Cookie. A raw put must clear
+// that mark when it replaces a value, even if the new value is identical.
+struct HeaderLine {
+    field: Header,
+    valid_cookie: bool = false,
+}
+
+// The header lines of a message, in order and with lower-case names. A name may
+// have more than one line. Lookups and changes compare names without case.
+pub struct Headers {
+    lines: List<HeaderLine>,
+}
+
+// No header fields.
+pub fn Headers.new() Headers {
+    return Headers{ lines: List<HeaderLine>.new() }
+}
+
+// Replaces every line of `name` with one, at the first one's position, or appends
+// a line if none matched. The header is checked where it is sent, not here.
+pub fn (headers: mut Headers)->put(name: String, value: String) {
+    let lowered: String = ascii::lower(name)
+    for i in 0..<headers.lines.len() {
+        if headers.lines[i].field.name == lowered {
+            headers.lines[i].field.value = value.clone()
+            headers.lines[i].valid_cookie = false
+            headers->remove_from(lowered, i + 1)
+            return
+        }
+    }
+    headers->append_line(own lowered, value)
+}
+
+// Appends one more line of `name`, without joining it to others. The header is
+// checked where it is sent, not here.
+pub fn (headers: mut Headers)->add(name: String, value: String) {
+    headers->append_line(ascii::lower(name), value)
+}
+
+// An ordinary line, with the name already in lower case.
+fn (headers: mut Headers)->append_line(name: own String, value: String) {
+    headers->append_field(Header{ name: own name, value: value.clone() })
+}
+
+fn (headers: mut Headers)->append_field(field: own Header) {
+    headers.lines->push(HeaderLine{ field: own field, .. })
+}
+
+// The first line's value for `name`, or null where there is none.
+pub fn (headers: Headers).first(name: String) ?String in headers {
+    for h in headers.lines {
+        if ascii::eq_ignore_case(h.field.name, name) {
+            return h.field.value
+        }
+    }
+    return null
+}
+
+// Each line's value for `name`, in order, never joined with commas.
+pub iterator (headers: Headers).values(name: String) String in headers {
+    for h in headers.lines {
+        if ascii::eq_ignore_case(h.field.name, name) {
+            yield h.field.value
+        }
+    }
+}
+
+// Each header line in order, with repeated names kept separate.
+pub iterator (headers: Headers).entries() Header in headers {
+    for h in headers.lines {
+        yield h.field
+    }
+}
+
+// Removes every line of `name`, keeping the others in order.
+pub fn (headers: mut Headers)->remove(name: String) {
+    headers->remove_from(name, 0)
+}
+
+fn (headers: mut Headers)->remove_from(name: String, start: usize) {
+    var i: usize = start
+    for i < headers.lines.len() {
+        if ascii::eq_ignore_case(headers.lines[i].field.name, name) {
+            headers.lines->remove_at(i)
+        } else {
+            i += 1
+        }
+    }
+}
+
+fn typed_headers(content_type: String) Headers {
+    var headers = Headers.new()
+    headers->add("content-type", content_type)
+    return headers
+}
+
+// Tracks the singleton names on a request head, whether sent or received.
+struct RequestSingletons {
+    seen: u8,
+}
+
+// Records a lower-case name and reports whether it is a singleton already seen.
+fn (singletons: mut RequestSingletons)->repeats(name: String) bool {
+    let names: [_]String = ["content-type", "content-length", "host", "authorization"]
+    for i in 0..<names.len() {
+        if names[i] == name {
+            let bit: u8 = u8(1) << u8(i)
+            let repeated: bool = (singletons.seen & bit) != 0
+            singletons.seen = singletons.seen | bit
+            return repeated
+        }
+    }
+    return false
+}
+
+// Checks the program's lines before a head goes out. `std` owns framing in both
+// directions and controls the request's destination and hop-by-hop fields.
+fn (headers: Headers).check_send(request: bool) !std::IoError {
+    var singletons = RequestSingletons{ seen: 0 }
+    for h in headers.lines {
+        if h.field.name.len() == 0 || !token(h.field.name) || !plain(h.field.value) {
+            return std::IoError.BadHeader
+        }
+        if (
+            h.field.name == "content-length"
+            || h.field.name == "transfer-encoding"
+            || h.field.name == "connection"
+            || (h.field.name == "set-cookie" && (request || !h.valid_cookie))
+        ) {
+            return std::IoError.BadHeader
+        }
+        if request && (request_reserved(h.field.name) || singletons->repeats(h.field.name)) {
+            return std::IoError.BadHeader
+        }
+    }
+}
+
+fn request_reserved(name: String) bool {
+    for n in ["host", "expect", "upgrade", "te", "trailer", "keep-alive", "proxy-connection"] {
+        if n == name {
+            return true
+        }
+    }
+    return false
+}
+
+// Writes the program's lines; the caller has already checked them.
+fn (headers: Headers).write_lines(out: mut String) {
+    for h in headers.lines {
+        out->append("${h.field.name}: ${h.field.value}\r\n")
+    }
+}
+
+// Packs the text head and a possibly binary body for a single wire write.
+fn wire_bytes(head: String, body: []u8) List<u8> {
+    var packet = List<u8>.new()
+    packet->reserve(head.len() + body.len())
+    packet->append(head)
+    packet->append(body)
+    return packet
+}

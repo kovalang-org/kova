@@ -1,0 +1,91 @@
+// `fs::Lock` on a simulated world: locks contend
+// among the world's tasks, each wait a switch point, in an order the seed decides.
+// `fs_lock_simulated turns <seed>` has four tasks take one lock twice each, printing as they
+// enter and leave: no two holds interleave, whatever the order. `fs_lock_simulated deadlock`
+// has the test's own task hold a lock while its block's task waits for it: no task can let
+// go, and the world panics. `fs_lock_simulated twice` opens a lock its task holds, through a
+// link, and panics.
+import std
+import std::fs
+import std::stdout
+import std::testing
+import std::time
+
+fn main(args: []String, io: std::Io) !std::IoError {
+    let mode: String = args[1].clone()
+    if mode == "turns" {
+        try stdout::print(turns(number(args[2])), io)
+    } else if mode == "deadlock" {
+        let sim = testing::World.new(1)
+        let io_sim: std::Io = sim.io()
+        try held_while_waiting(io_sim)
+    } else if mode == "twice" {
+        let sim_2 = testing::World.new(1)
+        let io_sim: std::Io = sim_2.io()
+        try twice(io_sim)
+    }
+}
+
+// The number `digits` writes.
+fn number(digits: String) u64 {
+    var n: u64 = 0
+    for b in digits.bytes() {
+        n = n * 10 + u64(b) - 48
+    }
+    return n
+}
+
+// What four tasks on a world made with `seed` print as they take the board's lock in turn.
+fn turns(seed: u64) String {
+    let sim = testing::World.new(seed)
+    let io_sim: std::Io = sim.io()
+    if take_all(io_sim).error != null {
+        panic("a simulated world's disk and output can't fail here")
+    }
+    return "${sim.stdout()}\n"
+}
+
+fn take_all(io: std::Io) !std::IoError {
+    taskgroup (io) {
+        for name in 1..=4 {
+            try spawn take(u8(name), io)
+        }
+    }
+}
+
+// Holds the board's lock twice, a second each time: the others wait meanwhile.
+fn take(name: u8, io: std::Io) !std::IoError {
+    for _ in 0..<2 {
+        hold try fs::Lock.open("board.lock", io) {
+            try stdout::print("${name} in, ", io)
+            try time::sleep(1s, io)
+            try stdout::print("${name} out; ", io)
+        }
+    }
+}
+
+// Holds the lock while the block's task waits for it: the block waits for the task, and the
+// task for the lock, which only the block's end would let go.
+fn held_while_waiting(io: std::Io) !std::IoError {
+    hold try fs::Lock.open("board.lock", io) {
+        taskgroup (io) {
+            try spawn open_board(io)
+        }
+    }
+}
+
+fn open_board(io: std::Io) !std::IoError {
+    hold try fs::Lock.open("/work/board.lock", io) {
+        try stdout::print("the task got the lock", io)
+    }
+}
+
+// Opens the lock, then again through a link to its file, before the first is let go.
+fn twice(io: std::Io) !std::IoError {
+    try fs::symlink("board.lock", "link.lock", io)
+    hold try fs::Lock.open("board.lock", io) {
+        hold try fs::Lock.open("link.lock", io) {
+            try stdout::print("the task got the lock twice", io)
+        }
+    }
+}

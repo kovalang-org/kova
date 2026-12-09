@@ -1,0 +1,104 @@
+import c
+import std
+import std::fs
+import std::http
+import std::net
+import std::stdout
+import std::testing
+import std::time
+
+fn main(args: []String, io: std::Io) !std::IoError {
+    let shutdown = std::Stop.on([std::Signal.Terminate], io)
+    // Both this listener and the peer in the driver bind ephemeral loopback ports.
+    var listener: ?net::Listener = try net::Listener.open("127.0.0.1:0", io)
+    let port: u16 = listener.port()
+    try stdout::print("port ${port}\n", io)
+    arm()
+    http::serve(
+        mut listener,
+        routes(),
+        args[1],
+        http::Limits{ grace: 1500ms, .. },
+        shutdown,
+        record,
+        io,
+    )
+    listener = null
+    let cutoff_at: u64 = check_fixture()
+    try stdout::print("drained ${cutoff_at}\n", io)
+    // Keep the process observable after all server scopes have ended.
+    var input = fs::FileReader.stdin(io)
+    var gate: [1]u8 = [0]
+    let got: ?[]u8 = try input->read(mut gate, io)
+    testing::expect(got != null && got[0] == 'X')
+}
+
+fn routes() http::Routes<String> {
+    var table = http::Routes<String>.new()
+    table->add(http::Method.Get, "/ping", ping)
+    table->add(http::Method.Get, "/timer", timer)
+    table->add(http::Method.Post, "/echo", echo)
+    table->add(http::Method.Get, "/disconnect", downstream)
+    table->add(http::Method.Get, "/finish", downstream)
+    table->add(http::Method.Get, "/cutoff", downstream)
+    return table
+}
+
+fn ping(_: http::Request, _: String, _: std::Io) http::Response!std::IoError {
+    return http::Response.text(200, "pong\n")
+}
+
+fn timer(_: http::Request, _: String, io: std::Io) http::Response!std::IoError {
+    let before: std::Instant = time::monotonic(io)
+    try time::sleep(35ms, io)
+    testing::expect(time::monotonic(io) - before >= 35ms)
+    return http::Response.text(202, "timer\n")
+}
+
+fn echo(req: mut http::Request, _: String, io: std::Io) http::Response!std::IoError {
+    let text: String = try req.body->read_all(16, io)
+    return http::Response.text(201, own text)
+}
+
+fn downstream(req: http::Request, addr: String, io: std::Io) http::Response!std::IoError {
+    var peer = try net::Connection.open(addr, io)
+    try peer->write(req.escaped_path, io)
+    var buf: [1]u8 = ['?']
+    let got: ?[]u8!std::IoError = peer->read(mut buf, io)
+    if req.escaped_path == "/finish" {
+        testing::expect(got.error == null && buf[0] == 'Y')
+        return http::Response.text(200, "finished\n")
+    }
+    testing::expect(got.error == std::IoError.Cancelled)
+    testing::expect_eq(buf[0], '?')
+    if req.escaped_path == "/cutoff" {
+        cutoff()
+    }
+    return std::IoError.Cancelled
+}
+
+#c(never_blocks)
+fn arm() {
+    c::fixture_arm()
+}
+
+#c(never_blocks)
+fn check_fixture() u64 {
+    return c::fixture_check()
+}
+
+#c(never_blocks)
+fn cutoff() {
+    c::fixture_cutoff()
+}
+
+#c(never_blocks)
+fn record(exchange: http::Exchange, _: String, _: std::Io) {
+    c::fixture_exchange()
+    testing::expect(exchange.server_fault == null)
+    if exchange.escaped_path == "/disconnect" || exchange.escaped_path == "/cutoff" {
+        testing::expect(exchange.status == null && !exchange.complete)
+    } else {
+        testing::expect(exchange.status != null && exchange.complete)
+    }
+}

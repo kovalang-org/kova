@@ -1,0 +1,648 @@
+// `http::Body`: a message's body still on the wire, either side's: a request's, which its
+// handler reads, or a response's, which the client's caller reads. A `std::Reader` over the
+// connection it came on, framed by its `content-length`, as chunks, or, for a response with
+// neither, by the peer's close. A request's reads are the connection's, borrowed by the handler
+// for the exchange: when the request is dropped, the body gives them back to `serve`, with
+// what it recorded, so a handler that fails gets its status from why the body's read failed.
+// A response's go back to its client once read to the last byte, for the next request.
+import std
+import std::math
+import std::mem
+import std::net
+import std::os
+import std::ptr
+import std::tls
+
+// The connection a message came on: its reader, which holds the bytes read past the head;
+// its writer, which a body sends `100 Continue` through; and its socket, which `serve`
+// watches for the client to leave.
+struct Wire {
+    input: std::BufferedReader<Link>,
+    // A plain connection's writing half, dropped to end the stream for the peer (`serve`'s
+    // `hang_up`); null over TLS, whose connection `input` reads through and writes.
+    output: ?net::WriteHalf,
+    socket: Ptr<u8>,
+}
+
+// What a wire reads through: a plain connection's reading half, or a TLS connection, a
+// client's to an `https://` URL, which reads and writes as one value and cannot be split.
+// The link owns the heap-allocated TLS connection and uses it through callbacks supplied
+// by the client (`Wire.secured`). A server that never creates a TLS connection does not
+// pull in the TLS client's cryptography code through this path.
+struct Link implements std::Reader, std::Cleanup {
+    reader: ?net::ReadHalf,
+    secure: Ptr<tls::Connection>,
+    tls: ?Secured,
+}
+
+// A TLS link's functions over its connection: read, write, and drop it and free its place.
+struct Secured {
+    read: fn(Ptr<tls::Connection>, mut []u8, std::Io) ?usize!std::IoError,
+    write: fn(Ptr<tls::Connection>, []u8, std::Io) !std::IoError,
+    free: fn(Ptr<tls::Connection>),
+    heard: fn(Ptr<tls::Connection>, std::Io) bool,
+    drained: fn(Ptr<tls::Connection>) bool,
+}
+
+// The wire of a plain connection: its halves, its reader buffered.
+fn wire_of(conn: own net::Connection) Wire {
+    let halves: net::Halves = (own conn).split()
+    let socket: Ptr<u8> = halves.reader.socket()
+    let link = Link{ reader: own halves.reader, secure: ptr::nowhere(), tls: null }
+    return Wire{
+        input: std::BufferedReader<Link>.new(own link),
+        output: own halves.writer,
+        socket: socket,
+    }
+}
+
+// Writes all of `bytes` to the peer: through the writing half, or sealed over TLS.
+fn (wire: mut Wire)->write(bytes: []u8, io: std::Io) !std::IoError {
+    if wire.output != null {
+        try wire.output->write(bytes, io)
+        return
+    }
+    let link: Link = wire.input.source()
+    let functions: ?Secured = link.tls
+    if functions == null {
+        panic("an http wire written after its writing half was closed")
+    }
+    let write: fn(Ptr<tls::Connection>, []u8, std::Io) !std::IoError = functions.write
+    try write(link.secure, bytes, io)
+}
+
+// A final head and its payload, measured even when a write ends partway through.
+struct AnswerProgress {
+    status: ?u16,
+    sent: u64,
+    failure: ?std::IoError,
+}
+
+fn AnswerProgress.new() AnswerProgress {
+    return AnswerProgress{ status: null, sent: 0, failure: null }
+}
+
+// Writes a server answer's piece. Only the payload range counts; an optional `status`
+// marks the head, which commits once all its bytes (before the payload) have gone out.
+fn (wire: Wire).write_answer(
+    bytes: []u8,
+    before: usize,
+    payload: usize,
+    status: ?u16,
+    progress: mut AnswerProgress,
+    io: std::Io,
+) !std::IoError {
+    var sent: usize = 0
+    let code: u8 = os::net_write_counted(io.world(), io.stop(), wire.socket, bytes, mut sent)
+    if status != null && sent >= before {
+        progress.status = status
+    }
+    let body: usize = if_room(sent, before)
+    if body > payload {
+        progress.sent += u64(payload)
+    } else {
+        progress.sent += u64(body)
+    }
+    let wrote: !std::IoError = std::IoError.of(code)
+    progress.failure = wrote.error
+    if wrote.error != null {
+        return wrote.error
+    }
+}
+
+// Whether the wire holds nothing past what it gave, in its reader's buffer or a TLS
+// connection's, and its stream has neither ended nor failed: the client keeps such a
+// connection for the next request.
+fn (wire: Wire).drained() bool {
+    if !wire.input.drained() {
+        return false
+    }
+    let link: Link = wire.input.source()
+    let functions: ?Secured = link.tls
+    if functions == null {
+        return true
+    }
+    let drained: fn(Ptr<tls::Connection>) bool = functions.drained
+    return drained(link.secure)
+}
+
+#must_use
+fn (link: mut Link)->read(buf: mut []u8, io: std::Io) ?[]u8!std::IoError in buf {
+    if link.reader != null {
+        return try link.reader->read(mut buf, io)
+    }
+    let functions: ?Secured = link.tls
+    if functions == null {
+        panic("an http wire's link with no stream")
+    }
+    let read: fn(Ptr<tls::Connection>, mut []u8, std::Io) ?usize!std::IoError = functions.read
+    let n: ?usize = try read(link.secure, mut buf, io)
+    if n == null {
+        return null
+    }
+    return buf[..<n]
+}
+
+fn (link: mut Link)->cleanup() {
+    let functions: ?Secured = link.tls
+    if functions != null {
+        let free: fn(Ptr<tls::Connection>) = functions.free
+        free(link.secure)
+    }
+}
+
+// The framing to read when the current chunk has no payload left.
+enum ChunkBoundary implements std::Equality {
+    Size,
+    Delimiter,
+    Trailer,
+}
+
+// What a body holds while its handler runs, and gives back.
+struct Borrowed {
+    wire: Wire,
+    // Framed as chunks; else by a length, 0 for a request with no body.
+    chunked: bool,
+    // The client spoke HTTP/1.0, which has no chunks: a stream's answer goes as its bytes
+    // alone, ended by the connection's end.
+    http10: bool,
+    // A response with no length and no chunks: it ends with the connection.
+    until_close: bool,
+    // A client's, whose reads are held to the `io` they are given alone; a request's are
+    // held to `idle` too, and record the status a failure gives.
+    client: bool,
+    // The bytes left: of the body for a length, of the chunk being read for chunks.
+    left: u64,
+    boundary: ChunkBoundary,
+    // The body has been read to its end.
+    ended: bool,
+    // The client waits for `100 Continue` before it sends the body.
+    continue_owed: bool,
+    // `serve`'s drain of a body its handler left unread, which reads only what the reader
+    // holds already: a read past it fails at once with `std::IoError.Cancelled`.
+    arrived_only: bool,
+    // The limits of `http::Limits` a read is held to.
+    idle: std::Duration,
+    write_time: std::Duration,
+    // The status a failed read gives a handler that fails with nothing sent: 413 over the
+    // limit, 400 bad framing, form escapes or a JSON body's fault, 408 `std`'s idle limit,
+    // 415 wrong form or JSON media type; 0 for none.
+    refused: u16,
+    // The body of that answer: a JSON body's fault, as `read_json` refused it; else empty.
+    refusal: String,
+    // A failure of the stream: every later read returns it.
+    failed: ?std::IoError,
+    // The bytes of chunks' lines and of the trailer past what their chunks' sizes allow, as
+    // Go's: past 16 KiB the body is refused, so a client can't send framing without end.
+    excess: u64,
+    // The part read of a line of the chunks' framing, where a stop of the reader's `io`
+    // ended the read midway.
+    line: String,
+    // Body bytes saved by a stopped `read_all`; only those from `partial_start` are unread.
+    partial: List<u8>,
+    partial_start: usize,
+    // Whether the handler opened a stream on the connection, and how it ended.
+    stream: StreamState,
+    progress: AnswerProgress,
+    received: u64,
+}
+
+// A message's body: a `std::Reader`, read whole by `read_all(limit, io)`, or in pieces by
+// `read(mut buf, io)`, or as a prefix by `read_up_to(n, io)`. A request's: `std` answers `100 Continue` at its first read, to a
+// client that asks. A response's: each read is a client wait, whose `io` needs a time limit.
+pub struct Body implements std::Reader, std::Cleanup {
+    // Even a read of an empty body counts; `read_form` needs the whole body.
+    read_started: bool = false,
+    // What it reads through; a response's is null once read to its end.
+    borrowed: ?Borrowed,
+    // A request's: where it gives what it holds back when it is dropped, then requests
+    // `released`: a place and a stop of `serve`'s, which outlive the handler.
+    back: Ptr<?Borrowed>,
+    released: Ptr<u8>,
+    // A response's: the client it gives the connection back to.
+    home: ?Home,
+}
+
+// Where a response's connection goes once its body is read to the end: back to `client`, for
+// the next request to `key` in `world`, unless the answer said it closes.
+struct Home {
+    client: Client,
+    key: String,
+    world: Ptr<u8>,
+    keep: bool,
+}
+
+// Puts the next bytes of the body in `buf` and gives the filled prefix, at least one byte, or null at its
+// end. A wait for the next bytes longer than the limits' `body_idle` fails with
+// `std::IoError.TimedOut`; a body that breaks its framing fails with `std::IoError.Other`. A
+// `buf` of no bytes panics.
+//
+// A response's: a wait longer than its `io` allows fails with `std::IoError.TimedOut`, and
+// the next read goes on; a body that breaks its framing or ends early fails with
+// `std::IoError.BadResponse`, and so does every later read. Read to its last byte, its
+// connection goes back to the client; dropped before, the connection closes.
+#must_use
+pub fn (body: mut Body)->read(buf: mut []u8, io_timed: std::Io) ?[]u8!std::IoError in buf {
+    if buf.len() == 0 {
+        panic("body->read(mut buf, io) with a `buf` of no bytes, which can hold none: give it room, as `List<u8>.filled(4096, 0)`")
+    }
+    body.check_read_time("response.body->read", io_timed)
+    return try body->read_piece(mut buf, io_timed)
+}
+
+#must_use
+fn (body: mut Body)->read_piece(buf: mut []u8, io: std::Io) ?[]u8!std::IoError in buf {
+    if body.borrowed == null {
+        if body.home != null {
+            return null
+        }
+        panic("an http::Body read while it is dropped")
+    }
+    body.read_started = true
+    let got: ?[]u8!std::IoError = body.borrowed->read(mut buf, io)
+    body->give_back()
+    if got.error != null {
+        return got.error
+    }
+    return got
+}
+
+// The remaining body, including saved bytes, at most `limit` bytes in all.
+// More bytes fail with `std::IoError.TooLarge`, and nothing is given: a request's body is
+// refused, and a handler that returns the failure is answered 413, and one whose
+// `content-length` says so already is refused before `std` sends `100 Continue`, so its
+// client never sends it. If `io` stops the read, its bytes serve the next `read` or
+// `read_all` first; `TooLarge` and a broken stream stick. The body holds any bytes: one that
+// isn't text is read through `text.bytes()`.
+pub fn (body: mut Body)->read_all(limit: usize, io_timed: std::Io) String!std::IoError {
+    body.check_read_time("response.body->read_all", io_timed)
+    if body.borrowed == null {
+        if body.home != null {
+            return ""
+        }
+        panic("an http::Body read while it is dropped")
+    }
+    body.read_started = true
+    let got: String!std::IoError = body.borrowed->read_all(limit, io_timed)
+    body->give_back()
+    if got.error != null {
+        return got.error
+    }
+    return got
+}
+
+// Consumes up to `n` body bytes, leaving the rest for the next read. Reaching `n` isn't
+// an error; a timeout or broken body still is. Zero reads no bytes. As with `read`, a
+// response's `io` needs a time limit.
+pub fn (body: mut Body)->read_up_to(n: usize, io_timed: std::Io) String!std::IoError {
+    body.check_read_time("response.body->read_up_to", io_timed)
+    body.read_started = true
+    if n == 0 {
+        return ""
+    }
+    var out = List<u8>.new()
+    var buf = List<u8>.filled(math::min(n, 4096), 0)
+    for out.len() < n {
+        let left: usize = n - out.len()
+        let len: usize = math::min(left, buf.len())
+        let piece: ?[]u8 = try body->read_piece(mut buf[..<len], io_timed)
+        if piece == null {
+            break
+        }
+        out->append_copies(piece)
+    }
+    return String.from(own out)
+}
+
+// Only response bodies are client waits; handlers' request bodies are under `http::Limits`.
+fn (body: Body).check_read_time(call: String, io: std::Io) {
+    if body.home != null {
+        timed(call, io)
+    }
+}
+
+// A response's body read to its end gives its connection back to its client, for the next
+// request, where its answer let it stay open and no byte past the body came.
+fn (body: mut Body)->give_back() {
+    if (
+        body.home == null
+        || body.borrowed == null
+        || !body.borrowed.ended
+        || body.borrowed.failed != null
+    ) {
+        return
+    }
+    let taken: ?Borrowed = mem::replace(mut body.borrowed, null)
+    if taken == null || !body.home.keep {
+        return
+    }
+    let borrowed: Borrowed = own taken
+    if borrowed.wire.drained() {
+        body.home.client.keep(body.home.key, body.home.world, own borrowed.wire)
+    }
+}
+
+// Gives what it holds back to `serve`. A response's closes its connection, unless it was
+// given back.
+fn (body: mut Body)->cleanup() {
+    if body.home != null {
+        return
+    }
+    let borrowed: ?Borrowed = mem::replace(mut body.borrowed, null)
+    ptr::move_in(body.back, own borrowed)
+    os::stop_request(body.released)
+}
+
+// A sticky stream error or a stopped `io` comes before replay or a new read limit.
+fn (borrowed: Borrowed).ready(io: std::Io) !std::IoError {
+    let failed: ?std::IoError = borrowed.failed
+    if failed != null {
+        return failed
+    }
+    try std::IoError.of(os::stopped(io.stop()))
+}
+
+#must_use
+fn (borrowed: mut Borrowed)->read(buf: mut []u8, io: std::Io) ?[]u8!std::IoError in buf {
+    try borrowed.ready(io)
+    let start: usize = borrowed.partial_start
+    let saved: usize = borrowed.partial.len() - start
+    if saved == 0 {
+        return try borrowed->read_fresh(mut buf, io)
+    }
+    var n: usize = saved
+    if n > buf.len() {
+        n = buf.len()
+    }
+    buf[..<n] = borrowed.partial[start..<(start + n)]
+    borrowed.partial_start += n
+    // Move the unread suffix only when it costs no more than what we've already given.
+    if borrowed.partial_start >= saved - n {
+        borrowed->compact_partial()
+    }
+    return buf[..<n]
+}
+
+fn (borrowed: mut Borrowed)->compact_partial() {
+    if borrowed.partial_start != 0 {
+        borrowed.partial->drop_first(borrowed.partial_start)
+        borrowed.partial_start = 0
+    }
+}
+
+// Reads past the saved bytes, which have already been counted against the wire framing.
+#must_use
+fn (borrowed: mut Borrowed)->read_fresh(buf: mut []u8, io: std::Io) ?[]u8!std::IoError in buf {
+    if borrowed.ended {
+        return null
+    }
+    try borrowed->go_on(io)
+    if borrowed.chunked && borrowed.left == 0 {
+        try borrowed->next_chunk(io)
+        if borrowed.ended {
+            return null
+        }
+    }
+    var n: usize = buf.len()
+    if !borrowed.until_close && u64(n) > borrowed.left {
+        n = usize(borrowed.left)
+    }
+    let got: ?[]u8!std::IoError = borrowed->wire_read(mut buf[0..<n], io)
+    if got.error != null {
+        return borrowed->fail(got.error, io)
+    }
+    if got == null {
+        if borrowed.until_close {
+            borrowed.ended = true
+            return null
+        }
+        // The peer ended its side before the body's end.
+        return borrowed->refuse(400)
+    }
+    if !borrowed.client {
+        borrowed.received += u64(got.len())
+    }
+    if borrowed.until_close {
+        return got
+    }
+    borrowed.left -= u64(got.len())
+    if borrowed.left == 0 {
+        if borrowed.chunked {
+            // Give the piece before another I/O can fail; the next read takes its delimiter.
+            borrowed.boundary = ChunkBoundary.Delimiter
+        } else {
+            borrowed.ended = true
+        }
+    }
+    return got
+}
+
+fn (borrowed: mut Borrowed)->read_all(limit: usize, io: std::Io) String!std::IoError {
+    try borrowed.ready(io)
+    var remaining: usize = borrowed.partial.len() - borrowed.partial_start
+    let has_length: bool = !borrowed.chunked && !borrowed.until_close && !borrowed.ended
+    if remaining > limit || (has_length && borrowed.left > u64(limit - remaining)) {
+        return borrowed->refuse(413)
+    }
+    var buf = List<u8>.filled(4096, 0)
+    // Keep the saved prefix in place and append only fresh bytes.
+    for let piece = try borrowed->read_fresh(mut buf, io) {
+        if piece.len() > limit - remaining {
+            return borrowed->refuse(413)
+        }
+        borrowed.partial->append_copies(piece)
+        remaining += piece.len()
+    }
+    borrowed->compact_partial()
+    return String.from(mem::replace(mut borrowed.partial, List<u8>.new()))
+}
+
+// The next bytes of the connection into `buf`: a client's through `io`, a request's held to
+// the limits' `body_idle` too.
+#must_use
+fn (borrowed: mut Borrowed)->wire_read(buf: mut []u8, io: std::Io) ?[]u8!std::IoError in buf {
+    if borrowed.client {
+        return try borrowed->wire_next(mut buf, io)
+    }
+    return try borrowed->wire_next(mut buf, io.within(borrowed.idle))
+}
+
+// The next bytes of the connection into `buf`, through `io`; in a drain, only those the
+// reader holds already: where it holds none, `std::IoError.Cancelled` at once.
+#must_use
+fn (borrowed: mut Borrowed)->wire_next(buf: mut []u8, io: std::Io) ?[]u8!std::IoError in buf {
+    if borrowed.arrived_only && borrowed.wire.input.drained() {
+        return std::IoError.Cancelled
+    }
+    return try borrowed.wire.input->read(mut buf, io)
+}
+
+// Sends `100 Continue` where the client waits for it, once.
+fn (borrowed: mut Borrowed)->go_on(io: std::Io) !std::IoError {
+    if !borrowed.continue_owed {
+        return
+    }
+    borrowed.continue_owed = false
+    let wrote: !std::IoError = borrowed.wire->write(
+        "HTTP/1.1 100 Continue\r\n\r\n",
+        io.within(borrowed.write_time),
+    )
+    if wrote.error != null {
+        return borrowed->fail(wrote.error, io)
+    }
+}
+
+// Reads the line that starts the next chunk, its size in hex; the last, of size 0, and the
+// lines after it, to the empty one, end the body.
+fn (borrowed: mut Borrowed)->next_chunk(io: std::Io) !std::IoError {
+    if borrowed.boundary == ChunkBoundary.Delimiter {
+        try borrowed->chunk_end(io)
+        borrowed.boundary = ChunkBoundary.Size
+    }
+    if borrowed.boundary == ChunkBoundary.Size {
+        let size: ?u64 = try borrowed->chunk_size(io)
+        if size == null {
+            return borrowed->refuse(400)
+        }
+        if size > 0 {
+            borrowed.left = size
+            return
+        }
+        borrowed.boundary = ChunkBoundary.Trailer
+    }
+    // The trailer: fields, which are read and dropped, to an empty line.
+    for {
+        let line: ?String = try borrowed->framing_line(io)
+        if line == null {
+            return borrowed->refuse(400)
+        }
+        if line.len() == 0 {
+            borrowed.ended = true
+            return
+        }
+        if borrowed->framing(line.len(), 0) {
+            return borrowed->refuse(400)
+        }
+    }
+}
+
+// The size of the next chunk, from its line, or null where the line is no size.
+fn (borrowed: mut Borrowed)->chunk_size(io: std::Io) ?u64!std::IoError {
+    let line: ?String = try borrowed->framing_line(io)
+    if line == null {
+        return null
+    }
+    let end: usize = line.index_of(";") ?? line.len()
+    // At most 15 digits so `framing` can double the size without overflow.
+    if end > 15 {
+        return null
+    }
+    let size: ?u64 = u64.parse_hex(line[..<end])
+    if size == null || borrowed->framing(line.len(), size) {
+        return null
+    }
+    return size
+}
+
+// Counts a line of `n` bytes of framing, before a chunk of `size` bytes, which allows 16
+// bytes and two for each of its own; true once the excess is past 16 KiB.
+fn (borrowed: mut Borrowed)->framing(n: usize, size: u64) bool {
+    borrowed.excess += u64(n) + 2
+    let allowed: u64 = 16 + 2 * size
+    if allowed >= borrowed.excess {
+        borrowed.excess = 0
+    } else {
+        borrowed.excess -= allowed
+    }
+    return borrowed.excess > 16384
+}
+
+// Reads the line after a chunk's bytes, which is empty.
+fn (borrowed: mut Borrowed)->chunk_end(io: std::Io) !std::IoError {
+    let line: ?String = try borrowed->framing_line(io)
+    if line == null || line.len() != 0 {
+        return borrowed->refuse(400)
+    }
+}
+
+// The next line of the chunks' framing, a chunk's size, the end of its bytes or a field of
+// the trailer, without its `\r\n`; null where the client ended its side before the line's
+// end. Unlike a line of the head, it ends in `\r\n` alone, as Go's (RFC 9112 7.1; erratum
+// 7633, rejected): a bare `\n` or `\r`, or another control byte but a tab, is bad framing,
+// which a proxy that reads it another way would let a second request be smuggled through.
+// It is read a byte at a time into `borrowed.line`, which keeps what a stop of the handler's
+// `io` left read midway, for the next read.
+fn (borrowed: mut Borrowed)->framing_line(io: std::Io) ?String!std::IoError {
+    if borrowed.client {
+        return try borrowed->framing_line_through(io, io)
+    }
+    return try borrowed->framing_line_through(io.within(borrowed.idle), io)
+}
+
+// `framing_line`, each byte read through `io_line`.
+fn (borrowed: mut Borrowed)->framing_line_through(
+    io_line: std::Io,
+    io: std::Io,
+) ?String!std::IoError {
+    var byte = List<u8>.filled(1, 0)
+    for {
+        let got: ?[]u8!std::IoError = borrowed->wire_next(mut byte, io_line)
+        if got.error != null {
+            return borrowed->fail(got.error, io)
+        }
+        if got == null {
+            return null
+        }
+        if got[0] == '\n' {
+            break
+        }
+        if borrowed.line.len() == 4096 {
+            return borrowed->refuse(400)
+        }
+        borrowed.line->push(got[0])
+    }
+    var line: String = mem::replace(mut borrowed.line, "")
+    if line->pop() != '\r' {
+        return borrowed->refuse(400)
+    }
+    for b in line.bytes() {
+        if (b < 32 && b != 9) || b == 127 {
+            return borrowed->refuse(400)
+        }
+    }
+    return line
+}
+
+// A read that failed with `e`. Past `std`'s idle limit, and not the handler's own, it is
+// answered 408. A stop of the handler's `io` says nothing of the stream, so it doesn't
+// stick.
+fn (borrowed: mut Borrowed)->fail(e: std::IoError, io: std::Io) std::IoError {
+    if e == std::IoError.TimedOut && !borrowed.client && !io.timed_out() {
+        borrowed.refused = 408
+        borrowed.failed = e
+        return e
+    }
+    if e != std::IoError.Cancelled && e != std::IoError.TimedOut {
+        borrowed.failed = e
+    }
+    return e
+}
+
+// The body is refused with `status`. Every later read fails with `std::IoError.TooLarge`
+// over the limit; else, a response's with `BadResponse`, a request's with `Other`
+// (provisional for bad framing and invalid forms).
+fn (borrowed: mut Borrowed)->refuse(status: u16) std::IoError {
+    borrowed.refused = status
+    let e: std::IoError
+    if status == 413 {
+        borrowed.partial = List<u8>.new()
+        borrowed.partial_start = 0
+        e = std::IoError.TooLarge
+    } else if borrowed.client {
+        e = std::IoError.BadResponse
+    } else {
+        e = std::IoError.Other
+    }
+    borrowed.failed = e
+    return e
+}

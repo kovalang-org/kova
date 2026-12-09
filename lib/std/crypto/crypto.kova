@@ -1,0 +1,1119 @@
+// `std::crypto`: cryptographic primitives used by the TLS client. The C implementations
+// use HACL*, mlkem-native for ML-KEM-768, and fiat-crypto's field arithmetic for P-384.
+// The C code borrows input and output buffers only for the duration of each call. A program
+// that reaches none of those calls links none of that C code.
+// Keys and secrets are a `Secret` or an `AeadKey`, wiped as they are dropped; a key that
+// checks signatures is a `PublicKey`, checked as it is made. Where a
+// peer's bytes are wrong, a function gives a `CryptoError`; a panic is the caller's mistake: a
+// key of the wrong length (an ML-KEM-768 decapsulation key's is `BadKey`, FIPS 203's check),
+// more HKDF output than 255 hashes or `info` than 64 KiB, or an AEAD's input or an RSA-PSS
+// message past the 4 GiB one call of HACL* takes.
+import c
+import std
+import std::der
+import std::random
+
+// The length of an AEAD's tag, which `seal` writes after the ciphertext.
+const TAG: usize = 16
+
+// Why a function of `std::crypto` refused its input.
+pub enum CryptoError implements std::Error, std::Equality, std::Format {
+    // `verify_hmac`: the tag isn't the HMAC of the message under the key: the message or the
+    // tag changed, or another key made it. `open`: the tag at the end of the sealed bytes
+    // isn't the one of the ciphertext and the additional data under the key and the nonce:
+    // changed on the way, or sealed under another key or nonce.
+    BadTag,
+    // `x25519`: the shared secret is all zeros, as a peer's public key of low order makes it
+    // whatever the private key (RFC 7748, 6.1).
+    LowOrderPoint,
+    // `verify`: the signature isn't the key's over the message: another key's or message's,
+    // changed, or not of its algorithm's form (ECDSA's DER not strict, its r ‖ s not twice
+    // the curve's size, RSA's not the modulus's length).
+    BadSignature,
+    // `PublicKey.rsa`, `p256`, `p384`: a key a signature can't be checked by: an RSA modulus
+    // of fewer than 2,048 bits or more than 8,192, or even; an exponent even or 1; an ECDSA
+    // point's x or y not of its curve's size or not below p, or the point not on its curve.
+    // `p256`, `p256_public` of a `Secret`: a peer's point without the uncompressed `0x04`
+    // prefix or not on P-256, or a private key that isn't a scalar of P-256. `mlkem768`: a
+    // decapsulation key that fails FIPS 203's check (7.3): not 2,400 bytes, or its hash of
+    // its encapsulation key isn't that key's.
+    BadKey,
+    // `verify`: the signature algorithm is for another kind of key than the one given, an
+    // RSA one for an ECDSA key or the other way round.
+    WrongKey,
+    // `AeadKey.new` of an AES-GCM where `aes_gcm_available()` is false: an x86-64 Linux CPU
+    // without the instructions of the verified assembly `std` runs there, AES-NI, PCLMULQDQ,
+    // AVX, SSE2 to SSE4.1 and MOVBE. A virtual machine's default CPU type often hides some of
+    // them: given the host's, it runs. Off x86-64 Linux AES-GCM always runs, as ChaCha20-Poly1305 does.
+    AesGcmUnavailable,
+    // Password verification failed: the password does not match the stored hash.
+    PasswordMismatch,
+    // Stored password record is not a valid canonical Argon2id PHC string.
+    MalformedPasswordRecord,
+    // Stored password record specifies an unsupported algorithm, version, or cost profile.
+    UnsupportedPasswordRecord,
+    // Password exceeds the 1 MiB input limit.
+    PasswordTooLong,
+    // Scratch memory for Argon2id password hashing could not be allocated.
+    PasswordScratchUnavailable,
+}
+
+// What `main` writes to standard error when it returns one.
+fn (e: CryptoError).format(out: mut String) {
+    match e {
+        CryptoError.BadTag => {
+            out->append(
+                "the tag doesn't match: the message or its tag changed on the way, or it was made under another key (a sealed message's: or another nonce)",
+            )
+        }
+        CryptoError.LowOrderPoint => {
+            out->append(
+                "the peer's X25519 key is of low order: the shared secret would be all zeros",
+            )
+        }
+        CryptoError.BadSignature => {
+            out->append(
+                "the signature doesn't verify: another key's or message's, changed, or not of its scheme's form",
+            )
+        }
+        CryptoError.BadKey => {
+            out->append(
+                "the key can't be used: an RSA key outside 2,048 to 8,192 bits or not of RSA's form, a point not of its curve's form or not on it, a private key outside its group, or an ML-KEM decapsulation key that fails its check",
+            )
+        }
+        CryptoError.WrongKey => {
+            out->append(
+                "the signature algorithm is for another kind of key: an RSA algorithm given an ECDSA key, or an ECDSA one given an RSA key",
+            )
+        }
+        CryptoError.AesGcmUnavailable => {
+            out->append(
+                "this machine can't run AES-GCM, which needs an x86-64 CPU with AES-NI, PCLMULQDQ, AVX and MOVBE: in a virtual machine, give it the host's CPU type (QEMU's `-cpu host`); else use ChaCha20-Poly1305",
+            )
+        }
+        CryptoError.PasswordMismatch => out->append("the password does not match the stored record")
+        CryptoError.MalformedPasswordRecord => {
+            out->append("the password record is not a canonical Argon2id PHC string")
+        }
+        CryptoError.UnsupportedPasswordRecord => {
+            out->append(
+                "the password record needs an unsupported algorithm, version or cost profile",
+            )
+        }
+        CryptoError.PasswordTooLong => out->append("the password exceeds 1 MiB")
+        CryptoError.PasswordScratchUnavailable => {
+            out->append("could not allocate scratch memory for password hashing")
+        }
+    }
+}
+
+// The hash of a keyed or negotiated job, an HMAC, an HKDF or a signature, chosen where it
+// runs: SHA-256, SHA-384 or SHA-512, as TLS names them, or SHA-1 for an HMAC or an HKDF. A
+// hash of known bytes, chosen where it is written, is `sha256(bytes)`, `sha384`, `sha512`,
+// `sha1`, of a fixed size. MD5 has none: no keyed job of `std` takes it.
+pub enum HashAlgorithm implements std::Equality {
+    // SHA-1, for an HMAC or an HKDF a protocol names, as TOTP (RFC 6238) and OAuth 1 do:
+    // broken against collisions, which an HMAC doesn't rest on. A signature never takes it.
+    Sha1,
+    // SHA-256 (32-byte digest).
+    Sha256,
+    // SHA-384 (48-byte digest).
+    Sha384,
+    // SHA-512 (64-byte digest).
+    Sha512,
+}
+
+// The length of the hash's output: 20 bytes for SHA-1, 32 for SHA-256, 48 for SHA-384, 64
+// for SHA-512.
+pub fn (h: HashAlgorithm).digest_length() usize {
+    match h {
+        HashAlgorithm.Sha1 => return 20
+        HashAlgorithm.Sha256 => return 32
+        HashAlgorithm.Sha384 => return 48
+        HashAlgorithm.Sha512 => return 64
+    }
+}
+
+// The hash of `bytes`, `h.digest_length()` bytes.
+pub fn (h: HashAlgorithm).digest(bytes: []u8) List<u8> {
+    match h {
+        HashAlgorithm.Sha1 => return List<u8>.from(sha1(bytes))
+        HashAlgorithm.Sha256 => return List<u8>.from(sha256(bytes))
+        HashAlgorithm.Sha384 => return List<u8>.from(sha384(bytes))
+        HashAlgorithm.Sha512 => return List<u8>.from(sha512(bytes))
+    }
+}
+
+// The bytes of a key or a secret, set to zeros as the value is dropped, by a write the C
+// compiler keeps. They live on the heap, where a move leaves no copy of them, only of the
+// pointer, and `cleanup` reaches them: a drop gives `cleanup` a copy of the value, so bytes
+// held in it would be wiped in the copy alone.
+pub struct Secret implements std::Cleanup {
+    data: List<u8>,
+}
+
+// A secret holding a copy of `bytes`, as a key a test gives.
+pub fn Secret.from(bytes: []u8) Secret {
+    return Secret{ data: bytes.clone() }
+}
+
+// `n` bytes nobody can predict, as an X25519 private key: from the system's secure
+// generator, which panics where it gives nothing, as `random::fill` does; in a simulated
+// world, drawn from its seed, the same on every run.
+pub fn Secret.random(n: usize, io: std::Io) Secret {
+    var secret = Secret{ data: List<u8>.filled(n, 0) }
+    random::fill(mut secret.data, io)
+    return secret
+}
+
+// The secret's bytes, to send or to derive from where a protocol says so. Compare them with
+// `constant_time_equal`, never `==`.
+pub fn (s: Secret).bytes() []u8 in s {
+    return s.data[0..]
+}
+
+#c(blocks)
+fn (s: mut Secret)->cleanup() {
+    c::kova_crypto_wipe(mut s.data, s.data.len())
+}
+
+// An authenticated cipher (AEAD), as a TLS cipher suite names it, each with a 16-byte tag.
+pub enum AeadAlgorithm implements std::Equality {
+    // ChaCha20-Poly1305 (RFC 8439), a 32-byte key: on every machine.
+    ChaCha20Poly1305,
+    // AES-128-GCM (NIST SP 800-38D), a 16-byte key, where `aes_gcm_available()`.
+    Aes128Gcm,
+    // AES-256-GCM, a 32-byte key, where `aes_gcm_available()`.
+    Aes256Gcm,
+}
+
+// The length of a key of `aead`.
+fn (aead: AeadAlgorithm).key_len() usize {
+    match aead {
+        AeadAlgorithm.Aes128Gcm => return 16
+        AeadAlgorithm.ChaCha20Poly1305, AeadAlgorithm.Aes256Gcm => return 32
+    }
+}
+
+// Whether this machine runs AES-GCM: off x86-64 Linux always, in portable constant-time C; on
+// x86-64 Linux where the CPU has its verified assembly's instructions (AES-NI, PCLMULQDQ, AVX,
+// SSE2 to SSE4.1, MOVBE; the first callers there wait on C's `pthread_once`). Where it doesn't,
+// `AeadKey.new` of an AES-GCM is `CryptoError.AesGcmUnavailable`, and TLS offers ChaCha20-Poly1305 alone.
+#c(blocks)
+pub fn aes_gcm_available() bool {
+    return c::kova_crypto_aes_gcm_available() == 1
+}
+
+// A key of an AEAD, which seals and opens with it. Its bytes are a `Secret`, wiped as it is
+// dropped: ChaCha20-Poly1305's as given, AES-GCM's expanded once, as every seal and open
+// under it reads them: its round keys, then, on x86-64 Linux, GHASH's powers of its hash key.
+pub struct AeadKey {
+    aead: AeadAlgorithm,
+    key: Secret,
+}
+
+// The key of `aead` whose bytes are `bytes`, 16 for AES-128-GCM, 32 for the others; another
+// length panics. An AES-GCM where `aes_gcm_available()` is false is
+// `CryptoError.AesGcmUnavailable`, not a panic: a program that runs on one machine doesn't
+// panic on the next.
+pub fn AeadKey.new(aead: AeadAlgorithm, bytes: []u8) AeadKey!CryptoError {
+    return try AeadKey.on(aead, bytes, aes_gcm_available())
+}
+
+// `AeadKey.new` on a machine that runs AES-GCM where `aes` holds: `new` passes
+// `aes_gcm_available()`, and a test of `std`'s own code false, to take this machine for one
+// that doesn't. With `aes` true on such a machine, an AES-GCM key panics.
+// C's key expansion also checks the feature through `pthread_once`.
+#c(blocks)
+fn AeadKey.on(aead: AeadAlgorithm, bytes: []u8, aes: bool) AeadKey!CryptoError {
+    if bytes.len() != aead.key_len() {
+        panic("crypto::AeadKey.new of ${aead} takes a key of ${aead.key_len()} bytes, not ${bytes.len()}")
+    }
+    let status: i32
+    var expanded = Secret{ data: List<u8>.new() }
+    match aead {
+        AeadAlgorithm.ChaCha20Poly1305 => return AeadKey{ aead: aead, key: Secret.from(bytes) }
+        AeadAlgorithm.Aes128Gcm => {
+            if !aes {
+                return CryptoError.AesGcmUnavailable
+            }
+            expanded.data = List<u8>.filled(c::KOVA_CRYPTO_AES128GCM_EXPANDED, 0)
+            status = c::kova_crypto_aes128gcm_expand(bytes, mut expanded.data)
+        }
+        AeadAlgorithm.Aes256Gcm => {
+            if !aes {
+                return CryptoError.AesGcmUnavailable
+            }
+            expanded.data = List<u8>.filled(c::KOVA_CRYPTO_AES256GCM_EXPANDED, 0)
+            status = c::kova_crypto_aes256gcm_expand(bytes, mut expanded.data)
+        }
+    }
+    if status != 0 {
+        panic("crypto::AeadKey.new of ${aead} on a machine that can't run it, which `aes_gcm_available()` tells")
+    }
+    return AeadKey{ aead: aead, key: own expanded }
+}
+
+// `plaintext` sealed: encrypted, then the tag that authenticates it and `aad`, the
+// additional data, 16 bytes. A nonce seals once under a key: a second message under the
+// same pair gives both away. Panics past 4 GiB of `plaintext` or `aad`.
+#c(blocks)
+pub fn (k: AeadKey).seal(nonce: [12]u8, aad: []u8, plaintext: []u8) List<u8> {
+    var sealed = List<u8>.filled(plaintext.len() + TAG, 0)
+    let status: i32
+    match k.aead {
+        AeadAlgorithm.ChaCha20Poly1305 => {
+            status = c::kova_crypto_chacha20poly1305_seal(
+                k.key.data,
+                nonce,
+                aad,
+                aad.len(),
+                plaintext,
+                plaintext.len(),
+                mut sealed,
+            )
+        }
+        AeadAlgorithm.Aes128Gcm => {
+            status = c::kova_crypto_aes128gcm_seal(
+                k.key.data,
+                nonce,
+                aad,
+                aad.len(),
+                plaintext,
+                plaintext.len(),
+                mut sealed,
+            )
+        }
+        AeadAlgorithm.Aes256Gcm => {
+            status = c::kova_crypto_aes256gcm_seal(
+                k.key.data,
+                nonce,
+                aad,
+                aad.len(),
+                plaintext,
+                plaintext.len(),
+                mut sealed,
+            )
+        }
+    }
+    if status != 0 {
+        panic("crypto::AeadKey.seal of ${plaintext.len()} bytes and ${aad.len()} of additional data, past the 4 GiB one call takes")
+    }
+    return sealed
+}
+
+// The plaintext of `sealed`, as `seal` gives it under this key, `nonce` and `aad`;
+// `CryptoError.BadTag` where its tag isn't theirs, shorter than a tag too. Panics past 4 GiB, as
+// `seal`.
+#c(blocks)
+pub fn (k: AeadKey).open(nonce: [12]u8, aad: []u8, sealed: []u8) List<u8>!CryptoError {
+    if sealed.len() < TAG {
+        return CryptoError.BadTag
+    }
+    var plaintext = List<u8>.filled(sealed.len() - TAG, 0)
+    let status: i32
+    match k.aead {
+        AeadAlgorithm.ChaCha20Poly1305 => {
+            status = c::kova_crypto_chacha20poly1305_open(
+                k.key.data,
+                nonce,
+                aad,
+                aad.len(),
+                sealed,
+                sealed.len(),
+                mut plaintext,
+            )
+        }
+        AeadAlgorithm.Aes128Gcm => {
+            status = c::kova_crypto_aes128gcm_open(
+                k.key.data,
+                nonce,
+                aad,
+                aad.len(),
+                sealed,
+                sealed.len(),
+                mut plaintext,
+            )
+        }
+        AeadAlgorithm.Aes256Gcm => {
+            status = c::kova_crypto_aes256gcm_open(
+                k.key.data,
+                nonce,
+                aad,
+                aad.len(),
+                sealed,
+                sealed.len(),
+                mut plaintext,
+            )
+        }
+    }
+    if status < 0 {
+        panic("crypto::AeadKey.open of ${sealed.len()} bytes and ${aad.len()} of additional data, past the 4 GiB one call takes")
+    }
+    if status != 0 {
+        return CryptoError.BadTag
+    }
+    return plaintext
+}
+
+// The X25519 public key of the private key `key` (RFC 7748), which a key share sends. A key
+// of other than 32 bytes panics.
+#c(never_blocks)
+pub fn (key: Secret).x25519_public() [32]u8 {
+    key.x25519_key()
+    var public = [32]u8.filled(0)
+    c::kova_crypto_x25519_public(key.data, mut public)
+    return public
+}
+
+// The X25519 shared secret of the private key `key` and the peer's public key `peer`;
+// `CryptoError.LowOrderPoint` where it is all zeros. A key of other than 32 bytes panics.
+#c(never_blocks)
+pub fn (key: Secret).x25519(peer: [32]u8) Secret!CryptoError {
+    key.x25519_key()
+    var shared = Secret{ data: List<u8>.filled(32, 0) }
+    if c::kova_crypto_x25519(key.data, peer, mut shared.data) != 0 {
+        return CryptoError.LowOrderPoint
+    }
+    return shared
+}
+
+fn (key: Secret).x25519_key() {
+    if key.data.len() != 32 {
+        panic("an X25519 private key has 32 bytes, not ${key.data.len()}: make one with `crypto::Secret.random(32, io)`")
+    }
+}
+
+// The P-256 public key of the private key `key`, a scalar of 32 bytes, big-endian (SP
+// 800-56A's ECDH), uncompressed, as a key share sends it: `0x04`, then x and y, 32 bytes
+// each. `CryptoError.BadKey` where `key` isn't a scalar of P-256, 0 or not below the group's
+// order, as about one draw of 32 random bytes in 2^32 is: draw another. A key of other than
+// 32 bytes panics.
+#c(never_blocks)
+pub fn (key: Secret).p256_public() [65]u8!CryptoError {
+    key.p256_key()
+    var public = [65]u8.filled(0)
+    public[0] = 0x04
+    if c::kova_crypto_p256_public(key.data, mut public[1..]) != 0 {
+        return CryptoError.BadKey
+    }
+    return public
+}
+
+// The P-256 shared secret of the private key `key` and the peer's public key `peer`,
+// uncompressed as `p256_public` gives it: the x of their product, 32 bytes (RFC 8446,
+// 7.4.2). `CryptoError.BadKey` where `peer` doesn't start with `0x04`, its x and y aren't
+// a point of P-256 (each coordinate below p, on the curve), or `key` isn't a scalar of P-256.
+// A private key of other than 32 bytes panics.
+#c(never_blocks)
+pub fn (key: Secret).p256(peer: [65]u8) Secret!CryptoError {
+    key.p256_key()
+    if peer[0] != 0x04 {
+        return CryptoError.BadKey
+    }
+    var shared = Secret{ data: List<u8>.filled(32, 0) }
+    if c::kova_crypto_p256_ecdh(key.data, peer[1..], mut shared.data) != 0 {
+        return CryptoError.BadKey
+    }
+    return shared
+}
+
+fn (key: Secret).p256_key() {
+    if key.data.len() != 32 {
+        panic("a P-256 private key has 32 bytes, not ${key.data.len()}: make one with `crypto::Secret.random(32, io)`")
+    }
+}
+
+// An ML-KEM-768 key pair (FIPS 203): the decapsulation key, 2,400 bytes, which `mlkem768`
+// takes, and the encapsulation key, which a key share sends.
+pub struct MlKem768Keys {
+    // 2,400-byte ML-KEM-768 decapsulation (private) key.
+    pub private: Secret,
+    // 1,184-byte ML-KEM-768 encapsulation (public) key.
+    pub public: [1184]u8,
+}
+
+// The ML-KEM-768 key pair of `seed`, 64 bytes, d then z (FIPS 203, 6.1), as
+// `Secret.random(64, io)` draws it. A seed of other than 64 bytes panics.
+// The matrix's rejection sampling has no fixed iteration bound.
+#c(blocks)
+pub fn (seed: Secret).mlkem768_keys() MlKem768Keys {
+    if seed.data.len() != 64 {
+        panic("an ML-KEM-768 seed has 64 bytes, not ${seed.data.len()}: make one with `crypto::Secret.random(64, io)`")
+    }
+    var keys = MlKem768Keys{
+        private: Secret{ data: List<u8>.filled(2400, 0) },
+        public: [1184]u8.filled(0),
+    }
+    // A refusal would leave both keys zeros, a key share whose secret anyone knows.
+    if c::kova_crypto_mlkem768_keys(seed.data, mut keys.public, mut keys.private.data) != 0 {
+        panic("mlkem-native refused an ML-KEM-768 key pair, which it does only out of memory or where its pairwise test fails, neither in `std`'s configuration (a bug)")
+    }
+    return keys
+}
+
+// The ML-KEM-768 shared secret, 32 bytes, of the decapsulation key `key` and the peer's
+// `ciphertext` (FIPS 203, 6.3). A ciphertext not made for the key gives a secret nobody
+// shares, not an error (implicit rejection): TLS fails at the server's Finished.
+// `CryptoError.BadKey` where `key` fails FIPS 203's check (7.3): not 2,400 bytes, or its
+// hash of its encapsulation key isn't that key's; one `mlkem768_keys` made passes.
+// Re-encryption for the ciphertext check repeats the matrix's rejection sampling.
+#c(blocks)
+pub fn (key: Secret).mlkem768(ciphertext: [1088]u8) Secret!CryptoError {
+    if key.data.len() != 2400 {
+        return CryptoError.BadKey
+    }
+    var shared = Secret{ data: List<u8>.filled(32, 0) }
+    if c::kova_crypto_mlkem768_decapsulate(key.data, ciphertext, mut shared.data) != 0 {
+        return CryptoError.BadKey
+    }
+    return shared
+}
+
+// The secret of `a`'s bytes, then `b`'s, as a hybrid key exchange joins its two shared
+// secrets.
+fn (a: Secret).joined(b: Secret) Secret {
+    let n: usize = a.data.len()
+    var joined = Secret{ data: List<u8>.filled(n + b.data.len(), 0) }
+    joined.data[..<n] = a.data
+    joined.data[n..] = b.data
+    return joined
+}
+
+// The HMAC of `message` under `key` with `alg` (RFC 2104), `alg.digest_length()` bytes: a tag
+// to send, or to encode and send. A tag received is checked with `verify_hmac`, never `==`.
+#c(blocks)
+pub fn (key: Secret).hmac(alg: HashAlgorithm, message: []u8) List<u8> {
+    var tag = List<u8>.filled(alg.digest_length(), 0)
+    match alg {
+        HashAlgorithm.Sha1 => {
+            c::kova_crypto_hmac_sha1(key.data, key.data.len(), message, message.len(), mut tag)
+        }
+        HashAlgorithm.Sha256 => {
+            c::kova_crypto_hmac_sha256(key.data, key.data.len(), message, message.len(), mut tag)
+        }
+        HashAlgorithm.Sha384 => {
+            c::kova_crypto_hmac_sha384(key.data, key.data.len(), message, message.len(), mut tag)
+        }
+        HashAlgorithm.Sha512 => {
+            c::kova_crypto_hmac_sha512(key.data, key.data.len(), message, message.len(), mut tag)
+        }
+    }
+    return tag
+}
+
+// Whether `tag` is the HMAC of `message` under `key` with `alg`, compared in a time that
+// depends on the lengths alone, as `constant_time_equal` compares: `==` stops at the first
+// byte that differs, which tells whoever times it how many were right. `CryptoError.BadTag`
+// where it isn't, a tag of another length (a truncated one) too.
+pub fn (key: Secret).verify_hmac(alg: HashAlgorithm, message: []u8, tag: []u8) !CryptoError {
+    if !constant_time_equal(key.hmac(alg, message), tag) {
+        return CryptoError.BadTag
+    }
+}
+
+// P_hash (RFC 5246, 5), the expansion TLS 1.2's PRF makes its keys with: `n` bytes of
+// HMAC(secret, A(1) + seed), HMAC(secret, A(2) + seed), …, where A(0) is `seed` and A(i)
+// HMAC(secret, A(i - 1)). The PRF's label goes first in `seed`. Every A(i), each block and
+// the output are a `Secret`, wiped as they are dropped, and the output's room is taken
+// whole first, so no growth leaves a copy behind.
+fn (secret: Secret).p_hash(alg: HashAlgorithm, seed: []u8, n: usize) Secret {
+    let size: usize = alg.digest_length()
+    var out = Secret{ data: List<u8>.filled(n, 0) }
+    var a = Secret{ data: secret.hmac(alg, seed) }
+    // A(i), then the seed: the room grown while it holds zeros alone.
+    var input = Secret{ data: List<u8>.filled(size, 0) }
+    input.data->append(seed)
+    var at: usize = 0
+    for at < n {
+        input.data[..<size] = a.data
+        let block = Secret{ data: secret.hmac(alg, input.data) }
+        var m: usize = n - at
+        if m > size {
+            m = size
+        }
+        out.data[at..<(at + m)] = block.data[..<m]
+        at += m
+        a = Secret{ data: secret.hmac(alg, a.data) }
+    }
+    return out
+}
+
+// HKDF (RFC 5869): `n` bytes of keying material from `secret`, `salt` and `info`, extracted
+// then expanded, as `hkdf_extract` then `hkdf_expand` give them; `salt` may be empty. Panics
+// as `hkdf_expand`.
+pub fn (secret: Secret).hkdf(alg: HashAlgorithm, salt: []u8, info: []u8, n: usize) Secret {
+    return secret.hkdf_extract(alg, salt).hkdf_expand(alg, info, n)
+}
+
+// HKDF-Extract (RFC 5869, 2.2): the pseudorandom key, `alg.digest_length()` bytes, of `secret`
+// and `salt`, which may be empty: the HMAC of `secret` under `salt`.
+pub fn (secret: Secret).hkdf_extract(alg: HashAlgorithm, salt: []u8) Secret {
+    return Secret{ data: Secret.from(salt).hmac(alg, secret.data) }
+}
+
+// HKDF-Expand (RFC 5869, 2.3): `n` bytes of keying material from the pseudorandom key `prk`
+// and `info`. Panics past 255 times `alg.digest_length()` (RFC 5869, 2.3): `n` is the
+// caller's, never a peer's. Panics past 64 KiB of `info` with a SHA-2, which C copies onto
+// its stack (a TLS label's is under 600 bytes).
+#c(blocks)
+pub fn (prk: Secret).hkdf_expand(alg: HashAlgorithm, info: []u8, n: usize) Secret {
+    if n > 255 * alg.digest_length() {
+        panic("HKDF's output of ${n} bytes with ${alg}, past its most, 255 hashes: ${255 * alg.digest_length()} bytes")
+    }
+    var okm = Secret{ data: List<u8>.filled(n, 0) }
+    var status: i32 = 0
+    match alg {
+        HashAlgorithm.Sha1 => prk.expand_by_hmac(alg, info, mut okm)
+        HashAlgorithm.Sha256 => {
+            status = c::kova_crypto_hkdf_expand_sha256(
+                prk.data,
+                prk.data.len(),
+                info,
+                info.len(),
+                mut okm.data,
+                n,
+            )
+        }
+        HashAlgorithm.Sha384 => {
+            status = c::kova_crypto_hkdf_expand_sha384(
+                prk.data,
+                prk.data.len(),
+                info,
+                info.len(),
+                mut okm.data,
+                n,
+            )
+        }
+        HashAlgorithm.Sha512 => {
+            status = c::kova_crypto_hkdf_expand_sha512(
+                prk.data,
+                prk.data.len(),
+                info,
+                info.len(),
+                mut okm.data,
+                n,
+            )
+        }
+    }
+    if status != 0 {
+        panic("HKDF-Expand with ${info.len()} bytes of info, past the 64 KiB one call takes")
+    }
+    return okm
+}
+
+// HKDF-Expand over `hmac`, for a hash whose HKDF HACL* lacks (SHA-1): all of `okm`, T(1),
+// T(2), …, where T(i) is the HMAC of T(i - 1), `info` and the byte i under `prk`, T(0)
+// empty (RFC 5869, 2.3). Each T(i) and its input are a `Secret`, wiped as they are dropped;
+// `okm`'s room is the caller's, taken whole.
+fn (prk: Secret).expand_by_hmac(alg: HashAlgorithm, info: []u8, okm: mut Secret) {
+    let size: usize = alg.digest_length()
+    var t = Secret{ data: List<u8>.new() }
+    var at: usize = 0
+    var i: usize = 1
+    for at < okm.data.len() {
+        let k: usize = t.data.len()
+        var input = Secret{ data: List<u8>.filled(k + info.len() + 1, 0) }
+        input.data[..<k] = t.data
+        input.data[k..<(k + info.len())] = info
+        input.data[k + info.len()] = u8(i)
+        t = Secret{ data: prk.hmac(alg, input.data) }
+        var m: usize = okm.data.len() - at
+        if m > size {
+            m = size
+        }
+        okm.data[at..<(at + m)] = t.data[..<m]
+        at += m
+        i += 1
+    }
+}
+
+// The object identifiers of SHA-256, SHA-384 and SHA-512 (RFC 8017, A.2.4), the bytes of
+// their DER contents.
+const SHA256_ID: [9]u8 = [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01]
+const SHA384_ID: [9]u8 = [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02]
+const SHA512_ID: [9]u8 = [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03]
+
+// The bits an RSA modulus may have: fewer are breakable, more take a verification longer
+// than a peer should be able to make a program spend.
+const RSA_BITS_MIN: usize = 2048
+const RSA_BITS_MAX: usize = 8192
+
+// How a signature is made and written, each name its family, its hash and, for ECDSA, its
+// form, as X.509's identifiers, TLS's schemes and JOSE's `alg` name them; SHA-1 signs none.
+// `key.verify(alg, message, signature)` hashes the message with it.
+pub enum SignatureAlgorithm implements std::Equality {
+    // RSASSA-PKCS1-v1_5 with SHA-256 (RFC 8017, 8.2; X.509 `sha256WithRSAEncryption`, JOSE `RS256`).
+    RsaPkcs1Sha256,
+    // RSASSA-PKCS1-v1_5 with SHA-384 (RFC 8017, 8.2; JOSE `RS384`).
+    RsaPkcs1Sha384,
+    // RSASSA-PKCS1-v1_5 with SHA-512 (RFC 8017, 8.2; JOSE `RS512`).
+    RsaPkcs1Sha512,
+    // RSASSA-PSS with SHA-256 and matching MGF1/salt length (RFC 8017, 8.1; JOSE `PS256`).
+    RsaPssSha256,
+    // RSASSA-PSS with SHA-384 and matching MGF1/salt length (RFC 8017, 8.1; JOSE `PS384`).
+    RsaPssSha384,
+    // RSASSA-PSS with SHA-512 and matching MGF1/salt length (RFC 8017, 8.1; JOSE `PS512`).
+    RsaPssSha512,
+    // ECDSA with SHA-256 in strict DER `ECDSA-Sig-Value` encoding (RFC 3279).
+    EcdsaSha256Der,
+    // ECDSA with SHA-384 in strict DER `ECDSA-Sig-Value` encoding (RFC 3279).
+    EcdsaSha384Der,
+    // ECDSA with SHA-512 in strict DER `ECDSA-Sig-Value` encoding (RFC 3279).
+    EcdsaSha512Der,
+    // ECDSA with SHA-256 in raw fixed-width `r || s` encoding (IEEE P1363; JOSE `ES256`).
+    EcdsaSha256Raw,
+    // ECDSA with SHA-384 in raw fixed-width `r || s` encoding (IEEE P1363; JOSE `ES384`).
+    EcdsaSha384Raw,
+    // ECDSA with SHA-512 in raw fixed-width `r || s` encoding (IEEE P1363; JOSE `ES512`).
+    EcdsaSha512Raw,
+}
+
+// The hash `alg` signs with.
+fn (alg: SignatureAlgorithm).signing_hash() HashAlgorithm {
+    match alg {
+        SignatureAlgorithm.RsaPkcs1Sha256,
+        SignatureAlgorithm.RsaPssSha256,
+        SignatureAlgorithm.EcdsaSha256Der,
+        SignatureAlgorithm.EcdsaSha256Raw => return HashAlgorithm.Sha256
+        SignatureAlgorithm.RsaPkcs1Sha384,
+        SignatureAlgorithm.RsaPssSha384,
+        SignatureAlgorithm.EcdsaSha384Der,
+        SignatureAlgorithm.EcdsaSha384Raw => return HashAlgorithm.Sha384
+        SignatureAlgorithm.RsaPkcs1Sha512,
+        SignatureAlgorithm.RsaPssSha512,
+        SignatureAlgorithm.EcdsaSha512Der,
+        SignatureAlgorithm.EcdsaSha512Raw => return HashAlgorithm.Sha512
+    }
+}
+
+// A signature algorithm's family and form, apart from its hash.
+enum Scheme implements std::Equality {
+    RsaPkcs1,
+    RsaPss,
+    EcdsaDer,
+    EcdsaRaw,
+}
+
+fn (alg: SignatureAlgorithm).scheme() Scheme {
+    match alg {
+        SignatureAlgorithm.RsaPkcs1Sha256,
+        SignatureAlgorithm.RsaPkcs1Sha384,
+        SignatureAlgorithm.RsaPkcs1Sha512 => return Scheme.RsaPkcs1
+        SignatureAlgorithm.RsaPssSha256,
+        SignatureAlgorithm.RsaPssSha384,
+        SignatureAlgorithm.RsaPssSha512 => return Scheme.RsaPss
+        SignatureAlgorithm.EcdsaSha256Der,
+        SignatureAlgorithm.EcdsaSha384Der,
+        SignatureAlgorithm.EcdsaSha512Der => return Scheme.EcdsaDer
+        SignatureAlgorithm.EcdsaSha256Raw,
+        SignatureAlgorithm.EcdsaSha384Raw,
+        SignatureAlgorithm.EcdsaSha512Raw => return Scheme.EcdsaRaw
+    }
+}
+
+// A key that verifies signatures: RSA's, or ECDSA's over P-256 or P-384. Made by
+// `PublicKey.rsa`, `p256` or `p384`, which check it once, so a key that exists can verify;
+// its parts are `std`'s own. Two are equal where they are the same key.
+pub struct PublicKey implements std::Equality {
+    parts: KeyParts,
+}
+
+// A public key's numbers, as its constructor checked them.
+enum KeyParts implements std::Equality {
+    // The modulus big-endian, with no zero byte first.
+    Rsa {
+        modulus: List<u8>,
+        exponent: u64,
+    },
+    // The point's x then y, big-endian, the curve's size each.
+    P256 {
+        point: [64]u8,
+    },
+    P384 {
+        point: [96]u8,
+    },
+}
+
+// The RSA key of `modulus`, big-endian, zero bytes first or not, and `exponent`, as a
+// certificate or a JSON Web Key holds them. `CryptoError.BadKey` unless the modulus has
+// 2,048 to 8,192 bits and is odd, and the exponent is odd and above 1.
+pub fn PublicKey.rsa(modulus: []u8, exponent: u64) PublicKey!CryptoError {
+    let from: usize = try rsa_key(modulus, exponent)
+    return PublicKey{ parts: KeyParts.Rsa{ modulus: modulus[from..].clone(), exponent: exponent } }
+}
+
+// The ECDSA key over P-256 whose point is `x`, `y`, 32 bytes each, big-endian: a
+// certificate's point after its `0x04`, a JSON Web Key's `x` and `y`. `CryptoError.BadKey`
+// where one isn't 32 bytes or below p, or the point isn't on the curve.
+#c(never_blocks)
+pub fn PublicKey.p256(x: []u8, y: []u8) PublicKey!CryptoError {
+    if x.len() != 32 || y.len() != 32 {
+        return CryptoError.BadKey
+    }
+    var point = [64]u8.filled(0)
+    point[..<32] = x
+    point[32..] = y
+    if c::kova_crypto_p256_valid_point(point) != 0 {
+        return CryptoError.BadKey
+    }
+    return PublicKey{ parts: KeyParts.P256{ point: point } }
+}
+
+// The ECDSA key over P-384 whose point is `x`, `y`, 48 bytes each, as `p256` takes them;
+// `CryptoError.BadKey` where one isn't 48 bytes or below p, or the point isn't on the curve.
+pub fn PublicKey.p384(x: []u8, y: []u8) PublicKey!CryptoError {
+    if x.len() != 48 || y.len() != 48 {
+        return CryptoError.BadKey
+    }
+    try P384Point.affine(x, y)
+    var point = [96]u8.filled(0)
+    point[..<48] = x
+    point[48..] = y
+    return PublicKey{ parts: KeyParts.P384{ point: point } }
+}
+
+// Whether `signature` is `key`'s over `message` by `alg`, which hashes the message.
+// `CryptoError.WrongKey` where `alg` is for another kind of key: an RSA one given an ECDSA
+// key, or the other way round. `CryptoError.BadSignature` where it isn't the key's over the
+// message, made otherwise or changed, or isn't of `alg`'s form: ECDSA's DER not strict, its
+// r ‖ s not twice the curve's size, RSA's not the modulus's length. Panics past 4 GiB of
+// `message` with RSA-PSS, which HACL* hashes in one call.
+#c(blocks)
+pub fn (key: PublicKey).verify(
+    alg: SignatureAlgorithm,
+    message: []u8,
+    signature: []u8,
+) !CryptoError {
+    let hash: HashAlgorithm = alg.signing_hash()
+    let scheme: Scheme = alg.scheme()
+    match key.parts {
+        KeyParts.Rsa => {
+            if scheme == Scheme.RsaPkcs1 {
+                try rsa_pkcs1(key.parts.modulus, key.parts.exponent, hash, message, signature)
+            } else if scheme == Scheme.RsaPss {
+                try rsa_pss(key.parts.modulus, key.parts.exponent, hash, message, signature)
+            } else {
+                return CryptoError.WrongKey
+            }
+        }
+        KeyParts.P256 => {
+            var r = [32]u8.filled(0)
+            var s = [32]u8.filled(0)
+            try scheme.ecdsa_numbers(signature, mut r, mut s)
+            if c::kova_crypto_p256_verify(key.parts.point, hash.digest(message), r, s) != 0 {
+                return CryptoError.BadSignature
+            }
+        }
+        KeyParts.P384 => {
+            var r = [48]u8.filled(0)
+            var s = [48]u8.filled(0)
+            try scheme.ecdsa_numbers(signature, mut r, mut s)
+            try p384_verify(key.parts.point, hash, message, r, s)
+        }
+    }
+}
+
+// The bits of the key's curve, 256 or 384; 0 for an RSA key. TLS reads it: its ECDSA
+// schemes name a curve, and a cipher suite of TLS 1.2 a kind of key.
+fn (key: PublicKey).curve_bits() usize {
+    match key.parts {
+        KeyParts.Rsa => return 0
+        KeyParts.P256 => return 256
+        KeyParts.P384 => return 384
+    }
+}
+
+// ECDSA's r and s of `signature`, written in `scheme`'s form, into `r` and `s`, each the
+// curve's size, big-endian. `CryptoError.WrongKey` where `scheme` isn't ECDSA's,
+// `BadSignature` where `signature` isn't of its form.
+fn (scheme: Scheme).ecdsa_numbers(signature: []u8, r: mut []u8, s: mut []u8) !CryptoError {
+    let size: usize = r.len()
+    if scheme == Scheme.EcdsaRaw {
+        if signature.len() != 2 * size {
+            return CryptoError.BadSignature
+        }
+        r[..] = signature[..<size]
+        s[..] = signature[size..]
+    } else if scheme == Scheme.EcdsaDer {
+        if ecdsa_signature(signature, mut r, mut s).error != null {
+            return CryptoError.BadSignature
+        }
+    } else {
+        return CryptoError.WrongKey
+    }
+}
+
+// Reads ECDSA-Sig-Value, `SEQUENCE { r INTEGER, s INTEGER }`, all of `signature`, into `r`
+// and `s`, big-endian, each of the curve's size (32 bytes for P-256, 48 for P-384); an error
+// where it isn't DER or a number is below zero or past that size.
+fn ecdsa_signature(signature: []u8, r: mut []u8, s: mut []u8) !der::ParseError {
+    var top = der::Cursor.over(signature)
+    var fields: der::Cursor = try top->read(signature, der::SEQUENCE)
+    try top.finish()
+    let r_body: der::Cursor = try fields->integer(signature)
+    let s_body: der::Cursor = try fields->integer(signature)
+    try fields.finish()
+    try scalar(signature, r_body, mut r)
+    try scalar(signature, s_body, mut s)
+}
+
+// The INTEGER `body` holds, checked to be DER, into all of `out`, big-endian; an error where
+// it is below zero or past `out`'s length.
+fn scalar(input: []u8, body: der::Cursor, out: mut []u8) !der::ParseError {
+    if body.negative(input) {
+        return der::fail(body.at, der::ParseErrorKind.BadValue)
+    }
+    var from: usize = body.at
+    if input[from] == 0 {
+        from += 1
+    }
+    if body.end - from > out.len() {
+        return der::fail(body.at, der::ParseErrorKind.TooLarge)
+    }
+    out[(out.len() - (body.end - from))..] = input[from..<body.end]
+}
+
+// RSASSA-PKCS1-v1_5 (RFC 8017, 8.2.2) of `message` hashed with `hash` under the modulus `n`,
+// with no zero byte first, and `exponent`, as `PublicKey.rsa` checked them; the signature
+// has the modulus's length. Its encoded message is built here and compared whole, as RFC
+// 8017 says: the DigestInfo with its parameters NULL, the one form Go takes too.
+#c(blocks)
+fn rsa_pkcs1(
+    n: []u8,
+    exponent: u64,
+    hash: HashAlgorithm,
+    message: []u8,
+    signature: []u8,
+) !CryptoError {
+    let k: usize = n.len()
+    if signature.len() != k {
+        return CryptoError.BadSignature
+    }
+    let limbs: usize = (k + 7) / 8
+    var power = List<u64>.filled(limbs, 0)
+    let status: i32 = c::kova_crypto_rsa_power(
+        limbs_of(n, limbs),
+        limbs_of(signature, limbs),
+        limbs,
+        exponent,
+        bit_length(exponent),
+        mut power,
+    )
+    if status < 0 {
+        panic("crypto: RSA PKCS#1 v1.5 of a modulus of ${k} bytes, which `PublicKey.rsa` takes and C doesn't")
+    }
+    if status != 0 || bytes_of(power, k) != hash.pkcs1_encoding(message, k) {
+        return CryptoError.BadSignature
+    }
+}
+
+// EMSA-PKCS1-v1_5 (RFC 8017, 9.2) of `message` hashed with `hash`, `k` bytes: `0x00 0x01`,
+// `0xff`s, `0x00`, then the DigestInfo, `SEQUENCE { SEQUENCE { the hash's OID, NULL },
+// OCTET STRING of the digest }`.
+fn (hash: HashAlgorithm).pkcs1_encoding(message: []u8, k: usize) List<u8> {
+    let digest: List<u8> = hash.digest(message)
+    let n = u8(digest.len())
+    var info = List<u8>.from([0x30, 0x11 + n, 0x30, 0x0d, 0x06, 0x09])
+    match hash {
+        HashAlgorithm.Sha1 => {
+            // Never reached: `signing_hash` gives no SHA-1, which no `SignatureAlgorithm` names.
+            panic("crypto: RSA PKCS#1 v1.5 with SHA-1, which no `SignatureAlgorithm` names")
+        }
+        HashAlgorithm.Sha256 => info->append(SHA256_ID)
+        HashAlgorithm.Sha384 => info->append(SHA384_ID)
+        HashAlgorithm.Sha512 => info->append(SHA512_ID)
+    }
+    info->append([0x05, 0x00, 0x04, n])
+    info->append(own digest)
+    var em = List<u8>.from([0x00, 0x01])
+    for _ in 0..<(k - 3 - info.len()) {
+        em->push(0xff)
+    }
+    em->push(0x00)
+    em->append(own info)
+    return em
+}
+
+// RSASSA-PSS (RFC 8017, 8.1.2) of `message` under the modulus `n` and `exponent`, as
+// `rsa_pkcs1` takes them, with `hash` for the message and for MGF1, and a salt of its length.
+// Panics past 4 GiB of `message`: HACL*'s RSA-PSS hashes it in one call, and takes no hash in
+// its place.
+#c(blocks)
+fn rsa_pss(
+    n: []u8,
+    exponent: u64,
+    hash: HashAlgorithm,
+    message: []u8,
+    signature: []u8,
+) !CryptoError {
+    if signature.len() != n.len() {
+        return CryptoError.BadSignature
+    }
+    let salt: usize = hash.digest_length()
+    let e: List<u8> = bytes_of(List<u64>.from([exponent]), (bit_length(exponent) + 7) / 8)
+    let n_bits: usize = (n.len() * 8) - 8 + bit_length(u64(n[0]))
+    let status: i32
+    match hash {
+        HashAlgorithm.Sha1 => {
+            // Never reached: `signing_hash` gives no SHA-1, which no `SignatureAlgorithm` names.
+            panic("crypto: RSA-PSS with SHA-1, which no `SignatureAlgorithm` names")
+        }
+        HashAlgorithm.Sha256 => {
+            status = c::kova_crypto_rsa_pss_verify_sha256(
+                n,
+                n.len(),
+                n_bits,
+                e,
+                e.len(),
+                bit_length(exponent),
+                salt,
+                message,
+                message.len(),
+                signature,
+                signature.len(),
+            )
+        }
+        HashAlgorithm.Sha384 => {
+            status = c::kova_crypto_rsa_pss_verify_sha384(
+                n,
+                n.len(),
+                n_bits,
+                e,
+                e.len(),
+                bit_length(exponent),
+                salt,
+                message,
+                message.len(),
+                signature,
+                signature.len(),
+            )
+        }
+        HashAlgorithm.Sha512 => {
+            status = c::kova_crypto_rsa_pss_verify_sha512(
+                n,
+                n.len(),
+                n_bits,
+                e,
+                e.len(),
+                bit_length(exponent),
+                salt,
+                message,
+                message.len(),
+                signature,
+                signature.len(),
+            )
+        }
+    }
+    if status < 0 {
+        panic("crypto: RSA-PSS of ${message.len()} bytes, past the 4 GiB HACL*'s RSA-PSS hashes in one call")
+    }
+    if status != 0 {
+        return CryptoError.BadSignature
+    }
+}
+
+// Where the RSA modulus `modulus` starts past its zero bytes; `CryptoError.BadKey` unless it has
+// 2,048 to 8,192 bits and is odd, and `exponent` is odd and above 1.
+fn rsa_key(modulus: []u8, exponent: u64) usize!CryptoError {
+    var from: usize = 0
+    for from < modulus.len() && modulus[from] == 0 {
+        from += 1
+    }
+    if from == modulus.len() || exponent < 3 || exponent % 2 == 0 {
+        return CryptoError.BadKey
+    }
+    let bits: usize = ((modulus.len() - from) * 8) - 8 + bit_length(u64(modulus[from]))
+    if bits < RSA_BITS_MIN || bits > RSA_BITS_MAX || modulus[modulus.len() - 1] % 2 == 0 {
+        return CryptoError.BadKey
+    }
+    return from
+}
+
+// The bits `x` takes: 0 for 0, 1 for 1, 17 for 65537.
+fn bit_length(x: u64) usize {
+    var bits: usize = 0
+    var rest: u64 = x
+    for rest != 0 {
+        bits += 1
+        rest = rest >> 1
+    }
+    return bits
+}
+
+// `bytes`, a big-endian number, as `count` limbs of 64 bits, the least significant first,
+// as C's numbers are; `count` holds it.
+fn limbs_of(bytes: []u8, count: usize) List<u64> {
+    var limbs = List<u64>.filled(count, 0)
+    let n: usize = bytes.len()
+    for i in 0..<n {
+        limbs[i / 8] = limbs[i / 8] | (u64(bytes[n - 1 - i]) << u64((i % 8) * 8))
+    }
+    return limbs
+}
+
+// The number `limbs` holds, as `limbs_of` writes it, as `k` bytes, big-endian.
+fn bytes_of(limbs: []u64, k: usize) List<u8> {
+    var out = List<u8>.filled(k, 0)
+    for i in 0..<k {
+        out[k - 1 - i] = u8((limbs[i / 8] >> u64((i % 8) * 8)) & 0xff)
+    }
+    return out
+}
+
+// Whether `a` and `b` hold the same bytes, in a time that depends on their lengths alone, as
+// a secret, a token or a Finished message is compared: `==` stops at the first byte that
+// differs, which tells whoever times it how many were right. An HMAC tag is checked with
+// `key.verify_hmac(alg, message, tag)`.
+#c(blocks)
+pub fn constant_time_equal(a: []u8, b: []u8) bool {
+    if a.len() != b.len() {
+        return false
+    }
+    return c::kova_crypto_equal(a, b, a.len()) == 1
+}
+
+// The SHA-256 of `bytes` (FIPS 180-4).
+#c(blocks)
+pub fn sha256(bytes: []u8) [32]u8 {
+    var digest = [32]u8.filled(0)
+    c::kova_crypto_sha256(bytes, bytes.len(), mut digest)
+    return digest
+}
+
+// The SHA-384 of `bytes`.
+#c(blocks)
+pub fn sha384(bytes: []u8) [48]u8 {
+    var digest = [48]u8.filled(0)
+    c::kova_crypto_sha384(bytes, bytes.len(), mut digest)
+    return digest
+}
+
+// The SHA-512 of `bytes`.
+#c(blocks)
+pub fn sha512(bytes: []u8) [64]u8 {
+    var digest = [64]u8.filled(0)
+    c::kova_crypto_sha512(bytes, bytes.len(), mut digest)
+    return digest
+}
+
+// The SHA-1 of `bytes` (RFC 3174), for a format that names it, as Git's object names and
+// WebSocket's handshake do. Broken against collisions: two inputs with one SHA-1 are made
+// at will, so it vouches for no bytes an attacker may have chosen; `sha256` does. Its
+// HMAC, `key.hmac(HashAlgorithm.Sha1, m)`, doesn't rest on collisions and holds.
+#c(blocks)
+pub fn sha1(bytes: []u8) [20]u8 {
+    var digest = [20]u8.filled(0)
+    c::kova_crypto_sha1(bytes, bytes.len(), mut digest)
+    return digest
+}
+
+// The MD5 of `bytes` (RFC 1321), for a format that names it, as a checksum a download
+// lists. Broken against collisions, more than SHA-1: it vouches for no bytes an attacker
+// may have chosen; `sha256` does.
+#c(blocks)
+pub fn md5(bytes: []u8) [16]u8 {
+    var digest = [16]u8.filled(0)
+    c::kova_crypto_md5(bytes, bytes.len(), mut digest)
+    return digest
+}

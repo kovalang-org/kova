@@ -1,0 +1,92 @@
+// A raw client, written over `net::Connection` as a test writes one: it sends a request and
+// reads the answer back as text, its head a line each without its `\r`, and its body a
+// chunk at a time.
+import std
+import std::net
+
+pub struct Client {
+    input: std::BufferedReader<net::ReadHalf>,
+    output: net::WriteHalf,
+}
+
+pub fn Client.open(address: String, io: std::Io) Client!std::IoError {
+    let conn = try net::Connection.open(address, io)
+    let halves: net::Halves = (own conn).split()
+    return Client{
+        input: std::BufferedReader<net::ReadHalf>.new(own halves.reader),
+        output: own halves.writer,
+    }
+}
+
+// Sends a `GET` of `path`, or a `HEAD` where `head`.
+pub fn (c: mut Client)->get(path: String, head: bool, io: std::Io) !std::IoError {
+    let method: String
+    if head {
+        method = "HEAD"
+    } else {
+        method = "GET"
+    }
+    try c.output->write("${method} ${path} HTTP/1.1\r\nhost: feed\r\n\r\n", io)
+}
+
+// Sends a `GET` of `path` in HTTP/1.0, which has no chunks.
+pub fn (c: mut Client)->get_http10(path: String, io: std::Io) !std::IoError {
+    try c.output->write("GET ${path} HTTP/1.0\r\n\r\n", io)
+}
+
+// What the server sends, as text, until it closes the connection.
+pub fn (c: mut Client)->rest(io: std::Io) String!std::IoError {
+    var out = List<u8>.new()
+    var buf = List<u8>.filled(4096, 0)
+    for {
+        let got: ?[]u8 = try c.input->read(mut buf, io)
+        if got == null {
+            return String.from(own out)
+        }
+        out->append(got.clone())
+    }
+}
+
+// The head of the answer, a line each, to the empty line; empty once the server has closed
+// the connection.
+pub fn (c: mut Client)->head(io: std::Io) String!std::IoError {
+    var out = ""
+    for let line = try c.input->read_line(4096, io) {
+        out->append("${line}\n")
+        if line.len() == 0 {
+            break
+        }
+    }
+    return out
+}
+
+// The next chunk of the body: its bytes; `end` after the last, of size 0; `closed early`
+// where the server closed the connection before the last.
+pub fn (c: mut Client)->chunk(io: std::Io) String!std::IoError {
+    let line: ?String = try c.input->read_line(4096, io)
+    if line == null {
+        return "closed early"
+    }
+    var size: usize = 0
+    for b in line.bytes() {
+        if b >= '0' && b <= '9' {
+            size = size * 16 + usize(b - '0')
+        } else {
+            size = size * 16 + usize(b - 'a') + 10
+        }
+    }
+    var body = List<u8>.filled(size + 2, 0)
+    var got: usize = 0
+    for got < size + 2 {
+        let n: ?[]u8 = try c.input->read(mut body[got..], io)
+        if n == null {
+            return "closed early"
+        }
+        got += n.len()
+    }
+    if size == 0 {
+        return "end"
+    }
+    body->keep_first(size)
+    return String.from(own body)
+}

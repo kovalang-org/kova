@@ -1,0 +1,206 @@
+// Fetches every URL, at most `MAX_IN_FLIGHT` at once, analyses each body on `cpu`, and returns one
+// row per URL in input order.
+import std
+import std::stderr
+import std::http
+import std::random
+import pipeline::fetch
+
+const MAX_IN_FLIGHT: usize = 8
+
+pub struct Row {
+    pub url: String,
+    pub attempts: u32,
+    pub outcome: Outcome,
+}
+
+pub enum Outcome implements std::Equality {
+    Pending,
+    Done {
+        status: u16,
+        bytes: usize,
+        hash: u64,
+        words: u64,
+    },
+    Failed {
+        cause: fetch::FetchError,
+    },
+}
+
+enum Event {
+    Fetched {
+        index: usize,
+        attempts: u32,
+        page: fetch::Page,
+    },
+    Failed {
+        index: usize,
+        attempts: u32,
+        cause: fetch::FetchError,
+    },
+}
+
+struct Analysed {
+    index: usize,
+    status: u16,
+    bytes: usize,
+    hash: u64,
+    words: u64,
+}
+
+// Skips blank lines and lines starting with `#`.
+pub fn parse_urls(text: String) List<String> {
+    var urls = List<String>.new()
+    for line in text.lines() {
+        let url: String = line.trim()
+        if url.len() == 0 || url[0] == '#' {
+            continue
+        }
+        urls->push(url.clone())
+    }
+    return urls
+}
+
+// Every URL gets a row: once `limit` has passed, each unfinished fetch fails at once rather than
+// vanish. `seed` seeds the generator that draws a seed for each fetch. The fetches send their
+// events from a task of their own; this task receives them, prints the progress, and analyses
+// each page on `cpu` as it arrives.
+pub fn run(
+    urls: []String,
+    limit: std::Duration,
+    seed: u64,
+    client: http::Client,
+    io: std::Io,
+) List<Row> {
+    let cpu = io.cpu()
+    var rows = List<Row>.new()
+    rows->reserve(urls.len())
+    for url in urls {
+        rows->push(Row{ url: url.clone(), attempts: 0, outcome: Outcome.Pending })
+    }
+    var analysed = List<Analysed>.new()
+    let events = std::Channel<Event>.new(MAX_IN_FLIGHT)
+    taskgroup (io) {
+        spawn fetch_all(urls, limit, seed, client, own events.sender, io)
+        taskgroup (cpu) {
+            var finished: usize = 0
+            // Through `io`, which has no limit: events sent past the run's limit are still taken.
+            for let event = events.receiver.receive(io) {  // null once every fetch has sent its event
+                finished += 1
+                stderr::print("fetched ${finished}/${urls.len()}\n", io)
+                match event {
+                    Event.Fetched => {
+                        rows[event.index].attempts = event.attempts
+                        analysed->push(spawn analyse(event.index, own event.page))
+                    }
+                    Event.Failed => {
+                        rows[event.index].attempts = event.attempts
+                        rows[event.index].outcome = Outcome.Failed{ cause: event.cause }
+                    }
+                }
+            }
+        }
+    }
+    for r in analysed {
+        rows[r.index].outcome = Outcome.Done{
+            status: r.status,
+            bytes: r.bytes,
+            hash: r.hash,
+            words: r.words,
+        }
+    }
+    return rows
+}
+
+// Fetches through `MAX_IN_FLIGHT` workers, each taking the next URL as its last fetch ends, and
+// sends each fetch's event through `out` as it ends.
+fn fetch_all(
+    urls: []String,
+    limit: std::Duration,
+    seed: u64,
+    client: http::Client,
+    out: own std::Sender<Event>,
+    io: std::Io,
+) {
+    var rng = random::PredictableGenerator.new(seed)
+    var seeds = List<u64>.new()
+    for _ in urls {
+        seeds->push(rng->next_u64())  // in input order, so a URL's jitter doesn't depend on its worker
+    }
+    let next = std::Mutex<usize>.new(0)
+    taskgroup (io) {
+        for _ in 0..<MAX_IN_FLIGHT {
+            spawn fetch_next(urls, seeds, next, limit, client, out.clone(), io)
+        }
+    }
+}
+
+// One worker. Every worker starts with the run, so `limit` counts from the run's start; the sends
+// go through `io`, which outlives the limit, so a fetch the limit cut short still fills its row.
+fn fetch_next(
+    urls: []String,
+    seeds: []u64,
+    next: std::Mutex<usize>,
+    limit: std::Duration,
+    client: http::Client,
+    out: own std::Sender<Event>,
+    io: std::Io,
+) {
+    let io_run: std::Io = io.within(limit)
+    for {
+        let index: usize
+        lock mut next {
+            index = next
+            next.* += 1
+        }
+        if index >= urls.len() {
+            return
+        }
+        let event: Event = fetch_one(index, urls[index], seeds[index], client, io_run)
+        if out.send(own event, io).error != null {
+            return  // the run is gone: nobody to report to
+        }
+    }
+}
+
+// One fetch, as the event that reports it.
+fn fetch_one(index: usize, url: String, seed: u64, client: http::Client, io: std::Io) Event {
+    var attempts: u32 = 0
+    let page: fetch::Page!fetch::FetchError = fetch::get_with_retry(
+        url,
+        seed,
+        mut attempts,
+        client,
+        io,
+    )
+    if page.error != null {
+        return Event.Failed{ index: index, attempts: attempts, cause: page.error }
+    }
+    return Event.Fetched{ index: index, attempts: attempts, page: own page }
+}
+
+fn analyse(index: usize, page: fetch::Page) Analysed {
+    return Analysed{
+        index: index,
+        status: page.status,
+        bytes: page.body.len(),
+        hash: fnv1a(page.body),
+        words: count_words(page.body),
+    }
+}
+
+fn fnv1a(text: String) u64 {
+    var h: u64 = 0xcbf29ce484222325
+    for b in text.bytes() {
+        h = (h ^ u64(b)) *% 0x100000001b3
+    }
+    return h
+}
+
+fn count_words(text: String) u64 {
+    var words: u64 = 0
+    for _ in text.words() {
+        words += 1
+    }
+    return words
+}

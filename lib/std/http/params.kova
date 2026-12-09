@@ -1,0 +1,253 @@
+import std
+import std::ascii
+import std::os
+
+// A decoded name and value, or a pair the program added as bytes.
+pub struct Param implements std::Equality {
+    // Parameter key name.
+    pub name: String,
+    // Parameter value.
+    pub value: String,
+}
+
+// Ordered, repeatable pairs, as in a query or form. Names compare byte for byte.
+pub struct Params {
+    pairs: List<Param>,
+}
+
+// No pairs.
+pub fn Params.new() Params {
+    return Params{ pairs: List<Param>.new() }
+}
+
+// Appends one more pair, copying the name and value as given.
+pub fn (p: mut Params)->add(name: String, value: String) {
+    p.pairs->push(Param{ name: name.clone(), value: value.clone() })
+}
+
+// Replaces all pairs of this name with one, at the first one's position, or appends it.
+pub fn (p: mut Params)->put(name: String, value: String) {
+    var found = false
+    var kept: usize = 0
+    for i in 0..<p.pairs.len() {
+        if p.pairs[i].name == name {
+            if found {
+                continue
+            }
+            p.pairs[i].value = value.clone()
+            found = true
+        }
+        if kept != i {
+            p.pairs->swap(kept, i)
+        }
+        kept += 1
+    }
+    if found {
+        p.pairs->keep_first(kept)
+    } else {
+        p->add(name, value)
+    }
+}
+
+// Removes every pair whose name matches exactly, keeping the others in order.
+pub fn (p: mut Params)->remove(name: String) {
+    var kept: usize = 0
+    for i in 0..<p.pairs.len() {
+        if p.pairs[i].name == name {
+            continue
+        }
+        if kept != i {
+            p.pairs->swap(kept, i)
+        }
+        kept += 1
+    }
+    p.pairs->keep_first(kept)
+}
+
+// The first value of `name`, or null if absent. An empty value is not absent.
+pub fn (p: Params).first(name: String) ?String in p {
+    for pair in p.pairs {
+        if pair.name == name {
+            return pair.value
+        }
+    }
+    return null
+}
+
+// Each value of `name`, in order.
+pub iterator (p: Params).values(name: String) String in p {
+    for pair in p.pairs {
+        if pair.name == name {
+            yield pair.value
+        }
+    }
+}
+
+// Every name/value pair, in order, read in place.
+pub iterator (p: Params).entries() Param in p {
+    for pair in p.pairs {
+        yield pair
+    }
+}
+
+// Reads the request's whole URL-encoded form, at most `limit` bytes, separate from its query.
+// A previous body read panics. Another media type is refused before `100 Continue` (415),
+// and a bad percent escape is refused after the read (400), both with `std::IoError.Other`.
+// A body past the limit fails with `std::IoError.TooLarge` (413).
+pub fn (req: mut Request)->read_form(limit: usize, io: std::Io) Params!std::IoError {
+    if req.body.read_started {
+        panic("req->read_form(limit, io) needs an untouched body: call it once, instead of reading `req.body` first")
+    }
+    let content_type: ?String = req.headers.first("content-type")
+    if content_type == null || !urlencoded(content_type) {
+        return req.body->refuse_read(415, "")
+    }
+    let text: String = try req.body->read_all(limit, io)
+    let decoded: ?Params = decode_pairs(text)
+    if decoded == null {
+        return req.body->refuse_read(400, "")
+    }
+    return decoded
+}
+
+fn urlencoded(content_type: String) bool {
+    let end: usize = content_type.index_of(";") ?? content_type.len()
+    return ascii::eq_ignore_case(content_type[..<end].trim(), "application/x-www-form-urlencoded")
+}
+
+// A whole read of the request's body (`read_form`, `read_json`) refused with `status`: a
+// handler that fails with the error is answered it, with `refusal` as a text body.
+fn (body: mut Body)->refuse_read(status: u16, refusal: own String) std::IoError {
+    if body.borrowed == null {
+        panic("an http::Request's body was dropped before it was read")
+    }
+    body.borrowed.refusal = own refusal
+    return body.borrowed->refuse(status)
+}
+
+// `text` with every byte but RFC 3986's unreserved bytes written `%XX`, for one URL path
+// segment. For a query use `request->set_query(params)` instead.
+pub fn percent_encode(text: String) String {
+    var out = ""
+    out->reserve(text.len())
+    append_encoded(mut out, text, false)
+    return out
+}
+
+// Serializes the ordered pairs, with no leading `?`. Names and values use the same encoding.
+fn (params: Params).encode_pairs(form: bool) String {
+    var out = ""
+    for pair in params.entries() {
+        if out.len() != 0 {
+            out->append("&")
+        }
+        append_encoded(mut out, pair.name, form)
+        out->append("=")
+        append_encoded(mut out, pair.value, form)
+    }
+    return out
+}
+
+fn append_encoded(out: mut String, text: String, form: bool) {
+    for b in text.bytes() {
+        // Forms use the HTML form encoding: `+` for space, and `*` unescaped instead of `~`.
+        if form && b == ' ' {
+            out->append("+")
+        } else if (
+            (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '-'
+            || b == '.'
+            || b == '_'
+            || (form && b == '*')
+            || (!form && b == '~')
+        ) {
+            out->push(b)
+        } else {
+            out->append("%")
+            os::append_hex_byte(mut out, b)
+        }
+    }
+}
+
+// Splits before decoding, so an escaped delimiter stays in its name or value.
+fn decode_pairs(text: String) ?Params {
+    var out = Params.new()
+    for part in text.split("&") {
+        if part.len() == 0 {
+            continue
+        }
+        let split: ?std::Cut = part.cut("=")
+        if split == null {
+            let name: ?String = decode_percent(part, true)
+            if name == null {
+                return null
+            }
+            out.pairs->push(Param{ name: own name, value: "" })
+            continue
+        }
+        let name: ?String = decode_percent(split.before, true)
+        if name == null {
+            return null
+        }
+        let value: ?String = decode_percent(split.after, true)
+        if value == null {
+            return null
+        }
+        out.pairs->push(Param{ name: own name, value: own value })
+    }
+    return out
+}
+
+// Splits on literal slashes, then decodes each segment once. Never rejoins them.
+// An empty path in an absolute target routes like `/`.
+fn decode_path(path: String) ?List<String> {
+    var out = List<String>.new()
+    let start: usize
+    if path.len() != 0 {
+        start = 1
+    } else {
+        start = 0
+    }
+    for part in path[start..].split("/") {
+        let segment: ?String = decode_percent(part, false)
+        if segment == null || segment == "." || segment == ".." || segment.contains("\x00") {
+            return null
+        }
+        out->push(own segment)
+    }
+    return out
+}
+
+// Null for a malformed escape; all other bytes survive, with `+` a space only in pairs.
+fn decode_percent(text: String, plus_is_space: bool) ?String {
+    if !text.contains("%") && (!plus_is_space || !text.contains("+")) {
+        return text.clone()
+    }
+    var out = ""
+    out->reserve(text.len())
+    var i: usize = 0
+    for i < text.len() {
+        let b: u8 = text[i]
+        if b == '%' {
+            if text.len() - i < 3 {
+                return null
+            }
+            let escaped: ?u8 = u8.parse_hex(text[(i + 1)..<(i + 3)])
+            if escaped == null {
+                return null
+            }
+            out->push(escaped)
+            i += 3
+        } else {
+            if b == '+' && plus_is_space {
+                out->append(" ")
+            } else {
+                out->push(b)
+            }
+            i += 1
+        }
+    }
+    return out
+}

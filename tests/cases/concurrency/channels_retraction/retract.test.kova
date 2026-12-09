@@ -1,0 +1,48 @@
+import std
+import std::testing
+
+struct Receipt implements std::Cleanup {
+    text: String,
+    dropped: std::Stop,
+}
+
+fn (r: mut Receipt)->cleanup() {
+    testing::expect(!r.dropped.requested())
+    r.dropped.request()
+}
+
+fn send_next(
+    out: own std::Sender<Receipt>,
+    dropped: own std::Stop,
+    cpu: std::Cpu,
+) !std::ChannelError {
+    try out.send(Receipt{ text: "next".clone(), dropped: own dropped }, cpu)
+}
+
+fn take_next(from: std::Receiver<Receipt>, dropped: std::Stop, cpu: std::Cpu) {
+    let got: ?Receipt = from.receive(cpu)
+    testing::expect(got != null && got.text == "next")
+    testing::expect(!dropped.requested())
+}
+
+test "retracting a rendezvous does not prevent the next transfer" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let cpu = io.cpu()
+    let ch = std::Channel<Receipt>.new(0)
+    let io_brief: std::Io = io.within(1ms)
+    let untaken = std::Stop.new()
+    let saw_untaken_drop: std::Stop = untaken.after(0s)
+    testing::expect_eq(
+        ch.sender.send(Receipt{ text: "untaken".clone(), dropped: own untaken }, io_brief).error,
+        std::ChannelError.TimedOut,
+    )
+    testing::expect(saw_untaken_drop.requested())
+    let next = std::Stop.new()
+    let saw_next_drop: std::Stop = next.after(0s)
+    taskgroup (io) {
+        try spawn send_next(own ch.sender, own next, cpu)
+        take_next(ch.receiver, saw_next_drop, cpu)
+        testing::expect(saw_next_drop.requested())
+    }
+    testing::expect(ch.receiver.receive(io) == null)
+}

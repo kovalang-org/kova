@@ -1,0 +1,112 @@
+// UTF-8 bytes and Unicode scalar values. Reading replaces each maximal subpart
+// of broken UTF-8 with U+FFFD; writing replaces a non-scalar with U+FFFD.
+import std
+import std::os
+
+// Unicode replacement character U+FFFD substituted for invalid UTF-8 sequences.
+pub const REPLACEMENT_CHARACTER: u32 = 0xfffd
+
+// One decoded Unicode scalar value and the number of UTF-8 bytes it consumed.
+pub struct Decoded implements std::Equality {
+    // The decoded Unicode scalar value, or `REPLACEMENT_CHARACTER` for broken bytes.
+    pub code_point: u32,
+    // Number of bytes consumed (1 to 4).
+    pub encoded_length: usize,
+}
+
+// Whether `bytes` is completely valid UTF-8.
+pub fn is_valid(bytes: []u8) bool {
+    return os::utf8_first_invalid(bytes) == bytes.len()
+}
+
+// Byte offset of the first broken unit, or null if every unit is valid.
+pub fn index_of_invalid(bytes: []u8) ?usize {
+    let at: usize = os::utf8_first_invalid(bytes)
+    if at == bytes.len() {
+        return null
+    }
+    return at
+}
+
+// Number of Unicode scalar values (including replacements for broken units) in `bytes`.
+pub fn count(bytes: []u8) usize {
+    return os::utf8_count(bytes)
+}
+
+// Decode starting at byte i, even if i is not on a character boundary.
+pub fn get(bytes: []u8, i: usize) ?Decoded {
+    if i >= bytes.len() {
+        return null
+    }
+    return decode_unit(bytes[i..])
+}
+
+// The last unit of the prefix ending just before i. Read only up to i, so
+// the last unit may be cut short. At most three continuation bytes can
+// belong to one lead; if that candidate ends too soon, the last byte stands alone.
+pub fn get_before(bytes: []u8, i: usize) ?Decoded {
+    if i == 0 || i > bytes.len() {
+        return null
+    }
+    var start: usize = i - 1
+    for start > 0 && i - start < 4 && (bytes[start] & 0xc0) == 0x80 {
+        start -= 1
+    }
+    let unit: Decoded = decode_unit(bytes[start..<i])
+    if unit.encoded_length == i - start {
+        return unit
+    }
+    return Decoded{ code_point: REPLACEMENT_CHARACTER, encoded_length: 1 }
+}
+
+fn decode_unit(nonempty: []u8) Decoded {
+    var length: usize = 0
+    let cp: u32 = os::utf8_decode(nonempty, mut length)
+    return Decoded{ code_point: cp, encoded_length: length }
+}
+
+// Yields each Unicode scalar value in `bytes`, replacing each maximal broken subpart with U+FFFD.
+pub iterator code_points(bytes: []u8) u32 {
+    var i: usize = 0
+    for let unit = get(bytes, i) {
+        yield unit.code_point
+        i += unit.encoded_length
+    }
+}
+
+// Appends the UTF-8 encoding of `code_point` to `out`, substituting U+FFFD for non-scalars.
+pub fn push(out: mut String, code_point: u32) {
+    var cp: u32 = code_point
+    if (cp >= 0xd800 && cp <= 0xdfff) || cp > 0x10ffff {
+        cp = REPLACEMENT_CHARACTER
+    }
+    if cp < 0x80 {
+        out->push(u8(cp))
+    } else if cp < 0x800 {
+        out->push(u8(0xc0 | (cp >> 6)))
+        out->push(continuation(cp))
+    } else if cp < 0x10000 {
+        out->push(u8(0xe0 | (cp >> 12)))
+        out->push(continuation(cp >> 6))
+        out->push(continuation(cp))
+    } else {
+        out->push(u8(0xf0 | (cp >> 18)))
+        out->push(continuation(cp >> 12))
+        out->push(continuation(cp >> 6))
+        out->push(continuation(cp))
+    }
+}
+
+fn continuation(cp: u32) u8 {
+    return u8(0x80 | (cp & 0x3f))
+}
+
+// Copies `bytes` into a valid UTF-8 `String`, replacing each maximal broken subpart with U+FFFD.
+pub fn replace_invalid(bytes: []u8) String {
+    var out: String = ""
+    out->reserve(bytes.len())
+    for cp in code_points(bytes) {
+        push(mut out, cp)
+    }
+    return out
+}

@@ -1,0 +1,371 @@
+// DER as a tree, for the mutations that keep its shape: a value changed, deleted, repeated,
+// swapped with its neighbour or taken from another certificate, a name changed as names go
+// wrong (an address of the other family's length, a kind of name for another), its tag
+// changed, its length written wrong (grown past its run, longer than DER allows,
+// indefinite) or the value nested deeper than a parser reads; then written out with every
+// length around it made right again, so the change reaches the field it is in, not only
+// the parse of the outermost length. A string whose content is DER (an extension's value, a key, an ECDSA signature)
+// is read as values too.
+import std::random
+
+// The deepest the tree is read: past it, a value is a leaf.
+const MAX_TREE_DEPTH: usize = 40
+
+// One value: as read, and what a mutation made of it.
+struct Node {
+    tag: u8,
+    // Its tag and length as read, written again where the length is still right, so a
+    // tree no mutation touched is written as it was, a length DER spells another way too.
+    header: List<u8>,
+    length: usize,
+    // Before the values of a BIT STRING read as DER: its unused-bits byte.
+    lead: List<u8>,
+    // A leaf's bytes.
+    content: List<u8>,
+    nested: bool,
+    kids: List<usize>,
+    // Where `replaced`, `raw` is written as it is, in place of the value: one taken from
+    // another certificate, or the value's own encoding mutated.
+    replaced: bool,
+    raw: List<u8>,
+    // How its length is written wrong: 0 right; 1 grown past its run; 2 in more bytes than
+    // DER allows; 3 indefinite; 4 in five bytes.
+    bad_length: u8,
+}
+
+struct Tree {
+    nodes: List<Node>,
+    // The values at the top, in order.
+    tops: List<usize>,
+}
+
+// The tree of `der`; null where it isn't DER enough to read: a length past its end.
+fn read_tree(der: []u8) ?Tree {
+    var tree = Tree{ nodes: List<Node>.new(), tops: List<usize>.new() }
+    var tops = List<usize>.new()
+    if !read_values(der, 0, der.len(), 0, mut tree, mut tops) {
+        return null
+    }
+    tree.tops = own tops
+    return tree
+}
+
+// Reads the values of `der[at..<end]` into `tree`, their indexes into `into`: false where one
+// runs past `end`.
+fn read_values(
+    der: []u8,
+    at: usize,
+    end: usize,
+    depth: usize,
+    tree: mut Tree,
+    into: mut List<usize>,
+) bool {
+    var i: usize = at
+    for i < end {
+        if end - i < 2 {
+            return false
+        }
+        let tag: u8 = der[i]
+        let first: u8 = der[i + 1]
+        var body: usize = i + 2
+        var length: usize = 0
+        if first < 0x80 {
+            length = usize(first)
+        } else {
+            let count = usize(first & 0x7f)
+            if count == 0 || count > 4 || end - body < count {
+                return false
+            }
+            for k in 0..<count {
+                length = (length << 8) | usize(der[body + k])
+            }
+            body += count
+        }
+        if length > end - body {
+            return false
+        }
+        let next: usize = body + length
+        let index: usize = tree.nodes.len()
+        tree.nodes->push(
+            Node{
+                tag: tag,
+                header: der[i..<body].clone(),
+                length: length,
+                lead: List<u8>.new(),
+                content: der[body..<next].clone(),
+                nested: false,
+                kids: List<usize>.new(),
+                replaced: false,
+                raw: List<u8>.new(),
+                bad_length: 0,
+            },
+        )
+        into->push(index)
+        if depth < MAX_TREE_DEPTH && length >= 2 {
+            let lead_len: usize
+            if tag == 0x03 {
+                lead_len = 1
+            } else {
+                lead_len = 0
+            }
+            let constructed: bool = (tag & 0x20) != 0
+            if constructed || tag == 0x03 || tag == 0x04 {
+                let mark: usize = tree.nodes.len()
+                var kids = List<usize>.new()
+                if read_values(der, body + lead_len, next, depth + 1, mut tree, mut kids) {
+                    tree.nodes[index].nested = true
+                    tree.nodes[index].lead = der[body..<(body + lead_len)].clone()
+                    tree.nodes[index].kids = own kids
+                } else {
+                    // Not DER: a leaf, and what was read of it forgotten.
+                    tree.nodes->keep_first(mark)
+                }
+            }
+        }
+        i = next
+    }
+    return true
+}
+
+// The tree's DER, written out.
+fn (t: Tree).der() List<u8> {
+    var out = List<u8>.new()
+    for top in t.tops {
+        t.write(top, mut out)
+    }
+    return out
+}
+
+fn (t: Tree).write(i: usize, out: mut List<u8>) {
+    if t.nodes[i].replaced {
+        let raw: []u8 = t.nodes[i].raw
+        out->append(raw)
+        return
+    }
+    var content = List<u8>.new()
+    if t.nodes[i].nested {
+        let lead: []u8 = t.nodes[i].lead
+        content->append(lead)
+        for k in t.nodes[i].kids {
+            t.write(k, mut content)
+        }
+    } else {
+        let bytes: []u8 = t.nodes[i].content
+        content->append(bytes)
+    }
+    let n: usize = content.len()
+    let bad: u8 = t.nodes[i].bad_length
+    if bad == 0 && n == t.nodes[i].length && t.nodes[i].header[0] == t.nodes[i].tag {
+        let header: []u8 = t.nodes[i].header
+        out->append(header)
+    } else {
+        out->push(t.nodes[i].tag)
+        put_length(mut out, n, bad)
+    }
+    out->append(own content)
+}
+
+// DER's length `n`, written the way `bad` says (`Node.bad_length`).
+fn put_length(out: mut List<u8>, n: usize, bad: u8) {
+    if bad == 1 {
+        put_length(mut out, n + 1 + n / 2, 0)
+        return
+    }
+    if bad == 3 {
+        out->push(0x80)
+        return
+    }
+    if bad == 4 {
+        out->append([u8(0x85), 0, 0, 0, 0, u8(n & 0xff)])
+        return
+    }
+    if n < 0x80 && bad == 0 {
+        out->push(u8(n))
+        return
+    }
+    var count: usize = 1
+    for (n >> (8 * count)) > 0 && count < 8 {
+        count += 1
+    }
+    if bad == 2 {
+        // A leading zero byte: longer than it must be.
+        out->push(0x80 | u8(count + 1))
+        out->push(0)
+    } else {
+        out->push(0x80 | u8(count))
+    }
+    for k in 0..<count {
+        out->push(u8((n >> (8 * (count - 1 - k))) & 0xff))
+    }
+}
+
+// `der` mutated once through its tree, `donor`'s values the ones taken from elsewhere; with
+// no structure where either isn't DER enough to read, as `mutate_bytes`.
+fn mutate_der(rng: mut random::PredictableGenerator, der: []u8, donor: []u8) List<u8> {
+    let read: ?Tree = read_tree(der)
+    if read == null || read.nodes.len() == 0 {
+        return mutate_bytes(mut rng, der, donor)
+    }
+    var tree: Tree = own read
+    let i: usize = below(mut rng, tree.nodes.len())
+    var way: usize = below(mut rng, 12)
+    if way >= 10 {
+        if name_changed(mut rng, mut tree) {
+            return tree.der()
+        }
+        way = below(mut rng, 10)
+    }
+    if way <= 2 {
+        // A leaf's bytes, or a value's whole encoding, changed as bytes are.
+        if tree.nodes[i].nested {
+            var whole = List<u8>.new()
+            tree.write(i, mut whole)
+            tree.nodes[i].raw = mutate_bytes(mut rng, whole, donor)
+            tree.nodes[i].replaced = true
+        } else {
+            tree.nodes[i].content = mutate_bytes(mut rng, tree.nodes[i].content, donor)
+        }
+    } else if way == 3 {
+        tree.nodes[i].bad_length = u8(1 + below(mut rng, 4))
+    } else if way == 4 {
+        tree.nodes[i].tag = odd_byte(mut rng)
+    } else if way == 5 || way == 6 {
+        // A value of the donor in place of this one, one of the same tag where it has one.
+        let other: ?Tree = read_tree(donor)
+        if other == null || other.nodes.len() == 0 {
+            return mutate_bytes(mut rng, der, donor)
+        }
+        var pick: usize = below(mut rng, other.nodes.len())
+        for _ in 0..<16 {
+            if other.nodes[pick].tag == tree.nodes[i].tag {
+                break
+            }
+            pick = below(mut rng, other.nodes.len())
+        }
+        var whole = List<u8>.new()
+        other.write(pick, mut whole)
+        tree.nodes[i].raw = own whole
+        tree.nodes[i].replaced = true
+    } else if way == 7 {
+        // Nested deeper, in as many SEQUENCEs as DER's limit and some.
+        var whole = List<u8>.new()
+        tree.write(i, mut whole)
+        for _ in 0..<(1 + below(mut rng, 40)) {
+            var wrapped = List<u8>.from([u8(0x30)])
+            put_length(mut wrapped, whole.len(), 0)
+            wrapped->append(own whole)
+            whole = own wrapped
+        }
+        tree.nodes[i].raw = own whole
+        tree.nodes[i].replaced = true
+    } else {
+        // Among a value's values: one deleted, repeated, or swapped with the next.
+        let parent: usize = below(mut rng, tree.nodes.len())
+        let kids: List<usize> = tree.nodes[parent].kids.clone()
+        if kids.len() == 0 {
+            return mutate_bytes(mut rng, der, donor)
+        }
+        let k: usize = below(mut rng, kids.len())
+        var changed = List<usize>.new()
+        if way == 8 && one_in(mut rng, 2) {
+            changed->append(kids[..<k])
+            changed->append(kids[(k + 1)..])
+        } else if way == 8 {
+            changed->append(kids[..<(k + 1)])
+            for _ in 0..<(1 + below(mut rng, 3)) {
+                changed->push(kids[k])
+            }
+            changed->append(kids[(k + 1)..])
+        } else {
+            changed = kids.clone()
+            if k + 1 < kids.len() {
+                changed[k] = kids[k + 1]
+                changed[k + 1] = kids[k]
+            }
+        }
+        tree.nodes[parent].kids = own changed
+    }
+    return tree.der()
+}
+
+// The tags of the names a certificate compares (RFC 5280, 4.2.1.6), in its subject
+// alternative names and its name constraints alike: rfc822Name [1], dNSName [2],
+// uniformResourceIdentifier [6], iPAddress [7].
+const NAME_TAGS: [4]u8 = [0x81, 0x82, 0x86, 0x87]
+
+// One of `tree`'s names changed: given the length of an IP address of either family, with a
+// mask or without, from its own bytes, the other family's mostly; a DNS name as names go
+// wrong; its kind changed; or another name's value taken, a constraint's into a name or a
+// name's into a constraint. False where it has none.
+fn name_changed(rng: mut random::PredictableGenerator, tree: mut Tree) bool {
+    var names = List<usize>.new()
+    for k, node in tree.nodes {
+        if !node.nested {
+            for tag in NAME_TAGS {
+                if node.tag == tag {
+                    names->push(k)
+                }
+            }
+        }
+    }
+    if names.len() == 0 {
+        return false
+    }
+    let i: usize = names[below(mut rng, names.len())]
+    let way: usize = below(mut rng, 4)
+    if way == 0 {
+        // An address of 4 or 16 bytes, or a range of 8 or 32 (RFC 5280, 4.2.1.10), its own
+        // bytes cycled, a range's mask of all ones, none, or half a byte.
+        let lengths: [_]usize = [usize(4), 16, 8, 32]
+        let was: List<u8> = tree.nodes[i].content.clone()
+        var n: usize = lengths[below(mut rng, lengths.len())]
+        if one_in(mut rng, 2) {
+            // The other family's: IPv4's for IPv6's, and the other way.
+            for k in 0..<4 {
+                if was.len() == lengths[k] {
+                    n = lengths[k ^ 1]
+                }
+            }
+        }
+        var content = List<u8>.new()
+        for k in 0..<n {
+            if was.len() == 0 {
+                content->push(0)
+            } else {
+                content->push(was[k % was.len()])
+            }
+        }
+        if n == 8 || n == 32 {
+            let masks: [_]u8 = [u8(0xff), 0, 0xf0]
+            let mask: u8 = masks[below(mut rng, masks.len())]
+            for k in (n / 2)..<n {
+                content[k] = mask
+            }
+        }
+        tree.nodes[i].content = own content
+    } else if way == 1 {
+        let dns: [_]String = [
+            "",
+            ".",
+            "*",
+            "*.example.com",
+            "example.com",
+            ".example.com",
+            "a..example.com",
+            "EXAMPLE.com",
+            "example.com.",
+            "*.*.example.com",
+            "xn--.example",
+            "127.0.0.1",
+            "::1",
+            "user@example.com",
+            "https://example.com/",
+        ]
+        tree.nodes[i].content = List<u8>.from(dns[below(mut rng, dns.len())])
+    } else if way == 2 {
+        tree.nodes[i].tag = NAME_TAGS[below(mut rng, NAME_TAGS.len())]
+    } else {
+        tree.nodes[i].content = tree.nodes[names[below(mut rng, names.len())]].content.clone()
+    }
+    return true
+}

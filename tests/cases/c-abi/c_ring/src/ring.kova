@@ -1,0 +1,68 @@
+import std::mem
+import std::ptr
+
+// Bytes written in, held in a list of its own, and handed to the host's callback `cap` at a
+// time.
+struct Ring {
+    data: List<u8>,
+    cap: usize,
+    on_full: ?export fn(?AnyPtr, []u8),
+    ctx: ?AnyPtr,
+}
+
+// A ring that hands on `cap` bytes at a time.
+export fn ring_new(cap: usize) Ring {
+    return Ring{ data: List<u8>.new(), cap: cap, on_full: null, ctx: null }
+}
+
+// `on_full` gets each full buffer, with `ctx`, which stays the host's.
+export fn ring_set_callback(r: mut Ring, on_full: ?export fn(?AnyPtr, []u8), ctx: ?AnyPtr) {
+    r.on_full = on_full
+    r.ctx = ctx
+}
+
+// Appends `data`: each time the ring holds `cap` bytes, `on_full` gets them.
+export fn ring_write(r: mut Ring, data: []u8) i32 {
+    if r.cap == 0 {
+        return RING_NO_BUFFER
+    }
+    if r.on_full == null {
+        return RING_NO_CALLBACK
+    }
+    for b in data {
+        r.data->push(b)
+        if r.data.len() == r.cap {
+            r->deliver()
+        }
+    }
+    return RING_OK
+}
+
+// Hands on what the ring holds, if anything.
+export fn ring_flush(r: mut Ring) i32 {
+    if r.on_full == null {
+        return RING_NO_CALLBACK
+    }
+    if r.data.len() > 0 {
+        r->deliver()
+    }
+    return RING_OK
+}
+
+export fn ring_free(r: own ?Ring) {}  // dropped here; NULL is accepted, as free(NULL) is
+
+// The bytes leave the ring before the callback runs, which may write to it again.
+#c(thread_bound)
+fn (r: mut Ring)->deliver() {
+    let full: List<u8> = mem::replace(mut r.data, List<u8>.new())
+    if r.on_full != null {
+        ptr::call(r.on_full, r.ctx, full)
+    }
+}
+
+// Hands what the ring holds to `to`, once, whatever its callback: NULL for `to` panics.
+#c(thread_bound)
+export fn ring_drain(r: mut Ring, to: export fn(?AnyPtr, []u8), ctx: ?AnyPtr) {
+    ptr::call(to, ctx, r.data)
+    r.data->clear()
+}

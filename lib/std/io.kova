@@ -1,0 +1,577 @@
+// `std::Io`: a world and a stop chain. Start-up and real tests borrow a root for the
+// real OS; `testing::World.io()` borrows a root for a simulated world. Operations select
+// the backend from the world; an owned narrowing retains only the stop, not the world.
+import std
+import std::os
+
+// Capability for OS or simulated I/O, clocks, network, filesystem, and cancellation.
+pub struct Io implements Capability, std::Cleanup, std::Format {
+    state: Ptr<u8>,
+    stops: Ptr<u8>,
+}
+
+// Sealed common interface of `Io` and `Cpu`. The channel waits accept either.
+// A taskgroup on a real `Cpu` uses the CPU pool, not the I/O backend. Simulated
+// worlds run tasks in seeded turns, on either capability.
+//
+// Each concrete capability is two raw pointers, `state` and `stops`, in that order:
+// the world it reaches, and its stop, null on an unnarrowed root. A task gets a concrete
+// copy whose stop joins the original and group stops.
+pub interface Capability {
+    // Runs the task `job` points to, a record of its call's arguments and the function that
+    // makes the call, which the compiler writes for a `spawn` line and its block waits for.
+    fn (capability: Self).start(job: Ptr<u8>)
+    // The world it reaches: nowhere for the real OS, else a simulated one
+    // (`std::os`'s `sim_new`). A file an `Io` opens keeps it, to be closed in it, and a
+    // block on a simulated one takes turns in it from its start, a task or none.
+    fn (capability: Self).world() Ptr<u8>
+    // Its stop, which every wait through it waits on too (`std::os`'s `stopped`).
+    fn (capability: Self).stop() Ptr<u8>
+    // Whether a cancel stopped it: its block's, a `std::Stop` it waits until, or that of a
+    // capability it was made from (provisional). A long computation polls the `cpu` its `spawn` line passed, and a task
+    // tells a cancel from a failure, or a receive's null from a closed channel. With
+    // `timed_out`, the functions of a capability a program calls.
+    fn (capability: Self).cancelled() bool
+    // Whether a time limit stopped it: its own, `io.within(d)`'s, or that of a capability it
+    // was made from. A stopped capability keeps
+    // the reason it stopped with first, so at most one of `cancelled` and `timed_out` is true:
+    // code under two limits asks the outer one first, as `io_run.timed_out()`, and tells a
+    // retry from the end.
+    fn (capability: Self).timed_out() bool
+}
+
+// `std::IoError`: why an I/O call failed, one variant for each kind of failure, compared
+// with `==`. It holds no path and no number of the OS's.
+pub enum IoError implements std::Error, std::Equality, std::Format {
+    // The device is full, or the user's share of it is.
+    NoSpace,
+    // The stream or file is not open.
+    NotOpen,
+    // The device failed to read or write.
+    Device,
+    // No file or directory has the path.
+    NotFound,
+    // The OS doesn't let the program open the file so.
+    PermissionDenied,
+    // A file opened with `fs::IfExists.Fail` is already there.
+    AlreadyExists,
+    // The path is a directory, which can't be opened as a file.
+    IsDir,
+    // A part of the path before its last is not a directory.
+    NotDir,
+    // The directory has entries, which `fs::remove` doesn't remove, nor `fs::rename` replace.
+    NotEmpty,
+    // A line longer than the longest a `std::BufferedReader`'s `read_line` was given.
+    LineTooLong,
+    // A failure of another kind.
+    Other,
+    // The capability the call went through has stopped: the task's block cancelled it, or a
+    // `std::Stop` it waits until has happened.
+    Cancelled,
+    // The capability the call went through has stopped: its time limit, or that of one it
+    // was made from, has passed.
+    TimedOut,
+    // Nothing listens at the address a connection was opened to.
+    Refused,
+    // The peer ended the connection, or stopped answering, while it was used.
+    Reset,
+    // A listener already has the address another was opened at.
+    AddressInUse,
+    // No host has the name of the address (provisional: a kind of its own, not `NotFound`).
+    UnknownHost,
+    // No executable by that name is on the `process::Command` environment's `PATH`.
+    // `NotFound` instead means a path is missing.
+    UnknownProgram,
+    // A URL `std::http`'s client can't send as it is written, refused before a byte goes:
+    // a space, a control byte or one of 0x80 or more, an `@` before the host, a `.` or `..`
+    // segment, neither `http://` nor `https://`.
+    BadUrl,
+    // A header of a request that would change its meaning, refused before a byte goes: a
+    // CR, LF or NUL, a name that isn't one, or one `std` sends itself, as `host`.
+    BadHeader,
+    // A request's body `std` can't send as it was made: a value `http::ClientRequest.json`
+    // couldn't write as JSON (a NaN or an infinity, text that isn't UTF-8), refused before a
+    // byte goes.
+    BadBody,
+    // The peer's answer is not HTTP, or ended before its head or its body did; or, read by
+    // `response->read_json<T>`, a document `T` can't read.
+    BadResponse,
+    // An HTTP redirect chain could not continue by the client's rules.
+    RedirectFailed,
+    // More bytes than the limit of the read, as in `read_all`.
+    TooLarge,
+    // A file or stream ended before the operation had all the bytes it needed.
+    UnexpectedEof,
+    // The peer's certificate isn't vouched for by a trusted root: no chain of signatures
+    // leads from one to it that every certificate on it allows (`x509::verify`).
+    CertificateUntrusted,
+    // The peer's certificate, or one its chain needs, is outside its validity at the time
+    // of the check: expired, or not yet valid.
+    CertificateExpired,
+    // The peer's certificate names other hosts than the one the call asked for.
+    CertificateWrongName,
+    // A TLS handshake or record failed for another reason: the peer's bytes aren't TLS, it
+    // offers nothing this client does, its signature or its record doesn't verify, it asked
+    // to renegotiate, or it sent an alert, as one requiring a client certificate does
+    // (`std::tls`). Which one isn't shown.
+    TlsFailed,
+    // A TLS server refused the handshake as one that shares no cipher with the client, where
+    // this machine can't run AES-GCM (`crypto::aes_gcm_available()`), so the client offered
+    // ChaCha20-Poly1305 alone: the server likely takes AES-GCM alone (provisional).
+    TlsNeedsAesGcm,
+}
+
+// What `main` writes to standard error when it returns one.
+fn (e: IoError).format(out: mut String) {
+    match e {
+        IoError.NoSpace => out->append("no space left on the device")
+        IoError.NotOpen => out->append("the stream is not open")
+        IoError.Device => out->append("the device failed")
+        IoError.NotFound => out->append("no such file or directory")
+        IoError.PermissionDenied => out->append("permission denied")
+        IoError.AlreadyExists => out->append("the file already exists")
+        IoError.IsDir => out->append("it is a directory")
+        IoError.NotDir => out->append("a part of the path is not a directory")
+        IoError.NotEmpty => out->append("the directory is not empty")
+        IoError.LineTooLong => out->append("the line is longer than the longest the reader takes")
+        IoError.Other => out->append("the system call failed")
+        IoError.Cancelled => out->append("cancelled: the `io` it went through has stopped")
+        IoError.TimedOut => {
+            out->append("timed out: the time limit of the `io` it went through has passed")
+        }
+        IoError.Refused => out->append("the connection was refused: nothing listens at the address")
+        IoError.Reset => out->append("the connection was reset by the peer")
+        IoError.AddressInUse => out->append("the address is already in use")
+        IoError.UnknownHost => out->append("no host has the name")
+        IoError.UnknownProgram => out->append("no program of that name is on the PATH")
+        IoError.BadUrl => {
+            out->append("the URL can't be sent as it is written: see `http::percent_encode`")
+        }
+        IoError.BadHeader => out->append("a header cannot be sent as written")
+        IoError.BadBody => {
+            out->append("the request's value can't be written as JSON (a NaN, or not UTF-8)")
+        }
+        IoError.BadResponse => {
+            out->append("the peer's answer is not HTTP, ended early, or is not the JSON asked for")
+        }
+        IoError.RedirectFailed => out->append("the HTTP redirect chain could not continue")
+        IoError.TooLarge => out->append("longer than the limit of the read")
+        IoError.UnexpectedEof => out->append("unexpected end of file or stream")
+        IoError.CertificateUntrusted => {
+            out->append(
+                "the peer's certificate doesn't chain to a trusted root: trust its root, if it is the program's own, or have the peer send its intermediates",
+            )
+        }
+        IoError.CertificateExpired => {
+            out->append(
+                "the peer's certificate is expired or not yet valid: the peer must renew it, or this machine's clock is wrong",
+            )
+        }
+        IoError.CertificateWrongName => {
+            out->append("the peer's certificate is for another name: connect by a name it lists")
+        }
+        IoError.TlsFailed => {
+            out->append(
+                "the TLS connection failed: the peer requires a client certificate or renegotiation (this client supports neither), speaks neither TLS 1.3 nor 1.2, offers nothing this client does, or sent what doesn't verify",
+            )
+        }
+        IoError.TlsNeedsAesGcm => {
+            out->append(
+                "the TLS server refused the handshake, likely for want of AES-GCM, which this machine can't run: it needs an x86-64 CPU with AES-NI, PCLMULQDQ, AVX and MOVBE; in a virtual machine, give it the host's CPU type (QEMU's `-cpu host`)",
+            )
+        }
+    }
+}
+
+// The failure `code` names, as the functions of `std::os` give it: nothing for 0. A stop's
+// reason, `os::stopped`, reaches every call through a capability here, from each module of
+// `std`.
+fn IoError.of(code: u8) !IoError {
+    match code {
+        0 => return
+        1 => return IoError.NoSpace
+        2 => return IoError.NotOpen
+        3 => return IoError.Device
+        5 => return IoError.NotFound
+        6 => return IoError.PermissionDenied
+        7 => return IoError.AlreadyExists
+        8 => return IoError.IsDir
+        9 => return IoError.NotDir
+        10 => return IoError.Cancelled
+        11 => return IoError.TimedOut
+        12 => return IoError.Refused
+        13 => return IoError.Reset
+        14 => return IoError.AddressInUse
+        15 => return IoError.UnknownHost
+        16 => return IoError.NotEmpty
+        17 => return IoError.UnknownProgram
+        18 => return IoError.TooLarge
+        19 => return IoError.UnexpectedEof
+        _ => return IoError.Other
+    }
+}
+
+// Compute and channel waits, without I/O authority. Derive with `let cpu = io.cpu()`.
+pub struct Cpu implements Capability, std::Cleanup, std::Format {
+    state: Ptr<u8>,
+    stops: Ptr<u8>,
+}
+
+// The world and stop pointers are not useful to a reader.
+fn (_: Cpu).format(out: mut String) {
+    out->append("std::Cpu{}")
+}
+
+fn (cpu: Cpu).start(job: Ptr<u8>) {
+    if os::real(cpu.state) {
+        os::task_pool(job)
+    } else {
+        os::sim_start(cpu.state, job)
+    }
+}
+
+fn (cpu: Cpu).world() Ptr<u8> {
+    return cpu.state
+}
+
+fn (cpu: Cpu).stop() Ptr<u8> {
+    return cpu.stops
+}
+
+// Usable CPUs for compute work, bounded by CPU affinity on the real OS. On a simulated
+// world the count defaults to 3 and can be set with `sim.set_parallelism(n)`.
+pub fn (cpu: Cpu).parallelism() usize {
+    return os::parallelism(cpu.state)
+}
+
+// Whether a cancel stopped this compute capability. On a simulated world this is a switch point.
+pub fn (cpu: Cpu).cancelled() bool {
+    if !os::real(cpu.state) {
+        os::sim_turn(cpu.state)
+    }
+    return os::stopped(cpu.stops) == 10
+}
+
+// Whether a time limit stopped this compute capability. On a simulated world this is a switch point.
+pub fn (cpu: Cpu).timed_out() bool {
+    if !os::real(cpu.state) {
+        os::sim_turn(cpu.state)
+    }
+    return os::stopped(cpu.stops) == 11
+}
+
+// Derives compute authority for this world and stop chain. Bind it with `let`.
+pub fn (io: Io).cpu() Cpu {
+    os::stop_hold(io.stops)
+    return Cpu{ state: io.state, stops: io.stops }
+}
+
+fn (cpu: mut Cpu)->cleanup() {
+    os::stop_drop(cpu.stops)
+}
+
+// Narrows this capability to also stop once `stop` happens.
+pub fn (cpu: Cpu).until(stop: std::Stop) Cpu {
+    return Cpu{ state: cpu.state, stops: os::until(cpu.state, cpu.stops, stop.state) }
+}
+
+// Used only by the simulated world and its child trampoline.
+fn Io.for_world(state: Ptr<u8>, stops: Ptr<u8>) Io {
+    return Io{ state: state, stops: stops }
+}
+
+// Stops after `d` on this world's clock, or with the receiver.
+pub fn (io: Io).within(d: std::Duration) Io {
+    return Io{ state: io.state, stops: os::deadline(io.state, io.stops, d.wait_nanos()) }
+}
+
+// Stops once `stop` happens, or with the receiver.
+pub fn (io: Io).until(stop: std::Stop) Io {
+    return Io{ state: io.state, stops: os::until(io.state, io.stops, stop.state) }
+}
+
+fn (io: mut Io)->cleanup() {
+    os::stop_drop(io.stops)
+}
+
+fn (_: Io).format(out: mut String) {
+    out->append("std::Io")
+}
+
+fn (io: Io).write_out(text: String) !IoError {
+    if os::real(io.state) {
+        try IoError.of(os::print_write(io.stops, false, text))
+        return
+    }
+    try IoError.of(os::sim_write(io.state, 1, text))
+}
+
+fn (io: Io).write_err(text: String) {
+    if os::real(io.state) {
+        os::print_write(io.stops, true, text)
+        return
+    }
+    os::sim_write(io.state, 2, text)
+}
+
+fn (io: Io).env(name: String) ?String {
+    if os::real(io.state) {
+        if !os::has_env(name) {
+            return null
+        }
+        return os::env(name)
+    }
+    if !os::sim_has_env(io.state, name) {
+        return null
+    }
+    return os::sim_env(io.state, name)
+}
+
+fn (io: Io).file_open(path: String, how: u8) i32!IoError {
+    let fd: i32
+    if os::real(io.state) {
+        fd = os::open(path, how)
+    } else {
+        fd = os::sim_open(io.state, path, how)
+    }
+    if fd < 0 {
+        try IoError.of(u8(-fd))
+    }
+    return fd
+}
+
+fn (io: Io).file_read_all(file: mut i32, limit: usize) String!IoError {
+    var text = ""
+    if os::real(io.state) {
+        try IoError.of(os::read_all(io.stops, mut file, limit, mut text))
+    } else {
+        try IoError.of(os::sim_read_all(io.state, io.stops, file, limit, mut text))
+    }
+    return text
+}
+
+fn (io: Io).file_write(file: mut i32, bytes: []u8) !IoError {
+    if os::real(io.state) {
+        try IoError.of(os::file_write(io.stops, mut file, bytes))
+        return
+    }
+    try IoError.of(os::sim_write(io.state, file, bytes))
+}
+
+fn (io: Io).file_sync(file: i32) !IoError {
+    if os::real(io.state) {
+        try IoError.of(os::sync(file))
+        return
+    }
+    os::sim_turn(io.state)
+}
+
+fn (io: Io).cwd() String!IoError {
+    if os::real(io.state) {
+        var dir = ""
+        try IoError.of(os::cwd(mut dir))
+        return dir
+    }
+    return os::sim_cwd(io.state)
+}
+
+fn (io: Io).realpath(path: String) ?String!IoError {
+    var real = ""
+    let failure: u8
+    if os::real(io.state) {
+        failure = os::realpath(path, mut real)
+    } else {
+        failure = os::sim_realpath(io.state, path, mut real)
+    }
+    if failure == 5 {
+        return null
+    }
+    try IoError.of(failure)
+    return real
+}
+
+fn (io: Io).stat(
+    path: String,
+    size: mut u64,
+    mode: mut u32,
+    seconds: mut i64,
+    nanos: mut u32,
+) u8!IoError {
+    var kind: u8 = 0
+    let failure: u8
+    if os::real(io.state) {
+        failure = os::stat(path, mut kind, mut size, mut mode, mut seconds, mut nanos)
+    } else {
+        failure = os::sim_stat(io.state, path, mut kind, mut size, mut mode, mut seconds, mut nanos)
+    }
+    if failure == 5 {
+        return 0
+    }
+    try IoError.of(failure)
+    return kind
+}
+
+fn (io: Io).readdir(path: String) ?String!IoError {
+    var entries = ""
+    let failure: u8
+    if os::real(io.state) {
+        failure = os::readdir(path, mut entries)
+    } else {
+        failure = os::sim_readdir(io.state, path, mut entries)
+    }
+    if failure == 5 {
+        return null
+    }
+    try IoError.of(failure)
+    return entries
+}
+
+fn (io: Io).mkdir(path: String) !IoError {
+    if os::real(io.state) {
+        try IoError.of(os::mkdir(path))
+        return
+    }
+    try IoError.of(os::sim_mkdir(io.state, path))
+}
+
+fn (io: Io).remove(path: String) !IoError {
+    if os::real(io.state) {
+        try IoError.of(os::remove(path))
+        return
+    }
+    try IoError.of(os::sim_remove(io.state, path))
+}
+
+fn (io: Io).remove_tree(path: String) !IoError {
+    if os::real(io.state) {
+        try IoError.of(os::remove_tree(path))
+        return
+    }
+    try IoError.of(os::sim_remove_tree(io.state, path))
+}
+
+fn (io: Io).rename(from: String, to: String) !IoError {
+    if os::real(io.state) {
+        try IoError.of(os::rename(from, to))
+        return
+    }
+    try IoError.of(os::sim_rename(io.state, from, to))
+}
+
+fn (io: Io).symlink(target: String, path: String) !IoError {
+    if os::real(io.state) {
+        try IoError.of(os::symlink(target, path))
+        return
+    }
+    try IoError.of(os::sim_symlink(io.state, target, path))
+}
+
+fn (io: Io).readlink(path: String) ?String!IoError {
+    var target = ""
+    let failure: u8
+    if os::real(io.state) {
+        failure = os::readlink(path, mut target)
+    } else {
+        failure = os::sim_readlink(io.state, path, mut target)
+    }
+    if failure == 5 {
+        return null
+    }
+    try IoError.of(failure)
+    return target
+}
+
+fn (io: Io).same_file(a: String, b: String) bool!IoError {
+    var same = false
+    if os::real(io.state) {
+        try IoError.of(os::same_file(a, b, mut same))
+    } else {
+        try IoError.of(os::sim_same_file(io.state, a, b, mut same))
+    }
+    return same
+}
+
+fn (io: Io).chmod(path: String, mode: u32) !IoError {
+    if os::real(io.state) {
+        try IoError.of(os::chmod(path, mode))
+        return
+    }
+    try IoError.of(os::sim_chmod(io.state, path, mode))
+}
+
+fn (io: Io).mkdtemp() String!IoError {
+    var dir = ""
+    if os::real(io.state) {
+        try IoError.of(os::mkdtemp(mut dir))
+    } else {
+        try IoError.of(os::sim_mkdtemp(io.state, mut dir))
+    }
+    return dir
+}
+
+fn (io: Io).draft_open(
+    path: String,
+    private_file: bool,
+    dir: mut i32,
+    name: mut String,
+    temp: mut String,
+) i32!IoError {
+    let fd: i32
+    if os::real(io.state) {
+        fd = os::draft_open(path, private_file, mut dir, mut name, mut temp)
+    } else {
+        fd = os::sim_draft_open(io.state, path, private_file, mut dir, mut name)
+    }
+    if fd < 0 {
+        try IoError.of(u8(-fd))
+    }
+    return fd
+}
+
+fn (io: Io).draft_finish(
+    file: i32,
+    dir: i32,
+    name: String,
+    private_file: bool,
+    temp: mut String,
+) !IoError {
+    if os::real(io.state) {
+        try IoError.of(os::draft_finish(file, dir, name, private_file, mut temp))
+        return
+    }
+    try IoError.of(os::sim_draft_finish(io.state, file, dir, name, private_file))
+}
+
+// Tasks of a block on it run as on the `Io` it was made from: a thread each, or in the
+// simulated world's turns.
+fn (io: Io).start(job: Ptr<u8>) {
+    if os::real(io.state) {
+        os::task_thread(job)
+        return
+    }
+    os::sim_start(io.state, job)
+}
+
+fn (io: Io).world() Ptr<u8> {
+    return io.state
+}
+
+fn (io: Io).stop() Ptr<u8> {
+    return io.stops
+}
+
+// Whether a cancel stopped this I/O capability. On a simulated world this is a switch point.
+pub fn (io: Io).cancelled() bool {
+    if !os::real(io.state) {
+        os::sim_turn(io.state)
+    }
+    return os::stopped(io.stops) == 10
+}
+
+// Whether a time limit stopped this I/O capability. On a simulated world this is a switch point.
+pub fn (io: Io).timed_out() bool {
+    if !os::real(io.state) {
+        os::sim_turn(io.state)
+    }
+    return os::stopped(io.stops) == 11
+}

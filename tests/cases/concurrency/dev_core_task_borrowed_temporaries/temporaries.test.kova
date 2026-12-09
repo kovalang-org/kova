@@ -1,0 +1,105 @@
+import std
+import std::testing
+
+enum Failure implements std::Error {
+    Bad,
+}
+
+const NAMES: [2]String = ["a", "bc"]
+
+fn count(names: []String) usize {
+    return names.len()
+}
+
+fn total(names: []String) usize {
+    var n: usize = 0
+    for name in names {
+        n += name.len()
+    }
+    return n
+}
+
+fn made(n: u64) String {
+    return "made ${n}"
+}
+
+fn twice(n: usize) usize {
+    return 2 * n
+}
+
+fn bad_count() usize!Failure {
+    return Failure.Bad
+}
+
+fn both(names: []String, n: usize) usize {
+    return names.len() + n
+}
+
+test "a task borrows a constant array" (io: std::Io) {
+    let cpu = io.cpu()
+    let n: usize
+    taskgroup (cpu) {
+        n = spawn count(NAMES)
+    }
+    testing::expect_eq(n, 2)
+}
+
+test "tasks in a loop each borrow a constant array" (io: std::Io) {
+    let cpu = io.cpu()
+    var sums: [4]usize = [0, 0, 0, 0]
+    taskgroup (cpu) {
+        for i in 0..<4 {
+            sums[i] = spawn total(NAMES)
+        }
+    }
+    testing::expect_eq(sums[0] + sums[1] + sums[2] + sums[3], 12)
+}
+
+test "a temporary a call on the spawn line borrows ends with the line" (io: std::Io) {
+    let cpu = io.cpu()
+    let n: usize
+    taskgroup (cpu) {
+        n = spawn twice(total([made(1), made(22)]))
+    }
+    testing::expect_eq(n, 26)
+}
+
+fn parked(started: std::Stop, ended: std::Stop, cpu: std::Cpu) {
+    started.request()
+    for !cpu.cancelled() {}
+    ended.request()
+}
+
+fn never(names: []String, n: usize) {
+    panic("cancelled task invoked with ${names.len()} names and ${n}")
+}
+
+fn cancel_all(ended: std::Stop, cpu: std::Cpu) {
+    let started = std::Stop.new()
+    taskgroup (cpu, limit: 1) {
+        spawn parked(started, ended, cpu)
+        for !started.requested() {}
+        spawn never(NAMES, total([made(3)]))
+        return
+    }
+}
+
+test "a record cancelled before it starts drops the constant it borrows" (io: std::Io) {
+    let cpu = io.cpu()
+    let ended = std::Stop.new()
+    cancel_all(ended, cpu)
+    testing::expect(ended.requested())
+}
+
+fn later_operand(cpu: std::Cpu) usize!Failure {
+    let n: usize
+    taskgroup (cpu) {
+        n = spawn both(NAMES, try bad_count())
+    }
+    return n
+}
+
+test "a later operand's failure drops the constant before the record" (io: std::Io) {
+    let cpu = io.cpu()
+    testing::expect(later_operand(cpu).error != null)
+}

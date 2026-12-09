@@ -1,0 +1,81 @@
+import c
+import std
+import std::testing
+import std::time
+
+test "whole blocking wrapper" (io: std::Io) {
+    try exercise(false, io)
+}
+
+struct Locks {
+    exclusive: std::Mutex<u32>,
+    shared: std::ReadWriteMutex<u32>,
+}
+
+fn (ls: Locks).lock_again(shared: bool) {
+    if shared {
+        lock ls.shared {
+            testing::expect_eq(ls.shared, 17)
+            ls.relock(shared)
+        }
+    } else {
+        lock ls.exclusive {
+            testing::expect_eq(ls.exclusive, 17)
+            ls.relock(shared)
+        }
+    }
+}
+
+#c(blocks)
+fn (ls: Locks).relock(shared: bool) {
+    c::fixture_stamp()
+    if shared {
+        lock ls.shared {
+            testing::expect_eq(ls.shared, 17)
+        }
+    } else {
+        lock ls.exclusive {
+            testing::expect_eq(ls.exclusive, 17)
+        }
+    }
+}
+
+test "offloaded self-lock from a fiber" (io: std::Io) {
+    let ls = Locks{ exclusive: std::Mutex<u32>.new(17), shared: std::ReadWriteMutex<u32>.new(17) }
+    taskgroup (io) {
+        spawn ls.lock_again(false)
+    }
+}
+
+test "offloaded shared self-lock from a group owner" (io: std::Io) {
+    let ls = Locks{ exclusive: std::Mutex<u32>.new(17), shared: std::ReadWriteMutex<u32>.new(17) }
+    taskgroup (io) {
+        ls.lock_again(true)
+    }
+}
+
+test "blocking dispatch from a remote I/O worker" (io: std::Io) {
+    let release = std::Stop.new()
+    taskgroup (io) {
+        // Keep worker 0's first admission live so the next goes to worker 1.
+        spawn occupy_root(release, io)
+        spawn remote_dispatch(release)
+    }
+}
+
+fn occupy_root(release: std::Stop, io: std::Io) {
+    testing::expect_err(time::sleep(1h, io.until(release)), std::IoError.Cancelled)
+}
+
+#c(never_blocks)
+fn remote_dispatch(release: std::Stop) {
+    c::fixture_remote_dispatch(false)
+    remote_block(true)
+    c::fixture_remote_dispatch(false)
+    release.request()
+}
+
+#c(blocks)
+fn remote_block(helper: bool) {
+    c::fixture_remote_dispatch(helper)
+}

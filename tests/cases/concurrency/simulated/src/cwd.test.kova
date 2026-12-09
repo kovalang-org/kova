@@ -1,0 +1,90 @@
+// A simulated world's working directory is `testing::SIMULATED_CWD`, `/work`: a relative path
+// is walked from it, so `./a.txt`, `a.txt` and `/work/a.txt` are one file, and `/a.txt`
+// another. Its disk has no links: a real path is the path walked.
+import std
+import std::fs
+import std::path
+import std::testing
+import std::time
+
+// Writes `text` to a new file at `name`.
+fn create(name: String, text: String, io: std::Io) !std::IoError {
+    var to = try fs::FileWriter.open(name, fs::IfExists.Fail, io)
+    try to->write(text, io)
+}
+
+// The rest of the file at `name`.
+fn read(name: String, io: std::Io) String!std::IoError {
+    var from = try fs::FileReader.open(name, io)
+    return try from->read_all(1024 * 1024, io)
+}
+
+test "the working directory is /work" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let cwd: String = try fs::cwd(io)
+    testing::expect_eq(cwd, testing::SIMULATED_CWD)
+    testing::expect_eq(cwd, "/work")
+    // A path made absolute against it.
+    testing::expect_eq(path::resolve("notes/a.txt", cwd), "/work/notes/a.txt")
+}
+
+test "a file has one name, its path resolved against /work" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    try create("./a.txt", "one", io)
+    let plain: String = try read("a.txt", io)
+    testing::expect_eq(plain, "one")
+    let absolute: String = try read("/work/a.txt", io)
+    testing::expect_eq(absolute, "one")
+    let climbed: String = try read("../tmp/../work/a.txt", io)
+    testing::expect_eq(climbed, "one")
+    testing::expect_err(
+        fs::FileWriter.open("a.txt", fs::IfExists.Fail, io),
+        std::IoError.AlreadyExists,
+    )
+    // `/a.txt` is another file, which a test at `/` couldn't tell apart.
+    testing::expect_err(fs::FileReader.open("/a.txt", io), std::IoError.NotFound)
+    try create("/a.txt", "root", io)
+    let root: String = try read("/a.txt", io)
+    testing::expect_eq(root, "root")
+    // An empty path names no file.
+    testing::expect_err(fs::FileReader.open("", io), std::IoError.NotFound)
+}
+
+test "realpath is the path resolved, where something has it" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    try create("a.txt", "", io)
+    let found: ?String = try fs::realpath("./../work/a.txt", io)
+    testing::expect(found == "/work/a.txt")
+    // The working directory and `/` are there, as directories, which a file can't be opened as.
+    let here: ?String = try fs::realpath(".", io)
+    testing::expect(here == "/work")
+    let top: ?String = try fs::realpath("../..", io)
+    testing::expect(top == "/")
+    testing::expect_err(fs::FileReader.open(".", io), std::IoError.IsDir)
+    for p in ["b.txt", "/a.txt", ""] {
+        let missing: ?String = try fs::realpath(p, io)
+        testing::expect(missing == null)
+    }
+    testing::expect_err(fs::realpath("a\0b", io), std::IoError.Other)
+}
+
+// An `io` narrowed from a simulated one is that world: its working directory and disk too.
+test "a narrowed io is the same world" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let io_soon: std::Io = io.within(5s)
+    try create("a.txt", "", io_soon)
+    let cwd: String = try fs::cwd(io_soon)
+    testing::expect_eq(cwd, "/work")
+    let found: ?String = try fs::realpath("a.txt", io_soon)
+    testing::expect(found == "/work/a.txt")
+    testing::expect_err(fs::FileReader.open("/work", io_soon), std::IoError.IsDir)
+}
+
+// Once its `io` has stopped, neither is asked, as every call of `fs`.
+test "a stopped io answers neither" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let io_soon: std::Io = io.within(5s)
+    testing::expect_err(time::sleep(1h, io_soon), std::IoError.TimedOut)
+    testing::expect_err(fs::cwd(io_soon), std::IoError.TimedOut)
+    testing::expect_err(fs::realpath("a.txt", io_soon), std::IoError.TimedOut)
+}

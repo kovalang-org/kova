@@ -1,0 +1,286 @@
+// JSON's tokens (RFC 8259) over the input's bytes; every position a zero-based byte offset.
+import std::ascii
+import std::serde
+import std::utf8
+
+struct Number {
+    start: usize,
+    real: bool,
+}
+
+fn number(src: []u8, pos: mut usize) Number!serde::DeserializeError {
+    let start: usize = pos
+    eat(src, mut pos, '-')
+    if eat(src, mut pos, '0') {
+        let b: ?u8 = src.get(pos)
+        if b != null && ascii::is_digit(b) {
+            return syntax(pos)
+        }
+    } else {
+        try digits(src, mut pos)
+    }
+    var real = false
+    if eat(src, mut pos, '.') {
+        real = true
+        try digits(src, mut pos)
+    }
+    if eat(src, mut pos, 'e') || eat(src, mut pos, 'E') {
+        real = true
+        if !eat(src, mut pos, '+') {
+            eat(src, mut pos, '-')
+        }
+        try digits(src, mut pos)
+    }
+    return Number{ start: start, real: real }
+}
+
+fn digits(src: []u8, pos: mut usize) !serde::DeserializeError {
+    let start: usize = pos
+    for pos < src.len() && ascii::is_digit(src[pos]) {
+        pos.* += 1
+    }
+    if start == pos {
+        return syntax(pos)
+    }
+}
+
+// Whether `text` is exactly one JSON number.
+fn is_number(text: String) bool {
+    let src: []u8 = text
+    var pos: usize = 0
+    let n: Number!serde::DeserializeError = number(src, mut pos)
+    return n.error == null && pos == src.len()
+}
+
+// A number's bytes are ASCII by construction.
+fn token_text(bytes: []u8) String in bytes {
+    return String.over(bytes)
+}
+
+fn ws(src: []u8, pos: mut usize) {
+    for pos < src.len() {
+        match src[pos] {
+            ' ', '\t', '\r', '\n' => pos.* += 1
+            _ => return
+        }
+    }
+}
+
+fn eat(src: []u8, pos: mut usize, b: u8) bool {
+    if pos < src.len() && src[pos] == b {
+        pos.* += 1
+        return true
+    }
+    return false
+}
+
+fn word(src: []u8, pos: mut usize, value: String) !serde::DeserializeError {
+    for b in value.bytes() {
+        if !eat(src, mut pos, b) {
+            return syntax(pos)
+        }
+    }
+}
+
+// Before an item or a member: false at `close`, which it passes; true at the next one, past
+// its comma.
+fn next(src: []u8, pos: mut usize, first: bool, close: u8) bool!serde::DeserializeError {
+    ws(src, mut pos)
+    if eat(src, mut pos, close) {
+        return false
+    }
+    if !first {
+        if !eat(src, mut pos, ',') {
+            return syntax(pos)
+        }
+        ws(src, mut pos)
+    }
+    let b: ?u8 = src.get(pos)
+    if b == null || b == close {
+        return syntax(pos)
+    }
+    return true
+}
+
+// A member's key and its colon.
+fn member(src: []u8, pos: mut usize) String!serde::DeserializeError {
+    if src.get(pos) != '"' {
+        return syntax(pos)
+    }
+    let key: String = try quoted(src, mut pos)
+    try colon(src, mut pos)
+    return key
+}
+
+// A member's key looked up in `keys`: an unescaped key is compared in place, and only a key
+// not among them is copied.
+fn member_in(src: []u8, pos: mut usize, keys: []String) serde::Key!serde::DeserializeError {
+    if src.get(pos) != '"' {
+        return syntax(pos)
+    }
+    let start: usize = pos + 1
+    let end: usize = try span(src, start)
+    if src[end] == '"' {
+        pos.* = end + 1
+        try colon(src, mut pos)
+        let raw = String.over(src[start..<end])
+        for i, key in keys {
+            if raw == key {
+                return serde::Key{ index: i, .. }
+            }
+        }
+        return serde::Key{ index: keys.len(), unknown: raw.clone() }
+    }
+    let decoded: String = try quoted(src, mut pos)
+    try colon(src, mut pos)
+    for i, key in keys {
+        if decoded == key {
+            return serde::Key{ index: i, .. }
+        }
+    }
+    return serde::Key{ index: keys.len(), unknown: own decoded }
+}
+
+fn colon(src: []u8, pos: mut usize) !serde::DeserializeError {
+    ws(src, mut pos)
+    if !eat(src, mut pos, ':') {
+        return syntax(pos)
+    }
+    ws(src, mut pos)
+}
+
+// Passes over one value; `depth_left` containers may still open.
+fn skip(src: []u8, pos: mut usize, depth_left: u32) !serde::DeserializeError {
+    ws(src, mut pos)
+    match src.get(pos) {
+        '"' => try quoted(src, mut pos)
+        'n' => try word(src, mut pos, "null")
+        't' => try word(src, mut pos, "true")
+        'f' => try word(src, mut pos, "false")
+        '-', '0'..='9' => try number(src, mut pos)
+        '{', '[' => {
+            if depth_left == 0 {
+                return fault_at(serde::Fault.Depth, pos)
+            }
+            let object: bool = src[pos] == '{'
+            let close: u8
+            if object {
+                close = '}'
+            } else {
+                close = ']'
+            }
+            pos.* += 1
+            var first = true
+            for try next(src, mut pos, first, close) {
+                first = false
+                if object {
+                    try member(src, mut pos)
+                }
+                try skip(src, mut pos, depth_left - 1)
+            }
+        }
+        null, _ => return syntax(pos)
+    }
+}
+
+// The end of a run of a string's raw bytes from `start`, at a quote or a backslash; the run
+// is checked for UTF-8 and control characters.
+fn span(src: []u8, start: usize) usize!serde::DeserializeError {
+    var i: usize = start
+    for i < src.len() {
+        let b: u8 = src[i]
+        if b == '"' || b == '\\' {
+            let bad: ?usize = utf8::index_of_invalid(src[start..<i])
+            if bad != null {
+                return fault_at(serde::Fault.InvalidText, start + bad)
+            }
+            return i
+        }
+        if b < 0x20 {
+            return syntax(i)
+        }
+        i += 1
+    }
+    return syntax(i)
+}
+
+// A string, unescaped. A string without escapes is copied in one run.
+fn quoted(src: []u8, pos: mut usize) String!serde::DeserializeError {
+    if !eat(src, mut pos, '"') {
+        return fault_at(serde::Fault.ExpectedText, pos)
+    }
+    var out: String = ""
+    for {
+        let end: usize = try span(src, pos)
+        if src[end] == '"' && out.len() == 0 {
+            let whole = String.over(src[pos..<end]).clone()
+            pos.* = end + 1
+            return whole
+        }
+        out->append(String.over(src[pos..<end]))
+        pos.* = end + 1
+        if src[end] == '"' {
+            return out
+        }
+        try escape(src, mut pos, mut out)
+    }
+}
+
+fn escape(src: []u8, pos: mut usize, out: mut String) !serde::DeserializeError {
+    let at: usize = pos - 1
+    let b: ?u8 = src.get(pos)
+    if b == null {
+        return syntax(pos)
+    }
+    pos.* += 1
+    match b {
+        '"', '\\', '/' => out->push(b)
+        'b' => out->append("\x08")
+        'f' => out->append("\x0C")
+        'n' => out->append("\n")
+        'r' => out->append("\r")
+        't' => out->append("\t")
+        'u' => utf8::push(mut out, try unicode(src, mut pos, at))
+        _ => return fault_at(serde::Fault.BadEscape, at)
+    }
+}
+
+fn unicode(src: []u8, pos: mut usize, at: usize) u32!serde::DeserializeError {
+    let hi: u32 = try hex4(src, mut pos)
+    if hi < 0xd800 || hi > 0xdfff {
+        return hi
+    }
+    if hi >= 0xdc00 || !eat(src, mut pos, '\\') || !eat(src, mut pos, 'u') {
+        return fault_at(serde::Fault.BadSurrogate, at)
+    }
+    let lo: u32 = try hex4(src, mut pos)
+    if lo < 0xdc00 || lo > 0xdfff {
+        return fault_at(serde::Fault.BadSurrogate, at)
+    }
+    return 0x10000 + ((hi - 0xd800) << 10) + (lo - 0xdc00)
+}
+
+fn hex4(src: []u8, pos: mut usize) u32!serde::DeserializeError {
+    var v: u32 = 0
+    for _ in 0..<4 {
+        let b: ?u8 = src.get(pos)
+        if b == null {
+            return fault_at(serde::Fault.BadEscape, pos)
+        }
+        let digit: ?u8 = ascii::hex_value(b)
+        if digit == null {
+            return fault_at(serde::Fault.BadEscape, pos)
+        }
+        v = v * 16 + u32(digit)
+        pos.* += 1
+    }
+    return v
+}
+
+fn fault_at(fault: serde::Fault, at: usize) serde::DeserializeError {
+    return serde::DeserializeError{ fault: fault, offset: at, .. }
+}
+
+fn syntax(at: usize) serde::DeserializeError {
+    return fault_at(serde::Fault.Syntax, at)
+}

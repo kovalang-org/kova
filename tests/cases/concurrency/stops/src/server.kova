@@ -1,0 +1,87 @@
+// design/concurrency.md's Signals `serve` and `session`, as written: the accept loop waits
+// through `io.until(shutdown)`, and so does a session for its client's next command, so an
+// idle one ends at the request; a session writes through an `io` that isn't joined to it,
+// so a reply in progress is finished; the sessions' `io` stops ten seconds after
+// `shutdown` happens; and the body requests it itself once accepting ends.
+import std
+import std::time
+import stops::net
+
+pub struct App {
+    pub greeting: String,
+}
+
+pub fn serve(listener: mut net::Listener, app: App, shutdown: std::Stop, io: std::Io) {
+    let cutoff: std::Stop = shutdown.after(10s)  // happens ten seconds after shutdown does
+    let io_sessions: std::Io = io.until(cutoff)
+    taskgroup (io) {
+        for {
+            let conn: net::Connection!net::AcceptError = listener->accept(io.until(shutdown))  // fails once shutdown has happened
+            if conn.error != null {
+                break
+            }
+            spawn session(own conn, app, shutdown, io_sessions)
+        }
+        shutdown.request()  // accepting has ended, by the signal or not
+    }  // every session has ended, or was stopped at the cutoff
+}
+
+fn session(conn: own net::Connection, app: App, shutdown: std::Stop, io: std::Io) {
+    let halves: net::Halves = (own conn).split()
+    var input = std::BufferedReader<net::ReadHalf>.new(own halves.reader)
+    var output: net::WriteHalf = own halves.writer
+    for {
+        // The next command: thirty seconds, or until shutdown.
+        let line: ?String!std::IoError = input->read_line(4096, io.until(shutdown).within(30s))
+        if line.error != null {
+            return
+        }
+        if line == null {
+            return  // the client closed its end
+        }
+        let reply: String = execute(line, app)
+        // Not joined to shutdown: a reply in progress is finished.
+        if output->write("${reply}\n", io.within(10s)).error != null {
+            return
+        }
+    }
+}
+
+fn execute(line: String, app: App) String {
+    return "${app.greeting}, ${line}"
+}
+
+// The signal, a task that requests `shutdown` `after` from its start, as the OS requests
+// `std::Stop.on`'s.
+pub fn signal(after: std::Duration, shutdown: std::Stop, io: std::Io) {
+    if time::sleep(after, io).error == null {
+        shutdown.request()
+    }
+}
+
+// A server whose sessions write one reply with no limit of their own, so the cutoff is
+// what stops one stalled: in `session` the reply's own limit comes first unless the reply
+// starts after the signal, as when it lands while `execute` runs, which on a simulated
+// world takes no time.
+pub fn serve_relays(listener: mut net::Listener, shutdown: std::Stop, io: std::Io) {
+    let cutoff: std::Stop = shutdown.after(10s)
+    let io_sessions: std::Io = io.until(cutoff)
+    taskgroup (io) {
+        for {
+            let conn: net::Connection!net::AcceptError = listener->accept(io.until(shutdown))
+            if conn.error != null {
+                break
+            }
+            spawn relay(own conn, io_sessions)
+        }
+        shutdown.request()
+    }
+}
+
+fn relay(conn: own net::Connection, io: std::Io) {
+    let halves: net::Halves = (own conn).split()
+    var output: net::WriteHalf = own halves.writer
+    if output->write("welcome\n", io).error != null {
+        return
+    }
+}

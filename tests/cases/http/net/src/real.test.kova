@@ -1,0 +1,116 @@
+import std
+import std::net
+import std::testing
+import std::time
+
+// The echo on the real OS, at 127.0.0.1 port 0, as cases run side by side: the system picks
+// a free port, which `port()` gives.
+test "echo on the real network, at a port the system picks" (io: std::Io) {
+    var listener = try net::Listener.open("127.0.0.1:0", io)
+    testing::expect(listener.port() != 0)
+    let address = "127.0.0.1:${listener.port()}"
+    let got: String
+    taskgroup (io) {
+        try spawn echo(mut listener, io)
+        got = try spawn client(address, "hello\nworld\n", io)
+    }
+    testing::expect_eq(got, "|hello|world")
+}
+
+// A host that is a name is looked up, on a thread of its own: `localhost` is on every
+// machine, with no network beyond it.
+test "localhost is looked up" (io: std::Io) {
+    var listener = try net::Listener.open("127.0.0.1:0", io)
+    let address = "localhost:${listener.port()}"
+    let got: String
+    taskgroup (io) {
+        try spawn echo(mut listener, io)
+        got = try spawn client(address, "hi\n", io)
+    }
+    testing::expect_eq(got, "|hi")
+}
+
+// A listener at `localhost` listens at `127.0.0.1`, as on a simulated world, though the
+// lookup may give `::1` first.
+test "a listener at localhost is reached at 127.0.0.1" (io: std::Io) {
+    let listener = try net::Listener.open("localhost:0", io)
+    let conn: net::Connection!std::IoError = net::Connection.open(
+        "127.0.0.1:${listener.port()}",
+        io,
+    )
+    testing::expect(conn.error == null)
+}
+
+// A port whose listener has gone refuses.
+test "a connection where nothing listens is refused, on the real OS" (io: std::Io) {
+    let port: u16 = try closed_port(io)
+    testing::expect_err(net::Connection.open("127.0.0.1:${port}", io), std::IoError.Refused)
+}
+
+// A port the system gave a listener that is gone.
+fn closed_port(io: std::Io) u16!std::IoError {
+    let listener = try net::Listener.open("127.0.0.1:0", io)
+    return listener.port()
+}
+
+// Limits from a microsecond up, each twice the one before: those that end while the lookup
+// of `localhost` runs abandon it, which finishes on its own thread and frees itself; the last
+// outlasts it. The sleep lets the abandoned lookups end before the test does, so
+// LeakSanitizer sees what they left.
+test "a lookup a time limit abandons frees itself" (io: std::Io) {
+    let listener = try net::Listener.open("127.0.0.1:0", io)
+    let address = "localhost:${listener.port()}"
+    var limit: std::Duration = 1us
+    var timed_out: u32 = 0
+    for {
+        let conn: net::Connection!std::IoError = net::Connection.open(address, io.within(limit))
+        if conn.error == null {
+            break
+        }
+        testing::expect(conn.error == std::IoError.TimedOut)
+        timed_out += 1
+        limit = limit + limit
+    }
+    testing::expect(timed_out > 0)
+    try time::sleep(100ms, io)
+}
+
+// A read through an `io` with a time limit ends at it, on the real clock; the bytes that
+// come later are still there.
+test "a read's time limit, on the real clock" (io: std::Io) {
+    var listener = try net::Listener.open("127.0.0.1:0", io)
+    var conn = try net::Connection.open("127.0.0.1:${listener.port()}", io)
+    var accepted: net::Connection = try listener->accept(io)
+    var buf = List<u8>.filled(16, 0)
+    let failed: ?[]u8!std::IoError = conn->read(mut buf, io.within(20ms))
+    testing::expect_eq(failed.error, std::IoError.TimedOut)
+    try accepted->write("late", io)
+    let got: ?[]u8 = try conn->read(mut buf, io)
+    testing::expect(got != null && got.len() == 4)
+}
+
+// A stop requested by another task ends an accept that waits.
+test "a stop ends an accept on the real OS" (io: std::Io) {
+    var listener = try net::Listener.open("127.0.0.1:0", io)
+    let shutdown = std::Stop.new()
+    let accepted: bool
+    taskgroup (io) {
+        accepted = spawn accept_until(mut listener, shutdown, io)
+        spawn request_after(20ms, shutdown, io)
+    }
+    testing::expect(!accepted)
+}
+
+fn accept_until(listener: mut net::Listener, shutdown: std::Stop, io: std::Io) bool {
+    let conn: net::Connection!std::IoError = listener->accept(io.until(shutdown))
+    if conn.error != null {
+        return conn.error != std::IoError.Cancelled
+    }
+    return true
+}
+
+fn request_after(after: std::Duration, shutdown: std::Stop, io: std::Io) {
+    if time::sleep(after, io).error == null {
+        shutdown.request()
+    }
+}

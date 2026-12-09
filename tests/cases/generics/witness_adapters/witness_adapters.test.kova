@@ -1,0 +1,224 @@
+import std
+import std::json
+import std::serde
+import std::testing
+
+enum Fault implements std::Error, std::Format {
+    Failed {
+        code: u32,
+    },
+}
+
+fn (f: Fault).format(out: mut String) {
+    match f {
+        Fault.Failed => out->append("failed ${f.code}")
+    }
+}
+
+interface Job extends std::AnyThread {
+    fn (j: Self).run() u32
+}
+
+struct Crate<T: std::AnyThread> implements Job, serde::Serialize if T: serde::Serialize {
+    data: T #key("data"),
+}
+
+fn (_: Crate<T>).run() u32 {
+    return 7
+}
+
+interface OptionalPass {
+    fn (p: Self).read(v: ?List<Crate<?String>>) usize
+}
+
+struct Probe implements OptionalPass {
+    label: String,
+}
+
+fn (p: Probe).read(v: ?List<Crate<?String>>) usize {
+    if v == null {
+        return p.label.len()
+    }
+    return p.label.len() + v.len()
+}
+
+fn read(p: OptionalPass, v: ?List<Crate<?String>>) usize {
+    return p.read(v)
+}
+
+fn render(x: std::Format) String {
+    return "${x} | ${x:?}"
+}
+
+fn through_error(e: std::Error) String {
+    return "${e} / ${render(e)}"
+}
+
+fn through_any(x: std::AnyThread) String {
+    var out = ""
+    out->append("prefix ")
+    x.format(mut out)
+    return "${out} / ${render(x)}"
+}
+
+fn through_job(x: Job) String {
+    return "${x.run()} / ${through_any(x)}"
+}
+
+fn serialize<T: serde::Serialize>(x: ?T) String!serde::SerializeError {
+    return try json::serialize(x)
+}
+
+test "optional arguments and narrowed tagged receiver keep the owner" {
+    let missing: ?List<Crate<?String>> = null
+    let items: ?List<Crate<?String>> = List<Crate<?String>>.from([
+        Crate<?String>{ data: "owned".clone() },
+        Crate<?String>{ data: null },
+    ])
+    read_tagged(Probe{ label: "hello".clone() }, missing, items)
+}
+
+fn read_tagged(probe: ?Probe, missing: ?List<Crate<?String>>, items: ?List<Crate<?String>>) {
+    if probe != null {
+        testing::expect_eq(read(probe, missing), 5)
+        testing::expect_eq(read(probe, items), 7)
+        testing::expect_eq(probe.label, "hello")
+    }
+}
+
+test "generic optional serializer keeps owned text after two borrows" {
+    let missing: ?Crate<?String> = null
+    let empty: ?Crate<?String> = Crate<?String>{ data: null }
+    let full: ?Crate<?String> = Crate<?String>{ data: "owned".clone() }
+    testing::expect_eq(try serialize(missing), "null")
+    testing::expect_eq(try serialize(empty), "{\"data\":null}")
+    testing::expect_eq(try serialize(full), "{\"data\":\"owned\"}")
+    testing::expect_eq(try serialize(full), "{\"data\":\"owned\"}")
+}
+
+test "plain and literal formatter slots for nested optionals" {
+    let none: ?Crate<?String> = null
+    let empty: ?Crate<?String> = Crate<?String>{ data: null }
+    let full: ?Crate<?String> = Crate<?String>{ data: "owned".clone() }
+    testing::expect_eq(render(none), "null | null")
+    testing::expect_eq(render(empty), "Crate<?String>{ data: null } | Crate<?String>{ data: null }")
+    testing::expect_eq(
+        render(full),
+        "Crate<?String>{ data: \"owned\" } | Crate<?String>{ data: \"owned\" }",
+    )
+}
+
+test "generic job formats through AnyThread and Format" {
+    testing::expect_eq(
+        through_job(Crate<u32>{ data: 51 }),
+        "7 / prefix Crate<u32>{ data: 51 } / Crate<u32>{ data: 51 } | Crate<u32>{ data: 51 }",
+    )
+}
+
+test "custom error formats through Error and Format" {
+    testing::expect_eq(
+        through_error(Fault.Failed{ code: 19 }),
+        "failed 19 / failed 19 | Fault.Failed{ code: 19 }",
+    )
+}
+
+interface NestedRead {
+    fn (s: Self).depth(v: ??List<String>) usize
+    fn (s: Self).json_len(v: ?json::Value) usize
+}
+
+struct Measure implements NestedRead {}
+
+fn (_: Measure).depth(v: ??List<String>) usize {
+    if v == null {
+        return 0
+    }
+    if v == null {
+        return 1
+    }
+    return 2 + v.len()
+}
+
+fn (_: Measure).json_len(v: ?json::Value) usize {
+    if v == null {
+        return 0
+    }
+    match v {
+        json::Value.Text => return v.value.len()
+        _ => return 1
+    }
+}
+
+fn measure(m: NestedRead, v: ??List<String>) usize {
+    return m.depth(v)
+}
+
+fn measure_json(m: NestedRead, v: ?json::Value) usize {
+    return m.json_len(v)
+}
+
+test "optional witness sees every nested tag and does not consume a list" {
+    let none: ??List<String> = null
+    let inner_null: ?List<String> = null
+    let inner_full: ?List<String> = List<String>.from(["owned".clone()])
+    let empty: ??List<String> = own inner_null
+    let full: ??List<String> = own inner_full
+    testing::expect_eq(measure(Measure{}, none), 0)
+    testing::expect_eq(measure(Measure{}, empty), 1)
+    testing::expect_eq(measure(Measure{}, full), 3)
+    testing::expect_eq(measure(Measure{}, full), 3)
+    testing::expect_eq(render(none), "null | null")
+    testing::expect_eq(render(empty), "null | null")
+    testing::expect_eq(render(full), "[\"owned\"] | [\"owned\"]")
+}
+
+test "optional witness borrows the whole JSON value place" {
+    let value: ?json::Value = json::Value.Text{ value: "json".clone() }
+    testing::expect_eq(measure_json(Measure{}, null), 0)
+    testing::expect_eq(measure_json(Measure{}, value), 4)
+    testing::expect_eq(measure_json(Measure{}, value), 4)
+}
+
+struct Packet {
+    item: ?Crate<?String>,
+}
+
+fn (packet: Packet).from_packet() String!serde::SerializeError {
+    let held: ?Crate<?String> = packet.item
+    return try json::serialize(held)
+}
+
+test "held borrowed optional receiver serializes without taking ownership" {
+    let packet = Packet{ item: Crate<?String>{ data: "owned".clone() } }
+    testing::expect_eq(try packet.from_packet(), "{\"data\":\"owned\"}")
+    testing::expect_eq(try packet.from_packet(), "{\"data\":\"owned\"}")
+    testing::expect_eq(try Packet{ item: null }.from_packet(), "null")
+}
+
+struct OwnedFault implements std::Error {
+    text: String,
+}
+
+fn error_result(fail: bool) u32!OwnedFault {
+    if fail {
+        return OwnedFault{ text: "owned failure".clone() }
+    }
+    return 77
+}
+
+fn view_error(fail: bool) String {
+    let r: u32!OwnedFault = error_result(fail)
+    let held: ?OwnedFault = r.error
+    if held != null {
+        return render(held)
+    }
+    return "ok"
+}
+
+test "held error payload formats through a witness" {
+    testing::expect_eq(view_error(false), "ok")
+    testing::expect_eq(
+        view_error(true),
+        "OwnedFault{ text: \"owned failure\" } | OwnedFault{ text: \"owned failure\" }",
+    )
+}

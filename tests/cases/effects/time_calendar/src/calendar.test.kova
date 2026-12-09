@@ -1,0 +1,197 @@
+// `time::DateTime.from(t, offset)` gives a timestamp's calendar fields at an offset the line
+// names, `dt.timestamp()` gives them back, and `dt.weekday()` the day of the week
+// (design/effects.md, Clocks).
+import std
+import std::random
+import std::testing
+import std::time
+
+// The fields at UTC, `0s`, and at an offset east or west of it, which may be another day.
+test "fields at an offset" {
+    let t = std::Timestamp.parse("2026-11-20T05:41:18.25Z") ?? testing::simulated_start()
+    let utc = time::DateTime.from(t, 0s)
+    testing::expect_eq(utc.year, 2026)
+    testing::expect_eq(utc.month, 11)
+    testing::expect_eq(utc.day, 20)
+    testing::expect_eq(utc.hour, 5)
+    testing::expect_eq(utc.minute, 41)
+    testing::expect_eq(utc.second, 18)
+    testing::expect_eq(utc.nanosecond, 250000000)
+    testing::expect_eq(utc.offset, 0s)
+    testing::expect_eq("${utc}", "2026-11-20T05:41:18.25Z")
+    testing::expect_eq("${time::DateTime.from(t, 8h)}", "2026-11-20T13:41:18.25+08:00")
+    testing::expect_eq("${time::DateTime.from(t, -6h)}", "2026-11-19T23:41:18.25-06:00")
+    testing::expect_eq("${time::DateTime.from(t, 5h + 45min)}", "2026-11-20T11:26:18.25+05:45")
+    testing::expect_eq("${time::DateTime.from(t, 23h + 59min)}", "2026-11-21T05:40:18.25+23:59")
+    let back: ?std::Timestamp = time::DateTime.from(t, -9h - 30min).timestamp()
+    testing::expect_eq(back, t)
+    // Any other layout interpolates the fields.
+    let dt = time::DateTime.from(t, 8h)
+    testing::expect_eq(
+        "${dt.day:02}/${dt.month:02}/${dt.year} ${dt.hour:02}:${dt.minute:02}",
+        "20/11/2026 13:41",
+    )
+}
+
+// `${dt}` is its text, RFC 3339; `${dt:?}` its literal, each field, as a failed test shows it.
+test "a date and time's two forms" {
+    let t = std::Timestamp.parse("2026-01-01T00:00:00Z") ?? testing::simulated_start()
+    let dt = time::DateTime.from(t, -5h)
+    testing::expect_eq("${dt}", "2025-12-31T19:00:00-05:00")
+    testing::expect_eq(
+        "${dt:?}",
+        "time::DateTime{ year: 2025, month: 12, day: 31, hour: 19, minute: 0, second: 0, nanosecond: 0, offset: -5h }",
+    )
+    testing::expect_eq("${dt.weekday()}", "time::Weekday.Wednesday")
+}
+
+// Seeded timestamps across the whole range, at seeded offsets: each one's text parses back
+// to it, and its fields at any offset give it back, in the same fields.
+test "round trips over the range" {
+    var rng = random::PredictableGenerator.new(20261120)
+    let first: i64 = -62167219200
+    let span = u64(253402300799 - first + 1)
+    for _ in 0..<5000 {
+        let seconds: i64 = first + i64(rng->next_u64() % span)
+        var t = std::Timestamp.from_unix_seconds(seconds) ?? testing::simulated_start()
+        let fraction: u64 = rng->next_u64() % 4
+        if fraction == 1 {
+            t += i64(rng->next_u64() % 1000000000) * 1ns
+        } else if fraction == 2 {
+            t += i64(rng->next_u64() % 1000) * 1ms
+        }
+        testing::expect_eq(std::Timestamp.parse("${t}"), t)
+        let offset: std::Duration = (i64(rng->next_u64() % 2879) - 1439) * 1min
+        let dt = time::DateTime.from(t, offset)
+        testing::expect_eq(dt.timestamp(), t)
+        testing::expect_eq(time::DateTime.from(t, 0s).timestamp(), t)
+        if dt.year >= 0 && dt.year <= 9999 {
+            testing::expect_eq(time::DateTime.parse("${dt}"), dt)
+            testing::expect_eq(std::Timestamp.parse("${dt}"), t)
+        }
+    }
+}
+
+// Near either end of the range, an offset gives a year RFC 3339 can't write: the text is
+// ISO 8601's expanded year, and the fields still give the timestamp back.
+test "the ends of the range at an offset" {
+    let first = std::Timestamp.parse("0000-01-01T00:00:00Z") ?? testing::simulated_start()
+    let last = std::Timestamp.parse("9999-12-31T23:59:59.999999999Z") ?? testing::simulated_start()
+    let before = time::DateTime.from(first, -1min)
+    testing::expect_eq(before.year, -1)
+    testing::expect_eq("${before}", "-0001-12-31T23:59:00-00:01")
+    testing::expect_eq(before.timestamp(), first)
+    let after = time::DateTime.from(last, 1min)
+    testing::expect_eq("${after}", "+10000-01-01T00:00:59.999999999+00:01")
+    testing::expect_eq(after.timestamp(), last)
+    testing::expect(time::DateTime.parse("${after}") == null)
+}
+
+// Leap years: every fourth, but not a century's unless it is the fourth: 2000 and year 0 have
+// a 29 February, 1900 and 2100 don't.
+test "leap years" {
+    for year in [_]i32([0, 4, 1600, 2000, 2024, 9996]) {
+        testing::expect(date(year, 2, 29).timestamp() != null)
+    }
+    for year in [_]i32([1, 100, 1900, 2023, 2100, 9999]) {
+        testing::expect(date(year, 2, 29).timestamp() == null)
+        testing::expect(date(year, 2, 28).timestamp() != null)
+    }
+    let leap_day: std::Timestamp = date(2024, 2, 29).timestamp() ?? testing::simulated_start()
+    testing::expect_eq("${leap_day + 24h}", "2024-03-01T00:00:00Z")
+    let common: std::Timestamp = date(2023, 2, 28).timestamp() ?? testing::simulated_start()
+    testing::expect_eq("${common + 24h}", "2023-03-01T00:00:00Z")
+}
+
+// Known dates' days of the week, ISO 8601's Monday to Sunday, the proleptic Gregorian
+// calendar's before 1582.
+test "days of the week" {
+    testing::expect_eq(date(1970, 1, 1).weekday(), time::Weekday.Thursday)
+    testing::expect_eq(date(2000, 1, 1).weekday(), time::Weekday.Saturday)
+    testing::expect_eq(date(2000, 2, 29).weekday(), time::Weekday.Tuesday)
+    testing::expect_eq(date(2026, 11, 20).weekday(), time::Weekday.Friday)
+    testing::expect_eq(date(1969, 7, 20).weekday(), time::Weekday.Sunday)
+    testing::expect_eq(date(1582, 10, 15).weekday(), time::Weekday.Friday)
+    testing::expect_eq(date(0, 1, 1).weekday(), time::Weekday.Saturday)
+    testing::expect_eq(date(9999, 12, 31).weekday(), time::Weekday.Friday)
+    testing::expect_eq(date(-1, 12, 31).weekday(), time::Weekday.Friday)
+    // A week from any day is the same day.
+    var t: std::Timestamp = date(2026, 11, 16).timestamp() ?? testing::simulated_start()
+    let week: [_]time::Weekday = [
+        time::Weekday.Monday,
+        time::Weekday.Tuesday,
+        time::Weekday.Wednesday,
+        time::Weekday.Thursday,
+        time::Weekday.Friday,
+        time::Weekday.Saturday,
+        time::Weekday.Sunday,
+    ]
+    for day in week {
+        testing::expect_eq(time::DateTime.from(t, 0s).weekday(), day)
+        testing::expect_eq(time::DateTime.from(t + 168h, 0s).weekday(), day)
+        t += 24h
+    }
+    // The day at the offset: Friday in UTC is Saturday at +08:00.
+    let late = std::Timestamp.parse("2026-11-20T20:00:00Z") ?? testing::simulated_start()
+    testing::expect_eq(time::DateTime.from(late, 8h).weekday(), time::Weekday.Saturday)
+}
+
+// `timestamp()` is null for any field out of range or a date that doesn't exist, never
+// moved onto another date, and for a moment outside a timestamp's range.
+test "fields that name no moment" {
+    let ok: time::DateTime = date(2026, 11, 20)
+    testing::expect(ok.timestamp() != null)
+    var bad: [_]time::DateTime = [ok, ok, ok, ok, ok, ok, ok, ok, ok, ok, ok, ok, ok, ok, ok]
+    bad[0].month = 0
+    bad[1].month = 13
+    bad[2].day = 0
+    bad[3].day = 31
+    bad[4].month = 2
+    bad[4].day = 30
+    bad[5].hour = 24
+    bad[6].minute = 60
+    bad[7].second = 60
+    bad[8].nanosecond = 1000000000
+    bad[9].offset = 30s
+    bad[10].offset = 24h
+    bad[11].offset = -24h
+    bad[12].year = 10000
+    bad[13].year = -1
+    bad[14].year = 9999
+    bad[14].month = 12
+    bad[14].day = 31
+    bad[14].hour = 23
+    bad[14].offset = -1h
+    for dt in bad {
+        testing::expect(dt.timestamp() == null)
+    }
+    var edge: time::DateTime = ok
+    edge.offset = -(23h + 59min)
+    testing::expect(edge.timestamp() != null)
+    edge.nanosecond = 999999999
+    testing::expect(edge.timestamp() != null)
+    // A literal that names no moment still writes its fields.
+    testing::expect_eq("${bad[4]}", "2026-02-30T00:00:00Z")
+}
+
+fn date(year: i32, month: u8, day: u8) time::DateTime {
+    return time::DateTime{
+        year: year,
+        month: month,
+        day: day,
+        hour: 0,
+        minute: 0,
+        second: 0,
+        nanosecond: 0,
+        offset: 0s,
+    }
+}
+
+// A literal's nanosecond of 10^9 or more is written as the field is, every digit.
+test "a nanosecond past a second" {
+    var dt: time::DateTime = date(2026, 11, 20)
+    dt.nanosecond = 1500000000
+    testing::expect_eq("${dt}", "2026-11-20T00:00:00.1500000000Z")
+    dt.nanosecond = 1000000000
+    testing::expect_eq("${dt}", "2026-11-20T00:00:00.1000000000Z")
+}

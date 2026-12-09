@@ -1,0 +1,287 @@
+import std::flags
+import std::testing
+
+fn flag(parser: mut flags::Parser, name: String) !flags::FlagError {
+    let got: ?flags::Argument = try parser->next()
+    let want: ?flags::Argument = flags::Argument.Flag{ name: name.clone() }
+    testing::expect_eq(got, want)
+}
+
+fn positional(parser: mut flags::Parser, value: String) !flags::FlagError {
+    let got: ?flags::Argument = try parser->next()
+    let want: ?flags::Argument = flags::Argument.Positional{ value: value.clone() }
+    testing::expect_eq(got, want)
+}
+
+test "constructors accept empty slices and the parser owns its copy" {
+    var empty_main = flags::Parser.with_program([])
+    var empty_args = flags::Parser.without_program([])
+    var just_program = flags::Parser.with_program(["tool"])
+    testing::expect(try empty_main->next() == null)
+    testing::expect(try empty_args->next() == null)
+    testing::expect(try just_program->next() == null)
+    var args = List<String>.from(["tool", "--out", "file"])
+    var parser = flags::Parser.with_program(args)
+    args->clear()
+    try flag(mut parser, "--out")
+    testing::expect_eq(try parser->value(), "file")
+    testing::expect(try parser->next() == null)
+}
+
+test "required values use attachments or the next raw argument" {
+    let spellings: [_][2]String = [
+        ["--blur=2", "end"],
+        ["--blur", "2"],
+        ["-b2", "end"],
+        ["-b=2", "end"],
+        ["-b", "2"],
+    ]
+    for args in spellings {
+        var parser = flags::Parser.without_program(args)
+        let arg: ?flags::Argument = try parser->next()
+        testing::expect(arg != null)
+        testing::expect_eq(try parser->value(), "2")
+    }
+    var parser = flags::Parser.without_program([
+        "--blur=",
+        "-b=",
+        "---",
+        "---=foo",
+        "-o-",
+        "-d",
+        "=",
+        "--offset",
+        "-5",
+        "--out",
+        "-",
+        "-e",
+        "--",
+        "-x",
+        "-s==data",
+    ])
+    try flag(mut parser, "--blur")
+    testing::expect_eq(try parser->value(), "")
+    try flag(mut parser, "-b")
+    testing::expect_eq(try parser->value(), "")
+    try flag(mut parser, "---")
+    try flag(mut parser, "---")
+    testing::expect_eq(try parser->value(), "foo")
+    try flag(mut parser, "-o")
+    testing::expect_eq(try parser->value(), "-")
+    try flag(mut parser, "-d")
+    testing::expect_eq(try parser->value(), "=")
+    try flag(mut parser, "--offset")
+    testing::expect_eq(try parser->value(), "-5")
+    try flag(mut parser, "--out")
+    testing::expect_eq(try parser->value(), "-")
+    try flag(mut parser, "-e")
+    testing::expect_eq(try parser->value(), "--")
+    testing::expect(!parser.flags_ended())
+    try flag(mut parser, "-x")
+    try flag(mut parser, "-s")
+    testing::expect_eq(try parser->value(), "=data")
+}
+
+test "short groups step one flag until the caller takes a value" {
+    var parser = flags::Parser.without_program(["-ih", "-ib2", "-ib=2", "-ib", "2", "-10"])
+    try flag(mut parser, "-i")
+    try flag(mut parser, "-h")
+    for _ in 0..<3 {
+        try flag(mut parser, "-i")
+        try flag(mut parser, "-b")
+        testing::expect_eq(try parser->value(), "2")
+    }
+    try flag(mut parser, "-1")
+    try flag(mut parser, "-0")
+    testing::expect(try parser->next() == null)
+}
+
+test "attached-only values keep an absent value distinct from an empty one" {
+    var parser = flags::Parser.without_program([
+        "--color",
+        "file",
+        "--color=never",
+        "--color=",
+        "-cnever",
+        "-c=never",
+        "-c=",
+        "-c",
+        "last",
+    ])
+    try flag(mut parser, "--color")
+    testing::expect_eq(parser->attached_value() ?? "always", "always")
+    try positional(mut parser, "file")
+    try flag(mut parser, "--color")
+    testing::expect_eq(parser->attached_value() ?? "always", "never")
+    try flag(mut parser, "--color")
+    testing::expect_eq(parser->attached_value() ?? "always", "")
+    try flag(mut parser, "-c")
+    testing::expect_eq(parser->attached_value() ?? "always", "never")
+    try flag(mut parser, "-c")
+    testing::expect_eq(parser->attached_value() ?? "always", "never")
+    try flag(mut parser, "-c")
+    testing::expect_eq(parser->attached_value() ?? "always", "")
+    try flag(mut parser, "-c")
+    testing::expect(parser->attached_value() == null)
+    try positional(mut parser, "last")
+}
+
+test "positionals preserve bare dashes and empty arguments on both sides of --" {
+    var parser = flags::Parser.with_program([
+        "git",
+        "diff",
+        "HEAD",
+        "-",
+        "",
+        "--",
+        "file",
+        "-v",
+        "--",
+        "-10",
+        "",
+    ])
+    try positional(mut parser, "diff")
+    try positional(mut parser, "HEAD")
+    try positional(mut parser, "-")
+    try positional(mut parser, "")
+    testing::expect(!parser.flags_ended())
+    try positional(mut parser, "file")
+    testing::expect(parser.flags_ended())
+    try positional(mut parser, "-v")
+    try positional(mut parser, "--")
+    try positional(mut parser, "-10")
+    try positional(mut parser, "")
+    testing::expect(try parser->next() == null)
+    var last = flags::Parser.without_program(["--"])
+    testing::expect(try last->next() == null)
+    testing::expect(last.flags_ended())
+}
+
+test "git diff keeps revisions and paths on their respective sides of --" {
+    var parser = flags::Parser.with_program(["git", "diff", "HEAD", "--", "file"])
+    try positional(mut parser, "diff")
+    var revisions = List<String>.new()
+    var paths = List<String>.new()
+    for let arg = try parser->next() {
+        match arg {
+            flags::Argument.Flag => panic("no flags in this example")
+            flags::Argument.Positional => {
+                if parser.flags_ended() {
+                    paths->push(own arg.value)
+                } else {
+                    revisions->push(own arg.value)
+                }
+            }
+        }
+    }
+    testing::expect_eq(revisions, List<String>.from(["HEAD"]))
+    testing::expect_eq(paths, List<String>.from(["file"]))
+}
+
+fn parse_commit(parser: mut flags::Parser) String!flags::FlagError {
+    try flag(mut parser, "-m")
+    return try parser->value()
+}
+
+test "pass the same parser to a subcommand or drain raw argv to a child" {
+    var git = flags::Parser.with_program(["git", "-C", "repo", "commit", "-m", "hi"])
+    for let arg = try git->next() {
+        match arg {
+            flags::Argument.Flag => {
+                testing::expect_eq(arg.name, "-C")
+                testing::expect_eq(try git->value(), "repo")
+            }
+            flags::Argument.Positional => {
+                testing::expect_eq(arg.value, "commit")
+                break
+            }
+        }
+    }
+    testing::expect_eq(try parse_commit(mut git), "hi")
+    var time = flags::Parser.with_program(["time", "-v", "ls", "--", "-f", ""])
+    try flag(mut time, "-v")
+    try positional(mut time, "ls")
+    testing::expect_eq(try time->remaining(), List<String>.from(["--", "-f", ""]))
+    testing::expect(!time.flags_ended())
+    testing::expect(try time->next() == null)
+    testing::expect((try time->remaining()).len() == 0)
+    var ended = flags::Parser.without_program(["--", "ls", "--", "-f"])
+    try positional(mut ended, "ls")
+    testing::expect_eq(try ended->remaining(), List<String>.from(["--", "-f"]))
+    testing::expect(ended.flags_ended())
+}
+
+test "syntax errors clear the token and parsing can resume" {
+    var parser = flags::Parser.without_program([
+        "--invert=yes",
+        "-i=true",
+        "-xfoo",
+        "-i=",
+        "--=foo",
+        "--=",
+        "-=foo",
+        "-v-",
+        "end",
+        "--blur",
+    ])
+    try flag(mut parser, "--invert")
+    testing::expect_err(
+        parser->next(),
+        flags::FlagError.UnexpectedValue{ flag: "--invert", value: "yes" },
+    )
+    try flag(mut parser, "-i")
+    testing::expect_err(
+        parser->remaining(),
+        flags::FlagError.UnexpectedValue{ flag: "-i", value: "true" },
+    )
+    try flag(mut parser, "-x")
+    testing::expect_err(
+        parser->remaining(),
+        flags::FlagError.UnexpectedValue{ flag: "-x", value: "foo" },
+    )
+    try flag(mut parser, "-i")
+    testing::expect_err(parser->next(), flags::FlagError.UnexpectedValue{ flag: "-i", value: "" })
+    for malformed in ["--=foo", "--=", "-=foo"] {
+        testing::expect_err(parser->next(), flags::FlagError.UnknownFlag{ flag: malformed.clone() })
+    }
+    try flag(mut parser, "-v")
+    testing::expect_err(parser->next(), flags::FlagError.UnknownFlag{ flag: "-v-" })
+    try positional(mut parser, "end")
+    try flag(mut parser, "--blur")
+    testing::expect_err(parser->value(), flags::FlagError.MissingValue{ flag: "--blur" })
+    testing::expect(try parser->next() == null)
+    var last = flags::Parser.without_program(["-i="])
+    try flag(mut last, "-i")
+    testing::expect_err(last->next(), flags::FlagError.UnexpectedValue{ flag: "-i", value: "" })
+    testing::expect(try last->next() == null)
+}
+
+test "short names step Unicode scalars or one raw byte; operands preserve raw bytes" {
+    var parser = flags::Parser.without_program([
+        "-é中💡�h",
+        "-\xe2\x82x",
+        "-\xff=\xfe\x80",
+        "--out",
+        "\xff\n",
+        "\xfe",
+        "--",
+        "-\xff",
+    ])
+    for name in ["-é", "-中", "-💡", "-�", "-h", "-\xe2", "-\x82", "-x", "-\xff"] {
+        try flag(mut parser, name)
+    }
+    testing::expect_eq(try parser->value(), "\xfe\x80")
+    try flag(mut parser, "--out")
+    testing::expect_eq(try parser->value(), "\xff\n")
+    try positional(mut parser, "\xfe")
+    try positional(mut parser, "-\xff")
+}
+
+test "errors quote argv bytes safely, not the caller's message" {
+    let fault = flags::FlagError.InvalidValue{
+        flag: "--\"\n\x1b",
+        value: "\xff",
+        message: "expected text",
+    }
+    testing::expect_eq("${fault}", "invalid value \"\\xFF\" for \"--\\\"\\n\\x1B\": expected text")
+}

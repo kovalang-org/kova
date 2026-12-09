@@ -1,0 +1,117 @@
+// JSON text as MessagePack, so a MessagePack test reads as the JSON one beside it: the
+// document read through the walk into a tree, then written with its counts, members in their
+// order and a repeated key kept. Numbers as MessagePack has them: an integer in the fewest
+// bytes, any other number an `f64`. JSON has no bytes: a text under the key `blob` (`Flat`'s
+// bytes field) that is base64 is written as `bin`.
+import std
+import std::base64
+import std::json
+import std::serde
+import wire::msgpack
+
+enum Doc implements serde::Serialize, serde::Deserialize {
+    Null,
+    Bool {
+        v: bool,
+    },
+    Integer {
+        text: String,
+    },
+    Float {
+        v: f64,
+    },
+    Text {
+        v: String,
+    },
+    Bytes {
+        v: List<u8>,
+    },
+    List {
+        items: List<Doc>,
+    },
+    Object {
+        keys: List<String>,
+        values: List<Doc>,
+    },
+}
+
+fn Doc.deserialize(d: mut serde::Deserializer) Doc!serde::DeserializeError {
+    let kind: serde::Kind = try d->peek()
+    if kind == serde::Kind.Null {
+        try d->read_null()
+        return Doc.Null
+    }
+    if kind == serde::Kind.Bool {
+        return Doc.Bool{ v: try d->read_bool() }
+    }
+    if kind == serde::Kind.Integer {
+        return Doc.Integer{ text: try d->read_number_text() }
+    }
+    if kind == serde::Kind.Float {
+        return Doc.Float{ v: try d->read_f64() }
+    }
+    if kind == serde::Kind.Text {
+        return Doc.Text{ v: try d->read_text() }
+    }
+    if kind == serde::Kind.List {
+        return Doc.List{ items: try serde::list(mut d, Doc.deserialize) }
+    }
+    try d->begin_map()
+    var keys = List<String>.new()
+    var values = List<Doc>.new()
+    for let key = try d->next_key() {
+        let value: Doc = try Doc.deserialize(mut d)
+        values->push(as_bytes(key, own value))
+        keys->push(own key)
+    }
+    return Doc.Object{ keys: own keys, values: own values }
+}
+
+fn as_bytes(key: String, value: own Doc) Doc {
+    if key != "blob" {
+        return value
+    }
+    match value {
+        Doc.Text => {
+            let bytes: List<u8>!std::DecodeError = base64::decode(value.v)
+            if bytes.error == null {
+                return Doc.Bytes{ v: own bytes }
+            }
+        }
+        _ => {}
+    }
+    return value
+}
+
+fn (v: Doc).serialize(s: mut serde::Serializer) !serde::SerializeError {
+    match v {
+        Doc.Null => try s->write_null()
+        Doc.Bool => try s->write_bool(v.v)
+        Doc.Integer => try s->write_number_text(v.text)
+        Doc.Float => try s->write_f64(v.v)
+        Doc.Text => try s->write_text(v.v)
+        Doc.Bytes => try s->write_bytes(v.v)
+        Doc.List => try v.items.serialize(mut s)
+        Doc.Object => {
+            try s->begin_map(v.keys.len())
+            for i, key in v.keys {
+                try s->field(key)
+                try v.values[i].serialize(mut s)
+            }
+            try s->end_map()
+        }
+    }
+}
+
+// `text`, JSON, as MessagePack.
+pub fn pack(text: String) List<u8> {
+    let doc: Doc!serde::DocumentError = json::deserialize<Doc>(text.clone())
+    if doc.error != null {
+        panic("pack: not JSON: ${doc.error}")
+    }
+    let bytes: List<u8>!serde::SerializeError = msgpack::serialize(doc)
+    if bytes.error != null {
+        panic("pack: no MessagePack for ${text}: ${bytes.error}")
+    }
+    return bytes
+}

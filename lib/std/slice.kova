@@ -1,0 +1,728 @@
+// `[]T`: a slice, a view of `count` items of `T` from `items`, which lie in a `List`,
+// an array or another slice and stay its. A program writes the type `[]T`, never this name.
+// `xs[i]`, `for x in xs` and the bounds check of each are the compiler's, which knows the
+// fields `items` and `count`, as for a list; so is slicing one, and borrowing a list or an
+// array as one. The functions here are those of a list and an array too: each is borrowed as
+// a slice of all its items for them.
+import std
+import std::ptr
+
+// A borrowed contiguous view of elements of type `T`, written `[]T`.
+pub struct Slice<T> implements std::Equality if T: std::Equality {
+    items: Ptr<T>,
+    count: usize,
+}
+
+// The number of items.
+pub fn (xs: Slice<T>).len() usize {
+    return xs.count
+}
+
+// Item `i`, or null when `i` is past the last item: a view into `xs`.
+pub fn (xs: Slice<T>).get(i: usize) ?T in xs {
+    if i >= xs.count {
+        return null
+    }
+    return xs[i]
+}
+
+// The last item, or null when there are none: a view into `xs`.
+pub fn (xs: Slice<T>).get_last() ?T in xs {
+    if xs.count == 0 {
+        return null
+    }
+    return xs[xs.count - 1]
+}
+
+// Whether an item is equal to `x`.
+pub fn (xs: Slice<T: std::Equality>).contains(x: T) bool {
+    for item in xs {
+        if item == x {
+            return true
+        }
+    }
+    return false
+}
+
+// The position of the first item equal to `x`, null when there is none.
+pub fn (xs: Slice<T: std::Equality>).index_of(x: T) ?usize {
+    for i, item in xs {
+        if item == x {
+            return i
+        }
+    }
+    return null
+}
+
+// The position of the first item `passes` is true for, null when there is none: whether any
+// item passes is `xs.index_where(passes) != null`.
+pub fn (xs: Slice<T>).index_where(passes: fn(T) bool) ?usize {
+    for i, item in xs {
+        if passes(item) {
+            return i
+        }
+    }
+    return null
+}
+
+// The position of the first item that `passes` is true for, or `xs.len()` if none pass.
+// The items must fail the test and then pass it, as in a sorted list tested with `x >= key`
+// or `x > key`. The search calls `passes` O(log n) times. If the items are not in that
+// order, it still returns a position, without checking the order.
+pub fn (xs: Slice<T>).binary_search(passes: fn(T) bool) usize {
+    var lo: usize = 0
+    var hi: usize = xs.count
+    // The first passing position lies in [lo, hi], allowing count for no match.
+    for lo < hi {
+        let mid: usize = lo + (hi - lo) / 2
+        if passes(xs[mid]) {
+            hi = mid
+        } else {
+            lo = mid + 1
+        }
+    }
+    return lo
+}
+
+// Whether the first items of `xs` are those of `run`, in order. An empty run panics, as a
+// string's empty part does.
+pub fn (xs: Slice<T: std::Equality>).starts_with(run: Slice<T>) bool {
+    run_not_empty(run.count, "starts_with")
+    return xs.count >= run.count && xs[..<run.count] == run
+}
+
+// Whether the last items of `xs` are those of `run`, in order. An empty run panics.
+pub fn (xs: Slice<T: std::Equality>).ends_with(run: Slice<T>) bool {
+    run_not_empty(run.count, "ends_with")
+    return xs.count >= run.count && xs[(xs.count - run.count)..] == run
+}
+
+// A list of a clone of each item: the owner of a run whose length is known only as the
+// program runs.
+pub fn (xs: Slice<T: std::Clone>).clone() List<T> {
+    var out = List<T>.new()
+    if !ptr::drops(xs.items) {
+        out->append_copies(xs)
+        return out
+    }
+    out->reserve(xs.count)
+    for i in 0..<xs.count {
+        // i < count.
+        out->push(ptr::item(xs.items, i).clone())
+    }
+    return out
+}
+
+// Each item's text, as `${x}` writes it, with `sep` between, a new string: `ids.join(", ")`.
+// An empty `sep` puts the texts end to end.
+pub fn (xs: Slice<T>).join(sep: String) String {
+    var out = ""
+    for i, x in xs {
+        if i > 0 {
+            out->append(sep)
+        }
+        x.format(mut out)
+    }
+    return out
+}
+
+// Whether `a` and `b` hold equal items in the same order.
+fn (a: Slice<T: std::Equality>) == (b: Slice<T>) bool {
+    if a.count != b.count {
+        return false
+    }
+    for i in 0..<a.count {
+        // i < count, the same in both.
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    return true
+}
+
+// The sum of the items, 0 when there are none. An integer sum is the exact total, which
+// panics only when it doesn't fit `T`, whatever the order of the items: `[i64.MAX, 1, -1]`
+// sums to `i64.MAX`. A float sum adds in one order, the same in every build: 8 partial
+// sums from 0.0, item `i` added to partial `i % 8`, then joined by halving, partial `j`
+// and `j + 4`, then `j + 2`, then `j + 1`, as a vector's `v.sum()` adds its lanes, so a
+// loop over `f32x8`s gives the same bits. It differs from a loop that adds left to right
+// in the last bits, and is nearer the true sum where there are many items.
+pub fn (xs: Slice<T: std::Number>).sum() T {
+    panic("the compiler writes this body")
+}
+
+// The largest item, null when there are none: of items the order calls equal, the last,
+// as `math::max` gives the second of two; so of `0.0` and `-0.0`, the later. A NaN is
+// passed on, as `math::max` passes it: the first NaN.
+pub fn (xs: Slice<T: std::Order>).max() ?T in xs {
+    if xs.count == 0 {
+        return null
+    }
+    var best: usize = 0
+    for i in 1..<xs.count {
+        // best < i < count.
+        if xs.takes_max(best, i) {
+            best = i
+        }
+    }
+    return xs[best]
+}
+
+// The smallest item, null when there are none: of items the order calls equal, the first,
+// as `math::min` gives the first of two; so of `0.0` and `-0.0`, the earlier. A NaN is
+// passed on, as `math::min` passes it, which gives the second of two NaNs: the last NaN.
+pub fn (xs: Slice<T: std::Order>).min() ?T in xs {
+    if xs.count == 0 {
+        return null
+    }
+    var best: usize = 0
+    for i in 1..<xs.count {
+        // best < i < count.
+        if xs.takes_min(best, i) {
+            best = i
+        }
+    }
+    return xs[best]
+}
+
+// Exchanges the items at `i` and `j`. An index past the last item panics.
+pub fn (xs: mut Slice<T>)->swap(i: usize, j: usize) {
+    let item: T = ptr::move_out(ptr::of(mut xs[i]))
+    ptr::move_in(ptr::of(mut xs[i]), ptr::move_out(ptr::of(mut xs[j])))
+    ptr::move_in(ptr::of(mut xs[j]), own item)
+}
+
+// Sorts the items in place by their `std::Order`, keeping the order of equivalent items.
+// For a different order, use `->sort_by(less)`.
+pub fn (xs: mut Slice<T: std::Order>)->sort() {
+    xs->sort_items(fn(a: T, b: T) bool {
+        return a < b
+    })
+}
+
+// Sorts the items in place: after it, no item comes before one that `less` says must come
+// before it, as `less(a, b)` is true when `a` must come before `b`. Items that `less` puts
+// in no order keep the order they had: the sort is stable. Driftsort's design: runs already
+// in order are found and kept, the stretches between them sorted by a stable quicksort,
+// and the runs merged in powersort's order; O(n log n) calls of `less`, at worst too, and
+// n - 1 for a list in order or strictly in reverse. Up to 32 items are sorted by insertion
+// with no allocation; above that it allocates room for half the items, freed at the end.
+// `less` must be a strict weak ordering, as `<` is; one that isn't leaves the items in an
+// order it chooses, each once.
+pub fn (xs: mut Slice<T>)->sort_by(less: fn(T, T) bool) {
+    xs->sort_items(less)
+}
+
+fn (xs: mut Slice<T>)->sort_items(less: fn(T, T) bool) {
+    let n: usize = xs.count
+    if n <= 32 {
+        xs.insert_from(1, less)
+        return
+    }
+    var room = List<T>.new()
+    // n / 2 <= n.
+    room->reserve(n -% n / 2)
+    room.count = n -% n / 2
+    // The items move through raw pointers from here on, from the address of the first,
+    // borrowed with `mut` (n > 32).
+    Slice<T>{ items: ptr::of(mut xs[0]), count: n }.drift(room, less)
+    // The room holds no items: its allocation is freed and nothing in it dropped.
+    room.count = 0
+}
+
+// Reverses the order of the items in place: `xs[2..]->reverse()` reverses those from 2 on.
+// A reversed copy is `xs.clone()`, then `->reverse()` on it.
+pub fn (xs: mut Slice<T>)->reverse() {
+    let n: usize = xs.count
+    if n < 2 {
+        return
+    }
+    // The items move through raw pointers from here on, from the address of the first,
+    // borrowed with `mut` (n >= 2).
+    let all = Slice<T>{ items: ptr::of(mut xs[0]), count: n }
+    for i in 0..<(n / 2) {
+        // i < n / 2, so i < n - 1 - i < n.
+        all.exchange(i, n -% 1 -% i)
+    }
+}
+
+// Panics, naming the function `name`, when a run of `count` items is empty.
+fn run_not_empty(count: usize, name: String) {
+    if count == 0 {
+        panic("${name}([]): a run holds at least one item")
+    }
+}
+
+// The functions below move items through raw pointers, which the checker doesn't count as a
+// change: those that change the slice no other way take it read-only, with a dot.
+
+// Their reads and their arithmetic are unchecked where the code proves the bound, each with a
+// line that says why: `ptr::item`, a `Slice<T>` built of `ptr::add`, and `+%`, `-%`, `*%`.
+
+// Whether `math::max(xs[best], xs[i])` is item `i`, unchecked: the caller proves both below
+// `count`.
+fn (xs: Slice<T: std::Order>).takes_max(best: usize, i: usize) bool {
+    let a: T = ptr::item(xs.items, best)
+    let b: T = ptr::item(xs.items, i)
+    return !(b < a) && (a <= b || a <= a)
+}
+
+// Whether `math::min(xs[best], xs[i])` is item `i`, unchecked: the caller proves both below
+// `count`.
+fn (xs: Slice<T: std::Order>).takes_min(best: usize, i: usize) bool {
+    let a: T = ptr::item(xs.items, best)
+    let b: T = ptr::item(xs.items, i)
+    return b < a || (!(a <= b) && !(b <= b))
+}
+
+// Exchanges the items at `i` and `j`, unchecked: the caller proves both below `count`.
+fn (xs: Slice<T>).exchange(i: usize, j: usize) {
+    let item: T = ptr::move_out(ptr::add(xs.items, i))
+    ptr::move_in(ptr::add(xs.items, i), ptr::move_out(ptr::add(xs.items, j)))
+    ptr::move_in(ptr::add(xs.items, j), own item)
+}
+
+// Sorts the items by insertion, the first `sorted` of them (at least 1) in order already.
+fn (xs: Slice<T>).insert_from(sorted: usize, less: fn(T, T) bool) {
+    for i in sorted..<xs.count {
+        // 0 < sorted <= i < count.
+        if less(ptr::item(xs.items, i), ptr::item(xs.items, i -% 1)) {
+            // Item `i` moves out, each item before it that must come after it moves up a
+            // place, and it moves into the place left.
+            let item: T = ptr::move_out(ptr::add(xs.items, i))
+            ptr::move_in(ptr::add(xs.items, i), ptr::move_out(ptr::add(xs.items, i -% 1)))
+            var j: usize = i -% 1
+            // 0 < j < i.
+            for j > 0 && less(item, ptr::item(xs.items, j -% 1)) {
+                ptr::move_in(ptr::add(xs.items, j), ptr::move_out(ptr::add(xs.items, j -% 1)))
+                j -%= 1
+            }
+            ptr::move_in(ptr::add(xs.items, j), own item)
+        }
+    }
+}
+
+// Driftsort's loop, after Rust's `slice::sort`: each run in order of at least `least`
+// items, ascending or strictly descending (then reversed), is kept; else the next `least`
+// items are a run not yet sorted. Two neighbouring runs merge when powersort's tree puts
+// their node deeper than the next one's (a stack of the runs waiting, at most 66). Two runs
+// not yet sorted that fit `room` together become one; else each is sorted by `quicksort`
+// first, so input with no order is quicksorted in stretches as large as `room`.
+fn (xs: Slice<T>).drift(room: Slice<T>, less: fn(T, T) bool) {
+    let n: usize = xs.count
+    // Ceiling of 2^62 / n (n < 2^62): a node's depth is the leading zeros of its two runs'
+    // midpoints scaled by it, from 0 at the root.
+    let scale: u64 = ((u64(1) << 62) +% u64(n) -% 1) / u64(n)
+    // n / 2 <= n.
+    var least: usize = n -% n / 2
+    if least > 64 {
+        least = 64
+    }
+    if n > 4096 {
+        least = sqrt_about(n)
+    }
+    // The stack, read and written through pointers: above its first run, the depths on it
+    // only rise, each in 0...64, so `top` stays below 66.
+    var lens = [66]usize.filled(0)
+    var sorted = [66]bool.filled(false)
+    var depths = [66]u64.filled(0)
+    let lens_at: Ptr<usize> = ptr::of(mut lens[0])
+    let sorted_at: Ptr<bool> = ptr::of(mut sorted[0])
+    let depths_at: Ptr<u64> = ptr::of(mut depths[0])
+    var top: usize = 0
+    // The run before `scan`, not yet on the stack.
+    var scan: usize = 0
+    var prev: usize = 0
+    var prev_sorted = true
+    for {
+        var next: usize = 0
+        var next_sorted = true
+        let depth: u64
+        if scan < n {
+            // scan < n.
+            let rest = Slice<T>{ items: ptr::add(xs.items, scan), count: n -% scan }
+            if rest.count >= least {
+                next = rest.leading_run(least, less)
+            }
+            if next == 0 {
+                next = rest.count
+                if next > least {
+                    next = least
+                }
+                next_sorted = false
+            }
+            // prev <= scan, scan + next <= n, and scale * 2n < 2^64.
+            let ends: u64 = (scale *% u64(2 *% scan -% prev)) ^ (scale *% u64(2 *% scan +% next))
+            depth = leading_zeros(ends)
+        } else {
+            depth = 0
+        }
+        // 0 < top - 1 < 66.
+        for top > 1 && ptr::item(depths_at, top -% 1) >= depth {
+            let left: usize = ptr::item(lens_at, top -% 1)
+            let left_sorted: bool = ptr::item(sorted_at, top -% 1)
+            // The runs `left` and `prev` end at `scan`: start + left + prev = scan <= n.
+            let start: usize = scan -% prev -% left
+            let both = Slice<T>{ items: ptr::add(xs.items, start), count: left +% prev }
+            if both.count > room.count || left_sorted || prev_sorted {
+                if !left_sorted {
+                    Slice<T>{ items: both.items, count: left }.quicksort(room, less)
+                }
+                if !prev_sorted {
+                    let right = Slice<T>{ items: ptr::add(both.items, left), count: prev }
+                    right.quicksort(room, less)
+                }
+                both.merge_runs(left, room, less)
+                prev_sorted = true
+            } else {
+                prev_sorted = false
+            }
+            prev +%= left
+            top -%= 1
+        }
+        // top < 66.
+        ptr::write(ptr::add(lens_at, top), prev)
+        ptr::write(ptr::add(sorted_at, top), prev_sorted)
+        ptr::write(ptr::add(depths_at, top), depth)
+        top +%= 1
+        if scan == n {
+            break
+        }
+        // scan + next <= n.
+        scan +%= next
+        prev = next
+        prev_sorted = next_sorted
+    }
+    if !prev_sorted {
+        xs.quicksort(room, less)
+    }
+}
+
+// About the square root of `n`, as driftsort's shortest run worth keeping.
+fn sqrt_about(n: usize) usize {
+    var log: usize = 0
+    for (n >> (log + 1)) != 0 {
+        log += 1
+    }
+    let shift: usize = (log + 1) / 2
+    return ((usize(1) << shift) + (n >> shift)) / 2
+}
+
+// The number of zero bits above the highest one of `x`: 64 for 0.
+fn leading_zeros(x: u64) u64 {
+    var n: u64 = 64
+    var rest: u64 = x
+    // `rest` is 0 after 64 shifts.
+    for rest != 0 {
+        rest = rest >> 1
+        n -%= 1
+    }
+    return n
+}
+
+// The length of the run of items in order the list starts with, ascending or strictly
+// descending, if it is at least `least` (2 or more, and at most `count`) long, else 0. A
+// descending run is reversed: its items are all unequal, so the sort stays stable.
+fn (xs: Slice<T>).leading_run(least: usize, less: fn(T, T) bool) usize {
+    let n: usize = xs.count
+    var k: usize = 2
+    // 2 <= least <= n.
+    let down: bool = less(ptr::item(xs.items, 1), ptr::item(xs.items, 0))
+    // 0 < k < n.
+    if down {
+        for k < n && less(ptr::item(xs.items, k), ptr::item(xs.items, k -% 1)) {
+            k +%= 1
+        }
+    } else {
+        for k < n && !less(ptr::item(xs.items, k), ptr::item(xs.items, k -% 1)) {
+            k +%= 1
+        }
+    }
+    if k < least {
+        return 0
+    }
+    if down {
+        for i in 0..<(k / 2) {
+            // i < k / 2, so i < k - 1 - i < k.
+            xs.exchange(i, k -% 1 -% i)
+        }
+    }
+    return k
+}
+
+// Merges the two runs in order `xs[..<mid]` and `xs[mid..]` into one, stable, with one
+// comparison when they are in order already: the shorter moves to `room`, which has space
+// for it, then the two merge back from the end it held. Whatever `less` says, each item
+// lands once, and no place is written before its item has moved.
+fn (xs: Slice<T>).merge_runs(mid: usize, room: Slice<T>, less: fn(T, T) bool) {
+    let n: usize = xs.count
+    if mid == 0 || mid >= n {
+        return
+    }
+    // 0 < mid < n.
+    if !less(ptr::item(xs.items, mid), ptr::item(xs.items, mid -% 1)) {
+        return
+    }
+    if mid <= n -% mid {
+        for k in 0..<mid {
+            ptr::move_in(ptr::add(room.items, k), ptr::move_out(ptr::add(xs.items, k)))
+        }
+        // The next item of the left run, in `room`, of the right one, in `xs`, and the
+        // next place.
+        var a: usize = 0
+        var b: usize = mid
+        var k: usize = 0
+        for a < mid && b < n {
+            // The right item if it must come before the left one: equal items keep
+            // their order. A choice, not a branch, as the comparison can't be guessed.
+            // The indexes advance in an `if`: by `usize(right)`, measured 2–8% slower
+            // under gcc and no faster under clang.
+            // a < mid <= room.count, b < n.
+            let right: bool = less(ptr::item(xs.items, b), ptr::item(room.items, a))
+            let from: Ptr<T>
+            if right {
+                from = ptr::add(xs.items, b)
+            } else {
+                from = ptr::add(room.items, a)
+            }
+            ptr::move_in(ptr::add(xs.items, k), ptr::move_out(from))
+            if right {
+                b +%= 1
+            } else {
+                a +%= 1
+            }
+            // k = a + b - mid < n.
+            k +%= 1
+        }
+        for a < mid {
+            ptr::move_in(ptr::add(xs.items, k), ptr::move_out(ptr::add(room.items, a)))
+            // a < mid, k = a + b - mid < n.
+            a +%= 1
+            k +%= 1
+        }
+    } else {
+        // mid < n.
+        let r: usize = n -% mid
+        for k in 0..<r {
+            // mid + k < n.
+            ptr::move_in(ptr::add(room.items, k), ptr::move_out(ptr::add(xs.items, mid +% k)))
+        }
+        // How many of the left run in `xs` and of the right one in `room` are left, and
+        // the place after the next.
+        var a: usize = mid
+        var b: usize = r
+        var k: usize = n
+        for a > 0 && b > 0 {
+            // The left item goes last if the right one must come before it.
+            // 0 < b <= r <= room.count, 0 < a <= mid, and k = a + b.
+            let left: bool = less(ptr::item(room.items, b -% 1), ptr::item(xs.items, a -% 1))
+            let from: Ptr<T>
+            if left {
+                from = ptr::add(xs.items, a -% 1)
+            } else {
+                from = ptr::add(room.items, b -% 1)
+            }
+            k -%= 1
+            ptr::move_in(ptr::add(xs.items, k), ptr::move_out(from))
+            if left {
+                a -%= 1
+            } else {
+                b -%= 1
+            }
+        }
+        for b > 0 {
+            // 0 < b <= k.
+            b -%= 1
+            k -%= 1
+            ptr::move_in(ptr::add(xs.items, k), ptr::move_out(ptr::add(room.items, b)))
+        }
+    }
+}
+
+// Sorts the items by a stable quicksort through `room`, which has space for them all:
+// each stretch is partitioned around a pivot (see `pivot`) until it is 24 items or fewer,
+// sorted then by insertion. A stretch whose items all go right is all equal to the pivot
+// or above it: a second partition puts those equal to it first, which are done. After
+// 2 log2(n) levels a stretch is merge-sorted instead, so `less` is called O(n log n) times
+// however the pivots fall. A stack, not recursion, holds the stretches waiting: at most
+// one per level (a recursive quicksort, measured, ran 22% slower under Clang).
+fn (xs: Slice<T>).quicksort(room: Slice<T>, less: fn(T, T) bool) {
+    // The stack, read and written through pointers.
+    var starts = [128]usize.filled(0)
+    var ends = [128]usize.filled(0)
+    var limits = [128]usize.filled(0)
+    let starts_at: Ptr<usize> = ptr::of(mut starts[0])
+    let ends_at: Ptr<usize> = ptr::of(mut ends[0])
+    let limits_at: Ptr<usize> = ptr::of(mut limits[0])
+    var waiting: usize = 0
+    var lo: usize = 0
+    var hi: usize = xs.count
+    var limit: usize = 0
+    // At most 63 halvings.
+    var k: usize = hi
+    for k > 1 {
+        limit +%= 2
+        k = k >> 1
+    }
+    // After a partition that puts no item before the pivot, the next one, of the same
+    // stretch and pivot, puts those equal to it first.
+    var equal = false
+    // lo <= hi <= count throughout, a partition's `left` is at most hi - lo, and a push
+    // follows a fall of `limit`, so `waiting + limit` stays at most 126.
+    for {
+        let stretch = Slice<T>{ items: ptr::add(xs.items, lo), count: hi -% lo }
+        if stretch.count <= 24 {
+            stretch.insert_from(1, less)
+        } else if limit == 0 {
+            stretch.merge_sort(room, less)
+        } else {
+            limit -%= 1
+            let left: usize = stretch.partition(room, stretch.pivot(less), equal, less)
+            if equal {
+                lo +%= left
+                equal = false
+            } else if left == 0 {
+                equal = true
+            } else {
+                // waiting < 126: `limit` was at least 1 before it fell.
+                ptr::write(ptr::add(starts_at, waiting), lo +% left)
+                ptr::write(ptr::add(ends_at, waiting), hi)
+                ptr::write(ptr::add(limits_at, waiting), limit)
+                waiting +%= 1
+                hi = lo +% left
+            }
+            continue
+        }
+        if waiting == 0 {
+            return
+        }
+        // 0 < waiting.
+        waiting -%= 1
+        lo = ptr::item(starts_at, waiting)
+        hi = ptr::item(ends_at, waiting)
+        limit = ptr::item(limits_at, waiting)
+        equal = false
+    }
+}
+
+// The index of a pivot: the median of 3 items, or from 64 items on a pseudo-median of
+// 3^k, as Rust's sort chooses one. It is closer to the true median on large stretches than
+// the median of 3 medians of 3, and calls `median_of` from one place, which the C compiler
+// builds once.
+fn (xs: Slice<T>).pivot(less: fn(T, T) bool) usize {
+    let e: usize = xs.count / 8
+    // `quicksort` calls it on more than 24 items: 0 < e, and 7e < 8e <= count.
+    return xs.pseudo_median(0, e *% 4, e *% 7, e, less)
+}
+
+// The index of the median of items `a`, `b` and `c`; from `e` = 8 on, each stands for the
+// `e` items it starts, which give in its place the pseudo-median of their eighths that
+// start at 0, 4 and 7 eighths in. The items each stands for lie in `xs`.
+fn (xs: Slice<T>).pseudo_median(a: usize, b: usize, c: usize, e: usize, less: fn(T, T) bool) usize {
+    let x: usize
+    let y: usize
+    let z: usize
+    if e >= 8 {
+        let f: usize = e / 8
+        // 7f < 8f <= e, the items each of `a`, `b` and `c` stands for.
+        x = xs.pseudo_median(a, a +% f *% 4, a +% f *% 7, f, less)
+        y = xs.pseudo_median(b, b +% f *% 4, b +% f *% 7, f, less)
+        z = xs.pseudo_median(c, c +% f *% 4, c +% f *% 7, f, less)
+    } else {
+        x = a
+        y = b
+        z = c
+    }
+    return xs.median_of(x, y, z, less)
+}
+
+// The index of the median of items `a`, `b` and `c`, each below `count`.
+fn (xs: Slice<T>).median_of(a: usize, b: usize, c: usize, less: fn(T, T) bool) usize {
+    // `pivot` gives indices below `count`.
+    let at_a: T = ptr::item(xs.items, a)
+    let at_b: T = ptr::item(xs.items, b)
+    let at_c: T = ptr::item(xs.items, c)
+    let x: bool = less(at_a, at_b)
+    if x == less(at_a, at_c) {
+        // `a` comes first or last: the median is the later of `b` and `c`, or the earlier.
+        if less(at_b, at_c) != x {
+            return c
+        }
+        return b
+    }
+    return a
+}
+
+// Moves the items through `room` so that those `less` puts before item `pivot` come first,
+// in their order, and the others after, in theirs; with `equal`, those it doesn't put after
+// it come first. Returns how many come first. The pivot is compared with itself, so it goes
+// after (or first, with `equal`) under a strict weak ordering. The items are read where they
+// lie and written to `room`, the first from its start and the others from its end back,
+// then moved back, so whatever `less` says, each lands once: the first as one copy, the
+// others one by one to undo their reversal. `room` and `xs` don't overlap, and what the
+// copy leaves in `room` is moved out: nothing drops it (`sort`).
+fn (xs: Slice<T>).partition(room: Slice<T>, pivot: usize, equal: bool, less: fn(T, T) bool) usize {
+    let n: usize = xs.count
+    var first: usize = 0
+    // `room[back + first]` is the place of the next item that goes after.
+    var back: usize = n
+    for i in 0..<n {
+        // pivot < n, i < n.
+        let before: bool
+        if equal {
+            before = !less(ptr::item(xs.items, pivot), ptr::item(xs.items, i))
+        } else {
+            before = less(ptr::item(xs.items, i), ptr::item(xs.items, pivot))
+        }
+        // back = n - i > 0, first <= i, so back + first < n.
+        back -%= 1
+        // A choice, not a branch, as the comparison can't be guessed; `first` advances by
+        // it converted, as an `if` there became a branch under clang with no checks in the
+        // C (random input twice as slow).
+        let at: usize
+        if before {
+            at = first
+        } else {
+            at = back +% first
+        }
+        ptr::move_in(ptr::add(room.items, at), ptr::move_out(ptr::add(xs.items, i)))
+        first +%= usize(before)
+    }
+    ptr::copy(xs.items, room.items, first)
+    var from: usize = n
+    for k in first..<n {
+        // from = n - (k - first) > first.
+        from -%= 1
+        ptr::move_in(ptr::add(xs.items, k), ptr::move_out(ptr::add(room.items, from)))
+    }
+    return first
+}
+
+// Sorts by insertion in stretches of 24, then merges stretches of twice the width, until
+// one: quicksort's fallback, O(n log n) calls of `less` whatever it says.
+fn (xs: Slice<T>).merge_sort(room: Slice<T>, less: fn(T, T) bool) {
+    let n: usize = xs.count
+    var lo: usize = 0
+    // lo <= n and width < n, so their sums stay below 3n.
+    for lo < n {
+        var hi: usize = lo +% 24
+        if hi > n {
+            hi = n
+        }
+        Slice<T>{ items: ptr::add(xs.items, lo), count: hi -% lo }.insert_from(1, less)
+        lo = hi
+    }
+    var width: usize = 24
+    for width < n {
+        lo = 0
+        for lo +% width < n {
+            var hi: usize = lo +% 2 *% width
+            if hi > n {
+                hi = n
+            }
+            Slice<T>{ items: ptr::add(xs.items, lo), count: hi -% lo }.merge_runs(width, room, less)
+            lo = hi
+        }
+        width *%= 2
+    }
+}

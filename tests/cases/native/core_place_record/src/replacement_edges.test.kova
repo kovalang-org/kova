@@ -1,0 +1,88 @@
+import std::ptr
+import std::testing
+
+struct SwapPair {
+    a: u64,
+    b: u64,
+    pad: [8]u64,
+}
+
+fn (p: SwapPair).flipped() SwapPair {
+    return SwapPair{ a: p.b, b: p.a, pad: p.pad }
+}
+
+fn after(f: fn() u64) u64 {
+    return f()
+}
+
+enum Choice {
+    Empty,
+    Full {
+        value: SwapPair,
+    },
+}
+
+struct Envelope {
+    choice: ?Choice,
+    stamp: u64,
+}
+
+fn replace_in_task(n: u64) Envelope {
+    var p = SwapPair{ a: n, b: n + 1, pad: [8]u64.filled(n) }
+    p = SwapPair{ a: p.b, b: p.a, pad: p.pad }
+    testing::expect(p.a == n + 1 && p.b == n)
+    p = p.flipped()
+    testing::expect(p.a == n && p.b == n + 1)
+    let alias: Ptr<u64> = ptr::of(mut p.a)
+    p = SwapPair{
+        a: p.b,
+        b: after(fn() u64 {
+            let old: u64 = ptr::read(alias)
+            ptr::write(alias, old + 4)
+            return old + 2
+        }),
+        pad: p.pad,
+    }
+    var out = Envelope{ choice: Choice.Empty, stamp: n }
+    out = Envelope{ choice: Choice.Full{ value: p }, stamp: out.stamp + 1 }
+    return out
+}
+
+test "a task replaces a nested optional variant" (sim: testing::World) {
+    let cpu = sim.io().cpu()
+    let out: Envelope
+    taskgroup (cpu) {
+        out = spawn replace_in_task(7)
+    }
+    testing::expect(out.stamp == 8)
+    let choice: ?Choice = out.choice
+    if choice != null {
+        match choice {
+            Choice.Full => {
+                let value: SwapPair = choice.value
+                testing::expect(value.a == 8 && value.b == 9 && value.pad[7] == 7)
+                return
+            }
+            Choice.Empty => {}
+        }
+    }
+    panic("missing replacement payload")
+}
+
+fn record_rhs(events: Ptr<u32>) Replacement {
+    ptr::write(events, 9)
+    return empty_replacement(events, 0)
+}
+
+fn invalid_index(events: Ptr<u32>) usize {
+    testing::expect(ptr::read(events) == 9)
+    return 1
+}
+
+test "an out-of-bounds install checks the index after evaluating its RHS" panics "index 1 is out of range for a length of 1" {
+    var order: u32 = 0
+    let events: Ptr<u32> = ptr::of(mut order)
+    var rows = List<Replacement>.from([empty_replacement(events, 0)])
+    testing::expect(rows.len() == 1)
+    rows[invalid_index(events)] = record_rhs(events)
+}

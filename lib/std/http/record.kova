@@ -1,0 +1,164 @@
+// What `std::httptest` runs (`std`'s own): a request to a table of routes, served by
+// `serve`'s own exchange on a connection in `io`'s world that the test's task opens to
+// itself, and the answer read back as a client reads it.
+import std
+import std::mem
+import std::net
+
+// Serves `request` by `routes`, the handler run in this task, and records
+// the answer: its status, its headers and its body, whole. A task beside it sends the
+// request and reads the answer, so on the real OS neither waits for the other to read what
+// it writes, as a request or an answer longer than a socket's buffers would.
+fn (routes: Routes<A>).record(
+    app: A,
+    request: ClientRequest,
+    result: mut Exchange,
+    status: mut u16,
+    headers: mut Headers,
+    text: mut String,
+    io: std::Io,
+) !std::IoError {
+    let bytes: List<u8> = try request.test_bytes()
+    let head_only: bool = request.method == Method.Head
+    let pair = try Pair.open(io)
+    let answer: Answer!std::IoError
+    taskgroup (io) {
+        answer = spawn (own pair.client).ask(bytes, head_only, io)
+        serve_one(own pair.server, routes, app, mut result, io)
+    }
+    if answer.error != null {
+        return answer.error
+    }
+    status.* = answer.status
+    headers.* = answer.headers.clone()
+    text.* = answer.text.clone()
+}
+
+// An answer as the client of `record` read it.
+struct Answer {
+    status: u16,
+    headers: Headers,
+    text: String,
+}
+
+// Sends the request on `wire`, then reads its answer whole.
+fn (wire: own Wire).ask(bytes: []u8, head_only: bool, io: std::Io) Answer!std::IoError {
+    var got: TestAnswer = try (own wire).test_answer(bytes, head_only, io)
+    let text: String = try got.body->read_all(1 << 30, io)
+    return Answer{ status: got.head.status, headers: own got.head.headers, text: own text }
+}
+
+// Serves `request` by `routes`, the handler run in a task beside a client
+// that sends the request, reads the answer's head and at most `bytes` of its body, then
+// leaves, closing the connection; gives what of the body it read.
+fn (routes: Routes<A: std::AnyThread>).record_part(
+    app: A,
+    request: ClientRequest,
+    bytes: usize,
+    io: std::Io,
+) String!std::IoError {
+    let out: List<u8> = try request.test_bytes()
+    let head_only: bool = request.method == Method.Head
+    let pair = try Pair.open(io)
+    let read: String!std::IoError
+    var result = Exchange.unstarted()
+    taskgroup (io) {
+        spawn serve_one(own pair.server, routes, app, mut result, io)
+        read = spawn (own pair.client).read_part(out, head_only, bytes, io)
+    }
+    if read.error != null {
+        return read.error
+    }
+    return read
+}
+
+// Sends the request on `wire`, reads the head of its answer, then at most `bytes` of its
+// body; the connection closes as `wire` is dropped.
+fn (wire: own Wire).read_part(
+    request: []u8,
+    head_only: bool,
+    bytes: usize,
+    io: std::Io,
+) String!std::IoError {
+    var got: TestAnswer = try (own wire).test_answer(request, head_only, io)
+    var out = List<u8>.new()
+    var buf = List<u8>.filled(4096, 0)
+    for out.len() < bytes {
+        var n: usize = buf.len()
+        if bytes - out.len() < n {
+            n = bytes - out.len()
+        }
+        let piece: ?[]u8 = try got.body->read(mut buf[0..<n], io)
+        if piece == null {
+            break
+        }
+        out->append_copies(piece)
+    }
+    return String.from(own out)
+}
+
+struct TestAnswer {
+    head: AnswerHead,
+    body: Borrowed,
+}
+
+// Like `send`, watch for a refusal while writing the request, so a handler that
+// refuses a large body without reading it can still give the client its answer.
+fn (wire: own Wire).test_answer(bytes: []u8, head_only: bool, io: std::Io) TestAnswer!std::IoError {
+    var going = Outgoing.on(own wire, 65536)
+    try going->put_raw(bytes, io)
+    var head: ?AnswerHead = mem::replace(mut going.answer, null)
+    if head == null {
+        if going.refused {
+            return going.closed
+        }
+        var silent = false
+        head = try read_answer(mut going.wire.input, going.head_size, false, mut silent, io)
+    }
+    let body: Borrowed = (own going.wire).answer_borrowed(head, head_only)
+    return TestAnswer{ head: own head, body: own body }
+}
+
+// One exchange on `wire`, as `serve` runs it, under the standard limits; the connection
+// closes after it.
+fn serve_one<A>(wire: own Wire, routes: Routes<A>, app: A, result: mut Exchange, io: std::Io) {
+    var attempted = false
+    let limits = Limits{ .. }
+    let end: ExchangeEnd = exchange(
+        own wire,
+        routes,
+        app,
+        limits,
+        std::Stop.new(),
+        mut result,
+        mut attempted,
+        io,
+    )
+    if (own end).next(limits, io) != null {
+        return
+    }
+}
+
+// The two ends of a connection the test's task opened to itself.
+struct Pair {
+    server: Wire,
+    client: Wire,
+}
+
+fn Pair.open(io: std::Io) Pair!std::IoError {
+    var listener = try net::Listener.open("127.0.0.1:0", io)
+    let conn = try net::Connection.open("127.0.0.1:${listener.port()}", io)
+    let served: net::Connection = try listener->accept(io)
+    return Pair{ server: wire_of(own served), client: wire_of(own conn) }
+}
+
+// The same checks and framing as `Client.send`, directed to the test's own connection.
+fn (request: ClientRequest).test_bytes() List<u8>!std::IoError {
+    let target: Target = try target_of(request.url)
+    if target.secure {
+        return std::IoError.BadUrl
+    }
+    try request.headers.check_send(true)
+    try request.check_body()
+    return request.encode(target)
+}

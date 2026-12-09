@@ -1,0 +1,56 @@
+import std
+
+struct Job implements std::Cleanup {
+    file: String,
+    dropped: std::Stop,
+}
+
+fn (job: mut Job)->cleanup() {
+    if job.dropped.requested() {
+        panic("job cleaned up twice")
+    }
+    job.dropped.request()
+}
+
+fn check_originals(cpu: std::Cpu) !std::ChannelError {
+    let channel = std::Channel<Job>.new(1)
+    let spare_sender: std::Sender<Job> = channel.sender.clone()
+    (own spare_sender).close()
+    let spare_receiver: std::Receiver<Job> = channel.receiver.clone()
+    (own spare_receiver).close()
+
+    let dropped = std::Stop.new()
+    let seen: std::Stop = dropped.after(0s)
+    try channel.sender.send(Job{ file: "received".clone(), dropped: own dropped }, cpu)
+    (own channel.sender).close()
+    let job: ?Job = channel.receiver.receive(cpu)
+    if job == null || job.file != "received" || seen.requested() {
+        panic("the original channel ends did not deliver a live job")
+    }
+}
+
+fn check_last_clone(cpu: std::Cpu) !std::ChannelError {
+    let channel = std::Channel<Job>.new(1)
+    let sender: std::Sender<Job> = channel.sender.clone()
+    (own channel.sender).close()
+    let receiver: std::Receiver<Job> = channel.receiver.clone()
+    (own channel.receiver).close()
+
+    let dropped = std::Stop.new()
+    let seen: std::Stop = dropped.after(0s)
+    try sender.send(Job{ file: "queued".clone(), dropped: own dropped }, cpu)
+    (own sender).close()
+    if seen.requested() {
+        panic("closing the last sender dropped the job before the last receiver closed")
+    }
+    (own receiver).close()
+    if !seen.requested() {
+        panic("closing the last receiver did not drop the queued job")
+    }
+}
+
+fn main(io: std::Io) !std::ChannelError {
+    let cpu = io.cpu()
+    try check_originals(cpu)
+    try check_last_clone(cpu)
+}

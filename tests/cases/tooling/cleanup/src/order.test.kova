@@ -1,0 +1,84 @@
+// The order of drops (design/memory.md, Ownership and drops): the locals of a scope
+// last declared first; a value's own `cleanup` before its fields, and those in the order
+// declared; the items of a list first to last. A `Step` panics if it is dropped before
+// the step it follows.
+import std
+import std::testing
+
+struct Step implements std::Cleanup {
+    name: String,
+    done: std::Stop,
+    // Happens once the step it follows is dropped.
+    follows: std::Stop,
+}
+
+fn (s: mut Step)->cleanup() {
+    if !s.follows.requested() {
+        panic("${s.name} is dropped before the step it follows")
+    }
+    s.done.request()
+}
+
+// A stop that happens once `s` is dropped.
+fn (s: Step).watch() std::Stop {
+    return s.done.after(0s)
+}
+
+// A stop that has happened, for a step that follows none.
+fn happened() std::Stop {
+    let s = std::Stop.new()
+    s.request()
+    return s
+}
+
+fn locals() std::Stop {
+    let b_done = std::Stop.new()
+    let a = Step{ name: "a", done: std::Stop.new(), follows: b_done.after(0s) }
+    let b = Step{ name: "b", done: own b_done, follows: happened() }
+    testing::expect(b.name == "b")
+    return a.watch()
+}
+
+test "the locals of a scope, last declared first" {
+    testing::expect(locals().requested())
+}
+
+// Its own `cleanup` comes first, and finds both fields there.
+struct Pair implements std::Cleanup {
+    first: Step,
+    second: Step,
+}
+
+fn (p: mut Pair)->cleanup() {
+    if p.first.done.requested() || p.second.done.requested() {
+        panic("a field is dropped before the value that holds it")
+    }
+}
+
+fn fields() std::Stop {
+    let first = Step{ name: "first", done: std::Stop.new(), follows: happened() }
+    let second = Step{ name: "second", done: std::Stop.new(), follows: first.watch() }
+    let last: std::Stop = second.watch()
+    let pair = Pair{ first: own first, second: own second }
+    testing::expect(pair.first.name == "first")
+    return last
+}
+
+test "a value's own drop, then its fields in the order declared" {
+    testing::expect(fields().requested())
+}
+
+fn listed() std::Stop {
+    var steps = List<Step>.new()
+    var follows: std::Stop = happened()
+    for name in ["a", "b", "c"] {
+        let step = Step{ name: name.clone(), done: std::Stop.new(), follows: own follows }
+        follows = step.watch()
+        steps->push(own step)
+    }
+    return follows
+}
+
+test "the items of a list, first to last" {
+    testing::expect(listed().requested())
+}

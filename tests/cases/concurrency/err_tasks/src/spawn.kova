@@ -1,0 +1,257 @@
+// A `spawn` stands right before a call of a declared function, checked as that call, in
+// one of four places: alone on its line, after `p =` or `p op=`, or as the only argument of
+// a `->` method that gives nothing (design/concurrency.md, Starting a task).
+import std
+
+fn twice(n: u64) u64 {
+    return n * 2
+}
+
+fn quiet(n: u64) {
+    if n > 100 {
+        panic("too big")
+    }
+}
+
+fn give(n: u64) u64 {
+    return n
+}
+
+fn size(n: u64) usize {
+    return usize(n)
+}
+
+// Outside any block.
+fn outside() {
+    spawn quiet(1)
+}
+
+// Nested deeper, two on a line, in a condition, a `return`.
+fn placed(io: std::Io) u64 {
+    var total: u64 = 0
+    var tally = Tally{ seen: List<u64>.from([0]) }
+    taskgroup (io) {
+        total = give(spawn twice(1))
+        tally->set(0, spawn twice(2))
+        total = spawn give(spawn twice(3))
+        if spawn twice(4) > 2 {
+            quiet(1)
+        }
+        return spawn twice(5)
+    }
+}
+
+struct Tally {
+    seen: List<u64>,
+}
+
+fn (t: mut Tally)->add(n: u64) usize {
+    t.seen->push(n)
+    return t.seen.len()
+}
+
+fn (t: mut Tally)->set(i: usize, n: u64) {
+    t.seen[i] = n
+}
+
+fn (t: Tally).show(n: usize) {
+    if t.seen.len() > n {
+        quiet(1)
+    }
+}
+
+// A place: declared above the block, never among its call's arguments, written once in a
+// loop; a method destination gives nothing and changes what it is called on.
+fn places(io: std::Io) {
+    var total: u64 = 0
+    var tally = Tally{ seen: List<u64>.new() }
+    let latest = std::Mutex<u64>.new(0)
+    var rows = List<Tally>.new()
+    taskgroup (io) {
+        var inside: u64 = 0
+        inside = spawn twice(1)
+        var sum: u64 = 0
+        sum += spawn twice(1)
+        lock mut latest {
+            latest.* = spawn twice(1)
+        }
+        total = spawn twice(total)
+        for i in 0..<3 {
+            total = spawn twice(u64(i))
+        }
+        tally->add(spawn twice(2))
+        tally.show(spawn size(3))
+        for row in mut rows {
+            row.seen->push(spawn twice(4))
+        }
+    }
+}
+
+// An item written with `=` in a loop: each pass writes another only if the loop's own
+// counter, or the index of `for i, x in xs`, indexes it.
+fn items_in_loops(io: std::Io) {
+    var out: [4]u64 = [0, 0, 0, 0]
+    var grid: [2][2]u64 = [[0, 0], [0, 0]]
+    let picks = List<usize>.from([1, 1])
+    let count: u64 = 3
+    taskgroup (io) {
+        for i in 0..<3 {
+            out[0] = spawn twice(u64(i))
+        }
+        var at: usize = 0
+        for i in 0..<3 {
+            out[at] = spawn twice(u64(i))
+            at += 1
+        }
+        var slot: usize = 0
+        for slot < 3 {
+            out[slot] = spawn twice(u64(slot))
+            slot += 2
+        }
+        for i in 0..<3 {
+            out[i + 1] = spawn twice(u64(i))
+        }
+        for chosen in picks {
+            out[chosen] = spawn twice(u64(chosen))
+        }
+        for i in 0..<2 {
+            for j in 0..<2 {
+                grid[i][0] = spawn twice(u64(j))
+            }
+        }
+        for i in 0..<2 {
+            for j in 0..<2 {
+                out[j] = spawn twice(u64(i))
+            }
+        }
+        for k in 0..<count {
+            out[0] = spawn twice(k)
+        }
+    }
+}
+
+// A place is the block's until its `}`: nothing reads it, changes it or moves it before.
+fn borrowed(io: std::Io) u64 {
+    var total: u64 = 0
+    var all = List<u64>.new()
+    taskgroup (io) {
+        total = spawn twice(1)
+        let read = total + 1
+        all->push(spawn twice(read))
+        let n = all.len()
+    }
+    var count: u64 = 0
+    taskgroup (io) {
+        for i in 0..<3 {
+            quiet(count)  // the pass before wrote it
+            count += spawn twice(u64(i))
+        }
+    }
+    return total + count
+}
+
+// The result goes somewhere: a value or an error is never dropped by a bare `spawn`.
+enum SaveError implements std::Error {
+    Full,
+}
+
+fn save(n: u64) !SaveError {
+    if n > 9 {
+        return SaveError.Full
+    }
+}
+
+fn dropped(io: std::Io) !SaveError {
+    var saved: u64 = 0
+    taskgroup (io) {
+        spawn twice(1)
+        spawn save(1)
+        saved = try spawn save(2)
+        saved = spawn quiet(3)
+    }
+}
+
+// A task runs a declared function, called by its name: never a function value or an
+// anonymous function, so the `spawn` line shows all the task reaches.
+fn through(f: fn(u64), io: std::Io) {
+    let g: fn(u64) = quiet
+    taskgroup (io) {
+        spawn f(1)
+        spawn g(2)
+        spawn fn(n: u64) {
+            quiet(n)
+        }
+        spawn 5
+    }
+}
+
+// A task's result outlives what a view lies in: a function marked `in` isn't spawned.
+fn first_word(text: String) String in text {
+    return text.trim()
+}
+
+fn viewed(io: std::Io) {
+    var words = List<String>.new()
+    taskgroup (io) {
+        words->push(spawn first_word("a b"))
+    }
+}
+
+enum ParseError implements std::Error {
+    Empty,
+}
+
+enum OtherError implements std::Error {
+    Bad,
+}
+
+fn parse(n: u64) u64!ParseError {
+    if n == 0 {
+        return ParseError.Empty
+    }
+    return n
+}
+
+fn other(n: u64) u64!OtherError {
+    if n == 0 {
+        return OtherError.Bad
+    }
+    return n
+}
+
+// `try spawn` passes up the function's own error type, from a function that returns one,
+// and only from a call that can fail.
+fn results(io: std::Io) !ParseError {
+    var all = List<u64>.new()
+    taskgroup (io) {
+        all->push(try spawn other(1))
+        all->push(try spawn twice(1))
+    }
+}
+
+// Without `try`, the place takes the whole `T!E`: no line of the block can test its error.
+fn whole(io: std::Io) !ParseError {
+    var all = List<u64>.new()
+    var n: u64 = 0
+    taskgroup (io) {
+        all->push(spawn parse(1))
+        n = spawn parse(2)
+    }
+}
+
+fn no_error(io: std::Io) u64 {
+    var n: u64 = 0
+    taskgroup (io) {
+        n = try spawn parse(1)
+    }
+    return n
+}
+
+// A value of a map is no place a `spawn` writes yet.
+fn mapped(io: std::Io) {
+    var by_key = Map<String, u64>.new()
+    by_key->put("a", 0)
+    taskgroup (io) {
+        by_key->put("a", spawn twice(1))
+    }
+}

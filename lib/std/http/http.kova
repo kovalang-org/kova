@@ -1,0 +1,219 @@
+// `std::http`: an HTTP/1.1 server whose answers are values. A handler is a
+// declared function, `fn(own http::Request, A, std::Io) http::Response!std::IoError`, added
+// to an `http::Routes<A>` table for a method and a pattern; it returns the answer, and
+// `http::serve` sends it. `serve` owns the loop: it accepts, runs a task for each
+// connection, keeps a connection open for the next request, answers 404, 405, `HEAD` and
+// `OPTIONS` itself, and holds every read and write it makes to `http::Limits`. No TLS: behind
+// a proxy that is a complete server.
+import std
+import std::json
+import std::serde
+
+// What a request asks for: a route is added for one, and `req.method` holds one. A method
+// outside these is answered 501 by `std`.
+pub enum Method implements std::Equality {
+    // HTTP `GET`.
+    Get,
+    // HTTP `HEAD`.
+    Head,
+    // HTTP `POST`.
+    Post,
+    // HTTP `PUT`.
+    Put,
+    // HTTP `DELETE`.
+    Delete,
+    // HTTP `PATCH`.
+    Patch,
+    // HTTP `OPTIONS`.
+    Options,
+}
+
+// Every method, in the order an `allow` header lists them.
+fn Method.all() [7]Method {
+    return [
+        Method.Get,
+        Method.Head,
+        Method.Post,
+        Method.Put,
+        Method.Delete,
+        Method.Patch,
+        Method.Options,
+    ]
+}
+
+// The method's name on the wire, as `GET`.
+fn (m: Method).wire() String {
+    match m {
+        Method.Get => return "GET"
+        Method.Head => return "HEAD"
+        Method.Post => return "POST"
+        Method.Put => return "PUT"
+        Method.Delete => return "DELETE"
+        Method.Patch => return "PATCH"
+        Method.Options => return "OPTIONS"
+    }
+}
+
+// The method a request line names, with its case, or null for one `std` doesn't know.
+fn Method.of(name: String) ?Method {
+    for m in Method.all() {
+        if m.wire() == name {
+            return m
+        }
+    }
+    return null
+}
+
+// A request, as its handler gets it: the head, read whole before the handler runs, and the
+// body, which the handler reads, or not.
+pub struct Request {
+    // HTTP method of the incoming request.
+    pub method: Method,
+    // The path of the request line as sent, without its query; not percent-decoded.
+    pub escaped_path: String,
+    // The query, decoded into ordered pairs before the handler runs.
+    pub query: Params,
+    // The body, a `std::Reader`: `req.body->read_all(limit, io)` reads it whole, and
+    // `req.body->read(mut buf, io)` in pieces.
+    pub body: Body,
+    // The head's fields, each name in lower case, as `req.headers.first("content-type")`.
+    pub headers: Headers,
+    // The pattern of the route, and what each of its `{name}` parts matched.
+    pattern: String,
+    params: List<Field>,
+    // The client asked to close after the answer, or spoke HTTP/1.0.
+    close: bool,
+    // An owned stop that happens at shutdown, even if it starts during the handler.
+    shutdown: std::Stop,
+}
+
+// A part of a route's pattern and what it matched.
+struct Field {
+    name: String,
+    value: String,
+}
+
+// The decoded text the pattern's `{name}` or `{name...}` matched, as `req.parameter("id")`
+// for the route `"/items/{id}"`. A name the pattern lacks panics, naming the pattern:
+// the first test of the route meets it.
+pub fn (req: Request).parameter(name: String) String in req {
+    for p in req.params {
+        if p.name == name {
+            return p.value
+        }
+    }
+    panic("req.parameter(`${name}`): the route's pattern `${req.pattern}` has no `{${name}}` part: name one of its parts, or add the part to the pattern")
+}
+
+// An answer, a value a handler returns and `std` sends: its status, headers and body.
+// Made by `empty`, `text`, `json` and `bytes`.
+pub struct Response {
+    // HTTP status code to send.
+    pub status: u16,
+    // Response headers with lower-case names.
+    pub headers: Headers,
+    body: String,
+    // Given by a stream's `finish` or `discard`: sent already, as it was produced.
+    streamed: bool,
+    // Why `json` couldn't write its value: `serve` answers 500 and records it as a server
+    // fault; else empty.
+    fault: String,
+}
+
+// An answer with no body, as `http::Response.empty(404)`.
+pub fn Response.empty(status: u16) Response {
+    valid_status(status, "empty")
+    return Response{ status: status, headers: Headers.new(), body: "", streamed: false, fault: "" }
+}
+
+// An answer whose body is `text`, of type `text/plain; charset=utf-8`.
+pub fn Response.text(status: u16, text: own String) Response {
+    with_body(status, "text")
+    return Response{
+        status: status,
+        headers: typed_headers("text/plain; charset=utf-8"),
+        body: own text,
+        streamed: false,
+        fault: "",
+    }
+}
+
+// An answer whose body is `value` as compact JSON (`json::serialize`), of type
+// `application/json`. A value JSON can't hold (a NaN, text that isn't UTF-8) gives a 500
+// with no body, which `serve` records as a server fault naming the error. JSON text made
+// elsewhere goes as it is: `http::Response.bytes(status, "application/json", text)`.
+pub fn Response.json(status: u16, value: serde::Serialize) Response {
+    with_body(status, "json")
+    let text: String!serde::SerializeError = json::serialize(value)
+    if text.error != null {
+        return Response{
+            status: 500,
+            headers: Headers.new(),
+            body: "",
+            streamed: false,
+            fault: "http::Response.json(${status}, …) could not write its value: ${text.error}",
+        }
+    }
+    return Response{
+        status: status,
+        headers: typed_headers("application/json"),
+        body: own text,
+        streamed: false,
+        fault: "",
+    }
+}
+
+// An answer whose body is `bytes`, of the type `content_type` names, as `image/png`.
+// The content-type, like every header, is checked when the answer is sent.
+pub fn Response.bytes(status: u16, content_type: String, bytes: []u8) Response {
+    with_body(status, "bytes")
+    return Response{
+        status: status,
+        headers: typed_headers(content_type),
+        body: String.over(bytes).clone(),
+        streamed: false,
+        fault: "",
+    }
+}
+
+// Panics unless `status` is one an answer can have, from 200 to 599: a status before 200
+// is `std`'s own, as `100 Continue`. `made` names the function, as `text`.
+fn valid_status(status: u16, made: String) {
+    if status < 200 || status > 599 {
+        let call: String
+        if made != "empty" {
+            call = "${made}(${status}, …)"
+        } else {
+            call = "empty(${status})"
+        }
+        panic("http::Response.${call}: an answer's status is from 200 to 599; `std` sends `100 Continue` itself, at the body's first read")
+    }
+}
+
+// Panics unless an answer of `status` may have a body: 204 and 304 have none.
+fn with_body(status: u16, made: String) {
+    valid_status(status, made)
+    if status == 204 || status == 304 {
+        panic("http::Response.${made}(${status}, …): an answer of ${status} has no body: write `http::Response.empty(${status})`")
+    }
+}
+
+// The limits `serve` holds every read and write it makes on a connection to.
+// Use `Limits{ .. }` for the defaults, or name fields to override before the `..`.
+// There is no limit on the whole exchange: a handler that wants one writes
+// `io.within(d)` on the line it bounds.
+pub struct Limits implements std::Equality {
+    // The time for a request's head to arrive, from the end of the one before on the
+    // connection: a connection idle that long between requests is closed.
+    pub head_time: std::Duration = 10s,
+    // The most bytes a head may have: one longer is answered 431.
+    pub head_size: usize = 65536,
+    // The longest a read of the body waits for the next bytes: past it the read fails with
+    // `std::IoError.TimedOut`, and a handler that fails with it is answered 408.
+    pub body_idle: std::Duration = 30s,
+    // The time for one write of an answer, `100 Continue` included.
+    pub write_time: std::Duration = 30s,
+    // How long exchanges in progress go on after the shutdown: then the handlers' `io`
+    // stops.
+    pub grace: std::Duration = 10s,
+}

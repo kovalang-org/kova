@@ -1,0 +1,260 @@
+// JSON's `serde::Deserializer`: syntax only. Depth is counted here, a frame per open object
+// or array.
+import std::ascii
+import std::base64
+import std::serde
+import std
+
+struct Reader implements serde::Deserializer {
+    body: String,
+    settings: serde::DeserializeOptions,
+    pos: usize,
+    // Where the last value, key, item or end reached began (`offset`).
+    last: usize,
+    // A frame per open container: whether its first item or member is still to come.
+    first: List<bool>,
+}
+
+fn Reader.new(body: own String, settings: serde::DeserializeOptions) Reader {
+    return Reader{ body: own body, settings: settings, pos: 0, last: 0, first: List<bool>.new() }
+}
+
+// Containers that may still open below the cursor.
+fn (r: Reader).depth_left() u32 {
+    let open = u32(r.first.len())
+    let limit: u32 = r.settings.max_depth()
+    if open >= limit {
+        return 0
+    }
+    return limit - open
+}
+
+fn (r: mut Reader)->finish() !serde::DeserializeError {
+    ws(r.body, mut r.pos)
+    if r.pos != r.body.len() {
+        return fault_at(serde::Fault.TrailingData, r.pos)
+    }
+}
+
+// Passes white space to the value, key or end the next read starts at.
+fn (r: mut Reader)->start() {
+    ws(r.body, mut r.pos)
+    r.last = r.pos
+}
+
+fn (r: mut Reader)->enter(b: u8, expected: serde::Fault) !serde::DeserializeError {
+    r->start()
+    if r.body.get(r.pos) != b {
+        return fault_at(expected, r.pos)
+    }
+    if r.depth_left() == 0 {
+        return fault_at(serde::Fault.Depth, r.pos)
+    }
+    r.pos += 1
+    r.first->push(true)
+}
+
+fn (r: mut Reader)->options() serde::DeserializeOptions {
+    return r.settings
+}
+
+fn (r: mut Reader)->offset() usize {
+    return r.last
+}
+
+fn (r: mut Reader)->begin_struct() !serde::DeserializeError {
+    try r->enter('{', serde::Fault.ExpectedObject)
+}
+
+fn (r: mut Reader)->begin_map() !serde::DeserializeError {
+    try r->enter('{', serde::Fault.ExpectedObject)
+}
+
+fn (r: mut Reader)->begin_list() !serde::DeserializeError {
+    try r->enter('[', serde::Fault.ExpectedList)
+}
+
+fn (r: mut Reader)->next_item() bool!serde::DeserializeError {
+    return try r->next(']')
+}
+
+fn (r: mut Reader)->next_key() ?String!serde::DeserializeError {
+    if !try r->next('}') {
+        return null
+    }
+    return try member(r.body, mut r.pos)
+}
+
+fn (r: mut Reader)->next_key_in(keys: []String) ?serde::Key!serde::DeserializeError {
+    if !try r->next('}') {
+        return null
+    }
+    return try member_in(r.body, mut r.pos, keys)
+}
+
+fn (r: mut Reader)->next(close: u8) bool!serde::DeserializeError {
+    let top: usize = r.first.len() - 1
+    if !try next(r.body, mut r.pos, r.first[top], close) {
+        r.first->pop()
+        r.last = r.pos - 1
+        return false
+    }
+    r.first[top] = false
+    r.last = r.pos
+    return true
+}
+
+fn (r: mut Reader)->read_null() !serde::DeserializeError {
+    r->start()
+    if r.body.get(r.pos) != 'n' {
+        return fault_at(serde::Fault.ExpectedNull, r.pos)
+    }
+    try word(r.body, mut r.pos, "null")
+}
+
+fn (r: mut Reader)->read_bool() bool!serde::DeserializeError {
+    r->start()
+    let b: ?u8 = r.body.get(r.pos)
+    if b == 't' {
+        try word(r.body, mut r.pos, "true")
+        return true
+    }
+    if b == 'f' {
+        try word(r.body, mut r.pos, "false")
+        return false
+    }
+    return fault_at(serde::Fault.ExpectedBool, r.pos)
+}
+
+fn (r: mut Reader)->read_int() i64!serde::DeserializeError {
+    let n: Number = try r->scan_number(serde::Fault.ExpectedInteger)
+    if n.real {
+        return fault_at(serde::Fault.ExpectedInteger, n.start)
+    }
+    let value: ?i64 = i64.parse(token_text(r.body.bytes()[n.start..<r.pos]))
+    if value == null {
+        return fault_at(serde::Fault.IntegerRange, n.start)
+    }
+    return value
+}
+
+fn (r: mut Reader)->read_uint() u64!serde::DeserializeError {
+    let n: Number = try r->scan_number(serde::Fault.ExpectedInteger)
+    if n.real {
+        return fault_at(serde::Fault.ExpectedInteger, n.start)
+    }
+    if r.body[n.start] == '-' {
+        if r.pos - n.start == 2 && r.body[n.start + 1] == '0' {
+            return 0
+        }
+        return fault_at(serde::Fault.IntegerRange, n.start)
+    }
+    let value: ?u64 = u64.parse(token_text(r.body.bytes()[n.start..<r.pos]))
+    if value == null {
+        return fault_at(serde::Fault.IntegerRange, n.start)
+    }
+    return value
+}
+
+// Rounded once, from the text: null from `f32.parse` is past `f32`'s range.
+fn (r: mut Reader)->read_f32() f32!serde::DeserializeError {
+    let n: Number = try r->scan_number(serde::Fault.ExpectedNumber)
+    let value: ?f32 = f32.parse(token_text(r.body.bytes()[n.start..<r.pos]))
+    if value == null {
+        return fault_at(serde::Fault.NumberRange, n.start)
+    }
+    return value
+}
+
+fn (r: mut Reader)->read_f64() f64!serde::DeserializeError {
+    let n: Number = try r->scan_number(serde::Fault.ExpectedNumber)
+    let value: ?f64 = f64.parse(token_text(r.body.bytes()[n.start..<r.pos]))
+    if value == null {
+        return fault_at(serde::Fault.NumberRange, n.start)
+    }
+    return value
+}
+
+fn (r: mut Reader)->read_number_text() String!serde::DeserializeError {
+    let n: Number = try r->scan_number(serde::Fault.ExpectedNumber)
+    return token_text(r.body.bytes()[n.start..<r.pos]).clone()
+}
+
+fn (r: mut Reader)->scan_number(expected: serde::Fault) Number!serde::DeserializeError {
+    r->start()
+    let b: ?u8 = r.body.get(r.pos)
+    if b == null || (b != '-' && !ascii::is_digit(b)) {
+        return fault_at(expected, r.pos)
+    }
+    return try number(r.body, mut r.pos)
+}
+
+fn (r: mut Reader)->read_text() String!serde::DeserializeError {
+    r->start()
+    return try quoted(r.body, mut r.pos)
+}
+
+// Base64 (RFC 4648) in a string.
+fn (r: mut Reader)->read_bytes() List<u8>!serde::DeserializeError {
+    r->start()
+    let start: usize = r.pos
+    let s: String = try quoted(r.body, mut r.pos)
+    let value: List<u8>!std::DecodeError = base64::decode(s)
+    if value.error != null {
+        return fault_at(serde::Fault.InvalidBytes, start)
+    }
+    return value
+}
+
+fn (r: mut Reader)->peek() serde::Kind!serde::DeserializeError {
+    var pos: usize = r.pos
+    ws(r.body, mut pos)
+    r.last = pos
+    match r.body.get(pos) {
+        'n' => return serde::Kind.Null
+        't', 'f' => return serde::Kind.Bool
+        '"' => return serde::Kind.Text
+        '{' => return serde::Kind.Object
+        '[' => return serde::Kind.List
+        '-', '0'..='9' => {
+            let n: Number = try number(r.body, mut pos)
+            if n.real {
+                return serde::Kind.Float
+            }
+            return serde::Kind.Integer
+        }
+        null, _ => return syntax(pos)
+    }
+}
+
+fn (r: mut Reader)->skip() !serde::DeserializeError {
+    r->start()
+    try skip(r.body, mut r.pos, r.depth_left())
+}
+
+// Scans ahead on a copy of the cursor: the object itself counts as one level. Moves `last`
+// alone: to the tag's value, or to the object's end where it has none.
+fn (r: mut Reader)->look_tag(name: String) ?String!serde::DeserializeError {
+    let src: []u8 = r.body
+    var pos: usize = r.pos
+    ws(src, mut pos)
+    if !eat(src, mut pos, '{') {
+        return fault_at(serde::Fault.ExpectedObject, pos)
+    }
+    let left: u32 = r.depth_left()
+    if left == 0 {
+        return fault_at(serde::Fault.Depth, pos - 1)
+    }
+    var first = true
+    for try next(src, mut pos, first, '}') {
+        first = false
+        let key: String = try member(src, mut pos)
+        if key == name {
+            r.last = pos
+            return try quoted(src, mut pos)
+        }
+        try skip(src, mut pos, left - 1)
+    }
+    r.last = pos - 1
+    return null
+}

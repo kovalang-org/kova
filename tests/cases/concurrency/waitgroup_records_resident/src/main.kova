@@ -1,0 +1,87 @@
+// A long-lived group holds records only for tasks that are still running. Check
+// current resident pages with the group still open, so joining cannot hide task
+// records kept until `}`. The native workers are warmed first; ASan quarantine
+// is off. TSan creates its own history for each fiber, even with one reused stack,
+// so its run checks task delivery and races, not resident memory.
+import c
+import std
+import std::fs
+import std::stdout
+
+fn main(args: []String, io: std::Io) !std::IoError {
+    let cpu = io.cpu()
+    let measure: bool = args.len() < 2 || args[1] != "race-only"
+    var first: u64 = 0
+    var last: u64 = 0
+    taskgroup (io) {
+        let gate = std::Channel<u64>.new(64)
+        for _ in 0..<64 {
+            spawn grab(own gate.receiver.clone(), cpu)
+        }
+        for k in 0..<64 {
+            if gate.sender.send(u64(k), io).error != null {
+                panic("the gate closed")
+            }
+        }
+        for i in 0..<200000 {
+            if measure && i == 20000 {
+                first = try rss_kb(io)
+            }
+            let done = std::Channel<u64>.new(1)
+            spawn answer(u64(i), own done.sender, cpu)
+            if done.receiver.receive(io) != u64(i) {
+                panic("task ${i} gave the wrong answer")
+            }
+        }
+        if measure {
+            last = try rss_kb(io)
+        }
+    }
+    if !measure {
+        try stdout::print("200000 tasks delivered their answers\n", io)
+        return
+    }
+    if last > first && last - first >= 24576 {
+        panic("resident memory grew by ${last - first} KiB over 180000 tasks")
+    }
+    try stdout::print("resident memory grew under 24 MiB over 180000 tasks\n", io)
+}
+
+// Waits at the gate, so the 64 run at once.
+fn grab(gate: std::Receiver<u64>, cpu: std::Cpu) {
+    if gate.receive(cpu) == null {
+        return
+    }
+}
+
+// A connection's work: sends its number back.
+fn answer(n: u64, done: std::Sender<u64>, cpu: std::Cpu) {
+    if done.send(n, cpu).error != null {
+        return
+    }
+}
+
+// macOS counts the resident pages itself. Linux's smaps_rollup walks page tables;
+// status/VmHWM is approximate and can fall on unmap.
+fn rss_kb(io: std::Io) u64!std::IoError {
+    let counted: i64 = resident_kb()
+    if counted >= 0 {
+        return u64(counted)
+    }
+    var file = try fs::FileReader.open("/proc/self/smaps_rollup", io)
+    let status: String = try file->read_all(1024 * 1024, io)
+    for line in status.lines() {
+        if line.starts_with("Rss:") {
+            let kb: ?u64 = u64.parse(line.trim_prefix("Rss:").trim_suffix("kB").trim())
+            if kb != null {
+                return kb
+            }
+        }
+    }
+    panic("missing resident page count")
+}
+
+#c(never_blocks)
+fn resident_kb() i64 {
+    return c::resident_kb()
+}

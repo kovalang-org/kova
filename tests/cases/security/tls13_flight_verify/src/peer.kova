@@ -1,0 +1,88 @@
+// A fake TLS server on the simulated network: no handshake completes there (question
+// TLS-f), so a peer reads the client's ClientHello, answers with bytes a test writes, and
+// gives what the client sent back, the alert it ends the connection with.
+import std
+import std::net
+
+// Accepts one connection, reads the ClientHello record, sends what `answer` makes of it,
+// then reads what the client sends until it closes.
+fn peer(listener: mut net::Listener, answer: fn([]u8) List<u8>, io: std::Io) Heard!std::IoError {
+    var conn: net::Connection = try listener->accept(io)
+    let hello: List<u8> = try read_record(mut conn, io)
+    try conn->write(answer(hello), io)
+    var rest = List<u8>.new()
+    var buf = List<u8>.filled(4096, 0)
+    for {
+        let got: ?[]u8 = try conn->read(mut buf, io)
+        if got == null {
+            return Heard{ hello: own hello, rest: own rest }
+        }
+        rest->append(got.clone())
+    }
+}
+
+// What a peer heard: the client's first record, its ClientHello, and what came after it, as
+// the alert it ended the connection with.
+struct Heard {
+    hello: List<u8>,
+    rest: List<u8>,
+}
+
+// Reads one record whole: its header, then as many bytes as the header says.
+fn read_record(conn: mut net::Connection, io: std::Io) List<u8>!std::IoError {
+    var bytes = List<u8>.new()
+    var buf = List<u8>.filled(1, 0)
+    for bytes.len() < 5 || bytes.len() < 5 + ((usize(bytes[3]) << 8) | usize(bytes[4])) {
+        let got: ?[]u8 = try conn->read(mut buf, io)
+        if got == null {
+            return std::IoError.Reset
+        }
+        bytes->push(got[0])
+    }
+    return bytes
+}
+
+// The plaintext record of `content`, of type `content_type`.
+fn record(content_type: u8, content: []u8) List<u8> {
+    var out = List<u8>.from([
+        content_type,
+        0x03,
+        0x03,
+        u8(content.len() >> 8),
+        u8(content.len() & 0xff),
+    ])
+    out->append(content)
+    return out
+}
+
+// The handshake record of the ServerHello of `legacy_version`, `suite` and `extensions`,
+// which echoes the session ID of `hello`, a ClientHello record.
+fn server_hello(hello: []u8, legacy_version: u16, suite: u16, extensions: []u8) List<u8> {
+    var body = List<u8>.new()
+    put16(mut body, legacy_version)
+    body->append(List<u8>.filled(32, 7))
+    // The record's header, the message's, the version and the random come before the
+    // session ID: 5 + 4 + 2 + 32 bytes.
+    let id_len = usize(hello[43])
+    body->append(hello[43..<(44 + id_len)])
+    put16(mut body, suite)
+    body->push(0)
+    if extensions.len() > 0 {
+        put16(mut body, u16(extensions.len()))
+        body->append(extensions)
+    }
+    var message = List<u8>.from([u8(2), 0, u8(body.len() >> 8), u8(body.len() & 0xff)])
+    message->append(own body)
+    return record(22, message)
+}
+
+fn put16(out: mut List<u8>, v: u16) {
+    out->push(u8(v >> 8))
+    out->push(u8(v & 0xff))
+}
+
+// The start of a first ClientHello's key_share extension, X25519MLKEM768's share of 1,216
+// bytes first (draft-ietf-tls-ecdhe-mlkem), then X25519's of 32; and the extension's length,
+// its header's 4 bytes and the shares' length's 2 with them.
+const KEY_SHARES: [10]u8 = [0, 51, 0x04, 0xea, 0x04, 0xe8, 0x11, 0xec, 0x04, 0xc0]
+const KEY_SHARES_LEN: usize = 4 + 2 + 4 + 1216 + 4 + 32

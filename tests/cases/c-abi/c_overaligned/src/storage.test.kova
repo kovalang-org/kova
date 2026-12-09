@@ -1,0 +1,96 @@
+import c
+import std
+import std::ptr
+import std::testing
+
+struct Item implements std::AnyThread {
+    tag: u64,
+    wide: c::struct_wide64,
+    tail: u64,
+}
+
+enum Choice {
+    Empty,
+    Item {
+        lead: u64,
+        wide: c::struct_wide64,
+    },
+}
+
+struct Holder {
+    value: indirect c::struct_wide64,
+}
+
+#c(never_blocks)
+fn (v: Item).check_item(n: u64) bool {
+    return v.tag == 3 && c::wide_check64(v.wide, n) && v.tail == 7
+}
+
+fn item(n: u64) Item {
+    var wide = c::struct_wide64.zero()
+    wide.n = n
+    return Item{ tag: 3, wide: wide, tail: 7 }
+}
+
+#c(never_blocks)
+test "wrapped items keep alignment and stride in arrays and tagged storage" {
+    let items: [_]Item = [item(17), item(19), item(23)]
+    testing::expect(items[0].check_item(17))
+    testing::expect(items[1].check_item(19))
+    testing::expect(items[2].check_item(23))
+    let optional: ?Item = maybe_item(29)
+    if optional == null {
+        panic("missing item")
+    }
+    testing::expect(optional.check_item(29))
+    let choice = Choice.Item{ lead: 11, wide: items[1].wide }
+    match choice {
+        Choice.Empty => panic("missing variant")
+        Choice.Item => {
+            testing::expect(choice.lead == 11)
+            testing::expect(c::wide_check64(choice.wide, 19))
+        }
+    }
+}
+
+#c(never_blocks)
+test "indirect boxes use their payload alignment" {
+    let boxed = Holder{ value: item(37).wide }
+    testing::expect(c::wide_check64(ptr::of(boxed.value), 37))
+}
+
+fn maybe_item(n: u64) ?Item {
+    return item(n)
+}
+
+fn invoke(check: fn() bool) bool {
+    return check()
+}
+
+test "wide storage in a scoped closure" {
+    let local: ?Item = maybe_item(41)
+    testing::expect(
+        invoke(fn() bool {
+            if local == null {
+                return false
+            }
+            return local.check_item(41)
+        }),
+    )
+}
+
+fn (input: own Item).on_worker() Item {
+    let local: Item = item(43)
+    if !input.check_item(47) || !local.check_item(43) {
+        panic("misaligned worker storage")
+    }
+    return input
+}
+
+test "spawn preserves wide captures, locals and results" (io: std::Io) {
+    let result: Item
+    taskgroup (io) {
+        result = spawn item(47).on_worker()
+    }
+    testing::expect(result.check_item(47))
+}

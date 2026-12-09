@@ -1,0 +1,74 @@
+import std
+import std::http
+import std::net
+import std::testing
+
+test "a truncated request head gets 400 then EOF on new and kept connections" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    var listener = try net::Listener.open("127.0.0.1:0", io)
+    let address = "127.0.0.1:${listener.port()}"
+    let shutdown = std::Stop.new()
+    let app = App{ waits: std::Mutex<List<String>>.new(List<String>.new()) }
+    taskgroup (io) {
+        spawn http::serve(
+            mut listener,
+            own routes(),
+            app,
+            http::Limits{ .. },
+            shutdown,
+            http::report_faults_to_stderr,
+            io,
+        )
+        try spawn check_terminators(address, shutdown, io)
+    }
+}
+
+fn check_terminators(address: String, shutdown: std::Stop, io: std::Io) !std::IoError {
+    let result: !std::IoError = check_request_terminators(address, io.within(2s))
+    shutdown.request()
+    if result.error != null {
+        return result.error
+    }
+}
+
+fn check_request_terminators(address: String, io: std::Io) !std::IoError {
+    let head = "GET /items/1 HTTP/1.1\r\nHost: shop\r\nConnection: close\r\n"
+    for ending in ["\r\n", "\n"] {
+        let reply: String = try ask(address, "${head}${ending}", io)
+        testing::expect(reply.starts_with("HTTP/1.1 200 "))
+    }
+    let first = "GET /items/1 HTTP/1.1\r\nHost: shop\r\n\r\n"
+    let kept: String = try reply_after_eof(address, "${first}GET /items/2 HTTP/1.1\r\n", io)
+    testing::expect(kept.starts_with("HTTP/1.1 200 "))
+    testing::expect(kept.contains("\r\n\r\nitem 1HTTP/1.1 400 Bad Request\r\n"))
+    testing::expect(kept.contains("\r\nconnection: close\r\n"))
+    for partial in [
+        "",
+        "\r",
+        "GET /items/1 HTTP/1.1",
+        "GET /items/1 HTTP/1.1\r\n",
+        "${head}X-Note: partial",
+        head,
+        "${head}\r",
+    ] {
+        let reply: String = try reply_after_eof(address, partial, io)
+        if partial == "" {
+            testing::expect_eq(reply, "")
+        } else {
+            testing::expect(reply.starts_with("HTTP/1.1 400 Bad Request\r\n"))
+            testing::expect(reply.contains("\r\nconnection: close\r\n"))
+        }
+    }
+}
+
+fn reply_after_eof(address: String, request: String, io: std::Io) String!std::IoError {
+    let conn: net::Connection = try net::Connection.open(address, io)
+    let halves: net::Halves = (own conn).split()
+    try send_and_close(own halves.writer, request, io)
+    var reader: std::BufferedReader<net::ReadHalf> = std::BufferedReader<net::ReadHalf>.new(
+        own halves.reader,
+    )
+    return try reader->read_all(4096, io)
+}

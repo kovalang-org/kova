@@ -1,0 +1,191 @@
+// `json::Value`, a tree for free-form parts: every kind read and written, a number kept as
+// spelt, members in order, a key read twice refused, the depth limit, the accessors, and
+// `Value`s inside a marked type with no code of their own.
+import std::json
+import std::serde
+import std::testing
+
+fn value_of(text: own String) json::Value {
+    let v: json::Value!serde::DocumentError = json::deserialize<json::Value>(own text)
+    if v.error != null {
+        panic("not read: ${v.error}")
+    }
+    return v
+}
+
+test "every kind, read and written back compact" {
+    let text = " {\"null\": null, \"yes\": true, \"no\": false, \"int\": -12, \"real\": 2.5e3,\n \"text\": \"caf\\u00e9 \\\"q\\\"\", \"list\": [1, [], {}], \"object\": {\"a\": [null]}} "
+    let v: json::Value = value_of(own text)
+    testing::expect_eq(
+        try json::serialize(v),
+        "{\"null\":null,\"yes\":true,\"no\":false,\"int\":-12,\"real\":2.5e3,\"text\":\"café \\\"q\\\"\",\"list\":[1,[],{}],\"object\":{\"a\":[null]}}",
+    )
+    testing::expect_wire(
+        v,
+        "{\"null\":null,\"yes\":true,\"no\":false,\"int\":-12,\"real\":2.5e3,\"text\":\"café \\\"q\\\"\",\"list\":[1,[],{}],\"object\":{\"a\":[null]}}",
+    )
+    testing::expect_wire(json::Value.Null, "null")
+    testing::expect_wire(json::Value.Text{ value: "a\nb" }, "\"a\\nb\"")
+}
+
+test "a number keeps its text: past every machine number, its exponent, -0" {
+    testing::expect_wire(value_of("12345678901234567890.1"), "12345678901234567890.1")
+    testing::expect_wire(
+        value_of("[-0, 1E+2, 0.10, 1e400, 18446744073709551616]"),
+        "[-0,1E+2,0.10,1e400,18446744073709551616]",
+    )
+    testing::expect_eq(value_of("12345678901234567890.1").number(), "12345678901234567890.1")
+    // Equal when the texts are: `1.0` isn't `1`.
+    testing::expect(value_of("1.0") != value_of("1"))
+}
+
+test "an object keeps its members in the order read, not sorted" {
+    testing::expect_wire(
+        value_of("{\"b\": 1, \"a\": 2, \"c\": {\"z\": 0, \"y\": 1}}"),
+        "{\"b\":1,\"a\":2,\"c\":{\"z\":0,\"y\":1}}",
+    )
+    testing::expect_eq("${value_of("{\"b\": 1, \"a\": [true]}")}", "{\"b\":1,\"a\":[true]}")
+}
+
+test "a key read twice is refused at the second, with its path" {
+    refused<json::Value>("{\"a\": 1, \"a\": 2}", serde::Fault.Duplicate, "a", 9)
+    refused<json::Value>(
+        "{\"x\": [{\"a\": 1}, {\"b\": 1, \"b\": 1}]}",
+        serde::Fault.Duplicate,
+        "x[1].b",
+        26,
+    )
+}
+
+test "each refusal names its fault, path and byte" {
+    refused<json::Value>("", serde::Fault.Syntax, "", 0)
+    refused<json::Value>("[1, ]", serde::Fault.Syntax, "", 4)
+    refused<json::Value>("{\"a\": tru}", serde::Fault.Syntax, "a", 9)
+    refused<json::Value>("{\"a\": [\"\\x\"]}", serde::Fault.BadEscape, "a[0]", 8)
+    refused<json::Value>("\"\\ud800\"", serde::Fault.BadSurrogate, "", 1)
+    refused<json::Value>("{\"a\": 01}", serde::Fault.Syntax, "a", 7)
+    refused<json::Value>("[1] 2", serde::Fault.TrailingData, "", 4)
+    refused<json::Value>("{1: 2}", serde::Fault.Syntax, "", 1)
+}
+
+test "the depth limit holds: 64 containers read, 65 refused where the 65th opens" {
+    let fits = "${"[{\"a\":".repeat(32)}null${"}]".repeat(32)}"
+    testing::expect_eq(try json::serialize(value_of(fits.clone())), fits)
+    let deep = "${"[".repeat(65)}${"]".repeat(65)}"
+    refused<json::Value>(own deep, serde::Fault.Depth, "[0]".repeat(64), 64)
+    refused<json::Value>(
+        "${"[".repeat(4000)}",
+        serde::Fault.Depth,
+        "[0][0][0][0][0][0][0][0][0][0][0][0][0][0][0][0][0][0][0][0][0][0][0][0][0][0][0][0][0][0][0][0][0][0][0][0][0][0][0][0][0][0][0][0][0][0][0][0][0][0][0][0][0][0][0][0][0][0][0][0][0][0][0][0]",
+        64,
+    )
+}
+
+test "the accessors: a member, an item, text, a number's text, a boolean, null" {
+    let v: json::Value = value_of(
+        "{\"plan\": \"pro\", \"seats\": 12, \"trial\": false, \"owner\": null, \"tags\": [\"a\", \"b\"]}",
+    )
+    let plan: ?json::Value = v.get("plan")
+    if plan == null {
+        panic("no plan")
+    }
+    testing::expect_eq(plan.text(), "pro")
+    testing::expect(plan.number() == null && plan.boolean() == null && !plan.is_null())
+    let seats: ?json::Value = v.get("seats")
+    if seats == null {
+        panic("no seats")
+    }
+    let count: ?String = seats.number()
+    if count == null {
+        panic("seats isn't a number")
+    }
+    testing::expect_eq(u32.parse(count), 12)
+    let trial: ?json::Value = v.get("trial")
+    if trial == null {
+        panic("no trial")
+    }
+    testing::expect_eq(trial.boolean(), false)
+    let owner: ?json::Value = v.get("owner")
+    if owner == null {
+        panic("no owner")
+    }
+    testing::expect(owner.is_null())
+    testing::expect(v.get("missing") == null && v.item(0) == null)
+    let tags: ?json::Value = v.get("tags")
+    if tags == null {
+        panic("no tags")
+    }
+    testing::expect_eq(tags.item(1), json::Value.Text{ value: "b" })
+    testing::expect(tags.item(2) == null && tags.get("a") == null && tags.text() == null)
+}
+
+test "a match reads a list's items and an object's members in place" {
+    let v: json::Value = value_of("{\"a\": 1, \"b\": [true, \"x\"]}")
+    var keys = List<String>.new()
+    match v {
+        json::Value.Object => {
+            for entry in v.members.entries() {
+                keys->push(entry.key.clone())
+            }
+        }
+        _ => panic("not an object")
+    }
+    testing::expect_eq(keys, List<String>.from(["a", "b"]))
+}
+
+test "a value a program builds is written; a number or text that isn't JSON is refused" {
+    var members = Map<String, json::Value>.new()
+    members->put("id", json::Value.Number{ text: "7" })
+    members->put(
+        "tags",
+        json::Value.List{ items: List<json::Value>.from([json::Value.Bool{ value: true }]) },
+    )
+    testing::expect_wire(json::Value.Object{ members: own members }, "{\"id\":7,\"tags\":[true]}")
+    let nan = json::Value.Number{ text: "NaN" }
+    testing::expect_eq(json::serialize(nan).error, serde::SerializeError.NumberRange)
+    testing::expect_eq("${nan}", "<a json::Value that isn't JSON: a number the format can't hold>")
+    let invalid = json::Value.Text{ value: String.over([0x61, 0xff]).clone() }
+    testing::expect_eq(json::serialize(invalid).error, serde::SerializeError.InvalidText)
+}
+
+test "Values inside a marked type: a field, a map of them, a list, an optional" {
+    let text = "{\"id\": \"ev_1\", \"type\": \"order.paid\", \"data\": {\"order\": {\"total\": \"12.50\", \"lines\": [1, 2]}}, \"metadata\": {\"source\": \"web\", \"retries\": 2}, \"tags\": [\"x\", 1, null], \"previous\": {\"id\": \"ev_0\"}}"
+    let event: Event = try json::deserialize<Event>(own text)
+    testing::expect_eq(event.kind, "order.paid")
+    let source: ?json::Value = event.metadata.get("source")
+    testing::expect_eq(source, json::Value.Text{ value: "web" })
+    testing::expect_wire(
+        event,
+        "{\"id\":\"ev_1\",\"type\":\"order.paid\",\"data\":{\"order\":{\"total\":\"12.50\",\"lines\":[1,2]}},\"metadata\":{\"source\":\"web\",\"retries\":2},\"tags\":[\"x\",1,null],\"previous\":{\"id\":\"ev_0\"}}",
+    )
+    // A null where an optional `Value` is read is the optional's null, not `Value.Null`.
+    let bare: Event = try json::deserialize<Event>(
+        "{\"id\": \"ev_2\", \"type\": \"t\", \"data\": null, \"metadata\": {}, \"tags\": [], \"previous\": null}",
+    )
+    testing::expect(bare.previous == null && bare.data.is_null())
+}
+
+test "a refusal inside a Value field is under its key" {
+    let text = "{\"id\": \"ev_1\", \"type\": \"t\", \"data\": {\"a\": [1, {\"k\": 1, \"k\": 2}]}, \"metadata\": {}, \"tags\": []}"
+    refused<Event>(own text, serde::Fault.Duplicate, "data.a[1].k", 55)
+}
+
+test "a list of Values at the top" {
+    let items: List<json::Value> = try json::deserialize<List<json::Value>>("[1, \"a\", [null]]")
+    testing::expect_eq(items.len(), 3)
+    testing::expect_wire(items, "[1,\"a\",[null]]")
+}
+
+test "JSON reads a json::Value through peek: the depth limit and a repeated key's byte" {
+    try expect_value(write_json, deepen_json, json::deserialize<json::Value>)
+}
+
+test "a map of Values and an optional Value at the top, through their lines" {
+    let members: Map<String, json::Value> = try json::deserialize<Map<String, json::Value>>(
+        "{\"b\": 1, \"a\": [true]}",
+    )
+    testing::expect_wire(members, "{\"b\":1,\"a\":[true]}")
+    let none: ?json::Value = try json::deserialize<?json::Value>("null")
+    testing::expect(none == null)
+    testing::expect_wire(json::Value.Null, "null")
+}

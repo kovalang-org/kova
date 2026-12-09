@@ -1,0 +1,131 @@
+// `json::Value`: a JSON value of any shape, for the free-form parts of a document (a
+// `metadata` object, a webhook's `data`), as Go's `any` and Rust's `serde_json::Value`. A
+// wire type itself: a field `data: json::Value #key("data")` of a marked type is read and
+// written with no code of its own, and `json::deserialize<json::Value>(own text)` reads any
+// document. Read through `peek`, so any format on the walk reads one.
+import std
+import std::serde
+
+// A number keeps its text as the input spells it, so `12345678901234567890.1` is written back
+// unchanged; two numbers are equal when their texts are (`1.0` isn't `1`). An object keeps its
+// members in the order read or put, and a key read twice is `serde::Fault.Duplicate`. Read from
+// a format, text is valid UTF-8; a `Value` a program builds with text that isn't is refused when
+// written (`serde::SerializeError.InvalidText`), as a `String` is. Its text, `${v}` and in a
+// failed `expect_eq`, is its compact JSON.
+pub enum Value implements serde::Serialize, serde::Deserialize, std::Equality, std::Format {
+    // JSON `null`.
+    Null,
+    // JSON boolean (`true` or `false`).
+    Bool {
+        value: bool,
+    },
+    // JSON number preserving its raw source text.
+    Number {
+        text: String,
+    },
+    // JSON UTF-8 string.
+    Text {
+        value: String,
+    },
+    // JSON array of values.
+    List {
+        items: indirect List<Value>,
+    },
+    // JSON object preserving member insertion order.
+    Object {
+        members: indirect Map<String, Value>,
+    },
+}
+
+// Writes `v` to serializer `s` according to its JSON variant.
+pub fn (v: Value).serialize(s: mut serde::Serializer) !serde::SerializeError {
+    match v {
+        Value.Null => try s->write_null()
+        Value.Bool => try s->write_bool(v.value)
+        Value.Number => try s->write_number_text(v.text)
+        Value.Text => try s->write_text(v.value)
+        Value.List => try v.items.serialize(mut s)
+        Value.Object => try v.members.serialize(mut s)
+    }
+}
+
+// The next value, whatever its kind: what `peek` says it is. A format's bytes, which JSON has
+// no form for, are refused, `serde::Fault.Invalid`. Every kind is named, so a kind added to
+// `serde::Kind` is a choice made here, not refused unseen.
+pub fn Value.deserialize(d: mut serde::Deserializer) Value!serde::DeserializeError {
+    match try d->peek() {
+        serde::Kind.Null => {
+            try d->read_null()
+            return Value.Null
+        }
+        serde::Kind.Bool => return Value.Bool{ value: try d->read_bool() }
+        serde::Kind.Integer, serde::Kind.Float => {
+            return Value.Number{ text: try d->read_number_text() }
+        }
+        serde::Kind.Text => return Value.Text{ value: try d->read_text() }
+        serde::Kind.List => return Value.List{ items: try serde::list(mut d, Value.deserialize) }
+        serde::Kind.Object => {
+            return Value.Object{ members: try serde::map(mut d, Value.deserialize) }
+        }
+        serde::Kind.Bytes => return serde::invalid("a value JSON has no form for")
+    }
+}
+
+// Compact JSON; a value that can't be written shows why in its place.
+fn (v: Value).format(out: mut String) {
+    let text: String!serde::SerializeError = serialize(v)
+    if text.error != null {
+        out->append("<a json::Value that isn't JSON: ${text.error}>")
+        return
+    }
+    out->append(text)
+}
+
+// Whether it is `null`.
+pub fn (v: Value).is_null() bool {
+    match v {
+        Value.Null => return true
+        _ => return false
+    }
+}
+
+// The member `key` of an object; null if it has none or isn't an object.
+pub fn (v: Value).get(key: String) ?Value in v {
+    match v {
+        Value.Object => return v.members.get(key)
+        _ => return null
+    }
+}
+
+// The item `i` of a list; null past its end or if it isn't a list.
+pub fn (v: Value).item(i: usize) ?Value in v {
+    match v {
+        Value.List => return v.items.get(i)
+        _ => return null
+    }
+}
+
+// The text of a string; null for any other kind.
+pub fn (v: Value).text() ?String in v {
+    match v {
+        Value.Text => return v.value
+        _ => return null
+    }
+}
+
+// A number's text as spelt, for `i64.parse`, `f64.parse` or a decimal type; null for any
+// other kind.
+pub fn (v: Value).number() ?String in v {
+    match v {
+        Value.Number => return v.text
+        _ => return null
+    }
+}
+
+// The value of `true` or `false`; null for any other kind.
+pub fn (v: Value).boolean() ?bool {
+    match v {
+        Value.Bool => return v.value
+        _ => return null
+    }
+}

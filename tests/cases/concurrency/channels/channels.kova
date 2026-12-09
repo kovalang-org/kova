@@ -1,0 +1,101 @@
+// Channels in programs: `channels deadlock <seed>` has a task on a simulated world wait to
+// receive from a channel whose sender its parent keeps, and the world panics; `channels alone
+// <seed>` sends on a full channel on such a world where no other task runs, which panics at
+// once; `channels pool` has tasks on the pool receive from channels while their parent waits
+// for a block of its own, and prints the sum.
+import std
+import std::stdout
+import std::testing
+
+fn main(args: []String, io: std::Io) !std::IoError {
+    let cpu = io.cpu()
+    let mode: String = args[1].clone()
+    if mode == "deadlock" {
+        try stdout::print("${stuck(number(args[2]))}\n", io)
+    } else if mode == "alone" {
+        alone(number(args[2]))
+    } else if mode == "pool" {
+        try stdout::print("${pooled(cpu)}\n", io)
+    }
+}
+
+// The number `digits` writes.
+fn number(digits: String) u64 {
+    var n: u64 = 0
+    for b in digits.bytes() {
+        n = n * 10 + u64(b) - 48
+    }
+    return n
+}
+
+// A task receives from a channel whose sender the parent moved into a local of its own,
+// which the compiler doesn't follow: the parent waits for the task at the `}`, the task for
+// a value, and the world panics.
+fn stuck(start: u64) u64 {
+    let sim = testing::World.new(start)
+    let io_sim: std::Io = sim.io()
+    let cpu = io_sim.cpu()
+    let ch = std::Channel<u64>.new(1)
+    let kept: std::Sender<u64> = own ch.sender
+    let sum: u64
+    taskgroup (io_sim) {
+        sum = spawn drain(ch.receiver, cpu)
+    }  // the task waits for `kept`, closed below
+    (own kept).close()
+    return sum
+}
+
+// A send on a full channel, on a simulated world with no task beside the one that sends:
+// no task can ever receive, and the world panics at once.
+fn alone(start: u64) {
+    let sim = testing::World.new(start)
+    let ch = std::Channel<u64>.new(1)
+    let io_sim: std::Io = sim.io()
+    for i in 0..<2 {
+        if ch.sender.send(u64(i), io_sim).error != null {
+            return
+        }
+    }
+}
+
+// Receives until every sender is gone.
+fn drain(from: std::Receiver<u64>, cpu: std::Cpu) u64 {
+    var sum: u64 = 0
+    for let x = from.receive(cpu) {
+        sum += x
+    }
+    return sum
+}
+
+// Sends 1 to `n` and closes, through a rendezvous: each send waits for the receive.
+fn count_to(n: u64, out: own std::Sender<u64>, cpu: std::Cpu) {
+    for i in 1..=n {
+        if out.send(i, cpu).error != null {
+            return
+        }
+    }
+}
+
+// Tasks on the pool wait on channels while the task that spawned them waits for a block of
+// its own, whose `}` comes before the sends they wait for. A wait for a block runs only that
+// block's tasks meanwhile, so the receivers queued before it are left to the pool.
+fn pooled(cpu: std::Cpu) u64 {
+    var total: u64 = 0
+    for _ in 0..<20 {
+        let ch = std::Channel<u64>.new(0)
+        taskgroup (cpu) {
+            total += spawn drain_own(own ch.receiver, cpu)
+            taskgroup (cpu) {
+                spawn idle(cpu)
+            }
+            count_to(10, own ch.sender, cpu)
+        }
+    }
+    return total
+}
+
+fn drain_own(from: own std::Receiver<u64>, cpu: std::Cpu) u64 {
+    return drain(from, cpu)
+}
+
+fn idle(_: std::Cpu) {}

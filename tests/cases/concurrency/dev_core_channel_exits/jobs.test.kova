@@ -1,0 +1,98 @@
+import std
+import std::testing
+
+struct Job implements std::Cleanup {
+    file: String,
+    lang: u8,
+    before: std::Stop,
+    dropped: std::Stop,
+}
+
+fn (job: mut Job)->cleanup() {
+    testing::expect(job.before.requested() && !job.dropped.requested())
+    job.dropped.request()
+}
+
+fn start_chain() std::Stop {
+    let start = std::Stop.new()
+    start.request()
+    return start
+}
+
+fn read_job(from: std::Receiver<Job>, file: String, lang: u8, cpu: std::Cpu) {
+    let job: ?Job = from.receive(cpu)
+    testing::expect(job != null)
+    if job != null {
+        testing::expect(job.file == file && job.lang == lang)
+    }
+}
+
+fn return_with_queued(dropped: own std::Stop, early: bool, cpu: std::Cpu) !std::ChannelError {
+    let channel = std::Channel<Job>.new(1)
+    try channel.sender.send(
+        Job{ file: "early".clone(), lang: 1, before: start_chain(), dropped: own dropped },
+        cpu,
+    )
+    if early {
+        return
+    }
+    (own channel.sender).close()
+    read_job(channel.receiver, "early", 1, cpu)
+}
+
+fn propagate_closed(
+    queued: own std::Stop,
+    unsent: own std::Stop,
+    cpu: std::Cpu,
+) !std::ChannelError {
+    let channel = std::Channel<Job>.new(1)
+    let seen: std::Stop = unsent.after(0s)
+    try channel.sender.send(
+        Job{ file: "queued".clone(), lang: 2, before: own seen, dropped: own queued },
+        cpu,
+    )
+    (own channel.receiver).close()
+    try channel.sender.send(
+        Job{ file: "unsent".clone(), lang: 3, before: start_chain(), dropped: own unsent },
+        cpu,
+    )
+}
+
+test "early return closes both ends and drops the queued job" (io: std::Io) {
+    let dropped = std::Stop.new()
+    let seen: std::Stop = dropped.after(0s)
+    let cpu = io.cpu()
+    try return_with_queued(own dropped, true, cpu)
+    testing::expect(seen.requested())
+}
+
+test "try closes the last endpoint after dropping the unsent job" (io: std::Io) {
+    let queued = std::Stop.new()
+    let queued_seen: std::Stop = queued.after(0s)
+    let unsent = std::Stop.new()
+    let unsent_seen: std::Stop = unsent.after(0s)
+    let cpu = io.cpu()
+    let result: !std::ChannelError = propagate_closed(own queued, own unsent, cpu)
+    testing::expect(result.error == std::ChannelError.Closed)
+    testing::expect(queued_seen.requested() && unsent_seen.requested())
+}
+
+test "a closed channel with nothing ever queued receives null" (io: std::Io) {
+    let channel = std::Channel<Job>.new(1)
+    (own channel.sender).close()
+    testing::expect(channel.receiver.receive(io) == null)
+}
+
+test "inline narrowed capability leaves nothing queued" (io: std::Io) {
+    let channel = std::Channel<Job>.new(1)
+    let stop: std::Stop = start_chain()
+    let dropped = std::Stop.new()
+    let seen: std::Stop = dropped.after(0s)
+    let rejected: !std::ChannelError = channel.sender.send(
+        Job{ file: "unsent".clone(), lang: 4, before: start_chain(), dropped: own dropped },
+        io.until(stop),
+    )
+    testing::expect(rejected.error == std::ChannelError.Cancelled && seen.requested())
+    (own channel.sender).close()
+    testing::expect(channel.receiver.receive(io) == null)
+}

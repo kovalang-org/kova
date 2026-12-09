@@ -1,0 +1,109 @@
+import std
+import std::fs
+import std::net
+import std::stdout
+import std::testing
+
+fn main(args: []String, io: std::Io) !std::IoError {
+    try serve(args[1], io)
+}
+
+fn serve(mode: String, io: std::Io) !std::IoError {
+    var listener = try net::Listener.open("127.0.0.1:0", io)
+    try stdout::print("${listener.port()}\n", io)
+    try gate(io)
+    if mode == "error" {
+        testing::expect_err(live(mut listener, mode, io), std::IoError.Other)
+    } else {
+        try live(mut listener, mode, io)
+    }
+    try stdout::print("rejoined\n", io)
+    try gate(io)
+    let io_next: std::Io = io.within(4s)
+    taskgroup (io_next) {
+        let next: net::Connection = try listener->accept(io.within(4s))
+        try spawn reply(own next, 'D', io)
+    }
+}
+
+fn gate(io: std::Io) !std::IoError {
+    var input = fs::FileReader.stdin(io)
+    var buf: [1]u8 = [0]
+    let got: ?[]u8 = try input->read(mut buf, io.within(4s))
+    testing::expect(got != null && got[0] == 'G')
+}
+
+fn live(listener: mut net::Listener, mode: String, io: std::Io) !std::IoError {
+    let started = std::Stop.new()
+    let released = std::Stop.new()
+    let done = std::Stop.new()
+    taskgroup (io, limit: 2) {
+        let a: net::Connection = try listener->accept(io.within(4s))
+        try spawn keep_open(own a, started, io)
+        // The driver queues both connections before opening the group. A must
+        // progress during the successful B accept, without an EAGAIN or join.
+        let b: net::Connection = try listener->accept(io.within(4s))
+        if mode != "threaded" {
+            testing::expect(started.requested())
+        }
+        try spawn release(own b, released, io)
+        let c: net::Connection = try listener->accept(io.within(4s))
+        try spawn finish(own c, released, done, mode == "error", io)
+        try stdout::print("queued\n", io)
+        if mode == "error" {
+            // A task error stops its siblings, not this accept. The driver
+            // withholds this connection until the failing handler closes.
+            try listener->accept(io.within(4s))
+        } else {
+            testing::expect_err(listener->accept(io.until(done).within(4s)), std::IoError.Cancelled)
+            testing::expect_err(listener->accept(io.within(50ms)), std::IoError.TimedOut)
+            if mode == "trace" {
+                panic("resumed accept owner")
+            }
+            // Early exit cancels A, whose peer has neither written more nor closed.
+            return
+        }
+    }
+}
+
+fn keep_open(input: own net::Connection, started: std::Stop, io: std::Io) !std::IoError {
+    var conn: net::Connection = own input
+    try exchange(mut conn, 'A', io)
+    started.request()
+    var buf: [1]u8 = [0]
+    let stopped: ?[]u8!std::IoError = conn->read(mut buf, io.within(4s))
+    testing::expect(stopped.error == std::IoError.Cancelled)
+    testing::expect_eq(buf[0], 0)
+}
+
+fn release(input: own net::Connection, released: std::Stop, io: std::Io) !std::IoError {
+    try reply(own input, 'B', io)
+    released.request()
+}
+
+fn finish(
+    input: own net::Connection,
+    released: std::Stop,
+    done: std::Stop,
+    fail: bool,
+    io: std::Io,
+) !std::IoError {
+    testing::expect(released.requested())
+    try reply(own input, 'C', io)
+    if fail {
+        return std::IoError.Other
+    }
+    done.request()
+}
+
+fn reply(input: own net::Connection, wanted: u8, io: std::Io) !std::IoError {
+    var conn: net::Connection = own input
+    try exchange(mut conn, wanted, io)
+}
+
+fn exchange(conn: mut net::Connection, wanted: u8, io: std::Io) !std::IoError {
+    var buf: [1]u8 = [0]
+    let got: ?[]u8 = try conn->read(mut buf, io.within(4s))
+    testing::expect(got != null && got[0] == wanted)
+    try conn->write(buf, io.within(4s))
+}

@@ -1,0 +1,530 @@
+import std
+import std::path
+
+// Classify whole lines: code beats comment, comment beats blank.
+enum Lang implements std::Equality, std::Hash {
+    C,
+    Cpp,
+    Go,
+    Rust,
+    Zig,
+    Python,
+    JavaScript,
+    TypeScript,
+    Java,
+    Kova,
+    Shell,
+    Markdown,
+    Json,
+    Yaml,
+    Toml,
+    Html,
+    Css,
+    Lua,
+    Ruby,
+    Sql,
+}
+
+fn language(path: String) ?Lang {
+    let ext: ?String = path::extension(path)
+    if ext == null {
+        return null
+    }
+    match ext {
+        "c", "h" => return Lang.C
+        "cpp", "cc", "cxx", "hpp", "hh", "hxx" => return Lang.Cpp
+        "go" => return Lang.Go
+        "rs" => return Lang.Rust
+        "zig" => return Lang.Zig
+        "py", "pyw" => return Lang.Python
+        "js", "mjs", "cjs", "jsx" => return Lang.JavaScript
+        "ts", "mts", "cts", "tsx" => return Lang.TypeScript
+        "java" => return Lang.Java
+        "kova" => return Lang.Kova
+        "sh", "bash", "zsh" => return Lang.Shell
+        "md", "markdown" => return Lang.Markdown
+        "json" => return Lang.Json
+        "yaml", "yml" => return Lang.Yaml
+        "toml" => return Lang.Toml
+        "html", "htm" => return Lang.Html
+        "css" => return Lang.Css
+        "lua" => return Lang.Lua
+        "rb" => return Lang.Ruby
+        "sql" => return Lang.Sql
+        _ => return null
+    }
+}
+
+fn (lang: Lang).name() String {
+    match lang {
+        Lang.C => return "C"
+        Lang.Cpp => return "C++"
+        Lang.Go => return "Go"
+        Lang.Rust => return "Rust"
+        Lang.Zig => return "Zig"
+        Lang.Python => return "Python"
+        Lang.JavaScript => return "JavaScript"
+        Lang.TypeScript => return "TypeScript"
+        Lang.Java => return "Java"
+        Lang.Kova => return "Kova"
+        Lang.Shell => return "Shell"
+        Lang.Markdown => return "Markdown"
+        Lang.Json => return "JSON"
+        Lang.Yaml => return "YAML"
+        Lang.Toml => return "TOML"
+        Lang.Html => return "HTML"
+        Lang.Css => return "CSS"
+        Lang.Lua => return "Lua"
+        Lang.Ruby => return "Ruby"
+        Lang.Sql => return "SQL"
+    }
+}
+
+struct Rules {
+    line: String,
+    open: String,
+    close: String,
+    nested: bool,
+    quotes: String,
+    triple: String,
+}
+
+fn (lang: Lang).rules() Rules {
+    match lang {
+        Lang.C, Lang.Cpp, Lang.JavaScript, Lang.TypeScript, Lang.Java => {
+            return Rules{
+                line: "//",
+                open: "/*",
+                close: "*/",
+                nested: false,
+                quotes: "\"'",
+                triple: "",
+            }
+        }
+        Lang.Go => {
+            return Rules{
+                line: "//",
+                open: "/*",
+                close: "*/",
+                nested: false,
+                quotes: "\"'`",
+                triple: "",
+            }
+        }
+        Lang.Rust => {
+            return Rules{
+                line: "//",
+                open: "/*",
+                close: "*/",
+                nested: true,
+                quotes: "\"'",
+                triple: "",
+            }
+        }
+        Lang.Zig => {
+            return Rules{
+                line: "//",
+                open: "",
+                close: "",
+                nested: false,
+                quotes: "\"'",
+                triple: "",
+            }
+        }
+        Lang.Kova => {
+            return Rules{
+                line: "//",
+                open: "",
+                close: "",
+                nested: false,
+                quotes: "\"'",
+                triple: "\"",
+            }
+        }
+        Lang.Python, Lang.Toml => {
+            return Rules{
+                line: "#",
+                open: "",
+                close: "",
+                nested: false,
+                quotes: "\"'",
+                triple: "\"'",
+            }
+        }
+        Lang.Yaml, Lang.Ruby => {
+            return Rules{ line: "#", open: "", close: "", nested: false, quotes: "\"'", triple: "" }
+        }
+        Lang.Shell => {
+            return Rules{
+                line: "#",
+                open: "",
+                close: "",
+                nested: false,
+                quotes: "\"'`",
+                triple: "",
+            }
+        }
+        Lang.Html => {
+            return Rules{
+                line: "",
+                open: "<!--",
+                close: "-->",
+                nested: false,
+                quotes: "\"'",
+                triple: "",
+            }
+        }
+        Lang.Markdown => {
+            return Rules{
+                line: "",
+                open: "<!--",
+                close: "-->",
+                nested: false,
+                quotes: "`",
+                triple: "",
+            }
+        }
+        Lang.Json => {
+            return Rules{ line: "", open: "", close: "", nested: false, quotes: "\"", triple: "" }
+        }
+        Lang.Css => {
+            return Rules{
+                line: "",
+                open: "/*",
+                close: "*/",
+                nested: false,
+                quotes: "\"'",
+                triple: "",
+            }
+        }
+        Lang.Lua => {
+            return Rules{
+                line: "--",
+                open: "",
+                close: "",
+                nested: false,
+                quotes: "\"'",
+                triple: "",
+            }
+        }
+        Lang.Sql => {
+            return Rules{
+                line: "--",
+                open: "/*",
+                close: "*/",
+                nested: true,
+                quotes: "\"'",
+                triple: "",
+            }
+        }
+    }
+}
+
+struct Counts {
+    files: u64 = 0,
+    blank: u64 = 0,
+    comment: u64 = 0,
+    code: u64 = 0,
+}
+
+fn (dst: mut Counts)->add(src: Counts) {
+    dst.files += src.files
+    dst.blank += src.blank
+    dst.comment += src.comment
+    dst.code += src.code
+}
+
+struct Lexer {
+    depth: usize = 0,
+    quote: u8 = 0,
+    width: usize = 0,
+    escapes: bool = false,
+    across_lines: bool = false,
+    in_tag: bool = false,
+    long_width: usize = 0,
+    raw_end: String = "",
+}
+
+fn at(bytes: []u8, i: usize, marker: String) bool {
+    return (
+        marker.len() != 0
+        && i + marker.len() <= bytes.len()
+        && bytes[i..<(i + marker.len())] == marker.bytes()
+    )
+}
+
+fn has_byte(bytes: []u8, needle: u8) bool {
+    for b in bytes {
+        if b == needle {
+            return true
+        }
+    }
+    return false
+}
+
+fn space(b: u8) bool {
+    return b == ' ' || b == '\t' || b == '\r' || b == 11 || b == 12
+}
+
+fn (lang: Lang).hash_boundary(bytes: []u8, i: usize) bool {
+    if i == 0 {
+        return true
+    }
+    let prev: u8 = bytes[i - 1]
+    match lang {
+        Lang.Shell => return space(prev) || has_byte(";|&()<>", prev)
+        Lang.Yaml => return space(prev)
+        _ => return true
+    }
+}
+
+// Width of Lua's [=*[ or ]=*] (zero if it is not a delimiter).
+fn lua_delimiter(bytes: []u8, start: usize, bracket: u8) usize {
+    if start >= bytes.len() || bytes[start] != bracket {
+        return 0
+    }
+    var i: usize = start + 1
+    for i < bytes.len() && bytes[i] == '=' {
+        i += 1
+    }
+    if i < bytes.len() && bytes[i] == bracket {
+        return i - start + 1
+    }
+    return 0
+}
+
+fn directive(bytes: []u8, marker: String) bool {
+    return at(bytes, 0, marker) && (bytes.len() == marker.len() || space(bytes[marker.len()]))
+}
+
+// Return the length of the raw opener, or zero. Build the closing marker once.
+fn (lex: mut Lexer)->raw_open(lang: Lang, bytes: []u8, start: usize) usize {
+    if lang == Lang.Rust && bytes[start] == 'r' {
+        var end: usize = start + 1
+        for end < bytes.len() && bytes[end] == '#' {
+            end += 1
+        }
+        if end < bytes.len() && bytes[end] == '"' {
+            lex.raw_end = "\"${String.over(bytes[(start + 1)..<end])}"
+            return end - start + 1
+        }
+    } else if lang == Lang.Cpp && at(bytes, start, "R\"") {
+        let name: usize = start + 2
+        var end: usize = name
+        for end < bytes.len() && end - name <= 16 {
+            let b: u8 = bytes[end]
+            if b == '(' {
+                lex.raw_end = ")${String.over(bytes[name..<end])}\""
+                return end - start + 1
+            }
+            if space(b) || b == ')' || b == '\\' {
+                break
+            }
+            end += 1
+        }
+    }
+    return 0
+}
+
+fn (lex: mut Lexer)->scan_line(row: mut Counts, lang: Lang, r: Rules, bytes: []u8) {
+    // Ruby's block comment delimiters must start in column one.
+    if lang == Lang.Ruby && lex.quote == 0 {
+        if lex.depth > 0 {
+            row.comment += 1
+            if directive(bytes, "=end") {
+                lex.depth = 0
+            }
+            return
+        }
+        if directive(bytes, "=begin") {
+            lex.depth = 1
+            row.comment += 1
+            return
+        }
+    }
+    var code: bool = (
+        lex.quote != 0 || lex.raw_end.len() != 0 || (lex.long_width != 0 && lex.depth == 0)
+    )
+    var comment: bool = lex.depth != 0
+    var continued = false
+    var i: usize = 0
+    for i < bytes.len() {
+        let b: u8 = bytes[i]
+        if lex.raw_end.len() != 0 {
+            if at(bytes, i, lex.raw_end) {
+                i += lex.raw_end.len()
+                lex.raw_end = ""
+            } else {
+                i += 1
+            }
+            continue
+        }
+        if lex.long_width != 0 {
+            if lua_delimiter(bytes, i, ']') == lex.long_width {
+                i += lex.long_width
+                lex.long_width = 0
+                lex.depth = 0
+            } else {
+                i += 1
+            }
+            continue
+        }
+        if lex.depth > 0 {
+            if at(bytes, i, r.close) {
+                lex.depth -= 1
+                i += r.close.len()
+            } else if r.nested && at(bytes, i, r.open) {
+                lex.depth += 1
+                i += r.open.len()
+            } else {
+                i += 1
+            }
+            continue
+        }
+        if lex.quote != 0 {
+            if lex.escapes && b == '\\' {
+                if i + 1 == bytes.len() {
+                    continued = true
+                    break
+                }
+                i += 2
+            } else if (
+                b == lex.quote
+                && (
+                    lex.width == 1
+                    || (i + 2 < bytes.len() && bytes[i + 1] == b && bytes[i + 2] == b)
+                )
+            ) {
+                i += lex.width
+                lex.quote = 0
+            } else {
+                i += 1
+            }
+            continue
+        }
+        if at(bytes, i, r.open) {
+            comment = true
+            lex.depth = 1
+            i += r.open.len()
+            continue
+        }
+        if at(bytes, i, r.line) && lang.hash_boundary(bytes, i) {
+            comment = true
+            if lang == Lang.Lua {
+                let width: usize = lua_delimiter(bytes, i + 2, '[')
+                if width != 0 {
+                    lex.long_width = width
+                    lex.depth = 1
+                    i += 2 + width
+                    continue
+                }
+            }
+            break
+        }
+        if space(b) {
+            i += 1
+            continue
+        }
+        code = true
+        let raw: usize = lex->raw_open(lang, bytes, i)
+        if raw != 0 {
+            i += raw
+            continue
+        }
+        if lang == Lang.Lua && b == '[' {
+            let width: usize = lua_delimiter(bytes, i, '[')
+            if width != 0 {
+                lex.long_width = width
+                i += width
+                continue
+            }
+        }
+        // Zig's multiline string syntax consumes the rest of this physical line.
+        if lang == Lang.Zig && at(bytes, i, "\\\\") {
+            break
+        }
+        if lang == Lang.Html {
+            if b == '<' {
+                lex.in_tag = true
+            }
+            if b == '>' {
+                lex.in_tag = false
+            }
+        }
+        let template: bool = b == '`' && (lang == Lang.JavaScript || lang == Lang.TypeScript)
+        let rust_lifetime: bool = (
+            lang == Lang.Rust
+            && b == '\''
+            && !(i + 2 < bytes.len() && (bytes[i + 2] == '\'' || bytes[i + 1] == '\\'))
+        )
+        if (
+            (has_byte(r.quotes, b) || template)
+            && !rust_lifetime
+            && (lang != Lang.Html || lex.in_tag)
+        ) {
+            lex.quote = b
+            lex.width = 1
+            if (
+                (has_byte(r.triple, b) || (lang == Lang.Java && b == '"'))
+                && i + 2 < bytes.len()
+                && bytes[i + 1] == b
+                && bytes[i + 2] == b
+            ) {
+                lex.width = 3
+            }
+            lex.escapes = (
+                !(lang == Lang.Go && b == '`')
+                && !(lang == Lang.Shell && b == '\'')
+                && !(lang == Lang.Toml && b == '\'')
+                && lang != Lang.Html
+                && lang != Lang.Sql
+            )
+            lex.across_lines = (
+                lex.width == 3
+                || template
+                || (lang == Lang.Go && b == '`')
+                || lang == Lang.Html
+                || lang == Lang.Shell
+                || lang == Lang.Sql
+                || lang == Lang.Ruby
+                || (lang == Lang.Rust && b == '"')
+            )
+            i += lex.width
+        } else if lang == Lang.Shell && b == '\\' && i + 1 < bytes.len() {
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    if !lex.across_lines && !continued {
+        lex.quote = 0
+    }
+    if code {
+        row.code += 1
+    } else if comment {
+        row.comment += 1
+    } else {
+        row.blank += 1
+    }
+}
+
+fn (lang: Lang).count(bytes: []u8) Counts {
+    let r: Rules = lang.rules()
+    var row = Counts{ files: 1, .. }
+    var lex = Lexer{ .. }
+    var start: usize = 0
+    for i, b in bytes {
+        if b == '\n' {
+            var end: usize = i
+            if end > start && bytes[end - 1] == '\r' {
+                end -= 1
+            }
+            lex->scan_line(mut row, lang, r, bytes[start..<end])
+            start = i + 1
+        }
+    }
+    if start < bytes.len() {
+        lex->scan_line(mut row, lang, r, bytes[start..])
+    }
+    return row
+}

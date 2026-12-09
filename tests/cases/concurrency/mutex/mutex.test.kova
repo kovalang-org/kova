@@ -1,0 +1,287 @@
+import std
+import std::random
+import std::stdout
+import std::testing
+
+// Every way out of a `lock`'s block unlocks: the next `lock` of the same mutex, by the same
+// task, would panic if it didn't.
+test "the block's end, `return`, `break`, `continue` and `try` each unlock" {
+    let m = std::Mutex<List<u64>>.new(List<u64>.new())
+    add(m, 1)
+    testing::expect(first_over(m, 0) == 1)
+    testing::expect(first_over(m, 5) == null)
+    for n in 2..<6 {
+        lock mut m {
+            if n == 3 {
+                continue
+            }
+            m->push(u64(n))
+            if n == 4 {
+                break
+            }
+        }
+    }
+    testing::expect(checked_add(m, 7).error == null)
+    testing::expect(checked_add(m, 8).error != null)
+    lock m {
+        testing::expect_eq("${m}", "[1, 2, 4, 7]")
+    }
+}
+
+fn add(m: std::Mutex<List<u64>>, x: u64) {
+    lock mut m {
+        m->push(x)
+    }
+}
+
+fn first_over(m: std::Mutex<List<u64>>, floor: u64) ?u64 {
+    lock m {
+        for x in m {
+            if x > floor {
+                return x
+            }
+        }
+    }
+    return null
+}
+
+enum TooMany implements std::Error {
+    Full,
+}
+
+fn full(xs: []u64) !TooMany {
+    if xs.len() >= 4 {
+        return TooMany.Full
+    }
+}
+
+fn checked_add(m: std::Mutex<List<u64>>, x: u64) !TooMany {
+    lock mut m {
+        try full(m)
+        m->push(x)
+    }
+}
+
+// A `let` declared without a value is assigned in a `lock`'s block, as in a branch; the
+// data itself is replaced whole, and a copy of it leaves.
+test "a `let` assigned in the block, and the data replaced" {
+    let m = std::Mutex<List<String>>.new(List<String>.new())
+    let before: usize
+    lock mut m {
+        m->push("ada")
+        before = m.len()
+        m.* = List<String>.from(["bob", "cy"])
+    }
+    let copy: List<String>
+    lock m {
+        copy = m.clone()
+    }
+    testing::expect(before == 1)
+    testing::expect_eq("${copy}", "[\"bob\", \"cy\"]")
+}
+
+// Two mutexes, one inside the other's block; mutexes in a list, each locked by index.
+test "two mutexes at once, and mutexes in a list" {
+    let a = std::Mutex<u64>.new(1)
+    let b = std::Mutex<u64>.new(2)
+    lock mut a {
+        lock b {
+            a.* += b
+        }
+    }
+    let ms: [_]std::Mutex<u64> = [std::Mutex<u64>.new(10), std::Mutex<u64>.new(20)]
+    for i in 0..<2 {
+        lock mut ms[i] {
+            ms[i].* += 1
+        }
+    }
+    lock a {
+        lock ms[1] {
+            testing::expect(a == 3 && ms[1] == 21)
+        }
+    }
+}
+
+enum Slot {
+    Held {
+        count: std::Mutex<u64>,
+    },
+    Empty,
+}
+
+// What can be locked is a place: a loop's item, a name a pattern binds, an item whose
+// index is worked out; each mention of it in the block is the data.
+test "an item, a binding and an index worked out" {
+    let ms: [_]std::Mutex<u64> = [std::Mutex<u64>.new(1), std::Mutex<u64>.new(2)]
+    for m in ms {
+        lock mut m {
+            m.* *= 10
+        }
+    }
+    let i: usize = 1
+    lock ms[i - 1] {
+        lock ms[i] {
+            testing::expect(ms[i - 1] == 10 && ms[i] == 20)
+        }
+    }
+    let slot = Slot.Held{ count: std::Mutex<u64>.new(5) }
+    match slot {
+        Slot.Held => {
+            lock mut slot.count {
+                slot.count.* += 1
+            }
+        }
+        Slot.Empty => {}
+    }
+    match slot {
+        Slot.Held => {
+            lock slot.count {
+                testing::expect(slot.count == 6)
+            }
+        }
+        Slot.Empty => {}
+    }
+}
+
+struct Counter {
+    hits: std::Mutex<u64>,
+}
+
+fn (counter: Counter).hit(times: u64) {
+    for _ in 0..<times {
+        lock mut counter.hits {
+            counter.hits.* += 1
+        }
+    }
+}
+
+// Tasks on threads share one borrowed counter: no hit is lost.
+// Where the checker can't see a mutex, borrowed as `std::Format` or through a type parameter, as
+// a `Map`'s `format` writes its values, a mutex is written as its type, as a function value
+// is: never its state nor its data, which only `lock` reaches.
+test "a mutex the checker can't see formatted is written as its type" {
+    let m = std::Mutex<u64>.new(1)
+    let r = std::ReadWriteMutex<String>.new("secret")
+    testing::expect_eq(bracketed(m), "[std::Mutex<u64>]")
+    testing::expect_eq(bracketed(r), "[std::ReadWriteMutex<String>]")
+    var ms = Map<String, std::Mutex<u64>>.new()
+    ms->put("a", std::Mutex<u64>.new(5))
+    testing::expect_eq(bracketed(ms), "[[\"a\": std::Mutex<u64>]]")
+}
+
+fn bracketed(x: std::Format) String {
+    return "[${x}]"
+}
+
+test "tasks on the real io change one mutex's data" (io: std::Io) {
+    let counter = Counter{ hits: std::Mutex<u64>.new(0) }
+    taskgroup (io) {
+        for _ in 0..<8 {
+            spawn counter.hit(1000)
+        }
+    }
+    lock counter.hits {
+        testing::expect(counter.hits == 8000)
+    }
+}
+
+fn double(xs: mut []u64) {
+    for x in mut xs {
+        x.* *= 2
+    }
+}
+
+// Inside a `lock`, a `taskgroup`'s tasks borrow the data, and end before the `lock`'s block does.
+test "the tasks of a block inside the `lock` borrow the data" (io: std::Io) {
+    let m = std::Mutex<List<u64>>.new(List<u64>.from([1, 2, 3, 4]))
+    lock mut m {
+        taskgroup (io) {
+            for part in mut m.chunks(2) {
+                spawn double(mut part)
+            }
+        }
+        testing::expect_eq("${m}", "[2, 4, 6, 8]")
+    }
+}
+
+fn print_pair(name: u8, m: std::Mutex<u64>, io: std::Io) !std::IoError {
+    lock mut m {
+        try stdout::print("${name}<", io)  // a switch point inside the lock
+        m.* += 1
+        try stdout::print(">${name} ", io)
+    }
+}
+
+// On the simulated world each `lock` is a switch point, and a task waits there while
+// another holds the mutex: no pair of prints interleaves, in the seed's order. With another
+// seed, `--seed=7`, the order differs, and the test fails, showing it.
+test "tasks on the simulated world wait their turn at `lock`" (sim: testing::World) {
+    let m = std::Mutex<u64>.new(0)
+    let io: std::Io = sim.io()
+    taskgroup (io) {
+        for name in 1..=3 {
+            try spawn print_pair(u8(name), m, io)
+        }
+        try print_pair(0, m, io)
+    }
+    testing::expect_eq(sim.stdout(), "0<>0 2<>2 1<>1 3<>3 ")
+    lock m {
+        testing::expect(m == 4)
+    }
+}
+
+// Holds the mutex across fifty switch points, so the waiter reaches its `lock`, then fails
+// from inside the block.
+fn grab(m: std::Mutex<u64>, io: std::Io) !std::IoError {
+    lock mut m {
+        m.* += 1
+        var buf = [1]u8.filled(0)
+        for _ in 0..<50 {
+            random::fill(mut buf, io)
+        }
+        return std::IoError.Other
+    }
+}
+
+fn wait_for(m: std::Mutex<u64>) !std::IoError {
+    lock mut m {
+        m.* += 100
+    }
+}
+
+// The first error cancels the block, and a task waiting at `lock` isn't interrupted: it gets
+// the mutex once the holder's block ends, here by its `return`.
+test "a cancelled task still gets the mutex it waits for" (sim: testing::World) {
+    let m = std::Mutex<u64>.new(0)
+    let io: std::Io = sim.io()
+    testing::expect(hold_and_wait(m, io).error != null)
+    lock m {
+        testing::expect(m == 101)
+    }
+}
+
+// On the real io, a task the cancel finds before it starts never starts, so the count
+// varies; every task that reached its `lock` got the mutex, and it is free again.
+test "on the real io, tasks cancelled at `lock` end too" (io: std::Io) {
+    let m = std::Mutex<u64>.new(0)
+    testing::expect(holds_and_waits(m, io).error != null)
+    lock m {
+        testing::expect(m % 100 <= 4 && m <= 404)
+    }
+}
+
+fn hold_and_wait(m: std::Mutex<u64>, io: std::Io) !std::IoError {
+    taskgroup (io) {
+        try spawn grab(m, io)
+        try spawn wait_for(m)
+    }
+}
+
+fn holds_and_waits(m: std::Mutex<u64>, io: std::Io) !std::IoError {
+    taskgroup (io) {
+        for _ in 0..<4 {
+            try spawn wait_for(m)
+            try spawn grab(m, io)
+        }
+    }
+}

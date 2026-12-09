@@ -1,0 +1,179 @@
+import std
+import std::math
+
+enum Value implements std::Equality {
+    Nil,
+    Bool {
+        value: bool,
+    },
+    Number {
+        value: f64,
+    },
+    Text {
+        id: usize,
+    },
+    Ref {
+        id: usize,
+    },
+    Clock,
+}
+
+enum ObjKind implements std::Equality {
+    Free,
+    Env,
+    Function,
+    Class,
+    Instance,
+}
+
+// An environment links to its lexical parent, a function to its closure,
+// a class to its superclass, and an instance to its class.
+struct Object {
+    kind: ObjKind,
+    link: usize,
+    node: usize,
+    receiver: usize,
+    marked: bool,
+    entries: Map<usize, Value>,
+}
+
+struct Heap {
+    objects: List<Object>,
+    free: List<usize>,
+    roots: List<Value>,
+    budget: usize,
+}
+
+fn Object.new(kind: ObjKind, link: usize, node: usize, receiver: usize) Object {
+    return Object{
+        kind: kind,
+        link: link,
+        node: node,
+        receiver: receiver,
+        marked: false,
+        entries: Map<usize, Value>.new(),
+    }
+}
+
+fn Heap.new() Heap {
+    var h = Heap{
+        objects: List<Object>.new(),
+        free: List<usize>.new(),
+        roots: List<Value>.new(),
+        budget: 1024,
+    }
+    h.objects->push(Object.new(ObjKind.Free, 0, 0, 0))
+    return h
+}
+
+fn (h: mut Heap)->allocate(kind: ObjKind, link: usize, node: usize, receiver: usize) usize {
+    if h.budget > 0 {
+        h.budget -= 1
+    }
+    let old: ?usize = h.free->pop()
+    let obj = Object.new(kind, link, node, receiver)
+    if old != null {
+        h.objects[old] = own obj
+        return old
+    }
+    let id: usize = h.objects.len()
+    h.objects->push(own obj)
+    return id
+}
+
+// Trace the Lox object graph, including cycles through closures and globals.
+fn (h: mut Heap)->collect(env: usize, globals: usize) {
+    if h.budget != 0 {
+        return
+    }
+    var work = List<usize>.from([env, globals])
+    for v in h.roots {
+        work->push(v.reference())
+    }
+    for work.len() != 0 {
+        let id: usize = work->pop() ?? 0
+        if id == 0 || h.objects[id].marked {
+            continue
+        }
+        h.objects[id].marked = true
+        let object: Object = h.objects[id]
+        work->push(object.link)
+        work->push(object.receiver)
+        for entry in object.entries.entries() {
+            work->push(entry.value.reference())
+        }
+    }
+    var live: usize = 0
+    for id in 1..<h.objects.len() {
+        if h.objects[id].kind == ObjKind.Free {
+            continue
+        }
+        if h.objects[id].marked {
+            h.objects[id].marked = false
+            live += 1
+        } else {
+            h.objects[id] = Object.new(ObjKind.Free, 0, 0, 0)
+            h.free->push(id)
+        }
+    }
+    h.budget = live + 1024
+}
+
+fn (v: Value).reference() usize {
+    match v {
+        Value.Ref => return v.id
+        _ => return 0
+    }
+}
+
+fn (v: Value).truth() bool {
+    match v {
+        Value.Nil => return false
+        Value.Bool => return v.value
+        _ => return true
+    }
+}
+
+fn (a: Value) == (b: Value) bool {
+    match a {
+        Value.Nil => {
+            match b {
+                Value.Nil => return true
+                _ => return false
+            }
+        }
+        Value.Clock => {
+            match b {
+                Value.Clock => return true
+                _ => return false
+            }
+        }
+        Value.Bool => {
+            match b {
+                Value.Bool => return a.value == b.value
+                _ => return false
+            }
+        }
+        Value.Number => {
+            match b {
+                Value.Number => {
+                    return (
+                        (
+                            a.value == b.value
+                            && (a.value != 0.0 || f64.to_bits(a.value) == f64.to_bits(b.value))
+                        )
+                        || (math::is_nan(a.value) && math::is_nan(b.value))
+                    )
+                }
+                _ => return false
+            }
+        }
+        Value.Text => {
+            match b {
+                Value.Text => return a.id == b.id
+                _ => return false
+            }
+        }
+        Value.Ref => return a.id == b.reference()
+    }
+}

@@ -1,0 +1,147 @@
+// design/concurrency.md's samples of the `taskgroup` block, as written but for the stand-in
+// types each needs.
+import std
+import std::stderr
+import std::http
+import std::time
+import samples::net
+
+fn fetch_all(urls: []String, client: http::Client, io: std::Io) List<Page>!std::IoError {
+    var pages = List<Page>.new()
+    taskgroup (io) {
+        for url in urls {
+            pages->push(try spawn fetch(url, client, io))  // borrows url and client until the `}`: no clone; io reaches it narrowed
+        }
+    }  // the first error cancels the rest and returns here; else every page is pushed, in spawn order
+    return pages
+}
+
+// `fetch_all` in batches of eight: a block has no cap, so a loop around it
+// bounds the fetches at work, and each batch waits for its slowest.
+fn fetch_batches(urls: []String, client: http::Client, io: std::Io) List<Page>!std::IoError {
+    var pages = List<Page>.new()
+    for batch in urls.chunks(8) {
+        taskgroup (io) {
+            for url in batch {
+                pages->push(try spawn fetch(url, client, io))
+            }
+        }
+    }
+    return pages
+}
+
+// A page as `fetch` gives it: a 404 is a page too, and its status says so.
+struct Page {
+    url: String,
+    status: u16,
+    body: String,
+}
+
+// design/concurrency.md's `fetch`: the page at `url`, its head and its body within five
+// seconds.
+fn fetch(url: String, client: http::Client, io: std::Io) Page!std::IoError {
+    let io_request: std::Io = io.within(5s)  // five seconds from here, for the head and the body
+    let request = http::ClientRequest.new(http::Method.Get, url.clone())
+    var response: http::ClientResponse = try client.send(request, io_request)  // returns at the head
+    let body: String = try response.body->read_all(1024 * 1024, io_request)
+    return Page{ url: url.clone(), status: response.status, body: own body }
+}
+
+struct User {
+    name: String,
+}
+
+struct Info {
+    bio: String,
+}
+
+struct Settings {
+    theme: String,
+}
+
+struct Profile {
+    user: User,
+    info: Info,
+    settings: Settings,
+}
+
+enum InfoError implements std::Error, std::Equality {
+    Missing,
+}
+
+enum LoadError implements std::Error, std::Equality {
+    NoUser,
+    Info {
+        cause: InfoError,
+    },
+}
+
+fn load_user(id: u64, client: http::Client, io: std::Io) User!LoadError {
+    let user: Page!std::IoError = fetch("http://site/users/${id}", client, io)
+    if user.error != null || user.status != 200 {
+        return LoadError.NoUser
+    }
+    return User{ name: user.body.clone() }
+}
+
+fn load_info(id: u64, client: http::Client, io: std::Io) Info!InfoError {
+    let info: Page!std::IoError = fetch("http://site/info/${id}", client, io)
+    if info.error != null || info.status != 200 {
+        return InfoError.Missing
+    }
+    return Info{ bio: info.body.clone() }
+}
+
+fn load_settings(id: u64, io: std::Io) Settings!LoadError {
+    if io.cancelled() {
+        return LoadError.NoUser
+    }
+    if id % 2 == 0 {
+        return Settings{ theme: "dark" }
+    }
+    return Settings{ theme: "light" }
+}
+
+fn load_profile(id: u64, client: http::Client, io: std::Io) Profile!LoadError {
+    let user: User
+    let info: Info!InfoError  // no `try`: its error is handled below, and cancels nothing
+    let settings: Settings
+    taskgroup (io) {
+        user = try spawn load_user(id, client, io)
+        info = spawn load_info(id, client, io)
+        settings = try spawn load_settings(id, io)
+    }
+    if info.error != null {
+        return LoadError.Info{ cause: info.error }
+    }
+    return Profile{ user: own user, info: own info, settings: own settings }
+}
+
+// What every handler shares: the names it has served, behind a lock.
+struct App {
+    served: std::Mutex<List<String>>,
+}
+
+fn serve(listener: mut net::Listener, app: App, io: std::Io) {
+    taskgroup (io) {
+        for {
+            let conn: net::Connection!net::AcceptError = listener->accept(io)
+            if conn.error != null {
+                break
+            }
+            spawn handle(own conn, app, io)  // moves the connection in, borrows app
+        }
+    }  // every handler has finished
+}
+
+// Owns its connection, and borrows app together with every other handler.
+fn handle(conn: own net::Connection, app: App, io: std::Io) {
+    let served: !std::IoError = time::sleep(conn.work, io)
+    if served.error != null {
+        stderr::print("${conn.name}: ${served.error}\n", io)
+        return
+    }
+    lock mut app.served {
+        app.served->push(own conn.name)
+    }
+}

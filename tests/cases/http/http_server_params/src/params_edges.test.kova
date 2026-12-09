@@ -1,0 +1,61 @@
+import std
+import std::http
+import std::testing
+
+test "an absolute target without a path routes to root without rewriting escaped_path" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    let replies: List<String> = try requests_to_params(
+        [
+            "GET http://shop?flag HTTP/1.1\r\nhost: shop\r\n\r\n",
+            "GET http://shop/?flag HTTP/1.1\r\nhost: shop\r\n\r\n",
+        ],
+        io,
+    )
+    testing::expect(replies[0].starts_with("HTTP/1.1 200 OK\n"))
+    testing::expect(replies[0].ends_with("\n\n[ ]"))
+    testing::expect(replies[1].starts_with("HTTP/1.1 200 OK\n"))
+    testing::expect(replies[1].ends_with("\n\n[/ ]"))
+}
+
+fn show_root_path(req: http::Request, _: bool, _: std::Io) http::Response!std::IoError {
+    testing::expect_eq(req.query.first("flag"), "")
+    return http::Response.text(200, "[${req.escaped_path} ]")
+}
+
+test "path validation checks whole decoded segments exactly once" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let replies: List<String> = try requests_to_params(
+        [
+            "GET /items/%2E%2e HTTP/1.1\r\nhost: shop\r\n\r\n",
+            "GET /items/a\x00b HTTP/1.1\r\nhost: shop\r\n\r\n",
+            "GET /items/%252e%252e HTTP/1.1\r\nhost: shop\r\n\r\n",
+            "GET /items/%2500 HTTP/1.1\r\nhost: shop\r\n\r\n",
+        ],
+        io,
+    )
+    testing::expect(replies[0].starts_with("HTTP/1.1 400 Bad Request\n"))
+    testing::expect(replies[1].starts_with("HTTP/1.1 400 Bad Request\n"))
+    testing::expect(replies[2].starts_with("HTTP/1.1 200 OK\n"))
+    testing::expect(replies[2].ends_with("\n\n%2e%2e /items/%252e%252e"))
+    testing::expect(replies[3].starts_with("HTTP/1.1 200 OK\n"))
+    testing::expect(replies[3].ends_with("\n\n%00 /items/%2500"))
+}
+
+test "read_form decodes across chunk boundaries and limits the sum of the chunks" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    let head = "POST /form?name=query HTTP/1.1\r\nhost: shop\r\ncontent-type: application/x-www-form-urlencoded\r\ntransfer-encoding: chunked\r\n\r\n"
+    let replies: List<String> = try requests_to_params(
+        [
+            "${head}f\r\nname=A+B&name=%\r\n7\r\n2b&flag\r\n0\r\n\r\n",
+            "${head}11\r\n01234567890123456\r\n10\r\n0123456789012345\r\n0\r\n\r\n",
+        ],
+        io,
+    )
+    testing::expect(replies[0].starts_with("HTTP/1.1 200 OK\n"))
+    testing::expect(replies[0].ends_with("\n\nname=A B;name=+;flag=;"))
+    testing::expect(replies[1].starts_with("HTTP/1.1 413 Content Too Large\n"))
+}

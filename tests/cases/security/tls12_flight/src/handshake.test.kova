@@ -1,0 +1,88 @@
+// Whole TLS 1.2 handshakes against the fake peer (`peer.kova`), which agrees on the keys
+// apart from `std::tls`: each suite over X25519 and P-256, then each way a server may vary
+// one. A test of AES-GCM passes at once where the machine can't run it, as the client offers
+// it nowhere then (`crypto::aes_gcm_available()`).
+import std
+import std::testing
+
+// A whole handshake of ChaCha20-Poly1305 and X25519 by the ECDSA leaf, `plan` its variant.
+fn (plan: Plan).whole(io: std::Io) !std::IoError {
+    let seen: Seen = try plan.against("tls12.example", ROOT, io)
+    testing::expect_eq(seen.outcome, SHAKEN)
+    testing::expect_eq(seen.heard, WHOLE)
+}
+
+// The honest plan of ChaCha20-Poly1305, ECDSA and X25519.
+fn chacha() Plan {
+    return Plan.new(0xcca9, 0x001d)
+}
+
+test "ECDSA with SHA-384 by a P-256 key, as TLS 1.2 allows: its schemes name no curve" (
+    sim: testing::World,
+) {
+    var plan: Plan = chacha()
+    plan.scheme = 0x0503
+    let io: std::Io = sim.io()
+    try plan.whole(io)
+}
+
+test "a server without the extended master secret: the master secret of the randoms" (
+    sim: testing::World,
+) {
+    var plan: Plan = chacha()
+    plan.ems = false
+    let io: std::Io = sim.io()
+    try plan.whole(io)
+}
+
+test "a ServerHello with no extensions at all: no renegotiation_info, no extended master secret" (
+    sim: testing::World,
+) {
+    var plan: Plan = chacha()
+    plan.ems = false
+    plan.own_extensions = false
+    let io: std::Io = sim.io()
+    try plan.whole(io)
+}
+
+test "supported_groups in a ServerHello, as BigIP's, and server_name's empty answer: passed over" (
+    sim: testing::World,
+) {
+    var plan: Plan = chacha()
+    plan.extensions = extension(10, [u8(0), 2, 0, 0x1d])
+    plan.extensions->append(extension(0, ""))
+    let io: std::Io = sim.io()
+    try plan.whole(io)
+}
+
+test "a CertificateRequest: answered with an empty Certificate, before the key exchange" (
+    sim: testing::World,
+) {
+    var plan: Plan = chacha()
+    plan.request = true
+    let io: std::Io = sim.io()
+    let seen: Seen = try plan.against("tls12.example", ROOT, io)
+    testing::expect_eq(seen.outcome, SHAKEN)
+    testing::expect_eq(seen.heard, "certificate of 0 bytes, ${WHOLE}")
+}
+
+test "the server's flight in one record, and a warning alert before it: read as sent" (
+    sim: testing::World,
+) {
+    var plan: Plan = chacha()
+    plan.flaw = Flaw.PackedFlight
+    let io: std::Io = sim.io()
+    try plan.whole(io)
+    var warned: Plan = chacha()
+    warned.flaw = Flaw.WarningFirst
+    try warned.whole(io)
+}
+
+test "after the handshake, warning alerts and empty records are passed over" (sim: testing::World) {
+    var plan: Plan = chacha()
+    plan.after->push(List<u8>.from([u8(21), 1, 112]))
+    plan.after->push(List<u8>.from([u8(23)]))
+    plan.after->push(List<u8>.from([u8(21), 1, 90]))
+    let io: std::Io = sim.io()
+    try plan.whole(io)
+}

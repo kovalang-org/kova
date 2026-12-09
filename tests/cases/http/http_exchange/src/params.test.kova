@@ -1,0 +1,67 @@
+import std
+import std::http
+import std::net
+import std::testing
+
+fn form_exchange(req: mut http::Request, _: App, io: std::Io) http::Response!std::IoError {
+    try req->read_form(32, io)
+    return http::Response.empty(204)
+}
+
+fn root_exchange(_: http::Request, _: App, _: std::Io) http::Response!std::IoError {
+    return http::Response.empty(204)
+}
+
+fn params_attempts(address: String, stop: std::Stop, io: std::Io) !std::IoError {
+    try refusal(
+        address,
+        "GET http://shop HTTP/1.1\r\nhost: shop\r\n\r\n",
+        "HTTP/1.1 204 No Content",
+        io,
+    )
+    try refusal(
+        address,
+        "GET /%2e?x=3 HTTP/1.1\r\nhost: shop\r\n\r\n",
+        "HTTP/1.1 400 Bad Request",
+        io,
+    )
+    try refusal(
+        address,
+        "POST /form HTTP/1.1\r\nhost: shop\r\ncontent-type: text/plain\r\ncontent-length: 3\r\n\r\na=b",
+        "HTTP/1.1 415 Unsupported Media Type",
+        io,
+    )
+    stop.request()
+}
+
+test "routing and form refusals record the escaped path and no server fault" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var listener = try net::Listener.open("127.0.0.1:0", io)
+    let address = "127.0.0.1:${listener.port()}"
+    let stop = std::Stop.new()
+    let app = App{ records: std::Mutex<List<http::Exchange>>.new(List<http::Exchange>.new()) }
+    var table = http::Routes<App>.new()
+    table->add(http::Method.Get, "/", root_exchange)
+    table->add(http::Method.Post, "/form", form_exchange)
+    taskgroup (io) {
+        spawn http::serve(mut listener, table, app, http::Limits{ .. }, stop, remember, io)
+        try spawn params_attempts(address, stop, io)
+    }
+    lock app.records {
+        testing::expect_eq(app.records.len(), 3)
+        let root: http::Exchange = app.records[0]
+        testing::expect(root.status == 204 && root.escaped_path == "" && root.pattern == "/")
+        let malformed: http::Exchange = app.records[1]
+        testing::expect(malformed.status == 400 && malformed.escaped_path == "/%2e")
+        testing::expect(malformed.pattern == null)
+        let form: http::Exchange = app.records[2]
+        testing::expect(
+            form.status == 415 && form.escaped_path == "/form" && form.pattern == "/form",
+        )
+        for e in app.records {
+            testing::expect(e.complete && e.server_fault == null)
+            testing::expect_eq(e.received, 0)
+            testing::expect_eq(e.sent, 0)
+        }
+    }
+}

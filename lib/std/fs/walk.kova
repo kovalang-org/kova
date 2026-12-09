@@ -1,0 +1,73 @@
+import std
+import std::os
+import std::ptr
+
+// A pre-order walk. `for let e = try walk->next(io)` stops on the first error; handle `next`'s
+// error yourself to continue past a failed descent. Ending or dropping the walk closes its directories.
+pub struct Walk implements std::Cleanup {
+    state: Ptr<u8>,
+    failed: String,
+}
+
+// An entry under the root. `path` is owned and keeps the root as written; `kind`
+// describes the entry itself, not a link's target. The root's children have depth 1.
+pub struct WalkEntry implements std::Equality {
+    // The root as passed to `Walk.open`, followed by the path below it.
+    pub path: String,
+    // Kind of the entry itself (not following symlinks).
+    pub kind: Kind,
+    // Nesting depth below the root (1 for direct children).
+    pub depth: usize,
+}
+
+// Opens and lists `root`, following links in that path. An error here doesn't
+// produce a walk. The root itself is not yielded.
+pub fn Walk.open(root: String, io: std::Io) Walk!std::IoError {
+    var state: Ptr<u8> = ptr::nowhere()
+    try std::IoError.of(os::walk_open(io.world(), io.stop(), root, mut state))
+    return Walk{ state: state, failed: "" }
+}
+
+// Gives the next entry in pre-order, siblings sorted by name bytes, or null at the
+// end. Links below the root are never followed. A child directory is yielded before
+// the walk tries to open and list it. A failed descent reports one error
+// (`walk.failed_path()` names the directory); the next call resumes in walk order,
+// omitting that directory's descendants. Cancellation or timeout ends the walk;
+// later calls give null.
+pub fn (walk: mut Walk)->next(io: std::Io) ?WalkEntry!std::IoError {
+    var path = ""
+    var kind: u8 = 0
+    var depth: usize = 0
+    walk.failed = ""
+    let result: !std::IoError = std::IoError.of(
+        os::walk_next(mut walk.state, io.world(), io.stop(), mut path, mut kind, mut depth),
+    )
+    if result.error != null {
+        walk.failed = own path
+        return result.error
+    }
+    if kind == 0 {
+        return null
+    }
+    return WalkEntry{ path: own path, kind: Kind.of(kind), depth: depth }
+}
+
+// The path of the child directory whose descent failed on the last call to `next`,
+// spelled as in its entry. Null before the first step or after any other result,
+// including a stop.
+// The view can be used until the next step; clone it to keep it longer.
+pub fn (walk: Walk).failed_path() ?String in walk {
+    if walk.failed.len() == 0 {
+        return null
+    }
+    return walk.failed
+}
+
+// After an entry of kind `Dir`, leaves out its descendants. Otherwise does nothing.
+pub fn (walk: mut Walk)->skip_children() {
+    os::walk_skip(mut walk.state)
+}
+
+fn (walk: mut Walk)->cleanup() {
+    os::walk_drop(walk.state)
+}

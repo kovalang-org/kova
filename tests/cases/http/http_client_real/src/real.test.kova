@@ -1,0 +1,144 @@
+import std
+import std::http
+import std::net
+import std::testing
+
+// On the real OS, at 127.0.0.1, port 0: one GET through a client, then the shutdown.
+test "one GET on the real network" (io: std::Io) {
+    var listener = try net::Listener.open("127.0.0.1:0", io)
+    let url = "http://127.0.0.1:${listener.port()}/items/42"
+    let shutdown = std::Stop.new()
+    let app = App{ client: http::Client.new(http::ClientConfig.standard()) }
+    let client = http::Client.new(http::ClientConfig.standard())
+    let got: String
+    taskgroup (io) {
+        spawn http::serve(
+            mut listener,
+            own routes(),
+            app,
+            http::Limits{ .. },
+            shutdown,
+            http::report_faults_to_stderr,
+            io,
+        )
+        got = try spawn get_then_stop(url, client, shutdown, io)
+    }
+    testing::expect_eq(got, "200 text/plain; charset=utf-8 ${url}: item 42")
+}
+
+fn get_then_stop(
+    url: String,
+    client: http::Client,
+    shutdown: std::Stop,
+    io: std::Io,
+) String!std::IoError {
+    let got: String!std::IoError = get_once(url, client, io)
+    shutdown.request()
+    if got.error != null {
+        return got.error
+    }
+    return got
+}
+
+// Eight tasks, each on a thread of its own with a clone of one client, fetch at once: the
+// connections they keep and give back are shared, under ThreadSanitizer too.
+test "many tasks on one client, on the real network" (io: std::Io) {
+    var listener = try net::Listener.open("127.0.0.1:0", io)
+    let base = "http://127.0.0.1:${listener.port()}"
+    let shutdown = std::Stop.new()
+    let app = App{ client: http::Client.new(http::ClientConfig.standard()) }
+    let client = http::Client.new(http::ClientConfig.standard())
+    let got: usize
+    taskgroup (io) {
+        spawn http::serve(
+            mut listener,
+            own routes(),
+            app,
+            http::Limits{ .. },
+            shutdown,
+            http::report_faults_to_stderr,
+            io,
+        )
+        got = try spawn fetch_all(base, client, shutdown, io)
+    }
+    testing::expect_eq(got, 64)
+}
+
+// How many of the 64 bodies the tasks read were the item asked for.
+fn fetch_all(
+    base: String,
+    client: http::Client,
+    shutdown: std::Stop,
+    io: std::Io,
+) usize!std::IoError {
+    var counts = List<usize>.new()
+    taskgroup (io) {
+        for i in 0..<8 {
+            counts->push(try spawn fetch_eight(base, client.clone(), i, io))
+        }
+    }
+    shutdown.request()
+    var total: usize = 0
+    for n in counts {
+        total += n
+    }
+    return total
+}
+
+fn fetch_eight(base: String, client: own http::Client, i: usize, io: std::Io) usize!std::IoError {
+    var n: usize = 0
+    for j in 0..<8 {
+        let id: usize = 10 + i * 8 + j
+        let io_request: std::Io = io.within(5s)
+        var response: http::ClientResponse = try client.send(
+            http::ClientRequest.new(http::Method.Get, "${base}/items/${id}"),
+            io_request,
+        )
+        let body: String = try response.body->read_all(1024, io_request)
+        if body == "item ${id}" {
+            n += 1
+        }
+    }
+    return n
+}
+
+// A peer that reads a POST's head, answers 413 and closes with the body unread, while the
+// client is still sending it: the OS ends the client's write, and the answer, already come,
+// is the response. Thirty-two MiB is more than a connection's buffers on 127.0.0.1 hold.
+test "a peer that refuses while the body is going: its answer is the response" (io: std::Io) {
+    var listener = try net::Listener.open("127.0.0.1:0", io)
+    let url = "http://127.0.0.1:${listener.port()}/upload"
+    let client = http::Client.new(http::ClientConfig.standard())
+    let got: String
+    taskgroup (io) {
+        try spawn refuse_body(mut listener, io)
+        got = try spawn post_big(url, client, io)
+    }
+    testing::expect_eq(got, "413 too large")
+}
+
+fn post_big(url: String, client: http::Client, io: std::Io) String!std::IoError {
+    let io_request: std::Io = io.within(10s)
+    let upload = String.from(List<u8>.filled(32 * 1024 * 1024, 'x'))
+    var response: http::ClientResponse = try client.send(
+        http::ClientRequest.text(http::Method.Post, url.clone(), own upload),
+        io_request,
+    )
+    let body: String = try response.body->read_all(1024, io_request)
+    return "${response.status} ${body}"
+}
+
+fn refuse_body(listener: mut net::Listener, io: std::Io) !std::IoError {
+    let conn: net::Connection = try listener->accept(io)
+    let halves: net::Halves = (own conn).split()
+    var input = std::BufferedReader<net::ReadHalf>.new(own halves.reader)
+    var output: net::WriteHalf = own halves.writer
+    for {
+        let line: ?String = try input->read_line(65536, io)
+        if line == null || line.len() == 0 {
+            break
+        }
+    }
+    let answer = "HTTP/1.1 413 Content Too Large\r\ncontent-length: 9\r\nconnection: close\r\n\r\ntoo large"
+    try output->write(answer, io)
+}

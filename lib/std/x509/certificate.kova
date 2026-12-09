@@ -1,0 +1,766 @@
+// `std::x509`: X.509 certificates (RFC 5280), parsed from DER or PEM, with the fields a TLS
+// client's verification reads. A certificate keeps its DER whole,
+// and its signed part, its names and its signature are views of it; what it says is parsed
+// into fields. A field this parser doesn't read is passed over, and an extension it doesn't
+// know that is marked critical is listed, for a verification to refuse.
+import std
+import std::ascii
+import std::crypto
+import std::der
+
+// The longest name a certificate may hold: an issuer or a subject (its DER), a DNS name.
+const MAX_NAME: usize = 1024
+
+// Object identifiers, the bytes of their DER contents.
+// 1.2.840.113549.1.1.1, 1.2.840.10045.2.1, 1.3.101.112: the keys' algorithms.
+const RSA_ENCRYPTION: [9]u8 = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01]
+const EC_PUBLIC_KEY: [7]u8 = [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01]
+const ED25519: [3]u8 = [0x2b, 0x65, 0x70]
+// 1.2.840.10045.3.1.7, 1.3.132.0.34, 1.3.132.0.33, 1.3.132.0.35: P-256, P-384, P-224, P-521.
+const CURVE_P256: [8]u8 = [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07]
+const CURVE_P384: [5]u8 = [0x2b, 0x81, 0x04, 0x00, 0x22]
+const CURVE_P224: [5]u8 = [0x2b, 0x81, 0x04, 0x00, 0x21]
+const CURVE_P521: [5]u8 = [0x2b, 0x81, 0x04, 0x00, 0x23]
+// 1.2.840.113549.1.1.11 to 13, 1.2.840.113549.1.1.10, 1.2.840.10045.4.3.2 to 4: the
+// signatures' algorithms.
+const SHA256_WITH_RSA: [9]u8 = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b]
+const SHA384_WITH_RSA: [9]u8 = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0c]
+const SHA512_WITH_RSA: [9]u8 = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0d]
+const RSA_PSS: [9]u8 = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0a]
+const ECDSA_WITH_SHA256: [8]u8 = [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02]
+const ECDSA_WITH_SHA384: [8]u8 = [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x03]
+const ECDSA_WITH_SHA512: [8]u8 = [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x04]
+// 1.2.840.113549.1.1.8, 2.16.840.1.101.3.4.2.1 to 3: RSA-PSS's mask function and hashes.
+const MGF1: [9]u8 = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x08]
+const SHA256: [9]u8 = [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01]
+const SHA384: [9]u8 = [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02]
+const SHA512: [9]u8 = [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03]
+// 2.5.29.14, 15, 17, 19, 30, 35, 37: the extensions this parser reads.
+const SUBJECT_KEY_ID: [3]u8 = [0x55, 0x1d, 0x0e]
+const KEY_USAGE: [3]u8 = [0x55, 0x1d, 0x0f]
+const SUBJECT_ALT_NAME: [3]u8 = [0x55, 0x1d, 0x11]
+const BASIC_CONSTRAINTS: [3]u8 = [0x55, 0x1d, 0x13]
+const NAME_CONSTRAINTS: [3]u8 = [0x55, 0x1d, 0x1e]
+const AUTHORITY_KEY_ID: [3]u8 = [0x55, 0x1d, 0x23]
+const EXT_KEY_USAGE: [3]u8 = [0x55, 0x1d, 0x25]
+
+// A certificate, parsed.
+pub struct Certificate {
+    // 1, 2 or 3.
+    pub version: u8,
+    // The serial number: its INTEGER's bytes, big-endian, not negative.
+    pub serial: List<u8>,
+    // The algorithm the issuer signed with, the same in the signed part and outside it; null
+    // for one `std::crypto` doesn't verify: SHA-1's, MD5's, Ed25519's, RSA-PSS's with other
+    // parameters than its hash's for MGF1 and its length of salt, any other.
+    pub signature_algorithm: ?crypto::SignatureAlgorithm,
+    // The start of the validity period (inclusive, to the second).
+    pub not_before: std::Timestamp,
+    // The end of the validity period (inclusive, to the second).
+    pub not_after: std::Timestamp,
+    // The subject's key; null for one `std::crypto` doesn't verify with: of another algorithm
+    // (Ed25519, P-224, P-521, DSA, one not known), or RSA's that `crypto::PublicKey.rsa`
+    // refuses, of fewer than 2,048 bits or more than 8,192, or even, or its exponent even or 1.
+    pub public_key: ?crypto::PublicKey,
+    // The extensions this parser reads; each is null or empty where the certificate has none.
+    pub basic_constraints: ?BasicConstraints,
+    // The key usage's bits, RFC 5280's bit 0 (digitalSignature) as 1 to bit 8
+    // (decipherOnly) as 256.
+    pub key_usage: ?u16,
+    // The extended key usage's purposes, each an object identifier in its dotted form, as
+    // `1.3.6.1.5.5.7.3.1` (serverAuth).
+    pub extended_key_usage: List<String>,
+    // Subject alternative DNS names as spelled in the certificate.
+    pub dns_names: List<String>,
+    // Subject alternative IP addresses (4 bytes for IPv4, 16 bytes for IPv6).
+    pub ip_addresses: List<List<u8>>,
+    // Permitted DNS name subtrees from the Name Constraints extension.
+    pub permitted_dns: List<String>,
+    // Excluded DNS name subtrees from the Name Constraints extension.
+    pub excluded_dns: List<String>,
+    // Permitted IP address ranges from the Name Constraints extension.
+    pub permitted_ips: List<IpRange>,
+    // Excluded IP address ranges from the Name Constraints extension.
+    pub excluded_ips: List<IpRange>,
+    // Authority Key Identifier keyIdentifier octets, or empty if absent.
+    pub authority_key_id: List<u8>,
+    // Subject Key Identifier octets, or empty if absent.
+    pub subject_key_id: List<u8>,
+    // The extensions marked critical that this parser doesn't read, each an object
+    // identifier in its dotted form: a subject alternative name with no DNS name, IP address,
+    // email address or URI, and name constraints on any other kind of name, among them.
+    pub unhandled_critical: List<String>,
+    // Which of email addresses and URIs it has among its subject alternative names, and which
+    // its name constraints, critical or not, are on: a bit each (`kind_bit`). A TLS client
+    // matches neither kind, so reads no such constraint, but refuses a certificate with a name
+    // of a kind one above it constrains (RFC 5280 4.2.1.10, as rustls-webpki).
+    alt_kinds: u16,
+    constrained_kinds: u16,
+    bytes: List<u8>,
+    tbs_span: Span,
+    issuer_span: Span,
+    subject_span: Span,
+    signature_span: Span,
+}
+
+// Where a part of a certificate lies in its DER.
+struct Span {
+    at: usize,
+    end: usize,
+}
+
+// Parsed X.509 Basic Constraints extension.
+pub struct BasicConstraints {
+    // Whether the certificate belongs to a certificate authority.
+    pub is_ca: bool,
+    // The most certificates that may come between this one and the end of a chain, if it
+    // says.
+    pub max_path_len: ?u64,
+}
+
+// The addresses whose bits under `mask` are those of `address`: 4 bytes each, or 16.
+pub struct IpRange {
+    // Network prefix address bytes (4 bytes for IPv4, 16 bytes for IPv6).
+    pub address: List<u8>,
+    // Subnet mask bytes matching `address`'s length.
+    pub mask: List<u8>,
+}
+
+// Parses the DER of one certificate, all of `bytes`. A field that isn't DER, or holds a value
+// a certificate doesn't, is an error; so is anything after the certificate.
+pub fn Certificate.parse(bytes: []u8) Certificate!ParseError {
+    let parsed: Certificate!der::ParseError = read_certificate(bytes)
+    if parsed.error != null {
+        return from_der(parsed.error)
+    }
+    return parsed
+}
+
+fn read_certificate(bytes: []u8) Certificate!der::ParseError {
+    var top = der::Cursor.over(bytes)
+    var outer: der::Cursor = try top->read(bytes, der::SEQUENCE)
+    try top.finish()
+    let tbs_value: der::Value = try outer->read_value(bytes, der::SEQUENCE)
+    var tbs: der::Cursor = tbs_value.body
+    let outer_algorithm: der::Cursor = try outer->read(bytes, der::SEQUENCE)
+    let signature: der::Cursor = try outer->bit_bytes(bytes)
+    try outer.finish()
+
+    let version: u8
+    let explicit: ?der::Cursor = try tbs->read_optional(bytes, 0xa0)
+    if explicit != null {
+        var field: der::Cursor = explicit
+        let number: der::Cursor = try field->integer(bytes)
+        try field.finish()
+        let n: u64 = try number.unsigned(bytes)
+        if n > 2 {
+            return der::fail(number.at, der::ParseErrorKind.BadValue)
+        }
+        version = u8(n) + 1
+    } else {
+        version = 1
+    }
+    let serial: der::Cursor = try tbs->integer(bytes)
+    if serial.negative(bytes) {
+        return der::fail(serial.at, der::ParseErrorKind.BadValue)
+    }
+    let inner_algorithm: der::Cursor = try tbs->read(bytes, der::SEQUENCE)
+    if inner_algorithm.rest(bytes) != outer_algorithm.rest(bytes) {
+        return der::fail(outer_algorithm.at, der::ParseErrorKind.BadValue)
+    }
+    let algorithm: ?crypto::SignatureAlgorithm = try signature_algorithm(bytes, inner_algorithm)
+    let issuer: Span = try read_name(bytes, mut tbs)
+    var validity: der::Cursor = try tbs->read(bytes, der::SEQUENCE)
+    let not_before: std::Timestamp = try validity->time(bytes)
+    let not_after: std::Timestamp = try validity->time(bytes)
+    try validity.finish()
+    let subject: Span = try read_name(bytes, mut tbs)
+    let key: ?crypto::PublicKey = try read_public_key(bytes, mut tbs)
+    var ext = Extensions.none()
+    if version >= 2 {
+        try tbs->skip_optional(bytes, 0x81)
+        try tbs->skip_optional(bytes, 0x82)
+    }
+    if version == 3 {
+        let field: ?der::Cursor = try tbs->read_optional(bytes, 0xa3)
+        if field != null {
+            ext = try read_extensions(bytes, field)
+        }
+    }
+    try tbs.finish()
+    return Certificate{
+        version: version,
+        serial: serial.rest(bytes).clone(),
+        signature_algorithm: algorithm,
+        not_before: not_before,
+        not_after: not_after,
+        public_key: own key,
+        basic_constraints: ext.basic_constraints,
+        key_usage: ext.key_usage,
+        extended_key_usage: own ext.extended_key_usage,
+        dns_names: own ext.dns_names,
+        ip_addresses: own ext.ip_addresses,
+        permitted_dns: own ext.permitted_dns,
+        excluded_dns: own ext.excluded_dns,
+        permitted_ips: own ext.permitted_ips,
+        excluded_ips: own ext.excluded_ips,
+        authority_key_id: own ext.authority_key_id,
+        subject_key_id: own ext.subject_key_id,
+        unhandled_critical: own ext.unhandled_critical,
+        alt_kinds: ext.alt_kinds,
+        constrained_kinds: ext.constrained_kinds,
+        bytes: bytes.clone(),
+        tbs_span: Span{ at: tbs_value.start, end: tbs_value.body.end },
+        issuer_span: issuer,
+        subject_span: subject,
+        signature_span: Span{ at: signature.at, end: signature.end },
+    }
+}
+
+// The certificate's DER, whole.
+pub fn (c: Certificate).raw() []u8 in c {
+    return c.bytes[0..]
+}
+
+// The DER of the part the issuer signed, the TBSCertificate.
+pub fn (c: Certificate).raw_tbs() []u8 in c {
+    return c.bytes[c.tbs_span.at..<c.tbs_span.end]
+}
+
+// The DER of the issuer's name, which a chain matches against its issuer's subject.
+pub fn (c: Certificate).raw_issuer() []u8 in c {
+    return c.bytes[c.issuer_span.at..<c.issuer_span.end]
+}
+
+// The DER of the subject's name.
+pub fn (c: Certificate).raw_subject() []u8 in c {
+    return c.bytes[c.subject_span.at..<c.subject_span.end]
+}
+
+// The issuer's signature over `raw_tbs()`.
+pub fn (c: Certificate).signature() []u8 in c {
+    return c.bytes[c.signature_span.at..<c.signature_span.end]
+}
+
+// The algorithm the AlgorithmIdentifier `ai` names, null for one `std::crypto` doesn't verify.
+// Its parameters are read only for RSA-PSS, as Go's `crypto/x509` reads them.
+fn signature_algorithm(input: []u8, ai: der::Cursor) ?crypto::SignatureAlgorithm!der::ParseError {
+    var r: der::Cursor = ai
+    let kind: der::Cursor = try r->oid(input)
+    let params: der::Cursor = r
+    try r->skip_optional_any(input)
+    try r.finish()
+    let id: []u8 = kind.rest(input)
+    if id == SHA256_WITH_RSA {
+        return crypto::SignatureAlgorithm.RsaPkcs1Sha256
+    }
+    if id == SHA384_WITH_RSA {
+        return crypto::SignatureAlgorithm.RsaPkcs1Sha384
+    }
+    if id == SHA512_WITH_RSA {
+        return crypto::SignatureAlgorithm.RsaPkcs1Sha512
+    }
+    if id == ECDSA_WITH_SHA256 {
+        return crypto::SignatureAlgorithm.EcdsaSha256Der
+    }
+    if id == ECDSA_WITH_SHA384 {
+        return crypto::SignatureAlgorithm.EcdsaSha384Der
+    }
+    if id == ECDSA_WITH_SHA512 {
+        return crypto::SignatureAlgorithm.EcdsaSha512Der
+    }
+    if id == RSA_PSS {
+        let pss: crypto::SignatureAlgorithm!der::ParseError = pss_algorithm(input, params)
+        if pss.error != null {
+            return null
+        }
+        return pss
+    }
+    return null
+}
+
+// RSA-PSS's parameters (RFC 4055 3.1), the three Go's `crypto/x509` takes: a hash of SHA-256,
+// SHA-384 or SHA-512, MGF1 with the same, a salt of its length, the trailer 1; an error for
+// any other.
+fn pss_algorithm(input: []u8, params: der::Cursor) crypto::SignatureAlgorithm!der::ParseError {
+    var p: der::Cursor = params
+    var fields: der::Cursor = try p->read(input, der::SEQUENCE)
+    try p.finish()
+    var hash_field: der::Cursor = try fields->read(input, 0xa0)
+    let hash: der::Cursor = try hash_algorithm(input, mut hash_field)
+    try hash_field.finish()
+    var mgf_field: der::Cursor = try fields->read(input, 0xa1)
+    var mgf: der::Cursor = try mgf_field->read(input, der::SEQUENCE)
+    try mgf_field.finish()
+    let mgf_kind: der::Cursor = try mgf->oid(input)
+    if mgf_kind.rest(input) != MGF1 {
+        return der::fail(mgf_kind.at, der::ParseErrorKind.BadValue)
+    }
+    let mgf_hash: der::Cursor = try hash_algorithm(input, mut mgf)
+    try mgf.finish()
+    if mgf_hash.rest(input) != hash.rest(input) {
+        return der::fail(mgf_hash.at, der::ParseErrorKind.BadValue)
+    }
+    var salt_field: der::Cursor = try fields->read(input, 0xa2)
+    let salt_number: der::Cursor = try salt_field->integer(input)
+    try salt_field.finish()
+    let salt: u64 = try salt_number.unsigned(input)
+    let trailer_field: ?der::Cursor = try fields->read_optional(input, 0xa3)
+    if trailer_field != null {
+        var field: der::Cursor = trailer_field
+        let number: der::Cursor = try field->integer(input)
+        try field.finish()
+        let trailer: u64 = try number.unsigned(input)
+        if trailer != 1 {
+            return der::fail(number.at, der::ParseErrorKind.BadValue)
+        }
+    }
+    try fields.finish()
+    let h: []u8 = hash.rest(input)
+    if h == SHA256 && salt == 32 {
+        return crypto::SignatureAlgorithm.RsaPssSha256
+    }
+    if h == SHA384 && salt == 48 {
+        return crypto::SignatureAlgorithm.RsaPssSha384
+    }
+    if h == SHA512 && salt == 64 {
+        return crypto::SignatureAlgorithm.RsaPssSha512
+    }
+    return der::fail(hash.at, der::ParseErrorKind.BadValue)
+}
+
+// Reads a hash's AlgorithmIdentifier, whose parameters are NULL or absent, and gives its
+// object identifier.
+fn hash_algorithm(input: []u8, r: mut der::Cursor) der::Cursor!der::ParseError {
+    var ai: der::Cursor = try r->read(input, der::SEQUENCE)
+    let kind: der::Cursor = try ai->oid(input)
+    if !ai.empty() {
+        let nothing: der::Cursor = try ai->read(input, der::NULL_TAG)
+        if !nothing.empty() {
+            return der::fail(nothing.at, der::ParseErrorKind.NotDer)
+        }
+    }
+    try ai.finish()
+    return kind
+}
+
+// Reads a Name (RFC 5280 4.1.2.4), each attribute's value a string Go's `crypto/x509` takes,
+// and gives where it lies whole.
+fn read_name(input: []u8, r: mut der::Cursor) Span!der::ParseError {
+    let v: der::Value = try r->read_value(input, der::SEQUENCE)
+    if v.body.end - v.start > MAX_NAME {
+        return der::fail(v.start, der::ParseErrorKind.TooLarge)
+    }
+    var parts: der::Cursor = v.body
+    for !parts.empty() {
+        var set: der::Cursor = try parts->read(input, der::SET)
+        for !set.empty() {
+            var pair: der::Cursor = try set->read(input, der::SEQUENCE)
+            try pair->oid(input)
+            let value: der::Value = try pair->next(input)
+            try der::check_string(input, value.tag, value.body, value.start)
+            try pair.finish()
+        }
+    }
+    return Span{ at: v.start, end: v.body.end }
+}
+
+// Reads a SubjectPublicKeyInfo (RFC 5280 4.1.2.7) and gives its key, checked as Go's
+// `crypto/x509` checks one of RSA (RFC 3279 2.3.1), of a named curve (RFC 5480), its point
+// on the curve, or Ed25519 (RFC 8410); null for one `std::crypto` doesn't verify with.
+fn read_public_key(input: []u8, r: mut der::Cursor) ?crypto::PublicKey!der::ParseError {
+    var info: der::Cursor = try r->read(input, der::SEQUENCE)
+    var ai: der::Cursor = try info->read(input, der::SEQUENCE)
+    let kind: der::Cursor = try ai->oid(input)
+    let params: der::Cursor = ai
+    try ai->skip_optional_any(input)
+    try ai.finish()
+    let key: der::Cursor = try info->bit_bytes(input)
+    try info.finish()
+    let id: []u8 = kind.rest(input)
+    if id == RSA_ENCRYPTION {
+        let null_bytes: [2]u8 = [der::NULL_TAG, 0]
+        if params.rest(input) != null_bytes {
+            return der::fail(params.at, der::ParseErrorKind.BadValue)
+        }
+        var bits: der::Cursor = key
+        var fields: der::Cursor = try bits->read(input, der::SEQUENCE)
+        try bits.finish()
+        let modulus: der::Cursor = try fields->integer(input)
+        let exponent: der::Cursor = try fields->integer(input)
+        try fields.finish()
+        var from: usize = modulus.at
+        if input[from] == 0 {
+            from += 1
+        }
+        if modulus.negative(input) || from == modulus.end {
+            return der::fail(modulus.at, der::ParseErrorKind.BadValue)
+        }
+        let e: u64 = try exponent.unsigned(input)
+        if e == 0 || e > u64(i64.MAX) {
+            return der::fail(exponent.at, der::ParseErrorKind.BadValue)
+        }
+        let made: crypto::PublicKey!crypto::CryptoError = crypto::PublicKey.rsa(
+            input[from..<modulus.end],
+            e,
+        )
+        if made.error != null {
+            return null
+        }
+        return made
+    }
+    if id == EC_PUBLIC_KEY {
+        var p: der::Cursor = params
+        let curve_id: der::Cursor = try p->oid(input)
+        let curve: []u8 = curve_id.rest(input)
+        let point: []u8 = key.rest(input)
+        if curve == CURVE_P256 || curve == CURVE_P384 {
+            let size: usize
+            if curve == CURVE_P256 {
+                size = 32
+            } else {
+                size = 48
+            }
+            // Uncompressed: `0x04`, then x and y.
+            if point.len() != 1 + 2 * size || point[0] != 0x04 {
+                return der::fail(key.at, der::ParseErrorKind.BadValue)
+            }
+            let made: crypto::PublicKey!crypto::CryptoError = ec_key(
+                point[1..<(1 + size)],
+                point[(1 + size)..],
+            )
+            if made.error != null {
+                return der::fail(key.at, der::ParseErrorKind.BadValue)
+            }
+            return made
+        }
+        if curve == CURVE_P224 || curve == CURVE_P521 {
+            return null
+        }
+        return der::fail(curve_id.at, der::ParseErrorKind.BadValue)
+    }
+    if id == ED25519 && (!params.empty() || key.left() != 32) {
+        return der::fail(key.at, der::ParseErrorKind.BadValue)
+    }
+    return null
+}
+
+// The ECDSA key whose point is `x`, `y`: P-256's of 32 bytes each, P-384's of 48.
+fn ec_key(x: []u8, y: []u8) crypto::PublicKey!crypto::CryptoError {
+    if x.len() == 32 {
+        return try crypto::PublicKey.p256(x, y)
+    }
+    return try crypto::PublicKey.p384(x, y)
+}
+
+// What the extensions this parser reads say.
+struct Extensions {
+    basic_constraints: ?BasicConstraints,
+    key_usage: ?u16,
+    extended_key_usage: List<String>,
+    dns_names: List<String>,
+    ip_addresses: List<List<u8>>,
+    permitted_dns: List<String>,
+    excluded_dns: List<String>,
+    permitted_ips: List<IpRange>,
+    excluded_ips: List<IpRange>,
+    authority_key_id: List<u8>,
+    subject_key_id: List<u8>,
+    unhandled_critical: List<String>,
+    alt_kinds: u16,
+    constrained_kinds: u16,
+}
+
+fn Extensions.none() Extensions {
+    return Extensions{
+        basic_constraints: null,
+        key_usage: null,
+        extended_key_usage: List<String>.new(),
+        dns_names: List<String>.new(),
+        ip_addresses: List<List<u8>>.new(),
+        permitted_dns: List<String>.new(),
+        excluded_dns: List<String>.new(),
+        permitted_ips: List<IpRange>.new(),
+        excluded_ips: List<IpRange>.new(),
+        authority_key_id: List<u8>.new(),
+        subject_key_id: List<u8>.new(),
+        unhandled_critical: List<String>.new(),
+        alt_kinds: 0,
+        constrained_kinds: 0,
+    }
+}
+
+// Reads the extensions, `[3]`'s contents (RFC 5280 4.1.2.9): each object identifier once.
+fn read_extensions(input: []u8, field: der::Cursor) Extensions!der::ParseError {
+    var f: der::Cursor = field
+    var list: der::Cursor = try f->read(input, der::SEQUENCE)
+    try f.finish()
+    var out = Extensions.none()
+    var seen = Set<String>.new()
+    for !list.empty() {
+        var extension: der::Cursor = try list->read(input, der::SEQUENCE)
+        let id: der::Cursor = try extension->oid(input)
+        let critical: bool
+        if extension.next_is(input, der::BOOLEAN) {
+            critical = try extension->boolean(input)
+        } else {
+            critical = false
+        }
+        let value: der::Cursor = try extension->read(input, der::OCTET_STRING)
+        try extension.finish()
+        let key = String.over(id.rest(input)).clone()
+        if seen.contains(key) {
+            return der::fail(id.at, der::ParseErrorKind.BadValue)
+        }
+        seen->add(own key)
+        let known: bool = try out->read_one(input, id, critical, value)
+        if critical && !known {
+            out.unhandled_critical->push(id.oid_text(input))
+        }
+    }
+    return out
+}
+
+// Reads the extension `id`, whose value is `value`, into `out`, and gives whether this parser
+// reads all it says.
+fn (out: mut Extensions)->read_one(
+    input: []u8,
+    id: der::Cursor,
+    critical: bool,
+    value: der::Cursor,
+) bool!der::ParseError {
+    let oid: []u8 = id.rest(input)
+    var r: der::Cursor = value
+    if oid == KEY_USAGE {
+        let bits: der::Bits = try r->bit_string(input)
+        try r.finish()
+        var usage: u16 = 0
+        for i in 0..<9 {
+            if i / 8 < bits.bytes.left() {
+                let b: u8 = input[bits.bytes.at + (i / 8)]
+                if ((b >> u8(7 - (i % 8))) & 1) != 0 {
+                    usage |= u16(1) << u16(i)
+                }
+            }
+        }
+        out.key_usage = usage
+        return true
+    }
+    if oid == BASIC_CONSTRAINTS {
+        var fields: der::Cursor = try r->read(input, der::SEQUENCE)
+        try r.finish()
+        let is_ca: bool
+        if fields.next_is(input, der::BOOLEAN) {
+            is_ca = try fields->boolean(input)
+        } else {
+            is_ca = false
+        }
+        let max_path_len: ?u64
+        if fields.next_is(input, der::INTEGER) {
+            let number: der::Cursor = try fields->integer(input)
+            let n: u64 = try number.unsigned(input)
+            if n > u64(i64.MAX) {
+                return der::fail(number.at, der::ParseErrorKind.BadValue)
+            }
+            max_path_len = n
+        } else {
+            max_path_len = null
+        }
+        try fields.finish()
+        out.basic_constraints = BasicConstraints{ is_ca: is_ca, max_path_len: max_path_len }
+        return true
+    }
+    if oid == SUBJECT_ALT_NAME {
+        var names: der::Cursor = try r->read(input, der::SEQUENCE)
+        try r.finish()
+        var read_any = false
+        for !names.empty() {
+            let name: der::Value = try names->next(input)
+            let text: []u8 = name.body.rest(input)
+            if name.tag == 0x82 {
+                if !ascii::is_valid(text) {
+                    return der::fail(name.start, der::ParseErrorKind.BadValue)
+                }
+                if text.len() > MAX_NAME {
+                    return der::fail(name.start, der::ParseErrorKind.TooLarge)
+                }
+                out.dns_names->push(String.over(text).clone())
+                read_any = true
+            } else if name.tag == 0x87 {
+                if text.len() != 4 && text.len() != 16 {
+                    return der::fail(name.start, der::ParseErrorKind.BadValue)
+                }
+                out.ip_addresses->push(text.clone())
+                read_any = true
+            } else if name.tag == 0x81 || name.tag == 0x86 {
+                if !ascii::is_valid(text) {
+                    return der::fail(name.start, der::ParseErrorKind.BadValue)
+                }
+                out.alt_kinds |= kind_bit(name.tag)
+                read_any = true
+            }
+        }
+        return read_any
+    }
+    if oid == NAME_CONSTRAINTS {
+        var fields: der::Cursor = try r->read(input, der::SEQUENCE)
+        try r.finish()
+        let permitted: ?der::Cursor = try fields->read_optional(input, 0xa0)
+        let excluded: ?der::Cursor = try fields->read_optional(input, 0xa1)
+        try fields.finish()
+        if (permitted == null || permitted.empty()) && (excluded == null || excluded.empty()) {
+            return der::fail(fields.at, der::ParseErrorKind.BadValue)
+        }
+        var others = false
+        if permitted != null {
+            others = try out->read_subtrees(input, permitted, true)
+        }
+        if excluded != null {
+            let more: bool = try out->read_subtrees(input, excluded, false)
+            others = others || more
+        }
+        return !others
+    }
+    if oid == AUTHORITY_KEY_ID {
+        if critical {
+            return der::fail(id.at, der::ParseErrorKind.BadValue)
+        }
+        var fields: der::Cursor = try r->read(input, der::SEQUENCE)
+        try r.finish()
+        let key_id: ?der::Cursor = try fields->read_optional(input, 0x80)
+        try fields->skip_optional(input, 0xa1)
+        try fields->skip_optional(input, 0x82)
+        try fields.finish()
+        if key_id != null {
+            out.authority_key_id = key_id.rest(input).clone()
+        }
+        return true
+    }
+    if oid == SUBJECT_KEY_ID {
+        if critical {
+            return der::fail(id.at, der::ParseErrorKind.BadValue)
+        }
+        let key_id: der::Cursor = try r->read(input, der::OCTET_STRING)
+        try r.finish()
+        out.subject_key_id = key_id.rest(input).clone()
+        return true
+    }
+    if oid == EXT_KEY_USAGE {
+        var purposes: der::Cursor = try r->read(input, der::SEQUENCE)
+        try r.finish()
+        for !purposes.empty() {
+            let purpose: der::Cursor = try purposes->oid(input)
+            out.extended_key_usage->push(purpose.oid_text(input))
+        }
+        return true
+    }
+    return false
+}
+
+// Reads GeneralSubtrees (RFC 5280 4.2.1.10) into the permitted or the excluded lists, and
+// gives whether they constrain a name other than a DNS name, an IP address, an email address
+// or a URI.
+fn (out: mut Extensions)->read_subtrees(
+    input: []u8,
+    list: der::Cursor,
+    permitted: bool,
+) bool!der::ParseError {
+    var r: der::Cursor = list
+    var others = false
+    for !r.empty() {
+        var subtree: der::Cursor = try r->read(input, der::SEQUENCE)
+        let base: der::Value = try subtree->next(input)
+        try subtree->skip_optional(input, 0x80)
+        try subtree->skip_optional(input, 0x81)
+        try subtree.finish()
+        let text: []u8 = base.body.rest(input)
+        if base.tag == 0x82 {
+            if !ascii::is_valid(text) || !domain_valid(text) {
+                return der::fail(base.start, der::ParseErrorKind.BadValue)
+            }
+            if text.len() > MAX_NAME {
+                return der::fail(base.start, der::ParseErrorKind.TooLarge)
+            }
+            let name = String.over(text).clone()
+            if permitted {
+                out.permitted_dns->push(own name)
+            } else {
+                out.excluded_dns->push(own name)
+            }
+        } else if base.tag == 0x87 {
+            let size: usize = text.len() / 2
+            if (text.len() != 8 && text.len() != 32) || !mask_valid(text[size..]) {
+                return der::fail(base.start, der::ParseErrorKind.BadValue)
+            }
+            let range = IpRange{ address: text[0..<size].clone(), mask: text[size..].clone() }
+            if permitted {
+                out.permitted_ips->push(own range)
+            } else {
+                out.excluded_ips->push(own range)
+            }
+        } else if base.tag == 0x81 || base.tag == 0x86 {
+            // An email address's or a URI's: only its kind is kept, as `constrained_kinds`.
+            if !ascii::is_valid(text) {
+                return der::fail(base.start, der::ParseErrorKind.BadValue)
+            }
+            out.constrained_kinds |= kind_bit(base.tag)
+        } else {
+            others = true
+        }
+    }
+    return others
+}
+
+// The bit of `alt_kinds` and `constrained_kinds` for the kind of name of GeneralName's tag
+// `tag`, its number (RFC 5280 4.2.1.6): 0x81, an email address's, is 2.
+fn kind_bit(tag: u8) u16 {
+    return u16(1) << u16(tag & 0x1f)
+}
+
+// Whether a DNS name constraint is one Go's `crypto/x509` takes: empty, or labels of the
+// printable ASCII but space, none empty, after a first `.`.
+fn domain_valid(name: []u8) bool {
+    let n: usize = name.len()
+    if n == 0 {
+        return true
+    }
+    if name[n - 1] == '.' {
+        return false
+    }
+    let from: usize
+    if name[0] == '.' {
+        from = 1
+    } else {
+        from = 0
+    }
+    var label: usize = 0
+    for i in from..<n {
+        let b: u8 = name[i]
+        if b < 33 || b > 126 {
+            return false
+        }
+        if b == '.' {
+            if label == 0 {
+                return false
+            }
+            label = 0
+        } else {
+            label += 1
+        }
+    }
+    return label > 0
+}
+
+// Whether `mask` is ones, then zeros.
+fn mask_valid(mask: []u8) bool {
+    var zeros = false
+    for b in mask {
+        // A byte of ones, then zeros, is one whose inverse is zeros, then ones.
+        let inverse: u8 = ~b
+        if (zeros && b != 0) || (inverse & (inverse +% 1)) != 0 {
+            return false
+        }
+        zeros = b != 0xff
+    }
+    return true
+}

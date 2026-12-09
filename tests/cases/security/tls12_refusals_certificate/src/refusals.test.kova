@@ -1,0 +1,99 @@
+// What a TLS 1.2 client refuses, each with its alert, as the fake peer heard it: in the
+// clear before the client's change_cipher_spec, opened under the client's key after it.
+import std
+import std::testing
+
+// Expects the client to fail with `TlsFailed` against `plan`, and the peer to hear `heard`.
+fn (plan: Plan).refused(heard: String, io: std::Io) !std::IoError {
+    let seen: Seen = try plan.against("tls12.example", ROOT, io)
+    testing::expect_eq(seen.outcome, "std::IoError.TlsFailed")
+    testing::expect_eq(seen.heard, heard)
+}
+
+// The honest plan of ChaCha20-Poly1305, ECDSA and X25519.
+fn honest() Plan {
+    return Plan.new(0xcca9, 0x001d)
+}
+
+test "a certificate of an RSA key for an ECDSA suite, or of an ECDSA key for an RSA one: illegal_parameter" (
+    sim: testing::World,
+) {
+    var rsa: Plan = honest()
+    rsa.rsa = true
+    let io: std::Io = sim.io()
+    try rsa.refused("alert 47", io)
+    var ecdsa = Plan.new(0xcca8, 0x001d)
+    ecdsa.rsa = false
+    ecdsa.scheme = 0x0403
+    try ecdsa.refused("alert 47", io)
+}
+
+test "a Certificate of no certificates: decode_error" (sim: testing::World) {
+    var plan: Plan = honest()
+    plan.flaw = Flaw.NoCertificates
+    let io: std::Io = sim.io()
+    try plan.refused("alert 50", io)
+}
+
+test "a certificate for another name, or of a root not trusted: its kind, after bad_certificate or unknown_ca" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    let wrong: Seen = try honest().against("other.example", ROOT, io)
+    testing::expect_eq(wrong.outcome, "std::IoError.CertificateWrongName")
+    testing::expect_eq(wrong.heard, "alert 42")
+    let untrusted: Seen = try honest().against("tls12.example", OTHER_ROOT, io)
+    testing::expect_eq(untrusted.outcome, "std::IoError.CertificateUntrusted")
+    testing::expect_eq(untrusted.heard, "alert 48")
+}
+
+test "a ServerKeyExchange signed with a scheme not offered, SHA-1's, or not of the key's kind: illegal_parameter" (
+    sim: testing::World,
+) {
+    // ecdsa_sha1; rsa_pkcs1_sha256 by the ECDSA key; ed25519.
+    let io: std::Io = sim.io()
+    for scheme in [u16(0x0203), 0x0401, 0x0807] {
+        var plan: Plan = honest()
+        plan.scheme = scheme
+        try plan.refused("alert 47", io)
+    }
+}
+
+test "a ServerKeyExchange whose signature doesn't verify: decrypt_error" (sim: testing::World) {
+    var ecdsa: Plan = honest()
+    ecdsa.flaw = Flaw.Signature
+    let io: std::Io = sim.io()
+    try ecdsa.refused("alert 51", io)
+    var rsa = Plan.new(0xcca8, 0x001d)
+    rsa.flaw = Flaw.Signature
+    try rsa.refused("alert 51", io)
+}
+
+test "a ServerKeyExchange of X25519MLKEM768, TLS 1.3's alone, of P-384 or of no group offered: illegal_parameter" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    for group in [u16(0x11ec), 0x0018, 0x0099] {
+        var plan: Plan = honest()
+        plan.group = group
+        try plan.refused("alert 47", io)
+    }
+}
+
+test "no ServerKeyExchange, or a HelloRequest in the handshake: unexpected_message" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    for flaw in [Flaw.NoKeyExchange, Flaw.HelloRequestInFlight] {
+        var plan: Plan = honest()
+        plan.flaw = flaw
+        try plan.refused("alert 10", io)
+    }
+}
+
+test "a ServerHelloDone with a byte: decode_error" (sim: testing::World) {
+    var plan: Plan = honest()
+    plan.flaw = Flaw.DoneNotEmpty
+    let io: std::Io = sim.io()
+    try plan.refused("alert 50", io)
+}

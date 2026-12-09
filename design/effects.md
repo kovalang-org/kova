@@ -1,0 +1,499 @@
+# Effects and cleanup
+
+Part of the [design brief](README.md). Related: [Concurrency](concurrency.md) (`taskgroup` blocks, `std::Cpu`, the simulated `Io`), [Tooling and tests](tooling.md) (test fixtures, `debug_print`), [Security](security.md) (TLS, `std::crypto`, `std::x509`).
+
+## Effects
+
+Capabilities:
+
+- **`std::Io` and `std::Cpu` values are ordinary parameters.** There is no implicit passing, so what a function may do shows in its signature and at every call.
+- **There is one root capability, `std::Io`, and it narrows to compute, `std::Cpu`.** `std::Io` reaches the world: files, the network, clocks, processes, the environment, randomness, tasks. `let cpu = io.cpu()` gives a `std::Cpu`, which runs tasks on the CPU pool and waits on channels with no I/O authority, and keeps `io`'s world (real or simulated) and its stops. So a call that computes in parallel shows `cpu` and no `io`: `blur(img, kernel, cpu)`. `std::Capability` is the sealed interface over both, which only `std` names in a signature (a channel's `send` and `receive`). `io` is never converted to `cpu` implicitly.
+- **`io.cpu()` is only ever a `let`'s value, and the last step of a narrowing chain**: `let cpu = io.within(5s).cpu()`. That keeps `io` off pure compute lines and gives one way to derive `cpu`, which `taskgroup (cpu)` and `spawn` need as a local name anyway.
+- **A function takes at most one capability, and it is the last parameter.** It takes either `io: std::Io` or `cpu: std::Cpu`, never both and never two of one. A caller that wants a say over some of a callee's waits passes a `std::Stop` or a `std::Duration`, and the callee narrows its capability where the wait is (`io.until(stop)`, `io.within(limit)`, `cpu.until(stop)`). So `io` in a signature is always the handle to its world, never one of two to tell apart. Last is the one position that works for every parameter list with no special case: a callback is handed its item first, and the rule that a function is declared on its first parameter's value ([Names, calls and modules](modules.md#names-calls-and-modules)) is left alone. A function that uses `io` only for `.cpu()` or for channel waits gets a warning to take `cpu: std::Cpu` instead.
+- **A real `io` comes only from outside the program's code.** Start-up gives one to `main`, the test runner to a test that declares `io: std::Io` ([Tests](tooling.md#tests)), and the C entry point to an `export fn` that declares one ([C ABI](c-abi.md); planned). The program never builds a runtime. Each step of narrowing can only narrow: `io.within(d)` stops at a time, `io.until(stop)` stops once a `std::Stop` happens, `io.cpu()` drops I/O authority, and `cpu.until(stop)` narrows a `std::Cpu`. There is no `cpu.within(d)` or way to read a time from `cpu`; compute code can still observe cancellation on its capability. A capability passed on a `spawn` line reaches its task narrowed by its block ([Concurrency](concurrency.md)).
+- **A `testing::World` owns a simulated world, and `sim.io()` borrows its root `std::Io`.** The test runner makes one for a test that declares `sim: testing::World`, and code can make one with `testing::World.new(seed)`. The world is not a capability: it can be a field, and it reaches only simulated I/O.
+- **Only `std` declares capability types, and no I/O is a function on `io`.** All I/O is a function of a module, or of a resource or its type, that takes the capability: `stdout::print(text, io)`, `env::get(name, io)`, `time::now(io)`, `fs::FileReader.open(path, io)`, `f->write(bytes, io)`. The qualifier names the domain and `io` the world, in one shape for every `Io`, whether real, simulated or narrowed. A capability's own functions do no I/O. They narrow it (`within`, `until`, `cpu`) or say why it stopped (`cancelled()`, `timed_out()`), and `cpu.parallelism()` reports how many tasks run at once.
+- **A resource works through any `Io` of the world that opened it.** That includes an `io` narrowed by a time, by a stop or by a task's block, which is how a limit bounds one read: `conn->read(mut buf, io.within(d))`. A file opened through a narrowed `io` belongs to the world underneath, so `io` still reaches it after the limit has passed. Used through an `io` of another world (the real OS and a simulated one are two worlds), a file or socket panics and names both worlds. This applies to every use, reads as well as writes.
+- **A capability type can't be a field or a type argument.** `std::Io` and `std::Cpu` are only ever the whole type of a parameter or a local: never an item, an optional, a result or a return value. `let io_short: std::Io = io.within(5s)` is a read-only alias.
+- **Capability names are required and reserved.** A capability must be named as below, or that name plus a suffix such as `io_backup`, and nothing else may be called `io` or `cpu` or start with `io_` or `cpu_`, so `cpu_count` doesn't compile. The guarantee below is checked by type, but a reader sees only names.
+
+| Type | Required name |
+|---|---|
+| `std::Io` | `io` |
+| `std::Cpu` | `cpu` |
+| `std::Capability` (`std` only, sealed) | `capability` |
+
+- **An anonymous function can't read a capability.** It reads the names of the body it is written in ([Function values and callbacks](generics.md#function-values-and-callbacks)), so reading `io` would let `xs->sort_by(fn(a: u32, b: u32) bool { … stdout::print(…, io) … })` do I/O through `less(a, b)`, a call with no `io`. The function that calls it hands it the capability as a parameter, as `fn(Line, std::Io)`, or the loop is written in place. No anonymous function runs on another task: a task is a `spawn` line, whose arguments show its `io`.
+- **No `io` among a call's arguments means no real I/O**, however deep its callees go. A simulation can be made or reached through a `testing::World`, but it can't reach the real OS. The exceptions: cleanup releases resources it owns, a development build allows `debug_print`, and a `c::` call does whatever that C function does.
+- **A capability is a handle, and what it reaches is the world outside its value.** The handle's own value never changes, so `let` and a read-only borrow keep their meaning for it with no exception, and it is always taken read-only (`io: mut std::Io` doesn't compile). One `io` is therefore shared by every call and every task. What I/O changes is the world: the disk, the streams, the clock, and in a simulated world its files and captured output, which `std` keeps behind the handle the way the OS keeps a file behind a descriptor. `io` among a call's arguments is the mark that the world may change, as `->` marks a changed value. Nothing comes out of the world as a view: `sim.stdout()` returns a copy. State that is a value's own, such as a seeded generator's, changes through `var` and `->`.
+- **A task can't outlive the capability it runs on, and the compiler checks this.** A `taskgroup` block's header names its capability, and a capability passed on a `spawn` line stays borrowed until the block's `}`, so it is declared outside the block ([Concurrency](concurrency.md)). Nothing is counted at run time. A time limit for each task is written inside the function the task runs; `spawn fetch(url, client, io.within(d))` doesn't compile (`spawn-capability`).
+- **Another language's spelling of a job is an error whose fix is the Kova way.** This holds throughout `std`: `println`, `fs::read`, `path.join`, `time.Now()`, `exec.Command`, `os.Exit`, `bufio.NewWriter` and others each compile to an error that gives the call to write.
+
+```rust
+fn main(io: std::Io) !std::IoError {
+    try run(io)  // compute code derives `let cpu = io.cpu()` where it needs one
+}
+```
+
+Time and randomness:
+
+- **Time comes through `io`, and randomness is not a capability of its own.** `time::now(io)` gives a `std::Timestamp`, `time::monotonic(io)` a `std::Instant` ([Clocks](#clocks)), and `time::sleep(d, io)` waits. A clock or random capability beside `io` would be one more parameter to pass, for a world `io` already reaches. A simulated `Io` gives fake time and seeded randomness, so tests are reproducible.
+- **One module, `std::random`, has two paths: draw through `io` where prediction would break security or fairness, and otherwise use a generator the caller owns, started from a visible seed.** There is no ambient predictable source. The type's name, `PredictableGenerator`, is both what a simulation wants and a warning to anyone writing a token. The secure calls hold no state: the platform owns the generator, its reseeding and its behaviour across forks.
+
+  ```
+  random::fill(mut buf, io)                      random::PredictableGenerator.new(seed: u64)
+  random::below(n, io) T                         rng->below(n) T
+  random::seed(io) u64                           rng->next_u64() u64
+  random::token(io) String                       rng->next_f32() f32, rng->next_f64() f64
+                                                 rng->shuffle(mut xs), rng->choose(xs) ?T in xs
+  ```
+
+  - `fill` fills the whole slice or panics. There is no weaker fallback.
+  - `below(n)` draws uniformly from `[0, n)`, with no modulo bias, and returns `n`'s type. If `n <= 0` it panics.
+  - `token` is 128 random bits as 32 lowercase hex characters: opaque text, not a key or a UUID. A fixed length or format is `fill` plus an encoder.
+  - `seed` is a draw for replaying a predictable stream, not a secret.
+  - A predictable stream replays only for the same seed, the same calls, the same toolchain and the same target: the algorithm may change.
+  - A simulated world substitutes seeded bytes for every draw, TLS keys and `crypto::Secret.random` included. Simulated credentials have the same types as real ones: they must never reach production.
+- **Tasks never share a generator.** Each task gets its own seed, drawn by its parent and passed on the `spawn` line, as in `pages->push(try spawn fetch(url, rng->next_u64(), io))`. So one seed gives the same numbers on every run, whatever order the tasks run in. A generator in a `std::Mutex` would give each task numbers that depend on which task ran first.
+
+`main`:
+
+- **A program starts at `main` in its root module, and `main` declares only what it uses.** It may take `args: []String` and `io: std::Io`, in that order: `fn main()`, `fn main(io: std::Io)`, `fn main(args: []String, io: std::Io)`. `args` is the command line, program name first. `main` takes no `cpu`, since `io` is the one root and compute code derives `cpu` from it. A parameter `main` never reads is `unused-parameter`, so each program has exactly one clean form. A fixed `main(args, io)` would warn in every program that doesn't use both.
+- **`main` returns nothing, a `u8`, `!E` or `u8!E`.** Returning ends the program with status 0, or with the `u8` returned. A returned error is printed to standard error as `${err}` writes it, followed by a newline, and the status is 1. Nothing else is added, so the error type's own `format` decides what the user reads. There is no `exit` function, which would skip every drop.
+- **Start-up's `io` is the program's one runtime, and that is a language rule, not a setting.** A real `io` runs I/O tasks on epoll workers or native threads, and its `cpu` runs compute tasks bounded by `cpu.parallelism()`. So a function that takes `io` or `cpu` behaves the same under every real run, whatever its caller did. The program picks no pool size and builds no event loop ([Concurrency](concurrency.md)).
+- **An environment variable is read with `env::get(name, io) ?String`, and the whole environment with `env::all(io)`**, a `Map<String, String>`. A program never changes its own environment (there is no `setenv`). A child's environment is a list of changes to this one ([Processes](#processes)).
+
+Printing:
+
+- **Printing is named after its stream.** `stdout::print(text, io) !std::IoError` writes to standard output, and `stderr::print(text, io)` writes to standard error and returns nothing. Each is the one function of its module. `stderr::print` can't fail: it is best effort, since a program has nowhere to report that standard error is gone. C, Go, Zig, Rust, Python and Node all call the streams `stdout` and `stderr`, and so does `fs::FileWriter.stdout(io)`, so one set of words covers both.
+- **There is no `println`, `fprint` or `printf`.** A newline is `\n` in the text ("No shorthand", as in Zig). Interpolation formats, the call names the destination, and a file is written with `f->write(text, io)`.
+- **Neither print is buffered.** Each print is one attempt to write the whole text, resumed after a short write and waiting for room through its `io`. A stop ends that wait, but bytes already written stay written.
+- **A standard stream is a file too.** `fs::FileReader.stdin(io)`, `fs::FileWriter.stdout(io)` and `fs::FileWriter.stderr(io)` give one, made by a function on its type as every value is ([Control flow](control-flow.md)). A buffered reader or writer takes one as it takes any file. Dropping one leaves the stream open. What `stdout::print` writes comes before anything a buffered writer on standard output still holds.
+- **A failed write is a `std::IoError`: an enum of the kinds of failure, with `==`, holding no path and no OS error number.** It is the error type of every I/O call (files, the network, processes, TLS), so a function that opens a file, reads it and prints uses `try` on each line and wraps nothing. The caller adds the path, as any context is written out ([Errors](errors.md)). So `main` with standard output on `/dev/full` returns the error, which start-up prints with status 1. A failed print is not a panic.
+- **Standard output closed by its reader ends the program by `SIGPIPE`**, as Go's does, so `prog | head` sees status 141 and nothing on standard error. `stderr::print` ignores `EPIPE`. A library leaves signal policy to its host.
+- **Output that has no `io`, such as a panic message or a `debug_print` line, is best effort.** It retries a full pipe for at most a second overall, then drops the rest without changing the exit status.
+
+Files:
+
+- **A file is opened for one direction, and the direction is its type.** `fs::FileReader.open(path, io)` opens a file to read and `fs::FileWriter.open(path, if_exists, io)` one to write. So a signature that takes a file says what the function does with it (`out: mut fs::FileWriter`), and a write to a file opened to read doesn't compile.
+- **What a `FileWriter` does with a file already there is an `fs::IfExists`, an enum of intents rather than flags.** Each variant is a combination that means something, and the call reads as what happens to an existing file. There is no `Create`, which says neither emptied nor refused. A new file gets the OS's default permissions.
+
+  | `fs::IfExists` | A missing file | An existing file |
+  |---|---|---|
+  | `Truncate` | created | emptied when it is opened |
+  | `Append` | created | kept; every write goes to its end |
+  | `Fail` | created | the open fails with `AlreadyExists` |
+
+- **`fs::` functions take a path and act on names; a file's functions act on contents; `open` is the only step from a name to contents.** So there is no `fs::read(path, io)` or `fs::write(path, bytes, io)`: each would be `open` plus one call, a shorthand that prevents no mistake.
+- **`from->read_all(limit, io)` returns the rest of the file as a `String`**, which may hold any bytes ([Strings and slicing](strings.md)). Past `limit` bytes it fails with `TooLarge` and returns nothing, never a prefix. A file, standard input or a pipe is no more bounded than a network peer, and one signature serves every whole read, `http::Body`'s too.
+- **`to->write(bytes, io)` takes a `[]u8` and writes all of it, or returns an error.** There is no count of bytes written, so there is none to forget.
+- **`from->read(mut buf, io)` returns the piece of `buf` it filled: `?[]u8!std::IoError in buf`**, at least one byte from `buf`'s start, or null at the end. A count could be logged and then all of `buf` written, stale tail and all; the piece is exactly the bytes to use. The result can't be dropped (`#must_use`), since a dropped one means the end was missed. The view rules then stop a second read into `buf` while the piece is still in use.
+
+  ```rust
+  var buf = [4096]u8.filled(0)
+  for let piece = try from->read(mut buf, io) {
+      try to->write(piece, io)
+  }
+  ```
+
+- **`to.sync(io)` returns once the data is on the disk.** Nothing else reports that it got there ([Cleanup](#cleanup)).
+- **Every file function fails with `std::IoError`. There is no `fs::Error`.** `std::IoError` gains the kinds a path fails by (`NotFound`, `PermissionDenied`, `AlreadyExists`, `IsDir`, `NotDir`, `NotEmpty`), plus `UnexpectedEof` for an operation promised bytes the stream didn't have. A path fails where it is opened: opening a directory to read fails at the open with `IsDir`, not at the first read.
+- **A file read and written at offsets is an `fs::RandomAccessFile`.** It has no position: `f.read_exact_at(offset, mut buf, io)` fills `buf` or fails with `UnexpectedEof`, `f->write_at(offset, bytes, io)` writes everything or fails, and `f->set_size(n, io)` cuts or extends. It opens with `fs::IfMissing.Create` or `.Fail` and is never emptied at the open. There is no `seek`, because a position is state tasks can't share; reads borrow the file read-only, so tasks share it for reads with no mutex. It is one open, not a reader and a writer on the same path, because two opens can straddle a rename and reach two files. It is not a mode of `FileWriter`, because a sequential writer that keeps the old file leaves its old tail behind. `fs::FileReader` also has `read_exact_at`, and both file types have `stat(io)` of the open file.
+- **Replacing a file whole is an `fs::Draft`.** `fs::Draft.open(path, io)` is a `std::Writer` whose bytes become the file at `path` only at `try (own draft).finish(io)`. A reader sees the old file or the new one, never part of one, and the same holds after a crash. `(own draft).discard()` leaves the file as it was. The compiler checks that a draft ends one way or the other ([Cleanup](#cleanup)). A draft is a type of its own rather than an `IfExists.Replace`, because a mode is a value at run time, and the compiler couldn't require `finish` for one mode alone. `finish` syncs, keeps the replaced file's mode and writes through links. `IfExists.Truncate` stays for files written as they go: a log, a device, a pipe.
+- **A secret's file is `fs::Draft.open_private(path, io)`.** The file is `0o600` from its first byte and stays so whatever the file it replaces had, and a link at `path` is replaced rather than written through. A `chmod` after the open would leave a moment in which another user opens the file and keeps the descriptor. `open` takes no mode argument: a secret is the one case that needs one.
+
+Paths:
+
+- **A path is a `String`, and `std::path`'s functions read it; there is no path type.** A path type would be converted at every boundary: `args`, `env::get`, a tool's output, every literal given to `open`. It is the second string type [Strings and slicing](strings.md) rejects for OS strings. Its one gain, a clean form for `==` and map keys, is what `path::clean` gives.
+- **A function is in `path::` only when its answer depends on what a path means**: names between `/`, `.` and `..`, the root. Every `path::` function is lexical. It takes no `io` and never reads the disk, and `..` takes off the name before it. What `..` means on the disk, through a link, is `fs::realpath`'s job.
+- **The separator is `/` on every target.** A Windows target would teach `path::` its roots, and programs would keep writing `/`.
+- **No `path::` function returns an empty path**: the directory of `notes.md` is `.`, so `"${dir}/x"` never becomes `/x`.
+- **A path is built by interpolation, as in `"${root}/tasks/${id}.md"`. There is no `path::join`.** The interpolation reads as the path it makes. Each language's `join` also does a second job: Go's cleans, so `Join("a", "../b")` is `b`, and Python's and Rust's drop the base when the second part is absolute. Resolving a part that may be absolute is `path::resolve(p, dir)`'s job.
+- **The path comes first, then the directory it is measured against**: `path::within(p, dir)`, `path::relative(p, dir)`, `path::resolve(p, dir)`. `within` compares whole names of the clean forms, so `within("src2", "src")` is false. Because `within` is lexical, keeping a path from outside inside a directory means comparing the `fs::realpath` of both.
+- **An extension is what follows the last `.` of the base name, without the dot, and is never empty.** A leading dot marks a hidden file, so `.bashrc` has no extension, and `path::extension(p) == ".md"` never matches and doesn't compile. A stem is `path::basename(path::trim_extension(p))`, so there is no `stem` and no `with_extension`.
+- **`for d in path::ancestors(p)` walks from `p` up to `/` or `.`**, for finding a marker file above a directory.
+- **`path::matches(pattern, name) bool!path::PatternError` matches a glob against the whole name as written.** It neither cleans the path nor reads the disk. Pass `path::basename(p)` to match only the last component, as in a tool's `--exclude PATTERN`.
+  - Like Go's `path.Match`, `*` matches zero or more non-`/` characters and `?` exactly one non-`/` UTF-8 code point. `**` is no different from `*`, and a leading dot is ordinary. A nonempty `[…]` matches one code point, including `/` if the class admits it. Ranges are inclusive in code point order (`[z-a]` matches nothing); only an initial `^` negates (`!` is literal). `\` quotes the next character, including `-` or `]` inside a class. Other literals match bytes exactly.
+  - A malformed pattern is `PatternError.BadPattern` even if an earlier term does not match, like Go's `ErrBadPattern`. A class must close, escape literal `-` and `]`, and have valid UTF-8 endpoints. In a name, a broken byte reads as one U+FFFD for `?` and classes, as in Go.
+  - As in Go, a star commits to the first match of a nonfinal chunk up to the next star; the last chunk must reach the end of the name. Thus `*[^a]*` does not match `b/`: the class matches `b`, then the last star cannot take `/`. This bounds work by the product of the pattern length and one plus the name length, without enumerating how multiple stars could divide up a name. Unlike Go's byte-by-byte retries, a star retries only after a whole decoded character, so `*??` does not match a single `€`.
+- **`fs::cwd(io)` is the working directory as the user reached it**: `$PWD` where it names the same directory as `.`, else the OS's `getcwd`. Go's `Getwd` does the same. A user in a directory reached through a link types names through the link, and a tool that walks up from there must see the link too. An absolute path is `path::resolve(p, try fs::cwd(io))`.
+- **There is no `chdir`.** The working directory belongs to the world, set by whoever started the program, and changing it would change, at a distance, what every relative path in every task means. A child process gets its directory where it is started ([Processes](#processes)).
+- **A simulated world's working directory is `/work`, not `/`**, so a test catches a program that mixes up `a.txt` and `/a.txt`.
+
+Names on the disk. Five rules give every answer:
+
+- **The names are POSIX's**: `stat`, `readdir`, `mkdir`, `mkdtemp`, `rename`, `symlink`, `readlink`, `realpath`, `chmod`. Each keeps POSIX's meaning, made total where the rules below say so.
+- **A function on names promises the state it leaves, and finding that state already there counts as success.** After `fs::mkdir(p, io)`, `p` is a directory. After `fs::remove(p, io)`, nothing is at `p`. After `fs::symlink(target, p, io)`, `p` links to `target`. No program has to test for `NotFound` or `AlreadyExists` around them.
+- **A question about a path returns null where nothing is there; an action that needs something there fails with `NotFound`.** `stat`, `readdir`, `readlink` and `realpath` return null, and `same_file` returns false. So "is something there" is `try fs::stat(p, io) != null`, and a refused permission stays an error, where Python's `exists` reads it as absent. There is no `exists`.
+- **Every call follows links, except the ones about a link**: `remove`, `rename`, `symlink` and `readlink` act on the link itself, and `readdir` reports each entry's own kind, links included.
+- **A resource is made by `open` on its type (`fs::Lock.open`, `fs::Draft.open`); a question about the world is a module's function.**
+
+What follows from them:
+
+- **`fs::mkdir(p, io)` makes `p` and every missing directory above it, and there is no strict form.** Every language has this form (`mkdir -p`, Python's `makedirs`, Rust's `create_dir_all`), and most programs want it. C's failures protect nothing. An existing directory loses nothing. Clobbering is done by a file written into it, which `IfExists.Fail` refuses. Claiming a name only one process gets is `fs::Lock`'s or `fs::mkdtemp`'s job, or a file opened with `IfExists.Fail`, as `O_EXCL` does.
+- **`fs::remove(p, io)` removes a file, a link or an empty directory; `fs::remove_tree(p, io)` removes everything under `p`, never through a link.** Removing a tree can't be undone, so it gets a verb of its own at the call. A path whose clean form is `/`, `.` or `..` makes `remove_tree` panic: that is a bug, such as an empty variable before a `/`, never input to honour.
+- **`fs::rename` is POSIX's; `fs::symlink(target, p, io)` puts the target first, as `ln -s` does; `fs::chmod(p, mode, io)` sets the nine permission bits, written in octal (`0o644`).** A decimal mode such as `644` is an error whose fix is `0o644`.
+- **`fs::mkdtemp(io)` makes a new `0o700` directory with a random name and returns its path. The program removes it.** Nothing removes it on a drop, because removing a tree is I/O and cleanup isn't.
+- **`fs::Lock.open(path, io)` waits for an exclusive `flock` on `path`, held by a block: `hold try fs::Lock.open(path, io) { … }`** ([Memory](memory.md)). The lock lets go at the `}` and on every other way out, and the kernel releases it if the process dies. The wait is the `io`'s: `io.within(30s)` is a timeout, `io.within(0s)` a try, and a stop ends the wait. The lock is exclusive only, since a lock across processes is nearly always about one writer at a time, and it binds only programs that take it. A task that reopens a lock it already holds panics, as with a `std::Mutex`, rather than waiting for itself. The file stays after the lock lets go: if it were removed, a waiter could hold a lock on a name the next process no longer sees.
+- **A directory walk is an `fs::Walk`, stepped in a `for let`**: `fs::Walk.open(root, io)`, then `walk->next(io)` returns a `?fs::WalkEntry!std::IoError` with `path`, `kind` and `depth`, and `walk->skip_children()` skips the contents of a directory. A walk is not an iterator, because an iterator can't fail and a walk can fail partway. The order is pre-order, each directory sorted, and `root` itself is not yielded. A link at `root` is followed, but links below it are reported and never followed, and each directory is opened from its parent's descriptor, so a directory swapped for a link mid-walk isn't followed either. `open` gives no walk if the root can't be opened or listed. A child directory's entry is yielded before the walk tries to open and list it. If that fails, `next` reports the error once, discards any partial listing, and resumes in walk order on the following call, omitting the failed directory's descendants. The `IoError` itself has no path; `walk.failed_path()` views the failed directory's path until the next step. Cancellation and timeout end the whole walk and have no failed path. Use `try` to stop at the first error, or report the error and keep walking. Walks are in `std` because every file tool walks, and the link and swap rules are what a hand-written walk gets wrong.
+- **The simulated disk is a tree with inodes, modes and links, with one user whose permission bits are enforced.** It starts with `/work` and `/tmp`. A file removed while open is still read through the open file, as on Linux. Its answers are Linux's, which `std` gives on every OS: macOS's calls that read a path otherwise, as one whose last name a slash follows, are mapped to them. What an OS or its file system itself decides is a platform difference that `std`'s docs name and its tests check per OS: a walk through 40 links at most on Linux and the simulated disk, 32 on macOS; a path, and a link's target, of 4,095 bytes at most on Linux, 1,023 on macOS, and any length on the simulated disk; `/tmp` a link to `/private/tmp` on macOS; names that differ only by case or Unicode composition one name on macOS's default file system; a draft's hidden name (below). Locks contend among the world's tasks, and a wait no task can end panics as a deadlock.
+
+```rust
+// the next task number, under the board's lock
+fn next_number(board: String, io: std::Io) u32!std::IoError {
+    hold try fs::Lock.open("${board}/.lock", io.within(30s)) {
+        let entries = try fs::readdir("${board}/tasks", io) ?? List<fs::DirEntry>.new()
+        var highest: u32 = 0
+        for e in entries {
+            if e.kind == fs::Kind.File && !e.name.starts_with(".") {
+                highest = max_number(highest, e.name)
+            }
+        }
+        var draft = try fs::Draft.open("${board}/.next", io)
+        try draft->write("${highest + 1}\n", io)
+        try (own draft).finish(io)
+        return highest + 1
+    }
+}
+```
+
+### Clocks
+
+- **There are two clocks with two types, and no hidden state.** `std::Instant` is a reading of the monotonic clock, which counts steadily from an arbitrary start and means nothing outside its process. `std::Timestamp` is a moment in UTC, the same on every machine. Mixing the two doesn't compile. The calendar clock jumps (clock sync, a suspend, a user, a leap second), so a span measured on it can be wrong or negative, while a monotonic reading saved or compared with another process's is meaningless. Python, JS, Java, C#, Rust, Zig and C split the two as well.
+- **`time::now(io)` is the time on the calendar, and `time::monotonic(io)` is for measuring.** A bare `now` means the calendar's time in Go, Python, JS, Java and C#, and that is how a reader takes it. Every wait and limit (`time::sleep`, `io.within`, `stop.after`) runs on the monotonic clock, so a jump never stretches or cuts a timeout. Measuring with `now` (`let start = time::now(io)`, then `time::now(io) - start` in the same body) is an error whose fix reads `time::monotonic` at both points.
+- **A span of time is a `std::Duration`, never a bare number.** Plain data, a signed 64-bit count of nanoseconds (about ±292 years), written as a literal with its unit: `250ms`, `5s`, `2min`, `1h`, `10us`, `100ns` ([Expressions](expressions.md)). No `std` function takes a number for a time, so seconds can't be passed where milliseconds were meant. A computed span is a count times a unit, `i64(retry) * 100ms`, and a count is read back by dividing, `elapsed / 1ms`: one way in and one way out, no function per unit. Signed, because spans subtract: `budget - elapsed` on an unsigned count would panic only when the clocks land one way. A span of zero or less given to `time::sleep`, `io.within` or `stop.after` happens at once. A span formats as the literal that makes it, in the largest unit that holds it whole (`1500ms`, `90s`), so a failed test's value pastes back as the expected one.
+- **`std` declares the operators that running programs use on spans and points.** The [declaration rules](expressions.md#declared-arithmetic-operators) let spans read as arithmetic without losing their unit, and let a difference of points be a span. With `D` for `Duration`, `D + D`, `D - D`, `-D`, `D * i64` (also `i64 * D`) and `D / i64` give a `D`; `D / D` gives an `i64`. Each point type `P` declares `P - P` giving `D`, and `P + D` and `P - D` giving `P`. All three types support `==`, `<` and `hash`; assignment forms follow their arithmetic result types, and arithmetic past the range panics. `d + 5`, `d * d`, mixed point types and sums of points don't compile.
+- **Fractional scaling of a span is `d.scaled(k)` for `k: f64`, not `d * k`.** `Duration` has one scalar type for `*`, so `d * 2` has a single type for its literal; `d.scaled(1.5)` names the distinct operation. It converts the nanosecond count to `f64` (which can round large counts), multiplies it by `k`, then truncates toward zero; a non-finite or out-of-range product panics.
+- **A constant folds built-in operators and the six arithmetic operations on `Duration`, the only declared type with literals.** The compiler folds those operations without running the declarations, as in `2 * REQUEST_LIMIT + 2s` or `usize(LIMIT / 1s)`. `Instant` and `Timestamp` have no constants. Using any other declared operator in a constant is an error, because [a constant never calls a function](modules.md#names-calls-and-modules): instead of `const GRAVITY: Vec3 = -9.81 * UP`, write `const GRAVITY: Vec3 = Vec3{ x: 0.0, y: -9.81, z: 0.0 }`.
+- **A `std::Timestamp` is POSIX time from `0000-01-01T00:00:00Z` to `9999-12-31T23:59:59.999999999Z`.** It is UTC with no leap seconds, stored as `i64` seconds plus nanoseconds (16 bytes, as `timespec`). The range is RFC 3339's four-digit years, so every timestamp has a text form and calendar fields. It covers RFC 5280's "no expiry" `99991231235959Z` and Go's zero time, where an `i64` of nanoseconds would end in 2262. A file time outside the range reads as the nearest end.
+- **A function of `time` reads the world, and a type's function converts a value.** `time::now`, `time::monotonic` and `time::sleep` take `io`. `std::Timestamp.parse(text)`, `std::Timestamp.from_unix_seconds(n)`, `t.unix_seconds()` and `time::DateTime.from(t, offset)` don't. Unix seconds get a function each way rather than `UNIX_EPOCH + i64(n) * 1s`, because a `Duration` ends 292 years out, which is short of the range.
+- **A timestamp has one text form, RFC 3339 in UTC** (`2026-11-20T03:38:16Z`), with the shortest fraction that reads back exactly. So a failed test's value pastes straight into `std::Timestamp.parse("…")`. Any other layout is an interpolation of calendar fields, `"${dt.year:04}-${dt.month:02}-${dt.day:02}"`. There is no layout language (strftime's `%Y`, Go's `2006-01-02`), which would be a second way to build text that `${}` already builds. A protocol's own date format belongs to its module.
+- **The calendar is a value at an explicit offset.** A timestamp has no year: `time::DateTime.from(t, offset)` gives the fields at that offset from UTC, `0s` for UTC itself, so the zone is written on the line. Python's naive `datetime` and JS's `getHours()` read the machine's zone without showing it. `time::DateTime`'s fields are `pub`, so a literal names each one and a month and a day can't trade places. The month is a number and the weekday an enum, counted from Monday as ISO 8601 does. `dt.timestamp()` returns null for a date that doesn't exist (30 February) rather than rolling it onto another one.
+- **A time zone gives the offset at a timestamp** (planned). `time::local_zone(io)` is the machine's zone, a named zone is loaded as Go's `time.LoadLocation` loads one, and `zone.offset(t)` gives the offset for `time::DateTime.from(t, offset)`. A zone adds no second calendar conversion.
+- **There is no day unit for spans: `24h`, not `1d`.** A calendar day is 23 or 25 hours across a daylight-saving change.
+- **The simulated `Io`'s fake clock drives every limit**, so a test of a timeout is deterministic. The clock moves only when every task waits and one waits on a time; computing, printing and files take no time, as in Go's `testing/synctest`, so times in a test are exact.
+- **On a simulated world, `time::monotonic` starts at 0 and `time::now` at a fixed `2026-01-01T00:00:00Z`, and a wait moves both together.** `sim.set_now(t)` sets the calendar clock alone, as a clock sync does, so a test can reach an expired certificate, an old file or a clock set back.
+
+```rust
+fn age(then: std::Timestamp, now: std::Timestamp) String {
+    let d = now - then
+    if d < 1h {
+        return "${d / 1min}m"
+    }
+    if d < 48h {
+        return "${d / 1h}h"
+    }
+    return "${d / 24h}d"
+}
+
+fn since_flag(now: std::Timestamp) String {
+    return "--since=@${(now - 24h).unix_seconds()}"
+}
+```
+
+### Streams
+
+- **A stream is anything that reads or writes bytes through `io`, and two interfaces in `std`'s root describe one**, as Go's `io.Reader` and `io.Writer` do. `std::Reader`'s `read(mut buf, io)` returns the piece it filled; `std::Writer`'s `write(bytes, io)` writes all of `bytes` or fails. Files, sockets, TLS connections, terminals, the buffered types and a program's own types implement them, so a function over any stream takes `input: mut std::Reader` or `out: mut std::Writer`, and a test plugs in its own.
+- **`stream::read_exact(mut from, mut buf, io)` fills all of `buf` through any `std::Reader` and returns it as a view, `?[]u8!std::IoError in buf`.** An empty buffer succeeds without reading. Otherwise, end before the first byte returns null, so a frame loop can end normally; end after a partial fill is `UnexpectedEof`. Other read errors pass through, and any bytes already read stay in `buf` and are consumed. Go's `io.ReadFull` makes the same distinction with `io.EOF` and `io.ErrUnexpectedEOF`; Rust's `Read::read_exact` gives `UnexpectedEof` in both cases. A positional `read_exact_at` still requires every byte at the requested offset, even if none was read.
+- **A buffered type owns the stream it wraps: `std::BufferedReader<R>.new(stream)`, `std::BufferedWriter<W>.new(stream)`.** Its buffer is 4096 bytes, Go's default, with no size argument. Because it owns the stream, a struct can hold one with no borrow, and nothing writes past the buffer meanwhile. Buffering is a separate type, not a buffer inside every stream (as in C or Zig 0.15), and there is one buffered type for every stream rather than one per stream module.
+- **`input->read_line(longest, io)` returns the next line without its `\n` (or `\r\n`), or null at the end.** A line longer than `longest` is `LineTooLong`. A limit is required, since a peer that never sends a newline would otherwise fill memory. It is given at the call that fails with it, not at `new`, where a number beside the stream reads as a buffer size.
+- **A line is a view into the reader's buffer, not a copy**, so reading lines allocates nothing per line, as with C's `getline` and Go's `Scanner`. A line kept past the next read is copied with `.clone()`. Using one after that read doesn't compile. Measured, the copy was 56% of the cost of reading a 40-byte line.
+- **A buffered reader is a `std::Reader` too.** `read` returns its buffered bytes first, then reads the stream, so a protocol of lines followed by bytes (an HTTP head and body) reads both through one reader. Its `read_all(limit, io)` counts the buffered bytes as part of the limit.
+- **A buffered reader's failure sticks, but a stopped `io` doesn't.** Once a read fails, or a line is too long, every later read returns the same error, as with Go's `Scanner`. `Cancelled` and `TimedOut` describe the `io`, not the stream, so unread bytes stay in the reader for the next call.
+- **`out->write(bytes, io)` keeps what fits in the buffer, and `out->flush(io)` writes out what it holds and keeps the writer**, for a stream that goes on, such as a reply or a prompt. A buffered writer ends with `(own out).finish(io)`, which writes what it holds and gives the stream back, or with `(own out).discard()`, and the compiler checks that it ends ([Cleanup](#cleanup)). To sync a file under a writer, call `let file = try (own out).finish(io)` and then `try file.sync(io)`. The stream can't be reached while the writer holds bytes, so a sync can't come before the flush.
+
+```rust
+let to = try fs::FileWriter.open(path, fs::IfExists.Truncate, io)
+var out = std::BufferedWriter<fs::FileWriter>.new(own to)
+let count = try number_lines(mut input, mut out, io)
+let file = try (own out).finish(io)  // what it held is written; `out` is gone
+try file.sync(io)
+```
+
+The simulated world:
+
+- **A test sets up a simulated world through the normal API, as a program would change it.** A test makes a file by opening an `fs::FileWriter` and writing it, so there is one API to learn. What a program can't do for itself is a testing function on the world: `sim.set_env(name, value)`, `sim.set_stdin(text)`, `sim.signal(kind)`, `sim.set_program(path, program)`, `sim.set_terminal(size)`, and `sim.stdout()` and `sim.stderr()` to read output.
+- **Nothing makes an I/O call fail on a simulated world.** A network failure comes from the test's own peer, a task that closes, stalls on the fake clock or answers 500, as Go's `httptest.Server` is a real server. A function over a stream is tested failing with a `std::Writer` the test writes, as Go's `iotest.ErrReader`. This keeps one API for the world and leaves nothing more to design.
+
+```rust
+test "counts words" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var words = try fs::FileWriter.open("words.txt", fs::IfExists.Truncate, io)
+    try words->write("b a b\n", io)  // read-only io; the simulated disk grows
+    try run(["wordfreq", "words.txt", "5"], io)
+    testing::expect_eq(sim.stdout(), "…")  // an owned copy
+}
+```
+
+The network:
+
+- **A listener and a connection are opened by a function on their type, as a file is**: `net::Listener.open(address, io)`, `net::Connection.open(address, io)`, `listener->accept(io)`, `listener.port()`. A connection is a `std::Reader` and a `std::Writer`, and dropping it closes it.
+- **An address is one text, `"host:port"`**, as Go's `net.Dial` and Rust's `TcpStream::connect` take it. Port 0 lets the OS pick. A malformed address is input, so it fails with `IoError.Other` rather than panicking.
+- **Every network call fails with `std::IoError`, as files do.** The type gains `Refused`, `Reset`, `AddressInUse` and `UnknownHost`. An OS timeout is not `TimedOut`, which means only that the `io` hit its time limit.
+- **A host name is looked up by `open`, and the lookup obeys the `io`'s limits.** The lookup runs on a helper thread while the caller waits on its stop, so a stop or a time limit ends the wait at once and the abandoned lookup frees itself, as in Tokio, Node and .NET. Rust's `std`, Python and Java block on the lookup, outside any timeout.
+- **Every connection has Nagle's algorithm off (`TCP_NODELAY`)**, as Go and curl set it, with no call to turn it on. A program that writes small pieces buffers them.
+- **`(own conn).split()` gives a read half and a write half**, each for a task of its own. Dropping the write half ends the stream for the peer, and the socket closes once both halves are dropped.
+- **On a simulated world, a listener opened at a name makes the name exist there** for the listener's life. A test's peer at `example.com` is `net::Listener.open("example.com:80", io)`, with no separate API for hosts. The same line would fail on the real network.
+
+### Command-line flags
+
+- **`std::flags` reads command-line conventions, not a program's schema.** The caller decides which flags exist, parses values into its own types, enforces rules across flags and writes its own help. A hand-written loop over `args` gets the conventions wrong (`--blur=2`, grouped short flags, `--`), and a schema would put each flag's name and its handling in two places.
+- **A parser is made by one of two constructors, and neither is a bare `new`**: `flags::Parser.with_program(args)` skips `args[0]` for `main`'s `args`, and `flags::Parser.without_program(args)` starts at `args[0]`. A bare constructor would let `argv[0]` be read silently as the first positional argument, or the first flag be dropped in a test. The parser copies `args`, so it holds no borrow and passes into subcommand helpers as `mut parser`.
+- **`for let arg = try parser->next()` gives `Argument.Flag{ name }` or `Argument.Positional{ value }`, and a flag's name keeps its dashes** (`"-b"`, `"--blur"`). So short and long aliases share one arm, `"-b", "--blur" =>`, and read as typed on the command line. Every result is an owned `String`.
+- **The conventions are the ones Go's `flag`, Python's `argparse` and Rust's `clap` share:**
+  - `--blur 2`, `--blur=2`, `-b2`, `-b 2` and `-b=2` all give `"2"`. `=` separates a value on a short flag too, so `-o=file` writes `file`, not `=file`.
+  - Short flags group (`-ib2`).
+  - A bare `-` is a positional argument. `--` ends the flags, and everything after it is positional.
+  - A negative number as a positional argument goes after `--`.
+- **`parser->value()` returns an attached value or takes the next argument verbatim, `-5` included**, and fails with `MissingValue` when there is none. `parser->attached_value()` never takes the next argument, which is how a flag's value is optional (`--color` versus `--color=never`). An attached value left unread is `UnexpectedValue`. `parser->remaining()` returns the rest verbatim, for a wrapper that passes it to a child command.
+- **`flags::FlagError` holds both the parser's errors and the ones the caller returns** (`UnknownFlag`, `InvalidValue`, `UnexpectedArgument`, `Invalid`). `try` never converts error types ([Errors](errors.md)), so a `parse_args(args) Options!flags::FlagError` uses `try` on every parser call directly. Its text quotes each piece of the command line, so terminal escapes and invalid UTF-8 print safely.
+- **Misusing the parser panics; user input never does.** Calling `value()` with no flag pending is a bug in the program, not in the command line.
+
+### Processes
+
+Designed from what programs do with other programs (a task tracker's 45 calls to git, and the reach of the standard libraries of C, Go, Rust, Zig, Python and Node): everything those libraries let a program do, one way each, or a reason why not.
+
+```rust
+var git = process::Command.new("git", ["rev-parse", "-q", "--verify", "refs/heads/${name}"])
+git.cwd = repo.clone()
+git.env->remove("GIT_DIR")
+let out = try git.run(process::Stdin.Empty, io.within(10s))
+if out.exit == process::Exit.Exited{ code: 1 } {
+    return false  // an answer, not a failure
+}
+
+// a | b
+let mid = try process::Pipe.open(io)
+var log = try process::Child.open(lister, process::Stdin.Empty,
+    process::Stdout.File{ file: own mid.writer }, process::Stderr.Discard, io)
+let found = try grep.run(process::Stdin.File{ file: own mid.reader }, io)
+let logged = try log->wait(io)
+```
+
+What to run:
+
+- **A command is plain data with public fields, made by `process::Command.new(program, args)`.** The fields are `program`, `args`, `env`, `cwd` and `own_group`. Both ways of running a command borrow it, so a retry runs the same value, and `${command}` names it in an error after the run, written as a line a POSIX shell would run.
+- **The program and its arguments are kept apart, and no shell is involved.** A shell is run by naming it, `Command.new("sh", ["-c", script])`, which a reviewer sees. A `program` containing `/` is a path. Any other name is looked up in the child's `PATH`, after the child's environment changes are applied, and only in absolute entries. A name found nowhere fails with `std::IoError.UnknownProgram`. `process::find_program(name, io)` returns what `run` would start.
+- **The child's environment is a list of changes to this program's: `put`, `remove` and `clear`.** `remove` unsets a variable, which is different from setting it empty. This program's own environment and working directory never change: both belong to the world, and a change would reach every task at a distance.
+
+Where its streams go:
+
+- **A child's three streams each have a type of their own, so none can stand in another's place.** `process::Stdin` is `Empty` (the null device), `Bytes{ bytes }` or `File{ file }`. `process::Stdout` is `Discard` or `File{ file }`. `process::Stderr` is `Discard`, `File{ file }` or `Stdout` (`2>&1`). This program's own stream is a file already (`fs::FileReader.stdin(io)`), so there is no `Inherit`.
+- **Bytes go to a child through a file, never through a pipe this program feeds.** Nothing is written while the child runs, so no task feeds it and no pipe fills, and the child always sees a regular file whatever the size. Off Linux the file may reach the disk's cache, so a secret goes through a `Pipe`.
+- **A file given to a child is moved in and closed here as the child starts.** In `a | b`, the pipe's write end then lives only in `a`, so `b` sees the end when `a` ends, as under a shell. This removes a trap Python documents.
+- **A pipe is two files, `process::Pipe.open(io)`**, whose ends move apart as a channel's sender and receiver do. There is no `close`: an end closes with its scope.
+
+Running:
+
+- **`command.run(stdin, io)` starts the child, keeps its stdout and stderr, and waits for it to end.** It drains both on one `poll`, so neither fills while the other is read. It returns when the child ends, without waiting for a grandchild that still holds a pipe. Go added `WaitDelay` for that hang.
+- **How a child ended is data: `out.exit` is `Exit.Exited{ code }` or `Exit.Killed{ signal }`.** Whether an exit code is a failure is the program's call, as with an HTTP status. An `IoError` means only that the child couldn't start or the wait failed.
+- **A stopped `io` kills the child of `run`, and `run` returns at once.** A child of `run` lives only inside the call.
+- **`process::Child.open(command, stdin, stdout, stderr, io)` runs a child beside this program.** `child->wait(io)` returns its `Exit`, and a wait that is stopped leaves the child running. `child.signal(s, io)` is the one way to send a signal: `std::Signal.Kill` is a signal, so there is no `kill` function. A signal goes through the child's `pidfd`, so a reused pid is never reached, and a child that has already ended takes it as nothing.
+- **No child outlives its handle unless a line says so.** A `Child` dropped while it runs gets `SIGKILL`, and a reaper collects it. Cleanup never waits. A graceful stop is written out, a signal and then a wait within a time, and the drop is its backstop. `(own child).detach()` is the one way to let a child live on. In the same way, no task outlives its `taskgroup`.
+- **A child stays in this program's process group unless `own_group` is set**, as in all six languages, so a terminal's Ctrl-C reaches it as under a shell. `own_group = true` makes it lead a group, so a signal or a kill reaches everything it started. `std` forwards no signals and never hands the terminal over: a library inside a C program must not take its host's signals.
+- **This program's own id and file are `process::pid(io)` and `process::executable(io)`.** There is no function for the parent's pid, since a pid this program didn't start may be reused.
+- **A simulated world has programs only where a test puts them, with `sim.set_program(path, program)`.** `program` is a declared function shaped like `main`, and it runs as a task of the world with its own streams, environment and directory. A signal reaches it as Linux's default action would, unless a `std::Stop.on` holds that signal. The simulated `PATH` is `/usr/bin:/bin`.
+
+### Terminals
+
+- **`f.is_tty(io)`, on `fs::FileReader` and `fs::FileWriter`, says whether a stream is a terminal**: colours on standard output, or a body read from standard input only when one was piped in. `tty` is the canonical short form (C's `isatty`, Node's `isTTY`, Zig's `isTty`).
+- **The program talks to the person through `tty::Terminal.open(io)`, the controlling terminal (`/dev/tty`), whatever the standard streams are**, as ssh, sudo and git ask for a password when stdin is a pipe. With no terminal it fails with `NotFound`. A `Terminal` is a `std::Reader` and a `std::Writer`.
+- **`t->read_line(longest, io)` and `t->read_secret(longest, io)` each set the line mode they need and put back the mode they found.** So they work inside raw mode, and one terminal value serves for a user name and then a password; a buffered reader would take the terminal for good. During `read_secret`, Ctrl-C restores the mode before the signal is raised, so a program that dies doesn't leave the terminal without echo.
+- **Raw mode is held by a block: `hold try tty::Raw.open(mut terminal, io) { … }`.** The mode is put back at the `}` and on every other way out. A panic, or a `SIGHUP`, `SIGINT`, `SIGQUIT` or `SIGTERM` left at its default action, also restores it. Raw output is raw too: end lines with `\r\n`.
+- **A simulated world becomes a person at a terminal once a test calls `sim.set_terminal(size)`.** `sim.set_stdin` then gives what the person types and `sim.stdout()` what the screen shows. Without it no stream is a terminal, so both sides of every `is_tty` branch can be tested.
+
+```rust
+var terminal = try tty::Terminal.open(io)
+try terminal->write("user: ", io)
+let user = try terminal->read_line(256, io)
+try terminal->write("password: ", io)
+let secret = try terminal->read_secret(1024, io)
+```
+
+## Cleanup
+
+- **Releasing a resource is not an effect.** A file or socket closes when its owner goes out of scope, the same way memory is freed, and that needs no `io`.
+- **A resource remembers the `Io` that opened it**, so a simulated world sees every close, and each kind of `Io` closes in its own way.
+- **Cleanup can't fail, and there is no `close` function.** The errors that matter come from explicit calls made before the scope ends, such as `try to.sync(io)` or `try (own out).finish(io)`.
+- **A buffered writer must leave its scope through `finish`, `discard`, a move, or an error path; any other way doesn't compile** (`unfinished-writer`). A forgotten flush is the most likely mistake with a buffered writer, and it is a line that isn't there, which no diff shows. At run time a drop can't tell it from an error path that is right to abandon its output, but the compiler sees which exit it is compiling. A path that leaves by an error (`try`, a `return` of an error, or a panic) is exempt: the function is failing, and the drop discards. A `flush` before the exit doesn't count, because only `finish` says the writer's work is over. A local that may hold a writer (`?std::BufferedWriter<W>` or `std::BufferedWriter<W>!E`) is checked on the paths where it holds one.
+- **The rule comes from a mark only `std` writes, `#used_up(…)`.** The mark names the functions that end a value. Three types carry it: `std::BufferedWriter`, `http::Stream` ([HTTP](http.md)) and `fs::Draft`. A writer in a field or a container isn't checked: its drop discards what it holds, and it doesn't panic, because a panic always means a bug. A program's own types can't carry the mark. A type that a call must end, such as a transaction, is rare in a program's own code, and neither Go nor Rust checks one.
+- **Once a write or a flush through a buffered writer fails, every later one returns the same error**, as Go's `bufio.Writer` does. A stream can't carry on with a gap in it, and `write` reports no count that could say which bytes got through.
+- **Reading or writing a file changes it, because either moves its position.** A file in use is a `var`, and the call shows `->`. `to.sync(io)` moves no position, so it takes the dot.
+- **Two mistakes panic**: dropping an `Io`'s world (a `testing::World`) while something it opened is still alive, and using a file through an `io` of another world ([Effects](#effects)).
+- **`std::Cleanup` is the one cleanup hook: `fn (x: mut Self)->cleanup()`.** It takes no other parameter, so it can never be handed a capability. A wrapper around a C handle uses it too. Only the compiler calls `cleanup`, once per value, before the value's fields are dropped. `x->cleanup()` doesn't compile, since `x` would be dropped again at the end of its scope.
+- **There is no `defer`.** Work that needs I/O at an exit, such as rolling back a transaction, is written out on the failure path, where its own error can be handled.
+
+```rust
+fn copy_config(src: String, dst: String, io: std::Io) !std::IoError {
+    var from = try fs::FileReader.open(src, io)
+    let text = try from->read_all(1024 * 1024, io)  // read before dst is opened: Truncate empties it at once
+    var to = try fs::FileWriter.open(dst, fs::IfExists.Truncate, io)
+    try to->write(text, io)  // if this fails, both files close on the way out
+    try to.sync(io)  // the only way to learn the data reached the disk
+}  // both files close here
+
+fn (db: mut Db)->transfer(amount: u64, io: std::Io) !DbError {
+    try db->begin(io)
+    let moved = db->move_funds(amount, io)
+    if moved.error != null {
+        try db->rollback(io)
+        return moved.error
+    }
+    try db->commit(io)
+}
+```
+
+## Costs accepted
+
+- **A long-lived object takes `io` on each call**, as in `db.query(sql, io)`.
+- **Adding an effect to a deep function changes every signature and call above it.**
+- **In a long call the capability is at the end, not beside the function's name**, which is the reverse of Go's convention of `ctx` first.
+- **No other name can be `io` or `cpu`, or start with `io_` or `cpu_`.** `cpu_count` costs a retry and becomes `core_count`.
+- **I/O code needs a `let cpu = io.cpu()` line before a `taskgroup (cpu)` or a compute call**, and `std::Capability` appears in `std`'s API as a sealed type user code can't write.
+- **A function that only reads the time is handed all of `io`.** No capability says "time, and no other I/O".
+- **A task that draws random numbers takes a seed parameter.**
+- **A test of a network failure writes a fake peer, and no test can make the disk fail.**
+- **An anonymous function does I/O only with a capability its caller hands it**; otherwise the loop is written in place.
+- **The I/O guarantee has two exceptions.** A call with no `io` can still close a file or socket it owns, which a network peer can observe, and in a development build it can write `debug_print` lines to standard error.
+- **You can't declare your own capability type.** The list is fixed in `std`.
+- **A read-only `io` changes the world, and reading it twice can give two answers.** `let io` promises the handle, not the disk.
+- **Using a file through another world's `io`, or dropping a world while a file it opened is still open, is caught when the code runs, not when it compiles.** A path no test reaches keeps the mistake until it panics.
+- **There are two routes to standard output**: `stdout::print(text, io)` for one text in one write, and `fs::FileWriter.stdout(io)` for the stream as a value, to buffer or to pass on.
+- **Each `stdout::print` is a system call**, so many small writes go through a `std::BufferedWriter`. A `stdout::print` shows before bytes a buffered writer on the same stream still holds, so a program that mixes the two flushes before it prints.
+- **`stderr::print` reports nothing when standard error is gone.**
+- **A `match` on a failed write names kinds a write can't give**, such as `NotFound` or `CertificateUntrusted`, because one `std::IoError` holds every I/O call's kinds. A new kind, such as `TlsNeedsAesGcm`, is one more arm in every exhaustive `match`.
+- **Errors from closing are discarded.** Code that cares calls `sync` or `finish` first.
+- **Work that needs I/O at an exit, such as a rollback, is written by hand** on each failure path, with no `defer`.
+- **A buffered writer in a field or a container isn't checked.** A forgotten `finish` there loses its output with no panic, and only a test that reads the output catches it.
+- **A function with no error result that gives up on a buffered writer says so** with `(own out).discard()` before its `return`.
+- **The stream's type is written at each `new`**, `std::BufferedWriter<fs::FileWriter>.new(file)`, even though the argument already has it.
+- **A file that is only read is still a `var`**, because reading moves its position.
+- **Reading a whole file takes two lines and a `var`**, and a program that names the path in its errors writes a small `read_file` itself.
+- **No file both reads and writes as a stream.** A device opened once for both directions waits for a type of its own.
+- **`fs::IfExists.Truncate` empties the file when it is opened**, before any write succeeds, so a write that then fails leaves it short or empty.
+- **`fs::mkdir` makes the parents of a mistyped path** (`/hmoe/me/x`), where C's would fail.
+- **An `fs::Draft` costs two syncs, breaks hard links to the file it replaces, and makes the writer its owner.** Measured, that is about twice a synced write in place: 2 ms on an SSD's ext4 or btrfs, 25 µs on tmpfs. On a file system without `O_TMPFILE`, macOS's and NFS, a draft is a hidden file, `.<name>.<random>.draft`, that a listing shows while it is written, that keeps its directory from being empty, and that a crash leaves in the directory.
+- **An `fs::mkdtemp` directory outlives a run that fails before its `remove_tree`.**
+- **An `fs::Lock` binds only the programs that take it, and its wait polls**, so it sees a release up to 50 ms late. A lock handed to another task still counts as its opener's.
+- **`calendar-elapsed` catches only a start bound with `let` in the same body.** A start passed to another function or kept in a struct isn't caught.
+- **`Duration`'s six arithmetic operations have two implementations.** The compiler keeps a table only for folding constants; a test checks it against the `std` declarations that programs run.
+- **A constant of another declared type can't be constructed with an operator formula.** In place of `const MAX_RANGE: Meters = 2 * BASE`, write out the `Meters` literal.
+- **A `time::DateTime` literal can name a date that doesn't exist**, which shows only when `dt.timestamp()` returns null.
+
+## Alternatives considered
+
+| Idea | Why not |
+|---|---|
+| Implicit or ambient capabilities: `uses Io`, a task-local `io` the scheduler sets, a limit as a block `within 2min { … }` | Which calls wait, and under which limit, would no longer show at the call or in a signature. Go passes `context.Context` explicitly for its deadlines, and Zig 0.16 passes `std.Io` to every call that can block. |
+| A `Ctx` struct bundling capabilities | It hides what each function uses. |
+| The capability first, as Go's `ctx` | A callback is handed its item first, so it would need a special case, and so would the rule that a function is declared on its first parameter's value. |
+| Functions on `io`, such as `io.now()` and `io.sleep(d)` | Module functions give one shape for all I/O, with the qualifier naming the domain. |
+| A clock or random capability beside `io` | It is one more parameter to pass, for a world `io` already reaches. |
+| `mut io`, Rust's `&mut`, wherever I/O happens | Tasks couldn't share one `io`, and `mut` would sit on the most common argument. What I/O changes is the world, not the handle. |
+| A runtime the program picks: in the manifest, or built in `main` with a pool size | What a function does would depend on a file or a caller outside it, so one source would behave several ways. |
+| A fixed `main(args, io)`, like C's `main(argc, argv)` | It warns `unused-parameter` in every program that doesn't use both. |
+| `exit(code)` | Leaving from the middle of a program skips every drop. `main` returns a `u8`. |
+| `println` | It saves only typing `\n` ("No shorthand"). Zig has none. |
+| `fprint`, `printf` | Interpolation formats, and the call names the destination. |
+| An I/O error holding the path or the OS error number, as Go's `*fs.PathError` | The caller adds the path, as any context is written out. The number differs by OS and a simulated world has none, while an enum of kinds compares with `==` in a test. |
+| An error type per module, `fs::Error`, `net::Error` | A function that opens, reads and prints would hold two error types and wrap at each line where they meet. |
+| `EPIPE` on standard output as an error, as Rust gives it | Every program under `\| head` would print an error and exit 1, or test for it at each print. Go ends quietly by the signal. |
+| `fs::read(path)` and `fs::write(path, bytes)`, as in Rust, Go, Zig and Python | Each is `open` plus one call: a shorthand that prevents no mistake and is a second way beside the file's own functions. Adding them later breaks nothing. |
+| One `fs::File` for both directions, as in Rust, Go and Zig | `f: mut fs::File` doesn't say whether the function reads or writes, and a write to a file opened to read is found only when it runs. |
+| Open options as flags: `OpenOptions{ write: true, truncate: true }`, `O_CREAT \| O_TRUNC` | Most combinations mean nothing, and a forgotten `truncate` leaves old bytes after the new ones. |
+| A `Create` intent | It doesn't say whether an existing file is emptied or refused. Rust needs `create` and `create_new`. |
+| A mode given to `open`, as Go's `OpenFile` | It is a number on every open for the one case that needs it, a secret, which `Draft.open_private` covers. With `Truncate` it would keep an existing file's mode. |
+| `read` returning 0 at the end | That is a magic value, and an empty buffer gives 0 too. Absence is null. |
+| `seek`, or C's `"r+"` | A position is state tasks can't share, and C itself requires a seek between a read and a write. An offset on each call, on `fs::RandomAccessFile`, does the job. |
+| A path type, as Rust's `PathBuf` or Python's `pathlib` | It needs a conversion at every boundary and is a second string type. Its one gain, a clean form, is what `path::clean` gives. |
+| `path::join` | Interpolation reads as the path it makes, and each language's `join` does a second job: Go's cleans, and Python's and Rust's drop the base for an absolute part. |
+| An extension with its dot, as Go's `Ext` and Node's `extname` | Go's `Ext(".bashrc")` is `.bashrc`. The separator belongs to neither part. |
+| `chdir` | It changes, at a distance, what every relative path in every task means. |
+| `fs::exists(p) bool` | It reads a refused permission as absent. `fs::stat` returns null instead. |
+| C's `mkdir`, failing on an existing directory or a missing parent | Its failures protect nothing. Claiming a name is the job of `IfExists.Fail`, `fs::Lock` or `fs::mkdtemp`. |
+| One remove that also removes trees, as Go's `RemoveAll` | A tree removed by mistake can't be restored, so the verb says which. |
+| `lstat` beside `stat` | Its jobs are covered by `readlink` (is it a link) and `readdir`'s kinds (a walk). |
+| A temporary directory removed on drop, as Rust's `tempfile::TempDir` | Removing a tree is I/O, at a drop that has no `io`. |
+| A walk as an iterator, `for e in fs::walk(dir)` | An iterator can't fail, and a walk can fail partway. |
+| Silently skipping unreadable directories, as Python's `os.walk` does by default | The caller can't tell whether the scan is complete. |
+| Ending the walk at the first directory error | A caller that wants to report the error and continue must rewrite the walk, including its link and swap rules. |
+| Flushing a buffered writer when it is dropped, as C and Rust do | That is I/O that can block with no `io` and no deadline. After a timeout it would wait on the same stalled peer. |
+| A buffer inside every stream, as C's `FILE` or Zig 0.15 | Every file and socket would carry a buffer and a `flush`. |
+| A new `String` per line, as Rust's `lines()` | The copy was 56% of the cost of reading a short line. |
+| `defer` | Ownership already does its main job, a `defer` can be forgotten, and a deferred call can't pass its error up. It can be added later. |
+| Must-close types: a drop is an error, and the program calls `f.close(io)` | It needs `defer`, and spreads to every struct, collection and generic that holds a resource. |
+| A scoped block, as Python's `with` | A resource couldn't outlive its block, so there could be no connection pools. |
+| Cleanup given an `io`, passed by the compiler from scope | It is a hidden parameter, and ambiguous with two `Io` values in scope. |
+| Go's single `Time` with a hidden monotonic reading | The clock `now - start` uses would depend on where `start` came from (a file's time or a parsed one has none), and two values of one moment could differ. |
+| `Instant::now()`, a clock read as a function of the type | A question about the world is a module's function. |
+| Unix time as `UNIX_EPOCH + n * 1s`, as in Rust | A span ends 292 years out, so this panics for dates the range is meant to cover. |
+| A timestamp as `i64` nanoseconds, 1678 to 2262 | Certificates' `99991231235959Z` and Go's zero time wouldn't fit. |
+| A layout language: strftime's `%Y-%m-%d`, Go's `2006-01-02` | It is a second way to build text that `${}` builds from the fields. |
+| Calendar fields read in the machine's zone, `t.year()` | The zone would be unseen, and a test's answer would depend on the machine. |
+| A `DateTime` that normalises 32 October to 1 November, as Go's `time.Date` does | A wrong field would become a wrong date with no sign. |
+| A leap second, `:60`, accepted by `parse` | POSIX time has none. Go and Python refuse it too. |
+| A span literal in days, `1d` | A calendar day is 23 or 25 hours across a daylight-saving change. |
+| A bare number of milliseconds for a span | Nothing at the call shows the unit. |
+| A span as a distinct integer type with unit constants, Go's `time.Duration` and `5 * time.Second` | It keeps the number's rules: `time.Sleep(5)` is 5 ns and `d * d` compiles. The literal is the same idiom, shorter, with nothing to import. |
+| Constructors and methods, `Duration.from_millis(n)`, `d.as_millis()`, `a.plus(b)`, as Rust, Zig and Java | A method tells the reader nothing `+` doesn't, and a writer computed a backoff in bare milliseconds to avoid them. |
+| An unsigned span, as Rust's | `budget - elapsed` panics only when the clocks land one way; Rust made `Instant - Instant` saturate for the same reason. |
+| `1.5s`, or `m` for minutes | Two forms for one value (`1500ms` is the one); `m` is minutes, metres or months, so `min`, as C++'s `chrono`. |
+| Compiler-defined time arithmetic at run time alongside `std` declarations | Two definitions of the same run-time operation would need to agree. The compiler's table is only needed to fold `Duration` constants. |
+| Running declared operators in constants, as with Rust's `const fn` model | Even for operators alone this needs an interpreter for function bodies. A constant calls no function; write the literal and test it against the formula where needed. |
+| Go's and Python's split: `math/rand` predictable, `crypto/rand` or `secrets` safe | The obvious name stays on the side that leaks. Python added `secrets` because `random` kept being used for passwords. |
+| One generator for both jobs, ChaCha8 as in Go 1.22 | A replayable seed is a knowable one, so one type blurs the line `io` draws. It was also 5.9 times slower than xoshiro256** per draw. |
+| A secure generator kept in the program, seeded once from the OS | It is state a leak exposes, with no reseeding, and a fork or a restored snapshot draws twice. It wins only on speed, which the secret job doesn't need. |
+| A command as one string run by a shell, `system(…)` | Text from outside becomes a command (injection by construction). A shell is run by naming it, `Command.new("sh", ["-c", script])`. |
+| A non-zero exit as an error, as Python's `check=True` | An exit status is data: `git merge-base --is-ancestor` answers with exit 1. |
+| `exec`, replacing this program | It skips every drop, as `exit` would. |
+| Feeding a child's stdin through a pipe and a hidden thread, as Python's `communicate` | A file holding the bytes needs no feeding, so one stdin works for both ways of running. |
+| Streams as fields of the command, as Rust's `.stdout(Stdio::piped())` | A command holding a file can't be borrowed for a retry or named after its run. |
+| `Inherit` for a stream | It is a second way to name this program's stream, which is already a file. |
+| A `kill` function | `std::Signal.Kill` is a signal, so there is one way to send one. |
+| `Exit` as an optional code and an optional signal | Two nulls, or both set, could be written. An enum can't hold either. |
+| Each child in a process group of its own, with signals forwarded to it | This brings `SIGTTOU` stops, Ctrl-Z hangs, children fighting over one terminal, and a library inside C taking its host's signals. |
+| A grace period at a drop, `Terminate` then `Kill` | Cleanup takes no `io` and never waits. A graceful stop is written out, and the drop is its backstop. |
+| A declarative flag schema with types, defaults and generated help | A convention parser handles the shared mistakes without each flag's name and handling living in two places. |
+| POSIX's reading of `-b=2` as the value `"=2"` | Go's `flag`, Python's `argparse` and Rust's `clap` treat `=` as a separator. There is one convention and no setting for dialects. |
+
+### Not yet
+
+- **`fs::copy`, or a reader-to-writer copy like Go's `io.Copy`.** A path copy hides what it does to an existing file, a hard link and the mode, and the loop of reads and writes is three lines.
+- **Hard links, setting a file's times, a shared lock, a `rename` that refuses to replace, and `openat`-style opens relative to a directory**, when a backup tool, an archiver or a sandbox needs them.
+- **A disk glob**, like Go's `filepath.Glob`, if a program needs to find paths by pattern. `path::matches` only compares text.
+- **One open for both directions as a stream**, for a serial port. A terminal and random access already have types of their own.
+- **Failure injection on a simulated world**, `testing::fail_next(…)`, if tests show a need that a fake peer and a test's own `std::Writer` can't meet.
+- **Converting calendar fields back to a timestamp in a zone.** A daylight-saving gap or overlap has no single default answer.
+- **A constant `std::Timestamp`**, which needs a literal for one, **calendar arithmetic such as adding a month, and a date with no time.** Rust's `std` has none of these.
+- **`log`, structured logging to standard error.** The name is kept for it.
+- **A buffered reader that lends its stream for writes or gives it back**, when a line protocol over TLS needs it.
+- **`parser->next_flag(mut positionals)` beside `next()`**, if real programs ask for it.
+- **Reserving only the bare capability names**, so that `io_timeout` could be a number, if cases keep hitting the rule. Loosening later breaks nothing.
+- **A simulated terminal with a standard stream redirected.** `set_terminal` and no terminal already test both sides of every `is_tty` branch.
+- **Left outside `std` for a reason, not for want of a program:**
+  - A child's user and group, resource limits, namespaces and chroot, which are each OS's privilege and sandbox work (Go's `SysProcAttr`), and belong to a `c::` call or a package.
+  - A pseudo-terminal for a child, which would be `tty::Pseudo`.
+  - Descriptors past 2 given to a child, which would be a `Command` field like Go's `ExtraFiles`.
+  - On Windows, if that target comes, arguments would still be a list that `std` quotes.
+
+## Open questions
+
+### Should `Stop.requested()` report expiry? (built as A, provisional)
+
+A stop is not a capability. How should `shutdown.after(10s)` let code tell that the grace period is over?
+
+- **A: Poll requests, not expiry** (recommended) — `cutoff.requested()` reports a request on `cutoff`, or one forwarded through zero or negative delays. A positive delay only affects a joined capability, as in `io.until(cutoff).cancelled()`. Expiry never sets the request flag, even after a wait ends.
+- **B: Require `Io` to make a delay** — `shutdown.after(10s, io)` grants a deadline; a later `cutoff.requested()` could still reveal clock progress without `Io` if the stop carries that grant.
+- **C: Require `Io` to poll a delay** — `cutoff.requested(io)` can report expiry on the selected clock. To leave ordinary polling alone, delayed stops would need a distinct type; otherwise every poll would need `Io`.
+
+Go's `context.WithTimeout` sets a timer; `Done()` and `Err()` observe deadline cancellation without an I/O capability, though the accessors normally read cancellation state rather than sampling the clock. JavaScript's `AbortSignal.timeout` and .NET's `CancellationTokenSource.CancelAfter` also publish timer-driven cancellation as token state. C++'s `stop_token` only observes requests; scheduling a request is a separate operation.
+
+Why A: No signatures or types change, request polling stays clock-free, and expiry is still visible on the wait it bounds. Confidence: high for bare polling; reconsider if code often needs to poll expiry separately from a capability. Easiest to reverse: A.
+
+### Should a successful `read_exact` return the buffer view?
+
+`read_exact` uses the same optional view as `read`, so a clean end remains null and a reader can use the returned bytes directly. The positional `read_exact_at` has no success payload because the caller already has the buffer. Keep the view unless callers consistently ignore it; a `bool!std::IoError` would avoid borrowing the buffer but express a clean end as `false` rather than null. The choice changes only the helper and its callers, not the `Reader` interface or the end-of-stream rule.
+
+### Question 348: Is a direct child at walk depth 1 or 0?
+
+`fs::Walk.open("src", io)` yields `src/main.kova` at depth `1`, counting edges from `src` (depth `0`, which is not itself yielded). Should it keep that distance, or number the first yielded level `0` for zero-based indentation? Recommendation: keep `1`, which counts the components added to the root whichever entries are yielded.

@@ -1,0 +1,265 @@
+// `std::path`: what a path's text means, its names between `/`, `.` and `..`, and the root.
+// A path is a `String`; every function here reads its text alone, never the disk.
+// A returned path is never empty: where nothing would be left, `.`. A part taken is a
+// view into the path, a trailing `/` ignored, as POSIX's `dirname` and `basename`.
+
+// The directory `p` names its last name in: `a/b.tar.gz` → `a`, `b` → `.`, `/b` → `/`,
+// `a/b/` → `a`, `..` → `.`; `/` and `.` give themselves.
+pub fn dirname(p: String) String in p {
+    let end: usize = name_end(p)
+    let start: usize = name_start(p, end)
+    if start == 0 {
+        return "."
+    }
+    // Back over the `/`s before the last name: one or more.
+    var stop: usize = start - 1
+    for stop > 0 && p[stop - 1] == '/' {
+        stop -= 1
+    }
+    if stop == 0 {
+        return p[..<1]
+    }
+    return p[..<stop]
+}
+
+// `p` as written, then each directory above it, ending at `/` or `.`.
+pub iterator ancestors(p: String) String in p {
+    var end: usize = p.len()
+    for {
+        let d: String = p[..<end]
+        yield d
+        if d == "/" || d == "." {
+            return
+        }
+        let parent: String = dirname(d)
+        if parent == "." {
+            yield parent
+            return
+        }
+        end = parent.len()
+    }
+}
+
+// The last name of `p`: `a/b.tar.gz` → `b.tar.gz`, `a/b/` → `b`, `/` → `/`, `""` → `.`.
+pub fn basename(p: String) String in p {
+    if p.len() == 0 {
+        return "."
+    }
+    let end: usize = name_end(p)
+    let start: usize = name_start(p, end)
+    if start == end {
+        return p[..<1]
+    }
+    return p[start..<end]
+}
+
+// What follows the last `.` of `p`'s last name, where that `.` isn't its first byte, never
+// empty and without the dot: `a/b.tar.gz` → `gz`; null for `.bashrc`, `README`, `a.` and `..`.
+pub fn extension(p: String) ?String in p {
+    let end: usize = name_end(p)
+    let dot: usize = extension_dot(p, end)
+    if dot == end {
+        return null
+    }
+    return p[(dot + 1)..<end]
+}
+
+// `p` without its extension and the `.` before it: `a/b.tar.gz` → `a/b.tar`; `p` whole where
+// it has none, `.` for `""`.
+pub fn trim_extension(p: String) String in p {
+    if p.len() == 0 {
+        return "."
+    }
+    let end: usize = name_end(p)
+    let dot: usize = extension_dot(p, end)
+    if dot == end {
+        return p
+    }
+    return p[..<dot]
+}
+
+// `p` in its clean form, Go's rules (from Plan 9): one `/` between names, no `.` name, a name
+// followed by `..` taken off with it, `..` right after the root dropped, no trailing `/`, and
+// `.` for what is left empty. Two paths are the same text when their clean forms are `==`.
+pub fn clean(p: String) String {
+    let rooted: bool = is_absolute(p)
+    var out = ""
+    out->reserve(p.len())
+    var r: usize = 0
+    if rooted {
+        out->append("/")
+        r = 1
+    }
+    let root: usize = out.len()
+    // `out` up to `kept` is the root or `..`s, which a `..` can't take off.
+    var kept: usize = root
+    for r < p.len() {
+        let name: String = name_at(p, r)
+        r = past_name(p, r)
+        if name.len() == 0 || name == "." {
+            continue
+        }
+        if name == ".." {
+            if out.len() > kept {
+                var w: usize = out.len() - 1
+                for w > kept && out[w] != '/' {
+                    w -= 1
+                }
+                out->keep_first(w)
+            } else if !rooted {
+                if out.len() > 0 {
+                    out->append("/")
+                }
+                out->append("..")
+                kept = out.len()
+            }
+            continue
+        }
+        if out.len() > root {
+            out->append("/")
+        }
+        out->append(name)
+    }
+    if out.len() == 0 {
+        out->append(".")
+    }
+    return out
+}
+
+// Whether `p` is `dir` or under it, by whole names of the clean forms: `within("src/a", ".")`
+// is true, `within("src2", "src")` false, and an absolute path against a relative one false.
+// Lexical: to keep a path from outside inside a directory, compare the `fs::realpath` of both.
+pub fn within(p: String, dir: String) bool {
+    let from: ?String = relative(p, dir)
+    if from == null {
+        // A `dir` of only `..`s holds every relative path that climbs no higher, though
+        // `relative` can't name one from it: `within("a", "..")`.
+        let target: String = clean(p)
+        let base: String = clean(dir)
+        return up_len(base) == base.len() && !is_absolute(target) && up_len(target) <= base.len()
+    }
+    return from != ".." && !from.starts_with("../")
+}
+
+// `p` as seen from `dir`, `..` where it climbs, clean: `relative("a/b", "a/c")` is `../b`,
+// `relative("a", "a")` is `.`. Null when one is absolute and the other relative, or `dir`
+// climbs by `..` above where `p` starts, which the text can't tell (Go's `filepath.Rel`).
+pub fn relative(p: String, dir: String) ?String {
+    let target: String = clean(p)
+    let base: String = clean(dir)
+    if target == base {
+        return "."
+    }
+    if is_absolute(target) != is_absolute(base) {
+        return null
+    }
+    let from: String = names(base)
+    let to: String = names(target)
+    // Past the names the two start with: `t` in `to`, `b` in `from`, each at a name's start.
+    // The two differ, so a name of one differs before both run out.
+    var t: usize = 0
+    var b: usize = 0
+    for name_at(to, t) == name_at(from, b) {
+        t = past_name(to, t)
+        b = past_name(from, b)
+    }
+    if name_at(from, b) == ".." {
+        return null
+    }
+    var out = ""
+    // A `..` for each name of `from` left.
+    for b < from.len() {
+        if out.len() > 0 {
+            out->append("/")
+        }
+        out->append("..")
+        b = past_name(from, b)
+    }
+    if t < to.len() {
+        if out.len() > 0 {
+            out->append("/")
+        }
+        out->append(to[t..])
+    }
+    return out
+}
+
+// `p` where it is absolute, else `p` under `dir`, clean either way: a path a user gave, against
+// the working directory or a configuration file's.
+pub fn resolve(p: String, dir: String) String {
+    if is_absolute(p) || dir.len() == 0 {
+        return clean(p)
+    }
+    return clean("${dir}/${p}")
+}
+
+// Whether `p` starts at the root, `/`.
+pub fn is_absolute(p: String) bool {
+    return p.len() > 0 && p[0] == '/'
+}
+
+// Where `p`'s last name ends: past it are only the `/`s of a trailing one; 1 where `p` is
+// only `/`s.
+fn name_end(p: String) usize {
+    var end: usize = p.len()
+    for end > 1 && p[end - 1] == '/' {
+        end -= 1
+    }
+    return end
+}
+
+// Where `p`'s last name, which ends at `end`, starts: past the last `/` before it, else 0.
+fn name_start(p: String, end: usize) usize {
+    let slash: ?usize = p[..<end].last_index_of("/")
+    if slash == null {
+        return 0
+    }
+    return slash + 1
+}
+
+// Where the `.` before the extension of `p`'s last name, which ends at `end`, is; `end` where
+// it has none.
+fn extension_dot(p: String, end: usize) usize {
+    let start: usize = name_start(p, end)
+    let dot: usize = p[start..<end].last_index_of(".") ?? 0
+    // A name's first `.` marks it hidden; a last `.` leaves an empty extension.
+    if dot == 0 || start + dot + 1 == end {
+        return end
+    }
+    return start + dot
+}
+
+// The length of the `..`s `c`, a clean path, starts with: 5 for `../../a`, 0 for `a`.
+fn up_len(c: String) usize {
+    var at: usize = 0
+    for name_at(c, at) == ".." {
+        at = past_name(c, at)
+    }
+    if at < c.len() && at > 0 {
+        return at - 1
+    }
+    return at
+}
+
+// The names of `c`, a clean path: none for `.`.
+fn names(c: String) String in c {
+    if c == "." {
+        return c[..<0]
+    }
+    return c
+}
+
+// The name of `p` that starts at `at`: up to the next `/`, or the end.
+fn name_at(p: String, at: usize) String in p {
+    let rest: String = p[at..]
+    return rest[..<(rest.index_of("/") ?? rest.len())]
+}
+
+// Where the name after the one of `p` at `at` starts: past its `/`, or at the end.
+fn past_name(p: String, at: usize) usize {
+    let past: usize = at + name_at(p, at).len()
+    if past < p.len() {
+        return past + 1
+    }
+    return past
+}

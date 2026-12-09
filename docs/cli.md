@@ -1,0 +1,132 @@
+---
+id: cli
+title: The kova Command
+section: tooling
+summary: kova init, add, check, test, run and build, dev vs --release, flags, exit codes, and what a build writes
+aliases: [cli, commands, init, build, run, check, test, format, formatter, release, debug, sanitize, asan, tsan, seed, apply, flags, exit code, library, cc]
+section_aliases:
+  flags: ["cli#sanitize"]
+  build-outputs: ["modules#module-files"]
+---
+
+# The kova Command
+
+- [Commands](#commands): `kova --help` lists commands; `kova doc` starts the guides.
+- [Init](#init): Start a package with `kova init`.
+- [Add](#add): Record a Git or local dependency with `kova add`.
+- [Targets](#targets): Name a package, a target inside it, or a standalone `.kova` file.
+- [Flags and exit status](#flags-and-exit-status): Put program arguments after `--`; a usage error exits 2.
+- [Documentation lint](#documentation-lint): Check public API comments and links with `kova doc --lint`.
+- [Dev and release](#dev-and-release): Dev checks may rewrite source; `--release` does not.
+- [Flags](#flags): Select tests, skip cached passes, apply fixes or turn on sanitizers.
+- [Release settings](#release-settings): `--release` optimizes and keeps runtime checks; no manifest settings.
+- [Build outputs](#build-outputs): Look in `kova-out/` for executables and C libraries.
+
+One binary makes packages, formats, checks, tests, runs, builds and prints docs. It runs on x86-64 and arm64 Linux and on Apple-silicon macOS, and builds for the machine it runs on unless `--target` names another platform (`kova doc platforms`).
+
+## Commands
+
+```text
+kova init  [--name=NAME] [dir]         make a package in place
+kova add   <git-url|dep>[@version] | <path>    add or inspect a dependency
+kova check [flags] [path]             format and check; generates no code
+kova test  [flags] [path]             select, list or run tests
+kova run   [flags] [path] [-- args…]   check, build temporarily, then run the program
+kova build [flags] [path] [--out-dir=DIR]  check, then write a program or C library
+kova doc   [flags] [name]             read language guides and API docs
+kova version                         print the compiler version (also --version)
+```
+
+`kova --help`, `kova -h` and `kova help` print usage on stdout and exit 0. To ask for a command's usage, put the command after any of these forms (`kova help test`), or put `--help` or `-h` after the command (`kova test --help`). `build` and `doc` have usage of their own: `kova build --help` lists the platforms this machine builds for. With no command, an unknown command or a missing required argument, Kova prints usage on stderr and exits 2. Other usage errors print one line with a correction, not the usage page.
+
+## Init
+
+`kova init http-proxy` creates the directory if missing and prints the package name `http_proxy`. With no directory it uses the working directory. Use `--name=NAME` to choose a different lowercase `snake_case` name, not a keyword or a reserved module name. It refuses a directory that already contains `kova.toml` or `src/`, or is inside `testdata/`.
+
+`init` writes `kova.toml` and moves loose `.kova` files into `src/`, listing the moves. Source files must be regular files with valid names; a symlink or a name that needs fixing stops `init` before any move. If initialization fails after a move, `init` tries to put all moved files back without overwriting anything. If it can't, it tells you where the files remain. With no loose sources it creates a hello program and a passing test. It leaves `c.h` and `.gitignore` alone. See `kova doc modules#packages` for the layout.
+
+## Add
+
+`kova add` finds the nearest `kova.toml` from the working directory and writes a dependency line without changing the rest of the file. Give it the library’s Git URL, optionally followed by `@version`, or a local directory such as `../lib`. A listed dependency can be named directly. See `kova doc modules#dependencies` for the commands to add, change or inspect a dependency.
+
+## Targets
+
+- With no path, `check`, `test`, `run` and `build` start at the working directory. A directory inside a package, or a `.kova` file beneath `src/`, finds the package at the nearest `kova.toml`. `kova build` from `src/cache/` builds the enclosing package, but `kova test` there selects that module and its descendants. If the root is not your working directory, Kova names it on stderr.
+- `cmd/<name>/` or a `.kova` file in it selects that one program. `kova run cmd/migrate -- --dry-run` runs only `migrate`, and `kova test cmd/migrate` runs only its tests. For `test`, a `.test.kova` path under `src/` or `cmd/` selects just that file. Selecting `cmd/` checks, tests or builds every program there; `run` lists the available programs instead. For selection examples, see `kova doc tests#test-files`.
+- From the package root, `check` and `test` include the programs in `cmd/`, and `build` writes their executables beside the package's other outputs. `run` starts the root module's `main`, or lists the `cmd/` programs if there is no root `main`.
+- A `.kova` file outside a package's `src/` and `cmd/` is standalone. `kova run hello.kova -- a b` runs it with arguments `a` and `b`. Kova reads only `hello.kova` and `hello.test.kova`, if present. Either existing file names the same pair. A standalone file imports only the standard library; use a package if it needs C or other sources.
+- A missing path, a file that isn't `.kova`, or a path inside `testdata/` is an error. A directory outside a package needs a `kova.toml`; to run a single file there, name the file instead.
+- `kova doc` finds the nearest package from the working directory. Outside a package it serves the guides and standard library. It takes no directory argument: change directory to inspect another package. Use `kova doc --list` for signatures, `kova doc --json` for structured output, or add `std` to either to export only the standard library's API.
+
+## Flags and exit status
+
+Flags go before or after the path, as in `kova run app --release -- input.txt`. Write flag values with `=`, as in `kova test --seed=7`. Program arguments always follow `--`, even when no target path is given: `kova run -- input.txt`.
+
+The program inherits your working directory. Its output and exit status are its own once it starts; Kova prints its diagnostics on stderr. Before it starts, or for other commands, 0 means success, 1 means an error, a failed test or a narrowed selection with no tests, 2 means bad usage, and 125 means a native code generation decline. If a test failed and code generation also declined, `kova test` reports both and exits 1.
+
+Git dependencies are fetched when missing from the machine cache (`kova doc modules#dependencies`).
+
+## Documentation lint
+
+Run `kova doc --lint` in your package. It warns about missing module overviews, missing doc comments on public declarations, and unresolved backticked qualified links in those comments. It checks the root module and any modules listed in `public`. Add a `//` comment directly above a declaration or its marks; for a module overview, start the module's primary file with a `//` comment block followed by a blank line.
+
+Links can name symbols from your package, `std`, and cached direct dependencies. Use a module's full path or the name bound by an import in the same file. Lint never fetches or rewrites files. If a dependency is missing from the cache, run `kova check` from the package to fetch it, then retry lint. Lint exits 1 on warnings or if it cannot finish, and 0 when clean. Ordinary builds don't check documentation.
+
+## Dev and release
+
+There are two modes. No flag is development; `--release` is the production build and treats warnings as errors.
+
+| | dev (no flag) | `--release` |
+|---|---|---|
+| Unformatted files | rewritten in place and listed (`formatted  main.kova`) | `format` error; no automatic reformatting |
+| `let`/`var` missing a required type annotation | type written after a clean check (`typed  main.kova`) | `untyped-local` error; no automatic type insertion |
+| Warnings (unused names, `unchanged-mut`, ...) | printed; the build continues | errors |
+| Errors in bodies no `main`, test or `export fn` reaches | warnings | errors |
+| `debug_print` | allowed | `debug-print-release` |
+| Generated code | fast to compile | optimised |
+
+- Even `kova check` edits your files in dev mode. After it, reread any file listed as `formatted` or `typed` before making a scripted text edit: the old spelling or spacing may no longer match. The formatter has no options; the layout rules are in `kova doc syntax#formatting`.
+- A source rewrite replaces the file as a whole instead of truncating it in place.
+- A function or test body with an error does not also report warnings.
+- `kova check --release` checks every function body but does not lower it to native code. A native code generation decline only shows up in a command that compiles code, such as `kova test --release` for tests or `kova build --release` for a program.
+- `kova test --release` runs the tests in optimised code.
+
+## Flags
+
+| Flag | Commands | Does |
+|---|---|---|
+| `--release` | all four | release mode (above) |
+| `--name=NAME` | `test` | select tests with this exact name, including matches in different modules |
+| `--list` | `test` | list the selected test files and names without building or running them |
+| `--no-cache` | `test` | run every selected test without reading or writing cached passes |
+| `--seed=N` | `test` | run each test that takes `sim: testing::World` with seed `N`, which a failing one prints (`kova doc tests#seeds`) |
+| `--sanitize` | `test`, `run`, `build` | link with Clang's AddressSanitizer, LeakSanitizer and UBSan |
+| `--sanitize=thread` | `test`, `run`, `build` | link with ThreadSanitizer instead |
+| `--out-dir=DIR` | `build` | write outputs directly into `DIR`, relative to the working directory |
+| `--target=OS-ARCH` | all four | check or build for another platform (`kova doc platforms`); `test` and `run` take only this machine's |
+| `--internal-symbols` | `build --release` | keep function names in an executable from the built-in linker; dev includes them by default |
+| `--internals=std::module` | `test` | let test files access that standard-library module's private declarations |
+| `--apply=code,...` | `check` | apply the compiler's edit fixes for those diagnostic codes |
+
+- Sanitizers need `clang`. `test` and `run` execute the sanitized program; `build` only writes it. On macOS, Apple's AddressSanitizer has no LeakSanitizer, so `--sanitize` reports no leaks there.
+- `--apply` repeats check-and-edit for up to 50 passes and prints what it applied and what is left. It edits files even with `--release`, and it doesn't fail on other errors: run `kova check` afterwards. Example: `kova check --apply=untyped-local,own-missing`
+- Environment: `CC` picks the system C compiler (`kova doc c-abi#linking`). `KOVA_CACHE_MIB` sets the machine cache budget in MiB (default 5120); evicted dependencies are fetched again. `KOVA_TEST_FRESH=1` disables pass caching like `kova test --no-cache`.
+
+## Release settings
+
+`kova.toml` does not accept a `[release]` table (`not-built`). Release keeps runtime checks, optimizes for speed, and doesn't take `checks`, `optimize` or `min_cpu` settings.
+
+## Build outputs
+
+`kova build` writes to `kova-out/<mode>/` beside `kova.toml` or beside the standalone file, or to `kova-out/<os-arch>/<mode>/` for another platform (`--target`). The mode is `dev` or `release`, with `-sanitize` or `-sanitize-thread` appended for sanitizer builds. Kova adds a `.gitignore` containing `*` to `kova-out/` if it doesn't have one. With `--out-dir=DIR`, Kova writes directly into that directory, without adding a mode subdirectory or ignore file.
+
+Outputs are named after `name` in `kova.toml` (or the standalone file name without `.kova`):
+
+- **Program** (root module has `fn main`): the executable `<name>`.
+- **C library** (no `main`, and a non-test `export fn` in a public module): `lib<name>.a`, `lib<name>.so` (`lib<name>.dylib` on macOS) and `<name>.h`. The header declares the exports and the types they name; its first lines give the link flags, as `// Link lib<name>.a with -pthread -lm, or lib<name>.so.` See `kova doc c-abi#exports`.
+- **Program in `cmd/<name>/`**: the executable `<name>`, beside the package's own outputs.
+- **Kova-only library with no programs**: `kova build` checks it and exits 0 without writing outputs. Use it through `[deps]` in another package.
+
+Kova prepares all outputs before publishing them under a lock on the destination directory. Concurrent builds publish one at a time. Use a separate output directory if you need to keep the result of a particular build. Standard output lists just the written paths, one per line, relative to your working directory. Output paths can't contain newlines. Diagnostics and source rewrite notices go to standard error. When building one program, use `bin=$(kova build --release cmd/migrate)` and run `"$bin"` if the build succeeds. From a package's parent, `kova build app` writes `app/kova-out/dev/app` when the package and its folder are both named `app`.
+
+A program without C links with Kova's built-in linker and needs no C toolchain. A program that imports `c`, has `[c]` libs or sources, exports functions, or is sanitized links with the system C compiler.

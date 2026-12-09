@@ -1,0 +1,99 @@
+// PEM (RFC 7468): certificates as base64 text between a `-----BEGIN CERTIFICATE-----` line
+// and its `-----END CERTIFICATE-----` line, as a bundle of roots and a server's chain in a
+// file are written.
+
+import std
+import std::ascii
+import std::base64
+
+// The certificates of the `CERTIFICATE` blocks of `text`, in order. Text outside a block is
+// passed over, as a bundle's comments, and so is a block with another label, as a key.
+// A block with no `END` line, a header line or a byte that isn't base64 inside a block is
+// `ParseErrorKind.BadPem` at its offset in `text`; a block that isn't a certificate gives
+// the certificate's error, its offset in the block's DER.
+pub fn parse_pem(text: String) List<Certificate>!ParseError {
+    var out = List<Certificate>.new()
+    // Where the next line starts in `text`.
+    var next: usize = 0
+    // The block open: whether there is one, where its BEGIN line starts, where the line after
+    // it starts, and where its label starts and ends.
+    var open = false
+    var begin: usize = 0
+    var body: usize = 0
+    var label_at: usize = 0
+    var label_end: usize = 0
+    for line in text.lines() {
+        let at: usize = next
+        next = at + line.len()
+        // Past the `\n` or `\r\n` that ends the line, where one does.
+        if next < text.len() && text[next] == '\r' {
+            next += 1
+        }
+        if next < text.len() {
+            next += 1
+        }
+        if !open {
+            if !line.starts_with("-----BEGIN ") {
+                continue
+            }
+            if !line[11..].ends_with("-----") {
+                return fail(at, ParseErrorKind.BadPem)
+            }
+            open = true
+            begin = at
+            body = next
+            label_at = at + 11
+            label_end = at + line.len() - 5
+            continue
+        }
+        // The first line to start with `-----END ` ends the block.
+        if !line.starts_with("-----END ") {
+            continue
+        }
+        let label: String = text[label_at..<label_end]
+        if !line.starts_with("-----END ${label}-----") {
+            return fail(begin, ParseErrorKind.BadPem)
+        }
+        if label == "CERTIFICATE" {
+            let der: List<u8> = try decode_body(text, body, at)
+            let certificate = try Certificate.parse(der)
+            out->push(own certificate)
+        }
+        open = false
+    }
+    if open {
+        return fail(begin, ParseErrorKind.BadPem)
+    }
+    return out
+}
+
+// PEM allows all six RFC 7468 whitespace bytes, unlike the base64 decoder itself.
+fn decode_body(bytes: []u8, from: usize, to: usize) List<u8>!ParseError {
+    let body: []u8 = bytes[from..<to]
+    var compact = List<u8>.new()
+    for b in body {
+        if !ascii::is_space(b) {
+            compact->push(b)
+        }
+    }
+    let decoded: List<u8>!std::DecodeError = base64::decode(compact)
+    if decoded.error != null {
+        match decoded.error {
+            std::DecodeError.BadByte => {
+                // Map the compact offset back to the original input, only on failure.
+                var seen: usize = 0
+                for i, b in body {
+                    if !ascii::is_space(b) {
+                        if seen == decoded.error.at {
+                            return fail(from + i, ParseErrorKind.BadPem)
+                        }
+                        seen += 1
+                    }
+                }
+            }
+            std::DecodeError.Truncated => {}
+        }
+        return fail(to, ParseErrorKind.BadPem)
+    }
+    return decoded
+}

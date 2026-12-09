@@ -1,0 +1,199 @@
+// `tls::Connection.client` against peers that send a HelloRetryRequest (RFC 8446, 4.1.4):
+// the client offers X25519MLKEM768, X25519 and P-256 and sends the first two's shares, so a
+// server that takes P-256 alone asks for its share. The second ClientHello, the transcript that replaces the first by
+// its hash, and the keys of the P-256 exchange after it, which the peer derives through
+// `std::crypto` alone; then each HelloRetryRequest the client must refuse, and the
+// ServerHello after one that doesn't answer it.
+import std
+import std::net
+import std::testing
+
+// The client's change_cipher_spec, then its second ClientHello record, then what it sent
+// after it, as a peer that sent a HelloRetryRequest saw them.
+struct Retried {
+    hello: List<u8>,
+    middlebox: List<u8>,
+    second: List<u8>,
+    rest: List<u8>,
+}
+
+// Accepts one connection, reads the ClientHello record, sends what `retry` makes of it, a
+// HelloRetryRequest, reads the next two records, the change_cipher_spec and the second
+// ClientHello, sends what `answer` makes of the two ClientHellos, then reads what the
+// client sends until it closes.
+fn peer_retried(
+    listener: mut net::Listener,
+    retry: fn([]u8) List<u8>,
+    answer: fn([]u8, []u8) List<u8>,
+    io: std::Io,
+) Retried!std::IoError {
+    var conn: net::Connection = try listener->accept(io)
+    let hello: List<u8> = try read_record(mut conn, io)
+    try conn->write(retry(hello), io)
+    let middlebox: List<u8> = try read_record(mut conn, io)
+    let second: List<u8> = try read_record(mut conn, io)
+    try conn->write(answer(hello, second), io)
+    var rest = List<u8>.new()
+    var buf = List<u8>.filled(4096, 0)
+    for {
+        let got: ?[]u8 = try conn->read(mut buf, io)
+        if got == null {
+            return Retried{
+                hello: own hello,
+                middlebox: own middlebox,
+                second: own second,
+                rest: own rest,
+            }
+        }
+        rest->append(got.clone())
+    }
+}
+
+// Connects to example.com through `peer_retried`, on this task.
+fn retried(
+    retry: fn([]u8) List<u8>,
+    answer: fn([]u8, []u8) List<u8>,
+    io: std::Io,
+) Retried!std::IoError {
+    var listener = try net::Listener.open("example.com:443", io)
+    let heard: Retried
+    let outcome: String
+    taskgroup (io) {
+        outcome = spawn connect("example.com:443", "example.com", io)
+        heard = try peer_retried(mut listener, retry, answer, io)
+    }
+    testing::expect_eq(outcome, FAILED)
+    return heard
+}
+
+const COOKIE: String = "a cookie"
+
+// A HelloRetryRequest for P-256 with a cookie, then a change_cipher_spec, as a server in
+// middlebox compatibility mode sends after its first message (RFC 8446, D.4).
+fn for_p256(hello: []u8) List<u8> {
+    var out: List<u8> = retry_request(hello, retry_extensions(0x0017, COOKIE))
+    out->append([u8(20), 3, 3, 0, 1, 1])
+    return out
+}
+
+test "a second HelloRetryRequest: unexpected_message" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let heard: Retried = try retried(for_p256, again, io)
+    testing::expect_eq(heard.rest, alert(10))
+}
+
+// A second HelloRetryRequest, for X25519, whose share the second ClientHello didn't send.
+fn again(_: []u8, second: []u8) List<u8> {
+    return retry_request(second, retry_extensions(0x001d, ""))
+}
+
+test "a ServerHello after a HelloRetryRequest for P-256 with an X25519 share: illegal_parameter" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    let heard: Retried = try retried(for_p256, x25519_after, io)
+    testing::expect_eq(heard.rest, alert(47))
+}
+
+// A ServerHello with the X25519 share of `tls13_extensions`, where the second ClientHello
+// sent P-256's alone.
+fn x25519_after(_: []u8, second: []u8) List<u8> {
+    return server_hello(second, 0x0303, 0x1303, tls13_extensions())
+}
+
+test "a HelloRetryRequest for X25519, whose share was sent, or for a group not offered: illegal_parameter" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    try expect_refused(for_x25519, alert(47), io)
+    try expect_refused(for_p384, alert(47), io)
+}
+
+fn for_x25519(hello: []u8) List<u8> {
+    return retry_request(hello, retry_extensions(0x001d, ""))
+}
+
+fn for_p384(hello: []u8) List<u8> {
+    return retry_request(hello, retry_extensions(0x0018, ""))
+}
+
+test "a HelloRetryRequest of a suite not offered: illegal_parameter" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    try expect_refused(ccm_retry, alert(47), io)
+}
+
+// A HelloRetryRequest for P-256 that picks TLS_AES_128_CCM_SHA256, which the client doesn't
+// offer.
+fn ccm_retry(hello: []u8) List<u8> {
+    var out: List<u8> = server_hello(hello, 0x0303, 0x1304, retry_extensions(0x0017, ""))
+    out[11..<43] = retry_random()
+    return out
+}
+
+test "a HelloRetryRequest that asks for nothing, no group and no cookie: illegal_parameter" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    try expect_refused(for_nothing, alert(47), io)
+}
+
+fn for_nothing(hello: []u8) List<u8> {
+    return retry_request(hello, retry_extensions(0, ""))
+}
+
+test "a HelloRetryRequest's empty cookie, or its key share of a key: decode_error" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    try expect_refused(empty_cookie, alert(50), io)
+    try expect_refused(keyed_retry, alert(50), io)
+}
+
+fn empty_cookie(hello: []u8) List<u8> {
+    var extensions: List<u8> = retry_extensions(0x0017, "")
+    extensions->append([u8(0), 44, 0, 2, 0, 0])
+    return retry_request(hello, extensions)
+}
+
+// A HelloRetryRequest whose key share is a ServerHello's, a group and a key, not the group
+// alone.
+fn keyed_retry(hello: []u8) List<u8> {
+    return retry_request(hello, tls13_extensions())
+}
+
+test "a HelloRetryRequest with an extension not asked for, or one it can't carry: unsupported_extension, illegal_parameter" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    try expect_refused(with_alpn, alert(110), io)
+    try expect_refused(with_groups, alert(47), io)
+}
+
+fn with_alpn(hello: []u8) List<u8> {
+    var extensions: List<u8> = retry_extensions(0x0017, "")
+    extensions->append([u8(0), 16, 0, 5, 0, 3, 2, 'h', '2'])
+    return retry_request(hello, extensions)
+}
+
+fn with_groups(hello: []u8) List<u8> {
+    var extensions: List<u8> = retry_extensions(0x0017, "")
+    extensions->append([u8(0), 10, 0, 4, 0, 2, 0, 0x17])
+    return retry_request(hello, extensions)
+}
+
+test "bytes after the HelloRetryRequest in its record: unexpected_message" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    try expect_refused(retry_and_more, alert(10), io)
+}
+
+// The HelloRetryRequest, then the first bytes of a ServerHello, in one record.
+fn retry_and_more(hello: []u8) List<u8> {
+    var content: List<u8> = for_x25519_cookie(hello)[5..].clone()
+    content->append([u8(2), 0, 0])
+    return record(22, content)
+}
+
+// A HelloRetryRequest with a cookie and no group: the share sent stays.
+fn for_x25519_cookie(hello: []u8) List<u8> {
+    return retry_request(hello, retry_extensions(0, COOKIE))
+}

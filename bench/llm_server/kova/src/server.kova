@@ -1,0 +1,381 @@
+import std
+import std::ascii
+import std::http
+import std::json
+import std::net
+import std::time
+import std::serde
+
+const MODEL: String = "fake"
+const BODY_LIMIT: usize = 1048576
+
+struct App {
+    config: Config,
+    client: http::Client,
+}
+
+fn (app: App).routes() http::Routes<App> {
+    var table = http::Routes<App>.new()
+    if app.config.upstream != "" {
+        for method in [
+            http::Method.Get,
+            http::Method.Head,
+            http::Method.Post,
+            http::Method.Put,
+            http::Method.Delete,
+            http::Method.Patch,
+            http::Method.Options,
+        ] {
+            table->add(method, "/{rest...}", proxy)
+        }
+    } else {
+        table->add(http::Method.Get, "/v1/models", models)
+        table->add(http::Method.Post, "/v1/chat/completions", chat)
+    }
+    return table
+}
+
+fn serve(listener: mut net::Listener, app: App, shutdown: std::Stop, io: std::Io) {
+    http::serve(
+        mut listener,
+        app.routes(),
+        app,
+        http::Limits{ .. },
+        shutdown,
+        http::report_faults_to_stderr,
+        io,
+    )
+}
+
+fn problem(status: u16, message: String, kind: String, code: String) http::Response {
+    return http::Response.json(
+        status,
+        Problem{ cause: Fault{ message: message.clone(), kind: kind.clone(), code: code.clone() } },
+    )
+}
+
+fn authorized(req: http::Request, app: App) bool {
+    return (
+        app.config.api_key == ""
+        || req.headers.first("authorization") == "Bearer ${app.config.api_key}"
+    )
+}
+
+fn unauthorized() http::Response {
+    return problem(401, "Invalid or missing API key", "invalid_request_error", "invalid_api_key")
+}
+
+fn invalid() http::Response {
+    return problem(400, "Invalid chat request", "invalid_request_error", "invalid_request")
+}
+
+fn models(req: own http::Request, app: App, _: std::Io) http::Response!std::IoError {
+    if !authorized(req, app) {
+        return unauthorized()
+    }
+    return http::Response.json(200, Models{ data: List<Model>.from([Model{ id: MODEL, .. }]), .. })
+}
+
+fn chat(req: own http::Request, app: App, io: std::Io) http::Response!std::IoError {
+    if !authorized(req, app) {
+        return unauthorized()
+    }
+    var request: http::Request = own req
+    let body: String!std::IoError = request.body->read_all(BODY_LIMIT, io)
+    if body.error != null {
+        return invalid()
+    }
+    let input: Incoming!serde::DocumentError = json::deserialize<Incoming>(own body)
+    if input.error != null {
+        return invalid()
+    }
+    var count: usize = app.config.tokens
+    if input.max_tokens != null {
+        let n: f64 = input.max_tokens
+        if n < 0.0 || n > 9007199254740991.0 || f64(usize(n)) != n {
+            return invalid()
+        }
+        let limit: usize = usize(n)
+        if limit < count {
+            count = limit
+        }
+    }
+    let prompt: ?String = last_user(input.messages)
+    if prompt == null || input.model == "" {
+        return invalid()
+    }
+    if input.model != MODEL {
+        return problem(404, "Unknown model", "invalid_request_error", "model_not_found")
+    }
+    let key: u32 = hash(prompt)
+    let id = "chatcmpl-${key}"
+    let interval: std::Duration = i64(app.config.interval_ms) * 1ms
+    if prompt.starts_with("call bash:") {
+        let command: String = prompt.trim_prefix("call bash:").trim().clone()
+        let args: String!serde::SerializeError = json::serialize(ToolArgs{ command: command })
+        if args.error != null {
+            return std::IoError.Other
+        }
+        if input.stream {
+            return try stream_tool(own request, id, args, interval, io)
+        }
+        try pause(interval, io)
+        return completion(
+            id,
+            Answer{
+                tool_calls: List<ToolCall>.from([
+                    ToolCall{
+                        id: "call_0",
+                        function: Function{ name: "bash", arguments: own args },
+                        ..
+                    },
+                ]),
+                ..
+            },
+            "tool_calls",
+            prompt.len(),
+            1,
+        )
+    }
+    if input.stream {
+        return try stream_text(own request, id, key, count, interval, io)
+    }
+    var text = ""
+    for n in 0..<count {
+        if n > 0 {
+            try pause(interval, io)
+        }
+        text->append(token(key, n))
+    }
+    return completion(id, Answer{ content: own text, .. }, "stop", prompt.len(), count)
+}
+
+fn last_user(messages: List<Message>) ?String {
+    var last: ?String = null
+    for msg in messages {
+        match msg.role {
+            "user" => {
+                if msg.content == null {
+                    return null
+                }
+                last = msg.content.clone()
+            }
+            "system" => {
+                if msg.content == null {
+                    return null
+                }
+            }
+            "assistant" => {
+                if msg.content == null && msg.tool_calls == null {
+                    return null
+                }
+            }
+            "tool" => {
+                if msg.content == null || msg.tool_call_id == null {
+                    return null
+                }
+            }
+            _ => return null
+        }
+    }
+    return last
+}
+
+fn hash(text: String) u32 {
+    var h: u32 = 2166136261
+    for b in text.bytes() {
+        h = (h ^ u32(b)) *% 16777619
+    }
+    return h
+}
+
+fn token(key: u32, i: usize) String {
+    let words: [_]String = [
+        " ember",
+        " fern",
+        " slate",
+        " cloud",
+        " shore",
+        " dawn",
+        " frost",
+        " moss",
+    ]
+    let shift = u32((i % 8) * 4)
+    return words[(usize(key >> shift) + i % 8) % words.len()].clone()
+}
+
+fn pause(interval: std::Duration, io: std::Io) !std::IoError {
+    if interval != 0ms {
+        try time::sleep(interval, io)
+    }
+}
+
+fn completion(
+    id: String,
+    answer: own Answer,
+    reason: String,
+    prompt: usize,
+    count: usize,
+) http::Response {
+    return http::Response.json(
+        200,
+        Completion{
+            id: id.clone(),
+            model: MODEL,
+            choices: List<Choice>.from([
+                Choice{ message: own answer, finish_reason: reason.clone(), .. },
+            ]),
+            usage: Usage{
+                prompt_tokens: prompt,
+                completion_tokens: count,
+                total_tokens: prompt + count,
+            },
+            ..
+        },
+    )
+}
+
+fn sse_headers() http::Headers {
+    var headers = http::Headers.new()
+    headers->put("content-type", "text/event-stream")
+    headers->put("cache-control", "no-cache")
+    return headers
+}
+
+fn event(
+    out: mut http::Stream,
+    id: String,
+    delta: own Delta,
+    reason: ?String,
+    io: std::Io,
+) !std::IoError {
+    let chunk = Chunk{
+        id: id.clone(),
+        model: MODEL,
+        choices: List<ChunkChoice>.from([
+            ChunkChoice{ delta: own delta, finish_reason: reason.clone(), .. },
+        ]),
+        ..
+    }
+    let text: String!serde::SerializeError = json::serialize(chunk)
+    if text.error != null {
+        return std::IoError.Other
+    }
+    try out->write("data: ${text}\n\n", io)
+}
+
+fn stream_text(
+    req: own http::Request,
+    id: String,
+    key: u32,
+    count: usize,
+    interval: std::Duration,
+    io: std::Io,
+) http::Response!std::IoError {
+    var out = try http::Stream.open(own req, 200, sse_headers(), io)
+    try event(mut out, id, Delta{ role: "assistant", .. }, null, io)
+    for n in 0..<count {
+        if n > 0 {
+            try pause(interval, io)
+        }
+        try event(mut out, id, Delta{ content: token(key, n), .. }, null, io)
+    }
+    try event(mut out, id, Delta{ .. }, "stop", io)
+    try out->write("data: [DONE]\n\n", io)
+    return try (own out).finish(io)
+}
+
+fn stream_tool(
+    req: own http::Request,
+    id: String,
+    args: String,
+    interval: std::Duration,
+    io: std::Io,
+) http::Response!std::IoError {
+    var out = try http::Stream.open(own req, 200, sse_headers(), io)
+    try event(mut out, id, Delta{ role: "assistant", .. }, null, io)
+    // Split at ASCII delimiters, not halfway through a UTF-8 codepoint.
+    let parts: [_]String = ["{", "\"command\":", args[11..<(args.len() - 1)].clone(), "}"]
+    for i in 0..<parts.len() {
+        if i > 0 {
+            try pause(interval, io)
+        }
+        var d = ToolDelta{ function: FunctionDelta{ arguments: parts[i].clone(), .. }, .. }
+        if i == 0 {
+            d.id = "call_0"
+            d.kind = "function"
+            d.function.name = "bash"
+        }
+        try event(mut out, id, Delta{ tool_calls: List<ToolDelta>.from([own d]), .. }, null, io)
+    }
+    try event(mut out, id, Delta{ .. }, "tool_calls", io)
+    try out->write("data: [DONE]\n\n", io)
+    return try (own out).finish(io)
+}
+
+fn end_to_end(name: String, headers: http::Headers) bool {
+    for line in headers.values("connection") {
+        for entry in line.split(",") {
+            if ascii::eq_ignore_case(name, entry.trim()) {
+                return false
+            }
+        }
+    }
+    return (
+        name != "host"
+        && name != "connection"
+        && name != "content-length"
+        && name != "transfer-encoding"
+        && name != "keep-alive"
+        && name != "upgrade"
+        && name != "proxy-authenticate"
+        && name != "proxy-authorization"
+        && name != "te"
+        && name != "trailer"
+    )
+}
+
+fn proxy(req: own http::Request, app: App, io: std::Io) http::Response!std::IoError {
+    if !authorized(req, app) {
+        return unauthorized()
+    }
+    var request: http::Request = own req
+    let bytes: String!std::IoError = request.body->read_all(BODY_LIMIT, io)
+    if bytes.error != null {
+        return invalid()
+    }
+    var call = http::ClientRequest.bytes(
+        request.method,
+        "${app.config.upstream}${request.escaped_path}",
+        "application/octet-stream",
+        bytes,
+    )
+    call.headers->remove("content-type")
+    call->set_query(request.query.clone())
+    for field in request.headers.entries() {
+        if end_to_end(field.name, request.headers) {
+            call.headers->add(field.name, field.value)
+        }
+    }
+    var res: http::ClientResponse!std::IoError = app.client.send(call, io.within(120s))
+    if res.error != null {
+        return problem(502, "Upstream unavailable", "server_error", "bad_gateway")
+    }
+    var headers = http::Headers.new()
+    for field in res.headers.entries() {
+        if end_to_end(field.name, res.headers) {
+            headers->add(field.name, field.value)
+        }
+    }
+    if res.status == 204 || res.status == 304 {
+        var answer = http::Response.empty(res.status)
+        answer.headers = own headers
+        return answer
+    }
+    var out = try http::Stream.open(own request, res.status, headers, io)
+    var buffer: [8192]u8 = [8192]u8.filled(0)
+    for let piece = try res.body->read(mut buffer, io.within(120s)) {
+        try out->write(piece, io)
+    }
+    return try (own out).finish(io)
+}

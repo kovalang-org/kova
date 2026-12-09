@@ -1,0 +1,67 @@
+// `fs::Stat.mtime` on the real disk: the time the file system keeps, `st_mtim`, through links,
+// to the nanosecond; one outside a `std::Timestamp`'s range, years 0 to 9999, is the nearest
+// end of it (provisional). C sets a file's time, as `std::fs` doesn't yet.
+import c
+import std
+import std::fs
+import std::ptr
+import std::testing
+import std::time
+
+// When what is at `p`, which is there, last changed.
+fn mtime_of(p: String, io: std::Io) std::Timestamp!std::IoError {
+    let found: ?fs::Stat = try fs::stat(p, io)
+    if found == null {
+        panic("nothing is at ${p}")
+    }
+    return found.mtime
+}
+
+test "a file written now has a time within a second of now" (io: std::Io) {
+    let dir: String = try fs::mkdtemp(io)
+    let before: std::Timestamp = time::now(io)
+    try create("${dir}/f.txt", "now", io)
+    let after: std::Timestamp = time::now(io)
+    // The file system's clock is coarser than `time::now`'s, so either may be first; read
+    // on both sides, so a wait for the CPU between the write and a reading counts for none.
+    let written: std::Timestamp = try mtime_of("${dir}/f.txt", io)
+    testing::expect(before - written < 1s && written - after < 1s)
+    let listed: std::Timestamp = try mtime_of(dir, io)
+    testing::expect(before - listed < 1s && listed - after < 1s)
+    try fs::remove_tree(dir, io)
+}
+
+#c(thread_bound)
+test "a file's time to the nanosecond, through a link" (io: std::Io) {
+    let dir: String = try fs::mkdtemp(io)
+    try create("${dir}/f.txt", "", io)
+    let path: ?ptr::CString = ptr::CString.from("${dir}/f.txt")
+    if path == null {
+        panic("unexpected NUL in test path")
+    }
+    testing::expect(c::set_mtime(path, 1000000000, 123456789) == 1000000000)
+    try fs::symlink("f.txt", "${dir}/link", io)
+    let through: std::Timestamp = try mtime_of("${dir}/link", io)
+    testing::expect_eq("${through}", "2001-09-09T01:46:40.123456789Z")
+    try fs::remove_tree(dir, io)
+}
+
+#c(thread_bound)
+test "a time past either end of a std::Timestamp is that end" (io: std::Io) {
+    let dir: String = try fs::mkdtemp(io)
+    try create("${dir}/f.txt", "", io)
+    // A file system with a smaller range keeps another time, and shows nothing here.
+    let path: ?ptr::CString = ptr::CString.from("${dir}/f.txt")
+    if path == null {
+        panic("unexpected NUL in test path")
+    }
+    if c::set_mtime(path, 253402300800, 0) == 253402300800 {
+        let late: std::Timestamp = try mtime_of("${dir}/f.txt", io)
+        testing::expect_eq("${late}", "9999-12-31T23:59:59.999999999Z")
+    }
+    if c::set_mtime(path, -62167219201, 500) == -62167219201 {
+        let early: std::Timestamp = try mtime_of("${dir}/f.txt", io)
+        testing::expect_eq("${early}", "0000-01-01T00:00:00Z")
+    }
+    try fs::remove_tree(dir, io)
+}

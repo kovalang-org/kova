@@ -1,0 +1,106 @@
+// server.kova: accepting until the shutdown, a session per connection, the stats ticker.
+import std
+import std::net
+import std::stderr
+import std::time
+
+const MAX_CONNS: usize = 1000
+const IDLE_LIMIT: std::Duration = 30s
+const WRITE_LIMIT: std::Duration = 10s
+const STATS_EVERY: std::Duration = 10s
+const GRACE: std::Duration = 10s
+const MAX_LINE: usize = 4096
+
+// Everything that waits for a client waits until `shutdown`: the accept loop, every session's
+// read and the ticker's sleep. Replies are written through the sessions' `io`, so the one in
+// progress is still written; that `io` stops `GRACE` after the shutdown, which ends the sessions
+// left. Takes the listener with `own`, so it closes as `serve` returns.
+fn serve(listener: own net::Listener, shutdown: std::Stop, io: std::Io) {
+    let db = std::Mutex<Store>.new(Store.new())
+    let cutoff: std::Stop = shutdown.after(GRACE)
+    let io_sessions: std::Io = io.until(cutoff)
+    taskgroup (io) {
+        spawn log_stats(db, shutdown, io)
+        for {
+            let conn: net::Connection!std::IoError = listener->accept(io.until(shutdown))
+            if conn.error != null {
+                if shutdown.requested() {
+                    break
+                }
+                stderr::print("accept: ${conn.error}\n", io)
+                // e.g. out of file descriptors
+                if time::sleep(100ms, io.until(shutdown)).error != null {
+                    break
+                }
+                continue
+            }
+            spawn serve_conn(own conn, db, shutdown, io_sessions)  // moves the connection in, borrows db
+        }
+        shutdown.request()  // accepting has ended, by the signal or not
+    }  // every session has ended, or was stopped at the cutoff
+}
+
+// The server counts its own connections: one over the cap is closed at once.
+fn serve_conn(conn: own net::Connection, db: std::Mutex<Store>, shutdown: std::Stop, io: std::Io) {
+    lock mut db {
+        if db.open >= MAX_CONNS {
+            return  // the connection closes as it drops
+        }
+        db.open += 1
+    }
+    let served: !std::IoError = session(own conn, db, shutdown, io)
+    if served.error != null && !io.cancelled() {
+        stderr::print("connection: ${served.error}\n", io)
+    }
+    lock mut db {
+        db.open -= 1
+    }
+}
+
+// Ends quietly when the client closes, after `IDLE_LIMIT` with no command, or at the shutdown; a
+// reply that can't be written in `WRITE_LIMIT` ends it with the error.
+fn session(
+    conn: own net::Connection,
+    db: std::Mutex<Store>,
+    shutdown: std::Stop,
+    io: std::Io,
+) !std::IoError {
+    let halves: net::Halves = (own conn).split()
+    var input = std::BufferedReader<net::ReadHalf>.new(own halves.reader)
+    var output: net::WriteHalf = own halves.writer
+    for {
+        let line: ?String!std::IoError = input->read_line(
+            MAX_LINE,
+            io.until(shutdown).within(IDLE_LIMIT),
+        )
+        if line.error != null {
+            if line.error == std::IoError.TimedOut || line.error == std::IoError.Cancelled {
+                return  // idle too long, or the shutdown
+            }
+            return line.error
+        }
+        if line == null {
+            return  // the client closed its end
+        }
+        let reply: Reply = execute(line, db)
+        // Not joined to shutdown: a reply in progress is finished.
+        try output->write("${reply.text}\n", io.within(WRITE_LIMIT))
+        if reply.close {
+            return
+        }
+    }
+}
+
+// Logs a summary every `STATS_EVERY` until the shutdown.
+fn log_stats(db: std::Mutex<Store>, shutdown: std::Stop, io: std::Io) {
+    for {
+        if time::sleep(STATS_EVERY, io.until(shutdown)).error != null {
+            return
+        }
+        let summary: String
+        lock db {
+            summary = db.summary()
+        }
+        stderr::print("stats ${summary}\n", io)
+    }
+}

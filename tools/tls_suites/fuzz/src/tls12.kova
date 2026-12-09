@@ -1,0 +1,941 @@
+// The target `client`'s TLS 1.2 side: one case in three, the peer answers the
+// ClientHello as a TLS 1.2 server (RFC 5246, 7.3; RFC 8422; RFC 7627), holding the keys as
+// for TLS 1.3: its flight, ServerHello, Certificate, ServerKeyExchange signed under the
+// fuzzer's key of its certificate (`sign.kova`), a CertificateRequest now and then,
+// ServerHelloDone, each maybe mutated, dropped, repeated, swapped, or with one no server
+// sends there, in records split anywhere; then it reads the client's key exchange,
+// change_cipher_spec and Finished, agrees on the keys, and sends its change_cipher_spec and
+// Finished, made right mostly. A flight a client may complete on (`Served.honest`) is then
+// followed by records under the application key, mutated (data, a HelloRequest, which the
+// client refuses, alerts, messages and records a server doesn't send there), as TLS 1.3's.
+// The keys are this file's own, over `std::crypto`, apart from `std::tls`'s.
+import std
+import std::crypto
+import std::net
+import std::random
+import std::testing
+import std::time
+
+// A TLS 1.2 suite as the peer runs it: its number, its PRF's hash, its AEAD, the key's and
+// the IV's lengths (RFC 5288, 3; RFC 7905, 2).
+struct Suite12 {
+    code: u16,
+    hash: crypto::HashAlgorithm,
+    aead: crypto::AeadAlgorithm,
+    key_len: usize,
+    iv_len: usize,
+}
+
+// The suite of `code`, ECDHE_ECDSA's of AES-128-GCM, AES-256-GCM or ChaCha20-Poly1305 (or its
+// RSA twin's number, which this peer's ECDSA key doesn't fit).
+fn suite12(code: u16) Suite12 {
+    if code == 0xc02b || code == 0xc02f {
+        return Suite12{
+            code: code,
+            hash: crypto::HashAlgorithm.Sha256,
+            aead: crypto::AeadAlgorithm.Aes128Gcm,
+            key_len: 16,
+            iv_len: 4,
+        }
+    }
+    if code == 0xc02c || code == 0xc030 {
+        return Suite12{
+            code: code,
+            hash: crypto::HashAlgorithm.Sha384,
+            aead: crypto::AeadAlgorithm.Aes256Gcm,
+            key_len: 32,
+            iv_len: 4,
+        }
+    }
+    return Suite12{
+        code: code,
+        hash: crypto::HashAlgorithm.Sha256,
+        aead: crypto::AeadAlgorithm.ChaCha20Poly1305,
+        key_len: 32,
+        iv_len: 12,
+    }
+}
+
+// An ECDSA suite the ClientHello record `hello` offers, drawn from `rng`; one in eight,
+// unless `clean`, an RSA suite or one not offered, which the client refuses.
+fn pick_suite12(rng: mut random::PredictableGenerator, hello: []u8, clean: bool) Suite12 {
+    var at: usize = 43
+    at += 1 + number(hello, at, 1)
+    let end: usize = at + 2 + number(hello, at, 2)
+    var offered = List<u16>.new()
+    for code in [u16(0xc02b), 0xc02c, 0xcca9] {
+        var i: usize = at + 2
+        for i + 2 <= end {
+            if number(hello, i, 2) == usize(code) {
+                offered->push(code)
+                break
+            }
+            i += 2
+        }
+    }
+    if offered.len() == 0 || (!clean && one_in(mut rng, 8)) {
+        let others: [_]u16 = [u16(0xc02f), 0xcca8, 0x1303, 0xc013, 0x009c]
+        return suite12(others[below(mut rng, others.len())])
+    }
+    return suite12(offered[below(mut rng, offered.len())])
+}
+
+// One direction's TLS 1.2 key: AEAD key, 12 bytes of IV (AES-GCM's salt then zeros), the
+// sequence number.
+struct Key12 {
+    key: crypto::AeadKey,
+    iv: List<u8>,
+    explicit: bool,
+    next: u64,
+}
+
+fn (s: Suite12).key12(key: []u8, iv: []u8) Key12 {
+    let made: crypto::AeadKey!crypto::CryptoError = crypto::AeadKey.new(s.aead, key)
+    if made.error != null {
+        panic("${s.aead}: ${made.error}")
+    }
+    var nonce = List<u8>.filled(12, 0)
+    nonce[..<iv.len()] = iv
+    return Key12{
+        key: own made,
+        iv: own nonce,
+        explicit: s.aead != crypto::AeadAlgorithm.ChaCha20Poly1305,
+        next: 0,
+    }
+}
+
+fn (k: Key12).nonce12() [12]u8 {
+    var nonce = [12]u8.filled(0)
+    nonce[..] = k.iv
+    for i in 0..<8 {
+        nonce[11 - i] ^= u8((k.next >> u64(8 * i)) & 0xff)
+    }
+    return nonce
+}
+
+fn (k: Key12).aad12(content_type: u8, n: usize) List<u8> {
+    var aad = List<u8>.new()
+    for i in 0..<8 {
+        aad->push(u8((k.next >> u64(56 - 8 * i)) & 0xff))
+    }
+    aad->push(content_type)
+    put16(mut aad, 0x0303)
+    put16(mut aad, u16(n & 0xffff))
+    return aad
+}
+
+// The next record of `content`, of type `content_type`, sealed (RFC 5246, 6.2.3.3).
+fn (k: mut Key12)->seal12(content_type: u8, content: []u8) List<u8> {
+    let nonce: [12]u8 = k.nonce12()
+    let sealed: List<u8> = k.key.seal(nonce, k.aad12(content_type, content.len()), content)
+    k.next += 1
+    var body = List<u8>.new()
+    if k.explicit {
+        body->append(nonce[4..])
+    }
+    body->append(own sealed)
+    return record(content_type, body)
+}
+
+// The content of the next record of type `content_type` and body `body`; null where it
+// doesn't open.
+fn (k: mut Key12)->open12(content_type: u8, body: []u8) ?List<u8> {
+    var nonce: [12]u8 = k.nonce12()
+    let from: usize
+    if k.explicit {
+        if body.len() < 8 {
+            return null
+        }
+        nonce[4..] = body[..<8]
+        from = 8
+    } else {
+        from = 0
+    }
+    if body.len() < from + 16 {
+        return null
+    }
+    let opened: List<u8>!crypto::CryptoError = k.key.open(
+        nonce,
+        k.aad12(content_type, body.len() - from - 16),
+        body[from..],
+    )
+    if opened.error != null {
+        return null
+    }
+    k.next += 1
+    return opened
+}
+
+// TLS 1.2's PRF (RFC 5246, 5).
+fn prf12(
+    hash: crypto::HashAlgorithm,
+    secret: crypto::Secret,
+    label: String,
+    seed: []u8,
+    n: usize,
+) List<u8> {
+    var full = List<u8>.from(label)
+    full->append(seed)
+    var a: List<u8> = secret.hmac(hash, full)
+    var out = List<u8>.new()
+    for out.len() < n {
+        var input: List<u8> = a.clone()
+        input->append(full.clone())
+        out->append(secret.hmac(hash, input))
+        a = secret.hmac(hash, a)
+    }
+    out->keep_first(n)
+    return out
+}
+
+// What the peer holds of a TLS 1.2 exchange.
+struct Exchange12 {
+    suite: Suite12,
+    group: u16,
+    client_random: List<u8>,
+    random: List<u8>,
+    ems: bool,
+    // The handshake messages so far.
+    transcript: List<u8>,
+    master: List<u8>,
+}
+
+// The two keys of the master secret: the server's to write, the client's to read.
+struct Keys12 {
+    server: Key12,
+    client: Key12,
+}
+
+fn (x: Exchange12).keys12() Keys12 {
+    let s: Suite12 = x.suite
+    var seed: List<u8> = x.random.clone()
+    seed->append(x.client_random.clone())
+    let block: List<u8> = prf12(
+        s.hash,
+        crypto::Secret.from(x.master),
+        "key expansion",
+        seed,
+        2 * (s.key_len + s.iv_len),
+    )
+    let ivs: usize = 2 * s.key_len
+    return Keys12{
+        server: s.key12(block[s.key_len..<ivs], block[(ivs + s.iv_len)..]),
+        client: s.key12(block[..<s.key_len], block[ivs..<(ivs + s.iv_len)]),
+    }
+}
+
+// The verify_data of `label` over the transcript.
+fn (x: Exchange12).verify12(label: String) List<u8> {
+    return prf12(
+        x.suite.hash,
+        crypto::Secret.from(x.master),
+        label,
+        x.suite.hash.digest(x.transcript),
+        12,
+    )
+}
+
+// The TLS 1.2 side of `serve`: the flight that answers `hello`, the client's flight read, the
+// peer's turn, then the records after it; what it heard, whether its flight was honest, and
+// whether the client must refuse one of the records after it.
+fn (p: mut Plan)->serve12(
+    records: mut Records,
+    writer: own net::WriteHalf,
+    hello: []u8,
+    begun: std::Instant,
+    io: std::Io,
+) Served {
+    let suite: Suite12 = pick_suite12(mut p.rng, hello, p.clean)
+    var group: u16 = 0x001d
+    if one_in(mut p.rng, 2) {
+        group = 0x0017
+    }
+    // Honest: an ECDSA suite offered, a group of TLS 1.2's, the messages as made, in order,
+    // signed by the key of the certificate, the Finished right; `chain_holds` too.
+    var honest: bool = suite.code == 0xc02b || suite.code == 0xc02c || suite.code == 0xcca9
+    var why = ""
+    if !honest {
+        why = "; suite ${suite.code}"
+    }
+    if !p.clean && one_in(mut p.rng, 10) {
+        let groups: [_]u16 = [u16(0x11ec), 0x0018, 0x0019, 0]
+        group = groups[below(mut p.rng, groups.len())]
+        honest = false
+        why = "${why}; a group not TLS 1.2's"
+    }
+    var random = List<u8>.new()
+    for _ in 0..<32 {
+        random->push(u8(below(mut p.rng, 256)))
+    }
+    if !p.clean && one_in(mut p.rng, 16) {
+        random[24..] = [u8(0x44), 0x4f, 0x57, 0x4e, 0x47, 0x52, 0x44, u8(below(mut p.rng, 2))]
+        honest = false
+        why = "${why}; a downgrade sentinel"
+    }
+    var x = Exchange12{
+        suite: suite,
+        group: group,
+        client_random: hello[min(11, hello.len())..<min(43, hello.len())].clone(),
+        random: own random,
+        ems: !one_in(mut p.rng, 4),
+        transcript: hello[5..].clone(),
+        master: List<u8>.new(),
+    }
+    var made = List<List<u8>>.new()
+    made->push(p->server_hello12(x))
+    made->push(p->certificate12())
+    let exchange: List<u8> = p.key_exchange12(x)
+    if p.key == null {
+        honest = false
+        why = "${why}; no key of the certificate"
+    }
+    made->push(own exchange)
+    if one_in(mut p.rng, 4) {
+        made->push(handshake_message(13, [u8(1), 64, 0, 2, 4, 3, 0, 0]))
+    }
+    made->push(handshake_message(14, ""))
+    let messages: List<List<u8>> = p->varied12(made)
+    var all = List<u8>.new()
+    for m in messages {
+        all->append(m.clone())
+    }
+    x.transcript->append(all.clone())
+    // The messages as the client reads them, by their headers: the flight is honest where
+    // they are the ones made, in their order, the CertificateRequest there or not, its shape
+    // and the Certificate's chain as the client reads them.
+    let read: List<List<u8>> = split12(all)
+    if !p->flight_reads12(made, read) {
+        honest = false
+        why = "${why}; the flight changed: ${read.len()} messages"
+    }
+    var out = List<u8>.new()
+    if one_in(mut p.rng, 16) {
+        // A warning before it, which a client passes over.
+        out->append(record(21, [u8(1), 112]))
+    }
+    out->append(plain_records(mut p.rng, all))
+    var w: net::WriteHalf = own writer
+    write_some(mut w, out, mut p.rng, io)
+
+    // The client's flight: an empty Certificate where asked, its key exchange, its
+    // change_cipher_spec, its Finished under its key.
+    var keyed = false
+    let heard = "flight 1.2"
+    for {
+        let got: List<u8>!std::IoError = records->next(io.within(10s))
+        if got.error != null {
+            return Served{
+                heard: "${heard}, ${got.error:?}",
+                honest: false,
+                refused_after: false,
+                why: "",
+            }
+        }
+        let rec: List<u8> = own got
+        let content_type: u8 = rec[0]
+        if content_type == 21 && rec.len() == 7 {
+            return Served{
+                heard: "${heard}, alert ${rec[6]} in the clear",
+                honest: false,
+                refused_after: false,
+                why: "",
+            }
+        }
+        if content_type == 20 {
+            break
+        }
+        if content_type != 22 || rec.len() < 9 {
+            return Served{
+                heard: "${heard}, record ${content_type}",
+                honest: false,
+                refused_after: false,
+                why: "",
+            }
+        }
+        let message: List<u8> = rec[5..].clone()
+        if message[0] == 16 && !keyed {
+            x.transcript->append(message.clone())
+            let shared: List<u8> = shared12(x.group, message[4..])
+            if shared.len() == 0 {
+                return Served{
+                    heard: "${heard}, key exchange of no key",
+                    honest: false,
+                    refused_after: false,
+                    why: "",
+                }
+            }
+            var randoms: List<u8> = x.client_random.clone()
+            randoms->append(x.random.clone())
+            if x.ems {
+                x.master = prf12(
+                    suite.hash,
+                    crypto::Secret.from(shared),
+                    "extended master secret",
+                    suite.hash.digest(x.transcript),
+                    48,
+                )
+            } else {
+                x.master = prf12(
+                    suite.hash,
+                    crypto::Secret.from(shared),
+                    "master secret",
+                    randoms,
+                    48,
+                )
+            }
+            keyed = true
+        } else {
+            x.transcript->append(message.clone())
+        }
+    }
+    if !keyed {
+        return Served{
+            heard: "${heard}, ccs before a key exchange",
+            honest: false,
+            refused_after: false,
+            why: "",
+        }
+    }
+    let pair: Keys12 = x.keys12()
+    var server: Key12 = own pair.server
+    var client: Key12 = own pair.client
+    let sealed: List<u8>!std::IoError = records->next(io.within(10s))
+    if sealed.error != null {
+        return Served{
+            heard: "${heard}, ccs, ${sealed.error:?}",
+            honest: false,
+            refused_after: false,
+            why: "",
+        }
+    }
+    let finished: ?List<u8> = client->open12(sealed[0], sealed[5..])
+    if finished == null || sealed[0] != 22 || finished.len() != 16 || finished[0] != 20 {
+        return Served{
+            heard: "${heard}, ccs, no Finished",
+            honest: false,
+            refused_after: false,
+            why: "",
+        }
+    }
+    if finished[4..] != x.verify12("client finished") {
+        // The peer's transcript is the bytes it sent and read, the client's the same where
+        // it read them as messages: a client that completes past them computed it wrong.
+        if honest {
+            panic("the client's Finished doesn't verify on an honest flight: its keys or transcript are wrong")
+        }
+        return Served{
+            heard: "${heard}, ccs, Finished wrong",
+            honest: false,
+            refused_after: false,
+            why: "",
+        }
+    }
+    x.transcript->append(finished.clone())
+
+    // The peer's turn: change_cipher_spec, Finished; now and then not as a server sends them.
+    var turn = List<u8>.new()
+    let way: usize = below(mut p.rng, 16)
+    if p.clean || way > 6 {
+        turn->append(record(20, [u8(1)]))
+        turn->append(server->seal12(22, handshake_message(20, x.verify12("server finished"))))
+    } else if way == 6 {
+        // The turn's bytes mutated: what the record layer doesn't authenticate (a header's
+        // version) may be read past, so the flight stays as honest as it was.
+        turn->append(record(20, [u8(1)]))
+        turn->append(server->seal12(22, handshake_message(20, x.verify12("server finished"))))
+        turn = mutate_bytes(mut p.rng, turn, "")
+    } else {
+        honest = false
+        why = "${why}; the turn way ${way}"
+        if way == 0 {
+            // A NewSessionTicket, not asked for, first.
+            turn->append(record(22, new_session_ticket(mut p.rng)))
+            turn->append(record(20, [u8(1)]))
+            turn->append(server->seal12(22, handshake_message(20, x.verify12("server finished"))))
+        } else if way == 1 {
+            // A change_cipher_spec of another byte, or of two.
+            var ccs = List<u8>.from([u8(1), 1])
+            if one_in(mut p.rng, 2) {
+                ccs = List<u8>.from([u8(below(mut p.rng, 256) | 2)])
+            }
+            turn->append(record(20, ccs))
+            turn->append(server->seal12(22, handshake_message(20, x.verify12("server finished"))))
+        } else if way == 2 {
+            // The Finished in the clear.
+            turn->append(record(22, handshake_message(20, x.verify12("server finished"))))
+        } else if way == 3 {
+            var wrong: List<u8> = x.verify12("server finished")
+            wrong[below(mut p.rng, 12)] ^= u8(1 + below(mut p.rng, 255))
+            turn->append(record(20, [u8(1)]))
+            turn->append(server->seal12(22, handshake_message(20, wrong)))
+        } else if way == 4 {
+            // Data first, or a HelloRequest after the Finished in its record.
+            turn->append(record(20, [u8(1)]))
+            turn->append(server->seal12(23, "early"))
+            turn->append(server->seal12(22, handshake_message(20, x.verify12("server finished"))))
+        } else {
+            turn->append(record(20, [u8(1)]))
+            var both: List<u8> = handshake_message(20, x.verify12("server finished"))
+            both->append(handshake_message(0, ""))
+            turn->append(server->seal12(22, both))
+        }
+    }
+    // The client checks the chain at the world's wall time when it reads it, between its
+    // start and now.
+    let start: std::Timestamp = testing::simulated_start()
+    if honest && !p.chain_holds([start, start + (time::monotonic(io) - begun)]) {
+        honest = false
+        why = "${why}; a chain refused"
+    }
+    let refused_after: bool
+    if honest {
+        let after: After12 = p->after_flight12(mut server)
+        turn->append(own after.records)
+        refused_after = after.refused
+    } else {
+        refused_after = false
+    }
+    // Then the peer ends its side, so a client still reading reads the end.
+    write_pieces(own w, turn, mut p.rng, io)
+    let rest: List<u8> = records->rest(io)
+    return Served{
+        heard: "${heard}, ${client->client_heard12(rest)}",
+        honest: honest,
+        refused_after: refused_after,
+        why: own why,
+    }
+}
+
+// The (EC)DHE secret of the peer's key of `group` and the client's key exchange `body`, its
+// point after its length: none where it isn't one.
+fn shared12(group: u16, body: []u8) List<u8> {
+    if body.len() < 1 {
+        return List<u8>.new()
+    }
+    let point: []u8 = body[1..]
+    if group == 0x0017 {
+        if point.len() != 65 {
+            return List<u8>.new()
+        }
+        var peer = [65]u8.filled(0)
+        peer[..] = point
+        let shared: crypto::Secret!crypto::CryptoError = server_key().p256(peer)
+        if shared.error != null {
+            return List<u8>.new()
+        }
+        return shared.bytes().clone()
+    }
+    if point.len() != 32 {
+        return List<u8>.new()
+    }
+    var peer = [32]u8.filled(0)
+    peer[..] = point
+    let shared: crypto::Secret!crypto::CryptoError = server_key().x25519(peer)
+    if shared.error != null {
+        return List<u8>.new()
+    }
+    return shared.bytes().clone()
+}
+
+// The ServerHello of TLS 1.2: its own session ID, none, or the client's echoed now and then
+// (refused); renegotiation_info empty, extended_master_secret where `x.ems`, ec_point_formats,
+// server_name's answer where a name was asked for, now and then; or extensions a server
+// sends there not (refused), unless `clean`.
+fn (p: mut Plan)->server_hello12(x: Exchange12) List<u8> {
+    var extensions = List<u8>.new()
+    put_extension(mut extensions, 0xff01, [u8(0)])
+    if x.ems {
+        put_extension(mut extensions, 23, "")
+    }
+    put_extension(mut extensions, 11, [u8(1), 0])
+    if p.asked_name && one_in(mut p.rng, 2) {
+        put_extension(mut extensions, 0, "")
+    }
+    var body = List<u8>.new()
+    put16(mut body, 0x0303)
+    body->append(x.random.clone())
+    body->push(0)
+    put16(mut body, x.suite.code)
+    body->push(0)
+    put16(mut body, u16(extensions.len()))
+    body->append(own extensions)
+    return handshake_message(2, body)
+}
+
+// A Certificate of TLS 1.2 (RFC 5246, 7.4.2): the peer's own, the extra certificates and the
+// root, some of them, kept as `Plan.chain`.
+fn (p: mut Plan)->certificate12() List<u8> {
+    var ders = List<List<u8>>.from([p.leaf.clone()])
+    for der in p.extra {
+        ders->push(der.clone())
+    }
+    if one_in(mut p.rng, 4) {
+        ders->push(p.root.clone())
+    }
+    var list = List<u8>.new()
+    for der in ders {
+        put24(mut list, der.len())
+        list->append(der.clone())
+    }
+    var body = List<u8>.new()
+    put24(mut body, list.len())
+    body->append(own list)
+    p.chain = own ders
+    return handshake_message(11, body)
+}
+
+// The ServerKeyExchange of the peer's key of `x.group` (RFC 8422, 5.4), signed with ECDSA and
+// SHA-256 by the fuzzer's key of its certificate over both randoms and the parameters; a
+// signature that doesn't verify where it holds none.
+fn (p: Plan).key_exchange12(x: Exchange12) List<u8> {
+    var share = List<u8>.filled(32, 9)
+    if x.group == 0x001d {
+        share = List<u8>.from(server_key().x25519_public())
+    } else if x.group == 0x0017 {
+        let public: [65]u8!crypto::CryptoError = server_key().p256_public()
+        if public.error != null {
+            panic("the server's P-256 key isn't one")
+        }
+        share = List<u8>.from(public)
+    }
+    var params = List<u8>.from([u8(3)])
+    put16(mut params, x.group)
+    params->push(u8(share.len()))
+    params->append(own share)
+    var content: List<u8> = x.client_random.clone()
+    content->append(x.random.clone())
+    content->append(params.clone())
+    let key: ?usize = p.key
+    var signature = List<u8>.filled(70, 1)
+    if key != null {
+        signature = p.signer.signature(key, content)
+    }
+    var body: List<u8> = own params
+    put16(mut body, 0x0403)
+    put16(mut body, u16(signature.len()))
+    body->append(own signature)
+    return handshake_message(12, body)
+}
+
+// The flight's messages varied, unless `clean`: one mutated mostly, each other now and then,
+// one dropped, repeated, swapped, or one no server sends there added (a HelloRequest, a
+// NewSessionTicket, a CertificateStatus, a ServerHello again, one of no kind).
+fn (p: mut Plan)->varied12(made: []List<u8>) List<List<u8>> {
+    var out = List<List<u8>>.new()
+    for m in made {
+        out->push(m.clone())
+    }
+    if p.clean || one_in(mut p.rng, 3) {
+        return out
+    }
+    for _ in 0..<(below(mut p.rng, 3) * below(mut p.rng, 2)) {
+        let way: usize = below(mut p.rng, 5)
+        let i: usize = below(mut p.rng, out.len())
+        if way == 0 {
+            out = removed(out, i)
+        } else if way == 1 {
+            let again: List<u8> = out[i].clone()
+            out->push(own again)
+        } else if way == 2 && i + 1 < out.len() {
+            let was: List<u8> = out[i].clone()
+            out[i] = out[i + 1].clone()
+            out[i + 1] = own was
+        } else {
+            let kinds: [_]u8 = [u8(0), 4, 22, 2, 254]
+            let body = List<u8>.filled(
+                below(mut p.rng, 3) * below(mut p.rng, 20),
+                u8(below(mut p.rng, 256)),
+            )
+            out->push(handshake_message(kinds[below(mut p.rng, kinds.len())], body))
+        }
+    }
+    let focus: usize = below(mut p.rng, out.len() + 2)
+    for i in 0..<out.len() {
+        if i == focus || one_in(mut p.rng, 12) {
+            let donor: List<u8> = out[below(mut p.rng, out.len())].clone()
+            for _ in 0..<(1 + below(mut p.rng, 3)) {
+                out[i] = mutate_bytes(mut p.rng, out[i], donor)
+            }
+        }
+    }
+    return out
+}
+
+// The records after a TLS 1.2 handshake, sealed under `server`, and whether the client must
+// refuse one of them before any alert or mutated message: data, empty or not; a
+// HelloRequest (refused: no renegotiation); a NewSessionTicket, a KeyUpdate or a message of
+// another kind (refused); an alert, a warning or a fatal one; a record of another type, or
+// a handshake or alert record empty or past the limit (refused); close_notify last, mostly.
+struct After12 {
+    records: List<u8>,
+    refused: bool,
+}
+
+fn (p: mut Plan)->after_flight12(server: mut Key12) After12 {
+    var out = List<u8>.new()
+    var refused_after = false
+    var judging = true
+    for _ in 0..<below(mut p.rng, 6) {
+        let way: usize = below(mut p.rng, 8)
+        var refused = false
+        var blind = false
+        if way <= 2 {
+            let data = List<u8>.filled(below(mut p.rng, 2000), u8(below(mut p.rng, 256)))
+            out->append(server->seal12(23, data))
+        } else if way == 3 {
+            let made: List<u8> = handshake_message(0, "")
+            let sent: List<u8> = maybe_mutated(mut p.rng, made.clone())
+            blind = sent != made
+            refused = !blind
+            out->append(server->seal12(22, sent))
+        } else if way == 4 {
+            let kinds: [_]u8 = [u8(4), 24, 13, 20, 2, 11, 254]
+            let body = List<u8>.filled(below(mut p.rng, 40), u8(below(mut p.rng, 256)))
+            out->append(
+                server->seal12(22, handshake_message(kinds[below(mut p.rng, kinds.len())], body)),
+            )
+            refused = true
+        } else if way == 5 {
+            let alert = List<u8>.from([u8(1 + below(mut p.rng, 2)), odd_byte(mut p.rng)])
+            out->append(server->seal12(21, maybe_mutated(mut p.rng, own alert)))
+            blind = true
+        } else if way == 6 {
+            let types: [_]u8 = [u8(20), 24, 0, 255]
+            let content = List<u8>.filled(below(mut p.rng, 3), 1)
+            out->append(server->seal12(types[below(mut p.rng, types.len())], content))
+            refused = true
+        } else {
+            let types: [_]u8 = [u8(22), 21, 23]
+            let content_type: u8 = types[below(mut p.rng, types.len())]
+            let n: usize
+            if one_in(mut p.rng, 2) {
+                n = 16385 + below(mut p.rng, 300)
+            } else {
+                n = 0
+            }
+            out->append(server->seal12(content_type, List<u8>.filled(n, 0x16)))
+            refused = n > 0 || content_type != 23
+        }
+        if judging && refused {
+            refused_after = true
+        }
+        judging = judging && !refused && !blind
+    }
+    if !one_in(mut p.rng, 4) {
+        out->append(server->seal12(21, [u8(1), 0]))
+    }
+    return After12{ records: own out, refused: refused_after }
+}
+
+// What the client sent after its Finished, `all`, under its key `client`: its alert, or
+// none.
+fn (client: mut Key12)->client_heard12(all: []u8) String {
+    var at: usize = 0
+    var data = false
+    for all.len() - at >= 5 {
+        let end: usize = at + 5 + ((usize(all[at + 3]) << 8) | usize(all[at + 4]))
+        if all.len() < end {
+            break
+        }
+        let opened: ?List<u8> = client->open12(all[at], all[(at + 5)..<end])
+        if opened == null {
+            return "unopened"
+        }
+        if all[at] == 21 && opened.len() == 2 {
+            return "alert ${opened[1]} sealed"
+        }
+        data = data || all[at] == 23
+        at = end
+    }
+    if data {
+        return "data, no alert"
+    }
+    return "no alert"
+}
+
+// The certificates of the TLS 1.2 Certificate `message` (RFC 5246, 7.4.2), read as the client
+// reads it: null where it doesn't, its list or a certificate empty, or bytes after them.
+fn chain_of12(message: []u8) ?List<List<u8>> {
+    if message.len() < 7 || number(message, 1, 3) != message.len() - 4 {
+        return null
+    }
+    if number(message, 4, 3) != message.len() - 7 || message.len() == 7 {
+        return null
+    }
+    var chain = List<List<u8>>.new()
+    var at: usize = 7
+    for at < message.len() {
+        if message.len() - at < 3 {
+            return null
+        }
+        let n: usize = number(message, at, 3)
+        if n == 0 || message.len() - at - 3 < n {
+            return null
+        }
+        chain->push(message[(at + 3)..<(at + 3 + n)].clone())
+        at += 3 + n
+    }
+    return chain
+}
+
+// Whether the TLS 1.2 CertificateRequest `message` (RFC 5246, 7.4.4) is of the shape the
+// client reads: types, schemes (an even count of bytes), names, none empty, nothing after.
+fn request_reads12(message: []u8) bool {
+    if message.len() < 4 || number(message, 1, 3) != message.len() - 4 {
+        return false
+    }
+    var at: usize = 4
+    if at >= message.len() || message[at] == 0 || message.len() - at - 1 < usize(message[at]) {
+        return false
+    }
+    at += 1 + usize(message[at])
+    if message.len() - at < 2 {
+        return false
+    }
+    let schemes: usize = number(message, at, 2)
+    if schemes == 0 || schemes % 2 != 0 || message.len() - at - 2 < schemes {
+        return false
+    }
+    at += 2 + schemes
+    if message.len() - at < 2 {
+        return false
+    }
+    let names: usize = number(message, at, 2)
+    at += 2
+    if message.len() - at != names {
+        return false
+    }
+    for at < message.len() {
+        if message.len() - at < 2 {
+            return false
+        }
+        let n: usize = number(message, at, 2)
+        if n == 0 || message.len() - at - 2 < n {
+            return false
+        }
+        at += 2 + n
+    }
+    return true
+}
+
+// Whether the TLS 1.2 ServerHello `read` says to a client what `made` does: the same bytes
+// from its version through its compression method, and the same extensions, in any order
+// (RFC 5246, 7.4.1.4, fixes none), but those whose absence it takes as their answer:
+// supported_groups, which it passes over, server_name's empty answer where `asked_name` (else
+// unsolicited, refused) and renegotiation_info of no connection. An extension twice, or bytes
+// that aren't extensions, isn't.
+fn hello_reads12(made: []u8, read: []u8, asked_name: bool) bool {
+    let ours: ?List<List<u8>> = hello_parts12(made, asked_name)
+    let theirs: ?List<List<u8>> = hello_parts12(read, asked_name)
+    if ours == null || theirs == null || ours.len() != theirs.len() || ours[0] != theirs[0] {
+        return false
+    }
+    for part in ours {
+        var found = false
+        for other in theirs {
+            found = found || other == part
+        }
+        if !found {
+            return false
+        }
+    }
+    return true
+}
+
+// The ServerHello `hello` as `hello_reads12` compares it: its bytes from its version through
+// its compression method, then each extension, its type, length and data, but those a client
+// may do without; null where an extension comes twice or the bytes aren't of that shape.
+fn hello_parts12(hello: []u8, asked_name: bool) ?List<List<u8>> {
+    if hello.len() < 39 || number(hello, 1, 3) != hello.len() - 4 {
+        return null
+    }
+    let fixed: usize = 39 + usize(hello[38]) + 3
+    if hello.len() < fixed {
+        return null
+    }
+    var parts = List<List<u8>>.from([hello[4..<fixed].clone()])
+    if hello.len() == fixed {
+        return parts
+    }
+    if hello.len() - fixed < 2 || number(hello, fixed, 2) != hello.len() - fixed - 2 {
+        return null
+    }
+    var kinds = List<usize>.new()
+    var at: usize = fixed + 2
+    for at < hello.len() {
+        if hello.len() - at < 4 || hello.len() - at - 4 < number(hello, at + 2, 2) {
+            return null
+        }
+        let kind: usize = number(hello, at, 2)
+        let end: usize = at + 4 + number(hello, at + 2, 2)
+        for k in kinds {
+            if k == kind {
+                return null
+            }
+        }
+        kinds->push(kind)
+        let data: []u8 = hello[(at + 4)..<end]
+        let optional: bool = (
+            kind == 0x000a
+            || (kind == 0x0000 && data.len() == 0 && asked_name)
+            || (kind == 0xff01 && data == [u8(0)])
+        )
+        if !optional {
+            parts->push(hello[at..<end].clone())
+        }
+        at = end
+    }
+    return parts
+}
+
+// `bytes` as handshake messages (RFC 5246, 7.4), by their headers; bytes after the last whole
+// one, a message of their own.
+fn split12(bytes: []u8) List<List<u8>> {
+    var out = List<List<u8>>.new()
+    var at: usize = 0
+    for at < bytes.len() {
+        var end: usize = bytes.len()
+        if bytes.len() - at >= 4 && bytes.len() - at - 4 >= number(bytes, at + 1, 3) {
+            end = at + 4 + number(bytes, at + 1, 3)
+        }
+        out->push(bytes[at..<end].clone())
+        at = end
+    }
+    return out
+}
+
+// Whether the messages the client reads, `read`, are the flight `made`: the ServerHello,
+// ServerKeyExchange and ServerHelloDone as made, the CertificateRequest there or not and of
+// its shape, a Certificate whose chain the client reads, then `Plan.chain`.
+fn (p: mut Plan)->flight_reads12(made: []List<u8>, read: []List<u8>) bool {
+    var at: usize = 0
+    for i, m in made {
+        if made[i][0] == 13 {
+            if at < read.len() && read[at].len() > 0 && read[at][0] == 13 {
+                if !request_reads12(read[at]) {
+                    return false
+                }
+                at += 1
+            }
+            continue
+        }
+        if at >= read.len() {
+            return false
+        }
+        if m[0] == 11 && read[at] != m {
+            let chain: ?List<List<u8>> = chain_of12(read[at])
+            if chain == null {
+                return false
+            }
+            p.chain = own chain
+        } else if m[0] == 2 {
+            if !hello_reads12(m, read[at], p.asked_name) {
+                return false
+            }
+        } else if read[at] != m {
+            return false
+        }
+        at += 1
+    }
+    return at == read.len()
+}

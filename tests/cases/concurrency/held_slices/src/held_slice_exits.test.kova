@@ -1,0 +1,98 @@
+// A held List's call-local slice: item moves land in the List across `return` and `try` out of
+// the lock, crossed-scope owners drop once before the next lock, and a narrowed optional List
+// crosses function values; the callee's private descriptor is never copied back.
+import std
+import std::ptr
+import std::testing
+
+struct DropMark implements std::Cleanup {
+    log: Ptr<u32>,
+    digit: u32,
+    text: String,
+}
+
+fn DropMark.new(log: Ptr<u32>, digit: u32) DropMark {
+    return DropMark{
+        log: log,
+        digit: digit,
+        text: "a separate heap allocation for each cleanup mark".clone(),
+    }
+}
+
+fn (mark: mut DropMark)->cleanup() {
+    ptr::write(mark.log, ptr::read(mark.log) *% 10 +% mark.digit)
+}
+
+enum Stop implements std::Error {
+    Now,
+}
+
+fn edit_items(xs: mut []DropMark, log: Ptr<u32>, fail: bool) !Stop {
+    let during_call = DropMark.new(log, 1)
+    testing::expect_eq(during_call.digit, 1)
+    xs->swap(0, 0)
+    xs->swap(0, 1)
+    if fail {
+        return Stop.Now
+    }
+    return
+}
+
+fn leave_locked(cell: std::ReadWriteMutex<List<DropMark>>, log: Ptr<u32>, fail: bool) !Stop {
+    lock mut cell {
+        let during_lock = DropMark.new(log, 2)
+        testing::expect_eq(during_lock.digit, 2)
+        try edit_items(mut cell, log, fail)
+        return
+    }
+}
+
+fn run_exit(log: Ptr<u32>, fail: bool) {
+    let cell = std::ReadWriteMutex<List<DropMark>>.new(
+        List<DropMark>.from([DropMark.new(log, 3), DropMark.new(log, 4)]),
+    )
+    testing::expect((leave_locked(cell, log, fail).error != null) == fail)
+    testing::expect_eq(ptr::read(log), 12)
+    lock cell {
+        testing::expect_eq(cell.len(), 2)
+        testing::expect_eq(cell[0].digit, 4)
+        testing::expect_eq(cell[1].digit, 3)
+    }
+}
+
+test "held slice edits survive return and try; crossed-scope owners drop once before reacquire" {
+    var log: u32 = 0
+    run_exit(ptr::of(mut log), false)
+    testing::expect_eq(log, 1243)
+    log = 0
+    run_exit(ptr::of(mut log), true)
+    testing::expect_eq(log, 1243)
+}
+
+fn replace_first(xs: mut []u64) {
+    xs[0] = 42
+}
+
+fn get_first(xs: []u64) u64 {
+    return xs[0]
+}
+
+fn via_callbacks(write: fn(mut []u64), read: fn([]u64) u64) {
+    let cell = std::ReadWriteMutex<?List<u64>>.new(List<u64>.from([1, 2]))
+    lock mut cell {
+        if cell != null {
+            write(mut cell)
+            cell->push(3)
+        }
+    }
+    lock cell {
+        if cell != null {
+            testing::expect_eq(cell.len(), 3)
+            testing::expect_eq(read(cell), 42)
+        }
+    }
+}
+
+test "narrowed held List crosses typed callbacks without copying back the descriptor" {
+    via_callbacks(replace_first, get_first)
+}

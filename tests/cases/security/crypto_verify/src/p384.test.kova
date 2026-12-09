@@ -1,0 +1,200 @@
+// ECDSA over P-384, whose curve arithmetic `std::crypto` does in Kova over fiat-crypto's
+// field and scalar: a real signature, ISRG Root X2's of itself, as a chain to Let's
+// Encrypt's ECDSA root checks it, Wycheproof's with SHA-256 and SHA-512, and its edge cases
+// of the group law (a sum that doubles a point or is the point at infinity, x past n); what
+// a peer's bad bytes get, a `crypto::CryptoError`, never a panic: a signature changed, of
+// another message or hash, r or s zero or not below the group's order n; a key off the
+// curve, a coordinate not below p or not of 48 bytes.
+import std::crypto
+import std::testing
+import std::x509
+
+// ISRG Root X2, Let's Encrypt's ECDSA root (letsencrypt.org/certs/isrg-root-x2.pem; SHA-256
+// fingerprint 69729b8e…cb1470): a P-384 key, signed by itself with SHA-384.
+const ISRG_ROOT_X2: [14]String = [
+    "-----BEGIN CERTIFICATE-----",
+    "MIICGzCCAaGgAwIBAgIQQdKd0XLq7qeAwSxs6S+HUjAKBggqhkjOPQQDAzBPMQsw",
+    "CQYDVQQGEwJVUzEpMCcGA1UEChMgSW50ZXJuZXQgU2VjdXJpdHkgUmVzZWFyY2gg",
+    "R3JvdXAxFTATBgNVBAMTDElTUkcgUm9vdCBYMjAeFw0yMDA5MDQwMDAwMDBaFw00",
+    "MDA5MTcxNjAwMDBaME8xCzAJBgNVBAYTAlVTMSkwJwYDVQQKEyBJbnRlcm5ldCBT",
+    "ZWN1cml0eSBSZXNlYXJjaCBHcm91cDEVMBMGA1UEAxMMSVNSRyBSb290IFgyMHYw",
+    "EAYHKoZIzj0CAQYFK4EEACIDYgAEzZvVn4CDCuwJSvMWSj5cz3es3mcFDR0HttwW",
+    "+1qLFNvicWDEukWVEYmO6gbf9yoWHKS5xcUy4APgHoIYOIvXRdgKam7mAHf7AlF9",
+    "ItgKbppbd9/w+kHsOdx1ymgHDB/qo0IwQDAOBgNVHQ8BAf8EBAMCAQYwDwYDVR0T",
+    "AQH/BAUwAwEB/zAdBgNVHQ4EFgQUfEKWrt5LSDv6kviejM9ti6lyN5UwCgYIKoZI",
+    "zj0EAwMDaAAwZQIwe3lORlCEwkSHRhtFcP9Ymd70/aTSVaYgLXTWNLxBo1BfASdW",
+    "tL4ndQavEi51mI38AjEAi/V3bNTIZargCyzuFJ0nN6T5U6VR5CmD1/iQMVtCnwr1",
+    "/q4AaOeMSQ+2b1tbFfLn",
+    "-----END CERTIFICATE-----",
+]
+
+// Its key's point, uncompressed: `0x04`, x, y.
+const X2_KEY: String = "04cd9bd59f80830aec094af3164a3e5ccf77acde67050d1d07b6dc16fb5a8b14dbe27160c4ba459511898eea06dff72a161ca4b9c5c532e003e01e8218388bd745d80a6a6ee60077fb02517d22d80a6e9a5b77dff0fa41ec39dc75ca68070c1fea"
+// Its signature's r and s.
+const X2_R: String = "7b794e465084c24487461b4570ff5899def4fda4d255a6202d74d634bc41a3505f012756b4be277506af122e75988dfc"
+const X2_S: String = "8bf5776cd4c865aae00b2cee149d2737a4f953a551e42983d7f890315b429f0af5feae0068e78c490fb66f5b5b15f2e7"
+
+// P-384's group order n and field prime p, big-endian.
+const P384_N: String = "ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973"
+const P384_P: String = "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffff0000000000000000ffffffff"
+
+// A key and its signatures of the empty message with SHA-256 and SHA-512, DER
+// (ecdsa_secp384r1_sha256_test and _sha512_test, tcId 1).
+const WYCHEPROOF_KEY: String = "0429bdb76d5fa741bfd70233cb3a66cc7d44beb3b0663d92a8136650478bcefb61ef182e155a54345a5e8e5e88f064e5bc9a525ab7f764dad3dae1468c2b419f3b62b9ba917d5e8c4fb1ec47404a3fc76474b2713081be9db4c00e043ada9fc4a3"
+const SHA256_SIG: String = "3065023100d670d637fcb2da85a22f74ac92939ee2ee5e7d1bb8d6d0afd6f1ef0f883a43872ba285430d4df43f93784e1cd6e6f63702303774da5d699f6bd62b329376e3b6d3612abc67cb945a109d506d3fde45f4c33893c4428250ef6ccfd6e417400344eabb"
+const SHA512_SIG: String = "306402302290c886bbad8f53089583d543a269a727665626d6b94a3796324c62d08988f66f6011e845811a03589e92abe1f17faf023066e2cb4380997f4e7f85022541adb22d24d1196be68a3db888b03eb3d2d40b0d9a3a6a00a1a4782ee0a00e8410ba2d86"
+
+// ISRG Root X2's certificate, parsed.
+fn root_x2() x509::Certificate {
+    var text = ""
+    for line in ISRG_ROOT_X2 {
+        text->append("${line}\n")
+    }
+    let parsed: List<x509::Certificate>!x509::ParseError = x509::parse_pem(text)
+    if parsed.error != null {
+        panic("ISRG Root X2 doesn't parse: ${parsed.error}")
+    }
+    return parsed[0].clone()
+}
+
+// The P-384 key whose point is `point`, uncompressed: `0x04`, x, y.
+fn p384(point: []u8) crypto::PublicKey!crypto::CryptoError {
+    return try crypto::PublicKey.p384(point[1..<49], point[49..])
+}
+
+// The ECDSA-Sig-Value of `r` and `s`, big-endian, DER: each INTEGER with a zero byte first
+// where its top bit is set, or where it is empty, as 0 is.
+fn sig_value(r: []u8, s: []u8) List<u8> {
+    var body: List<u8> = der_integer(r)
+    body->append(der_integer(s))
+    var out = List<u8>.from([0x30, u8(body.len())])
+    out->append(own body)
+    return out
+}
+
+fn der_integer(n: []u8) List<u8> {
+    var value = List<u8>.new()
+    if n.len() == 0 || n[0] >= 0x80 {
+        value->push(0)
+    }
+    value->append(n)
+    var out = List<u8>.from([0x02, u8(value.len())])
+    out->append(own value)
+    return out
+}
+
+// What the P-384 key of `point` refuses of a SHA-384 signature, DER, or null where it
+// verifies: the key's error where it can't be made.
+fn refused(point: []u8, message: []u8, signature: []u8) ?crypto::CryptoError {
+    let key: crypto::PublicKey!crypto::CryptoError = p384(point)
+    if key.error != null {
+        return key.error
+    }
+    return key.verify(crypto::SignatureAlgorithm.EcdsaSha384Der, message, signature).error
+}
+
+test "ECDSA over P-384 verifies ISRG Root X2's signature of itself, and signatures with SHA-256 and SHA-512" {
+    let x2: x509::Certificate = root_x2()
+    let x2_key: crypto::PublicKey = try p384(unhex(X2_KEY))
+    testing::expect(x2.public_key == x2_key)
+    try x2_key.verify(crypto::SignatureAlgorithm.EcdsaSha384Der, x2.raw_tbs(), x2.signature())
+    let key: crypto::PublicKey = try p384(unhex(WYCHEPROOF_KEY))
+    try key.verify(crypto::SignatureAlgorithm.EcdsaSha256Der, List<u8>.new(), unhex(SHA256_SIG))
+    try key.verify(crypto::SignatureAlgorithm.EcdsaSha512Der, List<u8>.new(), unhex(SHA512_SIG))
+}
+
+test "a P-384 signature changed, of another message or hash, or not strict DER, is a bad signature" {
+    let x2: x509::Certificate = root_x2()
+    let key: List<u8> = unhex(X2_KEY)
+    let tbs: []u8 = x2.raw_tbs()
+    let sig: []u8 = x2.signature()
+    let bad = crypto::CryptoError.BadSignature
+    testing::expect_eq(refused(key, tbs, flipped(sig, 20, 0x01)), bad)
+    testing::expect_eq(refused(key, tbs, flipped(sig, 90, 0x80)), bad)
+    testing::expect_eq(refused(key, flipped(tbs, 30, 0x01), sig), bad)
+    testing::expect_eq(refused(key, tbs, sig_value(unhex(X2_S), unhex(X2_R))), bad)
+    let x2_key: crypto::PublicKey = try p384(key)
+    testing::expect_err(x2_key.verify(crypto::SignatureAlgorithm.EcdsaSha256Der, tbs, sig), bad)
+    testing::expect_err(x2_key.verify(crypto::SignatureAlgorithm.EcdsaSha512Der, tbs, sig), bad)
+    // A length of the long form where the short one fits.
+    var long_form = List<u8>.from([0x30, 0x81])
+    long_form->append(sig[1..])
+    testing::expect_eq(refused(key, tbs, long_form), bad)
+}
+
+test "a P-384 signature whose r or s is zero, n, or past 384 bits is a bad signature" {
+    let x2: x509::Certificate = root_x2()
+    let key: List<u8> = unhex(X2_KEY)
+    let tbs: []u8 = x2.raw_tbs()
+    let r: List<u8> = unhex(X2_R)
+    let s: List<u8> = unhex(X2_S)
+    let n: List<u8> = unhex(P384_N)
+    var past = List<u8>.from([0x01])
+    past->append(List<u8>.filled(48, 0))
+    let none = List<u8>.new()
+    let bad = crypto::CryptoError.BadSignature
+    // The real signature, built here, verifies: what follows changes only r or s.
+    testing::expect_eq(refused(key, tbs, sig_value(r, s)), null)
+    testing::expect_eq(refused(key, tbs, sig_value(none, s)), bad)
+    testing::expect_eq(refused(key, tbs, sig_value(r, none)), bad)
+    testing::expect_eq(refused(key, tbs, sig_value(n, s)), bad)
+    testing::expect_eq(refused(key, tbs, sig_value(r, n)), bad)
+    testing::expect_eq(refused(key, tbs, sig_value(past, s)), bad)
+    testing::expect_eq(refused(key, tbs, sig_value(r, past)), bad)
+}
+
+test "a P-384 key off the curve, or with a coordinate not below p or not of 48 bytes, is a bad key" {
+    let x2: x509::Certificate = root_x2()
+    let key: List<u8> = unhex(X2_KEY)
+    let tbs: []u8 = x2.raw_tbs()
+    let sig: []u8 = x2.signature()
+    let bad = crypto::CryptoError.BadKey
+    testing::expect_eq(refused(flipped(key, 96, 0x01), tbs, sig), bad)
+    testing::expect_eq(refused(flipped(key, 1, 0x01), tbs, sig), bad)
+    var x_is_p = List<u8>.from([0x04])
+    x_is_p->append(unhex(P384_P))
+    x_is_p->append(key[49..])
+    testing::expect_eq(refused(x_is_p, tbs, sig), bad)
+    var y_is_p: List<u8> = key[..<49].clone()
+    y_is_p->append(unhex(P384_P))
+    testing::expect_eq(refused(y_is_p, tbs, sig), bad)
+    testing::expect_err(crypto::PublicKey.p384(key[1..<48], key[49..]), bad)
+    testing::expect_err(crypto::PublicKey.p384(key[1..<49], key[48..]), bad)
+    // A P-384 key isn't P-256's.
+    testing::expect_err(crypto::PublicKey.p256(key[1..<49], key[49..]), bad)
+}
+
+// Wycheproof's edge cases of the group law and of the final comparison
+// (ecdsa_secp384r1_sha384_test), each a key, then a DER signature of `123400` or, the last,
+// of `hello, world`.
+const EDGES: [12]String = [
+    // Point duplication during verification: the sum doubles a point; valid (tcId 453).
+    "04e585a067d6dff37ae7f17f81583119b61291597345f107acffe237a08f4886d4fdf94fe63182e6143c99be25a7b7d86b572c1e06dd2c7b94b873f0578fcb2b99d60e246e51245d0804edd44b32f0f000c8f8f88f1d4a65fea51dbbb4ab1e2823",
+    "3065023100b37699e0d518a4d370dbdaaaea3788850fa03f8186d1f78fdfbae6540aa670b31c8ada0fff3e737bd69520560fe0ce60023064adb4d51a93f96bed4665de2d4e1169cc95819ec6e9333edfd5c07ca134ceef7c95957b719ae349fc439eaa49fbbe34",
+    // k*G's x is past n, so r is x - n; valid (tcId 382).
+    "044bf4e52f958427ebb5915fb8c9595551b4d3a3fdab67badd9d6c3093f425ba43630df71f42f0eb7ceaa94d9f6448a85dd30331588249fd2fdc0b309ec7ed8481bc16f27800c13d7db700fc82e1b1c8545aa0c0d3b56e3bfe789fc18a916887c2",
+    "304d0218389cb27e0bc8d21fa7e5f24cb74f58851313e696333ad68b023100ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52970",
+    // The sum is the point at infinity; invalid (tcId 422).
+    "04f896353cc3a8afdd543ec3aef062ca97bc32ed1724ea38b940b8c0ea0e23b34187afbe70daf8dbaa5b511557e5d2bddac4bd265da67ceeafca636f6f4c0472f22a9d02e2289184f73bbb700ae8fc921eff4920f290bfcb49fbb232cc13a21028",
+    "306402307fffffffffffffffffffffffffffffffffffffffffffffffe3b1a6c0fa1b96efac0d06d9245853bd76760cb5666294b9023055555555555555555555555555555555555555555555555542766f2b5167b9f51d5e0490c2e58d28f9a40878eeec6326",
+    // The first key negated: valid only where the sum is doubled wrongly (tcId 454).
+    "04e585a067d6dff37ae7f17f81583119b61291597345f107acffe237a08f4886d4fdf94fe63182e6143c99be25a7b7d86ba8d3e1f922d3846b478c0fa87034d46629f1db91aedba2f7fb122bb4cd0f0ffe3707076fe2b59a015ae2444c54e1d7dc",
+    "3065023100b37699e0d518a4d370dbdaaaea3788850fa03f8186d1f78fdfbae6540aa670b31c8ada0fff3e737bd69520560fe0ce60023064adb4d51a93f96bed4665de2d4e1169cc95819ec6e9333edfd5c07ca134ceef7c95957b719ae349fc439eaa49fbbe34",
+    // The key is the generator, so both multiples are of one point; invalid (tcId 470).
+    "04aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab73617de4a96262c6f5d9e98bf9292dc29f8f41dbd289a147ce9da3113b5f0b8c00a60b1ce1d7e819d7a431d7c90ea0e5f",
+    "3065023100f9b127f0d81ebcd17b7ba0ea131c660d340b05ce557c82160e0f793de07d38179023942871acb7002dfafdfffc8deace02302492492492492492492492492492492492492492492492491c7be680477598d6c3716fabc13dcec86afd2833d41c2a7e",
+    // r = 3 where x = n + 2: r must equal x reduced, not x; invalid (tcId 500).
+    "043c8ea2db06ef48ecd59f8c0e1accb1d0c40b9f5ff4e5af3d326c9c8cb74bc941b8fa489468a607bb04b9817ce039d6099629deac1964857b6d7268fb3ff50330a6dafc2510f557053bf42f11c61cf85ececc95cfa754725a05f5a8184920056a",
+    "3036020103023100ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52970",
+]
+
+test "P-384 verifies where the sum doubles a point or x is past n, and refuses the point at infinity and r not x reduced" {
+    let msg: List<u8> = unhex("313233343030")
+    let bad = crypto::CryptoError.BadSignature
+    testing::expect_eq(refused(unhex(EDGES[0]), msg, unhex(EDGES[1])), null)
+    testing::expect_eq(refused(unhex(EDGES[2]), msg, unhex(EDGES[3])), null)
+    testing::expect_eq(refused(unhex(EDGES[4]), msg, unhex(EDGES[5])), bad)
+    testing::expect_eq(refused(unhex(EDGES[6]), msg, unhex(EDGES[7])), bad)
+    testing::expect_eq(refused(unhex(EDGES[8]), msg, unhex(EDGES[9])), bad)
+    testing::expect_eq(refused(unhex(EDGES[10]), "hello, world", unhex(EDGES[11])), bad)
+}

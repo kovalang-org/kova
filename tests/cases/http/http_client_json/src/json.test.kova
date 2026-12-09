@@ -1,0 +1,133 @@
+import std
+import std::http
+import std::net
+import std::testing
+
+// The client's JSON doors (design/http.md, JSON bodies): `http::ClientRequest.json` writes a
+// value, and one JSON can't hold is `BadBody` before a byte goes; `response->read_json<T>`
+// reads the answer whole as one `T`, its document refused as `BadResponse`.
+
+test "a value JSON can't hold is BadBody, before a connection is made" (sim: testing::World) {
+    let client = http::Client.new(http::ClientConfig.standard())
+    // Nothing listens at `nowhere`: a request that went would be `Refused`.
+    let request = http::ClientRequest.json(
+        http::Method.Post,
+        "http://nowhere/items",
+        NewItem{ name: String.over([0xff]).clone() },
+    )
+    let io: std::Io = sim.io()
+    testing::expect_err(client.send(request, io.within(5s)), std::IoError.BadBody)
+    testing::expect_eq(
+        "${std::IoError.BadBody}",
+        "the request's value can't be written as JSON (a NaN, or not UTF-8)",
+    )
+}
+
+test "read_json: a value, a document of another shape, one past the limit" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var listener = try net::Listener.open("shop:80", io)
+    let shutdown = std::Stop.new()
+    let app = App{ client: http::Client.new(http::ClientConfig.standard()) }
+    let got: String
+    taskgroup (io) {
+        spawn http::serve(
+            mut listener,
+            own routes(),
+            app,
+            http::Limits{ .. },
+            shutdown,
+            http::report_faults_to_stderr,
+            io,
+        )
+        got = try spawn replies(shutdown, io)
+    }
+    testing::expect_eq(got, "201 ann none; std::IoError.BadResponse; std::IoError.TooLarge")
+}
+
+// A posted item read back, a text answer read as JSON, and ten thousand bytes over 1024.
+fn replies(shutdown: std::Stop, io: std::Io) String!std::IoError {
+    let io_request: std::Io = io.within(5s)
+    let client = http::Client.new(http::ClientConfig.standard())
+    var posted: http::ClientResponse = try client.send(
+        http::ClientRequest.json(http::Method.Post, "http://shop/items", NewItem{ name: "ann" }),
+        io_request,
+    )
+    let item: Posted = try posted->read_json<Posted>(1024, io_request)
+    var text: http::ClientResponse = try client.send(
+        http::ClientRequest.new(http::Method.Get, "http://shop/items/5"),
+        io_request,
+    )
+    let wrong: Posted!std::IoError = text->read_json<Posted>(1024, io_request)
+    var ten_thousand: http::ClientResponse = try client.send(
+        http::ClientRequest.new(http::Method.Get, "http://shop/big"),
+        io_request,
+    )
+    let long: Posted!std::IoError = ten_thousand->read_json<Posted>(1024, io_request)
+    shutdown.request()
+    if wrong.error == null || long.error == null {
+        return "read"
+    }
+    return "${posted.status} ${item.name} ${item.auth}; ${wrong.error:?}; ${long.error:?}"
+}
+
+test "read_json after a read of the body panics" (
+    sim: testing::World,
+) panics "response->read_json<T>(limit, io) needs an untouched body" {
+    let io: std::Io = sim.io()
+    testing::expect_eq(try Read.Twice.with_shop(io), "")
+}
+
+test "read_json with no time limit panics" (
+    sim: testing::World,
+) panics "response->read_json waits on an io with no time limit" {
+    let io: std::Io = sim.io()
+    testing::expect_eq(try Read.Untimed.with_shop(io), "")
+}
+
+enum Read {
+    Twice,
+    Untimed,
+}
+
+fn (read: Read).with_shop(io: std::Io) String!std::IoError {
+    var listener = try net::Listener.open("shop:80", io)
+    let shutdown = std::Stop.new()
+    let app = App{ client: http::Client.new(http::ClientConfig.standard()) }
+    let got: String
+    taskgroup (io) {
+        spawn http::serve(
+            mut listener,
+            own routes(),
+            app,
+            http::Limits{ .. },
+            shutdown,
+            http::report_faults_to_stderr,
+            io,
+        )
+        got = try spawn read.run(shutdown, io)
+    }
+    return got
+}
+
+// The head within five seconds; then, for `Twice`, a piece of the body before `read_json`,
+// for `Untimed`, `read_json` through the test's own `io`.
+fn (read: Read).run(shutdown: std::Stop, io: std::Io) String!std::IoError {
+    let client = http::Client.new(http::ClientConfig.standard())
+    let io_request: std::Io = io.within(5s)
+    var response: http::ClientResponse = try client.send(
+        http::ClientRequest.new(http::Method.Get, "http://shop/items/1"),
+        io_request,
+    )
+    shutdown.request()
+    match read {
+        Read.Twice => {
+            let first: String = try response.body->read_up_to(1, io_request)
+            let item: Posted = try response->read_json<Posted>(1024, io_request)
+            return "${first} ${item.name}"
+        }
+        Read.Untimed => {
+            let item: Posted = try response->read_json<Posted>(1024, io)
+            return item.name
+        }
+    }
+}

@@ -1,0 +1,112 @@
+import std
+import std::fs
+import std::process
+import std::testing
+
+fn open_inode(io: std::Io) !std::IoError {
+    let dir: String = try fs::mkdtemp(io)
+    let path = "${dir}/data"
+    var out = try fs::FileWriter.open(path, fs::IfExists.Fail, io)
+    try out->write("abcde", io)
+    try fs::chmod(path, 0o600, io)
+    var input = try fs::FileReader.open(path, io)
+    var pages = try fs::RandomAccessFile.open(path, fs::IfMissing.Fail, io)
+    let before: fs::Stat = try out.stat(io)
+    testing::expect_eq(before.kind, fs::Kind.File)
+    testing::expect_eq(before.mode, 0o600)
+    testing::expect_eq(before.size, 5)
+    // Remove the last name but keep all three descriptors. A different file gets that name.
+    try fs::remove(path, io)
+    var replacement = try fs::FileWriter.open(path, fs::IfExists.Fail, io)
+    try replacement->write("x", io)
+    testing::expect_eq((try replacement.stat(io)).size, 1)
+    testing::expect_eq(try input.stat(io), before)
+    testing::expect_eq(try pages.stat(io), before)
+    try pages->write_at(1, "B", io)
+    // Both a successful and a short positional read leave the sequential reader's offset alone.
+    var buf = [2]u8.filled(0)
+    try input.read_exact_at(1, mut buf, io)
+    let middle: [2]u8 = ['B', 'c']
+    testing::expect_eq(buf, middle)
+    testing::expect_err(input.read_exact_at(4, mut buf, io), std::IoError.UnexpectedEof)
+    testing::expect_eq(buf[0], 'e')
+    testing::expect_eq(try input->read_all(5, io), "aBcde")
+    // Cutting the tail does not move the open stream writer's offset either.
+    try pages->set_size(2, io)
+    try out->write("!", io)
+    testing::expect_eq((try pages.stat(io)).size, 6)
+    try pages.read_exact_at(4, mut buf, io)
+    let tail: [2]u8 = [0, '!']
+    testing::expect_eq(buf, tail)
+    try fs::remove_tree(dir, io)
+}
+
+fn pipe(io: std::Io) !std::IoError {
+    var ends = try process::Pipe.open(io)
+    var buf = [1]u8.filled(0)
+    // No bytes available; a positional read must fail, not wait for the writer.
+    testing::expect_err(ends.reader.read_exact_at(0, mut buf, io), std::IoError.Other)
+    try ends.reader.read_exact_at(u64.MAX, mut buf[..<0], io)
+    testing::expect_eq((try ends.reader.stat(io)).kind, fs::Kind.Other)
+    testing::expect_eq((try ends.writer.stat(io)).kind, fs::Kind.Other)
+    try ends.writer->write("x", io)
+    let piece: ?[]u8 = try ends.reader->read(mut buf, io)
+    if piece == null {
+        panic("expected a byte")
+    }
+    testing::expect_eq(piece[0], 'x')
+}
+
+test "open handles keep their inode after unlink, and exact reads preserve the stream position" (
+    io: std::Io,
+) {
+    try open_inode(io)
+}
+
+test "open inode and stream position on the simulated disk" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    try open_inode(io)
+}
+
+test "a real pipe refuses a nonempty positional read" (io: std::Io) {
+    try pipe(io)
+}
+
+test "a simulated pipe refuses a nonempty positional read" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    try pipe(io)
+}
+
+test "a device cannot be opened for random access" (io: std::Io) {
+    testing::expect_err(
+        fs::RandomAccessFile.open("/dev/null", fs::IfMissing.Fail, io),
+        std::IoError.Other,
+    )
+}
+
+test "simulated random access needs both permissions and tracks content changes on the inode" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    var f = try fs::RandomAccessFile.open("data", fs::IfMissing.Create, io)
+    let start: std::Timestamp = testing::simulated_start()
+    let made: fs::Stat = try f.stat(io)
+    testing::expect_eq(made.mode, 0o644)
+    testing::expect_eq(made.mtime, start)
+    sim.set_now(start + 1h)
+    try f->write_at(0, "abc", io)
+    testing::expect_eq((try f.stat(io)).mtime, start + 1h)
+    sim.set_now(start + 2h)
+    try f->set_size(0, io)
+    testing::expect_eq((try f.stat(io)).mtime, start + 2h)
+    try fs::chmod("data", 0o400, io)
+    testing::expect_err(
+        fs::RandomAccessFile.open("data", fs::IfMissing.Create, io),
+        std::IoError.PermissionDenied,
+    )
+    try fs::chmod("data", 0o200, io)
+    testing::expect_err(
+        fs::RandomAccessFile.open("data", fs::IfMissing.Fail, io),
+        std::IoError.PermissionDenied,
+    )
+}

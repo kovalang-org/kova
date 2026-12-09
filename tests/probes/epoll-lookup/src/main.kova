@@ -1,0 +1,57 @@
+import c
+import std
+import std::http
+import std::net
+import std::stdout
+import std::testing
+
+#c(thread_bound)
+fn main(args: []String, io: std::Io) !std::IoError {
+    let shutdown = std::Stop.on([std::Signal.Terminate], io)
+    var listener: ?net::Listener = null
+    taskgroup (io) {
+        listener = try spawn net::Listener.open("localhost:0", io)
+    }
+    if listener == null {
+        panic("the listener task returned no socket")
+    }
+    try stdout::print("port ${listener.port()}\n", io)
+    var routes = http::Routes<String>.new()
+    routes->add(http::Method.Get, "/named", fetch)
+    routes->add(http::Method.Get, "/numeric", fetch)
+    routes->add(http::Method.Get, "/hold", blocked)
+    http::serve(
+        mut listener,
+        routes,
+        args[1],
+        http::Limits{ grace: 0ms, .. },
+        shutdown,
+        http::report_faults_to_stderr,
+        io,
+    )
+    // The blocked native resolver has not been released; serving has still drained.
+    c::release_lookup()
+}
+
+fn fetch(req: http::Request, port: String, io: std::Io) http::Response!std::IoError {
+    let host: String
+    if req.escaped_path == "/named" {
+        host = "localhost"
+    } else {
+        host = "127.0.0.1"
+    }
+    let client = http::Client.new(http::ClientConfig.standard())
+    let io_fetch: std::Io = io.within(3s)
+    var response: http::ClientResponse = try client.send(
+        http::ClientRequest.new(http::Method.Get, "http://${host}:${port}${req.escaped_path}"),
+        io_fetch,
+    )
+    let body: String = try response.body->read_all(128, io_fetch)
+    return http::Response.text(response.status, own body)
+}
+
+fn blocked(_: http::Request, port: String, io: std::Io) http::Response!std::IoError {
+    let result: net::Connection!std::IoError = net::Connection.open("hold.fixture:${port}", io)
+    testing::expect(result.error == std::IoError.Cancelled)
+    return std::IoError.Cancelled
+}

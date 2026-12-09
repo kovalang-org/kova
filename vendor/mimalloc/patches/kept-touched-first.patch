@@ -1,0 +1,237 @@
+diff --git a/vendor/mimalloc/include/mimalloc/internal.h b/vendor/mimalloc/include/mimalloc/internal.h
+index e78d0fc06..2f734a32b 100644
+--- a/vendor/mimalloc/include/mimalloc/internal.h
++++ b/vendor/mimalloc/include/mimalloc/internal.h
+@@ -224,6 +224,7 @@ void       _mi_segment_page_free(mi_page_t* page, bool force, mi_segments_tld_t*
+ void       _mi_segment_page_abandon(mi_page_t* page, mi_segments_tld_t* tld);
+ bool       _mi_segment_try_reclaim_abandoned( mi_heap_t* heap, bool try_all, mi_segments_tld_t* tld);
+ void       _mi_segment_collect(mi_segment_t* segment, bool force);
++void       _mi_segments_collect_kept(bool release, mi_segments_tld_t* tld);
+ 
+ #if MI_HUGE_PAGE_ABANDON
+ void        _mi_segment_huge_page_free(mi_segment_t* segment, mi_page_t* page, mi_block_t* block);
+diff --git a/vendor/mimalloc/include/mimalloc/types.h b/vendor/mimalloc/include/mimalloc/types.h
+index e778e8788..f9727d04b 100644
+--- a/vendor/mimalloc/include/mimalloc/types.h
++++ b/vendor/mimalloc/include/mimalloc/types.h
+@@ -478,6 +478,7 @@ typedef struct mi_segment_s {
+ 
+   // from here is zero initialized
+   struct mi_segment_s* next;            // the list of freed segments in the cache (must be first field, see `segment.c:mi_segment_init`)
++  mi_commit_mask_t  touched_mask;       // Kova: slices handed out as pages since they were last purged
+   bool              was_reclaimed;      // true if it was reclaimed (used to limit on-free reclamation)
+   bool              dont_free;          // can be temporarily true to ensure the segment is not freed
+   bool              free_is_zero;       // if free spans are zero
+@@ -621,6 +622,8 @@ typedef struct mi_segments_tld_s {
+   size_t              reclaim_count;// number of reclaimed (abandoned) segments
+   mi_subproc_t*       subproc;      // sub-process this thread belongs to.
+   mi_stats_t*         stats;        // points to tld stats
++  struct mi_segment_s* kept;        // Kova: emptied segments this thread keeps for reuse (linked by `next`)
++  size_t              kept_count;   // Kova: length of `kept`
+ } mi_segments_tld_t;
+ 
+ // Thread local data
+diff --git a/vendor/mimalloc/src/heap.c b/vendor/mimalloc/src/heap.c
+index 88969311e..ade910c1a 100644
+--- a/vendor/mimalloc/src/heap.c
++++ b/vendor/mimalloc/src/heap.c
+@@ -159,6 +159,10 @@ static void mi_heap_collect_ex(mi_heap_t* heap, mi_collect_t collect)
+   // collect retired pages
+   _mi_heap_collect_retired(heap, force);
+ 
++  // Kova: run the due purges of kept segments; forced or abandoning, release them first
++  // (before pages are abandoned, so a kept segment is never abandoned)
++  _mi_segments_collect_kept(collect >= MI_FORCE, &heap->tld->segments);
++
+   // collect all pages owned by this thread
+   mi_heap_visit_pages(heap, &mi_heap_page_collect, &collect, NULL);
+   mi_assert_internal( collect != MI_ABANDON || mi_atomic_load_ptr_acquire(mi_block_t,&heap->thread_delayed_free) == NULL );
+diff --git a/vendor/mimalloc/src/segment.c b/vendor/mimalloc/src/segment.c
+index f440dc01a..f954c47cc 100644
+--- a/vendor/mimalloc/src/segment.c
++++ b/vendor/mimalloc/src/segment.c
+@@ -18,6 +18,7 @@ terms of the MIT license. A copy of the license can be found in the file
+ 
+ 
+ static void mi_segment_try_purge(mi_segment_t* segment, bool force);
++static void mi_segment_unkeep(mi_segment_t* segment, mi_segments_tld_t* tld);
+ 
+ 
+ // -------------------------------------------------------------------
+@@ -544,6 +545,7 @@ static bool mi_segment_purge(mi_segment_t* segment, uint8_t* p, size_t size) {
+       _mi_stat_increase(&_mi_stats_main.committed, full_size - _mi_commit_mask_committed_size(&cmask, MI_SEGMENT_SIZE)); // adjust for double counting
+       mi_commit_mask_clear(&segment->commit_mask, &mask);
+     }
++    mi_commit_mask_clear(&segment->touched_mask, &mask);  // Kova: reset or decommitted, no longer resident
+   }
+ 
+   // always clear any scheduled purges in our range
+@@ -739,6 +741,13 @@ static mi_page_t* mi_segment_span_allocate(mi_segment_t* segment, size_t slice_i
+     return NULL;  // commit failed!
+   }
+ 
++  // Kova: its memory is touched now
++  if (segment->kind != MI_SEGMENT_HUGE) {
++    mi_commit_mask_t touched;
++    mi_commit_mask_create(slice_index, slice_count, &touched);
++    mi_commit_mask_set(&segment->touched_mask, &touched);
++  }
++
+   // convert the slices to a page
+   slice->slice_offset = 0;
+   slice->slice_count = (uint32_t)slice_count;
+@@ -791,35 +800,50 @@ static void mi_segment_slice_split(mi_segment_t* segment, mi_slice_t* slice, siz
+   slice->slice_count = (uint32_t)slice_count;
+ }
+ 
++// Take `slice_count` slices from the free span `slice` in queue `sq`.
++static mi_page_t* mi_segments_span_take(mi_span_queue_t* sq, mi_slice_t* slice, size_t slice_count, mi_segments_tld_t* tld) {
++  mi_segment_t* segment = _mi_ptr_segment(slice);
++  mi_span_queue_delete(sq, slice);
++
++  if (slice->slice_count > slice_count) {
++    mi_segment_slice_split(segment, slice, slice_count, tld);
++  }
++  mi_assert_internal(slice != NULL && slice->slice_count == slice_count && slice->block_size > 0);
++  mi_page_t* page = mi_segment_span_allocate(segment, mi_slice_index(slice), slice->slice_count);
++  if (page == NULL) {
++    // commit failed; return NULL but first restore the slice
++    mi_segment_span_free_coalesce(slice, tld);
++    return NULL;
++  }
++  if (segment->used == 1 && tld->kept != NULL) mi_segment_unkeep(segment, tld);  // Kova: reused
++  return page;
++}
++
++// Kova: was the first slice of this free span handed out as a page since it was last purged?
++static bool mi_segment_slice_touched(const mi_segment_t* segment, const mi_slice_t* slice) {
++  const size_t idx = mi_slice_index(slice);
++  return ((segment->touched_mask.mask[idx / MI_COMMIT_MASK_FIELD_BITS] >> (idx % MI_COMMIT_MASK_FIELD_BITS)) & 1) != 0;
++}
++
+ static mi_page_t* mi_segments_page_find_and_allocate(size_t slice_count, mi_arena_id_t req_arena_id, mi_segments_tld_t* tld) {
+   mi_assert_internal(slice_count*MI_SEGMENT_SLICE_SIZE <= MI_LARGE_OBJ_SIZE_MAX);
+-  // search from best fit up
+   mi_span_queue_t* sq = mi_span_queue_for(slice_count, tld);
+   if (slice_count == 0) slice_count = 1;
+-  while (sq <= &tld->spans[MI_SEGMENT_BIN_MAX]) {
+-    for (mi_slice_t* slice = sq->first; slice != NULL; slice = slice->next) {
+-      if (slice->slice_count >= slice_count) {
+-        // found one
+-        mi_segment_t* segment = _mi_ptr_segment(slice);
+-        if (_mi_arena_memid_is_suitable(segment->memid, req_arena_id)) {
+-          // found a suitable page span
+-          mi_span_queue_delete(sq, slice);
+-
+-          if (slice->slice_count > slice_count) {
+-            mi_segment_slice_split(segment, slice, slice_count, tld);
+-          }
+-          mi_assert_internal(slice != NULL && slice->slice_count == slice_count && slice->block_size > 0);
+-          mi_page_t* page = mi_segment_span_allocate(segment, mi_slice_index(slice), slice->slice_count);
+-          if (page == NULL) {
+-            // commit failed; return NULL but first restore the slice
+-            mi_segment_span_free_coalesce(slice, tld);
+-            return NULL;
++  // Kova: best fit among spans whose memory was touched since it was last purged (resident, in
++  // particular a kept segment's), then best fit among all: untouched memory only when no touched span fits
++  for (int pass = 0; pass < 2; pass++) {
++    for (mi_span_queue_t* q = sq; q <= &tld->spans[MI_SEGMENT_BIN_MAX]; q++) {
++      for (mi_slice_t* slice = q->first; slice != NULL; slice = slice->next) {
++        if (slice->slice_count >= slice_count) {
++          // found one
++          mi_segment_t* segment = _mi_ptr_segment(slice);
++          if ((pass > 0 || mi_segment_slice_touched(segment, slice)) && _mi_arena_memid_is_suitable(segment->memid, req_arena_id)) {
++            // found a suitable page span
++            return mi_segments_span_take(q, slice, slice_count, tld);
+           }
+-          return page;
+         }
+       }
+     }
+-    sq++;
+   }
+   // could not find a page..
+   return NULL;
+@@ -1052,6 +1076,72 @@ static mi_slice_t* mi_segment_page_clear(mi_page_t* page, mi_segments_tld_t* tld
+   return slice;
+ }
+ 
++/* -----------------------------------------------------------
++   Kova patch: an emptied segment stays with its thread
++   instead of going back to the arena, where it stays resident
++   (purge delayed by arena_purge_mult) while the thread touches
++   untouched spans of its other segments. A kept segment keeps
++   its free span in the span queues with the span-level purge
++   scheduled (purge_delay), and pages are taken from spans
++   touched since their last purge before untouched ones
++   (`mi_segments_page_find_and_allocate`). Bounded
++   as v1's segment cache was: 1 + peak/8, at most 16. Released
++   on forced collect and thread exit; a normal collect runs the
++   purges that are due (`_mi_segments_collect_kept`).
++----------------------------------------------------------- */
++
++static bool mi_segment_is_kept(mi_segment_t* segment, mi_segments_tld_t* tld) {
++  for (mi_segment_t* s = tld->kept; s != NULL; s = s->next) {
++    if (s == segment) return true;
++  }
++  return false;
++}
++
++static void mi_segment_unkeep(mi_segment_t* segment, mi_segments_tld_t* tld) {
++  for (mi_segment_t** p = &tld->kept; *p != NULL; p = &(*p)->next) {
++    if (*p == segment) {
++      *p = segment->next;
++      segment->next = NULL;
++      tld->kept_count--;
++      return;
++    }
++  }
++}
++
++// `segment` (just emptied, owned by this thread) is kept, or must be freed.
++static bool mi_segment_keep(mi_segment_t* segment, bool force, mi_segments_tld_t* tld) {
++  if (mi_segment_is_kept(segment, tld)) {
++    if (!force) return true;
++    mi_segment_unkeep(segment, tld);
++    return false;
++  }
++  size_t max = 1 + tld->peak_count / 8;
++  if (max > 16) max = 16;
++  if (force || segment->kind == MI_SEGMENT_HUGE || segment->dont_free || tld->kept_count >= max) return false;
++  if (mi_atomic_load_relaxed(&segment->thread_id) != _mi_thread_id()) return false;
++  mi_assert_internal(segment->next == NULL);
++  segment->next = tld->kept;
++  tld->kept = segment;
++  tld->kept_count++;
++  return true;
++}
++
++void _mi_segments_collect_kept(bool release, mi_segments_tld_t* tld) {
++  mi_segment_t* segment = tld->kept;
++  if (!release) {
++    for (; segment != NULL; segment = segment->next) mi_segment_try_purge(segment, false);
++    return;
++  }
++  tld->kept = NULL;
++  tld->kept_count = 0;
++  while (segment != NULL) {
++    mi_segment_t* next = segment->next;
++    segment->next = NULL;
++    if (segment->used == 0) mi_segment_free(segment, true, tld);
++    segment = next;
++  }
++}
++
+ void _mi_segment_page_free(mi_page_t* page, bool force, mi_segments_tld_t* tld)
+ {
+   mi_assert(page != NULL);
+@@ -1063,7 +1153,8 @@ void _mi_segment_page_free(mi_page_t* page, bool force, mi_segments_tld_t* tld)
+   mi_assert_expensive(mi_segment_is_valid(segment, tld));
+ 
+   if (segment->used == 0) {
+-    // no more used pages; remove from the free list and free the segment
++    // no more used pages; keep it for reuse (Kova), else remove from the free list and free the segment
++    if (mi_segment_keep(segment, force, tld)) return;
+     mi_segment_free(segment, force, tld);
+   }
+   else if (segment->used == segment->abandoned) {

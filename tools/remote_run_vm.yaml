@@ -1,0 +1,52 @@
+# The arm64 Linux build host of tools/remote_run.py: a Lima VM on Apple's Virtualization.framework.
+# `tools/remote_run.py setup` creates it from this file; Lima can't apply most edits to an existing VM,
+# so after changing it run `limactl delete kova-arm64` on the Mac, then setup again.
+# One VM serves linux-arm64 (4 KiB pages, Fedora's kernel) and linux-arm64-16k (16 KiB pages: Fedora
+# ships none, so kernel-16k comes from Fedora Asahi Remix's kernel repository): the runner sets the
+# default kernel and restarts the VM when a run asks for the other page size.
+minimumLimaVersion: 2.0.0
+vmType: vz
+images:
+- location: https://download.fedoraproject.org/pub/fedora/linux/releases/45/Cloud/aarch64/images/Fedora-Cloud-Base-Generic-45-1.4.aarch64.qcow2
+  arch: aarch64
+  digest: sha256:1632acc8bc14d45b6c9596a0acc71b070d3748d1abdcf1a519be5c983bb0286c
+cpus: 10
+memory: 28GiB
+disk: 120GiB
+# The runner pushes commits to the bare repository on the Mac; the VM reads its objects from here.
+mounts:
+- location: ~/kova.git
+  mountPoint: /mnt/kova.git
+  writable: false
+containerd:
+  system: false
+  user: false
+provision:
+- mode: system
+  script: |
+    #!/bin/bash
+    set -eux -o pipefail
+    [ -e /var/lib/kova-build-host ] && exit 0
+    cat > /etc/yum.repos.d/asahi-kernel-16k.repo <<'EOF'
+    [asahi-kernel-16k]
+    name=Fedora Asahi Remix kernel-16k
+    baseurl=https://download.copr.fedorainfracloud.org/results/@asahi/kernel/fedora-$releasever-$basearch/
+    gpgcheck=1
+    gpgkey=https://download.copr.fedorainfracloud.org/results/@asahi/kernel/pubkey.gpg
+    includepkgs=kernel-16k*
+    EOF
+    # The compiler toolchain, the test tiers' host tools (tools/gate/preflight.py) and both kernels.
+    dnf -y install --setopt=install_weak_deps=False \
+      kernel kernel-16k git-core make python3 clang llvm lld compiler-rt gcc libasan libubsan libtsan \
+      binutils perf strace time util-linux diffutils findutils which xz tar golang openssl curl
+    # Boot the 4 KiB-page kernel unless the runner asks for the other.
+    grubby --set-default "$(ls -v /boot/vmlinuz-* | grep -v -e rescue -e +16k | tail -1)"
+    zig=zig-aarch64-linux-0.17.1
+    curl -fsSL -o /tmp/$zig.tar.xz https://ziglang.org/download/0.17.1/$zig.tar.xz
+    echo "a1546d5646eb184437918d6635ca6b762a0e889eac09cef720ee7a1ed3fe7795  /tmp/$zig.tar.xz" | sha256sum -c
+    tar -xJf /tmp/$zig.tar.xz -C /usr/local
+    ln -sf /usr/local/$zig/zig /usr/local/bin/zig
+    rm /tmp/$zig.tar.xz
+    # A user manager without a login session: `systemd-run --user` with delegated cgroup v2 controllers.
+    loginctl enable-linger {{.User}}
+    touch /var/lib/kova-build-host

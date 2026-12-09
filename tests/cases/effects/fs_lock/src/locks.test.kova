@@ -1,0 +1,118 @@
+import c
+import std
+import std::fs
+import std::ptr
+import std::testing
+import std::time
+
+// Another process holds the lock: a try and a time limit give up, and a wait gets the lock
+// as that process ends, which never unlocked it: the kernel lets go.
+#c(thread_bound)
+test "another process holds the lock" (io: std::Io) {
+    let dir: String = try fs::mkdtemp(io)
+    let p = "${dir}/board.lock"
+    let path: ?ptr::CString = ptr::CString.from(p.clone())
+    if path == null {
+        panic("unexpected NUL in test path")
+    }
+    testing::expect_eq(c::hold_in_child(path), 0)
+    testing::expect_err(fs::Lock.open(p, io.within(0s)), std::IoError.TimedOut)
+    let start: std::Instant = time::monotonic(io)
+    testing::expect_err(fs::Lock.open(p, io.within(20ms)), std::IoError.TimedOut)
+    testing::expect(time::monotonic(io) - start >= 20ms)
+    c::release_child()
+    hold try fs::Lock.open(p, io.within(30s)) {
+        testing::expect_eq(c::child_status(), 0)
+    }
+    try fs::remove_tree(dir, io)
+}
+
+// Two opens in one process are two locks, which wait for each other as two processes' do:
+// the second task's try gives up while the first holds it, and its wait ends at the first's
+// drop.
+test "two tasks take it in turns" (io: std::Io) {
+    let dir: String = try fs::mkdtemp(io)
+    let p = "${dir}/board.lock"
+    let held = std::Channel<u8>.new(0)
+    let tried = std::Channel<u8>.new(0)
+    taskgroup (io) {
+        try spawn first(p, own held.sender, own tried.receiver, io)
+        try spawn second(p, own held.receiver, own tried.sender, io)
+    }
+    try fs::remove_tree(dir, io)
+}
+
+// Holds the lock until the other task has tried it.
+fn first(
+    p: String,
+    held: own std::Sender<u8>,
+    tried: own std::Receiver<u8>,
+    io: std::Io,
+) !std::IoError {
+    hold try fs::Lock.open(p, io) {
+        if held.send(1, io).error != null {
+            return
+        }
+        testing::expect(tried.receive(io) != null)
+    }
+}
+
+fn second(
+    p: String,
+    held: own std::Receiver<u8>,
+    tried: own std::Sender<u8>,
+    io: std::Io,
+) !std::IoError {
+    testing::expect(held.receive(io) != null)
+    testing::expect_err(fs::Lock.open(p, io.within(0s)), std::IoError.TimedOut)
+    if tried.send(1, io).error != null {
+        return
+    }
+    hold try fs::Lock.open(p, io.within(30s)) {
+        let there: bool = try fs::stat(p, io) != null
+        testing::expect(there)
+    }
+}
+
+// A stop ends a wait for the lock; through a capability cancelled already, the open does
+// nothing, and makes no file.
+#c(thread_bound)
+test "a stop ends the wait" (io: std::Io) {
+    let dir: String = try fs::mkdtemp(io)
+    let p = "${dir}/board.lock"
+    let gone = std::Stop.new()
+    gone.request()
+    testing::expect_err(fs::Lock.open(p, io.until(gone)), std::IoError.Cancelled)
+    let never: ?fs::Stat = try fs::stat(p, io)
+    testing::expect(never == null)
+    let path: ?ptr::CString = ptr::CString.from(p.clone())
+    if path == null {
+        panic("unexpected NUL in test path")
+    }
+    testing::expect_eq(c::hold_in_child(path), 0)
+    let shutdown = std::Stop.new()
+    taskgroup (io) {
+        try spawn stop_soon(shutdown, io)
+        spawn wait_until(p, shutdown, io)
+    }
+    c::release_child()
+    testing::expect_eq(c::child_status(), 0)
+    try fs::remove_tree(dir, io)
+}
+
+fn stop_soon(shutdown: std::Stop, io: std::Io) !std::IoError {
+    try time::sleep(20ms, io)
+    shutdown.request()
+}
+
+fn wait_until(p: String, shutdown: std::Stop, io: std::Io) {
+    testing::expect_err(fs::Lock.open(p, io.until(shutdown)), std::IoError.Cancelled)
+}
+
+// A directory, or a missing one above the file, fails as an open to write does.
+test "what the open can't lock" (io: std::Io) {
+    let dir: String = try fs::mkdtemp(io)
+    testing::expect_err(fs::Lock.open(dir, io), std::IoError.IsDir)
+    testing::expect_err(fs::Lock.open("${dir}/missing/board.lock", io), std::IoError.NotFound)
+    try fs::remove_tree(dir, io)
+}

@@ -1,0 +1,194 @@
+import std
+import std::testing
+
+struct Marker {}
+
+fn wrap<T>(x: ??T) ???T in x {
+    return x
+}
+
+fn one<T>(x: ?T) ??T in x {
+    return x
+}
+
+fn tags<T>(x: ???T) usize {
+    if x == null {
+        return 0
+    }
+    if x == null {
+        return 1
+    }
+    if x == null {
+        return 2
+    }
+    return 3
+}
+
+interface Relay {
+    fn (self: Self).send(item: ??Row, keep: bool) ???Row in item
+    fn (self: Self).marker(item: ??[0]Marker, keep: bool) ???[0]Marker in item
+}
+
+struct Worker implements Relay {}
+
+fn (_: Worker).send(item: ??Row, keep: bool) ???Row in item {
+    if keep {
+        return wrap(item)
+    }
+    return null
+}
+
+fn (_: Worker).marker(item: ??[0]Marker, keep: bool) ???[0]Marker in item {
+    if keep {
+        return wrap(item)
+    }
+    return null
+}
+
+fn forward_interface(relay: Relay, item: ??Row, keep: bool) ???Row in item {
+    return relay.send(item, keep)
+}
+
+fn forward_marker(relay: Relay, item: ??[0]Marker, keep: bool) ???[0]Marker in item {
+    return relay.marker(item, keep)
+}
+
+fn project(x: ???Row) []u32 in x {
+    if x == null {
+        panic("outer null")
+    }
+    if x == null {
+        panic("middle null")
+    }
+    if x == null {
+        panic("inner null")
+    }
+    return x.bytes[1..]
+}
+
+fn through_interface(relay: Relay, x: Row) []u32 in x {
+    return project(forward_interface(relay, one(x.prefix(true)), true))
+}
+
+test "virtual and generic nested carriers keep the original array across frames" {
+    let row = Row{ tag: "row", bytes: [10, 11, 12, 13, 14, 15, 16, 17] }
+    let part: []u32 = through_interface(Worker{}, row)
+    testing::expect(clobber(7123) == 42806)
+    testing::expect(part[0] == 11 && part[6] == 17)
+}
+
+test "virtual and generic nested zero-sized carriers distinguish every tag" {
+    let empty: [0]Marker = []
+    let missing: ?[0]Marker = null
+    let outer: ??[0]Marker = null
+    let n0: ???[0]Marker = forward_marker(Worker{}, outer, false)
+    let n1: ???[0]Marker = forward_marker(Worker{}, outer, true)
+    let n2: ???[0]Marker = forward_marker(Worker{}, one(missing), true)
+    let n3: ???[0]Marker = forward_marker(Worker{}, one(empty), true)
+    testing::expect(tags(n0) == 0)
+    testing::expect(tags(n1) == 1)
+    testing::expect(tags(n2) == 2)
+    testing::expect(tags(n3) == 3)
+}
+
+enum Miss implements std::Error {
+    Bad {
+        reason: String,
+    },
+}
+
+fn fallible_slice(x: ???Row, ok: bool) []u32!Miss in x {
+    if ok {
+        return project(x)
+    }
+    return Miss.Bad{ reason: "an owned error from the nested view call".clone() }
+}
+
+fn (x: Row).through_error(ok: bool) []u32!Miss in x {
+    return try fallible_slice(wrap(one(x.prefix(ok))), ok)
+}
+
+test "nested tag count crosses an error-union view call without changing the error arm" {
+    let row = Row{ tag: "row", bytes: [20, 21, 22, 23, 24, 25, 26, 27] }
+    let part: []u32 = try row.through_error(true)
+    testing::expect(clobber(7124) == 42812)
+    testing::expect(part[0] == 21 && part[6] == 27)
+    let failed: []u32!Miss = row.through_error(false)
+    match failed.error {
+        null => testing::expect(false)
+        Miss.Bad => testing::expect(failed.error.reason.starts_with("an owned error"))
+    }
+}
+
+fn stack_origin(a: u32, b: u32, c: u32, d: u32, e: u32, x: ???Row, last: u32) []u32 in x {
+    if a + b + c + d + e + last != 63 {
+        panic("wrong argument")
+    }
+    return project(x)
+}
+
+fn (x: Row).from_stack_origin() []u32 in x {
+    return stack_origin(1, 2, 4, 8, 16, wrap(one(x.prefix(true))), 32)
+}
+
+test "a nested read carrier uses both stack words when integer registers run short" {
+    let row = Row{ tag: "row", bytes: [40, 41, 42, 43, 44, 45, 46, 47] }
+    let part: []u32 = row.from_stack_origin()
+    testing::expect(clobber(7125) == 42818)
+    testing::expect(part[0] == 41 && part[6] == 47)
+}
+
+struct ReviewCell {
+    row: Row,
+}
+
+fn (cell: mut ReviewCell)->find_row(ok: bool) ?mut Row in cell {
+    if ok {
+        return cell.row
+    }
+    return null
+}
+
+test "the read chain wraps a nullable writable word without changing its write ABI" {
+    var cell = ReviewCell{ row: Row{ tag: "row", bytes: [30, 31, 32, 33, 34, 35, 36, 37] } }
+    let dest: ?mut Row = mut cell->find_row(true)
+    if dest == null {
+        panic("expected a writable cell")
+    }
+    dest.bytes[1] = 131
+    let n2: ???Row = wrap(one(cell->find_row(false)))
+    if n2 == null {
+        panic("outer null")
+    }
+    if n2 == null {
+        panic("middle null")
+    }
+    testing::expect(n2 == null)
+    let part: []u32 = project(wrap(one(cell->find_row(true))))
+    testing::expect(clobber(7126) == 42824)
+    testing::expect(part[0] == 131 && part[6] == 37)
+}
+
+fn eval(f: fn() u32) u32 {
+    return f()
+}
+
+test "carrier capture" {
+    let row = Row{ tag: "row", bytes: [10, 11, 12, 13, 14, 15, 16, 17] }
+    let x: ???Row = row.triple(true, true, true)
+    testing::expect(
+        eval(fn() u32 {
+            if x == null {
+                return 0
+            }
+            if x == null {
+                return 1
+            }
+            if x == null {
+                return 2
+            }
+            return x.bytes[1]
+        })
+        == 11,
+    )
+}

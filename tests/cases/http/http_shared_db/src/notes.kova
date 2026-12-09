@@ -1,0 +1,75 @@
+// A server of notes. Every handler runs in a task of its own and shares one SQLite
+// connection, `App.db`, in a `std::Mutex`: each call that may change it is under `lock mut`,
+// which lets in one task at a time, and the lock covers the call alone.
+import std
+import std::http
+import notes::db
+
+pub struct App {
+    db: std::Mutex<db::Db>,  // one connection for every handler
+}
+
+// The app on a new connection to `path`, its table made; its queries poll `stop` for requests.
+pub fn App.open(path: String, stop: own std::Stop) App!db::DbError {
+    var conn = try db::Db.open(path, own stop)
+    try conn->exec("CREATE TABLE notes (text TEXT)")
+    return App{ db: std::Mutex<db::Db>.new(own conn) }
+}
+
+pub fn routes() http::Routes<App> {
+    var table = http::Routes<App>.new()
+    table->add(http::Method.Post, "/notes", add_note)
+    table->add(http::Method.Get, "/notes", count_notes)
+    table->add(http::Method.Get, "/notes/{id}", get_note)
+    return table
+}
+
+// The body is the note: 201 and its rowid.
+fn add_note(req: mut http::Request, app: App, io: std::Io) http::Response!std::IoError {
+    let text: String = try req.body->read_all(256, io)
+    let added: i64!db::DbError
+    lock mut app.db {  // a bare `lock` is an error here: `add` changes the connection
+        added = app.db->add(text)
+    }
+    if added.error != null {
+        return failed(added.error)
+    }
+    return http::Response.text(201, "${added}")
+}
+
+fn get_note(req: http::Request, app: App, _: std::Io) http::Response!std::IoError {
+    let id: ?i64 = i64.parse(req.parameter("id"))
+    if id == null {
+        return http::Response.empty(404)
+    }
+    let found: ?String!db::DbError
+    lock mut app.db {
+        found = app.db->text(id)
+    }
+    if found.error != null {
+        return failed(found.error)
+    }
+    if found == null {
+        return http::Response.empty(404)
+    }
+    return http::Response.text(200, own found)
+}
+
+fn count_notes(_: http::Request, app: App, _: std::Io) http::Response!std::IoError {
+    let rows: u64!db::DbError
+    lock mut app.db {
+        rows = app.db->count("SELECT text FROM notes")
+    }
+    if rows.error != null {
+        return failed(rows.error)
+    }
+    return http::Response.text(200, "${rows} notes")
+}
+
+// 503 for a query the shutdown ended; 500 for the rest.
+fn failed(e: db::DbError) http::Response {
+    match e {
+        db::DbError.Stopped => return http::Response.empty(503)
+        _ => return http::Response.text(500, "${e}")
+    }
+}

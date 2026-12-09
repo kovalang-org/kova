@@ -1,0 +1,896 @@
+// A whole read saw a byte past its limit (`std::IoError.of`).
+#define KOVA_READ_TOO_LARGE 18
+#define KOVA_UNEXPECTED_EOF 19
+
+// `Io.file_open` modes for read/write opens that keep what is already there.
+#define KOVA_OPEN_RANDOM_FAIL 4
+#define KOVA_OPEN_RANDOM_CREATE 5
+
+// A failure of the OS, `errno` `e`, as the functions of `std::os` give it, which
+// `IoError.of` reads: 1 no space, 2 not open, 3 the device, 4 another, 5 no
+// such file, 6 permission denied, 7 the file exists, 8 a directory, 9 not a directory, 16
+// a directory not empty.
+KOVA_RT_INLINE uint8_t kova_os_failure(int e) {
+    switch (e) {
+    case ENOTEMPTY:
+        return 16;
+    case ENOSPC:
+    case EDQUOT:
+    case EFBIG:
+        return 1;
+    case EBADF:
+        return 2;
+    case EIO:
+        return 3;
+    case ENOENT:
+        return 5;
+    case EACCES:
+    case EPERM:
+        return 6;
+    case EEXIST:
+        return 7;
+    case EISDIR:
+        return 8;
+    case ENOTDIR:
+        return 9;
+    default:
+        return 4;
+    }
+}
+
+// Unless the OS names it otherwise (`os/sys.h`).
+#ifndef environ
+extern char **environ;
+#endif
+
+// Whether the environment has the variable `name`, and if so, its value in `*out`, a view
+// that lives as long as the program. A name that is empty or holds `=` is never set.
+KOVA_FN bool kova_env(kova_string name, kova_string *out) {
+    *out = (kova_string){(const uint8_t *)"", 0, 0};
+    if (name.len == 0 || memchr(name.ptr, '=', name.len) != NULL) return false;
+    for (char **e = environ; *e != NULL; e++) {
+        const char *s = *e;
+        const size_t n = strlen(s);
+        if (n > name.len && s[name.len] == '=' && memcmp(s, name.ptr, name.len) == 0) {
+            *out = (kova_string){(const uint8_t *)s + name.len + 1, n - name.len - 1, 0};
+            return true;
+        }
+    }
+    return false;
+}
+
+// `os::has_env(name)`.
+KOVA_RT_INLINE bool kova_os_has_env(kova_string name, const char *at) {
+    (void)at;
+    kova_string v;
+    return kova_env(name, &v);
+}
+
+// `os::env(name)`: a copy of the variable's value, empty when it isn't set.
+KOVA_RT_INLINE kova_string kova_os_env(kova_string name, const char *at) {
+    kova_string v;
+    kova_env(name, &v);
+    return kova_clone_string(v, at);
+}
+
+// `path` as C takes it, its bytes and a NUL, which the caller frees; NULL where it holds a
+// NUL, which names no file C can reach: another failure.
+KOVA_FN char *kova_c_path(kova_string path, const char *at) {
+    if (path.len > 0 && memchr(path.ptr, 0, path.len) != NULL) return NULL;
+    char *p = kova_alloc(path.len + 1, at);
+    if (path.len > 0) memcpy(p, path.ptr, path.len);
+    p[path.len] = 0;
+    return p;
+}
+
+// `fd` moved past the standard streams' numbers, as `kova_os_open` does, since a drop leaves
+// those open: the number, or -1 with `errno` set, `fd` closed either way.
+KOVA_FN int kova_fd_move_above_stdio(int fd, bool disk) {
+    if (fd < 0 || fd >= 3) return fd;
+    const int moved = fcntl(fd, F_DUPFD_CLOEXEC, 3);
+    const int e = errno;
+    if (disk) kova_disk_close(fd);
+    else close(fd);
+    errno = e;
+    return moved;
+}
+
+KOVA_FN int kova_fd_above_stdio(int fd) {
+    return kova_fd_move_above_stdio(fd, false);
+}
+
+// `os::open(path, how)`: the file at `path` opened to read (`how` 0), or to write, created
+// if missing with the OS's default permissions, 0666 under the umask, and emptied (1),
+// appended to (2), or refused when it exists (3); or for random access (4, 5).
+// Its file descriptor, or the failure,
+// negative. A directory opened to read fails here, not at the first read. A path that holds
+// a NUL names no file C can open: another failure. A file never gets a standard stream's
+// number, 0, 1 or 2, though one was closed as the program started: a drop leaves those open.
+struct kova_open_job {
+    const char *path;
+    uint8_t how;
+    int32_t result;
+};
+
+static void kova_open_run(void *data) {
+    struct kova_open_job *job = data;
+    const uint8_t how = job->how;
+    const int write_how = how == 1 ? O_TRUNC : how == 2 ? O_APPEND : O_EXCL;
+    const bool random = how == KOVA_OPEN_RANDOM_FAIL || how == KOVA_OPEN_RANDOM_CREATE;
+    // Check the opened inode, not the path. Don't block opening a FIFO or acquire a terminal.
+    const int mode = random ? O_RDWR | O_NONBLOCK | O_NOCTTY | (how == KOVA_OPEN_RANDOM_CREATE ? O_CREAT : 0)
+                            : how == 0 ? O_RDONLY : O_WRONLY | O_CREAT | write_how;
+    const int flags = O_CLOEXEC | mode;
+    int fd;
+    do fd = kova_disk_open(job->path, flags, 0666);
+    while (fd < 0 && errno == EINTR);
+    if (fd < 0) {
+        job->result = -(int32_t)kova_os_failure(KOVA_SYS_CREATE_FAILURE(job->path, flags, errno));
+        return;
+    }
+    struct stat st;
+    if (random) {
+        int r;
+        do r = kova_disk_fstat(fd, &st);
+        while (r < 0 && errno == EINTR);
+        if (r < 0 || !S_ISREG(st.st_mode)) {
+            const uint8_t failure = r < 0 ? kova_os_failure(errno) : S_ISDIR(st.st_mode) ? 8 : 4;
+            kova_disk_close(fd);
+            job->result = -(int32_t)failure;
+            return;
+        }
+    } else if (how == 0 && kova_disk_fstat(fd, &st) == 0 && S_ISDIR(st.st_mode)) {
+        kova_disk_close(fd);
+        job->result = -8;
+        return;
+    }
+    fd = kova_fd_move_above_stdio(fd, true);
+    job->result = fd < 0 ? -(int32_t)kova_os_failure(errno) : fd;
+}
+
+KOVA_RT_INLINE int32_t kova_os_open(kova_string path, uint8_t how, const char *at) {
+    char *p = kova_c_path(path, at);
+    if (p == NULL) return -4;
+    struct kova_open_job job = {.path = p, .how = how};
+    (void)kova_disk_job(kova_open_run, &job, NULL, at);
+    free(p);
+    return job.result;
+}
+
+// `os::cwd(mut text)`: the working directory into `*out`, an owned string, and 0, or the
+// failure, with `*out` left as it was. `$PWD` where it is absolute and names the directory
+// `.` names, the same device and inode, as a shell keeps it through a link, else `getcwd`,
+// as Go's `os.Getwd`. A directory removed under the program is `ENOENT`, no such file.
+KOVA_RT_INLINE uint8_t kova_os_cwd(kova_string *out, const char *at) {
+    kova_string pwd;
+    struct stat named, dot;
+    // `pwd` is a view into the environment, so it ends in a NUL.
+    if (kova_env(KOVA_STRING("PWD", 3), &pwd) && pwd.len > 0 && pwd.ptr[0] == '/' && kova_disk_stat((const char *)pwd.ptr, &named) == 0 && kova_disk_stat(".", &dot) == 0 && named.st_dev == dot.st_dev && named.st_ino == dot.st_ino) {
+        kova_drop_string(out);
+        *out = kova_clone_string(pwd, at);
+        return 0;
+    }
+    for (size_t cap = 256;; cap *= 2) {
+        char *buf = kova_alloc(cap, at);
+        if (kova_disk_getcwd(buf, cap) != NULL) {
+            kova_drop_string(out);
+            *out = (kova_string){(const uint8_t *)buf, strlen(buf), cap};
+            return 0;
+        }
+        const int e = errno;
+        free(buf);
+        if (e != ERANGE) return kova_os_failure(e);
+    }
+}
+
+// `os::realpath(path, mut text)`: `path` absolute, clean, with every link resolved, into
+// `*out`, an owned string, and 0, or the failure, with `*out` left as it was. A part that
+// is missing, `ENOENT`, or a file where a directory should be, `ENOTDIR`, is 5, no such
+// file, which `fs::realpath` gives as null. A path that holds a NUL is another failure.
+KOVA_RT_INLINE uint8_t kova_os_realpath(kova_string path, kova_string *out, const char *at) {
+    char *p = kova_c_path(path, at);
+    if (p == NULL) return 4;
+    char *real = kova_disk_realpath(p, NULL);
+    const int e = errno;
+    free(p);
+    if (real == NULL) return e == ENOTDIR ? 5 : kova_os_failure(e);
+    kova_drop_string(out);
+    const size_t len = strlen(real);
+    *out = (kova_string){(const uint8_t *)real, len, len + 1};
+    return 0;
+}
+
+// The kind of a file, of mode `m`, as `fs::Kind` numbers it from 1: a file, a directory, a
+// link, another (a device, a pipe, a socket).
+KOVA_RT_INLINE uint8_t kova_os_kind(mode_t m) {
+    return S_ISREG(m) ? 1 : S_ISDIR(m) ? 2 : S_ISLNK(m) ? 3 : 4;
+}
+
+KOVA_FN void kova_stat_fields(const struct stat *st, uint8_t *kind, uint64_t *size, uint32_t *mode, int64_t *seconds, uint32_t *nanos) {
+    *kind = kova_os_kind(st->st_mode);
+    *size = (uint64_t)st->st_size;
+    *mode = (uint32_t)(st->st_mode & 0777);
+    *seconds = (int64_t)st->KOVA_SYS_STAT_MTIME.tv_sec;
+    *nanos = (uint32_t)st->KOVA_SYS_STAT_MTIME.tv_nsec;
+}
+
+// `os::stat(path, mut kind, mut size, mut mode, mut seconds, mut nanos)`: what is at `path`,
+// through links, its kind (`kova_os_kind`), size, nine permission bits and modification time,
+// to the nanosecond, into the five, and 0, or the failure: 5 where nothing is there, `ENOENT`, or a
+// part before the last is no directory, `ENOTDIR`.
+KOVA_RT_INLINE uint8_t kova_os_stat(kova_string path, uint8_t *kind, uint64_t *size, uint32_t *mode, int64_t *seconds, uint32_t *nanos, const char *at) {
+    char *p = kova_c_path(path, at);
+    if (p == NULL) return 4;
+    struct stat st;
+    const int r = kova_disk_stat(p, &st);
+    const int e = errno;
+    free(p);
+    if (r != 0) return e == ENOTDIR ? 5 : kova_os_failure(e);
+    kova_stat_fields(&st, kind, size, mode, seconds, nanos);
+    return 0;
+}
+
+// A descriptor's own inode, even after its name is removed or replaced.
+KOVA_FN uint8_t kova_file_stat(int32_t fd, uint8_t *kind, uint64_t *size, uint32_t *mode, int64_t *seconds, uint32_t *nanos) {
+    struct stat st;
+    int r;
+    do r = kova_disk_fstat(fd, &st);
+    while (r < 0 && errno == EINTR);
+    if (r < 0) return kova_os_failure(errno);
+    kova_stat_fields(&st, kind, size, mode, seconds, nanos);
+    return 0;
+}
+
+// A name in a directory being listed, and its kind.
+struct kova_dir_name {
+    kova_string name;
+    uint8_t kind;
+};
+
+static int kova_dir_name_order(const void *a, const void *b) {
+    return kova_cmp_string(((const struct kova_dir_name *)a)->name, ((const struct kova_dir_name *)b)->name);
+}
+
+// The names in the directory `d`, but `.` and `..`, each an owned string, into `*names`, and
+// their count into `*count`; 0, or the `errno` of a failed read, with nothing kept. Each kind
+// is the entry's own, a link's too: the OS's `d_type`, or `lstat`'s where it gives none. A
+// name whose `lstat` fails is left out by existing listings; a walk reports the failure.
+static int kova_dir_names(DIR *d, struct kova_dir_name **names, size_t *count, bool strict, const char *at) {
+    struct kova_dir_name *items = NULL;
+    size_t n = 0, cap = 0;
+    int e;
+    for (;;) {
+        errno = 0;
+        const struct dirent *ent = kova_disk_readdir(d);
+        if (ent == NULL) {
+            e = errno;
+            break;
+        }
+        const char *s = ent->d_name;
+        if (s[0] == '.' && (s[1] == 0 || (s[1] == '.' && s[2] == 0))) continue;
+        uint8_t kind = ent->d_type == DT_REG ? 1 : ent->d_type == DT_DIR ? 2 : ent->d_type == DT_LNK ? 3 : 4;
+        if (ent->d_type == DT_UNKNOWN) {
+            struct stat st;
+            if (kova_disk_fstatat(dirfd(d), s, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+                if (!strict) continue;
+                e = errno;
+                break;
+            }
+            kind = kova_os_kind(st.st_mode);
+        }
+        if (n == cap) {
+            cap = cap == 0 ? 16 : cap * 2;
+            items = kova_resize(items, cap, sizeof *items, at);
+        }
+        items[n++] = (struct kova_dir_name){kova_clone_string(KOVA_STRING(s, strlen(s)), at), kind};
+    }
+    if (e != 0) {
+        for (size_t i = 0; i < n; i++) kova_drop_string(&items[i].name);
+        free(items);
+        return e;
+    }
+    *names = items;
+    *count = n;
+    return 0;
+}
+
+// `os::readdir(path, mut text)`: what the directory at `path` holds, sorted by bytes, into
+// `*out`, an owned string, each entry its kind (`kova_os_kind`), its name and a NUL, and 0,
+// or the failure, with `*out` left as it was: 5 where nothing is there, as `os::stat`; 9
+// where a file is, through links.
+struct kova_readdir_job {
+    const char *path, *at;
+    struct kova_dir_name *names;
+    size_t count;
+    uint8_t failure;
+};
+
+static void kova_readdir_run(void *data) {
+    struct kova_readdir_job *job = data;
+    int fd;
+    do fd = kova_disk_open(job->path, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
+    while (fd < 0 && errno == EINTR);
+    if (fd < 0) {
+        const int e = errno;
+        // A file is there, or a part before it is no directory: nothing is there.
+        struct stat st;
+        const bool file = e == ENOTDIR && kova_disk_stat(job->path, &st) == 0;
+        job->failure = file ? 9 : e == ENOTDIR ? 5 : kova_os_failure(e);
+        return;
+    }
+    DIR *d = kova_disk_fdopendir(fd);
+    if (d == NULL) {
+        const int e = errno;
+        kova_disk_close(fd);
+        job->failure = kova_os_failure(e);
+        return;
+    }
+    const int e = kova_dir_names(d, &job->names, &job->count, false, job->at);
+    kova_disk_closedir(d);
+    job->failure = e != 0 ? kova_os_failure(e) : 0;
+}
+
+KOVA_RT_INLINE uint8_t kova_os_readdir(kova_string path, kova_string *out, const char *at) {
+    char *p = kova_c_path(path, at);
+    if (p == NULL) return 4;
+    struct kova_readdir_job job = {.path = p, .at = at};
+    (void)kova_disk_job(kova_readdir_run, &job, NULL, at);
+    free(p);
+    if (job.failure != 0) return job.failure;
+    struct kova_dir_name *names = job.names;
+    const size_t count = job.count;
+    // An empty directory's `names` is NULL, which `qsort` may not be given.
+    if (count > 1) qsort(names, count, sizeof *names, kova_dir_name_order);
+    struct kova_bytes packed = {0};
+    for (size_t i = 0; i < count; i++) {
+        kova_putc(&packed, (char)names[i].kind);
+        kova_put(&packed, names[i].name.ptr, names[i].name.len);
+        kova_putc(&packed, 0);
+        kova_drop_string(&names[i].name);
+    }
+    free(names);
+    kova_drop_string(out);
+    *out = kova_bytes_string(packed);
+    return 0;
+}
+
+// One level of a walk. `dir` is the real disk's open directory, or `node` is the
+// simulated disk's stable node number. `path` is for display, never for descent.
+struct kova_walk_dir {
+    struct kova_walk_dir *parent;
+    DIR *dir;
+    size_t node;
+    kova_string path;
+    struct kova_dir_name *names;
+    size_t count, next, depth;
+};
+
+struct kova_walk_job {
+    struct kova_walk_dir *level;
+    const char *name, *at;
+    uint8_t failure;
+};
+
+static void kova_walk_dir_run(void *data) {
+    struct kova_walk_job *job = data;
+    struct kova_walk_dir *level = job->level;
+    DIR *parent = level->parent == NULL ? NULL : level->parent->dir;
+    const int flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC | (parent == NULL ? 0 : O_NOFOLLOW);
+    int fd;
+    do fd = kova_disk_openat(parent == NULL ? AT_FDCWD : dirfd(parent), job->name, flags, 0);
+    while (fd < 0 && errno == EINTR);
+    if (fd < 0) {
+        job->failure = kova_os_failure(errno);
+        return;
+    }
+    DIR *d = kova_disk_fdopendir(fd);
+    if (d == NULL) {
+        const int e = errno;
+        kova_disk_close(fd);
+        job->failure = kova_os_failure(e);
+        return;
+    }
+    const int e = kova_dir_names(d, &level->names, &level->count, true, job->at);
+    if (e != 0) {
+        kova_disk_closedir(d);
+        job->failure = kova_os_failure(e);
+        return;
+    }
+    level->dir = d;
+}
+
+KOVA_FN uint8_t kova_walk_real_dir(struct kova_walk_dir *level, const char *name, const char *at) {
+    struct kova_walk_job job = {.level = level, .name = name, .at = at};
+    (void)kova_disk_job(kova_walk_dir_run, &job, NULL, at);
+    if (job.failure != 0) return job.failure;
+    if (level->count > 1) qsort(level->names, level->count, sizeof *level->names, kova_dir_name_order);
+    return 0;
+}
+
+// What `mkdir` finding something at `p` (`EEXIST`) means, through links: 0 where it is a
+// directory, 7 where it is anything else, a link to nothing too, or the failure of the walk
+// through it, as a link too many (`ELOOP`) or a directory that can't be searched.
+KOVA_FN uint8_t kova_mkdir_found(const char *p) {
+    struct stat st;
+    if (kova_disk_stat(p, &st) == 0) return S_ISDIR(st.st_mode) ? 0 : 7;
+    return errno == ENOENT || errno == ENOTDIR ? 7 : kova_os_failure(errno);
+}
+
+// Makes the directory `p`, a C string it changes and puts back, and each missing one above
+// it, `0777` under the umask: 0, or the failure; 7 where a file, or anything but a
+// directory, is at a part. One already there, through a link too, is success.
+static uint8_t kova_mkdir_all(char *p) {
+    if (KOVA_SYS_MKDIR(p, 0777) == 0) return 0;
+    int e = errno;
+    if (e == EEXIST) return kova_mkdir_found(p);
+    if (e != ENOENT && e != ENOTDIR) return kova_os_failure(e);
+    // The directory above, where the path names one: `p` up to its last name, without the
+    // `/`s after or before it.
+    size_t end = strlen(p);
+    while (end > 1 && p[end - 1] == '/') end--;
+    size_t above = end;
+    while (above > 0 && p[above - 1] != '/') above--;
+    while (above > 1 && p[above - 1] == '/') above--;
+    if (above == 0 || (above == 1 && p[0] == '/')) return kova_os_failure(e);
+    const char kept = p[above];
+    p[above] = 0;
+    const uint8_t made = kova_mkdir_all(p);
+    p[above] = kept;
+    if (made != 0) return made;
+    if (KOVA_SYS_MKDIR(p, 0777) == 0) return 0;
+    e = errno;
+    if (e == EEXIST) return kova_mkdir_found(p);
+    return kova_os_failure(e);
+}
+
+// `os::mkdir(path)`: `path` a directory, as `kova_mkdir_all` makes it, and 0, or the failure.
+KOVA_RT_INLINE uint8_t kova_os_mkdir(kova_string path, const char *at) {
+    char *p = kova_c_path(path, at);
+    if (p == NULL) return 4;
+    const uint8_t r = kova_mkdir_all(p);
+    free(p);
+    return r;
+}
+
+// `os::remove(path)`: the file, the link (not its target) or the empty directory at `path`
+// removed, and 0, or the failure; nothing there, as `os::stat` reads it, is success. A
+// directory with entries is 16, not empty, `ENOTEMPTY` or `EEXIST` from `rmdir`. A link to
+// a directory followed by `/` is the directory, which neither call removes: 9, not a
+// directory, as `rmdir` gives it.
+KOVA_RT_INLINE uint8_t kova_os_remove(kova_string path, const char *at) {
+    char *p = kova_c_path(path, at);
+    if (p == NULL) return 4;
+    int e = KOVA_SYS_UNLINK(p) == 0 ? 0 : errno;
+    // A directory: `EISDIR` on Linux, `EPERM` elsewhere; a file `unlink` refused keeps its
+    // failure.
+    if (e == EISDIR || e == EPERM) {
+        if (kova_disk_rmdir(p) == 0) e = 0;
+        else if (errno != ENOTDIR) e = errno;
+    }
+    struct stat st;
+    const bool there = e == ENOTDIR && kova_disk_stat(p, &st) == 0;
+    free(p);
+    if (there) return 9;
+    if (e == 0 || e == ENOENT || e == ENOTDIR) return 0;
+    return e == EEXIST ? 16 : kova_os_failure(e);
+}
+
+// Removes `name` from the directory `dir`, and where it is a directory, all it holds first,
+// never through a link: 0, or the `errno` of the first failure. As Go's `RemoveAll`, a
+// failure leaves the other entries still removed, and a directory that can't be read is
+// still removed where it is empty. One gone already is success. The names of a directory are
+// read before any is removed, as a removal may move the next out of a read's reach. Each
+// directory is reached from the descriptor of the one above, held open while what it holds
+// is removed, a descriptor a level, so a link put in its place meanwhile is never followed.
+static int kova_remove_at(int dir, const char *name, const char *at) {
+    if (kova_disk_unlinkat(dir, name, 0) == 0 || errno == ENOENT) return 0;
+    const int unlinked = errno;
+    // A directory: `EISDIR` on Linux, `EPERM` elsewhere, and `EACCES` where `dir` can't be
+    // written, though what the directory holds may be removed.
+    if (unlinked != EISDIR && unlinked != EPERM && unlinked != EACCES) return unlinked;
+    int e = 0;
+    const int fd = kova_disk_openat(dir, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0);
+    DIR *d = fd < 0 ? NULL : kova_disk_fdopendir(fd);
+    if (fd < 0) {
+        // No directory, a link too: `unlinkat`'s failure stands.
+        if (errno == ENOENT) return 0;
+        if (errno == ENOTDIR || errno == ELOOP) return unlinked;
+        e = errno;
+    } else if (d == NULL) {
+        e = errno;
+        kova_disk_close(fd);
+    } else {
+        struct kova_dir_name *names;
+        size_t count;
+        e = kova_dir_names(d, &names, &count, false, at);
+        if (e == 0) {
+            for (size_t i = 0; i < count; i++) {
+                const int r = kova_remove_at(dirfd(d), (const char *)names[i].name.ptr, at);
+                if (e == 0) e = r;
+                kova_drop_string(&names[i].name);
+            }
+            free(names);
+        }
+        kova_disk_closedir(d);
+    }
+    if (kova_disk_unlinkat(dir, name, AT_REMOVEDIR) == 0 || errno == ENOENT) return 0;
+    return e != 0 ? e : errno;
+}
+
+// `os::remove_tree(path)`: what is at `path` removed, and everything under it, never through
+// a link, and 0, or the failure; nothing there is success, as `os::remove`'s. Its last name
+// is read without the `/`s after it, so a link followed by `/` is the link, removed.
+KOVA_RT_INLINE uint8_t kova_os_remove_tree(kova_string path, const char *at) {
+    char *p = kova_c_path(path, at);
+    if (p == NULL) return 4;
+    size_t end = path.len;
+    while (end > 1 && p[end - 1] == '/') end--;
+    p[end] = 0;
+    const int e = kova_remove_at(AT_FDCWD, p, at);
+    free(p);
+    if (e == 0 || e == ENOTDIR) return 0;
+    return e == EEXIST ? 16 : kova_os_failure(e);
+}
+
+// `os::rename(from, to)`: POSIX's `rename`, which replaces a file or an empty directory at
+// `to` at once, and 0, or the failure: across devices, `EXDEV`, another (4); onto a directory
+// with entries 16, not empty.
+KOVA_RT_INLINE uint8_t kova_os_rename(kova_string from, kova_string to, const char *at) {
+    char *a = kova_c_path(from, at);
+    char *b = kova_c_path(to, at);
+    const int e = a == NULL || b == NULL ? EINVAL : KOVA_SYS_RENAME(a, b) == 0 ? 0 : errno;
+    free(a);
+    free(b);
+    if (e == 0) return 0;
+    return e == EEXIST ? 16 : kova_os_failure(e);
+}
+
+// `os::symlink(target, path)`: a link at `path` to `target`, stored as given, and 0, or the
+// failure. A link already at `path` to `target` is success; anything else there is 7. An
+// empty target is `ENOENT`, as Linux gives it.
+KOVA_RT_INLINE uint8_t kova_os_symlink(kova_string target, kova_string path, const char *at) {
+    char *t = kova_c_path(target, at);
+    char *p = kova_c_path(path, at);
+    int e = t == NULL || p == NULL ? EINVAL : KOVA_SYS_SYMLINK(t, p) == 0 ? 0 : errno;
+    if (e == EEXIST) {
+        // One byte more than the target, so a longer one doesn't read as the same.
+        char *held = kova_alloc(target.len + 1, at);
+        const ssize_t n = kova_disk_readlink(p, held, target.len + 1);
+        if (n == (ssize_t)target.len && memcmp(held, t, target.len) == 0) e = 0;
+        free(held);
+    }
+    free(t);
+    free(p);
+    return e == 0 ? 0 : kova_os_failure(e);
+}
+
+// `os::readlink(path, mut text)`: the target of the link at `path`, as it holds it, into
+// `*out`, an owned string, and 0, or the failure, with `*out` left as it was: 5 where no
+// link is there, `EINVAL`, or nothing is, `ENOENT` and `ENOTDIR`.
+KOVA_RT_INLINE uint8_t kova_os_readlink(kova_string path, kova_string *out, const char *at) {
+    char *p = kova_c_path(path, at);
+    if (p == NULL) return 4;
+    for (size_t cap = 256;; cap *= 2) {
+        char *buf = kova_alloc(cap, at);
+        const ssize_t n = kova_disk_readlink(p, buf, cap);
+        if (n < 0) {
+            const int e = errno;
+            free(buf);
+            free(p);
+            return e == EINVAL || e == ENOTDIR ? 5 : kova_os_failure(e);
+        }
+        // Room for the NUL after the bytes: else the target may have been cut short.
+        if ((size_t)n < cap) {
+            buf[n] = 0;
+            free(p);
+            kova_drop_string(out);
+            *out = (kova_string){(const uint8_t *)buf, (size_t)n, cap};
+            return 0;
+        }
+        free(buf);
+    }
+}
+
+// `os::same_file(a, b, mut same)`: whether `a` and `b` name one file, through links, the
+// same device and inode, into `*same`, and 0, or the failure; nothing at either, as
+// `os::stat` reads it, is false.
+KOVA_RT_INLINE uint8_t kova_os_same_file(kova_string a, kova_string b, bool *same, const char *at) {
+    struct stat st[2];
+    const kova_string paths[2] = {a, b};
+    *same = false;
+    for (int i = 0; i < 2; i++) {
+        char *p = kova_c_path(paths[i], at);
+        if (p == NULL) return 4;
+        const int r = kova_disk_stat(p, &st[i]);
+        const int e = errno;
+        free(p);
+        if (r == 0) continue;
+        return e == ENOENT || e == ENOTDIR ? 0 : kova_os_failure(e);
+    }
+    *same = st[0].st_dev == st[1].st_dev && st[0].st_ino == st[1].st_ino;
+    return 0;
+}
+
+// `os::chmod(path, mode)`: the permission bits of what is at `path`, through links, set to
+// `mode`, and 0, or the failure.
+KOVA_RT_INLINE uint8_t kova_os_chmod(kova_string path, uint32_t mode, const char *at) {
+    char *p = kova_c_path(path, at);
+    if (p == NULL) return 4;
+    const int e = kova_disk_chmod(p, (mode_t)mode) == 0 ? 0 : errno;
+    free(p);
+    return e == 0 ? 0 : kova_os_failure(e);
+}
+
+// `os::mkdtemp(mut text)`: a new directory, `0700`, `tmp.` and six random letters and
+// digits, as `mkdtemp(3)` names it, under `$TMPDIR` where it is set and absolute, else
+// `/tmp`, its path into `*out`, an owned string, and 0, or the failure, with `*out` left as
+// it was.
+KOVA_RT_INLINE uint8_t kova_os_mkdtemp(kova_string *out, const char *at) {
+    (void)at;
+    kova_string dir;
+    if (!kova_env(KOVA_STRING("TMPDIR", 6), &dir) || dir.len == 0 || dir.ptr[0] != '/') dir = KOVA_STRING("/tmp", 4);
+    // `/tmp/` as `/tmp`, and `/` as nothing before the name's `/`.
+    while (dir.len > 0 && dir.ptr[dir.len - 1] == '/') dir.len--;
+    struct kova_bytes made = {0};
+    kova_put(&made, dir.ptr, dir.len);
+    kova_puts(&made, "/tmp.XXXXXX");
+    kova_putc(&made, 0);
+    if (kova_disk_mkdtemp(made.f_items) == NULL) {
+        const int e = errno;
+        kova_bytes_free(made);
+        return kova_os_failure(e);
+    }
+    made.f_count--;
+    kova_drop_string(out);
+    *out = kova_bytes_string(made);
+    return 0;
+}
+
+// `os::sync(fd)`: returns once what was written to `fd` has reached the disk, and gives 0,
+// or the failure. Where `fsync` leaves it in the drive's cache, as on macOS, the drive is
+// asked first (`kova_sys_drive_flush`), `fsync` the fallback for a file system that refuses.
+KOVA_RT_INLINE uint8_t kova_os_sync(int32_t fd, const char *at) {
+    (void)at;
+    if (kova_sys_drive_flush(fd)) return 0;
+    int r;
+    do r = kova_disk_fsync(fd);
+    while (r < 0 && errno == EINTR);
+    return r == 0 ? 0 : kova_os_failure(errno);
+}
+
+
+// `fs::Draft` on the real disk: a file written beside the one it replaces and renamed
+// over it at `finish`. Where the system has `O_TMPFILE` (Linux), the draft starts as an
+// unnamed file.
+
+// The system's secure generator (`os/sys.h`), defined after.
+KOVA_RT_INLINE int kova_secure_fill(uint8_t *p, size_t n);
+
+// The most links a draft's path follows, Linux's, as a walk does.
+#define KOVA_DRAFT_HOPS 40
+
+// A hidden name for a draft of the file named `name`, `.<name>.<random>.draft`, into `out`,
+// of `KOVA_DRAFT_NAME` bytes: 0, or the `errno` of the secure generator. The random part is
+// 96 bits, 16 letters, digits, `-` and `_`, so no other user guesses it; `name` is cut to 200
+// bytes, so the whole stays under Linux's 255.
+#define KOVA_DRAFT_NAME 256
+KOVA_FN int kova_draft_name(char *out, const char *name) {
+    static const char letters[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    uint8_t bits[16];
+    const int e = kova_secure_fill(bits, sizeof bits);
+    if (e != 0) return e;
+    char random[sizeof bits + 1];
+    for (size_t i = 0; i < sizeof bits; i++) random[i] = letters[bits[i] & 63];
+    random[sizeof bits] = 0;
+    snprintf(out, KOVA_DRAFT_NAME, ".%.200s.%s.draft", name, random);
+    return 0;
+}
+
+// A new hidden file in `dir` for a draft of the file named `name`, made with `O_EXCL` and
+// `mode` under the umask, its name into `hidden`, a new one each time one is taken: its
+// descriptor, or -1 with `errno` set.
+KOVA_FN int kova_draft_create(int dir, const char *name, char *hidden, mode_t mode) {
+    for (int tries = 0; tries < 100; tries++) {
+        const int e = kova_draft_name(hidden, name);
+        if (e != 0) {
+            errno = e;
+            return -1;
+        }
+        int fd;
+        do fd = kova_disk_openat(dir, hidden, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode);
+        while (fd < 0 && errno == EINTR);
+        if (fd >= 0 || errno != EEXIST) return fd;
+    }
+    errno = EEXIST;
+    return -1;
+}
+
+// The permission bits a new file gets in `dir`, `0666` under the umask and a default ACL,
+// into `*mode`, and 0, or the failure: read from a hidden file made there and removed at
+// once, never written, as the umask can't be read without changing it for every thread.
+KOVA_FN uint8_t kova_draft_default_mode(int dir, const char *name, mode_t *mode) {
+    char probe[KOVA_DRAFT_NAME];
+    const int fd = kova_draft_create(dir, name, probe, 0666);
+    if (fd < 0) return kova_os_failure(errno);
+    struct stat st;
+    const int r = kova_disk_fstat(fd, &st);
+    const int e = errno;
+    kova_disk_unlinkat(dir, probe, 0);
+    kova_disk_close(fd);
+    if (r != 0) return kova_os_failure(e);
+    *mode = st.st_mode & 0777;
+    return 0;
+}
+
+// The failure of a draft of `p`, a C string, whose last name is no file's, as `/`, `.`, `..`
+// or a name followed by `/`: 8, a directory, where one is there, 9 where something else is,
+// or the failure of the walk, as nothing there (5).
+KOVA_FN uint8_t kova_draft_named_dir(const char *p) {
+    struct stat st;
+    if (kova_disk_stat(p, &st) != 0) return kova_os_failure(errno);
+    return S_ISDIR(st.st_mode) ? 8 : 9;
+}
+
+// `os::draft_open`: the draft's descriptor, or a negative failure. The directory it goes
+// in, held open, goes into `*dir`, its name there into `*name`, and its hidden name, if it
+// has one, into `*temp`. A private draft does not follow the last link and starts at `0600`.
+// An ordinary draft follows links and starts at `0666` under the umask if unnamed, or at
+// most `0600` if named, until `finish` sets its mode. A directory at the path is 8; a
+// device, pipe or socket is 4: a rename would put a file in its place, not write to it.
+KOVA_RT_INLINE int32_t kova_os_draft_open(kova_string path, bool private_file, int32_t *dir, kova_string *name, kova_string *temp, const char *at) {
+    char *p = kova_c_path(path, at);
+    if (p == NULL) return -4;
+    if (path.len == 0) {
+        free(p);
+        return -5;
+    }
+    int dfd = -1;
+    uint8_t failure = 0;
+    const char *last = NULL;
+    for (unsigned hops = 0;; hops++) {
+        char *slash = strrchr(p, '/');
+        last = slash == NULL ? p : slash + 1;
+        if (*last == 0 || strcmp(last, ".") == 0 || strcmp(last, "..") == 0) {
+            failure = kova_draft_named_dir(p);
+            break;
+        }
+        // The directory the last name is in: `/` for `/x`, `.` for `x`.
+        const char *in = ".";
+        if (slash == p) in = "/";
+        else if (slash != NULL) {
+            *slash = 0;
+            in = p;
+        }
+        do dfd = kova_disk_open(in, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
+        while (dfd < 0 && errno == EINTR);
+        dfd = kova_fd_move_above_stdio(dfd, true);
+        if (dfd < 0) {
+            failure = kova_os_failure(errno);
+            break;
+        }
+        // Only an ordinary draft follows a final link, from its directory where relative.
+        char target[4096];
+        const ssize_t n = private_file ? -1 : kova_disk_readlinkat(dfd, last, target, sizeof target);
+        if (!private_file && n < 0 && errno != EINVAL) {
+            if (errno != ENOENT) failure = kova_os_failure(errno);
+            break;
+        }
+        if (n < 0) {
+            struct stat st;
+            if (kova_disk_fstatat(dfd, last, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+                if (!private_file || errno != ENOENT) failure = kova_os_failure(errno);
+            } else if (S_ISDIR(st.st_mode)) failure = 8;
+            else if (!S_ISREG(st.st_mode) && !(private_file && S_ISLNK(st.st_mode))) failure = 4;
+            break;
+        }
+        if (hops == KOVA_DRAFT_HOPS || (size_t)n == sizeof target) {
+            failure = 4;
+            break;
+        }
+        kova_disk_close(dfd);
+        dfd = -1;
+        struct kova_bytes next = {0};
+        if (n == 0 || target[0] != '/') {
+            kova_puts(&next, slash == p ? "" : slash == NULL ? "." : p);
+            kova_putc(&next, '/');
+        }
+        kova_put(&next, target, (size_t)n);
+        kova_putc(&next, 0);
+        free(p);
+        p = next.f_items;
+    }
+    int fd = -1;
+    char hidden[KOVA_DRAFT_NAME] = "";
+#ifdef O_TMPFILE
+    const char *fds = kova_sys_fd_dir();
+    if (failure == 0 && fds != NULL) {
+        do fd = kova_disk_openat(dfd, ".", O_TMPFILE | O_WRONLY | O_CLOEXEC, private_file ? 0600 : 0666);
+        while (fd < 0 && errno == EINTR);
+        // An unnamed file is named at `finish` through `kova_sys_fd_dir`, which a container
+        // may lack.
+        if (fd >= 0 && kova_disk_faccessat(AT_FDCWD, fds, X_OK, 0) != 0) {
+            kova_disk_close(fd);
+            fd = -1;
+            errno = EOPNOTSUPP;
+        }
+        if (fd < 0 && errno != EOPNOTSUPP && errno != EISDIR && errno != EINVAL) failure = kova_os_failure(errno);
+    }
+#endif
+    // A file system without unnamed files, as NFS: a hidden one.
+    if (failure == 0 && fd < 0) {
+        fd = kova_draft_create(dfd, last, hidden, 0600);
+        if (fd < 0) failure = kova_os_failure(errno);
+    }
+    // A hidden file made here, which a failure after it removes.
+    const bool made = failure == 0 && hidden[0] != 0;
+    if (failure == 0) {
+        fd = kova_fd_move_above_stdio(fd, true);
+        if (fd < 0) failure = kova_os_failure(errno);
+    }
+    // Creation grants at most 0600. Restore owner bits masked off at creation before any
+    // bytes are written; neither the umask nor a default ACL may change the private mode.
+    if (failure == 0 && private_file && kova_disk_fchmod(fd, 0600) != 0) failure = kova_os_failure(errno);
+    if (failure != 0) {
+        if (fd >= 0) kova_disk_close(fd);
+        if (made) kova_disk_unlinkat(dfd, hidden, 0);
+        if (dfd >= 0) kova_disk_close(dfd);
+        free(p);
+        return -(int32_t)failure;
+    }
+    *dir = dfd;
+    kova_drop_string(name);
+    *name = kova_clone_string((kova_string){(const uint8_t *)last, strlen(last), 0}, at);
+    kova_drop_string(temp);
+    *temp = kova_clone_string((kova_string){(const uint8_t *)hidden, strlen(hidden), 0}, at);
+    free(p);
+    return fd;
+}
+
+// `os::draft_finish`: the draft `fd` put in place of `name` in `dir`, and 0, or the
+// failure. A private draft keeps `0600`; an ordinary one takes the mode of the file it
+// replaces, or a new file's mode. Sync the file, give it a hidden name if unnamed,
+// rename it over `name`, then sync the directory. `*temp` is emptied once renamed;
+// a hidden name an unnamed draft got is removed where its rename fails.
+KOVA_RT_INLINE uint8_t kova_os_draft_finish(int32_t fd, int32_t dir, kova_string name, bool private_file, kova_string *temp, const char *at) {
+    char *target = kova_c_path(name, at);
+    if (target == NULL) return 4;
+    uint8_t failure = 0;
+    struct stat st;
+    bool file = false;
+    if (kova_disk_fstatat(dir, target, &st, AT_SYMLINK_NOFOLLOW) == 0) {
+        if (S_ISDIR(st.st_mode)) failure = 8;
+        file = S_ISREG(st.st_mode);
+    }
+    if (!private_file) {
+        if (failure == 0 && !file && temp->len > 0) failure = kova_draft_default_mode(dir, target, &st.st_mode);
+        if (failure == 0 && (file || temp->len > 0) && kova_disk_fchmod(fd, st.st_mode & 0777) != 0) failure = kova_os_failure(errno);
+    }
+    if (failure == 0) failure = kova_os_sync(fd, at);
+    char hidden[KOVA_DRAFT_NAME];
+    if (failure == 0 && temp->len > 0) {
+        char *named = kova_c_path(*temp, at);
+        failure = named == NULL ? 4 : kova_disk_renameat(dir, named, dir, target) == 0 ? 0 : kova_os_failure(errno);
+        free(named);
+        if (failure == 0) {
+            kova_drop_string(temp);
+            *temp = KOVA_STRING("", 0);
+        }
+    } else if (failure == 0) {
+        // Unnamed: `draft_open` made it only where the system has `kova_sys_fd_dir`.
+        char self[64];
+        snprintf(self, sizeof self, "%s/%d", kova_sys_fd_dir(), (int)fd);
+        int linked = -1;
+        for (int tries = 0; failure == 0 && linked != 0 && tries < 100; tries++) {
+            const int e = kova_draft_name(hidden, target);
+            if (e != 0) failure = kova_os_failure(e);
+            else if ((linked = kova_disk_linkat(AT_FDCWD, self, dir, hidden, AT_SYMLINK_FOLLOW)) != 0 && errno != EEXIST) failure = kova_os_failure(errno);
+        }
+        if (failure == 0 && linked != 0) failure = 7;
+        if (failure == 0 && kova_disk_renameat(dir, hidden, dir, target) != 0) {
+            failure = kova_os_failure(errno);
+            kova_disk_unlinkat(dir, hidden, 0);
+        }
+    }
+    free(target);
+    return failure != 0 ? failure : kova_os_sync(dir, at);
+}

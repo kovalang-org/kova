@@ -1,0 +1,187 @@
+import std
+import std::ptr
+import std::testing
+
+enum Fault implements std::Error, std::Equality {
+    Bad,
+}
+
+enum Value {
+    Wide {
+        word: u64,
+    },
+    Mixed {
+        low: u8,
+        high: u16,
+    },
+}
+
+fn produce(fail: bool, low: u8, high: u16) Value!Fault {
+    if fail {
+        return Fault.Bad
+    }
+    return Value.Mixed{ low: low, high: high }
+}
+
+fn forward(fail: bool, low: u8, high: u16) Value!Fault {
+    return try produce(fail, low, high)
+}
+
+fn (v: Value).check(low: u8, high: u16) {
+    match v {
+        Value.Mixed => testing::expect(v.low == low && v.high == high)
+        Value.Wide => panic("wrong variant")
+    }
+}
+
+test "a private result forwards either arm with exact widths" {
+    (try forward(false, 0xa7, 0xbeef)).check(0xa7, 0xbeef)
+    testing::expect_err(forward(true, 0xff, 0xffff), Fault.Bad)
+    (try forward(false, 0x81, 0x8042)).check(0x81, 0x8042)
+}
+
+fn narrowed(candidate: ?Value) Value!Fault {
+    if candidate == null {
+        return Fault.Bad
+    }
+    return candidate
+}
+
+struct Holder {
+    value: Value,
+}
+
+fn (holder: Holder).projected() Value!Fault {
+    return holder.value
+}
+
+test "a narrowed payload and a field reach the destination detached" {
+    (try narrowed(Value.Mixed{ low: 0x17, high: 0xff03 })).check(0x17, 0xff03)
+    var holder = Holder{ value: Value.Mixed{ low: 23, high: 129 } }
+    let copy: Value = try holder.projected()
+    holder.value = Value.Wide{ word: 0x8888 }
+    copy.check(23, 129)
+}
+
+struct Mark implements std::Cleanup {
+    log: Ptr<u32>,
+    digit: u32,
+}
+
+fn (m: mut Mark)->cleanup() {
+    ptr::write(m.log, ptr::read(m.log) * 10 + m.digit)
+}
+
+iterator held(log: Ptr<u32>) u8 {
+    let guard = Mark{ log: log, digit: 3 }
+    yield u8(guard.digit)
+    panic("resumed after a return")
+}
+
+fn shared(log: Ptr<u32>, fail: bool) Value!Fault {
+    let outer = Mark{ log: log, digit: 4 }
+    for low in held(log) {
+        let pass = Mark{ log: log, digit: 2 }
+        return try produce(fail, low, u16(outer.digit + pass.digit))
+    }
+    return Fault.Bad
+}
+
+fn with_cleanup(log: Ptr<u32>, fail: bool) Value!Fault {
+    let guard = Mark{ log: log, digit: 1 }
+    return try produce(fail, u8(guard.digit), 10)
+}
+
+test "shared iterator results and live owners keep their exit actions" {
+    var log: u32 = 0
+    (try shared(ptr::of(mut log), false)).check(3, 6)
+    testing::expect(log == 234)
+    log = 0
+    testing::expect_err(shared(ptr::of(mut log), true), Fault.Bad)
+    testing::expect(log == 234)
+    log = 0
+    (try with_cleanup(ptr::of(mut log), false)).check(1, 10)
+    testing::expect_err(with_cleanup(ptr::of(mut log), true), Fault.Bad)
+    testing::expect(log == 11)
+}
+
+fn converted(fail: bool) ?Value!Fault {
+    return try produce(fail, 7, 11)
+}
+
+test "success injection keeps its additional tag" {
+    let value: ?Value = try converted(false)
+    if value == null {
+        panic("missing success")
+    }
+    value.check(7, 11)
+    testing::expect_err(converted(true), Fault.Bad)
+}
+
+test "the result payload keeps exact bytes and cleared variant padding" {
+    var result: Value!Fault = forward(false, 0xff, 0x8081)
+    if result.error != null {
+        panic("missing success")
+    }
+    let data: Ptr<u8> = ptr::cast(ptr::of(mut result))
+    testing::expect(ptr::read(data) == 0xff)
+    testing::expect(ptr::read(ptr::add(data, 1)) == 0)
+    testing::expect(ptr::read(ptr::add(data, 2)) == 0x81)
+    testing::expect(ptr::read(ptr::add(data, 3)) == 0x80)
+    testing::expect(ptr::read(ptr::add(data, 4)) == 0)
+    testing::expect(ptr::read(ptr::add(data, 15)) == 0)
+}
+
+struct Ticket implements std::Error, std::Cleanup {
+    mark: Mark,
+    text: String,
+}
+
+fn (_: mut Ticket)->cleanup() {}
+
+fn owned_result(log: Ptr<u32>, code: u32) String!Ticket {
+    if code == 0 {
+        return Ticket{ mark: Mark{ log: log, digit: 5 }, text: "error number ${code}" }
+    }
+    return "success number ${code}"
+}
+
+fn owned_forward(log: Ptr<u32>, code: u32) String!Ticket {
+    return try owned_result(log, code)
+}
+
+fn observe_owned(log: Ptr<u32>) {
+    let ok: String!Ticket = owned_forward(log, 42)
+    if ok.error != null {
+        panic("missing owned success")
+    }
+    testing::expect(ok == "success number 42")
+    let bad: String!Ticket = owned_forward(log, 0)
+    if bad.error == null {
+        panic("missing owned failure")
+    }
+    testing::expect(bad.error.text == "error number 0")
+    testing::expect(ptr::read(log) == 0)
+}
+
+test "owned success and error leave one owner of each active arm" {
+    var log: u32 = 0
+    observe_owned(ptr::of(mut log))
+    testing::expect(log == 5)
+}
+
+test "a projected variant preserves copied padding and clears only skipped padding" {
+    var holder = Holder{ value: Value.Mixed{ low: 23, high: 129 } }
+    let source: Ptr<u8> = ptr::cast(ptr::of(mut holder.value))
+    ptr::write(ptr::add(source, 1), u8(0x53))
+    ptr::write(ptr::add(source, 15), u8(0x61))
+    var result: Value!Fault = holder.projected()
+    if result.error != null {
+        panic("missing projection")
+    }
+    let data: Ptr<u8> = ptr::cast(ptr::of(mut result))
+    testing::expect(ptr::read(ptr::add(data, 1)) == 0x53)
+    testing::expect(ptr::read(ptr::add(data, 15)) == 0)
+    testing::expect(ptr::read(ptr::add(source, 15)) == 0x61)
+    result.check(23, 129)
+}

@@ -1,0 +1,210 @@
+// Linux's thin primitives (`os/sys.h`). Included after the checking heap (`core/checked_heap.h`),
+// so what allocates here allocates through it when it is on.
+#ifndef KOVA_LINUX_SYS_H
+#define KOVA_LINUX_SYS_H
+
+KOVA_SYS void kova_sys_address_wait(uint32_t *word, uint32_t expected) {
+    syscall(SYS_futex, word, FUTEX_WAIT_PRIVATE, expected, NULL, NULL, 0);
+}
+
+// An absolute deadline on the monotonic clock: time spent before the kernel entry counts.
+KOVA_SYS void kova_sys_address_wait_until(uint32_t *word, uint32_t expected, uint64_t until) {
+    const struct timespec due = { .tv_sec = until / 1000000000, .tv_nsec = until % 1000000000 };
+    syscall(SYS_futex, word, FUTEX_WAIT_BITSET_PRIVATE, expected,
+            until == UINT64_MAX ? NULL : &due, NULL, FUTEX_BITSET_MATCH_ANY);
+}
+
+// Linux keys a private futex by address in this process, and FUTEX_WAKE reads no memory.
+KOVA_SYS void kova_sys_address_wake(uint32_t *word, int n) {
+    syscall(SYS_futex, word, FUTEX_WAKE_PRIVATE, n, NULL, NULL, 0);
+}
+
+KOVA_SYS int kova_sys_wakeup_new(void) {
+    return eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+}
+
+KOVA_SYS void kova_sys_wakeup_post(int fd) {
+    const uint64_t one = 1;
+    // EAGAIN means a wake is already pending. EINTR does not.
+    while (write(fd, &one, sizeof one) < 0 && errno == EINTR) {
+    }
+}
+
+KOVA_SYS void kova_sys_wakeup_drain(int fd) {
+    uint64_t drained;
+    while (read(fd, &drained, sizeof drained) > 0) {
+    }
+}
+
+KOVA_SYS int kova_sys_process_event(pid_t pid) {
+    return (int)syscall(SYS_pidfd_open, pid, 0);
+}
+
+// Always through the `pidfd`.
+KOVA_SYS int kova_sys_process_signal(int event, pid_t pid, int number) {
+    (void)pid;
+    return (int)syscall(SYS_pidfd_send_signal, event, number, NULL, 0);
+}
+
+KOVA_SYS pid_t kova_sys_thread_id(void) {
+    return (pid_t)syscall(SYS_gettid);
+}
+
+KOVA_SYS int kova_sys_thread_try_join(pthread_t id) {
+    return pthread_tryjoin_np(id, NULL);
+}
+
+// The thread's allowed CPUs. A small mask covers the common case; EINVAL means it needs more
+// space, even when the allowed set itself is small and sparse.
+KOVA_SYS inline size_t kova_sys_affinity_count(pid_t tid) {
+    unsigned long small[1024 / (8 * sizeof(unsigned long))];
+    unsigned long *mask = small;
+    size_t bytes = sizeof small;
+    size_t count = 0;
+    const int saved = errno;
+    for (;;) {
+        const long used = syscall(SYS_sched_getaffinity, tid, bytes, mask);
+        if (used > 0) {
+            for (size_t i = 0; i < (size_t)used / sizeof *mask; i++)
+                count += (size_t)__builtin_popcountl(mask[i]);
+        }
+        const bool resize = used < 0 && errno == EINVAL && bytes < (1u << 20);
+        if (mask != small) free(mask);
+        if (!resize) break;
+        bytes *= 2;
+        mask = malloc(bytes);
+        if (mask == NULL) break;
+    }
+    errno = saved;
+    return count;
+}
+
+KOVA_SYS size_t kova_sys_usable_size(void *p) {
+    return malloc_usable_size(p);
+}
+
+KOVA_SYS void kova_sys_drop_pages(void *p, size_t n) {
+    (void)madvise(p, n, MADV_DONTNEED);
+}
+
+// glibc's and musl's `abort()` raise `SIGABRT` without flushing a stream.
+KOVA_SYS void kova_sys_abort(void) {
+    abort();
+}
+
+// Both test entry paths set kova_testing before startup, after exec. Unlike RLIMIT_CORE=0, this
+// skips even a piped core handler, and it blocks new unprivileged debugger attaches. If a
+// sandbox denies prctl, the test runs anyway.
+KOVA_SYS void kova_sys_test_undumpable(void) {
+    (void)prctl(PR_SET_DUMPABLE, 0L, 0L, 0L, 0L);
+}
+
+// Linux gives `/proc/self/exe`'s target absolute, with every link resolved. The kernel answers
+// from memory, never waiting on a disk, so no native I/O helper need make the call.
+KOVA_SYS char *kova_sys_executable(void) {
+    for (size_t cap = 256;; cap *= 2) {
+        char *path = malloc(cap);
+        if (path == NULL) return NULL;
+        const ssize_t n = readlink("/proc/self/exe", path, cap);
+        // Room for the NUL after the bytes: else the path may have been cut short.
+        if (n >= 0 && (size_t)n < cap) {
+            path[n] = 0;
+            return path;
+        }
+        const int e = errno;
+        free(path);
+        if (n < 0) {
+            errno = e;
+            return NULL;
+        }
+    }
+}
+
+KOVA_SYS int kova_sys_spawn_chdir(posix_spawn_file_actions_t *actions, const char *path) {
+    return posix_spawn_file_actions_addchdir_np(actions, path);
+}
+
+KOVA_SYS const char *kova_sys_fd_dir(void) {
+    return "/proc/self/fd";
+}
+
+KOVA_SYS int kova_sys_tty_open(void) {
+    int fd;
+    do fd = open("/dev/tty", O_RDWR | O_NOCTTY | O_CLOEXEC);
+    while (fd < 0 && errno == EINTR);
+    return fd;
+}
+
+KOVA_SYS int kova_sys_pipe(int ends[2]) {
+    return syscall(SYS_pipe2, ends, O_CLOEXEC) != 0 ? -1 : 0;
+}
+
+// A `memfd`.
+KOVA_SYS int kova_sys_anon_file(void) {
+    return (int)syscall(SYS_memfd_create, "kova-stdin", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+}
+
+KOVA_SYS void kova_sys_anon_file_seal(int fd) {
+    fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE | F_SEAL_SEAL);
+}
+
+KOVA_SYS int kova_sys_accept(int fd) {
+    return (int)syscall(SYS_accept4, fd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
+}
+
+// The context's layout is each processor's: x86-64's `REG_RIP`, `REG_RSP` and `REG_RBP`, which
+// the C library names only under `_GNU_SOURCE`; arm64's `pc`, `sp` and `x29`.
+KOVA_SYS void kova_sys_fault_registers(const void *context, uintptr_t *ip, uintptr_t *sp, uintptr_t *fp) {
+    const ucontext_t *uc = context;
+#if defined(__x86_64__)
+    *ip = (uintptr_t)uc->uc_mcontext.gregs[16];
+    *sp = (uintptr_t)uc->uc_mcontext.gregs[15];
+    *fp = (uintptr_t)uc->uc_mcontext.gregs[10];
+#elif defined(__aarch64__)
+    *ip = (uintptr_t)uc->uc_mcontext.pc;
+    *sp = (uintptr_t)uc->uc_mcontext.sp;
+    *fp = (uintptr_t)uc->uc_mcontext.regs[29];
+#else
+#error "kova_sys_fault_registers: no register layout for this processor"
+#endif
+}
+
+// The main thread's: the path the program was run by, which the kernel puts at the top of its
+// stack (where the C library would read `/proc`). Another's: the end of the block the C library
+// gave it, which holds its stack.
+KOVA_SYS uintptr_t kova_sys_stack_top(void) {
+    if (syscall(SYS_gettid) == getpid()) return (uintptr_t)getauxval(AT_EXECFN);
+    pthread_attr_t attr;
+    if (pthread_getattr_np(pthread_self(), &attr) != 0) return 0;
+    void *lo;
+    size_t size;
+    const bool known = pthread_attr_getstack(&attr, &lo, &size) == 0;
+    pthread_attr_destroy(&attr);
+    return known ? (uintptr_t)lo + size : 0;
+}
+
+// A read of this process's own memory by the system call that reads another's, which fails
+// with `EFAULT` where `p` can't be read; one that a sandbox refuses says nothing.
+KOVA_SYS bool kova_sys_readable(uintptr_t p) {
+    char byte;
+    struct iovec to = {&byte, 1}, from = {(void *)p, 1};
+    const int saved = errno;
+    const bool readable = syscall(SYS_process_vm_readv, getpid(), &to, 1UL, &from, 1UL, 0UL) == 1 || errno != EFAULT;
+    errno = saved;
+    return readable;
+}
+
+// Linux's `fsync` writes the drive's cache too.
+KOVA_SYS bool kova_sys_drive_flush(int fd) {
+    (void)fd;
+    return false;
+}
+
+// The link register: arm64's `x30`.
+#if defined(__aarch64__)
+KOVA_SYS uintptr_t kova_sys_fault_link(const void *context) {
+    return (uintptr_t)((const ucontext_t *)context)->uc_mcontext.regs[30];
+}
+#endif
+
+#endif

@@ -1,0 +1,131 @@
+// Host names and IP addresses in certificates: whether a certificate is for the name a
+// client asked for (RFC 6125: its subject alternative names only, never the subject's common
+// name; one `*` as a whole left-most label; internationalized names as A-labels only, as DNS
+// carries them), and whether a name lies within a name constraint (RFC 5280 4.2.1.10).
+import std::ascii
+import std::net
+
+// Whether `c` is for `name`: an IP address written as text, IPv4 dotted or IPv6, is matched
+// against its IP addresses, any other name against its DNS names, one `.` at its end, an
+// absolute name's, left out. A name whose last label is a number, as `127.1` or
+// `0x7f000001`, is neither: the resolver (`getaddrinfo`) reads it as an IPv4 address, so
+// a DNS name spelled so mustn't vouch for it (WHATWG URL's "ends in a number", as
+// rustls-webpki).
+fn (c: Certificate).for_name(name: String) bool {
+    let ip: List<u8> = net::ip_bytes(name)
+    if ip.len() > 0 {
+        return c.ip_addresses.contains(ip)
+    }
+    let host: String = name.trim_suffix(".")
+    if !net::dns_name_valid(host) || net::ends_in_number(host) {
+        return false
+    }
+    for pattern in c.dns_names {
+        if dns_matches(pattern, host) {
+            return true
+        }
+    }
+    return false
+}
+
+// Whether the DNS name `pattern` a certificate holds matches the host `name`: the same
+// labels, ASCII case ignored, or, for `*.rest`, a label of `name`'s own then `rest`'s.
+fn dns_matches(pattern: String, name: String) bool {
+    if pattern.starts_with("*.") {
+        let rest: String = pattern[1..]
+        if !net::dns_name_valid(rest[1..]) || label_count(rest) < 2 {
+            return false
+        }
+        let dot: ?usize = name.index_of(".")
+        return dot != null && dot > 0 && ascii::eq_ignore_case(name[dot..], rest)
+    }
+    return net::dns_name_valid(pattern) && ascii::eq_ignore_case(pattern, name)
+}
+
+// The labels of `name`, a name that may start with a `.`.
+fn label_count(name: []u8) usize {
+    var n: usize = 0
+    for i, b in name {
+        if b == '.' && i > 0 {
+            n += 1
+        }
+    }
+    if name.len() > 0 && name[name.len() - 1] != '.' {
+        n += 1
+    }
+    return n
+}
+
+// Whether the DNS name `name` lies within the constraint `constraint`, as Go's
+// `crypto/x509` reads one: empty, every name; `example.com`, it and every name under it;
+// `.example.com`, only the names under it. Null where `name` isn't a DNS name, which a
+// constraint can't judge.
+fn dns_within(name: String, constraint: String) ?bool {
+    if !domain_labels_valid(name) {
+        return null
+    }
+    if constraint.len() == 0 {
+        return true
+    }
+    if constraint[0] == '.' {
+        return (
+            name.len() > constraint.len()
+            && ascii::eq_ignore_case(name[(name.len() - constraint.len())..], constraint)
+        )
+    }
+    if name.len() == constraint.len() {
+        return ascii::eq_ignore_case(name, constraint)
+    }
+    if name.len() < constraint.len() + 1 {
+        return false
+    }
+    let at: usize = name.len() - constraint.len()
+    return name[at - 1] == '.' && ascii::eq_ignore_case(name[at..], constraint)
+}
+
+// Whether the wildcard DNS name `name`, `*.rest`, matches a host within the constraint
+// `constraint`, of one label then `rest`: `*.example.com` may be `bar.example.com`, which
+// a constraint excluding it must refuse (Go's CVE-2025-61727).
+fn wildcard_reaches(name: String, constraint: String) bool {
+    if !name.starts_with("*.") || constraint.len() == 0 || constraint[0] == '.' {
+        return false
+    }
+    let dot: ?usize = constraint.index_of(".")
+    return dot != null && ascii::eq_ignore_case(constraint[dot..], name[1..])
+}
+
+// Whether `name` is labels of ASCII, none empty, as a name constraint judges it.
+fn domain_labels_valid(name: []u8) bool {
+    if name.len() == 0 {
+        return false
+    }
+    var label: usize = 0
+    for b in name {
+        if b >= 0x80 {
+            return false
+        }
+        if b == '.' {
+            if label == 0 {
+                return false
+            }
+            label = 0
+        } else {
+            label += 1
+        }
+    }
+    return label > 0
+}
+
+// Whether the IP address `address`, 4 or 16 bytes, lies within `range`: of its length, and
+// its bits under the mask those of the range's address.
+fn ip_within(address: []u8, range: IpRange) bool {
+    if address.len() != range.address.len() {
+        return false
+    }
+    for i, b in address {
+        if (b & range.mask[i]) != (range.address[i] & range.mask[i]) {
+            return false
+        }
+    }
+    return true
+}

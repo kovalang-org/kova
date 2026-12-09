@@ -1,0 +1,258 @@
+// `std::crypto`'s signature verification, through `std`'s own C: a key made once by its
+// constructor, then `key.verify(alg, message, signature)`; a valid signature per algorithm,
+// from Wycheproof (C2SP/wycheproof `testvectors_v1`) and RFC 6979 A.2.5; and what a peer's
+// bad bytes get: a `crypto::CryptoError`, never a panic.
+import std::crypto
+import std::testing
+
+// The bytes of lowercase hex, two digits each.
+fn unhex(text: String) List<u8> {
+    var out = List<u8>.new()
+    var i: usize = 0
+    for i + 1 < text.len() {
+        out->push(digit(text[i]) * 16 + digit(text[i + 1]))
+        i += 2
+    }
+    return out
+}
+
+fn digit(ch: u8) u8 {
+    if ch >= 'a' {
+        return ch - 'a' + 10
+    }
+    return ch - '0'
+}
+
+// `bytes` with the bits of `mask` flipped in its byte at `at`.
+fn flipped(bytes: []u8, at: usize, mask: u8) List<u8> {
+    var out: List<u8> = bytes.clone()
+    out[at] = out[at] ^ mask
+    return out
+}
+
+// P-256's public key and a SHA-256 signature of the message (ecdsa_secp256r1_sha256_test
+// tcId 2), and a SHA-512 one (ecdsa_secp256r1_sha512_test tcId 2), DER.
+const P256_KEY: String = "0404aaec73635726f213fb8a9e64da3b8632e41495a944d0045b522eba7240fad587d9315798aaa3a5ba01775787ced05eaaf7b4e09fc81d6d1aa546e8365d525d"
+const P256_SHA256_MSG: String = "4d7367"
+const P256_SHA256_SIG: String = "30450220530bd6b0c9af2d69ba897f6b5fb59695cfbf33afe66dbadcf5b8d2a2a6538e23022100d85e489cb7a161fd55ededcedbf4cc0c0987e3e3f0f242cae934c72caa3f43e9"
+const P256_SHA512_MSG: String = "4d7367"
+const P256_SHA512_SIG: String = "3046022100e8564e3e515a09f9f35258442b99e162d27e10975fcb7963d3c26319dc093f84022100c3af01ed0fd0148749ca323364846c862fc6f4beb682b7ead3b2d89b9da8bad4"
+
+// RFC 6979 A.2.5's key and its SHA-384 signature of "sample", DER.
+const RFC6979_KEY: String = "0460fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb67903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d4462299"
+// The SHA-256 signature's r then s, as JOSE's ES256 writes it.
+const P256_SHA256_RAW: String = "530bd6b0c9af2d69ba897f6b5fb59695cfbf33afe66dbadcf5b8d2a2a6538e23d85e489cb7a161fd55ededcedbf4cc0c0987e3e3f0f242cae934c72caa3f43e9"
+const RFC6979_SHA384_SIG: String = "304402200eafea039b20e9b42309fb1d89e213057cbf973dc0cfc8f129edddc800ef771902204861f0491e6998b9455193e34e7b0d284ddd7149a74b95b9261f13abde940954"
+
+// RSA keys of 2,048 bits, exponent 65537, and signatures of 20 zero bytes (rsa_signature_2048_sha*_test and
+// rsa_pss_2048_sha*_test tcId 2); one of "123400" (rsa_pss_misc_test tcId 150).
+const KEY_A: String = "00a2b451a07d0aa5f96e455671513550514a8a5b462ebef717094fa1fee82224e637f9746d3f7cafd31878d80325b6ef5a1700f65903b469429e89d6eac8845097b5ab393189db92512ed8a7711a1253facd20f79c15e8247f3d3e42e46e48c98e254a2fe9765313a03eff8f17e1a029397a1fa26a8dce26f490ed81299615d9814c22da610428e09c7d9658594266f5c021d0fceca08d945a12be82de4d1ece6b4c03145b5d3495d4ed5411eb878daf05fd7afc3e09ada0f1126422f590975a1969816f48698bcbba1b4d9cae79d460d8f9f85e7975005d9bc22c4e5ac0f7c1a45d12569a62807d3b9a02e5a530e773066f453d1f5b4c2e9cf7820283f742b9d5"
+const KEY_B: String = "00cda6fa5ca76bfe0492ec57e0a3bfff7272dc8d1e25ad1fb338aa050f02c104e63133d6b5b7c4985ebbae9ac036a5b9c03074d60aec8e25baf392a0c430ff05b88e948805d3dd74511d8885250a7b574215ada015c559076686e253ccc96c0815b1291ee787cc3363b4f77d930eb998d7c582b24cea9ce21de9722791989863a27ebc80a00de5bd2f9228775e5a4ceb054d58c9be36a054336971a13642dd9510dd696aa268db3aab2299d5d88f8e562434d1427094d3df8e72d1ef69b4ed34d12bac375223b2a25cf227f735f816e85e17239304769a6082154cd15899fc1eaefb69b748a3e5ed24d38372597de3e4e2a27b951d6ac7db182d6809d8ff511b7f"
+const KEY_C: String = "00c2c4a860236d3c9096a076d6ba5107e0f7bd81e1ba916f7375724bd2b0b0b63956813715a3457ab0458b71fb35a45b27f9ef7ac3e579dea45dfbfd07819ed6b7021aa5336c58442aadd96ca9ee9d32473e9d9278562b4d10258ade6a98fb1c7cfdc3b3716ef5dec58cf73b359f389599b4b5865a9863519eb001c324387da755450db341309360e3807c0565b8e2c44fbd5e6e8d04d006d7ee768b8e8436082a90fa0e837f32f46087ab4a0d9be28aa7da1794ceb0172a7f50ed20f6df641efbcbfd2aac89775c761a7310093c671c977fa18b0d6e01fb25f7a432b42c65359784c689205719c1cf6e3a65dae2da434c326dde81bb6ffffbdbf6de5c16bba749"
+const KEY_D: String = "00bb0d4124c20130688b8419fabecc427d946c5096dcf69ecb0eb69fcf5aed15d7e1e5fe4e34fbe26f8b244aa3f088d546a00a531464ba4b8980bcc4d5e54bcc20e1a51afa9044f7fdecbc6edb751b5a5fa7ab403a04e5f77ba7865dd6d211da0afa71262a77a63d9c06e8b00b616ca15f11ea5b4948973864183f570347570553e3878376ca4f7536ad5afac10c0a7b34a5c11f8cf16115fbaeb4b323b1ad6f75c7ec3b954891cab2611cf1768cec983c1717c57f67676d721a955bdbbc216a3345bb31d7d63e06bdac96a6b991ba1e0113d01e48c77ab327d36b426c2f8fe4825a37877425885c927e92423b6977fc304122a2c397cb74845fe9961dba22c1a7"
+const PKCS1_SHA256_SIG: String = "8a1b220cb2ab415dc760eb7f5bb10335a3cca269d7dbbf7d0962ba79f9cf7b43a5fc09c99a1584f07403473d6c189a836897a5b6f8ea9fa22d601e6ba5f7411fe27c638b81b1a22363583a80fce8c7df3e40fb51bd0e60d0a6653f79f3bcb7ec3e9dc14cfb5b31ab1735bca692d50ac03f979dda92747c6430f8045efa3513ba6e0ce3e9e35570e1c30c8ebe589b44192e1344ca83dfa576fc6fdc7bf1cd7cee875b001c8c02ce8d602769e4bd9d241c4857182a0089a8b67644e73eef105c550efa47a40874289395ac0c4e02fd4ba98e130a4c2d1b95521c6af4a002ac3bdc6e52122ae4c08cc3da1c896e059acbddec574ac0432f6103dd97273d8803c102"
+const PKCS1_SHA384_SIG: String = "0e8742af2a1d82e99038a99a09bc182e21317b690004fcf8fac5a4b39c6c4c6f32ee0395a42b8aee31a7af7cc0b0205087b4cbe18e791c1d5454faa5dc220d3b21e44822d39beefa5e90654fae46205631c4691d3e78221f48edc14e342ad42dbeccfede07420b9352af9e0a009c49cac2b4564732d94495457dcbd2f67fb60fd77080631cf38b784a3373b66cc2d1ae971a7422562c2df5f2476983263f6559a8fed69c2c76806f8553b5f1f2239677f1a4a3f5f55a00f8391174fabd2852503c9dc130ba219d145709a4f045bf62b2278d1c9c5c2e7a81f47769b2a11b18bb8648a32eb984ff7aeed9c0ee1023886e6a402812ae6552b03419b4da25cbf3bb"
+const PKCS1_SHA512_SIG: String = "4de4dbf82607b36a5c6778ae6351d83b7ef5b4af64c3788889eb10ef1838822847ceb531914392360b92dee055796f73e3cdb8b3d50910a537dd2244fd7f922780356ea3f01e99e5bebcb1b6ef398d2399bd02472a871417daec3bbe6f89f45f1af0bf819a446dcbbb75c56958d34ba27c8120cee6ff97242921ccf58de9216995fa0c49cb3e6d60e46411b2df3b01b78fa81ca145ce8be594ee009031eda672eb097ba5ed6687a703b154ef616757f94237f4275f54738cb59d36b20a9c84ae133bd715747952f0222573a91faf740e4b7eb4e88abaa91004e72a1709b401616b2edb2784e491f671fcf5ebe326b669facaa5d8a0f6f8469ea995c4db772f06"
+const PSS_SHA256_SIG: String = "0658c68fe0895646056d9bca422a64fe48813b4e14f0c8c4122e56d345b6813dc6286ffde014617e351c7af0a0d2c0f285def79cb734e1e055a25fa6fddc1c07da17b4b235c637413b1849c24311fa72331f4c0458c364a4916de8619b884d7e37288fad12926fc091f4851686a04fd0a504dbce3db370663a6ea6128fea86c2ca94c63e0d34d7f2c845b5d71d9a5e544451f524a451acb85c49bba7864e0a34a48613a819caf3dfd0d510c940f1df21c3373915be1f3509a557fa4d5a4e9f273e85467961133e2482c0907386454228fb0246638616fc31bbb6fa7c2361b8035994eec69a923f4c0bb0ba8696dfe8b1400c2398d7b343fdf498b1116c8de602"
+const PSS_SHA384_SIG: String = "9b45517f6149764531b362d7c6b6261b77fc37ae0b97bc392ba27ecb9bbb0d2db931cd7118c86727202333558fcdbf84464595b31b28a526bf7df2582f40035ab5e1c3896337ac20f137568a52f0b64bc544531f00791a4593ed2182b82bd71366cbfb6cdc107c79fca7c3aae679e98e75b40b2034d9375ebf750b3153a97d829bfd5aa39c29246bae601c131238275503faa532f0ee75492b7d7b5b4f55d7be619f269d80a3feb414aeb1f36487b0e46b870d4756f98cfa50d6834a7cdcb23890821416cf0c8e82f688aa8e46ef8e3179e5ecd3cf157a8caaa70b0f4074294746e41b906d0ce85e6f2485cacb71bd63bb365eed5e91c9af4589d74b3f9487c6"
+const PSS_SHA512_SIG: String = "63942e89a56b634787dbf074e75b0525e8bd3b7b8172f2c27499272b939a812ce2f501eb95a64603f9bc7c2120ef2f7133c3b2a4bf6445e2257b59e57022c879f8d60667ab8e28dc972846670858fc0d5bdbfa71dff870aac96492214533383d8740d84ddf61d46f852c6bf0bfb2d10c2e4d41ce7eeaee028333dfe77650b53e66cd2c2991b80c32faa33aae27b1c30c0ae2abd759c59eb22e0d0597b6dd63491e0c95048c074b1d64d8f356e637669d90974f4eb29ca184468bc1e2d24cfcd36e395c41cf3703cdb1a5c206fbdd4763154e5569d04d75998e6f425bd42f80e0dcd8deeebc3322aa6f50aa873345d7c9a0522154b6de2387664ae33764ffb2a9"
+const EXPONENT: u64 = 65537
+
+// The P-256 key whose point is `point`, uncompressed: `0x04`, x, y.
+fn p256(point: []u8) crypto::PublicKey!crypto::CryptoError {
+    return try crypto::PublicKey.p256(point[1..<33], point[33..])
+}
+
+fn rsa(modulus: String) crypto::PublicKey!crypto::CryptoError {
+    return try crypto::PublicKey.rsa(unhex(modulus), EXPONENT)
+}
+
+fn zeros() List<u8> {
+    return List<u8>.filled(20, 0)
+}
+
+test "ECDSA over P-256 verifies a signature with SHA-256, SHA-384 and SHA-512" {
+    let key: crypto::PublicKey = try p256(unhex(P256_KEY))
+    try key.verify(
+        crypto::SignatureAlgorithm.EcdsaSha256Der,
+        unhex(P256_SHA256_MSG),
+        unhex(P256_SHA256_SIG),
+    )
+    let rfc6979: crypto::PublicKey = try p256(unhex(RFC6979_KEY))
+    try rfc6979.verify(
+        crypto::SignatureAlgorithm.EcdsaSha384Der,
+        "sample",
+        unhex(RFC6979_SHA384_SIG),
+    )
+    try key.verify(
+        crypto::SignatureAlgorithm.EcdsaSha512Der,
+        unhex(P256_SHA512_MSG),
+        unhex(P256_SHA512_SIG),
+    )
+}
+
+test "ECDSA's raw form, r then s, verifies the same signature" {
+    let key: crypto::PublicKey = try p256(unhex(P256_KEY))
+    try key.verify(
+        crypto::SignatureAlgorithm.EcdsaSha256Raw,
+        unhex(P256_SHA256_MSG),
+        unhex(P256_SHA256_RAW),
+    )
+}
+
+test "an ECDSA signature changed, of another message or hash, or not strict DER, is a bad signature" {
+    let key: crypto::PublicKey = try p256(unhex(P256_KEY))
+    let alg = crypto::SignatureAlgorithm.EcdsaSha256Der
+    let msg: List<u8> = unhex(P256_SHA256_MSG)
+    let sig: List<u8> = unhex(P256_SHA256_SIG)
+    let bad = crypto::CryptoError.BadSignature
+    testing::expect_err(key.verify(alg, msg, flipped(sig, sig.len() - 1, 1)), bad)
+    testing::expect_err(key.verify(alg, flipped(msg, 0, 1), sig), bad)
+    testing::expect_err(key.verify(crypto::SignatureAlgorithm.EcdsaSha384Der, msg, sig), bad)
+    // The same numbers with the SEQUENCE's length in two bytes, as BER allows and DER doesn't.
+    var ber = List<u8>.from([0x30, 0x81, sig[1]])
+    ber->append(sig[2..])
+    testing::expect_err(key.verify(alg, msg, ber), bad)
+    // Bytes after the signature, none at all, and a signature of r alone.
+    var longer: List<u8> = sig.clone()
+    longer->push(0)
+    testing::expect_err(key.verify(alg, msg, longer), bad)
+    testing::expect_err(key.verify(alg, msg, List<u8>.new()), bad)
+    testing::expect_err(key.verify(alg, msg, unhex("3003020101")), bad)
+}
+
+test "a signature of the other form, or r then s not twice the curve's size, is a bad signature" {
+    let key: crypto::PublicKey = try p256(unhex(P256_KEY))
+    let msg: List<u8> = unhex(P256_SHA256_MSG)
+    let raw: List<u8> = unhex(P256_SHA256_RAW)
+    let bad = crypto::CryptoError.BadSignature
+    testing::expect_err(
+        key.verify(crypto::SignatureAlgorithm.EcdsaSha256Raw, msg, unhex(P256_SHA256_SIG)),
+        bad,
+    )
+    testing::expect_err(key.verify(crypto::SignatureAlgorithm.EcdsaSha256Der, msg, raw), bad)
+    testing::expect_err(key.verify(crypto::SignatureAlgorithm.EcdsaSha256Raw, msg, raw[1..]), bad)
+    var longer: List<u8> = raw.clone()
+    longer->push(0)
+    testing::expect_err(key.verify(crypto::SignatureAlgorithm.EcdsaSha256Raw, msg, longer), bad)
+    // r and s swapped.
+    var swapped: List<u8> = raw[32..].clone()
+    swapped->append(raw[..<32])
+    testing::expect_err(key.verify(crypto::SignatureAlgorithm.EcdsaSha256Raw, msg, swapped), bad)
+    // r zero.
+    var zero_r = List<u8>.filled(32, 0)
+    zero_r->append(raw[32..])
+    testing::expect_err(key.verify(crypto::SignatureAlgorithm.EcdsaSha256Raw, msg, zero_r), bad)
+}
+
+test "a P-256 key off the curve, or with a coordinate not of 32 bytes, is a bad key" {
+    let point: List<u8> = unhex(P256_KEY)
+    let bad = crypto::CryptoError.BadKey
+    testing::expect_err(crypto::PublicKey.p256(point[1..<33], flipped(point, 64, 1)[33..]), bad)
+    testing::expect_err(crypto::PublicKey.p256(point[2..<33], point[33..]), bad)
+    testing::expect_err(crypto::PublicKey.p256(point[1..<33], point[32..]), bad)
+    testing::expect_err(crypto::PublicKey.p256(point[1..<33], List<u8>.new()), bad)
+    // x and y each p: below p is a coordinate's bound.
+    let p: List<u8> = unhex("ffffffff00000001000000000000000000000000ffffffffffffffffffffffff")
+    testing::expect_err(crypto::PublicKey.p256(p, point[33..]), bad)
+}
+
+test "an algorithm of another kind of key is a wrong key" {
+    let ecdsa: crypto::PublicKey = try p256(unhex(P256_KEY))
+    let rsa_key: crypto::PublicKey = try rsa(KEY_A)
+    let wrong = crypto::CryptoError.WrongKey
+    testing::expect_err(
+        ecdsa.verify(crypto::SignatureAlgorithm.RsaPkcs1Sha256, zeros(), unhex(PKCS1_SHA256_SIG)),
+        wrong,
+    )
+    testing::expect_err(
+        ecdsa.verify(crypto::SignatureAlgorithm.RsaPssSha256, zeros(), unhex(PSS_SHA256_SIG)),
+        wrong,
+    )
+    testing::expect_err(
+        rsa_key.verify(
+            crypto::SignatureAlgorithm.EcdsaSha256Der,
+            unhex(P256_SHA256_MSG),
+            unhex(P256_SHA256_SIG),
+        ),
+        wrong,
+    )
+    testing::expect_err(
+        rsa_key.verify(
+            crypto::SignatureAlgorithm.EcdsaSha256Raw,
+            unhex(P256_SHA256_MSG),
+            unhex(P256_SHA256_RAW),
+        ),
+        wrong,
+    )
+}
+
+test "two keys are equal where they are the same key, an RSA modulus's zero bytes first not counted" {
+    let a: crypto::PublicKey = try rsa(KEY_A)
+    let unpadded = try crypto::PublicKey.rsa(unhex(KEY_A)[1..], EXPONENT)
+    let b: crypto::PublicKey = try rsa(KEY_B)
+    let three = try crypto::PublicKey.rsa(unhex(KEY_A), 3)
+    testing::expect(a == unpadded)
+    testing::expect(a != b)
+    testing::expect(a != three)
+    let p: crypto::PublicKey = try p256(unhex(P256_KEY))
+    let q: crypto::PublicKey = try p256(unhex(P256_KEY))
+    let r: crypto::PublicKey = try p256(unhex(RFC6979_KEY))
+    testing::expect(p == q)
+    testing::expect(p != r)
+}
+
+test "RSA PKCS#1 v1.5 verifies a signature with SHA-256, SHA-384 and SHA-512" {
+    let a: crypto::PublicKey = try rsa(KEY_A)
+    try a.verify(crypto::SignatureAlgorithm.RsaPkcs1Sha256, zeros(), unhex(PKCS1_SHA256_SIG))
+    let b: crypto::PublicKey = try rsa(KEY_B)
+    try b.verify(crypto::SignatureAlgorithm.RsaPkcs1Sha384, zeros(), unhex(PKCS1_SHA384_SIG))
+    let c: crypto::PublicKey = try rsa(KEY_C)
+    try c.verify(crypto::SignatureAlgorithm.RsaPkcs1Sha512, zeros(), unhex(PKCS1_SHA512_SIG))
+}
+
+test "RSA-PSS verifies a signature with SHA-256, SHA-384 and SHA-512, each with a salt of its length" {
+    let a: crypto::PublicKey = try rsa(KEY_A)
+    try a.verify(crypto::SignatureAlgorithm.RsaPssSha256, zeros(), unhex(PSS_SHA256_SIG))
+    let b: crypto::PublicKey = try rsa(KEY_B)
+    try b.verify(crypto::SignatureAlgorithm.RsaPssSha384, zeros(), unhex(PSS_SHA384_SIG))
+    let d: crypto::PublicKey = try rsa(KEY_D)
+    try d.verify(crypto::SignatureAlgorithm.RsaPssSha512, "123400", unhex(PSS_SHA512_SIG))
+}
+
+test "an RSA signature changed, of another message, hash or scheme, or not the modulus's length, is a bad signature" {
+    let key: crypto::PublicKey = try rsa(KEY_A)
+    let pkcs1 = crypto::SignatureAlgorithm.RsaPkcs1Sha256
+    let pss = crypto::SignatureAlgorithm.RsaPssSha256
+    let sig: List<u8> = unhex(PKCS1_SHA256_SIG)
+    let pss_sig: List<u8> = unhex(PSS_SHA256_SIG)
+    let bad = crypto::CryptoError.BadSignature
+    testing::expect_err(key.verify(pkcs1, zeros(), flipped(sig, 100, 4)), bad)
+    testing::expect_err(key.verify(pkcs1, flipped(zeros(), 3, 1), sig), bad)
+    testing::expect_err(key.verify(crypto::SignatureAlgorithm.RsaPkcs1Sha384, zeros(), sig), bad)
+    testing::expect_err(key.verify(pkcs1, zeros(), pss_sig), bad)
+    testing::expect_err(key.verify(pss, zeros(), sig), bad)
+    testing::expect_err(key.verify(pss, zeros(), flipped(pss_sig, 0, 0x80)), bad)
+    testing::expect_err(key.verify(crypto::SignatureAlgorithm.RsaPssSha384, zeros(), pss_sig), bad)
+    testing::expect_err(key.verify(pkcs1, zeros(), sig[1..]), bad)
+    var longer = List<u8>.from([0])
+    longer->append(own sig)
+    testing::expect_err(key.verify(pkcs1, zeros(), longer), bad)
+    testing::expect_err(key.verify(pss, zeros(), List<u8>.new()), bad)
+}
+
+test "an RSA key under 2,048 bits or past 8,192, even, or with an exponent even or 1, is a bad key" {
+    let key: List<u8> = unhex(KEY_A)
+    let bad = crypto::CryptoError.BadKey
+    // 1,024 bits.
+    testing::expect_err(crypto::PublicKey.rsa(key[..<129], EXPONENT), bad)
+    // 8,200 bits.
+    var big = List<u8>.from([1])
+    big->append(List<u8>.filled(1024, 0xff))
+    testing::expect_err(crypto::PublicKey.rsa(big, EXPONENT), bad)
+    testing::expect_err(crypto::PublicKey.rsa(flipped(key, key.len() - 1, 1), EXPONENT), bad)
+    testing::expect_err(crypto::PublicKey.rsa(key, 65536), bad)
+    testing::expect_err(crypto::PublicKey.rsa(key, 1), bad)
+    testing::expect_err(crypto::PublicKey.rsa(List<u8>.new(), EXPONENT), bad)
+    testing::expect_err(crypto::PublicKey.rsa(List<u8>.filled(300, 0), EXPONENT), bad)
+}

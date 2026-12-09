@@ -1,0 +1,81 @@
+import std
+import std::testing
+
+struct Payload {
+    secret: String,
+}
+
+struct Guarded {
+    entries: List<std::Mutex<Payload>>,
+    title: std::ReadWriteMutex<String>,
+}
+
+fn render(x: std::Format) String {
+    return "${x} / ${x:?}"
+}
+
+fn append_format(x: std::Format) String {
+    var out = ""
+    out->append("type: ")
+    x.format(mut out)
+    return out
+}
+
+test "mutex witnesses print only the checked type in plain and literal form" {
+    let count = std::Mutex<u64>.new(17)
+    let title = std::ReadWriteMutex<String>.new("hidden".clone())
+    let payload = std::Mutex<Payload>.new(Payload{ secret: "hidden".clone() })
+    testing::expect_eq(render(count), "std::Mutex<u64> / std::Mutex<u64>")
+    testing::expect_eq(render(title), "std::ReadWriteMutex<String> / std::ReadWriteMutex<String>")
+    testing::expect_eq(append_format(payload), "type: std::Mutex<Payload>")
+
+    var entries = List<std::Mutex<Payload>>.new()
+    entries->push(own payload)
+    entries->push(std::Mutex<Payload>.new(Payload{ secret: "also hidden".clone() }))
+    let guarded = Guarded{ entries: own entries, title: own title }
+    testing::expect_eq(
+        append_format(guarded),
+        "type: Guarded{ entries: [std::Mutex<Payload>, std::Mutex<Payload>], title: std::ReadWriteMutex<String> }",
+    )
+}
+
+fn hold_until_formatted(
+    m: std::Mutex<u64>,
+    rw: std::ReadWriteMutex<String>,
+    ready: own std::Sender<u8>,
+    done: own std::Receiver<u8>,
+    cpu: std::Cpu,
+) {
+    lock mut m {
+        lock mut rw {
+            m.* += 1
+            testing::expect(ready.send(1, cpu).error == null)
+            // Neither lock can be released until the formatting calls return.
+            testing::expect(done.receive(cpu) != null)
+            rw.* = "changed".clone()
+            m.* += 1
+        }
+    }
+}
+
+test "formatting completes while another task holds both write locks" (sim: testing::World) {
+    let m = std::Mutex<u64>.new(17)
+    let rw = std::ReadWriteMutex<String>.new("hidden".clone())
+    let ready = std::Channel<u8>.new(1)
+    let done = std::Channel<u8>.new(1)
+    let io: std::Io = sim.io()
+    let cpu = io.cpu()
+    taskgroup (io) {
+        spawn hold_until_formatted(m, rw, own ready.sender, own done.receiver, cpu)
+        testing::expect(ready.receiver.receive(io) != null)
+        testing::expect_eq(render(m), "std::Mutex<u64> / std::Mutex<u64>")
+        testing::expect_eq(append_format(rw), "type: std::ReadWriteMutex<String>")
+        testing::expect(done.sender.send(1, io).error == null)
+    }
+    lock m {
+        testing::expect_eq(m, 19)
+    }
+    lock rw {
+        testing::expect_eq(rw.len(), 7)
+    }
+}

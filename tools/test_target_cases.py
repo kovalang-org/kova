@@ -1,0 +1,384 @@
+import functools
+import io
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import target_cases as tc
+
+
+def rows(**statuses):
+    return {name: {'case': name, 'status': status, **({'first_blocker': 'error[not-supported]: x'} if status == 'decline' else {})}
+            for name, status in statuses.items()}
+
+
+class Ratchet(unittest.TestCase):
+    def test_parses_passes_and_known_failures_and_writes_them_back(self):
+        text = '# header\nb\na\n\n# known\nfail c: no traces yet\n'
+        ratchet = tc.parse_ratchet(text)
+        self.assertEqual(ratchet.passing, {'a', 'b'})
+        self.assertEqual(ratchet.failing, {'c': 'no traces yet'})
+        self.assertEqual(tc.parse_ratchet(tc.format_ratchet('linux-arm64', ratchet)), ratchet)
+        with self.assertRaises(ValueError):
+            tc.parse_ratchet('fail c\n')  # a known failure says why
+        with self.assertRaises(ValueError):
+            tc.parse_ratchet('c\nfail c: why\n')
+        with self.assertRaises(ValueError):
+            tc.parse_ratchet('qemu c: why\nfail c: why\n')
+
+    def test_a_qemu_line_is_a_pass_natively_and_a_known_failure_under_qemu(self):
+        ratchet = tc.parse_ratchet('a\nqemu b: no library for qemu-user\nfail c: why\n')
+        self.assertEqual(ratchet.qemu, {'b': 'no library for qemu-user'})
+        self.assertEqual(tc.parse_ratchet(tc.format_ratchet('linux-arm64', ratchet)), ratchet)
+        self.assertEqual(ratchet.on(qemu=False), tc.Ratchet({'a', 'b'}, {'c': 'why'}))
+        self.assertEqual(ratchet.on(qemu=True), tc.Ratchet({'a'}, {'b': 'no library for qemu-user', 'c': 'why'}))
+
+    def test_judge_fails_regressions_and_unknown_failures_and_finds_new_passes(self):
+        ratchet = tc.Ratchet({'kept', 'lost', 'gone'}, {'known': 'why'})
+        report = rows(kept='pass', lost='decline', known='fail', wrong='fail', fresh='pass', later='decline')
+        problems, new, stale = tc.judge('linux-arm64', report, ratchet, existing=set(report))
+        self.assertEqual(problems, ['FAIL lost: passed on linux-arm64 before, now decline: error[not-supported]: x',
+                                    'FAIL wrong: wrong result on linux-arm64'])
+        self.assertEqual((new, stale), (['fresh'], ['gone']))
+
+    def test_judge_fails_a_passing_case_the_report_lacks_where_the_lane_ran_it(self):
+        ratchet = tc.Ratchet({'kept', 'unrun'})
+        report = rows(kept='pass')
+        self.assertEqual(tc.judge('linux-arm64', report, ratchet, existing={'kept', 'unrun'})[0],
+                         ["FAIL unrun: passed on linux-arm64 before, now missing from the lane's report"])
+        self.assertEqual(tc.judge('linux-arm64', report, ratchet, existing={'kept', 'unrun'}, scope=['kept'])[0], [])
+
+
+class Sample(unittest.TestCase):
+    def cases(self, root, specs):
+        paths = {}
+        for subject, name, source, *rest in specs:
+            path = paths[name] = root / subject / name
+            path.mkdir(parents=True)
+            (path / 'expected.txt').write_text('')
+            (path / 'main.kova').write_text(source)
+            for file, text in (rest[0] if rest else {}).items():
+                (path / file).write_text(text)
+        return paths
+
+    def test_picks_per_subject_the_cheap_cases_with_features_the_others_lack(self):
+        with tempfile.TemporaryDirectory(dir='/var/tmp') as tmp:
+            many = 'fn main() { let m = Map.new(); spawn work(m) }\n'
+            paths = self.cases(Path(tmp), [
+                ('a', 'few', 'fn main() { let x = 1 }\n'),
+                ('a', 'few_twin', 'fn main() { let x = 1 }\n'),
+                ('a', 'many', many),
+                ('a', 'many_runs', many, {'runs.txt': 'main\n# note\nmain\n', 'tests.txt': 'check\n'}),
+                *(('b', f'b{i}', many) for i in range(4)),
+            ])
+            # `few_twin` adds nothing to `few`; `many_runs` costs three times `many` for the same words.
+            picks = {'many', 'few', 'b0', 'b1'}
+            self.assertEqual(tc.sample(paths.keys(), paths, per_subject=2), picks)
+            self.assertEqual(tc.sample(sorted(paths, reverse=True), paths, per_subject=2), picks)
+            self.assertEqual(tc.case_shape(paths['many_runs'])[1], 3 * tc.case_shape(paths['many'])[1])
+            paths.update(self.cases(Path(tmp), [('c', 'dev_x', 'fn main() {}\n', {'x.c': ''})]))
+            self.assertEqual(tc.sample(paths.keys(), paths, per_subject=2), picks | {'dev_x'})
+            self.assertLessEqual({b'#dev', b'#c', b'fn'}, tc.case_shape(paths['dev_x'])[0])
+
+
+class Check(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(dir='/var/tmp')
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.addCleanup(patch.stopall)
+        patch.object(tc, 'ROOT', self.root).start()
+        patch.object(tc, 'corpus', return_value={'a', 'b', 'c'}).start()
+        (self.root / 'tests/targets').mkdir(parents=True)
+        self.path = self.root / 'tests/targets/linux-arm64.txt'
+        self.path.write_text(tc.format_ratchet('linux-arm64', tc.Ratchet({'a', 'old'}, {'c': 'why'})))
+        self.report = self.root / 'report.jsonl'
+
+    def check(self, report, **kwargs):
+        self.report.write_text(''.join(json.dumps(row) + '\n' for row in report.values()))
+        out = io.StringIO()
+        return tc.check('linux-arm64', self.report, out=out, **kwargs), out.getvalue()
+
+    def test_new_passes_fail_until_recorded_and_record_drops_removed_cases(self):
+        report = rows(a='pass', b='pass', c='pass')
+        status, text = self.check(report)
+        self.assertEqual(status, 1)
+        self.assertIn("FAIL: 2 case(s) pass on linux-arm64 that tests/targets/linux-arm64.txt doesn't name as passing: b, c", text)
+        self.assertIn('--only linux-arm64 --filter=b,c -Dupdate=true', text)
+        self.assertEqual(self.check(report, new_ok=True)[0], 1)  # `old` no longer exists
+        status, text = self.check(report, qemu=True, record=True)
+        self.assertEqual(status, 0, text)
+        self.assertEqual(tc.read_ratchet('linux-arm64'), tc.Ratchet({'a', 'b', 'c'}))
+        self.assertEqual(self.check(report), (0, 'target cases: linux-arm64: 3 passed (0 beyond the ratchet), '
+                                                 '0 not yet, 0 failed (0 known), 0 not run\n'))
+
+    def test_a_report_cut_off_mid_row_fails_in_one_line(self):
+        whole = ''.join(json.dumps(row) + '\n' for row in rows(a='pass', b='pass').values())
+        for cut in (whole[:-10], whole + '{"case": "c"}\n', whole + '[1]\n'):
+            self.report.write_text(cut)
+            out = io.StringIO()
+            self.assertEqual(tc.check('linux-arm64', self.report, record=True, qemu=True, out=out), 1)
+            self.assertEqual(out.getvalue().count('\n'), 1, out.getvalue())
+            self.assertIn(f'FAIL: linux-arm64: {self.report} is cut off: line ', out.getvalue())
+        self.assertEqual(tc.read_ratchet('linux-arm64'), tc.Ratchet({'a', 'old'}, {'c': 'why'}))  # nothing recorded
+
+    def test_record_keeps_a_regression_failing(self):
+        status, text = self.check(rows(a='decline', b='not-run', c='fail'), qemu=True, record=True)
+        self.assertEqual(status, 1)
+        self.assertIn('FAIL a: passed on linux-arm64 before, now decline', text)
+        self.assertEqual(tc.read_ratchet('linux-arm64'), tc.Ratchet({'a'}, {'c': 'why'}))
+
+
+    def test_a_qemu_line_holds_natively_and_is_excused_under_qemu(self):
+        self.path.write_text(tc.format_ratchet('linux-arm64', tc.Ratchet({'a'}, {}, {'b': 'qemu remaps signals'})))
+        status, text = self.check(rows(a='pass', b='fail'))
+        self.assertEqual(status, 1)
+        self.assertIn('FAIL b: passed on linux-arm64 before, now fail', text)
+        self.assertEqual(self.check(rows(a='pass', b='pass'))[0], 0)
+        self.assertEqual(self.check(rows(a='pass', b='fail'), qemu=True)[0], 0)
+        self.assertEqual(self.check(rows(a='pass', b='decline'), qemu=True)[0], 0)
+        # Under qemu-user a pass of it is new, and moves up when recorded.
+        status, text = self.check(rows(a='pass', b='pass'), qemu=True)
+        self.assertEqual(status, 1)
+        self.assertIn("FAIL: 1 case(s) pass on linux-arm64 that tests/targets/linux-arm64.txt doesn't name as passing: b", text)
+        self.assertEqual(self.check(rows(a='pass', b='pass'), qemu=True, record=True)[0], 0)
+        self.assertEqual(tc.read_ratchet('linux-arm64'), tc.Ratchet({'a', 'b'}))
+
+    def test_a_case_refused_for_a_tool_this_host_lacks_is_not_run_not_failed(self):
+        refused = 'error[not-supported]: a program with C for linux-arm64 builds with Clang, and there is no `clang` on the PATH: install Clang'
+        report = {'a': {'case': 'a', 'status': 'decline', 'first_blocker': refused}, 'c': {'case': 'c', 'status': 'fail'}}
+        status, text = self.check(report, new_ok=True, missing=['clang'])
+        self.assertEqual(status, 1, text)  # `old` no longer exists, nothing else
+        self.assertNotIn('FAIL a', text)
+        self.assertIn('0 not yet, 1 failed (1 known), 1 not run', text)
+        self.assertIn("not run: 1 case(s) build with `clang`, which isn't on the PATH here: a", text)
+        # Where the tool is on the PATH, the same refusal is a regression.
+        self.assertIn('FAIL a: passed on linux-arm64 before, now decline', self.check(report, missing=['ld.lld'])[1])
+
+    def test_the_cross_c_tools_follow_cc_as_kova_does(self):
+        self.assertEqual(tc.cross_c_tools({}), ['clang', 'ld.lld'])
+        self.assertEqual(tc.cross_c_tools({'CC': '/opt/llvm/bin/clang-21 -O1'}), ['/opt/llvm/bin/clang-21', 'ld.lld'])
+        self.assertEqual(tc.cross_c_tools({'CC': 'ccache gcc'}), ['clang', 'ld.lld'])
+        self.assertEqual(tc.missing_cross_c_tools({'PATH': self.tmp.name}), ['clang', 'ld.lld'])
+
+
+    def test_a_target_with_no_qemu_lane_records_on_its_machine_and_notes_removed_cases(self):
+        path = self.root / 'tests/targets/macos-arm64.txt'
+        path.write_text(tc.format_ratchet('macos-arm64', tc.Ratchet({'a', 'old'}, {'c': 'why'})))
+        self.assertIn('Written by `python3 tools/target_cases.py remote macos-arm64 REPORT --record`', path.read_text())
+        self.report.write_text(''.join(json.dumps(row) + '\n' for row in rows(a='pass', b='pass', c='fail').values()))
+        out = io.StringIO()
+        self.assertEqual(tc.check('macos-arm64', self.report, new_ok=True, out=out), 0)
+        self.assertIn('note: tests/targets/macos-arm64.txt names case(s) that no longer exist: old', out.getvalue())
+        self.assertIn('record them: python3 tools/target_cases.py remote macos-arm64 REPORT --record', out.getvalue())
+        self.assertEqual(tc.check('macos-arm64', self.report, out=io.StringIO()), 1)
+        self.assertEqual(tc.check('macos-arm64', self.report, record=True, out=io.StringIO()), 0)
+        self.assertEqual(tc.read_ratchet('macos-arm64'), tc.Ratchet({'a', 'b'}, {'c': 'why'}))
+        with self.assertRaises(SystemExit), patch('sys.stderr', io.StringIO()):
+            tc.main(['check', 'linux-arm64', str(self.report), '--record'])  # it records under qemu-user
+
+    def test_the_macos_written_pass_has_a_ratchet_of_its_own_recorded_from_the_mac(self):
+        self.report.write_text(''.join(json.dumps(row) + '\n' for row in rows(a='pass', b='fail').values()))
+        out = io.StringIO()
+        self.assertEqual(tc.check('macos-arm64-written', self.report, record=True, out=out), 1)  # b failed
+        path = self.root / 'tests/targets/macos-arm64-written.txt'
+        self.assertEqual(tc.read_ratchet('macos-arm64-written'), tc.Ratchet({'a'}))
+        self.assertIn("pass on macos-arm64-written (written executables, linked by kova's own Mach-O linker)",
+                      path.read_text())
+        self.assertIn('Written by `python3 tools/target_cases.py remote macos-arm64 REPORT --record`', path.read_text())
+        self.assertFalse((self.root / 'tests/targets/macos-arm64.txt').exists())
+        with patch.object(tc, 'check', return_value=0) as check:
+            self.assertEqual(tc.main(['check', 'macos-arm64-written', str(self.report)]), 0)
+        self.assertEqual(check.call_args.args, ('macos-arm64-written', str(self.report)))
+
+
+class NativeProbes(unittest.TestCase):
+    def verdict(self, statuses, code=1, target='linux-arm64'):
+        def run(argv, **_):
+            timings = Path(next(a for a in argv if a.startswith('--timings='))[len('--timings='):])
+            timings.write_text('probe\tstatus\twall_s\tcpu_s\n' + ''.join(f'{n}\t{s}\t1\t1\n' for n, s in statuses.items()))
+            self.assertIn('--skip=frame-sharing: x86-64 only: ' + tc.X86_PROBES['frame-sharing'], argv)
+            for name, why in tc.NATIVE[target].skipped_probes.items():
+                self.assertIn(f'--skip={name}: {why}', argv)
+            return unittest.mock.Mock(returncode=code)
+
+        out = io.StringIO()
+        with tempfile.TemporaryDirectory(dir='/var/tmp') as tmp, patch.object(tc.subprocess, 'run', run), \
+                patch('sys.stdout', out):
+            return tc.native_probes(target, tc.NATIVE[target], [], 'kova', 'zig', Path(tmp)), out.getvalue()
+
+    def test_an_unknown_failure_or_a_missing_tool_fails_and_a_known_failure_shows(self):
+        statuses = {'paired-c-abi': 'passed', 'frame-sharing': 'skipped', 'broken': 'failed', 'old-bug': 'failed'}
+        with patch.dict(tc.NATIVE['linux-arm64'].known_probe_failures, {'old-bug': 'its bug', 'fixed': 'another'}):
+            ok, text = self.verdict(statuses)
+            self.assertFalse(ok)
+            self.assertIn('target probes: linux-arm64: 1 passed, 2 failed (1 known), 1 skipped by the table, '
+                          '0 skipped for a missing tool; paired-c-abi: passed', text)
+            self.assertIn('FAIL probe broken', text)
+            self.assertIn('known failure: probe old-bug: its bug', text)
+            self.assertTrue(self.verdict({**statuses, 'broken': 'passed', 'fixed': 'passed'})[0])
+            self.assertIn('note: probe fixed passes', self.verdict({'fixed': 'passed'}, 0)[1])
+            ok, text = self.verdict({'needs-tool': 'skipped'}, 0)
+            self.assertFalse(ok)
+            self.assertIn('FAIL probe needs-tool: skipped for a missing tool', text)
+
+    def test_the_macos_lane_skips_its_table_and_every_skip_says_why(self):
+        native = tc.NATIVE['macos-arm64']
+        skipped = next(iter(native.skipped_probes))
+        ok, text = self.verdict({'paired-c-abi': 'passed', skipped: 'skipped'}, 0, 'macos-arm64')
+        self.assertTrue(ok)
+        self.assertIn('1 passed, 0 failed (0 known), 1 skipped by the table', text)
+        # Each name is a probe or a family the runner knows (it refuses another), and none is both skipped and known
+        # to fail.
+        sys.path.insert(0, str(tc.ROOT / 'tests/probes'))
+        import run
+        root = tc.ROOT / 'tests/probes'
+        probes = run.discover(root, None, listing=True)
+        for target, native in tc.NATIVE.items():
+            run.skips([f'{name}: {why}' for name, why in {**native.skipped_probes, **native.known_probe_failures}.items()],
+                      probes, root)
+            self.assertFalse(native.skipped_probes.keys() & native.known_probe_failures.keys(), target)
+
+
+class Remote(unittest.TestCase):
+    def test_an_unreachable_mac_is_not_run(self):
+        ran = unittest.mock.Mock(returncode=75, stdout='')
+        out = io.StringIO()
+        with tempfile.TemporaryDirectory(dir='/var/tmp') as tmp, patch.object(tc.subprocess, 'run', return_value=ran), \
+                patch('sys.stdout', out):
+            self.assertEqual(tc.remote('linux-arm64-16k', Path(tmp) / 'report.jsonl'), 75)
+        self.assertIn('target cases: linux-arm64-16k: not run', out.getvalue())
+
+    def test_a_kernel_of_another_page_size_fails(self):
+        host = 'target host: lima-kova-arm64, Linux 7.3.8-300.fc45.aarch64 aarch64, 4096-byte pages\n'
+        ran = unittest.mock.Mock(returncode=0, stdout=host + tc.ROW + 'linux-arm64 ' + json.dumps({'case': 'a', 'status': 'pass'}) + '\n')
+        out = io.StringIO()
+        with tempfile.TemporaryDirectory(dir='/var/tmp') as tmp, patch.object(tc.subprocess, 'run', return_value=ran), \
+                patch('sys.stdout', out):
+            self.assertEqual(tc.remote('linux-arm64-16k', Path(tmp) / 'report.jsonl'), 1)
+        self.assertIn('FAIL: the lane on linux-arm64-16k ran on no kernel with 16384-byte pages', out.getvalue())
+
+
+    def test_the_mac_lane_checks_no_page_size_judges_each_pass_apart_and_records_when_asked(self):
+        a, b = (json.dumps({'case': name, 'status': 'pass'}) for name in 'ab')
+        ran = unittest.mock.Mock(returncode=0, stdout='target host: mac, Darwin 27.2.0 arm64, 16384-byte pages\n'
+                                 f'{tc.ROW}macos-arm64 {a}\n{tc.ROW}macos-arm64-written {b}\n'
+                                 f'{tc.ROW}macos-arm64-checked-heap {a}\n')
+        out = io.StringIO()
+        with tempfile.TemporaryDirectory(dir='/var/tmp') as tmp, \
+                patch.object(tc.subprocess, 'run', return_value=ran) as run, \
+                patch.object(tc, 'check', return_value=0) as check, patch('sys.stdout', out):
+            report = Path(tmp) / 'cases.jsonl'
+            self.assertEqual(tc.remote('macos-arm64', report, tls=True, record=True, first=True), 0)
+            self.assertEqual(report.read_text(), a + '\n')
+            self.assertEqual((Path(tmp) / 'cases-written.jsonl').read_text(), b + '\n')
+            self.assertEqual((Path(tmp) / 'cases-checked-heap.jsonl').read_text(), a + '\n')
+        self.assertEqual(run.call_args.args[0][2:5], ['--host', 'macos', '--at'])
+        self.assertIn('--first', run.call_args.args[0])
+        self.assertEqual(run.call_args.args[0][-3:], ['native', 'macos-arm64', '--tls'])
+        self.assertEqual([c.args for c in check.call_args_list],
+                         [('macos-arm64', report), ('macos-arm64-written', Path(tmp) / 'cases-written.jsonl'),
+                          ('macos-arm64-checked-heap', Path(tmp) / 'cases-checked-heap.jsonl')])
+        self.assertEqual(check.call_args.kwargs, {'record': True, 'new_ok': False, 'scope': None})
+        self.assertNotIn(tc.ROW, out.getvalue())
+        # A pass that wrote no rows fails the lane.
+        ran.stdout = f'{tc.ROW}macos-arm64 {a}\n'
+        with tempfile.TemporaryDirectory(dir='/var/tmp') as tmp, patch.object(tc.subprocess, 'run', return_value=ran), \
+                patch.object(tc, 'check', return_value=0), patch('sys.stdout', out):
+            self.assertEqual(tc.remote('macos-arm64', Path(tmp) / 'cases.jsonl'), 1)
+        self.assertIn('FAIL: the lane on macos-arm64 wrote no case rows for macos-arm64-written', out.getvalue())
+
+    def test_output_cut_off_mid_row_fails_the_lane_in_one_line(self):
+        host = 'target host: lima-kova-arm64, Linux 7.3.8-300.fc45.aarch64 aarch64, 4096-byte pages\n'
+        a = json.dumps({'case': 'a', 'status': 'pass'})
+        ran = unittest.mock.Mock(returncode=137, stdout=f'{host}{tc.ROW}linux-arm64 {a}\n{tc.ROW}linux-arm64 {a[:9]}')
+        out = io.StringIO()
+        check = functools.partial(tc.check, out=out)
+        with tempfile.TemporaryDirectory(dir='/var/tmp') as tmp, patch.object(tc.subprocess, 'run', return_value=ran), \
+                patch.object(tc, 'check', check), patch('sys.stdout', out):
+            self.assertEqual(tc.remote('linux-arm64', Path(tmp) / 'report.jsonl'), 1)
+        self.assertIn("is cut off: line 2 is no whole row (`{\"case\": `)", out.getvalue())
+        self.assertNotIn('Traceback', out.getvalue())
+
+
+class Filter(unittest.TestCase):
+    def test_a_word_selects_cases_by_substring_and_probes_by_prefix_and_one_that_selects_neither_is_refused(self):
+        cases, probes, scope = tc.split_filter(['checked_scalars', 'cli-add', 'checked-heap'])
+        self.assertEqual(cases, ['checked_scalars'])
+        self.assertEqual(probes, ['cli-add', 'checked-heap'])
+        self.assertIn('checked_scalars', scope)
+        self.assertFalse({'cli-add', 'err_c_numbers'} & scope)
+        with self.assertRaisesRegex(ValueError, 'no case name contains, and no native probe name starts with, zzz9'):
+            tc.split_filter(['checked_scalars', 'zzz9'])
+
+    def test_a_filtered_remote_run_passes_its_words_and_judges_only_the_selected_cases(self):
+        a = json.dumps({'case': 'a', 'status': 'pass'})
+        ran = unittest.mock.Mock(returncode=0, stdout=''.join(f'{tc.ROW}{p.ratchet} {a}\n'
+                                                              for p in tc.NATIVE['macos-arm64'].passes))
+        with tempfile.TemporaryDirectory(dir='/var/tmp') as tmp, \
+                patch.object(tc.subprocess, 'run', return_value=ran) as run, \
+                patch.object(tc, 'check', return_value=0) as check, patch('sys.stdout', io.StringIO()):
+            self.assertEqual(tc.remote('macos-arm64', Path(tmp) / 'r.jsonl', selected=(['a'], ['p'], {'a'})), 0)
+            self.assertEqual(run.call_args.args[0][-3:], ['native', 'macos-arm64', '--filter=a,p'])
+            self.assertEqual([c.kwargs['scope'] for c in check.call_args_list], [{'a'}] * 3)
+            # Probes alone: no pass has rows, and none is missing.
+            ran.stdout = ''
+            check.reset_mock()
+            self.assertEqual(tc.remote('macos-arm64', Path(tmp) / 'r.jsonl', selected=([], ['p'], set())), 0)
+            check.assert_not_called()
+
+    def test_the_whole_lane_runs_only_from_the_main_checkout(self):
+        with patch.object(tc, 'main_checkout', return_value=False), patch.object(tc, 'remote') as remote, \
+                patch('sys.stderr', io.StringIO()) as err:
+            with self.assertRaises(SystemExit):
+                tc.main(['remote', 'macos-arm64', 'r.jsonl', '--record'])
+            self.assertIn('the whole lane runs only from the main checkout', err.getvalue())
+            with self.assertRaises(SystemExit):
+                tc.main(['native', 'macos-arm64'])
+            remote.assert_not_called()
+            tc.main(['remote', 'macos-arm64', 'r.jsonl', '--filter=checked_scalars'])
+            self.assertEqual(remote.call_args.kwargs['selected'][0], ['checked_scalars'])
+
+
+class Native(unittest.TestCase):
+    def test_a_filtered_run_passes_its_words_on_and_runs_no_difftest_or_unit_tests(self):
+        argvs = []
+
+        def run(argv, **_):
+            argvs.append([str(a) for a in argv])
+            report = next((a for a in argv if str(a).startswith('--report=')), None)
+            if report:
+                Path(report[len('--report='):]).write_text(json.dumps({'case': 'a', 'status': 'pass'}) + '\n')
+            return unittest.mock.Mock(returncode=0)
+
+        with patch.object(tc.subprocess, 'run', run), patch.object(tc, 'native_probes', return_value=True) as probes, \
+                patch('sys.stdout', io.StringIO()):
+            self.assertEqual(tc.run_native('macos-arm64', jobs=1, selected=(['a'], ['p'], {'a'})), 0)
+        runs = [argv for argv in argvs if '--filter=a' in argv]
+        self.assertEqual(len(runs), len(tc.NATIVE['macos-arm64'].passes))
+        self.assertEqual(probes.call_args.args[-1], ['p'])
+        self.assertFalse([argv for argv in argvs if 'test-units' in argv or any('difftest' in a for a in argv)])
+
+    def test_a_report_the_case_runner_left_mid_row_is_not_forwarded_and_fails(self):
+        a = json.dumps({'case': 'a', 'status': 'pass'})
+
+        def run(argv, **_):
+            report = next((a for a in argv if str(a).startswith('--report=')), None)
+            if report:  # the runner aborted (exit 1, as when cases fail) after one buffer of its report
+                Path(report[len('--report='):]).write_text(a + '\n' + a[:9])
+            return unittest.mock.Mock(returncode=1 if report else 0)
+
+        out = io.StringIO()
+        with patch.object(tc.subprocess, 'run', run), patch.object(tc, 'native_probes', return_value=True), \
+                patch('sys.stdout', out):
+            self.assertEqual(tc.run_native('linux-arm64', jobs=1), 1)
+        self.assertIn('target cases: linux-arm64: FAIL: the case runner stopped mid-report (exit 1; its error is above): '
+                      'its last row is cut off', out.getvalue())
+        self.assertNotIn(tc.ROW, out.getvalue())
+
+
+if __name__ == '__main__':
+    unittest.main()

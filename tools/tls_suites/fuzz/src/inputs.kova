@@ -1,0 +1,151 @@
+// The real inputs the mutations start from: every certificate of x509-limbo's cases (`limbo.py
+// lines`, a case a line, each certificate's DER in base64) and of the system's bundle of
+// roots, the bundle's PEM blocks, and limbo's cases as chains to verify.
+import std::x509
+import std
+
+// A chain to verify, as a limbo case gives it: its trusted roots, the peer's certificate
+// first in `chain` and the intermediates after it, the name asked for, the time.
+struct Chain {
+    roots: List<List<u8>>,
+    chain: List<List<u8>>,
+    name: String,
+    now: i64,
+}
+
+struct Inputs {
+    // Each certificate's DER, limbo's and the bundle's, a malformed one of limbo's too.
+    ders: List<List<u8>>,
+    // The bundle's PEM blocks, each from its BEGIN line through its END line.
+    blocks: List<String>,
+    chains: List<Chain>,
+    // The indexes in `chains` of the cases that aren't bettertls's, which are nine in ten
+    // of all and alike: limbo's own, pathological ones among them.
+    others: List<usize>,
+    // The fuzzer's keys (`sign.kova`).
+    signer: Signer,
+}
+
+// The inputs of the limbo lines `lines` and the bundle `bundle`.
+fn Inputs.read(lines: String, bundle: String) Inputs {
+    var inputs = Inputs{
+        ders: List<List<u8>>.new(),
+        blocks: List<String>.new(),
+        chains: List<Chain>.new(),
+        others: List<usize>.new(),
+        signer: Signer.new(),
+    }
+    for line in lines.lines() {
+        // The line's fields, between spaces.
+        var f = List<String>.new()
+        for field in line.split(" ") {
+            if field.len() > 0 {
+                f->push(field.clone())
+            }
+        }
+        // ID EXPECTED TIME NAME ROOTS PEER INTERMEDIATE…, or ID EXPECTED skip WHY…
+        if f.len() < 6 || f[2] == "skip" {
+            continue
+        }
+        let count = usize.parse(f[4]) ?? 0
+        if f.len() < 6 + count {
+            continue
+        }
+        var chain = Chain{
+            roots: List<List<u8>>.new(),
+            chain: List<List<u8>>.new(),
+            name: f[3].clone(),
+            now: i64.parse(f[2]) ?? 0,
+        }
+        for i in 5..<f.len() {
+            let der: List<u8> = base64_decode(f[i])
+            if i < 5 + count {
+                chain.roots->push(der.clone())
+            } else {
+                chain.chain->push(der.clone())
+            }
+            inputs.ders->push(own der)
+        }
+        if !f[0].starts_with("bettertls::") {
+            inputs.others->push(inputs.chains.len())
+        }
+        inputs.chains->push(own chain)
+    }
+    // Where the text not yet searched starts.
+    var at: usize = 0
+    for let begin = bundle[at..].index_of("-----BEGIN CERTIFICATE-----") {
+        let block_end: ?std::Cut = bundle[(at + begin)..].cut("-----END CERTIFICATE-----")
+        if block_end == null {
+            break
+        }
+        let block = "${block_end.before}-----END CERTIFICATE-----"
+        let end: usize = bundle.len() - block_end.after.len()
+        let parsed: List<x509::Certificate>!x509::ParseError = x509::parse_pem(block)
+        if parsed.error == null && parsed.len() == 1 {
+            inputs.ders->push(parsed[0].raw().clone())
+        }
+        inputs.blocks->push(own block)
+        at = end
+    }
+    return inputs
+}
+
+const BASE64: String = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+// The value of base64 digit `b`, null where it is none.
+fn base64_digit(b: u8) ?usize {
+    for i, d in BASE64.bytes() {
+        if d == b {
+            return i
+        }
+    }
+    return null
+}
+
+// The bytes of base64 `text`; a byte that isn't base64 is passed over.
+fn base64_decode(text: []u8) List<u8> {
+    var out = List<u8>.new()
+    var bits: u32 = 0
+    var held: u32 = 0
+    for b in text {
+        let v: ?usize = base64_digit(b)
+        if v == null {
+            continue
+        }
+        bits = (bits << 6) | u32(v)
+        held += 6
+        if held >= 8 {
+            held -= 8
+            out->push(u8((bits >> held) & 0xff))
+        }
+    }
+    return out
+}
+
+// `bytes` in base64, in lines of 64, as PEM writes them.
+fn base64_lines(bytes: []u8) List<u8> {
+    var out = List<u8>.new()
+    var i: usize = 0
+    for i < bytes.len() {
+        var group: u32 = 0
+        let n: usize = min(bytes.len() - i, 3)
+        for k in 0..<3 {
+            group = group << 8
+            if k < n {
+                group |= u32(bytes[i + k])
+            }
+        }
+        for k in 0..<4 {
+            if k <= n {
+                out->push(BASE64[usize((group >> u32(18 - 6 * k)) & 63)])
+            } else {
+                out->push('=')
+            }
+        }
+        i += 3
+        if i % 48 == 0 || i >= bytes.len() {
+            out->push('\n')
+        }
+    }
+    return out
+}

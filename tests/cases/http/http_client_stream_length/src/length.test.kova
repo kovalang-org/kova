@@ -1,0 +1,156 @@
+import std
+import std::http
+import std::net
+import std::testing
+import std::time
+
+test "a peer requiring a length accepts a sized upload without chunk framing" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    try Sized.Exact.run(io)
+}
+
+test "a zero-length upload sends content-length zero and no body" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    try Sized.Empty.run(io)
+}
+
+test "an overrun sends none of the offending piece and closes at write" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    try Sized.Overrun.run(io)
+}
+
+test "finishing a short sized upload closes with UnexpectedEof" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    try Sized.Short.run(io)
+}
+
+test "a refusal wins over both an overrun and a short finish" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    try Sized.Refused.run(io)
+}
+
+enum Sized implements std::Equality {
+    Exact,
+    Empty,
+    Overrun,
+    Short,
+    Refused,
+}
+
+fn (sized: Sized).length() u64 {
+    if sized == Sized.Empty {
+        return 0
+    }
+    return 7
+}
+
+fn (sized: Sized).run(io: std::Io) !std::IoError {
+    let io_case: std::Io = io.within(5s)
+    var listener = try net::Listener.open("peer:80", io_case)
+    let closed = std::Channel<bool>.new(1)
+    taskgroup (io_case) {
+        try spawn sized.peer(mut listener, own closed.sender, io_case)
+        try spawn sized.upload(own closed.receiver, io_case)
+    }
+}
+
+fn (sized: Sized).upload(closed: own std::Receiver<bool>, io: std::Io) !std::IoError {
+    let client = http::Client.new(http::ClientConfig.standard())
+    let head = http::ClientRequest.new(http::Method.Put, "http://peer/upload")
+    var out = try http::ClientStream.open_with_length(client, head, sized.length(), io)
+    if sized == Sized.Refused {
+        // Give the peer time to send its 403 before the first write.
+        try time::sleep(1s, io)
+        testing::expect_eq(try out->write("one ", io), http::Upload.Refused)
+        testing::expect_eq(try out->write("over seven bytes", io), http::Upload.Refused)
+        testing::expect_eq(try out->write("", io), http::Upload.Refused)
+    } else if sized == Sized.Empty {
+        testing::expect_eq(try out->write("", io), http::Upload.Sent)
+    } else {
+        testing::expect_eq(try out->write("one ", io), http::Upload.Sent)
+    }
+    if sized == Sized.Overrun {
+        let sent: http::Upload!std::IoError = out->write("four", io)
+        testing::expect_eq(sent.error, std::IoError.TooLarge)
+        // The peer sees EOF while `out` is still live, not only once `finish` drops it.
+        testing::expect(closed.receive(io) == true)
+        let again: http::Upload!std::IoError = out->write("two", io)
+        testing::expect_eq(again.error, std::IoError.TooLarge)
+        let response: http::ClientResponse!std::IoError = (own out).finish(io)
+        testing::expect_eq(response.error, std::IoError.TooLarge)
+        return
+    }
+    if sized == Sized.Short {
+        let response: http::ClientResponse!std::IoError = (own out).finish(io)
+        testing::expect_eq(response.error, std::IoError.UnexpectedEof)
+        return
+    }
+    if sized == Sized.Exact {
+        testing::expect_eq(try out->write("two", io), http::Upload.Sent)
+    }
+    var response: http::ClientResponse = try (own out).finish(io)
+    let text: String = try response.body->read_all(1024, io)
+    if sized == Sized.Refused {
+        testing::expect_eq(response.status, 403)
+        testing::expect_eq(text, "denied")
+    } else {
+        testing::expect_eq(response.status, 201)
+        testing::expect_eq(text, "stored")
+    }
+}
+
+fn (sized: Sized).peer(
+    listener: mut net::Listener,
+    closed: own std::Sender<bool>,
+    io: std::Io,
+) !std::IoError {
+    let conn: net::Connection = try listener->accept(io)
+    let halves: net::Halves = (own conn).split()
+    var input = std::BufferedReader<net::ReadHalf>.new(own halves.reader)
+    var output: net::WriteHalf = own halves.writer
+    var declared: u32 = 0
+    for {
+        let line: ?String = try input->read_line(1024, io)
+        if line == null || line == "" {
+            break
+        }
+        testing::expect(!line.starts_with("transfer-encoding:"))
+        if line == "content-length: ${sized.length()}" {
+            declared += 1
+        }
+    }
+    if declared != 1 {
+        try output->write("HTTP/1.1 411 Length Required\r\ncontent-length: 0\r\n\r\n", io)
+        testing::expect_eq(declared, 1)
+        return
+    }
+    if sized == Sized.Refused {
+        try output->write("HTTP/1.1 403 Forbidden\r\ncontent-length: 6\r\n\r\ndenied", io)
+        testing::expect_eq(try rest_of(mut input, io), "")
+    } else if sized == Sized.Overrun || sized == Sized.Short {
+        testing::expect_eq(try rest_of(mut input, io), "one ")
+        if sized == Sized.Overrun {
+            testing::expect(closed.send(true, io).error == null)
+        }
+    } else {
+        var buf = List<u8>.filled(usize(sized.length()), 0)
+        var have: usize = 0
+        for have < buf.len() {
+            let got: ?[]u8 = try input->read(mut buf[have..], io)
+            if got == null {
+                return std::IoError.UnexpectedEof
+            }
+            have += got.len()
+        }
+        if sized == Sized.Exact {
+            testing::expect_eq(String.from(own buf), "one two")
+        }
+        try output->write(
+            "HTTP/1.1 201 Created\r\ncontent-length: 6\r\nconnection: close\r\n\r\nstored",
+            io,
+        )
+        testing::expect_eq(try rest_of(mut input, io), "")
+    }
+}

@@ -1,0 +1,116 @@
+import std
+import std::testing
+import std::time
+
+enum GuardFailure implements std::Error, std::Equality {
+    Sibling,
+    Body,
+}
+
+struct GuardedState {
+    count: usize,
+    owner: String,
+}
+
+fn sleep_with_borrow(value: mut usize, io: std::Io) {
+    value.* += 1
+    testing::expect(time::sleep(1h, io).error != null)
+    value.* += 10
+}
+
+fn fail_after_borrower_parks(io: std::Io) !GuardFailure {
+    testing::expect(time::sleep(1ns, io).error == null)
+    return GuardFailure.Sibling
+}
+
+fn fail_body() !GuardFailure {
+    return GuardFailure.Body
+}
+
+fn cancelled_by_sibling(cell: std::ReadWriteMutex<GuardedState>, io: std::Io) !GuardFailure {
+    lock mut cell {
+        taskgroup (io) {
+            spawn sleep_with_borrow(mut cell.count, io)
+            try spawn fail_after_borrower_parks(io)
+        }
+    }
+}
+
+test "a failed sibling cancels a started guarded borrower before unlock" (sim: testing::World) {
+    let cell = std::ReadWriteMutex<GuardedState>.new(
+        GuardedState{ count: 0, owner: "live".clone() },
+    )
+    let io: std::Io = sim.io()
+    testing::expect_err(cancelled_by_sibling(cell, io), GuardFailure.Sibling)
+    lock cell {
+        testing::expect_eq(cell.count, 11)
+    }
+}
+
+test "a test error crosses a borrowing group before the hold releases" (sim: testing::World) {
+    let cell = std::ReadWriteMutex<GuardedState>.new(
+        GuardedState{ count: 0, owner: "live".clone() },
+    )
+    let io: std::Io = sim.io()
+    taskgroup (io) {
+        lock mut cell {
+            taskgroup (io) {
+                spawn touch_guarded(mut cell.count)
+                try fail_body()
+            }
+        }
+    }
+}
+
+iterator once() u32 {
+    yield 0
+    panic("the producer resumed a crossed pass")
+}
+
+fn touch_guarded(value: mut usize) {
+    value.* += 1
+}
+
+fn iterator_exit(fail: bool) !GuardFailure {
+    for _ in once() {
+        let sim = testing::World.new(7)
+        let io: std::Io = sim.io()
+        let cell = std::ReadWriteMutex<GuardedState>.new(
+            GuardedState{ count: 0, owner: "live".clone() },
+        )
+        lock mut cell {
+            taskgroup (io) {
+                spawn touch_guarded(mut cell.count)
+                if fail {
+                    try fail_body()
+                }
+                break
+            }
+        }
+    }
+}
+
+test "iterator status 1 and 2 close the borrowing group before releasing its hold" {
+    try iterator_exit(false)
+    testing::expect_err(iterator_exit(true), GuardFailure.Body)
+}
+
+test "a deadline stop ends the wait but not the group's guarded borrow obligation" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    let io_stopped: std::Io = io.within(0ns)
+    stop_with_borrow(io_stopped)
+}
+
+fn stop_with_borrow(io: std::Io) {
+    let cell = std::ReadWriteMutex<GuardedState>.new(
+        GuardedState{ count: 0, owner: "live".clone() },
+    )
+    lock mut cell {
+        taskgroup (io) {
+            spawn sleep_with_borrow(mut cell.count, io)
+        }
+        testing::expect_eq(cell.count, 11)
+    }
+}

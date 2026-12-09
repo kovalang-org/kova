@@ -1,0 +1,170 @@
+import std
+import std::http
+import std::testing
+
+fn cookie_echo(req: http::Request, _: App, _: std::Io) http::Response!std::IoError {
+    testing::expect(req.cookie("id") == "a%2Fb==")
+    testing::expect(req.cookie("ID") == "upper")
+    testing::expect(req.cookie("empty") == "")
+    testing::expect(req.cookie("flag") == null)
+    testing::expect(req.cookie("") == null)
+    testing::expect(req.cookie("missing") == null)
+    testing::expect(req.cookie("quoted") == "\"raw\"")
+    return http::Response.empty(204)
+}
+
+fn cookie_reply(_: http::Request, _: App, _: std::Io) http::Response!std::IoError {
+    var answer = http::Response.empty(204)
+    answer.headers->add_cookie(http::Cookie{ name: "id", value: "abc==", .. })
+    answer.headers->add("x-test", "between")
+    answer.headers->add_cookie(http::Cookie{ name: "id", value: "", max_age: 0s, .. })
+    answer.headers->add_cookie(
+        http::Cookie{
+            name: "short",
+            value: "on",
+            path: "/shop",
+            max_age: 500ms,
+            domain: "shop.test",
+            http_only: false,
+            same_site: http::SameSite.None,
+            ..
+        },
+    )
+    return answer
+}
+
+fn cookie_stream(req: own http::Request, _: App, io: std::Io) http::Response!std::IoError {
+    var headers = http::Headers.new()
+    headers->add_cookie(http::Cookie{ name: "id", value: "stream", .. })
+    let out = try http::Stream.open(own req, 200, headers, io)
+    return try (own out).finish(io)
+}
+
+test "cookies read the first exact name and send separate lines with safe defaults" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    var table = http::Routes<App>.new()
+    table->add(http::Method.Get, "/read", cookie_echo)
+    table->add(http::Method.Get, "/write", cookie_reply)
+    table->add(http::Method.Get, "/stream", cookie_stream)
+    let got: List<String> = try header_answers(
+        table,
+        [
+            "GET /read HTTP/1.1\r\nhost: shop\r\ncookie: flag; =ignored; id=a%2Fb==; id=second; empty=\r\nCookie: id=third; ID=upper; quoted=\"raw\"\r\n\r\n",
+            "GET /write HTTP/1.1\r\nhost: shop\r\n\r\n",
+            "GET /stream HTTP/1.1\r\nhost: shop\r\n\r\n",
+        ],
+        io,
+    )
+    testing::expect_eq(got[0], "HTTP/1.1 204 No Content\n\n")
+    testing::expect_eq(
+        got[1],
+        "HTTP/1.1 204 No Content\nset-cookie: id=abc==; Path=/; HttpOnly; Secure; SameSite=Lax\nx-test: between\nset-cookie: id=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax\nset-cookie: short=on; Path=/shop; Max-Age=1; Domain=shop.test; Secure; SameSite=None\n\n",
+    )
+    testing::expect(
+        got[2].contains("set-cookie: id=stream; Path=/; HttpOnly; Secure; SameSite=Lax\n"),
+    )
+}
+
+test "the largest cookie age rounds up without overflow" {
+    var h = http::Headers.new()
+    h->add_cookie(
+        http::Cookie{
+            name: "id",
+            value: "abc",
+            max_age: 9223372036854775807ns,
+            secure: false,
+            same_site: http::SameSite.Strict,
+            ..
+        },
+    )
+    testing::expect(
+        h.first("set-cookie") == "id=abc; Path=/; Max-Age=9223372037; HttpOnly; SameSite=Strict",
+    )
+    h->remove("Set-Cookie")
+    testing::expect(h.first("set-cookie") == null)
+}
+
+fn bad_cookie(req: http::Request, _: App, _: std::Io) http::Response!std::IoError {
+    var answer = http::Response.empty(200)
+    let kind: String = req.parameter("kind")
+    var cookie = http::Cookie{ name: "id", value: "abc", .. }
+    if kind == "age" {
+        cookie.max_age = -1ns
+    } else if kind == "none" {
+        cookie.secure = false
+        cookie.same_site = http::SameSite.None
+    } else if kind == "name" {
+        cookie.name = "id="
+    } else if kind == "value" {
+        cookie.value = "abc; injected=on"
+    } else if kind == "path" {
+        cookie.path = "/\r\nx-injected: on"
+    } else if kind == "domain" {
+        cookie.domain = "shop.test; Domain=example.test"
+    }
+    answer.headers->add_cookie(cookie)
+    if kind == "raw" {
+        let name: String = req.headers.first("x-field").clone() ?? ""
+        answer.headers->put(name, "id=abc; Path=/; HttpOnly; Secure; SameSite=Lax")
+    }
+    return answer
+}
+
+fn bad_cookie_stream(req: own http::Request, _: App, io: std::Io) http::Response!std::IoError {
+    var headers = http::Headers.new()
+    headers->add_cookie(http::Cookie{ name: "id", value: "abc\r\nx-injected: on", .. })
+    let out: http::Stream!std::IoError = http::Stream.open(own req, 200, headers, io)
+    testing::expect(out.error == std::IoError.BadHeader)
+    if out.error != null {
+        return out.error
+    }
+    return try (own out).finish(io)
+}
+
+test "invalid or raw cookies become server faults before the head goes out" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var table = http::Routes<App>.new()
+    table->add(http::Method.Get, "/bad/{kind}", bad_cookie)
+    table->add(http::Method.Get, "/bad-stream", bad_cookie_stream)
+    let got: List<String> = try header_answers(
+        table,
+        [
+            "GET /bad/age HTTP/1.1\r\nhost: shop\r\n\r\n",
+            "GET /bad/none HTTP/1.1\r\nhost: shop\r\n\r\n",
+            "GET /bad/name HTTP/1.1\r\nhost: shop\r\n\r\n",
+            "GET /bad/value HTTP/1.1\r\nhost: shop\r\n\r\n",
+            "GET /bad/path HTTP/1.1\r\nhost: shop\r\n\r\n",
+            "GET /bad/domain HTTP/1.1\r\nhost: shop\r\n\r\n",
+            "GET /bad/raw HTTP/1.1\r\nhost: shop\r\nx-field: Set-Cookie\r\n\r\n",
+            "GET /bad-stream HTTP/1.1\r\nhost: shop\r\n\r\n",
+        ],
+        io,
+    )
+    for answer in got {
+        testing::expect_eq(
+            answer,
+            "HTTP/1.1 500 Internal Server Error\ncontent-length: 0\nconnection: close\n\n",
+        )
+    }
+    testing::expect(sim.stderr().contains("GET /bad/{kind}: the handler returned BadHeader"))
+}
+
+test "Set-Cookie cannot be sent by a client even when made with add_cookie" (sim: testing::World) {
+    let client = http::Client.new(http::ClientConfig.standard())
+    let io: std::Io = sim.io()
+    let io_request: std::Io = io.within(1s)
+    var req = http::ClientRequest.new(http::Method.Get, "http://no-peer/")
+    req.headers->add_cookie(http::Cookie{ name: "id", value: "abc", .. })
+    let response: http::ClientResponse!std::IoError = client.send(req, io_request)
+    testing::expect(response.error == std::IoError.BadHeader)
+    if response.error == null {
+        testing::expect_eq(response.status, 0)
+    }
+    let out: http::ClientStream!std::IoError = http::ClientStream.open(client, req, io_request)
+    testing::expect(out.error == std::IoError.BadHeader)
+    if out.error == null {
+        (own out).discard()
+    }
+}

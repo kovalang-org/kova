@@ -1,0 +1,221 @@
+// x509_kova: `std::x509`'s side of the x509 differential (x509_diff.sh). Reads the lines
+// `x509_go list` writes, `NAME BASE64-DER`, parses each certificate as PEM text with
+// `x509::parse_pem`, and prints the fields it reads as `x509_go fields` prints Go's, or
+// `NAME error: <why>`; then the certificates of the PEM bundle, `bundle: N certificates`,
+// parsed whole. A `crypto::PublicKey`'s parts are `std`'s own, so its key is printed as Go's
+// line for the certificate prints it where it is the key Go read (`key_field`).
+import std
+import std::crypto
+import std::fs
+import std::stdout
+import std::x509
+
+fn main(args: []String, io: std::Io) u8!std::IoError {
+    if args.len() != 4 {
+        try stdout::print("usage: x509_kova CERTS_TXT BUNDLE_PEM GO_FIELDS_TXT\n", io)
+        return 2
+    }
+    var file = try fs::FileReader.open(args[1], io)
+    let text: String = try file->read_all(64 << 20, io)
+    var go_file = try fs::FileReader.open(args[3], io)
+    let go_text: String = try go_file->read_all(64 << 20, io)
+    var go_keys = List<String>.new()
+    for go_line in go_text.lines() {
+        go_keys->push(key_of(go_line))
+    }
+    var out = ""
+    var count: usize = 0
+    var at: usize = 0
+    for at < text.len() {
+        var end: usize = at
+        for end < text.len() && text[end] != '\n' {
+            end += 1
+        }
+        let line: String = text[at..<end]
+        at = end + 1
+        let fields: ?std::Cut = line.cut(" ")
+        if fields == null {
+            continue
+        }
+        out->append("${fields.before} ")
+        let go_key: String
+        if count < go_keys.len() {
+            go_key = go_keys[count].clone()
+        } else {
+            go_key = "other"
+        }
+        count += 1
+        let block = "-----BEGIN CERTIFICATE-----\n${fields.after}\n-----END CERTIFICATE-----\n"
+        let parsed: List<x509::Certificate>!x509::ParseError = x509::parse_pem(block)
+        if parsed.error != null {
+            out->append("error: ${parsed.error.kind} at ${parsed.error.at}\n")
+        } else if parsed.len() != 1 {
+            out->append("error: ${parsed.len()} certificates\n")
+        } else {
+            write_fields(parsed[0], go_key, mut out)
+            out->append("\n")
+        }
+    }
+    var bundle_file = try fs::FileReader.open(args[2], io)
+    let bundle_text: String = try bundle_file->read_all(64 << 20, io)
+    let bundle: List<x509::Certificate>!x509::ParseError = x509::parse_pem(bundle_text)
+    if bundle.error != null {
+        out->append("bundle error: ${bundle.error.kind} at ${bundle.error.at}\n")
+    } else {
+        out->append("bundle: ${bundle.len()} certificates\n")
+    }
+    try stdout::print(out, io)
+    return 0
+}
+
+// The fields, as `x509_go`'s `line` writes them; `go_key`, the key Go read, as it prints it.
+fn write_fields(c: x509::Certificate, go_key: String, out: mut String) {
+    var serial: usize = 0
+    for serial < c.serial.len() && c.serial[serial] == 0 {
+        serial += 1
+    }
+    let alg: ?crypto::SignatureAlgorithm = c.signature_algorithm
+    let sig: String
+    if alg != null {
+        sig = "${alg}"
+    } else {
+        sig = "null"
+    }
+    out->append("v=${c.version} serial=${hex(c.serial[serial..])} sig=${sig}")
+    out->append(" from=${c.not_before.unix_seconds()} to=${c.not_after.unix_seconds()}")
+    out->append(" issuer=${hex(c.raw_issuer())} subject=${hex(c.raw_subject())} key=")
+    out->append(key_field(c.public_key, go_key))
+    let constraints: ?x509::BasicConstraints = c.basic_constraints
+    if constraints == null {
+        out->append(" bc=-")
+    } else if constraints.max_path_len == null {
+        out->append(" bc=${constraints.is_ca}:-")
+    } else {
+        out->append(" bc=${constraints.is_ca}:${constraints.max_path_len}")
+    }
+    out->append(" ku=${c.key_usage ?? 0}")
+    out->append(" eku=${sorted(c.extended_key_usage)} dns=${joined(c.dns_names)}")
+    var ips = List<String>.new()
+    for ip in c.ip_addresses {
+        ips->push(hex(ip))
+    }
+    out->append(" ip=${joined(ips)}")
+    out->append(" pdns=${joined(c.permitted_dns)} xdns=${joined(c.excluded_dns)}")
+    out->append(" pip=${ranges(c.permitted_ips)} xip=${ranges(c.excluded_ips)}")
+    out->append(" aki=${or_dash(hex(c.authority_key_id))} ski=${or_dash(hex(c.subject_key_id))}")
+    out->append(" crit=${sorted(c.unhandled_critical)}")
+    out->append(" tbs=${c.raw_tbs().len()} signature=${hex(c.signature())}")
+}
+
+// The `key=` field of a line `x509_go fields` printed: `rsa:N:E`, `p256:POINT`,
+// `p384:POINT` or `other`; `other` for a line with none, as an error's.
+fn key_of(line: String) String {
+    for word in line.words() {
+        if word.starts_with("key=") {
+            return word[4..].clone()
+        }
+    }
+    return "other"
+}
+
+// The key `key`, printed as Go's line prints the key Go read, `go`, where it is that key:
+// the same, made with `crypto::PublicKey`'s constructors from what Go read, or null where
+// they refuse it, as RSA's of fewer than 2,048 bits; else what differs.
+fn key_field(key: ?crypto::PublicKey, go: String) String {
+    let made: crypto::PublicKey!crypto::CryptoError = key_made(go)
+    if made.error != null {
+        if key == null {
+            return go.clone()
+        }
+        return "a key Go reads as ${go}"
+    }
+    if key == null {
+        return "null"
+    }
+    if key != made {
+        return "another key"
+    }
+    return go.clone()
+}
+
+// The key Go printed as `go`; `CryptoError.BadKey` for `other`, as for a key
+// `crypto::PublicKey` refuses.
+fn key_made(go: String) crypto::PublicKey!crypto::CryptoError {
+    let kind: ?std::Cut = go.cut(":")
+    if kind == null {
+        return crypto::CryptoError.BadKey
+    }
+    if kind.before == "rsa" {
+        let parts: ?std::Cut = kind.after.cut(":")
+        if parts != null {
+            return try crypto::PublicKey.rsa(unhex(parts.before), u64.parse(parts.after) ?? 0)
+        }
+    }
+    let point: List<u8> = unhex(kind.after)
+    if kind.before == "p256" && point.len() == 65 {
+        return try crypto::PublicKey.p256(point[1..<33], point[33..])
+    }
+    if kind.before == "p384" && point.len() == 97 {
+        return try crypto::PublicKey.p384(point[1..<49], point[49..])
+    }
+    return crypto::CryptoError.BadKey
+}
+
+// The bytes of lowercase hex, two digits each.
+fn unhex(text: String) List<u8> {
+    var out = List<u8>.new()
+    var i: usize = 0
+    for i + 1 < text.len() {
+        out->push(digit(text[i]) * 16 + digit(text[i + 1]))
+        i += 2
+    }
+    return out
+}
+
+fn digit(ch: u8) u8 {
+    if ch >= 'a' {
+        return ch - 'a' + 10
+    }
+    return ch - '0'
+}
+
+fn ranges(list: []x509::IpRange) String {
+    var texts = List<String>.new()
+    for r in list {
+        texts->push("${hex(r.address)}/${hex(r.mask)}")
+    }
+    return joined(texts)
+}
+
+// The bytes in lowercase hex, two digits each.
+fn hex(bytes: []u8) String {
+    var out = ""
+    for b in bytes {
+        out->append("${b:02x}")
+    }
+    return out
+}
+
+fn sorted(texts: []String) String {
+    var copy: List<String> = texts.clone()
+    copy->sort_by(before)
+    return joined(copy)
+}
+
+fn before(a: String, b: String) bool {
+    return a < b
+}
+
+fn joined(texts: []String) String {
+    if texts.len() == 0 {
+        return "-"
+    }
+    return texts.join(",")
+}
+
+fn or_dash(text: String) String {
+    if text.len() == 0 {
+        return "-"
+    }
+    return text.clone()
+}

@@ -1,0 +1,339 @@
+"""A cached verdict belongs to the selected, built test and its inputs."""
+from concurrent.futures import ThreadPoolExecutor
+import os
+from pathlib import Path
+import resource
+import shutil
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'tools'))
+from kova_output import has_test_rows, test_counts, test_report  # noqa: E402
+
+kova, work = map(Path, sys.argv[1:])
+LINUX = sys.platform.startswith('linux')
+env = dict(os.environ, XDG_CACHE_HOME=str(work / 'cache'), KOVA_CACHE_MIB='64')
+env.pop('KOVA_TEST_FRESH', None)
+
+
+def put(path, text):
+    path = work / path
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+    return path
+
+
+def run(*flags, cwd='app', status=0, stack=None, exe=kova, **env_override):
+    def limit_stack():
+        _, hard = resource.getrlimit(resource.RLIMIT_STACK)
+        resource.setrlimit(resource.RLIMIT_STACK, (stack, hard))
+
+    result = subprocess.run([exe, 'test', *flags], cwd=work / cwd, capture_output=True,
+                            env=dict(env, **env_override), text=True, timeout=30,
+                            preexec_fn=limit_stack if stack is not None else None)
+    assert result.returncode == status, (flags, result)
+    return result.stdout
+
+
+def verdicts(output, **tests):
+    report = test_report(output)
+    assert report is not None, output
+    rows = {row.name: row.status for row in report[1]}
+    assert rows == tests, output
+
+
+put('app/kova.toml', 'name = "app"\nversion = "0.1.0"\n')
+answer = put('app/src/number/number.kova', 'pub fn answer() u32 {\n    return 42\n}\n')
+put('app/src/number/number.test.kova', 'test "sibling" {}\n')
+put('app/cmd/show/main.kova', 'fn main() {}\n')
+put('app/cmd/show/main.test.kova', 'test "command" {}\n')
+put('app/src/app.test.kova', '''import app::number
+import std
+import std::fs
+import std::testing
+import std::time
+
+fn show() {
+    debug_print("not cached")
+}
+
+fn invoke(action: fn()) {
+    action()
+}
+
+test "plain" {
+    testing::expect_eq(number::answer(), 42)
+}
+
+fn cutoff_ends_receive(rx: std::Receiver<u64>, cpu: std::Cpu) bool {
+    return rx.receive(cpu) == null && cpu.cancelled()
+}
+
+test "world" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    // A CPU task's channel wait is bounded by the simulated clock, not the host's.
+    let cpu = io.cpu()
+    let stop = std::Stop.new()
+    let cpu_cutoff = cpu.until(stop.after(2s))
+    let ch = std::Channel<u64>.new(0)
+    let start = time::monotonic(io)
+    stop.request()
+    testing::expect(!cpu_cutoff.cancelled())
+    let cancelled: bool
+    taskgroup (cpu_cutoff) {
+        cancelled = spawn cutoff_ends_receive(ch.receiver, cpu_cutoff)
+    }
+    testing::expect(cancelled)
+    testing::expect_eq(time::monotonic(io) - start, 2s)
+    if try fs::stat("/work/testdata/input", io) != null {
+        var f = try fs::FileReader.open("/work/testdata/input", io)
+        testing::expect_eq(try f->read_all(16, io), "good")
+    }
+}
+
+test "real" (io: std::Io) {
+    testing::expect(try fs::stat("app.test.kova", io) != null)
+}
+
+test "debug" {
+    invoke(show)
+}
+
+test "stop request state" {
+    let stop = std::Stop.new()
+    let delayed: std::Stop = stop.after(1h)
+    stop.request()
+    testing::expect(!delayed.requested())
+}
+
+test "salted" {
+    testing::expect(u64(1).hash() != u64(2).hash())
+}
+
+test "panic" panics "expected" {
+    panic("expected message")
+}
+''')
+cold = dict.fromkeys(('plain', 'world', 'real', 'debug', 'stop request state', 'salted', 'panic', 'sibling', 'command'), 'pass')
+warm = cold | dict.fromkeys(('plain', 'world', 'stop request state', 'panic', 'sibling', 'command'), 'cached')
+verdicts(run('--no-cache'), **cold)
+verdicts(run(KOVA_TEST_FRESH='1'), **cold)
+verdicts(run(), **cold)  # Neither override writes a receipt.
+out = run()
+verdicts(out, **warm)
+assert test_counts(out, 9, cached=6) and ': not cached\n' in out, out
+verdicts(run(LD_BIND_NOW='1'), **cold)
+verdicts(run('--seed=17'), **cold)
+verdicts(run('--internal-checked-heap'), **cold)
+
+# Listing cannot write passes, and matching a cached name never runs an unselected test.
+select = ('src/number/number.test.kova', '--name=sibling')
+assert run('--list', *select) == 'src/number/number.test.kova: sibling\n'
+verdicts(run(*select), sibling='pass')
+verdicts(run(*select), sibling='cached')
+assert not run(select[0], '--name=plain', status=1)
+verdicts(run('cmd/show'), command='pass')
+verdicts(run('cmd/show/main.test.kova', '--name=command'), command='cached')
+
+# A missing tree was cacheable. An empty directory, changed bytes and a dangling link are not.
+fixtures = work / 'app/src/testdata'
+fixtures.mkdir()
+verdicts(run(), **(warm | {'world': 'pass'}))
+fixture = put('app/src/testdata/input', 'good')
+verdicts(run(), **(warm | {'world': 'pass'}))
+fixture.write_text('bad')
+verdicts(run(status=1), **(warm | {'world': 'FAIL'}))
+verdicts(run(status=1), **(warm | {'world': 'FAIL'}))
+fixture.unlink()
+fixtures.rmdir()
+fixtures.symlink_to('missing-target')
+verdicts(run(), **(warm | {'world': 'pass'}))
+fixtures.unlink()
+verdicts(run(), **warm)
+
+# One reached body changes the whole emitted image. No result from that image is a hit yet.
+answer.write_text(answer.read_text().replace('42', '43'))
+verdicts(run(status=1), **(cold | {'plain': 'FAIL'}))
+verdicts(run(status=1), **(warm | {'plain': 'FAIL'}))
+
+# Local dependencies are read in place; their emitted code must invalidate a pass.
+put('consumer/kova.toml', 'name = "consumer"\nversion = "0.1.0"\n\n[deps]\nsupplier = { path = "../supplier" }\n')
+put('supplier/kova.toml', 'name = "supplier"\nversion = "0.1.0"\n')
+supplier = put('supplier/src/answer.kova', 'pub fn answer() u32 {\n    return 42\n}\n')
+put('consumer/src/bridge/bridge.kova', '''import supplier
+
+pub fn answer() u32 {
+    return supplier::answer()
+}
+''')
+put('consumer/src/helper.test.kova', '''import consumer::bridge
+
+fn answer() u32 {
+    return bridge::answer()
+}
+''')
+put('consumer/src/use.test.kova', '''import std::testing
+
+test "local dependency" {
+    testing::expect_eq(answer(), 42)
+}
+''')
+select = ('src/use.test.kova',)
+verdicts(run(*select, cwd='consumer'), **{'local dependency': 'pass'})
+verdicts(run(*select, cwd='consumer'), **{'local dependency': 'cached'})
+# A layout-only change beyond the selected test's helper must fail before any cache lookup.
+misnamed = supplier.rename(supplier.with_name('Answer.kova'))
+out = run(*select, cwd='consumer', status=1)
+assert '../supplier/src/Answer.kova:1:1: error[file-name]' in out, out
+assert not has_test_rows(out), out
+misnamed.rename(supplier)
+verdicts(run(*select, cwd='consumer'), **{'local dependency': 'cached'})
+supplier.write_text(supplier.read_text().replace('42', '43'))
+verdicts(run(*select, cwd='consumer', status=1), **{'local dependency': 'FAIL'})
+
+# A real C call can observe or change the host, even without an Io parameter.
+put('foreign/kova.toml', 'name = "foreign"\nversion = "0.1.0"\n\n[c]\nsources = ["answer.c"]\n')
+put('foreign/c.h', 'int answer(void);\n')
+foreign = put('foreign/answer.c', 'int answer(void) { return 42; }\n')
+put('foreign/src/foreign.test.kova', '''import c
+
+#c(never_blocks)
+test "calls C" {
+    if c::answer() != 42 {
+        panic("C must run")
+    }
+}
+''')
+for _ in range(2):
+    verdicts(run(cwd='foreign'), **{'calls C': 'pass'})
+foreign.write_text(foreign.read_text().replace('42', '43'))
+verdicts(run(cwd='foreign', status=1), **{'calls C': 'FAIL'})
+
+# An expected-panic receipt includes the required message, not just the test entry code.
+put('note.test.kova', 'test "criterion" panics "right" {\n    panic("right message")\n}\n')
+verdicts(run('note.test.kova', cwd='.'), criterion='pass')
+verdicts(run('note.test.kova', cwd='.'), criterion='cached')
+put('note.test.kova', 'test "criterion" panics "wrong" {\n    panic("right message")\n}\n')
+for _ in range(2):
+    verdicts(run('note.test.kova', cwd='.', status=1), criterion='FAIL')
+
+# A raw pointer's object representation can expose ASLR without C or Io.
+put('address.test.kova', '''import std::ptr
+import std::testing
+
+fn first_byte() u8 {
+    let x: u64 = 42
+    let p = ptr::of(x)
+    let bytes: Ptr<u8> = ptr::cast(ptr::of(p))
+    return ptr::read_bytes(bytes, 8)[0]
+}
+
+test "address bytes" {
+    let byte: u8 = first_byte()
+    testing::expect(u16(byte) < 256)
+}
+''')
+for _ in range(2):
+    verdicts(run('address.test.kova', cwd='.'), **{'address bytes': 'pass'})
+
+# Explicit resource limits aren't test arguments, but can change a verdict.
+_, hard_stack = resource.getrlimit(resource.RLIMIT_STACK)
+# 70 000 frames of `recurse`, 80 bytes each on x86-64 and 48 on arm64, overflow 2 MiB, not 8 MiB.
+low, high = 2 << 20, 8 << 20
+if hard_stack == resource.RLIM_INFINITY or hard_stack >= high:
+    recursion = '''fn recurse(n: u32) u32 {
+    if n == 0 {
+        return 0
+    }
+    return 1 + recurse(n - 1)
+}
+
+test "finite recursion"CRITERION {
+    if recurse(70_000) != 70_000 {
+        panic("wrong result")
+    }
+}
+'''
+    put('overflow.test.kova', recursion.replace('CRITERION', ' panics "stack overflow"'))
+    put('finite.test.kova', recursion.replace('CRITERION', ''))
+    finite = 'finite recursion'
+    verdicts(run('finite.test.kova', cwd='.', stack=high), **{finite: 'pass'})
+    verdicts(run('finite.test.kova', cwd='.', stack=high), **{finite: 'cached'})
+    verdicts(run('finite.test.kova', cwd='.', stack=low, status=1), **{finite: 'FAIL'})
+    for _ in range(2):
+        verdicts(run('overflow.test.kova', cwd='.', stack=low), **{finite: 'pass'})
+    verdicts(run('overflow.test.kova', cwd='.', stack=high, status=1), **{finite: 'FAIL'})
+
+# Release, sanitizers and a zero cache budget do not take a warm dev pass.
+solo = ('cmd/show/main.test.kova',)
+verdicts(run(*solo), command='cached')
+verdicts(run(*solo, '--release'), command='pass')
+verdicts(run(*solo, '--internal-test-timeout=10'), command='pass')
+if shutil.which('clang') and LINUX:  # Sanitized code is made on Linux alone.
+    verdicts(run(*solo, '--sanitize', CC='clang'), command='pass')
+verdicts(run(*solo, KOVA_CACHE_MIB='0'), command='pass')
+
+# Drop a corrupted pass, then race publishers in the same cache.
+isolated = dict(XDG_CACHE_HOME=str(work / 'isolated'))
+verdicts(run(*solo, **isolated), command='pass')
+store = work / 'isolated/kova/store-v1'
+[blob] = [p for p in store.glob('??/*') if not p.name.startswith('.') and p.read_bytes().endswith(b'pass')]
+data = blob.read_bytes()
+blob.write_bytes(data[:-1] + b'x')
+verdicts(run(*solo, **isolated), command='pass')
+blob.write_bytes(data[:-1])
+verdicts(run(*solo, **isolated), command='pass')
+blob.unlink()
+with ThreadPoolExecutor(2) as workers:
+    for output in workers.map(lambda _: run(*solo, **isolated), range(2)):
+        assert test_report(output)[1][0].status in ('pass', 'cached'), output
+verdicts(run(*solo, **isolated), command='cached')
+
+# Change an installation without touching the compiler binary or emitted test image.
+install = work / 'install/kova'
+rel_runtime = Path('kova-runtime/libkova-runtime-dev.so' if LINUX else 'kova-runtime/libkova-runtime-dev-threads.dylib')
+runtime = install.parent / rel_runtime
+runtime.parent.mkdir(parents=True)
+subprocess.run(['cp', '--reflink=auto' if LINUX else '-c', kova, install], check=True)
+shutil.copyfile(kova.parent / rel_runtime, runtime)
+put('runtime/sequence.test.kova', '''import std
+import std::fs
+import std::time
+
+test "wait for parent" (io: std::Io) {
+    try fs::FileWriter.open("started", fs::IfExists.Truncate, io)
+    for try fs::stat("continue", io) == null {
+        try time::sleep(10ms, io)
+    }
+}
+
+test "plain" {}
+''')
+resume = put('runtime/continue', '')
+verdicts(run('sequence.test.kova', cwd='runtime', exe=install), **{'wait for parent': 'pass', 'plain': 'pass'})
+verdicts(run('sequence.test.kova', cwd='runtime', exe=install), **{'wait for parent': 'pass', 'plain': 'cached'})
+with runtime.open('ab') as dso:
+    dso.write(b'\x00')  # A different installed file, still loadable.
+verdicts(run('sequence.test.kova', cwd='runtime', exe=install), **{'wait for parent': 'pass', 'plain': 'pass'})
+
+# The first child has mapped the runtime; the second must not use its old receipt.
+resume.unlink()
+started = work / 'runtime/started'
+started.unlink()
+with subprocess.Popen([install, 'test', 'sequence.test.kova'], cwd=started.parent,
+                      env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
+    try:
+        deadline = time.monotonic() + 15
+        while not started.exists() and child.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert started.exists(), 'test never entered the runtime'
+        runtime.unlink()
+        resume.touch()
+        out, err = child.communicate(timeout=15)
+        assert child.returncode != 0 and 'NativeRuntimeMissing' in out + err and not has_test_rows(out, 'cached'), (out, err)
+    finally:
+        if child.poll() is None:
+            child.kill()
+
+print('test passes: cache hits, live inputs, selection, edits, overrides, corruption and concurrent publication')

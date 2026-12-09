@@ -1,0 +1,285 @@
+// `std::tls`: TLS 1.3 and TLS 1.2 client connections over TCP. Use `tls::Roots` to
+// configure which certificates to trust and `tls::Connection` to read and write securely.
+//
+// This file implements the TLS 1.3 key schedule (RFC 8446, section 7.1). The key schedule
+// takes the endpoint role where client and server derive different values.
+//
+// The transcript is a `List<u8>` of the handshake messages, each appended as it is sent or
+// read, and hashed whole where a secret or a Finished message needs its hash: C keeps no
+// hash state between calls, and a client hashes it five times a handshake.
+import std
+import std::crypto
+
+// The side of a connection a key schedule, a record layer or a handshake works for.
+enum Side implements std::Equality {
+    Client,
+    Server,
+}
+
+// A cipher suite: an AEAD and a hash, TLS 1.3's (RFC 8446, B.4), or TLS 1.2's, whose
+// name also says how the server's key exchange is signed: ECDHE with an ECDSA or an RSA key
+// (RFC 8422, 6; RFC 5289; RFC 7905). The hash of a TLS 1.2 suite is its PRF's.
+enum Suite implements std::Equality {
+    // TLS_AES_128_GCM_SHA256, 0x1301, where `crypto::aes_gcm_available()`.
+    Aes128GcmSha256,
+    // TLS_AES_256_GCM_SHA384, 0x1302, where `crypto::aes_gcm_available()`.
+    Aes256GcmSha384,
+    // TLS_CHACHA20_POLY1305_SHA256, 0x1303.
+    ChaCha20Poly1305Sha256,
+    // TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256, 0xc02b, where `crypto::aes_gcm_available()`.
+    EcdheEcdsaAes128GcmSha256,
+    // TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256, 0xc02f, where `crypto::aes_gcm_available()`.
+    EcdheRsaAes128GcmSha256,
+    // TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384, 0xc02c, where `crypto::aes_gcm_available()`.
+    EcdheEcdsaAes256GcmSha384,
+    // TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384, 0xc030, where `crypto::aes_gcm_available()`.
+    EcdheRsaAes256GcmSha384,
+    // TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256, 0xcca9.
+    EcdheEcdsaChaCha20Poly1305Sha256,
+    // TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256, 0xcca8.
+    EcdheRsaChaCha20Poly1305Sha256,
+}
+
+// The suites a client offers, in its order of preference, as Go's: TLS 1.3's, then TLS
+// 1.2's, ECDSA's before RSA's of each AEAD. Where the machine runs AES-GCM (`aes`),
+// AES-128-GCM, AES-256-GCM, then ChaCha20-Poly1305, which is slower there; else
+// ChaCha20-Poly1305 alone, since an AES-GCM key can't be made.
+fn offered_suites(aes: bool) List<Suite> {
+    if aes {
+        return List<Suite>.from([
+            Suite.Aes128GcmSha256,
+            Suite.Aes256GcmSha384,
+            Suite.ChaCha20Poly1305Sha256,
+            Suite.EcdheEcdsaAes128GcmSha256,
+            Suite.EcdheRsaAes128GcmSha256,
+            Suite.EcdheEcdsaAes256GcmSha384,
+            Suite.EcdheRsaAes256GcmSha384,
+            Suite.EcdheEcdsaChaCha20Poly1305Sha256,
+            Suite.EcdheRsaChaCha20Poly1305Sha256,
+        ])
+    }
+    return List<Suite>.from([
+        Suite.ChaCha20Poly1305Sha256,
+        Suite.EcdheEcdsaChaCha20Poly1305Sha256,
+        Suite.EcdheRsaChaCha20Poly1305Sha256,
+    ])
+}
+
+// Whether the suite is TLS 1.2's.
+fn (s: Suite).tls12() bool {
+    match s {
+        Suite.Aes128GcmSha256, Suite.Aes256GcmSha384, Suite.ChaCha20Poly1305Sha256 => return false
+        Suite.EcdheEcdsaAes128GcmSha256,
+        Suite.EcdheRsaAes128GcmSha256,
+        Suite.EcdheEcdsaAes256GcmSha384,
+        Suite.EcdheRsaAes256GcmSha384,
+        Suite.EcdheEcdsaChaCha20Poly1305Sha256,
+        Suite.EcdheRsaChaCha20Poly1305Sha256 => return true
+    }
+}
+
+// Whether the suite, TLS 1.2's, takes a server's ECDSA key, else an RSA one; TLS 1.3's
+// take either.
+fn (s: Suite).ecdsa() bool {
+    match s {
+        Suite.EcdheEcdsaAes128GcmSha256,
+        Suite.EcdheEcdsaAes256GcmSha384,
+        Suite.EcdheEcdsaChaCha20Poly1305Sha256 => return true
+        Suite.Aes128GcmSha256,
+        Suite.Aes256GcmSha384,
+        Suite.ChaCha20Poly1305Sha256,
+        Suite.EcdheRsaAes128GcmSha256,
+        Suite.EcdheRsaAes256GcmSha384,
+        Suite.EcdheRsaChaCha20Poly1305Sha256 => return false
+    }
+}
+
+// The suite's number on the wire (RFC 8446, B.4).
+fn (s: Suite).code() u16 {
+    match s {
+        Suite.Aes128GcmSha256 => return 0x1301
+        Suite.Aes256GcmSha384 => return 0x1302
+        Suite.ChaCha20Poly1305Sha256 => return 0x1303
+        Suite.EcdheEcdsaAes128GcmSha256 => return 0xc02b
+        Suite.EcdheRsaAes128GcmSha256 => return 0xc02f
+        Suite.EcdheEcdsaAes256GcmSha384 => return 0xc02c
+        Suite.EcdheRsaAes256GcmSha384 => return 0xc030
+        Suite.EcdheEcdsaChaCha20Poly1305Sha256 => return 0xcca9
+        Suite.EcdheRsaChaCha20Poly1305Sha256 => return 0xcca8
+    }
+}
+
+// The suite's hash, its HKDF's or PRF's, and its transcript's.
+fn (s: Suite).hash_algorithm() crypto::HashAlgorithm {
+    match s {
+        Suite.Aes128GcmSha256,
+        Suite.ChaCha20Poly1305Sha256,
+        Suite.EcdheEcdsaAes128GcmSha256,
+        Suite.EcdheRsaAes128GcmSha256,
+        Suite.EcdheEcdsaChaCha20Poly1305Sha256,
+        Suite.EcdheRsaChaCha20Poly1305Sha256 => return crypto::HashAlgorithm.Sha256
+        Suite.Aes256GcmSha384, Suite.EcdheEcdsaAes256GcmSha384, Suite.EcdheRsaAes256GcmSha384 => {
+            return crypto::HashAlgorithm.Sha384
+        }
+    }
+}
+
+fn (s: Suite).aead() crypto::AeadAlgorithm {
+    match s {
+        Suite.Aes128GcmSha256, Suite.EcdheEcdsaAes128GcmSha256, Suite.EcdheRsaAes128GcmSha256 => {
+            return crypto::AeadAlgorithm.Aes128Gcm
+        }
+        Suite.Aes256GcmSha384, Suite.EcdheEcdsaAes256GcmSha384, Suite.EcdheRsaAes256GcmSha384 => {
+            return crypto::AeadAlgorithm.Aes256Gcm
+        }
+        Suite.ChaCha20Poly1305Sha256,
+        Suite.EcdheEcdsaChaCha20Poly1305Sha256,
+        Suite.EcdheRsaChaCha20Poly1305Sha256 => return crypto::AeadAlgorithm.ChaCha20Poly1305
+    }
+}
+
+// HKDF-Expand-Label (RFC 8446, 7.1): `n` bytes from `secret`, under the label
+// `tls13 ` + `label`, with `context`. Each argument is this module's own: a label of the
+// RFC's, a hash at most for `context`, a key, an IV or a hash's length for `n`.
+fn expand_label(
+    hash: crypto::HashAlgorithm,
+    secret: crypto::Secret,
+    label: String,
+    context: []u8,
+    n: usize,
+) crypto::Secret {
+    var info = List<u8>.new()
+    put16(mut info, u16(n))
+    info->push(u8(6 + label.len()))
+    info->append("tls13 ")
+    info->append(label)
+    info->push(u8(context.len()))
+    info->append(context)
+    return secret.hkdf_expand(hash, info, n)
+}
+
+// Derive-Secret (RFC 8446, 7.1): the secret of `label` and the transcript `messages`.
+fn derive_secret(
+    hash: crypto::HashAlgorithm,
+    secret: crypto::Secret,
+    label: String,
+    messages: []u8,
+) crypto::Secret {
+    return expand_label(hash, secret, label, hash.digest(messages), hash.digest_length())
+}
+
+// How far a key schedule has come: each stage's secret is extracted from the last's.
+enum Stage implements std::Equality {
+    Early,
+    Handshake,
+    Master,
+}
+
+// The key schedule of one connection (RFC 8446, 7.1): the secret of the stage it is at.
+struct Schedule {
+    suite: Suite,
+    stage: Stage,
+    secret: crypto::Secret,
+}
+
+// A schedule at its start, the early secret, with no pre-shared key: extracted from zeros.
+fn Schedule.new(suite: Suite) Schedule {
+    let hash: crypto::HashAlgorithm = suite.hash_algorithm()
+    let zeros = List<u8>.filled(hash.digest_length(), 0)
+    let early = crypto::Secret.from(zeros).hkdf_extract(hash, zeros)
+    return Schedule{ suite: suite, stage: Stage.Early, secret: own early }
+}
+
+// The next stage's secret: extracted from `input` with this stage's `derived` secret as
+// the salt.
+fn (s: mut Schedule)->extract(next: Stage, input: crypto::Secret) {
+    let hash: crypto::HashAlgorithm = s.suite.hash_algorithm()
+    let salt: crypto::Secret = derive_secret(hash, s.secret, "derived", "")
+    s.secret = input.hkdf_extract(hash, salt.bytes())
+    s.stage = next
+}
+
+// Moves from the early secret to the handshake secret, with `shared`, the (EC)DHE secret.
+fn (s: mut Schedule)->handshake(shared: crypto::Secret) {
+    if s.stage != Stage.Early {
+        panic("tls::Schedule.handshake at ${s.stage}: it follows `new`, once")
+    }
+    s->extract(Stage.Handshake, shared)
+}
+
+// Moves from the handshake secret to the master secret.
+fn (s: mut Schedule)->master() {
+    if s.stage != Stage.Handshake {
+        panic("tls::Schedule.master at ${s.stage}: it follows `handshake`, once")
+    }
+    let zeros = List<u8>.filled(s.suite.hash_algorithm().digest_length(), 0)
+    s->extract(Stage.Master, crypto::Secret.from(zeros))
+}
+
+// The traffic secrets of this stage, from the transcript `messages`: the handshake's after
+// ServerHello, the application's after the server's Finished.
+fn (s: Schedule).traffic(messages: []u8) Traffic {
+    var labels: [_]String = ["c hs traffic", "s hs traffic"]
+    match s.stage {
+        Stage.Early => panic("tls::Schedule.traffic at the early stage: early data isn't built")
+        Stage.Handshake => {}
+        Stage.Master => labels = ["c ap traffic", "s ap traffic"]
+    }
+    let hash: crypto::HashAlgorithm = s.suite.hash_algorithm()
+    let context: List<u8> = hash.digest(messages)
+    return Traffic{
+        suite: s.suite,
+        client: expand_label(hash, s.secret, labels[0], context, hash.digest_length()),
+        server: expand_label(hash, s.secret, labels[1], context, hash.digest_length()),
+    }
+}
+
+// One stage's traffic secrets, the client's and the server's: what each side seals its
+// records under, and its Finished message's key at the handshake stage.
+struct Traffic {
+    suite: Suite,
+    client: crypto::Secret,
+    server: crypto::Secret,
+}
+
+// The secret `side` writes under.
+fn (t: Traffic).of(side: Side) crypto::Secret {
+    match side {
+        Side.Client => return crypto::Secret.from(t.client.bytes())
+        Side.Server => return crypto::Secret.from(t.server.bytes())
+    }
+}
+
+// The record keys of `side`: it seals under its own secret and opens under its peer's.
+fn (t: Traffic).keys(side: Side) RecordKeys {
+    let peer: Side
+    if side == Side.Client {
+        peer = Side.Server
+    } else {
+        peer = Side.Client
+    }
+    return RecordKeys{
+        write: RecordKey.new(t.suite, t.of(side)),
+        read: RecordKey.new(t.suite, t.of(peer)),
+    }
+}
+
+// The verify_data of the Finished message `side` sends (RFC 8446, 4.4.4): the HMAC of the
+// transcript `messages` under the finished key of its handshake secret.
+fn (t: Traffic).finished(side: Side, messages: []u8) List<u8> {
+    let hash: crypto::HashAlgorithm = t.suite.hash_algorithm()
+    return t.finished_key(side).hmac(hash, hash.digest(messages))
+}
+
+// Whether `sent` is the verify_data of the Finished message `side` sends, of the transcript
+// `messages`, as `finished` gives it: `crypto::CryptoError.BadTag` where it isn't.
+fn (t: Traffic).check_finished(side: Side, messages: []u8, sent: []u8) !crypto::CryptoError {
+    let hash: crypto::HashAlgorithm = t.suite.hash_algorithm()
+    try t.finished_key(side).verify_hmac(hash, hash.digest(messages), sent)
+}
+
+// The finished key of `side`'s handshake secret (RFC 8446, 4.4.4).
+fn (t: Traffic).finished_key(side: Side) crypto::Secret {
+    let hash: crypto::HashAlgorithm = t.suite.hash_algorithm()
+    return expand_label(hash, t.of(side), "finished", "", hash.digest_length())
+}

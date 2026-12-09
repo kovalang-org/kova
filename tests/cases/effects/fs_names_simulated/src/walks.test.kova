@@ -1,0 +1,144 @@
+// More edges of a walk through links, each a program over a directory `dir` that is there
+// and empty, given an `io`, run on a simulated disk and on the real one, where each must
+// agree: a link to `/`, a loop of two, a long target, `..` in a target, and `remove_tree` past
+// links in the tree; on the simulated disk, Linux's 40 links counted over the whole walk.
+import c
+import std
+import std::fs
+import std::testing
+
+// A link to `/` is `/`, and `..` there is `/` still. A loop of two links is an error to
+// whatever goes through it, `mkdir` too, but a writer that must be new is refused by the link.
+fn walk_edges(dir: String, io: std::Io) !std::IoError {
+    try fs::symlink("/", "${dir}/root", io)
+    for pair in [["${dir}/root", "/"], ["${dir}/root/..", "/"]] {
+        let resolved: String = try real_path(pair[0], io)
+        testing::expect_eq(resolved, pair[1])
+    }
+    let same: bool = try fs::same_file("${dir}/root", "/", io)
+    testing::expect(same)
+    let top: fs::Kind = try kind("${dir}/root/", io)
+    testing::expect(top == fs::Kind.Dir)
+    try fs::symlink("b", "${dir}/a", io)
+    try fs::symlink("a", "${dir}/b", io)
+    testing::expect_err(fs::stat("${dir}/a", io), std::IoError.Other)
+    testing::expect_err(fs::stat("${dir}/a/x", io), std::IoError.Other)
+    testing::expect_err(fs::mkdir("${dir}/a", io), std::IoError.Other)
+    testing::expect_err(
+        fs::FileWriter.open("${dir}/a", fs::IfExists.Truncate, io),
+        std::IoError.Other,
+    )
+    testing::expect_err(
+        fs::FileWriter.open("${dir}/a", fs::IfExists.Fail, io),
+        std::IoError.AlreadyExists,
+    )
+    try fs::remove("${dir}/a", io)
+    // `..` in a target is the directory above the link's, on the disk.
+    let base: String = try real_path(dir, io)
+    try fs::mkdir("${dir}/m/n", io)
+    try fs::symlink("..", "${dir}/m/n/up", io)
+    try fs::symlink("../../m/./n/", "${dir}/m/n/odd", io)
+    let up: String = try real_path("${dir}/m/n/up/n/up", io)
+    testing::expect_eq(up, "${base}/m")
+    let odd: String = try real_path("${dir}/m/n/odd/odd/..", io)
+    testing::expect_eq(odd, "${base}/m")
+}
+
+// A target is held whole, 1,000 bytes too, and the same link is the same bytes, not a prefix.
+// The longest an OS holds is its own.
+fn target_edges(dir: String, io: std::Io) !std::IoError {
+    var long = ""
+    for _ in 0..<500 {
+        long->append("x/")
+    }
+    let held: String = long
+    try fs::symlink(held, "${dir}/long", io)
+    try fs::symlink(held, "${dir}/long", io)
+    let read_back: String = try target("${dir}/long", io)
+    testing::expect_eq(read_back, held)
+    try fs::symlink("f.txtX", "${dir}/longer", io)
+    testing::expect_err(fs::symlink("f.txt", "${dir}/longer", io), std::IoError.AlreadyExists)
+    try fs::symlink("f.t", "${dir}/shorter", io)
+    testing::expect_err(fs::symlink("f.txt", "${dir}/shorter", io), std::IoError.AlreadyExists)
+}
+
+// The simulated disk's 40 links, Linux's, are counted over the whole walk: 20 to a directory,
+// then 20 to a file, and no more. The real disk's limit is its OS's.
+fn count_edges(dir: String, io: std::Io) !std::IoError {
+    try fs::mkdir("${dir}/c", io)
+    try create("${dir}/c/y.txt", "y", io)
+    try fs::symlink("c", "${dir}/c0", io)
+    for i in 1..<20 {
+        try fs::symlink("c${i - 1}", "${dir}/c${i}", io)
+    }
+    try fs::symlink("y.txt", "${dir}/c/f0", io)
+    for i in 1..<21 {
+        try fs::symlink("f${i - 1}", "${dir}/c/f${i}", io)
+    }
+    let forty: String = try read("${dir}/c19/f19", io)
+    testing::expect_eq(forty, "y")
+    testing::expect_err(fs::stat("${dir}/c19/f20", io), std::IoError.Other)
+}
+
+// `remove_tree` never follows a link in the tree, to the tree or out of it, but a link before
+// the last name is walked through. `chmod` goes through a link followed by `/`.
+fn tree_edges(dir: String, io: std::Io) !std::IoError {
+    let base: String = try real_path(dir, io)
+    try fs::mkdir("${dir}/x", io)
+    try create("${dir}/x/y.txt", "y", io)
+    try fs::symlink("x", "${dir}/d0", io)
+    for i in 1..<6 {
+        try fs::symlink("d${i - 1}", "${dir}/d${i}", io)
+    }
+    try fs::mkdir("${dir}/t/u", io)
+    try fs::symlink("../../x", "${dir}/t/u/out", io)
+    try fs::symlink("..", "${dir}/t/u/tree", io)
+    try fs::symlink("${base}/x", "${dir}/t/absolute", io)
+    try fs::symlink("/", "${dir}/t/root", io)
+    try fs::remove_tree("${dir}/t", io)
+    try fs::symlink("x", "${dir}/tx", io)
+    try fs::remove_tree("${dir}/tx/", io)
+    let kept: String = try read("${dir}/x/y.txt", io)
+    testing::expect_eq(kept, "y")
+    try fs::mkdir("${dir}/x/z/w", io)
+    try fs::remove_tree("${dir}/d3/z", io)
+    let gone: ?fs::Stat = try fs::stat("${dir}/x/z", io)
+    testing::expect(gone == null)
+    try fs::chmod("${dir}/d5/", 0o711, io)
+    let changed: u32 = try mode("${dir}/x", io)
+    testing::expect_eq(changed, 0o711)
+}
+
+// `mkdir` through a link into a directory that can't be searched is refused, not
+// `AlreadyExists`: the walk failed, not the name.
+fn refused_edges(dir: String, io: std::Io) !std::IoError {
+    try fs::mkdir("${dir}/shut", io)
+    try fs::symlink("shut/inside", "${dir}/l", io)
+    try fs::chmod("${dir}/shut", 0o000, io)
+    testing::expect_err(fs::mkdir("${dir}/l", io), std::IoError.PermissionDenied)
+    testing::expect_err(fs::same_file("${dir}/l", dir, io), std::IoError.PermissionDenied)
+    try fs::chmod("${dir}/shut", 0o755, io)
+}
+
+test "walks through links" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let dir: String = try fresh_simulated("walks", io)
+    try walk_edges(dir, io)
+    try target_edges(dir, io)
+    try count_edges(dir, io)
+    try tree_edges(dir, io)
+    try refused_edges(dir, io)
+}
+
+#c(never_blocks)
+test "walks through links, on the real disk" (io: std::Io) {
+    let dir: String = try fs::mkdtemp(io)
+    try walk_edges(dir, io)
+    try target_edges(dir, io)
+    try tree_edges(dir, io)
+    // The superuser is refused nothing.
+    if c::geteuid() != 0 {
+        try refused_edges(dir, io)
+    }
+    try fs::remove_tree(dir, io)
+}

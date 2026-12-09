@@ -1,0 +1,308 @@
+import std
+import std::http
+import std::net
+
+enum Script {
+    Get,
+    NotFound,
+    Post,
+    Pieces,
+    Lines,
+    TooLarge,
+    Empty,
+    Many,
+    Gateway,
+    Refusals,
+}
+
+// Runs the shop at `shop:80`, and a gateway to it at `gateway:80`, beside `script`, which
+// fetches through a client, then requests the shutdown; gives what the script read.
+fn (script: Script).with_shop(io: std::Io) String!std::IoError {
+    var shop = try net::Listener.open("shop:80", io)
+    var front = try net::Listener.open("gateway:80", io)
+    let shutdown = std::Stop.new()
+    let app = App{ client: http::Client.new(http::ClientConfig.standard()) }
+    let client = http::Client.new(http::ClientConfig.standard())
+    let got: String!std::IoError
+    taskgroup (io) {
+        spawn http::serve(
+            mut shop,
+            own routes(),
+            app,
+            http::Limits{ .. },
+            shutdown,
+            http::report_faults_to_stderr,
+            io,
+        )
+        spawn http::serve(
+            mut front,
+            own routes(),
+            app,
+            http::Limits{ .. },
+            shutdown,
+            http::report_faults_to_stderr,
+            io,
+        )
+        got = spawn script.run(client, shutdown, io)
+    }
+    if got.error != null {
+        return got.error
+    }
+    return got
+}
+
+fn (script: Script).run(
+    client: http::Client,
+    shutdown: std::Stop,
+    io: std::Io,
+) String!std::IoError {
+    let got: String!std::IoError = script.fetch(client, io)
+    shutdown.request()
+    if got.error != null {
+        return got.error
+    }
+    return got
+}
+
+fn (script: Script).fetch(client: http::Client, io: std::Io) String!std::IoError {
+    match script {
+        Script.Get => return try get_once("http://shop/items/5", client, io)
+        Script.NotFound => return try not_found(client, io)
+        Script.Post => return try post(client, "t0k", io)
+        Script.Pieces => return try pieces(client, io)
+        Script.Lines => return try lines(client, io)
+        Script.TooLarge => return try too_large(client, io)
+        Script.Empty => return try empty(client, io)
+        Script.Many => return try many(client, io)
+        Script.Gateway => return try gateway(client, io)
+        Script.Refusals => return try refusals(client, io)
+    }
+}
+
+// design/http.md's `get_once`: one limit for the head and the body together.
+fn get_once(url: String, client: http::Client, io: std::Io) String!std::IoError {
+    let io_request: std::Io = io.within(5s)
+    let request = http::ClientRequest.new(http::Method.Get, url.clone())
+    var response: http::ClientResponse = try client.send(request, io_request)
+    let body: String = try response.body->read_all(1024 * 1024, io_request)
+    let kind: String
+    let given: ?String = response.headers.first("content-type")
+    if given != null {
+        kind = given.clone()
+    } else {
+        kind = "none"
+    }
+    return "${response.status} ${kind} ${response.url}: ${body}"
+}
+
+// The status is tested before any of the body is read.
+fn not_found(client: http::Client, io: std::Io) String!std::IoError {
+    let io_request: std::Io = io.within(5s)
+    var response: http::ClientResponse = try client.send(
+        http::ClientRequest.new(http::Method.Get, "http://shop/items/7"),
+        io_request,
+    )
+    if response.status != 404 {
+        return "not a 404"
+    }
+    let body: String = try response.body->read_all(1024, io_request)
+    return "${response.status}, ${body.len()} bytes"
+}
+
+// design/http.md's POST with a body and a header.
+fn post(client: http::Client, token: String, io: std::Io) String!std::IoError {
+    let base = "http://shop"
+    var request = http::ClientRequest.json(
+        http::Method.Post,
+        "${base}/items",
+        NewItem{ name: "ann" },
+    )
+    request.headers->put("authorization", "Bearer ${token}")
+    let io_request: std::Io = io.within(10s)
+    var response: http::ClientResponse = try client.send(request, io_request)
+    let posted: Posted = try response->read_json<Posted>(1024, io_request)
+    return "${response.status} ${posted.name} ${posted.auth}"
+}
+
+// design/http.md's large download: thirty seconds for each piece.
+fn pieces(client: http::Client, io: std::Io) String!std::IoError {
+    var response: http::ClientResponse = try client.send(
+        http::ClientRequest.new(http::Method.Get, "http://shop/big"),
+        io.within(10s),
+    )
+    var buf = List<u8>.filled(4096, 0)
+    var total: usize = 0
+    var count: u32 = 0
+    for let piece = try response.body->read(mut buf, io.within(30s)) {
+        total += piece.len()
+        count += 1
+    }
+    return "${total} bytes in ${count} pieces"
+}
+
+// design/http.md's event stream, a line at a time.
+fn lines(client: http::Client, io: std::Io) String!std::IoError {
+    let response: http::ClientResponse = try client.send(
+        http::ClientRequest.new(http::Method.Get, "http://shop/lines"),
+        io.within(10s),
+    )
+    var input = std::BufferedReader<http::Body>.new(own response.body)
+    var got = ""
+    for let line = try input->read_line(64 * 1024, io.within(45s)) {
+        got->append("${line}|")
+    }
+    return got
+}
+
+// A longer body: `TooLarge`, nothing cut, and every later read fails the same way.
+fn too_large(client: http::Client, io: std::Io) String!std::IoError {
+    let io_request: std::Io = io.within(5s)
+    var response: http::ClientResponse = try client.send(
+        http::ClientRequest.new(http::Method.Get, "http://shop/big"),
+        io_request,
+    )
+    let first: String!std::IoError = response.body->read_all(1000, io_request)
+    let second: String!std::IoError = response.body->read_all(1000000, io_request)
+    return "${named(first.error)} ${named(second.error)}"
+}
+
+// A `HEAD` and a 404 have no body to read, and the GET after them takes the same
+// connection.
+fn empty(client: http::Client, io: std::Io) String!std::IoError {
+    let io_request: std::Io = io.within(5s)
+    var head: http::ClientResponse = try client.send(
+        http::ClientRequest.new(http::Method.Head, "http://shop/items/3"),
+        io_request,
+    )
+    let head_body: String = try head.body->read_all(1024, io_request)
+    var missing: http::ClientResponse = try client.send(
+        http::ClientRequest.new(http::Method.Get, "http://shop/items/7"),
+        io_request,
+    )
+    let missing_body: String = try missing.body->read_all(1024, io_request)
+    var item: http::ClientResponse = try client.send(
+        http::ClientRequest.new(http::Method.Get, "http://shop/items/3"),
+        io_request,
+    )
+    let item_body: String = try item.body->read_all(1024, io_request)
+    return "${head.status} ${head_body.len()} bytes, ${missing.status} ${missing_body.len()} bytes, ${item.status} ${item_body}"
+}
+
+// Eight tasks fetch through one client, which each borrows.
+fn many(client: http::Client, io: std::Io) String!std::IoError {
+    var pages = List<String>.new()
+    taskgroup (io) {
+        for i in 0..<8 {
+            pages->push(try spawn get_body(own "http://shop/items/${i + 10}", client, io))
+        }
+    }
+    return pages.join(" ")
+}
+
+fn get_body(url: String, client: http::Client, io: std::Io) String!std::IoError {
+    let io_request: std::Io = io.within(5s)
+    var response: http::ClientResponse = try client.send(
+        http::ClientRequest.new(http::Method.Get, url.clone()),
+        io_request,
+    )
+    return try response.body->read_all(1024, io_request)
+}
+
+// The gateway's handler calls the shop through its own client.
+fn gateway(client: http::Client, io: std::Io) String!std::IoError {
+    let io_request: std::Io = io.within(5s)
+    var found: http::ClientResponse = try client.send(
+        http::ClientRequest.new(http::Method.Get, "http://gateway/gateway/9"),
+        io_request,
+    )
+    let found_body: String = try found.body->read_all(1024, io_request)
+    var missing: http::ClientResponse = try client.send(
+        http::ClientRequest.new(http::Method.Get, "http://gateway/gateway/7"),
+        io_request,
+    )
+    let missing_body: String = try missing.body->read_all(1024, io_request)
+    return "${found.status} ${found_body} | ${missing.status} ${missing_body}"
+}
+
+// Each URL and header `send` refuses, then a request that goes, on the same client.
+fn refusals(client: http::Client, io: std::Io) String!std::IoError {
+    let io_request: std::Io = io.within(5s)
+    var got = ""
+    for url in [
+        "http://shop/items/a b",
+        "http://shop/items/\t",
+        "http://shop/items/\u{e9}",
+        "http://user@shop/items/1",
+        "http://shop@evil/items/1",
+        "http://shop/items/../admin",
+        "http://shop/./items",
+        "ftp://shop/items",
+        "http:///items",
+        "http://shop:99999/items",
+        "https://shop/items/../admin",
+    ] {
+        let response: http::ClientResponse!std::IoError = client.send(
+            http::ClientRequest.new(http::Method.Get, url.clone()),
+            io_request,
+        )
+        if response.error == null {
+            return "sent ${url}"
+        }
+        got->append("${named(response.error)} ")
+    }
+    for name in [
+        "host",
+        "Content-Length",
+        "transfer-encoding",
+        "connection",
+        "expect",
+        "upgrade",
+        "te",
+        "trailer",
+        "keep-alive",
+        "x id",
+    ] {
+        var request = http::ClientRequest.new(http::Method.Get, "http://shop/items/1")
+        request.headers->put(name, "1")
+        let response: http::ClientResponse!std::IoError = client.send(request, io_request)
+        if response.error == null {
+            return "sent ${name}"
+        }
+        got->append("${named(response.error)} ")
+    }
+    for value in ["a\r\nauthorization: forged", "a\u{0}b"] {
+        var request = http::ClientRequest.new(http::Method.Get, "http://shop/items/1")
+        request.headers->put("x-term", value)
+        let response: http::ClientResponse!std::IoError = client.send(request, io_request)
+        if response.error == null {
+            return "sent ${value}"
+        }
+        got->append("${named(response.error)} ")
+    }
+    let fine: http::ClientResponse = try client.send(
+        http::ClientRequest.new(http::Method.Get, "http://shop/items/1"),
+        io_request,
+    )
+    got->append("${fine.status}")
+    return got
+}
+
+// The kind of `e`, as a test names it.
+fn named(e: ?std::IoError) String {
+    if e == std::IoError.BadUrl {
+        return "BadUrl"
+    }
+    if e == std::IoError.BadHeader {
+        return "BadHeader"
+    }
+    if e == std::IoError.BadResponse {
+        return "BadResponse"
+    }
+    if e == std::IoError.TooLarge {
+        return "TooLarge"
+    }
+    if e == std::IoError.TimedOut {
+        return "TimedOut"
+    }
+    return "${e}"
+}

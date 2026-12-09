@@ -1,0 +1,1065 @@
+// `http::Client`: HTTP/1.1 requests from a program. One client
+// for the program, made in `main` and borrowed by whatever fetches; `client.send(request, io)`
+// sends a request and returns at the response's head, its body still on the wire, an
+// `http::Body` read as a request's is. Connections are kept for the next request, per
+// scheme, host, port and world. Every wait is held to the `io` it is given, which must have
+// a time limit somewhere on its chain: one with none panics before anything goes out.
+// A body produced over time goes through an `http::ClientStream`.
+// An `https://` URL goes over a `tls::Connection` for the URL's host. The server's
+// certificate chain is checked against the configured roots, or the system's roots.
+import std
+import std::ascii
+import std::json
+import std::mem
+import std::net
+import std::os
+import std::ptr
+import std::serde
+import std::tls
+import std::x509
+
+// What must be fixed before a client's first connection: the most bytes a response's head
+// may have, and the roots an `https://` server's chain must lead to. Made by `standard()`;
+// it holds no time limit, which is the `io`'s at each call.
+pub struct ClientConfig {
+    head_size: usize,
+    // The roots an `https://` server's certificate must chain to; null, as `standard()`
+    // leaves it, for the system's (`tls::Roots.system(io)`), read at the client's first
+    // `https://` request. A private CA beside the system's: `tls::Roots.system(io)`, then
+    // `roots->add_pem(text)` (provisional).
+    pub roots: ?tls::Roots,
+}
+
+// A response's head of at most 64 KiB, as a server's `http::Limits{ .. }` takes, and
+// the system's roots.
+pub fn ClientConfig.standard() ClientConfig {
+    return ClientConfig{ head_size: 65536, roots: null }
+}
+
+// Where a program's requests go through: the connections it keeps between them. Tasks share
+// it through a read-only borrow, and `client.clone()` is another handle on the same
+// connections, for a value that owns one; they close once every handle is gone.
+pub struct Client implements std::Cleanup, std::Clone {
+    // A `std::Mutex<Pool>`'s two parts, which every handle reaches (`guarded`).
+    state: Ptr<u8>,
+    pool: Ptr<Pool>,
+    head_size: usize,
+}
+
+// The connections a client keeps, and how many handles reach them.
+struct Pool {
+    handles: usize,
+    idle: List<Idle>,
+    // The roots of `https://`: the config's, else the system's once read; null till then.
+    // Set once, under the lock, and never changed after, so a handshake reads them through
+    // the pool with no lock (`connect`).
+    roots: ?tls::Roots,
+}
+
+// A connection kept idle for the next request to `key`, `https://host:port`, in `world`.
+struct Idle {
+    key: String,
+    world: Ptr<u8>,
+    wire: Wire,
+}
+
+// The most connections a client keeps idle for one scheme, host and port, as Go's
+// `MaxIdleConnsPerHost` (provisional).
+fn idle_per_host() usize {
+    return 2
+}
+
+// A client of `config`, with no connection yet.
+pub fn Client.new(config: ClientConfig) Client {
+    let m = std::Mutex<Pool>.new(
+        Pool{ handles: 1, idle: List<Idle>.new(), roots: config.roots.clone() },
+    )
+    let client = Client{ state: m.state_part(), pool: m.value_part(), head_size: config.head_size }
+    forget(own m)
+    return client
+}
+
+// Another handle on the same connections.
+pub fn (client: Client).clone() Client {
+    let m: std::Mutex<Pool> = client.guarded()
+    lock mut m {
+        m.handles += 1
+    }
+    forget(own m)
+    return Client{ state: client.state, pool: client.pool, head_size: client.head_size }
+}
+
+// The last handle closes the connections kept.
+fn (client: mut Client)->cleanup() {
+    let m: std::Mutex<Pool> = client.guarded()
+    let last: bool
+    lock mut m {
+        m.handles -= 1
+        last = m.handles == 0
+    }
+    if last {
+        return
+    }
+    forget(own m)
+}
+
+// The mutex of the pool, a handle on it that `forget` lets go of without freeing it.
+fn (client: Client).guarded() std::Mutex<Pool> {
+    return std::Mutex<Pool>.of_parts(client.state, client.pool)
+}
+
+// Lets go of `m` with no drop: the pool stays for the other handles.
+fn forget(m: own std::Mutex<Pool>) {
+    var place: Ptr<std::Mutex<Pool>> = ptr::nowhere()
+    place = ptr::resize(place, 1)
+    ptr::move_in(place, own m)
+    ptr::free(place)
+}
+
+// A connection kept for `key` in `world`, checked for the peer's close as it is taken: one
+// whose peer has closed it, or sent bytes unasked, is closed, and the next tried.
+fn (client: Client).take(key: String, world: Ptr<u8>) ?Wire {
+    for {
+        let m: std::Mutex<Pool> = client.guarded()
+        var found: ?Idle = null
+        lock mut m {
+            for i in 0..<m.idle.len() {
+                if m.idle[i].world == world && m.idle[i].key == key {
+                    let last: usize = m.idle.len() - 1
+                    m.idle->swap(i, last)
+                    found = m.idle->pop()
+                    break
+                }
+            }
+        }
+        forget(own m)
+        if found == null {
+            return null
+        }
+        let idle: Idle = own found
+        os::net_http_idle(idle.wire.socket, false)
+        // A TLS connection's late record, as a NewSessionTicket, is unread bytes too: it is
+        // closed, and the next tried.
+        if !os::net_stale(world, idle.wire.socket) {
+            return idle.wire
+        }
+    }
+}
+
+// Keeps `wire` for the next request to `key` in `world`, unless as many are kept already.
+fn (client: Client).keep(key: String, world: Ptr<u8>, wire: own Wire) {
+    let m: std::Mutex<Pool> = client.guarded()
+    lock mut m {
+        var same: usize = 0
+        for k in m.idle {
+            if k.world == world && k.key == key {
+                same += 1
+            }
+        }
+        if same < idle_per_host() {
+            os::net_http_idle(wire.socket, true)
+            m.idle->push(Idle{ key: key.clone(), world: world, wire: own wire })
+        }
+    }
+    forget(own m)
+}
+
+// A request to send: a method, a URL, headers and a body, a plain value `send` borrows, so
+// a retry sends the same one. Made by `new` with no body, or by `text`, `json`, `bytes`
+// and `form`.
+pub struct ClientRequest {
+    // HTTP request method.
+    pub method: Method,
+    // Target `http://` or `https://` URL.
+    pub url: String,
+    // Request headers sent with the request.
+    pub headers: Headers,
+    content: String,
+    // A body was supplied at construction, even if empty; `http::ClientStream.open` refuses it.
+    with_body: bool,
+    // `json` couldn't write its value: `send` refuses the request with `std::IoError.BadBody`.
+    unwritable: bool,
+}
+
+// A request with no body, as `http::ClientRequest.new(http::Method.Get, url.clone())`.
+pub fn ClientRequest.new(method: Method, url: own String) ClientRequest {
+    return ClientRequest{
+        method: method,
+        url: own url,
+        headers: Headers.new(),
+        content: "",
+        with_body: false,
+        unwritable: false,
+    }
+}
+
+// A request whose body is `text`, of type `text/plain; charset=utf-8`.
+pub fn ClientRequest.text(method: Method, url: own String, text: own String) ClientRequest {
+    return ClientRequest{
+        method: method,
+        url: own url,
+        headers: typed_headers("text/plain; charset=utf-8"),
+        content: own text,
+        with_body: true,
+        unwritable: false,
+    }
+}
+
+// A request whose body is `value` as compact JSON (`json::serialize`), of type
+// `application/json`. A value JSON can't hold (a NaN, text that isn't UTF-8) makes a request
+// `send` refuses with `std::IoError.BadBody`, before a byte goes. JSON text made elsewhere
+// goes as it is: `http::ClientRequest.bytes(method, url, "application/json", text)`.
+pub fn ClientRequest.json(method: Method, url: own String, value: serde::Serialize) ClientRequest {
+    let text: String!serde::SerializeError = json::serialize(value)
+    if text.error != null {
+        return ClientRequest{
+            method: method,
+            url: own url,
+            headers: typed_headers("application/json"),
+            content: "",
+            with_body: true,
+            unwritable: true,
+        }
+    }
+    return ClientRequest{
+        method: method,
+        url: own url,
+        headers: typed_headers("application/json"),
+        content: own text,
+        with_body: true,
+        unwritable: false,
+    }
+}
+
+// A request whose body is `bytes`, of the type `content_type` names, as `image/png`.
+pub fn ClientRequest.bytes(
+    method: Method,
+    url: own String,
+    content_type: String,
+    bytes: []u8,
+) ClientRequest {
+    return ClientRequest{
+        method: method,
+        url: own url,
+        headers: typed_headers(content_type),
+        content: String.over(bytes).clone(),
+        with_body: true,
+        unwritable: false,
+    }
+}
+
+// A request with an `application/x-www-form-urlencoded` body, in the order of `params`.
+pub fn ClientRequest.form(method: Method, url: own String, params: Params) ClientRequest {
+    return ClientRequest{
+        method: method,
+        url: own url,
+        headers: typed_headers("application/x-www-form-urlencoded"),
+        content: params.encode_pairs(true),
+        with_body: true,
+        unwritable: false,
+    }
+}
+
+// Replaces the URL's query, leaving the fragment as written. No pairs removes the query.
+pub fn (request: mut ClientRequest)->set_query(params: Params) {
+    let hash: usize = request.url.index_of("#") ?? request.url.len()
+    let before: String = request.url[..<hash]
+    let path_end: usize = before.index_of("?") ?? hash
+    let query: String = params.encode_pairs(false)
+    if query.len() == 0 {
+        request.url = "${before[..<path_end]}${request.url[hash..]}"
+    } else {
+        request.url = "${before[..<path_end]}?${query}${request.url[hash..]}"
+    }
+}
+
+// A response as `send` returns it: its head, read, and its body, still on the wire. A status
+// is data: a 404 or a 503 is a response, not an error.
+pub struct ClientResponse {
+    // Final HTTP status code returned by the server.
+    pub status: u16,
+    // Response headers with lower-case names.
+    pub headers: Headers,
+    // The URL that answered.
+    pub url: String,
+    // Read as a request's body is: `response.body->read_all(limit, io)` whole, or
+    // `response.body->read(mut buf, io)` in pieces; a JSON document by
+    // `response->read_json<T>(limit, io)`.
+    pub body: Body,
+}
+
+// Sends `request` and returns at the response's head: the body is still on the wire. A
+// `1xx` is skipped, never the response. Every wait is held to `io_timed`, which must have a
+// time limit somewhere on its chain, as `io.within(5s)`: one with none panics, before
+// anything goes out. Refused before a byte goes: a URL that isn't `http://` or `https://`,
+// or holds a space, a control byte, a byte of 0x80 or more, an `@` before the host or a `.`
+// or `..` segment, `std::IoError.BadUrl`; a header with an invalid name or a control byte
+// other than tab, or a reserved name (`host`, `content-length`, `transfer-encoding`,
+// `connection`, `expect`, `upgrade`, `te`, `trailer`, `keep-alive`, `proxy-connection`,
+// `set-cookie`), or a repeated request singleton, `BadHeader`; a body `ClientRequest.json`
+// couldn't write, `BadBody`. An `https://` handshake's failure is its `std::IoError`, as
+// `tls::Connection.client` gives it. A peer that answers 400 or more, or closes, while the
+// body is going ends the sending, and that answer is the response; a close with no answer
+// is `Reset`; an earlier answer under 400 lets the body go on. An answer that isn't HTTP
+// is `BadResponse`, a head longer than the config's, `TooLarge`. A request on a kept
+// connection that failed with no byte of the answer is sent again once, on a new
+// connection, where its method is safe to repeat.
+#must_use
+pub fn (client: Client).send(
+    request: ClientRequest,
+    io_timed: std::Io,
+) ClientResponse!std::IoError {
+    timed("client.send", io_timed)
+    let target: Target = try target_of(request.url)
+    return try client.send_to(request, target, false, io_timed)
+}
+
+// Runs one exchange (including retry on a stale kept connection) to a checked target.
+fn (client: Client).send_to(
+    request: ClientRequest,
+    target: Target,
+    following: bool,
+    io_timed: std::Io,
+) ClientResponse!std::IoError {
+    try request.headers.check_send(true)
+    try request.check_body()
+    let out: List<u8> = request.encode(target)
+    let world: Ptr<u8> = io_timed.world()
+    var fresh = false
+    for {
+        var reused = false
+        let wire: Wire = try client.connect(target, world, fresh, mut reused, io_timed)
+        var silent = false
+        let response: ClientResponse!std::IoError = client.exchange(
+            own wire,
+            request,
+            target,
+            out,
+            following,
+            mut silent,
+            io_timed,
+        )
+        if response.error == null {
+            return response
+        }
+        if (
+            !reused
+            || !silent
+            || fresh
+            || !request.method.repeatable()
+            || io_timed.cancelled()
+            || io_timed.timed_out()
+        ) {
+            return response.error
+        }
+        fresh = true
+    }
+}
+
+// Whether a request of `method` may be sent again: those RFC 9110 9.2.2 defines idempotent.
+fn (method: Method).repeatable() bool {
+    return method != Method.Post && method != Method.Patch
+}
+
+// A connection to `target`: one kept, unless `fresh`, else a new one; `reused` tells which.
+// An `https://` one shakes hands for the URL's host, whose certificate must chain to the
+// client's roots; a failure of it is the handshake's `std::IoError`.
+fn (client: Client).connect(
+    target: Target,
+    world: Ptr<u8>,
+    fresh: bool,
+    reused: mut bool,
+    io: std::Io,
+) Wire!std::IoError {
+    if !fresh {
+        let kept: ?Wire = client.take(target.key, world)
+        if kept != null {
+            reused.* = true
+            return kept
+        }
+    }
+    let conn = try net::Connection.open(target.address, io)
+    if !target.secure {
+        return wire_of(own conn)
+    }
+    try client.read_roots(io)
+    let socket: Ptr<u8> = conn.socket()
+    let pool: Pool = ptr::item(client.pool, 0)
+    if pool.roots == null {
+        panic("an https:// connection with no roots read")
+    }
+    let secure = try tls::Connection.client(own conn, target.name, pool.roots, io)
+    return Wire.secured(own secure, socket)
+}
+
+// Reads the system's roots into the pool, unless it holds roots already, the config's or
+// read before. Where they can't be read, as on a system with no bundle, it holds none, and
+// every `https://` request fails `CertificateUntrusted`, as Go's; a stop of `io` is its
+// failure, and they are read at the next request. Two tasks' first requests at once may
+// each read them; one's are kept.
+fn (client: Client).read_roots(io: std::Io) !std::IoError {
+    let m: std::Mutex<Pool> = client.guarded()
+    let held: bool
+    lock m {
+        held = m.roots != null
+    }
+    forget(own m)
+    if held {
+        return
+    }
+    let read: tls::Roots!std::IoError = tls::Roots.system(io)
+    let failed: ?std::IoError = read.error
+    if failed != null && (failed == std::IoError.Cancelled || failed == std::IoError.TimedOut) {
+        return failed
+    }
+    let roots: tls::Roots
+    if read.error == null {
+        roots = own read
+    } else {
+        roots = tls::Roots{ certificates: List<x509::Certificate>.new() }
+    }
+    let again: std::Mutex<Pool> = client.guarded()
+    lock mut again {
+        if again.roots == null {
+            again.roots = own roots
+        }
+    }
+    forget(own again)
+}
+
+// The wire of the TLS connection `c`, whose socket is `socket`.
+fn Wire.secured(c: own tls::Connection, socket: Ptr<u8>) Wire {
+    var secure: Ptr<tls::Connection> = ptr::nowhere()
+    secure = ptr::resize(secure, 1)
+    ptr::move_in(secure, own c)
+    let link = Link{
+        reader: null,
+        secure: secure,
+        tls: Secured{
+            read: secure_read,
+            write: secure_write,
+            free: secure_free,
+            heard: secure_heard,
+            drained: secure_drained,
+        },
+    }
+    return Wire{ input: std::BufferedReader<Link>.new(own link), output: null, socket: socket }
+}
+
+// A TLS link's `Secured` functions, each over the connection at `secure`, moved out for the
+// call and back in after it.
+fn secure_read(secure: Ptr<tls::Connection>, buf: mut []u8, io: std::Io) ?usize!std::IoError {
+    var c: tls::Connection = ptr::move_out(secure)
+    let got: ?[]u8!std::IoError = c->read(mut buf, io)
+    ptr::move_in(secure, own c)
+    if got.error != null {
+        return got.error
+    }
+    if got == null {
+        return null
+    }
+    return got.len()
+}
+
+fn secure_write(secure: Ptr<tls::Connection>, bytes: []u8, io: std::Io) !std::IoError {
+    var c: tls::Connection = ptr::move_out(secure)
+    let wrote: !std::IoError = c->write(bytes, io)
+    ptr::move_in(secure, own c)
+    if wrote.error != null {
+        return wrote.error
+    }
+}
+
+fn secure_free(secure: Ptr<tls::Connection>) {
+    ptr::move_out(secure)
+    ptr::free(secure)
+}
+
+fn secure_heard(secure: Ptr<tls::Connection>, io: std::Io) bool {
+    var c: tls::Connection = ptr::move_out(secure)
+    let arrived: bool!std::IoError = c->arrived(io)
+    ptr::move_in(secure, own c)
+    return arrived.error != null || arrived
+}
+
+fn secure_drained(secure: Ptr<tls::Connection>) bool {
+    return ptr::item(secure, 0).drained()
+}
+
+// The records that carry `bytes` on `wire`, sealed, where it is a TLS one; else null, as the
+// bytes go as they are.
+fn (wire: Wire).sealed(bytes: []u8, io: std::Io) ?List<u8>!std::IoError {
+    let link: Link = wire.input.source()
+    if link.tls == null {
+        return null
+    }
+    let secure: Ptr<tls::Connection> = link.secure
+    var c: tls::Connection = ptr::move_out(secure)
+    let records: List<u8>!std::IoError = c->sealed(bytes, io)
+    ptr::move_in(secure, own c)
+    if records.error != null {
+        return records.error
+    }
+    return records
+}
+
+// Tells the TLS connection of `wire`, where it is one, that the records it sealed last have
+// all gone, so what it sends itself, as an abort's alert, may follow them.
+fn (wire: Wire).sent() {
+    let link: Link = wire.input.source()
+    if link.tls == null {
+        return
+    }
+    let secure: Ptr<tls::Connection> = link.secure
+    var c: tls::Connection = ptr::move_out(secure)
+    c->sent()
+    ptr::move_in(secure, own c)
+}
+
+// Whether the peer of `wire` has sent what a read gives without waiting: an answer's bytes,
+// its close, or a failure, which the read gives. On a TLS connection the records that came
+// are read first, and a NewSessionTicket or a KeyUpdate gives nothing.
+fn (wire: Wire).heard(io: std::Io) bool {
+    let link: Link = wire.input.source()
+    let functions: ?Secured = link.tls
+    if functions == null || !wire.input.drained() {
+        return true
+    }
+    let heard: fn(Ptr<tls::Connection>, std::Io) bool = functions.heard
+    return heard(link.secure, io)
+}
+
+// One request, `out`, on `wire`, and the head of its answer. `silent`: no byte of an answer
+// came.
+fn (client: Client).exchange(
+    wire: own Wire,
+    request: ClientRequest,
+    target: Target,
+    out: []u8,
+    following: bool,
+    silent: mut bool,
+    io: std::Io,
+) ClientResponse!std::IoError {
+    var going = Outgoing.on(own wire, client.head_size)
+    going.following = following
+    silent.* = true
+    let sent: !std::IoError = going->put(out, io)
+    if sent.error != null {
+        // A stop, or bytes of an answer that isn't one: never a request to send again.
+        silent.* = false
+        return sent.error
+    }
+    let head_only: bool = request.method == Method.Head
+    return try (own going).response(client, head_only, request.url, target.key, mut silent, io)
+}
+
+// A request going out on `wire`, its head and its body, watched for the peer's answer:
+// a status of 400 or more, or a close while the body is being sent, ends the send.
+// Later writes are discarded rather than failed, so the caller can read the response.
+// A response below 400 lets the send continue.
+struct Outgoing {
+    wire: Wire,
+    head_size: usize,
+    following: bool,
+    // The head of the answer that came while the body went.
+    answer: ?AnswerHead,
+    // The sending has ended: the peer refused, with `answer`, or closed, with `closed`.
+    refused: bool,
+    // What a close with no answer gives: `Reset`, or the write's failure.
+    closed: std::IoError,
+    // A stop of a write's `io`, or an answer that isn't HTTP: every later write returns it,
+    // as the body's framing is broken.
+    failed: ?std::IoError,
+}
+
+fn Outgoing.on(wire: own Wire, head_size: usize) Outgoing {
+    return Outgoing{
+        wire: own wire,
+        head_size: head_size,
+        following: false,
+        answer: null,
+        refused: false,
+        closed: std::IoError.Reset,
+        failed: null,
+    }
+}
+
+// Writes `bytes` to the peer, unless the sending has ended: then they are dropped. On a TLS
+// connection they go sealed, in records, and until they have all gone, a record of the
+// peer's that ends the connection sends no alert (`tls::Connection.sealed`).
+fn (going: mut Outgoing)->put(bytes: []u8, io: std::Io) !std::IoError {
+    let failed: ?std::IoError = going.failed
+    if failed != null {
+        return failed
+    }
+    if going.refused || bytes.len() == 0 {
+        return
+    }
+    let records: ?List<u8>!std::IoError = going.wire.sealed(bytes, io)
+    if records.error != null {
+        // The TLS connection failed, as heard at a read: a close; or `io` stopped.
+        going->closing(records.error)
+        let stuck: ?std::IoError = going.failed
+        if stuck != null {
+            return stuck
+        }
+        return
+    }
+    if records == null {
+        return try going->put_raw(bytes, io)
+    }
+    try going->put_raw(records, io)
+    if !going.refused {
+        // `put_raw` returns, with no failure and the sending not ended, once all went.
+        going.wire.sent()
+    }
+}
+
+// Writes `bytes`, as they go on the socket, as `put` does.
+fn (going: mut Outgoing)->put_raw(bytes: []u8, io: std::Io) !std::IoError {
+    var from: usize = 0
+    for {
+        let failed: ?std::IoError = going.failed
+        if failed != null {
+            return failed
+        }
+        if going.refused || from == bytes.len() {
+            return
+        }
+        if going.answer != null {
+            // An answer under 400 came: the body goes on, and only a close ends it.
+            let wrote: !std::IoError = std::IoError.of(
+                os::net_write(io.world(), io.stop(), going.wire.socket, bytes[from..]),
+            )
+            if wrote.error == null {
+                return
+            }
+            going->closing(wrote.error)
+            continue
+        }
+        var sent: usize = 0
+        let code: u8 = os::net_write_unanswered(
+            io.world(),
+            io.stop(),
+            going.wire.socket,
+            bytes[from..],
+            mut sent,
+        )
+        from += sent
+        let wrote: !std::IoError = std::IoError.of(code)
+        if wrote.error != null {
+            going->closing(wrote.error)
+            if going.failed == null {
+                // A peer that refused and closed may have answered first: that is the
+                // response.
+                going->hear(io)
+            }
+        } else if from < bytes.len() {
+            going->hear(io)
+        }
+    }
+}
+
+// A write that failed with `e`: a stop sticks; else the peer closed, which ends the sending.
+fn (going: mut Outgoing)->closing(e: std::IoError) {
+    if e == std::IoError.Cancelled || e == std::IoError.TimedOut {
+        going.failed = e
+        return
+    }
+    going.refused = true
+    going.closed = e
+}
+
+// Reads what the peer sent while the body went: an answer's head, kept, which ends the
+// sending where it is 400 or more; a `1xx`, skipped; or the peer's close, with no answer. A
+// TLS peer's records that give no answer, as a NewSessionTicket, are read and the body goes
+// on.
+fn (going: mut Outgoing)->hear(io: std::Io) {
+    if !going.wire.heard(io) {
+        return
+    }
+    for {
+        var silent = true
+        let head: AnswerHead!std::IoError = read_head_of_answer(
+            mut going.wire.input,
+            going.head_size,
+            going.following,
+            mut silent,
+            io,
+        )
+        if head.error != null {
+            let e: std::IoError = head.error
+            // A TLS peer's alert, or a record that doesn't open, is no close: its failure.
+            let stuck: bool = e == std::IoError.Cancelled || e == std::IoError.TimedOut
+            if stuck || e == std::IoError.TlsFailed || !silent {
+                going.failed = e
+            } else if !going.refused {
+                going.refused = true
+                going.closed = std::IoError.Reset
+            }
+            return
+        }
+        if head.status == 101 {
+            // A switch of protocol no request asked for: what follows isn't HTTP.
+            going.failed = std::IoError.BadResponse
+            return
+        }
+        if head.status >= 200 {
+            if head.status >= 400 {
+                going.refused = true
+            }
+            going.answer = own head
+            return
+        }
+        if !going.refused && going.wire.drained() {
+            // A `1xx`, and nothing after it yet: the body goes on, watched.
+            return
+        }
+    }
+}
+
+// The response to the request sent: the answer that came while the body went, or the next
+// one, its body framed as the head says. `silent`: no byte of an answer came. A close with
+// no answer is `Reset`, or the write's failure.
+fn (going: own Outgoing).response(
+    client: Client,
+    head_only: bool,
+    url: String,
+    key: String,
+    silent: mut bool,
+    io: std::Io,
+) ClientResponse!std::IoError {
+    var o: Outgoing = own going
+    silent.* = o.answer == null
+    let failed: ?std::IoError = o.failed
+    if failed != null {
+        return failed
+    }
+    let early: ?AnswerHead = mem::replace(mut o.answer, null)
+    if early != null {
+        let keep: bool = !o.refused && !early.close
+        return client.response(own o.wire, own early, head_only, url, key, keep, io)
+    }
+    if o.refused {
+        return o.closed
+    }
+    let head: AnswerHead = try read_answer(
+        mut o.wire.input,
+        o.head_size,
+        o.following,
+        mut silent,
+        io,
+    )
+    let keep: bool = !head.close
+    return client.response(own o.wire, own head, head_only, url, key, keep, io)
+}
+
+// The response of `head` on `wire`, its body framed as the head says, which gives the
+// connection back to the client for `key` once read to its end, where `keep`.
+fn (client: Client).response(
+    wire: own Wire,
+    head: own AnswerHead,
+    head_only: bool,
+    url: String,
+    key: String,
+    keep: bool,
+    io: std::Io,
+) ClientResponse {
+    let borrowed: Borrowed = (own wire).answer_borrowed(head, head_only)
+    let until_close: bool = borrowed.until_close
+    var body = Body{
+        borrowed: own borrowed,
+        back: ptr::nowhere(),
+        released: ptr::nowhere(),
+        home: Home{
+            client: client.clone(),
+            key: key.clone(),
+            world: io.world(),
+            keep: keep && !until_close,
+        },
+        ..
+    }
+    body->give_back()
+    return ClientResponse{
+        status: head.status,
+        headers: own head.headers,
+        url: url.clone(),
+        body: own body,
+    }
+}
+
+// What the body of the answer of `head` on `wire` reads through, framed as the head says:
+// empty for a `HEAD`'s answer, `head_only`, a 204 and a 304.
+fn (wire: own Wire).answer_borrowed(head: AnswerHead, head_only: bool) Borrowed {
+    let empty: bool = head_only || head.status == 204 || head.status == 304
+    let chunked: bool = !empty && head.chunked
+    let until_close: bool = !empty && !head.chunked && head.length == null
+    let left: u64
+    if !empty && !chunked && head.length != null {
+        left = head.length
+    } else {
+        left = 0
+    }
+    return Borrowed{
+        wire: own wire,
+        chunked: chunked,
+        http10: false,
+        until_close: until_close,
+        client: true,
+        left: left,
+        boundary: ChunkBoundary.Size,
+        ended: empty || (!chunked && !until_close && left == 0),
+        continue_owed: false,
+        arrived_only: false,
+        idle: 30s,
+        write_time: 30s,
+        refused: 0,
+        refusal: "",
+        failed: null,
+        excess: 0,
+        line: "",
+        partial: List<u8>.new(),
+        partial_start: 0,
+        stream: StreamState.Unopened,
+        progress: AnswerProgress.new(),
+        received: 0,
+    }
+}
+
+// `std::IoError.BadBody` for a request `json` couldn't write.
+fn (request: ClientRequest).check_body() !std::IoError {
+    if request.unwritable {
+        return std::IoError.BadBody
+    }
+}
+
+// The bytes of `request` to `target`: its line, `host`, its headers, `content-length`
+// where it has a body or its method has one, and the body.
+fn (request: ClientRequest).encode(target: Target) List<u8> {
+    var out: String = request.head_lines(target)
+    let method: Method = request.method
+    if (
+        request.content.len() > 0
+        || method == Method.Post
+        || method == Method.Put
+        || method == Method.Patch
+    ) {
+        out->append("content-length: ${request.content.len()}\r\n")
+    }
+    out->append("\r\n")
+    return wire_bytes(out, request.content)
+}
+
+// The lines of `request`'s head to `target` but its framing and the empty line that ends
+// it: its request line, `host` and its headers.
+fn (request: ClientRequest).head_lines(target: Target) String {
+    var out = ""
+    out->append("${request.method.wire()} ${target.path} HTTP/1.1\r\nhost: ${target.host}\r\n")
+    request.headers.write_lines(mut out)
+    return out
+}
+
+// Panics where a client wait's `io` has no time limit anywhere on its chain:
+// `call` names the wait, as `client.send`. The text ends naming the call, so that the line
+// a panic of `std` ends with reads as the call's, not as where its caller hands the io down.
+fn timed(call: String, io: std::Io) {
+    if !os::limited(io.stop()) {
+        panic("${call} waits on an io with no time limit anywhere on its chain, so a peer that never answers holds it for ever; a limit added only in tests leaves main's path without one: fix: `io.within(d)` on the call, or where its caller first hands the io down; the call is the ${call}")
+    }
+}
+
+// Where a URL goes: `key`, `http://host:port` or `https://host:port`, which kept
+// connections are found by; the `address` a connection opens to; over TLS, `secure`, for
+// the server's `name`, the host without the brackets of an IPv6 address; the `host`
+// header; the path with its query.
+struct Target {
+    key: String,
+    address: String,
+    secure: bool,
+    name: String,
+    host: String,
+    path: String,
+}
+
+// The target of `url`, or why it can't be sent as written.
+fn target_of(url: String) Target!std::IoError {
+    let parsed: Url = try Url.parse(url)
+    let scheme: String = parsed.scheme()
+    let secure: bool = scheme == "https"
+    let default_port: u16
+    if secure {
+        default_port = 443
+    } else {
+        default_port = 80
+    }
+    let port: u16 = parsed.port() ?? default_port
+    let name: String = lower(parsed.host())
+    let raw: String = parsed.text[parsed.authority_end..<parsed.fragment_at]
+    let path: String
+    if parsed.authority_end == parsed.query_at {
+        path = "/${raw}"
+    } else {
+        path = raw.clone()
+    }
+    let address: String
+    let key: String
+    if parsed.kind == UrlHostKind.Ipv6 {
+        address = "${parsed.text[parsed.authority_start..<parsed.host_end]}:${port}"
+        key = "${scheme}://[${name}]:${port}"
+    } else {
+        address = "${name}:${port}"
+        key = "${scheme}://${address}"
+    }
+    return Target{
+        key: own key,
+        address: own address,
+        secure: secure,
+        name: own name,
+        host: parsed.text[parsed.authority_start..<parsed.authority_end].clone(),
+        path: own path,
+    }
+}
+
+// A response's head, read whole.
+struct AnswerHead {
+    status: u16,
+    headers: Headers,
+    chunked: bool,
+    length: ?u64,
+    // The connection closes after the answer: it said so, or spoke HTTP/1.0.
+    close: bool,
+}
+
+// The head of the next answer on `input` that isn't a `1xx`, each at most `size` bytes.
+// `silent`: no byte of an answer came.
+fn read_answer(
+    input: mut std::BufferedReader<Link>,
+    size: usize,
+    following: bool,
+    silent: mut bool,
+    io: std::Io,
+) AnswerHead!std::IoError {
+    silent.* = true
+    for {
+        let head: AnswerHead = try read_head_of_answer(mut input, size, following, mut silent, io)
+        if head.status >= 200 {
+            return head
+        }
+        if head.status == 101 {
+            // A switch of protocol no request asked for: what follows isn't HTTP.
+            return std::IoError.BadResponse
+        }
+    }
+}
+
+// One head on `input`, of at most `size` bytes.
+fn read_head_of_answer(
+    input: mut std::BufferedReader<Link>,
+    size: usize,
+    following: bool,
+    silent: mut bool,
+    io: std::Io,
+) AnswerHead!std::IoError {
+    var head = AnswerHead{
+        status: 0,
+        headers: Headers.new(),
+        chunked: false,
+        length: null,
+        close: false,
+    }
+    var left: usize = size
+    let first: ?String!std::IoError = input->read_line(left, io)
+    if first.error == std::IoError.LineTooLong {
+        silent.* = false
+        return std::IoError.TooLarge
+    }
+    if first.error != null {
+        return first.error
+    }
+    if first == null {
+        return std::IoError.BadResponse
+    }
+    silent.* = false
+    left = if_room(left, first.len() + 2)
+    // `HTTP/1.1 200 OK`: the version, the status and a reason, which says nothing.
+    if (
+        first.len() < 12
+        || !first.starts_with("HTTP/1.")
+        || (first[7] != '0' && first[7] != '1')
+        || first[8] != ' '
+        || (first.len() > 12 && first[12] != ' ')
+        || !plain(first)
+    ) {
+        return std::IoError.BadResponse
+    }
+    let code: ?u64 = decimal(first[9..<12])
+    if code == null || code < 100 || code > 599 {
+        return std::IoError.BadResponse
+    }
+    head.status = u16(code)
+    head.close = first[7] == '0'
+    let redirect: bool = following && redirect_status(head.status)
+    var after_location = false
+    for {
+        let line: ?String!std::IoError = read_field_line(mut input, mut left, io)
+        if line.error == std::IoError.LineTooLong {
+            return std::IoError.TooLarge
+        }
+        if line.error != null {
+            return line.error
+        }
+        if line == null {
+            return std::IoError.BadResponse
+        }
+        if line.len() == 0 {
+            break
+        }
+        if after_location && (line.starts_with(" ") || line.starts_with("\t")) {
+            return std::IoError.RedirectFailed
+        }
+        let field: Header!FieldError = parse_field(line)
+        if field.error != null {
+            match field.error {
+                FieldError.BadName => {}
+                FieldError.BadValue => {
+                    if redirect && field.error.name == "location" {
+                        return std::IoError.RedirectFailed
+                    }
+                }
+            }
+            return std::IoError.BadResponse
+        }
+        let name: String = field.name
+        after_location = redirect && name == "location"
+        if after_location && !input.last_line_had_crlf() {
+            return std::IoError.RedirectFailed
+        }
+        let value: String = field.value
+        if name == "content-length" {
+            let n: ?u64 = decimal(value)
+            if n == null || (head.length != null && head.length != n) {
+                return std::IoError.BadResponse
+            }
+            head.length = n
+        } else if name == "transfer-encoding" {
+            if lower(value) != "chunked" || head.chunked {
+                return std::IoError.BadResponse
+            }
+            head.chunked = true
+        } else if name == "connection" {
+            for option in value.split(",") {
+                if ascii::eq_ignore_case(option.trim(), "close") {
+                    head.close = true
+                    break
+                }
+            }
+        }
+        head.headers->append_field(own field)
+    }
+    if head.chunked && head.length != null {
+        // RFC 9112 6.3: the chunks frame it, and the connection closes after it.
+        head.length = null
+        head.close = true
+    }
+    return head
+}

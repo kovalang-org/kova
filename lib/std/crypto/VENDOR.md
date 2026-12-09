@@ -1,0 +1,119 @@
+# Vendored C of `std::crypto`
+
+`hacl/` holds a subset of HACL\*, the verified C of the primitives `glue.c` calls, and Vale's verified assembly of AES-GCM, which `vale.S` assembles on x86-64 Linux alone. Nothing in it is edited; `hacl/config.h`, which HACL\*'s `configure` writes for its machine, is ours: Vale on x86-64 Linux, no vector code.
+
+- Repository: https://github.com/hacl-star/hacl-star, commit `f557259007db9933442dde10aa995c1b00bd3446` (2026-10-29, `main`), fetched 2026-11-19.
+- Licences: the generated files (`Hacl_*`, `EverCrypt_*`) carry the MIT licence in their header, as `dist/LICENSE.txt` gives it (`hacl/LICENSE.txt`); karamel's headers say "Apache 2.0 and MIT"; `Lib_Memzero0.c` and `lib_memzero0.h`, written by hand, carry none, nor do `libintvector.h`, `lib_intrinsics.h`, `evercrypt_targetconfig.h` and Vale's `.S`, so the repository's licence, Apache-2.0 (`LICENSE` at its root, `hacl/LICENSE`), is theirs.
+- HACL\* is in maintenance mode: fixes only. The seam (`c.h`, `glue.c`) is where a primitive is replaced.
+
+Files, by where they are in the repository:
+
+| Here | There |
+|---|---|
+| `hacl/Hacl_*.c` and `.h`: `AEAD_Chacha20Poly1305`, `Chacha20`, `MAC_Poly1305`, `Curve25519_51`, `HMAC`, `HKDF`, `Hash_SHA2`, `Hash_SHA1`, `Hash_MD5` (`crypto::sha1`, `md5`, HMAC-SHA-1, through their block functions, as SHA-2's), and `Hash_SHA3`, `Hash_Blake2b`, `Hash_Blake2s`, which `Hacl_HMAC.c` calls (a program's link drops what `std` doesn't reach); `P256`, `RSAPSS`, `Bignum64`, `Bignum` (signatures); `hacl/Hacl_Streaming_Types.h`, `Hacl_Krmllib.h`, `Hacl_IntTypes_Intrinsics.h`, `lib_intrinsics.h` (`hacl/config.h` sets no `HACL_CAN_COMPILE_INTRINSICS`: the portable carries), `Lib_Memzero0.c`, `lib_memzero0.h` | `dist/gcc-compatible/` |
+| `hacl/internal/`: `Hacl_Hash_SHA2.h`, `Hacl_Streaming_Types.h`, `Hacl_Krmllib.h`, and of the sources above `Hacl_Chacha20.h`, `Hacl_MAC_Poly1305.h`, `Hacl_Curve25519_51.h`, `Hacl_Bignum25519_51.h`, `Hacl_HMAC.h`, `Hacl_Hash_MD5.h`, `Hacl_Hash_SHA1.h`, `Hacl_Hash_SHA3.h`, `Hacl_Hash_Blake2b.h`, `Hacl_Hash_Blake2s.h`, `Hacl_Impl_Blake2_Constants.h`, `Hacl_P256.h`, `Hacl_P256_PrecompTable.h`, `Hacl_Bignum.h`, `Hacl_Bignum_Base.h` | `dist/gcc-compatible/internal/` |
+| `hacl/krml/lowstar_endianness.h`, `hacl/krml/internal/types.h`, `target.h`, `compat.h` | `dist/karamel/include/krml/` |
+| `hacl/FStar_UInt128.h`, `fstar_uint128_gcc64.h`, `FStar_UInt_8_16_32_64.h`, `LowStar_Endianness.h` | `dist/karamel/krmllib/dist/minimal/` |
+| `hacl/EverCrypt_*.c` and `.h`: `AEAD` (AES-GCM, through Vale), `AutoConfig2` (what the CPU has), `Chacha20Poly1305` (which `EverCrypt_AEAD.c` names; `std` calls HACL\*'s own); `hacl/EverCrypt_Error.h`, `Hacl_Spec.h`, `Hacl_AEAD_Chacha20Poly1305_Simd128.h`, `_Simd256.h` (included, no vector code compiled), `libintvector.h`, `evercrypt_targetconfig.h`; Vale's `hacl/aesgcm-x86_64-linux.S`, `cpuid-x86_64-linux.S` | `dist/gcc-compatible/` |
+| `hacl/internal/`: `EverCrypt_AEAD.h`, `Vale.h`, `Hacl_Spec.h` | `dist/gcc-compatible/internal/` |
+| `hacl/LICENSE` | `LICENSE` |
+| `hacl/LICENSE.txt` | `dist/LICENSE.txt` |
+
+karamel's headers sit beside HACL\*'s, so one directory on the include path, `hacl/`, finds every header the sources include: the build adds each standard-library C source directory to the include path.
+
+To refresh this subset or add files for a primitive:
+
+```sh
+git clone https://github.com/hacl-star/hacl-star && cd hacl-star && git checkout <commit>
+# copy each file of the table from its place there, then each `#include "…"` it names that isn't here
+```
+
+A target's Vale `.S` goes into `vale.S` under its `#if`, with `hacl/config.h`'s `HACL_CAN_COMPILE_VALE` for it. Then compile each source with GCC at `-O2` to check for missing headers, then run the cryptography tests and the Wycheproof suite (`zig build tls-suites -Dsuite=wycheproof`).
+
+## fiat-crypto
+
+`fiat/` holds fiat-crypto's generated P-384 arithmetic, which `glue.c` includes (its functions are `static`): the field modulo p (`p384_64.c`) and the scalars modulo the group's order n (`p384_scalar_64.c`), 64-bit Montgomery form, `unsigned __int128` required. Nothing in it is edited. The group law, inversion and ECDSA's verification over it are Kova's (`p384.kova`).
+
+- Repository: https://github.com/mit-plv/fiat-crypto, commit `3d2880ef2803faa9385589a81a835d5828eb3d38` (2026-11-11, `master`), fetched 2026-11-19.
+- Licence: MIT OR Apache-2.0 OR BSD-1-Clause, at the user's choice; the three as the repository gives them, `fiat/LICENSE-MIT`, `LICENSE-APACHE`, `LICENSE-BSD-1`.
+
+| Here | There |
+|---|---|
+| `fiat/p384_64.c`, `fiat/p384_scalar_64.c` | `fiat-c/src/` |
+| `fiat/LICENSE-MIT`, `LICENSE-APACHE`, `LICENSE-BSD-1` | the root |
+
+To refresh: the same files from another commit (`https://raw.githubusercontent.com/mit-plv/fiat-crypto/<commit>/<path>`), then the cryptography tests and the Wycheproof suite.
+
+## BearSSL
+
+`bearssl/` holds BearSSL's constant-time AES and GHASH, which `glue.c` includes and runs AES-GCM with wherever Vale's assembly isn't built: every target but x86-64 Linux (`hacl/config.h`'s `HACL_CAN_COMPILE_VALE`), or any target compiled with `-DKOVA_CRYPTO_AES_PORTABLE`, which the AES-GCM test case does on x86-64 Linux. Nothing in it is edited. AES is bitsliced over 64-bit words (`aes_ct64`), in counter mode, and GHASH is integer multiplications whose carries can't reach the bits kept (`ghash_ctmul64`): no table is looked up by a secret, and no branch depends on one. GCM over the two is `glue.c`'s, not BearSSL's `gcm.c`, which calls the cipher through a table of functions cast to another type: undefined behaviour in C that the sanitizers stop at. Unlike the rest of `std::crypto`, this C is not formally verified: it is tested, against the specification's examples, Wycheproof and another implementation.
+
+- Source: release 0.6 (2018-08-14), https://bearssl.org/bearssl-0.6.tar.gz, SHA-256 `6705bba1714961b41a728dfc5debbe348d2966c117649392f8c8139efc83ff14` (as Void Linux's and FreeBSD's packages record it), fetched 2026-12-08; the same tree as tag `v0.6`, commit `8ef7680081c61b486622f2d983c0d3d21e83caad`, of https://www.bearssl.org/git/BearSSL. The repository's later commits, to 2026-04, change none of the `.c` files here.
+- Licence: MIT, `bearssl/LICENSE.txt`, as each file's header gives it.
+- Its functions are global, so `crypto_names.h` renames them as HACL\*'s, and `inner.h`'s macros (`MUL`, `GE`, …) would reach any code after it, so `glue.c` includes it last. `glue.c` sets `BR_LE_UNALIGNED` and `BR_BE_UNALIGNED` to 0, so that bytes are read one at a time on every target: on x86 `inner.h` would read words through pointers a caller may not have aligned. Only what the four AES-GCM functions call is linked.
+
+| Here | There |
+|---|---|
+| `bearssl/aes_ct64.c`, `aes_ct64_enc.c`, `aes_ct64_ctr.c` | `src/symcipher/` |
+| `bearssl/ghash_ctmul64.c` | `src/hash/` |
+| `bearssl/dec32le.c`, `enc32le.c` (the counter mode's byte order) | `src/codec/` |
+| `bearssl/inner.h`, `config.h` | `src/` |
+| `bearssl/bearssl.h`, `bearssl_*.h` (`bearssl.h` includes every one) | `inc/` |
+| `bearssl/LICENSE.txt` | the root |
+
+To check the tree against the pin, in this directory (prints nothing):
+
+```sh
+d=$(mktemp -d) && curl -sSfL -o "$d/bearssl-0.6.tar.gz" https://bearssl.org/bearssl-0.6.tar.gz
+echo "6705bba1714961b41a728dfc5debbe348d2966c117649392f8c8139efc83ff14  $d/bearssl-0.6.tar.gz" | sha256sum -c --quiet -
+tar xzf "$d/bearssl-0.6.tar.gz" -C "$d"
+for f in bearssl/*; do cmp "$f" "$(find "$d/bearssl-0.6" -name "$(basename "$f")")"; done
+```
+
+To refresh: the same files of another release, then the AES-GCM test case, with its portable run, and the Wycheproof suite, built with `--sanitize` and `CC='clang -DKOVA_CRYPTO_AES_PORTABLE'` to take the portable C (a pure program links the shipped objects, which take Vale on x86-64 Linux). A target's own AES-GCM instructions (ARMv8's) come only where measured worth their code.
+
+## mlkem-native
+
+`mlkem/` holds mlkem-native's portable C of ML-KEM (FIPS 203), with its SHA-3, which `glue.c` includes whole (`mlkem_native.c`, which includes the rest), configured there: ML-KEM-768, every function `static` but its SHA-3's, global under the prefix `kova__crypto_mlkem_`, the module's own namespace (`crypto_names.h`); the deterministic key pair and decapsulation alone (no randomness of its own: the 64-byte seed is `Secret.random`'s; no encapsulation), no native backend, no pairwise test. Nothing in it is edited.
+
+- Repository: https://github.com/pq-code-package/mlkem-native, release `v2.0.0`, commit `d1b2fe782888bdb761a50336012923180be7f502` (2026-08-07), fetched 2026-11-20.
+- Licence: Apache-2.0 OR ISC OR MIT, at the user's choice, each file's SPDX line; `mlkem/LICENSE`, the three as the repository gives them.
+- Releases: semantic versions with release notes (`gh release list -R pq-code-package/mlkem-native`); `release/v1.3` takes fixes until February 2027, v2 is the line followed.
+
+| Here | There |
+|---|---|
+| `mlkem/mlkem_native.c`, `mlkem_native.h`, `mlkem_native_config.h` | `mlkem/` |
+| `mlkem/src/*.c`, `*.h`, `zetas.inc` | `mlkem/src/` (not `native/`) |
+| `mlkem/src/fips202/*.c`, `*.h` | `mlkem/src/fips202/` (not `native/`) |
+| `mlkem/LICENSE` | `LICENSE` |
+
+To check the tree against the pin, in this directory (prints only `Only in mlkem: LICENSE`; `LICENSE` diffs empty):
+
+```sh
+git clone --depth 1 --branch v2.0.0 https://github.com/pq-code-package/mlkem-native /tmp/mlkem-native
+git -C /tmp/mlkem-native rev-parse HEAD     # d1b2fe782888bdb761a50336012923180be7f502
+diff -r -x native -x README.md -x mlkem_native_asm.S /tmp/mlkem-native/mlkem mlkem
+diff /tmp/mlkem-native/LICENSE mlkem/LICENSE
+```
+
+To refresh: the same files of another release (`git clone --branch <tag>`), then the ML-KEM known-answer tests, TLS key schedule and TLS 1.3 tests, sanitized TLS and cryptography tests, and the interoperability suites (`zig build tls-suites`). A target's backend (`native/`, assembly HOL Light proves) comes with the target, under `MLK_CONFIG_USE_NATIVE_BACKEND_*`.
+
+### Why mlkem-native, not libcrux
+
+Compared 2026-11-20: mlkem-native `v2.0.0`; libcrux's C of `libcrux-ml-kem-v0.0.12` (`libcrux-ml-kem/extracts/c_header_only`, extracted from its Rust at libcrux `c864b092`). Measured here: ML-KEM-768, portable C, x86-64, gcc 15 `-O2`, Wycheproof's `mlkem_768_test.json` (the suites' pin, its 161 tests of a seed and a ciphertext of the right lengths).
+
+| | mlkem-native | libcrux |
+|---|---|---|
+| Proved | CBMC, on the C compiled here: memory safety and no integer overflow, all of `mlkem/src` and its SHA-3; HOL Light: the AArch64 and x86-64 assembly (unused here) correct, memory-safe, constant time | hax + F\*, on the Rust: panic freedom and correctness against FIPS 203 for most of portable and AVX2 (its `proofs/verification_status.md`: `ind_cpa`, `sampling`, `matrix` not yet); the C is Charon, Eurydice and KaRaMeL's unverified translation of it |
+| Not proved | the C's functional correctness: tested (its known answers, ACVP, Wycheproof in its CI) | the translation to C, and the modules above |
+| How it vendors | hand-written C90, 34 files, 10,400 lines, one `#include` with `#define`s; no tool | generated headers, 22,200 lines (portable + AVX2) and its own karamel headers, under the names HACL\*'s `krml/` has, of another revision; regenerating needs Charon, Eurydice, KaRaMeL at pinned revisions; vendoring the output needs none |
+| `-Wall -Wextra -Werror`, gcc 15 and clang | clean (`-pedantic` too) | 25 (gcc) and 14 (clang) `-Wunused-parameter`: the strict-warning build needs a `#pragma` to suppress those warnings |
+| ASan + UBSan (clang), Wycheproof's 161 | clean, all pass | clean, all pass |
+| Size, speed (key pair + decapsulation) | 18.7 KB of code, 72 µs | 91.7 KB, 142 µs |
+| Another target | the same portable C; AArch64, AVX2, RISC-V, POWER backends, the first two proved | portable and AVX2 C; NEON in Rust only |
+| Licence | Apache-2.0 OR ISC OR MIT | MIT OR Apache-2.0 |
+| Releases | semantic versions, notes, a fix-only branch per major | crate tags (`libcrux-ml-kem-v0.0.x`, 0.0.11 2026-10, 0.0.12 2026-11), the C regenerated in tree; no release of the C |
+| Known answers shipped | its own per level (`test/test_vectors`), KAT digests (`gen_KAT`, `META.yml`), ACVP and Wycheproof clients | NIST KATs and Wycheproof in the Rust crate's tests, a C test of them |
+| Ships in | AWS-LC (rustls's default provider), liboqs | NSS (Firefox), OpenSSH |
+
+Taken: mlkem-native. Its proofs are on the C `std` compiles, where libcrux's stop at the Rust above a translation; it builds unchanged under `-Werror`, a fifth the size and twice the speed; a second target keeps the same C, or takes a proved backend. Its cost: no proof that the C computes ML-KEM, which the known answers carry (the upstream vector and three of Wycheproof's), and the suites' handshakes, which agree with OpenSSL 3.5's ML-KEM (`-Dsuite=openssl`) and Go's (BoGo's runner).

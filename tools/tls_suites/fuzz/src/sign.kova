@@ -1,0 +1,298 @@
+// The fuzzer's own signatures, so that a mutated certificate, signed again, reaches the checks
+// after its signature: a chain is put under keys the fuzzer holds, each certificate's key
+// the one of its subject's name and its signature by the one of its issuer's, so any
+// certificate whose subject is another's issuer signs it, as `x509::verify` pairs them.
+//
+// ECDSA over P-256 with SHA-256 in Kova alone, as `std` signs nothing (its API has no
+// signing, and its C is its own): with the nonce 1, the signature (r, s) of a message of
+// hash z under the private key d is r = x of the generator G, s = z + r·d mod n, n the
+// group's order (SEC 1, 4.1.3: s = k⁻¹(z + r·d) with k = 1). A key d is a small number, 1 to
+// `KEYS`, so r·d mod n is r added d times, once, and a signature is a hash and an addition
+// mod n. Unsafe as a key and a nonce are (anyone recovers d from one signature), and valid:
+// a verifier checks (r, s), not how they were made.
+import std::crypto
+import std::x509
+
+// How many keys: the private one of key i is i + 1.
+const KEYS: usize = 64
+
+// The order of P-256's group (SEC 2, 2.4.2), big-endian.
+const P256_N: [32]u8 = [
+    0xff,
+    0xff,
+    0xff,
+    0xff,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0xff,
+    0xff,
+    0xff,
+    0xff,
+    0xff,
+    0xff,
+    0xff,
+    0xff,
+    0xbc,
+    0xe6,
+    0xfa,
+    0xad,
+    0xa7,
+    0x17,
+    0x9e,
+    0x84,
+    0xf3,
+    0xb9,
+    0xca,
+    0xc2,
+    0xfc,
+    0x63,
+    0x25,
+    0x51,
+]
+
+// AlgorithmIdentifier of ecdsa-with-SHA256 (RFC 5758, 3.2), no parameters.
+const ECDSA_SHA256: [12]u8 = [
+    0x30,
+    0x0a,
+    0x06,
+    0x08,
+    0x2a,
+    0x86,
+    0x48,
+    0xce,
+    0x3d,
+    0x04,
+    0x03,
+    0x02,
+]
+
+// A SubjectPublicKeyInfo of a P-256 key (RFC 5480, 2), up to the uncompressed point.
+const P256_KEY_INFO: [26]u8 = [
+    0x30,
+    0x59,
+    0x30,
+    0x13,
+    0x06,
+    0x07,
+    0x2a,
+    0x86,
+    0x48,
+    0xce,
+    0x3d,
+    0x02,
+    0x01,
+    0x06,
+    0x08,
+    0x2a,
+    0x86,
+    0x48,
+    0xce,
+    0x3d,
+    0x03,
+    0x01,
+    0x07,
+    0x03,
+    0x42,
+    0x00,
+]
+
+struct Signer {
+    // Each key's public point, uncompressed: `0x04`, x and y; and its public key.
+    points: List<[65]u8>,
+    keys: List<crypto::PublicKey>,
+    // x of G: every signature's r.
+    r: [32]u8,
+    // r·d mod n of each key.
+    rd: List<[32]u8>,
+}
+
+fn Signer.new() Signer {
+    var signer = Signer{
+        points: List<[65]u8>.new(),
+        keys: List<crypto::PublicKey>.new(),
+        r: [32]u8.filled(0),
+        rd: List<[32]u8>.new(),
+    }
+    var d = [32]u8.filled(0)
+    var rd = [32]u8.filled(0)
+    for i in 0..<KEYS {
+        d[31] = u8(i + 1)
+        let point: [65]u8!crypto::CryptoError = crypto::Secret.from(d).p256_public()
+        if point.error != null {
+            panic("${i + 1} isn't a P-256 key")
+        }
+        if i == 0 {
+            signer.r[..] = point[1..<33]
+        }
+        rd = add_mod_n(rd, signer.r)
+        let key: crypto::PublicKey!crypto::CryptoError = crypto::PublicKey.p256(
+            point[1..<33],
+            point[33..],
+        )
+        if key.error != null {
+            panic("${i + 1}'s point isn't P-256's")
+        }
+        signer.keys->push(own key)
+        signer.points->push(point)
+        signer.rd->push(rd)
+    }
+    return signer
+}
+
+// The key of the name `name`, a certificate's subject or issuer as its DER has it.
+fn key_of(name: []u8) usize {
+    return usize(crypto::sha256(name)[0]) % KEYS
+}
+
+// The signer's key whose public key is `key`; null where it is none of the signer's.
+fn (s: Signer).key_of_public(key: crypto::PublicKey) ?usize {
+    for i, k in s.keys {
+        if k == key {
+            return i
+        }
+    }
+    return null
+}
+
+// The ECDSA-Sig-Value (RFC 3279, 2.2.3) of `message` under `key`, with SHA-256.
+fn (s: Signer).signature(key: usize, message: []u8) List<u8> {
+    var z: [32]u8 = crypto::sha256(message)
+    if !below_n(z) {
+        z = minus_n(z)
+    }
+    var value: List<u8> = integer(s.r)
+    value->append(integer(add_mod_n(z, s.rd[key])))
+    return der_value(0x30, value)
+}
+
+// The certificate of the to-be-signed part `tbs`, signed by `key`.
+fn (s: Signer).certificate(key: usize, tbs: []u8) List<u8> {
+    var bits = List<u8>.from([u8(0)])
+    bits->append(s.signature(key, tbs))
+    var content: List<u8> = tbs.clone()
+    content->append(ECDSA_SHA256)
+    content->append(der_value(0x03, bits))
+    return der_value(0x30, content)
+}
+
+// `der` signed again, by the key of its issuer's name, its to-be-signed part as it is: null
+// where it doesn't parse.
+fn (s: Signer).resigned(der: []u8) ?List<u8> {
+    let parsed: x509::Certificate!x509::ParseError = x509::Certificate.parse(der)
+    if parsed.error != null {
+        return null
+    }
+    return s.certificate(key_of(parsed.raw_issuer()), parsed.raw_tbs())
+}
+
+// `der` put under the signer's keys: its key the one of its subject's name, its signature
+// algorithm ECDSA with SHA-256, signed by the key of its issuer's name; as it was where it
+// doesn't parse.
+fn (s: Signer).rewritten(der: []u8) List<u8> {
+    let parsed: x509::Certificate!x509::ParseError = x509::Certificate.parse(der)
+    let read: ?Tree = read_tree(der)
+    if parsed.error != null || read == null || read.tops.len() == 0 {
+        return der.clone()
+    }
+    var tree: Tree = own read
+    let top: usize = tree.tops[0]
+    if tree.nodes[top].kids.len() == 0 {
+        return der.clone()
+    }
+    let tbs: usize = tree.nodes[top].kids[0]
+    let fields: List<usize> = tree.nodes[tbs].kids.clone()
+    // version (optional), serialNumber, signature, issuer, validity, subject,
+    // subjectPublicKeyInfo (RFC 5280, 4.1).
+    let at: usize
+    if fields.len() > 0 && tree.nodes[fields[0]].tag == 0xa0 {
+        at = 1
+    } else {
+        at = 0
+    }
+    if fields.len() < at + 6 {
+        return der.clone()
+    }
+    tree.nodes[fields[at + 1]].raw = List<u8>.from(ECDSA_SHA256)
+    tree.nodes[fields[at + 1]].replaced = true
+    var key_info = List<u8>.from(P256_KEY_INFO)
+    key_info->append(s.points[key_of(parsed.raw_subject())])
+    tree.nodes[fields[at + 5]].raw = own key_info
+    tree.nodes[fields[at + 5]].replaced = true
+    var signed = List<u8>.new()
+    tree.write(tbs, mut signed)
+    return s.certificate(key_of(parsed.raw_issuer()), signed)
+}
+
+// Each of `ders` put under the signer's keys.
+fn (s: Signer).all_rewritten(ders: []List<u8>) List<List<u8>> {
+    var out = List<List<u8>>.new()
+    for d in ders {
+        out->push(s.rewritten(d))
+    }
+    return out
+}
+
+// a + b mod n, each below n.
+fn add_mod_n(a: [32]u8, b: [32]u8) [32]u8 {
+    var sum = [32]u8.filled(0)
+    var carry: u16 = 0
+    var i: usize = 32
+    for i > 0 {
+        i -= 1
+        let t = u16(a[i]) + u16(b[i]) + carry
+        sum[i] = u8(t & 0xff)
+        carry = t >> 8
+    }
+    if carry > 0 || !below_n(sum) {
+        return minus_n(sum)
+    }
+    return sum
+}
+
+// Whether `a` is below n.
+fn below_n(a: [32]u8) bool {
+    for i, b in a {
+        if b != P256_N[i] {
+            return b < P256_N[i]
+        }
+    }
+    return false
+}
+
+// a − n, modulo 2^256.
+fn minus_n(a: [32]u8) [32]u8 {
+    var out = [32]u8.filled(0)
+    var borrow: u16 = 0
+    var i: usize = 32
+    for i > 0 {
+        i -= 1
+        let t = u16(a[i]) + 256 - u16(P256_N[i]) - borrow
+        out[i] = u8(t & 0xff)
+        borrow = 1 - (t >> 8)
+    }
+    return out
+}
+
+// The DER INTEGER of the number `value`, big-endian.
+fn integer(value: [32]u8) List<u8> {
+    var at: usize = 0
+    for at < 31 && value[at] == 0 {
+        at += 1
+    }
+    var content = List<u8>.new()
+    if value[at] >= 0x80 {
+        content->push(0)
+    }
+    content->append(value[at..])
+    return der_value(0x02, content)
+}
+
+// The DER value of `tag` and `content`.
+fn der_value(tag: u8, content: []u8) List<u8> {
+    var out = List<u8>.from([tag])
+    put_length(mut out, content.len(), 0)
+    out->append(content)
+    return out
+}

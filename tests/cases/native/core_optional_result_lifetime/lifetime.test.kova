@@ -1,0 +1,158 @@
+import std
+import std::ptr
+import std::testing
+
+struct Packet implements std::Equality {
+    kind: u8,
+    words: [12]u64,
+}
+
+fn packet(n: u64) ?Packet {
+    if n == 0 {
+        return null
+    }
+    return Packet{ kind: 7, words: [12]u64.filled(n) }
+}
+
+fn sequence(p: ?Packet) u64 {
+    if p == null {
+        return u64(0)
+    }
+    return p.words[11]
+}
+
+fn recursive(n: u64) ?Packet {
+    let here: ?Packet = packet(n)
+    if here == null {
+        return null
+    }
+    let child: ?Packet = recursive(n - 1)
+    let total: u64 = here.words[0] + sequence(child)
+    return packet(total)
+}
+
+test "a recursive activation and later loop calls leave a live result intact" {
+    let saved: ?Packet = recursive(5)
+    for i in 0..<8 {
+        let earlier: ?Packet = packet(u64(i))
+        let later: ?Packet = packet(u64(i) + 1)
+        testing::expect(sequence(earlier) == u64(i))
+        testing::expect(sequence(later) == u64(i) + 1)
+        testing::expect(sequence(saved) == 15)
+    }
+}
+
+fn replace(p: mut ?Packet) {
+    p.* = packet(41)
+}
+
+test "replacement keeps the binding address and leaves a distinct copy intact" {
+    var current: ?Packet = packet(13)
+    let snapshot: ?Packet = current
+    if current == null {
+        panic("expected a packet")
+    }
+    let word: Ptr<u64> = ptr::of(current.words[11])
+    replace(mut current)
+    testing::expect(ptr::read(word) == 41)
+    current = packet(19)
+    testing::expect(ptr::read(word) == 19)
+    testing::expect(snapshot == packet(13) && snapshot != current)
+}
+
+fn evaluate(f: fn() u64) u64 {
+    return f()
+}
+
+test "a scoped callback reads its capture after making another result" {
+    let saved: ?Packet = packet(13)
+    let observed: u64 = evaluate(fn() u64 {
+        let other: ?Packet = packet(41)
+        if saved == null || other == null {
+            panic("expected both packets")
+        }
+        return saved.words[11] * 100 + other.words[0]
+    })
+    testing::expect(observed == 1341)
+}
+
+fn relay<T>(value: own T) T {
+    return value
+}
+
+test "tasks take a copy of each result even after the loop reuses the binding" (
+    sim: testing::World,
+) {
+    let cpu: std::Cpu = sim.io().cpu()
+    var received: [4]?Packet = [4]?Packet.filled(null)
+    taskgroup (cpu) {
+        for i in 0..<4 {
+            let p: ?Packet = packet(u64(i))
+            received[i] = spawn relay(p)
+        }
+    }
+    for i in 0..<4 {
+        testing::expect(sequence(received[i]) == u64(i))
+    }
+}
+
+enum Envelope {
+    Empty,
+    Data {
+        words: [12]u64,
+    },
+}
+
+fn envelope(n: u64) ?Envelope {
+    if n == 0 {
+        return null
+    }
+    return Envelope.Data{ words: [12]u64.filled(n) }
+}
+
+fn nested(n: u64) ??Packet {
+    if n == 0 {
+        return null
+    }
+    return packet(n - 1)
+}
+
+enum Fault implements std::Error, std::Equality {
+    Bad,
+}
+
+fn fallible(n: u64) ?Packet!Fault {
+    if n == 0 {
+        return Fault.Bad
+    }
+    return packet(n - 1)
+}
+
+test "an optional enum retains both discriminators across calls" {
+    let present: ?Envelope = envelope(21)
+    let absent: ?Envelope = envelope(0)
+    testing::expect(absent == null)
+    if present == null {
+        panic("expected an envelope")
+    }
+    match present {
+        Envelope.Empty => panic("expected data")
+        Envelope.Data => testing::expect(present.words[11] == 21)
+    }
+}
+
+test "nested optionals and fallible calls preserve the selected arms" {
+    let outer_absent: ??Packet = nested(0)
+    let inner_absent: ??Packet = nested(1)
+    let present: ??Packet = nested(22)
+    testing::expect(outer_absent == null)
+    testing::expect(inner_absent != null && inner_absent == null)
+    if present == null || present == null {
+        panic("expected an inner packet")
+    }
+    testing::expect(present.words[11] == 21)
+    let some: ?Packet = try fallible(43)
+    let none: ?Packet = try fallible(1)
+    testing::expect_err(fallible(0), Fault.Bad)
+    testing::expect(none == null && sequence(some) == 42)
+}

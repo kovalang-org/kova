@@ -1,0 +1,175 @@
+import c
+import std::ptr
+import std::testing
+
+struct Pair {
+    first: u64,
+    second: u64,
+}
+
+struct Row {
+    head: Pair,
+    c: u64,
+    d: u64,
+    e: u64,
+    f: u64,
+    g: u64,
+    h: u64,
+    last: u64,
+}
+
+fn row() Row {
+    return Row{
+        head: Pair{ first: 7, second: 11 },
+        c: 13,
+        d: 17,
+        e: 19,
+        f: 23,
+        g: 29,
+        h: 31,
+        last: 37,
+    }
+}
+
+fn (r: Row).first(extra: u64) u64 {
+    return r.head.first + extra
+}
+
+#c(never_blocks)
+fn (r: Row).foreign_write() u64 {
+    let extra: u64 = c::overwrite_word()
+    return r.first(extra)
+}
+
+#c(never_blocks)
+fn foreign_operand(rows: []Row) u64 {
+    for r in rows {
+        return r.first(c::overwrite_word())
+    }
+    return 0
+}
+
+fn foreign_callee(rows: []Row) u64 {
+    for r in rows {
+        return r.foreign_write()
+    }
+    return 0
+}
+
+#c(never_blocks)
+test "C can write a saved field address before and inside the call" {
+    var rows: [_]Row = [row()]
+    c::remember_word(ptr::of(mut rows[0].head.first))
+    testing::expect(foreign_operand(rows) == 7)
+    testing::expect(rows[0].head.first == 91)
+    rows[0] = row()
+    c::remember_word(ptr::of(mut rows[0].head.first))
+    testing::expect(foreign_callee(rows) == 7)
+    testing::expect(rows[0].head.first == 91)
+}
+
+fn (r: Row).replace_then_read(word: mut u64) u64 {
+    word.* = 93
+    return r.first(0)
+}
+
+test "mut parameter writes an overlapping field of the original" {
+    var rows: [_]Row = [row()]
+    let copied: Row = rows[0]
+    testing::expect(copied.replace_then_read(mut rows[0].head.first) == 7)
+    testing::expect(rows[0].head.first == 93)
+}
+
+fn (r: Row).push_then_read(rows: mut List<Row>) u64 {
+    for _ in 0..<128 {
+        rows->push(row())
+    }
+    return r.first(0)
+}
+
+test "a list can grow while a copied item is in use" {
+    var rows: List<Row> = List<Row>.from([row()])
+    let copied: Row = rows[0]
+    testing::expect(copied.push_then_read(mut rows) == 7)
+    testing::expect(rows.len() == 129)
+}
+
+fn recurse(n: u64, r: Row, p: Ptr<u64>) u64 {
+    if n == 0 {
+        ptr::write(p, 97)
+        return r.head.first
+    }
+    return recurse(n - 1, r, p)
+}
+
+fn through_code(rows: []Row, p: Ptr<u64>, f: fn(u64, Row, Ptr<u64>) u64) u64 {
+    for r in rows {
+        return f(4, r, p)
+    }
+    return 0
+}
+
+test "recursive calls through a function value preserve the snapshot" {
+    var rows: [_]Row = [row()]
+    let p: Ptr<u64> = ptr::of(mut rows[0].head.first)
+    testing::expect(through_code(rows, p, recurse) == 7)
+    testing::expect(rows[0].head.first == 97)
+}
+
+fn (r: Row).pair() Pair in r {
+    return r.head
+}
+
+fn overwrite(p: Ptr<u64>) u64 {
+    ptr::write(p, 99)
+    return 0
+}
+
+fn (q: Pair).total(extra: u64) u64 {
+    return q.first + q.second + extra
+}
+
+fn read_view(rows: []Row, p: Ptr<u64>) u64 {
+    for r in rows {
+        return r.pair().total(overwrite(p))
+    }
+    return 0
+}
+
+test "a returned view stays backed by the loop binding" {
+    var rows: [_]Row = [row()]
+    let p: Ptr<u64> = ptr::of(mut rows[0].head.first)
+    testing::expect(read_view(rows, p) == 18)
+    testing::expect(rows[0].head.first == 99)
+}
+
+enum Choice {
+    Empty,
+    Full {
+        row: Row,
+    },
+}
+
+fn (value: Choice).score(p: Ptr<u64>) u64 {
+    ptr::write(p, 101)
+    match value {
+        Choice.Empty => return 0
+        Choice.Full => return value.row.head.first
+    }
+}
+
+fn score_present(rows: []?Choice, p: Ptr<u64>) u64 {
+    for item in rows {
+        if item != null {
+            return item.score(p)
+        }
+    }
+    return 0
+}
+
+test "an optional enum snapshot preserves its payload" {
+    let rows: [_]?Choice = [null, Choice.Full{ row: row() }]
+    var word: u64 = 0
+    testing::expect(score_present(rows, ptr::of(mut word)) == 7)
+    testing::expect(word == 101)
+}

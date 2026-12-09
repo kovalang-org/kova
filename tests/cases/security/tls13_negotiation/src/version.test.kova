@@ -1,0 +1,84 @@
+import std
+import std::net
+import std::testing
+
+test "a ServerHello of TLS 1.2 that echoes the session ID, as one resuming it: illegal_parameter" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    var listener = try net::Listener.open("example.com:443", io)
+    let heard: Heard
+    let outcome: String
+    taskgroup (io) {
+        heard = try spawn peer(mut listener, tls12_hello, io)
+        outcome = spawn connect("example.com:443", "example.com", io)
+    }
+    testing::expect_eq(outcome, FAILED)
+    testing::expect_eq(heard.rest, alert(47))
+}
+
+// A ServerHello of TLS 1.2, no supported_versions, with the server_name answer and the
+// renegotiation_info a TLS 1.2 server sends, echoing the session ID (`server_hello`).
+fn tls12_hello(hello: []u8) List<u8> {
+    var extensions = List<u8>.new()
+    for v in [u16(0), 0, 0xff01, 1] {
+        put16(mut extensions, v)
+    }
+    extensions->push(0)
+    return server_hello(hello, 0x0303, 0xc02b, extensions)
+}
+
+test "a ServerHello of TLS 1.3 whose refused extension comes before supported_versions: still refused, the first's alert" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    for case in [
+        Refusal{ answer: ticket_first, alert: 110 },
+        Refusal{ answer: name_then_ticket, alert: 47 },
+        Refusal{ answer: tls12_chosen_with_extensions, alert: 47 },
+    ] {
+        var listener = try net::Listener.open("example.com:443", io)
+        let heard: Heard
+        let outcome: String
+        taskgroup (io) {
+            heard = try spawn peer(mut listener, case.answer, io)
+            outcome = spawn connect("example.com:443", "example.com", io)
+        }
+        testing::expect_eq(outcome, FAILED)
+        testing::expect_eq(heard.rest, alert(case.alert))
+    }
+}
+
+struct Refusal {
+    answer: fn([]u8) List<u8>,
+    alert: u8,
+}
+
+// `pre_shared_key`, not sent, then a TLS 1.3 hello's own: unsupported_extension.
+fn ticket_first(hello: []u8) List<u8> {
+    var extensions = List<u8>.from([u8(0), 41, 0, 2, 0, 0])
+    extensions->append(tls13_extensions())
+    return server_hello(hello, 0x0303, 0x1303, extensions)
+}
+
+// `server_name`, which a ServerHello can't carry, then `pre_shared_key`: the first refusal's
+// alert, illegal_parameter.
+fn name_then_ticket(hello: []u8) List<u8> {
+    var extensions = List<u8>.from([u8(0), 0, 0, 0, 0, 41, 0, 2, 0, 0])
+    extensions->append(tls13_extensions())
+    return server_hello(hello, 0x0303, 0x1303, extensions)
+}
+
+// supported_versions choosing TLS 1.2, after a 1.2 extension: illegal_parameter (RFC 8446,
+// 4.2.1), not the extension's unsupported_extension.
+fn tls12_chosen_with_extensions(hello: []u8) List<u8> {
+    var extensions = List<u8>.new()
+    for v in [u16(0xff01), 1] {
+        put16(mut extensions, v)
+    }
+    extensions->push(0)
+    for v in [u16(43), 2, 0x0303] {
+        put16(mut extensions, v)
+    }
+    return server_hello(hello, 0x0303, 0x1303, extensions)
+}

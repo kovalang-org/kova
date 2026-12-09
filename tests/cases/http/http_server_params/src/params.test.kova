@@ -1,0 +1,199 @@
+import std
+import std::http
+import std::net
+import std::testing
+
+test "Params adds repeats, and put replaces them at their first position" {
+    var p = http::Params.new()
+    p->add("tag", "first")
+    p->add("Tag", "other case")
+    p->add("tag", "second")
+    p->add("empty", "")
+    p->add("tag", "third")
+    testing::expect_eq(p.first("tag"), "first")
+    testing::expect_eq(p.first("empty"), "")
+    testing::expect(p.first("missing") == null)
+    var values = List<String>.new()
+    for value in p.values("tag") {
+        values->push(value.clone())
+    }
+    testing::expect_eq(values, List<String>.from(["first", "second", "third"]))
+    p->put("tag", "last")
+    p->put("new", "new value")
+    var entries = List<String>.new()
+    for entry in p.entries() {
+        entries->push("${entry.name}=${entry.value}")
+    }
+    testing::expect_eq(
+        entries,
+        List<String>.from(["tag=last", "Tag=other case", "empty=", "new=new value"]),
+    )
+}
+
+test "query pairs and captures decode once, but escaped_path keeps its spelling" (
+    sim: testing::World,
+) {
+    let targets: [_]String = [
+        "/items/a%2Fb?tag=one+two&&tag=%2B&flag&a%26b=%3D=x&v=%252F&bytes=%00%ff",
+        "/items/a/b",
+        "/items/%6Eew",
+        "/items/a+b%252F",
+        "http://shop/items/a%2fb?flag",
+    ]
+    let want: [_]String = [
+        "a/b /items/a%2Fb",
+        "two segments",
+        "new item",
+        "a+b%2F /items/a+b%252F",
+        "a/b /items/a%2fb",
+    ]
+    var requests = List<String>.new()
+    for target in targets {
+        requests->push("GET ${target} HTTP/1.1\r\nhost: shop\r\n\r\n")
+    }
+    let io: std::Io = sim.io()
+    let replies: List<String> = try requests_to_params(requests, io)
+    for i, reply in replies {
+        testing::expect(reply.starts_with("HTTP/1.1 200 OK\n"))
+        testing::expect(reply.ends_with("\n\n${want[i]}"))
+    }
+}
+
+test "malformed percent escapes and complete dot or NUL path segments get 400 before routing" (
+    sim: testing::World,
+) {
+    let targets: [_]String = [
+        "/items/%",
+        "/items/a%2",
+        "/items/%ZZ",
+        "/items/.",
+        "/items/..",
+        "/items/%2e",
+        "/items/.%2E",
+        "/items/a%00b",
+        "/items/new?%=x",
+        "/no-route?x=%ag",
+    ]
+    var requests = List<String>.new()
+    for target in targets {
+        requests->push("GET ${target} HTTP/1.1\r\nhost: shop\r\n\r\n")
+    }
+    let io: std::Io = sim.io()
+    let replies: List<String> = try requests_to_params(requests, io)
+    for reply in replies {
+        testing::expect_eq(
+            reply,
+            "HTTP/1.1 400 Bad Request\ncontent-length: 0\nconnection: close\n\n",
+        )
+    }
+}
+
+test "read_form checks its media type and length before Continue, and rejects malformed encoding" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    let type = "content-type: application/x-www-form-urlencoded\r\n"
+    let expect = "expect: 100-continue\r\n"
+    let base = "POST /form?name=query HTTP/1.1\r\nhost: shop\r\n"
+    let body = "name=A+B&name=%2b&flag"
+    let replies: List<String> = try requests_to_params(
+        [
+            "${base}content-type: Application/X-WWW-Form-Urlencoded ; charset=utf-8\r\ncontent-length: ${body.len()}\r\n\r\n${body}",
+            "${base}${expect}content-type: text/plain\r\ncontent-length: 64\r\n\r\n",
+            "${base}${expect}content-length: 1\r\n\r\n",
+            "${base}${expect}${type}content-length: 64\r\n\r\n",
+            "${base}${type}transfer-encoding: chunked\r\n\r\n21\r\n012345678901234567890123456789012\r\n0\r\n\r\n",
+            "${base}${type}content-length: 8\r\n\r\nname=%GG",
+        ],
+        io,
+    )
+    testing::expect(replies[0].starts_with("HTTP/1.1 200 OK\n"))
+    testing::expect(replies[0].ends_with("\n\nname=A B;name=+;flag=;"))
+    testing::expect(replies[1].starts_with("HTTP/1.1 415 Unsupported Media Type\n"))
+    testing::expect(replies[2].starts_with("HTTP/1.1 415 Unsupported Media Type\n"))
+    testing::expect(replies[3].starts_with("HTTP/1.1 413 Content Too Large\n"))
+    testing::expect(replies[4].starts_with("HTTP/1.1 413 Content Too Large\n"))
+    testing::expect(replies[5].starts_with("HTTP/1.1 400 Bad Request\n"))
+}
+
+fn show_capture(req: http::Request, _: bool, _: std::Io) http::Response!std::IoError {
+    if req.escaped_path == "/items/a%2Fb" {
+        testing::expect_eq(req.query.first("tag"), "one two")
+        testing::expect_eq(req.query.first("flag"), "")
+        testing::expect_eq(req.query.first("a&b"), "==x")
+        testing::expect_eq(req.query.first("v"), "%2F")
+        testing::expect_eq(req.query.first("bytes"), "\x00\xff")
+        var count: usize = 0
+        for tag in req.query.values("tag") {
+            testing::expect_eq(tag, ["one two", "+"][count])
+            count += 1
+        }
+        testing::expect_eq(count, 2)
+    } else if req.escaped_path == "/items/a%2fb" {
+        testing::expect_eq(req.query.first("flag"), "")
+    }
+    return http::Response.text(200, "${req.parameter("id")} ${req.escaped_path}")
+}
+
+fn show_two(_: http::Request, _: bool, _: std::Io) http::Response!std::IoError {
+    return http::Response.text(200, "two segments")
+}
+
+fn show_new(_: http::Request, _: bool, _: std::Io) http::Response!std::IoError {
+    return http::Response.text(200, "new item")
+}
+
+fn show_form(req: own http::Request, _: bool, io: std::Io) http::Response!std::IoError {
+    var request: http::Request = own req
+    let form: http::Params = try request->read_form(32, io)
+    testing::expect_eq(request.query.first("name"), "query")
+    testing::expect_eq(form.first("name"), "A B")
+    var text = ""
+    for entry in form.entries() {
+        text->append("${entry.name}=${entry.value};")
+    }
+    return http::Response.text(200, own text)
+}
+
+fn requests_to_params(requests: []String, io: std::Io) List<String>!std::IoError {
+    var table = http::Routes<bool>.new()
+    table->add(http::Method.Get, "/items/{id}", show_capture)
+    table->add(http::Method.Get, "/items/a/b", show_two)
+    table->add(http::Method.Get, "/items/new", show_new)
+    table->add(http::Method.Post, "/form", show_form)
+    table->add(http::Method.Get, "/", show_root_path)
+    var listener = try net::Listener.open("127.0.0.1:0", io)
+    let address = "127.0.0.1:${listener.port()}"
+    let stop = std::Stop.new()
+    let replies: List<String>!std::IoError
+    taskgroup (io) {
+        spawn http::serve(
+            mut listener,
+            table,
+            false,
+            http::Limits{ .. },
+            stop,
+            http::report_faults_to_stderr,
+            io,
+        )
+        replies = spawn params_asks(address, requests, stop, io)
+    }
+    if replies.error != null {
+        return replies.error
+    }
+    return replies
+}
+
+fn params_asks(
+    address: String,
+    requests: []String,
+    stop: std::Stop,
+    io: std::Io,
+) List<String>!std::IoError {
+    let replies: List<String>!std::IoError = asks(address, requests, io.within(5s))
+    stop.request()
+    if replies.error != null {
+        return replies.error
+    }
+    return replies
+}

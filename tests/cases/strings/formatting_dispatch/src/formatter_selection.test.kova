@@ -1,0 +1,128 @@
+import std
+import std::testing
+
+test "a List calls the std literal formatter on each live item" {
+    var xs = List<std::Duration>.new()
+    xs->push(1ms)
+    xs->push(1500ms)
+    xs->push(2s)
+    xs->drop_first(1)
+    testing::expect_eq("${xs:?}", "[1500ms, 2s]")
+}
+
+test "hex literal form calls the std formatter and does not leak its style" {
+    let duration: std::Duration = 1500ms
+    let small: i8 = -31
+    testing::expect_eq("${duration:x?} ${u8.wrap(small):X?} ${small:?}", "1500ms E1 -31")
+    var names = std::HandleMap<i8>.new()
+    names->add(small)
+    testing::expect_eq("${names:x?}", "[std::Handle<i8>{ index: 0, generation: 1 }: e1]")
+    testing::expect_eq(
+        "${names:#X?}",
+        "[\n    std::Handle<i8>{\n        index: 0x0,\n        generation: 0x1,\n    }: 0xE1,\n]",
+    )
+}
+
+struct Badge implements std::Format {
+    number: u8,
+}
+
+fn (b: Badge).format(out: mut String) {
+    out->append("é🙂${b.number:#06x}")
+}
+
+fn format_witness(x: std::Format) String {
+    return "${x:x?} / ${x:#X?} / ${x}"
+}
+
+test "hex uses the literal witness and restores the style" {
+    let badge = Badge{ number: 31 }
+    testing::expect_eq(
+        format_witness(badge),
+        "Badge{ number: 1f } / Badge{\n    number: 0x1F,\n} / é🙂0x001f",
+    )
+    testing::expect_eq(format_witness(u32(31)), "1f / 0x1F / 31")
+    testing::expect_eq(format_witness(1500ms), "1500ms / 1500ms / 1500ms")
+}
+
+test "custom text is padded by Unicode width, but nested literals skip it" {
+    let badge = Badge{ number: 31 }
+    let maybe: ?Badge = badge
+    let width: usize = 12
+    let places: usize = 2
+    testing::expect_eq(
+        "|${maybe:界^width$}|${"é🙂界":·>7.places$}|${1.125:+08.places$}|",
+        "|界界é🙂0x001f界界|·····é🙂|+0001.12|",
+    )
+    let badges = List<Badge>.from([badge])
+    testing::expect_eq("${badges:x?}", "[Badge{ number: 1f }]")
+}
+
+struct Details {
+    label: String,
+    codes: List<u16>,
+}
+
+enum Envelope {
+    Empty,
+    Full {
+        body: indirect Details,
+        count: u32,
+    },
+}
+
+test "an indirect variant field formats the pointee, not its storage word" {
+    var codes = List<u16>.new()
+    codes->push(42)
+    let msg = Envelope.Full{ body: Details{ label: "line\n", codes: own codes }, count: 2 }
+    testing::expect_eq(
+        "${msg:?}",
+        "Envelope.Full{ body: Details{ label: \"line\\n\", codes: [42] }, count: 2 }",
+    )
+}
+
+struct Branch {
+    number: u16,
+    children: List<Branch>,
+}
+
+fn Branch.leaf(number: u16) Branch {
+    return Branch{ number: number, children: List<Branch>.new() }
+}
+
+test "recursive lists keep each cursor and append through the original output" {
+    var leaves = List<Branch>.new()
+    leaves->push(Branch.leaf(1))
+    leaves->push(Branch.leaf(2))
+    var children = List<Branch>.new()
+    children->push(Branch.leaf(99))
+    children->push(Branch{ number: 3, children: own leaves })
+    children->push(Branch.leaf(4))
+    children->drop_first(1)
+    let branch = Branch{ number: 31, children: own children }
+    let decimal = "Branch{ number: 31, children: [Branch{ number: 3, children: [Branch{ number: 1, children: [] }, Branch{ number: 2, children: [] }] }, Branch{ number: 4, children: [] }] }"
+    let hex = "Branch{ number: 1f, children: [Branch{ number: 3, children: [Branch{ number: 1, children: [] }, Branch{ number: 2, children: [] }] }, Branch{ number: 4, children: [] }] }"
+    var out = ": "
+    branch.format(mut out)
+    testing::expect_eq(out, ": ${decimal}")
+    testing::expect_eq("${branch:x?}", hex)
+}
+
+enum Chain {
+    End,
+    Next {
+        tail: indirect Chain,
+        code: u32,
+    },
+}
+
+test "recursive indirect fields return to the next field" {
+    let chain = Chain.Next{
+        tail: Chain.Next{ tail: Chain.Next{ tail: Chain.End, code: 1 }, code: 2 },
+        code: 3,
+    }
+    testing::expect_eq(
+        "${chain}",
+        "Chain.Next{ tail: Chain.Next{ tail: Chain.Next{ tail: Chain.End, code: 1 }, code: 2 }, code: 3 }",
+    )
+}

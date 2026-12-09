@@ -1,0 +1,178 @@
+// The mutations of bytes that know nothing of their structure: bits flipped, a byte set to
+// one a parser treats apart, a cut, a piece deleted, repeated, inserted from elsewhere or
+// swapped with another, a length of 1, 2 or 3 bytes changed, as TLS writes them. Each draws
+// from the case's generator, so a case's seed makes its input again.
+import std::random
+
+// A number from 0 to `n`, `n` left out; 0 where `n` is 0.
+fn below(rng: mut random::PredictableGenerator, n: usize) usize {
+    if n == 0 {
+        return 0
+    }
+    return usize(rng->next_u64() % u64(n))
+}
+
+// True one time in `n`.
+fn one_in(rng: mut random::PredictableGenerator, n: usize) bool {
+    return below(mut rng, n) == 0
+}
+
+// A byte a parser treats apart: an end of a range, a high bit, a tag or length DER and TLS
+// read; or one of a time, a name or an address; or any byte, one time in four.
+fn odd_byte(rng: mut random::PredictableGenerator) u8 {
+    if one_in(mut rng, 4) {
+        return u8(below(mut rng, 256))
+    }
+    let way: usize = below(mut rng, 3)
+    if way == 0 {
+        let ends: [_]u8 = [u8(0), 1, 2, 0x7f, 0x80, 0x81, 0x82, 0x84, 0xfe, 0xff]
+        return ends[below(mut rng, ends.len())]
+    }
+    if way == 1 {
+        let tags: [_]u8 = [
+            u8(0x30),
+            0x31,
+            0x02,
+            0x03,
+            0x04,
+            0x05,
+            0x06,
+            0x0c,
+            0x13,
+            0x16,
+            0x17,
+            0x18,
+            0xa0,
+            0xa3,
+            0x87,
+        ]
+        return tags[below(mut rng, tags.len())]
+    }
+    let text = "*.\n059Z+-:xf"
+    return text[below(mut rng, text.len())]
+}
+
+// `bytes` mutated once, in one of the ways that know no structure; `other`, another input,
+// gives the pieces spliced in.
+fn mutate_bytes(rng: mut random::PredictableGenerator, bytes: []u8, other: []u8) List<u8> {
+    var out: List<u8> = bytes.clone()
+    let n: usize = out.len()
+    let way: usize = below(mut rng, 10)
+    if n == 0 || way == 9 {
+        // Inserted: bytes of `other`, or odd ones.
+        let at: usize = below(mut rng, n + 1)
+        var piece = List<u8>.new()
+        if other.len() > 0 && one_in(mut rng, 2) {
+            let from: usize = below(mut rng, other.len())
+            let len: usize = 1 + below(mut rng, min(other.len() - from, 64))
+            piece->append(other[from..<(from + len)])
+        } else {
+            for _ in 0..<(1 + below(mut rng, 4)) {
+                piece->push(odd_byte(mut rng))
+            }
+        }
+        return spliced(out, at, at, piece)
+    }
+    if way <= 2 {
+        // Bits flipped, near one another.
+        let at: usize = below(mut rng, n)
+        for _ in 0..<(1 + below(mut rng, 4)) {
+            let i: usize = min(at + below(mut rng, 4), n - 1)
+            out[i] ^= u8(1) << u8(below(mut rng, 8))
+        }
+        return out
+    }
+    if way == 3 {
+        out[below(mut rng, n)] = odd_byte(mut rng)
+        return out
+    }
+    if way == 4 {
+        // Cut short.
+        out->keep_first(below(mut rng, n))
+        return out
+    }
+    if way == 5 {
+        // A piece deleted.
+        let at: usize = below(mut rng, n)
+        let len: usize = 1 + below(mut rng, min(n - at, 32))
+        return spliced(out, at, at + len, "")
+    }
+    if way == 6 {
+        // A piece repeated.
+        let at: usize = below(mut rng, n)
+        let len: usize = 1 + below(mut rng, min(n - at, 32))
+        let piece: List<u8> = out[at..<(at + len)].clone()
+        return spliced(out, at, at, piece)
+    }
+    if way == 7 {
+        // Two pieces swapped: the first of `len` at `a`, the second of `len` at `b`.
+        let len: usize = 1 + below(mut rng, max(n / 4, 1))
+        if n < 2 * len {
+            return out
+        }
+        let a: usize = below(mut rng, n - 2 * len + 1)
+        let b: usize = a + len + below(mut rng, n - a - 2 * len + 1)
+        let first: List<u8> = out[a..<(a + len)].clone()
+        let second: List<u8> = out[b..<(b + len)].clone()
+        out[a..<(a + len)] = second
+        out[b..<(b + len)] = first
+        return out
+    }
+    return changed_length(mut rng, own out)
+}
+
+// `bytes` with one span of 1, 2 or 3 bytes, read as a big-endian length, changed: by a little,
+// to none, or to the most it holds.
+fn changed_length(rng: mut random::PredictableGenerator, bytes: own List<u8>) List<u8> {
+    var out: List<u8> = own bytes
+    let width: usize = 1 + below(mut rng, 3)
+    if out.len() < width {
+        return out
+    }
+    let at: usize = below(mut rng, out.len() - width + 1)
+    var value: u64 = 0
+    for i in 0..<width {
+        value = (value << 8) | u64(out[at + i])
+    }
+    let most: u64 = (u64(1) << u64(8 * width)) - 1
+    let way: usize = below(mut rng, 5)
+    if way == 0 {
+        value = 0
+    } else if way == 1 {
+        value = most
+    } else if way == 2 {
+        value = (value +% 1 +% u64(below(mut rng, 16))) & most
+    } else if way == 3 {
+        value = (value -% 1 -% u64(below(mut rng, 16))) & most
+    } else {
+        value = (value +% u64(out.len())) & most
+    }
+    for i in 0..<width {
+        out[at + i] = u8((value >> u64(8 * (width - 1 - i))) & 0xff)
+    }
+    return out
+}
+
+// `bytes` with `bytes[from..<to]` replaced by `piece`.
+fn spliced(bytes: []u8, from: usize, to: usize, piece: []u8) List<u8> {
+    var out = List<u8>.new()
+    out->reserve(bytes.len() - (to - from) + piece.len())
+    out->append(bytes[..<from])
+    out->append(piece)
+    out->append(bytes[to..])
+    return out
+}
+
+fn min(a: usize, b: usize) usize {
+    if a < b {
+        return a
+    }
+    return b
+}
+
+fn max(a: usize, b: usize) usize {
+    if a > b {
+        return a
+    }
+    return b
+}

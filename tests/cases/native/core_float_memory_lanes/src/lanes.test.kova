@@ -1,0 +1,74 @@
+import c
+import std::ptr
+import std::testing
+
+fn unpack(src: c::struct_bit_lanes, dst: mut c::struct_float_lanes) {
+    dst.narrow = f32.from_bits(src.narrow)
+    dst.wide = f64.from_bits(src.wide)
+}
+
+fn pack(src: c::struct_float_lanes, dst: mut c::struct_bit_lanes) {
+    dst.narrow = f32.to_bits(src.narrow)
+    dst.wide = f64.to_bits(src.wide)
+}
+
+fn copy_opaque(src: c::struct_bit_lanes, dst: mut c::struct_bit_lanes) {
+    dst.* = src
+}
+
+fn round_trip(narrow: u32, wide: u64) {
+    var bits = c::struct_bit_lanes.zero()
+    bits.head = 0x12
+    bits.narrow = narrow
+    bits.middle = 0x34
+    bits.wide = wide
+    bits.tail = 0x56
+
+    var floats = c::struct_float_lanes.zero()
+    floats.head = 0x78
+    floats.middle = 0x9A
+    floats.tail = 0xBC
+    unpack(bits, mut floats)
+    testing::expect(floats.head == 0x78 && floats.middle == 0x9A && floats.tail == 0xBC)
+    testing::expect(f32.to_bits(floats.narrow) == narrow && f64.to_bits(floats.wide) == wide)
+
+    var copy = c::struct_bit_lanes.zero()
+    copy_opaque(bits, mut copy)
+    testing::expect(copy.head == 0x12 && copy.middle == 0x34 && copy.tail == 0x56)
+    testing::expect(copy.narrow == narrow && copy.wide == wide)
+    copy.narrow = 0
+    copy.wide = 0
+    pack(floats, mut copy)
+    testing::expect(copy.head == 0x12 && copy.middle == 0x34 && copy.tail == 0x56)
+    testing::expect(copy.narrow == narrow && copy.wide == wide)
+}
+
+test "unaligned float lanes and opaque copies preserve exact bits and neighboring bytes" {
+    round_trip(0x7FC0_4321, 0xFFF0_0000_0000_1234)
+    round_trip(0x8000_0000, 0x8000_0000_0000_0000)
+}
+
+fn read_before_write(
+    src: Ptr<c::struct_bit_lanes>,
+    alias: Ptr<c::struct_bit_lanes>,
+    dst: mut c::struct_float_lanes,
+) u32 {
+    let raw: u32 = ptr::read(src).narrow
+    let wide = f64.from_bits(ptr::read(src).wide)
+    ptr::write(alias, c::struct_bit_lanes.zero())
+    dst.narrow = f32.from_bits(raw)
+    dst.wide = wide
+    return raw
+}
+
+test "a float view and its integer use see the bytes read before an aliasing write" {
+    var bits = c::struct_bit_lanes.zero()
+    bits.narrow = 0x7F80_0123
+    bits.wide = 0x8000_0000_0000_0000
+    let alias: Ptr<c::struct_bit_lanes> = ptr::of(mut bits)
+    var dst = c::struct_float_lanes.zero()
+    let raw: u32 = read_before_write(alias, alias, mut dst)
+    testing::expect(bits.narrow == 0 && bits.wide == 0)
+    testing::expect(raw == 0x7F80_0123 && f32.to_bits(dst.narrow) == raw)
+    testing::expect(f64.to_bits(dst.wide) == 0x8000_0000_0000_0000)
+}

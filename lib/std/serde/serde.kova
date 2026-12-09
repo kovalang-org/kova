@@ -1,0 +1,654 @@
+// `std::serde`: the walk between a value and a data format. A type
+// writes itself to a `Serializer` and reads itself from a `Deserializer`; a format
+// (`std::json`, or a library's) implements those two for its syntax alone. Every schema rule
+// is the type side's, held once in this module's routine, `next_field`, and its helpers:
+// missing and repeated keys, unknown keys, ranges, enum tags, null, error paths.
+//
+// Compiler-written serialization marks:
+// - `#key("wire_name")` on struct fields (or above a tagged enum for its discriminator key)
+//   maps field names to wire keys; add `omit_null` (`#key("note", omit_null)`) on `?T`
+//   fields to omit the key when null.
+// - `#value("wire_tag")` on enum variants names each variant on the wire.
+// - `serde::Presence<T>` distinguishes an absent key (`Absent`), an explicit null (`Null`),
+//   and a present value (`Value`) for partial updates.
+//
+// Experimental: the interfaces may still change.
+import std
+import std::ascii
+
+// A value a format can write: writes exactly one complete value.
+pub interface Serialize {
+    // Writes `v` into serializer `s`.
+    fn (v: Self).serialize(s: mut Serializer) !SerializeError
+}
+
+// A value a format can read: reads exactly one complete value, a `T` of a type parameter
+// `T: serde::Deserialize` read as `T.deserialize(mut d)`.
+pub interface Deserialize {
+    // Reads a value of `Self` from deserializer `d`.
+    fn Self.deserialize(d: mut Deserializer) Self!DeserializeError
+}
+
+// A map's key, written as an object's key, its text: `String` alone (integer keys wait).
+// `Map<K, V>` is a `Serialize` and a `Deserialize` where `K` is one.
+pub interface MapKey {
+    // Writes map key `k` as the next field key on `s`.
+    fn (k: Self).write_key(s: mut Serializer) !SerializeError
+    // Parses an object key's text into a map key value.
+    fn Self.read_key(text: String) Self!DeserializeError
+}
+
+// The writing side of a format. The caller is well formed: one root value, begin and end
+// matched, `field` before each value inside a struct or map, and exact counts. A format
+// counts open containers itself: `begin_*` refuses the 65th with `SerializeError.Depth`.
+pub interface Serializer {
+    // Writes a null value.
+    fn (s: mut Self)->write_null() !SerializeError
+    // Writes boolean `v`.
+    fn (s: mut Self)->write_bool(v: bool) !SerializeError
+    // Writes signed 64-bit integer `v`.
+    fn (s: mut Self)->write_int(v: i64) !SerializeError
+    // Writes unsigned 64-bit integer `v`.
+    fn (s: mut Self)->write_uint(v: u64) !SerializeError
+    // Writes 32-bit float `v`.
+    fn (s: mut Self)->write_f32(v: f32) !SerializeError
+    // Writes 64-bit float `v`.
+    fn (s: mut Self)->write_f64(v: f64) !SerializeError
+    // A number given as its text, one finite decimal number (`-12.5e3`), for a value no
+    // machine number holds exactly. Anything else is `NumberRange`.
+    fn (s: mut Self)->write_number_text(text: String) !SerializeError
+    // Writes UTF-8 string `v`, returning `SerializeError.InvalidText` if invalid UTF-8.
+    fn (s: mut Self)->write_text(v: String) !SerializeError
+    // Writes raw byte slice `v`.
+    fn (s: mut Self)->write_bytes(v: []u8) !SerializeError
+    // `fields` is the exact count written, a left-out field not counted.
+    fn (s: mut Self)->begin_struct(fields: usize) !SerializeError
+    // The key of the next value, in a struct or a map.
+    fn (s: mut Self)->field(key: String) !SerializeError
+    // Ends the current struct container.
+    fn (s: mut Self)->end_struct() !SerializeError
+    // Begins a list container with exact element count `items`.
+    fn (s: mut Self)->begin_list(items: usize) !SerializeError
+    // Ends the current list container.
+    fn (s: mut Self)->end_list() !SerializeError
+    // Begins a map container with exact entry count `entries`.
+    fn (s: mut Self)->begin_map(entries: usize) !SerializeError
+    // Ends the current map container.
+    fn (s: mut Self)->end_map() !SerializeError
+}
+
+// The reading side of a format. Each call reads the next value at the cursor; a value of
+// another kind is an error, never a null or an end. A format counts depth itself:
+// `begin_struct`, `begin_list` and `begin_map` refuse a container past `options().max_depth()`
+// with `Fault.Depth`, and so do `skip` and `look_tag` inside what they pass over.
+pub interface Deserializer {
+    // Set by the format's entry point.
+    fn (d: mut Self)->options() DeserializeOptions
+    // The input's byte where the last value, key, item or container end reached began: after
+    // `read_uint` or `peek`, the number's; after `next_key_in`, the key's, or at the end the
+    // struct's end; after `next_item`, the item's, or the list's end; after `look_tag`, the
+    // tag's value, or the struct's end if it has none. 0 before anything is reached. The
+    // offset `locate` gives an error that has none.
+    fn (d: mut Self)->offset() usize
+    // Reads a null value.
+    fn (d: mut Self)->read_null() !DeserializeError
+    // Reads a boolean value.
+    fn (d: mut Self)->read_bool() bool!DeserializeError
+    // An integer in `i64`'s range; a fraction or exponent is `ExpectedInteger`.
+    fn (d: mut Self)->read_int() i64!DeserializeError
+    // An integer in `u64`'s range.
+    fn (d: mut Self)->read_uint() u64!DeserializeError
+    // Reads a 32-bit floating-point number.
+    fn (d: mut Self)->read_f32() f32!DeserializeError
+    // Reads a 64-bit floating-point number.
+    fn (d: mut Self)->read_f64() f64!DeserializeError
+    // The number's text: as the input spells it, or, where stored in binary, its decimal
+    // digits (a float's shortest decimal that reads back to it).
+    fn (d: mut Self)->read_number_text() String!DeserializeError
+    // Valid UTF-8, unescaped.
+    fn (d: mut Self)->read_text() String!DeserializeError
+    // Reads a byte sequence into an owned `List<u8>`.
+    fn (d: mut Self)->read_bytes() List<u8>!DeserializeError
+    // Begins reading a struct/object container.
+    fn (d: mut Self)->begin_struct() !DeserializeError
+    // Begins reading a list/array container.
+    fn (d: mut Self)->begin_list() !DeserializeError
+    // Begins reading a map/object container.
+    fn (d: mut Self)->begin_map() !DeserializeError
+    // In a struct: the next key, looked up in `keys`, the cursor then at its value; null at
+    // the struct's end, which it leaves. `next_field` calls it; a type calls `next_field`.
+    fn (d: mut Self)->next_key_in(keys: []String) ?Key!DeserializeError
+    // In a map: the next key, the cursor then at its value; null at the map's end.
+    fn (d: mut Self)->next_key() ?String!DeserializeError
+    // In a list: true before each item, false at the list's end, which it leaves.
+    fn (d: mut Self)->next_item() bool!DeserializeError
+    // The next value's kind, nothing read.
+    fn (d: mut Self)->peek() Kind!DeserializeError
+    // Passes over one whole value, its syntax checked.
+    fn (d: mut Self)->skip() !DeserializeError
+    // The text value of the next struct's first key `name`, null if it has none; nothing
+    // read. A value not text is `ExpectedText`.
+    fn (d: mut Self)->look_tag(name: String) ?String!DeserializeError
+}
+
+// A key `next_key_in` found: its index in the keys given, or, for a key not among them, its
+// text in `unknown`.
+pub struct Key implements std::Equality {
+    // Index into the caller's known-key table when `unknown` is null.
+    pub index: usize,
+    // Key text when the key was not in the caller's known-key table, else null.
+    pub unknown: ?String = null,
+}
+
+// What a format's syntax says the next value is. Tested by `==`, as `d->peek() ==
+// serde::Kind.Null`; it may grow, so a `match` on it has a `_` arm.
+pub enum Kind implements std::Equality {
+    // Null value.
+    Null,
+    // Boolean value.
+    Bool,
+    // Integer number.
+    Integer,
+    // Floating-point number.
+    Float,
+    // UTF-8 string.
+    Text,
+    // Raw byte sequence.
+    Bytes,
+    // Key-value object or map.
+    Object,
+    // Sequence or list.
+    List,
+}
+
+// What a reader does with a key the type doesn't have: `json::deserialize` ignores it,
+// `json::deserialize_strict` refuses it.
+pub enum UnknownKeys implements std::Equality {
+    // Skip unknown keys and their values.
+    Ignore,
+    // Fail with `Fault.UnknownKey` when an unknown key is encountered.
+    Refuse,
+}
+
+// Configuration controlling unknown-key handling and nesting depth during deserialization.
+pub struct DeserializeOptions {
+    // Policy for unrecognized struct keys.
+    pub unknown: UnknownKeys,
+    depth: u32,
+}
+
+// Caps `max_depth` at 64: even a format with recursive `skip` has a bounded stack.
+pub fn DeserializeOptions.new(unknown: UnknownKeys, max_depth: u32) DeserializeOptions {
+    if max_depth > 64 {
+        return DeserializeOptions{ unknown: unknown, depth: 64 }
+    }
+    return DeserializeOptions{ unknown: unknown, depth: max_depth }
+}
+
+// The deepest nesting of structs, lists and maps a reader accepts.
+pub fn (options: DeserializeOptions).max_depth() u32 {
+    return options.depth
+}
+
+// Why a value couldn't be written.
+pub enum SerializeError implements std::Error, std::Equality, std::Format {
+    // A number the format can't hold, as NaN or an infinity in JSON.
+    NumberRange,
+    // A `String` that isn't valid UTF-8 (a `String` may hold any bytes).
+    InvalidText,
+    // A value the format has no form for, as a null in a format without one.
+    UnsupportedValue,
+    // Opening another container would exceed 64 levels.
+    Depth,
+}
+
+fn (e: SerializeError).format(out: mut String) {
+    match e {
+        SerializeError.NumberRange => out->append("a number the format can't hold")
+        SerializeError.InvalidText => out->append("text that isn't valid UTF-8")
+        SerializeError.UnsupportedValue => out->append("a value the format has no form for")
+        SerializeError.Depth => out->append("a value nested more than 64 levels deep")
+    }
+}
+
+// A fault within a reader: its path is relative to the value being read. The type side
+// leaves the offset unset; a format can set it when it finds a fault itself.
+pub struct DeserializeError implements std::Error, std::Equality, std::Format {
+    // Specific deserialization failure kind.
+    pub fault: Fault,
+    // Relative path to the failing field or index (empty at the current value).
+    pub path: String = "",
+    // Byte offset in the input, if already determined by the format.
+    pub offset: ?usize = null,
+    // `Fault.Invalid`'s message, from the type that refused the value.
+    pub message: String = "",
+}
+
+// A fault, with no path yet: the format or the type side adds it.
+pub fn DeserializeError.new(fault: Fault) DeserializeError {
+    return DeserializeError{ fault: fault, .. }
+}
+
+// A fault from decoding a whole document. Its path (`lines[2].qty`, empty at the root)
+// and byte offset are in that document, not in a reader that supplied the input.
+pub struct DocumentError implements std::Error, std::Equality, std::Format {
+    // Specific document decoding failure kind.
+    pub fault: Fault,
+    // Path from the document root to the failing field or element.
+    pub path: String = "",
+    // Byte offset in the document where decoding failed.
+    pub offset: usize,
+    // `Fault.Invalid`'s message, from the type that refused the value.
+    pub message: String = "",
+}
+
+// A format's entry point locates each reader error as it leaves, keeping an offset the
+// format already set. Otherwise `d->offset()` names the last thing the reader reached;
+// don't read anything more between the fault and this call.
+pub fn locate(d: mut Deserializer, e: DeserializeError) DocumentError {
+    let offset: usize
+    if e.offset != null {
+        offset = e.offset
+    } else {
+        offset = d->offset()
+    }
+    return DocumentError{
+        fault: e.fault,
+        path: e.path.clone(),
+        offset: offset,
+        message: e.message.clone(),
+    }
+}
+
+// A value the wire holds but the type refuses, as text that isn't an email address: a type
+// with its own `deserialize` returns it with a short message.
+pub fn invalid(message: String) DeserializeError {
+    return DeserializeError{ fault: Fault.Invalid, message: message.clone(), .. }
+}
+
+// `lines[2].qty: integer out of range (byte 57)`.
+fn (e: DocumentError).format(out: mut String) {
+    format_fault(mut out, e.fault, e.path, e.message)
+    out->append(" (byte ${e.offset})")
+}
+
+fn (e: DeserializeError).format(out: mut String) {
+    format_fault(mut out, e.fault, e.path, e.message)
+    if e.offset != null {
+        out->append(" (byte ${e.offset})")
+    }
+}
+
+fn format_fault(out: mut String, fault: Fault, path: String, message: String) {
+    if path.len() != 0 {
+        out->append(path)
+        out->append(": ")
+    }
+    if fault == Fault.Invalid {
+        out->append(message)
+    } else {
+        out->append(fault.message())
+    }
+}
+
+// The same error under the struct or map key `name`: `qty` becomes `lines.qty`'s `qty`.
+pub fn (e: DeserializeError).key(name: String) DeserializeError {
+    let label: String = path_label(name)
+    let path: String
+    if e.path.len() == 0 || e.path.starts_with("[") {
+        path = "${label}${e.path}"
+    } else {
+        path = "${label}.${e.path}"
+    }
+    return DeserializeError{
+        fault: e.fault,
+        path: own path,
+        offset: e.offset,
+        message: e.message.clone(),
+    }
+}
+
+// The same error under the list index `i`.
+pub fn (e: DeserializeError).index(i: usize) DeserializeError {
+    let path: String
+    if e.path.len() == 0 || e.path.starts_with("[") {
+        path = "[${i}]${e.path}"
+    } else {
+        path = "[${i}].${e.path}"
+    }
+    return DeserializeError{
+        fault: e.fault,
+        path: own path,
+        offset: e.offset,
+        message: e.message.clone(),
+    }
+}
+
+// A key that isn't a plain word is written as a quoted literal, its control characters
+// escaped: `stock["a.b"]`.
+fn path_label(name: String) String {
+    if name.len() == 0 {
+        return "[\"\"]"
+    }
+    for b in name.bytes() {
+        if !ascii::is_letter(b) && !ascii::is_digit(b) && b != '_' && b != '-' {
+            return "[${name:?}]"
+        }
+    }
+    return name.clone()
+}
+
+// What was wrong with a value. Tested by `==`; it may grow, so a `match` on it has a `_` arm.
+pub enum Fault implements std::Equality {
+    // Malformed format syntax.
+    Syntax,
+    // Unexpected bytes after the root value.
+    TrailingData,
+    // Invalid escape sequence in a string.
+    BadEscape,
+    // Unpaired or invalid UTF-16 surrogate escape.
+    BadSurrogate,
+    // Invalid UTF-8 bytes in a string.
+    InvalidText,
+    // Malformed byte-sequence encoding.
+    InvalidBytes,
+    // Expected `null`.
+    ExpectedNull,
+    // Expected a boolean.
+    ExpectedBool,
+    // Expected an integer (not a float or other type).
+    ExpectedInteger,
+    // Expected a number.
+    ExpectedNumber,
+    // Expected a string.
+    ExpectedText,
+    // Expected a byte sequence.
+    ExpectedBytes,
+    // Expected an object or map.
+    ExpectedObject,
+    // Expected a list or array.
+    ExpectedList,
+    // Integer value does not fit the target integer type.
+    IntegerRange,
+    // Floating-point value overflows or is out of range for the target type.
+    NumberRange,
+    // Required struct key was not present.
+    Missing,
+    // Struct or map key appeared more than once.
+    Duplicate,
+    // Unrecognized key encountered under `UnknownKeys.Refuse`.
+    UnknownKey,
+    // Unrecognized enum tag value.
+    UnknownTag,
+    // Container nesting exceeded `max_depth`.
+    Depth,
+    // Refused by the type: the error's `message` says why.
+    Invalid,
+}
+
+// Human-readable description of fault `f`.
+pub fn (f: Fault).message() String {
+    match f {
+        Fault.Syntax => return "invalid syntax"
+        Fault.TrailingData => return "data after the value"
+        Fault.BadEscape => return "invalid escape"
+        Fault.BadSurrogate => return "invalid Unicode surrogate pair"
+        Fault.InvalidText => return "invalid UTF-8"
+        Fault.InvalidBytes => return "invalid bytes"
+        Fault.ExpectedNull => return "expected null"
+        Fault.ExpectedBool => return "expected a boolean"
+        Fault.ExpectedInteger => return "expected an integer"
+        Fault.ExpectedNumber => return "expected a number"
+        Fault.ExpectedText => return "expected text"
+        Fault.ExpectedBytes => return "expected bytes"
+        Fault.ExpectedObject => return "expected an object"
+        Fault.ExpectedList => return "expected a list"
+        Fault.IntegerRange => return "integer out of range"
+        Fault.NumberRange => return "number out of range"
+        Fault.Missing => return "missing required key"
+        Fault.Duplicate => return "repeated key"
+        Fault.UnknownKey => return "unknown key"
+        Fault.UnknownTag => return "unknown variant"
+        Fault.Depth => return "nested too deep"
+        Fault.Invalid => return "invalid value"
+    }
+}
+
+// The routine a type's `deserialize` reads a struct with, after `d->begin_struct()`: the index
+// in `keys` of the next key present, null at the struct's end. `seen` holds a bit per key
+// read; `required` a bit per key without a default. Refuses a key read twice, skips or refuses
+// an unknown one as `d->options()` says, and at the end names the first required key missing.
+// At most 64 keys.
+pub fn next_field(
+    d: mut Deserializer,
+    keys: []String,
+    seen: mut u64,
+    required: u64,
+) ?usize!DeserializeError {
+    if keys.len() > 64 {
+        panic("serde::next_field reads a struct of at most 64 keys")
+    }
+    for let key = try d->next_key_in(keys) {
+        if key.unknown == null {
+            let bit = u64(1) << u64(key.index)
+            if (seen & bit) != 0 {
+                return DeserializeError.new(Fault.Duplicate).key(keys[key.index])
+            }
+            seen.* = seen | bit
+            return key.index
+        }
+        if d->options().unknown == UnknownKeys.Refuse {
+            return DeserializeError.new(Fault.UnknownKey).key(key.unknown)
+        }
+        let skipped: !DeserializeError = d->skip()
+        if skipped.error != null {
+            return skipped.error.key(key.unknown)
+        }
+    }
+    if (seen & required) != required {
+        for i, name in keys {
+            let bit = u64(1) << u64(i)
+            if (required & bit) != 0 && (seen & bit) == 0 {
+                return DeserializeError.new(Fault.Missing).key(name)
+            }
+        }
+    }
+    return null
+}
+
+// Reads a field's value with `read`, its error under the field's key.
+pub fn field<T>(
+    d: mut Deserializer,
+    key: String,
+    read: fn(mut Deserializer) T!DeserializeError,
+) T!DeserializeError {
+    let result: T!DeserializeError = read(mut d)
+    if result.error != null {
+        return result.error.key(key)
+    }
+    return result
+}
+
+// Reads a field's value with its type's own `deserialize`, its error under the field's key: a
+// written `deserialize` reads each field of a type that implements `Deserialize` with one call.
+pub fn read_field<T: Deserialize>(d: mut Deserializer, key: String) T!DeserializeError {
+    let result: T!DeserializeError = T.deserialize(mut d)
+    if result.error != null {
+        return result.error.key(key)
+    }
+    return result
+}
+
+// A required field's value once `next_field` has returned null: it was read.
+pub fn take<T>(v: own ?T) T {
+    if v == null {
+        panic("serde::take: a required field is empty after next_field")
+    }
+    return v
+}
+
+// The variant an enum with fields names under `key`, as `"type": "card"`: looked up before
+// the struct is read, which then reads the key again as one of its fields.
+pub fn tag(d: mut Deserializer, key: String) String!DeserializeError {
+    let found: ?String!DeserializeError = d->look_tag(key)
+    if found.error != null {
+        if found.error.fault == Fault.ExpectedText {
+            return found.error.key(key)
+        }
+        return found.error.clone()
+    }
+    if found == null {
+        return DeserializeError.new(Fault.Missing).key(key)
+    }
+    return found
+}
+
+// Reads a list from `d`, decoding each item with `read` and tagging errors with their index.
+pub fn list<T>(
+    d: mut Deserializer,
+    read: fn(mut Deserializer) T!DeserializeError,
+) List<T>!DeserializeError {
+    try d->begin_list()
+    var items = List<T>.new()
+    for try d->next_item() {
+        let result: T!DeserializeError = read(mut d)
+        if result.error != null {
+            return result.error.index(items.len())
+        }
+        items->push(own result)
+    }
+    return items
+}
+
+// A map with text keys; a key read twice is refused.
+pub fn map<T>(
+    d: mut Deserializer,
+    read: fn(mut Deserializer) T!DeserializeError,
+) Map<String, T>!DeserializeError {
+    try d->begin_map()
+    var items = Map<String, T>.new()
+    for let key = try d->next_key() {
+        if items.contains(key) {
+            return DeserializeError.new(Fault.Duplicate).key(key)
+        }
+        let result: T = try field(mut d, key, read)
+        items->put(own key, own result)
+    }
+    return items
+}
+
+// Null, or a value read by `read`.
+pub fn optional<T>(
+    d: mut Deserializer,
+    read: fn(mut Deserializer) T!DeserializeError,
+) ?T!DeserializeError {
+    if try d->peek() == Kind.Null {
+        try d->read_null()
+        return null
+    }
+    return try read(mut d)
+}
+
+// A field whose key may be left out, be null or hold a value, the three told apart: an update
+// where a key left out leaves the value alone and a null clears it. A key left out reads as
+// `Absent`, the one default such a field may declare (`phone: serde::Presence<String> =
+// serde::Presence<String>.Absent`); `Absent` is written as no key at all.
+pub enum Presence<T> implements std::Equality if T: std::Equality {
+    // The field key was omitted from the input (and is omitted when serialized).
+    Absent,
+    // The field key was present with an explicit `null` value.
+    Null,
+    // The field key was present with a non-null `value`.
+    Value {
+        value: T,
+    },
+}
+
+// Wraps `value` in `Presence<T>.Value`.
+pub fn Presence<T>.of(value: own T) Presence<T> {
+    return Presence<T>.Value{ value: own value }
+}
+
+// Whether the key is there, null or not.
+pub fn (v: Presence<T>).is_present() bool {
+    match v {
+        Presence<T>.Absent => return false
+        _ => return true
+    }
+}
+
+// A `Presence` field's value under `key`: `Null` or a value read by `read`.
+pub fn presence<T>(
+    d: mut Deserializer,
+    key: String,
+    read: fn(mut Deserializer) T!DeserializeError,
+) Presence<T>!DeserializeError {
+    let value: ?T!DeserializeError = optional(mut d, read)
+    if value.error != null {
+        return value.error.key(key)
+    }
+    if value == null {
+        return Presence<T>.Null
+    }
+    return Presence<T>.Value{ value: own value }
+}
+
+// Writes a `Presence` field: nothing for `Absent`, else the key, then null or the value. The
+// struct's count has `usize(v.is_present())` for it.
+pub fn write_presence<T: Serialize>(
+    s: mut Serializer,
+    key: String,
+    v: Presence<T>,
+) !SerializeError {
+    match v {
+        Presence<T>.Absent => return
+        Presence<T>.Null => {
+            try s->field(key)
+            try s->write_null()
+        }
+        Presence<T>.Value => {
+            try s->field(key)
+            try v.value.serialize(mut s)
+        }
+    }
+}
+
+// Reads a `List<u8>` byte sequence from `d` (helper for `field`, `list`, `map`, and `optional`).
+pub fn read_bytes(d: mut Deserializer) List<u8>!DeserializeError {
+    return try d->read_bytes()
+}
+
+// Reads a text value that holds a separate document. A failure of `decode` is `Invalid`
+// on the outer text value; its message keeps the inner document's path and byte. A fault
+// reading the outer text itself is returned unchanged.
+pub fn read_embedded<T>(
+    d: mut Deserializer,
+    decode: fn(own String) T!DocumentError,
+) T!DeserializeError {
+    let text: String = try String.deserialize(mut d)
+    let value: T!DocumentError = decode(own text)
+    if value.error != null {
+        return DeserializeError{
+            fault: Fault.Invalid,
+            message: "embedded document: ${value.error}",
+            ..
+        }
+    }
+    return value
+}
+
+// Reads a `u8` from `d`, returning `Fault.IntegerRange` if out of range.
+pub fn read_u8(d: mut Deserializer) u8!DeserializeError {
+    let n: u64 = try d->read_uint()
+    if n > u64(u8.MAX) {
+        return DeserializeError.new(Fault.IntegerRange)
+    }
+    return u8(n)
+}
+
+// Writes a field: its key, then its value with the value's own `serialize`. A written
+// `serialize` writes each field of a type that implements `Serialize` with one call.
+pub fn write_field(s: mut Serializer, key: String, v: Serialize) !SerializeError {
+    try s->field(key)
+    try v.serialize(mut s)
+}

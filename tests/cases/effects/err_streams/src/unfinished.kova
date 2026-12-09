@@ -1,0 +1,229 @@
+// A buffered writer ends with `finish` or `discard` on every path that leaves its scope,
+// but one that leaves by an error (design/effects.md, Cleanup): a forgotten one is a line
+// that isn't there, which no diff shows.
+import std
+import std::fs
+
+// The `}` of the function, and of a block inside it.
+fn forgotten(text: String, io: std::Io) !std::IoError {
+    var out = std::BufferedWriter<fs::FileWriter>.new(fs::FileWriter.stdout(io))
+    try out->write(text, io)
+    if text.len() > 0 {
+        var echo = std::BufferedWriter<fs::FileWriter>.new(fs::FileWriter.stderr(io))
+        try echo->write(text, io)
+    }
+}
+
+// An early `return`, in a function with no error to pass up.
+fn session(lines: []String, io: std::Io) {
+    var out = std::BufferedWriter<fs::FileWriter>.new(fs::FileWriter.stdout(io))
+    for line in lines {
+        if line == "quit" {
+            return
+        }
+        if out->write(line, io).error != null {
+            (own out).discard()
+            return
+        }
+    }
+    (own out).discard()
+}
+
+// A `break` and a `continue` out of the loop whose pass made the writer.
+fn each(names: []String, io: std::Io) !std::IoError {
+    for name in names {
+        let file = try fs::FileWriter.open(name, fs::IfExists.Truncate, io)
+        var out = std::BufferedWriter<fs::FileWriter>.new(own file)
+        if name == "last" {
+            break
+        }
+        if name == "empty" {
+            continue
+        }
+        try out->write(name, io)
+        try (own out).finish(io)
+    }
+}
+
+// A new value, over a writer that isn't ended.
+fn rotated(text: String, io: std::Io) !std::IoError {
+    var out = std::BufferedWriter<fs::FileWriter>.new(fs::FileWriter.stdout(io))
+    try out->write(text, io)
+    out = std::BufferedWriter<fs::FileWriter>.new(fs::FileWriter.stderr(io))
+    try out->write(text, io)
+    try (own out).finish(io)
+}
+
+// A `flush` writes what the writer holds, and doesn't end it.
+fn flushed_only(text: String, io: std::Io) !std::IoError {
+    var out = std::BufferedWriter<fs::FileWriter>.new(fs::FileWriter.stdout(io))
+    try out->write(text, io)
+    try out->flush(io)
+}
+
+// Ended on one path, and not on the other.
+fn sometimes(text: String, io: std::Io) !std::IoError {
+    var out = std::BufferedWriter<fs::FileWriter>.new(fs::FileWriter.stdout(io))
+    try out->write(text, io)
+    if text.len() > 0 {
+        try (own out).finish(io)
+    }
+}
+
+// An `own` parameter is the function's to end, and a `return` of a value is no error.
+fn count(
+    out: own std::BufferedWriter<fs::FileWriter>,
+    text: String,
+    io: std::Io,
+) usize!std::IoError {
+    try out->write(text, io)
+    return text.len()
+}
+
+// The value a `return` gives reads the writer, so it is worked out before the writer ends.
+fn written(out: mut std::Writer, text: String, io: std::Io) usize!std::IoError {
+    try out->write(text, io)
+    return text.len()
+}
+
+fn tail(text: String, io: std::Io) usize!std::IoError {
+    var out = std::BufferedWriter<fs::FileWriter>.new(fs::FileWriter.stdout(io))
+    return try written(mut out, text, io)
+}
+
+// A `flush` of another writer says nothing of this one.
+fn two(text: String, io: std::Io) !std::IoError {
+    var stdout = std::BufferedWriter<fs::FileWriter>.new(fs::FileWriter.stdout(io))
+    var out = std::BufferedWriter<fs::FileWriter>.new(fs::FileWriter.stderr(io))
+    try out->write(text, io)
+    try stdout->flush(io)
+    try (own stdout).finish(io)
+}
+
+// Given a value in each pass of a loop, and ended in none.
+fn each_pass(names: []String, io: std::Io) !std::IoError {
+    var out = std::BufferedWriter<fs::FileWriter>.new(fs::FileWriter.stdout(io))
+    (own out).discard()
+    for name in names {
+        out = std::BufferedWriter<fs::FileWriter>.new(fs::FileWriter.stdout(io))
+        try out->write(name, io)
+    }
+}
+
+// `finish` and `discard` use the writer up: nothing is written through it after.
+fn used_after(text: String, io: std::Io) !std::IoError {
+    var out = std::BufferedWriter<fs::FileWriter>.new(fs::FileWriter.stdout(io))
+    try (own out).finish(io)
+    try out->write(text, io)
+    let echo = std::BufferedWriter<fs::FileWriter>.new(fs::FileWriter.stderr(io))
+    (own echo).discard()
+    try (own echo).finish(io)
+}
+
+// A local that may hold a writer, a `T!E` or a `?T` of one, is ended on the paths where it
+// holds one: past the test that rules out its error or its null, or with no
+// test. A path where it holds the error or null has nothing to end.
+fn open_out(path: String, io: std::Io) std::BufferedWriter<fs::FileWriter>!std::IoError {
+    let file = try fs::FileWriter.open(path, fs::IfExists.Truncate, io)
+    return std::BufferedWriter<fs::FileWriter>.new(own file)
+}
+
+// Past the test of its error it is a writer, which `return true` leaves unfinished; the
+// `return false` in the test, where it holds the error, is right.
+fn saved(path: String, text: String, io: std::Io) bool {
+    var out = open_out(path, io)
+    if out.error != null {
+        return false
+    }
+    if out->write(text, io).error != null {
+        (own out).discard()
+        return false
+    }
+    return true
+}
+
+// Given a writer on one path, and written where a test finds it, but not ended there.
+fn noted(path: ?String, text: String, io: std::Io) !std::IoError {
+    var out: ?std::BufferedWriter<fs::FileWriter> = null
+    if path != null {
+        out = try open_out(path, io)
+    }
+    if out != null {
+        try out->write(text, io)
+    }
+}
+
+// Never tested for a use: where the open succeeded, it holds a writer at the `return`.
+fn can_write(path: String, io: std::Io) bool {
+    let out = open_out(path, io)
+    return out.error == null
+}
+
+// A test beside another condition: where `text` is empty it may hold a writer.
+fn saved_text(path: String, text: String, io: std::Io) bool {
+    var out = open_out(path, io)
+    if out.error != null || text.len() == 0 {
+        return false
+    }
+    if out->write(text, io).error != null {
+        (own out).discard()
+        return false
+    }
+    return (own out).finish(io).error == null
+}
+
+// One file after another: a pass gives it a writer over the one a pass before left.
+fn split(lines: []String, io: std::Io) !std::IoError {
+    var out: ?std::BufferedWriter<fs::FileWriter> = null
+    for line in lines {
+        if line.starts_with("> ") {
+            out = try open_out(line.trim_prefix("> "), io)
+        } else if out != null {
+            try out->write(line, io)
+        }
+    }
+    if out != null {
+        try (own out).finish(io)
+    }
+}
+
+// An optional writer from a call that may fail: past the test of its error it is null or a
+// writer.
+fn open_log(path: ?String, io: std::Io) ?std::BufferedWriter<fs::FileWriter>!std::IoError {
+    if path == null {
+        return null
+    }
+    return try open_out(path, io)
+}
+
+fn logged(path: ?String, io: std::Io) bool {
+    let out = open_log(path, io)
+    if out.error != null {
+        return false
+    }
+    return true
+}
+
+// Borrowed with `mut` as what may hold a writer, it may hold one after the call, whatever a test
+// before the call showed; and an `own` parameter is the function's to end.
+fn start(out: mut ?std::BufferedWriter<fs::FileWriter>, io: std::Io) bool {
+    if out == null {
+        out.* = std::BufferedWriter<fs::FileWriter>.new(fs::FileWriter.stdout(io))
+    }
+    return true
+}
+
+fn resumed(out: own ?std::BufferedWriter<fs::FileWriter>, io: std::Io) !std::IoError {
+    if out == null && start(mut out, io) {
+        return
+    }
+    if out != null {
+        try (own out).finish(io)
+    }
+}
+
+// Ended before any test: the call has its error, and the writer's exit gets no second one.
+fn emptied(path: String, io: std::Io) !std::IoError {
+    let out = open_out(path, io)
+    out.discard()
+}

@@ -1,0 +1,102 @@
+import std
+import std::testing
+
+fn main(io: std::Io) {
+    let cpu = io.cpu()
+    pipeline(cpu)
+    contended_lock(cpu)
+    cancelled_by_sibling(cpu)
+}
+
+fn pipeline(cpu: std::Cpu) {
+    let source = std::Channel<u8>.new(0)
+    let output = std::Channel<u8>.new(0)
+    let answer: u8
+    taskgroup (cpu) {
+        answer = spawn take(output.receiver, cpu)
+        spawn double(source.receiver, output.sender, cpu)
+        spawn send(source.sender, cpu)
+    }
+    testing::expect_eq(answer, 42)
+}
+
+fn send(out: std::Sender<u8>, cpu: std::Cpu) {
+    testing::expect(out.send(21, cpu).error == null)
+}
+
+fn double(input: std::Receiver<u8>, out: std::Sender<u8>, cpu: std::Cpu) {
+    testing::expect(out.send(2 * take(input, cpu), cpu).error == null)
+}
+
+fn take(input: std::Receiver<u8>, cpu: std::Cpu) u8 {
+    return input.receive(cpu) ?? 0
+}
+
+// The holder waits for a third task while the second waits for its lock.
+fn contended_lock(cpu: std::Cpu) {
+    let m = std::Mutex<u8>.new(0)
+    let held = std::Channel<u8>.new(1)
+    let entered = std::Channel<u8>.new(1)
+    let let_go = std::Channel<u8>.new(0)
+    taskgroup (cpu) {
+        spawn hold_lock(m, held.sender, let_go.receiver, cpu)
+        spawn take_lock(m, held.receiver, entered.sender, cpu)
+        spawn release_lock(entered.receiver, let_go.sender, cpu)
+    }
+    lock m {
+        testing::expect_eq(m, 42)
+    }
+}
+
+fn hold_lock(m: std::Mutex<u8>, held: std::Sender<u8>, let_go: std::Receiver<u8>, cpu: std::Cpu) {
+    lock mut m {
+        testing::expect(held.send(1, cpu).error == null)
+        testing::expect_eq(let_go.receive(cpu), 1)
+        m.* = 41
+    }
+}
+
+fn take_lock(m: std::Mutex<u8>, held: std::Receiver<u8>, entered: std::Sender<u8>, cpu: std::Cpu) {
+    testing::expect_eq(held.receive(cpu), 1)
+    testing::expect(entered.send(1, cpu).error == null)
+    lock mut m {
+        m.* += 1
+    }
+}
+
+fn release_lock(entered: std::Receiver<u8>, let_go: std::Sender<u8>, cpu: std::Cpu) {
+    testing::expect_eq(entered.receive(cpu), 1)
+    testing::expect(let_go.send(1, cpu).error == null)
+}
+
+// The send doesn't park the poller. The failure can only happen once it has started.
+fn cancelled_by_sibling(cpu: std::Cpu) {
+    let failed: !Fail = spin_then_fail(cpu)
+    testing::expect(failed.error == Fail.Bad)
+}
+
+fn spin_then_fail(cpu: std::Cpu) !Fail {
+    let started = std::Channel<u8>.new(1)
+    taskgroup (cpu) {
+        try spawn poll(started.sender, cpu)
+        try spawn fail(started.receiver, cpu)
+    }
+}
+
+fn poll(started: std::Sender<u8>, cpu: std::Cpu) !Fail {
+    testing::expect(started.send(1, cpu).error == null)
+    for !cpu.cancelled() {}
+}
+
+fn fail(started: std::Receiver<u8>, cpu: std::Cpu) !Fail {
+    testing::expect_eq(started.receive(cpu), 1)
+    return Fail.Bad
+}
+
+enum Fail implements std::Error, std::Equality, std::Format {
+    Bad,
+}
+
+fn (_: Fail).format(out: mut String) {
+    out->append("failed on purpose")
+}

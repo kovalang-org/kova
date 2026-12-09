@@ -1,0 +1,98 @@
+// A person at the terminal (design/effects.md, Terminals), each run on a pseudo-terminal of
+// its own that the case runner types at (`runs.txt`): `tty` asks for a user name and a password,
+// shows the size, then reads a key in raw mode, a line inside it, and a key again; `tty
+// long` reads a line too long, then one that fits, then the end (Ctrl-D); `tty wait` reads
+// through an `io` with a time limit, which ends the wait; `tty panic` panics in raw mode;
+// `tty stopped` reads a secret through an `io` that Ctrl-C stops (`std::Stop.on`), so the
+// program lives on after it. Run with no terminal, it says so.
+import std
+import std::stdout
+import std::tty
+
+fn main(args: []String, io: std::Io) !std::IoError {
+    var t: tty::Terminal!std::IoError = tty::Terminal.open(io)
+    if t.error != null {
+        if t.error == std::IoError.NotFound {
+            try stdout::print("no terminal\n", io)
+            return
+        }
+        return t.error
+    }
+    if args.len() == 1 {
+        try login(mut t, io)
+    } else if args[1] == "long" {
+        try long(mut t, io)
+    } else if args[1] == "wait" {
+        try wait(mut t, io)
+    } else if args[1] == "panic" {
+        hold try tty::Raw.open(mut t, io) {
+            panic("raw mode is on")
+        }
+    } else if args[1] == "stopped" {
+        try stopped(mut t, io)
+    }
+}
+
+fn login(t: mut tty::Terminal, io: std::Io) !std::IoError {
+    let size: tty::Size = try t.size(io)
+    try t->write("${size.columns} columns, ${size.rows} rows\n", io)
+    try t->write("user: ", io)
+    let user: ?String = try t->read_line(256, io)
+    try t->write("password: ", io)
+    let secret: ?String = try t->read_secret(1024, io)
+    try t->write("\n", io)
+    if user == null || secret == null {
+        return
+    }
+    try t->write("${user}'s password has ${secret.len()} bytes\n", io)
+    try t->write("press a key: ", io)
+    var key = List<u8>.filled(16, 0)
+    hold try tty::Raw.open(mut t, io) {
+        let got: ?[]u8 = try t->read(mut key, io)
+        if got != null {
+            try t->write("\r\nkey ${got[0]}\r\nname: ", io)
+        }
+        let name: ?String = try t->read_line(64, io)
+        try t->write("${name}, press a key: ", io)
+        let again: ?[]u8 = try t->read(mut key, io)
+        if again != null {
+            try t->write("\r\nkey ${again[0]}\r\n", io)
+        }
+    }
+}
+
+fn long(t: mut tty::Terminal, io: std::Io) !std::IoError {
+    for {
+        try t->write("word: ", io)
+        let word: ?String!std::IoError = t->read_line(8, io)
+        if word.error == std::IoError.LineTooLong {
+            try t->write("longer than 8 bytes\n", io)
+            continue
+        }
+        if word.error != null {
+            return word.error
+        }
+        if word == null {
+            try t->write("\nthe end\n", io)
+            return
+        }
+        try t->write("got ${word}\n", io)
+    }
+}
+
+fn wait(t: mut tty::Terminal, io: std::Io) !std::IoError {
+    try t->write("user: ", io)
+    let user: ?String!std::IoError = t->read_line(256, io.within(100ms))
+    if user.error == std::IoError.TimedOut {
+        try t->write("\nno answer\n", io)
+    }
+}
+
+fn stopped(t: mut tty::Terminal, io: std::Io) !std::IoError {
+    let interrupt = std::Stop.on([std::Signal.Interrupt], io)
+    try t->write("password: ", io)
+    let secret: ?String!std::IoError = t->read_secret(1024, io.until(interrupt))
+    if secret.error == std::IoError.Cancelled {
+        try t->write("\ncancelled\n", io)
+    }
+}

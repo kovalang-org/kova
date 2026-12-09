@@ -1,0 +1,153 @@
+// json.kova: the Json value, path lookup and in-place update.
+import std
+import std::ascii
+
+// Objects are a list of members, not a Map: key order survives a round trip and lookups on small objects stay cheap.
+enum Json {
+    Null,
+    Bool {
+        val: bool,
+    },
+    Num {
+        val: f64,
+    },
+    Str {
+        val: String,
+    },
+    Arr {
+        items: List<Json>,
+    },
+    Obj {
+        members: List<Member>,
+    },
+}
+
+struct Member {
+    key: String,
+    val: Json,
+}
+
+enum PathError implements std::Error, std::Equality {
+    NotContainer {
+        segment: String,
+    },
+    BadIndex {
+        segment: String,
+    },
+}
+
+// Follows a dotted path such as "users.0.name". The result lies inside doc: nothing is copied.
+fn (doc: Json).get(path: String) ?Json in doc {
+    let dot: ?std::Cut = path.cut(".")
+    if dot == null {
+        return doc.child(path)
+    }
+    let child: ?Json = doc.child(dot.before)
+    if child == null {
+        return null
+    }
+    return child.get(dot.after)
+}
+
+// Sets the value at path, creating objects for missing keys on the way.
+fn (doc: mut Json)->set(path: String, val: own Json) !PathError {
+    let dot: ?std::Cut = path.cut(".")
+    if dot == null {
+        try doc->set_child(path, own val)
+        return
+    }
+    let seg: String = dot.before
+    let rest: String = dot.after
+    match doc {
+        Json.Obj => {
+            let i: ?usize = find_member(doc.members, seg)
+            if i == null {
+                var child = Json.Obj{ members: List<Member>.new() }
+                try child->set(rest, own val)
+                doc.members->push(Member{ key: seg.clone(), val: own child })
+                return
+            }
+            try doc.members[i].val->set(rest, own val)
+        }
+        Json.Arr => {
+            let i: usize = try index_in(doc.items, seg)
+            try doc.items[i]->set(rest, own val)
+        }
+        _ => return PathError.NotContainer{ segment: seg.clone() }
+    }
+}
+
+// Sets the direct child named key, adding it to an object if missing.
+fn (doc: mut Json)->set_child(key: String, val: own Json) !PathError {
+    match doc {
+        Json.Obj => {
+            let i: ?usize = find_member(doc.members, key)
+            if i == null {
+                doc.members->push(Member{ key: key.clone(), val: own val })
+                return
+            }
+            doc.members[i].val = own val
+        }
+        Json.Arr => {
+            let i: usize = try index_in(doc.items, key)
+            doc.items[i] = own val
+        }
+        _ => return PathError.NotContainer{ segment: key.clone() }
+    }
+}
+
+fn (j: Json).child(seg: String) ?Json in j {
+    match j {
+        Json.Obj => {
+            for m in j.members {
+                if m.key == seg {
+                    return m.val
+                }
+            }
+            return null
+        }
+        Json.Arr => {
+            let i: ?usize = parse_index(seg)
+            if i == null {
+                return null
+            }
+            return j.items.get(i)
+        }
+        _ => return null
+    }
+}
+
+fn find_member(members: List<Member>, key: String) ?usize {
+    for i, m in members {
+        if m.key == key {
+            return i
+        }
+    }
+    return null
+}
+
+fn index_in(items: List<Json>, seg: String) usize!PathError {
+    let i: ?usize = parse_index(seg)
+    if i == null {
+        return PathError.BadIndex{ segment: seg.clone() }
+    }
+    if i >= items.len() {
+        return PathError.BadIndex{ segment: seg.clone() }
+    }
+    return i
+}
+
+// A decimal array index. Nine digits can't overflow a 32-bit usize, and no in-memory array is longer.
+fn parse_index(seg: String) ?usize {
+    if seg.len() == 0 || seg.len() > 9 {
+        return null
+    }
+    var n: usize = 0
+    for b in seg.bytes() {
+        if !ascii::is_digit(b) {
+            return null
+        }
+        n = n * 10 + usize(b - '0')
+    }
+    return n
+}

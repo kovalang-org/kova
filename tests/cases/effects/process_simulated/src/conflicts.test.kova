@@ -1,0 +1,132 @@
+// A program that runs git and reads its answer from the exit code and the output: the files
+// two branches both change, which a merge of them would stop at, tested with a fake git
+// (design/effects.md, Processes, The simulated world).
+import std
+import std::env
+import std::fs
+import std::process
+import std::stderr
+import std::stdout
+import std::testing
+
+pub enum GitError implements std::Error, std::Equality {
+    // It couldn't start.
+    Start {
+        command: String,
+        cause: std::IoError,
+    },
+    // It ended with an exit that is no answer.
+    Failed {
+        command: String,
+        exit: process::Exit,
+        stderr: String,
+    },
+}
+
+// The files that `ours` and `theirs` both change, in the repository at `dir`: git's
+// `merge-tree` exits 1 where there are some, and lists them after the tree it would write,
+// one a line; 0 where there are none.
+fn conflicts(dir: String, ours: String, theirs: String, io: std::Io) List<String>!GitError {
+    var git = process::Command.new(
+        "git",
+        [
+            "merge-tree",
+            "--write-tree",
+            "--name-only",
+            "--no-messages",
+            ours.clone(),
+            theirs.clone(),
+        ],
+    )
+    git.cwd = dir.clone()
+    git.env->put("LC_ALL", "C")
+    let out: process::Output!std::IoError = git.run(process::Stdin.Empty, io)
+    if out.error != null {
+        return GitError.Start{ command: "${git}", cause: out.error }
+    }
+    var files = List<String>.new()
+    if out.exit == process::Exit.Exited{ code: 0 } {
+        return files
+    }
+    if out.exit != process::Exit.Exited{ code: 1 } {
+        return GitError.Failed{
+            command: "${git}",
+            exit: out.exit,
+            stderr: out.stderr.trim().clone(),
+        }
+    }
+    var tree = true
+    for line in out.stdout.lines() {
+        if !tree {
+            files->push(line.clone())
+        }
+        tree = false
+    }
+    return files
+}
+
+// git as a test needs it: `merge-tree` of `main` and `topic` conflicts in two files, of
+// `main` and `docs` in none; any other is an unknown revision.
+fn fake_git(args: []String, io: std::Io) u8!std::IoError {
+    if args.len() != 7 || args[1] != "merge-tree" {
+        stderr::print("fake git: ${args.len()} arguments\n", io)
+        return 2
+    }
+    if env::get("LC_ALL", io) != "C" {
+        stderr::print("fake git: LC_ALL isn't C\n", io)
+        return 2
+    }
+    let here: String = try fs::cwd(io)
+    if here != "/work/repo" {
+        stderr::print("fake git: run in ${here}\n", io)
+        return 2
+    }
+    if args[5] == "main" && args[6] == "topic" {
+        try stdout::print("4b825dc642cb6eb9a060e54bf8d69288fbee4904\nsrc/a.kova\nREADME.md\n", io)
+        return 1
+    }
+    if args[5] == "main" && args[6] == "docs" {
+        try stdout::print("9a1c2d3e4f5061728394a5b6c7d8e9f0a1b2c3d4\n", io)
+        return 0
+    }
+    stderr::print("fatal: ${args[6]}: not a valid commit\n", io)
+    return 128
+}
+
+test "two branches that conflict" (sim: testing::World) {
+    sim.set_program("/usr/bin/git", fake_git)
+    let io: std::Io = sim.io()
+    try fs::mkdir("repo", io)
+    let found: List<String> = try conflicts("repo", "main", "topic", io)
+    testing::expect_eq("${found}", "[\"src/a.kova\", \"README.md\"]")
+    let none: List<String> = try conflicts("repo", "main", "docs", io)
+    testing::expect_eq(none.len(), 0)
+}
+
+test "an exit that is no answer" (sim: testing::World) {
+    sim.set_program("/usr/bin/git", fake_git)
+    let io: std::Io = sim.io()
+    try fs::mkdir("repo", io)
+    let failed: List<String>!GitError = conflicts("repo", "main", "nope", io)
+    testing::expect_err(
+        failed,
+        GitError.Failed{
+            command: "git merge-tree --write-tree --name-only --no-messages main nope",
+            exit: process::Exit.Exited{ code: 128 },
+            stderr: "fatal: nope: not a valid commit",
+        },
+    )
+}
+
+test "no git" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    try fs::mkdir("repo", io)
+    let failed: List<String>!GitError = conflicts("repo", "main", "topic", io)
+    testing::expect_err(
+        failed,
+        GitError.Start{
+            command: "git merge-tree --write-tree --name-only --no-messages main topic",
+            cause: std::IoError.UnknownProgram,
+        },
+    )
+}

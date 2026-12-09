@@ -1,0 +1,108 @@
+import std
+import std::http
+import std::net
+import std::testing
+import std::time
+
+fn refuse_large(req: mut http::Request, _: App, io: std::Io) http::Response!std::IoError {
+    let body: String = try req.body->read_all(2, io)
+    return http::Response.text(200, own body)
+}
+
+fn invalid_header(req: mut http::Request, _: App, io: std::Io) http::Response!std::IoError {
+    let body: String = try req.body->read_all(32, io)
+    var answer = http::Response.text(200, "not sent")
+    answer.headers->put("x-answer", body)
+    return answer
+}
+
+fn send_refusals(address: String, app: App, stop: std::Stop, io: std::Io) !std::IoError {
+    var pipeline = try net::Connection.open(address, io)
+    try pipeline->write(
+        "GET /missing HTTP/1.1\r\nhost: shop\r\n\r\nGET /limit HTTP/1.1\r\nhost: shop\r\n\r\nGET /malformed HTTP/1.1\r\nbad header\r\n\r\n",
+        io,
+    )
+    var input = std::BufferedReader<net::Connection>.new(own pipeline)
+    try expect_empty_answer(mut input, "HTTP/1.1 404 Not Found", io)
+    try expect_empty_answer(mut input, "HTTP/1.1 405 Method Not Allowed", io)
+    try expect_empty_answer(mut input, "HTTP/1.1 400 Bad Request", io)
+    // Keep the malformed request's socket open. Its record must not wait for the peer to close.
+    try time::sleep(1ms, io)
+    lock app.records {
+        testing::expect_eq(app.records.len(), 3)
+        testing::expect_eq(app.records[2].elapsed, 0ns)
+    }
+    try refusal(
+        address,
+        "POST /limit HTTP/1.1\r\nhost: shop\r\ncontent-length: 3\r\n\r\nabc",
+        "HTTP/1.1 413 Content Too Large",
+        io,
+    )
+    try refusal(
+        address,
+        "POST /invalid HTTP/1.1\r\nhost: shop\r\ncontent-length: 3\r\n\r\na\rb",
+        "HTTP/1.1 500 Internal Server Error",
+        io,
+    )
+    stop.request()
+}
+
+fn refusal(address: String, request: String, status: String, io: std::Io) !std::IoError {
+    var conn = try net::Connection.open(address, io)
+    try conn->write(request, io)
+    var input = std::BufferedReader<net::Connection>.new(own conn)
+    try expect_empty_answer(mut input, status, io)
+}
+
+fn expect_empty_answer(
+    input: mut std::BufferedReader<net::Connection>,
+    status: String,
+    io: std::Io,
+) !std::IoError {
+    testing::expect(try input->read_line(4096, io) == status)
+    for {
+        let line: ?String = try input->read_line(4096, io)
+        testing::expect(line != null)
+        if line == "" || line == null {
+            return
+        }
+    }
+}
+
+test "the recorder counts each refusal, including a bad returned header" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var listener = try net::Listener.open("127.0.0.1:0", io)
+    let address = "127.0.0.1:${listener.port()}"
+    let stop = std::Stop.new()
+    let app = App{ records: std::Mutex<List<http::Exchange>>.new(List<http::Exchange>.new()) }
+    var table = http::Routes<App>.new()
+    table->add(http::Method.Post, "/limit", refuse_large)
+    table->add(http::Method.Post, "/invalid", invalid_header)
+    taskgroup (io) {
+        spawn http::serve(mut listener, table, app, http::Limits{ .. }, stop, remember, io)
+        try spawn send_refusals(address, app, stop, io)
+    }
+    lock app.records {
+        testing::expect_eq(app.records.len(), 5)
+        for i, status in [_]u16([404, 405, 400, 413, 500]) {
+            let e: http::Exchange = app.records[i]
+            testing::expect(e.status == status && e.complete)
+            testing::expect_eq(e.sent, 0)
+            if status != 500 {
+                testing::expect(e.server_fault == null)
+                testing::expect_eq(e.received, 0)
+            }
+        }
+        let malformed: http::Exchange = app.records[2]
+        testing::expect(malformed.method == http::Method.Get)
+        testing::expect(malformed.escaped_path == "/malformed" && malformed.pattern == null)
+        let fault: http::Exchange = app.records[4]
+        testing::expect(fault.pattern == "/invalid")
+        testing::expect_eq(fault.received, 3)
+        testing::expect(
+            fault.server_fault
+            == "http::serve: POST /invalid: the handler returned BadHeader, and was answered 500",
+        )
+    }
+    testing::expect_eq(sim.stderr(), "")
+}

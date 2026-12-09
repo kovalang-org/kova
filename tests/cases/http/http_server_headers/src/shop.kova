@@ -1,0 +1,113 @@
+// A shop's server: design/http.md's `get_item` and `post_item`, `post_order`, which reads and
+// answers JSON, and two handlers that wait, for the tests of a client that leaves and of the
+// shutdown.
+import std
+import std::http
+import std::serde
+import std::time
+
+pub struct App {
+    // How each wait of `wait` ended. A handler whose `io` has stopped does no more I/O, so
+    // it notes it here, under a lock, which needs none.
+    pub waits: std::Mutex<List<String>>,
+}
+
+pub fn routes() http::Routes<App> {
+    var table = http::Routes<App>.new()
+    table->add(http::Method.Get, "/items/{id}", get_item)
+    table->add(http::Method.Post, "/items", post_item)
+    table->add(http::Method.Post, "/orders", post_order)
+    table->add(http::Method.Get, "/items/new", new_item)
+    table->add(http::Method.Get, "/wait", wait)
+    table->add(http::Method.Get, "/slow", slow)
+    table->add(http::Method.Get, "/broken", broken)
+    return table
+}
+
+// Decided, then returned: reads the request only, and does no I/O of its own.
+fn get_item(req: http::Request, _: App, _: std::Io) http::Response!std::IoError {
+    let id: String = req.parameter("id")
+    if id == "7" {
+        return http::Response.empty(404)
+    }
+    return http::Response.text(200, "item ${id}")
+}
+
+// A text part beats a `{name}` where both match.
+fn new_item(_: http::Request, _: App, _: std::Io) http::Response!std::IoError {
+    return http::Response.text(200, "a form for a new item")
+}
+
+// Reads the body, so the request is `mut`: over 16 bytes, `std` answers 413.
+fn post_item(req: mut http::Request, _: App, io: std::Io) http::Response!std::IoError {
+    let text: String = try req.body->read_all(16, io)
+    if text.len() == 0 {
+        return http::Response.text(422, "an item needs a name")
+    }
+    let kind: String
+    let given: ?String = req.headers.first("Content-Type")
+    if given != null {
+        kind = given.clone()
+    } else {
+        kind = "none"
+    }
+    // A name that isn't UTF-8 can't be JSON: `std` answers 500 and records a server fault.
+    return http::Response.json(201, Item{ name: text, kind: kind })
+}
+
+// What `post_item` answers: {"name":"ann","type":"text/plain"}.
+struct Item implements serde::Serialize {
+    name: String #key("name"),
+    kind: String #key("type"),
+}
+
+// `{"customer": "ann", "lines": [{"sku": "tea", "qty": 2}]}`: not JSON 415, past 1 KiB 413, a
+// document `Order` can't read 400, its fault the body.
+fn post_order(req: mut http::Request, _: App, io: std::Io) http::Response!std::IoError {
+    let order: Order = try req->read_json<Order>(1024, io)
+    var units: u64 = 0
+    for line in order.lines {
+        units += u64(line.qty)
+    }
+    return http::Response.json(201, Receipt{ customer: order.customer.clone(), units: units })
+}
+
+struct Order implements serde::Deserialize {
+    customer: String #key("customer"),
+    lines: List<Line> #key("lines"),
+}
+
+struct Line implements serde::Deserialize {
+    sku: String #key("sku"),
+    qty: u32 #key("qty"),
+}
+
+// What `post_order` answers: {"customer":"ann","units":2}.
+struct Receipt implements serde::Serialize {
+    customer: String #key("customer"),
+    units: u64 #key("units"),
+}
+
+// Waits an hour, through the `io` `std` gives: it stops once the client has gone.
+fn wait(_: http::Request, app: App, io: std::Io) http::Response!std::IoError {
+    let slept: !std::IoError = time::sleep(1h, io)
+    lock mut app.waits {
+        app.waits->push("${slept.error}")
+    }
+    if slept.error != null {
+        return slept.error
+    }
+    return http::Response.text(200, "waited")
+}
+
+// Takes two seconds.
+fn slow(_: http::Request, _: App, io: std::Io) http::Response!std::IoError {
+    try time::sleep(2s, io)
+    return http::Response.text(200, "slow")
+}
+
+// Fails with an error of its own: `std` answers 500 and writes the failure to standard
+// error.
+fn broken(_: http::Request, _: App, _: std::Io) http::Response!std::IoError {
+    return std::IoError.NotFound
+}

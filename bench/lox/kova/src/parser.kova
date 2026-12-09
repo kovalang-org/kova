@@ -1,0 +1,518 @@
+import std
+
+// Nodes are referred to by index. Zero is absent. A list is a chain via `next`.
+enum Tag implements std::Equality {
+    Literal,
+    Variable,
+    Assign,
+    Unary,
+    Binary,
+    Logical,
+    Call,
+    Get,
+    Set,
+    This,
+    Super,
+    Expr,
+    Print,
+    Var,
+    Block,
+    If,
+    While,
+    Function,
+    Return,
+    Class,
+    Parameter,
+}
+
+struct Node {
+    tag: Tag,
+    token: Kind,
+    line: usize,
+    name: usize,
+    literal: Value,
+    a: usize,
+    b: usize,
+    c: usize,
+    next: usize,
+    depth: ?usize,
+}
+
+fn Node.new(tag: Tag, token: Token) Node {
+    return Node{
+        tag: tag,
+        token: token.kind,
+        line: token.line,
+        name: 0,
+        literal: Value.Nil,
+        a: 0,
+        b: 0,
+        c: 0,
+        next: 0,
+        depth: null,
+    }
+}
+
+struct Program {
+    nodes: List<Node>,
+    strings: List<String>,
+    symbols: Map<String, usize>,
+}
+
+fn Program.new() Program {
+    var p = Program{
+        nodes: List<Node>.new(),
+        strings: List<String>.new(),
+        symbols: Map<String, usize>.new(),
+    }
+    p.nodes->push(Node.new(Tag.Literal, Token{ kind: Kind.End, start: 0, end: 0, line: 0 }))
+    p->intern("")
+    return p
+}
+
+fn (p: mut Program)->intern(text: String) usize {
+    let old: ?usize = p.symbols.get(text)
+    if old != null {
+        return old
+    }
+    let id: usize = p.strings.len()
+    p.strings->push(text.clone())
+    p.symbols->put(text.clone(), id)
+    return id
+}
+
+struct Chain {
+    first: usize,
+    last: usize,
+    count: usize,
+}
+
+fn Chain.new() Chain {
+    return Chain{ first: 0, last: 0, count: 0 }
+}
+
+fn (list: mut Chain)->append(p: mut Program, id: usize) {
+    if id == 0 {
+        return
+    }
+    if list.last == 0 {
+        list.first = id
+    } else {
+        p.nodes[list.last].next = id
+    }
+    list.last = id
+    list.count += 1
+}
+
+enum ParseError implements std::Error {
+    Invalid,
+}
+
+struct Parser {
+    tokens: List<Token>,
+    source: String,
+    errors: List<Diagnostic>,
+    current: usize,
+}
+
+fn (p: Parser).peek() Token {
+    return p.tokens[p.current]
+}
+
+fn (p: Parser).previous() Token {
+    return p.tokens[p.current - 1]
+}
+
+fn (p: Parser).at(kind: Kind) bool {
+    return p.peek().kind == kind
+}
+
+fn (p: mut Parser)->advance() Token {
+    let t: Token = p.peek()
+    if t.kind != Kind.End {
+        p.current += 1
+    }
+    return t
+}
+
+fn (p: mut Parser)->take(kind: Kind) bool {
+    if !p.at(kind) {
+        return false
+    }
+    p->advance()
+    return true
+}
+
+fn (p: mut Parser)->report(t: Token, message: String) {
+    // Keep the eager default allocation used by the frozen benchmark.
+    var where: String = " at end".clone()
+    match t.kind {
+        Kind.End => {}
+        _ => where = " at '${p.source[t.start..<t.end]}'"
+    }
+    p.errors->push(Diagnostic{ line: t.line, where: own where, message: message.clone() })
+}
+
+fn (p: mut Parser)->need(kind: Kind, message: String) Token!ParseError {
+    if p.at(kind) {
+        return p->advance()
+    }
+    let at: Token = p.peek()
+    p->report(at, message)
+    return ParseError.Invalid
+}
+
+fn (p: mut Program)->add(node: Node) usize {
+    let id: usize = p.nodes.len()
+    p.nodes->push(node)
+    return id
+}
+
+fn (p: Parser).name(prog: mut Program, t: Token) usize {
+    return prog->intern(p.source[t.start..<t.end])
+}
+
+fn (prog: mut Program)->parse(p: mut Parser) usize {
+    var list = Chain.new()
+    for !p.at(Kind.End) {
+        let id: usize = p->recover(mut prog)
+        list->append(mut prog, id)
+    }
+    return list.first
+}
+
+fn (p: mut Parser)->recover(prog: mut Program) usize {
+    let result: usize!ParseError = p->declaration(mut prog)
+    if result.error == null {
+        return result
+    }
+    p->advance()
+    for !p.at(Kind.End) {
+        if p.previous().kind == Kind.Semicolon {
+            break
+        }
+        match p.peek().kind {
+            Kind.Class,
+            Kind.Fun,
+            Kind.Var,
+            Kind.For,
+            Kind.If,
+            Kind.While,
+            Kind.Print,
+            Kind.Return => return 0
+            _ => p->advance()
+        }
+    }
+    return 0
+}
+
+fn (p: mut Parser)->declaration(prog: mut Program) usize!ParseError {
+    if p->take(Kind.Class) {
+        let t: Token = try p->need(Kind.Identifier, "Expect class name.")
+        var n = Node.new(Tag.Class, t)
+        n.name = p.name(mut prog, t)
+        if p->take(Kind.Less) {
+            let parent: Token = try p->need(Kind.Identifier, "Expect superclass name.")
+            var v = Node.new(Tag.Variable, parent)
+            v.name = p.name(mut prog, parent)
+            n.a = prog->add(v)
+        }
+        try p->need(Kind.LeftBrace, "Expect '{' before class body.")
+        var methods = Chain.new()
+        for !p.at(Kind.RightBrace) && !p.at(Kind.End) {
+            let method: usize = try p->function(mut prog, "method")
+            methods->append(mut prog, method)
+        }
+        try p->need(Kind.RightBrace, "Expect '}' after class body.")
+        n.b = methods.first
+        return prog->add(n)
+    }
+    if p->take(Kind.Fun) {
+        return try p->function(mut prog, "function")
+    }
+    if p->take(Kind.Var) {
+        return try p->variable(mut prog)
+    }
+    return try p->statement(mut prog)
+}
+
+fn (p: mut Parser)->function(prog: mut Program, kind: String) usize!ParseError {
+    let t: Token = try p->need(Kind.Identifier, "Expect ${kind} name.")
+    var n = Node.new(Tag.Function, t)
+    n.name = p.name(mut prog, t)
+    try p->need(Kind.LeftParen, "Expect '(' after ${kind} name.")
+    var params = Chain.new()
+    if !p.at(Kind.RightParen) {
+        for {
+            if params.count >= 255 {
+                let at: Token = p.peek()
+                p->report(at, "Can't have more than 255 parameters.")
+            }
+            let param: Token = try p->need(Kind.Identifier, "Expect parameter name.")
+            var v = Node.new(Tag.Parameter, param)
+            v.name = p.name(mut prog, param)
+            let id: usize = prog->add(v)
+            params->append(mut prog, id)
+            if !p->take(Kind.Comma) {
+                break
+            }
+        }
+    }
+    n.a = params.first
+    n.c = params.count
+    try p->need(Kind.RightParen, "Expect ')' after parameters.")
+    try p->need(Kind.LeftBrace, "Expect '{' before ${kind} body.")
+    n.b = try p->block(mut prog)
+    return prog->add(n)
+}
+
+fn (p: mut Parser)->block(prog: mut Program) usize!ParseError {
+    var list = Chain.new()
+    for !p.at(Kind.RightBrace) && !p.at(Kind.End) {
+        let stmt: usize = p->recover(mut prog)
+        list->append(mut prog, stmt)
+    }
+    try p->need(Kind.RightBrace, "Expect '}' after block.")
+    return list.first
+}
+
+fn (p: mut Parser)->variable(prog: mut Program) usize!ParseError {
+    let t: Token = try p->need(Kind.Identifier, "Expect variable name.")
+    var n = Node.new(Tag.Var, t)
+    n.name = p.name(mut prog, t)
+    if p->take(Kind.Equal) {
+        n.a = try p->expression(mut prog)
+    }
+    try p->need(Kind.Semicolon, "Expect ';' after variable declaration.")
+    return prog->add(n)
+}
+
+fn (p: mut Parser)->statement(prog: mut Program) usize!ParseError {
+    let t: Token = p.peek()
+    if p->take(Kind.For) {
+        return try p->for_loop(mut prog, t)
+    }
+    if p->take(Kind.If) {
+        var n = Node.new(Tag.If, t)
+        try p->need(Kind.LeftParen, "Expect '(' after 'if'.")
+        n.a = try p->expression(mut prog)
+        try p->need(Kind.RightParen, "Expect ')' after if condition.")
+        n.b = try p->statement(mut prog)
+        if p->take(Kind.Else) {
+            n.c = try p->statement(mut prog)
+        }
+        return prog->add(n)
+    }
+    if p->take(Kind.While) {
+        var n = Node.new(Tag.While, t)
+        try p->need(Kind.LeftParen, "Expect '(' after 'while'.")
+        n.a = try p->expression(mut prog)
+        try p->need(Kind.RightParen, "Expect ')' after condition.")
+        n.b = try p->statement(mut prog)
+        return prog->add(n)
+    }
+    if p->take(Kind.Print) {
+        var n = Node.new(Tag.Print, t)
+        n.a = try p->expression(mut prog)
+        try p->need(Kind.Semicolon, "Expect ';' after value.")
+        return prog->add(n)
+    }
+    if p->take(Kind.Return) {
+        var n = Node.new(Tag.Return, t)
+        if !p.at(Kind.Semicolon) {
+            n.a = try p->expression(mut prog)
+        }
+        try p->need(Kind.Semicolon, "Expect ';' after return value.")
+        return prog->add(n)
+    }
+    if p->take(Kind.LeftBrace) {
+        var n = Node.new(Tag.Block, t)
+        n.a = try p->block(mut prog)
+        return prog->add(n)
+    }
+    return try p->expr_stmt(mut prog)
+}
+
+fn (p: mut Parser)->expr_stmt(prog: mut Program) usize!ParseError {
+    var n = Node.new(Tag.Expr, p.peek())
+    n.a = try p->expression(mut prog)
+    try p->need(Kind.Semicolon, "Expect ';' after expression.")
+    return prog->add(n)
+}
+
+fn (p: mut Parser)->for_loop(prog: mut Program, t: Token) usize!ParseError {
+    try p->need(Kind.LeftParen, "Expect '(' after 'for'.")
+    let init: usize
+    if !p->take(Kind.Semicolon) {
+        if p->take(Kind.Var) {
+            init = try p->variable(mut prog)
+        } else {
+            init = try p->expr_stmt(mut prog)
+        }
+    } else {
+        init = 0
+    }
+    var loop = Node.new(Tag.While, t)
+    if !p.at(Kind.Semicolon) {
+        loop.a = try p->expression(mut prog)
+    }
+    try p->need(Kind.Semicolon, "Expect ';' after loop condition.")
+    var step = Node.new(Tag.Expr, t)
+    if !p.at(Kind.RightParen) {
+        step.a = try p->expression(mut prog)
+    }
+    try p->need(Kind.RightParen, "Expect ')' after for clauses.")
+    loop.b = try p->statement(mut prog)
+    if step.a != 0 {
+        let step_id: usize = prog->add(step)
+        prog.nodes[loop.b].next = step_id
+        var body = Node.new(Tag.Block, t)
+        body.a = loop.b
+        loop.b = prog->add(body)
+    }
+    let id: usize = prog->add(loop)
+    if init == 0 {
+        return id
+    }
+    prog.nodes[init].next = id
+    var block = Node.new(Tag.Block, t)
+    block.a = init
+    return prog->add(block)
+}
+
+fn (p: mut Parser)->expression(prog: mut Program) usize!ParseError {
+    let left: usize = try p->binary(mut prog, 1)
+    if !p->take(Kind.Equal) {
+        return left
+    }
+    let equals: Token = p.previous()
+    let right: usize = try p->expression(mut prog)
+    var n: Node = prog.nodes[left]
+    if n.tag == Tag.Variable {
+        n.tag = Tag.Assign
+        n.a = right
+        return prog->add(n)
+    }
+    if n.tag == Tag.Get {
+        n.tag = Tag.Set
+        n.b = right
+        return prog->add(n)
+    }
+    p->report(equals, "Invalid assignment target.")
+    return left
+}
+
+fn (k: Kind).precedence() usize {
+    match k {
+        Kind.Or => return 1
+        Kind.And => return 2
+        Kind.EqualEqual, Kind.BangEqual => return 3
+        Kind.Less, Kind.LessEqual, Kind.Greater, Kind.GreaterEqual => return 4
+        Kind.Plus, Kind.Minus => return 5
+        Kind.Star, Kind.Slash => return 6
+        _ => return 0
+    }
+}
+
+fn (p: mut Parser)->binary(prog: mut Program, min: usize) usize!ParseError {
+    var left: usize = try p->unary(mut prog)
+    for p.peek().kind.precedence() >= min {
+        let op: Token = p->advance()
+        var n = Node.new(Tag.Binary, op)
+        if op.kind == Kind.Or || op.kind == Kind.And {
+            n.tag = Tag.Logical
+        }
+        n.a = left
+        n.b = try p->binary(mut prog, op.kind.precedence() + 1)
+        left = prog->add(n)
+    }
+    return left
+}
+
+fn (p: mut Parser)->unary(prog: mut Program) usize!ParseError {
+    if p->take(Kind.Bang) || p->take(Kind.Minus) {
+        var n = Node.new(Tag.Unary, p.previous())
+        n.a = try p->unary(mut prog)
+        return prog->add(n)
+    }
+    var expr: usize = try p->primary(mut prog)
+    for {
+        if p->take(Kind.LeftParen) {
+            var args = Chain.new()
+            if !p.at(Kind.RightParen) {
+                for {
+                    if args.count >= 255 {
+                        let at: Token = p.peek()
+                        p->report(at, "Can't have more than 255 arguments.")
+                    }
+                    let arg: usize = try p->expression(mut prog)
+                    args->append(mut prog, arg)
+                    if !p->take(Kind.Comma) {
+                        break
+                    }
+                }
+            }
+            let paren: Token = try p->need(Kind.RightParen, "Expect ')' after arguments.")
+            var n = Node.new(Tag.Call, paren)
+            n.a = expr
+            n.b = args.first
+            n.c = args.count
+            expr = prog->add(n)
+        } else if p->take(Kind.Dot) {
+            let prop: Token = try p->need(Kind.Identifier, "Expect property name after '.'.")
+            var n = Node.new(Tag.Get, prop)
+            n.name = p.name(mut prog, prop)
+            n.a = expr
+            expr = prog->add(n)
+        } else {
+            return expr
+        }
+    }
+}
+
+fn (p: mut Parser)->primary(prog: mut Program) usize!ParseError {
+    let t: Token = p.peek()
+    var n = Node.new(Tag.Literal, t)
+    match t.kind {
+        Kind.False => n.literal = Value.Bool{ value: false }
+        Kind.True => n.literal = Value.Bool{ value: true }
+        Kind.Nil => {}
+        Kind.Number => {
+            n.literal = Value.Number{ value: f64.parse(p.source[t.start..<t.end]) ?? f64.INF }
+        }
+        Kind.String => {
+            n.literal = Value.Text{ id: prog->intern(p.source[(t.start + 1)..<(t.end - 1)]) }
+        }
+        Kind.Identifier => {
+            n.tag = Tag.Variable
+            n.name = p.name(mut prog, t)
+        }
+        Kind.This => {
+            n.tag = Tag.This
+            n.name = p.name(mut prog, t)
+        }
+        Kind.Super => {
+            p->advance()
+            try p->need(Kind.Dot, "Expect '.' after 'super'.")
+            let method: Token = try p->need(Kind.Identifier, "Expect superclass method name.")
+            n.tag = Tag.Super
+            n.name = p.name(mut prog, method)
+            n.a = method.line  // Runtime diagnostics point at the method, not `super`.
+            return prog->add(n)
+        }
+        Kind.LeftParen => {
+            p->advance()
+            // Keep the grouping so `(a) = 1` isn't an assignment to a variable.
+            n.tag = Tag.Unary
+            n.a = try p->expression(mut prog)
+            try p->need(Kind.RightParen, "Expect ')' after expression.")
+            return prog->add(n)
+        }
+        _ => {
+            p->report(t, "Expect expression.")
+            return ParseError.Invalid
+        }
+    }
+    p->advance()
+    return prog->add(n)
+}

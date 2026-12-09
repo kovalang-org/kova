@@ -1,0 +1,139 @@
+import std
+import std::http
+import std::net
+import std::testing
+
+pub struct App {
+    // Where `keep` puts the request it is given, which outlives it.
+    pub kept: std::Sender<http::Request>,
+}
+
+// The route's pattern names `{id}`, and the handler asks for `{name}`.
+fn wrong_param(req: http::Request, _: App, _: std::Io) http::Response!std::IoError {
+    return http::Response.text(200, req.parameter("name").clone())
+}
+
+// Sends the request it was given to another task: nothing of a request outlives its
+// handler.
+fn keep(req: own http::Request, app: App, io: std::Io) http::Response!std::IoError {
+    if app.kept.send(own req, io).error != null {
+        return std::IoError.Other
+    }
+    return http::Response.empty(204)
+}
+
+// Sets the status of an answer made with a body to one that has none: the body would be
+// read as the next answer.
+fn emptied(_: http::Request, _: App, _: std::Io) http::Response!std::IoError {
+    var answer = http::Response.text(200, "HTTP/1.1 200 OK\r\ncontent-length: 4\r\n\r\nmine")
+    answer.status = 204
+    return answer
+}
+
+test "a name the pattern lacks panics, naming the pattern" (sim: testing::World) {
+    var table = http::Routes<App>.new()
+    table->add(http::Method.Get, "/items/{id}", wrong_param)
+    let io: std::Io = sim.io()
+    try serve_one(table, "GET /items/1 HTTP/1.1\r\nhost: shop\r\n\r\n", io)
+}
+
+test "a request that outlives its handler panics" (sim: testing::World) {
+    var table = http::Routes<App>.new()
+    table->add(http::Method.Get, "/keep", keep)
+    let io: std::Io = sim.io()
+    try serve_one(table, "GET /keep HTTP/1.1\r\nhost: shop\r\n\r\n", io)
+}
+
+test "a status set to 204 on an answer with a body panics" (sim: testing::World) {
+    var table = http::Routes<App>.new()
+    table->add(http::Method.Get, "/emptied", emptied)
+    let io: std::Io = sim.io()
+    try serve_one(table, "GET /emptied HTTP/1.1\r\nhost: shop\r\n\r\n", io)
+}
+
+test "a head size that holds no head panics" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var listener = try net::Listener.open("127.0.0.1:0", io)
+    let limits = http::Limits{ head_size: 0, .. }
+    let kept = std::Channel<http::Request>.new(1)
+    let app = App{ kept: own kept.sender }
+    http::serve(
+        mut listener,
+        http::Routes<App>.new(),
+        app,
+        limits,
+        std::Stop.new(),
+        http::report_faults_to_stderr,
+        io,
+    )
+}
+
+test "a pattern that is no path panics" {
+    let pattern = "items/{id}"
+    var table = http::Routes<App>.new()
+    table->add(http::Method.Get, pattern, wrong_param)
+}
+
+test "a `{` that is no whole part panics" {
+    var table = http::Routes<App>.new()
+    table->add(http::Method.Get, "/items/id{id}", wrong_param)
+}
+
+test "a route added twice panics" {
+    var table = http::Routes<App>.new()
+    table->add(http::Method.Get, "/items/{id}", wrong_param)
+    table->add(http::Method.Get, "/items/{name}", wrong_param)
+}
+
+test "a status before 200 panics" {
+    let answer = http::Response.empty(100)
+    testing::expect_eq(answer.status, 100)
+}
+
+test "an answer of 204 with a body panics" {
+    let answer = http::Response.text(204, "nothing")
+    testing::expect_eq(answer.status, 204)
+}
+
+// Opens a stream of 204, which has no body.
+fn no_content(req: own http::Request, _: App, io: std::Io) http::Response!std::IoError {
+    var out = try http::Stream.open(own req, 204, http::Headers.new(), io)
+    try out->write("nothing", io)
+    return try (own out).finish(io)
+}
+
+test "a stream of 204 panics" (sim: testing::World) {
+    var table = http::Routes<App>.new()
+    table->add(http::Method.Get, "/none", no_content)
+    let io: std::Io = sim.io()
+    try serve_one(table, "GET /none HTTP/1.1\r\nhost: shop\r\n\r\n", io)
+}
+
+// Serves `table` while a client sends `request` and reads the answer.
+fn serve_one(table: http::Routes<App>, request: String, io: std::Io) !std::IoError {
+    var listener = try net::Listener.open("127.0.0.1:0", io)
+    let address = "127.0.0.1:${listener.port()}"
+    let shutdown = std::Stop.new()
+    let kept = std::Channel<http::Request>.new(1)
+    taskgroup (io) {
+        spawn http::serve(
+            mut listener,
+            table,
+            own App{ kept: own kept.sender },
+            http::Limits{ .. },
+            shutdown,
+            http::report_faults_to_stderr,
+            io,
+        )
+        try spawn ask(address, request, shutdown, io)
+    }
+}
+
+fn ask(address: String, request: String, shutdown: std::Stop, io: std::Io) !std::IoError {
+    var conn = try net::Connection.open(address, io)
+    try conn->write(request, io)
+    var buf = List<u8>.filled(4096, 0)
+    let received: ?[]u8 = try conn->read(mut buf, io)
+    testing::expect(received == null || received.len() > 0)
+    shutdown.request()
+}

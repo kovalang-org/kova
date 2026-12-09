@@ -1,0 +1,147 @@
+import c
+import std::checksum
+import std::testing
+
+fn push_tag(b: mut List<u8>, tag: String) {
+    for x in tag.bytes() {
+        b->push(x)
+    }
+}
+
+fn push_u16(b: mut List<u8>, v: u16) {
+    b->push(u8(v & 0xFF))
+    b->push(u8(v >> 8))
+}
+
+fn push_u32(b: mut List<u8>, v: u32) {
+    var shift: u32 = 0
+    for shift < 32 {
+        b->push(u8((v >> shift) & 0xFF))
+        shift += 8
+    }
+}
+
+// A stereo 16-bit PCM file at 44.1 kHz with an extra "LIST" chunk of odd length before the data.
+fn sample_wav(frames: u32) List<u8> {
+    let data_len: u32 = frames * 4
+    var b = List<u8>.new()
+    push_tag(mut b, "RIFF")
+    push_u32(mut b, 4 + (8 + 16) + (8 + 3 + 1) + (8 + data_len))
+    push_tag(mut b, "WAVE")
+    push_tag(mut b, "fmt ")
+    push_u32(mut b, 16)
+    push_u16(mut b, 1)  // PCM
+    push_u16(mut b, 2)  // channels
+    push_u32(mut b, 44100)
+    push_u32(mut b, 44100 * 4)
+    push_u16(mut b, 4)  // block align
+    push_u16(mut b, 16)  // bits per sample
+    push_tag(mut b, "LIST")
+    push_u32(mut b, 3)
+    push_tag(mut b, "abc")
+    b->push(0)  // pad byte
+    push_tag(mut b, "data")
+    push_u32(mut b, data_len)
+    for i in 0..<data_len {
+        b->push(u8(i % 256))
+    }
+    return b
+}
+
+test "cache stores copies, refuses new keys when full, and removes" {
+    var cache = Cache.new(2)
+    try cache->put("a", "1")
+    try cache->put("b", "2")
+    testing::expect_err(cache->put("c", "3"), CacheError.Full)
+    try cache->put("a", "one")  // replacing a present key is allowed when full
+    testing::expect(cache.get("a") == "one")
+    testing::expect_eq(cache.len(), 2)
+    try cache->remove("a")
+    testing::expect(cache.get("a") == null)
+    testing::expect_err(cache->remove("a"), CacheError.NotFound)
+}
+
+// Through the export fns' ordinary entry, as C calls them through the generated one.
+test "cache through the C ABI" {
+    var cache: ?Cache = cabi_cache_new(4)
+    if cache == null {
+        panic("cabi_cache_new(4) gave no cache")
+    }
+    testing::expect_eq(cabi_cache_put(mut cache, "k", "value"), CABI_OK)
+    var empty = List<u8>.new()
+    var n: usize = 0
+    testing::expect_eq(cabi_cache_get(cache, "k", mut empty, mut n), CABI_TOO_SMALL)
+    testing::expect_eq(n, 5)
+    var buf = List<u8>.filled(n, 0)
+    testing::expect_eq(cabi_cache_get(cache, "k", mut buf, mut n), CABI_OK)
+    testing::expect(buf[0..] == "value".bytes())
+    testing::expect_eq(cabi_cache_size(cache), 1)
+    testing::expect_eq(cabi_cache_remove(mut cache, "k"), CABI_OK)
+    testing::expect_eq(cabi_cache_remove(mut cache, "k"), CABI_NOT_FOUND)
+    cabi_cache_free(own cache)
+}
+
+test "wav header, chunk list and sample view" {
+    let file: List<u8> = sample_wav(10)
+    let w: Wav = try parse(file)
+    testing::expect_eq(w.format.channels, 2)
+    testing::expect_eq(w.format.sample_rate, 44100)
+    testing::expect_eq(w.chunks.len(), 3)
+    testing::expect_eq(w.frames(), 10)
+    let pcm_bytes: []u8 = w.samples(file)
+    testing::expect_eq(pcm_bytes.len(), 40)
+    testing::expect_eq(pcm_bytes[39], 39)
+}
+
+test "wav rejects bad input" {
+    let file: List<u8> = sample_wav(10)
+    testing::expect_err(parse(file[..<8]), WavError.Truncated{ at: 8 })
+    testing::expect_err(parse(file[..<60]), WavError.BadRiffSize{ declared: 88, actual: 60 })
+
+    var other: List<u8> = file.clone()
+    other[0] = 'X'
+    testing::expect_err(parse(other), WavError.NotRiff)
+
+    var odd: List<u8> = file.clone()
+    odd[32] = 3  // block align 3 for 2 x 16-bit channels
+    testing::expect_err(parse(odd), WavError.BadBlockAlign{ expected: 4, got: 3 })
+}
+
+test "checksums match published values" {
+    testing::expect_eq(crc32("123456789"), 0xCBF4_3926)
+    testing::expect_eq(checksum::crc32("123456789"), crc32("123456789"))
+    testing::expect_eq(fnv1a32(""), 0x811C_9DC5)
+    testing::expect_eq(fnv1a32("a"), 0xE40C_292C)
+    testing::expect_eq(fnv1a32("foobar"), 0xBF9C_F968)
+}
+
+test "zlib round trip and errors" {
+    let file: List<u8> = sample_wav(1000)
+    let zipped: List<u8> = try compress(file, c::Z_DEFAULT_COMPRESSION)
+    testing::expect(zipped.len() < file.len())
+    let back: List<u8> = try decompress(zipped, file.len())
+    testing::expect(back == file)
+
+    testing::expect_err(decompress(zipped, 100), ZlibError.TooLarge{ limit: 100 })
+    testing::expect_err(decompress("not zlib", 1000), ZlibError.Data)
+    testing::expect_err(compress(file, 12), ZlibError.Stream)
+
+    let nothing: List<u8> = try compress("", 9)  // no first byte for next_in
+    let unzipped: List<u8> = try decompress(nothing, 10)
+    testing::expect(unzipped.len() == 0)
+}
+
+// Independent bit-at-a-time CRC-32 to check the library routine used at the C boundary.
+const CRC_POLY: u32 = 0xEDB8_8320  // 0x04C1_1DB7 reflected
+
+fn crc32(b: []u8) u32 {
+    var crc: u32 = 0xFFFF_FFFF
+    for x in b {
+        crc ^= u32(x)
+        for _ in 0..<8 {
+            let mask: u32 = 0 -% (crc & 1)  // all ones when the low bit is set
+            crc = (crc >> 1) ^ (CRC_POLY & mask)
+        }
+    }
+    return ~crc
+}

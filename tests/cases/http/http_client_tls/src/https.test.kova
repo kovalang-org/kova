@@ -1,0 +1,178 @@
+// `https://` through `http::Client` on the simulated network, where no handshake completes
+// (question TLS-f): what a test of an https call can see is the handshake's failure, so a
+// program's own tests point its client at a plain `http://` fake, and these show which
+// roots the client trusts and that the TLS error reaches the caller as the client's.
+import std
+import std::fs
+import std::http
+import std::net
+import std::testing
+import std::tls
+
+// Its kind, as `TlsFailed`, then its text.
+const UNTRUSTED: String = "std::IoError.CertificateUntrusted: the peer's certificate doesn't chain to a trusted root: trust its root, if it is the program's own, or have the peer send its intermediates"
+const FAILED: String = "std::IoError.TlsFailed: the TLS connection failed: the peer requires a client certificate or renegotiation (this client supports neither), speaks neither TLS 1.3 nor 1.2, offers nothing this client does, or sent what doesn't verify"
+
+test "an https:// URL at a plain HTTP server: TlsFailed" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var listener = try net::Listener.open("shop:443", io)
+    let shutdown = std::Stop.new()
+    let client = http::Client.new(http::ClientConfig.standard())
+    let got: String
+    taskgroup (io) {
+        spawn http::serve(
+            mut listener,
+            own routes(),
+            Shop{},
+            http::Limits{ .. },
+            shutdown,
+            http::report_faults_to_stderr,
+            io,
+        )
+        got = spawn fetch_then_stop(client, "https://shop/items", shutdown, io)
+    }
+    testing::expect_eq(got, FAILED)
+}
+
+test "the system's roots, of which a simulated world has none: CertificateUntrusted, after unknown_ca" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    let client = http::Client.new(http::ClientConfig.standard())
+    let got: String = try fetch_from_peer(
+        client,
+        "https://numbers.example/",
+        "numbers.example:443",
+        io,
+    )
+    testing::expect_eq(got, "${UNTRUSTED}, alert 48")
+}
+
+test "the config's roots: the chain trusted, the unsigned flight fails at its CertificateVerify" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    var config = http::ClientConfig.standard()
+    config.roots = try tls::Roots.parse_pem(pem(NUMBERS_ROOT))
+    let client = http::Client.new(config)
+    let got: String = try fetch_from_peer(
+        client,
+        "hTtPs://NuMbErS.ExAmPlE.:08443/items?q=1",
+        "numbers.example.:8443",
+        io,
+    )
+    testing::expect_eq(got, "${FAILED}, alert 51")
+}
+
+test "the system's roots are read at a client's first https:// request, once" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    var bundle = try fs::FileWriter.open("bundle.pem", fs::IfExists.Fail, io)
+    try bundle->write(pem(NUMBERS_ROOT), io)
+    // Made before the bundle is named: nothing is read until a request.
+    let client = http::Client.new(http::ClientConfig.standard())
+    sim.set_env("SSL_CERT_FILE", "bundle.pem")
+    let first: String = try fetch_from_peer(
+        client,
+        "https://numbers.example/",
+        "numbers.example:443",
+        io,
+    )
+    sim.set_env("SSL_CERT_FILE", "missing.pem")
+    let again: String = try fetch_from_peer(
+        client,
+        "https://numbers.example/",
+        "numbers.example:443",
+        io,
+    )
+    let other = http::Client.new(http::ClientConfig.standard())
+    let fresh: String = try fetch_from_peer(
+        other,
+        "https://numbers.example/",
+        "numbers.example:443",
+        io,
+    )
+    testing::expect_eq(first, "${FAILED}, alert 51")
+    testing::expect_eq(again, "${FAILED}, alert 51")
+    testing::expect_eq(fresh, "${UNTRUSTED}, alert 48")
+}
+
+test "a client stream to an https:// URL shakes hands as send does" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var listener = try net::Listener.open("numbers.example:443", io)
+    let client = http::Client.new(http::ClientConfig.standard())
+    let heard: Heard
+    let got: String
+    taskgroup (io) {
+        got = spawn open_stream(client, "https://numbers.example/upload", io)
+        heard = try peer(mut listener, unsigned_flight, io)
+    }
+    testing::expect_eq(got, UNTRUSTED)
+    testing::expect_eq(client_alert(heard.hello, heard.rest), "alert 48")
+}
+
+// What a GET of `url` through `client` came to, at a fake TLS peer listening at `address`
+// whose flight is `unsigned_flight`: the client's outcome, then the alert it sent, opened.
+fn fetch_from_peer(
+    client: http::Client,
+    url: String,
+    address: String,
+    io: std::Io,
+) String!std::IoError {
+    var listener = try net::Listener.open(address, io)
+    let heard: Heard
+    let got: String
+    taskgroup (io) {
+        got = spawn fetch(client, url, io)
+        heard = try peer(mut listener, unsigned_flight, io)
+    }
+    return "${got}, ${client_alert(heard.hello, heard.rest)}"
+}
+
+// The status of a GET of `url`, or the error's kind and text.
+fn fetch(client: http::Client, url: String, io: std::Io) String {
+    let response: http::ClientResponse!std::IoError = client.send(
+        http::ClientRequest.new(http::Method.Get, url.clone()),
+        io.within(5s),
+    )
+    if response.error != null {
+        return "${response.error:?}: ${response.error}"
+    }
+    return "${response.status}"
+}
+
+// `fetch`, then the server's shutdown.
+fn fetch_then_stop(client: http::Client, url: String, shutdown: std::Stop, io: std::Io) String {
+    let got: String = fetch(client, url, io)
+    shutdown.request()
+    return got
+}
+
+// The error of opening a client stream to `url`, its kind and text, or `opened`.
+fn open_stream(client: http::Client, url: String, io: std::Io) String {
+    let request = http::ClientRequest.new(http::Method.Put, url.clone())
+    let out: http::ClientStream!std::IoError = http::ClientStream.open(
+        client,
+        request,
+        io.within(5s),
+    )
+    if out.error != null {
+        return "${out.error:?}: ${out.error}"
+    }
+    (own out).discard()
+    return "opened"
+}
+
+// A plain HTTP server, at port 443.
+struct Shop {}
+
+fn routes() http::Routes<Shop> {
+    var table = http::Routes<Shop>.new()
+    table->add(http::Method.Get, "/items", items)
+    return table
+}
+
+fn items(_: http::Request, _: Shop, _: std::Io) http::Response!std::IoError {
+    return http::Response.text(200, "items")
+}

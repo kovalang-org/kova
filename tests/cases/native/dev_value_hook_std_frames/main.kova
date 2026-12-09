@@ -1,0 +1,152 @@
+// A panic in a written `==` or `clone` reached through a List, a slice or an array shows the
+// frames of the std bodies the compiler's equality and clone stand for: `List<T> == List<T>` calling
+// `[]T == []T` (2), `[]T == []T` alone for a slice and for `==` of a whole array (1), and
+// `List.clone` calling `Slice.clone` (2); none for an array field or an array's clone. The
+// trace is the same on both routes, for a recursive value walked without native recursion
+// too: each List it waits in counts.
+import std
+
+struct Hook implements std::Cleanup, std::Clone, std::Equality {
+    stop: bool,
+}
+
+fn (_: mut Hook)->cleanup() {}
+
+fn (h: Hook) == (other: Hook) bool {
+    if h.stop {
+        panic("eq hook")
+    }
+    return !other.stop
+}
+
+fn (h: Hook).clone() Hook {
+    if h.stop {
+        panic("clone hook")
+    }
+    return Hook{ stop: false }
+}
+
+struct Pair implements std::Equality {
+    hooks: [2]Hook,
+}
+
+// Recursive through a List: equality and clone walk it.
+enum Tree implements std::Equality {
+    Leaf {
+        hook: Hook,
+    },
+    Group {
+        children: List<Tree>,
+        hooks: List<Hook>,
+        after: Hook,
+    },
+}
+
+// Recursive through a List of Lists.
+enum Rows implements std::Equality {
+    Leaf {
+        hook: Hook,
+    },
+    Group {
+        rows: List<List<Rows>>,
+    },
+}
+
+fn hooks(stop: bool) List<Hook> {
+    var xs = List<Hook>.new()
+    xs->push(Hook{ stop: false })
+    xs->push(Hook{ stop: stop })
+    return xs
+}
+
+fn lists(stop: bool) List<List<Hook>> {
+    var xs = List<List<Hook>>.new()
+    xs->push(hooks(stop))
+    return xs
+}
+
+// `tree` stops in the leaf two Lists down, `mixed` in the inner group's own List of hooks,
+// `empty` in the hook after an empty List.
+fn tree(mode: String, stop: bool) Tree {
+    let leaf = Tree.Leaf{ hook: Hook{ stop: stop && mode == "tree" } }
+    var kids = List<Tree>.new()
+    kids->push(own leaf)
+    let inner = Tree.Group{
+        children: own kids,
+        hooks: hooks(stop && mode == "mixed"),
+        after: Hook{ stop: false },
+    }
+    var outer = List<Tree>.new()
+    if mode != "empty" {
+        outer->push(own inner)
+    }
+    return Tree.Group{
+        children: own outer,
+        hooks: hooks(false),
+        after: Hook{ stop: stop && mode == "empty" },
+    }
+}
+
+fn rows(stop: bool) Rows {
+    var row = List<Rows>.new()
+    row->push(Rows.Leaf{ hook: Hook{ stop: stop } })
+    var inner = List<List<Rows>>.new()
+    inner->push(own row)
+    var outer_row = List<Rows>.new()
+    outer_row->push(Rows.Group{ rows: own inner })
+    var outer = List<List<Rows>>.new()
+    outer->push(own outer_row)
+    return Rows.Group{ rows: own outer }
+}
+
+fn equal(mode: String) bool {
+    if mode == "list" {
+        return hooks(true) == hooks(false)
+    } else if mode == "slice" {
+        let a: List<Hook> = hooks(true)
+        let b: List<Hook> = hooks(false)
+        return a[0..<2] == b[0..<2]
+    } else if mode == "array" {
+        let a: [2]Hook = [Hook{ stop: false }, Hook{ stop: true }]
+        let b: [2]Hook = [Hook{ stop: false }, Hook{ stop: false }]
+        return a == b
+    } else if mode == "field_array" {
+        let a = Pair{ hooks: [Hook{ stop: false }, Hook{ stop: true }] }
+        let b = Pair{ hooks: [Hook{ stop: false }, Hook{ stop: false }] }
+        return a == b
+    } else if mode == "lists" {
+        return lists(true) == lists(false)
+    } else if mode == "rows" {
+        return rows(true) == rows(false)
+    }
+    return tree(mode, true) == tree(mode, false)
+}
+
+fn cloned(mode: String) bool {
+    if mode == "list" {
+        return hooks(true).clone().len() == 2
+    } else if mode == "array" {
+        let a: [2]Hook = [Hook{ stop: false }, Hook{ stop: true }]
+        let b: [2]Hook = a.clone()
+        return b.len() == 2
+    } else if mode == "lists" {
+        return lists(true).clone().len() == 1
+    } else if mode == "rows" {
+        let a: Rows = rows(true)
+        let b: Rows = a.clone()
+        return b == a
+    }
+    let a: Tree = tree(mode, true)
+    let b: Tree = a.clone()
+    return b == a
+}
+
+fn main(args: []String) {
+    if args[1] == "eq" {
+        if equal(args[2]) {
+            panic("equal")
+        }
+    } else if cloned(args[2]) {
+        panic("cloned")
+    }
+}

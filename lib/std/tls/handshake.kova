@@ -1,0 +1,482 @@
+// The handshake of a client (RFC 8446, 2, 4), one straight-line function, as Go's
+// `handshake_client_tls13.go` is: ClientHello, offering TLS 1.3 and 1.2, then the
+// ServerHello, which chooses; for TLS 1.3, a HelloRetryRequest and a second ClientHello where
+// the server asks, then the server's flight read in its order, then this client's Finished;
+// for TLS 1.2, `handshake_tls12` handles the rest. The client offers AES-128-GCM, AES-256-GCM
+// and ChaCha20-Poly1305 in that order if the machine supports AES-GCM, otherwise only
+// ChaCha20-Poly1305 (`offered_suites`); the groups X25519MLKEM768, X25519 and P-256, the first two's
+// shares sent first; no pre-shared key, no early data; a CertificateRequest is answered
+// with an empty Certificate (RFC 8446, 4.4.2). Every wait is a read or a write of the
+// connection through `io`, under its limits and stops: one that stops fails the handshake
+// with `Cancelled` or `TimedOut`, and the connection is dropped with it.
+import std
+import std::crypto
+import std::net
+import std::random
+import std::time
+import std::x509
+
+// The context of the server's CertificateVerify signature (RFC 8446, 4.4.3).
+const SERVER_SIGNATURE_CONTEXT: String = "TLS 1.3, server CertificateVerify"
+
+// Shakes hands as a client over `conn` with the server named `name`, whose certificate must
+// chain to one of `roots`, at the world's wall time, offering `suites`, TLS 1.3's and 1.2's,
+// and gives the connection that reads and writes the application's data. Where `suites`
+// holds no AES-GCM, as on a machine that can't run it, a server that refuses the ClientHello
+// as one refuses what it can't agree to is `TlsNeedsAesGcm`: it likely takes AES-GCM alone.
+fn handshake_client(
+    conn: own net::Connection,
+    name: String,
+    roots: Roots,
+    suites: []Suite,
+    io: std::Io,
+) Connection!std::IoError {
+    var c = Connection.over(own conn)
+    var shares = List<KeyShare>.new()
+    shares->push(KeyShare.new(Group.X25519MlKem768, io))
+    shares->push(KeyShare.new(Group.X25519, io))
+    var client_random = List<u8>.filled(32, 0)
+    random::fill(mut client_random, io)
+    var session_id = List<u8>.filled(32, 0)
+    random::fill(mut session_id, io)
+    let host: String = server_name(name)
+    let hello: List<u8> = client_hello(client_random, session_id, suites, host, shares, "")
+    try c.conn->write(plain_record(HANDSHAKE, FIRST_HELLO_RECORD_VERSION, hello), io)
+    var transcript: List<u8> = own hello
+
+    let answer: List<u8>!std::IoError = c->next_message(io)
+    if answer.error != null {
+        return c->refused_hello(answer.error, suites)
+    }
+    var server_hello: List<u8> = own answer
+    try c->expect(server_hello, SERVER_HELLO, io)
+    var read: ServerHello!Alert = read_server_hello(
+        server_hello,
+        session_id,
+        suites,
+        host.len() > 0,
+    )
+    if read.error != null {
+        return c->abort(read.error, io)
+    }
+    if read.tls12 {
+        try c->handshake_tls12(read, server_hello, mut transcript, client_random, name, roots, io)
+        return c
+    }
+    c.version = TLS13
+    // The suite, and its hash the transcript's from now on: a HelloRetryRequest's, which the
+    // ServerHello after it keeps.
+    let suite: Suite = read.suite
+    let hash: crypto::HashAlgorithm = suite.hash_algorithm()
+    // The change_cipher_spec a middlebox expects after a session ID (RFC 8446, D.4) goes
+    // once, before this client's second ClientHello or its first record under a key, its
+    // Finished or an alert, whichever comes first, as Go's and BoringSSL's: a peer may
+    // refuse one that comes after an alert.
+    let middlebox_sent: bool
+    if read.retry {
+        // A HelloRetryRequest (RFC 8446, 4.1.4) ends its record: the server sends nothing
+        // more before the second ClientHello it asks for.
+        if c.messages.len() > 0 {
+            return c->abort(Alert.UnexpectedMessage, io)
+        }
+        let code: ?u16 = read.group
+        if code != null {
+            // A group offered, of which no share was sent.
+            let group: ?Group = group_of(code)
+            if group == null || sent_share(shares, group) {
+                return c->abort(Alert.IllegalParameter, io)
+            }
+            shares = List<KeyShare>.new()
+            shares->push(KeyShare.new(group, io))
+        } else if read.cookie.empty() {
+            // A retry that would change nothing.
+            return c->abort(Alert.IllegalParameter, io)
+        }
+        // The second ClientHello goes in one record (RFC 8446, 5.1), as each message this
+        // client sends: a cookie with no room there, beside the rest of it and the cookie
+        // extension's 6 bytes, is refused, before a vector's length could pass its 2 bytes.
+        let cookie: []u8 = read.cookie.rest(server_hello)
+        let rest: usize = (
+            client_hello(client_random, session_id, suites, host, shares, "").len() + 6
+        )
+        if rest + cookie.len() > MAX_CONTENT {
+            return c->abort(Alert.IllegalParameter, io)
+        }
+        let second: List<u8> = client_hello(client_random, session_id, suites, host, shares, cookie)
+        // The first ClientHello stands in the transcript as its hash (4.4.1).
+        transcript = message(MESSAGE_HASH, hash.digest(transcript))
+        transcript->append(own server_hello)
+        // The change_cipher_spec and the second ClientHello in one write, as each flight.
+        var flight: List<u8> = c->seal(CHANGE_CIPHER_SPEC, [u8(1)])
+        flight->append(c->seal(HANDSHAKE, second))
+        try c.conn->write(flight, io)
+        middlebox_sent = true
+        transcript->append(own second)
+
+        server_hello = try c->next_message(io)
+        try c->expect(server_hello, SERVER_HELLO, io)
+        read = read_server_hello(server_hello, session_id, suites, host.len() > 0)
+        if read.error != null {
+            return c->abort(read.error, io)
+        }
+        // One HelloRetryRequest a handshake; the ServerHello keeps its version and suite.
+        if read.retry {
+            return c->abort(Alert.UnexpectedMessage, io)
+        }
+        if read.tls12 || read.suite != suite {
+            return c->abort(Alert.IllegalParameter, io)
+        }
+    } else {
+        middlebox_sent = false
+    }
+    // The server's share is of a group this client sent one of, and of that group's form.
+    let shared: crypto::Secret!Alert = shared_secret(
+        shares,
+        read.group,
+        read.share.rest(server_hello),
+    )
+    if shared.error != null {
+        return c->abort(shared.error, io)
+    }
+    transcript->append(own server_hello)
+    var schedule = Schedule.new(suite)
+    schedule->handshake(shared)
+    let handshake: Traffic = schedule.traffic(transcript)
+    if !middlebox_sent {
+        try c->send(CHANGE_CIPHER_SPEC, [u8(1)], io)
+    }
+    c.keys = handshake.keys(Side.Client)
+    // The ServerHello ends its record, as the key changes after it (RFC 8446, 5.1). Checked
+    // with the keys set, so the alert goes under the client's handshake key.
+    if c.messages.len() > 0 {
+        return c->abort(Alert.UnexpectedMessage, io)
+    }
+
+    let extensions: List<u8> = try c->next_message(io)
+    try c->expect(extensions, ENCRYPTED_EXTENSIONS, io)
+    let extensions_read: !Alert = read_encrypted_extensions(extensions, host.len() > 0)
+    if extensions_read.error != null {
+        return c->abort(extensions_read.error, io)
+    }
+    transcript->append(own extensions)
+
+    var certificate: List<u8> = try c->next_message(io)
+    let requested: bool
+    if certificate[0] == CERTIFICATE_REQUEST {
+        let request_read: !Alert = read_certificate_request(certificate)
+        if request_read.error != null {
+            return c->abort(request_read.error, io)
+        }
+        transcript->append(own certificate)
+        requested = true
+        certificate = try c->next_message(io)
+    } else {
+        requested = false
+    }
+    try c->expect(certificate, CERTIFICATE, io)
+    let chain: List<x509::Certificate>!Alert = read_certificate(certificate)
+    if chain.error != null {
+        return c->abort(chain.error, io)
+    }
+    let verified: !std::IoError = x509::verify(chain, roots.certificates, name, time::now(io))
+    if verified.error != null {
+        return c->abort_as(certificate_alert(verified.error), verified.error, io)
+    }
+    transcript->append(own certificate)
+
+    let certificate_verify: List<u8> = try c->next_message(io)
+    try c->expect(certificate_verify, CERTIFICATE_VERIFY, io)
+    let signed: CertificateVerify!Alert = read_certificate_verify(certificate_verify)
+    if signed.error != null {
+        return c->abort(signed.error, io)
+    }
+    var content = List<u8>.filled(64, 0x20)
+    content->append(SERVER_SIGNATURE_CONTEXT)
+    content->push(0)
+    content->append(hash.digest(transcript))
+    let signature: []u8 = signed.signature.rest(certificate_verify)
+    let checked: !Alert = verify_signature(chain[0].public_key, signed.scheme, content, signature)
+    if checked.error != null {
+        return c->abort(checked.error, io)
+    }
+    transcript->append(own certificate_verify)
+
+    let finished: List<u8> = try c->next_message(io)
+    try c->expect(finished, FINISHED, io)
+    if handshake.check_finished(Side.Server, transcript, finished[4..]).error != null {
+        return c->abort(Alert.DecryptError, io)
+    }
+    // The application's keys come next: the Finished ends its record.
+    if c.messages.len() > 0 {
+        return c->abort(Alert.UnexpectedMessage, io)
+    }
+    transcript->append(own finished)
+    schedule->master()
+    let application: Traffic = schedule.traffic(transcript)
+
+    // This client's flight: an empty Certificate where one was asked for, then its Finished;
+    // its records in one write, as Go's and BoringSSL's, so a server that refuses the empty
+    // Certificate and closes is heard, its alert read, never a later write to the closed
+    // connection.
+    var flight = List<u8>.new()
+    if requested {
+        let empty: List<u8> = message(CERTIFICATE, [u8(0), 0, 0, 0])
+        flight->append(c->seal(HANDSHAKE, empty))
+        transcript->append(own empty)
+    }
+    let mine: List<u8> = message(FINISHED, handshake.finished(Side.Client, transcript))
+    flight->append(c->seal(HANDSHAKE, mine))
+    try c.conn->write(flight, io)
+    c.keys = application.keys(Side.Client)
+    return c
+}
+
+// The failure `e` of the wait for the answer to the first ClientHello, which offered
+// `suites`: `TlsNeedsAesGcm` where they hold no AES-GCM and the server's alert is
+// handshake_failure or insufficient_security, as a server sends that shares no suite with
+// the client (or no other parameter), else `e`.
+fn (c: mut Connection)->refused_hello(e: std::IoError, suites: []Suite) std::IoError {
+    if e != std::IoError.TlsFailed {
+        return e
+    }
+    for suite in suites {
+        if suite.aead() != crypto::AeadAlgorithm.ChaCha20Poly1305 {
+            return e
+        }
+    }
+    let alert: ?u8 = c.peer_alert
+    if alert != Alert.HandshakeFailure.code() && alert != INSUFFICIENT_SECURITY {
+        return e
+    }
+    c.failed = std::IoError.TlsNeedsAesGcm
+    return std::IoError.TlsNeedsAesGcm
+}
+
+// A key share this client sends (RFC 8446, 4.2.8): its group, its private key (X25519's in
+// the hybrid), its ML-KEM-768 decapsulation key in the hybrid alone, and its public key as
+// the share carries it.
+struct KeyShare {
+    group: Group,
+    key: crypto::Secret,
+    mlkem: ?crypto::Secret,
+    public: List<u8>,
+}
+
+// A key share of `group`, its private key drawn through `io`: for P-256, again where
+// the 32 bytes drawn aren't a scalar below the group's order, about once in 2^32 draws, as
+// Go's; the draw refused is dropped, wiped, and only its refusal shows.
+fn KeyShare.new(group: Group, io: std::Io) KeyShare {
+    match group {
+        Group.X25519MlKem768 => {
+            let mlkem: crypto::MlKem768Keys = (
+                crypto::Secret
+                .random(MLKEM768_SEED_LEN, io)
+                .mlkem768_keys()
+            )
+            let key = crypto::Secret.random(X25519_LEN, io)
+            var public = List<u8>.from(mlkem.public)
+            public->append(key.x25519_public())
+            return KeyShare{
+                group: group,
+                key: own key,
+                mlkem: own mlkem.private,
+                public: own public,
+            }
+        }
+        Group.X25519 => {
+            let key = crypto::Secret.random(X25519_LEN, io)
+            let public: [32]u8 = key.x25519_public()
+            return KeyShare{
+                group: group,
+                key: own key,
+                mlkem: null,
+                public: List<u8>.from(public),
+            }
+        }
+        Group.Secp256r1 => {
+            for {
+                let key = crypto::Secret.random(P256_SCALAR_LEN, io)
+                let public: [65]u8!crypto::CryptoError = key.p256_public()
+                if public.error == null {
+                    return KeyShare{
+                        group: group,
+                        key: own key,
+                        mlkem: null,
+                        public: List<u8>.from(public),
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Whether `shares` holds one of `group`.
+fn sent_share(shares: []KeyShare, group: Group) bool {
+    for share in shares {
+        if share.group == group {
+            return true
+        }
+    }
+    return false
+}
+
+// The (EC)DHE shared secret of the server's key share, `peer` of `group`, and this client's
+// share of that group among `shares` (RFC 8446, 7.4): `IllegalParameter` where it sent
+// none of `group` (4.2.8), or where `peer` isn't a key of the group (`agree`).
+fn shared_secret(shares: []KeyShare, group: ?u16, peer: []u8) crypto::Secret!Alert {
+    if group == null {
+        return Alert.MissingExtension
+    }
+    for share in shares {
+        if share.group.code() == group {
+            return try share.agree(peer)
+        }
+    }
+    return Alert.IllegalParameter
+}
+
+// The shared secret of the share's private key and the server's share of its group, `peer`:
+// `IllegalParameter` where `peer` isn't a key of the group, of its length and form, of low
+// order for X25519, off the curve for P-256 (RFC 8446, 4.2.8.2). The hybrid's is an
+// ML-KEM-768 ciphertext, then an X25519 key, and its secret ML-KEM's, then X25519's
+// (draft-ietf-tls-ecdhe-mlkem, 3); a ciphertext of its length can't be refused, as ML-KEM
+// rejects one implicitly, with a secret the server doesn't share.
+fn (s: KeyShare).agree(peer: []u8) crypto::Secret!Alert {
+    match s.group {
+        Group.X25519MlKem768 => {
+            if peer.len() != MLKEM768_CIPHERTEXT_LEN + X25519_LEN || s.mlkem == null {
+                return Alert.IllegalParameter
+            }
+            let classical: crypto::Secret = try x25519_secret(
+                s.key,
+                peer[MLKEM768_CIPHERTEXT_LEN..],
+            )
+            var ciphertext = [1088]u8.filled(0)
+            ciphertext[..] = peer[..<MLKEM768_CIPHERTEXT_LEN]
+            // The key is the one `KeyShare.new` made, which passes ML-KEM's check.
+            let shared: crypto::Secret!crypto::CryptoError = s.mlkem.mlkem768(ciphertext)
+            if shared.error != null {
+                panic("tls::KeyShare.agree with an ML-KEM-768 key of its own that fails its check: ${shared.error}")
+            }
+            return shared.joined(classical)
+        }
+        Group.X25519 => return try x25519_secret(s.key, peer)
+        Group.Secp256r1 => {
+            var point = [65]u8.filled(0)
+            if peer.len() != point.len() {
+                return Alert.IllegalParameter
+            }
+            point[..] = peer
+            let shared: crypto::Secret!crypto::CryptoError = s.key.p256(point)
+            if shared.error != null {
+                return Alert.IllegalParameter
+            }
+            return shared
+        }
+    }
+}
+
+// The X25519 shared secret of `key` and the server's key `peer`: `IllegalParameter` where
+// `peer` isn't 32 bytes, or is of low order.
+fn x25519_secret(key: crypto::Secret, peer: []u8) crypto::Secret!Alert {
+    if peer.len() != X25519_LEN {
+        return Alert.IllegalParameter
+    }
+    var point = [32]u8.filled(0)
+    point[..] = peer
+    let shared: crypto::Secret!crypto::CryptoError = key.x25519(point)
+    if shared.error != null {
+        return Alert.IllegalParameter
+    }
+    return shared
+}
+
+// The name a ClientHello asks for (RFC 6066, 3): `name` without the `.` an absolute name
+// ends in; empty, none asked for, for an IP address, or a name DNS can't hold, which the
+// certificate's check refuses after.
+fn server_name(name: String) String in name {
+    let host: String = name.trim_suffix(".")
+    if net::ip_bytes(name).len() > 0 || !net::dns_name_valid(host) {
+        return name[..<0]
+    }
+    return host
+}
+
+// The alert a certificate `x509::verify` refused for `e` is answered with.
+fn certificate_alert(e: std::IoError) Alert {
+    if e == std::IoError.CertificateExpired {
+        return Alert.CertificateExpired
+    }
+    if e == std::IoError.CertificateWrongName {
+        return Alert.BadCertificate
+    }
+    return Alert.UnknownCa
+}
+
+// Whether `signature` is the server's, by the key of its certificate, `key`, over `content`,
+// with `scheme` (RFC 8446, 4.2.3): one this client offered for a CertificateVerify, ECDSA's
+// naming the key's curve too, else `IllegalParameter`, PKCS#1 v1.5's among them; one of
+// another kind of key than `key` too (`crypto::CryptoError.WrongKey`). A key `std::crypto`
+// doesn't verify with (null) is `UnsupportedCertificate`; a signature that doesn't verify,
+// `DecryptError`.
+fn verify_signature(key: ?crypto::PublicKey, scheme: u16, content: []u8, signature: []u8) !Alert {
+    if key == null {
+        return Alert.UnsupportedCertificate
+    }
+    let alg: ?crypto::SignatureAlgorithm = scheme_algorithm(scheme)
+    let p256: bool = scheme == ECDSA_SECP256R1_SHA256 && key.curve_bits() == 256
+    let p384: bool = scheme == ECDSA_SECP384R1_SHA384 && key.curve_bits() == 384
+    let pss: bool = (
+        scheme == RSA_PSS_RSAE_SHA256
+        || scheme == RSA_PSS_RSAE_SHA384
+        || scheme == RSA_PSS_RSAE_SHA512
+    )
+    if alg == null || !(p256 || p384 || pss) {
+        return Alert.IllegalParameter
+    }
+    let verified: !crypto::CryptoError = key.verify(alg, content, signature)
+    if verified.error != null {
+        return signature_alert(verified.error)
+    }
+}
+
+// The algorithm of the signature scheme `scheme` (RFC 8446, 4.2.3), of those this client
+// offers, each with its hash fixed and RSA-PSS's salt its hash's length; null for another.
+// TLS 1.2's ECDSA schemes name a hash alone, TLS 1.3's a curve too, which its caller checks.
+fn scheme_algorithm(scheme: u16) ?crypto::SignatureAlgorithm {
+    if scheme == ECDSA_SECP256R1_SHA256 {
+        return crypto::SignatureAlgorithm.EcdsaSha256Der
+    }
+    if scheme == ECDSA_SECP384R1_SHA384 {
+        return crypto::SignatureAlgorithm.EcdsaSha384Der
+    }
+    if scheme == RSA_PSS_RSAE_SHA256 {
+        return crypto::SignatureAlgorithm.RsaPssSha256
+    }
+    if scheme == RSA_PSS_RSAE_SHA384 {
+        return crypto::SignatureAlgorithm.RsaPssSha384
+    }
+    if scheme == RSA_PSS_RSAE_SHA512 {
+        return crypto::SignatureAlgorithm.RsaPssSha512
+    }
+    if scheme == RSA_PKCS1_SHA256 {
+        return crypto::SignatureAlgorithm.RsaPkcs1Sha256
+    }
+    if scheme == RSA_PKCS1_SHA384 {
+        return crypto::SignatureAlgorithm.RsaPkcs1Sha384
+    }
+    if scheme == RSA_PKCS1_SHA512 {
+        return crypto::SignatureAlgorithm.RsaPkcs1Sha512
+    }
+    return null
+}
+
+// The alert a server's signature that `crypto::PublicKey.verify` refused for `e` gets: a
+// scheme of another kind of key than the certificate's (`WrongKey`) is `IllegalParameter`, as
+// one not offered is; a signature that doesn't verify, `DecryptError`.
+fn signature_alert(e: crypto::CryptoError) Alert {
+    if e == crypto::CryptoError.WrongKey {
+        return Alert.IllegalParameter
+    }
+    return Alert.DecryptError
+}

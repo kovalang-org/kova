@@ -1,0 +1,261 @@
+// What the builds compute: each function of `std::simd` on lanes whose answers are inexact,
+// halves, NaNs of different bits and zeros of both signs, folded into one number per
+// function and type; and the lanes of `min` and `max`, where `minps` and `maxps` would differ.
+import std::simd
+
+// A fold of 64-bit words, each changing the result in every bit.
+fn mix(h: u64, x: u64) u64 {
+    return (h ^ x) *% 0x0000_0100_0000_01B3
+}
+
+pub fn fold32(v: f32x8) u64 {
+    var lanes: [8]f32 = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    v.store(mut lanes)
+    var h: u64 = 0xCBF2_9CE4_8422_2325
+    for x in lanes {
+        h = mix(h, u64(f32.to_bits(x)))
+    }
+    return h
+}
+
+pub fn fold64(v: f64x4) u64 {
+    var lanes: [4]f64 = [0.0, 0.0, 0.0, 0.0]
+    v.store(mut lanes)
+    var h: u64 = 0xCBF2_9CE4_8422_2325
+    for x in lanes {
+        h = mix(h, f64.to_bits(x))
+    }
+    return h
+}
+
+// The `k`-th run of 8 `f32`s: mixed signs and sizes, zeros of both signs, halves and the
+// values between.
+fn run32(k: usize) f32x8 {
+    var xs: [8]f32 = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    for i in 0..<8 {
+        let n: usize = k * 8 + i
+        let half: f32 = (f32(n % 11) - 5.0) * 0.5
+        let x: f32 = half + f32(n * n % 7) * 1.37e-3 * f32(n % 3) + f32(n % 5) * 1.1e3
+        xs[i] = (f32(n % 7 % 3) - 1.0) * x
+    }
+    return f32x8.load(xs)
+}
+
+fn run64(k: usize) f64x4 {
+    var xs: [4]f64 = [0.0, 0.0, 0.0, 0.0]
+    for i in 0..<4 {
+        let n: usize = k * 4 + i
+        let half: f64 = (f64(n % 11) - 5.0) * 0.5
+        let x: f64 = half + f64(n * n % 7) * 1.37e-9 * f64(n % 3) + f64(n % 5) * 1.1e12
+        xs[i] = (f64(n % 7 % 3) - 1.0) * x
+    }
+    return f64x4.load(xs)
+}
+
+// Function `f` of `simd.kova`'s order: sqrt, floor, ceil, round, trunc, abs, copysign, fma,
+// min, max.
+fn apply32(f: usize, a: f32x8, b: f32x8, c: f32x8) f32x8 {
+    if f == 0 {
+        return simd::sqrt(simd::abs(a))
+    } else if f == 1 {
+        return simd::floor(a)
+    } else if f == 2 {
+        return simd::ceil(a)
+    } else if f == 3 {
+        return simd::round(a)
+    } else if f == 4 {
+        return simd::trunc(a)
+    } else if f == 5 {
+        return simd::abs(a)
+    } else if f == 6 {
+        return simd::copysign(a, b)
+    } else if f == 7 {
+        return simd::fma(a, b, c)
+    } else if f == 8 {
+        return simd::min(a, b)
+    }
+    return simd::max(a, b)
+}
+
+// Function `f` of `simd.kova`'s order: sqrt, floor, ceil, round, trunc, abs, copysign, fma,
+// min, max.
+fn apply64(f: usize, a: f64x4, b: f64x4, c: f64x4) f64x4 {
+    if f == 0 {
+        return simd::sqrt(simd::abs(a))
+    } else if f == 1 {
+        return simd::floor(a)
+    } else if f == 2 {
+        return simd::ceil(a)
+    } else if f == 3 {
+        return simd::round(a)
+    } else if f == 4 {
+        return simd::trunc(a)
+    } else if f == 5 {
+        return simd::abs(a)
+    } else if f == 6 {
+        return simd::copysign(a, b)
+    } else if f == 7 {
+        return simd::fma(a, b, c)
+    } else if f == 8 {
+        return simd::min(a, b)
+    }
+    return simd::max(a, b)
+}
+
+// Each float function's fold over 16 runs.
+pub fn floats32() List<u64> {
+    var out = List<u64>.new()
+    for f in 0..<10 {
+        var h: u64 = 0
+        for k in 0..<16 {
+            let a: f32x8 = run32(k)
+            let b: f32x8 = run32(k + 16)
+            let c: f32x8 = run32(k + 32)
+            let r: f32x8 = apply32(f, a, b, c)
+            h = mix(h, fold32(r))
+        }
+        out->push(h)
+    }
+    return out
+}
+
+pub fn floats64() List<u64> {
+    var out = List<u64>.new()
+    for f in 0..<10 {
+        var h: u64 = 0
+        for k in 0..<16 {
+            let a: f64x4 = run64(k)
+            let b: f64x4 = run64(k + 16)
+            let c: f64x4 = run64(k + 32)
+            let r: f64x4 = apply64(f, a, b, c)
+            h = mix(h, fold64(r))
+        }
+        out->push(h)
+    }
+    return out
+}
+
+// The lanes of `min` and `max` of runs with two NaNs of different bits and zeros of both
+// signs, in either order.
+pub fn extremes() List<u32> {
+    let nan_a = f32.from_bits(0x7FC0_0001)
+    let nan_b = f32.from_bits(0xFFC0_0002)
+    let a = f32x8.load([nan_a, 1.0, nan_a, 0.0, -0.0, 2.0, -1.0, nan_b])
+    let b = f32x8.load([2.0, nan_b, nan_b, -0.0, 0.0, 2.0, -3.0, 4.0])
+    var out = List<u32>.new()
+    var lanes: [8]f32 = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    for r in [simd::min(a, b), simd::max(a, b), simd::min(b, a), simd::max(b, a)] {
+        r.store(mut lanes)
+        for x in lanes {
+            out->push(f32.to_bits(x))
+        }
+    }
+    return out
+}
+
+// The integer functions' folds: saturating add and sub, abs, min and max, of `i8x32` and
+// `u16x16` lanes.
+pub fn integers() List<u64> {
+    var out = List<u64>.new()
+    var xs: [32]i8 = [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+    ]
+    var ys: [32]i8 = [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+    ]
+    var us: [16]u16 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    var vs: [16]u16 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    for i in 0..<32 {
+        xs[i] = i8.wrap(i * 37 + 11)
+        ys[i] = i8.wrap(i * 91 + 100)
+    }
+    for i in 0..<16 {
+        us[i] = u16.wrap(i * 9001 + 3)
+        vs[i] = u16.wrap(i * 40503 + 7)
+    }
+    let a = i8x32.load(xs)
+    let b = i8x32.load(ys)
+    let u = u16x16.load(us)
+    let v = u16x16.load(vs)
+    let s: i8x32 = simd::abs(simd::max(a, i8x32.filled(-127)))
+    for r in [
+        simd::saturating_add(a, b),
+        simd::saturating_sub(a, b),
+        s,
+        simd::min(a, b),
+        simd::max(a, b),
+    ] {
+        out->push(u64.wrap(r.sum()))
+    }
+    for r in [
+        simd::saturating_add(u, v),
+        simd::saturating_sub(u, v),
+        simd::min(u, v),
+        simd::max(u, v),
+    ] {
+        out->push(r.sum())
+    }
+    return out
+}

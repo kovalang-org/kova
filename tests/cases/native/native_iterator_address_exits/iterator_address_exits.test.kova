@@ -1,0 +1,185 @@
+import std
+import std::testing
+
+// Address-view items (read-only and writable whole places) through exact
+// delegation, on every exit: end, break, return, try, an empty producer, and
+// one place yielded twice. iterator_address_item.test.kova has the base shape.
+
+struct Item {
+    count: u32,
+    values: [2]u32,
+}
+
+struct Pair {
+    first: Item,
+    second: Item,
+}
+
+enum Stop implements std::Error, std::Equality, std::Format {
+    Bad,
+}
+
+fn (_: Stop).format(out: mut String) {
+    out->append("bad")
+}
+
+fn (x: Item).check() !Stop {
+    if x.count == 7 {
+        return Stop.Bad
+    }
+}
+
+#also_mut
+iterator (p: Pair).direct() Item in p {
+    yield p.first
+    yield p.second
+}
+
+#also_mut
+iterator (p: Pair).items() Item in p {
+    for x in p.direct() {
+        yield x
+    }
+}
+
+#also_mut
+iterator (p: Pair).deeper() Item in p {
+    for x in p.items() {
+        yield x
+    }
+}
+
+#also_mut
+iterator (p: Pair).none() Item in p {
+    if p.first.count == 12345 {
+        yield p.first
+    }
+}
+
+#also_mut
+iterator (p: Pair).second_twice() Item in p {
+    yield p.second
+    yield p.second
+}
+
+fn (p: Pair).sum_until(limit: u32) u32 {
+    var total: u32 = 0
+    for x in p.deeper() {
+        if x.count > limit {
+            return total + 1000
+        }
+        total += x.count + x.values[1]
+    }
+    return total
+}
+
+fn bump_until_bad(bad: u32) u32!Stop {
+    var p = Pair{
+        first: Item{ count: 1, values: [0, 0] },
+        second: Item{ count: bad, values: [0, 0] },
+    }
+    var n: u32 = 0
+    for x in mut p->deeper() {
+        x.count += 1
+        try x.check()
+        n += x.count
+    }
+    return n + p.first.count * 100
+}
+
+fn return_second() u32 {
+    var p = Pair{
+        first: Item{ count: 1, values: [2, 3] },
+        second: Item{ count: 4, values: [5, 6] },
+    }
+    for i, x in mut p->items() {
+        x.values[1] = 99
+        if i == 1 {
+            return x.count + x.values[1]
+        }
+    }
+    return 0
+}
+
+test "writes through two delegate levels land in their own fields" {
+    var p = Pair{
+        first: Item{ count: 1, values: [2, 3] },
+        second: Item{ count: 4, values: [5, 6] },
+    }
+    for i, x in mut p->deeper() {
+        x.count += 10 * u32(i + 1)
+        x.values[0] = x.values[1]
+    }
+    testing::expect_eq(p.first.count, 11)
+    testing::expect_eq(p.second.count, 24)
+    testing::expect_eq(p.first.values[0], 3)
+    testing::expect_eq(p.second.values[0], 6)
+    testing::expect_eq(p.first.values[1], 3)
+}
+
+test "return and try leave read and writable passes with earlier writes kept" {
+    let p = Pair{
+        first: Item{ count: 1, values: [2, 3] },
+        second: Item{ count: 4, values: [5, 6] },
+    }
+    testing::expect_eq(p.sum_until(10), 14)
+    testing::expect_eq(p.sum_until(2), 1004)
+    testing::expect_eq(try bump_until_bad(3), 2 + 4 + 200)
+    testing::expect(bump_until_bad(6).error == Stop.Bad)
+    testing::expect_eq(return_second(), 4 + 99)
+}
+
+test "an empty producer runs no pass in either mode" {
+    var p = Pair{
+        first: Item{ count: 1, values: [2, 3] },
+        second: Item{ count: 4, values: [5, 6] },
+    }
+    var n: u32 = 0
+    for x in mut p->none() {
+        x.count = 0
+        n += 1
+    }
+    for x in p.none() {
+        n += x.count
+    }
+    testing::expect_eq(n, 0)
+    testing::expect_eq(p.first.count, 1)
+}
+
+test "a place yielded twice shows the first pass's write to the second" {
+    var p = Pair{
+        first: Item{ count: 1, values: [2, 3] },
+        second: Item{ count: 4, values: [5, 6] },
+    }
+    var seen = List<u32>.new()
+    for x in mut p->second_twice() {
+        seen->push(x.count)
+        x.count *= 2
+    }
+    testing::expect_eq(seen[0], 4)
+    testing::expect_eq(seen[1], 8)
+    testing::expect_eq(p.second.count, 16)
+}
+
+test "map values written, broken off, empty and read back" {
+    var m = Map<u32, Item>.new()
+    for x in mut m->values() {
+        x.count = 77
+    }
+    m->put(1, Item{ count: 1, values: [1, 1] })
+    m->put(2, Item{ count: 2, values: [2, 2] })
+    m->put(3, Item{ count: 3, values: [3, 3] })
+    var i: u32 = 0
+    for x in mut m->values() {
+        x.values[1] = x.count * 10
+        i += 1
+        if i == 2 {
+            break
+        }
+    }
+    var total: u32 = 0
+    for x in m.values() {
+        total += x.values[1]
+    }
+    testing::expect_eq(total, 10 + 20 + 3)
+}

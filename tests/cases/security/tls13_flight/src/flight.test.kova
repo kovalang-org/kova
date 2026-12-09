@@ -1,0 +1,113 @@
+import std
+// `tls::Connection.client` against a fake peer that goes past the ServerHello
+// (`server.kova`): the ServerHello's own checks, then each message of the server's encrypted
+// flight wrong in one way, and messages split across records or out of order. Each fails
+// with its `std::IoError`, after the alert that says why.
+import std::testing
+
+const FAILED: String = "std::IoError.TlsFailed: the TLS connection failed: the peer requires a client certificate or renegotiation (this client supports neither), speaks neither TLS 1.3 nor 1.2, offers nothing this client does, or sent what doesn't verify"
+
+// The extension of `kind` with `data`.
+fn extension(kind: u16, data: []u8) List<u8> {
+    var out = List<u8>.new()
+    put16(mut out, kind)
+    put16(mut out, u16(data.len()))
+    out->append(data)
+    return out
+}
+
+// EncryptedExtensions with nothing in it.
+fn no_extensions() List<u8> {
+    return encrypted_extensions("")
+}
+
+test "messages across records, two in one, a part in each: read as sent" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let seen: Seen = try against(split, "numbers.example", NUMBERS_ROOT, io)
+    testing::expect_eq(seen.outcome, FAILED)
+    testing::expect_eq(seen.sent, sealed_alert(47))
+}
+
+// EncryptedExtensions and the first 10 bytes of the Certificate in one record, the rest of
+// it in a second, the CertificateVerify the client refuses for its scheme in a third.
+fn split(hello: []u8) List<u8> {
+    var first: List<u8> = no_extensions()
+    let whole: List<u8> = certificate("", leaf(), "")
+    first->append(whole[..<10])
+    return flight(hello, [first, whole[10..].clone(), certificate_verify(0x0503, [u8(1)])])
+}
+
+test "a CertificateRequest with a context: illegal_parameter" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let seen: Seen = try against(request_context, "numbers.example", NUMBERS_ROOT, io)
+    testing::expect_eq(seen.outcome, FAILED)
+    testing::expect_eq(seen.sent, sealed_alert(47))
+}
+
+fn request_context(hello: []u8) List<u8> {
+    var body = List<u8>.from([u8(1), 7])
+    put16(mut body, 8)
+    body->append(extension(13, [u8(0), 2, 0x04, 0x03]))
+    return flight(hello, [no_extensions(), handshake_message(13, body)])
+}
+
+test "application data before the server's Finished: unexpected_message" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let seen: Seen = try against(early_data, "numbers.example", NUMBERS_ROOT, io)
+    testing::expect_eq(seen.outcome, FAILED)
+    testing::expect_eq(seen.sent, sealed_alert(10))
+}
+
+fn early_data(hello: []u8) List<u8> {
+    var out: List<u8> = keyed_hello(hello)
+    var sealer = Sealer.new(handshake_traffic(hello, "s hs traffic"))
+    out->append(sealer->seal(22, no_extensions()))
+    out->append(sealer->seal(23, "GET"))
+    return out
+}
+
+test "16 change_cipher_specs in a row passed over, a 17th unexpected_message" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    let passed: Seen = try against(ccs_16, "numbers.example", NUMBERS_ROOT, io)
+    testing::expect_eq(passed.sent, sealed_alert(110))
+    let refused: Seen = try against(ccs_17, "numbers.example", NUMBERS_ROOT, io)
+    testing::expect_eq(refused.sent, sealed_alert(10))
+}
+
+// The ServerHello, `n` change_cipher_specs, then EncryptedExtensions with ALPN, not asked
+// for.
+fn ccs_then_alpn(hello: []u8, n: usize) List<u8> {
+    var out: List<u8> = keyed_hello(hello)
+    for _ in 0..<n {
+        out->append(record(20, [u8(1)]))
+    }
+    var sealer = Sealer.new(handshake_traffic(hello, "s hs traffic"))
+    out->append(sealer->seal(22, encrypted_extensions(extension(16, [u8(0), 3, 2, 0x68, 0x32]))))
+    return out
+}
+
+fn ccs_16(hello: []u8) List<u8> {
+    return ccs_then_alpn(hello, 16)
+}
+
+fn ccs_17(hello: []u8) List<u8> {
+    return ccs_then_alpn(hello, 17)
+}
+
+test "a peer's alert under the handshake key: TlsFailed, with none sent back" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    let seen: Seen = try against(sealed_failure, "numbers.example", NUMBERS_ROOT, io)
+    testing::expect_eq(seen.outcome, FAILED)
+    testing::expect_eq(seen.rest, List<u8>.from(CLIENT_CCS))
+}
+
+fn sealed_failure(hello: []u8) List<u8> {
+    var out: List<u8> = keyed_hello(hello)
+    var sealer = Sealer.new(handshake_traffic(hello, "s hs traffic"))
+    out->append(sealer->seal(21, [u8(2), 40]))
+    return out
+}

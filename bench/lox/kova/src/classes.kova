@@ -1,0 +1,111 @@
+import std
+
+fn (m: Machine).method(class: usize, name: usize) usize {
+    var at: usize = class
+    for at != 0 {
+        let entry: ?Value = m.heap.objects[at].entries.get(name)
+        if entry != null {
+            return entry.reference()
+        }
+        at = m.heap.objects[at].link
+    }
+    return 0
+}
+
+fn (m: mut Machine)->bind(function: usize, instance: usize) Value {
+    let parent: usize = m.heap.objects[function].link
+    let node: usize = m.heap.objects[function].node
+    let env: usize = m.heap->allocate(ObjKind.Env, parent, 0, 0)
+    m.heap.objects[env].entries->put(m.this_name, Value.Ref{ id: instance })
+    let id: usize = m.heap->allocate(ObjKind.Function, env, node, instance)
+    return Value.Ref{ id: id }
+}
+
+fn (m: mut Machine)->create_class(p: mut Program, id: usize, n: Node, io: std::Io) !Fault {
+    let super_value: Value = try m->eval(mut p, n.a, io)
+    let parent: usize = super_value.reference()
+    if n.a != 0 && (parent == 0 || m.heap.objects[parent].kind != ObjKind.Class) {
+        return m->fail(p.nodes[n.a].line, "Superclass must be a class.")
+    }
+    let class: usize = m.heap->allocate(ObjKind.Class, parent, id, 0)
+    var closure: usize = m.env
+    if parent != 0 {
+        closure = m.heap->allocate(ObjKind.Env, m.env, 0, 0)
+        m.heap.objects[closure].entries->put(m.super_name, super_value)
+    }
+    var method: usize = n.b
+    for method != 0 {
+        let f: usize = m.heap->allocate(ObjKind.Function, closure, method, 0)
+        m.heap.objects[class].entries->put(p.nodes[method].name, Value.Ref{ id: f })
+        method = p.nodes[method].next
+    }
+    m.heap.objects[m.env].entries->put(n.name, Value.Ref{ id: class })
+}
+
+fn (m: mut Machine)->super_method(p: Program, n: Node) Value!Fault {
+    let depth: usize = n.depth ?? 0
+    let parent: usize = (
+        m.heap.objects[m.ancestor(depth)].entries.get(m.super_name) ?? Value.Nil
+    ).reference()
+    let instance: usize = (
+        m.heap.objects[m.ancestor(depth - 1)].entries.get(m.this_name) ?? Value.Nil
+    ).reference()
+    let method: usize = m.method(parent, n.name)
+    if method == 0 {
+        return m->fail(n.a, "Undefined property '${p.strings[n.name]}'.")
+    }
+    return m->bind(method, instance)
+}
+
+fn (m: mut Machine)->property(p: mut Program, n: Node, io: std::Io) Value!Fault {
+    let value: Value = try m->eval(mut p, n.a, io)
+    let instance: usize = value.reference()
+    if instance == 0 || m.heap.objects[instance].kind != ObjKind.Instance {
+        if n.tag == Tag.Set {
+            return m->fail(n.line, "Only instances have fields.")
+        }
+        return m->fail(n.line, "Only instances have properties.")
+    }
+    if n.tag == Tag.Set {
+        m.heap.roots->push(value)
+        let rhs: Value!Fault = m->eval(mut p, n.b, io)
+        m.heap.roots->pop()
+        if rhs.error != null {
+            return rhs.error
+        }
+        m.heap.objects[instance].entries->put(n.name, rhs)
+        return rhs
+    }
+    let field: ?Value = m.heap.objects[instance].entries.get(n.name)
+    if field != null {
+        return field
+    }
+    let method: usize = m.method(m.heap.objects[instance].link, n.name)
+    if method != 0 {
+        return m->bind(method, instance)
+    }
+    return m->fail(n.line, "Undefined property '${p.strings[n.name]}'.")
+}
+
+fn (m: mut Machine)->construct(
+    p: mut Program,
+    n: Node,
+    class: usize,
+    args: usize,
+    io: std::Io,
+) Value!Fault {
+    let init: usize = m.method(class, m.init_name)
+    let arity: usize
+    if init != 0 {
+        arity = p.nodes[m.heap.objects[init].node].c
+    } else {
+        arity = 0
+    }
+    try m->check_arity(n, arity)
+    let instance: usize = m.heap->allocate(ObjKind.Instance, class, 0, 0)
+    if init != 0 {
+        let bound: Value = m->bind(init, instance)
+        return try m->invoke(mut p, bound.reference(), args, io)
+    }
+    return Value.Ref{ id: instance }
+}

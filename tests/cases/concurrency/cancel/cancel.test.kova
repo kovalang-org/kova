@@ -1,0 +1,227 @@
+import std
+import std::fs
+import std::stderr
+import std::stdout
+import std::testing
+import std::time
+
+// The second task fails: the first, blocked in a sleep, ends with `Cancelled`, and the
+// block's `}` returns the second's error. The fake clock never reaches the hour.
+test "a failing task cancels one that sleeps" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let start: std::Instant = time::monotonic(io)
+    testing::expect_err(sleep_then_fail(io), Fail.Bad)
+    testing::expect_eq(
+        sim.stderr(),
+        "the sleep: cancelled: the `io` it went through has stopped, cancelled: true\n",
+    )
+    testing::expect_eq(time::monotonic(io) - start, 0ns)
+}
+
+// A receive gives null once its `io` stops, and `io.cancelled()` tells it from a closed
+// channel.
+test "a failing task cancels one that receives" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    testing::expect_err(receive_then_fail(io), Fail.Bad)
+    testing::expect_eq(sim.stderr(), "the receive: null, cancelled: true\n")
+}
+
+test "a return out of the block cancels its task" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    leave(io)
+    testing::expect_eq(
+        sim.stderr(),
+        "the left task's sleep: cancelled: the `io` it went through has stopped\n",
+    )
+}
+
+test "a cancel passes down to the blocks a task opens" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    testing::expect_err(nested(io), Fail.Bad)
+    testing::expect_eq(
+        sim.stderr(),
+        "the sleep: cancelled: the `io` it went through has stopped, cancelled: true\nthe inner block: cancelled: the `io` it went through has stopped\n",
+    )
+}
+
+// On a simulated world `cpu.cancelled()` is a switch point, so the task that polls it lets
+// the other run.
+test "a task that computes polls cpu.cancelled()" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let cpu = io.cpu()
+    testing::expect_err(spin_then_fail(cpu), Fail.Bad)
+}
+
+// A send that waits for room ends with `Cancelled`; so does every call through the stopped
+// capability after it, as opening a file.
+test "a send and a file's open fail once the capability stops" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    testing::expect_err(send_then_fail(io), Fail.Bad)
+    testing::expect_eq(
+        sim.stderr(),
+        "the send: cancelled: the `io` it went through has stopped\nthe open: cancelled: the `io` it went through has stopped\n",
+    )
+}
+
+// A task waits to send to a full channel; the other fails once it has started.
+fn send_then_fail(io: std::Io) !Fail {
+    let cpu = io.cpu()
+    let started = std::Channel<u8>.new(1)
+    let full = std::Channel<u64>.new(1)
+    if full.sender.send(1, io).error != null {
+        return Fail.Bad
+    }
+    taskgroup (io) {
+        try spawn put(own started.sender, full.sender, io)
+        try spawn fail_after(own started.receiver, cpu)
+    }
+}
+
+fn put(started: own std::Sender<u8>, to: std::Sender<u64>, io: std::Io) !Fail {
+    if started.send(1, io).error != null {
+        return Fail.Bad
+    }
+    let sent: !std::ChannelError = to.send(2, io)
+    stderr::print("the send: ${sent.error}\n", io)
+    let opened: fs::FileWriter!std::IoError = fs::FileWriter.open(
+        "after.txt",
+        fs::IfExists.Fail,
+        io,
+    )
+    stderr::print("the open: ${opened.error}\n", io)
+}
+
+// Once its `io` has stopped, a receive gives null at once, even if values are queued.
+// Drain through an `io` that has not stopped.
+test "a stopped receive takes nothing" (sim: testing::World) {
+    let values = std::Channel<u64>.new(4)
+    let io: std::Io = sim.io()
+    try values.sender.send(1, io)
+    try values.sender.send(2, io)
+    testing::expect_err(drain_then_fail(values.receiver, io), Fail.Bad)
+    testing::expect_eq(sim.stderr(), "drained 0, cancelled: true\n")
+    (own values.sender).close()
+    testing::expect(values.receiver.receive(io) == 1)
+}
+
+fn drain_then_fail(from: std::Receiver<u64>, io: std::Io) !Fail {
+    taskgroup (io) {
+        try spawn drain(from, io)
+        try spawn fail(io)
+    }
+}
+
+// Sleeps until its block is cancelled, then takes what is queued through its `io`.
+fn drain(from: std::Receiver<u64>, io: std::Io) !Fail {
+    if time::sleep(1h, io).error == null {
+        return Fail.Bad
+    }
+    var sum: u64 = 0
+    for let x = from.receive(io) {
+        sum += x
+    }
+    stderr::print("drained ${sum}, cancelled: ${io.cancelled()}\n", io)
+}
+
+// Fails a millisecond in.
+fn fail(io: std::Io) !Fail {
+    let slept: !std::IoError = time::sleep(1ms, io)
+    if slept.error != null {
+        return Fail.Io{ cause: slept.error }
+    }
+    return Fail.Bad
+}
+
+// A task the cancelled block would start later never starts: the parent sleeps until the
+// first task has failed, then spawns more.
+test "a task not started when its block cancels never starts" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    testing::expect_err(fail_then_spawn(io), Fail.Bad)
+    testing::expect_eq(sim.stderr(), "")
+}
+
+fn fail_then_spawn(io: std::Io) !Fail {
+    taskgroup (io) {
+        try spawn fail(io)
+        if time::sleep(2ms, io).error != null {
+            return Fail.Bad
+        }
+        for n in 1..=3 {
+            try spawn say(n, io)
+        }
+    }
+}
+
+// Says it started, through `stderr::print`, which can't fail, so it shows even through a stopped
+// `io`.
+fn say(n: usize, io: std::Io) !Fail {
+    stderr::print("${n} started\n", io)
+}
+
+// The capability a block's header names is not cancelled with its tasks: the parent's
+// `io` still prints.
+test "the parent's io runs on" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    testing::expect_err(sleep_then_fail(io), Fail.Bad)
+    testing::expect(!io.cancelled())
+    try stdout::print("still printing\n", io)
+    testing::expect_eq(sim.stdout(), "still printing\n")
+}
+
+// The same on the real `io`, where each task blocks a thread of its own, and a cancel wakes
+// it.
+test "on the real io, a cancel wakes a sleep, a receive and a block's wait" (io: std::Io) {
+    testing::expect_err(sleep_then_fail(io), Fail.Bad)
+    testing::expect_err(receive_then_fail(io), Fail.Bad)
+    leave(io)
+    testing::expect_err(nested(io), Fail.Bad)
+}
+
+test "on the real io, a send fails once the capability stops" (io: std::Io) {
+    testing::expect_err(send_then_fail(io), Fail.Bad)
+}
+
+// A cancelled task's buffered writer: its flush fails with `Cancelled` and
+// writes nothing, the failure sticks, and `discard` drops what it holds. A read through
+// the stopped `io` fails the same way.
+test "a cancelled task's buffered writer fails its flush and is dropped" (sim: testing::World) {
+    sim.set_stdin("a line\n")
+    let io: std::Io = sim.io()
+    testing::expect_err(buffer_then_fail(io), Fail.Bad)
+    testing::expect_eq(sim.stdout(), "")
+    testing::expect_eq(
+        sim.stderr(),
+        "the flush: cancelled: the `io` it went through has stopped\na write after it: cancelled: the `io` it went through has stopped\nthe read: cancelled: the `io` it went through has stopped\n",
+    )
+}
+
+test "on the real io, a cancelled task's buffered writer fails its flush" (io: std::Io) {
+    testing::expect_err(buffer_then_fail(io), Fail.Bad)
+}
+
+fn buffer_then_fail(io: std::Io) !Fail {
+    taskgroup (io) {
+        try spawn buffer(io)
+        try spawn fail(io)
+    }
+}
+
+// Keeps a line in a buffered writer to standard output, sleeps until its block cancels it,
+// then flushes; `out` is discarded holding the line.
+fn buffer(io: std::Io) !Fail {
+    var out = std::BufferedWriter<fs::FileWriter>.new(fs::FileWriter.stdout(io))
+    if out->write("never printed\n", io).error != null {
+        return Fail.Bad
+    }
+    if time::sleep(1h, io).error == null {
+        return Fail.Bad
+    }
+    let flushed: !std::IoError = out->flush(io)
+    stderr::print("the flush: ${flushed.error}\n", io)
+    let again: !std::IoError = out->write("x", io)
+    stderr::print("a write after it: ${again.error}\n", io)
+    (own out).discard()
+    var input = std::BufferedReader<fs::FileReader>.new(fs::FileReader.stdin(io))
+    let line: ?String!std::IoError = input->read_line(64, io)
+    stderr::print("the read: ${line.error}\n", io)
+}

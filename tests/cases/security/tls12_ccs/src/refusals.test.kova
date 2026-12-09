@@ -1,0 +1,106 @@
+// What a TLS 1.2 client refuses, each with its alert, as the fake peer heard it: in the
+// clear before the client's change_cipher_spec, opened under the client's key after it.
+import std
+import std::testing
+
+// Expects the client to fail with `TlsFailed` against `plan`, and the peer to hear `heard`.
+fn (plan: Plan).refused(heard: String, io: std::Io) !std::IoError {
+    let seen: Seen = try plan.against("tls12.example", ROOT, io)
+    testing::expect_eq(seen.outcome, "std::IoError.TlsFailed")
+    testing::expect_eq(seen.heard, heard)
+}
+
+// The honest plan of ChaCha20-Poly1305, ECDSA and X25519.
+fn honest() Plan {
+    return Plan.new(0xcca9, 0x001d)
+}
+
+test "a NewSessionTicket not asked for, data before the Finished, or the Finished in the clear: unexpected_message under the client's key" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    for flaw in [Flaw.TicketBeforeCcs, Flaw.DataBeforeFinished, Flaw.NoCcs] {
+        var plan: Plan = honest()
+        plan.flaw = flaw
+        try plan.refused("key exchange, ccs, finished, alert 10", io)
+    }
+}
+
+test "a change_cipher_spec of another byte: illegal_parameter under the client's key" (
+    sim: testing::World,
+) {
+    var plan: Plan = honest()
+    plan.flaw = Flaw.BadCcs
+    let io: std::Io = sim.io()
+    try plan.refused("key exchange, ccs, finished, alert 47", io)
+}
+
+test "a server's Finished that doesn't verify: decrypt_error under the client's key" (
+    sim: testing::World,
+) {
+    var plan: Plan = honest()
+    plan.flaw = Flaw.Finished
+    let io: std::Io = sim.io()
+    try plan.refused("key exchange, ccs, finished, alert 51", io)
+}
+
+test "a HelloRequest after the handshake: renegotiation refused, no_renegotiation, and the connection ends" (
+    sim: testing::World,
+) {
+    var plan: Plan = honest()
+    plan.after->push(List<u8>.from([u8(22), 0, 0, 0, 0]))
+    plan.answer = false
+    let io: std::Io = sim.io()
+    let seen: Seen = try plan.against("tls12.example", ROOT, io)
+    testing::expect_eq(seen.outcome, "read: std::IoError.TlsFailed")
+    testing::expect_eq(seen.heard, "key exchange, ccs, finished, data ping, alert 100")
+}
+
+test "a NewSessionTicket or a KeyUpdate after a TLS 1.2 handshake: unexpected_message" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    for after in [
+        List<u8>.from([u8(22), 4, 0, 0, 6, 0, 0, 0, 1, 0, 0]),
+        List<u8>.from([u8(22), 24, 0, 0, 1, 0]),
+    ] {
+        var plan: Plan = honest()
+        plan.after->push(after.clone())
+        plan.answer = false
+        let seen: Seen = try plan.against("tls12.example", ROOT, io)
+        testing::expect_eq(seen.outcome, "read: std::IoError.TlsFailed")
+        testing::expect_eq(seen.heard, "key exchange, ccs, finished, data ping, alert 10")
+    }
+}
+
+test "a fatal alert after the handshake ends it, with none sent back" (sim: testing::World) {
+    var plan: Plan = honest()
+    plan.after->push(List<u8>.from([u8(21), 2, 40]))
+    plan.answer = false
+    let io: std::Io = sim.io()
+    let seen: Seen = try plan.against("tls12.example", ROOT, io)
+    testing::expect_eq(seen.outcome, "read: std::IoError.TlsFailed")
+    testing::expect_eq(seen.heard, "key exchange, ccs, finished, data ping")
+}
+
+test "a compression method, not offered: illegal_parameter" (sim: testing::World) {
+    var plan: Plan = honest()
+    plan.compression = 1
+    let io: std::Io = sim.io()
+    try plan.refused("alert 47", io)
+}
+
+test "a ServerKeyExchange's X25519 key of low order or of 31 bytes, or its P-256 point off the curve: illegal_parameter" (
+    sim: testing::World,
+) {
+    var zeros: Plan = honest()
+    zeros.share = List<u8>.filled(32, 0)
+    let io: std::Io = sim.io()
+    try zeros.refused("alert 47", io)
+    var short: Plan = honest()
+    short.share = List<u8>.filled(31, 9)
+    try short.refused("alert 47", io)
+    var off = Plan.new(0xcca9, 0x0017)
+    off.share = List<u8>.filled(65, 4)
+    try off.refused("alert 47", io)
+}

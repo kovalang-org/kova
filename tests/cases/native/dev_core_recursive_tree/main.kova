@@ -1,0 +1,145 @@
+import std
+import std::ptr
+
+struct Part implements std::Cleanup {
+    log: Ptr<u64>,
+    digit: u64,
+}
+
+fn (p: mut Part)->cleanup() {
+    ptr::write(p.log, ptr::read(p.log) *% 10 +% p.digit)
+}
+
+enum Tree {
+    Empty,
+    Leaf {
+        part: Part,
+    },
+    Fork {
+        part: Part,
+        left: indirect Tree,
+        right: indirect Tree,
+    },
+}
+
+fn (t: Tree).visits() u64 {
+    match t {
+        Tree.Empty => return 1
+        Tree.Leaf => return t.part.digit
+        Tree.Fork => return t.part.digit + t.left.visits() + t.right.visits()
+    }
+}
+
+fn (t: mut Tree)->replace_left(log: Ptr<u64>) {
+    match t {
+        Tree.Fork => t.left = Tree.Leaf{ part: Part{ log: log, digit: 4 } }
+        _ => panic("missing fork")
+    }
+}
+
+fn tree(log: Ptr<u64>) {
+    var root = Tree.Fork{
+        part: Part{ log: log, digit: 1 },
+        left: Tree.Leaf{ part: Part{ log: log, digit: 2 } },
+        right: Tree.Empty,
+    }
+    if root.visits() != 4 {
+        panic("wrong active arm")
+    }
+    root->replace_left(log)
+    if ptr::read(log) != 2 || root.visits() != 6 {
+        panic("wrong replacement")
+    }
+}
+
+fn deep(address: Ptr<u64>) {
+    var root = Tree.Empty
+    for _ in 0..<50_000 {
+        root = Tree.Fork{ part: Part{ log: address, digit: 1 }, left: own root, right: Tree.Empty }
+    }
+}
+
+struct Fault implements std::Error, std::Format {
+    text: String,
+}
+
+fn payload(fail: bool, log: Ptr<u64>) Part!Fault {
+    if fail {
+        return Fault{ text: "failure".clone() }
+    }
+    return Part{ log: log, digit: 6 }
+}
+
+fn maybe(present: bool, log: Ptr<u64>) ?Part {
+    if !present {
+        return null
+    }
+    return Part{ log: log, digit: 5 }
+}
+
+struct Check implements std::Cleanup {
+    log: Ptr<u64>,
+    want: u64,
+}
+
+fn (c: mut Check)->cleanup() {
+    if ptr::read(c.log) != c.want {
+        panic("wrong cleanup on a try exit")
+    }
+}
+
+fn (f: Fault).format(out: mut String) {
+    if f.text != "failure" {
+        panic("failed try lost its owned error")
+    }
+    out->append("f")
+}
+
+fn succeeds(log: Ptr<u64>) !Fault {
+    let absent: ?Part = maybe(false, log)
+    let present: ?Part = maybe(true, log)
+    if absent != null || present == null {
+        panic("wrong optional tag")
+    }
+    let moved: Part = try payload(false, log)
+    if moved.digit != 6 {
+        panic("wrong successful payload")
+    }
+}
+
+fn main() !Fault {
+    var log: u64 = 0
+    let address: Ptr<u64> = ptr::of(mut log)
+    tree(address)
+    if log != 214 {
+        panic("wrong drop order")
+    }
+    try succeeds(address)
+    if log != 21465 {
+        panic("success did not transfer result payload")
+    }
+    ptr::write(address, 0)
+    deep(address)
+    if log != 0x71c71c71c71c71c7 {
+        panic("deep cleanup did not visit every owner")
+    }
+    ptr::write(address, 0)
+    let check = Check{ log: address, want: 785 }
+    let live: ?Part = maybe(true, address)
+    if live == null || check.want != 785 {
+        panic("bad setup")
+    }
+    let failed: Tree = try assemble_tree(address)
+    if failed.visits() != 0 {
+        panic("ran success path after failed try")
+    }
+}
+
+// The first box's contents are live before the second operand can leave.
+fn assemble_tree(log: Ptr<u64>) Tree!Fault {
+    return Tree.Fork{
+        part: Part{ log: log, digit: 8 },
+        left: Tree.Leaf{ part: Part{ log: log, digit: 7 } },
+        right: Tree.Leaf{ part: try payload(true, log) },
+    }
+}

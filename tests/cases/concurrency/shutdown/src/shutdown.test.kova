@@ -1,0 +1,100 @@
+import std
+import std::net
+import std::testing
+import std::time
+
+// The Signals sample as `main` runs it, on a simulated world: the stop `std::Stop.on` makes,
+// and `Terminate` sent five seconds in ends the accept loop and the idle session at once.
+test "Terminate ends the accept loop and an idle session at once" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var listener = try net::Listener.open("127.0.0.1:0", io)
+    let address = "127.0.0.1:${listener.port()}"
+    let shutdown = std::Stop.on([std::Signal.Interrupt, std::Signal.Terminate], io)
+    let start: std::Instant = time::monotonic(io)
+    let idle: std::Duration
+    taskgroup (io) {
+        spawn serve(mut listener, own App{ greeting: "hi" }, shutdown, io)
+        spawn terminate(5s, sim, io)
+        idle = try spawn idle_client(address, io)
+    }
+    testing::expect(shutdown.requested())
+    testing::expect_eq(idle, 5s)
+    testing::expect_eq(time::monotonic(io) - start, 5s)
+}
+
+// The OS, sending `Terminate` `after` from the task's start.
+fn terminate(after: std::Duration, sim: testing::World, io: std::Io) {
+    if time::sleep(after, io).error == null {
+        sim.signal(std::Signal.Terminate)
+    }
+}
+
+// Sends one command, reads its reply, then sends nothing and waits for the server to end the
+// connection: how long it waited.
+fn idle_client(address: String, io: std::Io) std::Duration!std::IoError {
+    let conn = try net::Connection.open(address, io)
+    let halves: net::Halves = (own conn).split()
+    var output: net::WriteHalf = own halves.writer
+    try output->write("ann\n", io)
+    var input = std::BufferedReader<net::ReadHalf>.new(own halves.reader)
+    let reply: ?String = try input->read_line(4096, io)
+    testing::expect(reply == "hi, ann")
+    let start: std::Instant = time::monotonic(io)
+    let next: ?String = try input->read_line(4096, io)
+    testing::expect(next == null)
+    return time::monotonic(io) - start
+}
+
+// Any number of stops at once: a signal requests every one that lists it, and none that
+// doesn't.
+test "a signal requests every stop that lists it" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let both = std::Stop.on([std::Signal.Interrupt, std::Signal.Terminate], io)
+    let interrupt = std::Stop.on([std::Signal.Interrupt], io)
+    let hangup = std::Stop.on([std::Signal.Hangup], io)
+    sim.signal(std::Signal.Interrupt)
+    testing::expect(both.requested())
+    testing::expect(interrupt.requested())
+    testing::expect(!hangup.requested())
+    sim.signal(std::Signal.Hangup)
+    testing::expect(hangup.requested())
+}
+
+// A wait through an `io` joined to the stop ends at the signal, with `Cancelled`; a call
+// through the plain `io` still works, so cleanup runs.
+test "a wait ends at the signal, and cleanup still runs" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let shutdown = std::Stop.on([std::Signal.Terminate], io)
+    let slept: !std::IoError
+    taskgroup (io) {
+        slept = spawn sleep_until(shutdown, io)
+        spawn terminate(2s, sim, io)
+    }
+    testing::expect_err(slept, std::IoError.Cancelled)
+    try time::sleep(1s, io)
+}
+
+fn sleep_until(shutdown: std::Stop, io: std::Io) !std::IoError {
+    try time::sleep(1h, io.until(shutdown))
+}
+
+// A stop the program requests itself, or a `std::Stop.new()`, is a stop as any other: a test
+// of a function that takes one may pass either.
+test "Stop.on's stop, requested by the program" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let shutdown = std::Stop.on([std::Signal.Interrupt], io)
+    testing::expect(!shutdown.requested())
+    shutdown.request()
+    testing::expect(shutdown.requested())
+}
+
+// On the real OS a stop holds its signals until the program requests it or drops it; one
+// that no signal reaches is a stop as any other.
+test "Stop.on on the real OS" (io: std::Io) {
+    let shutdown = std::Stop.on([std::Signal.Hangup], io)
+    let cutoff: std::Stop = shutdown.after(10ms)
+    testing::expect(!shutdown.requested())
+    shutdown.request()
+    testing::expect_err(time::sleep(1h, io.until(cutoff)), std::IoError.Cancelled)
+    testing::expect(shutdown.requested() && !cutoff.requested())
+}

@@ -1,0 +1,161 @@
+import std
+import std::http
+import std::testing
+
+test "headers keep separate lines in order and replace or remove all matching names" {
+    var h = http::Headers.new()
+    h->add("Link", "one")
+    h->add("X-Note", "middle")
+    h->add("lInK", "two")
+    testing::expect(h.first("LINK") == "one")
+    var values = ""
+    for value in h.values("link") {
+        values->append("[${value}]")
+    }
+    testing::expect_eq(values, "[one][two]")
+    h->put("LINK", "new")
+    var lines = ""
+    for field in h.entries() {
+        lines->append("${field.name}: ${field.value}\n")
+    }
+    testing::expect_eq(lines, "link: new\nx-note: middle\n")
+    h->add("link", "last")
+    h->remove("lInK")
+    h->remove("absent")
+    testing::expect(h.first("link") == null)
+    testing::expect(h.first("X-Note") == "middle")
+}
+
+test "returned answers can send location and challenges; a bad header is a server fault" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    var table = http::Routes<App>.new()
+    table->add(http::Method.Get, "/created", header_created)
+    table->add(http::Method.Get, "/denied", denied)
+    table->add(http::Method.Post, "/echo", echo_header)
+    table->add(http::Method.Post, "/bytes", bytes_header)
+    table->add(http::Method.Post, "/stream", stream_header)
+    let got: List<String> = try header_answers(
+        table,
+        [
+            "GET /created HTTP/1.1\r\nhost: shop\r\n\r\n",
+            "GET /denied HTTP/1.1\r\nhost: shop\r\n\r\n",
+            "POST /echo HTTP/1.1\r\nhost: shop\r\ncontent-length: 3\r\n\r\na\rb",
+            "POST /bytes HTTP/1.1\r\nhost: shop\r\ncontent-length: 3\r\n\r\na\rb",
+            "POST /stream HTTP/1.1\r\nhost: shop\r\ncontent-length: 3\r\n\r\na\rb",
+            "GET /created HTTP/1.1\r\nhost: shop\r\n\r\n",
+        ],
+        io,
+    )
+    testing::expect_eq(
+        got[0],
+        "HTTP/1.1 201 Created\ncontent-type: application/problem+json\nlocation: /items/42\ncontent-length: 2\n\n{}",
+    )
+    testing::expect_eq(
+        got[1],
+        "HTTP/1.1 401 Unauthorized\nwww-authenticate: Basic realm=shop\nwww-authenticate: Bearer\ncontent-length: 0\n\n",
+    )
+    for i in 2..<5 {
+        testing::expect_eq(
+            got[i],
+            "HTTP/1.1 500 Internal Server Error\ncontent-length: 0\nconnection: close\n\n",
+        )
+    }
+    testing::expect_eq(got[5], got[0])
+    let faults: String = sim.stderr()
+    testing::expect(
+        faults.contains("POST /echo: the handler returned BadHeader, and was answered 500"),
+    )
+    testing::expect(
+        faults.contains("POST /bytes: the handler returned BadHeader, and was answered 500"),
+    )
+    testing::expect(faults.contains("POST /stream: the handler failed with"))
+}
+
+fn header_created(_: http::Request, _: App, _: std::Io) http::Response!std::IoError {
+    var answer = http::Response.bytes(201, "application/json", "{}")
+    answer.headers->put("Content-Type", "application/problem+json")
+    answer.headers->put("Location", "/items/42")
+    return answer
+}
+
+fn denied(_: http::Request, _: App, _: std::Io) http::Response!std::IoError {
+    var answer = http::Response.empty(401)
+    answer.headers->add("WWW-Authenticate", "Basic realm=shop")
+    answer.headers->add("www-authenticate", "Bearer")
+    return answer
+}
+
+fn echo_header(req: mut http::Request, _: App, io: std::Io) http::Response!std::IoError {
+    let value: String = try req.body->read_all(1024, io)
+    var answer = http::Response.empty(200)
+    answer.headers->put("x-echo", value)
+    return answer
+}
+
+fn bytes_header(req: mut http::Request, _: App, io: std::Io) http::Response!std::IoError {
+    let value: String = try req.body->read_all(1024, io)
+    return http::Response.bytes(200, value, "image")
+}
+
+fn stream_header(req: own http::Request, _: App, io: std::Io) http::Response!std::IoError {
+    var request: http::Request = own req
+    let value: String = try request.body->read_all(1024, io)
+    var h = http::Headers.new()
+    h->add("x-echo", value)
+    let out: http::Stream!std::IoError = http::Stream.open(own request, 200, h, io)
+    testing::expect(out.error == std::IoError.BadHeader)
+    if out.error != null {
+        return out.error
+    }
+    return try (own out).finish(io)
+}
+
+test "a repeated singleton header is 400 before the handler sees it" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let got: List<String> = try heads_served(
+        [
+            "GET /items/1 HTTP/1.1\r\nhost: shop\r\nHost: shop\r\n\r\n",
+            "GET /items/1 HTTP/1.1\r\nhost: shop\r\ncontent-length: 0\r\nContent-Length: 0\r\n\r\n",
+            "GET /items/1 HTTP/1.1\r\nhost: shop\r\ncontent-type:\r\nContent-Type: text/plain\r\n\r\n",
+            "GET /items/1 HTTP/1.1\r\nhost: shop\r\nauthorization: first\r\nAuthorization: second\r\n\r\n",
+        ],
+        io,
+    )
+    for answer in got {
+        testing::expect_eq(
+            answer,
+            "HTTP/1.1 400 Bad Request\ncontent-length: 0\nconnection: close\n\n",
+        )
+    }
+}
+
+test "client send and open refuse invalid dynamic headers before connecting" (sim: testing::World) {
+    let client = http::Client.new(http::ClientConfig.standard())
+    let io: std::Io = sim.io()
+    let io_request: std::Io = io.within(1s)
+    for name in ["x id", "Content-Length", "Host", "set-cookie", "proxy-connection"] {
+        var req = http::ClientRequest.new(http::Method.Get, "http://no-peer/")
+        req.headers->add(name, "text")
+        let response: http::ClientResponse!std::IoError = client.send(req, io_request)
+        testing::expect(response.error == std::IoError.BadHeader)
+        if response.error == null {
+            testing::expect_eq(response.status, 0)
+        }
+        let out: http::ClientStream!std::IoError = http::ClientStream.open(client, req, io_request)
+        testing::expect(out.error == std::IoError.BadHeader)
+        if out.error == null {
+            (own out).discard()
+        }
+    }
+    for value in ["a\u{1}b", "a\u{7f}b"] {
+        var req = http::ClientRequest.new(http::Method.Get, "http://no-peer/")
+        req.headers->put("x-echo", value)
+        let response: http::ClientResponse!std::IoError = client.send(req, io_request)
+        testing::expect(response.error == std::IoError.BadHeader)
+        if response.error == null {
+            testing::expect_eq(response.status, 0)
+        }
+    }
+}

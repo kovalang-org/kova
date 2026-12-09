@@ -1,0 +1,147 @@
+// Each edge on a simulated disk, in a directory of its own under the working directory, and
+// what only a simulated disk shows: the tree it starts with, its modes, and a world dropped
+// while a removed file is open.
+import std
+import std::fs
+import std::testing
+import std::time
+
+// A new directory, `name`, under the working directory.
+fn fresh_simulated(name: String, io: std::Io) String!std::IoError {
+    try fs::mkdir(name, io)
+    return name.clone()
+}
+
+test "mkdir" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let dir: String = try fresh_simulated("mkdir", io)
+    try mkdir_edges(dir, io)
+}
+
+test "stat" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let dir: String = try fresh_simulated("stat", io)
+    try stat_edges(dir, io)
+}
+
+test "readdir" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let dir: String = try fresh_simulated("readdir", io)
+    try readdir_edges(dir, io)
+}
+
+test "remove" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let dir: String = try fresh_simulated("remove", io)
+    try remove_edges(dir, io)
+}
+
+test "remove_tree" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let dir: String = try fresh_simulated("remove_tree", io)
+    try remove_tree_edges(dir, io)
+}
+
+test "rename" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let dir: String = try fresh_simulated("rename", io)
+    try rename_edges(dir, io)
+}
+
+test "an open file outlives its name" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let dir: String = try fresh_simulated("open", io)
+    try open_edges(dir, io)
+}
+
+test "a path is walked as the disk has it" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let dir: String = try fresh_simulated("paths", io)
+    try path_edges(dir, io)
+    // In the working directory itself, and absolute.
+    try path_edges(".", io)
+    try fs::remove_tree("/tmp/abs", io)
+    try fs::mkdir("/tmp/abs", io)
+    try path_edges("/tmp/abs", io)
+}
+
+test "a world starts with /, /work and /tmp, each empty" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let top: String = try names("/", io)
+    testing::expect_eq(top, " tmp/ work/")
+    let work: String = try names(".", io)
+    testing::expect_eq(work, "")
+    let tmp: String = try names("/tmp", io)
+    testing::expect_eq(tmp, "")
+    let root: ?fs::Stat = try fs::stat("/", io)
+    testing::expect(root == fs::Stat{ kind: fs::Kind.Dir, size: 0, mode: 0o755, mtime: start() })
+    let shared: ?fs::Stat = try fs::stat("/tmp", io)
+    testing::expect(shared == fs::Stat{ kind: fs::Kind.Dir, size: 0, mode: 0o777, mtime: start() })
+}
+
+test "what is made gets 0o666 and 0o777 under a umask of 0o022" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    try fs::mkdir("d", io)
+    try create("d/f.txt", "abc", io)
+    let dir: ?fs::Stat = try fs::stat("d", io)
+    testing::expect(dir == fs::Stat{ kind: fs::Kind.Dir, size: 0, mode: 0o755, mtime: start() })
+    let file: ?fs::Stat = try fs::stat("d/f.txt", io)
+    testing::expect(file == fs::Stat{ kind: fs::Kind.File, size: 3, mode: 0o644, mtime: start() })
+}
+
+test "the working directory can be removed, and nothing is made in it then" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    try fs::remove("/work", io)
+    let gone: ?fs::Stat = try fs::stat("/work", io)
+    testing::expect(gone == null)
+    testing::expect_err(fs::mkdir("a", io), std::IoError.NotFound)
+    testing::expect_err(fs::FileWriter.open("a.txt", fs::IfExists.Fail, io), std::IoError.NotFound)
+}
+
+// A world dropped while a file it opened is still open panics, naming the file by the path
+// it was opened at, though it was removed since.
+fn open_removed() fs::FileReader!std::IoError {
+    let sim = testing::World.new(5)
+    let io: std::Io = sim.io()
+    try create("kept.txt", "", io)
+    let from = try fs::FileReader.open("./kept.txt", io)
+    try fs::remove("kept.txt", io)
+    return from
+}
+
+test "a world dropped while a removed file is open" {
+    try open_removed()
+}
+
+// Fails on purpose: a path whose clean form is the working directory panics.
+test "remove_tree of the working directory panics" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    try fs::remove_tree("a/..", io)
+}
+
+// An `io` narrowed from a simulated one is that world, its disk too; once it has stopped,
+// each call fails with the reason and changes nothing.
+test "a narrowed io names the same disk, and a stopped one changes nothing" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let io_soon: std::Io = io.within(5s)
+    let dir: String = try fresh_simulated("narrowed", io_soon)
+    try remove_edges(dir, io_soon)
+    try rename_edges("narrowed", io_soon)
+    let made: ?fs::Stat = try fs::stat("narrowed/e", io)
+    testing::expect(made != null)
+    testing::expect_err(time::sleep(1h, io_soon), std::IoError.TimedOut)
+    testing::expect_err(fs::stat("narrowed", io_soon), std::IoError.TimedOut)
+    testing::expect_err(fs::readdir("narrowed", io_soon), std::IoError.TimedOut)
+    testing::expect_err(fs::mkdir("other", io_soon), std::IoError.TimedOut)
+    testing::expect_err(fs::remove("narrowed/b.txt", io_soon), std::IoError.TimedOut)
+    testing::expect_err(fs::remove_tree("narrowed", io_soon), std::IoError.TimedOut)
+    testing::expect_err(fs::rename("narrowed", "renamed", io_soon), std::IoError.TimedOut)
+    let names_left: String = try names(".", io)
+    testing::expect_eq(names_left, " narrowed/")
+}
+
+test "more edges" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let dir: String = try fresh_simulated("more", io)
+    try more_edges(dir, io)
+}

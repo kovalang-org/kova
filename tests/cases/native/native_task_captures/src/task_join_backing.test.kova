@@ -1,0 +1,73 @@
+import std
+import std::testing
+import std::time
+
+fn read_after_deadline(row: List<u64>, io: std::Io) u64 {
+    testing::expect_err(time::sleep(1h, io), std::IoError.TimedOut)
+    return row[0]
+}
+
+test "loop-item read addresses survive expired deadlines until the join" (sim: testing::World) {
+    let rows = List<List<u64>>.from([List<u64>.from([10, 11]), List<u64>.from([20])])
+    let io: std::Io = sim.io()
+    let io_timed: std::Io = io.within(3s)
+    var values = List<u64>.new()
+    taskgroup (io) {
+        for row in rows {
+            values->push(spawn read_after_deadline(row, io_timed))
+        }
+    }
+    testing::expect_eq(values, List<u64>.from([10, 20]))
+}
+
+fn read_after_cancel(row: List<u64>, entered: std::Stop, finished: std::Stop, io: std::Io) {
+    entered.request()
+    testing::expect_err(time::sleep(1h, io), std::IoError.Cancelled)
+    testing::expect_eq(row[1], 11)
+    finished.request()
+}
+
+test "a crossed group waits for cancelled readers of loop-item backing" (sim: testing::World) {
+    let rows = List<List<u64>>.from([List<u64>.from([10, 11])])
+    let entered = std::Stop.new()
+    let finished = std::Stop.new()
+    let io: std::Io = sim.io()
+    let io_body: std::Io = io.until(entered)
+    for i in 1..=1 {
+        taskgroup (io) {
+            for row in rows {
+                spawn read_after_cancel(row, entered, finished, io)
+            }
+            testing::expect_err(time::sleep(1h, io_body), std::IoError.Cancelled)
+            if i != 0 {
+                break
+            }
+        }
+    }
+    testing::expect(finished.requested())
+    testing::expect_eq(rows[0][0], 10)
+}
+
+fn adjust_join_run(run: mut []u64) {
+    for x in mut run {
+        x.* += 10
+    }
+}
+
+test "threaded run writes are visible when the enclosing hold releases" (io: std::Io) {
+    let cell = std::Mutex<List<u64>>.new(List<u64>.from([1, 2, 3, 4, 5]))
+    lock mut cell {
+        taskgroup (io) {
+            for part in mut cell.chunks(2) {
+                spawn adjust_join_run(mut part)
+            }
+        }
+    }
+    lock cell {
+        testing::expect_eq(cell[0], 11)
+        testing::expect_eq(cell[1], 12)
+        testing::expect_eq(cell[2], 13)
+        testing::expect_eq(cell[3], 14)
+        testing::expect_eq(cell[4], 15)
+    }
+}

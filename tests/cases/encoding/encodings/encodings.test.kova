@@ -1,0 +1,148 @@
+import std
+import std::base32
+import std::base64
+import std::base64url
+import std::hex
+import std::testing
+
+const WORDS: [7]String = ["", "f", "fo", "foo", "foob", "fooba", "foobar"]
+
+// RFC 4648 §10 (base16 written lowercase here; base64url shares these digits).
+test "RFC 4648 vectors in both directions" {
+    let h: [7]String = ["", "66", "666f", "666f6f", "666f6f62", "666f6f6261", "666f6f626172"]
+    let b32: [7]String = [
+        "",
+        "MY======",
+        "MZXQ====",
+        "MZXW6===",
+        "MZXW6YQ=",
+        "MZXW6YTB",
+        "MZXW6YTBOI======",
+    ]
+    let b64: [7]String = ["", "Zg==", "Zm8=", "Zm9v", "Zm9vYg==", "Zm9vYmE=", "Zm9vYmFy"]
+    let url: [7]String = ["", "Zg", "Zm8", "Zm9v", "Zm9vYg", "Zm9vYmE", "Zm9vYmFy"]
+    for i, word in WORDS {
+        testing::expect_eq(hex::encode(word), h[i])
+        testing::expect_eq(base32::encode(word), b32[i])
+        testing::expect_eq(base64::encode(word), b64[i])
+        testing::expect_eq(base64url::encode(word), url[i])
+        let from_hex: List<u8> = try hex::decode(h[i])
+        let from_b32: List<u8> = try base32::decode(b32[i])
+        let encoded_b32: String = b32[i]
+        let end: usize = encoded_b32.index_of("=") ?? encoded_b32.len()
+        let from_raw_b32: List<u8> = try base32::decode(encoded_b32[..<end])
+        let from_b64: List<u8> = try base64::decode(b64[i])
+        let from_url: List<u8> = try base64url::decode(url[i])
+        testing::expect_eq(String.over(from_hex), word)
+        testing::expect_eq(String.over(from_b32), word)
+        testing::expect_eq(String.over(from_raw_b32), word)
+        testing::expect_eq(String.over(from_b64), word)
+        testing::expect_eq(String.over(from_url), word)
+    }
+}
+
+test "mixed case, optional padding, line ends and separate base64 alphabets" {
+    let h: List<u8> = try hex::decode("aBcD")
+    testing::expect(h == [u8(0xab), u8(0xcd)])
+    let b32: List<u8> = try base32::decode("mZxW6yTBoI")
+    testing::expect_eq(String.over(b32), "foobar")
+    let b64: List<u8> = try base64::decode("\rZ\nm\r9\nv\rY\nm\rE\n")
+    testing::expect_eq(String.over(b64), "fooba")
+    let split_pad: List<u8> = try base64::decode("Y\rQ=\n=\r\n")
+    testing::expect_eq(String.over(split_pad), "a")
+    let bytes: [2]u8 = [0xfb, 0xff]
+    testing::expect_eq(base64::encode(bytes), "+/8=")
+    testing::expect_eq(base64url::encode(bytes), "-_8")
+    let from_url: List<u8> = try base64url::decode("-_8=")
+    testing::expect(from_url == bytes)
+}
+
+test "each alphabet round trips binary inputs through every tail length" {
+    var bytes = List<u8>.new()
+    for i in 0..<256 {
+        bytes->push(u8(i))
+    }
+    for n in 247..=256 {
+        let part: []u8 = bytes[..<n]
+        let h: List<u8> = try hex::decode(hex::encode(part))
+        let b32: List<u8> = try base32::decode(base32::encode(part))
+        let b64: List<u8> = try base64::decode(base64::encode(part))
+        let url: List<u8> = try base64url::decode(base64url::encode(part))
+        testing::expect(h == part && b32 == part && b64 == part && url == part)
+    }
+}
+
+test "hex refuses non-digits before a short end" {
+    testing::expect_err(hex::decode("f"), std::DecodeError.Truncated)
+    testing::expect_err(hex::decode("zz1"), bad(0, 'z'))
+    testing::expect_err(hex::decode("0xaa"), bad(1, 'x'))
+    testing::expect_err(hex::decode("aa:bb"), bad(2, ':'))
+    testing::expect_err(hex::decode("aa bb"), bad(2, ' '))
+    testing::expect_err(hex::decode("aa\n"), bad(2, '\n'))
+    testing::expect_err(hex::decode("aa="), bad(2, '='))
+}
+
+test "base64 refuses wrong digits, padding, tail length and unused bits" {
+    testing::expect_err(base64::decode("Z"), std::DecodeError.Truncated)
+    testing::expect_err(base64::decode("YQ="), std::DecodeError.Truncated)
+    testing::expect_err(base64::decode("YQ==="), bad(4, '='))
+    testing::expect_err(base64::decode("YQ==\r\nYQ=="), bad(6, 'Y'))
+    testing::expect_err(base64::decode("Y=Q="), bad(1, '='))
+    testing::expect_err(base64::decode("Zm9v="), bad(4, '='))
+    testing::expect_err(base64::decode("\rY\nR=="), bad(3, 'R'))
+    testing::expect_err(base64::decode("YR"), bad(1, 'R'))
+    testing::expect_err(base64::decode("YQ ="), bad(2, ' '))
+    testing::expect_err(base64::decode("YQ\t="), bad(2, '\t'))
+    testing::expect_err(base64::decode("YQ=!?"), bad(3, '!'))
+    testing::expect_err(base64::decode("-_8="), bad(0, '-'))
+}
+
+test "base64url refuses the standard alphabet, any whitespace and bad tails" {
+    testing::expect_err(base64url::decode("+/8="), bad(0, '+'))
+    testing::expect_err(base64url::decode("_/8="), bad(1, '/'))
+    testing::expect_err(base64url::decode("YQ\n"), bad(2, '\n'))
+    testing::expect_err(base64url::decode("Y\rQ"), bad(1, '\r'))
+    testing::expect_err(base64url::decode("YQ =="), bad(2, ' '))
+    testing::expect_err(base64url::decode("YQ="), std::DecodeError.Truncated)
+    testing::expect_err(base64url::decode("YQ==="), bad(4, '='))
+    testing::expect_err(base64url::decode("-__"), bad(2, '_'))
+}
+
+test "base32 refuses wrong digits, whitespace, padding and all illegal short lengths" {
+    testing::expect_err(base32::decode("M"), std::DecodeError.Truncated)
+    testing::expect_err(base32::decode("MZX"), std::DecodeError.Truncated)
+    testing::expect_err(base32::decode("MZXW6Y"), std::DecodeError.Truncated)
+    testing::expect_err(base32::decode("MZX====="), bad(3, '='))
+    testing::expect_err(base32::decode("MY====="), std::DecodeError.Truncated)
+    testing::expect_err(base32::decode("MY======="), bad(8, '='))
+    testing::expect_err(base32::decode("MY======A"), bad(8, 'A'))
+    testing::expect_err(base32::decode("MZ======"), bad(1, 'Z'))
+    testing::expect_err(base32::decode("MZXr"), bad(3, 'r'))
+    testing::expect_err(base32::decode("MY\r"), bad(2, '\r'))
+    testing::expect_err(base32::decode("MY\n"), bad(2, '\n'))
+    testing::expect_err(base32::decode("M Y"), bad(1, ' '))
+    testing::expect_err(base32::decode("M0"), bad(1, '0'))
+}
+
+test "DecodeError writes the offset and the offending byte" {
+    let printable: std::DecodeError = bad(7, '!')
+    let raw: std::DecodeError = bad(1, 0xff)
+    let lf: std::DecodeError = bad(2, '\n')
+    testing::expect_eq("${printable}", "byte 7, '!' (0x21), isn't valid there")
+    testing::expect_eq("${raw}", "byte 1, 0xFF, isn't valid there")
+    testing::expect_eq("${lf}", "byte 2, 0x0A, isn't valid there")
+    testing::expect_eq("${std::DecodeError.Truncated}", "the text ends inside a group")
+}
+
+fn bad(at: usize, byte: u8) std::DecodeError {
+    return std::DecodeError.BadByte{ at: at, byte: byte }
+}
+
+// The non-default padding choices are recipes, not more entry points.
+test "padding recipes for raw standard base64 and padded base64url" {
+    let padded: String = base64::encode("a")
+    testing::expect_eq(padded.trim_suffix("==").trim_suffix("="), "YQ")
+    let t: String = base64url::encode([u8(251)])
+    let pad: String = "=".repeat((4 - t.len() % 4) % 4)
+    testing::expect_eq("${t}${pad}", "-w==")
+}

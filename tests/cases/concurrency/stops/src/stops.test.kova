@@ -1,0 +1,366 @@
+import std
+import std::stdout
+import std::testing
+import std::time
+import stops::net
+
+fn client(
+    name: own String,
+    arrives: u64,
+    lines: own List<net::Line>,
+    idles: bool,
+    reads: u64,
+) net::Connection {
+    return net::Connection{
+        name: own name,
+        arrives: i64(arrives) * 1s,
+        lines: own lines,
+        idles: idles,
+        reads: i64(reads) * 1s,
+    }
+}
+
+fn line(after: u64, text: own String) net::Line {
+    return net::Line{ after: i64(after) * 1s, text: own text }
+}
+
+// The signal at five seconds: `idle`, which sent nothing, ends at it; `busy`'s reply,
+// written from four seconds to seven, is finished, and its next read ends at once; `late`,
+// which would connect at six, is never accepted.
+test "serve: the signal ends idle sessions, and a reply in progress is finished" (
+    sim: testing::World,
+) {
+    var listener = net::Listener{ arriving: List<net::Connection>.new(), next: 0, closes: false }
+    listener.arriving->push(client("idle", 1, List<net::Line>.new(), true, 0))
+    var lines = List<net::Line>.new()
+    lines->push(line(2, "hello"))
+    lines->push(line(1, "again"))
+    listener.arriving->push(client("busy", 1, own lines, true, 3))
+    listener.arriving->push(client("late", 4, List<net::Line>.new(), true, 0))
+    let app = App{ greeting: "hi" }
+    let shutdown = std::Stop.new()
+    let io: std::Io = sim.io()
+    let start: std::Instant = time::monotonic(io)
+    taskgroup (io) {
+        spawn signal(5s, shutdown, io)
+        spawn serve(mut listener, app, shutdown, io)
+    }
+    testing::expect_eq(time::monotonic(io) - start, 7s)
+    testing::expect(shutdown.requested())
+    testing::expect_eq(
+        sim.stderr(),
+        "idle: its read: cancelled: the `io` it went through has stopped\nbusy: got hi, hello\n",
+    )
+}
+
+// No signal: once the listener closes, the body requests the stop itself, and the idle
+// sessions end at once, where they would wait for ever.
+test "serve: accepting ends without a signal, and the body's request ends the sessions" (
+    sim: testing::World,
+) {
+    var listener = net::Listener{ arriving: List<net::Connection>.new(), next: 0, closes: true }
+    listener.arriving->push(client("a", 1, List<net::Line>.new(), true, 0))
+    listener.arriving->push(client("b", 1, List<net::Line>.new(), true, 0))
+    let shutdown = std::Stop.new()
+    let io: std::Io = sim.io()
+    let start: std::Instant = time::monotonic(io)
+    serve(mut listener, App{ greeting: "hi" }, shutdown, io)
+    testing::expect_eq(time::monotonic(io) - start, 2s)
+    // `b`'s session starts once the stop has happened: its first read fails at once.
+    testing::expect_eq(
+        sim.stderr(),
+        "a: its read: cancelled: the `io` it went through has stopped\n",
+    )
+}
+
+// A reply written from four seconds, which the client takes twenty to read: the reply's
+// own ten seconds stop it at fourteen, before the cutoff at fifteen.
+test "serve: a stalled reply ends at its own limit" (sim: testing::World) {
+    var listener = net::Listener{ arriving: List<net::Connection>.new(), next: 0, closes: false }
+    var lines = List<net::Line>.new()
+    lines->push(line(3, "hello"))
+    listener.arriving->push(client("stalled", 1, own lines, true, 20))
+    let shutdown = std::Stop.new()
+    let io: std::Io = sim.io()
+    let start: std::Instant = time::monotonic(io)
+    taskgroup (io) {
+        spawn signal(5s, shutdown, io)
+        spawn serve(mut listener, own App{ greeting: "hi" }, shutdown, io)
+    }
+    testing::expect_eq(time::monotonic(io) - start, 14s)
+    testing::expect_eq(
+        sim.stderr(),
+        "stalled: its write: timed out: the time limit of the `io` it went through has passed\n",
+    )
+}
+
+// A reply with no limit of its own, which the client takes a minute to read: the cutoff,
+// ten seconds after the signal at five, stops it.
+test "the cutoff stops a session still running ten seconds after the signal" (sim: testing::World) {
+    var listener = net::Listener{ arriving: List<net::Connection>.new(), next: 0, closes: false }
+    listener.arriving->push(client("stalled", 1, List<net::Line>.new(), false, 60))
+    listener.arriving->push(client("quick", 1, List<net::Line>.new(), false, 1))
+    let shutdown = std::Stop.new()
+    let io: std::Io = sim.io()
+    let start: std::Instant = time::monotonic(io)
+    taskgroup (io) {
+        spawn signal(5s, shutdown, io)
+        spawn serve_relays(mut listener, shutdown, io)
+    }
+    testing::expect_eq(time::monotonic(io) - start, 15s)
+    testing::expect_eq(
+        sim.stderr(),
+        "quick: got welcome\nstalled: its write: cancelled: the `io` it went through has stopped\n",
+    )
+}
+
+// A stop happens once: a second request changes nothing, and `stop.after(d)` counts from
+// the first. Expiry ends the wait but is not itself a request.
+test "a stop requested twice happens at the first request" (sim: testing::World) {
+    let shutdown = std::Stop.new()
+    let cutoff: std::Stop = shutdown.after(10s)
+    testing::expect(!shutdown.requested() && !cutoff.requested())
+    let io: std::Io = sim.io()
+    try time::sleep(1s, io)
+    shutdown.request()
+    try time::sleep(4s, io)
+    shutdown.request()
+    testing::expect(shutdown.requested() && !cutoff.requested())
+    let start: std::Instant = time::monotonic(io)
+    testing::expect_err(time::sleep(1h, io.until(cutoff)), std::IoError.Cancelled)
+    testing::expect_eq(time::monotonic(io) - start, 6s)
+    testing::expect(!cutoff.requested() && !cutoff.after(0s).requested())
+    testing::expect(io.until(cutoff).cancelled())
+}
+
+// An `io` joined to a stop that has happened stops at once, and says why: a cancel, not a
+// time limit. A stop made with `after` may be requested sooner itself, and one made from it
+// counts from then.
+test "io.until a stop already requested stops at once" (sim: testing::World) {
+    let shutdown = std::Stop.new()
+    shutdown.request()
+    let io: std::Io = sim.io()
+    let io_stopped: std::Io = io.until(shutdown)
+    let start: std::Instant = time::monotonic(io)
+    testing::expect_err(time::sleep(1s, io_stopped), std::IoError.Cancelled)
+    testing::expect_err(stdout::print("lost\n", io_stopped), std::IoError.Cancelled)
+    testing::expect(io_stopped.cancelled() && !io_stopped.timed_out())
+    testing::expect_eq(time::monotonic(io) - start, 0s)
+    let never = std::Stop.new()
+    let soon: std::Stop = never.after(1h)
+    soon.request()
+    let later: std::Stop = soon.after(2s)
+    testing::expect_err(time::sleep(1h, io.until(later)), std::IoError.Cancelled)
+    testing::expect_eq(time::monotonic(io) - start, 2s)
+    testing::expect(!never.requested() && soon.requested() && !later.requested())
+    testing::expect(!io.cancelled() && !io.timed_out())
+}
+
+// `io.until(shutdown).within(d)` stops at whichever comes first, and keeps that reason.
+test "a stop and a time limit chain, the first wins" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    testing::expect_eq(waited(2s, io), "cancelled: the `io` it went through has stopped at 2s")
+    testing::expect_eq(
+        waited(8s, io),
+        "timed out: the time limit of the `io` it went through has passed at 5s",
+    )
+}
+
+// What a wait of an hour through `io.until(shutdown).within(5s)` ends with, and when, a task
+// requesting `shutdown` `after` from the start.
+fn waited(after: std::Duration, io: std::Io) String {
+    let shutdown = std::Stop.new()
+    let said = std::Channel<String>.new(1)
+    taskgroup (io) {
+        spawn signal(after, shutdown, io)
+        spawn wait_hour(shutdown, own said.sender, io)
+    }
+    return said.receiver.receive(io) ?? ""
+}
+
+fn wait_hour(shutdown: std::Stop, said: own std::Sender<String>, io: std::Io) {
+    let start: std::Instant = time::monotonic(io)
+    let slept: !std::IoError = time::sleep(1h, io.until(shutdown).within(5s))
+    if said.send("${slept.error} at ${time::monotonic(io) - start}", io).error != null {
+        return
+    }
+}
+
+struct Server {
+    shutdown: std::Stop,
+}
+
+// A stop in a field, borrowed read-only by tasks: any of them requests it, and every wait
+// joined to it ends.
+test "a stop in a field, borrowed by tasks, requested by one of them" (sim: testing::World) {
+    let server = Server{ shutdown: std::Stop.new() }
+    let a: String
+    let b: String
+    let io: std::Io = sim.io()
+    taskgroup (io) {
+        a = spawn server.worker(io)
+        b = spawn server.worker(io)
+        spawn signal(3s, server.shutdown, io)
+    }
+    testing::expect_eq(a, "cancelled: the `io` it went through has stopped at 3s")
+    testing::expect_eq(b, a)
+}
+
+fn (server: Server).worker(io: std::Io) String {
+    let start: std::Instant = time::monotonic(io)
+    let slept: !std::IoError = time::sleep(1h, io.until(server.shutdown))
+    return "${slept.error} at ${time::monotonic(io) - start}"
+}
+
+// A call through a stopped `io` fails at once, whatever is already there: a
+// receive takes no value queued, and a buffered reader gives no line it holds; each is
+// still there for a call through `io`.
+test "a stopped io takes nothing already there" (sim: testing::World) {
+    let shutdown = std::Stop.new()
+    shutdown.request()
+    let ch = std::Channel<u64>.new(2)
+    let io: std::Io = sim.io()
+    try ch.sender.send(1, io)
+    (own ch.sender).close()
+    testing::expect(ch.receiver.receive(io.until(shutdown)) == null)
+    testing::expect(ch.receiver.receive(io) == 1)
+    var input = std::BufferedReader<Chunk>.new(Chunk{ text: "first\nsecond\nthi", given: false })
+    let first: ?String = try input->read_line(64, io)
+    testing::expect(first == "first")
+    testing::expect_err(input->read_line(64, io.until(shutdown)), std::IoError.Cancelled)
+    let second: ?String = try input->read_line(64, io)
+    testing::expect(second == "second")
+    let third: ?String = try input->read_line(64, io)
+    testing::expect(third == "thi")
+}
+
+// A stream that gives all its text in one read.
+struct Chunk implements std::Reader {
+    text: String,
+    given: bool,
+}
+
+fn (c: mut Chunk)->read(buf: mut []u8, _: std::Io) ?[]u8!std::IoError in buf {
+    if c.given {
+        return null
+    }
+    buf[..<c.text.len()] = c.text
+    c.given = true
+    return buf[..<c.text.len()]
+}
+
+// On the real clock: a stop requested on one thread wakes a wait joined to it on another,
+// and `stop.after(d)` counts from the request.
+test "on the real clock, a request wakes a wait on another thread" (io: std::Io) {
+    let shutdown = std::Stop.new()
+    let start: std::Instant = time::monotonic(io)
+    taskgroup (io) {
+        spawn sleep_until(shutdown, io)
+        spawn request_after(20ms, shutdown, io)
+    }
+    testing::expect(!(time::monotonic(io) - start < 20ms))
+    testing::expect(time::monotonic(io) - start < 60s)
+    // Requested twenty milliseconds or more from the start: the cutoff, twenty after that.
+    let cutoff: std::Stop = shutdown.after(20ms)
+    testing::expect_err(time::sleep(1h, io.until(cutoff)), std::IoError.Cancelled)
+    testing::expect(!(time::monotonic(io) - start < 40ms))
+    testing::expect(!cutoff.requested())
+    cutoff.request()
+    testing::expect(cutoff.requested())
+    let ch = std::Channel<u64>.new(1)
+    try ch.sender.send(1, io)
+    (own ch.sender).close()
+    testing::expect(ch.receiver.receive(io.until(shutdown)) == null)
+}
+
+fn sleep_until(shutdown: std::Stop, io: std::Io) {
+    let slept: !std::IoError = time::sleep(1h, io.until(shutdown))
+    if slept.error != std::IoError.Cancelled {
+        panic("the sleep ended with ${slept.error}")
+    }
+}
+
+fn request_after(after: std::Duration, shutdown: std::Stop, io: std::Io) {
+    if time::sleep(after, io).error == null {
+        shutdown.request()
+    }
+}
+
+// A stop made outside a simulated world and requested by a thread outside its turns ends
+// the waits joined to it there, as a request in its turns does. Every task there waits for
+// it, or the task that made the world waits alone: the world waits for the request, and is
+// no deadlock. The request counts at the fake clock's start.
+test "a request outside a simulated world's turns ends the waits there" (io: std::Io) {
+    let shutdown = std::Stop.new()
+    let tasks: String
+    let alone: String
+    taskgroup (io) {
+        spawn request_after(20ms, shutdown, io)
+        tasks = spawn simulated_waits(shutdown)
+        alone = spawn simulated_wait(shutdown)
+    }
+    testing::expect_eq(tasks, "a: null at 0s, b: null at 0s")
+    testing::expect_eq(alone, "null at 0s")
+}
+
+fn simulated_wait(shutdown: std::Stop) String {
+    let sim = testing::World.new(7)
+    let ch = std::Channel<u64>.new(0)
+    let io_sim: std::Io = sim.io()
+    return receive_until(ch.receiver, shutdown, io_sim)
+}
+
+fn simulated_waits(shutdown: std::Stop) String {
+    let sim = testing::World.new(7)
+    let ch = std::Channel<u64>.new(0)
+    let a: String
+    let b: String
+    let io_sim: std::Io = sim.io()
+    taskgroup (io_sim) {
+        a = spawn receive_until(ch.receiver, shutdown, io_sim)
+        b = spawn receive_until(ch.receiver, shutdown, io_sim)
+    }
+    return "a: ${a}, b: ${b}"
+}
+
+fn receive_until(rx: std::Receiver<u64>, shutdown: std::Stop, io: std::Io) String {
+    let start: std::Instant = time::monotonic(io)
+    let got: ?u64 = rx.receive(io.until(shutdown))
+    return "${got} at ${time::monotonic(io) - start}"
+}
+
+// The same request while a task in the world runs: the wait it ended can run at the
+// world's next switch point, so the task it lets go stops running.
+test "a request outside a simulated world's turns lets a waiting task run" (io: std::Io) {
+    let shutdown = std::Stop.new()
+    let said: String
+    taskgroup (io) {
+        spawn request_after(20ms, shutdown, io)
+        said = spawn simulated_runs(shutdown)
+    }
+    testing::expect_eq(said, "null")
+}
+
+fn simulated_runs(shutdown: std::Stop) String {
+    let sim = testing::World.new(7)
+    let ch = std::Channel<u64>.new(0)
+    let done = std::Stop.new()
+    let said: String
+    let io_sim: std::Io = sim.io()
+    taskgroup (io_sim) {
+        said = spawn receive_then(ch.receiver, shutdown, done, io_sim)
+        spawn run_until(done)
+    }
+    return said
+}
+
+fn receive_then(rx: std::Receiver<u64>, shutdown: std::Stop, done: std::Stop, io: std::Io) String {
+    let got: ?u64 = rx.receive(io.until(shutdown))
+    done.request()
+    return "${got}"
+}
+
+// Runs until `done` happens, asking at each turn.
+fn run_until(done: std::Stop) {
+    for !done.requested() {}
+}

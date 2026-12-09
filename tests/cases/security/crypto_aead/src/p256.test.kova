@@ -1,0 +1,78 @@
+import std
+// `std::crypto`'s P-256 ECDH, a TLS key share's (RFC 8446, 7.4.2): RFC 5903 8.1's example,
+// and what a peer's bad point or a private key out of range gets: `crypto::CryptoError.BadKey`,
+// never a panic.
+import std::crypto
+import std::testing
+
+// RFC 5903 8.1: the initiator's private key i, the responder's r, their public keys
+// uncompressed (`04`, x, y), and the shared secret, g^ir's x.
+const INITIATOR: String = "c88f01f510d9ac3f70a292daa2316de544e9aab8afe84049c62a9c57862d1433"
+const INITIATOR_PUBLIC: String = "04dad0b65394221cf9b051e1feca5787d098dfe637fc90b9ef945d0c37725811805271a0461cdb8252d61f1c456fa3e59ab1f45b33accf5f58389e0577b8990bb3"
+const RESPONDER: String = "c6ef9c5d78ae012a011164acb397ce2088685d8f06bf9be0b283ab46476bee53"
+const RESPONDER_PUBLIC: String = "04d12dfb5289c8d4f81208b70270398c342296970a0bccb74c736fc7554494bf6356fbf3ca366cc23e8157854c13c58d6aac23f046ada30f8353e74f33039872ab"
+const SHARED_IR: String = "d6840f6b42f6edafd13116e0e12565202fef8e9ece7dce03812464d04b9442de"
+
+// The order of P-256's group, n: no private key reaches it.
+const ORDER: String = "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551"
+
+test "P-256 ECDH agrees on RFC 5903's shared secret, the x of g^ir" {
+    let i = crypto::Secret.from(unhex(INITIATOR))
+    let r = crypto::Secret.from(unhex(RESPONDER))
+    let i_public: [65]u8 = try i.p256_public()
+    testing::expect_eq(hex(i_public), INITIATOR_PUBLIC)
+    let r_public: [65]u8 = try r.p256_public()
+    testing::expect_eq(hex(r_public), RESPONDER_PUBLIC)
+    let ours: crypto::Secret = try i.p256(r_public)
+    testing::expect_eq(hex(ours.bytes()), SHARED_IR)
+    let theirs: crypto::Secret = try r.p256(i_public)
+    testing::expect(crypto::constant_time_equal(ours.bytes(), theirs.bytes()))
+}
+
+test "a peer's point not uncompressed or off the curve: BadKey" {
+    let i = crypto::Secret.from(unhex(INITIATOR))
+    let point: [65]u8 = responder_point()
+    var hybrid: [65]u8 = point
+    hybrid[0] = 0x07
+    testing::expect_err(i.p256(hybrid), crypto::CryptoError.BadKey)
+    // y changed: off the curve, as an invalid-curve attack sends.
+    var off: [65]u8 = point
+    off[64] ^= 1
+    testing::expect_err(i.p256(off), crypto::CryptoError.BadKey)
+    // The point at infinity has no affine form; (0, 0) is off the curve.
+    var zeros = [65]u8.filled(0)
+    zeros[0] = 0x04
+    testing::expect_err(i.p256(zeros), crypto::CryptoError.BadKey)
+}
+
+test "a private key of 0, or not below the group's order: BadKey" {
+    let zero = crypto::Secret.from(List<u8>.filled(32, 0))
+    testing::expect_err(zero.p256_public(), crypto::CryptoError.BadKey)
+    testing::expect_err(zero.p256(responder_point()), crypto::CryptoError.BadKey)
+    let order = crypto::Secret.from(unhex(ORDER))
+    testing::expect_err(order.p256_public(), crypto::CryptoError.BadKey)
+    let ones = crypto::Secret.from(List<u8>.filled(32, 0xff))
+    testing::expect_err(ones.p256_public(), crypto::CryptoError.BadKey)
+    // n - 1, the largest scalar, is a key.
+    var top: List<u8> = unhex(ORDER)
+    top[31] -= 1
+    testing::expect((crypto::Secret.from(top).p256_public()).error == null)
+}
+
+fn responder_point() [65]u8 {
+    var point = [65]u8.filled(0)
+    point[..] = unhex(RESPONDER_PUBLIC)
+    return point
+}
+
+test "P-256 keys drawn in a simulated world agree" {
+    let sim = testing::World.new(7)
+    let io: std::Io = sim.io()
+    let alice = crypto::Secret.random(32, io)
+    let bob = crypto::Secret.random(32, io)
+    let alice_public: [65]u8 = try alice.p256_public()
+    let bob_public: [65]u8 = try bob.p256_public()
+    let ours: crypto::Secret = try alice.p256(bob_public)
+    let theirs: crypto::Secret = try bob.p256(alice_public)
+    testing::expect(crypto::constant_time_equal(ours.bytes(), theirs.bytes()))
+}

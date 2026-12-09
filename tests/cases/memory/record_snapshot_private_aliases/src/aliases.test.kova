@@ -1,0 +1,192 @@
+import c
+import std
+import std::ptr
+import std::testing
+
+// Release passes a local's own bytes to a callee that only reads that input,
+// even when the callee writes other memory. These locals have an address
+// that leaves the function, so each call must still see the bytes from
+// before it, whichever route the callee writes them by.
+
+struct Row {
+    first: u64,
+    b: u64,
+    c: u64,
+    d: u64,
+    e: u64,
+    f: u64,
+    g: u64,
+    h: u64,
+    i: u64,
+    j: u64,
+    k: u64,
+}
+
+fn row(n: u64) Row {
+    return Row{ first: n, b: 0, c: 0, d: 0, e: 0, f: 0, g: 0, h: 0, i: 0, j: 0, k: n }
+}
+
+struct Writer {
+    address: Ptr<u64>,
+}
+
+fn (w: mut Writer)->read_after(r: Row) u64 {
+    ptr::write(w.address, 101)
+    return r.first
+}
+
+test "a callee writes the original through a field of its receiver" {
+    let rows: [_]Row = [row(7)]
+    var local: Row = rows[0]
+    var w: Writer = Writer{ address: ptr::of(mut local.first) }
+    testing::expect_eq(w->read_after(local), 7)
+    testing::expect_eq(local.first, 101)
+}
+
+fn (r: Row).read_both_sides(p: Ptr<u64>) u64 {
+    let before: u64 = r.first
+    ptr::write(p, 103)
+    return before * 1000 + r.first
+}
+
+test "a callee reads the input before and after writing it through another parameter" {
+    let rows: [_]Row = [row(7)]
+    var local: Row = rows[0]
+    let p: Ptr<u64> = ptr::of(mut local.first)
+    testing::expect_eq(local.read_both_sides(p), 7007)
+    testing::expect_eq(local.first, 103)
+}
+
+#c(never_blocks)
+fn (r: Row).foreign_write() u64 {
+    let extra: u64 = c::overwrite_word()
+    return r.first + extra
+}
+
+#c(never_blocks)
+test "C writes the original through an address it kept" {
+    let rows: [_]Row = [row(7)]
+    var local: Row = rows[0]
+    c::remember_word(ptr::of(mut local.first))
+    testing::expect_eq(local.foreign_write(), 7)
+    testing::expect_eq(local.first, 91)
+}
+
+#c(never_blocks)
+fn write_recalled() {
+    let p: ?Ptr<u64> = c::recall_word()
+    if p != null {
+        ptr::write(p, 107)
+    }
+}
+
+fn (r: Row).nested_write() u64 {
+    write_recalled()
+    return r.first
+}
+
+#c(never_blocks)
+test "a nested call writes through an address C returns" {
+    let rows: [_]Row = [row(7)]
+    var local: Row = rows[0]
+    c::remember_word(ptr::of(mut local.first))
+    testing::expect_eq(local.nested_write(), 7)
+    testing::expect_eq(local.first, 107)
+}
+
+fn (r: Row).call_back(f: fn()) u64 {
+    f()
+    return r.first
+}
+
+test "a captured address writes the original during the call" {
+    let rows: [_]Row = [row(7)]
+    var local: Row = rows[0]
+    let p: Ptr<u64> = ptr::of(mut local.first)
+    testing::expect_eq(
+        local.call_back(fn() {
+            ptr::write(p, 109)
+        }),
+        7,
+    )
+    testing::expect_eq(local.first, 109)
+}
+
+fn recurse(n: u64, r: Row, p: Ptr<u64>) u64 {
+    if n == 0 {
+        ptr::write(p, 113)
+        return r.first
+    }
+    return recurse(n - 1, r, p)
+}
+
+test "the deepest recursive call writes the original" {
+    let rows: [_]Row = [row(7)]
+    var local: Row = rows[0]
+    let p: Ptr<u64> = ptr::of(mut local.first)
+    testing::expect_eq(recurse(2, local, p), 7)
+    testing::expect_eq(local.first, 113)
+}
+
+interface Reader {
+    fn (r: mut Self)->read(item: Row) u64
+}
+
+struct Overwriter implements Reader {
+    address: Ptr<u64>,
+}
+
+fn (o: mut Overwriter)->read(item: Row) u64 {
+    ptr::write(o.address, 127)
+    return item.first
+}
+
+fn read_through(reader: mut Reader, item: Row) u64 {
+    return reader->read(item)
+}
+
+test "an interface call writes the original" {
+    let rows: [_]Row = [row(7)]
+    var local: Row = rows[0]
+    var o: Overwriter = Overwriter{ address: ptr::of(mut local.first) }
+    testing::expect_eq(read_through(mut o, local), 7)
+    testing::expect_eq(local.first, 127)
+}
+
+fn (r: Row).first_word() u64 {
+    return r.first
+}
+
+fn (r: Row).spawn_after_write(p: Ptr<u64>, io: std::Io) u64 {
+    ptr::write(p, 131)
+    let n: u64
+    taskgroup (io) {
+        n = spawn r.first_word()
+    }
+    return n
+}
+
+test "a task reads the input after the callee writes the original" (io: std::Io) {
+    let rows: [_]Row = [row(7)]
+    var local: Row = rows[0]
+    let p: Ptr<u64> = ptr::of(mut local.first)
+    testing::expect_eq(local.spawn_after_write(p, io), 7)
+    testing::expect_eq(local.first, 131)
+}
+
+fn (r: Row).total(extra: u64) u64 {
+    return r.first + r.k + extra
+}
+
+fn (r: Row).count_then_total(counter: mut u64) u64 {
+    counter.* += 1
+    return r.total(counter)
+}
+
+test "a private local reaches a nested read through a callee that writes elsewhere" {
+    let rows: [_]Row = [row(7)]
+    let local: Row = rows[0]
+    var counter: u64 = 10
+    testing::expect_eq(local.count_then_total(mut counter), 25)
+    testing::expect_eq(counter, 11)
+}

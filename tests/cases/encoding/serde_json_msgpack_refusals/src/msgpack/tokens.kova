@@ -1,0 +1,186 @@
+// MessagePack's encoding, read from a byte and a position: tags, lengths, counts, and a whole
+// value passed over.
+import std::serde
+import std::utf8
+
+struct Span {
+    start: usize,
+    end: usize,
+}
+
+// An integer as its encoding gives it: a signed encoding may hold a positive number, an
+// unsigned one a number past `i64`.
+struct Integer {
+    signed: bool,
+    bits: u64,
+}
+
+fn fault_at(fault: serde::Fault, at: usize) serde::DeserializeError {
+    return serde::DeserializeError{ fault: fault, offset: at, .. }
+}
+
+// The next `n` bytes; fewer left is `Syntax` where they start.
+fn take(src: []u8, pos: mut usize, n: usize) Span!serde::DeserializeError {
+    let start: usize = pos
+    if n > src.len() - start {
+        return fault_at(serde::Fault.Syntax, start)
+    }
+    pos.* += n
+    return Span{ start: start, end: pos }
+}
+
+fn byte(src: []u8, pos: mut usize) u8!serde::DeserializeError {
+    let b: ?u8 = src.get(pos)
+    if b == null {
+        return fault_at(serde::Fault.Syntax, pos)
+    }
+    pos.* += 1
+    return b
+}
+
+// `n` bytes, big-endian.
+fn word(src: []u8, pos: mut usize, n: usize) u64!serde::DeserializeError {
+    let s: Span = try take(src, mut pos, n)
+    var bits: u64 = 0
+    for b in src[s.start..<s.end] {
+        bits = (bits << 8) | u64(b)
+    }
+    return bits
+}
+
+// The kind of the value whose tag is `tag`, at `start`. A reserved tag, or an extension,
+// which has no `serde::Kind`, is `Syntax`.
+fn kind_of(tag: u8, start: usize) serde::Kind!serde::DeserializeError {
+    match tag {
+        0x00..=0x7f, 0xcc..=0xd3, 0xe0..=0xff => return serde::Kind.Integer
+        0x80..=0x8f, 0xde, 0xdf => return serde::Kind.Object
+        0x90..=0x9f, 0xdc, 0xdd => return serde::Kind.List
+        0xa0..=0xbf, 0xd9..=0xdb => return serde::Kind.Text
+        0xc0 => return serde::Kind.Null
+        0xc2, 0xc3 => return serde::Kind.Bool
+        0xc4..=0xc6 => return serde::Kind.Bytes
+        0xca, 0xcb => return serde::Kind.Float
+        _ => return fault_at(serde::Fault.Syntax, start)
+    }
+}
+
+// The length or count after `tag`, or in it.
+fn size(src: []u8, pos: mut usize, tag: u8) usize!serde::DeserializeError {
+    match tag {
+        0xa0..=0xbf => return usize(tag & 0x1f)
+        0x80..=0x9f => return usize(tag & 0x0f)
+        0xc4, 0xc7, 0xd9 => return usize(try byte(src, mut pos))
+        0xc5, 0xc8, 0xda, 0xdc, 0xde => return usize(try word(src, mut pos, 2))
+        0xc6, 0xc9, 0xdb, 0xdd, 0xdf => return usize(try word(src, mut pos, 4))
+        _ => return fault_at(serde::Fault.Syntax, pos - 1)
+    }
+}
+
+// The bytes of a text or `bin` whose tag has been read.
+fn payload(src: []u8, pos: mut usize, tag: u8) Span!serde::DeserializeError {
+    let n: usize = try size(src, mut pos, tag)
+    return try take(src, mut pos, n)
+}
+
+// A text value's bytes, valid UTF-8; a value of another kind is `expected`.
+fn text_span(src: []u8, pos: mut usize, expected: serde::Fault) Span!serde::DeserializeError {
+    let start: usize = pos
+    let tag: u8 = try byte(src, mut pos)
+    if try kind_of(tag, start) != serde::Kind.Text {
+        return fault_at(expected, start)
+    }
+    let s: Span = try payload(src, mut pos, tag)
+    let bad: ?usize = utf8::index_of_invalid(src[s.start..<s.end])
+    if bad != null {
+        return fault_at(serde::Fault.InvalidText, s.start + bad)
+    }
+    return s
+}
+
+// A map's key: text, or the map isn't one the walk reads (`Syntax`).
+fn key_span(src: []u8, pos: mut usize) Span!serde::DeserializeError {
+    return try text_span(src, mut pos, serde::Fault.Syntax)
+}
+
+// A container's count. Each item takes a byte at least, an entry two: a count the bytes
+// left can't hold is `Syntax` before anything is read.
+fn count(src: []u8, pos: mut usize, tag: u8) usize!serde::DeserializeError {
+    let n: usize = try size(src, mut pos, tag)
+    let map: bool = tag <= 0x8f || tag >= 0xde
+    let left: usize = src.len() - pos
+    if (!map && n > left) || (map && n > left / 2) {
+        return fault_at(serde::Fault.Syntax, pos)
+    }
+    return n
+}
+
+// The bytes after an integer's or a float's tag.
+fn number_width(tag: u8) usize {
+    match tag {
+        0xcc, 0xd0 => return 1
+        0xcd, 0xd1 => return 2
+        0xca, 0xce, 0xd2 => return 4
+        0xcb, 0xcf, 0xd3 => return 8
+        _ => return 0
+    }
+}
+
+// The integer whose tag has been read.
+fn integer(src: []u8, pos: mut usize, tag: u8) Integer!serde::DeserializeError {
+    let n: usize = number_width(tag)
+    if n == 0 {
+        if tag < 0x80 {
+            return Integer{ signed: false, bits: u64(tag) }
+        }
+        return Integer{ signed: true, bits: u64.wrap(i8.wrap(tag)) }
+    }
+    let bits: u64 = try word(src, mut pos, n)
+    match tag {
+        0xd0 => return Integer{ signed: true, bits: u64.wrap(i8.wrap(bits)) }
+        0xd1 => return Integer{ signed: true, bits: u64.wrap(i16.wrap(bits)) }
+        0xd2 => return Integer{ signed: true, bits: u64.wrap(i32.wrap(bits)) }
+        0xd3 => return Integer{ signed: true, bits: bits }
+        _ => return Integer{ signed: false, bits: bits }
+    }
+}
+
+// Passes over one value, an extension too, and a map whose keys aren't text, which no type
+// reads but a document may hold; `depth_left` containers may still open.
+fn skip(src: []u8, pos: mut usize, depth_left: u32) !serde::DeserializeError {
+    let start: usize = pos
+    let tag: u8 = try byte(src, mut pos)
+    match tag {
+        0xc7..=0xc9 => {
+            let n: usize = try size(src, mut pos, tag)
+            try take(src, mut pos, 1 + n)
+            return
+        }
+        0xd4..=0xd8 => {
+            try take(src, mut pos, 1 + (usize(1) << usize(tag - 0xd4)))
+            return
+        }
+        _ => {}
+    }
+    let kind: serde::Kind = try kind_of(tag, start)
+    match kind {
+        serde::Kind.Text => {
+            pos.* = start
+            try text_span(src, mut pos, serde::Fault.Syntax)
+        }
+        serde::Kind.Bytes => try payload(src, mut pos, tag)
+        serde::Kind.List, serde::Kind.Object => {
+            if depth_left == 0 {
+                return fault_at(serde::Fault.Depth, start)
+            }
+            let n: usize = try count(src, mut pos, tag)
+            for _ in 0..<n {
+                if kind == serde::Kind.Object {
+                    try skip(src, mut pos, depth_left - 1)
+                }
+                try skip(src, mut pos, depth_left - 1)
+            }
+        }
+        serde::Kind.Integer, serde::Kind.Float => try take(src, mut pos, number_width(tag))
+        _ => {}
+    }
+}

@@ -1,0 +1,218 @@
+// Reader-writer mutexes (design/concurrency.md, Mutexes): concurrency.md's `Routes` as
+// written. Requests look routes up under `lock`, shared, and a reload replaces the table
+// under `lock mut`, alone. `rwmutex io` runs the requests and the reloads on the real io, a
+// thread each; `rwmutex cpu` on the pool: every request sees one whole table, never half of
+// a reload. `rwmutex overlap` has two requests on threads each wait, inside the `lock`, for
+// the other to be inside too, which a shared lock lets them do. `rwmutex deadlock <seed>`
+// has two tasks on a simulated world each read one table and wait to reload the other's,
+// which panics, and `rwmutex held <seed>` has a task reload a table that the test's own
+// `lock` reads around the block, which panics the same way; `rwmutex twice` locks, shared, a mutex its task reads already, through a
+// function, and `rwmutex upgrade` locks with `lock mut` one it reads, each of which panics.
+import std
+import std::stdout
+import std::testing
+
+struct Route {
+    target: String,
+}
+
+struct Routes {
+    table: std::ReadWriteMutex<Map<String, Route>>,  // read by every request, replaced by a reload
+}
+
+fn (r: Routes).find(path: String) ?Route {
+    lock r.table {  // shared: requests look up at once
+        let route: ?Route = r.table.get(path)
+        if route == null {
+            return null
+        }
+        return route.clone()
+    }
+}
+
+fn (r: Routes).reload(table: own Map<String, Route>) {
+    lock mut r.table {  // exclusive: waits for the lookups in progress
+        r.table.* = own table
+    }
+}
+
+// Version `n` of the table: each route's target ends in `n`.
+fn version(n: u64) Map<String, Route> {
+    var t = Map<String, Route>.new()
+    t->put("/", Route{ target: "home ${n}" })
+    t->put("/shop", Route{ target: "shop ${n}" })
+    return t
+}
+
+fn new_routes() Routes {
+    return Routes{ table: std::ReadWriteMutex<Map<String, Route>>.new(version(0)) }
+}
+
+// Whether both routes come from one version of the table, read under one `lock`.
+fn (r: Routes).whole() bool {
+    lock r.table {
+        let home: ?Route = r.table.get("/")
+        let shop: ?Route = r.table.get("/shop")
+        if home == null || shop == null {
+            return false
+        }
+        return home.target["home".len()..] == shop.target["shop".len()..]
+    }
+}
+
+// A request: `n` lookups, each of a route and of the whole table; how many saw a route and
+// one whole table.
+fn (r: Routes).requests(n: u64) u64 {
+    var good: u64 = 0
+    for _ in 0..<n {
+        if r.find("/shop") != null && r.whole() {
+            good += 1
+        }
+    }
+    return good
+}
+
+fn (routes: Routes).serve_io(io: std::Io) u64 {
+    var good: List<u64> = List<u64>.new()
+    taskgroup (io) {
+        for _ in 0..<8 {
+            good->push(spawn routes.requests(500))
+        }
+        for n in 1..=8 {
+            spawn routes.reload(version(u64(n)))
+        }
+    }
+    var total: u64 = 0
+    for g in good {
+        total += g
+    }
+    return total
+}
+
+fn (routes: Routes).serve(cpu: std::Cpu) u64 {
+    var good: List<u64> = List<u64>.new()
+    taskgroup (cpu) {
+        for _ in 0..<8 {
+            good->push(spawn routes.requests(500))
+        }
+        for n in 1..=8 {
+            spawn routes.reload(version(u64(n)))
+        }
+    }
+    var total: u64 = 0
+    for g in good {
+        total += g
+    }
+    return total
+}
+
+fn main(args: []String, io: std::Io) !std::IoError {
+    let cpu = io.cpu()
+    let mode: String = args[1].clone()
+    let routes: Routes = new_routes()
+    if mode == "io" {
+        try stdout::print("${routes.serve_io(io)} of 4000 requests saw one whole table\n", io)
+    } else if mode == "cpu" {
+        try stdout::print("${routes.serve(cpu)} of 4000 requests saw one whole table\n", io)
+    } else if mode == "overlap" {
+        try stdout::print(routes.overlap(io), io)
+    } else if mode == "deadlock" {
+        crossed(number(args[2]))
+    } else if mode == "held" {
+        held_through(number(args[2]))
+    } else if mode == "twice" {
+        lock routes.table {
+            if routes.table.len() == 2 {
+                let home: ?Route = routes.find("/")
+                try stdout::print("${home}\n", io)
+            }
+        }
+    } else if mode == "upgrade" {
+        lock routes.table {
+            if routes.table.len() == 2 {
+                routes.reload(version(1))
+            }
+        }
+    }
+}
+
+// The number `digits` writes.
+fn number(digits: String) u64 {
+    var n: u64 = 0
+    for b in digits.bytes() {
+        n = n * 10 + u64(b) - 48
+    }
+    return n
+}
+
+// Two requests on threads, each inside a shared `lock` of the table until the other is
+// inside too: with a lock one task holds at a time, the first would wait for ever.
+fn (routes: Routes).overlap(io: std::Io) String {
+    let cpu = io.cpu()
+    let a = std::Channel<u8>.new(1)
+    let b = std::Channel<u8>.new(1)
+    var seen: List<u8> = List<u8>.new()
+    taskgroup (io) {
+        seen->push(spawn routes.meet(own a.sender, own b.receiver, cpu))
+        seen->push(spawn routes.meet(own b.sender, own a.receiver, cpu))
+    }
+    return "two requests inside at once, each saw the other: ${seen}\n"
+}
+
+// Inside the table's `lock`, says so on `mine`, then waits to hear the other say so.
+fn (routes: Routes).meet(
+    mine: own std::Sender<u8>,
+    other: own std::Receiver<u8>,
+    cpu: std::Cpu,
+) u8 {
+    lock routes.table {
+        if routes.table.len() != 2 || mine.send(1, cpu).error != null {
+            return 0
+        }
+        return other.receive(cpu) ?? 0
+    }
+}
+
+// Two tasks on a world made with `seed`, each reading one table and then reloading the
+// other's: once each reads one, each waits for the other to finish reading, and the world
+// panics.
+fn crossed(seed: u64) {
+    let sim = testing::World.new(seed)
+    let first: Routes = new_routes()
+    let second: Routes = new_routes()
+    let io_sim: std::Io = sim.io()
+    taskgroup (io_sim) {
+        spawn first.read_then_reload(second, io_sim)
+        spawn second.read_then_reload(first, io_sim)
+    }
+}
+
+fn (reading: Routes).read_then_reload(reloaded: Routes, io: std::Io) {
+    lock reading.table {
+        // A switch point: the other task reads its table.
+        if stdout::print("reading; ", io).error == null && reading.table.len() == 2 {
+            reloaded.reload(version(1))
+        }
+    }
+}
+
+// A task on a world made with `seed` reloads the table that this `lock` reads, around the
+// block whose `}` waits for the task: neither can go on, and the world panics.
+fn held_through(seed: u64) {
+    let sim = testing::World.new(seed)
+    let io_sim: std::Io = sim.io()
+    let routes: Routes = new_routes()
+    lock routes.table {
+        if routes.table.len() == 2 {
+            taskgroup (io_sim) {
+                spawn routes.reload_later(io_sim)
+            }
+        }
+    }
+}
+
+fn (r: Routes).reload_later(io: std::Io) {
+    if stdout::print("reloading; ", io).error == null {
+        r.reload(version(1))
+    }
+}

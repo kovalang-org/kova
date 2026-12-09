@@ -1,0 +1,168 @@
+import std
+import std::mem
+import std::ptr
+import std::testing
+
+// The sum of the `n` bytes at `p`, walked as C hands an array: item `i` is
+// `ptr::read(ptr::add(p, i))`.
+fn sum(p: Ptr<u8>, n: usize) u32 {
+    var total: u32 = 0
+    for i in 0..<n {
+        total += u32(ptr::read(ptr::add(p, i)))
+    }
+    return total
+}
+
+// A row of C strings, some null, as SQLite hands a row to its callback.
+fn collect_row(values: ?Ptr<?Ptr<u8>>, columns: i32) List<String> {
+    var row = List<String>.new()
+    if values != null {
+        for i in 0..<usize(columns) {
+            let cell: ?Ptr<u8> = ptr::read(ptr::add(values, i))
+            row->push(ptr::read_string(cell) ?? "")
+        }
+    }
+    return row
+}
+
+test "a buffer is walked through a pointer" {
+    var buf = [4]u8.filled(0)
+    buf[0] = 1
+    buf[3] = 7
+    let p: Ptr<u8> = ptr::of(mut buf[0])
+    testing::expect_eq(sum(p, 4), 8)
+    ptr::write(ptr::add(p, 1), 5)
+    testing::expect_eq(buf[1], 5)
+    testing::expect_eq(sum(p, 4), 13)
+}
+
+test "a row of C strings is read, null as empty" {
+    let a = "ab"
+    let b = "cde"
+    let a_bytes: []u8 = a
+    let b_bytes: []u8 = b
+    var cells = [3]?Ptr<u8>.filled(null)
+    cells[0] = ptr::of(a_bytes[0])
+    cells[2] = ptr::of(b_bytes[0])
+    let row: List<String> = collect_row(ptr::of(cells[0]), 3)
+    testing::expect_eq(row.len(), 3)
+    testing::expect(row[0] == "ab")
+    testing::expect(row[1] == "")
+    testing::expect(row[2] == "cde")
+    testing::expect_eq(collect_row(null, 3).len(), 0)
+}
+
+test "pointers compare by address, and a bare one is copied" {
+    var xs = [2]u32.filled(3)
+    let p: Ptr<u32> = ptr::of(mut xs[0])
+    let q: Ptr<u32> = p
+    testing::expect(p == q)
+    testing::expect(ptr::add(p, 1) != q)
+    testing::expect_eq(ptr::read(ptr::add(q, 1)), 3)
+}
+
+// A C handle: one owner, its pointer used where it lies.
+struct Ring {
+    buf: ?Ptr<u8>,
+    cap: usize,
+    used: usize,
+}
+
+fn (r: mut Ring)->put(b: u8) {
+    if r.buf != null && r.used < r.cap {
+        ptr::write(ptr::add(r.buf, r.used), b)
+        r.used += 1
+    }
+}
+
+fn (r: Ring).first() u8 {
+    if r.buf == null {
+        return 0
+    }
+    return ptr::read(r.buf)
+}
+
+fn (r: mut Ring)->set_buffer(buf: ?Ptr<u8>, cap: usize) {
+    r.buf = buf
+    r.cap = cap
+    r.used = 0
+}
+
+fn (r: mut Ring)->give_up() ?Ptr<u8> {
+    return mem::replace(mut r.buf, null)
+}
+
+// C gives up a handle, or none, as `ring_free(r: own ?Ring)` does.
+fn release(r: own ?Ring) usize {
+    if r == null {
+        return 0
+    }
+    let gone: Ring = own r
+    return gone.used
+}
+
+// A pointer borrowed to change, as any value.
+fn clear(p: mut ?Ptr<u8>) {
+    p.* = null
+}
+
+test "a handle keeps the address C gave it" {
+    var out = [4]u8.filled(0)
+    var r = Ring{ buf: null, cap: 0, used: 0 }
+    r->put(1)
+    testing::expect_eq(r.first(), 0)
+    r->set_buffer(ptr::of(mut out[0]), 4)
+    r->put(7)
+    r->put(8)
+    testing::expect_eq(r.first(), 7)
+    testing::expect_eq(out[1], 8)
+    let p: ?Ptr<u8> = r->give_up()
+    testing::expect(r.buf == null)
+    testing::expect(p != null)
+    testing::expect_eq(release(own r), 2)
+    testing::expect_eq(release(null), 0)
+    var q: ?Ptr<u8> = ptr::of(mut out[0])
+    clear(mut q)
+    testing::expect(q == null)
+}
+
+// A handle whose author read the library's thread rules: it may go to another task.
+struct Counter implements std::AnyThread {
+    at: Ptr<u32>,
+    bumps: u32,
+}
+
+fn (c: mut Counter)->bump() {
+    ptr::write(c.at, ptr::read(c.at) + 1)
+    c.bumps += 1
+}
+
+// A handle that stays on its thread, reached through a `std::Handle`, which goes anywhere.
+struct Local {
+    at: Ptr<u32>,
+}
+
+fn found(locals: std::HandleMap<Local>, h: std::Handle<Local>) u32 {
+    return ptr::read(locals.at(h).at)
+}
+
+fn handle_of(h: std::Handle<Local>) std::Handle<Local> {
+    return h
+}
+
+test "a handle that says std::AnyThread goes to another task" (io: std::Io) {
+    var n: u32 = 1
+    var c = Counter{ at: ptr::of(mut n), bumps: 0 }
+    taskgroup (io) {
+        spawn c->bump()
+    }
+    testing::expect_eq(n, 2)
+    testing::expect_eq(c.bumps, 1)
+    var locals = std::HandleMap<Local>.new()
+    let h: std::Handle<Local> = locals->add(Local{ at: ptr::of(mut n) })
+    let back: std::Handle<Local>
+    taskgroup (io) {
+        back = spawn handle_of(h)
+    }
+    testing::expect_eq(found(locals, back), u32(2))
+}

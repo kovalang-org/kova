@@ -1,0 +1,165 @@
+import std
+import std::ascii
+import std::net
+
+// An absolute HTTP or HTTPS URL, checked as the HTTP client checks it. Owns its text;
+// the host, path, query and fragment are views into that text.
+pub struct Url {
+    text: String,
+    kind: UrlHostKind,
+    written_port: ?u16,
+    authority_start: usize,
+    host_end: usize,
+    authority_end: usize,
+    query_at: usize,
+    fragment_at: usize,
+}
+
+// The syntax of a URL's host, without asking DNS.
+pub enum UrlHostKind implements std::Equality {
+    // An ASCII hostname, not an IP literal.
+    Name,
+    // A dotted-decimal IPv4 address.
+    Ipv4,
+    // A bracketed IPv6 address; `host()` omits the brackets.
+    Ipv6,
+}
+
+// Parse an absolute HTTP(S) URL without opening a connection or looking up the host.
+// `BadUrl` for an empty or malformed host, userinfo, a port outside 1–65535 or not
+// in decimal, spaces, control or non-ASCII bytes, or literal `.` or `..` path segments.
+// IPv6 literals need brackets and cannot have a zone. There is no percent decoding.
+// To check a scheme-and-authority flag, also require an empty `path()` and absent
+// `query()` and `fragment()`; those components are otherwise allowed.
+pub fn Url.parse(text: String) Url!std::IoError {
+    let authority_start: usize
+    if text.len() >= 8 && ascii::eq_ignore_case(text[..<8], "https://") {
+        authority_start = 8
+    } else if text.len() >= 7 && ascii::eq_ignore_case(text[..<7], "http://") {
+        authority_start = 7
+    } else {
+        return std::IoError.BadUrl
+    }
+    for b in text.bytes() {
+        if b <= 32 || b >= 127 {
+            return std::IoError.BadUrl
+        }
+    }
+    let rest: String = text[authority_start..]
+    var length: usize = rest.len()
+    for i, b in rest.bytes() {
+        if b == '/' || b == '?' || b == '#' {
+            length = i
+            break
+        }
+    }
+    let authority: String = rest[..<length]
+    if authority.len() == 0 {
+        return std::IoError.BadUrl
+    }
+    let host_end: usize
+    let kind: UrlHostKind
+    if authority[0] == '[' {
+        let close: ?usize = authority.index_of("]")
+        if close == null || net::ip_bytes(authority[1..<close]).len() != 16 {
+            return std::IoError.BadUrl
+        }
+        host_end = close + 1
+        kind = UrlHostKind.Ipv6
+    } else {
+        host_end = authority.index_of(":") ?? authority.len()
+        let host: String = authority[..<host_end]
+        let name: String = host.trim_suffix(".")
+        if !net::dns_name_valid(name) {
+            return std::IoError.BadUrl
+        }
+        if net::ends_in_number(name) {
+            if net::ip_bytes(host).len() != 4 {
+                return std::IoError.BadUrl
+            }
+            kind = UrlHostKind.Ipv4
+        } else {
+            kind = UrlHostKind.Name
+        }
+    }
+    let port: ?u16
+    if host_end == authority.len() {
+        port = null
+    } else {
+        if authority[host_end] != ':' {
+            return std::IoError.BadUrl
+        }
+        let written: ?u16 = u16.parse(authority[(host_end + 1)..])
+        if written == null || written == 0 {
+            return std::IoError.BadUrl
+        }
+        port = written
+    }
+    let authority_end: usize = authority_start + length
+    let tail: String = text[authority_end..]
+    let target: String = tail[..<(tail.index_of("#") ?? tail.len())]
+    let path: String = target[..<(target.index_of("?") ?? target.len())]
+    for segment in path.split("/") {
+        if segment == "." || segment == ".." {
+            return std::IoError.BadUrl
+        }
+    }
+    return Url{
+        text: text.clone(),
+        kind: kind,
+        written_port: port,
+        authority_start: authority_start,
+        host_end: authority_start + host_end,
+        authority_end: authority_end,
+        query_at: authority_end + path.len(),
+        fragment_at: authority_end + target.len(),
+    }
+}
+
+// The scheme in lowercase: `http` or `https`.
+pub fn (url: Url).scheme() String {
+    if url.authority_start == 8 {
+        return "https"
+    }
+    return "http"
+}
+
+// The host as written, without the port or the brackets around an IPv6 address.
+pub fn (url: Url).host() String in url {
+    if url.kind == UrlHostKind.Ipv6 {
+        return url.text[(url.authority_start + 1)..<(url.host_end - 1)]
+    }
+    return url.text[url.authority_start..<url.host_end]
+}
+
+// Whether the host is a name, an IPv4 address or an IPv6 address.
+pub fn (url: Url).host_kind() UrlHostKind {
+    return url.kind
+}
+
+// The explicit port, or null. The client uses 80 for HTTP and 443 for HTTPS when absent.
+pub fn (url: Url).port() ?u16 {
+    return url.written_port
+}
+
+// The path as written, without query or fragment. Empty when omitted; the client sends `/`.
+pub fn (url: Url).path() String in url {
+    return url.text[url.authority_end..<url.query_at]
+}
+
+// The query as written, without `?`. Null when omitted, empty after a bare `?`.
+pub fn (url: Url).query() ?String in url {
+    if url.query_at == url.fragment_at {
+        return null
+    }
+    return url.text[(url.query_at + 1)..<url.fragment_at]
+}
+
+// The fragment as written, without `#`. Null when omitted, empty after a bare `#`.
+// A fragment is not sent to the server.
+pub fn (url: Url).fragment() ?String in url {
+    if url.fragment_at == url.text.len() {
+        return null
+    }
+    return url.text[(url.fragment_at + 1)..]
+}

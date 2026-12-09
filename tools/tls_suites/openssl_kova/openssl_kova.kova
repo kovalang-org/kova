@@ -1,0 +1,225 @@
+// openssl_kova: `std::tls`'s side of the openssl suite (openssl.sh). Connects to the
+// `openssl s_server` at ADDRESS as a client, for the server's NAME, trusting the roots of
+// ROOTS_PEM, and prints what came of it on one line. `lines` sends two lines to a server
+// that sends each back reversed (`-rev`), then `CLOSE`, after which the server sends its
+// close_notify: `ok REPLY REPLY end`. `close` sends one line, then closes, sending its own
+// close_notify: `ok closed`; `drop` sends one line and drops the connection, which the
+// server sees as a truncation: `ok dropped`. `keyupdate` sends `hello`, reads the line the
+// server sends after its KeyUpdate, sends `pong`, then closes: `ok LINE, pong`. `long` sends
+// 16 MiB, 16,384 lines of 1,023 bytes, 64 at a write, to a `-rev` server, reading the 64
+// back between writes: `ok 16384 lines back reversed end`. `fetch` and `keep` go through
+// `http::Client`, its config's roots ROOTS_PEM, to `https://NAME:PORT/`, PORT ADDRESS's:
+// `fetch` GETs `/` from an `openssl s_server -www`, `ok STATUS LINE`, LINE the page's that
+// names the suite; `keep` sends `https_server.py` a POST of 4,000,000 bytes, GET /a, GET /b,
+// GET /chunked and GET /connections on one client, `ok` and what each answered. A failure
+// prints `error KIND: TEXT`.
+import std
+import std::fs
+import std::http
+import std::net
+import std::stdout
+import std::tls
+import std::x509
+
+fn main(args: []String, io: std::Io) u8!std::IoError {
+    if args.len() != 5 {
+        try stdout::print(
+            "usage: openssl_kova ADDRESS NAME ROOTS_PEM lines|close|drop|keyupdate|long|fetch|keep\n",
+            io,
+        )
+        return 2
+    }
+    var file = try fs::FileReader.open(args[3], io)
+    let pem: String = try file->read_all(64 << 20, io)
+    let roots: tls::Roots!x509::ParseError = tls::Roots.parse_pem(pem)
+    if roots.error != null {
+        try stdout::print("roots: ${roots.error.kind} at ${roots.error.at}\n", io)
+        return 2
+    }
+    let outcome: String!std::IoError = exchange(args[1], args[2], roots, args[4], io.within(10s))
+    if outcome.error != null {
+        try stdout::print("error ${outcome.error:?}: ${outcome.error}\n", io)
+        return 0
+    }
+    try stdout::print("ok ${outcome}\n", io)
+    return 0
+}
+
+// What the connection to `address` gives in `mode`.
+fn exchange(
+    address: String,
+    name: String,
+    roots: tls::Roots,
+    mode: String,
+    io: std::Io,
+) String!std::IoError {
+    if mode == "fetch" || mode == "keep" {
+        return try fetch(address, name, roots, mode, io)
+    }
+    let conn = try net::Connection.open(address, io)
+    var secure = try tls::Connection.client(own conn, name, roots, io)
+    if mode == "close" {
+        try secure->write("hello\n", io)
+        try (own secure).close(io)
+        return "closed"
+    }
+    if mode == "drop" {
+        try secure->write("hello\n", io)
+        return "dropped"
+    }
+    var held = List<u8>.new()
+    if mode == "keyupdate" {
+        try secure->write("hello\n", io)
+        let line: String = try read_line(mut secure, mut held, io)
+        try secure->write("pong\n", io)
+        try (own secure).close(io)
+        return "${line}, pong"
+    }
+    if mode == "long" {
+        return try long(mut secure, mut held, io)
+    }
+    var replies = List<String>.new()
+    for line in ["hello", "world", "CLOSE"] {
+        try secure->write("${line}\n", io)
+        if line != "CLOSE" {
+            let reply: String = try read_line(mut secure, mut held, io)
+            replies->push(own reply)
+        }
+    }
+    let replied: String = replies.join(" ")
+    // After `CLOSE` the server sends close_notify: the reader's end.
+    var buf = List<u8>.filled(4096, 0)
+    let rest: ?[]u8 = try secure->read(mut buf, io)
+    if rest != null {
+        return "${replied} and ${rest} bytes more"
+    }
+    return "${replied} end"
+}
+
+// The next line `conn` sends, without its `\n`, from the bytes `held` holds and those read
+// after them; `(ended)` where the stream ends first. A `std::BufferedReader` would own the
+// connection, which this exchange writes to between reads.
+fn read_line(conn: mut tls::Connection, held: mut List<u8>, io: std::Io) String!std::IoError {
+    var buf = List<u8>.filled(4096, 0)
+    for {
+        for i in 0..<held.len() {
+            if held[i] == '\n' {
+                let line = String.over(held[..<i]).clone()
+                held->drop_first(i + 1)
+                return line
+            }
+        }
+        let got: ?[]u8 = try conn->read(mut buf, io)
+        if got == null {
+            return "(ended)"
+        }
+        held->append(got.clone())
+    }
+}
+
+// Sends 16,384 lines of 1,023 bytes, 64 to a write, each 64 read back between writes, to a
+// server that sends each back reversed, then `CLOSE`: how many came back as sent, and
+// whether the server's close_notify followed.
+fn long(conn: mut tls::Connection, held: mut List<u8>, io: std::Io) String!std::IoError {
+    var back: usize = 0
+    for round in 0..<256 {
+        var lines = List<u8>.new()
+        for i in 0..<64 {
+            lines->append(long_line(64 * round + i, false))
+            lines->push('\n')
+        }
+        try conn->write(lines, io)
+        for i in 0..<64 {
+            let reply: String = try read_line(mut conn, mut held, io)
+            if reply.bytes() == long_line(64 * round + i, true) {
+                back += 1
+            }
+        }
+    }
+    try conn->write("CLOSE\n", io)
+    var buf = List<u8>.filled(4096, 0)
+    let rest: ?[]u8 = try conn->read(mut buf, io)
+    if rest != null {
+        return "${back} lines back reversed and ${rest} bytes more"
+    }
+    return "${back} lines back reversed end"
+}
+
+// The `n`th line of `long`: 1,023 letters, from the `n`th of the alphabet on, in turn; or
+// that line `reversed`.
+fn long_line(n: usize, reversed: bool) List<u8> {
+    var line = List<u8>.new()
+    for j in 0..<1023 {
+        let at: usize
+        if reversed {
+            at = 1022 - j
+        } else {
+            at = j
+        }
+        line->push(u8(usize('a') + (n + at) % 26))
+    }
+    return line
+}
+
+// What `mode`, `fetch` or `keep`, gets through an `http::Client` trusting `roots` from the
+// server at `address`, asked for as `name` at the address's port.
+fn fetch(
+    address: String,
+    name: String,
+    roots: tls::Roots,
+    mode: String,
+    io: std::Io,
+) String!std::IoError {
+    let host_port: ?std::Cut = address.cut(":")
+    if host_port == null {
+        return std::IoError.BadUrl
+    }
+    let base = "https://${name}:${host_port.after}"
+    var config = http::ClientConfig.standard()
+    config.roots = roots.clone()
+    let client = http::Client.new(config)
+    if mode == "fetch" {
+        var response: http::ClientResponse = try client.send(
+            http::ClientRequest.new(http::Method.Get, "${base}/"),
+            io,
+        )
+        let page: String = try response.body->read_all(1 << 20, io)
+        let suite: String = line_with(page, "New, ")
+        return "${response.status} ${suite}"
+    }
+    // First, on the new connection, a body longer than the socket's buffers: the
+    // NewSessionTickets come while it goes.
+    let body = String.from(List<u8>.filled(4000000, 'x'))
+    var posted: http::ClientResponse = try client.send(
+        http::ClientRequest.text(http::Method.Post, "${base}/echo", own body),
+        io,
+    )
+    let echoed: String = try posted.body->read_all(1 << 20, io)
+    var got = List<String>.new()
+    got->push("${posted.status} ${echoed}")
+    for path in ["/a", "/b", "/chunked", "/connections"] {
+        let answer: String = try get(client, "${base}${path}", io)
+        got->push(own answer)
+    }
+    return got.join(" ")
+}
+
+// The status and the body of a GET of `url`.
+fn get(client: http::Client, url: String, io: std::Io) String!std::IoError {
+    var response: http::ClientResponse = try client.send(
+        http::ClientRequest.new(http::Method.Get, url.clone()),
+        io,
+    )
+    let body: String = try response.body->read_all(1 << 20, io)
+    return "${response.status} ${body}"
+}
+
+// The first line of `text` that starts with `start`, or `(none)`.
+fn line_with(text: String, start: String) String {
+    for line in text.lines() {
+        if line.starts_with(start) {
+            return line.trim().clone()
+        }
+    }
+    return "(none)"
+}

@@ -1,0 +1,125 @@
+// store.kova: the shared key-value store and the line protocol.
+import std
+import std::math
+
+struct Store {
+    data: Map<String, String>,
+    commands: u64,
+    open: usize,
+}
+
+struct Reply {
+    text: String,
+    close: bool,
+}
+
+fn Store.new() Store {
+    return Store{ data: Map<String, String>.new(), commands: 0, open: 0 }
+}
+
+// Runs one protocol line against the shared store.
+fn execute(line: String, db: std::Mutex<Store>) Reply {
+    let cmd: String = line.trim()
+    let words: ?std::Cut = cmd.cut(" ")
+    let verb: String
+    let rest: String
+    if words != null {
+        verb = words.before
+        rest = words.after.trim()
+    } else {
+        verb = cmd
+        rest = ""
+    }
+    lock mut db {
+        return db->apply(verb, rest)
+    }
+}
+
+// Every line counts as a served command, malformed or not.
+fn (s: mut Store)->apply(verb: String, rest: String) Reply {
+    s.commands += 1
+    if verb == "QUIT" {
+        if rest.len() > 0 {
+            return Reply{ text: "ERR usage: QUIT", close: false }
+        }
+        return Reply{ text: "OK bye", close: true }
+    }
+    let text: String
+    match verb {
+        "GET" => text = s.get(rest)
+        "SET" => text = s->set(rest)
+        "DEL" => text = s->del(rest)
+        "INCR" => text = s->incr(rest)
+        "STATS" => text = s.stats(rest)
+        _ => text = "ERR unknown command"
+    }
+    return Reply{ text: own text, close: false }
+}
+
+fn is_key(k: String) bool {
+    return k.len() > 0 && !k.contains(" ")
+}
+
+fn (s: Store).get(args: String) String {
+    if !is_key(args) {
+        return "ERR usage: GET key"
+    }
+    let v: ?String = s.data.get(args)
+    if v == null {
+        return "NIL"
+    }
+    return "OK ${v}"
+}
+
+fn (s: mut Store)->set(args: String) String {
+    let kv: ?std::Cut = args.cut(" ")
+    if kv == null {
+        return "ERR usage: SET key value"
+    }
+    s.data->put(kv.before.clone(), kv.after.clone())
+    return "OK"
+}
+
+fn (s: mut Store)->del(args: String) String {
+    if !is_key(args) {
+        return "ERR usage: DEL key"
+    }
+    if s.data->remove(args) == null {
+        return "NIL"
+    }
+    return "OK"
+}
+
+fn (s: mut Store)->incr(args: String) String {
+    if !is_key(args) {
+        return "ERR usage: INCR key"
+    }
+    let n: i64
+    let cur: ?String = s.data.get(args)
+    if cur != null {
+        let parsed: ?i64 = i64.parse(cur)
+        if parsed == null {
+            return "ERR value is not an integer"
+        }
+        n = parsed
+    } else {
+        n = 0
+    }
+    let next: ?i64 = math::checked_add(n, 1)
+    if next == null {
+        return "ERR increment would overflow"
+    }
+    s.data->put(args.clone(), "${next}")
+    return "OK ${next}"
+}
+
+fn (s: Store).stats(args: String) String {
+    if args.len() > 0 {
+        return "ERR usage: STATS"
+    }
+    return "OK ${s.summary()}"
+}
+
+fn (s: Store).summary() String {
+    return "keys=${s.data.len()} commands=${s.commands} connections=${s.open}"
+}

@@ -1,0 +1,164 @@
+import std
+import std::stdout
+import std::testing
+import std::time
+
+// design/tooling.md's sample: three sleeps on the fake clock measure exactly 700 ms, and
+// the test takes no time at all.
+test "retry backs off" (sim: testing::World) {  // fake files, network and clock, seeded from the name
+    let io: std::Io = sim.io()
+    let start: std::Instant = time::monotonic(io)
+    try fetch_with_retry("http://x", io)
+    testing::expect(time::monotonic(io) - start == 700ms)
+}
+
+// Tasks that sleep wake in the order of their times, whatever the seed; the clock stops at
+// the last.
+test "sleeping tasks wake in time order" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let start: std::Instant = time::monotonic(io)
+    taskgroup (io) {
+        try spawn nap(1, 30, start, io)
+        try spawn nap(2, 10, start, io)
+        try spawn nap(3, 20, start, io)
+    }
+    testing::expect_eq(sim.stdout(), "2 woke at 10ms\n3 woke at 20ms\n1 woke at 30ms\n")
+    testing::expect_eq(time::monotonic(io) - start, 30ms)
+}
+
+// Computing and printing take no time: the clock moves only when every task waits and one
+// sleeps. A sleep of 0 is a switch point, and moves nothing.
+test "only sleeping moves the fake clock" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let start: std::Instant = time::monotonic(io)
+    taskgroup (io) {
+        try spawn count_to(1000, io)
+        try time::sleep(0ns, io)
+        try stdout::print("slept 0\n", io)
+    }
+    testing::expect_eq(time::monotonic(io) - start, 0ns)
+}
+
+fn count_to(n: u64, io: std::Io) !std::IoError {
+    var sum: u64 = 0
+    for i in 0..<n {
+        sum += i
+    }
+    try stdout::print("${sum}\n", io)
+}
+
+// A span is a literal with its unit; a count in a variable times a unit makes one, and a
+// span divided by a unit gives its count back, the rest dropped.
+test "a span is made in its unit and read back in any" {
+    let d: std::Duration = 1500ms
+    testing::expect(d == 1_500_000us)
+    testing::expect(d == 1500000000ns)
+    testing::expect(1s < d && d < 2s && d <= 1500ms && d >= 1s && d != 1s)
+    testing::expect_eq(2min, 120s)
+    testing::expect_eq(1h, 60min)
+    let retry: u32 = 3
+    testing::expect_eq(i64(retry) * 100ms, 300ms)
+    testing::expect_eq(d / 1s, 1)
+    testing::expect_eq(d / 1ms, 1500)
+    testing::expect_eq(d / 1us, 1500000)
+    testing::expect_eq(d / 1ns, 1500000000)
+    testing::expect(is_second(1s) && !is_second(2s) && !is_second(null))
+}
+
+// An optional span compares with `==` as any optional does, and gives a default with `??`.
+fn is_second(o: ?std::Duration) bool {
+    return o == 1s && (o ?? 0s) / 1ms == 1000
+}
+
+// The operator table, each row: `D + D`, `D - D`, `-D`, `D * i64`, `i64 * D`, `D / i64`,
+// `D / D`, and the assignment forms.
+test "spans add, subtract, negate, multiply and divide" {
+    let d: std::Duration = 1500ms
+    testing::expect_eq(d + 500ms, 2s)
+    testing::expect_eq(d - 2s, -500ms)
+    testing::expect_eq(-d, -1500ms)
+    testing::expect_eq(d * 2, 3s)
+    testing::expect_eq(3 * d, 4500ms)
+    testing::expect_eq(d / 4, 375ms)
+    testing::expect_eq(d / 400ms, 3)
+    testing::expect_eq(-d / 400ms, -3)
+    var wait: std::Duration = 100ms
+    wait += 50ms
+    wait -= 10ms
+    wait *= 3
+    wait /= 2
+    testing::expect_eq(wait, 210ms)
+}
+
+// `I - I` is the span between two points, `I + D` and `I - D` a point a span away.
+test "points give spans, and move by them" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let start: std::Instant = time::monotonic(io)
+    try time::sleep(300ms, io)
+    let now: std::Instant = time::monotonic(io)
+    testing::expect(now - start == 300ms)
+    testing::expect_eq(start - now, -300ms)
+    testing::expect_eq(start + 300ms - now, 0s)
+    testing::expect_eq(now - 300ms - start, 0s)
+    var later: std::Instant = start
+    later += 5s
+    later -= 1s
+    testing::expect_eq(later - start, 4s)
+}
+
+// A span is signed: one of zero or less happens at once, through a simulated `io` as
+// through a stopped one.
+test "a sleep of zero or less happens at once" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let start: std::Instant = time::monotonic(io)
+    try time::sleep(-5s, io)
+    try time::sleep(0s, io)
+    testing::expect_eq(time::monotonic(io) - start, 0s)
+    testing::expect_err(time::sleep(-5s, io.within(-1s)), std::IoError.TimedOut)
+    let stop = std::Stop.new()
+    let soon: std::Stop = stop.after(-5s)
+    testing::expect(!soon.requested())
+    stop.request()
+    testing::expect(soon.requested())
+    testing::expect_err(time::sleep(1h, io.until(soon)), std::IoError.Cancelled)
+    testing::expect_err(time::sleep(-5s, io.until(stop)), std::IoError.Cancelled)
+    testing::expect_eq(time::monotonic(io) - start, 0s)
+}
+
+// As the literal that makes it, in the largest unit that holds it whole, so a failed
+// test's value pastes back as the expected one.
+test "a span is written as its literal" {
+    testing::expect_eq("${0ns}", "0s")
+    testing::expect_eq("${250ns}", "250ns")
+    testing::expect_eq("${1500ns}", "1500ns")
+    testing::expect_eq("${20us}", "20us")
+    testing::expect_eq("${700ms}", "700ms")
+    testing::expect_eq("${1500ms}", "1500ms")
+    testing::expect_eq("${90s}", "90s")
+    testing::expect_eq("${120s}", "2min")
+    testing::expect_eq("${3600s}", "1h")
+    testing::expect_eq("${1000000001ns}", "1000000001ns")
+    testing::expect_eq("${-5s}", "-5s")
+    testing::expect_eq("${-90min}", "-90min")
+}
+
+// The real clock: a test that takes `std::Io` sleeps for real.
+test "a sleep on the real clock takes at least its time" (io: std::Io) {
+    let start: std::Instant = time::monotonic(io)
+    try time::sleep(10ms, io)
+    testing::expect(time::monotonic(io) - start >= 10ms)
+}
+
+// On the real clock too, a span of zero or less happens at once: a sleep returns, a limit
+// has passed, and a stop made after another happens with it.
+test "a span of zero or less on the real clock happens at once" (io: std::Io) {
+    let start: std::Instant = time::monotonic(io)
+    try time::sleep(-1s, io)
+    testing::expect_err(time::sleep(1h, io.within(0s)), std::IoError.TimedOut)
+    testing::expect_err(time::sleep(1h, io.within(-1s)), std::IoError.TimedOut)
+    let stop = std::Stop.new()
+    stop.request()
+    testing::expect_err(time::sleep(1h, io.until(stop.after(-1s))), std::IoError.Cancelled)
+    testing::expect_err(time::sleep(-1s, io.until(stop)), std::IoError.Cancelled)
+    testing::expect(time::monotonic(io) - start < 1s)
+}

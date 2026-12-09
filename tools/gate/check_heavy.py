@@ -1,0 +1,383 @@
+#!/usr/bin/env python3
+"""Linux host-gate integration checks using a disposable, private queue."""
+
+from contextlib import ExitStack
+import os
+from pathlib import Path
+import shlex
+import shutil
+import subprocess as sp
+from tempfile import TemporaryDirectory, TemporaryFile
+import time
+
+
+HEAVY = Path(__file__).resolve().parents[1] / 'heavy.sh'
+WAIT = 'for ((i=0; i<500; ++i)); do [[ -e "$1" ]] && break; sleep .02; done; [[ -e "$1" ]]\n'
+MARK = 'echo "$1" >> order'
+HANG = 'sleep 30 & printf "%s %s\\n" "$$" "$!" > child; wait'
+
+
+def private_tools(root):
+    # Never inspect or change the live slice, or schedule probes on the live timing CPU.
+    def tool(name, script):
+        path = root / name
+        path.write_text('#!/usr/bin/env bash\nset -eu\n' + script + '\n')
+        path.chmod(0o700)
+
+    tool('systemctl', '''
+        case "$*" in
+            '--user show-environment') ;;
+            '--user show kova-heavy.slice -p CPUWeight -p CPUQuotaPerSecUSec -p MemoryHigh -p MemoryMax') ;;
+            '--user set-property --runtime kova-heavy.slice CPUQuota=900% CPUWeight=10 MemoryHigh=20G MemoryMax=24G') ;;
+            *) exit 2 ;;
+        esac
+    ''')
+    tool('systemd-run', '''
+        expected=(--user --scope --quiet --expand-environment=no --property=Delegate=yes --slice=kova-heavy.slice --)
+        for arg in "${expected[@]}"; do [[ $arg == "$1" ]]; shift; done
+        exec "$@"
+    ''')
+    taskset = shlex.quote(shutil.which('taskset'))
+    cpu = min(os.sched_getaffinity(0) - {5})
+    tool('taskset', f'''
+        [[ $1 == -c && $2 == -- ]]
+        case $3 in
+            5|0-4,6-10) ;;
+            *) exit 2 ;;
+        esac
+        shift 3
+        exec {taskset} -c -- {cpu} "$@"
+    ''')
+    return cpu
+
+
+def eventually(condition):
+    deadline = time.monotonic() + 10
+    while not condition():
+        assert time.monotonic() < deadline, 'timed out waiting for gate state'
+        time.sleep(.02)
+
+
+def stop(proc):
+    if proc.poll() is None:
+        proc.kill()
+    proc.wait(timeout=10)
+
+
+def check(root, children):
+    cpu = private_tools(root)
+    env = dict(os.environ, KOVA_HEAVY_DIR=str(root / 'queue'), KOVA_BENCH_MODE='0', PATH=f'{root}:{os.environ["PATH"]}')
+    for var in ('KOVA_HEAVY_QUIET', 'KOVA_HEAVY_TOKEN'):
+        env.pop(var, None)
+
+    def start(kind, script, *args, gate=HEAVY, hold_tests=False, **kwargs):
+        options = ['--hold-tests'] if hold_tests else []
+        proc = sp.Popen([gate, kind, *options, '--', 'bash', '-ec', script, 'probe', *args],
+                        cwd=root, env=env, **kwargs)
+        children.callback(stop, proc)
+        return proc
+
+    def waiting(kind, script, *args, **kwargs):
+        expected = (b'waiting for measure-quiet --hold-tests admission' if kind == 'measure-quiet'
+                    else b'waiting for quiet session to release tests')
+        with TemporaryFile(dir=root) as err:
+            proc = start(kind, script, *args, stderr=err, **kwargs)
+            eventually(lambda: expected in os.pread(err.fileno(), 4096, 0))
+        return proc
+
+    def status():
+        return sp.check_output([HEAVY, 'status'], cwd=root, env=env, timeout=10, text=True).splitlines()
+
+    def see(state, kind, proc):
+        eventually(lambda: f'{state} {kind} pid={proc.pid}' in status())
+
+    def order():
+        return (root / 'order').read_text().splitlines()
+
+    # Fresh boot, including a login-shell invocation.
+    assert not (root / 'queue').exists()
+    check_slice = f'''[[ $(awk '/Cpus_allowed_list/ {{print $2}}' /proc/self/status) == {cpu} ]]
+                     [[ $(nice) -ge 15 ]]'''
+    sp.run(['bash', '-lc', 'export PATH=$1; shift; exec "$@"', 'login', env['PATH'], HEAVY,
+            'test', '--', 'bash', '-ec', check_slice], cwd=root, env=env, timeout=10, check=True)
+    assert not status()
+
+    # A test nested under a build must not hide the build from a plain quiet request.
+    nested = start('build', 'exec "$1" test -- "$1" measure-quiet -- true', HEAVY)
+    assert nested.wait(timeout=10) == 1
+    assert not status()
+    nested = start('test', 'exec "$1" measure-quiet -- true', HEAVY)
+    assert nested.wait(timeout=10) == 0
+    assert not status()
+
+    # A whole run's commands have tokens of their own: every cases token held doesn't hold them up.
+    held = [start('cases', WAIT, 'drain-held') for _ in range(3)]
+    for proc in held:
+        see('holding', 'cases', proc)
+    assert start('whole', 'true').wait(timeout=10) == 0
+    (root / 'drain-held').touch()
+    for proc in held:
+        assert proc.wait(timeout=10) == 0
+    assert not status()
+    print('whole-run tokens are separate from the cases tokens: OK')
+
+    running = start('measure', WAIT, 'drain-measure')
+    see('holding', 'measure', running)
+    # An older caller and a new one must share the same queue.
+    cases = start('corpus', WAIT, 'drain-cases')
+    see('holding', 'cases', cases)
+    build = start('build', '''
+        if "$1" measure-quiet -- true; then exit 42; fi
+        touch nested-refused
+        shift
+    ''' + WAIT, HEAVY, 'drain-build')
+    see('holding', 'build', build)
+    earlier = start('measure', MARK, 'earlier-measure')
+    see('waiting', 'measure', earlier)
+    another = start('measure', MARK, 'another-measure')
+    see('waiting', 'measure', another)
+    quiet = start('measure-quiet', '''
+        cd queue  # Reuse the session even when the command changes directory.
+        "$1" measure-quiet -- bash -c 'echo first >> ../order'
+        touch ../first-done
+        for class in build cases whole; do
+            if "$1" "$class" -- true; then exit 42; fi
+        done
+        if setsid --wait "$1" measure-quiet -- true; then exit 43; fi
+        "$1" test -- true
+        until [[ -e ../second ]]; do sleep .02; done
+        "$1" measure -- bash -ec 'read -r group < <(ps -o pgid= -p "$$");
+            [[ $KOVA_HEAVY_QUIET == *":$group" ]]; echo second >> ../order'
+    ''', HEAVY)
+    see('waiting', 'measure-quiet', quiet)
+    queued_quiet = start('measure-quiet', MARK, 'queued-quiet')
+    see('waiting', 'measure-quiet', queued_quiet)
+    (root / 'drain-measure').touch()
+    assert running.wait(timeout=10) == 0
+    see('waiting', 'measure-quiet', quiet)
+    (root / 'drain-cases').touch()
+    assert cases.wait(timeout=10) == 0
+    see('waiting', 'measure-quiet', quiet)
+    assert (root / 'nested-refused').exists()
+    (root / 'drain-build').touch()
+    eventually((root / 'first-done').exists)
+    see('holding', 'measure-quiet', quiet)
+    waiters = {'measure': 'later-measure', 'cases': 'cases', 'build': 'build'}
+    later = []
+    for kind, marker in waiters.items():
+        proc = start(kind, MARK, marker)
+        see('waiting', kind, proc)
+        if kind == 'cases':
+            # An older checkout must see this ticket under its original key.
+            assert list((root / 'queue').glob(f'*.corpus.{proc.pid}.waiting'))
+        later.append(proc)
+    assert order() == ['first'], order()
+    (root / 'second').touch()
+    for proc in (build, quiet, earlier, another, queued_quiet, *later):
+        assert proc.wait(timeout=10) == 0, proc.args
+    marks = order()
+    assert marks[:5] == ['first', 'second', 'earlier-measure', 'another-measure', 'queued-quiet'], marks
+    assert sorted(marks[5:]) == sorted(waiters.values()), marks
+    print('quiet drains active holders, reuses admissions, and overtakes shared waiters only once: OK')
+
+    # Preserve only the private queue path and tool stubs, not any session markers.
+    clean_session = 'setsid --wait env -i PATH="$PATH" KOVA_HEAVY_DIR="$KOVA_HEAVY_DIR" '
+    running_test = start('test', 'touch test-started\n' + WAIT + '''
+        if "$2" measure-quiet --hold-tests -- true; then exit 44; fi
+        "$2" measure -- true
+    ''' + clean_session + '''"$2" test -- bash -ec '
+        count=0
+        for fd in /proc/self/fd/*; do
+            if [[ $fd -ef $KOVA_HEAVY_DIR/quiet.lock ]]; then count=$((count + 1)); fi
+        done
+        [[ $count == 1 ]]
+    '
+    ''', 'try-nested', HEAVY)
+    eventually((root / 'test-started').exists)
+    plain = start('measure-quiet', '''
+        if "$2" measure-quiet --hold-tests -- true; then exit 46; fi
+    ''' + WAIT + clean_session + '"$2" test -- touch plain-child', 'drain-plain', HEAVY)
+    see('holding', 'measure-quiet', plain)
+
+    # The child keeps the shared lock even after the top-level test dies.
+    other_test = start('test', '(' + WAIT + 'touch test-child-done) & touch child-started; wait', 'drain-test')
+    eventually((root / 'child-started').exists)
+    other_test.kill()
+    assert other_test.wait(timeout=10) == -9
+
+    holding_tests = waiting('measure-quiet', '''
+        if "$2" test -- true; then exit 47; fi
+    ''' + clean_session + '"$2" measure-quiet --hold-tests -- true\n'
+        + 'echo held >> order\n' + WAIT, 'release-tests', HEAVY, hold_tests=True)
+    # No numeric ticket (legacy barrier) or exclusive flock until admission.
+    assert not list((root / 'queue').glob(f'[0-9]*.*.{holding_tests.pid}.*'))
+    assert start('test', MARK, 'test-during-drain').wait(timeout=10) == 0
+    (root / 'drain-plain').touch()
+    assert plain.wait(timeout=10) == 0
+    assert (root / 'plain-child').exists()
+    (root / 'try-nested').touch()
+    assert running_test.wait(timeout=10) == 0
+    assert 'held' not in order()
+    assert start('test', 'true').wait(timeout=10) == 0
+    (root / 'drain-test').touch()
+    eventually((root / 'test-child-done').exists)
+    eventually(lambda: 'held' in order())
+    see('holding', 'measure-quiet', holding_tests)
+    queued_test = waiting('test', MARK, 'queued-test')
+    assert 'queued-test' not in order()
+    (root / 'release-tests').touch()
+    for proc in (holding_tests, queued_test):
+        assert proc.wait(timeout=10) == 0, proc.args
+    assert order()[-3:] == ['test-during-drain', 'held', 'queued-test'], order()
+    assert not status()
+    print('test and plain quiet dependencies, env -i + setsid nesting, and inherited shared/exclusive locks: OK')
+
+    for hold_tests in (False, True):
+        failed = start('measure-quiet', 'exit 37', hold_tests=hold_tests)
+        assert failed.wait(timeout=10) == 37
+        assert not status()
+
+    def child_pids():
+        path = root / 'child'
+        eventually(lambda: path.exists() and path.stat().st_size)
+        pids = tuple(map(int, path.read_text().split()))
+        path.unlink()
+        return pids
+
+    def stopped(pid):
+        try:
+            return Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()[0] == 'Z'
+        except FileNotFoundError:
+            return True
+
+    def kill_monitor(wrapper, command):
+        # The command runs in the watchdog's group. Check both parent edges
+        # before signaling the private wrapper's monitor.
+        watchdog = os.getpgid(command)
+        monitor, = Path(f'/proc/{wrapper.pid}/task/{wrapper.pid}/children').read_text().split()
+        assert f'PPid:\t{monitor}\n' in Path(f'/proc/{watchdog}/status').read_text()
+        os.kill(int(monitor), 9)
+        assert wrapper.wait(timeout=10) == 137
+
+    with (root / 'extra').open('w') as fd:
+        one_shot = start('measure-quiet', 'read -r input; echo "$input"; echo passed >&"$1"', str(fd.fileno()),
+                         stdin=sp.PIPE, stdout=sp.PIPE, pass_fds=(fd.fileno(),))
+        assert one_shot.communicate(b'one shot\n', timeout=10)[0] == b'one shot\n'
+        assert one_shot.returncode == 0
+    assert (root / 'extra').read_text() == 'passed\n'
+
+    # A killed worker does not end the session while its command is still running.
+    kept = start('measure-quiet', '''
+        sleep 30 & printf "%s %s\\n" "$$" "$!" > child
+        wait "$!" || [[ $? == 137 ]]
+        touch worker-reaped
+    ''' + WAIT, 'finish')
+    _, child = child_pids()
+    os.kill(child, 9)
+    eventually((root / 'worker-reaped').exists)
+    see('holding', 'measure-quiet', kept)
+    (root / 'finish').touch()
+    assert kept.wait(timeout=10) == 0
+
+    for kill_owner in (True, False):
+        killed = start('measure-quiet', HANG, hold_tests=kill_owner)
+        leader, child = child_pids()
+        kind = 'test' if kill_owner else 'measure'
+        waiter = waiting(kind, 'sleep .05') if kill_owner else start(kind, 'sleep .05')
+        if not kill_owner:
+            see('waiting', kind, waiter)
+        # A stale unlocked ticket must be reaped even if the recorded PID exists.
+        stale = root / 'queue' / f'0000000000000900.measure.{os.getpid()}.holding'
+        stale.touch()
+        assert f'holding measure-quiet pid={os.getpid()}' not in status()
+        assert not stale.exists()
+        if kill_owner:
+            killed.kill()
+        else:
+            os.kill(leader, 9)
+        assert killed.wait(timeout=10) == (-9 if kill_owner else 137)
+        assert waiter.wait(timeout=10) == 0
+        eventually(lambda: stopped(leader) and stopped(child))
+        assert not status()
+    print('one-shot I/O, exit status, owner/leader/worker SIGKILL, and stale PID reaping: OK')
+
+    # Kill the admitted monitor, not the wrapper or the timing command.
+    orphaned = start('measure-quiet', 'echo "$$" > child\n' + WAIT
+                     + 'echo orphan-ended >> order', 'end-orphan', hold_tests=True, stderr=sp.DEVNULL)
+    command, = child_pids()
+    with (root / 'queue' / 'quiet.lock').open() as unlocked_fd:
+        # An unrelated open of the inode is not a nested lock holder.
+        waiter = waiting('test', MARK, 'after-orphan', pass_fds=(unlocked_fd.fileno(),))
+    kill_monitor(orphaned, command)
+    assert not stopped(command)
+    see('holding', 'measure-quiet', orphaned)
+    after_kill = waiting('test', MARK, 'started-after-kill')
+    assert waiter.poll() is None
+    (root / 'end-orphan').touch()
+    for proc in (waiter, after_kill):
+        assert proc.wait(timeout=10) == 0
+    assert order()[-3] == 'orphan-ended', order()
+    assert sorted(order()[-2:]) == ['after-orphan', 'started-after-kill'], order()
+    assert not status()
+    print('monitor SIGKILL keeps the orphaned timing command exclusive: OK')
+
+    # Exercise the deadlines without waiting out the caps or exposing a test knob.
+    short_gate = root / 'heavy-short.sh'
+    script = HEAVY.read_text()
+    caps = 'cap_seconds = 10 * 60 if hold_tests or not quiet else 2 * 60 * 60'
+    assert script.count(caps) == 1
+    assert script.count('${uptime%.*} + 60') == 1
+    short_gate.write_text(script.replace(caps, 'cap_seconds = 3 if hold_tests else 1')
+                          .replace('${uptime%.*} + 60', '${uptime%.*} + 4'))
+    short_gate.chmod(0o700)
+    for hold_tests in (False, True):
+        capped = start('measure-quiet', HANG, gate=short_gate, hold_tests=hold_tests, stderr=sp.PIPE)
+        leader, child = child_pids()
+        _, err = capped.communicate(timeout=10)
+        assert capped.returncode == 124
+        assert (b'10-minute' if hold_tests else b'2-hour') in err
+        assert not status()
+        eventually(lambda: stopped(leader) and stopped(child))
+    print('session cap kills the workload and releases the quiet session: OK')
+
+    # With the monitor dead, the timer must kill even uncooperative timing
+    # work and release both locks without an external signal to the group.
+    capped = start('measure-quiet', "trap '' TERM\n" + HANG, gate=short_gate, hold_tests=True, stderr=sp.DEVNULL)
+    leader, child = child_pids()
+    waiter = waiting('test', MARK, 'after-orphan-cap')
+    kill_monitor(capped, leader)
+    assert not stopped(leader)
+    see('holding', 'measure-quiet', capped)
+    assert waiter.poll() is None
+    assert waiter.wait(timeout=10) == 0
+    eventually(lambda: stopped(leader) and stopped(child))
+    assert not status()
+    print('session cap survives monitor SIGKILL and releases both locks: OK')
+
+    stuck = start('test', 'touch stuck-started\n' + WAIT, 'finish-stuck-test')
+    eventually((root / 'stuck-started').exists)
+    pending = waiting('measure-quiet', MARK, 'killed-hold-ran', hold_tests=True)
+    pending.kill()
+    assert pending.wait(timeout=10) == -9
+    assert not status()
+    assert 'killed-hold-ran' not in order()
+    assert start('test', 'true').wait(timeout=10) == 0
+    print('pending hold SIGKILL leaves no barrier: OK')
+
+    draining = start('measure-quiet', MARK, 'must-not-run', gate=short_gate, hold_tests=True, stderr=sp.PIPE)
+    assert start('test', MARK, 'test-during-timeout').wait(timeout=10) == 0
+    _, err = draining.communicate(timeout=10)
+    assert draining.returncode == 124 and b'could not drain' in err, err
+    assert order()[-1] == 'test-during-timeout' and 'must-not-run' not in order(), order()
+    assert stuck.poll() is None
+    (root / 'finish-stuck-test').touch()
+    assert stuck.wait(timeout=10) == 0
+    assert start('measure-quiet', 'true', hold_tests=True).wait(timeout=10) == 0
+    assert not status()
+    print('admission deadline returns 124 without starting timing or retaining a lock: OK')
+
+
+if __name__ == '__main__':
+    with TemporaryDirectory(prefix='kova-heavy-check.', dir=os.environ.get('TMPDIR', '/var/tmp')) as root:
+        with ExitStack() as children:
+            check(Path(root), children)

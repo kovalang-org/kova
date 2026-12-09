@@ -1,0 +1,145 @@
+// `std::net`: TCP listeners and connections. A listener or connection opens at an address
+// written as `"host:port"`, with an IPv6 host in brackets (`"[::1]:80"`). A listener
+// opened at port 0 gets a port assigned by the system. Hostnames are resolved on open.
+// Failable calls return `std::IoError`; a malformed address gives `Other`. Waiting for a
+// connection, for bytes or for room to write ends when `io` stops. A connection is a
+// `std::Reader` and `std::Writer` and can split into reading and writing halves for separate
+// tasks. Each write goes out at once, Nagle's algorithm off (`TCP_NODELAY`), as Go's
+// connections have it: a program that writes many small pieces gathers them first, in a
+// `std::BufferedWriter`. A socket closes when its owner goes out of scope, as a file does;
+// it keeps the world of the `io` that opened it, and is used only through an `io` of that
+// world. A `testing::World` has its own network: opening a listener at a name makes that
+// name resolvable in the world (provisional). Run a peer in another simulated task to
+// exercise network failures.
+import std
+import std::os
+import std::ptr
+
+// A socket that listens for connections, `accept` gives them.
+pub struct Listener implements std::Cleanup {
+    state: Ptr<u8>,
+    bound: u16,
+}
+
+// Listens at `address`, `"host:port"`: port 0 lets the system pick one, which `port()`
+// gives. An address a listener has already is `AddressInUse`.
+pub fn Listener.open(address: String, io: std::Io) Listener!std::IoError {
+    var state: Ptr<u8> = ptr::nowhere()
+    try std::IoError.of(os::net_listen(io.world(), io.stop(), address, mut state))
+    return Listener{ state: state, bound: os::net_port(state) }
+}
+
+// The port it listens at, the one the system picked for port 0.
+pub fn (listener: Listener).port() u16 {
+    return listener.bound
+}
+
+// Waits for the next connection, and gives it.
+pub fn (listener: mut Listener)->accept(io: std::Io) Connection!std::IoError {
+    var state: Ptr<u8> = ptr::nowhere()
+    try std::IoError.of(os::net_accept(io.world(), io.stop(), mut listener.state, mut state))
+    return Connection.of(state)
+}
+
+// Stops listening. A connection accepted keeps going.
+fn (listener: mut Listener)->cleanup() {
+    os::net_drop(listener.state, 0)
+}
+
+// A connection, both directions: a `std::Reader` of what the peer sends and a `std::Writer`
+// to it. `split()` gives its halves, each for a task of its own.
+pub struct Connection implements std::Reader, std::Writer {
+    reading: ReadHalf,
+    writing: WriteHalf,
+}
+
+// Opens a connection to `address`, `"host:port"`. Nothing listening there is `Refused`, a
+// host no name lookup knows `UnknownHost`.
+pub fn Connection.open(address: String, io: std::Io) Connection!std::IoError {
+    var state: Ptr<u8> = ptr::nowhere()
+    try std::IoError.of(os::net_connect(io.world(), io.stop(), address, mut state))
+    return Connection.of(state)
+}
+
+// The connection whose socket `state` is, both its halves.
+fn Connection.of(state: Ptr<u8>) Connection {
+    return Connection{ reading: ReadHalf{ state: state }, writing: WriteHalf{ state: state } }
+}
+
+// Puts the next bytes the peer sent in `buf` and gives the filled prefix, at least one byte, or null once
+// the peer has ended its side. A `buf` of no bytes panics.
+#must_use
+pub fn (conn: mut Connection)->read(buf: mut []u8, io: std::Io) ?[]u8!std::IoError in buf {
+    return try conn.reading->read(mut buf, io)
+}
+
+// Writes all of `bytes` to the peer, or returns the error: a peer that has gone is `Reset`.
+pub fn (conn: mut Connection)->write(bytes: []u8, io: std::Io) !std::IoError {
+    try conn.writing->write(bytes, io)
+}
+
+// Its socket (`std`'s own), which `std::http`'s client watches under a TLS connection.
+fn (conn: Connection).socket() Ptr<u8> {
+    return conn.reading.socket()
+}
+
+// Its two halves, each for a task of its own: dropping the writer ends the stream for the
+// peer, which reads null, and the socket closes once both are dropped (provisional).
+pub fn (conn: own Connection).split() Halves {
+    return Halves{ reader: own conn.reading, writer: own conn.writing }
+}
+
+// A connection split in two (provisional).
+pub struct Halves {
+    // The reading half of the split connection.
+    pub reader: ReadHalf,
+    // The writing half of the split connection.
+    pub writer: WriteHalf,
+}
+
+// The half of a connection that reads.
+pub struct ReadHalf implements std::Cleanup, std::Reader {
+    state: Ptr<u8>,
+}
+
+// Puts the next bytes the peer sent in `buf` and gives the filled prefix, at least one byte, or null once
+// the peer has ended its side. A `buf` of no bytes panics.
+#must_use
+pub fn (from: mut ReadHalf)->read(buf: mut []u8, io: std::Io) ?[]u8!std::IoError in buf {
+    if buf.len() == 0 {
+        panic("from->read(mut buf, io) with a `buf` of no bytes, which can hold none: give it room, as `List<u8>.filled(4096, 0)`")
+    }
+    let got: i64 = os::net_read(io.world(), io.stop(), from.state, mut buf)
+    if got == 0 {
+        return null
+    }
+    if got > 0 {
+        return buf[..<usize(got)]
+    }
+    try std::IoError.of(u8(-got))
+    return std::IoError.Other
+}
+
+// Its socket, which `std::http` watches for the peer to leave (`os::net_watch`) while a
+// handler borrows a reader of it.
+fn (from: ReadHalf).socket() Ptr<u8> {
+    return from.state
+}
+
+fn (from: mut ReadHalf)->cleanup() {
+    os::net_drop(from.state, 1)
+}
+
+// The half of a connection that writes. Dropping it ends the stream for the peer.
+pub struct WriteHalf implements std::Cleanup, std::Writer {
+    state: Ptr<u8>,
+}
+
+// Writes all of `bytes` to the peer, or returns the error: a peer that has gone is `Reset`.
+pub fn (to: mut WriteHalf)->write(bytes: []u8, io: std::Io) !std::IoError {
+    try std::IoError.of(os::net_write(io.world(), io.stop(), to.state, bytes))
+}
+
+fn (to: mut WriteHalf)->cleanup() {
+    os::net_drop(to.state, 2)
+}

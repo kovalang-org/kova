@@ -1,0 +1,220 @@
+---
+id: c-abi
+title: C Interop and Raw Pointers
+section: language
+summary: Calling C through c.h, C structs and handles, raw pointers with std::ptr, #c marks, exporting a C library, and linking C
+aliases: [c, ffi, abi, extern, cgo, bindings, pointer, ptr, unsafe, export, callback, cstring, handle, link, libs, sources, header, malloc, free]
+---
+
+# C Interop and Raw Pointers
+
+- [Calling C](#calling-c): Declare C names in `c.h` and write `import c`.
+- [C types and handles](#c-types-and-handles): Pass C scalar types and opaque handles with their C types.
+- [C fields and unions](#c-fields-and-unions): Read packed fields and union members through their C spelling.
+- [Raw pointers](#raw-pointers): Use `std::ptr` for raw addresses and C strings.
+- [C call marks](#c-call-marks): Mark restricted C calls in `c.h`.
+- [Exports](#exports): Write `export fn` for a C entry point; the build emits its header.
+- [Linking](#linking): Set `[c]` in `kova.toml` to link sources and libraries.
+
+C is declared once, in C: a `c.h` header that the compiler reads. There is no `extern`, no binding file and no `unsafe` block. C calls and raw pointer operations are visible on the line; only C calls need a [C call mark](#c-call-marks).
+
+## Calling C
+
+- Put a header named `c.h` beside `kova.toml` and `import c` in each file that uses it. Programs in `cmd/` share their package's `c.h` and `[c]` configuration. Use `kova init` if a standalone file needs C. It is an ordinary header: include the library's headers or declare functions by hand.
+- `c::name` keeps C's spelling (`c::sqlite3_open`, `c::SQLITE_OK`); casing rules stop after `c::`.
+- A numeric `#define` or enum constant is an untyped number that takes the type of its place: `let x = c::EINVAL` is `untyped-literal`, `let x: i32 = c::EINVAL` compiles. A string `#define` is a string literal.
+- Function-like macros, `errno` and C globals aren't reachable (`c-macro`, `c-global`): wrap each in a `static inline` function in `c.h`.
+- A C call takes no `io`, so no deadline or cancellation reaches inside it.
+
+| C type | Kova type |
+|---|---|
+| `int`, `long`, `int64_t`, ... | fixed-width integer of that size and sign (`i32`, `i64`) |
+| `size_t` / `char` | `usize` / `u8` |
+| `float`, `double`, `bool` | `f32`, `f64`, `bool` |
+| `T*`, `const T*` (result or field) | `?Ptr<T>` |
+| `void*` | `?AnyPtr` |
+| typedef | alias under C's name: `c::uInt(n)` converts with the usual check |
+
+| C parameter | You pass | C gets |
+|---|---|---|
+| `const T*` | `x` | address of `x` for the call |
+| `T*` | `mut x` | address of `x`, writable, for the call |
+| pointer to items | `xs` or `mut xs` (array, slice, `List`) | address of the first item, non-null even for an empty run; pass the length yourself |
+| `const char*` | a NUL-free literal or string `const`, a null-checked `ptr::CString`, or a byte buffer | the bytes; a buffer must hold its own NUL |
+| any pointer | a `Ptr<T>` / `?Ptr<T>` you hold, or `null` | the pointer as is |
+
+- Any other `String` for a `const char*` is `c-string`: convert with `ptr::CString.from(own s) ?ptr::CString`, null when `s` holds a NUL byte. It doesn't copy.
+- Variadic arguments (`c::printf`) take typed numbers, C strings, pointers and `null`. A bare integer literal or `c::` constant needs its C type written: `c::fcntl(fd, c::F_SETFD, i32(c::FD_CLOEXEC))` (else `untyped-literal`). A float literal passes as a `double`.
+- `c::` types stay inside the package: a `pub` signature or field in a module other packages import can't name one (`c-in-pub`). A `pub const` may take its value from a `c::` number.
+
+## C types and handles
+
+- A C struct or union is named by its typedef when it has one (`c::div_t`, `c::z_stream`). A tagged one with no typedef is `c::struct_timespec`, `c::union_sigval`.
+- C structs have no literal (`c-literal`): make one with `c::T.zero()`, then assign fields with `.`. A `char name[N]` field is `[N]u8`. A C struct is plain data, copied by `=`.
+- A C struct that C keeps a pointer to must not move: hold it in an `indirect` field (`strm: indirect c::z_stream`).
+- A pointer typedef (`c::gzFile`) already includes null; `?c::gzFile` is `optional-pointer`.
+
+A struct or enum of yours with a raw pointer field, or a field whose type names a `c::` type, is a **handle**:
+
+- It moves and has no automatic clone (`no-clone`).
+- Its pointer field is used where it lies: compared, assigned, or passed to a `c::` or `ptr::` call. Copying it into a local, literal, return or helper is `handle-pointer`. To take it out, `mem::replace(mut h.raw, null)`.
+- Passing the pointer to a C parameter without `const`, or to `ptr::write`, changes the handle: the function takes it `mut` and is called with `->` (`c-changes`).
+- If it owns a C resource, implement `std::Cleanup` and free it there (`kova doc ownership#cleanup`).
+- It stays in the task that made it. Add `std::AnyThread` only if the C library allows the object on other threads, one at a time. Without it, a `spawn` that takes it, or a `#c(blocks)` function that takes or returns it, is `thread-bound`.
+
+```c c.h
+#include <stdlib.h>
+```
+
+```kova
+import c
+import std
+import std::ptr
+
+// `len` zeroed bytes from C's heap, freed when the value is dropped.
+pub struct HeapBytes implements std::Cleanup {
+    raw: Ptr<u8>,
+    len: usize,
+}
+
+#c(never_blocks)
+pub fn HeapBytes.zeroed(len: usize) ?HeapBytes {
+    let raw: ?Ptr<u8> = ptr::cast(c::calloc(len, 1))
+    if raw == null {
+        return null
+    }
+    return HeapBytes{ raw: raw, len: len }
+}
+
+#c(never_blocks)
+fn (b: mut HeapBytes)->cleanup() {
+    c::free(b.raw)
+}
+```
+
+## C fields and unions
+
+Read a union member with `u.field`, with no extra mark. All members are one place for borrow checking. `c::union_name.zero()` initializes its storage to all zeroes. You must know which member C wrote before interpreting it.
+
+After `.` on a C value, C field names include keywords, fields promoted from anonymous members, and object-like macros that expand to a field path. For an indexed or computed macro, put a `static inline` accessor in `c.h`.
+
+Read or assign a packed field normally. A `mut` argument for an off-alignment field uses a temporary copy and writes it back; taking its address with `ptr::of` is `off-alignment`. Bit-fields and fields without a Kova type can be carried in a whole C value, but need a C accessor to read or change them individually. A struct or union with an unnamed bit-field that GCC and Clang pass differently on the target, as `union { float value; unsigned : 0; }` on Linux, can't cross by value to or from C (`c-by-value`): pass its address, `mut` in Kova and a pointer in C.
+
+## Raw pointers
+
+A raw pointer is `Ptr<T>`, and C's `void*` is `AnyPtr`; both are built in, and no module declares either name (`builtin-name`). `*` writes no type: C's, Zig's and Rust's `*T` is `star-type`, whose fix writes `Ptr<T>`, and `*void` `AnyPtr`. There is no `void` (`void-type`). `Ptr<T>` is never null, `?Ptr<T>` may be. There is no `*p`, `&x`, `p[i]` or `p + i`, and `unsafe { }` is `unsafe`. Everything goes through `import std::ptr`. A pointee is a number, `bool`, raw pointer, `export struct` or `c::` type; `Ptr<String>` and other Kova owners are `pointer-type`.
+
+| Call | Does |
+|---|---|
+| `ptr::read(p) T`, `ptr::write(p, x)` | copy a value out or in |
+| `ptr::add(p, i) Ptr<T>` | advance `i` items, unchecked |
+| `ptr::read_string(p) ?String` | copy a NUL-terminated string; null for a null `p` |
+| `ptr::read_bytes(p, n) List<u8>` | copy `n` bytes from a `Ptr<u8>` or an `AnyPtr`; a null pointer gives an empty list for `n == 0`, panics otherwise |
+| `ptr::cast(p)` | retype a pointer, only as the value of a typed `let`/`var`: `let q: ?Ptr<u8> = ptr::cast(vp)` |
+| `ptr::of(x)`, `ptr::of(mut x)` | address of `x` for C to keep past the call |
+| `ptr::call(f, args...)` | call a C function pointer or `export fn` value |
+
+- A `?Ptr<T>` is null-tested before `ptr::read`, `ptr::write` or `ptr::call` (`optional-use`). `read`, `write` and `add` take a `Ptr<T>`, and an `AnyPtr` isn't one (`type-mismatch`): cast first. `Ptr<T>` widens to `AnyPtr` without a cast, like `T *` to `void *` in C.
+- `ptr::cast` anywhere else is `pointer-cast-place`. The type you cast to is your claim; nothing checks it.
+- After `ptr::of`, keep the place alive and at one address while C holds it. Only returning a local's address is caught (`return-address`).
+- A read view of a record made only of numbers, `bool`s, `String`s and such records is a snapshot held as a copy, so `ptr::of` of a part of it would be the copy's address and is `borrow-copy`: take the address through a writable view, as `ptr::of(mut name.id)` in `for name in mut names`, or copy the part into a local first (`.clone()` for a part that owns).
+
+`ptr::read(p).field` reads only that field, not the whole C record.
+
+## C call marks
+
+Every named function, method, `export fn`, `cleanup` or `test` whose own body calls `c::...` or `ptr::call` carries one mark on the line above. A missing mark, or a mark on a function that can't reach C at all, is `c-call-mark`. Other `ptr::` operations, such as `ptr::of`, `ptr::read` and `ptr::write`, don't need a mark. Callers of a marked wrapper need none. Anonymous functions and iterators can't call C directly.
+
+| Mark | Use when the C work | Effect |
+|---|---|---|
+| `#c(never_blocks)` | is quick and bounded, never waits | runs in place; unchecked promise |
+| `#c(blocks)` | may wait or run long, and is safe on another thread | on the epoll runtime the task parks while the wrapper runs on a pool thread |
+| `#c(thread_bound)` | may wait or run long, and must stay on this thread | runs in place; the whole executable uses one thread per I/O task |
+
+- Under `#c(blocks)` the receiver, parameters and result cross threads, so each needs `std::AnyThread` (`thread-bound`), and the signature can't take `std::Io` (`blocks-io`).
+- When unsure, `#c(thread_bound)` is always correct. In a Kova executable, `note[threaded-io]` explains that a reachable mark selected the threaded I/O runtime; it isn't an error. On a C library export, the mark means the call runs on the host thread that entered it. The C caller doesn't have to start a Kova thread or select a runtime.
+
+## Exports
+
+`export fn` adds a C entry point to an ordinary function, which Kova code and tests still call normally. It is a free function (the `attach` rule doesn't apply), and its written name is the C symbol. Prefix it yourself with the package's `name` from `kova.toml` and an underscore to avoid collisions, as in `tally_new` for `name = "tally"`. A reserved C library name such as `write` is `export-name`. `pub export fn` (in that order) also makes it `pub`.
+
+| Kova parameter or result | C header | Meaning |
+|---|---|---|
+| `n: u32`, `p: Point` (`export struct`) | `uint32_t n`, `Point p` | by value |
+| `x: T` (your struct or enum) | `const T *x` | borrowed; C sees an opaque struct |
+| `x: mut T`, `out: mut u64` | `T *x`, `uint64_t *out` | borrowed, writable |
+| `x: own T` | `T *x` | C gives it up; it is dropped unless the body moves it on |
+| returns `T` | `T *` | a new object that C owns and later passes to an `own` parameter |
+| `x: ?T`, returns `?T` (your type) | same pointer | NULL is `null`; `mut ?T` is rejected |
+| `s: String`, `xs: []u64`, `buf: mut []u8` | pointer plus `s_len`, `xs_len`, `buf_len` | slices of numbers or `bool` |
+| `buf: ?Ptr<u8>`, `len: usize` | `uint8_t *buf`, `size_t len` | nullable buffer; the pointer type does not express `const` |
+| `ctx: ?AnyPtr`, `f: export fn(?AnyPtr, []u8)` | `void *ctx`, `void (*f)(void *, const uint8_t *, size_t)` | raw pointer, C function pointer |
+
+- NULL for a parameter without `?` panics at the entry, naming the parameter. For a nullable input buffer, pass `?Ptr<u8>` and an explicit length, not `?[]u8`. Define what NULL means in your API and check it before reading. Use `[]u8` if the caller can always pass a non-null pointer and you want `const` in the header.
+- An `export fn` can't return `T!E`, `String` or a slice (`export-type`): return a status and write results through `mut` parameters or a caller's `mut []u8`.
+- `export struct` has C layout and is copied: fields are numbers, `bool` or other `export struct`s, at least one.
+- `export const TALLY_OK: i32 = 0` becomes `#define TALLY_OK INT32_C(0)`. Fixed-width integers only; the name starts with the package name in capitals (`export-name`).
+- Where C takes a function pointer, pass an `export fn` by name: `c::qsort(mut xs, xs.len(), 4, compare_i32)`.
+- To call a function pointer C hands you, declare the parameter or field as `export fn(...)` (`?export fn(...)` if NULL is allowed) and use `ptr::call` in a marked function (`tally_visit` below). Pass a slice as one argument in Kova; C gets its address and length as two arguments. A `ctx` that C passes back must stay valid while C holds it.
+
+An `export fn` in a `.test.kova` file can serve as a test callback but doesn't appear as a library symbol or in the generated header. A package with no `main` and a non-test `export fn` in a public module builds as a C library (`kova doc cli#build-outputs`):
+
+```kova
+import std::ptr
+
+struct Tally {
+    values: List<u8>,
+}
+
+export fn tally_new(values: []u8) Tally {
+    return Tally{ values: values.clone() }
+}
+
+// The callback borrows the bytes for the duration of the call.
+#c(thread_bound)
+export fn tally_visit(t: Tally, f: export fn(?AnyPtr, []u8), ctx: ?AnyPtr) {
+    ptr::call(f, ctx, t.values)
+}
+
+// Returns -1 when there is no first byte.
+export fn tally_first(buf: ?Ptr<u8>, len: usize) i32 {
+    if buf == null || len == 0 {
+        return -1
+    }
+    return i32(ptr::read(buf))
+}
+
+export fn tally_free(t: own ?Tally) {}
+```
+
+`tally.h` then declares (guards, includes and doc comments left out):
+
+```text
+typedef struct Tally Tally;
+Tally *tally_new(const uint8_t *values, size_t values_len);
+void tally_visit(const Tally *t, void (*f)(void *, const uint8_t *, size_t), void *ctx); /* ctx may be NULL */
+int32_t tally_first(uint8_t *buf, size_t len); /* buf may be NULL */
+void tally_free(Tally *t); /* t may be NULL */
+```
+
+A public module's `export const` of integer type appears in the generated C header as a typed macro. Its name starts with the uppercased package name and `_`, and cannot collide with a standard C or POSIX macro (`export-name`).
+
+An `export fn` name cannot be `main`, a C or C++ keyword, end in `_t`, or collide with a standard header macro. In a public module, it also cannot take a reserved library symbol or begin with `posix_` or `pthread_`.
+
+Two `export fn` types match only if their signatures match, including nullability and parameter modes, even if C would spell them alike. A matching C callback typedef and `export fn` type can pass across the boundary without a cast, but are distinct as type arguments. Test a nullable function pointer against `null`; don't compare two function pointers for identity.
+
+C can call a library export first from any host thread, including concurrent calls. Runtime threads started by the outermost export call are joined before it returns.
+
+## Linking
+
+```toml
+[c]
+libs    = ["z"]                # linked as -lz
+sources = ["vendor/fold.c"]    # .c or .S files of the package
+```
+
+- `libs` are bare `-l` names: `"z"`, not `"-lz"` or `"libz.so"` (`manifest-value`). Libraries and headers outside the default paths are found through `LIBRARY_PATH` and `CPATH`; there is no pkg-config.
+- `sources` are paths from `kova.toml`'s directory. Assembly is `.S`; `.s` is rejected. `c.h` can include a source's header by path (`#include "vendor/fold.h"`).
+- No compiler or linker flags in the manifest (`manifest-key`). If an imported header needs a macro, put the `#define` before its `#include` in `c.h`: for PCRE2's 8-bit API, `#define PCRE2_CODE_UNIT_WIDTH 8` before `#include <pcre2.h>`, then call the actual 8-bit symbol (for example, `c::pcre2_config_8`). A separately compiled `.c` file that includes the library header needs the same definition, either in its own source or by including `c.h`.
+- C is compiled and linked with `$CC`; when unset, `clang` if found (dev) or `cc` (`--release`).
+- Memory is freed by the side that allocated it: free C's with C's function, and Kova's through an `own` export.

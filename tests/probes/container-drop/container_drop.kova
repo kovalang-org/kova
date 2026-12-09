@@ -1,0 +1,105 @@
+import std
+import std::ptr
+
+struct Mark implements std::Cleanup {
+    next: Ptr<u64>,
+    id: u64,
+}
+
+fn (m: mut Mark)->cleanup() {
+    if m.id != ptr::read(m.next) {
+        panic("container cleanup order: wanted ${ptr::read(m.next)}, got ${m.id}")
+    }
+    ptr::write(m.next, m.id + 1)
+}
+
+enum Tree {
+    Leaf {
+        mark: Mark,
+    },
+    Items {
+        items: List<Tree>,
+        mark: Mark,
+    },
+    Entries {
+        entries: Map<u32, Tree>,
+        mark: Mark,
+    },
+    Array {
+        pair: [2]Link,
+        mark: Mark,
+    },
+}
+
+struct Link {
+    child: indirect Tree,
+}
+
+fn leaf(next: Ptr<u64>, id: u64) Tree {
+    return Tree.Leaf{ mark: Mark{ next: next, id: id } }
+}
+
+// A two-child spine: the deeper child has to finish before the sibling
+// and before the enclosing mark. The Map has a removed middle slot.
+fn chain(next: Ptr<u64>, depth: u64, kind: u64) {
+    var t: Tree = leaf(next, 1)
+    for level in u64(0)..<depth {
+        let sibling: u64 = 2 * level + 2
+        let mark = Mark{ next: next, id: sibling + 1 }
+        let step: u64
+        if kind == 3 {
+            step = level % 3
+        } else {
+            step = kind
+        }
+        if step == 0 {
+            var items = List<Tree>.new()
+            items->push(own t)
+            items->push(leaf(next, sibling))
+            t = Tree.Items{ items: own items, mark: own mark }
+        } else if step == 1 {
+            var m = Map<u32, Tree>.new()
+            m->put(0, own t)
+            m->put(1, leaf(next, 0))
+            m->put(2, leaf(next, sibling))
+            let removed: ?Tree = m->remove(1)
+            if removed == null {
+                panic("missing removed item")
+            }
+            // The already-removed value belongs to this local, not the map.
+            ptr::write(next, 0)
+            t = Tree.Entries{ entries: own m, mark: own mark }
+        } else {
+            t = Tree.Array{
+                pair: [Link{ child: own t }, Link{ child: leaf(next, sibling) }],
+                mark: own mark,
+            }
+        }
+    }
+    ptr::write(next, 1)
+}
+
+fn wide(next: Ptr<u64>) {
+    var items = List<Tree>.new()
+    for i in u64(1)..=131_072 {
+        items->push(leaf(next, i))
+    }
+}
+
+fn main() {
+    var next: u64 = 0
+    let log: Ptr<u64> = ptr::of(mut next)
+    for depth in [u64(1), 15, 16, 17, 63, 64, 65, 1_000, 100_001] {
+        for kind in u64(0)..<4 {
+            chain(log, depth, kind)
+            if ptr::read(log) != 2 * depth + 2 {
+                panic("container cleanup count at depth ${depth}, kind ${kind}")
+            }
+        }
+    }
+    ptr::write(log, 1)
+    wide(log)
+    if ptr::read(log) != 131_073 {
+        panic("wide list cleanup count")
+    }
+}

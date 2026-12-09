@@ -1,0 +1,57 @@
+import c
+import std::ptr
+import std::testing
+
+// What the callback was handed: one item per call.
+struct Sink {
+    chunks: List<List<u8>>,
+}
+
+// The tests' callback. Its context is a `void *` in C, which the pointer to a `Sink` it was
+// given matches.
+export fn record(sink: mut Sink, data: []u8) {
+    sink.chunks->push(List<u8>.from(data))
+}
+
+test "each full buffer goes to the callback, and a flush hands on the rest" {
+    var sink = Sink{ chunks: List<List<u8>>.new() }
+    var r: Ring = ring_new(4)
+    let callback: c::ring_on_full_fn = record
+    ring_set_callback(mut r, callback, ptr::of(mut sink))
+    testing::expect(ring_write(mut r, "hello, ring") == RING_OK)
+    testing::expect(sink.chunks.len() == 2)
+    testing::expect(sink.chunks[0] == "hell".bytes())
+    testing::expect(sink.chunks[1] == "o, r".bytes())
+    testing::expect(ring_flush(mut r) == RING_OK)
+    testing::expect(sink.chunks.len() == 3)
+    testing::expect(sink.chunks[2] == "ing".bytes())
+}
+
+test "with no callback, nothing is written" {
+    var r: Ring = ring_new(4)
+    testing::expect(ring_write(mut r, "x") == RING_NO_CALLBACK)
+    testing::expect(ring_flush(mut r) == RING_NO_CALLBACK)
+    ring_set_callback(mut r, null, null)
+    testing::expect(ring_write(mut r, "x") == RING_NO_CALLBACK)
+}
+
+test "the host's buffer, handed on in C's form" {
+    var sink = Sink{ chunks: List<List<u8>>.new() }
+    var first = [8]u8.filled(0)
+    var second = [2]u8.filled(0)
+    var r: Kept = ring_kept_new()
+    testing::expect(ring_kept_write(mut r, "x") == RING_NO_BUFFER)
+    testing::expect(ring_kept_set_buffer(mut r, ptr::of(mut first[0]), 8) == RING_OK)
+    testing::expect(ring_kept_write(mut r, "x") == RING_NO_CALLBACK)
+    let callback: c::ring_on_full_fn = record
+    ring_kept_set_callback(mut r, callback, ptr::of(mut sink))
+    testing::expect(ring_kept_write(mut r, "yz") == RING_OK)
+    testing::expect(ring_kept_set_buffer(mut r, ptr::of(mut second[0]), 2) == RING_OK)
+    testing::expect(sink.chunks.len() == 1)
+    testing::expect(sink.chunks[0] == "yz".bytes())
+    testing::expect(ring_kept_write(mut r, "12345") == RING_OK)
+    testing::expect(sink.chunks.len() == 3)
+    testing::expect(sink.chunks[2] == "34".bytes())
+    testing::expect(ring_kept_flush(mut r) == RING_OK)
+    testing::expect(sink.chunks[3] == "5".bytes())
+}

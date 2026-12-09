@@ -1,0 +1,169 @@
+// `std::Channel<T>`: values of `T` moved from one task to another, in the order they were
+// sent. `new(capacity)` gives two ends, each an owned value: a
+// `Sender<T>` and a `Receiver<T>`. `clone()` on an end gives another end of the same
+// channel, and the channel closes as its ends are dropped: once every sender is gone, a
+// receive takes what is queued, then gives null; once every receiver is gone, a send fails.
+// Both wait, and each takes a capability, as every wait does: a send while
+// `capacity` values are queued, a receive while none is, and with `capacity` 0 a send until
+// a receive takes its value.
+// A call through a stopped capability fails at once, whatever is queued: a send fails
+// `Cancelled`, or `TimedOut` past its time limit, and a receive gives null.
+// Under a `testing::World` each is a switch point, and a wait that no task is left to
+// end panics as a deadlock.
+//
+// The ends of a channel share its state, which `std::os` keeps: its lock, how many ends of
+// each kind are left, and where the queued values are in `items`, a ring of `capacity` slots (one
+// for `capacity` 0), which the last end frees, dropping what it still holds.
+import std
+import std::os
+import std::ptr
+
+// A bounded FIFO channel split into an owned sending end and receiving end.
+pub struct Channel<T> {
+    // The sending end of the channel.
+    pub sender: Sender<T>,
+    // The receiving end of the channel.
+    pub receiver: Receiver<T>,
+}
+
+// The end that sends. Its functions take it read-only, so a sender in a value tasks share
+// is used by each of them.
+pub struct Sender<T> implements std::Cleanup, std::Clone {
+    state: Ptr<u8>,
+    items: Ptr<T>,
+}
+
+// The end that receives, read-only as a sender is.
+pub struct Receiver<T> implements std::Cleanup, std::Clone {
+    state: Ptr<u8>,
+    items: Ptr<T>,
+}
+
+// Why a send failed (provisional).
+pub enum ChannelError implements std::Error, std::Equality, std::Format {
+    // Every receiver is gone: no task will take the value.
+    Closed,
+    // The capability the send went through has stopped: the task's block cancelled it, or a
+    // `std::Stop` it waits until has happened.
+    Cancelled,
+    // The capability the send went through has stopped: its time limit, or that of one it
+    // was made from, has passed.
+    TimedOut,
+}
+
+fn (e: ChannelError).format(out: mut String) {
+    match e {
+        ChannelError.Closed => out->append("the channel is closed: every receiver is gone")
+        ChannelError.Cancelled => out->append("cancelled: the `io` it went through has stopped")
+        ChannelError.TimedOut => {
+            out->append("timed out: the time limit of the `io` it went through has passed")
+        }
+    }
+}
+
+// Why a send through a capability of stop `stop` sent nothing: the stop's reason, as
+// `std::IoError.of` reads it, else no receiver.
+fn ChannelError.of(stop: Ptr<u8>) ChannelError {
+    let stopped: !IoError = std::IoError.of(os::stopped(stop))
+    if stopped.error == std::IoError.TimedOut {
+        return ChannelError.TimedOut
+    }
+    if stopped.error != null {
+        return ChannelError.Cancelled
+    }
+    return ChannelError.Closed
+}
+
+// A channel that holds up to `capacity` values that no task has received yet; with `capacity` 0
+// a send waits for a receive to take its value, a rendezvous.
+pub fn Channel<T>.new(capacity: usize) Channel<T> {
+    var room: usize = capacity
+    if room == 0 {
+        room = 1
+    }
+    var items: Ptr<T> = ptr::nowhere()
+    items = ptr::resize(items, room)
+    let state: Ptr<u8> = os::chan_new(capacity)
+    return Channel<T>{
+        sender: Sender<T>{ state: state, items: items },
+        receiver: Receiver<T>{ state: state, items: items },
+    }
+}
+
+// Moves `x` into the channel, waiting while it is full; with `capacity` 0, until a receive takes
+// it. Fails once every receiver is gone, or `capability` has stopped, and `x`, not sent, is
+// dropped.
+pub fn (out: Sender<T>).send(x: own T, capability: std::Capability) !ChannelError {
+    let world: Ptr<u8> = capability.world()
+    let stop: Ptr<u8> = capability.stop()
+    let slot: usize = os::chan_send(out.state, world, stop)
+    if slot == 0 {
+        return ChannelError.of(stop)
+    }
+    ptr::move_in(ptr::add(out.items, slot - 1), own x)
+    if !os::chan_sent(out.state, world, stop) {
+        // With `capacity` 0 the last receiver went, or `capability` stopped, before one took it: it is
+        // taken back, and dropped.
+        finish_retraction(out.state, ptr::move_out(ptr::add(out.items, slot - 1)))
+        return ChannelError.of(stop)
+    }
+}
+
+// The slot can be reused once its value is here. Let go before its cleanup runs.
+fn finish_retraction<T>(state: Ptr<u8>, _: own T) {
+    os::chan_received(state, false)
+}
+
+// Another sender of the same channel.
+pub fn (out: Sender<T>).clone() Sender<T> {
+    os::chan_clone(out.state, true)
+    return Sender<T>{ state: out.state, items: out.items }
+}
+
+// Drops the sender: the channel closes once no sender is left. A named early drop.
+pub fn (out: own Sender<T>).close() {}
+
+fn (out: mut Sender<T>)->cleanup() {
+    end(out.state, out.items, true)
+}
+
+// The next value, in the order they were sent, waiting while none is queued; null once
+// every sender is gone and none is left, or once `capability` has stopped, values still queued or
+// not (`cancelled()` and `timed_out()` on the capability tell which).
+pub fn (from: Receiver<T>).receive(capability: std::Capability) ?T {
+    let world: Ptr<u8> = capability.world()
+    let slot: usize = os::chan_receive(from.state, world, capability.stop())
+    if slot == 0 {
+        return null
+    }
+    let x: T = ptr::move_out(ptr::add(from.items, slot - 1))
+    os::chan_received(from.state, true)
+    return x
+}
+
+// Another receiver of the same channel: each value goes to one of them.
+pub fn (from: Receiver<T>).clone() Receiver<T> {
+    os::chan_clone(from.state, false)
+    return Receiver<T>{ state: from.state, items: from.items }
+}
+
+// Drops the receiver: a send fails once no receiver is left. A named early drop.
+pub fn (from: own Receiver<T>).close() {}
+
+fn (from: mut Receiver<T>)->cleanup() {
+    end(from.state, from.items, false)
+}
+
+// An end of the channel is gone: the last drops the values still queued and frees it.
+fn end<T>(state: Ptr<u8>, items: Ptr<T>, sender: bool) {
+    if !os::chan_drop(state, sender) {
+        return
+    }
+    if ptr::drops(items) {
+        for k in 0..<os::chan_queued(state) {
+            ptr::move_out(ptr::add(items, os::chan_slot(state, k)))
+        }
+    }
+    os::chan_free(state)
+    ptr::free(items)
+}

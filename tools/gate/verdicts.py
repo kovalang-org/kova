@@ -1,0 +1,173 @@
+"""Parse the producer's verdict, not just the exit status or a line prefix."""
+
+from collections import Counter
+import json
+import re
+
+
+# The lines of a command's log that REPORT.md and test.py's receipts show verbatim.
+SUMMARY = re.compile(
+    r'^\s*(?:Build Summary:|native-probes:|'
+    r'(?:checked-heap |sanitized-runtime |written-static |release-compile |check )?cases:|'
+    r'written-static actions:|[\w-]+ (?:outcomes|runs): \d+ passed|[a-z]+-[a-z0-9_]+ cases: \d+|target (?:cases|host|ratchet|probes|units|tls-suites|times):|'
+    r'facts census:|CLI smoke:|difftest:|\{"summary":|wycheproof:|x509_diff:|limbo:|openssl:|bogo:|'
+    r'fuzz:|value-fuzz:|declines:|.*: (?:incomplete; rerun the same command|requested rows complete;)|'
+    r'verdict:|execution:|coverage:|\d+ programs:|epoll:|bench:|skip |'
+    r'near limit:|FAIL |Ran \d+ tests? in |OK(?: \(|$)|FAILED \(|API\.txt: |check_docs: )')
+# The lines of a failed command's log that say why, for the excerpt test.py and batch.py print.
+FAILURE = re.compile(r'^\s*(?:FAIL\b|FAILED\b|ERROR\b|error(?:\[[^\]]*\])?:|\w+Error\b|(?:[^\n]+?:[0-9]+:[0-9]+: )?native (?:test|run|build) blocked\b|'
+                     r'(?:thread \d+ )?panic|Traceback|fatal:|.*\bfailed\b)')
+
+
+def excerpt(log, limit, pick=FAILURE):
+    """The last `limit` lines `pick` matches in `log`, else its last `limit` non-empty lines."""
+    lines = [line.rstrip() for line in log.read_text(errors='replace').splitlines()
+             if line.strip() and not line.startswith('$ ')]
+    picked = [line for line in lines if pick.match(line)] if pick else []
+    return (picked or lines)[-limit:]
+
+
+def require(lines, pattern, ok=lambda _: True, *, candidates=None):
+    # Keep matching separate from rendering: REPORT.md uses the unmodified line.
+    text = [line.strip() for line in lines]
+    if candidates:
+        text = [line for line in text if line.startswith(candidates)]
+        if len(text) != 1:
+            return f'expected one {candidates} verdict, got {len(text)}'
+    matches = [match for line in text if (match := re.fullmatch(pattern, line))]
+    if len(matches) != 1:
+        return f'expected one verdict matching {pattern}, got {len(matches)}'
+    if not ok(matches[0]):
+        return f'red verdict: {matches[0][0]}'
+    return None
+
+
+# Zig's summary of a test build: every test passed, or skipped where it doesn't apply to the host
+# (the test names its reason where it skips). The count of skips stays in the line.
+UNITS = r'; ([1-9]\d*)/(\d+) tests passed(?: \((\d+) skipped\))?'
+
+
+def build(lines, units=False):
+    return require(lines, r'Build Summary: ([1-9]\d*)/\1 steps succeeded' + (UNITS if units else ''),
+                   lambda m: not units or int(m[2]) + int(m[4] or 0) == int(m[3]),
+                   candidates='Build Summary:')
+
+
+def hand_probes(lines):
+    return require(lines, r'coverage: [1-9]\d* covered, 0 missing, 0 unexpected, 0 unexpected_runs, \d+ groups; .+',
+                   candidates='coverage:')
+
+
+def acceptance(lines):
+    def passed(match):
+        summary = json.loads(match[0])['summary']
+        return (summary.keys() == {'pass', 'pending', 'fail'}
+                and all(type(n) is int for n in summary.values())
+                and summary['pass'] > 0 and summary['pending'] == summary['fail'] == 0)
+
+    return require(lines, r'\{"summary":\s*\{[^{}]*\}\}', passed, candidates='{"summary":')
+
+
+# The runner's line for a case whose `needs.txt` says it runs on other targets than the lane's
+# (`targets: …`, `absentNeed` in src/cases/case_files.zig): a skip the case asks for, with its
+# reason in that file. Any other skip is a prerequisite this machine lacks.
+TARGET_SKIP = re.compile(r'skip (\S+): the build is for `[^`]+`, not `[^`]+`, which its `needs\.txt` names; expected\.txt kept')
+# The runner's count of the skips, whatever the lane: not a lane's verdict, though it shares a prefix.
+SKIPPED = re.compile(r'cases: (\d+) case\(s\) skipped for missing prerequisites, named above')
+
+
+def target_skips(lines):
+    """The cases `lines` show skipped by their `targets:` mark: their receipt rows are `not-run`, and green."""
+    return {m[1] for line in lines if (m := TARGET_SKIP.fullmatch(line.strip()))}
+
+
+def cases(lines, route, count, failed=0):
+    prefix = (route + ' ' if route else '') + 'cases:'
+    written_static = route == 'written-static'
+    verdicts = []
+    # Only a skip by a case's `targets:` mark is green; the runner's count of skips must be theirs.
+    skips = [line.strip() for line in lines if line.lstrip().startswith('skip ')]
+    counted = [int(m[1]) for line in lines if (m := SKIPPED.fullmatch(line.strip()))]
+    if len(target_skips(skips)) != len(skips) or counted != ([len(skips)] if skips else []):
+        verdicts.append('runner skipped cases; see log')
+    lines = [line for line in lines if not SKIPPED.fullmatch(line.strip())]
+    if written_static:
+        # The total and outcome verdicts share a prefix. Match their distinct formats,
+        # but still reject extra lines with that prefix, even malformed ones.
+        shared = sum(line.lstrip().startswith(prefix) for line in lines)
+        if shared != 2:
+            verdicts.append(f'expected two {prefix} lines (total and outcomes), got {shared}')
+    verdicts.append(require(lines, rf'{prefix} {count} cases?, {failed} failed',
+                            candidates=None if written_static else prefix))
+    if written_static:
+        verdicts.extend([
+            require(lines, rf'{prefix} (\d+) passed, 0 declined, {failed} failed, (\d+) not run',
+                    lambda m: int(m[1]) + int(m[2]) + failed == count),
+            require(lines, r'written-static actions: (\d+) passed, 0 declined, ' + (r'\d+' if failed else '0') + r' failed, \d+ not run; '
+                    r'(\d+) musl, (\d+) glibc-linked', lambda m: int(m[1]) == int(m[2]) + int(m[3]),
+                    candidates='written-static actions:'),
+        ])
+    return [v for v in verdicts if v]
+
+
+# Pin the gate's coverage independently of the probe inventory.
+EPOLL_PASSES = Counter(
+    f'epoll: {fixture} {tier} {workers} workers {mode}: pass'
+    for fixture, counts in (('multi', ('2', '4')), ('lookup', ('default',)))
+    for tier in ('dev', 'release')
+    for workers in counts
+    for mode in ('plain', 'heap', 'asan', 'tsan') + (('threaded',) if fixture == 'lookup' else ())
+)
+
+
+def probes(lines, *, every=True):
+    # The probe runner writes a timing line as well as a verdict.
+    verdicts = [line for line in lines if not re.fullmatch(
+        r'native-probes: \d+\.\d+ s wall, \d+\.\d+ s CPU; timings: .+', line.strip())]
+    if error := require(verdicts, r'native-probes: [1-9]\d* passed, 0 failed, 0 skipped',
+                        candidates='native-probes:'):
+        return error
+    if not every:  # a filter or the fast tier runs part of the epoll matrix
+        return None
+    actual = Counter(line for line in lines if line.lstrip().startswith('epoll:'))
+    if actual != EPOLL_PASSES:
+        return (f'epoll receipts: missing {sorted(EPOLL_PASSES - actual)}; '
+                f'unexpected or duplicate {sorted(actual - EPOLL_PASSES)}')
+    return None
+
+
+DIFFTEST = r'difftest: 128 seeds \(0\.\.127\), fast native = optimised native = recorded results; 0 mismatches'
+CHECK_DOCS = r'check_docs: [1-9]\d* files, [1-9]\d* blocks checked, 0 failed'
+OWNERSHIP = (r'fuzz: generator \S+, seeds (\d+)\.\.(\d+): ([1-9]\d*) programs, \d+ accepted '
+             r'\([^\n]*\), 0 findings; \d+ CPU-s, \d+ s wall')
+VALUE_FUZZ = (r'value-fuzz: generator \S+, seeds (\d+)\.\.(\d+): ([1-9]\d*) programs, \d+ passed, '
+              r'\d+ declined \(known\), 0 findings, 0 slips; \d+ CPU-s, \d+ s wall')
+DECLINES = r'declines: (\d+) programs: \1 declined as recorded, 0 not; \d+ CPU-s, \d+ s wall'
+TLS = {
+    # These suites check exact pinned results and permit named exceptions. The
+    # producer's exit status is mandatory even when the summary is well-formed.
+    'wycheproof': r'wycheproof: [1-9]\d* tests in [1-9]\d* files, \d+ failed, \d+ skipped, '
+                  r'\d+ acceptable listed, \d+ rejected before a call',
+    'x509': r'x509_diff: [1-9]\d* certificates, \d+ differences, .+',
+    'limbo': r'limbo: [1-9]\d* cases, \d+ passed, \d+ listed; \d+ where x509::verify disagrees with both Go and OpenSSL',
+    'openssl': r'openssl: [1-9]\d* cases as openssl\.expected',
+    'bogo': r'bogo: [1-9]\d* tests: [1-9]\d* passed, \d+ disabled, \d+ unimplemented \(exit 89\), 0 failed, as bogo\.expected',
+}
+# tools/tls_suites/fuzz.sh's targets, each with its line when it passes.
+FUZZ_TARGETS = ('parse', 'pem', 'verify', 'client')
+
+
+def fuzz(target):
+    return rf'fuzz: {target}: [1-9]\d* cases from seed \d+, passed, \d+ CPU-s'
+
+
+def unittest(lines):
+    """Python's unittest: some tests ran, and all passed."""
+    return (require(lines, r'Ran (\d+) tests? in .*', lambda m: int(m[1]) > 0, candidates='Ran ')
+            or require(lines, r'OK(?: \(.*\))?', candidates='OK'))
+
+
+def check(lines, count, failed=0):
+    """The all-case `kova check` sweep, over every case or a `--filter` of them."""
+    return require(lines, rf'check cases: {count}(?: of \d+)? cases?(?: \(filter: .*\))?, {failed} failed',
+                   candidates='check cases:')

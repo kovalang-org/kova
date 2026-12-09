@@ -1,0 +1,105 @@
+import std
+import std::http
+import std::net
+import std::testing
+import std::time
+
+test "a finished stream says the connection closes when the client asks" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    try expect_closing_stream(
+        "GET /hello HTTP/1.1\r\nhost: feed\r\nconnection: close\r\n\r\n",
+        "5\r\nhello\r\n0\r\n\r\n",
+        0s,
+        io,
+    )
+}
+
+test "a closing HEAD stream sends no body or final chunk" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    try expect_closing_stream(
+        "HEAD /hello HTTP/1.1\r\nhost: feed\r\nconnection: close\r\n\r\n",
+        "",
+        0s,
+        io,
+    )
+}
+
+test "a stream opened during shutdown says the connection closes" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    for delay in [0s, 500ms] {
+        // The pipelined request is already buffered, but must not be answered.
+        try expect_closing_stream(
+            "GET /shutdown HTTP/1.1\r\nhost: feed\r\n\r\nGET /hello HTTP/1.1\r\nhost: feed\r\n\r\n",
+            "5\r\nhello\r\n0\r\n\r\n",
+            delay,
+            io,
+        )
+    }
+}
+
+fn expect_closing_stream(
+    request: String,
+    body: String,
+    delay: std::Duration,
+    io: std::Io,
+) !std::IoError {
+    var listener = try net::Listener.open("127.0.0.1:0", io)
+    let address = "127.0.0.1:${listener.port()}"
+    let shutdown = std::Stop.new()
+    let stop_serving: std::Stop = shutdown.after(delay)
+    var table = http::Routes<std::Stop>.new()
+    table->add(http::Method.Get, "/hello", closing_hello)
+    table->add(http::Method.Head, "/hello", closing_hello)
+    table->add(http::Method.Get, "/shutdown", closing_hello)
+    let got: String
+    taskgroup (io) {
+        spawn http::serve(
+            mut listener,
+            table,
+            shutdown,
+            http::Limits{ .. },
+            stop_serving,
+            http::report_faults_to_stderr,
+            io,
+        )
+        got = try spawn closing_answer(address, request, shutdown, io)
+    }
+    testing::expect_eq(
+        got,
+        "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n${body}",
+    )
+}
+
+fn closing_hello(
+    req: own http::Request,
+    shutdown: std::Stop,
+    io: std::Io,
+) http::Response!std::IoError {
+    if req.escaped_path == "/shutdown" {
+        shutdown.request()
+        try time::sleep(500ms, io)
+    }
+    var out = try http::Stream.open(own req, 200, http::Headers.new(), io)
+    try out->write("hello", io)
+    return try (own out).finish(io)
+}
+
+fn closing_answer(
+    address: String,
+    request: String,
+    shutdown: std::Stop,
+    io: std::Io,
+) String!std::IoError {
+    let got: String!std::IoError = read_closing_answer(address, request, io.within(5s))
+    shutdown.request()
+    if got.error != null {
+        return got.error
+    }
+    return got
+}
+
+fn read_closing_answer(address: String, request: String, io: std::Io) String!std::IoError {
+    var c = try Client.open(address, io)
+    try c.output->write(request, io)
+    return try c->rest(io)
+}

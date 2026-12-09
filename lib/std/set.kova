@@ -1,0 +1,224 @@
+// `Set<T>`: a list of distinct items in the order they were added. A `Table`
+// finds them as it finds a map's keys. A removal leaves a hole until compaction.
+import std
+import std::mem
+import std::ptr
+import std::serde
+
+// A hash set of distinct items preserving insertion order.
+pub struct Set<T: std::Hash & std::Equality> implements
+    std::Cleanup,
+    std::Clone if T: std::Clone,
+    std::Equality,
+    std::Format,
+    serde::Serialize if T: serde::Serialize,
+    serde::Deserialize if T: serde::Deserialize,
+{
+    list: List<T>,
+    table: Table<T>,
+}
+
+// An empty set, which allocates nothing.
+pub fn Set<T>.new() Set<T> {
+    return Set<T>{ list: List<T>.new(), table: Table<T>.new() }
+}
+
+// A set of the given items. An array, a literal or a list given whole moves in; a borrowed
+// slice of plain data is copied; a borrowed slice of owners is given as `names.clone()`.
+// The first of any equal items is kept.
+pub fn Set<T>.from(items: own []T) Set<T> {
+    var out = Set<T>.new()
+    out->reserve(items.len())
+    for i in 0..<items.len() {
+        out->add(ptr::take_run_item(ptr::add(items.items, i)))
+    }
+    return out
+}
+
+// The number of items.
+pub fn (s: Set<T>).len() usize {
+    return s.list.len() -% s.table.holes
+}
+
+// Writes the items in brackets, in the order they were added, each as a literal: `[1, 2]`.
+fn (s: Set<T>).format(out: mut String) {
+    out->append("[")
+    var first = true
+    for x in s.items() {
+        if !first {
+            out->append(", ")
+        }
+        first = false
+        out->append("${x:?}")
+    }
+    out->append("]")
+}
+
+// Makes room for `n` more items, so the next `n` adds of new items don't allocate.
+pub fn (s: mut Set<T>)->reserve(n: usize) {
+    s.list->reserve(n)
+    let size: usize = s.table.reserve_size(s.len(), n)
+    if size != 0 {
+        s->rebuild(size)
+    }
+}
+
+// Whether the set holds an item equal to `x`.
+pub fn (s: Set<T>).contains(x: T) bool {
+    return Set<T>.slot_of(x, x.hash(), s.list, s.table) != null
+}
+
+// Each item, in the order they were added: `for x in s.items()`, read in place.
+pub iterator (s: Set<T>).items() T in s {
+    for i in 0..<s.list.len() {
+        if s.table.live(i) {
+            yield s.list[i]
+        }
+    }
+}
+
+// Adds `x`. When the set holds an equal item already, it keeps that one, and `x` is dropped.
+pub fn (s: mut Set<T>)->add(x: own T) {
+    let h: u64 = x.hash()
+    if Set<T>.slot_of(x, h, s.list, s.table) != null {
+        return
+    }
+    s->add_new(h, own x)
+}
+
+fn (s: mut Set<T>)->add_new(h: u64, x: own T) {
+    let i: usize = s.list.len()
+    s.list->push(own x)
+    let size: usize = s.table->insert(h, i)
+    if size != 0 {
+        s->rebuild(size)
+    }
+}
+
+// Takes the item equal to `x` out, and gives it back, or null when the set holds none.
+pub fn (s: mut Set<T>)->remove(x: T) ?T {
+    let at: ?usize = Set<T>.slot_of(x, x.hash(), s.list, s.table)
+    if at == null {
+        return null
+    }
+    let i: usize = s.table.entry(at)
+    s.table->erase(at, i)
+    let item: T = ptr::move_out(ptr::add(s.list.items, i))
+    if s.table.holes >= s.len() {
+        compact_entries(mut s.table, mut s.list, fn(survivor: T) u64 {
+            return survivor.hash()
+        })
+    }
+    return item
+}
+
+// Keeps the items `keep` passes in add order, and drops the rest, in place.
+pub fn (s: mut Set<T>)->keep_where(keep: fn(T) bool) {
+    filter_entries(mut s.table, mut s.list, keep, fn(x: T) u64 {
+        return x.hash()
+    })
+}
+
+// Hands over the items in add order, without cloning them.
+pub fn (s: own Set<T>).into_list() List<T> {
+    if s.table.holes != 0 {
+        pack_entries(mut s.table, mut s.list)
+    }
+    return mem::replace(mut s.list, List<T>.new())
+}
+
+// Drops every item and keeps the room, so the next adds use the same table.
+pub fn (s: mut Set<T>)->clear() {
+    drop_entries(s.table, mut s.list)
+    s.table->clear()
+}
+
+fn (s: mut Set<T>)->cleanup() {
+    drop_entries(s.table, mut s.list)
+}
+
+// A copy of the set, with a clone of each live item.
+pub fn (s: Set<T: std::Clone>).clone() Set<T> {
+    var out = Set<T>.new()
+    out->reserve(s.len())
+    for x in s.items() {
+        out->add(x.clone())
+    }
+    return out
+}
+
+// Whether `a` and `b` hold equal items, in any order.
+fn (a: Set<T>) == (b: Set<T>) bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for x in a.items() {
+        if !b.contains(x) {
+            return false
+        }
+    }
+    return true
+}
+
+// The same group probe as a map's `slot_of`, reading keys directly from the item list.
+fn Set<T>.slot_of(x: T, h: u64, items: List<T>, t: Table<T>) ?usize {
+    let mask: usize = t.groups.len() -% 1
+    if mask == usize.MAX {
+        return null
+    }
+    let tag: u64 = h >> 57
+    var g: usize = t.home(h)
+    var step: usize = 0
+    for {
+        // g <= mask, below the count of groups.
+        let word: Group<T> = ptr::item(t.groups.items, g)
+        var found: u64 = word.matching(tag)
+        for found != 0 {
+            let at: usize = (g << 3) | Table<T>.lowest(found)
+            // A slot whose control byte is a tag holds an entry, below the count of entries.
+            if ptr::item(items.items, t.entry(at)) == x {
+                return at
+            }
+            found &= found -% 1
+        }
+        if word.empty() != 0 {
+            return null
+        }
+        step = step +% 1
+        g = (g +% step) & mask
+    }
+}
+
+fn (s: mut Set<T>)->rebuild(size: usize) {
+    rebuild_entries(mut s.table, mut s.list, size, fn(x: T) u64 {
+        return x.hash()
+    })
+}
+
+// A list of the items, in the order they were added.
+pub fn (xs: Set<T: serde::Serialize>).serialize(s: mut serde::Serializer) !serde::SerializeError {
+    try s->begin_list(xs.len())
+    for item in xs.items() {
+        try item.serialize(mut s)
+    }
+    try s->end_list()
+}
+
+// A list; an item read twice is refused, at its index.
+pub fn Set<T: serde::Deserialize>.deserialize(
+    d: mut serde::Deserializer,
+) Set<T>!serde::DeserializeError {
+    try d->begin_list()
+    var out = Set<T>.new()
+    for try d->next_item() {
+        let item: T!serde::DeserializeError = T.deserialize(mut d)
+        if item.error != null {
+            return item.error.index(out.len())
+        }
+        if out.contains(item) {
+            return serde::DeserializeError.new(serde::Fault.Duplicate).index(out.len())
+        }
+        out->add(own item)
+    }
+    return out
+}

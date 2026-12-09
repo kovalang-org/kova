@@ -1,0 +1,77 @@
+// The program: the pages it fetches from the site it serves, each sized on the pool.
+import std
+import std::http
+import std::net
+import std::stdout
+
+// Serves its site at 127.0.0.1, on a port the system picks, and fetches each page from it
+// through `io`, then works out each one's size on `cpu`, a task each.
+fn run(io: std::Io) !std::IoError {
+    let cpu = io.cpu()
+    var listener = try net::Listener.open("127.0.0.1:0", io)
+    let base = "http://127.0.0.1:${listener.port()}"
+    let shutdown = std::Stop.new()
+    let client = http::Client.new(http::ClientConfig.standard())
+    taskgroup (io) {
+        spawn serve_site(mut listener, shutdown, io)
+        let pages: List<String>!std::IoError = fetch_pages(base, client, io)
+        shutdown.request()
+        if pages.error != null {
+            return pages.error
+        }
+        for s in sizes_of(own pages, cpu) {
+            try stdout::print("${s}\n", io)
+        }
+    }
+}
+
+// The site's three pages, each within five seconds.
+fn fetch_pages(base: String, client: http::Client, io: std::Io) List<String>!std::IoError {
+    var pages = List<String>.new()
+    for name in ["a.example", "bb.example", "ccc.example"] {
+        let io_request: std::Io = io.within(5s)
+        let request = http::ClientRequest.new(http::Method.Get, "${base}/${name}")
+        var response: http::ClientResponse = try client.send(request, io_request)  // its own site: every page is there
+        let page: String = try response.body->read_all(64 * 1024, io_request)
+        pages->push(own page)
+    }
+    return pages
+}
+
+fn sizes_of(pages: own List<String>, cpu: std::Cpu) List<usize> {
+    var left: List<String> = own pages
+    var sizes = List<usize>.new()
+    taskgroup (cpu) {
+        for let page = left->pop() {
+            sizes->push(spawn size(own page))
+        }
+    }
+    return sizes
+}
+
+fn size(page: own String) usize {
+    let text: String = own page
+    return text.len()
+}
+
+struct Site {}
+
+// Serves the site, a page for any name, until `shutdown` happens.
+fn serve_site(listener: mut net::Listener, shutdown: std::Stop, io: std::Io) {
+    var table = http::Routes<Site>.new()
+    table->add(http::Method.Get, "/{name}", named_page)
+    http::serve(
+        mut listener,
+        table,
+        Site{},
+        http::Limits{ .. },
+        shutdown,
+        http::report_faults_to_stderr,
+        io,
+    )
+}
+
+fn named_page(req: http::Request, _: Site, _: std::Io) http::Response!std::IoError {
+    let name: String = req.parameter("name")
+    return http::Response.text(200, "<html>${name}</html>")
+}

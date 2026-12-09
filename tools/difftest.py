@@ -1,0 +1,513 @@
+#!/usr/bin/env python3
+"""Compare seeded Kova programs in both native tiers against recorded results."""
+
+import argparse
+from dataclasses import dataclass
+import hashlib
+import json
+from itertools import product
+import os
+from pathlib import Path
+import re
+import signal
+import struct
+import subprocess
+import tempfile
+
+from kova_output import PANIC, blockers, test_report
+from no_core_dumps import no_core_dumps
+
+
+LANDING_SEEDS = range(128)
+DEFAULT_SEEDS = f'{LANDING_SEEDS.start}..{LANDING_SEEDS.stop - 1}'
+MASK = (1 << 64) - 1
+FILE = 'digest.test.kova'
+LABEL = f'{FILE} "differential"'
+HEADER = f'FAIL  {LABEL}'
+SUMMARY = '1 test: 0 passed, 1 failed'
+LANES = {'fast': (), 'optimised': ('--release',)}
+TIMEOUT = 20
+# The oracle is keyed by each seed's exact source.
+RECORDED = Path(__file__).with_name('difftest-expected.jsonl')
+
+
+class Random:
+    """SplitMix64, so the seed-to-source mapping needs no Python RNG version."""
+
+    def __init__(self, seed):
+        self.state = seed
+
+    def word(self):
+        self.state = (self.state + 0x9e3779b97f4a7c15) & MASK
+        x = self.state
+        x = ((x ^ (x >> 30)) * 0xbf58476d1ce4e5b9) & MASK
+        x = ((x ^ (x >> 27)) * 0x94d049bb133111eb) & MASK
+        return x ^ (x >> 31)
+
+    def below(self, end):
+        return self.word() % end
+
+    def pick(self, items):
+        return items[self.below(len(items))]
+
+    def shuffle(self, items):
+        for i in range(len(items) - 1, 0, -1):
+            j = self.below(i + 1)
+            items[i], items[j] = items[j], items[i]
+
+
+WIDGETS = ('arithmetic', 'floating', 'loop', 'aggregate', 'text')
+# The native lanes run on x86-64, where size types are 64-bit.
+INT_RANGES = {f'{sign}{width}': (-(1 << (bits - 1)), (1 << (bits - 1)) - 1)
+              if sign == 'i' else (0, (1 << bits) - 1)
+              for sign in ('i', 'u') for width, bits in ((8, 8), (16, 16), (32, 32), (64, 64), ('size', 64))}
+INT_PAIRS = tuple(product(INT_RANGES, repeat=2))
+FLOAT_INT_PAIRS = tuple(product(('f32', 'f64'), INT_RANGES))
+CONVERSION_PANIC = 'conversion out of range'
+
+
+def integer_conversions(seed, r):
+    # Index the product, not a random sample: the default run covers all 100 pairs.
+    src, dst = INT_PAIRS[seed % len(INT_PAIRS)]
+    src_min, src_max = INT_RANGES[src]
+    dst_min, dst_max = INT_RANGES[dst]
+    lo, hi = max(src_min, dst_min), min(src_max, dst_max)
+    outside = [n for n in (lo - 1, hi + 1) if src_min <= n <= src_max]
+    edge = r.pick(outside) if outside else r.pick((src_min, src_max, r.below(src_max - src_min + 1) + src_min))
+    # Fold the presence bit as well as the payload: some(0) is not null.
+    body = f'''fn optional_conversion(d: u64, x: {src}) u64 {{
+    let converted: ?{dst} = {dst}.checked(x)
+    return ((d *% 1099511628211) ^ u64.wrap(converted ?? 0)) +% u64(converted != null)
+}}
+
+fn integer_conversions(d: u64, lo: {src}, hi: {src}, edge: {src}, bit: bool) u64 {{
+    let low = {dst}(lo)
+    let high = {dst}(hi)
+    let wrapped = {dst}.wrap(edge)
+    let flag = {dst}(bit)
+    let ends: u64 = (d *% 1099511628211) ^ u64.wrap(low)
+    let bounds: u64 = (ends *% 1099511628211) ^ u64.wrap(high)
+    let plain: u64 = ((bounds *% 1099511628211) ^ u64.wrap(wrapped)) +% u64.wrap(flag)
+    return optional_conversion(optional_conversion(optional_conversion(plain, lo), hi), edge)
+}}
+
+'''
+    call = f'''let lo: {src} = {lo}
+    let hi: {src} = {hi}
+    let edge: {src} = {edge}
+    d = integer_conversions(d, lo, hi, edge, d % 2 == 0)'''
+    # One terminal check per run; keep the other panic cases on the rest.
+    failure = (src, dst, edge) if outside and seed % 128 < len(INT_PAIRS) else None
+    return body, call, failure
+
+
+def floating_conversions(seed, r):
+    # Include fractional truncation, signed and unsigned rounding at 64 bits,
+    # and narrowing/widening. Observe float results as bits, not by formatting.
+    src, dst, operand = (
+        ('f32', 'i8', '-128.75'), ('f64', 'u64', '9223372036854777856.0'),
+        ('f64', 'u8', '-0.75'), ('f64', 'i64', '-9223372036854775808.0'),
+        ('u64', 'f32', str(MASK - r.below(1024))), ('i64', 'f64', str(-(1 << 63) + r.below(1024))),
+        ('f64', 'f32', '1.0000000596046448'), ('f32', 'f64', '-0.0'),
+    )[seed % 8]
+    result = f'{dst}.to_bits(converted)' if dst.startswith('f') else 'converted'
+    float_type = 'f32' if seed % 2 == 0 else 'f64'
+    bits_type = 'u32' if float_type == 'f32' else 'u64'
+    sign = 1 << (31 if float_type == 'f32' else 63)
+    extreme = ('3.5e38', '-3.5e38', 'f64.INF', '-0.0',
+               '3.4028234663852886e38', '-f64.INF', '1.0000000596046448', '5.0')[seed // 8 % 8]
+    body = f'''fn floating_conversions(d: u64, x: {src}, bits: {bits_type}, extreme: f64) u64 {{
+    let converted = {dst}(x)
+    let round_trip: {bits_type} = {float_type}.to_bits({float_type}.from_bits(bits))
+    let narrow: ?f32 = f32.checked(extreme)
+    let plain: u64 = ((d *% 1099511628211) ^ u64.wrap({result})) +% u64(round_trip)
+    return ((plain *% 1099511628211) ^ u64(f32.to_bits(narrow ?? 0))) +% u64(narrow != null)
+}}
+
+'''
+    call = f'd = floating_conversions(d, {operand}, {sign + r.below(128)}, {extreme})'
+    return body, call
+
+
+def aggregate_equality(seed):
+    # Include equal floats with different encodings and unequal floats with
+    # identical encodings. Exercise both matching and mismatched enum tags.
+    left, right = (('0.0', '-0.0'), ('f64.NAN', 'f64.NAN'), ('1.25', '1.25'),
+                   ('1.25', '2.5'))[seed % 4]
+    # Keep this template's line count stable: the oracle pins later panic sites.
+    body = '''struct Sample implements std::Equality {
+    key: u8,
+    reading: f64,
+    note: ?String,
+}
+
+enum Choice implements std::Equality {
+    Empty,
+    Item {
+        sample: Sample,
+    },
+}
+
+fn aggregate_equality(d: u64, a: f64, b: f64, note: bool) u64 {
+    let left_note: ?String
+    let right_note: ?String
+    if note {
+        left_note = "same".clone()
+        right_note = "same".clone()
+    } else {
+        left_note = null
+        right_note = null
+    }
+    let left = Choice.Item{ sample: Sample{ key: 7, reading: a, note: own left_note } }
+    let right = Choice.Item{ sample: Sample{ key: 7, reading: b, note: own right_note } }
+    return (d *% 1099511628211) +% u64(left == right) +% (2 * u64(Choice.Empty != right))
+}
+
+'''
+    note = 'true' if seed & 4 else 'false'
+    return body, f'd = aggregate_equality(d, {left}, {right}, {note})'
+
+
+def own_slice_snapshot():
+    return """fn take_items<T>(items: own []T, evaluated: bool) List<T> {
+    if !evaluated {
+        panic("later operand did not run")
+    }
+    return List<T>.from(own items)
+}
+
+fn change_items(xs: mut [2]u64, bits: u64) bool {
+    xs[0] = bits ^ 37
+    return true
+}
+
+fn item_digest(bits: u64) u64 {
+    var xs: [2]u64 = [bits, bits ^ 259]
+    let snapshot: List<u64> = take_items(xs, change_items(mut xs, bits))
+    return (snapshot[0] *% 1099511628211) ^ snapshot[1] ^ xs[0]
+}
+
+"""
+
+
+def checked_float_to_integer(seed, r):
+    # Every pair gets its own exact source-width neighbours, not just decimal
+    # approximations to an edge that can round to the same input.
+    src, dst = FLOAT_INT_PAIRS[seed % len(FLOAT_INT_PAIRS)]
+    lo, hi = INT_RANGES[dst]
+    width, fmt, word = (32, '>f', '>I') if src == 'f32' else (64, '>d', '>Q')
+    sign = 1 << (width - 1)
+
+    def bits(value):
+        return struct.unpack(word, struct.pack(fmt, value))[0]
+
+    inf = bits(float('inf'))
+    inputs = [0, sign, 1, sign | 1, inf, sign | inf, bits(float('nan')), sign | inf | 1,
+              bits(lo - 0.75), bits(hi + 0.75), r.below(1 << width)]
+    # MIN - 1 and MAX + 1 are excluded after truncation. At a signed
+    # minimum also test the adjacent floats (which can still truncate to MIN).
+    bounds = [lo - 1, hi + 1]
+    if lo < 0:
+        bounds.append(lo)
+    elif hi == MASK:
+        bounds.append(1 << 63)  # upper half of the unsigned 64-bit range
+    for bound in bounds:
+        b = bits(bound)
+        inputs.extend((b - 1, b, b + 1))
+    inputs = sorted(set(inputs))
+    r.shuffle(inputs)
+
+    body = f'''fn checked_float_to_integer(d: u64, x: {src}) u64 {{
+    let converted: ?{dst} = {dst}.checked(x)
+    return ((d *% 1099511628211) ^ u64.wrap(converted ?? 0)) +% u64(converted != null)
+}}
+
+'''
+    calls = '\n    '.join(f'd = checked_float_to_integer(d, {src}.from_bits(0x{b:x}))' for b in inputs)
+    return body, calls
+
+
+def program(seed):
+    r = Random(seed)
+    start = r.word()
+    wrap = ('+%', '-%', '*%', '^')
+    # x lies in [-198, 254], so the checked conversion back to u64 is safe.
+    arithmetic = f'''let x: i16 = {r.below(255)} -% i16(d % 199)
+    let y: u64 = (d % 251) {r.pick(('+', '*'))} {r.below(13) + 1}
+    return (u64(x + 200) {r.pick(wrap)} d) {r.pick(wrap)} (y / {r.below(11) + 1})'''
+    # The f32 product is exact; the quotient is finite and far from any integer
+    # that is not its exact mathematical value, so truncation is stable.
+    floating = f'''let x: f32 = f32(d % 251) * {r.below(5) + 1}.25
+    let y: f64 = f64(x) / {r.below(7) + 1}.5
+    return d {r.pick(wrap)} u64(y)'''
+    loop = f'''var digest: u64 = d
+    var a: u64 = d
+    var b: u64 = {r.word()}
+    var c: u64 = a ^ b
+    var e: u64 = {r.word()}
+    for i in 0..<{r.below(12) + 2} {{
+        let next: u64 = mix(a, b, c, e, digest, u64(i), {r.word()}, {r.word()})
+        if i16(a % 101) - 50 {r.pick(('<', '>', '<=', '>='))} i16(b % 101) - 50 {{
+            a = b
+            b = c
+            c = next
+        }} else {{
+            b = a
+            a = next
+            e = c
+        }}
+        digest = digest {r.pick(wrap)} (next ^ a ^ b ^ c ^ e)
+    }}
+    return digest'''
+    aggregate = f'''let pair = Pair{{ left: d, right: d {r.pick(wrap)} {r.word()} }}
+    var xs = List<u64>.new()
+    xs->push(pair.left)
+    xs->push(pair.right)
+    xs->push({r.word()})
+    let i = usize(d % 3)
+    xs[i] = xs[i] ^ {r.word()}
+    return read_at(xs, i) +% xs[{r.below(3)}]'''
+    text = f'''let s: String = "{r.pick(('alfa', 'beta', 'java', 'lima', 'éab'))}".clone()
+    let moved: String = own s
+    return d {r.pick(wrap)} (u64(moved.len()) + u64(moved[usize(d % 4)]))'''
+    blocks = list(zip(WIDGETS, (arithmetic, floating, loop, aggregate, text)))
+    r.shuffle(blocks)
+    work = '\n'.join(f'    d = {name}(d)' for name, _ in blocks)
+    widgets = ''.join(f'fn {name}(d: u64) u64 {{\n    {body}\n}}\n\n'
+                      for name, body in blocks)
+    tail, reason = r.pick((
+        ('panic("digest complete")', 'digest complete'),
+        ('if checked(u8(d % 16)) != 0 {\n        panic("check lost")\n    }\n    panic("check lost")',
+         'integer overflow'),
+        ('let xs: [2]u64 = [d, 11]\n    panic("bad value ${read_at(xs, usize(d % 2) + 2)}")',
+         'index '),
+        ('panic("selected explicit panic")', 'selected explicit panic'),
+    ))
+    conversion_rng = Random(start)
+    integers, integer_call, failure = integer_conversions(seed, conversion_rng)
+    floats, float_call = floating_conversions(seed, conversion_rng)
+    checked_floats, checked_float_calls = checked_float_to_integer(seed, conversion_rng)
+    equality, equality_call = aggregate_equality(seed)
+    if seed % 128 == 126:
+        failure = ('f64', 'f32', '3.5e38')
+    elif seed % 128 == 127:
+        failure = ('f32', 'u8', '256.0')
+    conversion_panic = ''
+    if failure:
+        src, dst, bad = failure
+        conversion_panic = f'''fn conversion_panic(x: {src}) {dst} {{
+    return {dst}(x)
+}}
+
+'''
+        tail = f'panic("conversion check lost: ${{conversion_panic({bad})}}")'
+        reason = CONVERSION_PANIC
+    checked = '''fn checked(n: u8) u8 {
+    return n + 255 + 1
+}
+
+''' if reason == 'integer overflow' else ''
+    pair = '''struct Pair {
+    left: u64,
+    right: u64,
+}
+
+'''
+    read = '''fn read_at(xs: []u64, i: usize) u64 {
+    return xs[i]
+}
+
+'''
+    mix = f'''fn mix(a: u64, b: u64, c: u64, e: u64, d: u64, i: u64, x: u64, y: u64) u64 {{
+    return ((a {r.pick(wrap)} b) {r.pick(wrap)} (c {r.pick(wrap)} e)) +% ((d ^ i) -% (x ^ y))
+}}
+
+'''
+    return f'''import std
+import std::stdout
+
+{pair}{read}{mix}{checked}{widgets}{integers}{floats}{checked_floats}{equality}{own_slice_snapshot()}{conversion_panic}test "differential" (io: std::Io) {{
+    var d: u64 = {start}
+{work}
+    {integer_call}
+    {float_call}
+    {equality_call}
+    d = item_digest(d)
+    {checked_float_calls}
+    try stdout::print("digest ${{d}}\\n", io)
+    {tail}
+}}
+''', reason
+
+
+@dataclass
+class Run:
+    status: int | None
+    stdout: str
+    stderr: str
+    rewritten: bool
+
+    def transcript(self):
+        """Parse the driver report independently of its exit status."""
+        report = test_report(self.stdout)
+        if report is None or len(report[1]) != 1:
+            return None
+        row, = report[1]
+        if (row.status, row.label) != ('FAIL', LABEL) or len(row.details) < 2:
+            return None
+        digests = [line for line in row.details if re.fullmatch(r'      digest [0-9]+', line)]
+        panics = PANIC.findall('\n'.join(row.details))
+        if len(digests) != 1 or len(panics) != 1 or panics[0][1] != FILE:
+            return None
+        reason, _, line, column = panics[0]
+        return digests[0], reason, (int(line), int(column))
+
+
+def run(kova, pkg, lane, env, source):
+    path = pkg / FILE
+    expected = source.encode('utf-8')
+    path.write_bytes(expected)
+    argv = [kova, 'test', *LANES[lane], FILE]
+    child = subprocess.Popen(argv, cwd=pkg, env=dict(env, KOVA_TEST_FRESH='1'),
+                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, start_new_session=True)
+    try:
+        out, err = child.communicate(timeout=TIMEOUT)
+        status = child.returncode
+    except BaseException as exc:
+        # Kill the compiler and its children on timeout or Ctrl-C.
+        try:
+            os.killpg(child.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        out, err = child.communicate()
+        if not isinstance(exc, subprocess.TimeoutExpired):
+            raise
+        status = None
+    return Run(status, out.decode('utf-8', 'surrogateescape'), err.decode('utf-8', 'surrogateescape'),
+               not path.is_file() or path.read_bytes() != expected)
+
+
+def difference(oracle, candidate):
+    if candidate.status is None:
+        return 'timeout'
+    if candidate.rewritten:
+        return 'source rewritten'
+    if candidate.status == 125 and blockers(candidate.stderr, 'test'):
+        return 'native unsupported (see lane log)'
+    if candidate.status != oracle.status:
+        return f'status {candidate.status}'
+    if candidate.stderr:
+        return 'unexpected stderr (see lane log)'
+    if not (actual := candidate.transcript()):
+        return 'stdout shape'
+    expected = oracle.transcript()
+    return ', '.join(name for name, a, b in zip(('digest', 'panic reason', 'panic site'), expected, actual)
+                     if a != b)
+
+
+def oracle_ok(result, reason):
+    if result.status != 1 or result.rewritten or result.stderr or not (outcome := result.transcript()):
+        return False
+    if reason == 'index ':
+        return re.fullmatch(r'index [23] is out of range for a length of 2', outcome[1]) is not None
+    return outcome[1] == reason
+
+
+def save(output, seed, kind, source, results):
+    output.mkdir(parents=True, exist_ok=True)
+    dest = Path(tempfile.mkdtemp(prefix=f'seed-{seed}-', dir=output))
+    write_repro(dest, source, results)
+    (dest / 'failure.txt').write_text(f'seed {seed}: {kind}\n', encoding='utf-8')
+    return dest
+
+
+def write_repro(dest, source, results):
+    (dest / FILE).write_text(source, encoding='utf-8')
+    for lane, result in results.items():
+        (dest / f'{lane}.txt').write_text(
+            f'status: {result.status}\nsource rewritten: {result.rewritten}\n'
+            f'--- stdout ---\n{result.stdout}--- stderr ---\n{result.stderr}',
+            encoding='utf-8', errors='surrogateescape')
+
+
+def seed_range(value):
+    match = re.fullmatch(r'([0-9]+)\.\.([0-9]+)', value)
+    if match:
+        start, end = map(int, match.groups())
+        if start <= end <= MASK:
+            return range(start, end + 1)
+    raise argparse.ArgumentTypeError('expected inclusive, ascending u64 range A..B')
+
+
+def source_sha256(source):
+    return hashlib.sha256(source.encode('utf-8')).hexdigest()
+
+
+def recorded_run(record):
+    """Give the recorded result the same shape as a native run."""
+    line, col = record['site']
+    return Run(1, f"{HEADER}\n      {record['digest']}\n      panic: {record['panic']} at {FILE}:{line}:{col}\n"
+               f'{SUMMARY}\n', '', False)
+
+
+def load_expected(path):
+    records = {}
+    for n, text in enumerate(path.read_text(encoding='utf-8').splitlines(), 1):
+        record = json.loads(text)
+        if record['seed'] in records:
+            raise ValueError(f'{path}:{n}: seed {record["seed"]} recorded twice')
+        records[record['seed']] = record
+    return records
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('kova', type=Path)
+    parser.add_argument('--seeds', type=seed_range, default=DEFAULT_SEEDS)
+    parser.add_argument('--output', type=Path, default=Path('difftest-failures'))
+    parser.add_argument('--expected', type=Path, default=RECORDED,
+                        help=f'recorded results (JSONL; default {RECORDED.name})')
+    args = parser.parse_args()
+    kova = args.kova.resolve(strict=True)
+    try:
+        expected = load_expected(args.expected)
+    except (OSError, ValueError, KeyError) as exc:
+        parser.error(f'--expected: {exc}')
+    no_core_dumps()
+    seeds = args.seeds
+    with tempfile.TemporaryDirectory(prefix='kova-difftest-', dir='/var/tmp') as tmp:
+        root = Path(tmp)
+        pkg = root / 'program'
+        pkg.mkdir()
+        env = dict(os.environ, TMPDIR=tmp, XDG_CACHE_HOME=str(root / 'cache'))
+        for seed in seeds:
+            source, reason = program(seed)
+            record = expected.get(seed)
+            if record is None or record.get('source_sha256') != source_sha256(source):
+                dest = save(args.output, seed, 'no recorded result for this source', source, {})
+                print(f'difftest: seed {seed} has no recorded result for its source; saved {dest}', flush=True)
+                return 1
+            try:
+                oracle = recorded_run(record)
+            except (KeyError, TypeError, ValueError) as exc:
+                parser.error(f'invalid recorded result for seed {seed}: {exc}')
+            results = {'recorded': oracle}
+            if not oracle_ok(oracle, reason):
+                dest = save(args.output, seed, 'invalid recorded result', source, results)
+                print(f'difftest: seed {seed} invalid recorded result; saved {dest}', flush=True)
+                return 1
+            native = {lane: run(kova, pkg, lane, env, source) for lane in LANES}
+            for lane, candidate in native.items():
+                if not (mismatch := difference(oracle, candidate)):
+                    continue
+                dest = save(args.output, seed, f'{lane}: {mismatch}', source, results | native)
+                print(f'difftest: seed {seed} {lane} mismatch ({mismatch}); saved {dest}', flush=True)
+                return 1
+    print(f'difftest: {seeds.stop - seeds.start} seeds ({seeds.start}..{seeds.stop - 1}), '
+          'fast native = optimised native = recorded results; 0 mismatches', flush=True)
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

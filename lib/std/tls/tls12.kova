@@ -1,0 +1,403 @@
+// The TLS 1.2 handshake of a client (RFC 5246, 7.3; RFC 8422; RFC 7627; RFC 5746), one
+// straight-line function after the server chooses TLS 1.2 in its ServerHello: the server's
+// Certificate, ServerKeyExchange, optional CertificateRequest and ServerHelloDone; the
+// client's empty Certificate if requested, ClientKeyExchange, ChangeCipherSpec and Finished; the
+// server's ChangeCipherSpec and Finished. Then its messages and its keys: the PRF, the
+// master secret, extended where the server takes it, and the key block. Only ECDHE suites,
+// of an ECDSA or an RSA key, under an AEAD; no session IDs, tickets or resumption; no
+// renegotiation, so a HelloRequest after the handshake is refused; no
+// CBC, RSA key exchange or compression.
+import std
+import std::crypto
+import std::time
+import std::x509
+
+// The types of TLS 1.2's own handshake messages (RFC 5246, 7.4).
+const HELLO_REQUEST: u8 = 0
+const SERVER_KEY_EXCHANGE: u8 = 12
+const SERVER_HELLO_DONE: u8 = 14
+const CLIENT_KEY_EXCHANGE: u8 = 16
+
+// The curve type of a ServerKeyExchange whose curve is named (RFC 8422, 5.4), the one
+// allowed.
+const NAMED_CURVE: u8 = 3
+
+// The lengths of the master secret and of a Finished message's verify_data (RFC 5246, 8.1,
+// 7.4.9).
+const MASTER_SECRET_LEN: usize = 48
+const VERIFY_DATA_LEN: usize = 12
+
+// The length of a TLS 1.2 AES-GCM record's IV in the key block, its salt (RFC 5246, 6.3;
+// RFC 5288, 3); ChaCha20-Poly1305's is its whole nonce, `IV_LEN` (RFC 7905, 2).
+const GCM_SALT_LEN: usize = 4
+
+// Shakes hands on `c` after the ServerHello `server_hello`, read as `read`, of TLS 1.2, for
+// the ClientHello `transcript` holds, whose random was `client_random`: for `name`, whose
+// certificate must chain to one of `roots` at the world's wall time. Sets `c`'s keys to the
+// application's.
+fn (c: mut Connection)->handshake_tls12(
+    read: ServerHello,
+    server_hello: []u8,
+    transcript: mut List<u8>,
+    client_random: []u8,
+    name: String,
+    roots: Roots,
+    io: std::Io,
+) !std::IoError {
+    c.version = TLS12
+    let suite: Suite = read.suite
+    let hash: crypto::HashAlgorithm = suite.hash_algorithm()
+    let server_random: []u8 = server_hello[read.random.at..<read.random.end]
+    var randoms = List<u8>.from(client_random)
+    randoms->append(server_random)
+    transcript->append(server_hello)
+
+    let certificate: List<u8> = try c->next_message(io)
+    try c->expect(certificate, CERTIFICATE, io)
+    let chain: List<x509::Certificate>!Alert = read_certificate12(certificate)
+    if chain.error != null {
+        return c->abort(chain.error, io)
+    }
+    // The leaf's key is of the suite's kind (RFC 8422, 5.3; RFC 5246, 7.4.2), as BoringSSL
+    // checks before the chain.
+    if !key_fits(chain[0].public_key, suite) {
+        return c->abort(Alert.IllegalParameter, io)
+    }
+    let verified: !std::IoError = x509::verify(chain, roots.certificates, name, time::now(io))
+    if verified.error != null {
+        return c->abort_as(certificate_alert(verified.error), verified.error, io)
+    }
+    transcript->append(own certificate)
+
+    let exchange: List<u8> = try c->next_message(io)
+    try c->expect(exchange, SERVER_KEY_EXCHANGE, io)
+    let offer: ServerKeyExchange!Alert = read_server_key_exchange(exchange)
+    if offer.error != null {
+        return c->abort(offer.error, io)
+    }
+    // The server's signature, over both randoms and its parameters (RFC 8422, 5.4).
+    var signed: List<u8> = randoms.clone()
+    signed->append(offer.params.rest(exchange))
+    let signature: []u8 = offer.signature.rest(exchange)
+    let checked: !Alert = verify_signature12(chain[0].public_key, offer.scheme, signed, signature)
+    if checked.error != null {
+        return c->abort(checked.error, io)
+    }
+    let group: ?Group = group12(offer.group)
+    if group == null {
+        return c->abort(Alert.IllegalParameter, io)
+    }
+    let share = KeyShare.new(group, io)
+    let premaster: crypto::Secret!Alert = share.agree(offer.public.rest(exchange))
+    if premaster.error != null {
+        return c->abort(premaster.error, io)
+    }
+    transcript->append(own exchange)
+
+    var done: List<u8> = try c->next_message(io)
+    let requested: bool
+    if done[0] == CERTIFICATE_REQUEST {
+        let request_read: !Alert = read_certificate_request12(done)
+        if request_read.error != null {
+            return c->abort(request_read.error, io)
+        }
+        transcript->append(own done)
+        requested = true
+        done = try c->next_message(io)
+    } else {
+        requested = false
+    }
+    try c->expect(done, SERVER_HELLO_DONE, io)
+    if done.len() != 4 {
+        return c->abort(Alert.DecodeError, io)
+    }
+    // The server sends nothing after it until this client's flight.
+    if c.messages.len() > 0 {
+        return c->abort(Alert.UnexpectedMessage, io)
+    }
+    transcript->append(own done)
+
+    // This client's flight: an empty Certificate where one was asked for (RFC 5246, 7.4.6),
+    // its key share, its ChangeCipherSpec, then its Finished, the first record under its key;
+    // its records in one write, as Go's and BoringSSL's, so a server that refuses one and
+    // closes is heard, its alert read, never a later write to the closed connection.
+    var flight = List<u8>.new()
+    if requested {
+        let empty: List<u8> = message(CERTIFICATE, [u8(0), 0, 0])
+        flight->append(c->seal(HANDSHAKE, empty))
+        transcript->append(own empty)
+    }
+    var point = List<u8>.new()
+    point->push(u8(share.public.len()))
+    point->append(own share.public)
+    let key_exchange: List<u8> = message(CLIENT_KEY_EXCHANGE, point)
+    flight->append(c->seal(HANDSHAKE, key_exchange))
+    transcript->append(own key_exchange)
+    let master: crypto::Secret = master_secret(
+        hash,
+        premaster,
+        read.extended_master_secret,
+        randoms,
+        transcript,
+    )
+    flight->append(c->seal(CHANGE_CIPHER_SPEC, [u8(1)]))
+    c.keys = suite.key_block(master, client_random, server_random)
+    c.read_clear = true
+    let mine: List<u8> = message(
+        FINISHED,
+        verify_data(hash, master, "client finished", transcript).bytes(),
+    )
+    flight->append(c->seal(HANDSHAKE, mine))
+    transcript->append(own mine)
+    try c.conn->write(flight, io)
+
+    try c->change_cipher_spec(io)
+    let finished: List<u8> = try c->next_message(io)
+    try c->expect(finished, FINISHED, io)
+    // One of another length doesn't equal it, as BoringSSL reads it: `DecryptError`.
+    let expected: crypto::Secret = verify_data(hash, master, "server finished", transcript)
+    if !crypto::constant_time_equal(finished[4..], expected.bytes()) {
+        return c->abort(Alert.DecryptError, io)
+    }
+    // The handshake ends with the Finished's record: a message after it in the record would
+    // begin a renegotiation, refused.
+    if c.messages.len() > 0 {
+        return c->abort(Alert.UnexpectedMessage, io)
+    }
+}
+
+// Reads the server's ChangeCipherSpec (RFC 5246, 7.1), which turns its key on: a record of
+// its own, after a whole message, its one byte 1. Warnings before it are passed over, as
+// many as `next_message` passes; any other record ends the handshake, as `next_message`
+// would, an alert heard among them.
+fn (c: mut Connection)->change_cipher_spec(io: std::Io) !std::IoError {
+    var useless: usize = 0
+    for {
+        let record: Opened = try c->next_record(io)
+        if record.content_type == CHANGE_CIPHER_SPEC && c.messages.len() == 0 {
+            if !record.middlebox() {
+                return c->abort(Alert.IllegalParameter, io)
+            }
+            c.read_clear = false
+            return
+        }
+        if c.passed_over(record) && useless < MAX_USELESS {
+            useless += 1
+            continue
+        }
+        if record.content_type == ALERT {
+            return c->heard_in_handshake(record)
+        }
+        return c->abort(Alert.UnexpectedMessage, io)
+    }
+}
+
+// Whether the leaf's key `key` is of the kind `suite` takes: ECDSA's P-256 or P-384, or RSA;
+// one `std::crypto` doesn't verify with (null) is of neither.
+fn key_fits(key: ?crypto::PublicKey, suite: Suite) bool {
+    if key == null {
+        return false
+    }
+    return (key.curve_bits() != 0) == suite.ecdsa()
+}
+
+// The group of TLS 1.2 whose number a ServerKeyExchange names: X25519 or P-256, those
+// offered that 1.2 has. X25519MLKEM768 is TLS 1.3's alone (draft-ietf-tls-ecdhe-mlkem, 3):
+// null, as any other.
+fn group12(code: u16) ?Group {
+    let group: ?Group = group_of(code)
+    if group == Group.X25519 || group == Group.Secp256r1 {
+        return group
+    }
+    return null
+}
+
+// The master secret of the (EC)DHE secret `premaster` (RFC 5246, 8.1): of the randoms,
+// `randoms`, the client's first; where `extended`, of the session hash instead, the hash of
+// the transcript through the ClientKeyExchange, `transcript` (RFC 7627, 4), which ties it to
+// the whole handshake.
+fn master_secret(
+    hash: crypto::HashAlgorithm,
+    premaster: crypto::Secret,
+    extended: bool,
+    randoms: []u8,
+    transcript: []u8,
+) crypto::Secret {
+    if extended {
+        return prf(
+            hash,
+            premaster,
+            "extended master secret",
+            hash.digest(transcript),
+            MASTER_SECRET_LEN,
+        )
+    }
+    return prf(hash, premaster, "master secret", randoms, MASTER_SECRET_LEN)
+}
+
+// TLS 1.2's PRF (RFC 5246, 5): `n` bytes of P_hash of `secret`, of `label` then `seed`, with
+// the suite's hash.
+fn prf(
+    hash: crypto::HashAlgorithm,
+    secret: crypto::Secret,
+    label: String,
+    seed: []u8,
+    n: usize,
+) crypto::Secret {
+    var input = List<u8>.from(label)
+    input->append(seed)
+    return secret.p_hash(hash, input, n)
+}
+
+// The verify_data of a Finished (RFC 5246, 7.4.9): of `label`, "client finished" or "server
+// finished", and the transcript `messages`. Compared with `crypto::constant_time_equal`,
+// never `==`.
+fn verify_data(
+    hash: crypto::HashAlgorithm,
+    master: crypto::Secret,
+    label: String,
+    messages: []u8,
+) crypto::Secret {
+    return prf(hash, master, label, hash.digest(messages), VERIFY_DATA_LEN)
+}
+
+// The client's record keys of the suite from the master secret (RFC 5246, 6.3): the key block,
+// of the randoms server's first, cut into the client's key, the server's, the client's IV and
+// the server's, as its AEAD's lengths say.
+fn (suite: Suite).key_block(
+    master: crypto::Secret,
+    client_random: []u8,
+    server_random: []u8,
+) RecordKeys {
+    let key_len: usize = suite.aead().key_len()
+    let iv_len: usize
+    if suite.explicit_nonce() {
+        iv_len = GCM_SALT_LEN
+    } else {
+        iv_len = IV_LEN
+    }
+    var seed = List<u8>.from(server_random)
+    seed->append(client_random)
+    let block: crypto::Secret = prf(
+        suite.hash_algorithm(),
+        master,
+        "key expansion",
+        seed,
+        2 * (key_len + iv_len),
+    )
+    let bytes: []u8 = block.bytes()
+    let ivs: usize = 2 * key_len
+    return RecordKeys{
+        write: RecordKey.tls12(suite, bytes[..<key_len], bytes[ivs..<(ivs + iv_len)]),
+        read: RecordKey.tls12(suite, bytes[key_len..<ivs], bytes[(ivs + iv_len)..]),
+    }
+}
+
+// The certificates of the TLS 1.2 Certificate `bytes` (RFC 5246, 7.4.2), the server's own
+// first, each parsed: an empty list, or an empty certificate, is `DecodeError`, a certificate
+// that doesn't parse `BadCertificate`.
+fn read_certificate12(bytes: []u8) List<x509::Certificate>!Alert {
+    var r = Cursor.over(bytes)
+    try r->take(4)
+    var list: Cursor = try r->vector24(bytes)
+    try r.finish()
+    if list.empty() {
+        return Alert.DecodeError
+    }
+    var chain = List<x509::Certificate>.new()
+    for !list.empty() {
+        let data: Cursor = try list->vector24(bytes)
+        if data.empty() {
+            return Alert.DecodeError
+        }
+        let parsed: x509::Certificate!x509::ParseError = x509::Certificate.parse(data.rest(bytes))
+        if parsed.error != null {
+            return Alert.BadCertificate
+        }
+        chain->push(own parsed)
+    }
+    return chain
+}
+
+// A ServerKeyExchange of ECDHE read (RFC 8422, 5.4): the group named, the server's key,
+// `params`, the bytes its signature covers after the randoms, then the scheme and the
+// signature, each `bytes[at..<end]` of the message.
+struct ServerKeyExchange {
+    group: u16,
+    public: Cursor,
+    params: Cursor,
+    scheme: u16,
+    signature: Cursor,
+}
+
+// Reads the ServerKeyExchange `bytes`: a named curve, the one form TLS 1.2 still allows (RFC
+// 8422, 5.4; another is `IllegalParameter`), a key of a byte at least, a scheme and a
+// signature.
+fn read_server_key_exchange(bytes: []u8) ServerKeyExchange!Alert {
+    var r = Cursor.over(bytes)
+    try r->take(4)
+    let start: usize = r.at
+    let curve_type: u8 = try r->byte(bytes)
+    let group: u16 = try r->uint16(bytes)
+    let public: Cursor = try r->vector8(bytes)
+    let params = Cursor{ at: start, end: r.at }
+    let scheme: u16 = try r->uint16(bytes)
+    let signature: Cursor = try r->vector16(bytes)
+    try r.finish()
+    if curve_type != NAMED_CURVE {
+        return Alert.IllegalParameter
+    }
+    if public.empty() {
+        return Alert.DecodeError
+    }
+    return ServerKeyExchange{
+        group: group,
+        public: public,
+        params: params,
+        scheme: scheme,
+        signature: signature,
+    }
+}
+
+// Reads the TLS 1.2 CertificateRequest `bytes` (RFC 5246, 7.4.4) for its shape alone, as
+// this client sends no certificate: certificate types, at least one; schemes, at least one;
+// distinguished names, each of a byte at least; nothing after them. Another shape is
+// `DecodeError`.
+fn read_certificate_request12(bytes: []u8) !Alert {
+    var r = Cursor.over(bytes)
+    try r->take(4)
+    let types: Cursor = try r->vector8(bytes)
+    let schemes: Cursor = try r->vector16(bytes)
+    var names: Cursor = try r->vector16(bytes)
+    try r.finish()
+    if types.empty() || schemes.empty() || (schemes.end - schemes.at) % 2 != 0 {
+        return Alert.DecodeError
+    }
+    for !names.empty() {
+        let name: Cursor = try names->vector16(bytes)
+        if name.empty() {
+            return Alert.DecodeError
+        }
+    }
+}
+
+// Whether `signature` is the server's, by its certificate's key `key`, over `content`, with
+// `scheme`, in TLS 1.2 (RFC 5246, 7.4.1.4.1; RFC 8422, 5.10): a scheme this client offered
+// (`client_hello`), of the key's kind, else `IllegalParameter`; SHA-1's, which it doesn't
+// offer, among them. ECDSA's name a hash and not a curve here, so a P-256 key may sign with
+// SHA-384 and a P-384 one with SHA-256; RSA's are PSS's, as TLS 1.3's, and PKCS#1 v1.5's. A
+// key `std::crypto` doesn't verify with (null) is `UnsupportedCertificate`; a signature that
+// doesn't verify, `DecryptError`.
+fn verify_signature12(key: ?crypto::PublicKey, scheme: u16, content: []u8, signature: []u8) !Alert {
+    if key == null {
+        return Alert.UnsupportedCertificate
+    }
+    let alg: ?crypto::SignatureAlgorithm = scheme_algorithm(scheme)
+    if alg == null {
+        return Alert.IllegalParameter
+    }
+    let verified: !crypto::CryptoError = key.verify(alg, content, signature)
+    if verified.error != null {
+        return signature_alert(verified.error)
+    }
+}

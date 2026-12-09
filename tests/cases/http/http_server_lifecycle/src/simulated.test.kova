@@ -1,0 +1,372 @@
+import std
+import std::http
+import std::net
+import std::testing
+import std::time
+
+// Each test runs the shop's server on the simulated network beside a client task, which
+// runs a script, below, then requests the shutdown: `got` is what the client read, an answer
+// for each request in the order the script sends them, then how each wait of `wait` ended.
+
+test "a handler that fails is answered 500, and the failure written to standard error" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    let got: List<String> = try serve_while(http::Limits{ .. }, Script.Broken, 0s, io)
+    testing::expect_eq(
+        got[0],
+        "HTTP/1.1 500 Internal Server Error\ncontent-length: 0\nconnection: close\n\n",
+    )
+    testing::expect_eq(
+        sim.stderr(),
+        "http::serve: GET /broken: the handler failed with no such file or directory, and was answered 500\n",
+    )
+}
+
+test "a handler's io stops once its client has gone" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let start: std::Instant = time::monotonic(io)
+    let got: List<String> = try serve_while(http::Limits{ .. }, Script.Leaves, 0s, io)
+    testing::expect_eq(got[0], "waited: cancelled: the `io` it went through has stopped")
+    testing::expect_eq(time::monotonic(io) - start, 1s)
+}
+
+test "shutdown: accepting ends, an idle connection closes, an exchange in progress ends" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    for delay in [0s, 500ms] {
+        let start: std::Instant = time::monotonic(io)
+        let got: List<String> = try serve_while(http::Limits{ .. }, Script.Shutdown, delay, io)
+        testing::expect_eq(got[0], "closed at ${1s + delay}")
+        testing::expect_eq(
+            got[1],
+            "HTTP/1.1 200 OK\ncontent-type: text/plain; charset=utf-8\ncontent-length: 4\nconnection: close\n\nslow",
+        )
+        testing::expect_eq(time::monotonic(io) - start, 2s)
+    }
+}
+
+test "shutdown: an exchange past the grace period is cancelled, and nothing sent" (
+    sim: testing::World,
+) {
+    let limits = http::Limits{ grace: 500ms, .. }
+    let io: std::Io = sim.io()
+    for delay in [0s, 250ms] {
+        let start: std::Instant = time::monotonic(io)
+        let got: List<String> = try serve_while(limits, Script.Shutdown, delay, io)
+        testing::expect_eq(got[0], "closed at ${1s + delay}")
+        testing::expect_eq(got[1], "")
+        testing::expect_eq(time::monotonic(io) - start, 1500ms + delay)
+    }
+}
+
+// What the client task does.
+enum Script {
+    Simple,
+    Bodies,
+    KeepAlive,
+    Continue,
+    Refusals,
+    Heads,
+    Staged,
+    ChunkLines,
+    Broken,
+    Leaves,
+    Shutdown,
+}
+
+// Serves the shop on a new listener while the client task runs `script`, and gives what it
+// read.
+fn serve_while(
+    limits: http::Limits,
+    script: Script,
+    delay: std::Duration,
+    io: std::Io,
+) List<String>!std::IoError {
+    var listener = try net::Listener.open("127.0.0.1:0", io)
+    let address = "127.0.0.1:${listener.port()}"
+    let shutdown = std::Stop.new()
+    let stop_serving: std::Stop = shutdown.after(delay)
+    let app = App{ waits: std::Mutex<List<String>>.new(List<String>.new()) }
+    let read: List<String>
+    taskgroup (io) {
+        spawn http::serve(
+            mut listener,
+            own routes(),
+            app,
+            limits,
+            stop_serving,
+            http::report_faults_to_stderr,
+            io,
+        )
+        read = try spawn run(address, script, shutdown, io)
+    }
+    var got: List<String> = own read
+    lock app.waits {
+        for w in app.waits {
+            got->push("waited: ${w}")
+        }
+    }
+    return got
+}
+
+// Runs `script`, then requests the shutdown.
+fn run(
+    address: String,
+    script: Script,
+    shutdown: std::Stop,
+    io: std::Io,
+) List<String>!std::IoError {
+    let got: List<String>!std::IoError = run_script(address, script, shutdown, io)
+    shutdown.request()
+    if got.error != null {
+        return got.error
+    }
+    return got
+}
+
+fn run_script(
+    address: String,
+    script: Script,
+    shutdown: std::Stop,
+    io: std::Io,
+) List<String>!std::IoError {
+    match script {
+        Script.Simple => return try simple(address, io)
+        Script.Bodies => return try bodies(address, io)
+        Script.KeepAlive => return try keep_alive(address, io)
+        Script.Continue => return try go_on(address, io)
+        Script.Refusals => {
+            return try asks(
+                address,
+                [
+                    "POST /items HTTP/1.1\r\nhost: shop\r\ncontent-length: 10\r\n\r\nabc",
+                    "GET /items/1 HTTP/1.1\r\nhost: shop\r\ncookie: 0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789\r\n\r\n",
+                    "BREW /pot HTTP/1.1\r\nhost: shop\r\n\r\n",
+                    "GET /items/1 HTTP/2.0\r\nhost: shop\r\n\r\n",
+                    "GET /items/1 HTTP/1.1\r\nhost : shop\r\n\r\n",
+                    "GET /items/1 HTTP/1.1\r\nhost: shop\rcontent-length: 5\r\n\r\n",
+                    framing_flood(),
+                ],
+                io,
+            )
+        }
+        Script.Heads => return try heads(address, io)
+        Script.Staged => return try staged(address, io)
+        Script.ChunkLines => {
+            return try asks(
+                address,
+                [
+                    chunked("3;name=a\r\nann\r\n0\r\nnote: x\r\n\r\n"),
+                    chunked("3\nann\r\n0\r\n\r\n"),
+                    chunked("3\r\nann\n0\r\n\r\n"),
+                    chunked("3;a\rb\r\nann\r\n0\r\n\r\n"),
+                    chunked("3\r\nann\r\n0\r\nnote: x\n\r\n"),
+                    chunked("3\r\nann\r\n0\r\n\n"),
+                ],
+                io,
+            )
+        }
+        Script.Broken => {
+            return try asks(address, ["GET /broken HTTP/1.1\r\nhost: shop\r\n\r\n"], io)
+        }
+        Script.Leaves => return try leaves(address, io)
+        Script.Shutdown => return try shutting_down(address, shutdown, io)
+    }
+}
+
+// A `POST` of `chunks`, framed as chunks.
+fn chunked(chunks: String) String {
+    return "POST /items HTTP/1.1\r\nhost: shop\r\ntransfer-encoding: chunked\r\n\r\n${chunks}"
+}
+
+// A body its handler leaves unread whose chunks' lines are 4 KB for each byte: `std`
+// stops reading past 16 KiB of framing, and closes the connection after the answer.
+fn framing_flood() String {
+    var out = ""
+    out->append("GET /items/1 HTTP/1.1\r\nhost: shop\r\ntransfer-encoding: chunked\r\n\r\n")
+    let extension = String.from(List<u8>.filled(4000, 'e'))
+    for _ in 0..<5 {
+        out->append("1;${extension}\r\na\r\n")
+    }
+    out->append("0\r\n\r\n")
+    return out
+}
+
+fn simple(address: String, io: std::Io) List<String>!std::IoError {
+    var got: List<String> = try asks(
+        address,
+        [
+            "GET /items/5 HTTP/1.1\r\nhost: shop\r\n\r\n",
+            "GET /items/7 HTTP/1.1\r\nhost: shop\r\n\r\n",
+            "GET /nothing HTTP/1.1\r\nhost: shop\r\n\r\n",
+            "DELETE /items/5 HTTP/1.1\r\nhost: shop\r\n\r\n",
+            "GET /items/new HTTP/1.1\r\nhost: shop\r\n\r\n",
+        ],
+        io,
+    )
+    var c = try Client.open(address, io)
+    try c->send("HEAD /items/5 HTTP/1.1\r\nhost: shop\r\n\r\n", io)
+    let head: String = try c->answer(true, io)
+    got->push(own head)
+    try c->send("OPTIONS /items HTTP/1.1\r\nhost: shop\r\n\r\n", io)
+    let options: String = try c->answer(false, io)
+    got->push(own options)
+    return got
+}
+
+fn bodies(address: String, io: std::Io) List<String>!std::IoError {
+    return try asks(
+        address,
+        [
+            "POST /items HTTP/1.1\r\nhost: shop\r\ncontent-type: text/plain\r\ncontent-length: 3\r\n\r\nann",
+            "POST /items HTTP/1.1\r\nhost: shop\r\ntransfer-encoding: chunked\r\n\r\n4\r\nbob \r\n6\r\nand cy\r\n0\r\n\r\n",
+            "POST /items HTTP/1.1\r\nhost: shop\r\ncontent-length: 100\r\n\r\n",
+            "POST /items HTTP/1.1\r\nhost: shop\r\ntransfer-encoding: chunked\r\n\r\na\r\n0123456789\r\na\r\n0123456789\r\n0\r\n\r\n",
+            "POST /items HTTP/1.1\r\nhost: shop\r\ntransfer-encoding: chunked\r\n\r\nzz\r\nann\r\n0\r\n\r\n",
+            "POST /items HTTP/1.1\r\nhost: shop\r\ncontent-length: 3\r\ntransfer-encoding: chunked\r\n\r\nann",
+            "POST /items HTTP/1.1\r\nhost: shop\r\ncontent-length: 0\r\n\r\n",
+        ],
+        io,
+    )
+}
+
+// Two requests, one after the other, the first with a body its handler leaves, which `std`
+// reads past; then two sent at once, the last asking to close.
+fn keep_alive(address: String, io: std::Io) List<String>!std::IoError {
+    var got = List<String>.new()
+    var c = try Client.open(address, io)
+    try c->send("GET /items/1 HTTP/1.1\r\nhost: shop\r\ncontent-length: 3\r\n\r\nxyz", io)
+    let first: String = try c->answer(false, io)
+    got->push(own first)
+    try c->send("POST /items HTTP/1.1\r\nhost: shop\r\ncontent-length: 3\r\n\r\ndee", io)
+    let second: String = try c->answer(false, io)
+    got->push(own second)
+    try c->send(
+        "GET /items/3 HTTP/1.1\r\nhost: shop\r\n\r\nGET /items/4 HTTP/1.1\r\nhost: shop\r\nconnection: close\r\n\r\n",
+        io,
+    )
+    for _ in 0..<3 {
+        let a: String = try c->answer(false, io)
+        got->push(own a)
+    }
+    return got
+}
+
+// A body sent once the server answers `100 Continue`; one over the limit is refused first.
+fn go_on(address: String, io: std::Io) List<String>!std::IoError {
+    var got = List<String>.new()
+    var c = try Client.open(address, io)
+    try c->send(
+        "POST /items HTTP/1.1\r\nhost: shop\r\nexpect: 100-continue\r\ncontent-length: 3\r\n\r\n",
+        io,
+    )
+    let go: String = try c->answer(false, io)
+    got->push(own go)
+    try c->send("eve", io)
+    let created: String = try c->answer(false, io)
+    got->push(own created)
+    let refused: String = try ask(
+        address,
+        "POST /items HTTP/1.1\r\nhost: shop\r\nexpect: 100-continue\r\ncontent-length: 100\r\n\r\n",
+        io,
+    )
+    got->push(own refused)
+    return got
+}
+
+// Heads `std` reads or refuses, each on a connection of its own; then an HTTP/1.0 request
+// asking to keep its connection, and what follows its answer.
+fn heads(address: String, io: std::Io) List<String>!std::IoError {
+    var got: List<String> = try asks(
+        address,
+        [
+            "GET /items/2 HTTP/1.1\nhost: shop\n\n",
+            "GET /items/2 HTTP/1.1\r\n\r\n",
+            "GET /items/2 HTTP/1.1\r\nhost: shop\r\nhost: shop\r\n\r\n",
+            "GET /items/3 HTTP/1.0\r\n\r\n",
+            "GET http://shop/items/9?q=1 HTTP/1.1\r\nhost: shop\r\n\r\n",
+            "GET http://shop HTTP/1.1\r\nhost: shop\r\n\r\n",
+            "GET https://shop?q=1 HTTP/1.1\r\nhost: shop\r\n\r\n",
+            "GET shop/items/9 HTTP/1.1\r\nhost: shop\r\n\r\n",
+            "GET http://ann:pw@shop:8080/items/4 HTTP/1.1\r\nhost: shop\r\n\r\n",
+            "GET http://ann@shop:8080 HTTP/1.1\r\nhost: shop\r\n\r\n",
+            "GET http:///items/4 HTTP/1.1\r\nhost: shop\r\n\r\n",
+            "GET /items/4 HTTP/1.0\r\nhost: a\r\nhost: b\r\n\r\n",
+        ],
+        io,
+    )
+    var c = try Client.open(address, io)
+    try c->send("GET /items/5 HTTP/1.0\r\nconnection: keep-alive\r\n\r\n", io)
+    for _ in 0..<2 {
+        let a: String = try c->answer(false, io)
+        got->push(own a)
+    }
+    return got
+}
+
+// A request `std` refuses, sent with more bytes: the answer, then the end of the server's
+// side, then bytes sent each 700 ms, until the server, having read them for `head_time`,
+// closes, and a write fails.
+fn staged(address: String, io: std::Io) List<String>!std::IoError {
+    var got = List<String>.new()
+    let start: std::Instant = time::monotonic(io)
+    var c = try Client.open(address, io)
+    try c->send("GET /items/2 HTTP/1.1\r\ncontent-length: 5\r\n\r\nabcde", io)
+    for _ in 0..<2 {
+        let a: String = try c->answer(false, io)
+        got->push(own a)
+    }
+    var sent: std::Duration = time::monotonic(io) - start
+    for {
+        try time::sleep(700ms, io)
+        if c->send("x", io).error != null {
+            got->push("sent until ${sent}, then reset")
+            return got
+        }
+        sent = time::monotonic(io) - start
+    }
+}
+
+// Sends a request whose handler waits an hour, then leaves at once, and gives the server a
+// second.
+fn leaves(address: String, io: std::Io) List<String>!std::IoError {
+    try send_and_leave(address, "GET /wait HTTP/1.1\r\nhost: shop\r\n\r\n", io)
+    try time::sleep(1s, io)
+    return List<String>.new()
+}
+
+fn send_and_leave(address: String, request: String, io: std::Io) !std::IoError {
+    var c = try Client.open(address, io)
+    try c->send(request, io)
+}
+
+// An idle connection and a slow exchange, with the shutdown requested a second in.
+fn shutting_down(address: String, shutdown: std::Stop, io: std::Io) List<String>!std::IoError {
+    let idle: String
+    let late: String
+    taskgroup (io) {
+        idle = try spawn idle_until_closed(address, io)
+        late = try spawn ask(address, "GET /slow HTTP/1.1\r\nhost: shop\r\n\r\n", io)
+        spawn request_at(1s, shutdown, io)
+    }
+    var got = List<String>.new()
+    got->push(own idle)
+    got->push(own late)
+    return got
+}
+
+// Opens a connection and sends nothing: when the server closed it.
+fn idle_until_closed(address: String, io: std::Io) String!std::IoError {
+    let start: std::Instant = time::monotonic(io)
+    var c = try Client.open(address, io)
+    let a: String = try c->answer(false, io)
+    return "closed at ${time::monotonic(io) - start}${a}"
+}
+
+fn request_at(after: std::Duration, stop: std::Stop, io: std::Io) {
+    if time::sleep(after, io).error == null {
+        stop.request()
+    }
+}

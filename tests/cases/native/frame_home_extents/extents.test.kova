@@ -1,0 +1,113 @@
+import std
+import std::ptr
+import std::testing
+
+struct Entry implements std::Cleanup {
+    drops: Ptr<u64>,
+    name: String,
+    payload: [3]u64,
+}
+
+fn (e: mut Entry)->cleanup() {
+    ptr::write(e.drops, ptr::read(e.drops) + 1)
+}
+
+fn entry(drops: Ptr<u64>, n: u64) Entry {
+    return Entry{
+        drops: drops,
+        name: "long enough for heap allocation, entry ${n}",
+        payload: [n, n + 2, n + 4],
+    }
+}
+
+fn twice(f: fn() u64) u64 {
+    return f() + f()
+}
+
+fn choice(n: u64, last: bool) usize {
+    let bit: usize = usize(n & 1)
+    if last {
+        return bit +% 1
+    }
+    return bit
+}
+
+fn (e: Entry).score(last: bool) u64 {
+    return twice(fn() u64 {
+        return e.payload[choice(e.payload[0], last)] + u64(e.name.len())
+    })
+}
+
+fn specialized(drops: Ptr<u64>, n: u64, last: bool) u64 {
+    let a: u64 = entry(drops, n).score(last)
+    let b: u64 = entry(drops, n + 1).score(last)
+    return a + b
+}
+
+test "a scoped closure reads both borrowed temporary records before their drops" {
+    var drops: u64 = 0
+    let counter: Ptr<u64> = ptr::of(mut drops)
+    let size: u64 = u64("long enough for heap allocation, entry 0".len())
+    testing::expect_eq(specialized(counter, 1, false), 10 + 4 * size)
+    testing::expect_eq(specialized(counter, 1, true), 18 + 4 * size)
+    testing::expect_eq(drops, 4)
+}
+
+iterator (e: Entry).values() u64 {
+    for item in e.payload {
+        yield item + u64(e.name.len())
+    }
+}
+
+test "iterator outline keeps the receiver until the break cleanup" {
+    var drops: u64 = 0
+    let counter: Ptr<u64> = ptr::of(mut drops)
+    let size: u64 = u64("long enough for heap allocation, entry 0".len())
+    var sum: u64 = 0
+    for i in entry(counter, 2).values() {
+        sum += i
+        sum += entry(counter, 4).score(false)
+        testing::expect_eq(drops, 1)
+        break
+    }
+    testing::expect_eq(sum, 10 + 3 * size)
+    testing::expect_eq(drops, 2)
+}
+
+enum Failure implements std::Error, std::Equality {
+    Stopped,
+}
+
+fn shift(fail: bool) usize!Failure {
+    if fail {
+        return Failure.Stopped
+    }
+    return 2
+}
+
+fn index(drops: Ptr<u64>, fail: bool) u64!Failure {
+    return entry(drops, 7).payload[try shift(fail)] + entry(drops, 2).score(false)
+}
+
+test "failed try drops the live home without touching the later one" {
+    var drops: u64 = 0
+    let counter: Ptr<u64> = ptr::of(mut drops)
+    let size: u64 = u64("long enough for heap allocation, entry 0".len())
+    testing::expect_err(index(counter, true), Failure.Stopped)
+    testing::expect_eq(drops, 1)
+    testing::expect_eq(try index(counter, false), 15 + 2 * size)
+    testing::expect_eq(drops, 3)
+}
+
+fn checked(drops: Ptr<u64>, n: u64) u64 {
+    return u64(u8.checked(entry(drops, n).payload[0]) ?? 1) + entry(drops, 2).score(false)
+}
+
+test "a failed conversion keeps the pending owner live through the nonfatal exit" {
+    var drops: u64 = 0
+    let counter: Ptr<u64> = ptr::of(mut drops)
+    let size: u64 = u64("long enough for heap allocation, entry 0".len())
+    testing::expect_eq(checked(counter, 300), 5 + 2 * size)
+    testing::expect_eq(checked(counter, 7), 11 + 2 * size)
+    testing::expect_eq(drops, 4)
+}

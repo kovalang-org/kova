@@ -1,0 +1,266 @@
+import std
+import std::http
+import std::net
+import std::testing
+import std::time
+
+// Each test runs the feed's server on the simulated network beside a client task, which
+// runs a script, below, then requests the shutdown: `got` is what the client read, in the
+// order it read it, then what the handlers noted.
+
+test "events: two events, a ping after 15 seconds, then the shutdown ends the stream" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    let start: std::Instant = time::monotonic(io)
+    let got: List<String> = try serve_while(http::Limits{ .. }, Script.Events, io)
+    testing::expect_eq(
+        got[0],
+        "HTTP/1.1 200 OK\ncontent-type: text/event-stream\ncache-control: no-cache\ntransfer-encoding: chunked\n\n",
+    )
+    testing::expect_eq(got[1], "data: one\n\n")
+    testing::expect_eq(got[2], "data: two\n\n")
+    testing::expect_eq(got[3], ": ping\n\n")
+    testing::expect_eq(got[4], "at 15s")
+    testing::expect_eq(got[5], "end")
+    testing::expect_eq(got[6], "")
+    testing::expect_eq(time::monotonic(io) - start, 15s)
+}
+
+test "a client that leaves ends the handler: its io stops" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let start: std::Instant = time::monotonic(io)
+    let got: List<String> = try serve_while(http::Limits{ .. }, Script.Leaves, io)
+    testing::expect_eq(got[0], "data: tick\n\n")
+    testing::expect_eq(got[1], "ticks: cancelled: the `io` it went through has stopped")
+    testing::expect_eq(time::monotonic(io) - start, 2s)
+}
+
+test "discard: the client sees the answer end early" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let got: List<String> = try serve_while(http::Limits{ .. }, Script.Discard, io)
+    testing::expect_eq(got[0], "data: partial\n\n")
+    testing::expect_eq(got[1], "closed early")
+}
+
+test "an error after the stream opened aborts the exchange, and is written to standard error" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    let got: List<String> = try serve_while(http::Limits{ .. }, Script.Fails, io)
+    testing::expect_eq(got[0], "data: first\n\n")
+    testing::expect_eq(got[1], "closed early")
+    testing::expect_eq(
+        sim.stderr(),
+        "http::serve: GET /failing: the handler failed with no such file or directory after its stream had started, and the exchange was aborted\n",
+    )
+}
+
+test "a finished stream keeps the connection; HEAD sends the head alone; another answer returned is reported" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    let got: List<String> = try serve_while(http::Limits{ .. }, Script.KeepAlive, io)
+    testing::expect_eq(got[0], "HTTP/1.1 200 OK\ntransfer-encoding: chunked\n\n")
+    testing::expect_eq(got[1], "hello")
+    testing::expect_eq(got[2], "end")
+    testing::expect_eq(got[3], "HTTP/1.1 200 OK\ntransfer-encoding: chunked\n\n")
+    testing::expect_eq(got[4], "HTTP/1.1 200 OK\ntransfer-encoding: chunked\n\n")
+    testing::expect_eq(got[5], "once")
+    testing::expect_eq(got[6], "end")
+    testing::expect_eq(
+        sim.stderr(),
+        "http::serve: GET /twice: the handler opened a stream and returned another answer, 500, which was not sent: the client has the stream's; return the stream's own, `return try out.finish(io)` or `return out.discard()`\n",
+    )
+}
+
+test "to an HTTP/1.0 client a stream has no chunks: its bytes, then the connection's end, after `finish` or `discard`" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    let got: List<String> = try serve_while(http::Limits{ .. }, Script.Http10, io)
+    testing::expect_eq(got[0], "HTTP/1.1 200 OK\nconnection: close\n\n")
+    testing::expect_eq(got[1], "hello")
+    testing::expect_eq(
+        got[2],
+        "HTTP/1.1 200 OK\ncontent-type: text/event-stream\ncache-control: no-cache\nconnection: close\n\n",
+    )
+    testing::expect_eq(got[3], "data: partial\n\n")
+}
+
+// What the client task does.
+enum Script {
+    Events,
+    Leaves,
+    Discard,
+    Fails,
+    KeepAlive,
+    Http10,
+}
+
+// Serves the feed on a new listener while the client task runs `script`, and gives what it
+// read, then what the handlers noted.
+fn serve_while(limits: http::Limits, script: Script, io: std::Io) List<String>!std::IoError {
+    var listener = try net::Listener.open("127.0.0.1:0", io)
+    let address = "127.0.0.1:${listener.port()}"
+    let channel = std::Channel<String>.new(8)
+    let app = App{
+        feed: Feed{ events: own channel.receiver },
+        shutdown: std::Stop.new(),
+        notes: std::Mutex<List<String>>.new(List<String>.new()),
+    }
+    let read: List<String>
+    taskgroup (io) {
+        spawn http::serve(
+            mut listener,
+            own routes(),
+            app,
+            limits,
+            app.shutdown,
+            http::report_faults_to_stderr,
+            io,
+        )
+        read = try spawn run(address, script, channel.sender, app.shutdown, io)
+    }
+    var got: List<String> = own read
+    lock app.notes {
+        for n in app.notes {
+            got->push(n.clone())
+        }
+    }
+    return got
+}
+
+// Runs `script`, then requests the shutdown.
+fn run(
+    address: String,
+    script: Script,
+    sender: std::Sender<String>,
+    shutdown: std::Stop,
+    io: std::Io,
+) List<String>!std::IoError {
+    let got: List<String>!std::IoError = run_script(address, script, sender, shutdown, io)
+    shutdown.request()
+    if got.error != null {
+        return got.error
+    }
+    return got
+}
+
+fn run_script(
+    address: String,
+    script: Script,
+    sender: std::Sender<String>,
+    shutdown: std::Stop,
+    io: std::Io,
+) List<String>!std::IoError {
+    match script {
+        Script.Events => return try two_events(address, sender, shutdown, io)
+        Script.Leaves => return try leaves(address, io)
+        Script.Discard => return try pieces(address, "/short", io)
+        Script.Fails => return try pieces(address, "/failing", io)
+        Script.KeepAlive => return try keep_alive(address, io)
+        Script.Http10 => return try http10(address, io)
+    }
+}
+
+// Two events sent, a ping read after 15 seconds of none, then the shutdown, which ends
+// the stream.
+fn two_events(
+    address: String,
+    sender: std::Sender<String>,
+    shutdown: std::Stop,
+    io: std::Io,
+) List<String>!std::IoError {
+    var got = List<String>.new()
+    var c = try Client.open(address, io)
+    let start: std::Instant = time::monotonic(io)
+    try c->get("/events", false, io)
+    let head: String = try c->head(io)
+    got->push(own head)
+    for event in ["one", "two"] {
+        if sender.send(event.clone(), io).error != null {
+            return std::IoError.Other
+        }
+        let piece: String = try c->chunk(io)
+        got->push(own piece)
+    }
+    let ping: String = try c->chunk(io)
+    got->push(own ping)
+    got->push("at ${time::monotonic(io) - start}")
+    shutdown.request()
+    let last: String = try c->chunk(io)
+    got->push(own last)
+    let after: String = try c->head(io)
+    got->push(own after)
+    return got
+}
+
+// Reads the head and a tick, then leaves, and gives the server a second.
+fn leaves(address: String, io: std::Io) List<String>!std::IoError {
+    let tick: String = try first_tick(address, io)
+    try time::sleep(1s, io)
+    var got = List<String>.new()
+    got->push(own tick)
+    return got
+}
+
+fn first_tick(address: String, io: std::Io) String!std::IoError {
+    var c = try Client.open(address, io)
+    try c->get("/ticks", false, io)
+    try c->head(io)
+    return try c->chunk(io)
+}
+
+// Two pieces of the body of `path`, after its head.
+fn pieces(address: String, path: String, io: std::Io) List<String>!std::IoError {
+    var got = List<String>.new()
+    var c = try Client.open(address, io)
+    try c->get(path, false, io)
+    try c->head(io)
+    for _ in 0..<2 {
+        let piece: String = try c->chunk(io)
+        got->push(own piece)
+    }
+    return got
+}
+
+// A stream, its `HEAD`, and a stream whose handler returns another answer, on one
+// connection.
+fn keep_alive(address: String, io: std::Io) List<String>!std::IoError {
+    var got = List<String>.new()
+    var c = try Client.open(address, io)
+    try c->get("/hello", false, io)
+    let head: String = try c->head(io)
+    got->push(own head)
+    for _ in 0..<2 {
+        let piece: String = try c->chunk(io)
+        got->push(own piece)
+    }
+    try c->get("/hello", true, io)
+    let head_only: String = try c->head(io)
+    got->push(own head_only)
+    try c->get("/twice", false, io)
+    let other: String = try c->head(io)
+    got->push(own other)
+    for _ in 0..<2 {
+        let piece: String = try c->chunk(io)
+        got->push(own piece)
+    }
+    return got
+}
+
+// `/hello`, whose stream finishes, and `/short`, whose stream is discarded, each asked in
+// HTTP/1.0: the head of each, then the rest, to the connection's end.
+fn http10(address: String, io: std::Io) List<String>!std::IoError {
+    var got = List<String>.new()
+    for path in ["/hello", "/short"] {
+        var c = try Client.open(address, io)
+        try c->get_http10(path, io)
+        let head: String = try c->head(io)
+        got->push(own head)
+        let rest: String = try c->rest(io)
+        got->push(own rest)
+    }
+    return got
+}

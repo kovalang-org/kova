@@ -1,0 +1,190 @@
+// A copied view value (`?u64` from a read view) used as a plain value after
+// its call, and a write reservation after an earlier read in the same block.
+// Each test reads, writes and grows the places around such calls in a loop.
+import std::testing
+
+struct Item {
+    number: u64,
+}
+
+fn (x: Item).value(present: bool) ?u64 in x {
+    if present {
+        return x.number
+    }
+    return null
+}
+
+fn (x: Item).peek() ?u64 in x {
+    if x.number > 4 {
+        return x.number
+    }
+    return null
+}
+
+fn (x: mut Item)->bump() u64 {
+    x.number += 1
+    return x.number
+}
+
+struct Acc {
+    total: u64,
+}
+
+fn (a: mut Acc)->add(v: u64) {
+    a.total = a.total * 100 + v
+}
+
+fn (a: mut Acc)->add_ret(v: u64) u64 {
+    a.total = a.total * 100 + v
+    return v + 1
+}
+
+struct Pair {
+    a: Acc,
+    b: Item,
+    arr: [3]Acc,
+}
+
+struct Stock {
+    counts: List<u64>,
+}
+
+fn (s: Stock).count(i: usize) ?u64 in s {
+    if i < s.counts.len() {
+        return s.counts[i]
+    }
+    return null
+}
+
+fn (s: mut Stock)->set(i: usize, v: u64) {
+    s.counts[i] = v
+}
+
+fn params(n: usize, a: mut Acc, x: mut Item) {
+    for _ in 0..<n {
+        a->add(x->bump())
+    }
+}
+
+fn siblings(n: usize, p: mut Pair) {
+    for _ in 0..<n {
+        p.a->add(p.b->bump())
+    }
+}
+
+fn nested(n: usize, a: mut Acc, b: mut Acc, x: mut Item) {
+    for _ in 0..<n {
+        a->add(b->add_ret(x->bump()))
+    }
+}
+
+fn array(n: usize, p: mut Pair) {
+    for i in 0..<n {
+        p.arr[i % 3]->add(p.b->bump())
+    }
+}
+
+fn view_then_write(n: usize, p: mut Pair) u64 {
+    var sum: u64 = 0
+    for _ in 0..<n {
+        let v: ?u64 = p.b.peek()
+        p.a->add(p.b->bump())
+        if v != null {
+            sum = sum * 10 + v
+        }
+    }
+    return sum
+}
+
+fn pair(number: u64) Pair {
+    return Pair{
+        a: Acc{ total: 0 },
+        b: Item{ number: number },
+        arr: [Acc{ total: 0 }, Acc{ total: 0 }, Acc{ total: 0 }],
+    }
+}
+
+test "a copied view read in a loop, then its origin written, keeps the old value" {
+    var x = Item{ number: 7 }
+    var sum: u64 = 0
+    for _ in 0..<5 {
+        let before: ?u64 = x.value(true)
+        x.number = x.number * 2
+        if before != null {
+            sum = sum * 1000 + before
+        }
+    }
+    testing::expect_eq(sum, 7014028056112)
+}
+
+test "a view read, then its origin's list written and grown, keeps the old value" {
+    var counts = List<u64>.new()
+    counts->push(1)
+    counts->push(2)
+    var s = Stock{ counts: own counts }
+    var sum: u64 = 0
+    for i in 0..<4 {
+        let v: ?u64 = s.count(i % 2)
+        s->set(i % 2, 50 + u64(i))
+        s.counts->push(9)
+        if v != null {
+            sum = sum * 100 + v
+        }
+    }
+    testing::expect_eq(sum, 1025051)
+}
+
+test "a push onto the list a grafted view just read: the view sees the list before the push" {
+    var counts = List<u64>.new()
+    counts->push(1)
+    var s = Stock{ counts: own counts }
+    for i in 0..<40 {
+        s.counts->push((s.count(i) ?? 1000) * 2)
+    }
+    testing::expect_eq(s.counts.len(), 41)
+    testing::expect_eq(s.counts[40], 1099511627776)
+    for i in 0..<40 {
+        s->set(i, s.count(i + 1) ?? 7)
+    }
+    testing::expect_eq(s.counts[0], 2)
+    testing::expect_eq(s.counts[39], 1099511627776)
+}
+
+test "an absent view on an empty list reads no payload" {
+    let s = Stock{ counts: List<u64>.new() }
+    var absent: u64 = 0
+    for i in 0..<8 {
+        if s.count(i * 1000000007) == null {
+            absent += 1
+        }
+    }
+    testing::expect_eq(absent, 8)
+}
+
+test "a reservation crosses an earlier graft that reads the reserved place" {
+    var x = Item{ number: 3 }
+    var acc = Acc{ total: 0 }
+    for _ in 0..<3 {
+        acc->add(x.value(true) ?? 0)
+        x.number += 1
+    }
+    testing::expect_eq(acc.total, 30405)
+}
+
+test "a reservation crosses an earlier graft that writes another place: locals, parameters, sibling fields, array items, nested" {
+    var a = Acc{ total: 0 }
+    var x = Item{ number: 0 }
+    params(3, mut a, mut x)
+    testing::expect_eq(a.total, 10203)
+    var p: Pair = pair(10)
+    siblings(3, mut p)
+    testing::expect(p.a.total == 111213 && p.b.number == 13)
+    var b = Acc{ total: 0 }
+    nested(3, mut a, mut b, mut x)
+    testing::expect(a.total == 10203050607 && b.total == 40506 && x.number == 6)
+    array(5, mut p)
+    testing::expect(p.arr[0].total == 1417 && p.arr[1].total == 1518 && p.arr[2].total == 16)
+    var q: Pair = pair(2)
+    testing::expect_eq(view_then_write(5, mut q), 56)
+    testing::expect_eq(q.a.total, 304050607)
+}

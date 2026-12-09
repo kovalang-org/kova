@@ -1,0 +1,134 @@
+import std
+import std::http
+import std::net
+import std::testing
+import std::time
+import pipeline::fetch
+
+// The test's own site: each route a page's name, the status and body it is answered with,
+// and how long the site takes to answer it. A name with no route is answered 404.
+struct Route {
+    name: String,
+    status: u16,
+    body: String,
+    delay: std::Duration,
+}
+
+struct Site {
+    routes: List<Route>,
+}
+
+fn site_routes() http::Routes<Site> {
+    var table = http::Routes<Site>.new()
+    table->add(http::Method.Get, "/{name}", answer)
+    return table
+}
+
+fn answer(req: http::Request, site: Site, io: std::Io) http::Response!std::IoError {
+    let name: String = req.parameter("name")
+    for route in site.routes {
+        if route.name == name {
+            try time::sleep(route.delay, io)
+            return http::Response.text(route.status, route.body.clone())
+        }
+    }
+    return http::Response.empty(404)
+}
+
+// Serves the site at `site:80` while `run` fetches `urls` from it; stops once the run has returned.
+fn (site: Site).serve_run(urls: []String, seed: u64, io: std::Io) List<Row>!std::IoError {
+    var listener = try net::Listener.open("site:80", io)
+    let shutdown = std::Stop.new()
+    let client = http::Client.new(http::ClientConfig.standard())
+    let rows: List<Row>
+    taskgroup (io) {
+        spawn http::serve(
+            mut listener,
+            own site_routes(),
+            site,
+            http::Limits{ .. },
+            shutdown,
+            http::report_faults_to_stderr,
+            io,
+        )
+        rows = run(urls, 2min, seed, client, io)
+        shutdown.request()
+    }
+    return rows
+}
+
+test "parse skips blanks and comments" {
+    let urls: List<String> = parse_urls("# list\nhttp://a/\n\n  http://b/  \n#x\nhttp://c/")
+    testing::expect_eq(urls.len(), 3)
+    testing::expect_eq(urls[1], "http://b/")
+}
+
+test "no more than eight requests in flight" (sim: testing::World) {
+    var site = Site{ routes: List<Route>.new() }
+    var urls = List<String>.new()
+    for n in 0..<16 {
+        site.routes->push(Route{ name: "h${n}", status: 200, body: "x", delay: 1s })
+        urls->push("http://site/h${n}")
+    }
+    let io: std::Io = sim.io()
+    let start: std::Instant = time::monotonic(io)
+    let rows: List<Row> = try site.serve_run(urls, 2, io)
+    // Eight workers, two fetches each; sixteen at once would take one second.
+    testing::expect_eq(time::monotonic(io) - start, 2s)
+    for row in rows {
+        testing::expect_eq(
+            row.outcome,
+            Outcome.Done{ status: 200, bytes: 1, hash: fnv1a("x"), words: 1 },
+        )
+    }
+}
+
+test "a URL that always fails does not stop the others" (sim: testing::World) {
+    let site = Site{
+        routes: List<Route>.from([
+            Route{ name: "a", status: 200, body: "one two three", delay: 10ms },
+            Route{ name: "bad", status: 503, body: "", delay: 10ms },
+            Route{ name: "c", status: 200, body: "four", delay: 10ms },
+        ]),
+    }
+    let urls: [_]String = ["http://site/a", "http://site/bad", "http://site/c"]
+    let io: std::Io = sim.io()
+    let rows: List<Row> = try site.serve_run(urls, 3, io)
+    testing::expect_eq(
+        rows[1].outcome,
+        Outcome.Failed{ cause: fetch::FetchError.Status{ code: 503 } },
+    )
+    testing::expect_eq(rows[1].attempts, 4)
+    testing::expect_eq(
+        rows[0].outcome,
+        Outcome.Done{ status: 200, bytes: 13, hash: fnv1a("one two three"), words: 3 },
+    )
+    testing::expect_eq(
+        rows[2].outcome,
+        Outcome.Done{ status: 200, bytes: 4, hash: fnv1a("four"), words: 1 },
+    )
+}
+
+test "the overall deadline ends the run with every row filled in" (sim: testing::World) {
+    var site = Site{ routes: List<Route>.new() }
+    var urls = List<String>.new()
+    site.routes->push(Route{ name: "fast", status: 200, body: "quick", delay: 1ms })
+    urls->push("http://site/fast")
+    for n in 0..<60 {  // each slow URL takes about 21 s of time limits
+        site.routes->push(Route{ name: "slow${n}", status: 200, body: "late", delay: 1min })
+        urls->push("http://site/slow${n}")
+    }
+    let io: std::Io = sim.io()
+    let start: std::Instant = time::monotonic(io)
+    let rows: List<Row> = try site.serve_run(urls, 4, io)
+    testing::expect_eq(time::monotonic(io) - start, 2min)
+    testing::expect_eq(
+        rows[0].outcome,
+        Outcome.Done{ status: 200, bytes: 5, hash: fnv1a("quick"), words: 1 },
+    )
+    for row in rows {
+        testing::expect(row.outcome != Outcome.Pending)
+    }
+}
+
+// The real OS: the site at a port the OS picks, the analyses on threads.

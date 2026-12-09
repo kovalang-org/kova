@@ -1,0 +1,105 @@
+import std
+import std::fs
+import std::testing
+
+// One test per arm of `apply`, through `execute`, which splits the line and takes the lock.
+test "GET" {
+    let db = std::Mutex<Store>.new(Store.new())
+    testing::expect(execute("GET k", db).text == "NIL")
+    testing::expect(execute("SET k v", db).text == "OK")
+    testing::expect(execute("GET k", db).text == "OK v")
+    testing::expect(execute("GET", db).text == "ERR usage: GET key")
+}
+
+test "SET" {
+    let db = std::Mutex<Store>.new(Store.new())
+    testing::expect(execute(" SET k two words ", db).text == "OK")
+    testing::expect(execute("GET k", db).text == "OK two words")
+    testing::expect(execute("SET k", db).text == "ERR usage: SET key value")
+}
+
+test "DEL" {
+    let db = std::Mutex<Store>.new(Store.new())
+    testing::expect(execute("DEL k", db).text == "NIL")
+    testing::expect(execute("SET k v", db).text == "OK")
+    testing::expect(execute("DEL k", db).text == "OK")
+    testing::expect(execute("GET k", db).text == "NIL")
+}
+
+test "INCR" {
+    let db = std::Mutex<Store>.new(Store.new())
+    testing::expect(execute("INCR n", db).text == "OK 1")
+    testing::expect(execute("INCR n", db).text == "OK 2")
+    testing::expect(execute("SET n x", db).text == "OK")
+    testing::expect(execute("INCR n", db).text == "ERR value is not an integer")
+}
+
+test "STATS" {
+    let db = std::Mutex<Store>.new(Store.new())
+    testing::expect(execute("SET a 1", db).text == "OK")
+    testing::expect(execute("STATS", db).text == "OK keys=1 commands=2 connections=0")
+    testing::expect(execute("STATS now", db).text == "ERR usage: STATS")
+}
+
+// `_`: no case folding, so `get` is no `GET`; an empty verb and a prefix match nothing.
+test "anything else" {
+    let db = std::Mutex<Store>.new(Store.new())
+    testing::expect(execute("get k", db).text == "ERR unknown command")
+    testing::expect(execute("GE k", db).text == "ERR unknown command")
+    testing::expect(execute("GETS k", db).text == "ERR unknown command")
+    testing::expect(execute("", db).text == "ERR unknown command")
+    testing::expect(execute("QUIT", db).close)
+}
+
+// Grouped alternatives, a constant of type `String`, an empty string and escapes.
+const VERB_HELP: String = "HELP"
+
+fn kind(word: String) u8 {
+    match word {
+        "GET", "get" => return 1
+        VERB_HELP => return 2
+        "" => return 3
+        "a\tb", "\u{e9}" => return 4
+        _ => return 0
+    }
+}
+
+test "grouped alternatives, a constant, escapes" {
+    testing::expect(kind("GET") == 1 && kind("get") == 1 && kind("Get") == 0)
+    testing::expect(kind("HELP") == 2 && kind("") == 3)
+    testing::expect(kind("a\tb") == 4 && kind("é") == 4 && kind("e") == 0)
+}
+
+// A string the `match` owns, made by a call, lives until the `match` ends; the value
+// matched is only read, so a local is still there after it.
+test "an owned value matched, and a local read after" {
+    let name: String = "SET".clone()
+    var n: u32 = 0
+    match name.clone() {
+        "SET" => n = 1
+        _ => n = 2
+    }
+    match name {
+        "GET" => n += 10
+        _ => {}
+    }
+    testing::expect(n == 1 && name == "SET")
+}
+
+// A line read through a buffered reader is a view held in the reader: a `match` reads it.
+test "a line from read_line" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var to = try fs::FileWriter.open("cmds.txt", fs::IfExists.Fail, io)
+    try to->write("GET\nSET\nnope\n", io)
+    let from = try fs::FileReader.open("cmds.txt", io)
+    var input = std::BufferedReader<fs::FileReader>.new(own from)
+    var score: u32 = 0
+    for let line = try input->read_line(64, io) {
+        match line {
+            "GET" => score += 1
+            "SET" => score += 10
+            _ => score += 100
+        }
+    }
+    testing::expect(score == 111)
+}

@@ -1,0 +1,161 @@
+import std
+import std::utf8
+
+// Why a path glob pattern could not be read.
+pub enum PatternError implements std::Error, std::Equality, std::Format {
+    // A malformed character class or a trailing backslash.
+    BadPattern,
+}
+
+fn (_: PatternError).format(out: mut String) {
+    out->append("malformed path glob pattern")
+}
+
+// Match a glob pattern against the whole name as written, without reading the disk.
+// `*` matches zero or more characters other than `/`; `?` matches one UTF-8 code
+// point other than `/`. Nonempty `[...]` classes match one code point, with inclusive
+// `a-z` ranges and `^` to negate (not `!`). A class can match `/`. A backslash
+// quotes the next character. Malformed patterns give `PatternError.BadPattern`
+// even if the name already fails to match.
+pub fn matches(pattern: String, name: String) bool!PatternError {
+    var p: usize = 0
+    var n: ?usize = 0
+    for p < pattern.len() {
+        let star: bool = pattern[p] == '*'
+        if star {
+            for p < pattern.len() && pattern[p] == '*' {
+                p += 1
+            }
+            if p == pattern.len() {
+                let start: ?usize = n
+                return start != null && !name[start..].contains("/")
+            }
+        }
+        // Try this star's chunk at successive character boundaries. Once it fits,
+        // never revisit the star: at most (name.len() + 1) tries per chunk.
+        var candidate: ?usize = n
+        for {
+            let chunk: Chunk = try match_chunk(pattern, p, name, candidate)
+            let end: ?usize = chunk.name_end
+            if end != null && (chunk.pattern_end < pattern.len() || end == name.len()) {
+                p = chunk.pattern_end
+                n = end
+                break
+            }
+            if star {
+                let start: usize = candidate ?? name.len()
+                let unit: ?utf8::Decoded = name_unit(name, start)
+                if unit != null && unit.code_point != u32('/') {
+                    candidate = start + unit.encoded_length
+                    continue
+                }
+            }
+            // Finish reading the pattern, even though matching has failed.
+            p = chunk.pattern_end
+            n = null
+            break
+        }
+    }
+    return n == name.len()
+}
+
+struct Chunk {
+    pattern_end: usize,
+    name_end: ?usize,
+}
+
+// Read through the next unescaped star outside a class (or the end), checking
+// syntax even if no name bytes are left or a term has already failed to match.
+fn match_chunk(pattern: String, p_start: usize, name: String, n_start: ?usize) Chunk!PatternError {
+    var p: usize = p_start
+    var n: ?usize = n_start
+    for p < pattern.len() && pattern[p] != '*' {
+        let term: u8 = pattern[p]
+        let at: ?usize = n
+        if term == '[' || term == '?' {
+            let unit: ?utf8::Decoded = name_unit(name, at ?? name.len())
+            p += 1
+            let fits: bool
+            if term == '[' {
+                fits = try match_class(pattern, mut p, unit)
+            } else {
+                fits = unit != null && unit.code_point != u32('/')
+            }
+            if fits && at != null && unit != null {
+                n = at + unit.encoded_length
+            } else {
+                n = null
+            }
+            continue
+        }
+        if term == '\\' {
+            p += 1
+            if p == pattern.len() {
+                return PatternError.BadPattern
+            }
+        }
+        // Compare literals byte for byte, also for names that aren't valid UTF-8.
+        if at != null && at < name.len() && name[at] == pattern[p] {
+            n = at + 1
+        } else {
+            n = null
+        }
+        p += 1
+    }
+    return Chunk{ pattern_end: p, name_end: n }
+}
+
+fn match_class(pattern: String, p: mut usize, unit: ?utf8::Decoded) bool!PatternError {
+    let negated: bool = p < pattern.len() && pattern[p] == '^'
+    if negated {
+        p.* += 1
+    }
+    var hit: bool = false
+    for {
+        // A class needs at least one range, so read it before looking for `]`.
+        let lo: u32 = try class_point(pattern, mut p)
+        let hi: u32
+        if p < pattern.len() && pattern[p] == '-' {
+            p.* += 1
+            hi = try class_point(pattern, mut p)
+        } else {
+            hi = lo
+        }
+        hit = hit || (unit != null && lo <= unit.code_point && unit.code_point <= hi)
+        if p < pattern.len() && pattern[p] == ']' {
+            p.* += 1
+            return hit != negated
+        }
+    }
+}
+
+fn class_point(pattern: String, p: mut usize) u32!PatternError {
+    if p == pattern.len() || pattern[p] == ']' || pattern[p] == '-' {
+        return PatternError.BadPattern
+    }
+    if pattern[p] == '\\' {
+        p.* += 1
+    }
+    let unit: ?utf8::Decoded = utf8::get(pattern, p)
+    if unit == null || !valid_unit(pattern, p, unit) {
+        return PatternError.BadPattern
+    }
+    p.* += unit.encoded_length
+    return unit.code_point
+}
+
+// Go's glob treats each broken name byte as one replacement character.
+fn name_unit(name: String, at: usize) ?utf8::Decoded {
+    let unit: ?utf8::Decoded = utf8::get(name, at)
+    if unit != null && !valid_unit(name, at, unit) {
+        return utf8::Decoded{ code_point: utf8::REPLACEMENT_CHARACTER, encoded_length: 1 }
+    }
+    return unit
+}
+
+fn valid_unit(text: String, at: usize, unit: utf8::Decoded) bool {
+    return (
+        unit.code_point != utf8::REPLACEMENT_CHARACTER
+        || utf8::is_valid(text[at..<(at + unit.encoded_length)])
+    )
+}

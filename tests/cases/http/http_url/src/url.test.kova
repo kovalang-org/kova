@@ -1,0 +1,140 @@
+import std
+import std::http
+import std::testing
+
+// Validate an origin flag before building any requests. Parsing alone allows a path.
+fn origin(text: String) http::Url!std::IoError {
+    let url: http::Url = try http::Url.parse(text)
+    if url.path() != "" || url.query() != null || url.fragment() != null {
+        return std::IoError.BadUrl
+    }
+    return url
+}
+
+test "the --origin flag accepts only a scheme and authority" {
+    let standard: http::Url = try origin("https://h")
+    testing::expect_eq(standard.scheme(), "https")
+    testing::expect_eq(standard.host(), "h")
+    testing::expect(standard.port() == null)
+    let alternate: http::Url = try origin("https://h:8443")
+    testing::expect(alternate.port() == 8443)
+    let loopback: http::Url = try origin("http://[::1]:80")
+    testing::expect_eq(loopback.host(), "::1")
+    testing::expect_eq(loopback.host_kind(), http::UrlHostKind.Ipv6)
+    testing::expect(loopback.port() == 80)
+    for text in [
+        "https://h/",
+        "https://h/path",
+        "https://h?",
+        "https://h#",
+        "https://h:65536",
+        "https://",
+        "http://[:::1]",
+    ] {
+        testing::expect_err(origin(text), std::IoError.BadUrl)
+    }
+}
+
+fn saved_url() http::Url!std::IoError {
+    let host = "Example.test."
+    let input = "hTtPs://${host}:00443/a%2Fb?q=%23?next#note"
+    return try http::Url.parse(input)
+}
+
+test "parsed components outlive the input and keep their wire spelling" {
+    let url: http::Url = try saved_url()
+    testing::expect_eq(url.scheme(), "https")
+    testing::expect_eq(url.host(), "Example.test.")
+    testing::expect_eq(url.host_kind(), http::UrlHostKind.Name)
+    testing::expect(url.port() == 443)
+    testing::expect_eq(url.path(), "/a%2Fb")
+    testing::expect(url.query() == "q=%23?next")
+    testing::expect(url.fragment() == "note")
+
+    let empty: http::Url = try http::Url.parse("http://192.0.2.1?#")
+    testing::expect_eq(empty.scheme(), "http")
+    testing::expect_eq(empty.host(), "192.0.2.1")
+    testing::expect_eq(empty.host_kind(), http::UrlHostKind.Ipv4)
+    testing::expect_eq(empty.path(), "")
+    testing::expect(empty.query() == "")
+    testing::expect(empty.fragment() == "")
+}
+
+struct Row {
+    text: String,
+    send_error: std::IoError,
+}
+
+test "parse and send agree on URL syntax before connecting" (sim: testing::World) {
+    let io: std::Io = sim.io().within(1s)
+    let client = http::Client.new(http::ClientConfig.standard())
+    // No listeners: a valid destination reaches the network, but no handshake or exchange runs.
+    for row in [
+        Row{ text: "http://h", send_error: std::IoError.UnknownHost },
+        Row{ text: "HTTPS://h:8443?x=y#local", send_error: std::IoError.UnknownHost },
+        Row{ text: "http://h/a%2Fb?q=x", send_error: std::IoError.UnknownHost },
+        Row{ text: "http://h/%", send_error: std::IoError.UnknownHost },
+        Row{ text: "http://h:65535", send_error: std::IoError.UnknownHost },
+        Row{ text: "http://h:0000000000000000000065535", send_error: std::IoError.UnknownHost },
+        Row{ text: "http://192.0.2.1", send_error: std::IoError.Refused },
+        Row{ text: "http://[::1]:80", send_error: std::IoError.Refused },
+        Row{ text: "http://[::ffff:192.0.2.1]", send_error: std::IoError.Refused },
+        Row{ text: "http://[1:2:3:4:5:6:7:8]", send_error: std::IoError.Refused },
+        Row{ text: "ftp://h", send_error: std::IoError.BadUrl },
+        Row{ text: "/relative", send_error: std::IoError.BadUrl },
+        Row{ text: "https:///path", send_error: std::IoError.BadUrl },
+        Row{ text: "https://:80", send_error: std::IoError.BadUrl },
+        Row{ text: "https://good.example@evil.example/", send_error: std::IoError.BadUrl },
+        Row{ text: "https://evil.example\\@good.example/", send_error: std::IoError.BadUrl },
+        Row{ text: "https://good.example%40evil.example/", send_error: std::IoError.BadUrl },
+        Row{ text: "http://a..b", send_error: std::IoError.BadUrl },
+        Row{ text: "http://h%2eexample", send_error: std::IoError.BadUrl },
+        Row{ text: "http://127.1", send_error: std::IoError.BadUrl },
+        Row{ text: "http://127.0.0.01", send_error: std::IoError.BadUrl },
+        Row{ text: "http://0177.0.0.1", send_error: std::IoError.BadUrl },
+        Row{ text: "http://192.0.2.1.", send_error: std::IoError.BadUrl },
+        Row{ text: "http://256.0.0.1", send_error: std::IoError.BadUrl },
+        Row{ text: "http://0x7f000001", send_error: std::IoError.BadUrl },
+        Row{ text: "http://[]", send_error: std::IoError.BadUrl },
+        Row{ text: "http://[h]", send_error: std::IoError.BadUrl },
+        Row{ text: "http://[192.0.2.1]", send_error: std::IoError.BadUrl },
+        Row{ text: "http://[::1", send_error: std::IoError.BadUrl },
+        Row{ text: "http://[::1]x:80", send_error: std::IoError.BadUrl },
+        Row{ text: "http://::1", send_error: std::IoError.BadUrl },
+        Row{ text: "http://[:::1]", send_error: std::IoError.BadUrl },
+        Row{ text: "http://[1::2::3]", send_error: std::IoError.BadUrl },
+        Row{ text: "http://[1:2:3:4:5:6:7]", send_error: std::IoError.BadUrl },
+        Row{ text: "http://[1:2:3:4:5:6:7:8::]", send_error: std::IoError.BadUrl },
+        Row{ text: "http://[::ffff:192.0.2.256]", send_error: std::IoError.BadUrl },
+        Row{ text: "http://[fe80::1%25eth0]", send_error: std::IoError.BadUrl },
+        Row{ text: "http://[fe80::1%eth0]", send_error: std::IoError.BadUrl },
+        Row{ text: "http://h:", send_error: std::IoError.BadUrl },
+        Row{ text: "http://h:0", send_error: std::IoError.BadUrl },
+        Row{ text: "http://h:+80", send_error: std::IoError.BadUrl },
+        Row{ text: "http://h:65536", send_error: std::IoError.BadUrl },
+        Row{ text: "http://h:0000000000000000000065536", send_error: std::IoError.BadUrl },
+        Row{ text: "http://h:999999999999999999999999", send_error: std::IoError.BadUrl },
+        Row{ text: "http://h/a/../b", send_error: std::IoError.BadUrl },
+        Row{ text: "http://h/a/.", send_error: std::IoError.BadUrl },
+        Row{ text: "http://h/a b", send_error: std::IoError.BadUrl },
+        Row{ text: "https://x\ty/", send_error: std::IoError.BadUrl },
+        Row{ text: "http://h/a\r\nb", send_error: std::IoError.BadUrl },
+        Row{ text: "http://h/?a\r\nb", send_error: std::IoError.BadUrl },
+        Row{ text: "http://h/#a\r\nb", send_error: std::IoError.BadUrl },
+        Row{ text: "http://h/é", send_error: std::IoError.BadUrl },
+    ] {
+        let parsed: http::Url!std::IoError = http::Url.parse(row.text)
+        let request = http::ClientRequest.new(http::Method.Get, row.text.clone())
+        let sent: http::ClientResponse!std::IoError = client.send(request, io)
+        if row.send_error == std::IoError.BadUrl {
+            if parsed.error != std::IoError.BadUrl {
+                panic("parse accepted ${row.text}")
+            }
+        } else if parsed.error != null {
+            panic("parse refused ${row.text}: ${parsed.error}")
+        }
+        if sent.error != row.send_error {
+            panic("send for ${row.text}: got ${sent.error}, want ${row.send_error}")
+        }
+    }
+}

@@ -1,0 +1,121 @@
+// `read_json`'s 400 sends at most 1 KiB of fault text, counted after escaping: a longer one
+// is cut where an escape or a character starts and marked `…`, its ` (byte N)` kept whole;
+// and a request whose value JSON can't hold is `BadBody`, sent to no handler.
+import std
+import std::http
+import std::httptest
+import std::serde
+import std::testing
+
+fn tag_routes() http::Routes<bool> {
+    var table = http::Routes<bool>.new()
+    table->add(http::Method.Post, "/tags", post_tag)
+    return table
+}
+
+fn post_tag(req: mut http::Request, _: bool, io: std::Io) http::Response!std::IoError {
+    let tag: Tagged = try req->read_json<Tagged>(64 * 1024, io)
+    return http::Response.json(201, tag)
+}
+
+// {"tag":"red"}: a tag of lowercase letters, refused with its text.
+struct Tagged implements serde::Serialize, serde::Deserialize {
+    tag: Tag #key("tag"),
+}
+
+struct Tag implements serde::Serialize, serde::Deserialize {
+    text: String,
+}
+
+fn Tag.deserialize(d: mut serde::Deserializer) Tag!serde::DeserializeError {
+    let text: String = try d->read_text()
+    for b in text.bytes() {
+        if b < 'a' || b > 'z' {
+            return serde::invalid("not a tag: ${text}")
+        }
+    }
+    return Tag{ text: own text }
+}
+
+fn (v: Tag).serialize(s: mut serde::Serializer) !serde::SerializeError {
+    try s->write_text(v.text)
+}
+
+// The answer to `{"tag": "<tag>"}`, `pad` spaces before it, as it came over the connection.
+fn post_tag_text(tag: String, pad: usize, io: std::Io) httptest::Recorded!std::IoError {
+    let text = "${" ".repeat(pad)}{\"tag\": \"${tag}\"}"
+    let request = http::ClientRequest.bytes(
+        http::Method.Post,
+        "http://shop.test/tags",
+        "application/json",
+        text,
+    )
+    return try httptest::call(tag_routes(), false, request, io)
+}
+
+test "a fault of 1024 bytes goes whole; one byte more is cut and marked" (sim: testing::World) {
+    // "tag: not a tag: " 16 bytes, " (byte 8)" 9.
+    let io: std::Io = sim.io()
+    let whole: httptest::Recorded = try post_tag_text("A".repeat(999), 0, io)
+    testing::expect_eq(whole.status, 400)
+    testing::expect_eq(whole.body, "tag: not a tag: ${"A".repeat(999)} (byte 8)")
+    testing::expect(whole.headers.first("content-length") == "1024")
+    let cut: httptest::Recorded = try post_tag_text("A".repeat(1000), 0, io)
+    testing::expect_eq(cut.body, "tag: not a tag: ${"A".repeat(996)}… (byte 8)")
+    testing::expect(cut.headers.first("content-length") == "1024")
+    testing::expect(cut.exchange.server_fault == null)
+}
+
+test "the cap counts escapes as sent, and never splits one or a character" (sim: testing::World) {
+    // 2000 DELs are 8000 bytes escaped: 249 escapes fit before the mark.
+    let io: std::Io = sim.io()
+    let dels: httptest::Recorded = try post_tag_text("\\u007f".repeat(2000), 0, io)
+    testing::expect_eq(dels.body, "tag: not a tag: ${"\\x7F".repeat(249)}… (byte 8)")
+    testing::expect_eq(dels.body.len(), 1024)
+    // After one byte, two-byte characters fit 497 times in 1012 - 17 bytes, a byte short.
+    let chars: httptest::Recorded = try post_tag_text("a${"é".repeat(600)}", 0, io)
+    testing::expect_eq(chars.body, "tag: not a tag: a${"é".repeat(497)}… (byte 8)")
+    testing::expect_eq(chars.body.len(), 1023)
+}
+
+test "the location stays whole, however far into the body" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let far: httptest::Recorded = try post_tag_text("\\u0007".repeat(1000), 50000, io)
+    testing::expect_eq(far.body.len(), 1024)
+    testing::expect(far.body.ends_with("\\x07… (byte 50008)"))
+}
+
+test "a request whose value JSON can't hold is BadBody, and reaches no handler" (
+    sim: testing::World,
+) {
+    let request = http::ClientRequest.json(
+        http::Method.Post,
+        "http://shop.test/tags",
+        Tagged{ tag: Tag{ text: String.over([0xff]).clone() } },
+    )
+    let io: std::Io = sim.io()
+    testing::expect_err(httptest::call(tag_routes(), false, request, io), std::IoError.BadBody)
+}
+
+test "an escape the fault's path holds is not split either" (sim: testing::World) {
+    // The key's DELs, `\x7F` in its path, are 4 bytes each: 251 fit after `["`.
+    let text = "{\"${"\\u007f".repeat(3000)}\": \"x\"}"
+    let request = http::ClientRequest.bytes(
+        http::Method.Post,
+        "http://shop.test/counts",
+        "application/json",
+        text,
+    )
+    var table = http::Routes<bool>.new()
+    table->add(http::Method.Post, "/counts", post_counts)
+    let io: std::Io = sim.io()
+    let got: httptest::Recorded = try httptest::call(table, false, request, io)
+    testing::expect_eq(got.status, 400)
+    testing::expect_eq(got.body.len(), 1022)
+    testing::expect(got.body.ends_with("\\x7F\\x7F… (byte 18005)"))
+}
+
+fn post_counts(req: mut http::Request, _: bool, io: std::Io) http::Response!std::IoError {
+    let counts: Map<String, u32> = try req->read_json<Map<String, u32>>(64 * 1024, io)
+    return http::Response.text(201, "${counts.len()}")
+}

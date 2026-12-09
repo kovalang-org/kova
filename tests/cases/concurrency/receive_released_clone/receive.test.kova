@@ -1,0 +1,252 @@
+import std
+import std::testing
+
+fn send(out: own std::Sender<u32>, cpu: std::Cpu) !std::ChannelError {
+    try out.send(7, cpu)
+}
+
+test "a local clone moves to its task" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let ch = std::Channel<u32>.new(0)
+    let extra: std::Sender<u32> = ch.sender.clone()
+    (own ch.sender).close()
+    var sum: u32 = 0
+    let cpu = io.cpu()
+    taskgroup (io) {
+        try spawn send(own extra, cpu)
+        for let n = ch.receiver.receive(io) {
+            sum += n
+        }
+    }
+    testing::expect_eq(sum, 7)
+}
+
+struct Spare {
+    out: std::Sender<u32>,
+}
+
+test "closed and unrelated clones don't hold the channel open" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let ch = std::Channel<u32>.new(0)
+    let other = std::Channel<u32>.new(0)
+    let unrelated: std::Sender<u32> = other.sender.clone()
+    let extra: std::Sender<u32> = ch.sender.clone()
+    let spare = Spare{ out: extra.clone() }
+    (own ch.sender).close()
+    (own extra).close()
+    (own spare.out).close()
+    for ch.receiver.receive(io) != null {
+        panic("closed channel yielded a value")
+    }
+    (own unrelated).close()
+}
+
+fn (spare: own Spare).close() {
+    (own spare.out).close()
+}
+
+fn receive_after_branch(by_field: bool, cpu: std::Cpu) {
+    let ch = std::Channel<u32>.new(0)
+    let spare = Spare{ out: ch.sender.clone() }
+    (own ch.sender).close()
+    if by_field {
+        (own spare.out).close()
+    } else {
+        (own spare).close()
+    }
+    for ch.receiver.receive(cpu) != null {
+        panic("closed channel yielded a value")
+    }
+}
+
+test "a field or its whole owner can be consumed before receiving" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let cpu = io.cpu()
+    receive_after_branch(true, cpu)
+    receive_after_branch(false, cpu)
+}
+
+test "a channel record can hold two unrelated ends" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let a = std::Channel<u32>.new(0)
+    let b = std::Channel<u32>.new(0)
+    let ch = std::Channel<u32>{ sender: own a.sender, receiver: own b.receiver }
+    let extra: std::Sender<u32> = ch.sender.clone()
+    (own ch.sender).close()
+    (own b.sender).close()
+    for ch.receiver.receive(io) != null {
+        panic("closed channel yielded a value")
+    }
+    (own extra).close()
+}
+
+test "a counted receive can run with a sender clone still held" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let ch = std::Channel<u32>.new(1)
+    let extra: std::Sender<u32> = ch.sender.clone()
+    (own ch.sender).close()
+    try extra.send(7, io)
+    testing::expect_eq(ch.receiver.receive(io), 7)
+    (own extra).close()
+}
+
+test "a cleared list no longer holds its clones" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let ch = std::Channel<u32>.new(0)
+    var spares = List<std::Sender<u32>>.from([ch.sender.clone()])
+    (own ch.sender).close()
+    spares->clear()
+    for ch.receiver.receive(io) != null {
+        panic("closed channel yielded a value")
+    }
+}
+
+test "a pull loop can stop on its first value" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let ch = std::Channel<u32>.new(1)
+    let extra: std::Sender<u32> = ch.sender.clone()
+    (own ch.sender).close()
+    try extra.send(7, io)
+    for let n = ch.receiver.receive(io) {
+        testing::expect_eq(n, 7)
+        break
+    }
+    (own extra).close()
+}
+
+test "a drain can end on its deadline while a clone remains open" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let ch = std::Channel<u32>.new(0)
+    let extra: std::Sender<u32> = ch.sender.clone()
+    (own ch.sender).close()
+    let io_timed: std::Io = io.within(1ms)
+    for ch.receiver.receive(io_timed) != null {
+        panic("unexpected value")
+    }
+    testing::expect(io_timed.timed_out())
+    for ch.receiver.receive(io.within(1ms)) != null {
+        panic("unexpected value")
+    }
+    (own extra).close()
+}
+
+fn drain(rx: own std::Receiver<u32>, out: own std::Sender<u32>, cpu: std::Cpu) {
+    (own out).close()
+    for rx.receive(cpu) != null {
+        panic("unexpected")
+    }
+}
+
+fn branch(mode: u32, io: std::Io) !std::ChannelError {
+    let ch = std::Channel<u32>.new(0)
+    let extra: std::Sender<u32> = ch.sender.clone()
+    (own ch.sender).close()
+    let cpu = io.cpu()
+    taskgroup (io) {
+        if mode == 0 {
+            return
+        }
+        if mode == 1 {
+            try spawn send(own extra, cpu)
+        } else {
+            (own extra).close()
+        }
+        var sum: u32 = 0
+        for let n = ch.receiver.receive(io) {
+            sum += n
+        }
+        if mode == 1 {
+            testing::expect_eq(sum, 7)
+        } else {
+            testing::expect_eq(sum, 0)
+        }
+    }
+}
+
+test "early return and both continuing branches" (sim: testing::World) {
+    try branch(0, sim.io())
+    try branch(1, sim.io())
+    try branch(2, sim.io())
+}
+
+fn correlated(release: bool, cpu: std::Cpu) {
+    let ch = std::Channel<u32>.new(0)
+    let extra: std::Sender<u32> = ch.sender.clone()
+    (own ch.sender).close()
+    if release {
+        (own extra).close()
+    }
+    if !release {
+        return
+    }
+    for ch.receiver.receive(cpu) != null {
+        panic("unexpected")
+    }
+}
+
+test "separate guards" (sim: testing::World) {
+    let cpu = sim.io().cpu()
+    correlated(false, cpu)
+    correlated(true, cpu)
+}
+
+test "task that owns the clone also owns the receiver" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let cpu = io.cpu()
+    let ch = std::Channel<u32>.new(0)
+    let extra: std::Sender<u32> = ch.sender.clone()
+    (own ch.sender).close()
+    taskgroup (io) {
+        spawn drain(own ch.receiver, own extra, cpu)
+    }
+}
+
+test "clones are given to tasks as they are made" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let cpu = io.cpu()
+    let ch = std::Channel<u32>.new(0)
+    var sum: u32 = 0
+    taskgroup (io) {
+        for _ in 0..<3 {
+            let extra: std::Sender<u32> = ch.sender.clone()
+            try spawn send(own extra, cpu)
+        }
+        (own ch.sender).close()
+        for let n = ch.receiver.receive(io) {
+            sum += n
+        }
+    }
+    testing::expect_eq(sum, 21)
+}
+
+test "field move and scope drop" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let ch = std::Channel<u32>.new(0)
+    taskgroup (io) {
+        let box = Spare{ out: ch.sender.clone() }
+        let extra: std::Sender<u32> = own box.out
+        let spares: [_]std::Sender<u32> = [extra.clone(), own extra]
+        testing::expect_eq(spares.len(), 2)
+    }
+    (own ch.sender).close()
+    for ch.receiver.receive(io) != null {
+        panic("unexpected")
+    }
+}
+
+fn first_value(cpu: std::Cpu) !std::ChannelError {
+    let ch = std::Channel<u32>.new(1)
+    let extra: std::Sender<u32> = ch.sender.clone()
+    (own ch.sender).close()
+    try extra.send(7, cpu)
+    for let n = ch.receiver.receive(cpu) {
+        testing::expect_eq(n, 7)
+        return
+    }
+    panic("missing value")
+}
+
+test "a pull loop can return with a clone still held" (sim: testing::World) {
+    let cpu = sim.io().cpu()
+    try first_value(cpu)
+}

@@ -1,0 +1,146 @@
+import std
+import std::testing
+import std::time
+
+struct JoinReceipt implements std::Cleanup {
+    dropped: std::Stop,
+    previous: std::Stop,
+    orphan: bool,
+}
+
+fn (r: mut JoinReceipt)->cleanup() {
+    if r.orphan {
+        panic("a fatal panic unwound a task result or destination")
+    }
+    testing::expect(!r.dropped.requested())
+    testing::expect(r.previous.requested())
+    r.dropped.request()
+}
+
+fn join_receipt(dropped: own std::Stop, previous: own std::Stop) JoinReceipt {
+    return JoinReceipt{ dropped: own dropped, previous: own previous, orphan: false }
+}
+
+fn join_ready() std::Stop {
+    let stop = std::Stop.new()
+    stop.request()
+    return stop
+}
+
+fn delayed_join_receipt(
+    dropped: own std::Stop,
+    previous: own std::Stop,
+    release: std::Stop,
+    io: std::Io,
+) JoinReceipt {
+    let io_wait: std::Io = io.until(release)
+    testing::expect_err(time::sleep(1h, io_wait), std::IoError.Cancelled)
+    return join_receipt(own dropped, own previous)
+}
+
+fn release_join_receipt(release: std::Stop) {
+    release.request()
+}
+
+test "replacement drops the old owner and intermediate result in spawn order" (io: std::Io) {
+    let old = std::Stop.new()
+    let first_drop = std::Stop.new()
+    let last = std::Stop.new()
+    let saw_old: std::Stop = old.after(0s)
+    let saw_first: std::Stop = first_drop.after(0s)
+    let saw_last: std::Stop = last.after(0s)
+    if true {
+        var dest: JoinReceipt = join_receipt(own old, join_ready())
+        let release = std::Stop.new()
+        taskgroup (io, limit: 2) {
+            dest = spawn delayed_join_receipt(own first_drop, saw_old.after(0s), release, io)
+            dest = spawn join_receipt(own last, saw_first.after(0s))
+            // Only the second publisher can finish and let the third task start.
+            spawn release_join_receipt(release)
+            testing::expect(!saw_old.requested() && !saw_first.requested() && !saw_last.requested())
+        }
+        testing::expect(dest.previous.requested())
+        testing::expect(saw_old.requested() && saw_first.requested() && !saw_last.requested())
+    }
+    testing::expect(saw_last.requested())
+}
+
+enum JoinError implements std::Error, std::Equality {
+    Stop,
+}
+
+fn stop_join_receipts() !JoinError {
+    return JoinError.Stop
+}
+
+fn join_with_failure(old: own std::Stop, result: own std::Stop, io: std::Io) !JoinError {
+    let saw_result: std::Stop = result.after(0s)
+    var dest: JoinReceipt = join_receipt(own old, saw_result.after(0s))
+    taskgroup (io, limit: 1) {
+        dest = spawn join_receipt(own result, join_ready())
+        try spawn stop_join_receipts()
+    }
+    testing::expect(!dest.dropped.requested())
+}
+
+test "a failed join discards the completed result before dropping the unchanged destination" (
+    io: std::Io,
+) {
+    let result = std::Stop.new()
+    let old = std::Stop.new()
+    let saw_result: std::Stop = result.after(0s)
+    let saw_old: std::Stop = old.after(0s)
+    testing::expect_err(join_with_failure(own old, own result, io), JoinError.Stop)
+    testing::expect(saw_result.requested() && saw_old.requested())
+}
+
+fn join_receipt_once_started(s: std::Stop, result: own std::Stop) JoinReceipt {
+    s.request()
+    return join_receipt(own result, join_ready())
+}
+
+fn join_leave(old: own std::Stop, result: own std::Stop, io: std::Io) JoinReceipt {
+    let started = std::Stop.new()
+    let io_releasing: std::Io = io.until(started)
+    var dest: JoinReceipt = join_receipt(own old, result.after(0s))
+    for i in 1..=1 {
+        taskgroup (io) {
+            dest = spawn join_receipt_once_started(started, own result)
+            if time::sleep(5s, io_releasing).error != null && i != 0 {
+                break
+            }
+            panic("worker did not start")
+        }
+    }
+    return dest
+}
+
+test "a break joins and discards the result before returning the unchanged destination" (
+    io: std::Io,
+) {
+    let result = std::Stop.new()
+    let old = std::Stop.new()
+    let saw_result: std::Stop = result.after(0s)
+    let saw_old: std::Stop = old.after(0s)
+    let dest: JoinReceipt = join_leave(own old, own result, io)
+    testing::expect(dest.previous.requested() && saw_result.requested() && !saw_old.requested())
+}
+
+fn join_orphan() JoinReceipt {
+    return JoinReceipt{ dropped: std::Stop.new(), previous: std::Stop.new(), orphan: true }
+}
+
+fn join_panic() {
+    panic("fatal worker panic")
+}
+
+test "a fatal worker panic does not publish or unwind owners" (
+    io: std::Io,
+) panics "fatal worker panic" {
+    var dest: JoinReceipt = join_orphan()
+    taskgroup (io, limit: 1) {
+        dest = spawn join_orphan()
+        spawn join_panic()
+    }
+    testing::expect(dest.orphan)
+}

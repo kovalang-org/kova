@@ -1,0 +1,754 @@
+// The functions of `String`, and the integer types' `parse`, that are library code. A string's
+// indexing, `len()`, slicing and `bytes()` are the compiler's; a function here is called
+// as any function attached to a type is, `s.trim()` or `u32.parse(text)`, and only `std` may
+// attach one to a built-in type.
+import std
+import std::ascii
+import std::math
+import std::os
+
+// A position is a byte offset, and every part searched for is a `String` of one byte or
+// more: an empty one panics, naming the function. A one-byte
+// part is found 16 bytes at a time by the runtime, a longer one with C's `memmem` (`os::find`).
+
+// `s` around a separator `cut` or `cut_last` found: the text before it and the text after,
+// two views into `s`, the separator in neither.
+pub struct Cut implements std::Equality {
+    // Text before the matched separator.
+    pub before: String,
+    // Text after the matched separator.
+    pub after: String,
+}
+
+// The length of `s` in bytes. To check whether the string is empty, use `s.len() == 0`.
+#compiler
+pub fn (s: String).len() usize
+
+// The bytes of `s` as a read-only slice, a view into `s`.
+#compiler
+pub fn (s: String).bytes() []u8 in s
+
+// Byte at offset `i`, or null if `i` is outside the string.
+pub fn (s: String).get(i: usize) ?u8 {
+    if i >= s.len() {
+        return null
+    }
+    return s[i]
+}
+
+// The last byte, or null if the string is empty.
+pub fn (s: String).get_last() ?u8 {
+    let len: usize = s.len()
+    if len == 0 {
+        return null
+    }
+    return s[len - 1]
+}
+
+// A new owned copy of `s`.
+#compiler
+pub fn (s: String).clone() String
+
+// Takes ownership of the byte list as a `String`; may grow it to add a trailing NUL.
+// An empty list gives an empty string without allocating.
+#compiler
+pub fn String.from(bytes: own List<u8>) String
+
+// Borrows `bytes` (a `[]u8`, `List<u8>`, or `[N]u8`) as a `String`, without copying, checking UTF-8, or adding a trailing NUL.
+#compiler
+pub fn String.over(bytes: []u8) String in bytes
+
+// Appends `text` to `s`, growing it if needed. An interpolation passed directly here
+// writes into `s` without a temporary string. Its holes are evaluated before writing
+// and may not read or borrow `s`.
+pub fn (s: mut String)->append(text: String) {
+    os::string_append(mut s, text)
+}
+
+// Appends a computed byte. For a literal byte, use `append` with a one-byte string.
+pub fn (s: mut String)->push(b: u8) {
+    os::string_push(mut s, b)
+}
+
+// Makes room for `n` more bytes, without changing the length. Zero does nothing.
+pub fn (s: mut String)->reserve(n: usize) {
+    os::string_reserve(mut s, n)
+}
+
+// Removes all bytes, keeping any room already allocated.
+pub fn (s: mut String)->clear() {
+    os::string_keep_first(mut s, 0)
+}
+
+// Keeps the first `n` bytes and any room already allocated. Panics if `n` is past the length.
+pub fn (s: mut String)->keep_first(n: usize) {
+    if n > s.len() {
+        panic("keep_first(${n}) is out of range for a length of ${s.len()}")
+    }
+    os::string_keep_first(mut s, n)
+}
+
+// Removes and returns the last byte, or null when empty. Keeps any room already allocated.
+pub fn (s: mut String)->pop() ?u8 {
+    let last: ?u8 = s.get_last()
+    if last != null {
+        os::string_keep_first(mut s, s.len() - 1)
+    }
+    return last
+}
+
+// Whether `part` is somewhere in `s`.
+pub fn (s: String).contains(part: String) bool {
+    one_or_more(part, "contains", "a part")
+    return os::find(s, part) < s.len()
+}
+
+// The number of non-overlapping matches of `part` in `s`, from left to right.
+pub fn (s: String).count(part: String) usize {
+    one_or_more(part, "count", "a part")
+    let len: usize = s.len()
+    var at: usize = 0
+    var matches: usize = 0
+    for at < len {
+        let hit: usize = at + os::find(s[at..], part)
+        if hit == len {
+            break
+        }
+        matches += 1
+        at = hit + part.len()
+    }
+    return matches
+}
+
+// Whether `s` starts with `part`.
+pub fn (s: String).starts_with(part: String) bool {
+    one_or_more(part, "starts_with", "a part")
+    return head_is(s, part)
+}
+
+// Whether `s` ends with `part`.
+pub fn (s: String).ends_with(part: String) bool {
+    one_or_more(part, "ends_with", "a part")
+    return tail_is(s, part)
+}
+
+// Where the first match of `part` in `s` starts, null when there is none. From a position,
+// `s[at..].index_of(part)`, which counts from `at`.
+pub fn (s: String).index_of(part: String) ?usize {
+    one_or_more(part, "index_of", "a part")
+    let i: usize = os::find(s, part)
+    if i == s.len() {
+        return null
+    }
+    return i
+}
+
+// Where the last match of `part` in `s` starts, null when there is none.
+pub fn (s: String).last_index_of(part: String) ?usize {
+    one_or_more(part, "last_index_of", "a part")
+    let i: usize = os::find_last(s, part)
+    if i == s.len() {
+        return null
+    }
+    return i
+}
+
+// `s` split at the first `sep`: what is before it and what is after, null when there is none.
+pub fn (s: String).cut(sep: String) ?Cut in s {
+    one_or_more(sep, "cut", "a separator")
+    let i: usize = os::find(s, sep)
+    if i == s.len() {
+        return null
+    }
+    return Cut{ before: s[..<i], after: s[(i + sep.len())..] }
+}
+
+// `s` split at the last `sep`: what is before it and what is after, null when there is none.
+pub fn (s: String).cut_last(sep: String) ?Cut in s {
+    one_or_more(sep, "cut_last", "a separator")
+    let i: usize = os::find_last(s, sep)
+    if i == s.len() {
+        return null
+    }
+    return Cut{ before: s[..<i], after: s[(i + sep.len())..] }
+}
+
+// Lines ended by `\n` or `\r\n`; a final end starts no empty line.
+pub iterator (s: String).lines() String in s {
+    let len: usize = s.len()
+    var start: usize = 0
+    for start < len {
+        let hit: usize = start + os::find(s[start..], "\n")
+        if hit == len {
+            yield s[start..]
+            return
+        }
+        var stop: usize = hit
+        if stop > start && s[stop - 1] == '\r' {
+            stop -= 1
+        }
+        yield s[start..<stop]
+        start = hit + 1
+    }
+}
+
+// The pieces between exact matches of `sep`, including empty pieces.
+pub iterator (s: String).split(sep: String) String in s {
+    one_or_more(sep, "split", "a separator")
+    let len: usize = s.len()
+    var start: usize = 0
+    for {
+        let hit: usize = start + os::find(s[start..], sep)
+        yield s[start..<hit]
+        if hit == len {
+            return
+        }
+        start = hit + sep.len()
+    }
+}
+
+// Splits a string on ASCII whitespace (as `trim` reads it), yielding only nonempty words.
+pub iterator (s: String).words() String in s {
+    var start: usize = 0
+    for i, b in s.bytes() {
+        // No per-byte call to ascii::is_space: reject most bytes with one comparison.
+        // The only separators are space and the five bytes from tab through CR. Two tests,
+        // not one `||`: an iterator body gets no opt/ pass, so a joined test costs a bool per byte.
+        if b > ' ' {
+            continue
+        }
+        if b != ' ' && (b < '\t' || b > '\r') {
+            continue
+        }
+        if start != i {
+            yield s[start..<i]
+        }
+        start = i + 1
+    }
+    if start < s.len() {
+        yield s[start..]
+    }
+}
+
+// A view of `s` without the whitespace at either end: a space, `\t`, `\n`, `\r`, `\v` and
+// `\f`, as C's `isspace`.
+pub fn (s: String).trim() String in s {
+    return s.trim_start().trim_end()
+}
+
+// A view of `s` without the whitespace at its start, as `trim` reads it.
+pub fn (s: String).trim_start() String in s {
+    var first: usize = 0
+    for first < s.len() && ascii::is_space(s[first]) {
+        first += 1
+    }
+    return s[first..]
+}
+
+// A view of `s` without the whitespace at its end, as `trim` reads it: indentation stays.
+pub fn (s: String).trim_end() String in s {
+    var past: usize = s.len()
+    for past > 0 && ascii::is_space(s[past - 1]) {
+        past -= 1
+    }
+    return s[..<past]
+}
+
+// A view of `s` without `part` at its start, once, where it starts with it; else `s` whole.
+pub fn (s: String).trim_prefix(part: String) String in s {
+    one_or_more(part, "trim_prefix", "a part")
+    if head_is(s, part) {
+        return s[part.len()..]
+    }
+    return s
+}
+
+// A view of `s` without `part` at its end, once, where it ends with it; else `s` whole.
+pub fn (s: String).trim_suffix(part: String) String in s {
+    one_or_more(part, "trim_suffix", "a part")
+    if tail_is(s, part) {
+        return s[..<(s.len() - part.len())]
+    }
+    return s
+}
+
+// `s` with every match of `old` replaced by `new`, a new string: the matches are found left
+// to right, each after the one before, so none overlap: `"aaa".replace_all("aa", "b")` is
+// `"ba"`. One match is `cut` and interpolation, `"${at.before}${new}${at.after}"`.
+pub fn (s: String).replace_all(old: String, new: String) String {
+    one_or_more(old, "replace_all", "a part")
+    var out = ""
+    // Where the text not yet searched starts.
+    var at: usize = 0
+    for {
+        let i: usize = at + os::find(s[at..], old)
+        if i == s.len() {
+            break
+        }
+        out->append(s[at..<i])
+        out->append(new)
+        at = i + old.len()
+    }
+    out->append(s[at..])
+    return out
+}
+
+// `s` written `n` times, a new string: a rule line, `"-".repeat(40)`, or an indent.
+pub fn (s: String).repeat(n: usize) String {
+    let size: ?usize = math::checked_mul(s.len(), n)
+    if size == null {
+        panic("repeat(${n}) of ${s.len()} bytes is more than a `usize` holds")
+    }
+    // An empty `s` takes no pass, however large `n` is.
+    if size == 0 {
+        return ""
+    }
+    var out = ""
+    out->reserve(size)
+    for _ in 0..<n {
+        out->append(s)
+    }
+    return out
+}
+
+// Panics where `part`, given to the function `name` as `what`, is empty: what an empty part
+// means differs by function and by language, and one is mostly a variable empty by mistake.
+fn one_or_more(part: String, name: String, what: String) {
+    if part.len() == 0 {
+        panic("${name}(\"\"): ${what} holds at least one byte")
+    }
+}
+
+fn head_is(s: String, part: String) bool {
+    return s.len() >= part.len() && s[..<part.len()] == part
+}
+
+fn tail_is(s: String, part: String) bool {
+    return s.len() >= part.len() && s[(s.len() - part.len())..] == part
+}
+
+// Parses an unsigned decimal integer from `text` (digits only), or null on error or overflow.
+pub fn u8.parse(text: String) ?u8 {
+    let v: ?u64 = unsigned_value(text)
+    if v == null {
+        return null
+    }
+    return u8.checked(v)
+}
+
+// Parses an unsigned decimal integer from `text` (digits only), or null on error or overflow.
+pub fn u16.parse(text: String) ?u16 {
+    let v: ?u64 = unsigned_value(text)
+    if v == null {
+        return null
+    }
+    return u16.checked(v)
+}
+
+// Parses an unsigned decimal integer from `text` (digits only), or null on error or overflow.
+pub fn u32.parse(text: String) ?u32 {
+    let v: ?u64 = unsigned_value(text)
+    if v == null {
+        return null
+    }
+    return u32.checked(v)
+}
+
+// Parses an unsigned decimal integer from `text` (digits only), or null on error or overflow.
+pub fn u64.parse(text: String) ?u64 {
+    return unsigned_value(text)
+}
+
+// Parses an unsigned decimal integer from `text` (digits only), or null on error or overflow.
+pub fn usize.parse(text: String) ?usize {
+    let v: ?u64 = unsigned_value(text)
+    if v == null {
+        return null
+    }
+    return usize.checked(v)
+}
+
+// Parses a signed decimal integer from `text` into `i8` (optional leading `-`, no whitespace or `_`). Returns null on error or overflow.
+pub fn i8.parse(text: String) ?i8 {
+    let v: ?i64 = signed_value(text)
+    if v == null {
+        return null
+    }
+    return i8.checked(v)
+}
+
+// Parses a signed decimal integer from `text` into `i16` (optional leading `-`, no whitespace or `_`). Returns null on error or overflow.
+pub fn i16.parse(text: String) ?i16 {
+    let v: ?i64 = signed_value(text)
+    if v == null {
+        return null
+    }
+    return i16.checked(v)
+}
+
+// Parses a signed decimal integer from `text` into `i32` (optional leading `-`, no whitespace or `_`). Returns null on error or overflow.
+pub fn i32.parse(text: String) ?i32 {
+    let v: ?i64 = signed_value(text)
+    if v == null {
+        return null
+    }
+    return i32.checked(v)
+}
+
+// Parses a signed decimal integer from `text` into `i64` (optional leading `-`, no whitespace or `_`). Returns null on error or overflow.
+pub fn i64.parse(text: String) ?i64 {
+    return signed_value(text)
+}
+
+// Parses a signed decimal integer from `text` into `isize` (optional leading `-`, no whitespace or `_`). Returns null on error or overflow.
+pub fn isize.parse(text: String) ?isize {
+    let v: ?i64 = signed_value(text)
+    if v == null {
+        return null
+    }
+    return isize.checked(v)
+}
+
+// Parses unsigned hexadecimal digits (either case, no `0x` prefix) into `u8`. Returns null on error or overflow.
+pub fn u8.parse_hex(text: String) ?u8 {
+    let v: ?u64 = u64.parse_hex(text)
+    if v == null {
+        return null
+    }
+    return u8.checked(v)
+}
+
+// Parses unsigned hexadecimal digits (either case, no `0x` prefix) into `u16`. Returns null on error or overflow.
+pub fn u16.parse_hex(text: String) ?u16 {
+    let v: ?u64 = u64.parse_hex(text)
+    if v == null {
+        return null
+    }
+    return u16.checked(v)
+}
+
+// Parses unsigned hexadecimal digits (either case, no `0x` prefix) into `u32`. Returns null on error or overflow.
+pub fn u32.parse_hex(text: String) ?u32 {
+    let v: ?u64 = u64.parse_hex(text)
+    if v == null {
+        return null
+    }
+    return u32.checked(v)
+}
+
+// Parses unsigned hexadecimal digits (either case, no `0x` prefix) into `u64`. Returns null on error or overflow.
+pub fn u64.parse_hex(text: String) ?u64 {
+    return radix_value(text, 16)
+}
+
+// Parses unsigned hexadecimal digits (either case, no `0x` prefix) into `usize`. Returns null on error or overflow.
+pub fn usize.parse_hex(text: String) ?usize {
+    let v: ?u64 = u64.parse_hex(text)
+    if v == null {
+        return null
+    }
+    return usize.checked(v)
+}
+
+// Parses unsigned octal digits (no `0o` prefix) into `u8`. Returns null on error or overflow.
+pub fn u8.parse_octal(text: String) ?u8 {
+    let v: ?u64 = u64.parse_octal(text)
+    if v == null {
+        return null
+    }
+    return u8.checked(v)
+}
+
+// Parses unsigned octal digits (no `0o` prefix) into `u16`. Returns null on error or overflow.
+pub fn u16.parse_octal(text: String) ?u16 {
+    let v: ?u64 = u64.parse_octal(text)
+    if v == null {
+        return null
+    }
+    return u16.checked(v)
+}
+
+// Parses unsigned octal digits (no `0o` prefix) into `u32`. Returns null on error or overflow.
+pub fn u32.parse_octal(text: String) ?u32 {
+    let v: ?u64 = u64.parse_octal(text)
+    if v == null {
+        return null
+    }
+    return u32.checked(v)
+}
+
+// Parses unsigned octal digits (no `0o` prefix) into `u64`. Returns null on error or overflow.
+pub fn u64.parse_octal(text: String) ?u64 {
+    return radix_value(text, 8)
+}
+
+// Parses unsigned octal digits (no `0o` prefix) into `usize`. Returns null on error or overflow.
+pub fn usize.parse_octal(text: String) ?usize {
+    let v: ?u64 = u64.parse_octal(text)
+    if v == null {
+        return null
+    }
+    return usize.checked(v)
+}
+
+// `base` is 8 or 16, a power of two. If the product fits, its low bits are
+// zero and adding a digit below `base` cannot overflow.
+fn radix_value(text: String, base: u64) ?u64 {
+    if text.len() == 0 {
+        return null
+    }
+    let limit = u64.MAX / base
+    var m: u64 = 0
+    for b in text.bytes() {
+        let d: ?u8 = ascii::hex_value(b)
+        if d == null || u64(d) >= base || m > limit {
+            return null
+        }
+        m = (m *% base) +% u64(d)
+    }
+    return m
+}
+
+// `-?digits` as an unsigned value: null for any other text, past `u64.MAX`, and below 0, so
+// `-` is taken before a zero only.
+fn unsigned_value(text: String) ?u64 {
+    if text.len() == 0 || text[0] != '-' {
+        return magnitude(text)
+    }
+    if magnitude(text[1..]) == 0 {
+        return 0
+    }
+    return null
+}
+
+// `-?digits` as a signed value: null for any other text and outside `i64`'s range.
+fn signed_value(text: String) ?i64 {
+    if text.len() == 0 || text[0] != '-' {
+        let m: ?u64 = magnitude(text)
+        if m == null {
+            return null
+        }
+        return i64.checked(m)
+    }
+    let m: ?u64 = magnitude(text[1..])
+    // `i64.MIN` is `-(i64.MAX + 1)`.
+    if m == null || m > u64(i64.MAX) + 1 {
+        return null
+    }
+    return i64.wrap(0 -% m)
+}
+
+// The value of `digits`, one or more of `0` to `9`: null for any other text and past
+// `u64.MAX`.
+fn magnitude(digits: String) ?u64 {
+    if digits.len() == 0 {
+        return null
+    }
+    var m: u64 = 0
+    for b in digits.bytes() {
+        if b < '0' || b > '9' {
+            return null
+        }
+        let tens: ?u64 = math::checked_mul(m, 10)
+        if tens == null {
+            return null
+        }
+        let sum: ?u64 = math::checked_add(tens, u64(b - '0'))
+        if sum == null {
+            return null
+        }
+        m = sum
+    }
+    return m
+}
+
+// Converts `x` to `u8`, truncating floats toward zero. Returns null for NaN, infinity, or overflow.
+#compiler
+pub fn u8.checked<T: std::Number>(x: T) ?u8
+
+// Converts integer `x` to `u8` by keeping its low 8 bits.
+#compiler
+pub fn u8.wrap<T: std::Integer>(x: T) u8
+
+// Converts `x` to `u16`, truncating floats toward zero. Returns null for NaN, infinity, or overflow.
+#compiler
+pub fn u16.checked<T: std::Number>(x: T) ?u16
+
+// Converts integer `x` to `u16` by keeping its low 16 bits.
+#compiler
+pub fn u16.wrap<T: std::Integer>(x: T) u16
+
+// Converts `x` to `u32`, truncating floats toward zero. Returns null for NaN, infinity, or overflow.
+#compiler
+pub fn u32.checked<T: std::Number>(x: T) ?u32
+
+// Converts integer `x` to `u32` by keeping its low 32 bits.
+#compiler
+pub fn u32.wrap<T: std::Integer>(x: T) u32
+
+// Converts `x` to `u64`, truncating floats toward zero. Returns null for NaN, infinity, or overflow.
+#compiler
+pub fn u64.checked<T: std::Number>(x: T) ?u64
+
+// Converts integer `x` to `u64` by keeping its low 64 bits.
+#compiler
+pub fn u64.wrap<T: std::Integer>(x: T) u64
+
+// Converts `x` to `usize`, truncating floats toward zero. Returns null for NaN, infinity, or overflow.
+#compiler
+pub fn usize.checked<T: std::Number>(x: T) ?usize
+
+// Converts integer `x` to `usize` by keeping its low pointer-width bits.
+#compiler
+pub fn usize.wrap<T: std::Integer>(x: T) usize
+
+// Converts `x` to `i8`, truncating floats toward zero. Returns null for NaN, infinity, or overflow.
+#compiler
+pub fn i8.checked<T: std::Number>(x: T) ?i8
+
+// Converts integer `x` to `i8` by keeping its low 8 bits (two's complement).
+#compiler
+pub fn i8.wrap<T: std::Integer>(x: T) i8
+
+// Converts `x` to `i16`, truncating floats toward zero. Returns null for NaN, infinity, or overflow.
+#compiler
+pub fn i16.checked<T: std::Number>(x: T) ?i16
+
+// Converts integer `x` to `i16` by keeping its low 16 bits (two's complement).
+#compiler
+pub fn i16.wrap<T: std::Integer>(x: T) i16
+
+// Converts `x` to `i32`, truncating floats toward zero. Returns null for NaN, infinity, or overflow.
+#compiler
+pub fn i32.checked<T: std::Number>(x: T) ?i32
+
+// Converts integer `x` to `i32` by keeping its low 32 bits (two's complement).
+#compiler
+pub fn i32.wrap<T: std::Integer>(x: T) i32
+
+// Converts `x` to `i64`, truncating floats toward zero. Returns null for NaN, infinity, or overflow.
+#compiler
+pub fn i64.checked<T: std::Number>(x: T) ?i64
+
+// Converts integer `x` to `i64` by keeping its low 64 bits (two's complement).
+#compiler
+pub fn i64.wrap<T: std::Integer>(x: T) i64
+
+// Converts `x` to `isize`, truncating floats toward zero. Returns null for NaN, infinity, or overflow.
+#compiler
+pub fn isize.checked<T: std::Number>(x: T) ?isize
+
+// Converts integer `x` to `isize` by keeping its low pointer-width bits (two's complement).
+#compiler
+pub fn isize.wrap<T: std::Integer>(x: T) isize
+
+// Fixed-width byte order. The emitter supplies the unsigned load and store bodies;
+// the checker uses these same primitives for signed integers and floats.
+
+// Reads a little-endian `u16` from exactly 2 bytes. Panics if the length is not 2.
+pub fn u16.from_little_endian(_: []u8) u16 {
+    panic("the compiler writes this body")
+}
+
+// Encodes `u16` as 2 little-endian bytes.
+pub fn u16.to_little_endian(_: u16) [2]u8 {
+    panic("the compiler writes this body")
+}
+
+// Reads a big-endian `u16` from exactly 2 bytes. Panics if the length is not 2.
+pub fn u16.from_big_endian(_: []u8) u16 {
+    panic("the compiler writes this body")
+}
+
+// Encodes `u16` as 2 big-endian bytes.
+pub fn u16.to_big_endian(_: u16) [2]u8 {
+    panic("the compiler writes this body")
+}
+
+// Reads a little-endian `u32` from exactly 4 bytes. Panics if the length is not 4.
+pub fn u32.from_little_endian(_: []u8) u32 {
+    panic("the compiler writes this body")
+}
+
+// Encodes `u32` as 4 little-endian bytes.
+pub fn u32.to_little_endian(_: u32) [4]u8 {
+    panic("the compiler writes this body")
+}
+
+// Reads a big-endian `u32` from exactly 4 bytes. Panics if the length is not 4.
+pub fn u32.from_big_endian(_: []u8) u32 {
+    panic("the compiler writes this body")
+}
+
+// Encodes `u32` as 4 big-endian bytes.
+pub fn u32.to_big_endian(_: u32) [4]u8 {
+    panic("the compiler writes this body")
+}
+
+// Reads a little-endian `u64` from exactly 8 bytes. Panics if the length is not 8.
+pub fn u64.from_little_endian(_: []u8) u64 {
+    panic("the compiler writes this body")
+}
+
+// Encodes `u64` as 8 little-endian bytes.
+pub fn u64.to_little_endian(_: u64) [8]u8 {
+    panic("the compiler writes this body")
+}
+
+// Reads a big-endian `u64` from exactly 8 bytes. Panics if the length is not 8.
+pub fn u64.from_big_endian(_: []u8) u64 {
+    panic("the compiler writes this body")
+}
+
+// Encodes `u64` as 8 big-endian bytes.
+pub fn u64.to_big_endian(_: u64) [8]u8 {
+    panic("the compiler writes this body")
+}
+
+// Reads a little-endian `i16` from exactly 2 bytes (two's complement). Panics if the length is not 2.
+#compiler
+pub fn i16.from_little_endian(bytes: []u8) i16
+
+// Encodes `n` as 2 little-endian bytes (two's complement).
+#compiler
+pub fn i16.to_little_endian(n: i16) [2]u8
+
+// Reads a big-endian `i16` from exactly 2 bytes (two's complement). Panics if the length is not 2.
+#compiler
+pub fn i16.from_big_endian(bytes: []u8) i16
+
+// Encodes `n` as 2 big-endian bytes (two's complement).
+#compiler
+pub fn i16.to_big_endian(n: i16) [2]u8
+
+// Reads a little-endian `i32` from exactly 4 bytes (two's complement). Panics if the length is not 4.
+#compiler
+pub fn i32.from_little_endian(bytes: []u8) i32
+
+// Encodes `n` as 4 little-endian bytes (two's complement).
+#compiler
+pub fn i32.to_little_endian(n: i32) [4]u8
+
+// Reads a big-endian `i32` from exactly 4 bytes (two's complement). Panics if the length is not 4.
+#compiler
+pub fn i32.from_big_endian(bytes: []u8) i32
+
+// Encodes `n` as 4 big-endian bytes (two's complement).
+#compiler
+pub fn i32.to_big_endian(n: i32) [4]u8
+
+// Reads a little-endian `i64` from exactly 8 bytes (two's complement). Panics if the length is not 8.
+#compiler
+pub fn i64.from_little_endian(bytes: []u8) i64
+
+// Encodes `n` as 8 little-endian bytes (two's complement).
+#compiler
+pub fn i64.to_little_endian(n: i64) [8]u8
+
+// Reads a big-endian `i64` from exactly 8 bytes (two's complement). Panics if the length is not 8.
+#compiler
+pub fn i64.from_big_endian(bytes: []u8) i64
+
+// Encodes `n` as 8 big-endian bytes (two's complement).
+#compiler
+pub fn i64.to_big_endian(n: i64) [8]u8

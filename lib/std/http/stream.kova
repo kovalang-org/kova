@@ -1,0 +1,161 @@
+// `http::Stream`: an answer produced over time. `open` takes the request,
+// sends the status and the headers, and gives the stream; `out->write(bytes, io)` sends a
+// piece, as a chunk; and the stream ends in one of two ways, each giving the
+// `http::Response` the handler returns: `return try (own out).finish(io)`, the answer complete,
+// or `return (own out).discard()`, the answer cut short, which the client sees ended early. A handler
+// that leaves by an error after `open` aborts the exchange: `serve` closes the connection.
+// Every write it makes is held to the limits' `write_time`.
+import std
+
+// An answer sent as it is produced, in chunks, on the connection its request came on. It
+// ends with `return try (own out).finish(io)` or `return (own out).discard()`, and the compiler checks that
+// a local one does (`unfinished-writer`), but on a path that leaves by an error, which
+// aborts the exchange.
+#used_up(
+    finish,
+    discard,
+    what: "an `http::Stream`",
+    lost: "its answer would end short, with no line to say so",
+    fix: "`return try (own {x}).finish(io)` ends the answer, complete, and `return (own {x}).discard()` cuts it short on purpose",
+)
+pub struct Stream implements std::Writer {
+    // The request's body, which holds the connection and gives it back to `serve` when the
+    // stream is dropped, with how the stream ended.
+    body: Body,
+    status: u16,
+    // A `HEAD`: the head is sent, the pieces aren't.
+    head_only: bool,
+    // To an HTTP/1.0 client, which has no chunks: the pieces go as they are, and the end of
+    // the connection ends them.
+    unframed: bool,
+}
+
+// Takes `req`, sends the answer's status and `headers` to its client, and gives the stream
+// to send the body through, in chunks, or as its bytes alone to an HTTP/1.0 client, which
+// has none. A status outside 200 to 599, or one whose answer has no body, 204 or 304,
+// panics. A header that cannot be sent fails with `std::IoError.BadHeader`.
+pub fn Stream.open(
+    req: own Request,
+    status: u16,
+    headers: Headers,
+    io: std::Io,
+) Stream!std::IoError {
+    if status < 200 || status > 599 || status == 204 || status == 304 {
+        panic("http::Stream.open(req, ${status}, …): a stream's status is from 200 to 599, and not 204 or 304, which have no body: an answer without a body is `return http::Response.empty(${status})`")
+    }
+    try headers.check_send(false)
+    let head_only: bool = req.method == Method.Head
+    var body: Body = own req.body
+    if body.borrowed == null {
+        panic("an http::Body read while it is dropped")
+    }
+    body.borrowed.stream = StreamState.Incomplete
+    let unframed: bool = body.borrowed.http10
+    // What has come of a body left unread is read past; else the connection closes after
+    // the stream.
+    let unread: bool = !body.borrowed->drain(io)
+    var out = ""
+    out->append("HTTP/1.1 ${status} ${reason(status)}\r\n")
+    headers.write_lines(mut out)
+    if !unframed {
+        out->append("transfer-encoding: chunked\r\n")
+    }
+    if req.close || unread || io.until(req.shutdown).cancelled() {
+        out->append("connection: close\r\n")
+    }
+    out->append("\r\n")
+    try body.borrowed.wire.write_answer(
+        out,
+        out.len(),
+        0,
+        status,
+        mut body.borrowed.progress,
+        io.within(body.borrowed.write_time),
+    )
+    return Stream{ body: own body, status: status, head_only: head_only, unframed: unframed }
+}
+
+// Sends `bytes` to the client, as one chunk, or as they are to an HTTP/1.0 client; none for
+// no bytes. A failure sticks: every later `write` and `finish` returns it.
+pub fn (out: mut Stream)->write(bytes: []u8, io: std::Io) !std::IoError {
+    let failed: ?std::IoError = out.failure()
+    if failed != null {
+        return failed
+    }
+    if bytes.len() == 0 || out.head_only {
+        return
+    }
+    if out.unframed {
+        try out->send(bytes, 0, bytes.len(), io)
+        return
+    }
+    var chunk = List<u8>.new()
+    chunk->reserve(bytes.len() + 20)
+    chunk->append("${bytes.len():x}\r\n")
+    let before: usize = chunk.len()
+    chunk->append_copies(bytes)
+    chunk->append("\r\n")
+    try out->send(chunk, before, bytes.len(), io)
+}
+
+// Ends the answer, complete, and gives it, for the handler to return:
+// `return try (own out).finish(io)`. To an HTTP/1.0 client it looks as a `discard` does: the
+// connection's end ends it.
+#must_use
+pub fn (out: own Stream).finish(io: std::Io) Response!std::IoError {
+    var stream: Stream = own out
+    let failed: ?std::IoError = stream.failure()
+    if failed != null {
+        return failed
+    }
+    if !stream.head_only && !stream.unframed {
+        try stream->send("0\r\n\r\n", 0, 0, io)
+    }
+    if stream.body.borrowed != null {
+        stream.body.borrowed.stream = StreamState.Finished
+    }
+    return streamed(stream.status)
+}
+
+// Ends the answer short, on purpose, and gives it, for the handler to return:
+// `return (own out).discard()`. The client sees the answer end early, as `serve` closes the
+// connection with its last chunk unsent.
+#must_use
+pub fn (out: own Stream).discard() Response {
+    return streamed(out.status)
+}
+
+// A failure of a write sticks: every later write or finish returns it.
+fn (out: Stream).failure() ?std::IoError {
+    if out.body.borrowed == null {
+        panic("an http::Body read while it is dropped")
+    }
+    return out.body.borrowed.progress.failure
+}
+
+// Writes `bytes` to the connection, held to the limits' `write_time`.
+fn (out: mut Stream)->send(bytes: []u8, before: usize, payload: usize, io: std::Io) !std::IoError {
+    if out.body.borrowed == null {
+        panic("an http::Body read while it is dropped")
+    }
+    try out.body.borrowed.wire.write_answer(
+        bytes,
+        before,
+        payload,
+        null,
+        mut out.body.borrowed.progress,
+        io.within(out.body.borrowed.write_time),
+    )
+}
+
+// The answer a stream gives, which `serve` knows was sent.
+fn streamed(status: u16) Response {
+    return Response{ status: status, headers: Headers.new(), body: "", streamed: true, fault: "" }
+}
+
+// A request's response stream is unopened, incomplete, or finished.
+enum StreamState implements std::Equality {
+    Unopened,
+    Incomplete,
+    Finished,
+}

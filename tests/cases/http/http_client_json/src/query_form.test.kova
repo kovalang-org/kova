@@ -1,0 +1,92 @@
+import std
+import std::http
+import std::net
+import std::testing
+
+fn client_fields() http::Params {
+    var fields = http::Params.new()
+    fields->add("tag", "a b+c")
+    fields->add("a&b", "x=y#?%/é*~")
+    fields->add("tag", "")
+    fields->add("", "")
+    return fields
+}
+
+test "set_query replaces only the query and preserves the order of repeats" {
+    let fields: http::Params = client_fields()
+    var request = http::ClientRequest.new(http::Method.Get, "http://peer/search?old=1#frag?keep=1")
+    request->set_query(fields)
+    testing::expect_eq(
+        request.url,
+        "http://peer/search?tag=a%20b%2Bc&a%26b=x%3Dy%23%3F%25%2F%C3%A9%2A~&tag=&=#frag?keep=1",
+    )
+    request->set_query(http::Params.new())
+    testing::expect_eq(request.url, "http://peer/search#frag?keep=1")
+    request->set_query(fields)
+    testing::expect_eq(
+        request.url,
+        "http://peer/search?tag=a%20b%2Bc&a%26b=x%3Dy%23%3F%25%2F%C3%A9%2A~&tag=&=#frag?keep=1",
+    )
+    testing::expect_eq(http::percent_encode("x/y +*~"), "x%2Fy%20%2B%2A~")
+}
+
+test "a form POST sends encoded bytes and the media type; the URL fragment stays local" (
+    sim: testing::World,
+) {
+    let fields: http::Params = client_fields()
+    var request = http::ClientRequest.form(
+        http::Method.Post,
+        "http://peer/login?old=1#secret",
+        fields,
+    )
+    request->set_query(fields)
+    let io: std::Io = sim.io()
+    var listener = try net::Listener.open("peer:80", io)
+    let client = http::Client.new(http::ClientConfig.standard())
+    let io_request: std::Io = io.within(5s)
+    let path = "/login?tag=a%20b%2Bc&a%26b=x%3Dy%23%3F%25%2F%C3%A9%2A~&tag=&="
+    let form = "tag=a+b%2Bc&a%26b=x%3Dy%23%3F%25%2F%C3%A9*%7E&tag=&="
+    let response: http::ClientResponse
+    taskgroup (io_request) {
+        try spawn check_form_wire(mut listener, path, form, io_request)
+        response = try spawn client.send(request, io_request)
+    }
+    testing::expect_eq(response.status, 204)
+    testing::expect_eq(response.url, request.url)
+}
+
+fn check_form_wire(
+    listener: mut net::Listener,
+    path: String,
+    form: String,
+    io: std::Io,
+) !std::IoError {
+    let conn: net::Connection = try listener->accept(io)
+    let halves: net::Halves = (own conn).split()
+    var input = std::BufferedReader<net::ReadHalf>.new(own halves.reader)
+    var output: net::WriteHalf = own halves.writer
+    let first: ?String = try input->read_line(4096, io)
+    testing::expect(first != null)
+    testing::expect_eq(first, "POST ${path} HTTP/1.1")
+    var content_type = false
+    var length = false
+    for let line = try input->read_line(4096, io) {
+        if line.len() == 0 {
+            break
+        }
+        content_type = content_type || line == "content-type: application/x-www-form-urlencoded"
+        length = length || line == "content-length: ${form.len()}"
+    }
+    testing::expect(content_type && length)
+    var buf = List<u8>.filled(form.len(), 0)
+    var got: usize = 0
+    for got < buf.len() {
+        let piece: ?[]u8 = try input->read(mut buf[got..], io)
+        if piece == null {
+            return std::IoError.UnexpectedEof
+        }
+        got += piece.len()
+    }
+    testing::expect_eq(String.from(own buf), form)
+    try output->write("HTTP/1.1 204 No Content\r\nconnection: close\r\n\r\n", io)
+}

@@ -1,0 +1,57 @@
+import std
+import std::fs
+import std::testing
+import std::time
+import samples::net
+import samples::signals
+
+test "sum_parts adds each part's sum at the end of the block" (io: std::Io) {
+    let cpu = io.cpu()
+    var numbers = List<u64>.new()
+    for i in 1..=1000 {
+        numbers->push(u64(i))
+    }
+    testing::expect_eq(sum_parts(numbers, 7, cpu), 500500)
+}
+
+test "save_all returns the first error" (sim: testing::World) {
+    let docs: [_]Doc = [Doc{ name: "a", text: "one" }, Doc{ name: "b", text: "two" }]
+    let io: std::Io = sim.io()
+    try fs::mkdir("saved", io)
+    try save_all(docs, io)
+    var a = try fs::FileReader.open("saved/a", io)
+    let text: String = try a->read_all(1024 * 1024, io)
+    testing::expect_eq(text, "one")
+    testing::expect_err(save_all(docs, io), SaveError.Exists)
+}
+
+fn arrival(after: u64, name: own String, work: u64) net::Arrival {
+    return net::Arrival{
+        after: i64(after) * 1s,
+        conn: net::Connection{ name: own name, work: i64(work) * 1s },
+    }
+}
+
+// The signal, five seconds in, stops the accept loop: `d` is never accepted. The handlers
+// in progress get ten seconds after it: `c`, at fourteen seconds, is served; `b`, idle, is
+// stopped at fifteen.
+test "the Signals serve gives its handlers ten seconds after the signal" (sim: testing::World) {
+    var listener = net::Listener{ arriving: List<net::Arrival>.new(), next: 0 }
+    listener.arriving->push(arrival(1, "a", 3))
+    listener.arriving->push(arrival(1, "b", 3600))
+    listener.arriving->push(arrival(2, "c", 10))
+    listener.arriving->push(arrival(2, "d", 1))
+    let app = signals::App{ served: std::Mutex<List<String>>.new(List<String>.new()) }
+    let io: std::Io = sim.io()
+    let start: std::Instant = time::monotonic(io)
+    let shutdown = std::Stop.new()
+    taskgroup (io) {
+        spawn signals::signal(5s, shutdown, io)
+        spawn signals::serve(mut listener, app, shutdown, io)
+    }
+    testing::expect_eq(time::monotonic(io) - start, 15s)
+    lock app.served {
+        testing::expect(app.served == ["a", "c"])
+    }
+    testing::expect_eq(sim.stderr(), "b: cancelled: the `io` it went through has stopped\n")
+}

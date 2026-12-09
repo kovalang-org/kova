@@ -1,0 +1,96 @@
+import std
+import std::http
+import std::net
+import std::testing
+import std::tls
+
+// The simulated TLS peer finishes a handshake, then sends an HTTP answer as application
+// data. The cleartext destination is absent; attempting to connect to it would give a
+// network error instead of RedirectFailed.
+test "an HTTPS redirect to HTTP is refused even for a bodyless GET" (sim: testing::World) {
+    let reply = "HTTP/1.1 302 Found\r\nlocation: http://tls12.example/cleartext\r\ncontent-length: 1\r\n\r\n"
+    var frame = List<u8>.from([u8(23)])
+    frame->append(reply)
+    var plan = Plan.new(0xcca9, 0x001d)
+    plan.after->push(own frame)
+    plan.answer = false
+    let io: std::Io = sim.io()
+    var listener = try net::Listener.open("tls12.example:443", io)
+    var config = http::ClientConfig.standard()
+    config.roots = try tls::Roots.parse_pem(pem(ROOT))
+    let client = http::Client.new(config)
+    let outcome: ?std::IoError
+    let heard: String
+    taskgroup (io) {
+        outcome = spawn redirect_from_https(client, io)
+        heard = try serve(mut listener, plan, io)
+    }
+    testing::expect(outcome == std::IoError.RedirectFailed)
+    testing::expect(heard.contains("data GET /secret HTTP/1.1\r\n"))
+}
+
+fn redirect_from_https(client: http::Client, io: std::Io) ?std::IoError {
+    let request = http::ClientRequest.new(http::Method.Get, "https://tls12.example/secret")
+    let response: http::ClientResponse!std::IoError = client.send_following_redirects(
+        request,
+        io.within(5s),
+    )
+    if response.error != null {
+        return response.error
+    }
+    testing::expect_eq(response.status, 302)
+    return null
+}
+
+test "a bodyless GET can follow HTTP to HTTPS, without its Authorization" (sim: testing::World) {
+    let reply = "HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: 0\r\n\r\n"
+    var frame = List<u8>.from([u8(23)])
+    frame->append(reply)
+    var plan = Plan.new(0xcca9, 0x001d)
+    plan.after->push(own frame)
+    plan.answer = false
+    let io: std::Io = sim.io()
+    var plain = try net::Listener.open("tls12.example:80", io)
+    var secure = try net::Listener.open("tls12.example:443", io)
+    var config = http::ClientConfig.standard()
+    config.roots = try tls::Roots.parse_pem(pem(ROOT))
+    let client = http::Client.new(config)
+    let io_request: std::Io = io.within(5s)
+    let heard: String
+    taskgroup (io) {
+        try spawn redirect_to_https(mut plain, io_request)
+        try spawn get_from_http(client, io_request)
+        heard = try serve(mut secure, plan, io_request)
+    }
+    testing::expect(heard.contains("data GET /secure HTTP/1.1\r\nhost: tls12.example\r\n\r\n"))
+}
+
+fn get_from_http(client: http::Client, io: std::Io) !std::IoError {
+    var request = http::ClientRequest.new(http::Method.Get, "http://tls12.example/start")
+    request.headers->put("Authorization", "secret")
+    let response: http::ClientResponse = try client.send_following_redirects(request, io)
+    testing::expect_eq(response.status, 200)
+    testing::expect_eq(response.url, "https://tls12.example/secure")
+}
+
+fn redirect_to_https(listener: mut net::Listener, io: std::Io) !std::IoError {
+    let conn: net::Connection = try listener->accept(io)
+    let halves: net::Halves = (own conn).split()
+    var input = std::BufferedReader<net::ReadHalf>.new(own halves.reader)
+    var output: net::WriteHalf = own halves.writer
+    let first: ?String = try input->read_line(1024, io)
+    if first == null {
+        return std::IoError.Reset
+    }
+    testing::expect_eq(first, "GET /start HTTP/1.1")
+    for let line = try input->read_line(1024, io) {
+        if line.len() == 0 {
+            try output->write(
+                "HTTP/1.1 302 Found\r\nlocation: https://tls12.example/secure\r\ncontent-length: 0\r\n\r\n",
+                io,
+            )
+            return
+        }
+    }
+    return std::IoError.Reset
+}

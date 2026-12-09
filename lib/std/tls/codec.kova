@@ -1,0 +1,785 @@
+// The handshake's messages as bytes (RFC 8446, 4), the ClientHello and ServerHello of TLS
+// 1.3 and 1.2 among them: a peer's read through
+// one cursor, which checks every length against the bytes it has before it reads, and this
+// side's built. A peer's message that is wrong is an `Alert`, the one the connection sends
+// for it.
+import std
+import std::x509
+
+// The types of the handshake messages (RFC 8446, 4).
+const CLIENT_HELLO: u8 = 1
+const SERVER_HELLO: u8 = 2
+const NEW_SESSION_TICKET: u8 = 4
+const ENCRYPTED_EXTENSIONS: u8 = 8
+const CERTIFICATE: u8 = 11
+const CERTIFICATE_REQUEST: u8 = 13
+const CERTIFICATE_VERIFY: u8 = 15
+const FINISHED: u8 = 20
+const KEY_UPDATE: u8 = 24
+// The message that stands for the first ClientHello in the transcript after a
+// HelloRetryRequest (RFC 8446, 4.4.1).
+const MESSAGE_HASH: u8 = 254
+
+// The types of the extensions this client sends or reads (RFC 8446, 4.2), TLS 1.2's own
+// among them: ec_point_formats (RFC 8422, 5.1.2), extended_master_secret (RFC 7627, 5.1) and
+// renegotiation_info (RFC 5746, 3.2).
+const SERVER_NAME: u16 = 0
+const SUPPORTED_GROUPS: u16 = 10
+const EC_POINT_FORMATS: u16 = 11
+const SIGNATURE_ALGORITHMS: u16 = 13
+const EXTENDED_MASTER_SECRET: u16 = 23
+const RENEGOTIATION_INFO: u16 = 0xff01
+const EARLY_DATA: u16 = 42
+const SUPPORTED_VERSIONS: u16 = 43
+const COOKIE: u16 = 44
+const CERTIFICATE_AUTHORITIES: u16 = 47
+const KEY_SHARE: u16 = 51
+
+// TLS 1.3's version, in `supported_versions`, and the one every record and hello carries in
+// its legacy field (RFC 8446, 4.1.2, 5.1), TLS 1.2's, but the first ClientHello's record:
+// TLS 1.0's there, which 5.1 allows, as Go's, BoringSSL's and OpenSSL's, for servers and
+// middleboxes that refuse a record of a version they don't know.
+const TLS13: u16 = 0x0304
+const TLS12: u16 = 0x0303
+const LEGACY_VERSION: u16 = 0x0303
+const FIRST_HELLO_RECORD_VERSION: u16 = 0x0301
+
+// A group this client offers (RFC 8446, 4.2.7).
+enum Group implements std::Equality {
+    // X25519MLKEM768, 0x11ec (draft-ietf-tls-ecdhe-mlkem, 3): ML-KEM-768 (FIPS 203) and
+    // X25519 together, a key share and a shared secret each ML-KEM's bytes, then X25519's.
+    X25519MlKem768,
+    // x25519, 0x001d.
+    X25519,
+    // secp256r1 (P-256), 0x0017.
+    Secp256r1,
+}
+
+// The lengths of the groups' keys: X25519's private key, P-256's scalar, ML-KEM-768's seed
+// and the ciphertext a server's share holds.
+const X25519_LEN: usize = 32
+const P256_SCALAR_LEN: usize = 32
+const MLKEM768_SEED_LEN: usize = 64
+const MLKEM768_CIPHERTEXT_LEN: usize = 1088
+
+// The groups this client offers, in its order of preference, as Go's: the post-quantum
+// hybrid, then X25519, whose key shares it sends both, then P-256, whose share it sends only
+// where a HelloRetryRequest asks for one.
+fn offered_groups() [3]Group {
+    return [Group.X25519MlKem768, Group.X25519, Group.Secp256r1]
+}
+
+// The group's number on the wire (RFC 8446, 4.2.7).
+fn (g: Group).code() u16 {
+    match g {
+        Group.X25519MlKem768 => return 0x11ec
+        Group.X25519 => return 0x001d
+        Group.Secp256r1 => return 0x0017
+    }
+}
+
+// The group offered whose number is `code`, or null where none is.
+fn group_of(code: u16) ?Group {
+    for g in offered_groups() {
+        if g.code() == code {
+            return g
+        }
+    }
+    return null
+}
+
+// The signature schemes this client offers, in the order it prefers them (RFC 8446, 4.2.3):
+// the ones a CertificateVerify may use, then PKCS#1 v1.5, which it may not (4.4.3), offered
+// for the signatures of certificates.
+const ECDSA_SECP256R1_SHA256: u16 = 0x0403
+const ECDSA_SECP384R1_SHA384: u16 = 0x0503
+const RSA_PSS_RSAE_SHA256: u16 = 0x0804
+const RSA_PSS_RSAE_SHA384: u16 = 0x0805
+const RSA_PSS_RSAE_SHA512: u16 = 0x0806
+const RSA_PKCS1_SHA256: u16 = 0x0401
+const RSA_PKCS1_SHA384: u16 = 0x0501
+const RSA_PKCS1_SHA512: u16 = 0x0601
+
+// The random of a ServerHello that is a HelloRetryRequest (RFC 8446, 4.1.3): SHA-256 of
+// "HelloRetryRequest".
+const HELLO_RETRY_REQUEST: [32]u8 = [
+    0xcf,
+    0x21,
+    0xad,
+    0x74,
+    0xe5,
+    0x9a,
+    0x61,
+    0x11,
+    0xbe,
+    0x1d,
+    0x8c,
+    0x02,
+    0x1e,
+    0x65,
+    0xb8,
+    0x91,
+    0xc2,
+    0xa2,
+    0x11,
+    0x16,
+    0x7a,
+    0xbb,
+    0x8c,
+    0x5e,
+    0x07,
+    0x9e,
+    0x09,
+    0xe2,
+    0xc8,
+    0xa8,
+    0x33,
+    0x9c,
+]
+
+// The last 8 bytes of a TLS 1.3 server's random where it answers with TLS 1.2, or with 1.1
+// or older (RFC 8446, 4.1.3): "DOWNGRD" then 1, or 0. A client that offered TLS 1.3 refuses
+// either in a ServerHello of TLS 1.2: an attacker between the two took 1.3 out of its offer.
+const DOWNGRADE_TLS12: [8]u8 = [0x44, 0x4f, 0x57, 0x4e, 0x47, 0x52, 0x44, 0x01]
+const DOWNGRADE_TLS11: [8]u8 = [0x44, 0x4f, 0x57, 0x4e, 0x47, 0x52, 0x44, 0x00]
+
+// The longest handshake message a peer may send, and its Certificate (Go's two limits): a
+// longer one is refused as its header arrives, before its bytes are read.
+const MAX_MESSAGE: usize = 65536
+const MAX_CERTIFICATE: usize = 262144
+
+// The alerts this side sends as it ends a connection (RFC 8446, 6), and the one it sends as
+// it closes it; no_renegotiation, TLS 1.2's (RFC 5246, 7.2.2), as it ends one rather than
+// renegotiate.
+enum Alert implements std::Error, std::Equality {
+    CloseNotify,
+    UnexpectedMessage,
+    BadRecordMac,
+    RecordOverflow,
+    HandshakeFailure,
+    BadCertificate,
+    UnsupportedCertificate,
+    CertificateExpired,
+    UnknownCa,
+    IllegalParameter,
+    DecodeError,
+    DecryptError,
+    ProtocolVersion,
+    MissingExtension,
+    UnsupportedExtension,
+    NoRenegotiation,
+}
+
+// The alert's number on the wire (RFC 8446, 6).
+fn (a: Alert).code() u8 {
+    match a {
+        Alert.CloseNotify => return 0
+        Alert.UnexpectedMessage => return 10
+        Alert.BadRecordMac => return 20
+        Alert.RecordOverflow => return 22
+        Alert.HandshakeFailure => return 40
+        Alert.BadCertificate => return 42
+        Alert.UnsupportedCertificate => return 43
+        Alert.CertificateExpired => return 45
+        Alert.UnknownCa => return 48
+        Alert.IllegalParameter => return 47
+        Alert.DecodeError => return 50
+        Alert.DecryptError => return 51
+        Alert.ProtocolVersion => return 70
+        Alert.MissingExtension => return 109
+        Alert.UnsupportedExtension => return 110
+        Alert.NoRenegotiation => return 100
+    }
+}
+
+// The alert a record the record layer refused is answered with.
+fn (r: Refused).alert() Alert {
+    match r {
+        Refused.BadRecordMac => return Alert.BadRecordMac
+        Refused.RecordOverflow => return Alert.RecordOverflow
+        Refused.UnexpectedMessage => return Alert.UnexpectedMessage
+        Refused.TooManyRecords => return Alert.UnexpectedMessage
+    }
+}
+
+// A run of a peer's bytes, `input[at..<end]`, read from `at` on. Every read checks that its
+// bytes are in the run first, against the run's own end: a length the peer sent is compared
+// with what is left, never added to an offset. A read past the end is `DecodeError`.
+struct Cursor {
+    at: usize,
+    end: usize,
+}
+
+// A cursor over all of `input`.
+fn Cursor.over(input: []u8) Cursor {
+    return Cursor{ at: 0, end: input.len() }
+}
+
+// Whether every byte of the run has been read.
+fn (r: Cursor).empty() bool {
+    return r.at == r.end
+}
+
+// The bytes of the run not read yet.
+fn (r: Cursor).rest(input: []u8) []u8 in input {
+    return input[r.at..<r.end]
+}
+
+// Fails unless the run has been read whole: nothing follows a message's last field.
+fn (r: Cursor).finish() !Alert {
+    if r.at != r.end {
+        return Alert.DecodeError
+    }
+}
+
+// The next `n` bytes, as a run of their own.
+fn (r: mut Cursor)->take(n: usize) Cursor!Alert {
+    if n > r.end - r.at {
+        return Alert.DecodeError
+    }
+    let run = Cursor{ at: r.at, end: r.at + n }
+    r.at += n
+    return run
+}
+
+// The next byte.
+fn (r: mut Cursor)->byte(input: []u8) u8!Alert {
+    let run: Cursor = try r->take(1)
+    return input[run.at]
+}
+
+// The next two bytes, big-endian.
+fn (r: mut Cursor)->uint16(input: []u8) u16!Alert {
+    let run: Cursor = try r->take(2)
+    return u16.from_big_endian(input[run.at..<(run.at + 2)])
+}
+
+// The next three bytes, big-endian.
+fn (r: mut Cursor)->uint24(input: []u8) usize!Alert {
+    let run: Cursor = try r->take(3)
+    let bytes: []u8 = input[run.at..<(run.at + 3)]
+    return usize(u32.from_big_endian([0, bytes[0], bytes[1], bytes[2]]))
+}
+
+// A vector whose length is its first byte (RFC 8446, 3.4): the bytes after it.
+fn (r: mut Cursor)->vector8(input: []u8) Cursor!Alert {
+    let n: u8 = try r->byte(input)
+    return try r->take(usize(n))
+}
+
+// A vector whose length is its first two bytes.
+fn (r: mut Cursor)->vector16(input: []u8) Cursor!Alert {
+    let n: u16 = try r->uint16(input)
+    return try r->take(usize(n))
+}
+
+// A vector whose length is its first three bytes.
+fn (r: mut Cursor)->vector24(input: []u8) Cursor!Alert {
+    let n: usize = try r->uint24(input)
+    return try r->take(n)
+}
+
+// Appends `v`, big-endian.
+fn put16(out: mut List<u8>, v: u16) {
+    out->append(u16.to_big_endian(v))
+}
+
+// Appends `n`, which is below 2^24, in three bytes, big-endian.
+fn put24(out: mut List<u8>, n: usize) {
+    if n > 0xff_ffff {
+        panic("a TLS uint24 holds at most 0xff_ffff")
+    }
+    out->append(u32.to_big_endian(u32(n))[1..])
+}
+
+// Appends `bytes`, after their length in two bytes: a vector of up to 2^16 - 1 bytes.
+fn put_vector16(out: mut List<u8>, bytes: []u8) {
+    put16(mut out, u16(bytes.len()))
+    out->append(bytes)
+}
+
+// The handshake message of type `kind` whose body is `body` (RFC 8446, 4): its type, its
+// length in three bytes, its body.
+fn message(kind: u8, body: []u8) List<u8> {
+    var out = List<u8>.new()
+    out->push(kind)
+    put24(mut out, body.len())
+    out->append(body)
+    return out
+}
+
+// The extension of type `kind` whose data is `data` (RFC 8446, 4.2).
+fn put_extension(out: mut List<u8>, kind: u16, data: []u8) {
+    put16(mut out, kind)
+    put_vector16(mut out, data)
+}
+
+// This client's ClientHello (RFC 8446, 4.1.2): TLS 1.3, then 1.2 (`supported_versions`),
+// `suites`, its groups, `shares` their key shares; for TLS 1.2, the uncompressed points
+// alone (RFC 8422, 5.1.2), the extended master secret (RFC 7627, 5.1), and an empty
+// renegotiation_info, which says it renegotiates securely, or not at all (RFC 5746, 3.4);
+// `random` and `session_id`, 32 bytes each, drawn for it, the
+// session ID only so middleboxes take the connection for a resumed TLS 1.2 one (D.4);
+// `host`, the server's name it asks for (RFC 6066, 3), empty where it asks for none;
+// `cookie`, a HelloRetryRequest's, echoed (4.2.2), empty where there is none. The second
+// ClientHello, after a HelloRetryRequest, is the first but for its shares and cookie (4.1.2):
+// the same arguments else, the same bytes, its cookie last.
+fn client_hello(
+    random: []u8,
+    session_id: []u8,
+    suites: []Suite,
+    host: []u8,
+    shares: []KeyShare,
+    cookie: []u8,
+) List<u8> {
+    var body = List<u8>.new()
+    put16(mut body, LEGACY_VERSION)
+    body->append(random)
+    body->push(u8(session_id.len()))
+    body->append(session_id)
+    put16(mut body, u16(2 * suites.len()))
+    for suite in suites {
+        put16(mut body, suite.code())
+    }
+    // The legacy compression methods: `null` alone.
+    body->push(1)
+    body->push(0)
+    var extensions = List<u8>.new()
+    if host.len() > 0 {
+        var entry = List<u8>.new()
+        entry->push(0)
+        put_vector16(mut entry, host)
+        var names = List<u8>.new()
+        put_vector16(mut names, entry)
+        put_extension(mut extensions, SERVER_NAME, names)
+    }
+    put_extension(mut extensions, EXTENDED_MASTER_SECRET, "")
+    put_extension(mut extensions, RENEGOTIATION_INFO, [u8(0)])
+    var versions = List<u8>.new()
+    versions->push(4)
+    put16(mut versions, TLS13)
+    put16(mut versions, TLS12)
+    put_extension(mut extensions, SUPPORTED_VERSIONS, versions)
+    var groups = List<u8>.new()
+    let offered: [3]Group = offered_groups()
+    put16(mut groups, u16(2 * offered.len()))
+    for group in offered {
+        put16(mut groups, group.code())
+    }
+    put_extension(mut extensions, SUPPORTED_GROUPS, groups)
+    put_extension(mut extensions, EC_POINT_FORMATS, [u8(1), 0])
+    let schemes: [_]u16 = [
+        ECDSA_SECP256R1_SHA256,
+        ECDSA_SECP384R1_SHA384,
+        RSA_PSS_RSAE_SHA256,
+        RSA_PSS_RSAE_SHA384,
+        RSA_PSS_RSAE_SHA512,
+        RSA_PKCS1_SHA256,
+        RSA_PKCS1_SHA384,
+        RSA_PKCS1_SHA512,
+    ]
+    var algorithms = List<u8>.new()
+    put16(mut algorithms, u16(2 * schemes.len()))
+    for scheme in schemes {
+        put16(mut algorithms, scheme)
+    }
+    put_extension(mut extensions, SIGNATURE_ALGORITHMS, algorithms)
+    var entries = List<u8>.new()
+    for share in shares {
+        put16(mut entries, share.group.code())
+        put_vector16(mut entries, share.public)
+    }
+    var key_share = List<u8>.new()
+    put_vector16(mut key_share, entries)
+    put_extension(mut extensions, KEY_SHARE, key_share)
+    if cookie.len() > 0 {
+        var echo = List<u8>.new()
+        put_vector16(mut echo, cookie)
+        put_extension(mut extensions, COOKIE, echo)
+    }
+    put_vector16(mut body, extensions)
+    return message(CLIENT_HELLO, body)
+}
+
+// What this client takes from a ServerHello, or a HelloRetryRequest (RFC 8446, 4.1.3,
+// 4.1.4): whether it chose TLS 1.2, else 1.3; its suite; its random, `bytes[at..<end]` of
+// the message; for TLS 1.3, the group of its `key_share`, a ServerHello's key, `share`,
+// the same, a HelloRetryRequest's `cookie` the same, empty where it sends none, and its
+// group null where it asks for no share; for TLS 1.2, whether the server takes the extended
+// master secret (RFC 7627).
+struct ServerHello {
+    tls12: bool,
+    retry: bool,
+    suite: Suite,
+    random: Cursor,
+    group: ?u16,
+    share: Cursor,
+    cookie: Cursor,
+    extended_master_secret: bool,
+}
+
+// Reads the ServerHello `bytes`, a whole message, as an answer to a ClientHello that sent
+// `session_id`, offered `suites` and asked for a name where `asked_name` (RFC 8446, 4.1.3):
+// the version first, as each extension's rules are its own. TLS 1.3 is chosen in
+// `supported_versions`, which names no other, and a ServerHello without it chooses its
+// legacy version, TLS 1.2, which a TLS 1.3 server's random can't end in its downgrade
+// sentinel, or one this client doesn't speak, `ProtocolVersion`. Then a suite offered of the
+// version chosen, no compression, and no extension this client didn't send or that the
+// message doesn't carry. TLS 1.3's echoes the session ID; a HelloRetryRequest, a
+// ServerHello of its random, carries a group alone in its `key_share`, and may carry a
+// `cookie`, of at least a byte (4.1.4, 4.2.2); a ServerHello's `key_share` is the server's
+// group and key, which the handshake checks against the shares it sent. TLS 1.2's doesn't
+// echo the session ID, which would resume a session this client never had (it holds none);
+// its extensions are its own (`read_extension12`).
+fn read_server_hello(
+    bytes: []u8,
+    session_id: []u8,
+    suites: []Suite,
+    asked_name: bool,
+) ServerHello!Alert {
+    var r = Cursor.over(bytes)
+    try r->take(4)
+    let legacy: u16 = try r->uint16(bytes)
+    let random: Cursor = try r->take(32)
+    let echo: Cursor = try r->vector8(bytes)
+    let suite: u16 = try r->uint16(bytes)
+    let compression: u8 = try r->byte(bytes)
+    // A hello of TLS 1.2 may end here, with no extensions.
+    var extensions = Cursor{ at: r.at, end: r.at }
+    if !r.empty() {
+        extensions = try r->vector16(bytes)
+        try r.finish()
+    }
+    var version: ?u16 = null
+    var seen = List<u16>.new()
+    var scan: Cursor = extensions
+    for !scan.empty() {
+        let kind: u16 = try scan->uint16(bytes)
+        var data: Cursor = try scan->vector16(bytes)
+        try note_extension(mut seen, kind)
+        if kind == SUPPORTED_VERSIONS {
+            version = try data->uint16(bytes)
+            try data.finish()
+        }
+    }
+    let none = Cursor{ at: 0, end: 0 }
+    var hello = ServerHello{
+        tls12: version == null,
+        retry: false,
+        // The suite chosen, set once it is known to be one offered of the version.
+        suite: suites[0],
+        random: random,
+        group: null,
+        share: none,
+        cookie: none,
+        extended_master_secret: false,
+    }
+    let ending: []u8 = bytes[(random.end - 8)..<random.end]
+    if version == null {
+        if legacy != TLS12 {
+            return Alert.ProtocolVersion
+        }
+        if ending == DOWNGRADE_TLS12 || ending == DOWNGRADE_TLS11 {
+            return Alert.IllegalParameter
+        }
+    } else if version != TLS13 || legacy != LEGACY_VERSION {
+        return Alert.IllegalParameter
+    } else {
+        hello.retry = bytes[random.at..<random.end] == HELLO_RETRY_REQUEST
+    }
+    var share: ?Cursor = null
+    for !extensions.empty() {
+        let kind: u16 = try extensions->uint16(bytes)
+        var data: Cursor = try extensions->vector16(bytes)
+        if kind == SUPPORTED_VERSIONS {
+            continue
+        }
+        if hello.tls12 {
+            try read_extension12(bytes, kind, data, asked_name, mut hello)
+        } else if kind == KEY_SHARE {
+            share = data
+        } else if kind == COOKIE && hello.retry {
+            hello.cookie = try data->vector16(bytes)
+            try data.finish()
+            if hello.cookie.empty() {
+                return Alert.DecodeError
+            }
+        } else if (
+            kind == SERVER_NAME
+            || kind == SUPPORTED_GROUPS
+            || kind == SIGNATURE_ALGORITHMS
+            || kind == COOKIE
+            || kind == EC_POINT_FORMATS
+            || kind == EXTENDED_MASTER_SECRET
+            || kind == RENEGOTIATION_INFO
+        ) {
+            // Sent, and not of a ServerHello (RFC 8446, 4.2).
+            return Alert.IllegalParameter
+        } else {
+            return Alert.UnsupportedExtension
+        }
+    }
+    if hello.tls12 {
+        if echo.end - echo.at > 32 {
+            return Alert.DecodeError
+        }
+        if echo.rest(bytes) == session_id {
+            return Alert.IllegalParameter
+        }
+    } else if echo.rest(bytes) != session_id {
+        return Alert.IllegalParameter
+    }
+    if compression != 0 {
+        return Alert.IllegalParameter
+    }
+    let chosen: ?Suite = suite_of(suites, suite)
+    if chosen == null || chosen.tls12() != hello.tls12 {
+        return Alert.IllegalParameter
+    }
+    hello.suite = chosen
+    if hello.tls12 {
+        return hello
+    }
+    if share == null {
+        if hello.retry {
+            return hello
+        }
+        return Alert.MissingExtension
+    }
+    var entry: Cursor = share
+    hello.group = try entry->uint16(bytes)
+    if !hello.retry {
+        hello.share = try entry->vector16(bytes)
+    }
+    try entry.finish()
+    return hello
+}
+
+// Reads the extension of type `kind` whose data is `data` in a ServerHello of TLS 1.2 into
+// `hello`. Its own: `server_name`, empty, where a name was asked for (RFC 6066, 3);
+// extended_master_secret, empty (RFC 7627, 5.2); renegotiation_info, whose connection is
+// none, as this is no renegotiation, else `HandshakeFailure` (RFC 5746, 3.4); ec_point_formats,
+// holding the uncompressed form, which alone this client sends (RFC 8422, 5.2);
+// supported_groups, sent, which a server answers in no TLS 1.2 ServerHello but some BigIP
+// ones do, passed over, as BoringSSL does. Any other is `UnsupportedExtension` (RFC 5246,
+// 7.4.1.4), TLS 1.3's that this client sent among them.
+fn read_extension12(
+    bytes: []u8,
+    kind: u16,
+    data: Cursor,
+    asked_name: bool,
+    hello: mut ServerHello,
+) !Alert {
+    var r: Cursor = data
+    if kind == SERVER_NAME && asked_name {
+        try r.finish()
+    } else if kind == EXTENDED_MASTER_SECRET {
+        try r.finish()
+        hello.extended_master_secret = true
+    } else if kind == RENEGOTIATION_INFO {
+        let connection: Cursor = try r->vector8(bytes)
+        try r.finish()
+        if !connection.empty() {
+            return Alert.HandshakeFailure
+        }
+    } else if kind == EC_POINT_FORMATS {
+        let formats: Cursor = try r->vector8(bytes)
+        try r.finish()
+        if formats.empty() {
+            return Alert.DecodeError
+        }
+        for i in formats.at..<formats.end {
+            if bytes[i] == 0 {
+                return
+            }
+        }
+        return Alert.IllegalParameter
+    } else if kind != SUPPORTED_GROUPS {
+        return Alert.UnsupportedExtension
+    }
+}
+
+// The suite of `suites` whose number is `code`, or null where none is.
+fn suite_of(suites: []Suite, code: u16) ?Suite {
+    for s in suites {
+        if s.code() == code {
+            return s
+        }
+    }
+    return null
+}
+
+// Adds the extension type `kind` to `seen`, those its block has held so far: one already there
+// is `IllegalParameter`. RFC 8446 4.2 allows one extension of a type a block and names no
+// alert; a repeat decodes, so it is 6.2's field "inconsistent with other fields", as OpenSSL
+// reads it in every message and BoringSSL in a HelloRetryRequest and a NewSessionTicket.
+fn note_extension(seen: mut List<u16>, kind: u16) !Alert {
+    if seen.contains(kind) {
+        return Alert.IllegalParameter
+    }
+    seen->push(kind)
+}
+
+// Reads the EncryptedExtensions `bytes` (RFC 8446, 4.3.1): an extension this client didn't
+// send is `UnsupportedExtension`, `server_name` for an IP address among them, and one it sent
+// that doesn't belong there `IllegalParameter`.
+// The server's `server_name`, empty, says it used the name `asked_name` gave; its
+// `supported_groups` is its own list, read past.
+fn read_encrypted_extensions(bytes: []u8, asked_name: bool) !Alert {
+    var r = Cursor.over(bytes)
+    try r->take(4)
+    var extensions: Cursor = try r->vector16(bytes)
+    try r.finish()
+    var seen = List<u16>.new()
+    for !extensions.empty() {
+        let kind: u16 = try extensions->uint16(bytes)
+        let data: Cursor = try extensions->vector16(bytes)
+        try note_extension(mut seen, kind)
+        if kind == SERVER_NAME && asked_name {
+            try data.finish()
+        } else if kind == SUPPORTED_VERSIONS || kind == KEY_SHARE || kind == SIGNATURE_ALGORITHMS {
+            return Alert.IllegalParameter
+        } else if kind != SUPPORTED_GROUPS {
+            return Alert.UnsupportedExtension
+        }
+    }
+}
+
+// Reads the CertificateRequest `bytes` of the handshake (RFC 8446, 4.3.2): an empty context,
+// and `signature_algorithms` among its extensions. This client, sending no certificate, reads
+// no further than the shape of the two it knows, as Go's: `signature_algorithms` a list of
+// schemes, `certificate_authorities` (4.2.4) a list of names, neither empty, with nothing
+// after it; another shape is `DecodeError`.
+fn read_certificate_request(bytes: []u8) !Alert {
+    var r = Cursor.over(bytes)
+    try r->take(4)
+    let context: Cursor = try r->vector8(bytes)
+    var extensions: Cursor = try r->vector16(bytes)
+    try r.finish()
+    if !context.empty() {
+        return Alert.IllegalParameter
+    }
+    var algorithms = false
+    var seen = List<u16>.new()
+    for !extensions.empty() {
+        let kind: u16 = try extensions->uint16(bytes)
+        var data: Cursor = try extensions->vector16(bytes)
+        try note_extension(mut seen, kind)
+        if kind == SIGNATURE_ALGORITHMS {
+            let schemes: Cursor = try data->vector16(bytes)
+            try data.finish()
+            if schemes.empty() || (schemes.end - schemes.at) % 2 != 0 {
+                return Alert.DecodeError
+            }
+            algorithms = true
+        } else if kind == CERTIFICATE_AUTHORITIES {
+            var names: Cursor = try data->vector16(bytes)
+            try data.finish()
+            if names.empty() {
+                return Alert.DecodeError
+            }
+            for !names.empty() {
+                let name: Cursor = try names->vector16(bytes)
+                if name.empty() {
+                    return Alert.DecodeError
+                }
+            }
+        }
+    }
+    if !algorithms {
+        return Alert.MissingExtension
+    }
+}
+
+// The certificates of the Certificate `bytes` (RFC 8446, 4.4.2), the server's own first, each
+// parsed: an empty list is `DecodeError`, a certificate that doesn't parse `BadCertificate`.
+// An entry's extensions answer the ClientHello's, and this client asked for none (OCSP, SCT):
+// one is `UnsupportedExtension` (4.2).
+fn read_certificate(bytes: []u8) List<x509::Certificate>!Alert {
+    var r = Cursor.over(bytes)
+    try r->take(4)
+    let context: Cursor = try r->vector8(bytes)
+    var list: Cursor = try r->vector24(bytes)
+    try r.finish()
+    if !context.empty() {
+        return Alert.IllegalParameter
+    }
+    if list.empty() {
+        return Alert.DecodeError
+    }
+    var chain = List<x509::Certificate>.new()
+    for !list.empty() {
+        let data: Cursor = try list->vector24(bytes)
+        var extensions: Cursor = try list->vector16(bytes)
+        if !extensions.empty() {
+            try extensions->uint16(bytes)
+            try extensions->vector16(bytes)
+            return Alert.UnsupportedExtension
+        }
+        let parsed: x509::Certificate!x509::ParseError = x509::Certificate.parse(data.rest(bytes))
+        if parsed.error != null {
+            return Alert.BadCertificate
+        }
+        chain->push(own parsed)
+    }
+    return chain
+}
+
+// A CertificateVerify read: the scheme, and the signature's bytes, `bytes[at..<end]` of the
+// message.
+struct CertificateVerify {
+    scheme: u16,
+    signature: Cursor,
+}
+
+// Reads the CertificateVerify `bytes` (RFC 8446, 4.4.3).
+fn read_certificate_verify(bytes: []u8) CertificateVerify!Alert {
+    var r = Cursor.over(bytes)
+    try r->take(4)
+    let scheme: u16 = try r->uint16(bytes)
+    let signature: Cursor = try r->vector16(bytes)
+    try r.finish()
+    return CertificateVerify{ scheme: scheme, signature: signature }
+}
+
+// Reads the NewSessionTicket `bytes` for its shape alone (RFC 8446, 4.6.1), as this client
+// resumes no session: a ticket of a byte at least, else `DecodeError`; each
+// extension once, early_data's of 4 bytes; any other passed over, as 4.6.1 asks of one a
+// client doesn't know.
+fn read_new_session_ticket(bytes: []u8) !Alert {
+    var r = Cursor.over(bytes)
+    try r->take(4)
+    // ticket_lifetime, then ticket_age_add.
+    try r->take(8)
+    try r->vector8(bytes)
+    let ticket: Cursor = try r->vector16(bytes)
+    var extensions: Cursor = try r->vector16(bytes)
+    try r.finish()
+    if ticket.empty() {
+        return Alert.DecodeError
+    }
+    var seen = List<u16>.new()
+    for !extensions.empty() {
+        let kind: u16 = try extensions->uint16(bytes)
+        var data: Cursor = try extensions->vector16(bytes)
+        try note_extension(mut seen, kind)
+        if kind == EARLY_DATA {
+            try data->take(4)
+            try data.finish()
+        }
+    }
+}
+
+// Whether the KeyUpdate `bytes` asks for this side's own back (RFC 8446, 4.6.3): its one
+// byte is update_not_requested, 0, or update_requested, 1; any other is `IllegalParameter`,
+// as 4.6.3 says.
+fn read_key_update(bytes: []u8) bool!Alert {
+    var r = Cursor.over(bytes)
+    try r->take(4)
+    let request: u8 = try r->byte(bytes)
+    try r.finish()
+    if request > 1 {
+        return Alert.IllegalParameter
+    }
+    return request == 1
+}

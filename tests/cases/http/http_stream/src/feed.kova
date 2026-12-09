@@ -1,0 +1,128 @@
+// A server of events: design/http.md's `events` handler as written, and streams that end
+// every other way: a client that leaves, `discard`, an error after the stream opened, and an
+// answer returned besides the stream's.
+import std
+import std::http
+import std::time
+
+pub struct App {
+    pub feed: Feed,
+    // Requested at the shutdown: a handler that waits a long time watches it.
+    pub shutdown: std::Stop,
+    // How each stream of `ticks` ended. A handler whose `io` has stopped does no more I/O,
+    // so it notes it here.
+    pub notes: std::Mutex<List<String>>,
+}
+
+// Where the events come from: each subscriber receives from the channel the test sends on.
+pub struct Feed {
+    pub events: std::Receiver<String>,
+}
+
+pub fn (feed: Feed).subscribe() std::Receiver<String> {
+    return feed.events.clone()
+}
+
+pub fn routes() http::Routes<App> {
+    var table = http::Routes<App>.new()
+    table->add(http::Method.Get, "/events", events)
+    table->add(http::Method.Get, "/ticks", ticks)
+    table->add(http::Method.Get, "/hello", hello)
+    table->add(http::Method.Get, "/short", short)
+    table->add(http::Method.Get, "/failing", failing)
+    table->add(http::Method.Get, "/twice", twice)
+    table->add(http::Method.Get, "/flood", flood)
+    return table
+}
+
+fn event_stream_headers() http::Headers {
+    var headers = http::Headers.new()
+    headers->put("content-type", "text/event-stream")
+    headers->put("cache-control", "no-cache")
+    return headers
+}
+
+// Produced over time: a stream opened on the request, which it uses up, so the request is
+// `own`.
+fn events(req: own http::Request, app: App, io: std::Io) http::Response!std::IoError {
+    let feed: std::Receiver<String> = app.feed.subscribe()
+    var out = try http::Stream.open(own req, 200, event_stream_headers(), io)  // the 200 goes out here
+    let io_live: std::Io = io.until(app.shutdown)  // `io` itself stops once the client has gone
+    for {
+        let io_wait: std::Io = io_live.within(15s)
+        let event: ?String = feed.receive(io_wait)
+        if event == null && io_wait.timed_out() {
+            try out->write(": ping\n\n", io)
+            continue
+        }
+        if event == null {
+            return try (own out).finish(io)  // shutdown, or the feed closed
+        }
+        try out->write("data: ${event}\n\n", io)
+    }
+}
+
+// A tick each second, until the client leaves: then its `io` stops.
+fn ticks(req: own http::Request, app: App, io: std::Io) http::Response!std::IoError {
+    var out = try http::Stream.open(own req, 200, event_stream_headers(), io)
+    for {
+        let slept: !std::IoError = time::sleep(1s, io)
+        if slept.error != null {
+            lock mut app.notes {
+                app.notes->push("ticks: ${slept.error}")
+            }
+            return slept.error
+        }
+        try out->write("data: tick\n\n", io)
+    }
+}
+
+// One piece, then the answer is complete. A write of no bytes sends no chunk: one of size 0
+// would end the answer.
+fn hello(req: own http::Request, _: App, io: std::Io) http::Response!std::IoError {
+    var out = try http::Stream.open(own req, 200, http::Headers.new(), io)
+    try out->write("", io)
+    try out->write("hello", io)
+    return try (own out).finish(io)
+}
+
+// One piece, then the handler gives up: the client sees a short answer.
+fn short(req: own http::Request, _: App, io: std::Io) http::Response!std::IoError {
+    var out = try http::Stream.open(own req, 200, event_stream_headers(), io)
+    try out->write("data: partial\n\n", io)
+    return (own out).discard()
+}
+
+// One piece, then an error: the exchange is aborted.
+fn failing(req: own http::Request, _: App, io: std::Io) http::Response!std::IoError {
+    var out = try http::Stream.open(own req, 200, event_stream_headers(), io)
+    try out->write("data: first\n\n", io)
+    return std::IoError.NotFound
+}
+
+// The stream's answer bound, read, and another returned: `std` reports it when it runs.
+fn twice(req: own http::Request, _: App, io: std::Io) http::Response!std::IoError {
+    var out = try http::Stream.open(own req, 200, http::Headers.new(), io)
+    try out->write("once", io)
+    let answer: http::Response = try (own out).finish(io)
+    if answer.status == 200 {
+        return http::Response.empty(500)
+    }
+    return answer
+}
+
+// Pieces of 64 KiB until a write fails, as one to a client that reads nothing does once
+// the limits' `write_time` has passed.
+fn flood(req: own http::Request, app: App, io: std::Io) http::Response!std::IoError {
+    var out = try http::Stream.open(own req, 200, http::Headers.new(), io)
+    let piece = List<u8>.filled(65536, 'x')
+    for {
+        let wrote: !std::IoError = out->write(piece, io)
+        if wrote.error != null {
+            lock mut app.notes {
+                app.notes->push("flood: ${wrote.error}")
+            }
+            return wrote.error
+        }
+    }
+}

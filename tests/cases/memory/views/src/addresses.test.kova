@@ -1,0 +1,132 @@
+import std
+import std::testing
+
+// A view a call marked `in` returns is the address of what it views, of a type that moves:
+// null for null, an error of `T!E` its own, and read where it lies by a capture, a call
+// through a function value and an interface.
+
+struct Tile {
+    code: [2]u8,
+    name: String,
+}
+
+fn tile(a: u8) Tile {
+    return Tile{ code: [a, a + 1], name: "t${a}".clone() }
+}
+
+// `??Tile`: null, a null inside, or a `Tile`.
+fn first_slot(slots: List<?Tile>) ??Tile in slots {
+    return slots.get(0)
+}
+
+fn kind_of(slots: List<?Tile>) u32 {
+    let t: ??Tile = first_slot(slots)
+    if t == null {
+        return 0
+    }
+    if t == null {
+        return 1
+    }
+    return u32(t.code[0])
+}
+
+test "a view of an optional of an optional: two nulls and a value" {
+    var slots = List<?Tile>.new()
+    testing::expect(kind_of(slots) == 0)
+    slots->push(null)
+    testing::expect(kind_of(slots) == 1)
+    slots[0] = tile(9)
+    testing::expect(kind_of(slots) == 9)
+}
+
+// An error that owns a string, made, wrapped and dropped beside a view.
+enum Lookup implements std::Error, std::Equality {
+    Empty {
+        why: String,
+    },
+}
+
+enum Fetch implements std::Error, std::Equality {
+    Failed {
+        lookup: Lookup,
+    },
+}
+
+fn first_tile(tiles: List<Tile>) Tile!Lookup in tiles {
+    let t: ?Tile = tiles.get(0)
+    if t == null {
+        return Lookup.Empty{ why: "no tiles".clone() }
+    }
+    return t
+}
+
+fn code_tail(tiles: List<Tile>) []u8!Fetch in tiles {
+    let t: Tile!Lookup = first_tile(tiles)
+    if t.error != null {
+        return Fetch.Failed{ lookup: own t.error }
+    }
+    return t.code[1..]
+}
+
+test "a T!E view whose error owns a string, wrapped" {
+    var tiles = List<Tile>.new()
+    let none: []u8!Fetch = code_tail(tiles)
+    testing::expect(none.error == Fetch.Failed{ lookup: Lookup.Empty{ why: "no tiles".clone() } })
+    tiles->push(tile(3))
+    let tail: []u8 = try code_tail(tiles)
+    let t: Tile = try first_tile(tiles)
+    testing::expect(tail[0] == 4 && t.name == "t3")
+}
+
+// A capture and a call through a function value read the view's value.
+fn apply(x: u32, f: fn(u32) u32) u32 {
+    return f(x)
+}
+
+fn code_of(t: ?Tile) u8!Lookup {
+    if t == null {
+        return Lookup.Empty{ why: "null".clone() }
+    }
+    return t.code[0]
+}
+
+test "a view captured by an anonymous function and passed through a function value" {
+    var tiles = List<Tile>.new()
+    tiles->push(tile(5))
+    let t: ?Tile = tiles.get(0)
+    let f: fn(?Tile) u8!Lookup = code_of
+    let c: u8!Lookup = f(t)
+    testing::expect(c.error == null && c == 5)
+    if t == null {
+        return
+    }
+    testing::expect(
+        apply(1, fn(x: u32) u32 {
+            return x + u32(t.code[1])
+        })
+        == 7,
+    )
+}
+
+// An interface's function returns a view of a struct, as any function does.
+interface Tiled {
+    fn (s: Self).top() Tile in s
+}
+
+struct Wall implements Tiled {
+    top_tile: Tile,
+}
+
+fn (w: Wall).top() Tile in w {
+    return w.top_tile
+}
+
+fn top_code(s: Tiled) []u8 in s {
+    return s.top().code[0..]
+}
+
+test "a view returned through an interface" {
+    let w = Wall{ top_tile: tile(1) }
+    let c: []u8 = top_code(w)
+    testing::expect(c[1] == 2 && w.top().name == "t1")
+}

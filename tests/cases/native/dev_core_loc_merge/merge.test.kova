@@ -1,0 +1,133 @@
+import std
+import std::testing
+
+enum Lang implements std::Equality, std::Hash {
+    Kova,
+    Zig,
+}
+
+struct Counts {
+    files: usize,
+    lines: usize,
+}
+
+struct Job implements std::Cleanup {
+    name: String,
+    lang: Lang,
+    lines: usize,
+    received: std::Stop,
+    dropped: std::Stop,
+}
+
+fn (job: mut Job)->cleanup() {
+    testing::expect(job.received.requested() && !job.dropped.requested())
+    job.dropped.request()
+}
+
+fn add(totals: mut Map<Lang, Counts>, lang: Lang, counts: Counts) {
+    let existing: ?mut Counts = mut totals->get(lang)
+    if existing == null {
+        totals->put(lang, counts)
+    } else {
+        existing.files += counts.files
+        existing.lines += counts.lines
+    }
+}
+
+fn worker(input: std::Receiver<Job>, cpu: std::Cpu) Map<Lang, Counts>!std::IoError {
+    var totals = Map<Lang, Counts>.new()
+    var failed: ?std::IoError = null
+    for let job = input.receive(cpu) {
+        job.received.request()
+        if job.name == "unreadable" {
+            failed = std::IoError.Other
+        } else {
+            add(mut totals, job.lang, Counts{ files: 1, lines: job.lines })
+        }
+    }
+    if failed != null {
+        return failed
+    }
+    return totals
+}
+
+fn make_job(name: String, lang: Lang, lines: usize, dropped: own std::Stop) Job {
+    return Job{
+        name: name.clone(),
+        lang: lang,
+        lines: lines,
+        received: std::Stop.new(),
+        dropped: own dropped,
+    }
+}
+
+fn feed(
+    out: own std::Sender<Job>,
+    broken: bool,
+    last: own std::Stop,
+    cpu: std::Cpu,
+) !std::ChannelError {
+    try out.send(make_job("main.kova", Lang.Kova, 13, std::Stop.new()), cpu)
+    let name: String
+    if broken {
+        name = "unreadable"
+    } else {
+        name = "lib.zig"
+    }
+    try out.send(make_job(name, Lang.Zig, 29, std::Stop.new()), cpu)
+    try out.send(make_job("test.kova", Lang.Kova, 7, own last), cpu)
+}
+
+fn collect(
+    partial: mut List<Map<Lang, Counts>>,
+    workers: usize,
+    broken: bool,
+    last: own std::Stop,
+    cpu: std::Cpu,
+) !std::IoError {
+    let jobs = std::Channel<Job>.new(1)
+    taskgroup (cpu) {
+        for _ in 0..<workers {
+            partial->push(try spawn worker(jobs.receiver, cpu))
+        }
+        if feed(own jobs.sender, broken, own last, cpu).error != null {
+            panic("sender failed before closing the job stream")
+        }
+    }
+}
+
+fn check_counts(workers: usize, cpu: std::Cpu) !std::IoError {
+    let last = std::Stop.new()
+    let last_seen: std::Stop = last.after(0s)
+    var partial = List<Map<Lang, Counts>>.new()
+    try collect(mut partial, workers, false, own last, cpu)
+    testing::expect_eq(partial.len(), workers)
+    testing::expect(last_seen.requested())
+    var totals = Map<Lang, Counts>.new()
+    for local in partial {
+        for entry in local.entries() {
+            add(mut totals, entry.key, entry.value)
+        }
+    }
+    testing::expect_eq(totals.len(), 2)
+    testing::expect_eq(totals.at(Lang.Kova).files, 2)
+    testing::expect_eq(totals.at(Lang.Kova).lines, 20)
+    testing::expect_eq(totals.at(Lang.Zig).files, 1)
+    testing::expect_eq(totals.at(Lang.Zig).lines, 29)
+}
+
+test "one and three workers publish exactly the same merged counts" (io: std::Io) {
+    let cpu = io.cpu()
+    try check_counts(1, cpu)
+    try check_counts(3, cpu)
+}
+
+test "a failed worker drains later jobs before returning its error" (io: std::Io) {
+    let cpu = io.cpu()
+    let last = std::Stop.new()
+    let last_seen: std::Stop = last.after(0s)
+    var partial = List<Map<Lang, Counts>>.new()
+    testing::expect_err(collect(mut partial, 1, true, own last, cpu), std::IoError.Other)
+    testing::expect_eq(partial.len(), 0)
+    testing::expect(last_seen.requested())
+}

@@ -1,0 +1,92 @@
+// `tls::Connection.client` against fake peers on the simulated network (question TLS-f: no
+// handshake completes there): each peer answers the ClientHello with bytes a full handshake
+// never sees, and the client fails with its `std::IoError`, after the alert that says why,
+// which the peer reads. A stop or a time limit of the `io` ends the handshake too.
+import std
+import std::crypto
+import std::net
+import std::testing
+import std::time
+
+test "a stop ends the handshake: Cancelled" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var listener = try net::Listener.open("example.com:443", io)
+    let shutdown = std::Stop.new()
+    let io_stopped: std::Io = io.until(shutdown)
+    let outcome: String
+    taskgroup (io) {
+        try spawn peer_silent(mut listener, io)
+        spawn request_after(5s, shutdown, io)
+        outcome = spawn connect("example.com:443", "example.com", io_stopped)
+    }
+    testing::expect_eq(
+        outcome,
+        "std::IoError.Cancelled: cancelled: the `io` it went through has stopped",
+    )
+}
+
+fn request_after(d: std::Duration, shutdown: std::Stop, io: std::Io) {
+    if time::sleep(d, io).error == null {
+        shutdown.request()
+    }
+}
+
+test "the ClientHello: TLS 1.3 then 1.2, AES-GCM's suites then ChaCha20-Poly1305's, X25519MLKEM768 and X25519, the name asked for" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    var listener = try net::Listener.open("example.com:443", io)
+    let heard: Heard
+    let outcome: String
+    taskgroup (io) {
+        heard = try spawn peer(mut listener, handshake_failure, io)
+        outcome = spawn connect("example.com:443", "example.com.", io)
+    }
+    testing::expect_eq(outcome, FAILED)
+    let hello: List<u8> = own heard.hello
+    // A handshake record, then a ClientHello.
+    testing::expect_eq(hello[0], 22)
+    testing::expect_eq(hello[5], 1)
+    // TLS_AES_128_GCM_SHA256, TLS_AES_256_GCM_SHA384, then TLS_CHACHA20_POLY1305_SHA256, as
+    // Go's, where the machine runs AES-GCM, else the last alone, then TLS 1.2's (tls12's
+    // `hello.test.kova`); `supported_versions` of 1.3, then 1.2; X25519MLKEM768's, X25519's.
+    if crypto::aes_gcm_available() {
+        testing::expect(holds(hello, [u8(0), 18, 0x13, 0x01, 0x13, 0x02, 0x13, 0x03, 0xc0]))
+    } else {
+        testing::expect(holds(hello, [u8(0), 6, 0x13, 0x03, 0xcc, 0xa9]))
+    }
+    testing::expect(holds(hello, [u8(0), 43, 0, 5, 4, 0x03, 0x04, 0x03, 0x03]))
+    testing::expect(holds(hello, KEY_SHARES))
+    // The server's name, without the `.` of an absolute name.
+    testing::expect(holds(hello, [u8(0), 0, 0, 16, 0, 14, 0, 0, 11]))
+    testing::expect(holds(hello, "example.com"))
+    testing::expect(!holds(hello, "example.com."))
+}
+
+test "an IP address is sent in no ClientHello" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var listener = try net::Listener.open("127.0.0.1:443", io)
+    let heard: Heard
+    let outcome: String
+    taskgroup (io) {
+        heard = try spawn peer(mut listener, handshake_failure, io)
+        outcome = spawn connect("127.0.0.1:443", "127.0.0.1", io)
+    }
+    testing::expect_eq(outcome, FAILED)
+    testing::expect(!holds(heard.hello, "127.0.0.1"))
+    testing::expect(!holds(heard.hello, [u8(0), 0, 0]))
+}
+
+// Accepts one connection, reads the ClientHello record, then reads on until the client
+// closes, sending nothing: a server that never answers.
+fn peer_silent(listener: mut net::Listener, io: std::Io) !std::IoError {
+    var conn: net::Connection = try listener->accept(io)
+    try read_record(mut conn, io)
+    var buf = List<u8>.filled(4096, 0)
+    for {
+        let got: ?[]u8 = try conn->read(mut buf, io)
+        if got == null {
+            return
+        }
+    }
+}

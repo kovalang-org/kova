@@ -1,0 +1,79 @@
+// The server the client fetches from, at `shop:80`, and a gateway in front of it, at
+// `gateway:80`, whose handler calls the shop through the client its app holds.
+import std
+import std::http
+import std::serde
+
+pub struct App {
+    // The gateway's client, to the shop: a handler borrows it from the app.
+    pub client: http::Client,
+}
+
+pub fn routes() http::Routes<App> {
+    var table = http::Routes<App>.new()
+    table->add(http::Method.Get, "/items/{id}", get_item)
+    table->add(http::Method.Post, "/items", post_item)
+    table->add(http::Method.Get, "/big", big)
+    table->add(http::Method.Get, "/lines", send_lines)
+    table->add(http::Method.Get, "/gateway/{id}", call_shop)
+    return table
+}
+
+fn get_item(req: http::Request, _: App, _: std::Io) http::Response!std::IoError {
+    let id: String = req.parameter("id")
+    if id == "7" {
+        return http::Response.empty(404)
+    }
+    return http::Response.text(200, "item ${id}")
+}
+
+// Reads a `NewItem` and answers it with the `authorization` header it was sent.
+fn post_item(req: mut http::Request, _: App, io: std::Io) http::Response!std::IoError {
+    let item: NewItem = try req->read_json<NewItem>(1024, io)
+    let auth: String
+    let given: ?String = req.headers.first("authorization")
+    if given != null {
+        auth = given.clone()
+    } else {
+        auth = "none"
+    }
+    return http::Response.json(201, Posted{ name: item.name.clone(), auth: auth })
+}
+
+// What a client posts: {"name":"ann"}.
+pub struct NewItem implements serde::Serialize, serde::Deserialize {
+    pub name: String #key("name"),
+}
+
+// What a POST answers: {"name":"ann","auth":"Bearer t0k"}.
+pub struct Posted implements serde::Serialize, serde::Deserialize {
+    pub name: String #key("name"),
+    pub auth: String #key("auth"),
+}
+
+// Ten thousand bytes.
+fn big(_: http::Request, _: App, _: std::Io) http::Response!std::IoError {
+    return http::Response.text(200, String.from(List<u8>.filled(10000, 'x')))
+}
+
+// Three lines, each a chunk of a stream.
+fn send_lines(req: own http::Request, _: App, io: std::Io) http::Response!std::IoError {
+    var out = try http::Stream.open(own req, 200, http::Headers.new(), io)
+    for line in ["one\n", "two\n", "three\n"] {
+        try out->write(line, io)
+    }
+    return try (own out).finish(io)
+}
+
+// Calls the shop for the item, and answers with what it said.
+fn call_shop(req: http::Request, app: App, io: std::Io) http::Response!std::IoError {
+    let io_backend: std::Io = io.within(5s)
+    let id: String = http::percent_encode(req.parameter("id"))
+    let url = "http://shop/items/${id}"
+    var response: http::ClientResponse = try app.client.send(
+        http::ClientRequest.new(http::Method.Get, own url),
+        io_backend,
+    )
+    let text: String = try response.body->read_all(1024, io_backend)
+    return http::Response.text(200, "the shop said ${response.status}: ${text}")
+}

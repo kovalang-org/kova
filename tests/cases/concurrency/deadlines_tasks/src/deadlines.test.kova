@@ -1,0 +1,228 @@
+import std
+import std::fs
+import std::stderr
+import std::testing
+import std::time
+
+// A deadline made from a deadline expires at the earlier time, and says so too.
+test "a deadline only narrows" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let io_outer: std::Io = io.within(5s)
+    let io_inner: std::Io = io_outer.within(10s)
+    let start: std::Instant = time::monotonic(io)
+    testing::expect_err(time::sleep(1h, io_inner), std::IoError.TimedOut)
+    testing::expect_eq(time::monotonic(io) - start, 5s)
+    testing::expect(io_inner.timed_out() && io_outer.timed_out() && !io_inner.cancelled())
+}
+
+// A deadline runs on the world of the `io` it is made from, which is held until the
+// deadline's last read: assigned after it, and a deadline made again from the new world.
+test "the io a deadline is made from changes after its last read" {
+    var sim = testing::World.new(1)
+    let io_sim: std::Io = sim.io()
+    var io_limited: std::Io = io_sim.within(5s)
+    testing::expect_err(time::sleep(1h, io_limited), std::IoError.TimedOut)
+    sim = testing::World.new(2)
+    let io_sim_next: std::Io = sim.io()
+    io_limited = io_sim_next.within(5s)
+    let start: std::Instant = time::monotonic(io_sim_next)
+    try time::sleep(1s, io_limited)
+    testing::expect_eq(time::monotonic(io_sim_next) - start, 1s)
+    testing::expect(!io_limited.timed_out())
+    // Made again from another world, it no longer holds `io_sim`.
+    let sim_other = testing::World.new(3)
+    let io_other: std::Io = sim_other.io()
+    io_limited = io_other.within(5s)
+    sim = testing::World.new(4)
+    let io_sim_next_2: std::Io = sim.io()
+    testing::expect(!io_limited.timed_out() && !io_sim_next_2.timed_out())
+}
+
+// Each task of a block whose header's deadline has passed starts, and fails at its first
+// call through it.
+test "an expired deadline in a header still starts its tasks" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let said: List<String> = late(io)
+    testing::expect_eq(said.len(), 3)
+    testing::expect_eq(
+        said[2],
+        "3 started, its print: timed out: the time limit of the `io` it went through has passed",
+    )
+    testing::expect_eq(sim.stdout(), "")
+}
+
+// A receive gives null once the deadline passes, and a send fails `TimedOut`: on a world
+// with no block, where no task could end either wait, the clock moves to the deadline.
+test "a receive and a send end at the deadline" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let cpu = io.cpu()
+    let ch = std::Channel<u64>.new(1)
+    let io_timed: std::Io = io.within(5s)
+    let cpu_timed = io_timed.cpu()
+    let start: std::Instant = time::monotonic(io)
+    testing::expect(next(ch.receiver, cpu_timed) == null)
+    testing::expect_eq(time::monotonic(io) - start, 5s)
+    testing::expect(io_timed.timed_out() && !io_timed.cancelled())
+    try ch.sender.send(1, io)
+    testing::expect_err(ch.sender.send(2, io_timed), std::ChannelError.TimedOut)
+    // A value already queued isn't taken through it: what is drained after a limit is
+    // drained through the plain `io`.
+    testing::expect(next(ch.receiver, cpu_timed) == null)
+    testing::expect(next(ch.receiver, cpu) == 1)
+}
+
+fn next(from: std::Receiver<u64>, cpu: std::Cpu) ?u64 {
+    return from.receive(cpu)
+}
+
+// The same in a block's turns: a task waits to receive, and its deadline ends the wait while
+// another task sleeps past it.
+test "a receive in a task ends at its deadline" (sim: testing::World) {
+    let ch = std::Channel<u64>.new(1)
+    let io: std::Io = sim.io()
+    taskgroup (io) {
+        spawn wait_for(ch.receiver, io)
+        spawn nap(io)
+    }
+    testing::expect_eq(sim.stderr(), "received null at 5s, timed_out: true\nwoke at 8s\n")
+}
+
+fn wait_for(from: std::Receiver<u64>, io: std::Io) {
+    let io_timed: std::Io = io.within(5s)
+    let start: std::Instant = time::monotonic(io)
+    let got: ?u64 = from.receive(io_timed)
+    stderr::print(
+        "received ${got} at ${time::monotonic(io) - start}, timed_out: ${io_timed.timed_out()}\n",
+        io,
+    )
+}
+
+fn nap(io: std::Io) {
+    let start: std::Instant = time::monotonic(io)
+    if time::sleep(8s, io).error == null {
+        stderr::print("woke at ${time::monotonic(io) - start}\n", io)
+    }
+}
+
+// A file opened through a deadline belongs to the `io` underneath: once the deadline has
+// passed, the file is still read and written through `io`, and only calls through the
+// deadline fail. A buffered reader cut off by it in the middle of a line keeps what it
+// read, and goes on from it through another `io`.
+test "a resource opened through a deadline outlives it" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let io_timed: std::Io = io.within(5s)
+    var to = try fs::FileWriter.open("log.txt", fs::IfExists.Fail, io_timed)
+    try to->write("first\nsec", io_timed)
+    let from = try fs::FileReader.open("log.txt", io_timed)
+    var input = std::BufferedReader<fs::FileReader>.new(own from)
+    let first: ?String = try input->read_line(64, io_timed)
+    testing::expect(first == "first")
+    try time::sleep(6s, io)
+    testing::expect_err(to->write("lost", io_timed), std::IoError.TimedOut)
+    testing::expect_err(fs::FileReader.open("log.txt", io_timed), std::IoError.TimedOut)
+    testing::expect_err(input->read_line(64, io_timed), std::IoError.TimedOut)
+    try to->write("ond\nthird\n", io)
+    let second: ?String = try input->read_line(64, io)
+    testing::expect(second == "second")
+    let third: ?String = try input->read_line(64, io)
+    testing::expect(third == "third")
+}
+
+// A deadline passes, then the block cancels: the capability keeps its first reason.
+test "a stopped capability keeps the reason it stopped with first" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    testing::expect_err(timed_then_cancelled(5s, 7s, io), Fail.Bad)
+    testing::expect_eq(
+        sim.stderr(),
+        "the sleep: timed out: the time limit of the `io` it went through has passed\nthe receive: null, io cancelled: true\nio_timed timed_out: true, cancelled: false\n",
+    )
+}
+
+// A sleep that ends as its deadline passes is cut off by it, a deadline first at the same
+// time; a deadline made from a capability already stopped keeps that one's reason.
+test "a deadline at a sleep's end, and one made from a stopped io" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let io_timed: std::Io = io.within(5s)
+    testing::expect_err(time::sleep(5s, io_timed), std::IoError.TimedOut)
+    let io_after: std::Io = io_timed.within(5s)
+    testing::expect(io_after.timed_out() && !io_after.cancelled())
+    testing::expect_err(late_then_fail(io), Fail.Bad)
+    testing::expect_eq(sim.stderr(), "made late: cancelled: true, timed_out: false\n")
+}
+
+fn late_then_fail(io: std::Io) !Fail {
+    let started = std::Channel<u8>.new(1)
+    taskgroup (io) {
+        try spawn made_late(own started.sender, io)
+        try spawn fail_after(0ns, own started.receiver, io)
+    }
+}
+
+// Makes a deadline once its block has cancelled it.
+fn made_late(started: own std::Sender<u8>, io: std::Io) !Fail {
+    if started.send(1, io).error != null {
+        return Fail.Bad
+    }
+    if time::sleep(1h, io).error == null {
+        return Fail.Bad
+    }
+    let io_late: std::Io = io.within(0ns)
+    stderr::print(
+        "made late: cancelled: ${io_late.cancelled()}, timed_out: ${io_late.timed_out()}\n",
+        io,
+    )
+}
+
+// A `lock` in a task under a deadline: the wait for the mutex isn't cut off by it, as no
+// stop interrupts a `lock`, and once the task holds the mutex, its calls through the
+// deadline fail `TimedOut`.
+test "a lock's wait outlasts a deadline, and the calls inside fail" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let start: std::Instant = time::monotonic(io)
+    testing::expect_eq(
+        locked(2s, 10s, io),
+        "locked once held: 1, its sleep: timed out: the time limit of the `io` it went through has passed",
+    )
+    testing::expect_eq(time::monotonic(io) - start, 10s)
+}
+
+// What `wait_lock` saw: one task holds a mutex for `held`, through `io`; the other waits
+// for it under a deadline of `deadline`, earlier.
+fn locked(deadline: std::Duration, held: std::Duration, io: std::Io) String {
+    let m = std::Mutex<u64>.new(0)
+    let started = std::Channel<u8>.new(1)
+    let said = std::Channel<String>.new(1)
+    taskgroup (io) {
+        spawn grab(m, held, own started.sender, io)
+        spawn wait_lock(m, deadline, own started.receiver, own said.sender, io)
+    }
+    return said.receiver.receive(io) ?? ""
+}
+
+fn grab(m: std::Mutex<u64>, held: std::Duration, started: own std::Sender<u8>, io: std::Io) {
+    lock mut m {
+        if started.send(1, io).error != null || time::sleep(held, io).error != null {
+            return
+        }
+        m.* += 1
+    }
+}
+
+fn wait_lock(
+    m: std::Mutex<u64>,
+    deadline: std::Duration,
+    started: own std::Receiver<u8>,
+    said: own std::Sender<String>,
+    io: std::Io,
+) {
+    let io_timed: std::Io = io.within(deadline)
+    if started.receive(io) == null {
+        return
+    }
+    lock m {
+        let slept: !std::IoError = time::sleep(1s, io_timed)
+        if said.send("locked once held: ${m}, its sleep: ${slept.error}", io).error != null {
+            return
+        }
+    }
+}

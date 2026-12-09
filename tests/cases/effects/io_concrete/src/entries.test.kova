@@ -1,0 +1,55 @@
+import std
+import std::env
+import std::process
+import std::stdout
+import std::testing
+import std::time
+
+fn child(_: []String, io: std::Io) u8!std::IoError {
+    try stdout::print("child\n", io)
+    return 13
+}
+
+fn stop_requested(io: std::Io) bool {
+    return io.cancelled()
+}
+
+test "the runner provides a simulated world" (sim: testing::World) {
+    sim.set_env("GREETING", "hi")
+    sim.set_program("/usr/bin/fake", child)
+    let io: std::Io = sim.io()
+    testing::expect_eq(env::get("GREETING", io), "hi")
+    let ran: process::Output = try process::Command.new("fake", []).run(process::Stdin.Empty, io)
+    testing::expect_eq(ran.stdout, "child\n")
+    testing::expect_eq(ran.exit, process::Exit.Exited{ code: 13 })
+    let stop = std::Stop.new()
+    let io_child: std::Io = io.until(stop)
+    stop.request()
+    let stopped: bool
+    taskgroup (io) {
+        stopped = spawn stop_requested(io_child)
+    }
+    testing::expect(stopped)
+    testing::expect(!io.cancelled())
+}
+
+test "the runner gives real tests a real root" (io: std::Io) {
+    testing::expect(!io.cancelled())
+    testing::expect(!io.timed_out())
+}
+
+fn interrupt(sim: testing::World, io: std::Io) !std::IoError {
+    try time::sleep(2s, io)
+    sim.signal(std::Signal.Interrupt)
+}
+
+test "a task borrows the world and signals during the run" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let stop = std::Stop.on([std::Signal.Interrupt], io)
+    let start: std::Instant = time::monotonic(io)
+    taskgroup (io) {
+        try spawn interrupt(sim, io)
+        testing::expect_err(time::sleep(1h, io.until(stop)), std::IoError.Cancelled)
+    }
+    testing::expect_eq(time::monotonic(io) - start, 2s)
+}

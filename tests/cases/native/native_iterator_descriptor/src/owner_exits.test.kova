@@ -1,0 +1,131 @@
+import std
+import std::ptr
+import std::testing
+
+iterator walk(p: String, again: bool) String in p {
+    yield p
+    if !again {
+        return
+    }
+    yield p
+}
+
+iterator nested(p: String) usize {
+    for text in walk(p.clone(), true) {
+        let copy: String = text.clone()
+        yield copy.len()
+        testing::expect(p == "nested")
+    }
+}
+
+enum Bad implements std::Error {
+    Stop,
+}
+
+fn refuse(ok: bool) usize!Bad {
+    if ok {
+        return usize(11)
+    }
+    return Bad.Stop
+}
+
+fn pass_exit(ok: bool) usize!Bad {
+    for left in walk("outer".clone(), true) {
+        for right in walk(left.clone(), true) {
+            let local: String = right.clone()
+            return local.len() + try refuse(ok)
+        }
+    }
+    return usize(0)
+}
+
+struct Mark implements std::Cleanup {
+    at: Ptr<u32>,
+    digit: u32,
+    name: String,
+}
+
+fn (m: mut Mark)->cleanup() {
+    ptr::write(m.at, ptr::read(m.at) *% 10 +% m.digit)
+}
+
+fn mark(at: Ptr<u32>, digit: u32) Mark {
+    return Mark{ at: at, digit: digit, name: "mark".clone() }
+}
+
+iterator record(
+    at: Ptr<u32>,
+    first: String,
+    left: Mark,
+    right: Mark,
+    count: usize,
+) String in first {
+    let local: Mark = mark(at, 3)
+    for _ in 0..<count {
+        testing::expect(left.name == "mark" && right.name == "mark")
+        yield first
+    }
+    testing::expect(local.name == "mark")
+}
+
+enum Unavailable implements std::Error {
+    Now,
+}
+
+fn get_count(ok: bool) usize!Unavailable {
+    if ok {
+        return usize(2)
+    }
+    return Unavailable.Now
+}
+
+fn observed(at: Ptr<u32>, ok: bool) usize!Unavailable {
+    for s in record(at, "view".clone(), mark(at, 1), mark(at, 2), try get_count(ok)) {
+        let local: Mark = mark(at, 4)
+        testing::expect(ptr::read(at) == 0)
+        return s.len() + local.name.len()
+    }
+    return usize(0)
+}
+
+test "call header unwinds in reverse order after pass and producer" {
+    var log: u32 = 0
+    let at: Ptr<u32> = ptr::of(mut log)
+    let bad: usize!Unavailable = observed(at, false)
+    testing::expect(bad.error != null)
+    // The count fails after both marks: they drop in reverse, and the
+    // iterator never starts.
+    testing::expect(log == 21)
+    log = 0
+    testing::expect(try observed(at, true) == 8)
+    // The pass's local, the producer's, then the header's marks in reverse.
+    testing::expect(log == 4321)
+}
+
+test "nested caller and producer stop and resume" {
+    var count: usize = 0
+    for n in nested("nested".clone()) {
+        testing::expect(n == 6)
+        count += 1
+    }
+    testing::expect(count == 2)
+    for n in nested("nested".clone()) {
+        testing::expect(n == 6)
+        break
+    }
+}
+
+test "producer returns before its second yield" {
+    var count: usize = 0
+    for text in walk("one".clone(), false) {
+        testing::expect(text == "one")
+        count += 1
+    }
+    testing::expect(count == 1)
+}
+
+test "nested pass propagates error and success" {
+    let result: usize!Bad = pass_exit(false)
+    testing::expect(result.error != null)
+    testing::expect(try pass_exit(true) == 16)
+}

@@ -1,0 +1,109 @@
+import std
+import std::http
+import std::httptest
+import std::testing
+
+fn exchange_routes() http::Routes<bool> {
+    var table = http::Routes<bool>.new()
+    table->add(http::Method.Get, "/broken", broken_exchange)
+    table->add(http::Method.Post, "/limited", limited_exchange)
+    table->add(http::Method.Post, "/echo/{item}", echo_exchange)
+    return table
+}
+
+fn broken_exchange(_: http::Request, _: bool, _: std::Io) http::Response!std::IoError {
+    return std::IoError.NotFound
+}
+
+fn limited_exchange(req: mut http::Request, _: bool, io: std::Io) http::Response!std::IoError {
+    let body: String = try req.body->read_all(4, io)
+    return http::Response.text(200, own body)
+}
+
+fn echo_exchange(req: mut http::Request, _: bool, io: std::Io) http::Response!std::IoError {
+    testing::expect(req.headers.first("host") == "no-peer.test:8080")
+    testing::expect(req.headers.first("x-case") == "echo")
+    let body: String = try req.body->read_all(40, io)
+    return http::Response.text(200, own body)
+}
+
+test "the test request goes to its routes, not the URL's host" (sim: testing::World) {
+    var request = http::ClientRequest.text(
+        http::Method.Post,
+        "http://no-peer.test:8080/echo/%41?q=a",
+        "abc",
+    )
+    request.headers->put("x-case", "echo")
+    let io: std::Io = sim.io()
+    let got: httptest::Recorded = try httptest::call(exchange_routes(), false, request, io)
+    testing::expect_eq(got.body, "abc")
+    testing::expect(got.exchange.method == http::Method.Post)
+    testing::expect(got.exchange.escaped_path == "/echo/%41")
+    testing::expect(got.exchange.pattern == "/echo/{item}")
+    testing::expect(got.exchange.status == 200)
+    testing::expect_eq(got.exchange.received, 3)
+    testing::expect_eq(got.exchange.sent, 3)
+    testing::expect(got.exchange.complete && got.exchange.server_fault == null)
+}
+
+test "recorded 404 and 413 are not faults; a 500 can be complete and a fault" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    let table: http::Routes<bool> = exchange_routes()
+    let missing: httptest::Recorded = try httptest::call(
+        table,
+        false,
+        http::ClientRequest.new(http::Method.Get, "http://shop.test/missing"),
+        io,
+    )
+    testing::expect(missing.exchange.status == 404 && missing.exchange.complete)
+    testing::expect(missing.exchange.pattern == null && missing.exchange.server_fault == null)
+    let refused: httptest::Recorded = try httptest::call(
+        table,
+        false,
+        http::ClientRequest.text(http::Method.Post, "http://shop.test/limited", "too long"),
+        io,
+    )
+    testing::expect(refused.exchange.status == 413 && refused.exchange.complete)
+    testing::expect(refused.exchange.pattern == "/limited" && refused.exchange.server_fault == null)
+    testing::expect_eq(refused.exchange.received, 0)
+    let failed: httptest::Recorded = try httptest::call(
+        table,
+        false,
+        http::ClientRequest.new(http::Method.Get, "http://shop.test/broken"),
+        io,
+    )
+    testing::expect(failed.exchange.status == 500 && failed.exchange.complete)
+    testing::expect(
+        failed.exchange.server_fault
+        == "http::serve: GET /broken: the handler failed with no such file or directory, and was answered 500",
+    )
+    testing::expect_eq(sim.stderr(), "")
+}
+
+test "httptest rejects a dynamic HTTPS URL and the same bad headers as send" (sim: testing::World) {
+    let table: http::Routes<bool> = exchange_routes()
+    var request = http::ClientRequest.new(http::Method.Get, "http://shop.test/")
+    request.url = "https://shop.test/"
+    let io: std::Io = sim.io()
+    let secure: httptest::Recorded!std::IoError = httptest::call(table, false, request, io)
+    testing::expect(secure.error == std::IoError.BadUrl)
+    request.url = "http://shop.test/"
+    request.headers->put("host", "another.test")
+    let bad: String!std::IoError = httptest::call_and_leave(table, false, request, 1, io)
+    testing::expect(bad.error == std::IoError.BadHeader)
+}
+
+test "a refused large upload does not have to finish going out" (io: std::Io) {
+    let body = String.from(List<u8>.filled(8 * 1024 * 1024, 'x'))
+    let request = http::ClientRequest.text(http::Method.Post, "http://shop.test/limited", own body)
+    let got: httptest::Recorded = try httptest::call(
+        exchange_routes(),
+        false,
+        request,
+        io.within(5s),
+    )
+    testing::expect(got.exchange.status == 413 && got.exchange.complete)
+    testing::expect_eq(got.exchange.received, 0)
+}

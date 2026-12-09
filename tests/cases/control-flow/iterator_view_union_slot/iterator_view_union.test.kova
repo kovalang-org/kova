@@ -1,0 +1,86 @@
+import std
+import std::ptr
+import std::testing
+
+struct Problem implements std::Error, std::Cleanup {
+    log: Ptr<u32>,
+    text: String,
+}
+
+fn (p: mut Problem)->cleanup() {
+    ptr::write(p.log, ptr::read(p.log) * 10 + 2)
+}
+
+struct Pass implements std::Cleanup {
+    log: Ptr<u32>,
+    text: String,
+}
+
+fn (p: mut Pass)->cleanup() {
+    ptr::write(p.log, ptr::read(p.log) * 10 + 1)
+}
+
+iterator one() usize {
+    yield 1
+}
+
+fn check(fail: bool, log: Ptr<u32>) !Problem {
+    if fail {
+        return Problem{ log: log, text: "heap-owned error".clone() }
+    }
+}
+
+fn select(buf: mut []u8, mode: u8, log: Ptr<u32>) ?[]u8!Problem in buf {
+    for start in one() {
+        for end in one() {
+            let pass_owner = Pass{ log: log, text: "heap-owned pass".clone() }
+            buf[start] = u8(pass_owner.text.len())
+            try check(mode == 3, log)
+            if mode == 2 {
+                break
+            }
+            if mode == 1 {
+                return buf[start..<end]
+            }
+            return buf[start..<(end + 1)]
+        }
+    }
+    return null
+}
+
+fn handle(buf: mut []u8, log: Ptr<u32>) {
+    let failed: ?[]u8!Problem = select(mut buf, 3, log)
+    if failed.error == null {
+        panic("lost the owned error")
+    }
+    let problem: Problem = own failed.error
+    testing::expect(problem.text == "heap-owned error" && ptr::read(log) == 1)
+}
+
+fn present(buf: mut []u8, mode: u8, log: Ptr<u32>) !Problem {
+    let piece: ?[]u8 = try select(mut buf, mode, log)
+    if piece == null {
+        panic("lost the borrowed success")
+    }
+    if mode == 0 {
+        testing::expect(piece.len() == 1 && piece[0] == 15)
+    } else {
+        testing::expect(piece.len() == 0)
+    }
+}
+
+test "nested status two carries present, present empty, absent and the owned error" {
+    var bytes = [3]u8.filled(0)
+    var drops: u32 = 0
+    let log: Ptr<u32> = ptr::of(mut drops)
+    try present(mut bytes, 0, log)
+    testing::expect(bytes[1] == 15 && ptr::read(log) == 1)
+    ptr::write(log, 0)
+    try present(mut bytes, 1, log)
+    testing::expect(ptr::read(log) == 1)
+    ptr::write(log, 0)
+    testing::expect((try select(mut bytes, 2, log)) == null && ptr::read(log) == 1)
+    ptr::write(log, 0)
+    handle(mut bytes, log)
+    testing::expect(ptr::read(log) == 12)
+}

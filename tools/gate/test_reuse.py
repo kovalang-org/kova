@@ -1,0 +1,183 @@
+"""Tests for a whole `full` run taking the lanes `main` passed on the same commit."""
+
+from contextlib import redirect_stdout
+import io
+import json
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import Mock, patch
+
+from batch import PLAN_VERSION, STAGES, Gate, Step, Support, batch, configure, plan, reuse, routing
+from test_test_cli import Diff
+from test_verdicts import sequential
+
+t = routing()
+SHA = 'c' * 40
+SUPPORT = Support(test_slow=True, probe_tier=True)
+PATHS = ('src/opt/a.zig',)  # main also runs native-probes and value-fuzz
+
+
+def config(tier, base='b' * 40):
+    return configure(tier, None, Diff(PATHS, base=base), Path('/missing.jsonl'))
+
+
+def main_run(main, base='b' * 40, **verdicts):
+    """A whole main run's plan and REPORT.md in `main`: each planned lane passes unless `verdicts`
+    (lane with underscores: verdict, None for no row) says otherwise."""
+    cfg = config('main', base)
+    main.mkdir(parents=True)
+    (main / 'plan.json').write_text(json.dumps({'version': PLAN_VERSION, 'candidate': SHA, 'options': cfg}))
+    g = Gate(main, cfg, SHA)
+    for lane, (run, why) in plan(cfg, SUPPORT).items():
+        verdict = verdicts.get(lane.replace('-', '_'), 'pass' if run else 'skip')
+        if verdict == 'skip':
+            g.skip(lane, why)
+        elif verdict:
+            g.receipts[lane] = [Step(lane, 'run', 0, 1.0, 2.0, [])]
+            g.verdicts[lane] = (verdict, [])
+    g.report(elapsed=1)
+
+
+class Reuse(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory(prefix='kova-gate-tests.', dir='/var/tmp')))
+        self.out = self.enterContext(redirect_stdout(io.StringIO()))
+        self.main = self.root / 'main' / SHA
+
+    def reused(self):
+        return set((reuse(config('full'), SUPPORT, self.main) or {'lanes': {}})['lanes'])
+
+    def test_an_equal_plan_that_passed_in_main_is_reused(self):
+        main_run(self.main)
+        taken = reuse(config('full'), SUPPORT, self.main)
+        self.assertEqual(set(taken['lanes']), {'zig-fmt', 'debug-units', 'kova-check', 'cases', 'cases-diagnostics',
+                                               'checking-heap', 'difftest', 'test-slow', 'check-docs', 'core', 'linux-arm64'})
+        self.assertEqual(set(taken['lanes'].values()), {2.0})
+        self.assertEqual((taken['directory'], taken['receipts']), (str(self.main), str(
+            next(self.main.glob('runs/run-*')).relative_to(self.main))))
+
+    def test_a_different_selection_runs(self):
+        # python-tests: full runs every suite; checking-heap: changed cases since another green commit.
+        main_run(self.main, base='a' * 40)
+        reused = self.reused()
+        self.assertNotIn('python-tests', reused)
+        self.assertNotIn('checking-heap', reused)
+        self.assertIn('difftest', reused)
+        for lane in ('native-probes', 'value-fuzz'):
+            self.assertNotIn(lane, reused)
+
+    def test_a_failed_skipped_or_missing_lane_runs(self):
+        main_run(self.main, core='FAIL', difftest=None, check_docs='incomplete', test_slow='skip')
+        reused = self.reused()
+        for lane in ('core', 'difftest', 'check-docs', 'test-slow'):
+            self.assertNotIn(lane, reused)
+        self.assertIn('zig-fmt', reused)
+
+    def test_without_a_whole_main_receipt_everything_runs(self):
+        self.assertIsNone(reuse(config('full'), SUPPORT, self.main))
+        main_run(self.main)
+        judged = (self.main / 'verdicts.json').read_text()
+        (self.main / 'verdicts.json').unlink()
+        self.assertIsNone(reuse(config('full'), SUPPORT, self.main))
+        (self.main / 'verdicts.json').write_text(judged)
+        saved = json.loads((self.main / 'plan.json').read_text())
+        (self.main / 'plan.json').write_text(json.dumps(dict(saved, version=PLAN_VERSION - 1)))
+        self.assertIsNone(reuse(config('full'), SUPPORT, self.main))
+
+    def test_verdicts_judged_by_another_driver_are_not_taken(self):
+        # Both plans are rowed by this driver; main's commands and checks came from the one that ran it.
+        main_run(self.main)
+        self.assertTrue(self.reused())
+        with patch('batch.DRIVER', 'another'):
+            self.assertIsNone(reuse(config('full'), SUPPORT, self.main))
+
+    def test_a_lane_that_runs_takes_what_it_needs_with_it(self):
+        main_run(self.main, kova_check='FAIL', cases_diagnostics='FAIL')
+        reused = self.reused()
+        # kova-check sweeps on the Debug install; the ordinary pass writes one file and checks the inventory.
+        for lane in ('kova-check', 'debug-units', 'cases', 'cases-diagnostics', 'case-classes', 'case-containment',
+                     'threaded-fixture', 'release-build'):
+            self.assertNotIn(lane, reused)
+        self.assertEqual(reused, {'zig-fmt', 'checking-heap', 'difftest', 'test-slow', 'check-docs', 'core', 'linux-arm64'})
+
+    def test_batch_takes_main_verdicts_receipts_and_kept_outputs(self):
+        main_run(self.main)
+        kept = self.main / 'core/kept.json'
+        kept.parent.mkdir()
+        kept.write_text('{}')
+        (self.main / 'ordinary-cases.jsonl').write_text('{"case": "hello", "class": "eligible"}\n')
+        cfg = dict(config('full'), reuse=reuse(config('full'), SUPPORT, self.main))
+        (self.root / 'full' / SHA).mkdir(parents=True)
+        g = Gate(self.root / 'full' / SHA, cfg, SHA)
+        g.tools = {'zig': Path('/usr/bin/zig')}
+        hello = self.root / 'hello'
+        hello.mkdir()
+        (hello / 'expected.txt').write_text('pass  main.test.kova "test"\n')
+        ran, dispatched = [], {}
+
+        def check(lane, *args, **kwargs):
+            ran.append(lane)
+            return True
+
+        def cases(gate, lanes, jobs):
+            ran.extend(lane.name for lane in lanes)
+            return Mock(run=lambda pool: {lane.name: {} for lane in lanes})
+
+        def dispatch(*args):
+            dispatched.update(args[1])
+            sequential(*args)
+
+        with (patch('batch.git', side_effect=lambda *a: 'tests/cases/programs/hello/expected.txt\0' if a[0] == 'ls-files' else ''),
+              patch('batch.case_paths', return_value={'hello': hello}),
+              patch('batch.Support.at', return_value=SUPPORT),
+              patch('batch.dispatch', side_effect=dispatch),
+              patch('batch.case_classes', return_value={'hello': {'class': 'eligible'}}),
+              patch('batch.python_tests', side_effect=lambda gate: ran.append('python-tests') or True),
+              patch('batch.CaseLanes', side_effect=cases),
+              patch('batch.soundness_checks'), patch('batch.route_checks') as route,
+              patch.object(g, 'check', side_effect=check)):
+            batch(g)
+        self.assertFalse(set(cfg['reuse']['lanes']) & {*ran, *route.call_args.args[3]})
+        # Stage 0 runs what is left of it beside the builds.
+        self.assertEqual(set(dispatched) & set(STAGES[1][1]), {'python-tests'})
+        self.assertFalse(set(cfg['reuse']['lanes']) & set(dispatched))
+        self.assertIn('sanitized-runtime', ran)
+        receipts = next(self.main.glob('runs/run-*')).relative_to(self.main)
+        self.assertEqual(g.verdicts['core'], ('pass', [
+            f'reused from main {SHA}: [receipts](../../main/{SHA}/{receipts}/core/)']))
+        # What a lane keeps and the ordinary rows are the next full's baselines: linked, not copied.
+        self.assertEqual(os.stat(g.directory / 'core/kept.json').st_ino, kept.stat().st_ino)
+        self.assertEqual((g.directory / 'ordinary-cases.jsonl').read_text(), (self.main / 'ordinary-cases.jsonl').read_text())
+        g.report(elapsed=1)
+        report = (g.directory / 'REPORT.md').read_text()
+        self.assertIn('| core | pass (reused from main) | — | — | — | — | — |', report)
+        self.assertIn('| eligible | 1 |', report)
+        self.assertIn(f'{len(cfg["reuse"]["lanes"])} reused from main', g.summary(elapsed=1)[0])
+
+
+class DryRun(unittest.TestCase):
+    def test_full_lists_the_lanes_it_reuses_and_main_or_a_lane_never_does(self):
+        with TemporaryDirectory(prefix='kova-gate-tests.', dir='/var/tmp') as tmp:
+            root = Path(tmp)
+            main_run(root / 'main' / SHA)
+            with (patch.object(t, 'receipt_root', return_value=root), patch.object(t, 'commit', return_value=SHA),
+                  patch.object(t, 'ancestor', return_value=True), patch.object(t, 'green_base', return_value='b' * 40),
+                  patch.object(t, 'changes', side_effect=lambda base, **_: Diff(PATHS, base=base)),
+                  patch.object(t.batch.Support, 'at', return_value=SUPPORT)):
+                outputs = {}
+                for argv in (['full'], ['main'], ['full', '--only', 'core']):
+                    with redirect_stdout(io.StringIO()) as out:
+                        self.assertEqual(t.main([*argv, '--dry-run']), 0)
+                    outputs[' '.join(argv)] = out.getvalue().splitlines()
+        lines = outputs['full']
+        self.assertIn('  reuse core                reused from main cccccccccccc (2 CPU-s)', lines)
+        self.assertIn('  run   release-build       ReleaseSafe -Dverify-lowered=true kova and case runner', lines)
+        self.assertEqual(lines[-1], '  reused: 11 lanes passed in main cccccccccccc, 22 CPU-s of its run')
+        for argv in ('main', 'full --only core'):
+            self.assertFalse([line for line in outputs[argv] if 'reuse' in line], argv)
+
+
+if __name__ == '__main__':
+    unittest.main()

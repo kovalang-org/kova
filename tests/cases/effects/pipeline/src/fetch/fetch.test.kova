@@ -1,0 +1,60 @@
+import std
+import std::http
+import std::net
+import std::random
+import std::testing
+import std::time
+
+// The test's own site: `/flaky` answers 503 to its first `fails` requests, then 200.
+struct Flaky {
+    asked: std::Mutex<u32>,
+    fails: u32,
+}
+
+fn flaky_routes() http::Routes<Flaky> {
+    var table = http::Routes<Flaky>.new()
+    table->add(http::Method.Get, "/flaky", flaky)
+    return table
+}
+
+fn flaky(_: http::Request, site: Flaky, _: std::Io) http::Response!std::IoError {
+    let asked: u32
+    lock mut site.asked {
+        site.asked.* += 1
+        asked = site.asked
+    }
+    if asked <= site.fails {
+        return http::Response.empty(503)
+    }
+    return http::Response.text(200, "hello world")
+}
+
+test "retry backs off exponentially with jitter" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var listener = try net::Listener.open("site:80", io)
+    let shutdown = std::Stop.new()
+    let site = Flaky{ asked: std::Mutex<u32>.new(0), fails: 3 }
+    let client = http::Client.new(http::ClientConfig.standard())
+    let seed: u64 = 0x123456789abcdef0
+    var attempts: u32 = 0
+    let start: std::Instant = time::monotonic(io)
+    taskgroup (io) {
+        spawn http::serve(
+            mut listener,
+            own flaky_routes(),
+            site,
+            http::Limits{ .. },
+            shutdown,
+            http::report_faults_to_stderr,
+            io,
+        )
+        let page: Page = try get_with_retry("http://site/flaky", seed, mut attempts, client, io)
+        testing::expect_eq(page.body, "hello world")
+        shutdown.request()
+    }
+    testing::expect_eq(attempts, 4)
+    var rng = random::PredictableGenerator.new(seed)
+    let waited: std::Duration = backoff(1, mut rng) + backoff(2, mut rng) + backoff(3, mut rng)
+    testing::expect_eq(time::monotonic(io) - start, waited)
+    testing::expect(waited > 1400ms && waited < 1700ms)  // 200 + 400 + 800, plus a jitter under 100 each
+}

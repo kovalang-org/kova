@@ -1,0 +1,234 @@
+import std
+// `tls::Connection.client` under each suite it offers: a peer that picks AES-128-GCM or
+// AES-256-GCM, whose hash, SHA-384, the schedule and the transcript then take, derives the
+// handshake's keys through `std::crypto` alone, and opens the client's alert under them. A
+// test of AES-GCM passes at once where the machine can't run it, as the client offers it
+// nowhere then (`crypto::aes_gcm_available()`).
+import std::crypto
+import std::testing
+
+// A suite as the peer runs it: its number, its hash, its AEAD and the AEAD's key length.
+struct PeerSuite {
+    code: u16,
+    hash: crypto::HashAlgorithm,
+    aead: crypto::AeadAlgorithm,
+    key_len: usize,
+}
+
+fn aes_128() PeerSuite {
+    return PeerSuite{
+        code: 0x1301,
+        hash: crypto::HashAlgorithm.Sha256,
+        aead: crypto::AeadAlgorithm.Aes128Gcm,
+        key_len: 16,
+    }
+}
+
+fn aes_256() PeerSuite {
+    return PeerSuite{
+        code: 0x1302,
+        hash: crypto::HashAlgorithm.Sha384,
+        aead: crypto::AeadAlgorithm.Aes256Gcm,
+        key_len: 32,
+    }
+}
+
+// HKDF-Expand-Label (RFC 8446, 7.1) with `hash`.
+fn expand_with(
+    hash: crypto::HashAlgorithm,
+    secret: crypto::Secret,
+    label: String,
+    context: []u8,
+    n: usize,
+) crypto::Secret {
+    var info = List<u8>.new()
+    put16(mut info, u16(n))
+    info->push(u8(6 + label.len()))
+    info->append("tls13 ")
+    info->append(label)
+    info->push(u8(context.len()))
+    info->append(context)
+    return secret.hkdf_expand(hash, info, n)
+}
+
+// The handshake traffic secret of `label` of the (EC)DHE secret `shared` and `transcript`,
+// the handshake messages through the ServerHello, under `suite`'s hash.
+fn (suite: PeerSuite).secret(
+    shared: crypto::Secret,
+    transcript: []u8,
+    label: String,
+) crypto::Secret {
+    let hash: crypto::HashAlgorithm = suite.hash
+    let zeros = List<u8>.filled(hash.digest_length(), 0)
+    let early = crypto::Secret.from(zeros).hkdf_extract(hash, zeros)
+    let derived: crypto::Secret = expand_with(
+        hash,
+        early,
+        "derived",
+        hash.digest(""),
+        hash.digest_length(),
+    )
+    let secret: crypto::Secret = shared.hkdf_extract(hash, derived.bytes())
+    return expand_with(hash, secret, label, hash.digest(transcript), hash.digest_length())
+}
+
+// One direction's record key under `suite`, of the traffic secret `secret`.
+fn (suite: PeerSuite).sealer(secret: crypto::Secret) Sealer {
+    let bytes: crypto::Secret = expand_with(suite.hash, secret, "key", "", suite.key_len)
+    let key: crypto::AeadKey!crypto::CryptoError = crypto::AeadKey.new(suite.aead, bytes.bytes())
+    if key.error != null {
+        panic("${suite.aead}: ${key.error}")
+    }
+    return Sealer{ key: own key, iv: expand_with(suite.hash, secret, "iv", "", 12), next: 0 }
+}
+
+// The ServerHello record that answers `hello` under `suite`, with the server's X25519 share.
+fn (suite: PeerSuite).hello(hello: []u8) List<u8> {
+    var extensions = List<u8>.new()
+    for v in [u16(43), 2, 0x0304, 51, 36, 0x001d, 32] {
+        put16(mut extensions, v)
+    }
+    extensions->append(server_key().x25519_public())
+    return server_hello(hello, 0x0303, suite.code, extensions)
+}
+
+// The handshake traffic secret of `label` of the exchange the ClientHello record `hello`
+// began and `suite.hello(…)` answered.
+fn (suite: PeerSuite).traffic(hello: []u8, label: String) crypto::Secret {
+    let shared: crypto::Secret!crypto::CryptoError = server_key().x25519(client_share(hello))
+    if shared.error != null {
+        panic("the client's share is of low order")
+    }
+    var transcript: List<u8> = hello[5..].clone()
+    transcript->append(suite.hello(hello)[5..])
+    return suite.secret(shared, transcript, label)
+}
+
+// The ServerHello under `suite`, then EncryptedExtensions and a Finished in place of the
+// Certificate, sealed under the server's handshake key.
+fn (suite: PeerSuite).flight(hello: []u8) List<u8> {
+    var out: List<u8> = suite.hello(hello)
+    var sealer: Sealer = suite.sealer(suite.traffic(hello, "s hs traffic"))
+    out->append(sealer->seal(22, encrypted_extensions("")))
+    out->append(sealer->seal(22, finished()))
+    return out
+}
+
+fn aes_128_flight(hello: []u8) List<u8> {
+    return aes_128().flight(hello)
+}
+
+fn aes_256_flight(hello: []u8) List<u8> {
+    return aes_256().flight(hello)
+}
+
+// The client's first record after its change_cipher_spec in `rest`, opened as the next
+// under this key.
+fn (sealer: mut Sealer)->first_after_ccs(rest: []u8) List<u8>!crypto::CryptoError {
+    testing::expect_eq(rest[..<6].clone(), List<u8>.from(CLIENT_CCS))
+    let sealed: []u8 = rest[6..]
+    testing::expect_eq(sealed[0], 23)
+    let end: usize = 5 + ((usize(sealed[3]) << 8) | usize(sealed[4]))
+    let nonce: [12]u8 = sealer->nonce()
+    return try sealer.key.open(nonce, sealed[..<5], sealed[5..<end])
+}
+
+test "AES-128-GCM, the server's pick: the handshake's keys agree" (sim: testing::World) {
+    if !crypto::aes_gcm_available() {
+        return
+    }
+    let io: std::Io = sim.io()
+    let seen: Seen = try against(aes_128_flight, "numbers.example", NUMBERS_ROOT, io)
+    testing::expect_eq(seen.outcome, FAILED)
+    // The client opened EncryptedExtensions and refused the Finished in place of the
+    // Certificate, unexpected_message, under its handshake key.
+    var sealer: Sealer = aes_128().sealer(aes_128().traffic(seen.hello, "c hs traffic"))
+    let opened: List<u8> = try sealer->first_after_ccs(seen.rest)
+    testing::expect_eq(opened, sealed_alert(10))
+}
+
+test "AES-256-GCM, the server's pick: SHA-384's key schedule and transcript, and the keys agree" (
+    sim: testing::World,
+) {
+    if !crypto::aes_gcm_available() {
+        return
+    }
+    let io: std::Io = sim.io()
+    let seen: Seen = try against(aes_256_flight, "numbers.example", NUMBERS_ROOT, io)
+    testing::expect_eq(seen.outcome, FAILED)
+    var sealer: Sealer = aes_256().sealer(aes_256().traffic(seen.hello, "c hs traffic"))
+    let opened: List<u8> = try sealer->first_after_ccs(seen.rest)
+    testing::expect_eq(opened, sealed_alert(10))
+}
+
+// A HelloRetryRequest of `suite` for P-256 with a cookie.
+fn (suite: PeerSuite).retry(hello: []u8) List<u8> {
+    var out: List<u8> = server_hello(hello, 0x0303, suite.code, retry_extensions(0x0017, COOKIE))
+    out[11..<43] = retry_random()
+    return out
+}
+
+fn aes_256_retry(hello: []u8) List<u8> {
+    return aes_256().retry(hello)
+}
+
+// The ServerHello record of `suite` that answers `second`, a second ClientHello record,
+// with the server's P-256 share.
+fn (suite: PeerSuite).p256_hello(second: []u8) List<u8> {
+    let public: [65]u8!crypto::CryptoError = server_p256().p256_public()
+    if public.error != null {
+        panic("the server's P-256 key isn't one")
+    }
+    var extensions = List<u8>.new()
+    for v in [u16(43), 2, 0x0304, 51, 69, 0x0017, 65] {
+        put16(mut extensions, v)
+    }
+    extensions->append(public)
+    return server_hello(second, 0x0303, suite.code, extensions)
+}
+
+// The handshake traffic secret of `label` after `suite.retry(…)` and
+// `suite.p256_hello(…)`: the first ClientHello's message_hash is of `suite`'s hash (RFC
+// 8446, 4.4.1), 48 bytes for SHA-384.
+fn (suite: PeerSuite).retried_traffic(hello: []u8, second: []u8, label: String) crypto::Secret {
+    let shared: crypto::Secret!crypto::CryptoError = server_p256().p256(client_p256_share(second))
+    if shared.error != null {
+        panic("the client's P-256 share isn't a point of the curve")
+    }
+    let first: List<u8> = suite.hash.digest(hello[5..])
+    var transcript = List<u8>.from([u8(254), 0, 0, u8(first.len())])
+    transcript->append(own first)
+    transcript->append(suite.retry(hello)[5..])
+    transcript->append(second[5..])
+    transcript->append(suite.p256_hello(second)[5..])
+    return suite.secret(shared, transcript, label)
+}
+
+fn aes_256_retried_flight(hello: []u8, second: []u8) List<u8> {
+    let suite: PeerSuite = aes_256()
+    var out: List<u8> = suite.p256_hello(second)
+    var sealer: Sealer = suite.sealer(suite.retried_traffic(hello, second, "s hs traffic"))
+    out->append(sealer->seal(22, encrypted_extensions("")))
+    out->append(sealer->seal(22, finished()))
+    return out
+}
+
+test "a HelloRetryRequest of AES-256-GCM: the first ClientHello's message_hash is SHA-384's, and the keys agree" (
+    sim: testing::World,
+) {
+    if !crypto::aes_gcm_available() {
+        return
+    }
+    let io: std::Io = sim.io()
+    let heard: Retried = try retried(aes_256_retry, aes_256_retried_flight, io)
+    let suite: PeerSuite = aes_256()
+    var sealer: Sealer = suite.sealer(
+        suite.retried_traffic(heard.hello, heard.second, "c hs traffic"),
+    )
+    let rest: List<u8> = own heard.rest
+    testing::expect_eq(rest[0], 23)
+    let end: usize = 5 + ((usize(rest[3]) << 8) | usize(rest[4]))
+    let nonce: [12]u8 = sealer->nonce()
+    let opened: List<u8> = try sealer.key.open(nonce, rest[..<5], rest[5..<end])
+    testing::expect_eq(opened, sealed_alert(10))
+}

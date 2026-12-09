@@ -1,0 +1,232 @@
+import std
+import std::fs
+import std::process
+import std::testing
+import std::time
+
+// `sh -c script`, with nothing to read.
+fn shell(script: String) process::Command {
+    return process::Command.new("sh", ["-c", script])
+}
+
+// Writes the file at `p`, closed when this returns: a program open to write can't run.
+fn write_file(p: String, text: String, io: std::Io) !std::IoError {
+    var w = try fs::FileWriter.open(p, fs::IfExists.Truncate, io)
+    try w->write(text, io)
+}
+
+// How a child ended is data: an exit code is an answer, never an error.
+test "exit codes are data" (io: std::Io) {
+    for code in [_]u32([0, 1, 3]) {
+        let out: process::Output = try shell("exit ${code}").run(process::Stdin.Empty, io)
+        testing::expect_eq(out.exit, process::Exit.Exited{ code: code })
+    }
+    let out: process::Output = try shell("exit 3").run(process::Stdin.Empty, io)
+    testing::expect_eq("${out.exit}", "exit code 3")
+    testing::expect(out.exit != process::Exit.Exited{ code: 0 })
+}
+
+// What it writes to each stream is kept apart.
+test "stdout and stderr" (io: std::Io) {
+    let out: process::Output = try (
+        process::Command
+        .new("printf", ["%s-%d\n", "a", "7"])
+        .run(process::Stdin.Empty, io)
+    )
+    testing::expect_eq(out.stdout, "a-7\n")
+    testing::expect_eq(out.stderr, "")
+    let both: process::Output = try shell("echo out; echo err >&2").run(process::Stdin.Empty, io)
+    testing::expect_eq(both.stdout, "out\n")
+    testing::expect_eq(both.stderr, "err\n")
+}
+
+// A signal's end names the signal.
+test "a signal ends it" (io: std::Io) {
+    let killed: process::Output = try shell("kill -KILL $$").run(process::Stdin.Empty, io)
+    testing::expect_eq(killed.exit, process::Exit.Killed{ signal: std::Signal.Kill })
+    testing::expect_eq("${killed.exit}", "killed by SIGKILL")
+    let user: process::Output = try shell("kill -USR1 $$").run(process::Stdin.Empty, io)
+    testing::expect_eq(user.exit, process::Exit.Killed{ signal: std::Signal.User1 })
+    // This program ignores `SIGPIPE`; its child gets the default, as from a shell.
+    let piped: process::Output = try shell("kill -PIPE $$").run(process::Stdin.Empty, io)
+    testing::expect_eq(piped.exit, process::Exit.Killed{ signal: std::Signal.BrokenPipe })
+}
+
+// Standard input: nothing, bytes in a regular file, or a file given.
+test "stdin" (io: std::Io) {
+    let cat = process::Command.new("cat", [])
+    let empty: process::Output = try cat.run(process::Stdin.Empty, io)
+    testing::expect_eq(empty.stdout, "")
+    let bytes: process::Output = try cat.run(process::Stdin.Bytes{ bytes: "two\nlines\n" }, io)
+    testing::expect_eq(bytes.stdout, "two\nlines\n")
+    let regular: process::Output = try shell("test -f /dev/stdin && cat").run(
+        process::Stdin.Bytes{ bytes: "a file" },
+        io,
+    )
+    testing::expect_eq(regular.stdout, "a file")
+    let none: process::Output = try shell("test -f /dev/stdin && cat").run(
+        process::Stdin.Bytes{ bytes: "" },
+        io,
+    )
+    testing::expect_eq(none.exit, process::Exit.Exited{ code: 0 })
+    let read_only: process::Output = try shell("echo x >&0").run(
+        process::Stdin.Bytes{ bytes: "kept" },
+        io,
+    )
+    testing::expect(read_only.exit != process::Exit.Exited{ code: 0 })
+    let dir: String = try fs::mkdtemp(io)
+    let p = "${dir}/in.txt"
+    try write_file(p, "from a file\n", io)
+    let reader = try fs::FileReader.open(p, io)
+    let file: process::Output = try cat.run(process::Stdin.File{ file: own reader }, io)
+    testing::expect_eq(file.stdout, "from a file\n")
+    try fs::remove_tree(dir, io)
+}
+
+// The environment is this program's with the changes, in order.
+test "env put, remove, clear" (io: std::Io) {
+    var c: process::Command = shell("echo \"\${KOVA_A-unset} \${KOVA_B-unset} \${HOME-unset}\"")
+    c.env->put("KOVA_A", "a b")
+    c.env->put("KOVA_B", "")
+    c.env->remove("HOME")
+    let first: process::Output = try c.run(process::Stdin.Empty, io)
+    testing::expect_eq(first.stdout, "a b  unset\n")
+    c.env->remove("KOVA_A")
+    c.env->put("HOME", "/nowhere")
+    let second: process::Output = try c.run(process::Stdin.Empty, io)
+    testing::expect_eq(second.stdout, "unset  /nowhere\n")
+    var only = process::Command.new("env", [])
+    only.env->clear()
+    // No `PATH` left: no name is found.
+    testing::expect_err(only.run(process::Stdin.Empty, io), std::IoError.UnknownProgram)
+    only.env->put("PATH", "/usr/bin:/bin")
+    only.env->put("ONLY", "1")
+    let listed: process::Output = try only.run(process::Stdin.Empty, io)
+    testing::expect_eq(listed.stdout, "PATH=/usr/bin:/bin\nONLY=1\n")
+}
+
+// What can't reach the OS as it is written fails before anything starts.
+test "a NUL or a bad name is Other" (io: std::Io) {
+    testing::expect_err(shell("echo \x00").run(process::Stdin.Empty, io), std::IoError.Other)
+    var empty_name: process::Command = shell("true")
+    empty_name.env->put("", "x")
+    testing::expect_err(empty_name.run(process::Stdin.Empty, io), std::IoError.Other)
+    var equals: process::Command = shell("true")
+    equals.env->put("A=B", "x")
+    testing::expect_err(equals.run(process::Stdin.Empty, io), std::IoError.Other)
+    var dir: process::Command = shell("true")
+    dir.cwd = "/tmp\x00"
+    testing::expect_err(dir.run(process::Stdin.Empty, io), std::IoError.Other)
+}
+
+// A working directory, which a program's path is read from; the `PATH`'s absolute entries
+// only.
+test "cwd and the PATH" (io: std::Io) {
+    let made: String = try fs::mkdtemp(io)
+    let dir: String = try fs::realpath(made, io) ?? ""
+    var pwd = process::Command.new("pwd", ["-P"])
+    pwd.cwd = dir.clone()
+    let here: process::Output = try pwd.run(process::Stdin.Empty, io)
+    testing::expect_eq(here.stdout, "${dir}\n")
+    try write_file("${dir}/hello", "#!/bin/sh\necho hello \"$@\"\n", io)
+    try fs::chmod("${dir}/hello", 0o755, io)
+    var by_path = process::Command.new("./hello", ["there"])
+    by_path.cwd = dir.clone()
+    let said: process::Output = try by_path.run(process::Stdin.Empty, io)
+    testing::expect_eq(said.stdout, "hello there\n")
+    // A name isn't looked up in the working directory, nor in a relative entry.
+    var by_name = process::Command.new("hello", [])
+    by_name.cwd = dir.clone()
+    testing::expect_err(by_name.run(process::Stdin.Empty, io), std::IoError.UnknownProgram)
+    by_name.env->put("PATH", ".")
+    testing::expect_err(by_name.run(process::Stdin.Empty, io), std::IoError.UnknownProgram)
+    by_name.env->put("PATH", "/nowhere:${dir}")
+    let found: process::Output = try by_name.run(process::Stdin.Empty, io)
+    testing::expect_eq(found.stdout, "hello\n")
+    // A file it may not run is skipped by the lookup, and refused by its path.
+    try fs::chmod("${dir}/hello", 0o644, io)
+    testing::expect_err(by_name.run(process::Stdin.Empty, io), std::IoError.UnknownProgram)
+    testing::expect_err(by_path.run(process::Stdin.Empty, io), std::IoError.PermissionDenied)
+    var missing = process::Command.new("./missing", [])
+    missing.cwd = dir.clone()
+    testing::expect_err(missing.run(process::Stdin.Empty, io), std::IoError.NotFound)
+    var gone = process::Command.new("pwd", [])
+    gone.cwd = "${dir}/gone"
+    testing::expect_err(gone.run(process::Stdin.Empty, io), std::IoError.NotFound)
+    try fs::remove_tree(dir, io)
+}
+
+test "find_program" (io: std::Io) {
+    let sh: String = try process::find_program("sh", io) ?? ""
+    testing::expect(sh.starts_with("/") && sh.ends_with("/sh"))
+    let again: ?String = try process::find_program(sh, io)
+    testing::expect_eq(again, sh)
+    let missing: ?String = try process::find_program("kova-no-such-program", io)
+    testing::expect_eq(missing, null)
+    let no_path: ?String = try process::find_program("/kova/no/such/program", io)
+    testing::expect_eq(no_path, null)
+    testing::expect_err(
+        process::Command.new("kova-no-such-program", []).run(process::Stdin.Empty, io),
+        std::IoError.UnknownProgram,
+    )
+    testing::expect_err(
+        process::Command.new("/kova/no/such/program", []).run(process::Stdin.Empty, io),
+        std::IoError.NotFound,
+    )
+}
+
+// A program the child started still holds its standard output: `run` returns at the child's
+// end, with what the pipe held, not at the pipe's.
+test "a grandchild holding stdout doesn't hang run" (io: std::Io) {
+    let start: std::Instant = time::monotonic(io)
+    let out: process::Output = try shell("sleep 5 & echo started").run(process::Stdin.Empty, io)
+    testing::expect_eq(out.stdout, "started\n")
+    testing::expect(time::monotonic(io) - start < 4s)
+}
+
+// Both streams are drained together: a child that fills its stderr first doesn't wait on a
+// reader of its stdout.
+test "a MiB on both streams" (io: std::Io) {
+    let out: process::Output = try shell(
+        "head -c 1048576 /dev/zero >&2; head -c 1048576 /dev/zero",
+    ).run(process::Stdin.Empty, io)
+    testing::expect_eq(out.stdout.len(), 1048576)
+    testing::expect_eq(out.stderr.len(), 1048576)
+}
+
+// A stopped `io` ends the child at once.
+test "a time limit or a stop kills it" (io: std::Io) {
+    let start: std::Instant = time::monotonic(io)
+    testing::expect_err(
+        process::Command.new("sleep", ["30"]).run(process::Stdin.Empty, io.within(100ms)),
+        std::IoError.TimedOut,
+    )
+    var group: process::Command = shell("sleep 30; echo late")
+    group.own_group = true
+    testing::expect_err(group.run(process::Stdin.Empty, io.within(100ms)), std::IoError.TimedOut)
+    let stop = std::Stop.new()
+    taskgroup (io) {
+        try spawn request_soon(stop, io)
+        testing::expect_err(
+            process::Command.new("sleep", ["30"]).run(process::Stdin.Empty, io.until(stop)),
+            std::IoError.Cancelled,
+        )
+    }
+    testing::expect(time::monotonic(io) - start < 10s)
+}
+
+fn request_soon(stop: std::Stop, io: std::Io) !std::IoError {
+    try time::sleep(50ms, io)
+    stop.request()
+}
+
+// `${command}` is a line a POSIX shell runs, each word quoted where it needs to be.
+test "a command formats as a shell line" (io: std::Io) {
+    let git = process::Command.new("git", ["log", "--format=%H %s", "it's", "", "a/b.c:1,x@y+z=%"])
+    testing::expect_eq("${git}", "git log '--format=%H %s' 'it'\\''s' '' a/b.c:1,x@y+z=%")
+    let out: process::Output = try shell("printf '%s|' ${git}").run(process::Stdin.Empty, io)
+    testing::expect_eq(out.stdout, "git|log|--format=%H %s|it's||a/b.c:1,x@y+z=%|")
+    // A shell reads a first word with `=` as a variable's assignment.
+    let assigns = process::Command.new("A=b", ["c=d"])
+    testing::expect_eq("${assigns}", "'A=b' c=d")
+}

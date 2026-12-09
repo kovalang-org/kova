@@ -1,0 +1,172 @@
+import std
+import std::testing
+
+// The table that finds a map's entries, under growth, removals and colliding hashes: every
+// lookup is checked against a list that holds what the map should, slot `k` the value of key
+// `k`.
+
+// A key whose hash takes 3 values, so most keys collide: they share a home and the 7 bits a
+// probe matches, and only `==` tells them apart.
+struct Clash implements std::Equality, std::Hash {
+    n: u64,
+}
+
+fn (a: Clash) == (b: Clash) bool {
+    return a.n == b.n
+}
+
+fn (a: Clash).hash() u64 {
+    return a.n % 3
+}
+
+// xorshift32: the operations of a test, the same on every run.
+struct Draws {
+    state: u32,
+}
+
+fn (d: mut Draws)->next(below: u32) u32 {
+    d.state ^= d.state << 13
+    d.state ^= d.state >> 17
+    d.state ^= d.state << 5
+    return d.state % below
+}
+
+// Whether `m` holds exactly the entries `want` says, its loop reading each once.
+fn agrees(m: Map<u64, u64>, want: List<?u64>) bool {
+    var count: usize = 0
+    for e in m.entries() {
+        if want[usize(e.key)] != e.value {
+            return false
+        }
+        count += 1
+    }
+    for k, w in want {
+        if m.get(u64(k)) != w || m.contains(u64(k)) != (w != null) {
+            return false
+        }
+        if w != null {
+            count -= 1
+        }
+    }
+    return count == 0
+}
+
+test "a map grows from empty to 5000 entries, then empties by removal and fills again" {
+    var m = Map<u64, u64>.new()
+    for k in 0..<u64(5000) {
+        m->put(k * 7919, k)
+        testing::expect(m.len() == usize(k) + 1 && m.get(k * 7919) == k)
+    }
+    for k in 0..<u64(5000) {
+        testing::expect(m.get(k * 7919) == k && m.get(k * 7919 + 1) == null)
+    }
+    // Remove from the middle out, putting holes throughout the entry list.
+    for k in 0..<u64(2500) {
+        testing::expect(m->remove((2500 + k) * 7919) == 2500 + k)
+        testing::expect(m->remove((2499 - k) * 7919) == 2499 - k)
+    }
+    testing::expect(m.len() == 0 && m.get(0) == null && m->remove(0) == null)
+    for k in 0..<u64(100) {
+        m->put(k, k + 1)
+    }
+    testing::expect(m.len() == 100 && m.get(99) == 100 && m.get(100) == null)
+}
+
+test "puts and removals of keys below 300, checked after each against a list" {
+    var m = Map<u64, u64>.new()
+    var want = List<?u64>.filled(300, null)
+    var draws = Draws{ state: 2463534242 }
+    // About half the keys are held at a time, and 20000 operations remove and put each many
+    // times over.
+    for i in 0..<u64(20000) {
+        let k = usize(draws->next(300))
+        if draws->next(2) == 0 {
+            testing::expect(m->remove(u64(k)) == want[k])
+            want[k] = null
+        } else {
+            m->put(u64(k), i)
+            want[k] = i
+        }
+        if i % 1000 == 0 {
+            testing::expect(agrees(m, want))
+        }
+        testing::expect(m.get(u64(k)) == want[k])
+    }
+    testing::expect(agrees(m, want))
+}
+
+test "a window of 50 keys slides over 20000: removed slots fill the table, rebuilt at its size" {
+    var m = Map<u64, u64>.new()
+    for k in 0..<u64(20000) {
+        m->put(k * 31, k)
+        if k >= 50 {
+            testing::expect(m->remove((k - 50) * 31) == k - 50 && m.get((k - 50) * 31) == null)
+            testing::expect(m.len() == 50 && m.get((k - 49) * 31) == k - 49 && m.get(k * 31) == k)
+        }
+    }
+    var sum: u64 = 0
+    for e in m.entries() {
+        sum += e.value
+    }
+    testing::expect(sum == (19950 + 19999) * 25)
+}
+
+test "keys whose hashes collide are found, removed and put again" {
+    var m = Map<Clash, u64>.new()
+    for n in 0..<u64(200) {
+        m->put(Clash{ n: n }, n)
+    }
+    for n in 0..<u64(200) {
+        testing::expect(m.get(Clash{ n: n }) == n && !m.contains(Clash{ n: n + 200 }))
+    }
+    for n in 0..<u64(100) {
+        testing::expect(m->remove(Clash{ n: n * 2 }) == n * 2)
+    }
+    testing::expect(m.len() == 100)
+    for n in 0..<u64(200) {
+        if n % 2 == 0 {
+            testing::expect(m.get(Clash{ n: n }) == null)
+        } else {
+            testing::expect(m.get(Clash{ n: n }) == n)
+        }
+    }
+    for n in 0..<u64(150) {
+        m->put(Clash{ n: n }, n + 1000)
+    }
+    testing::expect(m.len() == 175 && m.get(Clash{ n: 0 }) == 1000 && m.get(Clash{ n: 199 }) == 199)
+}
+
+test "a map with removed slots is cloned, compared, and reserved for more entries" {
+    var m = Map<u64, u64>.new()
+    m->reserve(0)
+    for k in 0..<u64(400) {
+        m->put(k, k)
+        if k >= 20 {
+            m->remove(k - 20)
+        }
+    }
+    var c: Map<u64, u64> = m.clone()
+    testing::expect(c == m && c.len() == 20 && c.get(399) == 399 && c.get(379) == null)
+    c->put(1000, 0)
+    testing::expect(c != m && m.get(1000) == null)
+    // Room for 300 more: the table drops its removed slots, or grows, before the puts.
+    m->reserve(300)
+    for k in 1000..<u64(1300) {
+        m->put(k, k)
+    }
+    testing::expect(
+        m.len() == 320 && m.get(380) == 380 && m.get(1299) == 1299 && m.get(379) == null,
+    )
+    // The new entries follow the 20 held, in the order they were put.
+    var order = List<u64>.new()
+    for e in m.entries() {
+        order->push(e.key)
+    }
+    testing::expect(order.len() == 320)
+    for i in 0..<20 {
+        testing::expect(order[i] == u64(i) + 380)
+    }
+    for i in 20..<320 {
+        testing::expect(order[i] == u64(i) + 980)
+    }
+}

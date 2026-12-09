@@ -1,0 +1,99 @@
+// What a TLS 1.2 client refuses, each with its alert, as the fake peer heard it: in the
+// clear before the client's change_cipher_spec, opened under the client's key after it.
+import std
+import std::testing
+
+// Expects the client to fail with `TlsFailed` against `plan`, and the peer to hear `heard`.
+fn (plan: Plan).refused(heard: String, io: std::Io) !std::IoError {
+    let seen: Seen = try plan.against("tls12.example", ROOT, io)
+    testing::expect_eq(seen.outcome, "std::IoError.TlsFailed")
+    testing::expect_eq(seen.heard, heard)
+}
+
+// The honest plan of ChaCha20-Poly1305, ECDSA and X25519.
+fn honest() Plan {
+    return Plan.new(0xcca9, 0x001d)
+}
+
+test "a TLS 1.3 server's downgrade sentinel in a ServerHello of TLS 1.2, of 1.2 or of 1.1: illegal_parameter (RFC 8446 4.1.3)" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    for last in [u8(1), 0] {
+        var plan: Plan = honest()
+        plan.random_end = List<u8>.from([u8(0x44), 0x4f, 0x57, 0x4e, 0x47, 0x52, 0x44, last])
+        try plan.refused("alert 47", io)
+    }
+}
+
+test "renegotiation_info of a connection to renegotiate: handshake_failure (RFC 5746 3.4)" (
+    sim: testing::World,
+) {
+    var plan: Plan = honest()
+    plan.own_extensions = false
+    plan.extensions = extension(0xff01, [u8(2), 7, 7])
+    let io: std::Io = sim.io()
+    try plan.refused("alert 40", io)
+}
+
+test "extended_master_secret with data, or twice: decode_error, illegal_parameter" (
+    sim: testing::World,
+) {
+    var data: Plan = honest()
+    data.own_extensions = false
+    data.extensions = extension(23, [u8(0)])
+    let io: std::Io = sim.io()
+    try data.refused("alert 50", io)
+    var twice: Plan = honest()
+    twice.extensions = extension(23, "")
+    try twice.refused("alert 47", io)
+}
+
+test "ec_point_formats without the uncompressed form, or of none: illegal_parameter, decode_error" (
+    sim: testing::World,
+) {
+    var compressed: Plan = honest()
+    compressed.own_extensions = false
+    compressed.extensions = extension(11, [u8(1), 1])
+    let io: std::Io = sim.io()
+    try compressed.refused("alert 47", io)
+    var none: Plan = honest()
+    none.own_extensions = false
+    none.extensions = extension(11, [u8(0)])
+    try none.refused("alert 50", io)
+}
+
+test "an extension not asked for, or TLS 1.3's key_share, in a ServerHello of TLS 1.2: unsupported_extension" (
+    sim: testing::World,
+) {
+    // ALPN, then key_share.
+    let io: std::Io = sim.io()
+    for kind in [u16(16), 51] {
+        var plan: Plan = honest()
+        plan.extensions = extension(kind, [u8(0), 0])
+        try plan.refused("alert 110", io)
+    }
+}
+
+test "a TLS 1.3 suite in a ServerHello of TLS 1.2, or a suite not offered: illegal_parameter" (
+    sim: testing::World,
+) {
+    // TLS_CHACHA20_POLY1305_SHA256; TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA.
+    let io: std::Io = sim.io()
+    for suite in [u16(0x1303), 0xc013] {
+        var plan: Plan = honest()
+        plan.suite = suite
+        try plan.refused("alert 47", io)
+    }
+}
+
+test "a ServerHello of TLS 1.1 or of SSL 3.0: protocol_version, none below TLS 1.2" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    for legacy in [u16(0x0302), 0x0300] {
+        var plan: Plan = honest()
+        plan.legacy = legacy
+        try plan.refused("alert 70", io)
+    }
+}

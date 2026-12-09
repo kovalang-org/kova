@@ -1,0 +1,56 @@
+import std
+import std::net
+import std::stream
+import std::testing
+
+fn read_frame(from: mut std::Reader, io: std::Io) ?List<u8>!std::IoError {
+    var header = [4]u8.filled(0)
+    let got: ?[]u8 = try stream::read_exact(mut from, mut header, io)
+    if got == null {
+        return null
+    }
+    let n: usize = usize(u32.from_big_endian(got))
+    if n > 64 * 1024 {
+        return std::IoError.TooLarge
+    }
+    var body = List<u8>.filled(n, 0)
+    if (try stream::read_exact(mut from, mut body, io)) == null {
+        return std::IoError.UnexpectedEof
+    }
+    return body
+}
+
+// Send the wire bytes and close the peer before the first read.
+fn wire(bytes: []u8, io: std::Io) net::Connection!std::IoError {
+    var listener = try net::Listener.open("127.0.0.1:0", io)
+    var peer = try net::Connection.open("127.0.0.1:${listener.port()}", io)
+    let conn: net::Connection = try listener->accept(io)
+    try peer->write(bytes, io)
+    return conn
+}
+
+test "exact frames end cleanly between frames" (sim: testing::World) {
+    let io: std::Io = sim.io().within(1s)
+    // Two coalesced frames: a nonempty body and an empty body.
+    var conn: net::Connection = try wire([0, 0, 0, 3, 10, 20, 30, 0, 0, 0, 0], io)
+    var count: usize = 0
+    for let body = try read_frame(mut conn, io) {
+        if count == 0 {
+            testing::expect_eq(body, List<u8>.from([10, 20, 30]))
+        } else {
+            testing::expect_eq(body.len(), 0)
+        }
+        count += 1
+    }
+    testing::expect_eq(count, 2)
+}
+
+test "close in the header or body truncates the frame" (sim: testing::World) {
+    let io: std::Io = sim.io().within(1s)
+    var header: net::Connection = try wire([0, 0], io)
+    testing::expect_err(read_frame(mut header, io), std::IoError.UnexpectedEof)
+    var no_body: net::Connection = try wire([0, 0, 0, 3], io)
+    testing::expect_err(read_frame(mut no_body, io), std::IoError.UnexpectedEof)
+    var part_body: net::Connection = try wire([0, 0, 0, 3, 10, 20], io)
+    testing::expect_err(read_frame(mut part_body, io), std::IoError.UnexpectedEof)
+}

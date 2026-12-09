@@ -1,0 +1,199 @@
+import std
+import std::testing
+
+// A real-io test derives a CPU capability and uses the real pool.
+test "a real test derives cpu" (io: std::Io) {
+    let cpu = io.cpu()
+    var numbers = List<u64>.new()
+    for i in 1..=100 {
+        numbers->push(u64(i))
+    }
+    testing::expect_eq(sum_parts(numbers, 3, cpu), 5050)
+}
+
+fn square(n: u64) u64 {
+    return n * n
+}
+
+// Plain data, a number here, is copied into the task; each result is pushed at the `}`.
+test "results land in the order the tasks were spawned" (io: std::Io) {
+    var got = List<u64>.new()
+    taskgroup (io) {
+        for i in 0..<8 {
+            got->push(spawn square(u64(i)))
+        }
+    }
+    testing::expect(got == [0, 1, 4, 9, 16, 25, 36, 49])
+}
+
+// `=` in a loop writes an item indexed by the loop's own counter, or by the index of
+// `for i, x in xs`: another item each pass, and a loop inside indexes a level of its own.
+test "each pass writes its own item" (io: std::Io) {
+    var squares: [4]u64 = [0, 0, 0, 0]
+    let numbers = List<u64>.from([5, 6, 7])
+    var squared = List<u64>.from([0, 0, 0])
+    var grid: [2][3]u64 = [[0, 0, 0], [0, 0, 0]]
+    var widened: [3]u64 = [0, 0, 0]
+    let count: u64 = 3
+    taskgroup (io) {
+        for i in 0..<4 {
+            squares[i] = spawn square(u64(i))
+        }
+        for i, n in numbers {
+            squared[i] = spawn square(n)
+        }
+        for row in 0..<2 {
+            for col in 0..<3 {
+                grid[row][col] = spawn square(u64(row * 3 + col))
+            }
+        }
+        for k in 0..<count {
+            widened[usize(k)] = spawn square(k)
+        }
+    }
+    testing::expect(squares == [0, 1, 4, 9])
+    testing::expect(squared == [25, 36, 49])
+    testing::expect(grid == [[0, 1, 4], [9, 16, 25]])
+    testing::expect(widened == [0, 1, 4])
+}
+
+enum CheckError implements std::Error, std::Equality {
+    TooBig,
+}
+
+fn check(n: u64) String!CheckError {
+    if n > 5 {
+        return CheckError.TooBig
+    }
+    return "${n} is fine"
+}
+
+// Without `try` a place takes the whole `T!E`, and a failure cancels nothing.
+test "a place without try keeps the error" (io: std::Io) {
+    let small: String!CheckError
+    let big: String!CheckError
+    taskgroup (io) {
+        small = spawn check(1)
+        big = spawn check(9)
+    }
+    testing::expect_err(big, CheckError.TooBig)
+    if small.error != null {
+        panic("1 is fine")
+    }
+    testing::expect_eq(small, "1 is fine")
+}
+
+// Results of different types, each to a place of its own.
+test "places of different types" (io: std::Io) {
+    let n: u64
+    let text: String!CheckError
+    var total: u64 = 1
+    taskgroup (io) {
+        n = spawn square(3)
+        text = spawn check(2)
+        total += spawn square(4)
+    }
+    testing::expect_eq(n, 9)
+    if text.error != null {
+        panic("2 is fine")
+    }
+    testing::expect_eq(text, "2 is fine")
+    testing::expect_eq(total, 17)
+}
+
+fn checked_all(limit: u64, io: std::Io) List<String>!CheckError {
+    var all = List<String>.new()
+    taskgroup (io) {
+        for n in 0..<limit {
+            all->push(try spawn check(n))
+        }
+    }
+    return all
+}
+
+// A task under `try` that fails cancels the block: the `}` waits for the rest, writes
+// nothing, and the function returns the error.
+test "try spawn returns the error at the end of the block" (io: std::Io) {
+    testing::expect_err(checked_all(9, io), CheckError.TooBig)
+    let fine: List<String>!CheckError = checked_all(3, io)
+    if fine.error != null {
+        panic("no task fails")
+    }
+    testing::expect(fine == ["0 is fine", "1 is fine", "2 is fine"])
+}
+
+// The sum of the squares below `n`, added at the `}` in spawn order.
+fn squares_below(n: u64, io: std::Io) u64 {
+    var total: u64 = 0
+    taskgroup (io) {
+        for i in 0..<n {
+            total += spawn square(i)
+        }
+    }
+    return total
+}
+
+// A task opens a block of its own, whose `}` it waits at.
+test "blocks nest" (io: std::Io) {
+    var got = List<u64>.new()
+    taskgroup (io) {
+        got->push(spawn squares_below(3, io))
+        got->push(spawn squares_below(5, io))
+    }
+    testing::expect(got == [5, 30])
+}
+
+fn shout(word: own String) {
+    let kept: String = own word
+    testing::expect(kept.len() > 0)
+}
+
+// Tasks that give nothing are written alone on their lines: the `}` waits for them.
+test "the end of the block waits for tasks that give nothing" (io: std::Io) {
+    taskgroup (io) {
+        spawn shout("a".clone())
+        spawn shout("b".clone())
+    }
+}
+
+fn size_of<T>(items: own List<T>) usize {
+    let kept: List<T> = own items
+    return kept.len()
+}
+
+// A generic function opens a block, and spawns a generic one, its `T` said to go to any thread.
+fn sizes<T: std::AnyThread>(lists: own List<List<T>>, io: std::Io) List<usize> {
+    var left: List<List<T>> = own lists
+    var out = List<usize>.new()
+    taskgroup (io) {
+        for let items = left->pop() {
+            out->push(spawn size_of(own items))
+        }
+    }
+    return out
+}
+
+test "generic tasks" (io: std::Io) {
+    var lists = List<List<String>>.new()
+    lists->push(List<String>.from(["a", "b"]))
+    lists->push(List<String>.from(["c"]))
+    testing::expect(sizes(own lists, io) == [1, 2])
+}
+
+// A `break` out of a loop around the block leaves it too: the block waits for its tasks,
+// and drops their results, written nowhere.
+test "a break leaves the block" (io: std::Io) {
+    var passes: u64 = 0
+    var words = List<String>.new()
+    for i in 0..<5 {
+        taskgroup (io) {
+            words->push(try spawn check(u64(i)))
+            if i == 2 {
+                break
+            }
+        }
+        passes += 1
+    }
+    testing::expect_eq(passes, 2)
+    testing::expect(words == ["0 is fine", "1 is fine"])
+}

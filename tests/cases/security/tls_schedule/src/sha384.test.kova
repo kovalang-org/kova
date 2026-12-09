@@ -1,0 +1,134 @@
+// `std::tls`'s key schedule under TLS_AES_256_GCM_SHA384 against The Illustrated TLS 1.3
+// Connection (`illustrated.kova`): SHA-384's secrets, 48 bytes, from its empty hash through
+// the transcript's, AES-256's 32-byte keys, and each side's Finished.
+import std::crypto
+import std::testing
+import std::tls
+
+// The secret the SHA-384 handshake's key shares agree on.
+fn sha384_shared() crypto::Secret {
+    let client = crypto::Secret.from(unhex(SHA384_CLIENT_PRIVATE))
+    var peer = [32]u8.filled(0)
+    peer[..] = unhex(SHA384_SERVER_PUBLIC)
+    let got: crypto::Secret!crypto::CryptoError = client.x25519(peer)
+    if got.error != null {
+        panic("the SHA-384 handshake's key shares agree on no secret")
+    }
+    return got
+}
+
+// The schedule of the SHA-384 handshake, at its handshake stage.
+fn sha384_at_handshake() tls::Schedule {
+    var schedule = tls::Schedule.new(tls::Suite.Aes256GcmSha384)
+    schedule->handshake(sha384_shared())
+    return schedule
+}
+
+// The `key` and `iv` of `secret`, in hex, at AES-256-GCM's key length.
+fn sha384_key_and_iv(secret: crypto::Secret) String {
+    let key: crypto::Secret = tls::expand_label(crypto::HashAlgorithm.Sha384, secret, "key", "", 32)
+    let iv: crypto::Secret = tls::expand_label(crypto::HashAlgorithm.Sha384, secret, "iv", "", 12)
+    return "${hex(key.bytes())} ${hex(iv.bytes())}"
+}
+
+test "SHA-384: the shared secret, the handshake secret and its traffic secrets" {
+    testing::expect_eq(hex(sha384_shared().bytes()), SHA384_SHARED)
+    let schedule: tls::Schedule = sha384_at_handshake()
+    testing::expect_eq(
+        hex(schedule.secret.bytes()),
+        "bdbbe8757494bef20de932598294ea65b5e6bf6dc5c02a960a2de2eaa9b07c929078d2caa0936231c38d1725f179d299",
+    )
+    let traffic: tls::Traffic = schedule.traffic(sha384_transcript(SHA384_SERVER_HELLO))
+    testing::expect_eq(
+        hex(traffic.client.bytes()),
+        "db89d2d6df0e84fed74a2288f8fd4d0959f790ff23946cdf4c26d85e51bebd42ae184501972f8d30c4a3e4a3693d0ef0",
+    )
+    testing::expect_eq(
+        hex(traffic.server.bytes()),
+        "23323da031634b241dd37d61032b62a4f450584d1f7f47983ba2f7cc0cdcc39a68f481f2b019f9403a3051908a5d1622",
+    )
+}
+
+test "SHA-384: the key and the IV of each traffic secret" {
+    var schedule: tls::Schedule = sha384_at_handshake()
+    let handshake: tls::Traffic = schedule.traffic(sha384_transcript(SHA384_SERVER_HELLO))
+    testing::expect_eq(
+        sha384_key_and_iv(handshake.server),
+        "9f13575ce3f8cfc1df64a77ceaffe89700b492ad31b4fab01c4792be1b266b7f 9563bc8b590f671f488d2da3",
+    )
+    testing::expect_eq(
+        sha384_key_and_iv(handshake.client),
+        "1135b4826a9a70257e5a391ad93093dfd7c4214812f493b3e3daae1eb2b1ac69 4256d2e0e88babdd05eb2f27",
+    )
+    schedule->master()
+    let application: tls::Traffic = schedule.traffic(sha384_transcript(SHA384_SERVER_FINISHED))
+    testing::expect_eq(
+        sha384_key_and_iv(application.server),
+        "01f78623f17e3edcc09e944027ba3218d57c8e0db93cd3ac419309274700ac27 196a750b0c5049c0cc51a541",
+    )
+    testing::expect_eq(
+        sha384_key_and_iv(application.client),
+        "de2f4c7672723a692319873e5c227606691a32d1c59d8b9f51dbb9352e9ca9cc bb007956f474b25de902432f",
+    )
+}
+
+test "SHA-384: each side's Finished, 48 bytes" {
+    let handshake: tls::Traffic = sha384_at_handshake().traffic(
+        sha384_transcript(SHA384_SERVER_HELLO),
+    )
+    let server: List<u8> = handshake.finished(
+        tls::Side.Server,
+        sha384_transcript(SHA384_CERTIFICATE_VERIFY),
+    )
+    testing::expect(crypto::constant_time_equal(server, unhex(SHA384_SERVER_FINISHED)[4..]))
+    let client: List<u8> = handshake.finished(
+        tls::Side.Client,
+        sha384_transcript(SHA384_SERVER_FINISHED),
+    )
+    testing::expect(crypto::constant_time_equal(client, unhex(SHA384_CLIENT_FINISHED)[4..]))
+    testing::expect_eq(client.len(), 48)
+}
+
+// `writer` seals `content`, a handshake message, as `record` byte for byte, and `reader`
+// opens `record` back to it.
+fn sha384_sealed_and_opened(
+    writer: mut tls::RecordKey,
+    reader: mut tls::RecordKey,
+    content: []u8,
+    record: String,
+) {
+    testing::expect_eq(hex(writer->seal(tls::HANDSHAKE, content, 0)), record)
+    let bytes: List<u8> = unhex(record)
+    var head = [5]u8.filled(0)
+    head[..] = bytes[..<5]
+    let opened: tls::Opened!tls::Refused = reader->open(head, bytes[5..])
+    if opened.error != null {
+        panic("the SHA-384 handshake's record ${record[..<10]}… doesn't open: ${opened.error}")
+    }
+    testing::expect_eq(opened.content_type, tls::HANDSHAKE)
+    testing::expect_eq(hex(opened.content), hex(content))
+}
+
+test "AES-256-GCM: each side's first handshake record, sealed and opened under SHA-384's keys" {
+    // The keys are AES-256-GCM's, which a machine without AES-GCM can't make.
+    if !crypto::aes_gcm_available() {
+        return
+    }
+    let traffic: tls::Traffic = sha384_at_handshake().traffic(
+        sha384_transcript(SHA384_SERVER_HELLO),
+    )
+    var server: tls::RecordKeys = traffic.keys(tls::Side.Server)
+    var client: tls::RecordKeys = traffic.keys(tls::Side.Client)
+    sha384_sealed_and_opened(
+        mut server.write,
+        mut client.read,
+        unhex(SHA384_ENCRYPTED_EXTENSIONS),
+        SHA384_SERVER_EXTENSIONS_RECORD,
+    )
+    sha384_sealed_and_opened(
+        mut client.write,
+        mut server.read,
+        unhex(SHA384_CLIENT_FINISHED),
+        SHA384_CLIENT_FINISHED_RECORD,
+    )
+}

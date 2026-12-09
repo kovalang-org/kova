@@ -1,0 +1,119 @@
+import std
+import std::fs
+import std::stdout
+import std::testing
+import std::time
+
+// The lock is a file of the world's disk, made where missing, which stays after the lock is
+// let go; another open of it gets it then.
+test "a lock is held to its block's end, and its file stays" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    try hold_once("board.lock", io)
+    hold try fs::Lock.open("board.lock", io.within(0s)) {
+        let found: ?fs::Stat = try fs::stat("/work/board.lock", io)
+        if found == null {
+            panic("the lock's file is gone")
+        }
+        testing::expect_eq(found.size, 0)
+    }
+}
+
+fn hold_once(p: String, io: std::Io) !std::IoError {
+    hold try fs::Lock.open(p, io) {
+        let there: bool = try fs::stat(p, io) != null
+        testing::expect(there)
+    }
+}
+
+// While a task holds the lock, an open through `io.within(0s)` tries it once and gives up,
+// with no time passing; one through `io.within(5s)` waits the five seconds of the fake
+// clock; one with no limit gets it once the holder lets go.
+test "a try, a time limit, and a wait that ends at the let-go" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let start: std::Instant = time::monotonic(io)
+    let held = std::Channel<u8>.new(0)
+    taskgroup (io) {
+        try spawn holder(start, own held.sender, io)
+        try spawn others(start, own held.receiver, io)
+    }
+    testing::expect_eq(
+        sim.stdout(),
+        "at 0s a try gives up; at 5s a wait of 5s gives up; at 10s the holder lets go; at 10s got it",
+    )
+}
+
+// Holds the lock for ten seconds, once it has said it holds it.
+fn holder(start: std::Instant, held: own std::Sender<u8>, io: std::Io) !std::IoError {
+    hold try fs::Lock.open("board.lock", io) {
+        if held.send(1, io).error != null {
+            return
+        }
+        try time::sleep(10s, io)
+        try stdout::print("at ${time::monotonic(io) - start} the holder lets go; ", io)
+    }
+}
+
+fn others(start: std::Instant, held: own std::Receiver<u8>, io: std::Io) !std::IoError {
+    if held.receive(io) == null {
+        return
+    }
+    testing::expect_err(fs::Lock.open("board.lock", io.within(0s)), std::IoError.TimedOut)
+    try stdout::print("at ${time::monotonic(io) - start} a try gives up; ", io)
+    testing::expect_err(fs::Lock.open("board.lock", io.within(5s)), std::IoError.TimedOut)
+    try stdout::print("at ${time::monotonic(io) - start} a wait of 5s gives up; ", io)
+    hold try fs::Lock.open("board.lock", io) {
+        try stdout::print("at ${time::monotonic(io) - start} got it", io)
+    }
+}
+
+// A stop ends a wait for the lock with `Cancelled`; through a capability cancelled already,
+// the open does nothing, and makes no file.
+test "a stop ends the wait; one that has happened does nothing" (sim: testing::World) {
+    let gone = std::Stop.new()
+    gone.request()
+    let io: std::Io = sim.io()
+    testing::expect_err(fs::Lock.open("never.lock", io.until(gone)), std::IoError.Cancelled)
+    let never: ?fs::Stat = try fs::stat("never.lock", io)
+    testing::expect(never == null)
+    let start: std::Instant = time::monotonic(io)
+    let shutdown = std::Stop.new()
+    let held = std::Channel<u8>.new(0)
+    taskgroup (io) {
+        try spawn hold_then_stop(shutdown, own held.sender, io)
+        spawn wait_until(shutdown, own held.receiver, io)
+    }
+    testing::expect_eq(time::monotonic(io) - start, 3s)
+}
+
+// Holds the lock, and requests `shutdown` three seconds after it says it holds it.
+fn hold_then_stop(shutdown: std::Stop, held: own std::Sender<u8>, io: std::Io) !std::IoError {
+    hold try fs::Lock.open("board.lock", io) {
+        if held.send(1, io).error != null {
+            return
+        }
+        try time::sleep(3s, io)
+        shutdown.request()
+    }
+}
+
+fn wait_until(shutdown: std::Stop, held: own std::Receiver<u8>, io: std::Io) {
+    if held.receive(io) == null {
+        return
+    }
+    testing::expect_err(fs::Lock.open("board.lock", io.until(shutdown)), std::IoError.Cancelled)
+}
+
+// The lock's file is opened to read and write, so its owner must have both bits; a
+// directory, or a missing one above it, fails as an open to write does.
+test "what the open can't lock" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    try fs::mkdir("dir", io)
+    try fs::FileWriter.open("read_only.lock", fs::IfExists.Fail, io)
+    try fs::chmod("read_only.lock", 0o444, io)
+    try fs::FileWriter.open("write_only.lock", fs::IfExists.Fail, io)
+    try fs::chmod("write_only.lock", 0o200, io)
+    testing::expect_err(fs::Lock.open("read_only.lock", io), std::IoError.PermissionDenied)
+    testing::expect_err(fs::Lock.open("write_only.lock", io), std::IoError.PermissionDenied)
+    testing::expect_err(fs::Lock.open("dir", io), std::IoError.IsDir)
+    testing::expect_err(fs::Lock.open("missing/board.lock", io), std::IoError.NotFound)
+}

@@ -1,0 +1,88 @@
+// The write `std::http`'s client makes itself: the records `sealed` gives, sent while the
+// server is heard, then `sent` once all went. A record of the server's that ends the
+// connection meanwhile sends no alert, which would land inside a record sent in part, as a
+// socket with no room for more leaves one; once all went, the alert follows them.
+import std
+import std::net
+import std::testing
+import std::tls
+
+// What the client wrote of a write's records, and how the read after it came out.
+struct Written {
+    outcome: String,
+    bytes: List<u8>,
+}
+
+// The server's record "hi", its tag's last byte changed, so it doesn't open.
+fn unopenable() List<u8> {
+    var bad: List<u8> = sealed([of(23, "hi")])
+    bad[bad.len() - 1] ^= 1
+    return bad
+}
+
+test "a record that doesn't open, read with a record sent in part: TlsFailed, and nothing after the part" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    var listener = try net::Listener.open("example.com:443", io)
+    let heard: List<u8>
+    let wrote: Written
+    taskgroup (io) {
+        heard = try spawn server(mut listener, unopenable(), 0s, List<u8>.new(), io)
+        wrote = spawn write_then_read("example.com:443", false, io)
+    }
+    testing::expect_eq(wrote.outcome, "std::IoError.TlsFailed")
+    testing::expect_eq(wrote.bytes.len(), 100)
+    testing::expect_eq(heard, wrote.bytes)
+}
+
+test "a record that doesn't open, read once the records all went: TlsFailed, after bad_record_mac" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    var listener = try net::Listener.open("example.com:443", io)
+    let heard: List<u8>
+    let wrote: Written
+    taskgroup (io) {
+        heard = try spawn server(mut listener, unopenable(), 0s, List<u8>.new(), io)
+        wrote = spawn write_then_read("example.com:443", true, io)
+    }
+    testing::expect_eq(wrote.outcome, "std::IoError.TlsFailed")
+    let records: List<List<u8>> = opened(heard)
+    testing::expect_eq(records.len(), 3)
+    testing::expect_eq(records[0].len(), 16385)
+    testing::expect_eq(records[1].len(), 3617)
+    testing::expect_eq(records[2], alerted(2, 20)[0])
+}
+
+// Seals 20000 bytes, two records, and writes them, all and then `sent`, where `all`, else
+// their first 100 bytes, then reads.
+fn write_then_read(address: String, all: bool, io: std::Io) Written {
+    var c: tls::Connection!std::IoError = connected(address, io)
+    if c.error != null {
+        return Written{ outcome: "${c.error:?}", bytes: List<u8>.new() }
+    }
+    var records: List<u8>!std::IoError = c->sealed(List<u8>.filled(20000, 0x61), io)
+    if records.error != null {
+        return Written{ outcome: "sealed: ${records.error:?}", bytes: List<u8>.new() }
+    }
+    if !all {
+        records->keep_first(100)
+    }
+    let wrote: !std::IoError = c.conn->write(records, io)
+    if wrote.error != null {
+        return Written{ outcome: "write: ${wrote.error:?}", bytes: own records }
+    }
+    if all {
+        c->sent()
+    }
+    var buf = List<u8>.filled(64, 0)
+    let got: ?[]u8!std::IoError = c->read(mut buf, io)
+    if got.error != null {
+        return Written{ outcome: "${got.error:?}", bytes: own records }
+    }
+    if got == null {
+        return Written{ outcome: "read null", bytes: own records }
+    }
+    return Written{ outcome: "read ${got.len()}", bytes: own records }
+}

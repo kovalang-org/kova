@@ -1,0 +1,1513 @@
+#!/usr/bin/env python3
+"""The execution and reporting engine for tools/test.py main and full."""
+
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor, as_completed, wait
+from contextlib import ExitStack, contextmanager
+from dataclasses import asdict, dataclass
+from functools import cache, partial
+import hashlib
+import heapq
+import importlib.util
+from itertools import count
+import datetime
+import json
+import math
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+sys.dont_write_bytecode = True
+from chunks import CASE_JOBS, case_paths, CLASSES, CaseLanes, Lane, case_rows, check_rows, class_counts, diagnostic_only, select
+from extras import BENCHMARKS, benchmark_tiers
+from preflight import check_tool_capabilities, required_tools
+import verdicts
+from verdicts import SUMMARY
+
+SOURCE_ROOT = Path(__file__).resolve().parents[2]
+ROOT = SOURCE_ROOT
+HEAVY = str(ROOT / 'tools/heavy.sh')
+
+
+def driver_digest():
+    """The sources of this driver, which plans the lanes, writes their commands and judges their output."""
+    digest = hashlib.sha256()
+    sources = (SOURCE_ROOT / 'tools/gate').glob('*.py')
+    for path in [SOURCE_ROOT / 'tools/test.py', SOURCE_ROOT / 'tools/kova_output.py',
+                 *sorted(p for p in sources if not p.name.startswith('test_'))]:
+        digest.update(f'{path.relative_to(SOURCE_ROOT)}\0'.encode() + path.read_bytes() + b'\0')
+    return digest.hexdigest()
+
+
+# A lane's verdict holds for another run only if the same driver code produced it.
+DRIVER = driver_digest()
+PLAN_VERSION = 4
+# test.py's lock allows one run of this driver per host, so its suites take heavy.sh's `whole` tokens, not
+# the `cases` tokens other checks queue for. Optimised builds still take the host's `build` tokens: at about
+# 7 GB each, they are what fills the slice's memory, whoever starts them. RUN_SLOTS commands run at once
+# (heavy.sh admits as many), each still nice 19 on the capped slice; at most BUILD_SLOTS are optimised builds.
+RUN_SLOTS = 6
+BUILD_SLOTS = 2
+DEFAULT_SCOPE = 'tasks,simulated_tasks,cancel,taskgroup'
+# These caps start after admission and only end a hung command: allow slow builds on a shared host, and
+# suites that share the slice's CPUs with five other commands. Time-boxed suites stop themselves well before
+# the cap.
+BUILD_WALL_CAP = '1h'
+SUITE_WALL_CAP = '30m'
+# A target lane's cap also covers its wait for the Mac, which runs one heavy run at a time: the run in progress
+# (another of the run's target lanes, or one run ahead of them) and the lane itself.
+REMOTE_WALL_CAP = '1h'
+MATRIX_PROGRESS = re.compile(r'^(?:verdict: [1-9]\d* rows|execution: [1-9]\d* group-mode receipts);')
+
+
+@cache
+def target_cases():
+    """tools/target_cases.py: the target lanes and what each runs on its machine."""
+    sys.path.insert(0, str(SOURCE_ROOT / 'tools'))
+    import target_cases as module
+    return module
+
+
+@cache
+def routing():
+    """tools/test.py, whose table routes changed paths to lanes."""
+    spec = importlib.util.spec_from_file_location('kova_test_routing', SOURCE_ROOT / 'tools/test.py')
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def git(*args):
+    return subprocess.check_output(['git', *args], cwd=ROOT, text=True).strip()
+
+
+@contextmanager
+def in_checkout(root):
+    """Run the driver against a detached tree, even for commits predating the driver."""
+    global ROOT, HEAVY
+    previous = ROOT, HEAVY
+    ROOT, HEAVY = root, str(root / 'tools/heavy.sh')
+    try:
+        yield
+    finally:
+        ROOT, HEAVY = previous
+
+
+def tracked_zig_files():
+    for entry in git('ls-files', '--stage', '-z', '--', '*.zig', ':(exclude)vendor/**').split('\0'):
+        if entry:
+            metadata, path = entry.split('\t', 1)
+            mode = metadata.split()[0]
+            if mode in ('100644', '100755'):
+                yield path
+
+
+def case_names(paths):
+    return {path.split('/')[3] for path in paths.split('\0') if path.startswith('tests/cases/') and path.count('/') >= 4}
+
+
+def changed_cases(base, names):
+    # Conservative: any changed tracked file in a case can change an action,
+    # including package sources, dependencies, default tests and host builds.
+    paths = git('diff', '--name-only', '--no-renames', '-z', base, 'HEAD', '--', 'tests/cases/')
+    return names & case_names(paths)
+
+
+def sanitized_cases(executable, filters, changed, classes=None):
+    # The ordinary pass runs the explicit sanitizer and host actions, and the runner leaves
+    # them to it; this lane sanitizes the default tests and the other plain actions. `full`
+    # (`classes`) adds the host-only and sanitizer-only cases: the lane's whole scope before
+    # `main`. Every executable case under the sanitizers has never run green.
+    special = {name for name, row in (classes or {}).items() if row.get('class') in ('host-only', 'sanitizer-only')}
+    return (select(executable, filters) | changed | special) & executable
+
+
+def kill_tree(pid, sig=signal.SIGTERM):
+    """Signal a process and its descendants: `timeout` and a token's command run in groups
+    of their own, which a signal to ours wouldn't reach."""
+    children = {}
+    for stat in Path('/proc').glob('[0-9]*/stat'):
+        try:
+            fields = stat.read_text().rsplit(')', 1)[1].split()
+        except (OSError, IndexError):
+            continue
+        children.setdefault(int(fields[1]), []).append(int(stat.parent.name))
+    tree, i = [pid], 0
+    while i < len(tree):
+        tree += children.get(tree[i], [])
+        i += 1
+    for p in tree:
+        try:
+            os.kill(p, sig)
+        except ProcessLookupError:
+            pass
+
+
+def write(path, text):
+    tmp = path.with_name(path.name + '.new')
+    tmp.write_text(text)
+    tmp.replace(path)
+
+
+@dataclass
+class Step:
+    lane: str
+    label: str
+    rc: int
+    wall: float | None
+    cpu: float | None
+    summary: list[str]
+
+    start: float | None = None  # seconds after the run started, once admitted
+    end: float | None = None
+    rss: int | None = None  # KiB, the largest process of the command
+
+    def errors(self, *, allowed=(0,)):
+        if self.rc not in allowed:
+            return [f'exit {self.rc}']
+        if self.wall is None or self.cpu is None:
+            return ['missing wall/CPU receipt']
+        return []
+
+
+def summary_lines(log):
+    with log.open(errors='replace') as f:
+        return [line.rstrip('\n') for line in f if SUMMARY.match(line)]
+
+
+def case_seconds(row, clock):
+    micros = (row.get('timing') or {}).get(f'{clock}_us')
+    return micros / 1_000_000 if micros is not None else None
+
+
+class RetryFailed(ValueError):
+    """A previously red check is still red; do not dispatch the rest."""
+
+
+class Slots:
+    """At most `n` holders at once; the waiter with the lowest rank goes first, then the earliest."""
+
+    def __init__(self, n):
+        self.free, self.queue, self.tickets = n, [], count()
+        self.cond = threading.Condition()
+
+    @contextmanager
+    def hold(self, rank, check=lambda: None):
+        """Wait for a slot, calling `check` (which may raise) while waiting."""
+        ticket = (rank, next(self.tickets))
+        with self.cond:
+            heapq.heappush(self.queue, ticket)
+            try:
+                while not (self.free and self.queue[0] == ticket):
+                    check()
+                    self.cond.wait(0.5)
+            except BaseException:
+                self.queue.remove(ticket)
+                heapq.heapify(self.queue)
+                self.cond.notify_all()
+                raise
+            heapq.heappop(self.queue)
+            self.free -= 1
+            self.cond.notify_all()
+        try:
+            yield
+        finally:
+            with self.cond:
+                self.free += 1
+                self.cond.notify_all()
+
+
+class Gate:
+    def __init__(self, directory, config, sha, lock_fd=None, verbose=False):
+        self.root = ROOT
+        self.verbose = verbose
+        self.directory = directory
+        runs = directory / 'runs'
+        runs.mkdir(exist_ok=True)
+        self.artifacts = Path(tempfile.mkdtemp(prefix='run-', dir=runs))
+        write(self.artifacts / 'candidate', sha + '\n')
+        self.tmp = directory / 'tmp'
+        self.prefix = self.tmp / 'release'
+        self.lock_fd = lock_fd
+        self.tmp.mkdir(exist_ok=True)
+        self.config = config
+        self.rank = lane_rank(config)
+        self.sha = sha
+        self.env = {k: v for k, v in os.environ.items() if k not in {'CC', 'KOVA_HEAVY_DIR'} and not k.startswith('KOVA_INTERNAL_')}
+        self.env.update(TMPDIR=str(self.tmp), PYTHONDONTWRITEBYTECODE='1', LC_ALL='C',
+                        NO_COLOR='1', GOMAXPROCS='2', GOFLAGS='-p=2')
+        self.verdicts = {}
+        self.receipts = {}
+        self.reused = set()
+        self.interrupted = None
+        self.stopping = None
+        self.halted = set()
+        self.children = set()
+        self.lock = threading.Lock()
+        self.started = time.monotonic()
+        self.slots, self.builds = Slots(RUN_SLOTS), Slots(BUILD_SLOTS)
+        self.needs = {}  # lane → the lanes it waited for, for the critical path
+        # A checkout older than heavy.sh's `whole` class takes the shared classes' tokens.
+        self.whole = bool(re.search(r'^\s*whole\)', Path(HEAVY).read_text(), re.M))
+
+    def preflight(self):
+        self.tools = required_tools(self.config, HEAVY, self.env)
+        check_tool_capabilities(self.config, self.tools, self.env, self.tmp)
+
+    def failed(self, lane):
+        return (self.directory / lane / 'failed').is_file()
+
+    def start(self, lane):
+        self.verdicts[lane] = ('incomplete', [])
+
+    def finish(self, lane, failures=()):
+        if failures and lane in self.halted:
+            self.verdicts[lane] = ('incomplete', [f'stopped: {self.stopping}'])
+            return
+        self.verdicts[lane] = ('FAIL' if failures else 'pass', list(failures))
+        path = self.directory / lane / 'failed'
+        if failures:
+            path.parent.mkdir(exist_ok=True)
+            write(path, '\n'.join(failures))
+        else:
+            path.unlink(missing_ok=True)
+
+    def skip(self, lane, why):
+        self.verdicts[lane] = ('skip', [why])
+
+    def reuse(self, lane):
+        """Take main's pass for `lane` (the plan's `reuse`), with what it keeps in `<directory>/<lane>/`."""
+        main = Path(self.config['reuse']['directory'])
+        receipts = os.path.relpath(main / self.config['reuse']['receipts'] / lane, self.directory)
+        self.reused.add(lane)
+        self.verdicts[lane] = ('pass', [f'reused from main {main.name}: [receipts]({receipts}/)'])
+        if (main / lane).is_dir():
+            link(main / lane, self.directory / lane)
+
+    def stop(self, why):
+        """Stop every running command and start no other; the lanes it stops stay incomplete."""
+        with self.lock:
+            if self.stopping:
+                return
+            self.stopping = why
+            self.halted = {lane for lane, (verdict, _) in self.verdicts.items() if verdict == 'incomplete'}
+            for proc in self.children:
+                kill_tree(proc.pid)
+
+    def stop_retry(self, lane):
+        raise RetryFailed(f'{lane}: previous failure is still red; remaining checks not dispatched')
+
+    def write_jsonl(self, path, rows):
+        write(path, ''.join(json.dumps(row) + '\n' for row in rows))
+
+    def run(self, lane, label, argv, *, kind='test', cwd=None, suite_cap=False, cap=None,
+            prepare=None, evidence=(), env=None):
+        self.check_interrupt()
+        folder = self.artifacts / lane
+        folder.mkdir(exist_ok=True)
+        status = folder / f'{label}.status.json'
+        log = folder / f'{label}.log'
+        timer = folder / f'{label}.time'
+        # Only this command may supply its required evidence.
+        for path in (status, timer, *evidence):
+            path.unlink(missing_ok=True)
+        cap = cap or (SUITE_WALL_CAP if suite_cap else BUILD_WALL_CAP if kind == 'build' else None)
+        deadline = ['timeout', '--verbose', '--kill-after=8s', cap] if cap else []
+        token = 'whole' if self.whole and kind == 'cases' else kind
+        cmd = ['nice', '-n', '19', HEAVY, token, '--', '/usr/bin/time', '-q', '-f', '%e %U %S %M', '-o', timer,
+               *deadline, *argv]
+        with self.admitted(lane, kind):
+            if prepare:
+                prepare()
+            if self.verbose:
+                print(f'{lane}/{label}: {kind} (log: {log})', flush=True)
+            start = time.monotonic() - self.started
+            rc = self.spawn(cmd, log, cwd=cwd, env=env)
+            end = time.monotonic() - self.started
+        if self.interrupted:
+            self.check_interrupt()
+        wall = cpu = rss = None
+        if timer.is_file() and timer.stat().st_size:
+            times = [float(t) for t in timer.read_text().split()]
+            if len(times) != 4 or not all(math.isfinite(t) and t >= 0 for t in times):
+                raise ValueError(f'{timer}: invalid wall, CPU and memory receipt')
+            wall, user, system, rss = times
+            cpu, rss = user + system, int(rss)
+        result = Step(lane, label, rc, wall, cpu, summary_lines(log), round(start, 1), round(end, 1), rss)
+        write(status, json.dumps(asdict(result)))
+        self.receipts.setdefault(lane, []).append(result)
+        if self.verbose:
+            print(f'{lane}/{label}: exit {rc}', flush=True)
+        return result
+
+    @contextmanager
+    def admitted(self, lane, kind):
+        """One of the run's slots, and for a build one of the build slots: the longest lanes first."""
+        with ExitStack() as held:
+            if kind == 'build':
+                held.enter_context(self.builds.hold(self.rank(lane), self.check_interrupt))
+            held.enter_context(self.slots.hold(self.rank(lane), self.check_interrupt))
+            yield
+
+    def spawn(self, cmd, log, *, cwd, env):
+        """Run `cmd` to its end, logging to `log`; its exit status."""
+        with log.open('w') as out:
+            out.write(f'$ {shlex.join(map(str, cmd))}\n')
+            out.flush()
+            # These commands have their own sessions. Reap them before removing the checkout.
+            proc = subprocess.Popen(cmd, cwd=cwd or self.root, env=dict(self.env, **(env or {})), stdin=subprocess.DEVNULL,
+                                    stdout=out, stderr=subprocess.STDOUT, start_new_session=True,
+                                    pass_fds=() if self.lock_fd is None else (self.lock_fd,))
+            with self.lock:
+                self.children.add(proc)
+                if self.stopping:
+                    kill_tree(proc.pid)
+            try:
+                while True:
+                    try:
+                        return proc.wait(timeout=0.5)
+                    except subprocess.TimeoutExpired:
+                        if self.interrupted:
+                            kill_tree(proc.pid)
+                            return proc.wait(timeout=8)
+            except BaseException:
+                kill_tree(proc.pid, signal.SIGKILL)
+                proc.wait()
+                raise
+            finally:
+                with self.lock:
+                    self.children.discard(proc)
+
+    def alarm(self, lane, label, failures):
+        """Print a red command as it ends: its exit, its log, and the lines that say why."""
+        if lane in self.halted:
+            return  # stopped for another lane's red, which said why
+        log = self.artifacts / lane / f'{label}.log'
+        rc = next((s.rc for s in reversed(self.receipts.get(lane, [])) if s.label == label), None)
+        why = [f for f in failures if not re.fullmatch(r'exit -?\d+', f)][:5]
+        lines = list(dict.fromkeys([*why, *(verdicts.excerpt(log, 15) if log.is_file() else [])]))[:15]
+        with self.lock:
+            print(f'FAIL {lane}/{label}{"" if rc is None else f" (exit {rc})"}  log: {log}',
+                  *(f'  {line[:200]}' for line in lines), sep='\n', flush=True)
+
+    def check_interrupt(self):
+        if self.interrupted:
+            raise ValueError(f'interrupted by {signal.Signals(self.interrupted).name}')
+        if self.stopping:
+            raise ValueError(f'stopped: {self.stopping}')
+
+    def check(self, lane, argv, *, validate, **kwargs):
+        self.start(lane)
+        step = self.run(lane, 'run', argv, **kwargs)
+        failures = step.errors() + [v for v in validate(step.summary) if v]
+        failures += [f'missing receipt: {path}' for path in kwargs.get('evidence', ()) if not path.is_file()]
+        if failures:
+            self.alarm(lane, 'run', failures)
+        self.finish(lane, failures)
+        return not failures
+
+    def state(self, error=None):
+        verdicts = Counter(verdict for verdict, _ in self.verdicts.values())
+        if self.interrupted or isinstance(error, KeyboardInterrupt):
+            return 'incomplete'
+        return 'FAIL' if verdicts['FAIL'] or isinstance(error, RetryFailed) else (
+            'incomplete' if error or verdicts['incomplete'] else 'pass')
+
+    def summary(self, error=None, *, elapsed):
+        """The lines stdout ends with: the result, lane counts and times; REPORT.md has the rest."""
+        state = self.state(error)
+        lanes = {}
+        for lane, (verdict, _) in sorted(self.verdicts.items()):
+            lanes.setdefault(verdict, []).append(lane)
+        counts = [f'{len(lanes[v])} {word} ({", ".join(lanes[v])})'
+                  for v, word in (('FAIL', 'failed'), ('incomplete', 'incomplete')) if v in lanes]
+        reused = f' ({len(self.reused)} reused from main)' if self.reused else ''
+        counts += [f'{len(lanes.get("pass", []))} passed{reused}', f'{len(lanes.get("skip", []))} skipped']
+        cpu = sum(s.cpu or 0 for steps in self.receipts.values() for s in steps)
+        lines = [f'{state.upper()} {elapsed:.0f}s wall · {cpu:.0f}s CPU · ' + ', '.join(counts)]
+        walls = {lane: sum(s.wall or 0 for s in steps) for lane, steps in self.receipts.items()}
+        if state == 'pass' and walls:
+            lines.append('  ' + ' · '.join(f'{lane} {wall:.0f}s' for lane, wall in
+                                           sorted(walls.items(), key=lambda item: -item[1])))
+        return lines + [f'report: {self.directory / "REPORT.md"}']
+
+    def spans(self):
+        """Each lane's first command start and last command end, in seconds after the run started."""
+        return {lane: (min(s.start for s in timed), max(s.end for s in timed))
+                for lane, steps in self.receipts.items() if (timed := [s for s in steps if s.start is not None])}
+
+    def critical_path(self):
+        """The lane that ended last, after the lane it needed that ended last, and so on back."""
+        spans = self.spans()
+        path = [max(spans, key=lambda lane: spans[lane][1])] if spans else []
+        while path and (before := [n for n in self.needs.get(path[-1], ()) if n in spans]):
+            path.append(max(before, key=lambda lane: spans[lane][1]))
+        return path[::-1]
+
+    def report(self, error=None, *, elapsed=None):
+        def cost(steps, field):
+            times = [getattr(s, field) for s in steps if getattr(s, field) is not None]
+            return f'{sum(times):.2f}' if times else '—'
+
+        def at(lane, end):
+            return f'{spans[lane][end]:.0f}' if lane in spans else '—'
+
+        def rss(steps):
+            peaks = [s.rss for s in steps if s.rss is not None]
+            return f'{max(peaks) / 1024:.0f}' if peaks else '—'
+
+        spans = self.spans()
+        critical = self.critical_path()
+
+        cfg = self.config
+        state = self.state(error)
+        artifacts = self.artifacts.relative_to(self.directory)
+        lines = ['# Native test report', '', f'Candidate `{self.sha}`; base `{cfg["base"]}`.',
+                 f'Logs and receipts: [{artifacts}]({artifacts}/).',
+                 scope_line(cfg), '', f'Result: **{state}**.',
+                 '', 'Start and end: seconds after the run started, from a lane\'s first command to its last. '
+                 'Wall and CPU sum its commands in seconds, excluding waits for a slot; peak RSS is its largest '
+                 'process, in MB.',
+                 '', '| Lane | Verdict | Start | End | Wall | CPU | Peak RSS |', '|---|---|---:|---:|---:|---:|---:|']
+        for lane, (verdict, _) in sorted(self.verdicts.items()):
+            steps = self.receipts.get(lane, [])
+            verdict += ' (reused from main)' if lane in self.reused else ''
+            lines.append(f'| {lane} | {verdict} | {at(lane, 0)} | {at(lane, 1)} | {cost(steps, "wall")} | '
+                         f'{cost(steps, "cpu")} | {rss(steps)} |')
+        if critical:
+            lines += ['', 'Critical path (each lane after the lane it needed that ended last): ' + ' → '.join(
+                f'{lane} {spans[lane][0]:.0f}–{spans[lane][1]:.0f} s' for lane in critical) + '.']
+        if elapsed is not None:
+            cpu = sum(s.cpu or 0 for steps in self.receipts.values() for s in steps)
+            lines += ['', f'Elapsed: {elapsed:.2f} s (includes token waits); run CPU: {cpu:.2f} s.']
+            if elapsed > 0:
+                lines += [f'CPU/wall: {cpu / elapsed:.2f}.']
+        if error:
+            lines += ['', 'Run stopped: ' + str(error)]
+        lines += ['', '## Verdict lines', '']
+        for lane, (verdict, details) in sorted(self.verdicts.items()):
+            lines += [f'### {lane}: {verdict}', '']
+            lines += [f'- {detail}' for detail in details]
+            for s in sorted(self.receipts.get(lane, []), key=lambda step: step.label):
+                log = artifacts / lane / f'{s.label}.log'
+                when = '' if s.start is None else f', {s.start:.0f}–{s.end:.0f} s'
+                lines += [f'- [`{s.label}`]({log}): exit {s.rc}{when}']
+                if s.summary:
+                    lines += ['', '```text', *s.summary, '```']
+            path = self.artifacts / lane / 'cases.jsonl'
+            if path.is_file():
+                rows = [json.loads(line) for line in path.read_text().splitlines()]
+                counts = Counter(row.get('status') for row in rows)
+                if counts and None not in counts:
+                    lines += ['', f'{len(rows)} rows: ' + ', '.join(f'{k}: {v}' for k, v in sorted(counts.items()))]
+            lines.append('')
+
+        ordinary = self.directory / 'ordinary-cases.jsonl'
+        if ordinary.is_file():
+            current = class_counts(json.loads(line) for line in ordinary.read_text().splitlines())
+            previous = cfg.get('previous')
+            title = '## Case classes' + (' (partial coverage)' if any(
+                self.verdicts.get(lane, ('incomplete', []))[0] not in {'pass', 'skip'}
+                for lane in ('cases', 'cases-diagnostics')) else '')
+            lines += [title, '', '| Class | Current | Previous green |', '|---|---:|---:|']
+            for cls in CLASSES:
+                before = previous[cls] if previous is not None else '—'
+                lines.append(f'| {cls} | {current[cls]} | {before} |')
+            lines.append('')
+
+        parsed = [(p.parent.name, json.loads(line))
+                  for p in sorted(self.artifacts.glob('*/cases.jsonl'))
+                  for line in p.read_text().splitlines()]
+        lines += ['## Slowest cases', '']
+        for clock in ('wall', 'cpu'):
+            samples = [(s, lane, row['case']) for lane, row in parsed
+                       if (s := case_seconds(row, clock)) is not None]
+            lines += [f'### By {clock.upper() if clock == "cpu" else clock}', '']
+            if not samples:
+                lines += ['No per-case timings in the runner receipts.', '']
+                continue
+            lines += ['| Seconds | Lane | Case |', '|---:|---|---|']
+            lines += [f'| {s:.3f} | {lane} | {case} |' for s, lane, case in sorted(samples, reverse=True)[:cfg["slowest"]]]
+            lines.append('')
+        write(self.directory / 'REPORT.md', '\n'.join(lines))
+        # What `reuse` reads: each lane's verdict and CPU-s (None if no command ran), and who judged them.
+        write(self.directory / 'verdicts.json', json.dumps({
+            'driver': DRIVER, 'receipts': str(artifacts),
+            'lanes': {lane: [verdict, sum(s.cpu or 0 for s in steps) if (steps := self.receipts.get(lane)) else None]
+                      for lane, (verdict, _) in sorted(self.verdicts.items())},
+            # Seconds after the run started: each lane's first command start and last command end.
+            'timeline': {lane: list(span) for lane, span in sorted(spans.items())}, 'critical_path': critical},
+            indent=1) + '\n')
+
+
+def scope_line(cfg):
+    tier = tier_title(cfg)
+    return f'Scope: {tier}' + (f' --only {cfg["only"]}.' if cfg.get('only') else '.')
+
+
+def case_classes(g, prefix, scope):
+    g.start('case-classes')
+    step = g.run('case-classes', 'run', [prefix / 'bin/cases', prefix / 'bin/kova',
+                                      g.root / 'tests/cases', '--list'])
+    if errors := step.errors():
+        g.alarm('case-classes', 'run', errors)
+        raise ValueError(f'case-classes: {errors}')
+    log = g.artifacts / 'case-classes/run.log'
+    with log.open() as lines:
+        rows = [json.loads(line) for line in lines if line.startswith('{"case":')]
+    classes = {row['case']: row for row in rows if row['case'] in scope}
+    if len(rows) != len({row['case'] for row in rows}) or classes.keys() != scope:
+        raise ValueError('missing or duplicate case classes')
+    class_counts(classes.values())
+    g.finish('case-classes')
+    return classes
+
+
+# Every lane, for the plan `--dry-run` prints and REPORT.md's skips. A lane starts as soon as the lanes it
+# needs (`needs`) have passed; the last group waits for a free slot in this order, the longest first.
+STAGES = (
+    ('Source checks, first', ('zig-fmt',)),
+    ('Stage 0, beside the builds (a red stops the run)', ('debug-units', 'python-tests', 'kova-check')),
+    ('Builds', ('release-build', 'threaded-fixture', 'case-containment', 'case-classes')),
+    ('Lanes, longest first', ('matrix', 'ownership-fuzz', 'value-fuzz', 'facts-matrix', 'release-compile',
+                              'core', 'native-probes', 'facts-probes', 'release-units', 'facts', 'cases',
+                              'cases-diagnostics', 'sanitized-runtime', 'written-static', 'checking-heap',
+                              'core-acceptance', 'core-lox', 'test-slow', 'hand-probes', 'tls-suites', 'native-accept',
+                              'linux-arm64', 'linux-arm64-16k', 'macos-arm64', 'bench', 'difftest', 'check-docs', 'facts-value')),
+)
+ORDER = tuple(lane for _, lanes in STAGES for lane in lanes)
+# Lanes that run as several, each with a name of its own.
+GROUPS = {'bench-': 'bench', 'tls-': 'tls-suites', 'native-accept-': 'native-accept'}
+
+
+def group(lane):
+    return next((name for prefix, name in GROUPS.items() if lane.startswith(prefix)), lane)
+
+
+def queue_lane(lane):
+    # Case chunks share a rank and keep their round-robin queue.
+    return 'cases' if lane in CASE_LANES or lane == 'case lanes' else group(lane)
+
+
+def lane_rank(cfg):
+    positions = {lane: i for i, lane in enumerate(cfg.get('lane_order', ORDER))}
+    return lambda lane: positions.get(queue_lane(lane), len(positions))
+
+
+WHOLE_FULL = re.compile(r'[0-9a-f]{40}(?:-branch)?')
+
+
+def green_full_receipts(root):
+    """Completed whole full runs, newest first. Lane-only receipts aren't comparable."""
+    found = []
+    for result in (root / 'full').glob('*/result'):
+        if WHOLE_FULL.fullmatch(result.parent.name):
+            try:
+                if result.read_text().strip() == 'pass':
+                    found.append((result.stat().st_mtime_ns, result.parent))
+            except OSError:
+                continue
+    return [path for _, path in sorted(found, reverse=True)]
+
+
+def timed_lane_order(receipts):
+    """Rank by the latest measured wall time per queue lane; keep the fallback for missing lanes."""
+    tail = dict.fromkeys(map(queue_lane, STAGES[-1][1]))
+    measured = {}
+    for receipt in receipts:
+        sample = {}
+        try:
+            with (receipt / 'REPORT.md').open() as report:
+                for line in report:
+                    if line.startswith('## '):
+                        break
+                    if not line.startswith('| '):
+                        continue
+                    cells = line.strip().strip('|').split('|')
+                    if len(cells) != 7:
+                        continue
+                    lane, verdict, _, _, wall, _, _ = (cell.strip() for cell in cells)
+                    key = queue_lane(lane)
+                    if key not in tail or verdict != 'pass':
+                        continue
+                    try:
+                        seconds = float(wall)
+                    except ValueError:
+                        continue
+                    if math.isfinite(seconds) and seconds >= 0:
+                        sample[key] = max(sample.get(key, 0), seconds)
+        except (OSError, UnicodeError):
+            continue
+        measured = sample | measured
+        if measured.keys() == tail.keys():
+            break
+    # The shared queues are ranked by their longest member, not the sum of parallel work.
+    known = iter(sorted(measured, key=lambda lane: (-measured[lane], ORDER.index(lane))))
+    # A missing measurement keeps the lane's original slot in the order.
+    return [*ORDER[:-len(STAGES[-1][1])], *(next(known) if lane in measured else lane for lane in tail)]
+
+
+# The self-checking programs: `main` runs these seeds; `full` runs chunks of five minutes from a seed
+# that moves each day (the plan records it, so a resume and a replay start there too).
+VALUE_FUZZ_SEEDS = '0..999'
+VALUE_FUZZ_CHUNKS = 2
+VALUE_FUZZ_DAY = 100_000  # seeds a day: far more than the chunks reach
+VALUE_FUZZ_STRIDE = VALUE_FUZZ_DAY // VALUE_FUZZ_CHUNKS  # seeds between chunks, which run side by side
+# `full`'s ownership chunks run side by side, each from its own seed: five minutes reach a few thousand.
+OWNERSHIP_FUZZ_STRIDE = 1_000_000
+
+
+def value_fuzz_start(day):
+    return day.toordinal() % 10_000 * VALUE_FUZZ_DAY
+
+
+@dataclass(frozen=True)
+class Support:
+    """Discover the build steps available in this checkout."""
+    test_slow: bool
+    probe_tier: bool
+
+    @classmethod
+    def at(cls, sha):
+        steps = git('show', f'{sha}:build.zig')
+        probes = git('show', f'{sha}:tests/probes/run.py')
+        return cls('b.step("test-slow",' in steps, '--tier' in probes)
+
+
+
+def probe_plan(cfg, support):
+    """native-probes' extra flags, and whether its verdict pins every epoll row; None: not run."""
+    lanes = cfg['lanes']
+    if not {'native-probes', 'runtime-probes'} & lanes.keys():
+        return None
+    tier = ('full' if cfg.get('full') else 'fast') if support.probe_tier else None
+    every = cfg.get('full') or 'native-probes' in lanes
+    flags = [f'--tier={tier}'] * bool(tier) + ([] if every else ['--filter=' + ','.join(routing().RUNTIME_PROBES)])
+    return flags, every and tier != 'fast'
+
+
+def plan(cfg, support):
+    """Each lane of this gate: whether it runs, and why. `batch` follows it, `--dry-run` prints it.
+    Without the trigger reasons, a row names everything its lane's commands and selection depend on
+    besides the commit and the baselines they compare with: `full` reuses a lane `main` passed with an
+    equal row (`lane_rows`)."""
+    lanes, full = cfg['lanes'], cfg.get('full')
+    rows = {
+        'zig-fmt': (True, 'zig fmt --check on tracked Zig files outside vendor/'),
+        'debug-units': (True, 'Debug units; installs the Debug kova and runner for kova-check'),
+        'python-tests': (True, '; '.join(
+            ['gate/ and tools/ Python unit tests, private references in every file'] +
+            [f'{folder}: {"; ".join(why)}' for folder, why in python_suites(cfg).items()])),
+        'kova-check': (True, '`kova check` of every selected case on the Debug kova'),
+        'release-build': (True, 'ReleaseSafe -Dverify-lowered=true kova and case runner'),
+        'case-containment': (True, 'cgroup v2 delegation'),
+        'threaded-fixture': None,  # below: only for the lanes that run it
+        'case-classes': (True, 'case inventory'),
+        'cases': (True, 'ordinary pass, executable cases'),
+        'cases-diagnostics': (True, 'ordinary pass, diagnostic-only cases, CC=gcc'),
+        'checking-heap': (True, 'default heap cases and executable cases changed since ' + cfg['base'][:12]),
+        'difftest': (True, 'seeds 0..127 against the recorded results'),
+        'test-slow': (support.test_slow,
+                      ('Debug slow units' if support.test_slow else 'build.zig defines no test-slow')),
+        'check-docs': (True, 'verify every docs/*.md file and ```kova code block'),
+    }
+
+    def triggered(lane, what):
+        if lane not in lanes:
+            return False, 'not triggered'
+        return True, f'{what}; ' + '; '.join(lanes[lane])
+
+    rows['sanitized-runtime'] = triggered('sanitized-runtime', 'deduplicated, ' + (
+        'default sanitizer cases, host-only, sanitizer-only and executable cases' if full else
+        'default sanitizer cases and executable cases') + ' changed since ' + cfg['base'][:12])
+    rows['written-static'] = triggered('written-static', 'program actions of executable cases')
+    probes = probe_plan(cfg, support)
+    rows['native-probes'] = (True, 'flags: ' + (' '.join(probes[0]) or 'none, every probe') + '; ' +
+                             '; '.join(dict.fromkeys(lanes.get('native-probes', []) + lanes.get('runtime-probes', [])))
+                             ) if probes else (False, 'not triggered')
+    rows['release-units'] = triggered('release-units', 'ReleaseSafe units')
+    rows['native-accept'] = triggered('native-accept', 'traced native acceptance, both program tiers')
+    rows['bench'] = triggered('bench', f'{len(BENCHMARKS)} benchmark status builds')
+    rows['tls-suites'] = triggered('tls-suites', 'every default suite and fuzz target')
+    rows['hand-probes'] = triggered('hand-probes', 'hand-written soundness probes in all required modes')
+    fuzz = cfg.get('ownership_fuzz') or 0
+    rows['ownership-fuzz'] = triggered('ownership-fuzz', f'{fuzz} chunk(s) of five minutes' + ' side by side' * (fuzz > 1) + ', from seed(s) '
+                                       + ', '.join(str(i * OWNERSHIP_FUZZ_STRIDE) for i in range(fuzz)))
+    start = cfg.get('value_fuzz_start', 0)
+    rows['value-fuzz'] = triggered('value-fuzz', 'the decline set, then ' + (
+        f'{VALUE_FUZZ_CHUNKS} chunks of five minutes side by side, from seeds '
+        + ', '.join(str(start + i * VALUE_FUZZ_STRIDE) for i in range(VALUE_FUZZ_CHUNKS)) if full
+        else f'seeds {VALUE_FUZZ_SEEDS}'))
+    rows['matrix'] = triggered('matrix', 'every row soundness/gen.py writes, in all required modes')
+    rows['core'] = (True, 'core route lint and executable agreement checks')
+    for lane, pages in REMOTE_TARGET_LANES.items():
+        why = (f'every case\'s programs built for linux-arm64 and run natively in the arm64 Linux VM ({pages}-page '
+               'kernel) through tools/remote_run.py, against tests/targets/linux-arm64.txt, then the native probes '
+               "but x86-64's own (tools/target_cases.py X86_PROBES) and difftest seeds 0..127; "
+               + ('an unreachable Mac fails it' if lane in REMOTE_REQUIRED else 'an unreachable Mac skips it as not run'))
+        rows[lane] = (True, why) if lane == 'linux-arm64' else triggered(lane, why)
+    rows['macos-arm64'] = (True, 'the ordinary pass of every case on the Mac through tools/remote_run.py, against '
+                           'tests/targets/macos-arm64.txt, and its written pass (`--mode=written-static`, kova\'s own '
+                           'Mach-O linker), against tests/targets/macos-arm64-written.txt, and its checking-heap pass '
+                           '(`--mode=checked-heap`), against tests/targets/macos-arm64-checked-heap.txt, then the native '
+                           'probes but those tools/target_cases.py skips '
+                           'there, difftest seeds 0..127 and the unit tests' + (
+                               ', and the TLS suites that run on macOS' if 'tls-suites' in lanes else '')
+                           + '; an unreachable Mac fails it')
+    for lane, why in (
+            ('release-compile', 'ordinary release compilations, chunks of 24'),
+            ('core-acceptance', 'executed shape probes in both tiers'),
+            ('core-lox', 'frozen Lox inputs on core and LLVM'),
+            ('facts', 'checked-body census of the corpus and the benchmark builds'),
+            ('facts-probes', 'ownership and native probes'),
+            ('facts-matrix', 'soundness matrix packages'),
+            ('facts-value', 'fixed value generator seeds')):
+        rows[lane] = triggered(lane, why)
+    rows['threaded-fixture'] = ((True, 'ReleaseSafe -Dverify-lowered=true kova-threads')
+                                if any(rows[lane][0] for lane in THREADED) else (False, 'no threaded probes run'))
+    if only := cfg.get('only'):
+        needed = prerequisites(only, full=full)
+        rows = {lane: (run, why) if lane in needed
+                else (False, '--only ' + only) for lane, (run, why) in rows.items()}
+    if taken := cfg.get('reuse'):
+        rows.update(dict.fromkeys(taken['lanes'], (False, 'reused from main ' + Path(taken['directory']).name[:12])))
+    return rows
+
+
+# The lanes that run `kova-threads`: the threaded probes. Cases build with `kova` alone, on the backend
+# it selects (tests/cases/README.md).
+THREADED = ('native-probes', 'facts-probes')
+CASE_LANES = ('cases', 'sanitized-runtime', 'cases-diagnostics', 'checking-heap', 'written-static',
+              'release-compile')
+# The ordinary pass: together these lanes write ordinary-cases.jsonl, checked against the case inventory.
+ORDINARY = ('cases', 'cases-diagnostics')
+
+
+# The target lanes on the Mac's arm64 Linux VM, with its kernel's page size; tools/target_cases.py runs them, and
+# the one on the Mac itself.
+REMOTE_TARGET_LANES = {'linux-arm64': '4 KiB', 'linux-arm64-16k': '16 KiB'}
+# A target lane that can't reach the Mac (KOVA_REMOTE_HOST unset, the Mac or its VM unreachable) is never
+# passed: one named here fails, so main can't pass without it; another (linux-arm64 is no supported target yet)
+# is skipped as "not run".
+REMOTE_REQUIRED = {'macos-arm64'}
+REMOTE_NOT_RUN = 75
+
+
+def target_lane(g, lane, tls=False):
+    """A target lane on the target's machine: tools/target_cases.py runs it there and judges it against the
+    ratchet; `tls`: the TLS suites run too, where the target has them."""
+    g.start(lane)
+    report = g.artifacts / lane / 'cases.jsonl'
+    target = target_cases().REMOTE_LANES[lane].target
+    native = target_cases().NATIVE[target]
+    tls = tls and bool(native.tls)
+    step = g.run(lane, 'run', [sys.executable, '-B', ROOT / 'tools/target_cases.py', 'remote', lane, report, '--first',
+                               *(['--tls'] if tls else [])], cwd=ROOT, cap=REMOTE_WALL_CAP)
+    if step.rc == REMOTE_NOT_RUN and lane not in REMOTE_REQUIRED:
+        g.skip(lane, next((line.strip() for line in step.summary if 'not run' in line), 'not run: the Mac is out of reach'))
+        return True
+    name = re.escape(target)
+    required = [('target host:', r'target host: .+'),
+                *((f'target cases: {p.ratchet}:', rf'target cases: {re.escape(p.ratchet)}: \d+ passed .+')
+                  for p in native.passes),
+                ('target probes:', rf'target probes: {name}: \d+ passed, .+'), ('difftest:', verdicts.DIFFTEST)]
+    if native.units:
+        required.append(('target units:', rf'target units: {name}: passed'))
+    if tls:
+        required += [(None, pattern) for suite in native.tls
+                     for pattern in ([verdicts.fuzz(t) for t in verdicts.FUZZ_TARGETS] if suite == 'fuzz'
+                                     else [verdicts.TLS[suite]])]
+        required.append(('target tls-suites:', rf'target tls-suites: {name}: \d+ passed, 0 failed.*'))
+    failures = step.errors() + [v for v in (verdicts.require(step.summary, pattern, candidates=start)
+                                            for start, pattern in required) if v]
+    if failures:
+        g.alarm(lane, 'run', failures)
+    g.finish(lane, failures)
+    return not failures
+
+
+def prerequisites(lane, *, full):
+    needed = {lane}
+    if lane in (*CASE_LANES, 'facts', 'facts-probes'):
+        needed.add('case-containment')
+    if lane in THREADED:
+        needed.add('threaded-fixture')
+    if lane == 'sanitized-runtime' and full or lane in ORDINARY:
+        needed.add('case-classes')
+    if lane == 'kova-check':
+        needed.add('debug-units')
+    if (needed & {'case-containment', 'threaded-fixture', 'case-classes'} or lane in (
+            'difftest', 'native-probes', 'native-accept', 'bench', 'tls-suites', 'hand-probes', 'ownership-fuzz',
+            'value-fuzz', 'matrix', 'core', 'core-acceptance', 'core-lox', 'facts-matrix', 'facts-value')):
+        needed.add('release-build')
+    return needed
+
+
+def needs(lane, *, full, release):
+    """The lanes `lane` waits for: the builds, containment and inventory it reads (prerequisites), with
+    the Debug units before what shares their install. `release`: the run builds the ReleaseSafe kova."""
+    lane = group(lane)
+    if lane in ('release-build', 'threaded-fixture', 'debug-units', 'python-tests'):
+        return set()  # each builds what it uses
+    # release-units builds its own tests too, but after release-build: the compilers come first for the build slots.
+    if lane in ('case-containment', 'case-classes', 'check-docs', 'release-units'):
+        return {'release-build'} if release else set()
+    if lane == 'test-slow':
+        return {'debug-units'}
+    return prerequisites(lane, full=full) - {lane}
+
+
+def available_lanes(tier):
+    return tuple(lane for _, lanes in STAGES for lane in lanes
+                 if tier == 'full' or lane not in routing().FULL_ONLY)
+
+
+def lane_rows(cfg, support):
+    """plan()'s rows without why each lane was triggered: what each lane runs, to compare two plans."""
+    return plan(dict(cfg, lanes=dict.fromkeys(cfg['lanes'], []), python=dict.fromkeys(cfg.get('python', {}), []),
+                     reuse=None), support)
+
+
+def compatible_verdicts(directory):
+    """Read only verdicts judged by this driver."""
+    try:
+        saved = json.loads((directory / 'verdicts.json').read_text())
+    except (OSError, ValueError):
+        return None
+    return saved if isinstance(saved, dict) and saved.get('driver') == DRIVER else None
+
+
+def reuse(cfg, support, main):
+    """The lanes of the whole plan `cfg` to take from `main`, the directory of `main`'s run on the same
+    commit: each planned there with an equal row and passed, and needed by no lane that runs. A
+    prerequisite of a lane that runs, and the other lane of the ordinary pass, run too. Nothing is
+    taken if another driver judged main's lanes: both rows come from this one.
+    None if there are none; else main's directory, receipts folder and each reused lane's CPU-s."""
+    saved = compatible_verdicts(main)
+    if saved is None:
+        return None
+    try:
+        theirs = lane_rows(read_plan(main, main.name), support)
+        verdicts, receipts = saved['lanes'], saved['receipts']
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    ours = lane_rows(cfg, support)
+    reused = {lane for lane, row in ours.items()
+              if row[0] and theirs.get(lane) == row and verdicts.get(lane, (None,))[0] == 'pass'}
+    while True:
+        runs = {lane for lane, (run, _) in ours.items() if run} - reused
+        if runs & set(ORDINARY):
+            runs.update(ORDINARY)
+        needed = set().union(runs, *(prerequisites(lane, full=cfg.get('full')) for lane in runs))
+        if not needed & reused:
+            break
+        reused -= needed
+    if not reused:
+        return None
+    return dict(directory=str(main), receipts=receipts, lanes={lane: verdicts[lane][1] for lane in sorted(reused)})
+
+
+def link(source, target):
+    """Hard-link the file or folder `source` at `target`; copy across file systems."""
+    def one(src, dst):
+        try:
+            os.link(src, dst)
+        except OSError:
+            shutil.copy2(src, dst)
+
+    if source.is_dir():
+        shutil.rmtree(target, ignore_errors=True)
+        shutil.copytree(source, target, symlinks=True, copy_function=one)
+    else:
+        target.unlink(missing_ok=True)
+        one(source, target)
+
+
+def configure(tier, only, changed, previous, *, branch=False):
+    full = tier == 'full' or branch
+    lanes = routing().gate_lanes(changed, full=full)
+    if only:
+        lanes.setdefault(only, ['--only ' + only])
+    config = dict(base=changed.base, tier=tier, branch=branch, full=full, only=only, slowest=10,
+                  lanes=lanes, python=routing().python_suites(changed, full=full),
+                  heap_filter=DEFAULT_SCOPE.split(','),
+                  sanitized_filter=[*DEFAULT_SCOPE.split(','), 'channels_crawler_runs'],
+                  tls_suites=(only == 'tls-suites' if only else 'tls-suites' in lanes),
+                  ownership_fuzz=4 if full else 1, value_fuzz_start=value_fuzz_start(datetime.date.today()))
+    if previous.is_file():
+        config['previous'] = class_counts(json.loads(line) for line in previous.read_text().splitlines())
+    return config
+
+
+def tier_title(cfg):
+    tier = cfg.get('tier', 'full' if cfg.get('full') else 'main')
+    return tier + (' --branch' if cfg.get('branch') else '')
+
+
+def headline(cfg, changed, head, *, dry=False):
+    """One line: the tier, base to candidate, the changed paths' routes, and any scope."""
+    title = tier_title(cfg) + (' (dry run)' if dry else '')
+    line = routing().headline(title, changed, routing().matches(changed), head[:12])
+    return line + (f' · only {cfg["only"]}' if cfg.get('only') else '')
+
+
+def print_plan(cfg, support, changed, *, sha, verbose=False):
+    rows = plan(cfg, support)
+    print(headline(cfg, changed, sha, dry=True))
+    if verbose:
+        for path in changed.paths:
+            print(f'  {path}')
+    skipped = []
+    reused = (cfg.get('reuse') or {}).get('lanes', {})
+    runs = {lane for lane, (run, _) in rows.items() if run}
+    if verbose:
+        print(f'{RUN_SLOTS} commands at once, at most {BUILD_SLOTS} of them optimised builds; '
+              'a lane starts once the lanes it runs after have passed, then the longest first')
+    rank = lane_rank(cfg)
+    for title, lanes in STAGES:
+        if verbose:
+            print(f'{title}:')
+        for lane in sorted(lanes, key=rank) if 'lane_order' in cfg else lanes:
+            run, why = rows[lane]
+            if lane in reused:
+                cpu = reused[lane]
+                print(f'  reuse {lane:<19} {why}' + ('' if cpu is None else f' ({cpu:.0f} CPU-s)'))
+            elif run or verbose:
+                after = sorted(needs(lane, full=cfg.get('full'), release='release-build' in runs) & runs, key=rank)
+                print(f'  {"run " if run else "skip"}  {lane:<19} {why}' + (f' · after {", ".join(after)}' if run and after else ''))
+            else:
+                skipped.append(lane)
+    if reused:
+        cpu = sum(filter(None, reused.values()))
+        print(f'  reused: {len(reused)} lanes passed in main {Path(cfg["reuse"]["directory"]).name[:12]}, '
+              f'{cpu:.0f} CPU-s of its run')
+    if skipped:
+        print('  skip: ' + ', '.join(skipped))
+
+
+def batch(g):
+    cfg = g.config
+    prefix = g.prefix
+    debug = g.tmp / 'debug'
+    kova = prefix / 'bin/kova'
+    support = Support.at(g.sha)
+    rows = plan(cfg, support)
+    reused = (cfg.get('reuse') or {}).get('lanes', {})
+    for lane, (run, why) in rows.items():
+        if lane in reused:
+            g.reuse(lane)
+        elif not run:
+            g.skip(lane, why)
+    if set(ORDINARY) <= reused.keys():
+        link(Path(cfg['reuse']['directory']) / 'ordinary-cases.jsonl', g.directory / 'ordinary-cases.jsonl')
+    runs = {lane for lane, (run, _) in rows.items() if run}
+    if 'zig-fmt' in runs:
+        paths = list(tracked_zig_files())
+        if not paths:
+            g.skip('zig-fmt', 'no tracked Zig files outside vendor/')
+        elif not g.check('zig-fmt', routing().zig_fmt_command(paths), validate=lambda _: ()):
+            raise ValueError('Zig format check failed')
+
+    scope, diag, changed = set(), set(), set()
+    if runs.intersection((*CASE_LANES, 'kova-check', 'case-classes')):
+        scope = case_names(git('ls-files', '-z', '--', 'tests/cases/'))
+        if not scope:
+            raise ValueError('no cases in the checkout')
+        paths = case_paths(g.root)
+        missing = sorted(n for n in scope if n not in paths or not (paths[n] / 'expected.txt').is_file())
+        if missing:
+            raise ValueError('missing expected.txt: ' + ', '.join(missing))
+        changed = changed_cases(cfg['base'], scope)
+        diag = {n for n in scope if diagnostic_only(paths[n])}
+
+    def zig(lane, *args, debug_prefix=None, install=(), clean_prefix=False, units=False):
+        into = debug_prefix or prefix
+        flags = ['-Doptimize=Debug'] if debug_prefix else ['-Doptimize=ReleaseSafe', '-Dverify-lowered=true']
+
+        def validate(lines):
+            yield verdicts.build(lines, units)
+            for name in install:
+                path = into / 'bin' / name
+                if not path.is_file() or not os.access(path, os.X_OK):
+                    yield f'missing installed executable: {path}'
+
+        def clear_install():
+            if into.exists():
+                shutil.rmtree(into)
+
+        # An optimized unit-test run is mostly an optimized compile of the whole compiler,
+        # minutes of one core: it takes a build's cap, as a suite's would fail it on a busy host.
+        # No -j: with -j2, zig 0.17's build runner compiled kova-threads only after kova (673 s
+        # instead of 347 s); the slots, not -j, bound a run's builds.
+        return g.check(lane, ['zig', 'build', *args, '--summary', 'all', '-p', into, *flags],
+                       validate=validate, cwd=ROOT, kind='test' if debug_prefix else 'build',
+                       prepare=clear_install if clean_prefix else None)
+
+    jobs = {
+        'debug-units': partial(zig, 'debug-units', 'test-units', 'install', 'cases-runner', debug_prefix=debug,
+                               install=('kova', 'cases'), clean_prefix=True, units=True),
+        'python-tests': partial(python_tests, g),
+        'kova-check': partial(kova_check, g, debug, scope),
+        # The builds share the install folder, emptied before they start.
+        'release-build': partial(zig, 'release-build', 'install', 'cases-runner', install=('kova', 'cases')),
+        'threaded-fixture': partial(zig, 'threaded-fixture', 'kova-threads', install=('kova-threads',)),
+        'case-containment': partial(g.check, 'case-containment', [prefix / 'bin/cases', '--check-cgroups'],
+                                    validate=lambda lines: [None if 'cases: cgroup v2 containment ready' in lines
+                                                            else 'missing cgroup v2 containment confirmation']),
+    }
+    classes = {}
+
+    def inventory():
+        classes.update(case_classes(g, prefix, scope))
+        return True
+
+    jobs['case-classes'] = inventory
+    stops = {lane: 'Stage 0 is red' for lane in STAGES[1][1]} | {
+        'release-build': 'ReleaseSafe compiler/runner build with lowered verification failed',
+        'threaded-fixture': 'ReleaseSafe threaded fixture compiler build failed',
+        'case-containment': f'delegated cgroup v2 containment required; see {g.artifacts / "case-containment/run.log"}'}
+    probe_timings = g.artifacts / 'native-probes/probes.tsv'
+    executable = scope - diag
+    full = cfg.get('full')
+
+    def case_lanes():
+        lanes = [Lane('cases', executable, 18)]
+        if 'sanitized-runtime' in runs:
+            lanes.append(Lane('sanitized-runtime', sanitized_cases(executable, cfg['sanitized_filter'], changed,
+                                                                   classes if full else None), 9, 'sanitized-runtime'))
+        lanes += [Lane('cases-diagnostics', diag, 42, env={'CC': 'gcc'}),
+                  Lane('checking-heap', (select(scope, cfg['heap_filter']) | changed) - diag,
+                       size=24, route='checked-heap'),
+                  Lane('written-static', executable, 48, 'written-static'),
+                  Lane('release-compile', scope, 24, 'release-compile')]
+        return CaseLanes(g, [lane for lane in lanes if lane.name in runs], CASE_JOBS)
+
+    checks = {}
+    if 'difftest' in runs:
+        checks['difftest'] = partial(
+            g.check, 'difftest', [sys.executable, ROOT / 'tools/difftest.py', kova,
+                                  '--seeds=0..127', f'--output={g.artifacts / "difftest/failures"}'], cwd=ROOT,
+            validate=lambda lines: [verdicts.require(lines, verdicts.DIFFTEST)])
+    if 'test-slow' in runs:
+        checks['test-slow'] = partial(zig, 'test-slow', 'test-slow', debug_prefix=debug, units=True)
+    if 'check-docs' in runs:
+        checks['check-docs'] = partial(
+            g.check, 'check-docs', [sys.executable, ROOT / 'tools/check_docs.py', kova], cwd=ROOT,
+            validate=lambda lines: [verdicts.require(lines, verdicts.CHECK_DOCS)]) if 'release-build' in runs else partial(
+                g.check, 'check-docs', ['zig', 'build', 'check-docs', '--summary', 'all',
+                                      '-p', debug, '-Dverify-lowered=true'],
+                validate=lambda lines: [verdicts.build(lines), verdicts.require(lines, verdicts.CHECK_DOCS)])
+    if 'native-probes' in runs:
+        flags, every = probe_plan(cfg, support)
+        checks['native-probes'] = partial(
+            g.check, 'native-probes', [sys.executable, ROOT / 'tests/probes/run.py', kova, g.tools['zig'],
+                                       f'--jobs={CASE_JOBS}', f'--timings={probe_timings}', *flags],
+            cwd=ROOT, env={'KOVA_PROBE_RELEASE': str(kova)}, evidence=(probe_timings,),
+            validate=lambda lines: [verdicts.probes(lines, every=every)])
+    if 'release-units' in runs:
+        checks['release-units'] = partial(zig, 'release-units', 'test-units', units=True)
+    if 'native-accept' in runs:
+        for tier, flags in [('dev', []), ('release', ['--release'])]:
+            lane = f'native-accept-release-safe-{tier}'
+            checks[lane] = partial(g.check, lane,
+                [sys.executable, ROOT / 'bench/native_accept.py', '--installed', kova,
+                 '--optimize=ReleaseSafe', *flags], validate=lambda lines: [verdicts.acceptance(lines)])
+    if 'bench' in runs:
+        for name in BENCHMARKS:
+            lane = f'bench-{name}'
+            checks[lane] = partial(g.check, lane, [sys.executable, ROOT / 'tools/gate/extras.py',
+                                  name, kova, g.tmp / lane],
+                                  validate=lambda lines, n=name: [verdicts.require(lines, re.escape(f'bench: {n} {tier}: pass'))
+                                                                 for tier in benchmark_tiers(n)])
+    if 'tls-suites' in runs:
+        tools = ROOT / 'tools/tls_suites'
+        for suite, pattern in verdicts.TLS.items():
+            script = 'x509_diff' if suite == 'x509' else suite
+            lane = f'tls-{suite}'
+            checks[lane] = partial(g.check, lane, ['bash', tools / f'{script}.sh', kova],
+                                   kind='cases', suite_cap=True,
+                                   validate=lambda lines, p=pattern: [verdicts.require(lines, p)])
+        for target in verdicts.FUZZ_TARGETS:
+            lane = f'tls-fuzz-{target}'
+            checks[lane] = partial(g.check, lane,
+                ['bash', tools / 'fuzz.sh', kova, f'--targets={target}'],
+                kind='cases', suite_cap=True, validate=lambda lines, t=target: [verdicts.require(lines, verdicts.fuzz(t))])
+    soundness_checks(g, kova, checks, runs)
+    route_checks(g, kova, checks, runs)
+    for lane in (*REMOTE_TARGET_LANES, 'macos-arm64'):
+        if lane in runs:
+            checks[lane] = partial(target_lane, g, lane, tls='tls-suites' in runs)
+
+    jobs = {lane: job for lane, job in jobs.items() if lane in runs}
+    release = 'release-build' in runs
+    graph = {lane: needs(lane, full=full, release=release) for lane in [*jobs, *checks]}
+    if case := [lane for lane in CASE_LANES if lane in runs]:
+        cases = cache(case_lanes)
+
+        def ordinary_pass():
+            with ThreadPoolExecutor(max_workers=RUN_SLOTS) as pool:
+                coverage = cases().run(pool)
+            if set(ORDINARY) <= coverage.keys():
+                rows = coverage['cases'] | coverage['cases-diagnostics']
+                g.write_jsonl(g.directory / 'ordinary-cases.jsonl', (rows[n] for n in sorted(rows)))
+                if any(row['class'] != classes[name]['class'] for name, row in rows.items()):
+                    raise ValueError('ordinary receipts disagree with the case classification')
+            return True
+
+        checks['case lanes'] = ordinary_pass
+        graph['case lanes'] = set().union(*(needs(lane, full=full, release=release) for lane in case))
+    # On a resumed run, what was red runs first, one at a time, and the rest only once it passes.
+    retried = {lane: checks.pop(lane) for lane in sorted(checks, key=g.rank) if g.failed(lane)}
+    if retried or any(any((g.directory / lane / 'failed-cases').glob('*')) for lane in case):
+        def retry():
+            for lane, check in retried.items():
+                if not check():
+                    g.stop_retry(lane)
+            if case:
+                cases().retry()
+            return True
+
+        for lane in checks:
+            graph[lane].add('retry')
+        checks['retry'], graph['retry'] = retry, set(jobs)
+    jobs |= checks
+    for lane, wanted in graph.items():
+        g.needs[lane] = wanted & jobs.keys()
+    for lane in case:
+        g.needs[lane] = g.needs['case lanes']
+    if release and prefix.exists():
+        shutil.rmtree(prefix)
+    dispatch(g, jobs, {lane: g.needs[lane] for lane in jobs}, stops)
+
+
+def dispatch(g, jobs, needs, stops):
+    """Run each job (lane → callable returning whether it passed) on a thread of its own as soon as every
+    lane it needs (`needs`) has passed. A red lane in `stops` stops the run (Gate.stop), saying why; so
+    does an error. Nothing starts after that. Raises the first error once every started job has ended."""
+    passed, errors = {}, []
+    cond = threading.Condition()
+
+    def run(lane):
+        ok = False
+        try:
+            with cond:
+                while (any(n not in passed for n in needs[lane]) and all(passed.get(n, True) for n in needs[lane])
+                       and not (g.stopping or g.interrupted)):
+                    cond.wait(0.5)
+            if all(passed.get(n) for n in needs[lane]) and not (g.stopping or g.interrupted):
+                ok = bool(jobs[lane]())
+                if not ok and lane in stops:
+                    raise ValueError(stops[lane])
+        except BaseException as exc:
+            with cond:
+                errors.append(exc)
+            g.stop(str(exc))
+        finally:
+            with cond:
+                passed[lane] = ok
+                cond.notify_all()
+
+    threads = [threading.Thread(target=run, args=(lane,), name=lane) for lane in sorted(jobs, key=g.rank)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    if errors:
+        raise errors[0]
+
+
+def kova_check(g, debug, scope):
+    """`kova check` of every selected case, on the Debug kova: no code generation, nothing run."""
+    lane = 'kova-check'
+    g.start(lane)
+    runner, kova = debug / 'bin/cases', debug / 'bin/kova'
+    step = g.run(lane, 'containment', [runner, '--check-cgroups'])
+    failures = step.errors() or ([] if 'cases: cgroup v2 containment ready' in step.summary
+                                 else ['missing cgroup v2 containment confirmation'])
+    if not failures:
+        receipt = g.artifacts / lane / 'cases.jsonl'
+        step = g.run(lane, 'run', [runner, kova, g.root / 'tests/cases', f'--jobs={CASE_JOBS}',
+                                   f'--report={receipt}', '--mode=check'],
+                     kind='cases', suite_cap=True, evidence=(receipt,))
+        rows = {}
+        try:
+            rows = case_rows(receipt, scope)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            failures.append(str(exc))
+        failed = sum(row.get('status') == 'fail' for row in rows.values())
+        failures += step.errors(allowed=(0, 1)) + check_rows(rows, 'check')
+        failures += [v for v in [verdicts.check(step.summary, len(scope), failed)] if v]
+    if failures:
+        g.alarm(lane, step.label, failures)
+    g.finish(lane, failures)
+    return not failures
+
+
+def python_suites(cfg):
+    """The routed Python unit-test folders beyond those every gate runs, each with why."""
+    return {folder: why for folder, why in cfg.get('python', {}).items() if folder not in routing().GATE_PYTHON}
+
+
+def python_tests(g):
+    lane = 'python-tests'
+    g.start(lane)
+    failures = []
+    for folder in (*routing().GATE_PYTHON, *python_suites(g.config)):
+        label, folder = Path(folder).name, ROOT / folder
+        step = g.run(lane, label, [sys.executable, '-B', '-m', 'unittest', 'discover', '-s', folder,
+                                   '-p', 'test_*.py'], cwd=folder)
+        if errors := [e for e in step.errors() + [verdicts.unittest(step.summary)] if e]:
+            g.alarm(lane, label, errors)
+        failures += [f'{label}: {e}' for e in errors]
+    # Every tracked file: `fast` checks only the files a change touches.
+    step = g.run(lane, 'private-refs', [sys.executable, '-B', ROOT / 'tools/private_refs.py', '--strict'], cwd=ROOT)
+    if errors := step.errors():
+        g.alarm(lane, 'private-refs', errors)
+    failures += [f'private-refs: {e}' for e in errors]
+    g.finish(lane, failures)
+    return not failures
+
+
+def route_checks(g, kova, checks, runs):
+    def scripts(lane, commands):
+        g.start(lane)
+        for mode, script, args, kind in commands:
+            step = g.run(lane, mode, [sys.executable, '-B', ROOT / 'tools' / script, *args], kind=kind)
+            if errors := step.errors():
+                g.alarm(lane, mode, errors)
+                g.finish(lane, errors)
+                return False
+        g.finish(lane)
+        return True
+
+    if 'core' in runs:
+        checks['core'] = partial(scripts, 'core', [
+            ('lint', 'core_lint.py', [], 'test'),
+            ('check', 'core_check.py', [kova, g.tmp / 'core', '--jobs', '3'], 'cases')])
+    for lane, script, args in (
+            ('core-acceptance', 'core_acceptance.py', ['--kova', kova, '--out', g.artifacts / 'core-acceptance' / 'receipts']),
+            ('core-lox', 'core_lox.py', [kova, g.tmp / 'core-lox'])):
+        if lane in runs:
+            checks[lane] = partial(scripts, lane, [('run', script, args, 'cases')])
+    for lane, modes, kind in (
+            ('facts', ('census',), 'cases'),
+            # These modes take their own tokens. An outer cases token would consume a slot while they wait.
+            ('facts-probes', ('probes', 'native'), 'test'), ('facts-matrix', ('matrix',), 'test'),
+            ('facts-value', ('value',), 'test')):
+        if lane in runs:
+            checks[lane] = partial(scripts, lane, [
+                (mode, 'facts_check.py', [mode, kova, g.tmp / ('facts-' + mode)], kind) for mode in modes])
+
+
+def soundness_checks(g, kova, checks, runs):
+    tools = ROOT / 'tools/soundness'
+    if 'hand-probes' in runs:
+        checks['hand-probes'] = partial(hand_probes, g, kova, tools)
+    if 'ownership-fuzz' in runs:
+        checks['ownership-fuzz'] = partial(ownership_fuzz, g, kova, tools, g.config['ownership_fuzz'])
+    if 'value-fuzz' in runs:
+        checks['value-fuzz'] = partial(value_fuzz, g, kova, tools, VALUE_FUZZ_CHUNKS if g.config.get('full') else 0,
+                                       g.config.get('value_fuzz_start', 0))
+    if 'matrix' in runs:
+        checks['matrix'] = partial(matrix, g, kova, tools)
+
+
+def hand_probes(g, kova, tools):
+    lane = 'hand-probes'
+    work = g.tmp / lane
+    coverage, results = work / 'coverage.json', work / 'results.tsv'
+    try:
+        # Without --receipts, run.py merges and scores the whole set before it exits.
+        return g.check(lane, [sys.executable, '-B', tools / 'run.py', tools / 'probes',
+                              '--work', work, '--kova', kova, '--seconds', '560', '-j', '2'],
+                       kind='cases', suite_cap=True, evidence=(coverage, results),
+                       validate=lambda lines: [verdicts.hand_probes(lines)])
+    finally:
+        # Keep verdicts and failure logs, not the materialized packages.
+        for path in (coverage, results, work / '.receipts/logs'):
+            if path.exists():
+                shutil.move(path, g.artifacts / lane / path.name)
+
+
+def side_by_side(work, items):
+    """`work(item)` for each item at once, each on a thread of its own; the results in order."""
+    with ThreadPoolExecutor(max_workers=max(len(items), 1)) as pool:
+        return list(pool.map(work, items))
+
+
+def ownership_fuzz(g, kova, tools, chunks):
+    """`chunks` five-minute runs side by side, chunk i from seed i × OWNERSHIP_FUZZ_STRIDE; a finding fails the lane."""
+    lane = 'ownership-fuzz'
+    g.start(lane)
+    next_seed = r'fuzz: the next run starts at --start (\d+)'
+
+    def chunk(i):
+        seed, label = i * OWNERSHIP_FUZZ_STRIDE, f'chunk-{i + 1}'
+        out = g.artifacts / lane / label / 'findings'
+        step = g.run(lane, label, [sys.executable, tools / 'fuzz.py', 'run', '--minutes', '5', '-j', '2',
+                                  '--kova', kova, '--out', out, '--start', str(seed)],
+                     kind='cases', suite_cap=True)
+        # Findings block (the 0-findings verdict), and so does exit 3, programs rejected for no
+        # ownership rule (a generator bug). Exit 2 is native declines; their count and top reasons
+        # are fuzz: summary lines, so REPORT.md shows them.
+        failures = step.errors(allowed=(0, 2)) + [v for v in [
+            verdicts.require(step.summary, verdicts.OWNERSHIP, lambda m: int(m[1]) == seed and int(m[2]) >= seed),
+            verdicts.require(step.summary, next_seed, lambda m: int(m[1]) > seed)] if v]
+        if failures:
+            g.alarm(lane, label, failures)
+        return [f'{label}: {failure}' for failure in failures]
+
+    failures = sum(side_by_side(chunk, range(chunks)), [])
+    g.finish(lane, failures)
+    return not failures
+
+
+def value_fuzz(g, kova, tools, chunks, start=0):
+    """The decline set, then self-checking programs: seeds VALUE_FUZZ_SEEDS, or with `chunks`, that many
+    five-minute chunks side by side, chunk i from seed `start` + i × VALUE_FUZZ_STRIDE. A finding or a slip
+    fails the lane; a decline a program of the set records does not."""
+    lane = 'value-fuzz'
+    g.start(lane)
+    script = tools / 'value_fuzz.py'
+    step = g.run(lane, 'declines', [sys.executable, '-B', script, 'declines', '--kova', kova, '-j', '2'],
+                 kind='cases', suite_cap=True)
+    failures = step.errors() + [v for v in [verdicts.require(step.summary, verdicts.DECLINES)] if v]
+    if failures:
+        g.alarm(lane, step.label, failures)
+        g.finish(lane, failures)
+        return False
+    next_seed = r'value-fuzz: the next run starts at --start (\d+)'
+
+    def chunk(i):
+        seed = start + i * VALUE_FUZZ_STRIDE if chunks else 0
+        label, span = ((f'chunk-{i + 1}', ['--minutes', '5', '--start', str(seed)]) if chunks else
+                       ('seeds', ['--seeds', VALUE_FUZZ_SEEDS]))
+        step = g.run(lane, label, [sys.executable, '-B', script, 'run', *span, '-j', '2', '--kova', kova,
+                                   '--out', g.artifacts / lane / label], kind='cases', suite_cap=True)
+        # Exit 2: programs declined for reasons the decline set records; their counts are summary lines.
+        failures = step.errors(allowed=(0, 2)) + [v for v in [
+            verdicts.require(step.summary, verdicts.VALUE_FUZZ, lambda m: int(m[1]) == seed),
+            verdicts.require(step.summary, next_seed, lambda m: int(m[1]) > seed)] if v]
+        if failures:
+            g.alarm(lane, label, failures)
+        return [f'{label}: {failure}' for failure in failures] if chunks else failures
+
+    failures = sum(side_by_side(chunk, range(max(chunks, 1))), [])
+    g.finish(lane, failures)
+    return not failures
+
+
+def matrix_coverage(receipts):
+    expected = json.loads((receipts / 'plan.json').read_text())['rows']
+    if not expected:
+        return ['no planned rows']
+    coverage = json.loads((receipts / 'coverage.json').read_text())
+    covered = Counter(coverage['covered'])
+    missing = set(coverage['missing']) | (set(expected) - covered.keys())
+    failures = []
+    if absent := [row for row in expected if row in missing]:
+        failures.append('missing rows: ' + ', '.join(absent))
+    if duplicates := sorted(row for row, n in covered.items() if n > 1):
+        failures.append('duplicate rows: ' + ', '.join(duplicates))
+    if coverage['unexpected'] or coverage['unexpected_runs'] or covered.keys() - set(expected):
+        failures.append('unexpected rows or execution receipts in matrix coverage')
+    outcomes = {row: coverage['rows'][row]['outcome'] for row in expected if row not in missing}
+    red = {row: outcome for row, outcome in outcomes.items() if outcome not in {'pass', 'expected-reject'}}
+    if red:
+        failures.append(f'non-passing rows: {red}')
+    return failures
+
+
+def matrix(g, kova, tools):
+    lane = 'matrix'
+    receipts = g.artifacts / 'matrix-receipts'
+    g.start(lane)
+    script = tools / 'run.py'
+    programs = g.tmp / lane
+    step = g.run(lane, 'generate', [sys.executable, '-B', tools / 'gen.py', programs])
+    failures = step.errors()
+    stalled = 0
+    for attempt in [] if failures else count():
+        step = g.run(lane, f'token-{attempt}', [sys.executable, script, programs,
+                     '--receipts', receipts, '--slice', 'next',
+                     '--seconds', '560', '-j', '4', '--kova', kova], kind='cases', suite_cap=True)
+        failures = step.errors(allowed=(0, 75))
+        if failures or step.rc == 0:
+            break
+        # Receipt counts only grow within a plan. Allow one empty window: an
+        # interrupted batched check can be deferred to run alone on the next token.
+        stalled = 0 if any(MATRIX_PROGRESS.match(line) for line in step.summary) else stalled + 1
+        if stalled == 2:
+            failures = ['no new matrix receipts in two consecutive incomplete tokens']
+            break
+    if not failures:
+        step = g.run(lane, 'merge', [sys.executable, script, 'merge', receipts],
+                     evidence=(receipts / 'coverage.json',))
+        failures = step.errors(allowed=(0, 1))  # Exit 1 carries details in the coverage receipt.
+        if not failures:
+            try:
+                failures = matrix_coverage(receipts) or step.errors()
+            except (OSError, ValueError, TypeError, KeyError) as exc:
+                failures = [f'invalid matrix coverage: {exc}']
+    if failures:
+        g.alarm(lane, step.label, failures)
+    g.finish(lane, failures)
+    return not failures
+
+
+def read_plan(directory, sha):
+    saved = json.loads((directory / 'plan.json').read_text())
+    if saved.get('version') != PLAN_VERSION or saved.get('candidate') != sha:
+        raise ValueError(f'{directory}: cannot resume this plan')
+    return saved['options']
+
+
+def execute(directory, config, changed, sha, lock_fd=None, *, verbose=False):
+    started = time.monotonic()
+    directory.mkdir(parents=True, exist_ok=True)
+    if not (directory / 'plan.json').is_file():
+        write(directory / 'plan.json', json.dumps({'version': PLAN_VERSION, 'candidate': sha, 'options': config},
+                                                 indent=2) + '\n')
+    for stale in ('REPORT.md', 'verdicts.json', 'ordinary-cases.jsonl'):
+        (directory / stale).unlink(missing_ok=True)
+    shutil.rmtree(directory / 'tmp', ignore_errors=True)
+    g = Gate(directory, config, sha, lock_fd, verbose=verbose)
+    print(headline(config, changed, sha), flush=True)
+    if verbose:
+        print(f'Test receipts: {directory}', flush=True)
+    # A failure outside the handled exception types must not report a pass.
+    error = 'run did not complete'
+
+    def stop(signum, _frame):
+        g.interrupted = signum
+
+    handlers = {sig: signal.signal(sig, stop) for sig in (signal.SIGINT, signal.SIGTERM)}
+    try:
+        g.preflight()
+        batch(g)
+        g.check_interrupt()
+        if git('rev-parse', 'HEAD') != sha or git('status', '--porcelain'):
+            raise ValueError('candidate changed during the run')
+        error = None
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError, KeyboardInterrupt) as exc:
+        error = exc if str(exc) else 'interrupted'
+        print(f'test.py: {error}', file=sys.stderr)
+    finally:
+        elapsed = time.monotonic() - started
+        try:
+            shutil.rmtree(g.tmp)
+            g.report(error, elapsed=elapsed)
+        finally:
+            for sig, handler in handlers.items():
+                signal.signal(sig, handler)
+    print(*g.summary(error, elapsed=elapsed), sep='\n', flush=True)
+    return g.state(error)

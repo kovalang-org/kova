@@ -1,0 +1,389 @@
+// `tls::Connection` after its handshake, which no fake peer completes (question TLS-f): a
+// connection made with the application's keys of a made-up schedule, read and written
+// against a peer on the simulated network that seals and opens with the other side's.
+// What a server may send after the handshake, its alerts, a stop in the middle of a record,
+// and close_notify.
+import std
+import std::crypto
+import std::net
+import std::testing
+import std::time
+import std::tls
+
+// The application's traffic secrets of both sides, made up.
+fn traffic() tls::Traffic {
+    return tls::Traffic{
+        suite: tls::Suite.ChaCha20Poly1305Sha256,
+        client: crypto::Secret.from([32]u8.filled(1)),
+        server: crypto::Secret.from([32]u8.filled(2)),
+    }
+}
+
+// Sends `first`, then after `pause` `second`, then reads until the client closes: what it
+// sent.
+fn server(
+    listener: mut net::Listener,
+    first: own List<u8>,
+    pause: std::Duration,
+    second: own List<u8>,
+    io: std::Io,
+) List<u8>!std::IoError {
+    var conn: net::Connection = try listener->accept(io)
+    try conn->write(first, io)
+    if second.len() > 0 {
+        try time::sleep(pause, io)
+        try conn->write(second, io)
+    }
+    var heard = List<u8>.new()
+    var buf = List<u8>.filled(4096, 0)
+    for {
+        let got: ?[]u8 = try conn->read(mut buf, io)
+        if got == null {
+            return heard
+        }
+        heard->append(got.clone())
+    }
+}
+
+// Sends `sent`, then ends the connection, with no close_notify.
+fn server_ends(listener: mut net::Listener, sent: own List<u8>, io: std::Io) !std::IoError {
+    var conn: net::Connection = try listener->accept(io)
+    try conn->write(sent, io)
+}
+
+// A client's connection to `address`, as a handshake leaves it.
+fn connected(address: String, io: std::Io) tls::Connection!std::IoError {
+    let conn = try net::Connection.open(address, io)
+    var c = tls::Connection.over(own conn)
+    c.keys = traffic().keys(tls::Side.Client)
+    return c
+}
+
+// Reads the connection at `address` to its end: what it read, then the end, null or the
+// error.
+fn read_all(address: String, io: std::Io) String {
+    var c: tls::Connection!std::IoError = connected(address, io)
+    if c.error != null {
+        return "${c.error:?}"
+    }
+    var got = List<u8>.new()
+    var buf = List<u8>.filled(64, 0)
+    for {
+        let n: ?[]u8!std::IoError = c->read(mut buf, io)
+        if n.error != null {
+            return "${String.from(own got)}, then ${n.error:?}"
+        }
+        if n == null {
+            return "${String.from(own got)}, then the end"
+        }
+        got->append(n.clone())
+    }
+}
+
+// The records the server seals of `contents`, each of its type, its first byte.
+fn sealed(contents: []List<u8>) List<u8> {
+    return sealed_from(0, contents)
+}
+
+// The records the server seals of `contents` as `sealed`, from its key's record `next` on,
+// under the next key after each KeyUpdate.
+fn sealed_from(next: u64, contents: []List<u8>) List<u8> {
+    var keys: tls::RecordKeys = traffic().keys(tls::Side.Server)
+    keys.write.next = next
+    var out = List<u8>.new()
+    for content in contents {
+        out->append(keys.write->seal(content[0], content[1..], 0))
+        if key_update(content[0], content[1..]) {
+            keys.write = keys.write.updated()
+        }
+    }
+    return out
+}
+
+// Whether the record of `content`, of type `content_type`, holds a KeyUpdate first.
+fn key_update(content_type: u8, content: []u8) bool {
+    return content_type == 22 && content.len() > 0 && content[0] == 24
+}
+
+// `content` of type `content_type`, as `sealed` takes it.
+fn of(content_type: u8, content: []u8) List<u8> {
+    var out = List<u8>.from([content_type])
+    out->append(content)
+    return out
+}
+
+// The client's records in `heard`, opened by the server: each content, then its type.
+fn opened(heard: []u8) List<List<u8>> {
+    return opened_from(0, heard)
+}
+
+// The client's records in `heard` as `opened`, from the server's read key's record `next`
+// on, under the next key after each KeyUpdate.
+fn opened_from(next: u64, heard: []u8) List<List<u8>> {
+    var keys: tls::RecordKeys = traffic().keys(tls::Side.Server)
+    keys.read.next = next
+    var out = List<List<u8>>.new()
+    var at: usize = 0
+    for heard.len() - at >= 5 {
+        var header = [5]u8.filled(0)
+        header[..] = heard[at..<(at + 5)]
+        let end: usize = at + 5 + ((usize(header[3]) << 8) | usize(header[4]))
+        let record: tls::Opened!tls::Refused = keys.read->open(header, heard[(at + 5)..<end])
+        if record.error != null {
+            out->push("unopened".bytes().clone())
+            return out
+        }
+        if key_update(record.content_type, record.content) {
+            keys.read = keys.read.updated()
+        }
+        var content: List<u8> = record.content.clone()
+        content->push(record.content_type)
+        out->push(own content)
+        at = end
+    }
+    return out
+}
+
+// The one record of an alert at `level` of `code`, opened: its content, then its type.
+fn alerted(level: u8, code: u8) List<List<u8>> {
+    return List<List<u8>>.from([List<u8>.from([level, code, 21])])
+}
+
+// A NewSessionTicket: lifetime, age_add, nonce, ticket, no extensions.
+fn ticket() List<u8> {
+    let body: [_]u8 = [u8(0), 0, 0x1c, 0x20, 1, 2, 3, 4, 1, 0, 0, 3, 7, 7, 7, 0, 0]
+    var out = List<u8>.from([u8(22), 4, 0, 0, u8(body.len())])
+    out->append(body)
+    return out
+}
+
+// What a server sending `contents` sealed, then reading on, saw the client read and send.
+struct Exchange {
+    read: String,
+    sent: List<List<u8>>,
+}
+
+fn exchange(contents: []List<u8>, io: std::Io) Exchange!std::IoError {
+    var listener = try net::Listener.open("example.com:443", io)
+    let heard: List<u8>
+    let read: String
+    taskgroup (io) {
+        heard = try spawn server(mut listener, sealed(contents), 0s, List<u8>.new(), io)
+        read = spawn read_all("example.com:443", io)
+    }
+    return Exchange{ read: own read, sent: opened(heard) }
+}
+
+test "NewSessionTickets read and dropped, one split across records: the data after them" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    let t: List<u8> = ticket()
+    let seen: Exchange = try exchange(
+        [ticket(), of(22, t[1..<7]), of(22, t[7..]), of(23, "hi"), of(21, [u8(1), 0])],
+        io,
+    )
+    testing::expect_eq(seen.read, "hi, then the end")
+    testing::expect_eq(seen.sent.len(), 0)
+}
+
+test "a Finished, or a CertificateRequest, after the handshake: TlsFailed, after unexpected_message" (
+    sim: testing::World,
+) {
+    let finished: List<u8> = of(22, [u8(20), 0, 0, 1, 0])
+    let request: List<u8> = of(22, [u8(13), 0, 0, 3, 1, 0, 0])
+    let io: std::Io = sim.io()
+    for message in [finished, request] {
+        let seen: Exchange = try exchange([of(23, "hi"), message.clone()], io)
+        testing::expect_eq(seen.read, "hi, then std::IoError.TlsFailed")
+        testing::expect_eq(seen.sent, alerted(2, 10))
+    }
+}
+
+test "close_notify, at either level, is the end; user_canceled is passed over" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    let seen: Exchange = try exchange([of(21, [u8(1), 90]), of(23, "hi"), of(21, [u8(2), 0])], io)
+    testing::expect_eq(seen.read, "hi, then the end")
+    testing::expect_eq(seen.sent.len(), 0)
+}
+
+test "any other alert, at either level: TlsFailed, with none sent back" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    for level in [u8(1), 2] {
+        let seen: Exchange = try exchange([of(23, "hi"), of(21, [level, 40])], io)
+        testing::expect_eq(seen.read, "hi, then std::IoError.TlsFailed")
+        testing::expect_eq(seen.sent.len(), 0)
+    }
+}
+
+test "an alert of 3 bytes: TlsFailed, after decode_error" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let seen: Exchange = try exchange([of(21, [u8(1), 0, 0])], io)
+    testing::expect_eq(seen.read, ", then std::IoError.TlsFailed")
+    testing::expect_eq(seen.sent, alerted(2, 50))
+}
+
+test "a part of a ticket, then data or an alert: TlsFailed, after unexpected_message" (
+    sim: testing::World,
+) {
+    let t: List<u8> = ticket()
+    let io: std::Io = sim.io()
+    for after in [of(23, "hi"), of(21, [u8(1), 0])] {
+        let seen: Exchange = try exchange([of(22, t[1..<7]), after.clone()], io)
+        testing::expect_eq(seen.read, ", then std::IoError.TlsFailed")
+        testing::expect_eq(seen.sent, alerted(2, 10))
+    }
+}
+
+test "a change_cipher_spec after the handshake: TlsFailed, after unexpected_message" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    var listener = try net::Listener.open("example.com:443", io)
+    let heard: List<u8>
+    let read: String
+    taskgroup (io) {
+        heard = try spawn server(
+            mut listener,
+            List<u8>.from([u8(20), 3, 3, 0, 1, 1]),
+            0s,
+            List<u8>.new(),
+            io,
+        )
+        read = spawn read_all("example.com:443", io)
+    }
+    testing::expect_eq(read, ", then std::IoError.TlsFailed")
+    testing::expect_eq(opened(heard), alerted(2, 10))
+}
+
+test "16 empty records in a row passed over, a 17th: TlsFailed, after unexpected_message" (
+    sim: testing::World,
+) {
+    var contents = List<List<u8>>.new()
+    for _ in 0..<16 {
+        contents->push(of(23, ""))
+    }
+    contents->push(of(23, "hi"))
+    contents->push(of(21, [u8(1), 0]))
+    let io: std::Io = sim.io()
+    let passed: Exchange = try exchange(contents, io)
+    testing::expect_eq(passed.read, "hi, then the end")
+    contents[16] = of(23, "")
+    let refused: Exchange = try exchange(contents, io)
+    testing::expect_eq(refused.read, ", then std::IoError.TlsFailed")
+    testing::expect_eq(refused.sent, alerted(2, 10))
+}
+
+test "the stream ended with no close_notify: Reset, and Reset again" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var listener = try net::Listener.open("example.com:443", io)
+    let read: String
+    taskgroup (io) {
+        try spawn server_ends(mut listener, sealed([of(23, "hi")]), io)
+        read = spawn read_twice("example.com:443", io)
+    }
+    testing::expect_eq(read, "hi, then std::IoError.Reset, then std::IoError.Reset")
+}
+
+// Reads to the first error, then once more.
+fn read_twice(address: String, io: std::Io) String {
+    var c: tls::Connection!std::IoError = connected(address, io)
+    if c.error != null {
+        return "${c.error:?}"
+    }
+    var got = List<u8>.new()
+    var buf = List<u8>.filled(64, 0)
+    for {
+        let n: ?[]u8!std::IoError = c->read(mut buf, io)
+        if n.error != null {
+            let failure: std::IoError = n.error
+            let again: ?[]u8!std::IoError = c->read(mut buf, io)
+            return "${String.from(own got)}, then ${failure:?}, then ${again.error:?}"
+        }
+        if n == null {
+            return "${String.from(own got)}, then the end"
+        }
+        got->append(n)
+    }
+}
+
+test "a read a time limit ends in the middle of a record leaves the connection to read on" (
+    sim: testing::World,
+) {
+    let record: List<u8> = sealed([of(23, "hello")])
+    let io: std::Io = sim.io()
+    var listener = try net::Listener.open("example.com:443", io)
+    let heard: List<u8>
+    let read: String
+    taskgroup (io) {
+        heard = try spawn server(mut listener, record[..<9].clone(), 10s, record[9..].clone(), io)
+        read = spawn read_late("example.com:443", io)
+    }
+    testing::expect_eq(read, "std::IoError.TimedOut, then hello")
+    testing::expect_eq(opened(heard), alerted(1, 0))
+}
+
+// Reads through an `io` limited to 1 s, then through `io`, then closes.
+fn read_late(address: String, io: std::Io) String {
+    var c: tls::Connection!std::IoError = connected(address, io)
+    if c.error != null {
+        return "${c.error:?}"
+    }
+    var buf = List<u8>.filled(64, 0)
+    let io_limited: std::Io = io.within(1s)
+    let early: ?[]u8!std::IoError = c->read(mut buf, io_limited)
+    if early.error == null {
+        return "read early"
+    }
+    let failure: std::IoError = early.error
+    let late: ?[]u8!std::IoError = c->read(mut buf, io)
+    if late.error != null || late == null {
+        return "${failure:?}, then nothing"
+    }
+    let closed: !std::IoError = (own c).close(io)
+    if closed.error != null {
+        return "${closed.error:?}"
+    }
+    return "${failure:?}, then ${String.over(late)}"
+}
+
+test "writes sealed under the client's key, then close_notify" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var listener = try net::Listener.open("example.com:443", io)
+    let heard: List<u8>
+    let wrote: String
+    taskgroup (io) {
+        heard = try spawn server(mut listener, List<u8>.new(), 0s, List<u8>.new(), io)
+        wrote = spawn write_close("example.com:443", io)
+    }
+    testing::expect_eq(wrote, "closed")
+    let records: List<List<u8>> = opened(heard)
+    testing::expect_eq(records.len(), 4)
+    testing::expect_eq(records[0], List<u8>.from([u8(0x47), 0x45, 0x54, 23]))
+    testing::expect_eq(records[1].len(), 16385)
+    testing::expect_eq(records[2], List<u8>.from([u8(0x45), 23]))
+    testing::expect_eq(records[3], List<u8>.from([u8(1), 0, 21]))
+}
+
+// Writes "GET", then 2^14 + 1 bytes, two records, then closes.
+fn write_close(address: String, io: std::Io) String {
+    var c: tls::Connection!std::IoError = connected(address, io)
+    if c.error != null {
+        return "${c.error:?}"
+    }
+    let first: !std::IoError = c->write("GET", io)
+    if first.error != null {
+        return "${first.error:?}"
+    }
+    let second: !std::IoError = c->write(List<u8>.filled(16385, 0x45), io)
+    if second.error != null {
+        return "${second.error:?}"
+    }
+    let closed: !std::IoError = (own c).close(io)
+    if closed.error != null {
+        return "${closed.error:?}"
+    }
+    return "closed"
+}

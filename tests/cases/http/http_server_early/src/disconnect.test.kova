@@ -1,0 +1,52 @@
+import std
+import std::http
+import std::net
+import std::testing
+
+// Half-closing the client stops the handler, not the server: shutdown is
+// requested only after the server has closed the exchange without a reply.
+test "a real peer's FIN stops the handler before shutdown" (io: std::Io) {
+    var listener = try net::Listener.open("127.0.0.1:0", io)
+    let address = "127.0.0.1:${listener.port()}"
+    let shutdown = std::Stop.new()
+    let app = App{ waits: std::Mutex<List<String>>.new(List<String>.new()) }
+    taskgroup (io) {
+        spawn http::serve(
+            mut listener,
+            own routes(),
+            app,
+            http::Limits{ .. },
+            shutdown,
+            http::report_faults_to_stderr,
+            io,
+        )
+        try spawn half_close(address, shutdown, io)
+    }
+    lock app.waits {
+        testing::expect_eq(app.waits.len(), 1)
+        testing::expect_eq(app.waits[0], "cancelled: the `io` it went through has stopped")
+    }
+}
+
+fn half_close(address: String, shutdown: std::Stop, io: std::Io) !std::IoError {
+    let got: !std::IoError = wait_for_close(address, io.within(3s))
+    shutdown.request()
+    if got.error != null {
+        return got.error
+    }
+}
+
+fn wait_for_close(address: String, io: std::Io) !std::IoError {
+    let conn = try net::Connection.open(address, io)
+    let halves: net::Halves = (own conn).split()
+    var reader: net::ReadHalf = own halves.reader
+    try send_then_fin(own halves.writer, io)
+    var buf: [1]u8 = [0]
+    let got: ?[]u8 = try reader->read(mut buf, io)
+    testing::expect(got == null)
+}
+
+fn send_then_fin(writer: own net::WriteHalf, io: std::Io) !std::IoError {
+    var out: net::WriteHalf = own writer
+    try out->write("GET /wait HTTP/1.1\r\nhost: shop\r\n\r\n", io)
+}

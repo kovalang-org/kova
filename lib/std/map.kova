@@ -1,0 +1,693 @@
+// `Map<K, V>`: values of `V` found by keys of `K`, both of which it owns. Its entries are one
+// list, in the order they were put, including through removals, which leave holes until compaction.
+// A `Table` finds them, as it finds a set's items. A value is named by its key,
+// `m.at(key)` and `m->at(key)`, and the entries walked with `m.entries()`, as any type's.
+import std
+import std::mem
+import std::os
+import std::ptr
+import std::serde
+
+// A hash map from keys `K` to values `V`, preserving insertion order.
+pub struct Map<K: std::Hash & std::Equality, V> implements
+    std::Cleanup,
+    std::Clone if K: std::Clone && V: std::Clone,
+    std::Equality if V: std::Equality,
+    std::Format,
+    serde::Serialize if K: serde::MapKey && V: serde::Serialize,
+    serde::Deserialize if K: serde::MapKey && V: serde::Deserialize,
+{
+    list: List<MapEntry<K, V>>,
+    table: Table<K>,
+}
+
+// A key and its value in a map, read in place: each item of `m.entries()`, and each entry the
+// map holds.
+pub struct MapEntry<K, V> implements std::Equality if K: std::Equality && V: std::Equality {
+    // The entry's key.
+    pub key: K,
+    // The entry's value.
+    pub value: V,
+}
+
+// The table that finds the entries of a map by the hashes of their keys: a SwissTable over
+// the entries' positions, of groups of 8 slots, as Go's map. Each group has a control word, a
+// byte per slot, and each slot the position of the entry it holds. A probe visits whole
+// groups, the next one step further each time, and matches the 7 bits of the hash a control
+// byte holds against all 8 of a group at once, so a key is compared only where those bits
+// match, and a miss ends at the first group with an empty slot, mostly the first group, having
+// read no entry. At most 7 of every 8 slots hold an entry or a removed one. It holds no keys
+// or hashes: growing hashes the keys again. The functions that read no key are compiled once
+// for each type of key, for a map and a set of that key alike. Each container reads and
+// hashes keys from its own list. `K` keeps the table generic, so a program with no map or
+// set compiles none of it.
+struct Table<K> {
+    // A control word for each group: a byte for each of its slots, the lowest byte first,
+    // 0xFF when the slot is empty, 0x80 when its entry was removed (a probe goes on past it),
+    // and else the top 7 bits of the hash of its entry's key. Zero groups or a power of two.
+    // The room after them holds the slots, 8 for each group: one allocation for the table.
+    groups: List<Group<K>>,
+    // The position of the entry each slot holds, read only where its control byte is a hash:
+    // the first slot, in the room after the control words.
+    slots: Ptr<u32>,
+    // How many more empty slots may be filled before the table grows.
+    room: usize,
+    // One bit per removed entry, grown only by removals. Beyond its length all bits are zero.
+    dead: List<u64>,
+    holes: usize,
+}
+
+// A group's control word. `K` keeps it generic, as it keeps `Table<K>`, so a program with no
+// map compiles no list of them. A position is a `u32`, so a map holds at most 2^32 entries,
+// and adding one more panics.
+struct Group<K> {
+    control: u64,
+}
+
+// An empty map, which allocates nothing.
+pub fn Map<K, V>.new() Map<K, V> {
+    return Map<K, V>{ list: List<MapEntry<K, V>>.new(), table: Table<K>.new() }
+}
+
+// The number of entries.
+pub fn (m: Map<K, V>).len() usize {
+    return m.list.len() -% m.table.holes
+}
+
+// Writes the entries in brackets, in the order they were put, each key and value as a
+// literal: `["a": 1, "b": 2]`.
+fn (m: Map<K, V>).format(out: mut String) {
+    out->append("[")
+    var first = true
+    for e in m.entries() {
+        if !first {
+            out->append(", ")
+        }
+        first = false
+        out->append("${e.key:?}: ${e.value:?}")
+    }
+    out->append("]")
+}
+
+// Makes room for `n` more entries, so the next `n` puts of new keys don't allocate.
+pub fn (m: mut Map<K, V>)->reserve(n: usize) {
+    m.list->reserve(n)
+    let size: usize = m.table.reserve_size(m.len(), n)
+    if size != 0 {
+        m->rebuild(size)
+    }
+}
+
+// Whether `key` has an entry.
+pub fn (m: Map<K, V>).contains(key: K) bool {
+    return slot_of(key, key.hash(), m.list, m.table) != null
+}
+
+// The value of `key`, a view into `m`, writable through `->at`. A key with no entry panics.
+#also_mut
+pub fn (m: Map<K, V>).at(key: K) V in m {
+    let s: ?usize = slot_of(key, key.hash(), m.list, m.table)
+    if s == null {
+        panic("no entry for the key; `put` adds one")
+    }
+    return m.list[m.table.entry(s)].value
+}
+
+// The value of `key`, or null when it has none; `->get` hands out the place to change.
+#also_mut
+pub fn (m: Map<K, V>).get(key: K) ?V in m {
+    let s: ?usize = slot_of(key, key.hash(), m.list, m.table)
+    if s == null {
+        return null
+    }
+    return m.list[m.table.entry(s)].value
+}
+
+// Each entry, in the order the keys were put: `for e in m.entries()`, `e.key` and `e.value`,
+// read in place.
+pub iterator (m: Map<K, V>).entries() MapEntry<K, V> in m {
+    for i in 0..<m.list.len() {
+        if m.table.live(i) {
+            yield m.list[i]
+        }
+    }
+}
+
+// Gives `key` the value `value`. A key that has an entry keeps it, with the new value; the
+// old value and the new key are dropped.
+pub fn (m: mut Map<K, V>)->put(key: own K, value: own V) {
+    let h: u64 = key.hash()
+    let s: ?usize = slot_of(key, h, m.list, m.table)
+    if s != null {
+        // An entry's position is below the count of entries. The old value is dropped.
+        m.list[m.table.entry(s)].value = own value
+        return
+    }
+    m->put_new(h, MapEntry<K, V>{ key: own key, value: own value })
+}
+
+// Only a new key can allocate, compact or rebuild the table.
+fn (m: mut Map<K, V>)->put_new(h: u64, entry: own MapEntry<K, V>) {
+    let i: usize = m.list.len()
+    m.list->push(own entry)
+    let size: usize = m.table->insert(h, i)
+    if size != 0 {
+        m->rebuild(size)
+    }
+}
+
+// Takes the entry of `key` out, and gives back its value, or null when it has none.
+pub fn (m: mut Map<K, V>)->remove(key: K) ?V {
+    let s: ?usize = slot_of(key, key.hash(), m.list, m.table)
+    if s == null {
+        return null
+    }
+    let e: usize = m.table.entry(s)
+    m.table->erase(s, e)
+    let entry: MapEntry<K, V> = ptr::move_out(ptr::add(m.list.items, e))
+    if m.table.holes >= m.len() {
+        compact_entries(mut m.table, mut m.list, fn(row: MapEntry<K, V>) u64 {
+            return row.key.hash()
+        })
+    }
+    return entry.value
+}
+
+// Keeps the entries `keep` passes in put order, and drops the rest, in place.
+pub fn (m: mut Map<K, V>)->keep_where(keep: fn(MapEntry<K, V>) bool) {
+    filter_entries(mut m.table, mut m.list, keep, fn(e: MapEntry<K, V>) u64 {
+        return e.key.hash()
+    })
+}
+
+// Hands over the entries in put order, without cloning them.
+pub fn (m: own Map<K, V>).into_list() List<MapEntry<K, V>> {
+    if m.table.holes != 0 {
+        pack_entries(mut m.table, mut m.list)
+    }
+    return mem::replace(mut m.list, List<MapEntry<K, V>>.new())
+}
+
+// Drops every entry and keeps the room, so the next puts use the same table.
+pub fn (m: mut Map<K, V>)->clear() {
+    drop_entries(m.table, mut m.list)
+    m.table->clear()
+}
+
+fn (m: mut Map<K, V>)->cleanup() {
+    drop_entries(m.table, mut m.list)
+}
+
+// A copy of the map, with a clone of each live key and value.
+pub fn (m: Map<K: std::Clone, V: std::Clone>).clone() Map<K, V> {
+    var out = Map<K, V>.new()
+    out->reserve(m.len())
+    for e in m.entries() {
+        out->put(e.key.clone(), e.value.clone())
+    }
+    return out
+}
+
+// Whether `a` and `b` hold the same keys, each with an equal value, in any order.
+fn (a: Map<K, V: std::Equality>) == (b: Map<K, V>) bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for x in a.entries() {
+        let s: ?usize = slot_of(x.key, x.key.hash(), b.list, b.table)
+        if s == null {
+            return false
+        }
+        // An entry's position is below the list's length.
+        if b.list[b.table.entry(s)].value != x.value {
+            return false
+        }
+    }
+    return true
+}
+
+// An empty table, which allocates nothing.
+fn Table<K>.new() Table<K> {
+    return Table<K>{
+        groups: List<Group<K>>.new(),
+        slots: ptr::nowhere(),
+        room: 0,
+        dead: List<u64>.new(),
+        holes: 0,
+    }
+}
+
+// The groups needed for `n` more entries, or zero when there's already room.
+fn (t: Table<K>).reserve_size(live: usize, n: usize) usize {
+    if n <= t.room {
+        return 0
+    }
+    let size: usize = Table<K>.size_for(live + n)
+    if size < t.groups.len() {
+        return t.groups.len()
+    }
+    return size
+}
+
+// Places the new entry in the table. A nonzero result asks the caller to rebuild at that
+// size instead, hashing its live keys (including the new one).
+fn (t: mut Table<K>)->insert(h: u64, i: usize) usize {
+    if i > usize(u32.MAX) {
+        // A rebuild packs the list before writing any position that won't fit.
+        if t.holes == 0 {
+            panic("a map or a set holds at most 2^32 entries")
+        }
+        return t.groups.len()
+    }
+    let groups: usize = t.groups.len()
+    if groups == 0 {
+        // A table with no groups indexes no entry: the first takes slot 0 of a single group,
+        // with no rebuild, and there's no allocation to free.
+        t->allocate(1)
+        ptr::write(t.groups.items, Group<K>{ control: 0xFFFFFFFFFFFFFF00 | (h >> 57) })
+        t.write_entry(0, i)
+        t.room = 6
+        return 0
+    }
+    let s: usize = t.free(h)
+    let empty: bool = t.control(s) == 0xFF
+    if empty && t.room == 0 {
+        // Even twice the groups that can hold 2^32 entries fits a usize.
+        if (i +% 1) -% t.holes <= ((groups *% 7) >> 1) {
+            return groups
+        }
+        return groups *% 2
+    }
+    t.room -%= usize(empty)
+    t.fill(s, h, i)
+    return 0
+}
+
+// A slot is marked removed unless its group has an empty slot, where every probe that
+// reaches the group ends.
+fn (t: mut Table<K>)->erase_slot(s: usize) {
+    if ptr::item(t.groups.items, s >> 3).empty() != 0 {
+        t.mark(s, 0xFF)
+        t.room +%= 1
+    } else {
+        t.mark(s, 0x80)
+    }
+}
+
+fn (t: mut Table<K>)->erase(s: usize, e: usize) {
+    t->erase_slot(s)
+    let word: usize = e >> 6
+    if word >= t.dead.len() {
+        t->extend_dead(word +% 1)
+    }
+    let at: Ptr<u64> = ptr::add(t.dead.items, word)
+    ptr::write(at, ptr::item(at, 0) | (u64(1) << u64(e & 63)))
+    t.holes +%= 1
+}
+
+fn (t: mut Table<K>)->extend_dead(count: usize) {
+    t.dead->reserve(count -% t.dead.len())
+    for i in t.dead.len()..<count {
+        ptr::write(ptr::add(t.dead.items, i), 0)
+    }
+    t.dead.count = count
+}
+
+fn (t: Table<K>).live(i: usize) bool {
+    let word: usize = i >> 6
+    return word >= t.dead.len() || (ptr::item(t.dead.items, word) & (u64(1) << u64(i & 63))) == 0
+}
+
+// Close holes for into_list without touching the table, which is about to be dropped.
+fn pack_entries<K, E>(t: mut Table<K>, entries: mut List<E>) {
+    var next: usize = 0
+    for i in 0..<entries.len() {
+        if t.live(i) {
+            shift_entry(entries.items, i, next)
+            next +%= 1
+        }
+    }
+    entries.count = next
+    t->forget_holes()
+}
+
+// Test, drop and reindex in one pass over the entry list, without visiting unused groups.
+fn filter_entries<K, E>(t: mut Table<K>, entries: mut List<E>, keep: fn(E) bool, hash: fn(E) u64) {
+    var next: usize = 0
+    for i in 0..<entries.len() {
+        if !t.live(i) {
+            continue
+        }
+        let at: Ptr<E> = ptr::add(entries.items, i)
+        if keep(ptr::item(at, 0)) {
+            reindex_entry(t, entries.items, i, next, hash)
+            next +%= 1
+        } else {
+            let s: usize = t.slot_at(hash(ptr::item(at, 0)), i)
+            t->erase_slot(s)
+            if ptr::drops(entries.items) {
+                ptr::move_out(at)
+            }
+        }
+    }
+    entries.count = next
+    t->forget_holes()
+}
+
+// Rebuild a dense table to drop tombstones and shorten later probes, but only when
+// clearing its control words costs no more than another pass over the entry list.
+fn compact_entries<K, E>(t: mut Table<K>, entries: mut List<E>, hash: fn(E) u64) {
+    let groups: usize = t.groups.len()
+    if groups <= entries.len() {
+        rebuild_entries(mut t, mut entries, groups, hash)
+        return
+    }
+    var next: usize = 0
+    for i in 0..<entries.len() {
+        if t.live(i) {
+            reindex_entry(t, entries.items, i, next, hash)
+            next +%= 1
+        }
+    }
+    entries.count = next
+    t->forget_holes()
+}
+
+fn reindex_entry<K, E>(t: Table<K>, items: Ptr<E>, i: usize, next: usize, hash: fn(E) u64) {
+    if next != i {
+        let s: usize = t.slot_at(hash(ptr::item(items, i)), i)
+        t.write_entry(s, next)
+        shift_entry(items, i, next)
+    }
+}
+
+fn shift_entry<E>(items: Ptr<E>, i: usize, next: usize) {
+    if next != i {
+        ptr::move_in(ptr::add(items, next), ptr::move_out(ptr::add(items, i)))
+    }
+}
+
+fn (t: mut Table<K>)->forget_holes() {
+    t.dead->clear()
+    t.holes = 0
+}
+
+// Holes contain no value and must not be dropped by the list's cleanup.
+fn drop_entries<K, E>(t: Table<K>, entries: mut List<E>) {
+    if t.holes == 0 {
+        entries->clear()
+        return
+    }
+    if ptr::drops(entries.items) {
+        for i in 0..<entries.len() {
+            if t.live(i) {
+                ptr::move_out(ptr::add(entries.items, i))
+            }
+        }
+    }
+    entries.count = 0
+}
+
+// Empties every slot, the removed ones too, and keeps the groups.
+fn (t: mut Table<K>)->clear() {
+    t->reset(t.groups.len(), 0)
+    t->forget_holes()
+}
+
+fn (t: mut Table<K>)->reset(size: usize, live: usize) {
+    if size != t.groups.len() {
+        // The old groups go first, as nothing reads them again.
+        ptr::free(t.groups.items)
+        t->allocate(size)
+    }
+    for g in 0..<size {
+        ptr::write(ptr::add(t.groups.items, g), Group<K>{ control: 0xFFFFFFFFFFFFFFFF })
+    }
+    t.room = size * 7 - live
+}
+
+// Gives the table `size` groups and their slots, none of them written, in place of groups
+// already freed: a group's 8 slots take the room of 4 control words.
+fn (t: mut Table<K>)->allocate(size: usize) {
+    let none: Ptr<Group<K>> = ptr::nowhere()
+    let room: usize = size * 5
+    let items: Ptr<Group<K>> = ptr::resize(none, room)
+    // The list's gap is 0: nothing takes its first items.
+    t.groups.items = items
+    t.groups.count = size
+    t.groups.capacity = room
+    let slots: Ptr<u32> = ptr::cast(ptr::add(items, size))
+    t.slots = slots
+}
+
+fn (m: mut Map<K, V>)->rebuild(size: usize) {
+    rebuild_entries(mut m.table, mut m.list, size, fn(e: MapEntry<K, V>) u64 {
+        return e.key.hash()
+    })
+}
+
+// Rebuilding already visits every entry, so move each survivor to its new position
+// in the same pass. Only the entry list (not the probe path) reads the hole bitmap.
+fn rebuild_entries<K, E>(t: mut Table<K>, entries: mut List<E>, size: usize, hash: fn(E) u64) {
+    t->reset(size, entries.len() -% t.holes)
+    var next: usize = 0
+    for i in 0..<entries.len() {
+        if t.live(i) {
+            shift_entry(entries.items, i, next)
+            let h: u64 = hash(ptr::item(entries.items, next))
+            t.fill(t.free(h), h, next)
+            next +%= 1
+        }
+    }
+    entries.count = next
+    t->forget_holes()
+}
+
+// The count of groups that holds `n` entries: a power of two, 7 entries to each group.
+fn Table<K>.size_for(n: usize) usize {
+    var size: usize = 1
+    for size * 7 < n {
+        size *= 2
+    }
+    return size
+}
+
+// The slot for the key, if present. The direct probe stays on the lookup and put hot path.
+fn slot_of<K: std::Equality, V>(key: K, h: u64, entries: List<MapEntry<K, V>>, t: Table<K>) ?usize {
+    let mask: usize = t.groups.len() -% 1
+    if mask == usize.MAX {
+        return null
+    }
+    let tag: u64 = h >> 57
+    var g: usize = t.home(h)
+    var step: usize = 0
+    for {
+        // g <= mask, below the count of groups.
+        let word: Group<K> = ptr::item(t.groups.items, g)
+        var found: u64 = word.matching(tag)
+        for found != 0 {
+            let s: usize = (g << 3) | Table<K>.lowest(found)
+            // A slot whose control byte is a tag holds an entry, below the count of entries.
+            if ptr::item(entries.items, t.entry(s)).key == key {
+                return s
+            }
+            found &= found -% 1
+        }
+        if word.empty() != 0 {
+            return null
+        }
+        step = step +% 1
+        g = (g +% step) & mask
+    }
+}
+
+// Probe for the slot of a known live entry. Positions already rewritten by the stable
+// pass are less than i, so only this slot can match. A miss means the hash changed.
+fn (t: Table<K>).slot_at(h: u64, i: usize) usize {
+    let mask: usize = t.groups.len() -% 1
+    let tag: u64 = h >> 57
+    var g: usize = t.home(h)
+    var step: usize = 0
+    for {
+        let word: Group<K> = ptr::item(t.groups.items, g)
+        var found: u64 = word.matching(tag)
+        for found != 0 {
+            let s: usize = (g << 3) | Table<K>.lowest(found)
+            if t.entry(s) == i {
+                return s
+            }
+            found &= found -% 1
+        }
+        if word.empty() != 0 {
+            panic("a map or set key's hash changed")
+        }
+        step +%= 1
+        g = (g +% step) & mask
+    }
+}
+
+// The first slot on the probe for hash `h` that is empty or holds a removed entry.
+fn (t: Table<K>).free(h: u64) usize {
+    // The table has a group.
+    let mask: usize = t.groups.len() -% 1
+    var g: usize = t.home(h)
+    var step: usize = 0
+    for {
+        // g <= mask, below the count of groups.
+        let found: u64 = ptr::item(t.groups.items, g).free()
+        if found != 0 {
+            return (g << 3) | Table<K>.lowest(found)
+        }
+        step = step +% 1
+        g = (g +% step) & mask
+    }
+}
+
+// `fill`, `mark` and `write_entry` write through raw pointers, which the checker doesn't
+// count as a change: they take it read-only, with a dot.
+
+// Puts entry `e`, whose key's hash is `h`, in slot `s`.
+fn (t: Table<K>).fill(s: usize, h: u64, e: usize) {
+    t.mark(s, h >> 57)
+    t.write_entry(s, e)
+}
+
+fn (t: Table<K>).write_entry(s: usize, e: usize) {
+    // A slot: below 8 for each group; e < 2^32.
+    ptr::write(ptr::add(t.slots, s), u32.wrap(e))
+}
+
+// The position of the entry slot `s` holds.
+fn (t: Table<K>).entry(s: usize) usize {
+    // A slot: below 8 for each group.
+    return usize(ptr::item(t.slots, s))
+}
+
+// The group a probe for hash `h` starts at. The lowest bits of `h` choose it, and the top 7
+// are the control byte, so the two are apart.
+fn (t: Table<K>).home(h: u64) usize {
+    // The table has a group.
+    return usize(h & u64(t.groups.len() -% 1))
+}
+
+// The control byte of slot `s`.
+fn (t: Table<K>).control(s: usize) u64 {
+    // A slot: s / 8 < the count of groups.
+    return (ptr::item(t.groups.items, s >> 3).control >> (u64(s & 7) << 3)) & 0xFF
+}
+
+// Sets the control byte of slot `s` to `byte`.
+fn (t: Table<K>).mark(s: usize, byte: u64) {
+    let shift = u64(s & 7) << 3
+    // A slot: s / 8 < the count of groups.
+    let at: Ptr<Group<K>> = ptr::add(t.groups.items, s >> 3)
+    let control: u64 = (ptr::item(at, 0).control & ~(u64(0xFF) << shift)) | (byte << shift)
+    ptr::write(at, Group<K>{ control: control })
+}
+
+// The position in its group of the lowest byte that `bits` has the high bit of, `bits` having
+// no other bit: the lowest such bit alone, moved to the bottom of its byte, multiplies a
+// constant whose top byte it shifts there to be that position.
+fn Table<K>.lowest(bits: u64) usize {
+    return usize((((bits & (0 -% bits)) >> 7) *% 0x0001020304050607) >> 56)
+}
+
+// The slots of the group whose control byte is `tag`, as the high bit of their bytes:
+// hashbrown's test for a zero byte, after an exclusive or with `tag` in every byte. It can
+// also give a byte that is `tag` but for its lowest bit, above a byte that matches, which the
+// key's comparison then drops: a slot that holds an entry all the same.
+fn (g: Group<K>).matching(tag: u64) u64 {
+    let x: u64 = g.control ^ (tag *% 0x0101010101010101)
+    return (x -% 0x0101010101010101) & ~x & 0x8080808080808080
+}
+
+// The empty slots of the group, as the high bit of their bytes: 0xFF has the bit below it set.
+fn (g: Group<K>).empty() u64 {
+    return g.control & (g.control << 1) & 0x8080808080808080
+}
+
+// The slots of the group that are empty or hold a removed entry, as the high bit of their bytes.
+fn (g: Group<K>).free() u64 {
+    return g.control & 0x8080808080808080
+}
+
+// The hashes the compiler gives `x.hash()`: of an
+// integer or a `bool`, `hash_u64`; of a `String`, and of an array of integers or `bool`s (or of
+// arrays of them) as its bytes, `hash_string`; of a struct or an enum that doesn't write its
+// own, or any other array, each field's or item's hash mixed into the hash so far by
+// `hash_mix`, the variant's number first. Each key's hash starts from the seed, which the
+// system gives once, as the program starts, so keys chosen to collide in one run don't in
+// another. A loop reads the entries in the order they were put, so the seed changes how long a
+// program takes, never what it prints.
+
+// SplitMix64's finalizer after the seed: each bit of `x` moves about half the bits of the
+// hash, and two integers never hash alike.
+fn hash_u64(x: u64) u64 {
+    return hash_finish(x ^ os::hash_seed())
+}
+
+// 64-bit FNV-1a over the bytes, from a start the seed changes, then SplitMix64's finalizer.
+fn hash_string(s: String) u64 {
+    var h: u64 = 0xcbf29ce484222325 ^ os::hash_seed()
+    for b in s.bytes() {
+        h = (h ^ u64(b)) *% 0x100000001b3
+    }
+    return hash_finish(h)
+}
+
+// Mixes the hash of a field into `h`, the hash of the fields before it: a multiply by an odd
+// constant first, so `{a, b}` and `{b, a}` differ, then the finalizer. The fields' hashes hold
+// the seed already.
+fn hash_mix(h: u64, field: u64) u64 {
+    return hash_finish((h *% 0x9e3779b97f4a7c15) +% field)
+}
+
+// SplitMix64's finalizer.
+fn hash_finish(x: u64) u64 {
+    var h: u64 = x
+    h = (h ^ (h >> 30)) *% 0xbf58476d1ce4e5b9
+    h = (h ^ (h >> 27)) *% 0x94d049bb133111eb
+    return h ^ (h >> 31)
+}
+
+// Reads each value in the order of `entries()`, without exposing its key; `for v in mut m->values()` changes it.
+#also_mut
+pub iterator (m: Map<K, V>).values() V in m {
+    for i in 0..<m.list.len() {
+        if m.table.live(i) {
+            yield m.list[i].value
+        }
+    }
+}
+
+// An object: each key's text, then its value, in the order the keys were put.
+pub fn (m: Map<K: serde::MapKey, V: serde::Serialize>).serialize(
+    s: mut serde::Serializer,
+) !serde::SerializeError {
+    try s->begin_map(m.len())
+    for entry in m.entries() {
+        try entry.key.write_key(mut s)
+        try entry.value.serialize(mut s)
+    }
+    try s->end_map()
+}
+
+// An object; a key read twice is refused, and a value's error names its key.
+pub fn Map<K: serde::MapKey, V: serde::Deserialize>.deserialize(
+    d: mut serde::Deserializer,
+) Map<K, V>!serde::DeserializeError {
+    try d->begin_map()
+    var items = Map<K, V>.new()
+    for let text = try d->next_key() {
+        let key: K!serde::DeserializeError = K.read_key(text)
+        if key.error != null {
+            return key.error.key(text)
+        }
+        if items.contains(key) {
+            return serde::DeserializeError.new(serde::Fault.Duplicate).key(text)
+        }
+        let value: V = try serde::field(mut d, text, V.deserialize)
+        items->put(own key, own value)
+    }
+    return items
+}

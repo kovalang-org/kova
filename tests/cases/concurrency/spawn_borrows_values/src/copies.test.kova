@@ -1,0 +1,144 @@
+// Plain data is copied into the task, whatever its size (design/concurrency.md, Starting a
+// task): the checker lets a task borrow nothing of it, so the spawner changes its own, or grows the list
+// it lies in, while the task reads its copy. Each test changes the place right after the
+// `spawn`; the task's result is the value as it was on the `spawn`'s line.
+import std
+import std::testing
+
+struct Stats {
+    a: u64,
+    b: u64,
+    c: u64,
+}
+
+fn (s: Stats).spread() u64 {
+    var sum: u64 = 0
+    for _ in 0..<100000 {
+        sum +%= s.a +% s.c
+    }
+    return sum
+}
+
+struct Holder {
+    stats: Stats,
+}
+
+test "a local and a list's item, changed and grown while tasks read them" (io: std::Io) {
+    var stats = Stats{ a: 1, b: 2, c: 3 }
+    var all = List<Stats>.from([stats])
+    var sums = List<u64>.new()
+    taskgroup (io) {
+        sums->push(spawn stats.spread())
+        sums->push(spawn all[0].spread())
+        stats.a = 9
+        for _ in 0..<100 {
+            all->push(stats)  // moves the items the task would read where they were
+        }
+    }
+    testing::expect(sums == [400000, 400000])
+}
+
+fn (s: mut Stats)->spread_then_change(io: std::Io) u64 {
+    let sum: u64
+    taskgroup (io) {
+        sum = spawn s.spread()
+        s.c = 0
+    }
+    return sum
+}
+
+test "a parameter and a field" (io: std::Io) {
+    var stats = Stats{ a: 1, b: 2, c: 3 }
+    testing::expect_eq(stats->spread_then_change(io), 400000)
+    testing::expect_eq(stats.c, 0)
+    var holder = Holder{ stats: Stats{ a: 2, b: 0, c: 2 } }
+    let sum: u64
+    taskgroup (io) {
+        sum = spawn holder.stats.spread()
+        holder.stats.a = 0
+    }
+    testing::expect_eq(sum, 400000)
+}
+
+test "a loop's item, its list grown after the loop" (io: std::Io) {
+    var all = List<Stats>.from([Stats{ a: 1, b: 0, c: 0 }, Stats{ a: 0, b: 0, c: 2 }])
+    var sums = List<u64>.new()
+    taskgroup (io) {
+        for s in all {
+            sums->push(spawn s.spread())
+        }
+        for _ in 0..<100 {
+            all->push(Stats{ a: 5, b: 5, c: 5 })
+        }
+    }
+    testing::expect(sums == [100000, 200000])
+}
+
+test "a lock's data, changed by the next `lock mut`" (io: std::Io) {
+    let m = std::Mutex<Stats>.new(Stats{ a: 1, b: 2, c: 3 })
+    let sum: u64
+    taskgroup (io) {
+        lock m {
+            sum = spawn m.spread()
+        }
+        lock mut m {
+            m.a = 9
+        }
+    }
+    testing::expect_eq(sum, 400000)
+}
+
+struct Wide {
+    items: [64]u64,
+}
+
+fn (w: Wide).last() u64 {
+    var sum: u64 = 0
+    for _ in 0..<100000 {
+        sum +%= w.items[63]
+    }
+    return sum
+}
+
+fn spread_or_zero(s: ?Stats) u64 {
+    if s == null {
+        return 0
+    }
+    return s.spread()
+}
+
+enum Shape {
+    Dot,
+    Box {
+        a: u64,
+        b: u64,
+        c: u64,
+    },
+}
+
+fn (s: Shape).side() u64 {
+    var sum: u64 = 0
+    for _ in 0..<100000 {
+        match s {
+            Shape.Box => sum +%= s.a
+            Shape.Dot => {}
+        }
+    }
+    return sum
+}
+
+test "an array in a struct, an optional, an enum with a large variant" (io: std::Io) {
+    var wide = Wide{ items: [64]u64.filled(1) }
+    var maybe: ?Stats = Stats{ a: 1, b: 2, c: 3 }
+    var shape = Shape.Box{ a: 4, b: 0, c: 0 }
+    var sums = List<u64>.new()
+    taskgroup (io) {
+        sums->push(spawn wide.last())
+        sums->push(spawn spread_or_zero(maybe))
+        sums->push(spawn shape.side())
+        wide.items[63] = 0
+        maybe = null
+        shape = Shape.Dot
+    }
+    testing::expect(sums == [100000, 400000, 400000])
+}

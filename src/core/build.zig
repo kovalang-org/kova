@@ -1,0 +1,961 @@
+//! Compile exactly the admitted image, using scratch that is reset per body.
+const std = @import("std");
+const target = @import("../native/machine.zig");
+const image = @import("../native/image.zig");
+const plan = @import("plan.zig");
+const G = @import("graph.zig");
+const V = @import("values.zig");
+const Drop = @import("drop.zig");
+const Clone = @import("clone.zig");
+const Display = @import("display.zig");
+const Walk = @import("walk.zig");
+const F = @import("../facts.zig");
+const Mir = @import("mir.zig");
+const Scratch = @import("../scratch_arena.zig");
+const emit = @import("emit.zig");
+const emit_arm64 = @import("emit_arm64.zig");
+const translate = @import("translate.zig");
+const Task = @import("task_record.zig");
+const task_emit = @import("task_emit.zig");
+const roots = @import("roots.zig");
+const Text = @import("text.zig");
+const A = std.mem.Allocator;
+
+const Bindings = @import("bindings.zig");
+const Opt = @import("opt/pipeline.zig");
+const Inline = @import("opt/inline.zig");
+const LeadingGuard = @import("opt/leading_guard.zig");
+const ForwardSnapshots = @import("opt/forward_snapshots.zig");
+const Specialise = @import("opt/specialise.zig");
+const Variant = @import("opt/variant.zig");
+const Ix = @import("index.zig");
+const Inbound = @import("c_entry.zig");
+const body_scratch_limit = 1024 * 1024;
+
+/// The image's fragments, or the first body whose frame is past the target's
+/// displacements: a limit found only once its slots are laid out; or, on a target whose
+/// back end is partial, the first body it can't build, with what in it.
+pub const Built = union(enum) {
+    fragments: []const image.Fragment,
+    frame_limit: image.Name,
+    unsupported: struct { name: image.Name, what: []const u8 },
+};
+
+pub fn fragments(a: A, p: *const plan.Plan, machine: target.Machine) !Built {
+    // A system link is beside the host's C library, or for another Linux the bundle's musl;
+    // an image beside GNU's C library is loaded in memory and a musl one written, while one
+    // beside macOS's `libSystem` is either.
+    std.debug.assert(p.gaps.items.len == 0 and (p.system_link or switch (machine.libc) {
+        .gnu => p.hosted(),
+        .musl => !p.hosted(),
+        .system => true,
+    }));
+    var sink: Native = .{ .a = a, .planned = .{ .a = a }, .pointer_fixup = machine.pointerFixup(), .target = machine.target };
+    defer sink.rows.deinit();
+    bodies(a, p, &sink) catch |err| switch (err) {
+        error.FrameLimit => return .{ .frame_limit = sink.frame_limit.? },
+        error.Unsupported => return .{ .unsupported = .{ .name = sink.unsupported.?, .what = sink.gap.what } },
+        else => |e| return e,
+    };
+    return .{ .fragments = sink.out.items };
+}
+
+/// The verifier and graph construction are shared; a consumer sees each body
+/// before its scratch expires. Calls the sink serially. Graphs and witness slots are borrowed only until
+/// their sink call returns; the next body may reuse their storage.
+pub fn bodies(a: A, p: *const plan.Plan, sink: anytype) !void {
+    const jobs = p.entries.items;
+    const walk_base = p.displayBase() + p.display_entries.items.len;
+    const base = walk_base + p.walkCount();
+    const specialise = p.release and p.optimise.passes.contains(.specialise);
+    const capacity = base + if (specialise) @as(usize, Specialise.Copies.image_cap) else 0;
+    const names = try a.alloc(image.Name, capacity);
+    const shapes = try a.alloc(G.Shape, capacity);
+    const imports = try a.alloc(image.Name, p.imports.items.len);
+    const import_shapes = try a.alloc(G.Shape, p.imports.items.len);
+    const callbacks = try a.alloc(image.Name, p.callbacks.items.len);
+    // A test image's table of roots is a witness after the plan's.
+    const witnesses = try a.alloc(image.Name, p.witness_tables.items.len + @intFromBool(p.testImage()));
+    const closures = try a.alloc(image.Name, p.closures.items.len);
+    const outlines = try a.alloc(image.Name, p.passes.items.len + 4 * p.tasks.items.len);
+    for (names[0..jobs.len], shapes[0..jobs.len], jobs) |*n, *s, j| {
+        n.* = j.name;
+        s.* = j.shape.?;
+    }
+    if (p.cleanupCount() != 0) {
+        names[jobs.len..][0..2].* = .{ Drop.runner_name, Drop.push_name };
+        shapes[jobs.len..][0..2].* = .{ Drop.runner_shape, Drop.push_shape };
+    }
+    for (names[p.keyBase()..p.cloneBase()], shapes[p.keyBase()..p.cloneBase()], p.key_recipes.items) |*n, *s, recipe| {
+        n.* = recipe.name;
+        s.* = recipe.body.?.shape();
+    }
+    for (names[p.cloneBase()..p.displayBase()], shapes[p.cloneBase()..p.displayBase()], p.clone_recipes.items) |*n, *s, recipe| {
+        n.* = recipe.name;
+        s.* = Clone.shape;
+    }
+    for (names[p.displayBase()..walk_base], shapes[p.displayBase()..walk_base], p.display_entries.items) |*n, *s, entry| {
+        n.* = entry.name;
+        s.* = Display.shape;
+    }
+    for (std.enums.values(Walk.Kind)) |kind| if (p.walks(kind)) {
+        const at = @backingInt(p.walkEntry(kind));
+        names[at] = Walk.name(kind);
+        shapes[at] = try Walk.runnerShape(a, walkShape(kind));
+    };
+    for (imports, import_shapes, p.imports.items) |*n, *s, imp| {
+        n.* = imp.name;
+        s.* = imp.shape;
+    }
+    for (callbacks, p.callbacks.items) |*n, cb| n.* = cb.name;
+    for (outlines[0..p.passes.items.len], p.passes.items) |*n, pass| n.* = pass.name;
+    for (p.tasks.items, 0..) |record, i| outlines[@backingInt(p.taskOutline(i, .run))..][0..4].* = record.names;
+    for (closures, p.closures.items) |*n, closure| n.* = closure.name;
+    for (witnesses[0..p.witness_tables.items.len], p.witness_tables.items) |*n, witness| n.* = witness.name;
+    if (p.testImage()) witnesses[p.witness_tables.items.len] = plan.tests_table_name;
+    var optimiser: Opt.Driver = .{ .config = p.optimise };
+    if (p.operators.items.len != 0) optimiser.config.passes = .initMany(&.{ .@"inline", .@"promote-after-inline", .@"simplify-after-promote" });
+    var operators: Inline.Operators = .empty;
+    var operator_store: Variant.Store = .init(p.operators.items.len);
+    defer operator_store.deinit();
+    var work: Opt.Work = .{};
+    defer work.deinit();
+    defer if (p.optimise.report) {
+        var buf: [256]u8 = undefined;
+        const stderr = std.debug.lockStderr(&buf);
+        defer std.debug.unlockStderr();
+        optimiser.write(&stderr.file_writer.interface) catch {};
+    };
+    var bindings: Bindings.Set = .{ .private = names[0..base], .imports = imports, .callbacks = callbacks, .witnesses = witnesses, .outlines = outlines, .closures = closures, .shapes = shapes[0..base], .import_shapes = import_shapes, .pic = p.system_link, .hosted = p.hosted() };
+    const ctx: Compile = .{ .p = p, .optimiser = if (optimiser.config.on()) &optimiser else null, .work = &work, .bindings = &bindings, .operators = &operators };
+    const ordered = if (p.release and (specialise or p.optimise.passes.contains(.@"inline"))) try Demand(@TypeOf(sink)).init(a, ctx, sink, names, shapes) else null;
+    defer if (ordered) |d| d.deinit();
+    var scratch: Scratch = .{};
+    var rows: G.Graph.Rows = .{};
+    defer rows.deinit();
+    defer scratch.deinit();
+    const tmp = scratch.allocator();
+    if (p.tests) {
+        for (p.roots, 0..) |root, i| {
+            scratch.reset(body_scratch_limit);
+            const entry = p.index.get(root).?;
+            const f = p.module.functions[root];
+            const loc = if (f.loc) |at| G.Site{ .file = at.file, .line = at.line, .col = at.col } else G.Site{ .file = f.file, .line = 1, .col = 1 };
+            const input = p.test_input[i];
+            const params: []const G.Ty = switch (input) {
+                .simulated => &.{ .ptr, .ptr },
+                .none, .real => &.{},
+            };
+            var g = try G.Graph.init(tmp, .{ .params = params, .result = null, .foreign = true });
+            g.sanitize = p.sanitizer;
+            // A development trace ends at the test's own frame.
+            if (p.trace) g.trace = .stop;
+            const args = switch (input) {
+                .none => &.{},
+                .real => |ty| try tmp.dupe(G.Value, &.{try roots.realIo(&g, p.module.types, ty)}),
+                .simulated => |world| try tmp.dupe(G.Value, &.{try world.bind(&g, @fromBackingInt(0), @fromBackingInt(1))}),
+            };
+            try g.effect(.{ .call = .{ .callee = entry, .args = args, .site = loc } });
+            g.end(.{ .ret = null });
+            if (p.hostedTests()) {
+                try ctx.body(sink, &g, try plan.testName(a, i), .test_entry);
+            } else {
+                try ctx.body(sink, &g, try @import("../native/symbols.zig").writtenTest(a, i), .link_visible);
+            }
+        }
+        if (p.testImage()) {
+            // One image serves every root; its `main` selects one by index.
+            const slots = try a.alloc(?image.Name, 2 * p.roots.len);
+            for (p.test_input, 0..) |input, i| {
+                const name = try @import("../native/symbols.zig").writtenTest(a, i);
+                slots[2 * i ..][0..2].* = if (input == .simulated) .{ null, name } else .{ name, null };
+            }
+            try sink.witness(p, plan.tests_table_name, slots);
+            scratch.reset(body_scratch_limit);
+            const g = try Compile.testsMain(tmp, @fromBackingInt(@intCast(p.witness_tables.items.len)), p.roots.len, p.startCheckedHeap());
+            try ctx.body(sink, &g, plan.startup_name, .link_visible);
+        }
+    } else if (!p.library) {
+        const shape = shapes[0];
+        const seeded = if (p.module.hashing) |h| p.index.contains(h.seed) else false;
+        if (p.hosted_program) {
+            // The hosted helper starts the runtime and owns the argv words; the
+            // adapter is the image's first fragment, its entry.
+            const g = try ctx.startup(tmp, shape, null);
+            try ctx.body(sink, &g, plan.entry_name, .link_visible);
+        } else {
+            // C's `main`, which the C library's start-up calls with the process's
+            // arguments and whose `int` it passes to `exit`.
+            const g = try ctx.startup(tmp, shape, .{
+                .seed_hash = seeded,
+                .checked_heap = p.startCheckedHeap(),
+                .status_hook = p.system_link or p.startCheckedHeap(),
+            });
+            try ctx.body(sink, &g, plan.startup_name, .link_visible);
+        }
+    }
+    // Emit operator bodies once. Keep only small, verified leaves for later
+    // callers; other development bodies still reuse a single body arena.
+    for (p.operators.items) |entry| {
+        const job = jobs[@backingInt(entry)];
+        scratch.reset(body_scratch_limit);
+        const g = try translate.body(tmp, &rows, p, job);
+        defer rows.recycle(&g);
+        const checker: Compile.Checker = .{ .c = ctx, .name = job.name };
+        const ix = try checker.verify(&g, null);
+        if (try operator_store.keepOperator(&ix)) |variant| try operators.put(a, entry, variant);
+        try sink.body(&g, job.name, .private, bindings, p);
+    }
+    for (p.exports.items) |ex| {
+        scratch.reset(body_scratch_limit);
+        const g = try adapter(tmp, p, ex.function, ex.entry.?.shape, ex.entry.?.recipe);
+        try ctx.body(sink, &g, ex.name, .exported);
+    }
+    for (p.callbacks.items) |cb| {
+        scratch.reset(body_scratch_limit);
+        const g = switch (cb.target) {
+            .kova => |kova| try adapter(tmp, p, kova.function, cb.proto, kova.recipe.?),
+            .forward => |imp| try forwarder(tmp, imp, cb.proto),
+        };
+        try ctx.body(sink, &g, cb.name, .private);
+    }
+    for (p.closures.items, 0..) |closure, i| {
+        const id: G.Closure = @fromBackingInt(@intCast(i));
+        if (ordered) |d| {
+            _ = try d.build(.{ .closure = id });
+        } else {
+            scratch.reset(body_scratch_limit);
+            const g = try translate.closure(tmp, &rows, p, id, closure);
+            defer rows.recycle(&g);
+            try ctx.body(sink, &g, closure.name, .private);
+        }
+    }
+    for (p.passes.items, 0..) |pass, i| {
+        if (ordered) |d| {
+            _ = try d.build(.{ .outline = @fromBackingInt(@intCast(i)) });
+        } else {
+            scratch.reset(body_scratch_limit);
+            const g = try translate.outline(tmp, &rows, p, pass);
+            defer rows.recycle(&g);
+            try ctx.body(sink, &g, pass.name, .private);
+        }
+    }
+    for (p.tasks.items) |record| for (std.enums.values(Task.Callback)) |role| {
+        if (!record.hasCallback(role, p.module.types)) continue;
+        scratch.reset(body_scratch_limit);
+        const g = try task_emit.emit(tmp, p, record, role);
+        try ctx.body(sink, &g, record.names[@backingInt(role)], .private);
+    };
+    if (p.cleanupCount() != 0) {
+        scratch.reset(body_scratch_limit);
+        const dispatcher = try Drop.runnerGraph(tmp, &p.cleanup, p.module.types, &p.index, p.cleanupEntry(1), p.sanitizer, p.trace);
+        try ctx.body(sink, &dispatcher, Drop.runner_name, .private);
+        scratch.reset(body_scratch_limit);
+        const push = try Drop.pushGraph(tmp, p.sanitizer);
+        try ctx.body(sink, &push, Drop.push_name, .private);
+    }
+    // A recursive recipe's entry starts its operation's walk.
+    for (p.key_recipes.items, 0..) |recipe, i| {
+        scratch.reset(body_scratch_limit);
+        const body = recipe.body.?;
+        var g = if (p.key_book.recursive(@intCast(i)))
+            try Walk.stub(tmp, body.shape(), p.walkEntry(body.operation.walk()), @intCast(i), p.sanitizer)
+        else
+            try body.emit(tmp, p.module.types, p.keyBase(), p.trace);
+        g.sanitize = p.sanitizer;
+        try ctx.body(sink, &g, recipe.name, .private);
+    }
+    for (p.clone_recipes.items, 0..) |recipe, i| {
+        scratch.reset(body_scratch_limit);
+        var g = if (p.clone_book.recursive(@intCast(i)))
+            try Walk.stub(tmp, Clone.shape, p.walkEntry(.clone), @intCast(i), p.sanitizer)
+        else
+            try recipe.body.?.emit(tmp, p.module.types, p.cloneBase(), p.trace);
+        g.sanitize = p.sanitizer;
+        try ctx.body(sink, &g, recipe.name, .private);
+    }
+    for (p.display_entries.items, 0..) |entry, i| {
+        scratch.reset(body_scratch_limit);
+        const g = if (p.display_book.recursive(@intCast(i)))
+            try Walk.stub(tmp, Display.shape, p.walkEntry(.display), @intCast(i), p.sanitizer)
+        else
+            try p.display().emit(tmp, entry.key, entry.step.?, p.sanitizer);
+        try ctx.body(sink, &g, entry.name, .private);
+    }
+    for (std.enums.values(Walk.Kind)) |kind| if (p.walks(kind)) {
+        scratch.reset(body_scratch_limit);
+        const g = switch (kind) {
+            .display => try p.display().runner(tmp, &p.display_book, p.display_entries.items, p.sanitizer),
+            .equal, .hash => try V.KeyBody.runner(tmp, kind, p.module.types, p.keyBase(), &p.key_book, p.key_recipes.items, p.sanitizer, p.trace),
+            .clone => try Clone.Body.runner(tmp, p.module.types, p.cloneBase(), &p.clone_book, p.clone_recipes.items, p.sanitizer, p.trace),
+        };
+        try ctx.body(sink, &g, Walk.name(kind), .private);
+    };
+    for (p.witness_tables.items) |witness| {
+        scratch.reset(body_scratch_limit);
+        const slots = try tmp.alloc(?image.Name, witness.methods.len + witness.bases.len + witness.display.len);
+        for (slots[0..witness.methods.len], witness.methods) |*n, method| n.* = if (method) |m| m.name else null;
+        for (slots[witness.methods.len..][0..witness.bases.len], witness.bases) |*n, witness_base| n.* = witnesses[@backingInt(p.witness_index.get(witness_base).?)];
+        for (slots[witness.methods.len + witness.bases.len ..], witness.display) |*n, entry| n.* = if (entry) |i| names[p.displayBase() + i] else null;
+        try sink.witness(p, witness.name, slots);
+        for (witness.methods) |method| if (method) |m| {
+            scratch.reset(body_scratch_limit);
+            const g = try @import("witness.zig").method(tmp, p.module.types, m, p.sanitizer);
+            try ctx.body(sink, &g, m.name, .private);
+        };
+    }
+    for (jobs, 0..) |job, i| {
+        if (p.operators.items.len != 0 and p.module.functions[job.function].declared_operator) continue;
+        if (ordered) |d| {
+            _ = try d.build(.{ .entry = @fromBackingInt(@intCast(i)) });
+        } else {
+            scratch.reset(body_scratch_limit);
+            const g = try translate.body(tmp, &rows, p, job);
+            defer rows.recycle(&g);
+            try ctx.body(sink, &g, job.name, .private);
+        }
+    }
+    if (ordered) |d| {
+        try d.finishCopies();
+        // Held graphs live in the variant store, which `d` frees; the
+        // outermost level's scratch is idle once every body is built.
+        if (comptime @hasDecl(@typeInfo(@TypeOf(sink)).pointer.child, "emitHeld")) try sink.emitHeld(p, &d.levels[0].translation);
+    }
+}
+
+fn walkShape(kind: Walk.Kind) G.Shape {
+    return switch (kind) {
+        .display => Display.shape,
+        .equal => V.KeyBody.equal_shape,
+        .hash => V.KeyBody.hash_shape,
+        .clone => Clone.shape,
+    };
+}
+
+fn exportSite(p: *const plan.Plan, f: u32) G.Site {
+    const loc = p.module.functions[f].exported.?.at;
+    return .{ .file = loc.file, .line = loc.line, .col = loc.col };
+}
+
+const Compile = struct {
+    p: *const plan.Plan,
+    optimiser: ?*Opt.Driver,
+    work: *Opt.Work,
+    bindings: *Bindings.Set,
+    operators: *const Inline.Operators,
+
+    /// C's `main(int argc, char **argv)` of a written or system-linked program: it starts
+    /// the runtime, then runs the adapter's body and gives C the exit status.
+    const Process = struct {
+        /// The program can hash: start-up reads the seed.
+        seed_hash: bool,
+        /// The written checking heap starts before anything allocates.
+        checked_heap: bool,
+        /// The runtime checks the heap at the end (`kova_native_status`): the checking heap,
+        /// or a system link, whose runtime may be built with it.
+        status_hook: bool,
+    };
+
+    /// The adapter from C to the Kova `main`: a body the hosted helper calls with the
+    /// program's arguments as a borrowed slice, or, with `process`, the program's C `main`.
+    fn startup(c: Compile, a: A, shape: G.Shape, process: ?Process) !G.Graph {
+        const p = c.p;
+        const types = p.module.types;
+        const entry = p.entries.items[0];
+        const result: ?G.Ty = if (p.root_error) G.status else shape.result;
+        const params: []const G.Ty = if (process != null) &.{ V.signed32, .ptr } else &.{ .ptr, G.word };
+        const words: usize = if (process != null or p.root_args != null) 2 else 0;
+        var g = try G.Graph.init(a, .{ .params = params[0..words], .result = if (process != null) V.signed32 else result, .foreign = true });
+        // A development trace ends at `main`'s frame.
+        if (p.trace) g.trace = .stop;
+        var items: ?G.Value = null;
+        var count: G.Value = undefined;
+        if (process) |start| {
+            try Text.call(&g, if (start.checked_heap) .start_checked else .start, &.{});
+            if (start.seed_hash) try Text.call(&g, .start_hash, &.{});
+            if (p.root_args != null) {
+                const argc: G.Value = @fromBackingInt(0);
+                // The array of the strings' descriptors, which borrow C's; C's `argc` is never negative.
+                items = try g.emit(.ptr, .{ .runtime_call = .{ .callee = .native_argv, .args = try a.dupe(G.Value, &.{ argc, @fromBackingInt(1) }) } });
+                count = try g.emit(G.word, .{ .convert = argc });
+            }
+        } else if (p.root_args != null) {
+            items = @fromBackingInt(0);
+            count = @fromBackingInt(1);
+        }
+        // C's `main` sends every return of the adapter's body to one exit block, after
+        // the others: it frees the descriptors and gives C an `int`.
+        var exit: Exit = .{ .process = process != null, .result = result };
+        var args: std.ArrayList(G.Value) = .empty;
+        const site: G.Site = .{ .file = "main", .line = 0, .col = 0 };
+        if (entry.result_home) try args.append(a, try V.reserve(&g, V.layout(types, entry.result).?));
+        if (p.root_args) |ty| try args.append(a, try roots.argv(&g, types, ty, items.?, count));
+        if (p.root_io) |ty| try args.append(a, try roots.realIo(&g, types, ty));
+        const call: G.Op = .{ .call = .{ .callee = @fromBackingInt(0), .args = args.items, .site = site } };
+        if (shape.result) |lane| {
+            try exit.ret(&g, try g.emit(lane, call));
+        } else {
+            try g.effect(call);
+            if (p.root_error) {
+                const value = args.items[0];
+                const failed = try V.read(&g, .bool_, try V.sumTag(&g, types, entry.result, value));
+                const good = try g.block();
+                const bad = try g.block();
+                g.end(.{ .branch = .{ .cond = failed, .yes = bad, .no = good } });
+                g.begin(good);
+                const sum = F.layout(types, entry.result).result;
+                try exit.ret(&g, if (sum.ok.source == .void) try g.emit(G.status, .{ .iconst = 0 }) else try V.read(&g, G.status, value));
+                g.begin(bad);
+                const err = try V.project(&g, types, .{ .type = entry.result, .repr = .{ .object = .{ .address = value } } }, .{ .type = sum.err }, true);
+                if (p.trace) {
+                    const tag = try V.read(&g, V.enum_tag, try V.sumTag(&g, types, entry.result, value));
+                    try Text.call(&g, .error_trace_capture, &.{tag});
+                }
+                const buffer = try Text.buffer(&g);
+                try p.display().render(&g, buffer, err, false, site);
+                try Text.append(&g, buffer, "\n");
+                // The diagnostic writer takes the buffer and bounds its wait
+                // on nonblocking stderr before we finish dropping the error.
+                try Text.call(&g, if (p.trace) .error_trace_stderr else .text_stderr, &.{buffer});
+                try p.drop(&g, sum.err, value);
+                try exit.ret(&g, try g.emit(G.status, .{ .iconst = 1 }));
+            } else try exit.ret(&g, null);
+        }
+        const proc = process orelse return g;
+        g.begin(exit.block.?);
+        // The strings stay C's; the descriptor array is the adapter's.
+        if (items) |array| try Text.call(&g, .free, &.{array});
+        // A void `main` exits with 0; a `u8` status is zero-extended.
+        var status = if (result != null) try g.emit(V.signed32, .{ .convert = g.param(exit.block.?, 0) }) else try g.emit(V.signed32, .{ .iconst = 0 });
+        if (proc.status_hook) status = try g.emit(V.signed32, .{ .runtime_call = .{ .callee = .native_status, .args = try a.dupe(G.Value, &.{status}) } });
+        g.end(.{ .ret = status });
+        return g;
+    }
+
+    const Exit = struct {
+        process: bool,
+        result: ?G.Ty,
+        block: ?G.Block = null,
+
+        fn ret(e: *Exit, g: *G.Graph, value: ?G.Value) !void {
+            if (!e.process) return g.end(.{ .ret = value });
+            if (e.block == null) e.block = try g.blockWith(if (e.result) |ty| &.{ty} else &.{});
+            try g.jumpWith(e.block.?, if (value) |v| &.{v} else &.{});
+        }
+    };
+
+    /// C's `main` of a test image: `argv[1]` selects the root of the table at `table`.
+    fn testsMain(a: A, table: G.Witness, count: usize, checked_heap: bool) !G.Graph {
+        var g = try G.Graph.init(a, .{ .params = &.{ V.signed32, .ptr }, .result = V.signed32, .foreign = true });
+        const args = try a.dupe(G.Value, &.{
+            @fromBackingInt(0),
+            @fromBackingInt(1),
+            try g.emit(.ptr, .{ .witness_addr = table }),
+            try g.emit(G.word, .{ .iconst = count }),
+            try g.emit(.bool_, .{ .iconst = @intFromBool(checked_heap) }),
+        });
+        g.end(.{ .ret = try g.emit(V.signed32, .{ .runtime_call = .{ .callee = .native_tests, .args = args } }) });
+        return g;
+    }
+
+    fn body(c: Compile, sink: anytype, g: *const G.Graph, name: image.Name, visibility: Bindings.Visibility) !void {
+        // Every build verifies the frozen body
+        // and, when a pass edited it, the optimised one; only the action
+        // audit, allocation check and trace-line rule stay Debug/-Dverify-lowered.
+        const checker: Checker = .{ .c = c, .name = name };
+        const ix = try checker.verify(g, null);
+        const out = if (c.optimiser) |o| out: {
+            if (c.operators.count() != 0 and g.trace != .none)
+                break :out (try o.run(c.work, ix, checker, c.operators)).g;
+            break :out (try o.run(c.work, ix, checker, {})).g;
+        } else g;
+        try sink.body(out, name, visibility, c.bindings.*, c.p);
+    }
+
+    const Checker = struct {
+        c: Compile,
+        name: image.Name,
+
+        pub fn verify(k: Checker, g: *const G.Graph, pass: ?[]const u8) !@import("index.zig").Index {
+            const v = @import("verify.zig");
+            const b = k.c.bindings;
+            v.after_pass = pass;
+            defer v.after_pass = null;
+            return v.indexed(k.name, g, b.shapes, b.import_shapes, b.callbacks.len, b.outlines.len, b.closures.len, b.witnesses.len) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.InvalidBounds => v.fail("item access outside its bounds witness"),
+                error.InvalidEdge => v.fail("jump arguments do not match the target's parameters"),
+            };
+        }
+    };
+};
+
+/// Release bodies may suspend at a call while its callee is built and
+/// emitted. A level owns all scratch for that activation, not its variant.
+fn Demand(comptime Sink: type) type {
+    return struct {
+        const Self = @This();
+        const depth_limit = 32;
+        const State = union(enum) { unbuilt, building, done: ?*const Variant.Variant };
+        const Level = struct {
+            translation: Scratch = .{},
+            rows: G.Graph.Rows = .{},
+            passes: Opt.Work = .{},
+        };
+
+        a: A,
+        ctx: Compile,
+        sink: Sink,
+        states: []State,
+        names: []image.Name,
+        shapes: []G.Shape,
+        base: usize,
+        eligible: [][]const G.Value,
+        accesses: []ForwardSnapshots.Access,
+        copies: Specialise.Copies = .{},
+        depth: usize = 0,
+        levels: [depth_limit]Level = @splat(.{}),
+        store: Variant.Store,
+
+        fn init(a: A, ctx: Compile, sink: Sink, names: []image.Name, shapes: []G.Shape) A.Error!*Self {
+            const p = ctx.p;
+            const base = ctx.bindings.private.len;
+            const extra = names.len - base;
+            const d = try a.create(Self);
+            const states = try a.alloc(State, p.entries.items.len + p.closures.items.len + p.passes.items.len + extra);
+            d.* = .{
+                .a = a,
+                .ctx = ctx,
+                .sink = sink,
+                .states = states,
+                .names = names,
+                .shapes = shapes,
+                .base = base,
+                .eligible = if (extra == 0) &.{} else try a.alloc([]const G.Value, p.entries.items.len),
+                .accesses = if (p.optimise.passes.contains(.@"forward-snapshots")) try a.alloc(ForwardSnapshots.Access, p.entries.items.len) else &.{},
+                .store = .init(states.len),
+            };
+            @memset(states, .unbuilt);
+            @memset(d.eligible, &.{});
+            @memset(d.accesses, .unknown);
+            return d;
+        }
+
+        fn finishCopies(d: *Self) !void {
+            var i: usize = 0;
+            while (i < d.copies.len) : (i += 1) _ = try d.build(.{ .entry = d.copyId(i) });
+        }
+
+        fn copyId(d: *const Self, i: usize) G.Entry {
+            return @fromBackingInt(@intCast(d.base + i));
+        }
+
+        fn deinit(d: *Self) void {
+            if (d.ctx.p.optimise.report) {
+                var buf: [256]u8 = undefined;
+                const stderr = std.debug.lockStderr(&buf);
+                defer std.debug.unlockStderr();
+                if (d.eligible.len != 0) stderr.file_writer.interface.print("opt copies: {d} kept, {d} cap refusals\n", .{ d.copies.len, d.copies.refused }) catch {};
+                stderr.file_writer.interface.print("opt variants: {d} kept, {d} / {d} units, {d} cap refusals, {d} payload bytes, {d} arena capacity\n", .{ d.store.kept, d.store.units, d.store.limit, d.store.capped, d.store.bytes, d.store.arena.queryCapacity() }) catch {};
+            }
+            d.store.deinit();
+            for (&d.levels) |*level| {
+                level.passes.deinit();
+                level.translation.deinit();
+                level.rows.deinit();
+            }
+        }
+
+        const Resolver = struct {
+            demand: *Self,
+            target: Inline.Target,
+            nested_ns: u64 = 0,
+
+            pub fn resolve(r: *Resolver, callee: Inline.Target) anyerror!?*const Variant.Variant {
+                const d = r.demand;
+                const start = if (d.ctx.p.optimise.report) Opt.now() else 0;
+                defer if (d.ctx.p.optimise.report) {
+                    r.nested_ns += Opt.now() - start;
+                };
+                return d.build(callee);
+            }
+
+            pub fn prepare(r: *Resolver, a: A, ix: *Ix.Index) A.Error!?Specialise.Key {
+                if (r.target != .entry) return null;
+                const d = r.demand;
+                const e = @backingInt(r.target.entry);
+                if (e >= d.base) return d.copies.items[e - d.base];
+                d.eligible[e] = try Specialise.eligible(a, d.a, ix, r.codeParams(r.target.entry), r);
+                return null;
+            }
+
+            pub fn specialising(r: *const Resolver) bool {
+                return r.demand.eligible.len != 0;
+            }
+
+            pub fn access(r: *const Resolver, e: G.Entry) ForwardSnapshots.Access {
+                const entries = r.demand.accesses;
+                return if (@backingInt(e) < entries.len) entries[@backingInt(e)] else .unknown;
+            }
+
+            /// Whether `e` takes a hidden result home as its first lane.
+            pub fn resultHome(r: *const Resolver, e: G.Entry) bool {
+                const d = r.demand;
+                const at = @backingInt(e);
+                const source = if (at < d.base) at else if (at - d.base < d.copies.len) @backingInt(d.copies.items[at - d.base].callee) else return false;
+                const entries = d.ctx.p.entries.items;
+                return source < entries.len and entries[source].result_home;
+            }
+
+            /// Whether the body being optimised takes a hidden result home.
+            pub fn ownResultHome(r: *const Resolver) bool {
+                return r.target == .entry and r.resultHome(r.target.entry);
+            }
+
+            pub fn codeParams(r: *const Resolver, e: G.Entry) []const G.Value {
+                const entries = r.demand.ctx.p.entries.items;
+                return if (@backingInt(e) < entries.len) entries[@backingInt(e)].code_params else &.{};
+            }
+
+            pub fn specialise(r: *Resolver, key: Specialise.Key) anyerror!?G.Entry {
+                const d = r.demand;
+                const e = @backingInt(key.callee);
+                if (d.states[e] == .unbuilt) _ = try r.resolve(.{ .entry = key.callee });
+                if (std.mem.indexOfScalar(G.Value, d.eligible[e], key.lane) == null) return null;
+                const ordinal = d.copies.claim(key) orelse return null;
+                const id = d.copyId(ordinal);
+                const at = @backingInt(id);
+                const bindings = d.ctx.bindings;
+                if (at == bindings.private.len) {
+                    const original = d.names[e];
+                    d.names[at] = .{ .scope = Specialise.scope, .spelling = try std.fmt.allocPrintSentinel(d.a, "{d}:{s}", .{ ordinal, original.spelling }, 0) };
+                    d.shapes[at] = d.shapes[e];
+                    bindings.private = d.names[0 .. at + 1];
+                    bindings.shapes = d.shapes[0 .. at + 1];
+                    bindings.copies = d.names[d.base .. at + 1];
+                }
+                return id;
+            }
+        };
+
+        fn build(d: *Self, callee: Inline.Target) anyerror!?*const Variant.Variant {
+            const p = d.ctx.p;
+            const entries = p.entries.items;
+            const closures = p.closures.items;
+            const outlines = p.passes.items;
+            const copies_start = entries.len + closures.len + outlines.len;
+            const key = switch (callee) {
+                .entry => |e| if (@backingInt(e) < entries.len) @backingInt(e) else if (@backingInt(e) >= d.base) copies_start + @backingInt(e) - d.base else return null,
+                .closure => |c| entries.len + @backingInt(c),
+                .outline => |o| if (@backingInt(o) < outlines.len) entries.len + closures.len + @backingInt(o) else return null,
+            };
+            const mark = &d.states[key];
+            switch (mark.*) {
+                .building => return null,
+                .done => |v| return v,
+                .unbuilt => {},
+            }
+            if (d.depth == depth_limit) return null;
+            mark.* = .building;
+            const level = &d.levels[d.depth];
+            level.translation.reset(body_scratch_limit);
+            d.depth += 1;
+            defer {
+                d.depth -= 1;
+                // A large body at a seldom-used depth doesn't pin its peak
+                // scratch for the rest of the image.
+                if (d.depth != 0) {
+                    level.translation.reset(128 * 1024);
+                    level.passes.reset();
+                }
+            }
+            const tmp = level.translation.allocator();
+            const name = switch (callee) {
+                .entry => |e| d.names[@backingInt(e)],
+                .closure => |c| closures[@backingInt(c)].name,
+                .outline => |o| outlines[@backingInt(o)].name,
+            };
+            var g = switch (callee) {
+                .entry => |e| body: {
+                    const at = @backingInt(e);
+                    const source = if (at < d.base) at else @backingInt(d.copies.items[at - d.base].callee);
+                    break :body try translate.body(tmp, &level.rows, p, entries[source]);
+                },
+                .closure => |c| try translate.closure(tmp, &level.rows, p, c, closures[@backingInt(c)]),
+                .outline => |o| try translate.outline(tmp, &level.rows, p, outlines[@backingInt(o)]),
+            };
+            // Inlining moves a callee's typed slots and receipts into its
+            // caller, so every body it edits carries the image's one table,
+            // a generated one (a blocking call's runner, an adapter) too.
+            g.layout_types = p.module.types;
+            defer level.rows.recycle(&g);
+            const checker: Compile.Checker = .{ .c = d.ctx, .name = name };
+            const ix = try checker.verify(&g, null);
+            var resolve: Resolver = .{ .demand = d, .target = callee };
+            var out = try d.ctx.optimiser.?.run(&level.passes, ix, checker, &resolve);
+            const result_home = callee == .entry and @backingInt(callee.entry) < entries.len and entries[@backingInt(callee.entry)].result_home;
+            if (callee == .entry and @backingInt(callee.entry) < d.accesses.len)
+                d.accesses[@backingInt(callee.entry)] = try ForwardSnapshots.summarise(tmp, &out, result_home, &resolve);
+            const whole = try d.store.keepForCall(&out, result_home);
+            const guard = if (whole == null and !Variant.fits(out.g) and p.optimise.passes.contains(.@"inline"))
+                try d.keepGuard(tmp, callee, &out, checker)
+            else
+                null;
+            const variant = whole orelse guard;
+            if (p.optimise.report) {
+                var buf: [256]u8 = undefined;
+                const stderr = std.debug.lockStderr(&buf);
+                defer std.debug.unlockStderr();
+                stderr.file_writer.interface.print("opt variant {s}:{s}: {d} blocks, {d} insts, {d} slots, {s}\n", .{ name.scope, name.spelling, out.rpo.len, out.g.insts.items.len, out.g.slots.items.len, if (whole != null) "kept" else if (guard != null) "guard kept" else "not kept" }) catch {};
+            }
+            if (whole != null and p.optimise.drop_spliced and comptime @hasDecl(@typeInfo(Sink).pointer.child, "hold"))
+                try d.sink.hold(&whole.?.g, name, d.ctx.bindings.*)
+            else
+                try d.sink.body(out.g, name, .private, d.ctx.bindings.*, p);
+            mark.* = .{ .done = variant };
+            return variant;
+        }
+
+        fn keepGuard(d: *Self, a: A, callee: Inline.Target, ix: *const Ix.Index, checker: Compile.Checker) !?*const Variant.Variant {
+            const p = d.ctx.p;
+            if (callee != .entry or @backingInt(callee.entry) >= p.entries.items.len) return null;
+            const entry = p.entries.items[@backingInt(callee.entry)];
+            if (entry.result_home or entry.yielded != null or entry.handoff != null) return null;
+            const facts = p.module.functions[entry.function].body.facts orelse return null;
+            const graph = (try LeadingGuard.build(a, ix, callee.entry, facts, p.module.types)) orelse return null;
+            const verified = try checker.verify(&graph, "leading guard");
+            return d.store.keep(&verified);
+        }
+    };
+}
+
+/// A distinct C entry with the same lanes as the C function it calls. A
+/// record result comes back through a home of whole words, which it returns.
+fn forwarder(a: A, callee: G.Import, shape: G.Shape) !G.Graph {
+    var g = try G.Graph.init(a, shape);
+    const hidden = shape.hidden();
+    const args = try a.alloc(G.Value, hidden + shape.params.len);
+    if (shape.recordResult()) |r| args[0] = try V.slot(&g, .{ .size = std.mem.alignForward(u32, r.size, 8), .alignment = @max(8, r.alignment) });
+    for (args[hidden..], 0..) |*arg, i| arg.* = @fromBackingInt(@intCast(i));
+    const call: G.Op = .{ .foreign_call = .{ .callee = callee, .shape = shape, .args = args, .site = null } };
+    const value = if (shape.result) |r| try g.emit(r, call) else blk: {
+        try g.effect(call);
+        break :blk null;
+    };
+    g.end(.{ .ret = if (hidden != 0) args[0] else value });
+    return g;
+}
+
+/// A Kova function's C entry (`shape`): convert C's lanes, call the private
+/// entry, and give its result as C's prototype says. A record result is a
+/// fresh private result home of whole words, which the entry returns for
+/// selection to give C as its convention says. A handle result moves into a
+/// fresh heap box, whose address C gets.
+/// The call runs between the runtime's C entry and exit: in a library the
+/// outermost one owns the runtime threads its tasks start and joins them on
+/// exit. The exit directly follows the call, so every way of giving C the
+/// result runs after it and none can skip it.
+fn adapter(a: A, p: *const plan.Plan, function: u32, shape: G.Shape, r: Inbound.Recipe) !G.Graph {
+    var g = try G.Graph.init(a, shape);
+    g.sanitize = p.sanitizer;
+    const entry = p.cCallee(function);
+    const spec = p.entries.items[@backingInt(entry)];
+    const private = spec.shape.?;
+    const args = try a.alloc(G.Value, private.params.len);
+    const types = p.module.types;
+    const site = exportSite(p, function);
+    // Running out of memory for a handle's box panics where the export is named.
+    const at: ?G.Value = if (r.result != .value) try g.emit(.ptr, .{ .data_addr = try std.fmt.allocPrint(a, "{s}:{d}:{d}", .{ site.file, site.line, site.col }) }) else null;
+    const home = if (spec.result_home) blk: {
+        const extent = V.layout(types, spec.result).?.bytes();
+        if (r.result == .handle) break :blk try box(&g, extent, at.?);
+        break :blk try V.slot(&g, .{ .size = std.mem.alignForward(u32, extent.size, 8), .alignment = extent.alignment });
+    } else null;
+    if (home) |h| args[0] = h;
+    try Inbound.arguments(&g, types, r, args[@intFromBool(home != null)..]);
+    const reentry = try g.emit(.bool_, .{ .runtime_call = .{ .callee = .c_enter, .args = &.{} } });
+    const call: G.Op = .{ .call = .{ .callee = entry, .args = args, .site = site } };
+    const value: ?G.Value = if (home == null and private.result != null) try g.emit(private.result.?, call) else none: {
+        try g.effect(call);
+        break :none null;
+    };
+    try g.effect(.{ .runtime_call = .{ .callee = .c_leave, .args = try a.dupe(G.Value, &.{reentry}) } });
+    switch (r.result) {
+        .value => {},
+        .handle => {
+            g.end(.{ .ret = home.? });
+            return g;
+        },
+        .optional => {
+            // An absent result is NULL; a present one's payload leads its home.
+            const payload = F.layout(types, spec.result).optional.payload;
+            const yes = try g.block();
+            const no = try g.block();
+            g.end(.{ .branch = .{ .cond = try V.present(&g, types, .{ .type = spec.result, .repr = .{ .object = .{ .address = home.? } } }), .yes = yes, .no = no } });
+            g.begin(no);
+            g.end(.{ .ret = try g.emit(.ptr, .pnull) });
+            g.begin(yes);
+            const extent = V.layout(types, payload).?.bytes();
+            const boxed = try box(&g, extent, at.?);
+            try V.copyBytes(&g, boxed, home.?, extent);
+            g.end(.{ .ret = boxed });
+            return g;
+        },
+    }
+    if (home) |h| {
+        g.end(.{ .ret = h });
+    } else if (value) |v| {
+        // C's prototype can give the same width its own signedness.
+        g.end(.{ .ret = if (std.meta.eql(shape.result, private.result)) v else try g.emit(shape.result.?, .{ .convert = v }) });
+    } else g.end(.{ .ret = null });
+    return g;
+}
+
+/// A fresh heap block for one value: an empty one still gets its own address.
+fn box(g: *G.Graph, extent: V.Extent, at: G.Value) !G.Value {
+    return V.resize(g, try g.emit(.ptr, .pnull), try g.emit(G.word, .{ .iconst = 1 }), .{ .size = @max(extent.size, 1), .alignment = extent.alignment }, at);
+}
+
+const Native = struct {
+    a: A,
+    /// The machine's fixup of an address in a pointer-sized slot.
+    pointer_fixup: image.Kind,
+    target: @import("../target.zig").Target,
+    out: std.ArrayList(image.Fragment) = .empty,
+    frame_limit: ?image.Name = null,
+    /// The body the arm64 back end stopped at, and what in it.
+    unsupported: ?image.Name = null,
+    gap: emit_arm64.Gap = .{ .what = "" },
+    planned: Planned,
+    rows: Mir.Rows = .{},
+    /// Bodies the image holds, each with its reserved place in `out`.
+    held: std.ArrayList(Held) = .empty,
+
+    const Held = struct { g: *const G.Graph, name: image.Name, bindings: Bindings.Set, at: usize };
+    /// An unfilled place: every emitted fragment defines its own name.
+    const vacant: image.Fragment = .{ .sections = &.{}, .symbols = &.{} };
+
+    pub fn witness(n: *Native, p: *const plan.Plan, sym: image.Name, slots: []const ?image.Name) !void {
+        const f = try @import("witness.zig").fragment(n.a, sym, slots, n.pointer_fixup);
+        try n.out.append(n.a, try checked(p, f, sym, &n.planned));
+    }
+
+    pub fn body(n: *Native, g: *const G.Graph, name: image.Name, visibility: Bindings.Visibility, bindings: Bindings.Set, p: *const plan.Plan) !void {
+        try n.out.append(n.a, try n.fragment(g, name, visibility, bindings, p));
+    }
+
+    /// Reserve the next place for a private body whose graph outlives the
+    /// image's bodies; `emitHeld` fills it if an emitted fragment names it.
+    pub fn hold(n: *Native, g: *const G.Graph, name: image.Name, bindings: Bindings.Set) !void {
+        try n.held.append(n.a, .{ .g = g, .name = name, .bindings = bindings, .at = n.out.items.len });
+        try n.out.append(n.a, vacant);
+    }
+
+    /// Emit each held body an emitted fragment imports, following the
+    /// imports of those emitted here, then drop the places left vacant.
+    /// `scratch` is reset per body for selection's work.
+    pub fn emitHeld(n: *Native, p: *const plan.Plan, scratch: *Scratch) !void {
+        if (n.held.items.len == 0) return;
+        var index: image.NameMap(u32) = .empty;
+        defer index.deinit(n.a);
+        for (n.held.items, 0..) |h, i| try index.put(n.a, h.name, @intCast(i));
+        const queued = try n.a.alloc(bool, n.held.items.len);
+        defer n.a.free(queued);
+        var queue: std.ArrayList(u32) = try .initCapacity(n.a, n.held.items.len);
+        defer queue.deinit(n.a);
+        for (n.held.items, queued, 0..) |h, *q, i| {
+            q.* = n.planned.names.contains(h.name);
+            if (q.*) queue.appendAssumeCapacity(@intCast(i));
+        }
+        var next: usize = 0;
+        while (next < queue.items.len) : (next += 1) {
+            const h = n.held.items[queue.items[next]];
+            scratch.reset(body_scratch_limit);
+            // Selection's scratch is the body's, not the image's store.
+            var g = h.g.*;
+            g.a = scratch.allocator();
+            const f = try n.fragment(&g, h.name, .private, h.bindings, p);
+            n.out.items[h.at] = f;
+            for (f.fixups) |r| switch (f.symbols[r.symbol].linkage) {
+                .imported => |name| if (index.get(name)) |i| if (!queued[i]) {
+                    queued[i] = true;
+                    queue.appendAssumeCapacity(i);
+                },
+                else => {},
+            };
+        }
+        var kept: usize = 0;
+        for (n.out.items) |f| if (f.symbols.len != 0) {
+            n.out.items[kept] = f;
+            kept += 1;
+        };
+        n.out.shrinkRetainingCapacity(kept);
+        if (p.optimise.report) {
+            var buf: [256]u8 = undefined;
+            const stderr = std.debug.lockStderr(&buf);
+            defer std.debug.unlockStderr();
+            stderr.file_writer.interface.print("opt held bodies: {d} held, {d} emitted, {d} dropped\n", .{ n.held.items.len, queue.items.len, n.held.items.len - queue.items.len }) catch {};
+        }
+    }
+
+    fn fragment(n: *Native, g: *const G.Graph, name: image.Name, visibility: Bindings.Visibility, bindings: Bindings.Set, p: *const plan.Plan) !image.Fragment {
+        const selected = try Mir.selectWithRows(g, .{
+            .rules = switch (n.target.arch) {
+                .x86_64 => &@import("../native/x86_64/env.zig").rules,
+                // Apple's arm64 C convention differs from AAPCS64 in its placement alone.
+                .arm64 => if (n.target.os == .macos) &@import("../native/arm64/env.zig").apple_rules else &@import("../native/arm64/env.zig").rules,
+            },
+            .direct_code = p.release and p.optimise.passes.contains(.specialise),
+            .mul_immediate = p.release,
+            .select_flags = p.release,
+            .scalar_float = p.release,
+            .schedule_float = p.release and !p.system_link and p.sanitizer == .none,
+            .block_layout = p.release,
+        }, &n.rows);
+        defer n.rows.recycle(&selected);
+        const mode: @import("allocate.zig").Mode = if (p.release) .full else .fast;
+        const emitted = (switch (n.target.arch) {
+            .x86_64 => emit.fragment(n.a, &selected, name, bindings, mode),
+            .arm64 => emit_arm64.fragment(n.a, &selected, name, bindings, mode, &n.gap),
+        }) catch |err| {
+            if (err == error.FrameLimit) n.frame_limit = name;
+            if (err == error.Unsupported) n.unsupported = name;
+            return err;
+        };
+        var f = try checkedWithCopies(p, emitted, name, &n.planned, bindings.copies);
+        if (visibility == .exported) {
+            const symbols = try n.a.dupe(image.Symbol, f.symbols);
+            const def = symbols[0].linkage.global;
+            symbols[0].linkage = .{ .exported = def };
+            f.symbols = symbols;
+        }
+        return f;
+    }
+};
+
+/// Imported names the plan admitted for one image. Fragments import the same
+/// names many times over, and the plan's answer for a name is fixed while the
+/// image is emitted, so the plan is asked once per name, not once per fixup.
+/// A name the plan refuses panics on first sight, so the set never holds one.
+const Planned = struct {
+    a: A,
+    names: image.NameMap(void) = .empty,
+
+    fn check(s: *Planned, p: *const plan.Plan, n: image.Name, copies: []const image.Name) A.Error!void {
+        if (!(try s.names.getOrPut(s.a, n)).found_existing and !p.binding(n, copies)) @panic("core: unplanned binding");
+    }
+};
+
+fn checked(p: *const plan.Plan, f: image.Fragment, want: image.Name, planned: *Planned) A.Error!image.Fragment {
+    return checkedWithCopies(p, f, want, planned, &.{});
+}
+
+fn checkedWithCopies(p: *const plan.Plan, f: image.Fragment, want: image.Name, planned: *Planned, copies: []const image.Name) A.Error!image.Fragment {
+    const eq: image.NameContext = .{};
+    if (!eq.eql(want, f.symbols[0].linkage.global.name)) @panic("core: unplanned image entry");
+    for (f.fixups) |r| {
+        const sym = f.symbols[r.symbol];
+        if (sym.linkage == .imported) try planned.check(p, sym.linkage.imported, copies);
+    }
+    return f;
+}

@@ -1,0 +1,211 @@
+// KeyUpdate both ways (RFC 8446, 4.6.3): the server's update the client's read key; one that
+// asks for the client's gets it before the client's next data, once however many asked; the
+// client sends its own as its write key's last record before the suite's limit (5.5).
+import std
+import std::net
+import std::testing
+import std::tls
+
+// A KeyUpdate, its type first, as `sealed` takes it: `request` 0 asks for nothing back, 1
+// for the peer's.
+fn update(request: u8) List<u8> {
+    return of(22, [u8(24), 0, 0, 1, request])
+}
+
+test "ten KeyUpdates in a row update the read key: the data after each" (sim: testing::World) {
+    var contents = List<List<u8>>.new()
+    contents->push(of(23, "a"))
+    for _ in 0..<10 {
+        contents->push(update(0))
+    }
+    contents->push(of(23, "b"))
+    contents->push(update(0))
+    contents->push(of(21, [u8(1), 0]))
+    let io: std::Io = sim.io()
+    let seen: Exchange = try updated_exchange(contents, io)
+    testing::expect_eq(seen.read, "ab, then the end")
+    testing::expect_eq(seen.sent.len(), 0)
+}
+
+// `exchange`, with the server's key updated after each KeyUpdate it sends.
+fn updated_exchange(contents: []List<u8>, io: std::Io) Exchange!std::IoError {
+    var listener = try net::Listener.open("example.com:443", io)
+    let heard: List<u8>
+    let read: String
+    taskgroup (io) {
+        heard = try spawn server(mut listener, sealed_from(0, contents), 0s, List<u8>.new(), io)
+        read = spawn read_all("example.com:443", io)
+    }
+    return Exchange{ read: own read, sent: opened(heard) }
+}
+
+test "three KeyUpdates asking for the client's: one, under the old key, before its next data" (
+    sim: testing::World,
+) {
+    let contents: [_]List<u8> = [update(1), update(0), update(1), update(1), of(23, "hi")]
+    let io: std::Io = sim.io()
+    var listener = try net::Listener.open("example.com:443", io)
+    let heard: List<u8>
+    let replied: String
+    taskgroup (io) {
+        heard = try spawn server(mut listener, sealed_from(0, contents), 0s, List<u8>.new(), io)
+        replied = spawn reply("example.com:443", 0, "ok", io)
+    }
+    testing::expect_eq(replied, "read hi, replied")
+    let records: List<List<u8>> = opened(heard)
+    testing::expect_eq(records.len(), 3)
+    testing::expect_eq(records[0], List<u8>.from([u8(24), 0, 0, 1, 0, 22]))
+    testing::expect_eq(records[1], List<u8>.from([u8(0x6f), 0x6b, 23]))
+    testing::expect_eq(records[2], List<u8>.from([u8(1), 0, 21]))
+}
+
+// Reads once from `address`, through a connection whose write key's next record is `next`,
+// then writes `bytes` and closes: what it read, then `replied`, or the error.
+fn reply(address: String, next: u64, bytes: []u8, io: std::Io) String {
+    var c: tls::Connection!std::IoError = connected(address, io)
+    if c.error != null {
+        return "${c.error:?}"
+    }
+    var keys: tls::RecordKeys = traffic().keys(tls::Side.Client)
+    keys.write.next = next
+    c.keys = own keys
+    var buf = List<u8>.filled(64, 0)
+    let n: ?[]u8!std::IoError = c->read(mut buf, io)
+    if n.error != null {
+        return "${n.error:?}"
+    }
+    if n == null {
+        return "the end"
+    }
+    let wrote: !std::IoError = c->write(bytes, io)
+    if wrote.error != null {
+        return "${wrote.error:?}"
+    }
+    let closed: !std::IoError = (own c).close(io)
+    if closed.error != null {
+        return "${closed.error:?}"
+    }
+    return "read ${String.over(n)}, replied"
+}
+
+test "a write key one record from its limit: the client's KeyUpdate is its last, the data after it the next key's" (
+    sim: testing::World,
+) {
+    // ChaCha20-Poly1305's last record is 2^64 - 2: the write of 2^15 + 1 bytes seals two of
+    // data, then the KeyUpdate as that last one, then the rest under the next key.
+    let next = u64.MAX - 3
+    let io: std::Io = sim.io()
+    var listener = try net::Listener.open("example.com:443", io)
+    let heard: List<u8>
+    let replied: String
+    taskgroup (io) {
+        heard = try spawn server(mut listener, sealed([of(23, "go")]), 0s, List<u8>.new(), io)
+        replied = spawn reply("example.com:443", next, own List<u8>.filled(32769, 0x45), io)
+    }
+    testing::expect_eq(replied, "read go, replied")
+    let records: List<List<u8>> = opened_from(next, heard)
+    testing::expect_eq(records.len(), 5)
+    testing::expect_eq(records[0].len(), 16385)
+    testing::expect_eq(records[1].len(), 16385)
+    testing::expect_eq(records[2], List<u8>.from([u8(24), 0, 0, 1, 0, 22]))
+    testing::expect_eq(records[3], List<u8>.from([u8(0x45), 23]))
+    testing::expect_eq(records[4], List<u8>.from([u8(1), 0, 21]))
+}
+
+test "16 KeyUpdates in a row passed over, a 17th: TlsFailed, after unexpected_message" (
+    sim: testing::World,
+) {
+    var contents = List<List<u8>>.new()
+    for _ in 0..<16 {
+        contents->push(update(0))
+    }
+    contents->push(of(23, "hi"))
+    contents->push(of(21, [u8(1), 0]))
+    let io: std::Io = sim.io()
+    let passed: Exchange = try updated_exchange(contents, io)
+    testing::expect_eq(passed.read, "hi, then the end")
+    contents[16] = update(0)
+    let refused: Exchange = try updated_exchange(contents, io)
+    testing::expect_eq(refused.read, ", then std::IoError.TlsFailed")
+    testing::expect_eq(refused.sent, alerted(2, 10))
+}
+
+test "a KeyUpdate not at the end of its record: TlsFailed, after unexpected_message" (
+    sim: testing::World,
+) {
+    var then_part: List<u8> = update(0)
+    then_part->append([u8(4), 0])
+    var then_update: List<u8> = update(0)
+    then_update->append(update(0)[1..])
+    let io: std::Io = sim.io()
+    for content in [then_part, then_update] {
+        let seen: Exchange = try updated_exchange([of(23, "hi"), content.clone()], io)
+        testing::expect_eq(seen.read, "hi, then std::IoError.TlsFailed")
+        testing::expect_eq(seen.sent, alerted(2, 10))
+    }
+}
+
+test "a KeyUpdate split across two records is whole at the second's end: the data after it" (
+    sim: testing::World,
+) {
+    let whole: List<u8> = update(1)
+    var keys: tls::RecordKeys = traffic().keys(tls::Side.Server)
+    var records: List<u8> = keys.write->seal(22, whole[1..<3], 0)
+    records->append(keys.write->seal(22, whole[3..], 0))
+    keys.write = keys.write.updated()
+    records->append(keys.write->seal(23, "hi", 0))
+    let io: std::Io = sim.io()
+    var listener = try net::Listener.open("example.com:443", io)
+    let heard: List<u8>
+    let replied: String
+    taskgroup (io) {
+        heard = try spawn server(mut listener, own records, 0s, List<u8>.new(), io)
+        replied = spawn reply("example.com:443", 0, "ok", io)
+    }
+    testing::expect_eq(replied, "read hi, replied")
+    testing::expect_eq(opened(heard)[0], List<u8>.from([u8(24), 0, 0, 1, 0, 22]))
+}
+
+test "a KeyUpdate whose request is neither 0 nor 1: TlsFailed, after illegal_parameter" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    let seen: Exchange = try updated_exchange([update(2)], io)
+    testing::expect_eq(seen.read, ", then std::IoError.TlsFailed")
+    testing::expect_eq(seen.sent, alerted(2, 47))
+}
+
+test "a KeyUpdate of no byte, or of two: TlsFailed, after decode_error" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    for content in [of(22, [u8(24), 0, 0, 0]), of(22, [u8(24), 0, 0, 2, 0, 0])] {
+        let seen: Exchange = try updated_exchange([content.clone()], io)
+        testing::expect_eq(seen.read, ", then std::IoError.TlsFailed")
+        testing::expect_eq(seen.sent, alerted(2, 50))
+    }
+}
+
+test "a KeyUpdate asking for the client's is answered once: a write of two records after it sends no second" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    var listener = try net::Listener.open("example.com:443", io)
+    let heard: List<u8>
+    let replied: String
+    taskgroup (io) {
+        heard = try spawn server(
+            mut listener,
+            sealed_from(0, [update(1), of(23, "hi")]),
+            0s,
+            List<u8>.new(),
+            io,
+        )
+        replied = spawn reply("example.com:443", 0, own List<u8>.filled(16385, 0x45), io)
+    }
+    testing::expect_eq(replied, "read hi, replied")
+    let records: List<List<u8>> = opened(heard)
+    testing::expect_eq(records.len(), 4)
+    testing::expect_eq(records[0], List<u8>.from([u8(24), 0, 0, 1, 0, 22]))
+    testing::expect_eq(records[1].len(), 16385)
+    testing::expect_eq(records[2], List<u8>.from([u8(0x45), 23]))
+    testing::expect_eq(records[3], List<u8>.from([u8(1), 0, 21]))
+}

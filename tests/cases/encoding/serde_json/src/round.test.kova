@@ -1,0 +1,181 @@
+// Each fixture type written to JSON, compared with the exact text, and read back to an equal
+// value.
+import std::json
+import std::serde
+import std::testing
+
+test "a struct of every scalar: keys in declaration order, the null coupon written, the null note left out" {
+    let flat: Flat = sample_flat()
+    let text: String = try json::serialize(flat)
+    testing::expect_eq(
+        text,
+        "{\"id\":7,\"customerName\":\"Ada\",\"coupon\":null,\"status\":\"open\",\"retries\":3,\"active\":true,\"total\":12.5,\"priority\":2,\"blob\":\"AQL/\"}",
+    )
+    testing::expect_eq(try json::deserialize<Flat>(own text), flat)
+}
+
+test "a note that is set is written" {
+    var flat: Flat = sample_flat()
+    flat.note = "fragile"
+    let text: String = try json::serialize(flat)
+    testing::expect(text.contains("\"customerName\":\"Ada\",\"note\":\"fragile\",\"coupon\""))
+    testing::expect_eq(try json::deserialize<Flat>(own text), flat)
+}
+
+test "keys with defaults may be absent; a null where null is allowed is null" {
+    let text = "{\"id\": 1, \"customerName\": \"Bo\", \"active\": false, \"total\": 0, \"priority\": 0, \"blob\": \"\"}"
+    let flat: Flat = try json::deserialize<Flat>(own text)
+    testing::expect_eq(flat.status, Status.Open)
+    testing::expect_eq(flat.retries, 3)
+    testing::expect(flat.note == null && flat.coupon == null)
+    let nulls = "{\"id\": 1, \"customerName\": \"Bo\", \"retries\": null, \"coupon\": null, \"active\": false, \"total\": 0, \"priority\": 0, \"blob\": \"\"}"
+    let read: Flat = try json::deserialize<Flat>(own nulls)
+    testing::expect(read.retries == null)
+}
+
+test "keys in any order, white space anywhere" {
+    let text = " { \"blob\" : \"AQL/\" ,\n\t\"priority\":2, \"total\": 1.25e1, \"active\": true,\r\n \"customerName\": \"Ada\", \"id\": 7 } "
+    var want: Flat = sample_flat()
+    want.total = 12.5
+    testing::expect_eq(try json::deserialize<Flat>(own text), want)
+}
+
+test "an enum without fields is its variant's value" {
+    testing::expect_eq(try json::serialize(Status.Closed), "\"closed\"")
+    testing::expect_eq(try json::deserialize<Status>("\"closed\""), Status.Closed)
+}
+
+test "an enum with fields is an object holding its tag beside the variant's fields" {
+    let card = Payment.Card{ last4: "4242" }
+    testing::expect_eq(try json::serialize(card), "{\"type\":\"card\",\"last4\":\"4242\"}")
+    testing::expect_eq(try json::serialize(Payment.Invoice), "{\"type\":\"invoice\"}")
+    testing::expect_eq(
+        try json::deserialize<Payment>("{\"last4\": \"4242\", \"type\": \"card\"}"),
+        card,
+    )
+    testing::expect_eq(try json::deserialize<Payment>("{\"type\": \"invoice\"}"), Payment.Invoice)
+}
+
+test "a nested order: lists, a map, structs, an enum with fields, a recursive comment" {
+    let order: Order = sample_order()
+    let text: String = try json::serialize(order)
+    testing::expect_eq(
+        text,
+        "{\"lines\":[{\"sku\":\"A-1\",\"qty\":2,\"adjustment\":-3,\"ratio\":0.5},{\"sku\":\"B-2\",\"qty\":1,\"adjustment\":0,\"ratio\":1.25}],\"labels\":[\"gift\",\"rush\"],\"stock\":{\"A-1\":10,\"a.b\":0},\"profile\":{\"id\":7,\"customerName\":\"Ada\",\"coupon\":null,\"status\":\"open\",\"retries\":3,\"active\":true,\"total\":12.5,\"priority\":2,\"blob\":\"AQL/\"},\"payment\":{\"type\":\"card\",\"last4\":\"4242\"},\"comment\":{\"text\":\"leave at the door\",\"children\":[{\"text\":\"thanks\",\"children\":[]}]}}",
+    )
+    testing::expect_eq(try json::deserialize<Order>(own text), order)
+}
+
+test "a batch of orders" {
+    var orders = List<Order>.new()
+    orders->push(sample_order())
+    orders->push(sample_order())
+    let batch = Batch{ orders: own orders }
+    let text: String = try json::serialize(batch)
+    testing::expect_eq(try json::deserialize<Batch>(own text), batch)
+}
+
+test "indented JSON for people" {
+    let line = Line{ sku: "A-1", qty: 2, adjustment: -3, ratio: 0.5 }
+    testing::expect_eq(try json::serialize_indented(line, 2), """
+        {
+          "sku": "A-1",
+          "qty": 2,
+          "adjustment": -3,
+          "ratio": 0.5
+        }
+        """.trim_end())
+    let empty = Comment{ text: "", children: List<Comment>.new() }
+    testing::expect_eq(try json::serialize_indented(empty, 4), """
+        {
+            "text": "",
+            "children": []
+        }
+        """.trim_end())
+}
+
+test "a list at the top" {
+    var lines = List<Line>.new()
+    lines->push(Line{ sku: "A-1", qty: 2, adjustment: -3, ratio: 0.5 })
+    lines->push(Line{ sku: "B-2", qty: 1, adjustment: 0, ratio: 1.25 })
+    let text: String = try json::serialize(lines)
+    testing::expect_eq(
+        text,
+        "[{\"sku\":\"A-1\",\"qty\":2,\"adjustment\":-3,\"ratio\":0.5},{\"sku\":\"B-2\",\"qty\":1,\"adjustment\":0,\"ratio\":1.25}]",
+    )
+    testing::expect_eq(try json::deserialize<List<Line>>(own text), lines)
+    let none: List<Line> = try json::deserialize<List<Line>>(" [ ] ")
+    testing::expect_eq(none.len(), 0)
+}
+
+test "text: escapes written and read, other text as it is" {
+    let comment = Comment{
+        text: "a \"quote\", a \\, a tab\t, a bell \u{7}, an escape \u{1b}, été 🚀",
+        children: List<Comment>.new(),
+    }
+    let text: String = try json::serialize(comment)
+    testing::expect_eq(
+        text,
+        "{\"text\":\"a \\\"quote\\\", a \\\\, a tab\\t, a bell \\u0007, an escape \\u001B, été 🚀\",\"children\":[]}",
+    )
+    testing::expect_eq(try json::deserialize<Comment>(own text), comment)
+    let escaped = "{\"text\": \"\\u00e9t\\u00E9 \\ud83d\\ude80 \\/\", \"children\": []}"
+    let unescaped: Comment = try json::deserialize<Comment>(own escaped)
+    testing::expect_eq(unescaped.text, "été 🚀 /")
+}
+
+test "an escaped key matches its field" {
+    let text = "{\"\\u0073ku\": \"A-1\", \"qty\": 2, \"adjust\\u006dent\": 1, \"ratio\": 1}"
+    let line: Line = try json::deserialize<Line>(own text)
+    testing::expect_eq(line.sku, "A-1")
+}
+
+test "numbers: the integer range, -0, integer spellings of floats" {
+    let text = "{\"sku\": \"x\", \"qty\": 4294967295, \"adjustment\": -9223372036854775808, \"ratio\": 3}"
+    let line: Line = try json::deserialize<Line>(own text)
+    testing::expect_eq(line.qty, 4294967295)
+    testing::expect_eq(line.adjustment, -9223372036854775808)
+    testing::expect_eq(line.ratio, 3.0)
+    // Just past halfway between 1 and the next `f32`: rounded once, up; through an `f64`, to 1.
+    let up: f32 = (try json::deserialize<Single>("1.00000005960464477539062501")).value
+    testing::expect_eq(f32.to_bits(up), 0x3F800001)
+    testing::expect_eq((try json::deserialize<Count>("-0")).value, 0)
+    testing::expect_eq(
+        (try json::deserialize<Count>("18446744073709551615")).value,
+        18446744073709551615,
+    )
+}
+
+// A number at the top: a built-in type implements no `serde::Deserialize` yet, so a type
+// around it reads it.
+struct Single implements serde::Deserialize {
+    value: f32,
+}
+
+fn Single.deserialize(d: mut serde::Deserializer) Single!serde::DeserializeError {
+    return Single{ value: try f32.deserialize(mut d) }
+}
+
+struct Count implements serde::Deserialize {
+    value: u64,
+}
+
+fn Count.deserialize(d: mut serde::Deserializer) Count!serde::DeserializeError {
+    return Count{ value: try u64.deserialize(mut d) }
+}
+
+test "a number kept as its text, exactly" {
+    let text = "{\"to\": \"ada@example.com\", \"total\": 12345678901234567890.123456789, \"note\": {\"text\": \"\", \"children\": []}}"
+    let invoice: Invoice = try json::deserialize<Invoice>(own text)
+    testing::expect_eq(invoice.total.text, "12345678901234567890.123456789")
+    testing::expect_eq(
+        try json::serialize(invoice),
+        "{\"to\":\"ada@example.com\",\"total\":12345678901234567890.123456789,\"note\":{\"text\":\"\",\"children\":[]}}",
+    )
+}
+
+test "unknown keys are skipped, whatever they hold" {
+    let text = "{\"sku\": \"A-1\", \"extra\": {\"a\": [1, 2.5e3, null, true, \"x\"]}, \"qty\": 2, \"adjustment\": 1, \"ratio\": 1, \"extra\": 0}"
+    let line: Line = try json::deserialize<Line>(own text)
+    testing::expect_eq(line.sku, "A-1")
+}

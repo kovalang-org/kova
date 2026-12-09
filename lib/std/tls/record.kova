@@ -1,0 +1,350 @@
+// The record layer of TLS 1.3 (RFC 8446, 5) and 1.2 (RFC 5246, 6.2): a record's header
+// read, and its body sealed and opened under one direction's key, with the nonce of its
+// sequence number. A peer's record that is wrong is a `Refused`, the alert the connection
+// sends for it; a panic is this module's own mistake, as a record sealed past the limit.
+import std
+import std::crypto
+
+// The content types of a record (RFC 8446, 5.1).
+const CHANGE_CIPHER_SPEC: u8 = 20
+const ALERT: u8 = 21
+const HANDSHAKE: u8 = 22
+const APPLICATION_DATA: u8 = 23
+
+// The length of a record's header: its type, the legacy version and its body's length.
+const HEADER_LEN: usize = 5
+
+// The most bytes of content one record holds (RFC 8446, 5.1).
+const MAX_CONTENT: usize = 16384
+
+// The most bytes a protected record's body holds (RFC 8446, 5.2): the content, its type, its
+// padding and the AEAD's tag.
+const MAX_SEALED: usize = MAX_CONTENT + 256
+
+// The most bytes a protected TLS 1.2 record's body holds (RFC 5246, 6.2.3), of any type.
+const MAX_SEALED12: usize = MAX_CONTENT + 2048
+
+// The length of the explicit part of a TLS 1.2 AES-GCM record's nonce, sent before its
+// ciphertext (RFC 5288, 3).
+const EXPLICIT_NONCE_LEN: usize = 8
+
+// The length of the tag of every AEAD TLS uses.
+const TAG_LEN: usize = 16
+
+// The length of a record's nonce, and of the IV it is made from.
+const IV_LEN: usize = 12
+
+// Why a peer's record is refused, each the alert the connection sends then (RFC 8446, 6.2).
+enum Refused implements std::Error, std::Equality {
+    // `bad_record_mac`: the record doesn't open under the key: changed on the way, sealed
+    // under another key, or out of order.
+    BadRecordMac,
+    // `record_overflow`: longer than a record may be: a body past 2^14 + 256 bytes sealed,
+    // or 2^14 plain, or opened to more than 2^14 + 1, its content, type and padding.
+    RecordOverflow,
+    // `unexpected_message`: a record of no type TLS has, or opened to no type, all of it
+    // zeros, or to a change_cipher_spec, which goes only unprotected (RFC 8446, 5).
+    UnexpectedMessage,
+    // The peer sent past the last sequence number its key may open: it had to update it
+    // (RFC 8446, 5.3).
+    TooManyRecords,
+}
+
+// A record's header (RFC 8446, 5.1): its type, and the length of the body after it.
+struct Header {
+    content_type: u8,
+    length: usize,
+}
+
+// The header `bytes` hold, as read from the peer. Its legacy version is ignored, as RFC
+// 8446 says. A sealed record's body holds 2^14 + 256 bytes at most, and a plain one's 2^14;
+// where `sealed12`, under a TLS 1.2 key, one of any type 2^14 + 2048 (RFC 5246, 6.2.3).
+fn Header.parse(bytes: [5]u8, sealed12: bool) Header!Refused {
+    let content_type: u8 = bytes[0]
+    if content_type < CHANGE_CIPHER_SPEC || content_type > APPLICATION_DATA {
+        return Refused.UnexpectedMessage
+    }
+    let length = usize(u16.from_big_endian(bytes[3..<5]))
+    let most: usize
+    if sealed12 {
+        most = MAX_SEALED12
+    } else if content_type == APPLICATION_DATA {
+        most = MAX_SEALED
+    } else {
+        most = MAX_CONTENT
+    }
+    if length > most {
+        return Refused.RecordOverflow
+    }
+    return Header{ content_type: content_type, length: length }
+}
+
+// A record opened: its content and its type.
+struct Opened {
+    content_type: u8,
+    content: List<u8>,
+}
+
+// The keys of one stage of a connection for one side: those it seals its records with, and
+// those it opens its peer's with.
+struct RecordKeys {
+    write: RecordKey,
+    read: RecordKey,
+}
+
+// This side's KeyUpdate (RFC 8446, 4.6.3), update_not_requested, sealed as the last record
+// of the write key, which it then updates (7.2).
+fn (k: mut RecordKeys)->update_write() List<u8> {
+    let record: List<u8> = k.write->seal(HANDSHAKE, message(KEY_UPDATE, [u8(0)]), 0)
+    k.write = k.write.updated()
+    return record
+}
+
+// One direction's key (RFC 8446, 5.2, 5.3): the traffic secret, its AEAD key and IV, and
+// the sequence number of the next record, from 0, which makes its nonce. A key seals
+// records numbered below its suite's limit, and opens them until the number would wrap. A
+// TLS 1.2 key (`tls12`) has no traffic secret: its `secret` is empty.
+struct RecordKey {
+    suite: Suite,
+    secret: crypto::Secret,
+    key: crypto::AeadKey,
+    iv: crypto::Secret,
+    next: u64,
+}
+
+// The key of the traffic secret `secret`: its `key` and `iv` (RFC 8446, 7.3).
+fn RecordKey.new(suite: Suite, secret: own crypto::Secret) RecordKey {
+    let hash: crypto::HashAlgorithm = suite.hash_algorithm()
+    let key: crypto::Secret = expand_label(hash, secret, "key", "", suite.aead().key_len())
+    let iv: crypto::Secret = expand_label(hash, secret, "iv", "", IV_LEN)
+    return RecordKey{
+        suite: suite,
+        secret: own secret,
+        key: suite.aead_key(key.bytes()),
+        iv: own iv,
+        next: 0,
+    }
+}
+
+// A TLS 1.2 key of `suite`, of the AEAD key `key` and the IV `iv` cut from the key block
+// (RFC 5246, 6.3). The nonce of a record is made as TLS 1.3's, the IV XORed with the
+// sequence number (`nonce`): ChaCha20-Poly1305's IV has 12 bytes (RFC 7905, 2), AES-GCM's 4,
+// the salt, here followed by 8 zeros, so the XOR makes the nonce RFC 5288 names, the salt
+// then the sequence number, whose 8 bytes go before the ciphertext, explicit (3).
+fn RecordKey.tls12(suite: Suite, key: []u8, iv: []u8) RecordKey {
+    var nonce = List<u8>.filled(IV_LEN, 0)
+    nonce[..<iv.len()] = iv
+    return RecordKey{
+        suite: suite,
+        secret: crypto::Secret.from(""),
+        key: suite.aead_key(key),
+        iv: crypto::Secret.from(nonce),
+        next: 0,
+    }
+}
+
+// Whether the suite's records carry the explicit part of their nonce: TLS 1.2's AES-GCM.
+fn (s: Suite).explicit_nonce() bool {
+    return s.tls12() && s.aead() != crypto::AeadAlgorithm.ChaCha20Poly1305
+}
+
+// The key of the next traffic secret, after a KeyUpdate (RFC 8446, 7.2), which replaces
+// this one: dropped, its secret is wiped, as 7.2 asks.
+fn (k: RecordKey).updated() RecordKey {
+    let hash: crypto::HashAlgorithm = k.suite.hash_algorithm()
+    let next: crypto::Secret = expand_label(hash, k.secret, "traffic upd", "", hash.digest_length())
+    return RecordKey.new(k.suite, own next)
+}
+
+// The AEAD key of `suite` whose bytes are `bytes`: a suite this side offered or took, which
+// is an AES-GCM only where the machine runs it, so its `CryptoError` is this module's own
+// mistake.
+fn (suite: Suite).aead_key(bytes: []u8) crypto::AeadKey {
+    let key: crypto::AeadKey!crypto::CryptoError = crypto::AeadKey.new(suite.aead(), bytes)
+    if key.error != null {
+        panic("tls::RecordKey.new of ${suite}, which this machine can't run: ${key.error}")
+    }
+    return key
+}
+
+// The most records one key seals (RFC 8446, 5.5): AES-GCM's 2^24.5, rounded down, the
+// RFC's bound for a safety margin of about 2^-57; ChaCha20-Poly1305's sequence number wraps
+// first, so its last is `u64.MAX - 1`. A key opens records until its number would wrap: the
+// limit is the sealer's to keep, by a KeyUpdate, as Go and BoringSSL read. TLS 1.2 has no
+// KeyUpdate, nor a limit but the sequence number's wrap (RFC 5246, 6.1), as Go and
+// BoringSSL keep: 2^64 records, which no connection reaches.
+fn (s: Suite).record_limit() u64 {
+    match s {
+        Suite.Aes128GcmSha256, Suite.Aes256GcmSha384 => return 23726566
+        Suite.ChaCha20Poly1305Sha256,
+        Suite.EcdheEcdsaAes128GcmSha256,
+        Suite.EcdheRsaAes128GcmSha256,
+        Suite.EcdheEcdsaAes256GcmSha384,
+        Suite.EcdheRsaAes256GcmSha384,
+        Suite.EcdheEcdsaChaCha20Poly1305Sha256,
+        Suite.EcdheRsaChaCha20Poly1305Sha256 => return u64.MAX
+    }
+}
+
+// Whether the key has room for one record more, at most: the writer seals its KeyUpdate in
+// it, then updates the key. Never a TLS 1.2 key's, which can't be updated.
+fn (k: RecordKey).due() bool {
+    return !k.suite.tls12() && k.next >= k.suite.record_limit() - 1
+}
+
+// The nonce of the next record (RFC 8446, 5.3): the IV, its last 8 bytes XORed with the
+// sequence number, big-endian.
+fn (k: RecordKey).nonce() [12]u8 {
+    var nonce = [12]u8.filled(0)
+    nonce[..] = k.iv.bytes()
+    for i in 0..<8 {
+        nonce[IV_LEN - 1 - i] ^= u8((k.next >> u64(8 * i)) & 0xff)
+    }
+    return nonce
+}
+
+// The record of `content`, of type `content_type`, sealed as the next one under this key
+// (RFC 8446, 5.2): the header, then the body, which holds the content, its type and
+// `padding` zeros (5.4), then the tag. Content and padding past 2^14 bytes, or a key past
+// its suite's limit, panics: the writer splits the content, and updates the key when `due`.
+fn (k: mut RecordKey)->seal(content_type: u8, content: []u8, padding: usize) List<u8> {
+    if content.len() > MAX_CONTENT || padding > MAX_CONTENT - content.len() {
+        panic("tls::RecordKey.seal of ${content.len()} bytes and ${padding} of padding, past the 2^14 + 1 a record holds")
+    }
+    if k.next >= k.suite.record_limit() {
+        panic("tls::RecordKey.seal past the key's last record: update the key first")
+    }
+    if k.suite.tls12() {
+        return k->seal12(content_type, content)
+    }
+    var inner = List<u8>.new()
+    inner->append(content)
+    inner->push(content_type)
+    inner->append(List<u8>.filled(padding, 0))
+    let length: usize = inner.len() + TAG_LEN
+    var record = List<u8>.new()
+    record->push(APPLICATION_DATA)
+    record->push(0x03)
+    record->push(0x03)
+    put16(mut record, u16(length))
+    let sealed: List<u8> = k.key.seal(k.nonce(), record, inner)
+    k.next += 1
+    record->append(own sealed)
+    return record
+}
+
+// The record whose header is `header`, as read, and whose body is `body`, opened as the
+// next one under this key: its content, and the type the last byte that isn't zero gives,
+// the padding after it stripped (RFC 8446, 5.4). The scan for it shows how long the
+// padding is, and nothing else. A protected record's outer type is application data (5.2):
+// one of another type, under a key, is refused, as is one opened to a change_cipher_spec (5).
+fn (k: mut RecordKey)->open(header: [5]u8, body: []u8) Opened!Refused {
+    if k.suite.tls12() {
+        return try k->open12(header, body)
+    }
+    if header[0] != APPLICATION_DATA {
+        return Refused.UnexpectedMessage
+    }
+    if body.len() > MAX_SEALED {
+        return Refused.RecordOverflow
+    }
+    if k.next == u64.MAX {
+        return Refused.TooManyRecords
+    }
+    var inner: List<u8>!crypto::CryptoError = k.key.open(k.nonce(), header, body)
+    if inner.error != null {
+        return Refused.BadRecordMac
+    }
+    k.next += 1
+    if inner.len() > MAX_CONTENT + 1 {
+        return Refused.RecordOverflow
+    }
+    var end: usize = inner.len()
+    for end > 0 && inner[end - 1] == 0 {
+        end -= 1
+    }
+    if end == 0 || inner[end - 1] == CHANGE_CIPHER_SPEC {
+        return Refused.UnexpectedMessage
+    }
+    let content_type: u8 = inner[end - 1]
+    inner->keep_first(end - 1)
+    return Opened{ content_type: content_type, content: own inner }
+}
+
+// The additional data of a TLS 1.2 record (RFC 5246, 6.2.3.3): its sequence number, its
+// type, the version, and the length of its content.
+fn (k: RecordKey).additional_data(content_type: u8, length: usize) List<u8> {
+    var aad = List<u8>.new()
+    for i in 0..<8 {
+        aad->push(u8((k.next >> u64(56 - 8 * i)) & 0xff))
+    }
+    aad->push(content_type)
+    put16(mut aad, TLS12)
+    put16(mut aad, u16(length))
+    return aad
+}
+
+// The TLS 1.2 record of `content`, of type `content_type`, sealed as the next one under this
+// key (RFC 5246, 6.2.3.3): the header, of the content's own type, then the explicit nonce
+// where the suite has one (RFC 5288, 3), the ciphertext and the tag.
+fn (k: mut RecordKey)->seal12(content_type: u8, content: []u8) List<u8> {
+    let nonce: [12]u8 = k.nonce()
+    let sealed: List<u8> = k.key.seal(
+        nonce,
+        k.additional_data(content_type, content.len()),
+        content,
+    )
+    k.next += 1
+    let explicit: usize
+    if k.suite.explicit_nonce() {
+        explicit = EXPLICIT_NONCE_LEN
+    } else {
+        explicit = 0
+    }
+    var record = List<u8>.new()
+    record->push(content_type)
+    put16(mut record, TLS12)
+    put16(mut record, u16(explicit + sealed.len()))
+    record->append(nonce[(IV_LEN - explicit)..])
+    record->append(own sealed)
+    return record
+}
+
+// The TLS 1.2 record whose header is `header` and whose body is `body`, opened as the next
+// one under this key: its content, of the header's type. The additional data names this
+// side's sequence number and TLS 1.2, so a record replayed, reordered, or of another
+// version doesn't open; AES-GCM's nonce is the salt then the record's explicit part, as the
+// sender chose it (RFC 5288, 3). Opened past 2^14 bytes, `RecordOverflow` (RFC 5246, 6.2.3).
+fn (k: mut RecordKey)->open12(header: [5]u8, body: []u8) Opened!Refused {
+    if body.len() > MAX_SEALED12 {
+        return Refused.RecordOverflow
+    }
+    if k.next == u64.MAX {
+        return Refused.TooManyRecords
+    }
+    var nonce: [12]u8 = k.nonce()
+    let from: usize
+    if k.suite.explicit_nonce() {
+        if body.len() < EXPLICIT_NONCE_LEN {
+            return Refused.BadRecordMac
+        }
+        nonce[(IV_LEN - EXPLICIT_NONCE_LEN)..] = body[..<EXPLICIT_NONCE_LEN]
+        from = EXPLICIT_NONCE_LEN
+    } else {
+        from = 0
+    }
+    let sealed: []u8 = body[from..]
+    if sealed.len() < TAG_LEN {
+        return Refused.BadRecordMac
+    }
+    let aad: List<u8> = k.additional_data(header[0], sealed.len() - TAG_LEN)
+    let content: List<u8>!crypto::CryptoError = k.key.open(nonce, aad, sealed)
+    if content.error != null {
+        return Refused.BadRecordMac
+    }
+    k.next += 1
+    if content.len() > MAX_CONTENT {
+        return Refused.RecordOverflow
+    }
+    return Opened{ content_type: header[0], content: own content }
+}

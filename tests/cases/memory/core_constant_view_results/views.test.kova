@@ -1,0 +1,163 @@
+import std
+import std::testing
+
+// Each view below addresses a constant's storage, which outlives every
+// frame, so it stays valid after the function that made it returns.
+const MANY: [4]u32 = [10, 20, 30, 40]
+const GRID: [2][4]u32 = [[1, 2, 3, 4], [10, 20, 30, 40]]
+const WAITS: [3]std::Duration = [5ms, 7ms, 9ms]
+
+fn tail(a: [4]u32) []u32 in a {
+    return a[1..]
+}
+
+fn optional_tail(a: ?[4]u32) []u32 in a {
+    if a == null {
+        panic("missing row")
+    }
+    return a[1..]
+}
+
+fn row_tail(g: [2][4]u32, i: usize) []u32 in g {
+    return g[i][1..]
+}
+
+fn rest<T>(a: [4]T) []T in a {
+    return a[1..]
+}
+
+fn later(a: [3]std::Duration) []std::Duration in a {
+    return a[1..]
+}
+
+iterator tails(a: [4]u32) []u32 in a {
+    yield a[1..]
+}
+
+interface Slicer {
+    fn (s: Self).tail_of(a: [4]u32) []u32 in a
+}
+
+struct Fixed implements Slicer {
+    skip: usize,
+}
+
+fn (f: Fixed).tail_of(a: [4]u32) []u32 in a {
+    return a[f.skip..]
+}
+
+// `xs` is never chosen: `pick` returns a view of a constant through a call.
+fn pick(xs: []u32, how: usize, i: usize) []u32 in xs {
+    if how == 0 {
+        return xs
+    }
+    if how == 1 {
+        return tail(MANY)
+    }
+    if how == 2 {
+        return optional_tail(MANY)
+    }
+    if how == 3 {
+        return optional_tail(GRID[i])
+    }
+    if how == 4 {
+        return row_tail(GRID, i)
+    }
+    if how == 5 {
+        return rest(MANY)
+    }
+    if how == 6 {
+        let held: []u32 = tail(MANY)
+        return held
+    }
+    if how == 7 {
+        for piece in tails(MANY) {
+            return piece
+        }
+    }
+    return xs
+}
+
+fn virtual(s: Slicer, xs: []u32, use_input: bool) []u32 in xs {
+    if use_input {
+        return xs
+    }
+    return s.tail_of(MANY)
+}
+
+fn waits(xs: []std::Duration) []std::Duration in xs {
+    if xs.len() > 0 {
+        return xs
+    }
+    return later(WAITS)
+}
+
+// Reuse the stack after the functions that made the views have returned.
+fn clobber(n: u32) u32 {
+    var a = [64]u32.filled(n)
+    for i in 0..<64 {
+        a[i] = a[i] * 3 + u32(i)
+    }
+    return a[5] + a[63]
+}
+
+fn picked(how: usize) bool {
+    let empty: [0]u32 = []
+    let xs: []u32 = pick(empty[0..], how, 1)
+    return clobber(7001) == 42074 && xs.len() == 3 && xs[0] == 20 && xs[2] == 40
+}
+
+test "a view of a whole constant returned through a call" {
+    testing::expect(picked(1))
+    testing::expect(picked(5))
+    testing::expect(picked(6))
+}
+
+test "a nullable formal addresses the constant or its row" {
+    testing::expect(picked(2))
+    testing::expect(picked(3))
+}
+
+test "a row of a whole constant returned through a call" {
+    testing::expect(picked(4))
+}
+
+test "an iterator yields a view of a whole constant" {
+    testing::expect(picked(7))
+}
+
+test "a virtual call returns a view of a whole constant" {
+    let empty: [0]u32 = []
+    let xs: []u32 = virtual(Fixed{ skip: 1 }, empty[0..], false)
+    testing::expect(clobber(7001) == 42074)
+    testing::expect(xs.len() == 3 && xs[0] == 20 && xs[2] == 40)
+}
+
+test "a view of a constant of records returned through a call" {
+    let empty: [0]std::Duration = []
+    let ds: []std::Duration = waits(empty[0..])
+    testing::expect(clobber(7001) == 42074)
+    testing::expect(ds.len() == 2 && ds[0] == 7ms && ds[1] == 9ms)
+}
+
+const CUBE: [2][2][4]u32 = [[[1, 2, 3, 4], [5, 6, 7, 8]], [[9, 9, 9, 9], [10, 20, 30, 40]]]
+
+// A row two items deep in a constant is borrowed in the constant's storage.
+fn deep_row(xs: []u32, i: usize, j: usize, nullable: bool) []u32 in xs {
+    if xs.len() > 0 {
+        return xs
+    }
+    if nullable {
+        return optional_tail(CUBE[i][j])
+    }
+    return tail(CUBE[i][j])
+}
+
+test "a row two items deep in a constant returned through a call" {
+    let empty: [0]u32 = []
+    let xs: []u32 = deep_row(empty[0..], 1, 1, false)
+    let ys: []u32 = deep_row(empty[0..], 1, 1, true)
+    testing::expect(clobber(7001) == 42074)
+    testing::expect(xs.len() == 3 && xs[0] == 20 && xs[2] == 40)
+    testing::expect(ys.len() == 3 && ys[0] == 20 && ys[2] == 40)
+}

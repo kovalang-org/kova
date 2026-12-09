@@ -1,0 +1,152 @@
+import std
+import std::ptr
+
+// A C handle of a library whose rules nobody read: it stays on the task that made it.
+struct Db {
+    raw: Ptr<u8>,
+    count: u32,
+}
+
+enum Slot {
+    Empty,
+    Open {
+        db: Db,
+    },
+}
+
+struct App {
+    db: std::Mutex<Db>,
+}
+
+fn (db: Db).read() u32 {
+    return db.count
+}
+
+fn (db: mut Db)->change() {
+    db.count += 1
+}
+
+fn kept(n: u32, db: own Db) u32 {
+    let held = own db
+    return held.count + n
+}
+
+fn first(n: u32, db: ?Db) u32 {
+    if db == null {
+        return n
+    }
+    return db.count
+}
+
+fn all(n: u32, dbs: List<Db>) u32 {
+    return n + u32(dbs.len())
+}
+
+fn named(n: u32, dbs: Map<String, Db>) u32 {
+    return n + u32(dbs.len())
+}
+
+fn pair(n: u32, dbs: [2]Db) u32 {
+    return n + dbs[0].count
+}
+
+fn (s: Slot).count() u32 {
+    match s {
+        Slot.Empty => return 0
+        Slot.Open => return s.db.count
+    }
+}
+
+fn (a: App).count() u32 {
+    lock a.db {
+        return a.db.count
+    }
+}
+
+fn bare(n: u32, p: Ptr<u8>) u32 {
+    return n + u32(ptr::read(p))
+}
+
+fn ends(n: u32, ps: [2]Ptr<u8>) u32 {
+    return n + u32(ptr::read(ps[0]))
+}
+
+fn opened(n: u32, raw: Ptr<u8>) Db {
+    return Db{ raw: raw, count: n }
+}
+
+// Borrowed read-only, borrowed with `mut` or given, each is a use on another thread.
+fn uses(
+    n: u32,
+    db: mut Db,
+    maybe: ?Db,
+    dbs: List<Db>,
+    by_name: Map<String, Db>,
+    pairs: [2]Db,
+    s: Slot,
+    a: App,
+    p: Ptr<u8>,
+    ps: [2]Ptr<u8>,
+    io: std::Io,
+) {
+    var counts = List<u32>.new()
+    taskgroup (io) {
+        counts->push(spawn db.read())
+        spawn db->change()
+        counts->push(spawn first(1, null))
+        counts->push(spawn first(1, maybe))
+        counts->push(spawn all(1, dbs))
+        counts->push(spawn named(1, by_name))
+        counts->push(spawn pair(1, pairs))
+        counts->push(spawn s.count())
+        counts->push(spawn a.count())
+        counts->push(spawn bare(1, p))
+        counts->push(spawn ends(1, ps))
+    }
+}
+
+fn given(p: Ptr<u8>, io: std::Io) u32 {
+    let db = opened(1, p)
+    var n: u32 = 0
+    taskgroup (io) {
+        n = spawn kept(1, own db)
+    }
+    return n
+}
+
+// What comes back from a task has come from another thread.
+fn made(p: Ptr<u8>, io: std::Io) u32 {
+    var db = opened(0, p)
+    taskgroup (io) {
+        db = spawn opened(2, p)
+    }
+    return db.count
+}
+
+// A handle a task keeps in a `std::Mutex`, and a `std::Handle` to one, go nowhere.
+fn kept_here(n: u32, db: own Db) u32 {
+    let m = std::Mutex<Db>.new(own db)
+    lock m {
+        return m.count + n
+    }
+}
+
+// An error that holds a pointer comes back from another thread too.
+struct Failed implements std::Error {
+    at: Ptr<u8>,
+}
+
+fn checked(n: u32, p: Ptr<u8>) u32!Failed {
+    if n == 0 {
+        return Failed{ at: p }
+    }
+    return n
+}
+
+fn passed(p: Ptr<u8>, io: std::Io) u32!Failed {
+    var n: u32 = 0
+    taskgroup (io) {
+        n = try spawn checked(1, p)
+    }
+    return n
+}

@@ -1,0 +1,130 @@
+struct Narrow {
+    x: f32,
+    y: f32,
+    z: f32,
+}
+
+fn (r: Narrow).swapped() Narrow {
+    return Narrow{ x: r.y, y: r.x, z: r.z }
+}
+
+fn narrow(zero: u32, nan: u32, tag: f32, which: bool) u32 {
+    let source = Narrow{ x: f32.from_bits(zero), y: f32.from_bits(nan), z: tag }
+    var copy: Narrow = source
+    if which {
+        copy = source.swapped()
+    } else {
+        copy.x = f32.from_bits(nan ^ 0x8000_0000)
+        copy.y = source.x
+    }
+    if f32.to_bits(copy.y) != zero || copy.z != tag {
+        return 0
+    }
+    return f32.to_bits(copy.x)
+}
+
+struct Mixed {
+    tag: u16,
+    x: f32,
+    y: f64,
+    z: f64,
+}
+
+fn padded(n: usize, bits32: u32, bits64: u64) bool {
+    // A word copy spans the u16, padding, and the f32.
+    let source = Mixed{ tag: u16(n), x: f32.from_bits(bits32), y: f64.from_bits(bits64), z: -0.0 }
+    let copy: Mixed = source
+    return (
+        usize(copy.tag) == n
+        && f32.to_bits(copy.x) == bits32
+        && f64.to_bits(copy.y) == bits64
+        && f64.to_bits(copy.z) == 0x8000_0000_0000_0000
+    )
+}
+
+enum Payload {
+    Float {
+        value: f64,
+    },
+    Bits {
+        value: u64,
+    },
+    Empty,
+}
+
+fn tagged(arm: usize, bits: u64) ?u64 {
+    let source: Payload
+    if arm == 1 {
+        source = Payload.Float{ value: f64.from_bits(bits) }
+    } else if arm == 2 {
+        source = Payload.Bits{ value: ~bits }
+    } else {
+        source = Payload.Empty
+    }
+    let copy: Payload = source
+    match copy {
+        Payload.Float => return f64.to_bits(copy.value)
+        Payload.Bits => return ~copy.value
+        Payload.Empty => return null
+    }
+}
+
+fn maybe(present: bool, bits: u64) ?Mixed {
+    if present {
+        return Mixed{ tag: 2, x: -0.0, y: f64.from_bits(bits), z: 1.0 }
+    }
+    return null
+}
+
+fn optional(present: bool, bits: u64) u64 {
+    let source: ?Mixed = maybe(present, bits)
+    let copy: ?Mixed = source
+    if copy != null {
+        return f64.to_bits(copy.y)
+    }
+    return 0
+}
+
+fn lanes(n: usize, bits: u64) bool {
+    let x: f64 = f64.from_bits(bits)
+    let pair: [2]f64 = [x, -0.0]
+    let array: [3]f64 = [-0.0, x, 1.0]
+    let snapshot: [3]f64 = array
+    let vector: f64x2 = f64x2.load(pair)
+    let saved: f64x2 = vector
+    var out: [2]f64 = [1.0, 2.0]
+    saved.store(mut out)
+    return (
+        f64.to_bits(snapshot[1]) == bits
+        && f64.to_bits(snapshot[n]) == bits
+        && f64.to_bits(out[0]) == bits
+        && f64.to_bits(out[1]) == 0x8000_0000_0000_0000
+    )
+}
+
+fn main(args: []String) u8 {
+    let n: usize = args.len()
+    // These NaNs have nonzero payloads and a clear quiet bit.
+    let nan32: u32 = 0x7F80_0042 | u32(n)
+    let nan64: u64 = 0x7FF0_0000_0000_0042 | u64(n)
+    let zero: u32 = 0x8000_0000
+    if (
+        narrow(zero, nan32, f32(n), n == 1) != nan32
+        || narrow(zero, nan32, f32(n), n != 1) != (nan32 ^ 0x8000_0000)
+    ) {
+        return 1
+    }
+    if !padded(n, nan32, nan64) {
+        return 2
+    }
+    if tagged(n, nan64) != nan64 || tagged(n + 1, nan64) != nan64 || tagged(n - 1, nan64) != null {
+        return 3
+    }
+    if optional(n == 1, nan64) != nan64 || optional(n != 1, nan64) != 0 {
+        return 4
+    }
+    if !lanes(n, nan64) {
+        return 5
+    }
+    return 0
+}

@@ -1,0 +1,176 @@
+// Time limits (design/concurrency.md, Limits and stops): `io.within(d)` is the `io` it is
+// called on, narrowed to stop `d` from where it is written; every call and wait through it
+// then ends with `std::IoError.TimedOut`. It only narrows, and the `io` it was made from
+// runs on.
+import std
+import std::http
+import std::stderr
+import std::stdout
+import std::time
+
+// A page as `fetch` gives it: a 404 is a page too, and its status says so.
+pub struct Page {
+    pub url: String,
+    pub status: u16,
+    pub body: String,
+}
+
+// concurrency.md's `fetch`, as written.
+pub fn fetch(url: String, client: http::Client, io: std::Io) Page!std::IoError {
+    let io_request: std::Io = io.within(5s)  // five seconds from here, for the head and the body
+    let request = http::ClientRequest.new(http::Method.Get, url.clone())
+    var response: http::ClientResponse = try client.send(request, io_request)  // returns at the head
+    let body: String = try response.body->read_all(1024 * 1024, io_request)
+    return Page{ url: url.clone(), status: response.status, body: own body }
+}
+
+// A run's time limit over every attempt, and a request's over each: a request
+// whose own limit passes is tried again, until the run's ends it. Two limits, each
+// `TimedOut`, and `timed_out()` tells them apart: the run's is asked first, since a request
+// narrowed from it stops with it.
+pub fn fetch_retrying(
+    url: String,
+    client: http::Client,
+    run: std::Duration,
+    request: std::Duration,
+    io: std::Io,
+) Page!std::IoError {
+    let io_run: std::Io = io.within(run)
+    var attempt: u32 = 1
+    for {
+        let io_request: std::Io = io_run.within(request)
+        let page: Page!std::IoError = attempt_once(url, client, io_request)
+        if page.error == null {
+            return page
+        }
+        if io_run.timed_out() {
+            stderr::print("attempt ${attempt}: ${page.error}: the run's deadline, the end\n", io)
+            return page.error
+        }
+        if !io_request.timed_out() {
+            return page.error
+        }
+        stderr::print("attempt ${attempt}: ${page.error}: the request's deadline, again\n", io)
+        attempt += 1
+    }
+}
+
+// One attempt, under the limits of the `io` it is given.
+fn attempt_once(url: String, client: http::Client, io: std::Io) Page!std::IoError {
+    var response: http::ClientResponse = try client.send(
+        http::ClientRequest.new(http::Method.Get, url.clone()),
+        io,
+    )
+    let body: String = try response.body->read_all(1024 * 1024, io)
+    return Page{ url: url.clone(), status: response.status, body: own body }
+}
+
+// Why a task of these blocks failed.
+pub enum Fail implements std::Error, std::Equality, std::Format {
+    Bad,
+    Io {
+        cause: std::IoError,
+    },
+}
+
+pub fn (e: Fail).format(out: mut String) {
+    match e {
+        Fail.Bad => out->append("the task failed")
+        Fail.Io => out->append("${e.cause}")
+    }
+}
+
+// A time limit that has passed, in a block's header: its tasks still start, and each fails
+// at its first call through it. What each gives, in spawn order.
+pub fn late(io: std::Io) List<String> {
+    let io_timed: std::Io = io.within(1ms)
+    var said = List<String>.new()
+    if time::sleep(2ms, io).error != null {
+        return said
+    }
+    taskgroup (io_timed) {
+        for n in 1..=3 {
+            said->push(spawn say(n, io_timed))
+        }
+    }
+    return said
+}
+
+// Prints, which fails through an `io` whose time limit has passed: what happened.
+fn say(n: usize, io: std::Io) String {
+    let printed: !std::IoError = stdout::print("${n} printed\n", io)
+    return "${n} started, its print: ${printed.error}"
+}
+
+// A time limit that passes, then a cancel: the first task's limit, `deadline` from its
+// start, ends its sleep with `TimedOut`, then it waits on a channel through its `io` until
+// the second task fails, `failing` after the first has started. Each capability keeps the
+// reason it stopped with first.
+pub fn timed_then_cancelled(deadline: std::Duration, failing: std::Duration, io: std::Io) !Fail {
+    let started = std::Channel<u8>.new(1)
+    let idle = std::Channel<u8>.new(1)
+    taskgroup (io) {
+        try spawn outlast(deadline, own started.sender, idle.receiver, io)
+        try spawn fail_after(failing, own started.receiver, io)
+    }
+}
+
+fn outlast(
+    deadline: std::Duration,
+    started: own std::Sender<u8>,
+    idle: std::Receiver<u8>,
+    io: std::Io,
+) !Fail {
+    let io_timed: std::Io = io.within(deadline)
+    if started.send(1, io).error != null {
+        return Fail.Bad
+    }
+    let slept: !std::IoError = time::sleep(1h, io_timed)
+    stderr::print("the sleep: ${slept.error}\n", io)
+    let got: ?u8 = idle.receive(io)
+    stderr::print("the receive: ${got}, io cancelled: ${io.cancelled()}\n", io)
+    stderr::print(
+        "io_timed timed_out: ${io_timed.timed_out()}, cancelled: ${io_timed.cancelled()}\n",
+        io,
+    )
+}
+
+// Fails `d` after the other task has said it started.
+fn fail_after(d: std::Duration, started: own std::Receiver<u8>, io: std::Io) !Fail {
+    if started.receive(io) == null {
+        return Fail.Bad
+    }
+    let slept: !std::IoError = time::sleep(d, io)
+    if slept.error != null {
+        return Fail.Io{ cause: slept.error }
+    }
+    return Fail.Bad
+}
+
+// A cancel, then a time limit that passes: the first task's sleep through its limit ends
+// with `Cancelled` as the second task fails, once the first has started, and the first
+// computes on until the limit has passed twice over. The capability keeps the reason it
+// stopped with first. On the real clock only: a simulated one doesn't move while a task
+// computes.
+pub fn cancelled_then_timed(deadline: std::Duration, io: std::Io) !Fail {
+    let started = std::Channel<u8>.new(1)
+    taskgroup (io) {
+        try spawn outwait(deadline, own started.sender, io)
+        try spawn fail_after(0ns, own started.receiver, io)
+    }
+}
+
+fn outwait(deadline: std::Duration, started: own std::Sender<u8>, io: std::Io) !Fail {
+    let start: std::Instant = time::monotonic(io)
+    let io_timed: std::Io = io.within(deadline)
+    if started.send(1, io).error != null {
+        return Fail.Bad
+    }
+    let slept: !std::IoError = time::sleep(1h, io_timed)
+    stderr::print("the sleep: ${slept.error}\n", io)
+    for time::monotonic(io) - start < deadline + deadline {}
+    stderr::print(
+        "io_timed cancelled: ${io_timed.cancelled()}, timed_out: ${io_timed.timed_out()}\n",
+        io,
+    )
+}

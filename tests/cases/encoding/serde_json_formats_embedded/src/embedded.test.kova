@@ -1,0 +1,87 @@
+import std::json
+import std::serde
+import std::testing
+import wire::msgpack
+
+struct Embedded<T: serde::Deserialize> implements serde::Deserialize {
+    value: T,
+}
+
+fn Embedded<T>.deserialize(d: mut serde::Deserializer) Embedded<T>!serde::DeserializeError {
+    return Embedded<T>{ value: try serde::read_embedded(mut d, json::deserialize<T>) }
+}
+
+struct EmbeddedEnvelope<T: serde::Deserialize> implements serde::Deserialize {
+    payload: Embedded<T> #key("payload"),
+}
+
+fn expect_embedded_refusal<T: serde::Deserialize>(
+    text: String,
+    fault: serde::Fault,
+    path: String,
+    message: String,
+    json_byte: usize,
+    msgpack_byte: usize,
+) {
+    testing::expect_err(
+        json::deserialize<T>(text.clone()),
+        serde::DocumentError{
+            fault: fault,
+            path: path.clone(),
+            offset: json_byte,
+            message: message.clone(),
+        },
+    )
+    testing::expect_err(
+        msgpack::deserialize<T>(pack(text)),
+        serde::DocumentError{
+            fault: fault,
+            path: path.clone(),
+            offset: msgpack_byte,
+            message: message.clone(),
+        },
+    )
+}
+
+test "an embedded JSON refusal names the outer text even after unescaping" {
+    // The inner reader sees {"qty": true}; neither its byte 8 nor its path is in the outer document.
+    expect_embedded_refusal<List<EmbeddedEnvelope<Line>>>(
+        "[{\"payload\": \"{\\\"\\u0071ty\\\": true}\"}]",
+        serde::Fault.Invalid,
+        "[0].payload",
+        "embedded document: qty: expected an integer (byte 8)",
+        13,
+        10,
+    )
+}
+
+test "a document embedded as text can be read as Value, with its own path and byte on failure" {
+    expect_embedded_refusal<EmbeddedEnvelope<json::Value>>(
+        "{\"payload\":\"{\\\"x\\\":0,\\\"x\\\":1}\"}",
+        serde::Fault.Invalid,
+        "payload",
+        "embedded document: x: repeated key (byte 7)",
+        11,
+        9,
+    )
+    let text = "{\"payload\":\"123.40\"}"
+    let from_json: EmbeddedEnvelope<json::Value> = try json::deserialize<EmbeddedEnvelope<json::Value>>(
+        text.clone(),
+    )
+    let from_msgpack: EmbeddedEnvelope<json::Value> = try msgpack::deserialize<EmbeddedEnvelope<json::Value>>(
+        pack(text),
+    )
+    testing::expect_eq(from_json.payload.value.number(), "123.40")
+    testing::expect_eq(from_msgpack.payload.value.number(), "123.40")
+}
+
+test "a non-text outer value isn't an embedded document refusal" {
+    expect_embedded_refusal<EmbeddedEnvelope<json::Value>>(
+        "{\"payload\":0}",
+        serde::Fault.ExpectedText,
+        "payload",
+        "",
+        11,
+        9,
+    )
+}

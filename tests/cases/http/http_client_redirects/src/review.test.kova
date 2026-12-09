@@ -1,0 +1,112 @@
+import std
+import std::http
+import std::net
+import std::testing
+
+// These are raw response lines; the test must not let the header writer reject them
+// before the redirecting client reads them.
+test "a malformed Location line cannot be followed" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let request = http::ClientRequest.new(http::Method.Get, "http://a/start")
+    let sent = "GET /start HTTP/1.1\r\nhost: a\r\n\r\n"
+    for lines in [
+        "location: /one\x00two\r\n",
+        "location: /one\rtwo\r\n",
+        "location: /one\ncontent-length: 0\r\n",
+        "location: /one\r\n /two\r\n",
+        "location: //%61/end\r\n",
+        "location: //xn--bcher-kva%2eexample/end\r\n",
+        "location: //b\xc3\xbccher.example/end\r\n",
+    ] {
+        let reply = "HTTP/1.1 302 Found\r\nconnection: close\r\n${lines}\r\n"
+        try refused(request, Exchange{ sent: sent.clone(), reply: reply, .. }, io)
+    }
+}
+
+test "a fragment-only hop inherits the path and query, and an IDNA A-label folds case" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    var listener = try net::Listener.open("xn--bcher-kva.example:80", io)
+    var request = http::ClientRequest.new(
+        http::Method.Get,
+        "http://xn--bcher-kva.example/catalog?q=5#old",
+    )
+    request.headers->put("authorization", "same origin")
+    let sent = "GET /catalog?q=5 HTTP/1.1\r\nhost: xn--bcher-kva.example\r\nauthorization: same origin\r\n\r\n"
+    let steps: [_]Exchange = [
+        Exchange{ sent: sent.clone(), reply: redirect(302, "#new"), .. },
+        Exchange{
+            sent: sent.clone(),
+            reply: redirect(308, "//XN--BCHER-KVA.example:80/final"),
+            ..
+        },
+        Exchange{
+            sent: "GET /final HTTP/1.1\r\nhost: XN--BCHER-KVA.example:80\r\nauthorization: same origin\r\n\r\n",
+            reply: OK,
+            ..
+        },
+    ]
+    let answer: String
+    let io_request: std::Io = io.within(5s)
+    taskgroup (io) {
+        try spawn script(mut listener, steps, io_request)
+        answer = try spawn fetch(request, 5s, io)
+    }
+    testing::expect_eq(answer, "200 http://XN--BCHER-KVA.example:80/final#new yes")
+}
+
+// The redirect advertises keep-alive and an incomplete body. The peer holds the old
+// connection open until the client closes it. Only then does it accept the next hop.
+fn unread_redirect(listener: mut net::Listener, location: String, io: std::Io) !std::IoError {
+    var old: net::Connection = try listener->accept(io)
+    let sent = "GET /start HTTP/1.1\r\nhost: a\r\n\r\n"
+    var got = List<u8>.filled(sent.len(), 0)
+    var n: usize = 0
+    for n < got.len() {
+        let part: ?[]u8 = try old->read(mut got[n..], io)
+        if part == null {
+            return std::IoError.Reset
+        }
+        n += part.len()
+    }
+    testing::expect_eq(String.from(own got), sent)
+    try old->write(
+        "HTTP/1.1 307 Found\r\nlocation: ${location}\r\ncontent-length: 100\r\n\r\npart",
+        io,
+    )
+    var one: [_]u8 = [u8(0)]
+    let more: ?[]u8 = try old->read(mut one, io)
+    testing::expect(more == null)
+    if location == "/end" {
+        let steps: [_]Exchange = [
+            Exchange{ sent: "GET /end HTTP/1.1\r\nhost: a\r\n\r\n", reply: OK, .. },
+        ]
+        try script(mut listener, steps, io)
+    }
+}
+
+test "an unread intermediate keep-alive connection closes on both follow and refusal" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    for location in ["/end", "ftp://a/end"] {
+        let destination: String = location.clone()
+        var listener = try net::Listener.open("a:80", io)
+        let request = http::ClientRequest.new(http::Method.Get, "http://a/start")
+        let io_request: std::Io = io.within(9s)
+        let answer: String!std::IoError
+        taskgroup (io) {
+            try spawn unread_redirect(mut listener, destination, io_request)
+            answer = spawn fetch(request, 5s, io)
+        }
+        if location == "/end" {
+            if answer.error != null {
+                panic("redirect fetch failed: ${answer.error:?}")
+            }
+            testing::expect_eq(answer, "200 http://a/end yes")
+        } else {
+            testing::expect(answer.error == std::IoError.RedirectFailed)
+        }
+    }
+}

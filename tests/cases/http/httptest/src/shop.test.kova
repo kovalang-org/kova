@@ -1,0 +1,154 @@
+import std
+import std::http
+import std::httptest
+import std::testing
+import std::time
+
+test "an unknown id is 404" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let got: httptest::Recorded = try httptest::call(
+        routes(),
+        App.new(std::Stop.new()),
+        http::ClientRequest.new(http::Method.Get, "http://httptest.test/items/7"),
+        io,
+    )
+    testing::expect_eq(got.status, 404)
+}
+
+test "an item, its status, its headers and its body" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let got: httptest::Recorded = try httptest::call(
+        routes(),
+        App.new(std::Stop.new()),
+        http::ClientRequest.new(http::Method.Get, "http://httptest.test/items/1"),
+        io,
+    )
+    testing::expect_eq(got.status, 200)
+    testing::expect(got.headers.first("content-type") == "application/json")
+    testing::expect_eq(got.body, "{\"name\":\"pear\"}")
+}
+
+test "a POST, then the item it added, on one app" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let app = App.new(std::Stop.new())
+    let added: httptest::Recorded = try httptest::call(
+        routes(),
+        app,
+        http::ClientRequest.json(
+            http::Method.Post,
+            "http://httptest.test/items",
+            Named{ name: "plum" },
+        ),
+        io,
+    )
+    testing::expect_eq(added.status, 201)
+    testing::expect_eq(added.body, "{\"id\":2}")
+    let got: httptest::Recorded = try httptest::call(
+        routes(),
+        app,
+        http::ClientRequest.new(http::Method.Get, "http://httptest.test/items/2"),
+        io,
+    )
+    testing::expect_eq(got.body, "{\"name\":\"plum\"}")
+}
+
+test "std's own answers: 405, 413 and a HEAD with no body" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let app = App.new(std::Stop.new())
+    let wrong: httptest::Recorded = try httptest::call(
+        routes(),
+        app,
+        http::ClientRequest.new(http::Method.Delete, "http://httptest.test/items/1"),
+        io,
+    )
+    testing::expect_eq(wrong.status, 405)
+    testing::expect(wrong.headers.first("allow") == "GET, HEAD, OPTIONS")
+    let long = String.from(List<u8>.filled(100, 'x'))
+    let refused: httptest::Recorded = try httptest::call(
+        routes(),
+        app,
+        http::ClientRequest.bytes(
+            http::Method.Post,
+            "http://httptest.test/items",
+            "application/json",
+            long,
+        ),
+        io,
+    )
+    testing::expect_eq(refused.status, 413)
+    let head: httptest::Recorded = try httptest::call(
+        routes(),
+        app,
+        http::ClientRequest.new(http::Method.Head, "http://httptest.test/items/0"),
+        io,
+    )
+    testing::expect_eq(head.status, 200)
+    testing::expect_eq(head.body, "")
+}
+
+// A streaming handler returns only when its stream ends: the `call` runs beside the task
+// that requests the stop.
+test "a stream, beside the task that requests the stop" (sim: testing::World) {
+    let app = App.new(std::Stop.new())
+    let table: http::Routes<App> = routes()
+    let got: httptest::Recorded
+    let io: std::Io = sim.io()
+    taskgroup (io) {
+        got = try spawn httptest::call(
+            table,
+            app,
+            own http::ClientRequest.new(http::Method.Get, "http://httptest.test/events"),
+            io,
+        )
+        try spawn stop_after(40s, app.shutdown, io)
+    }
+    testing::expect_eq(got.status, 200)
+    testing::expect(got.headers.first("content-type") == "text/event-stream")
+    testing::expect_eq(got.body, ": ping\n\n: ping\n\n")
+}
+
+fn stop_after(d: std::Duration, stop: std::Stop, io: std::Io) !std::IoError {
+    try time::sleep(d, io)
+    stop.request()
+}
+
+// A client that reads part of the answer and leaves: the handler's `io` stops.
+test "a client that leaves stops the handler's io" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let app = App.new(std::Stop.new())
+    let got: String = try httptest::call_and_leave(
+        routes(),
+        app,
+        http::ClientRequest.new(http::Method.Get, "http://httptest.test/wait"),
+        4,
+        io,
+    )
+    testing::expect_eq(got, "wait")
+    lock app.waits {
+        testing::expect_eq(app.waits.len(), 1)
+        testing::expect_eq(app.waits[0], "cancelled: the `io` it went through has stopped")
+    }
+}
+
+// On the real OS, a request and an answer each longer than a connection's buffers hold: the
+// request goes and the answer comes back in a task beside the handler, so neither waits for
+// the other to read.
+test "a long request and a long answer, on the real OS" (io: std::Io) {
+    var table = http::Routes<App>.new()
+    table->add(http::Method.Post, "/echo", echo)
+    let long = String.from(List<u8>.filled(16 * 1024 * 1024, 'x'))
+    let app = App.new(std::Stop.new())
+    let got: httptest::Recorded = try httptest::call(
+        table,
+        app,
+        http::ClientRequest.text(http::Method.Post, "http://httptest.test/echo", long.clone()),
+        io,
+    )
+    testing::expect_eq(got.status, 200)
+    testing::expect_eq(got.body.len(), 16 * 1024 * 1024)
+}
+
+fn echo(req: mut http::Request, _: App, io: std::Io) http::Response!std::IoError {
+    let text: String = try req.body->read_all(32 * 1024 * 1024, io)
+    return http::Response.text(200, own text)
+}

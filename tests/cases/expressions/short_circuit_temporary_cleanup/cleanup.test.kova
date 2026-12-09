@@ -1,0 +1,180 @@
+import std
+import std::ptr
+import std::testing
+
+struct Counted implements std::Cleanup {
+    drops: Ptr<u32>,
+    text: String,
+}
+
+fn (c: mut Counted)->cleanup() {
+    ptr::write(c.drops, ptr::read(c.drops) + 1)
+}
+
+fn (c: Counted).live() bool {
+    return c.text.len() != 0
+}
+
+fn make(drops: Ptr<u32>, value: u32) Counted {
+    return Counted{ drops: drops, text: make_text(value) }
+}
+
+fn and_text(run: bool, drops: Ptr<u32>) String {
+    return "${run && make(drops, 7).live()}/${ptr::read(drops)}"
+}
+
+fn or_text(skip: bool, drops: Ptr<u32>) String {
+    return "${skip || make(drops, 7).live()}/${ptr::read(drops)}"
+}
+
+fn default_text(value: ?bool, drops: Ptr<u32>) String {
+    return "${value ?? make(drops, 7).live()}/${ptr::read(drops)}"
+}
+
+test "only a taken operand leaves a temporary for statement cleanup" {
+    var drops: u32 = 0
+    let counter: Ptr<u32> = ptr::of(mut drops)
+    testing::expect_eq(and_text(false, counter), "false/0")
+    testing::expect_eq(or_text(true, counter), "true/0")
+    testing::expect_eq(default_text(false, counter), "false/0")
+    testing::expect_eq(drops, 0)
+    testing::expect_eq(and_text(true, counter), "true/0")
+    testing::expect_eq(or_text(false, counter), "true/1")
+    testing::expect_eq(default_text(null, counter), "true/2")
+    testing::expect_eq(drops, 3)
+}
+
+fn nested(run: bool, other: bool, drops: Ptr<u32>) bool {
+    return run && (other || make(drops, 7).live()) && ptr::read(drops) == 0
+}
+
+test "nested lazy operands stay live through a later operand" {
+    var drops: u32 = 0
+    let counter: Ptr<u32> = ptr::of(mut drops)
+    testing::expect_eq(nested(false, false, counter), false)
+    testing::expect_eq(nested(true, true, counter), true)
+    testing::expect_eq(drops, 0)
+    testing::expect_eq(nested(true, false, counter), true)
+    testing::expect_eq(drops, 1)
+}
+
+test "a skipped iteration does not drop the preceding iteration's temporary" {
+    var drops: u32 = 0
+    let counter: Ptr<u32> = ptr::of(mut drops)
+    for i in 0..<2 {
+        let run: bool = i == 0
+        testing::expect_eq(run && (i == 1 || make(counter, 7).live()), run)
+        testing::expect_eq(drops, 1)
+    }
+}
+
+enum Failure implements std::Error, std::Equality {
+    Stopped,
+}
+
+fn stop(drops: Ptr<u32>) bool!Failure {
+    testing::expect_eq(ptr::read(drops), 0)
+    return Failure.Stopped
+}
+
+fn stop_later(run: bool, drops: Ptr<u32>) String!Failure {
+    return "${run && make(drops, 7).live()}/${try stop(drops)}"
+}
+
+fn stop_inside(run: bool, drops: Ptr<u32>) bool!Failure {
+    return run && ((run && make(drops, 7).live()) && try stop(drops))
+}
+
+test "try drops just the temporaries constructed before the error" {
+    var drops: u32 = 0
+    let counter: Ptr<u32> = ptr::of(mut drops)
+    testing::expect_err(stop_later(false, counter), Failure.Stopped)
+    testing::expect_eq(try stop_inside(false, counter), false)
+    testing::expect_eq(drops, 0)
+    testing::expect_err(stop_later(true, counter), Failure.Stopped)
+    testing::expect_eq(drops, 1)
+    drops = 0
+    testing::expect_err(stop_inside(true, counter), Failure.Stopped)
+    testing::expect_eq(drops, 1)
+}
+
+struct Pair {
+    taken: String,
+    kept: Counted,
+}
+
+fn pair(drops: Ptr<u32>) Pair {
+    return Pair{ taken: make_text(7), kept: make(drops, 8) }
+}
+
+fn make_text(value: u32) String {
+    return "a value long enough to live on the heap: ${value}"
+}
+
+fn take_text(text: own String) String {
+    return text
+}
+
+fn partial_text(run: bool, drops: Ptr<u32>) String {
+    return "${run && take_text(pair(drops).taken).len() != 0}/${ptr::read(drops)}"
+}
+
+test "cleanup skips the field moved out of a lazy temporary" {
+    var drops: u32 = 0
+    let counter: Ptr<u32> = ptr::of(mut drops)
+    testing::expect_eq(partial_text(true, counter), "true/0")
+    testing::expect_eq(partial_text(false, counter), "false/1")
+    testing::expect_eq(drops, 1)
+}
+
+fn (c: Counted).lazy_text(fail: bool) String!Failure {
+    if fail {
+        return Failure.Stopped
+    }
+    return c.text.clone()
+}
+
+fn optional_text(present: bool) ?String {
+    if present {
+        return make_text(4)
+    }
+    return null
+}
+
+fn coalesce(present: bool, fail: bool, drops: Ptr<u32>) String!Failure {
+    return "${optional_text(present) ?? try make(drops, 7).lazy_text(fail)}/${ptr::read(drops)}"
+}
+
+test "an owning fallback keeps its receiver live until statement end or try" {
+    var drops: u32 = 0
+    let counter: Ptr<u32> = ptr::of(mut drops)
+    testing::expect_eq(
+        try coalesce(true, true, counter),
+        "a value long enough to live on the heap: 4/0",
+    )
+    testing::expect_eq(drops, 0)
+    testing::expect_eq(
+        try coalesce(false, false, counter),
+        "a value long enough to live on the heap: 7/0",
+    )
+    testing::expect_eq(drops, 1)
+    testing::expect_err(coalesce(false, true, counter), Failure.Stopped)
+    testing::expect_eq(drops, 2)
+}
+
+fn has_items<T>(items: own []T, minimum: usize) bool {
+    return List<T>.from(own items).len() >= minimum
+}
+
+fn stop_after_items(run: bool, drops: Ptr<u32>) bool!Failure {
+    return (run && has_items(make(drops, 7).text.bytes(), 1)) && try stop(drops)
+}
+
+test "copying a temporary's bytes leaves their owner live until try exits" {
+    var drops: u32 = 0
+    let counter: Ptr<u32> = ptr::of(mut drops)
+    testing::expect_eq(try stop_after_items(false, counter), false)
+    testing::expect_eq(drops, 0)
+    testing::expect_err(stop_after_items(true, counter), Failure.Stopped)
+    testing::expect_eq(drops, 1)
+}

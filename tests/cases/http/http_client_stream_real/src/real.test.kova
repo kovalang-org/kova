@@ -1,0 +1,124 @@
+import std
+import std::http
+import std::net
+import std::testing
+import std::time
+
+// On the real OS, at 127.0.0.1, port 0: a peer that reads a request's head, answers 413, and
+// then neither reads nor closes until the client is done. Thirty-two MiB is more than a
+// connection's buffers on 127.0.0.1 hold, so the client's write waits for room that never
+// comes: the answer ends the wait, and is the response, long before the `io`'s limit.
+
+test "a peer that answers 413 at the head: the client stream's finish gives it" (io: std::Io) {
+    let got: String = try Big.InPieces.to_refusing_peer(io)
+    testing::expect_eq(got, "413 too large")
+}
+
+test "the same peer, a body sent as a value: send gives the 413" (io: std::Io) {
+    let got: String = try Big.AsValue.to_refusing_peer(io)
+    testing::expect_eq(got, "413 too large")
+}
+
+test "one large sized write hears a refusal after the body has started" (io: std::Io) {
+    let got: String = try Big.Sized.to_refusing_peer(io)
+    testing::expect_eq(got, "413 too large")
+}
+
+// How the 32 MiB go: in 64 KiB chunks, as a request's body, or as one sized write.
+enum Big implements std::Equality {
+    InPieces,
+    AsValue,
+    Sized,
+}
+
+fn (big: Big).to_refusing_peer(io: std::Io) String!std::IoError {
+    var listener = try net::Listener.open("127.0.0.1:0", io)
+    let url = "http://127.0.0.1:${listener.port()}/files/big.bin"
+    let client = http::Client.new(http::ClientConfig.standard())
+    let done = std::Channel<u8>.new(1)
+    let got: String
+    taskgroup (io) {
+        try spawn big.refuse(mut listener, own done.receiver, io)
+        got = spawn big.put_then_done(url, client, own done.sender, io)
+    }
+    return got
+}
+
+fn (big: Big).put_then_done(
+    url: String,
+    client: http::Client,
+    done: own std::Sender<u8>,
+    io: std::Io,
+) String {
+    let got: String!std::IoError = big.put(url, client, io.within(10s))
+    testing::expect(done.send(1, io).error == null)
+    if got.error != null {
+        return "${got.error}"
+    }
+    return got
+}
+
+fn (big: Big).put(url: String, client: http::Client, io: std::Io) String!std::IoError {
+    var response: http::ClientResponse = try big.send(url, client, io)
+    let body: String = try response.body->read_all(1024, io)
+    return "${response.status} ${body}"
+}
+
+fn (big: Big).send(
+    url: String,
+    client: http::Client,
+    io: std::Io,
+) http::ClientResponse!std::IoError {
+    if big == Big.AsValue {
+        let body = String.from(List<u8>.filled(32 * 1024 * 1024, 'x'))
+        return try client.send(
+            http::ClientRequest.text(http::Method.Put, url.clone(), own body),
+            io,
+        )
+    }
+    let head = http::ClientRequest.new(http::Method.Put, url.clone())
+    if big == Big.Sized {
+        let length: u64 = 32 * 1024 * 1024
+        var out = try http::ClientStream.open_with_length(client, head, length, io)
+        let piece = List<u8>.filled(usize(length), 'x')
+        testing::expect_eq(try out->write(piece, io), http::Upload.Refused)
+        return try (own out).finish(io)
+    }
+    var out = try http::ClientStream.open(client, head, io)
+    let piece = List<u8>.filled(64 * 1024, 'x')
+    for _ in 0..<512 {
+        let sent: http::Upload = try out->write(piece, io)
+        if sent == http::Upload.Refused {
+            break
+        }
+    }
+    return try (own out).finish(io)
+}
+
+// Reads a request's head, answers 413, and waits, reading nothing, until the client is done.
+fn (big: Big).refuse(
+    listener: mut net::Listener,
+    done: own std::Receiver<u8>,
+    io: std::Io,
+) !std::IoError {
+    let conn: net::Connection = try listener->accept(io)
+    let halves: net::Halves = (own conn).split()
+    var input = std::BufferedReader<net::ReadHalf>.new(own halves.reader)
+    var output: net::WriteHalf = own halves.writer
+    for {
+        let line: ?String = try input->read_line(65536, io)
+        if line == null || line.len() == 0 {
+            break
+        }
+    }
+    if big == Big.Sized {
+        // Wait for the body to start, then stop reading so the sender runs out of room.
+        var first: [1]u8 = [0]
+        let piece: ?[]u8 = try input->read(mut first, io)
+        testing::expect(piece != null)
+        try time::sleep(100ms, io)
+    }
+    let refusal = "HTTP/1.1 413 Content Too Large\r\ncontent-length: 9\r\nconnection: close\r\n\r\ntoo large"
+    try output->write(refusal, io)
+    testing::expect(done.receive(io) != null)
+}

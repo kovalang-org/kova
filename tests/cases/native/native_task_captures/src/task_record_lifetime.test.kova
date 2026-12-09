@@ -1,0 +1,244 @@
+import std
+import std::testing
+import std::time
+
+enum SubmitError implements std::Error, std::Equality {
+    Argument,
+    Index,
+    Task,
+}
+
+struct Receipt implements std::Cleanup {
+    closed: std::Stop,
+}
+
+fn (r: mut Receipt)->cleanup() {
+    if r.closed.requested() {
+        panic("receipt dropped twice")
+    }
+    r.closed.request()
+}
+
+fn reject_argument() u32!SubmitError {
+    return SubmitError.Argument
+}
+
+fn reject_index() usize!SubmitError {
+    return SubmitError.Index
+}
+
+fn worker(code: u32, taken: own Receipt, kept: Receipt, input: u32) u32 {
+    testing::expect(!taken.closed.requested() && !kept.closed.requested())
+    return code + input
+}
+
+fn submit(
+    taken: own std::Stop,
+    kept: own std::Stop,
+    argument_fails: bool,
+    io: std::Io,
+) !SubmitError {
+    var result: [1]u32 = [0]
+    taskgroup (io) {
+        if argument_fails {
+            result[try reject_index()] = spawn worker(
+                0,
+                Receipt{ closed: own taken },
+                own Receipt{ closed: own kept },
+                try reject_argument(),
+            )
+        } else {
+            result[try reject_index()] = spawn worker(
+                0,
+                Receipt{ closed: own taken },
+                own Receipt{ closed: own kept },
+                7,
+            )
+        }
+    }
+    testing::expect_eq(result[0], 7)
+}
+
+test "failing spawn evaluation drops both pending owners before any enqueue" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    for argument_fails in [true, false] {
+        let taken = std::Stop.new()
+        let kept = std::Stop.new()
+        let watch_taken: std::Stop = taken.after(0s)
+        let watch_kept: std::Stop = kept.after(0s)
+        let want: SubmitError
+        if argument_fails {
+            want = SubmitError.Argument
+        } else {
+            want = SubmitError.Index
+        }
+        testing::expect_err(submit(own taken, own kept, argument_fails, io), want)
+        testing::expect(watch_taken.requested() && watch_kept.requested())
+    }
+}
+
+fn fail_task() !SubmitError {
+    return SubmitError.Task
+}
+
+fn skipped(_: u32, _: own Receipt, _: Receipt) {
+    panic("skipped task ran")
+}
+
+fn queue(taken: own std::Stop, kept: own std::Stop, io: std::Io) !SubmitError {
+    taskgroup (io, limit: 1) {
+        try spawn fail_task()
+        spawn skipped(0, Receipt{ closed: own taken }, own Receipt{ closed: own kept })
+    }
+}
+
+test "discard cleans both captures without entering the skipped worker" (sim: testing::World) {
+    let taken = std::Stop.new()
+    let kept = std::Stop.new()
+    let watch_taken: std::Stop = taken.after(0s)
+    let watch_kept: std::Stop = kept.after(0s)
+    let io: std::Io = sim.io()
+    testing::expect_err(queue(own taken, own kept, io), SubmitError.Task)
+    testing::expect(watch_taken.requested() && watch_kept.requested())
+}
+
+struct Parts {
+    head: Receipt,
+    tail: Receipt,
+}
+
+fn make_result(head: own std::Stop, tail: own std::Stop) Parts {
+    return Parts{ head: Receipt{ closed: own head }, tail: Receipt{ closed: own tail } }
+}
+
+fn publish(
+    head: own std::Stop,
+    tail: own std::Stop,
+    watch_head: std::Stop,
+    watch_tail: std::Stop,
+    io: std::Io,
+) {
+    let result: Parts
+    taskgroup (io) {
+        result = spawn make_result(own head, own tail)
+    }
+    testing::expect(!watch_head.requested() && !watch_tail.requested())
+    if true {
+        let moved: Receipt = own result.head
+        testing::expect(!moved.closed.requested())
+    }
+    testing::expect(watch_head.requested() && !watch_tail.requested())
+    testing::expect(!result.tail.closed.requested())
+}
+
+struct WithheldError implements std::Error {
+    receipt: Receipt,
+}
+
+fn fail_owned(_: u32, receipt: own Receipt) !WithheldError {
+    return WithheldError{ receipt: own receipt }
+}
+
+fn withhold(
+    head: own std::Stop,
+    tail: own std::Stop,
+    err: own std::Stop,
+    io: std::Io,
+) !WithheldError {
+    let result: Parts
+    taskgroup (io, limit: 1) {
+        result = spawn make_result(own head, own tail)
+        try spawn fail_owned(0, Receipt{ closed: own err })
+    }
+    let moved: Receipt = own result.head
+    testing::expect(!moved.closed.requested() && !result.tail.closed.requested())
+}
+
+test "each late result part drops once after take, or untaken on an error join" (
+    sim: testing::World,
+) {
+    let head = std::Stop.new()
+    let tail = std::Stop.new()
+    let watch_head: std::Stop = head.after(0s)
+    let watch_tail: std::Stop = tail.after(0s)
+    let io: std::Io = sim.io()
+    publish(own head, own tail, watch_head, watch_tail, io)
+    testing::expect(watch_head.requested() && watch_tail.requested())
+
+    let withheld_head = std::Stop.new()
+    let withheld_tail = std::Stop.new()
+    let err = std::Stop.new()
+    let watch_withheld_head: std::Stop = withheld_head.after(0s)
+    let watch_withheld_tail: std::Stop = withheld_tail.after(0s)
+    let watch_error: std::Stop = err.after(0s)
+    if true {
+        let outcome: !WithheldError = withhold(own withheld_head, own withheld_tail, own err, io)
+        testing::expect(outcome.error != null)
+        testing::expect(!watch_error.requested())
+        testing::expect(watch_withheld_head.requested() && watch_withheld_tail.requested())
+    }
+    testing::expect(watch_error.requested())
+}
+
+fn first(x: u32) u32 {
+    return x + 1
+}
+
+fn second(x: u32) u32 {
+    return x * 2
+}
+
+struct DeferredWork {
+    callback: fn(u32) u32,
+    value: u32,
+    waits: bool,
+}
+
+fn invoke_after_peer(
+    callback: fn(u32) u32,
+    input: u32,
+    waits: bool,
+    ready: std::Stop,
+    io: std::Io,
+) u32 {
+    if waits {
+        let io_waiting: std::Io = io.until(ready)
+        testing::expect(time::sleep(5s, io_waiting).error != null)
+    }
+    return callback(input)
+}
+
+fn release_first(ready: std::Stop) {
+    ready.request()
+}
+
+test "real workers rebuild loop-local callbacks and publish in enqueue order" (io: std::Io) {
+    let work: [_]DeferredWork = [
+        DeferredWork{ callback: first, value: 10, waits: true },
+        DeferredWork{ callback: second, value: 10, waits: false },
+    ]
+    var results = List<u32>.new()
+    let ready = std::Stop.new()
+    taskgroup (io, limit: 2) {
+        for item in work {
+            results->push(spawn invoke_after_peer(item.callback, item.value, item.waits, ready, io))
+        }
+        // The third task starts only once the second has finished: the first
+        // task is parked until the third can release it.
+        spawn release_first(ready)
+    }
+    testing::expect(results == [11, 20])
+}
+
+test "a running worker and its adapter each drop the owner they received" (io: std::Io) {
+    let taken = std::Stop.new()
+    let kept = std::Stop.new()
+    let watch_taken: std::Stop = taken.after(0s)
+    let watch_kept: std::Stop = kept.after(0s)
+    let result: u32
+    taskgroup (io) {
+        result = spawn worker(7, Receipt{ closed: own taken }, own Receipt{ closed: own kept }, 0)
+    }
+    testing::expect_eq(result, 7)
+    testing::expect(watch_taken.requested() && watch_kept.requested())
+}

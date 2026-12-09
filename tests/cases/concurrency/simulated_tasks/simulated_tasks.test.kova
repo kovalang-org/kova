@@ -1,0 +1,187 @@
+import std
+import std::random
+import std::stdout
+import std::testing
+
+// The test's body is a task too: its print after the spawns may come before theirs. With
+// another seed, `--seed=7`, the order differs, and the test fails, showing it.
+test "tasks that print take turns in the seed's order" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    taskgroup (io) {
+        for name in 1..=3 {
+            try spawn say(u8(name), io)
+        }
+        try stdout::print("body ", io)
+    }
+    testing::expect_eq(sim.stdout(), "body 1.1 3.1 3.2 2.1 3.3 1.2 1.3 2.2 2.3 ")
+}
+
+// A block that starts no task waits too: at its `}` the task whose turn is next runs, so
+// the body's fifty empty blocks let the task that prints end first.
+test "a block that starts no task is a switch point too" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    taskgroup (io) {
+        try spawn say(1, io)
+        for _ in 0..<50 {
+            taskgroup (io) {}
+        }
+        try stdout::print("body", io)
+    }
+    testing::expect_eq(sim.stdout(), "1.1 1.2 1.3 body")
+}
+
+// A draw from the world's generator is a call through it, so a switch point too: the
+// body's fifty draws let the task that prints end first.
+test "random::fill is a switch point too" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    taskgroup (io) {
+        try spawn say(1, io)
+        var buf = [1]u8.filled(0)
+        for _ in 0..<50 {
+            random::fill(mut buf, io)
+        }
+        try stdout::print("body", io)
+    }
+    testing::expect_eq(sim.stdout(), "1.1 1.2 1.3 body")
+}
+
+// A world a test makes with a seed of its own gives one order each time, and another seed
+// another.
+test "one seed gives one order, every run" {
+    testing::expect_eq(interleave(5), interleave(5))
+    testing::expect(interleave(5) != interleave(6))
+}
+
+fn square(n: u64, io: std::Io) u64!std::IoError {
+    try stdout::print("${n} ", io)
+    return n * n
+}
+
+// Whatever order the tasks ran in, their results land in the order they were spawned.
+test "results land in the order the tasks were spawned" (sim: testing::World) {
+    var got = List<u64>.new()
+    let io: std::Io = sim.io()
+    taskgroup (io) {
+        for i in 0..<6 {
+            got->push(try spawn square(u64(i), io))
+        }
+    }
+    testing::expect(got == [0, 1, 4, 9, 16, 25])
+}
+
+// A test passes its `io` where `cpu` is taken: the compute tasks take turns too, and one
+// with no switch point runs to its end.
+test "compute tasks run on the simulated world" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let cpu = io.cpu()
+    var numbers = List<u64>.new()
+    for i in 1..=1000 {
+        numbers->push(u64(i))
+    }
+    testing::expect_eq(sum_parts(numbers, 4, cpu), 500500)
+}
+
+fn sum_parts(numbers: []u64, parts: usize, cpu: std::Cpu) u64 {
+    let size: usize = (numbers.len() + parts - 1) / parts
+    var total: u64 = 0
+    taskgroup (cpu) {
+        var start: usize = 0
+        for start < numbers.len() {
+            var end: usize = start + size
+            if end > numbers.len() {
+                end = numbers.len()
+            }
+            var part = List<u64>.new()
+            for i in start..<end {
+                part->push(numbers[i])
+            }
+            total += spawn sum(own part)
+            start = end
+        }
+    }
+    return total
+}
+
+fn sum(part: own List<u64>) u64 {
+    var total: u64 = 0
+    for x in part {
+        total += x
+    }
+    return total
+}
+
+// A task opens a block of its own on the world it was given, and its tasks take turns
+// with every other task on it.
+fn squares_of(n: u64, io: std::Io) u64!std::IoError {
+    var total: u64 = 0
+    taskgroup (io) {
+        for i in 1..=n {
+            total += try spawn square(i, io)
+        }
+    }
+    return total
+}
+
+test "a task opens a block of its own" (sim: testing::World) {
+    var each = List<u64>.new()
+    let io: std::Io = sim.io()
+    taskgroup (io) {
+        each->push(try spawn squares_of(2, io))
+        each->push(try spawn squares_of(3, io))
+        let seven: u64
+        taskgroup (io) {
+            seven = try spawn square(7, io)
+        }
+        testing::expect_eq(seven, 49)
+    }
+    testing::expect(each == [5, 14])
+}
+
+enum CheckError implements std::Error, std::Equality {
+    TooBig,
+}
+
+fn check(n: u64, io: std::Io) u64!CheckError {
+    if stdout::print("${n} ", io).error != null {
+        panic("a simulated world's output can't fail")
+    }
+    if n > 5 {
+        return CheckError.TooBig
+    }
+    return n
+}
+
+test "the end of the block returns the error a task under try returned" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    testing::expect_err(checked(io), CheckError.TooBig)
+}
+
+fn checked(io: std::Io) List<u64>!CheckError {
+    var all = List<u64>.new()
+    taskgroup (io) {
+        all->push(try spawn check(1, io))
+        all->push(try spawn check(9, io))
+        all->push(try spawn check(2, io))
+    }
+    return all
+}
+
+// These runs have the same runnable tasks and switch points, but use different byte counts.
+test "fill length does not change task turns" {
+    testing::expect_eq(try fill_turns(1), try fill_turns(257))
+}
+
+fn fill_turns(count: usize) String!std::IoError {
+    let sim = testing::World.new(7)
+    var buf = [257]u8.filled(0)
+    let io: std::Io = sim.io()
+    taskgroup (io) {
+        try spawn say(1, io)
+        try spawn say(2, io)
+        for _ in 0..<6 {
+            random::fill(mut buf[..<count], io)
+            try stdout::print("body ", io)
+        }
+    }
+    return sim.stdout()
+}

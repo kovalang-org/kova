@@ -1,0 +1,97 @@
+import std::crypto
+
+// HKDF-Expand-Label with SHA-256 (RFC 8446, 7.1).
+fn expand(secret: crypto::Secret, label: String, context: []u8, n: usize) crypto::Secret {
+    var info = List<u8>.new()
+    put16(mut info, u16(n))
+    info->push(u8(6 + label.len()))
+    info->append("tls13 ")
+    info->append(label)
+    info->push(u8(context.len()))
+    info->append(context)
+    return secret.hkdf_expand(crypto::HashAlgorithm.Sha256, info, n)
+}
+
+// The handshake traffic secret of `label` of the (EC)DHE secret `shared` and `transcript`,
+// the handshake messages through the ServerHello.
+fn traffic(shared: crypto::Secret, transcript: []u8, label: String) crypto::Secret {
+    let hash = crypto::HashAlgorithm.Sha256
+    let zeros = List<u8>.filled(32, 0)
+    let early = crypto::Secret.from(zeros).hkdf_extract(hash, zeros)
+    let derived: crypto::Secret = expand(early, "derived", crypto::sha256(""), 32)
+    let secret: crypto::Secret = shared.hkdf_extract(hash, derived.bytes())
+    return expand(secret, label, crypto::sha256(transcript), 32)
+}
+
+// One direction's record key (RFC 8446, 5.2, 5.3): records sealed or opened under it, the
+// nonce of each its IV XORed with its number.
+struct Sealer {
+    key: crypto::AeadKey,
+    iv: crypto::Secret,
+    next: u64,
+}
+
+fn Sealer.new(secret: crypto::Secret) Sealer {
+    let bytes: crypto::Secret = expand(secret, "key", "", 32)
+    let key: crypto::AeadKey!crypto::CryptoError = crypto::AeadKey.new(
+        crypto::AeadAlgorithm.ChaCha20Poly1305,
+        bytes.bytes(),
+    )
+    if key.error != null {
+        panic("a ChaCha20-Poly1305 key runs everywhere")
+    }
+    return Sealer{ key: own key, iv: expand(secret, "iv", "", 12), next: 0 }
+}
+
+// The next record's nonce.
+fn (s: mut Sealer)->nonce() [12]u8 {
+    var nonce = [12]u8.filled(0)
+    nonce[..] = s.iv.bytes()
+    for i in 0..<8 {
+        nonce[11 - i] ^= u8((s.next >> u64(8 * i)) & 0xff)
+    }
+    s.next += 1
+    return nonce
+}
+
+// The next record, of `content` and its type `content_type`, sealed.
+fn (s: mut Sealer)->seal(content_type: u8, content: []u8) List<u8> {
+    var inner: List<u8> = content.clone()
+    inner->push(content_type)
+    let length: usize = inner.len() + 16
+    let header: [_]u8 = [u8(23), 3, 3, u8(length >> 8), u8(length & 0xff)]
+    var out = List<u8>.from(header)
+    let nonce: [12]u8 = s->nonce()
+    out->append(s.key.seal(nonce, header, inner))
+    return out
+}
+
+// The handshake message of type `kind` with `body` (RFC 8446, 4).
+fn handshake_message(kind: u8, body: []u8) List<u8> {
+    var out = List<u8>.from([
+        kind,
+        u8(body.len() >> 16),
+        u8((body.len() >> 8) & 0xff),
+        u8(body.len() & 0xff),
+    ])
+    out->append(body)
+    return out
+}
+
+// EncryptedExtensions holding `extensions`.
+fn encrypted_extensions(extensions: []u8) List<u8> {
+    var body = List<u8>.new()
+    put16(mut body, u16(extensions.len()))
+    body->append(extensions)
+    return handshake_message(8, body)
+}
+
+// A Finished whose verify_data, zeros, verifies nothing.
+fn finished() List<u8> {
+    return handshake_message(20, List<u8>.filled(32, 0))
+}
+
+// The content of the fatal alert of `code`, then its type, as `client_sent` opens it.
+fn sealed_alert(code: u8) List<u8> {
+    return List<u8>.from([u8(2), code, 21])
+}

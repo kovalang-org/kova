@@ -1,0 +1,1112 @@
+//! Verify lane definitions, control flow, and the scalar and fixed-array witnesses.
+const G = @import("graph.zig");
+const V = @import("values.zig");
+const F = @import("../facts.zig");
+const std = @import("std");
+const image = @import("../native/image.zig");
+const Ix = @import("index.zig");
+const Index = Ix.Index;
+
+/// The body and position being verified, kept per thread so that a failed
+/// check reports its body, operation and site as an internal compiler error.
+const Context = struct {
+    name: image.Name = .{ .scope = "core", .spelling = "body" },
+    g: ?*const G.Graph = null,
+    /// Block index, or null before the per-block walk (control flow, witnesses).
+    block: ?u32 = null,
+    /// 1-based instruction in the block; past the last one, the terminator.
+    order: u32 = 0,
+};
+threadlocal var context: Context = .{};
+/// Debug and `-Dverify-lowered` compilers: also require what only a trace's quality needs.
+const checked = @import("builtin").mode == .debug or @import("build_options").verify_lowered;
+/// The optimiser pass whose output is being verified, named in a failure.
+pub threadlocal var after_pass: ?[]const u8 = null;
+
+const Verifier = struct {
+    g: *const G.Graph,
+    ix: *const Index,
+    /// The stride a receipt certifies for each value, `unset` without one;
+    /// empty when the body has no receipts.
+    item_bytes: []u32,
+    /// Only constant projections reached from an item receipt need walking.
+    /// Cache shared prefixes without a second per-value table on every body.
+    projected: *std.AutoHashMapUnmanaged(G.Value, StorageAt),
+    block: G.Block = .entry,
+    order: u32 = 0,
+
+    fn dominates(v: Verifier, parent: G.Block, child: G.Block) bool {
+        return v.ix.dominates(parent, child);
+    }
+
+    fn def(v: Verifier, lane: G.Value) ?Ix.Def {
+        return v.ix.def(lane);
+    }
+
+    fn itemBytes(v: Verifier, lane: G.Value) ?u32 {
+        if (v.item_bytes.len == 0) return null;
+        const size = v.item_bytes[n(lane)];
+        return if (size == Ix.unset) null else size;
+    }
+
+    fn op(v: Verifier, lane: G.Value, comptime tag: std.meta.Tag(G.Op)) ?@FieldType(G.Op, @tagName(tag)) {
+        const inst = v.ix.op(lane) orelse return null;
+        return switch (inst.*) {
+            tag => |payload| payload,
+            else => null,
+        };
+    }
+
+    fn use(v: Verifier, lane: G.Value) G.Ty {
+        const d = v.def(lane) orelse fail("use of an undefined value");
+        require(if (d.block == v.block) d.order < v.order else v.dominates(d.block, v.block));
+        return v.g.ty(lane);
+    }
+
+    /// A record result's destination, the declared lanes, then for a C
+    /// prototype's `...` only promoted lanes. A record is a `.ptr` lane.
+    fn arguments(v: Verifier, shape: G.Shape, all: []const G.Value) void {
+        if (shape.records) |r| {
+            require(shape.foreign and r.params.len <= shape.params.len);
+            for (r.params, shape.params[0..r.params.len]) |r_, lane| if (r_) |x| require(lane == .ptr and x.record and x.size != 0 and std.math.isPowerOfTwo(x.alignment));
+            if (r.result) |x| require(shape.result != null and shape.result.? == .ptr and x.record and x.size != 0);
+        }
+        const hidden = shape.hidden();
+        require(all.len >= hidden);
+        for (all[0..hidden]) |dest| require(v.use(dest) == .ptr);
+        const args = all[hidden..];
+        require(if (shape.variadic) shape.foreign and args.len >= shape.params.len else args.len == shape.params.len);
+        for (shape.params, args[0..shape.params.len]) |wanted, arg| require(same(wanted, v.use(arg)));
+        for (args[shape.params.len..]) |arg| {
+            const ty = v.use(arg);
+            require(same(ty, @import("foreign.zig").promoted(ty)));
+        }
+    }
+
+    fn bulkRange(v: Verifier, ptr: G.Value, bytes: u32) void {
+        require(v.use(ptr) == .ptr);
+        if (bytes == 0) return;
+        // Check exact known ranges, without inferring provenance for calls,
+        // loaded pointers or indexed addresses with dynamic offsets.
+        var current = ptr;
+        var offset: u64 = 0;
+        while (v.def(current) != null) {
+            // A checked item address bounds the bytes reached through it.
+            if (v.itemBytes(current)) |size| return require(offset <= size and bytes <= size - offset);
+            switch ((v.ix.op(current) orelse return).*) {
+                .slot_addr => |slot| {
+                    if (n(slot) >= v.g.slots.items.len) return;
+                    const extent = v.g.slots.items[n(slot)].size;
+                    return require(offset <= extent and bytes <= extent - offset);
+                },
+                .ptr_add => |p| {
+                    offset +%= v.op(p[1], .iconst) orelse return;
+                    current = p[0];
+                },
+                else => return,
+            }
+        }
+    }
+
+    fn pair(v: Verifier, p: G.Pair) G.Ty {
+        const a = v.use(p[0]);
+        require(same(a, v.use(p[1])));
+        return a;
+    }
+
+    /// Words all; `stop` is the end the slice names (`G.Slice`).
+    fn slice(v: Verifier, s: G.Slice) void {
+        for ([_]?G.Value{ s.count, s.start, s.end, s.stop }) |lane| if (lane) |x| require(same(v.use(x), G.word));
+        require(s.start != null or s.end != null);
+        const end = s.end orelse return require(s.stop == s.count and !s.inclusive);
+        if (!s.inclusive) return require(s.stop == end);
+        const add = v.op(s.stop, .arithmetic) orelse fail("an inclusive slice's end is not its written end plus one");
+        require(add.op == .add and add.operands[0] == end and v.op(add.operands[1], .iconst) == 1);
+    }
+
+    fn checkAt(v: Verifier, at: G.Block) ?@FieldType(G.Term, "check") {
+        if (n(at) >= v.g.blocks.items.len) return null;
+        const term = v.g.basic(at).term orelse return null;
+        return if (term == .check) term.check else null;
+    }
+
+    fn guard(v: Verifier, at: G.Block, comptime tag: std.meta.Tag(G.Check)) @FieldType(G.Check, @tagName(tag)) {
+        const c = v.checkAt(at) orelse fail("guard does not name a check");
+        require(v.dominates(c.success, v.block));
+        return switch (c.pred) {
+            tag => |proof| proof,
+            else => fail("guard checks another predicate"),
+        };
+    }
+
+    fn addressAt(v: Verifier, pointer: G.Value, base: G.Value, offset: u32) bool {
+        if (offset == 0 and pointer == base) return true;
+        const add = v.op(pointer, .ptr_add) orelse return false;
+        return add[0] == base and v.op(add[1], .iconst) == offset;
+    }
+
+    const StorageAt = union(enum) {
+        /// An incoming, loaded or otherwise opaque address, not a known slot.
+        opaque_address,
+        invalid,
+        cell: struct { ty: F.ValueTypeId, room: u32 },
+    };
+
+    fn storageAt(v: *Verifier, pointer: G.Value) std.mem.Allocator.Error!StorageAt {
+        const op_ = v.ix.op(pointer) orelse return .opaque_address;
+        return switch (op_.*) {
+            .slot_addr => |slot| blk: {
+                if (n(slot) >= v.g.slots.items.len) break :blk .invalid;
+                const storage = v.g.slots.items[n(slot)];
+                break :blk .{ .cell = .{ .ty = storage.stored, .room = storage.size } };
+            },
+            .ptr_add => |p| blk: {
+                if (v.projected.get(pointer)) |known| break :blk known;
+                const projection = v.g.projections.get(pointer);
+                const bytes = v.ix.constant(p[1]) orelse break :blk if (projection == null) .opaque_address else .invalid;
+                // The main use walk checks this too, but it runs after receipts.
+                // A malformed definition chain must not loop during this walk.
+                const d = v.def(pointer).?;
+                const parent = v.def(p[0]) orelse break :blk .invalid;
+                if (!(if (d.block == parent.block) parent.order < d.order else v.dominates(parent.block, d.block))) break :blk .invalid;
+                const base = try v.storageAt(p[0]);
+                const found: StorageAt = if (base == .cell) cell: {
+                    if (bytes > base.cell.room) break :cell .invalid;
+                    const ty = projectedType(v.g.layout_types orelse &.{}, base.cell.ty, @intCast(bytes), projection) orelse break :cell .invalid;
+                    break :cell .{ .cell = .{ .ty = ty, .room = base.cell.room - @as(u32, @intCast(bytes)) } };
+                } else base;
+                try v.projected.put(v.g.a, pointer, found);
+                break :blk found;
+            },
+            else => .opaque_address,
+        };
+    }
+
+    fn inlinePayload(types: V.Types, start: F.ValueTypeId) F.ValueTypeId {
+        var ty = start;
+        while (ty.source.isOptional()) {
+            const shape = F.layout(types, ty);
+            if (shape != .optional) break;
+            ty = shape.optional.payload;
+        }
+        return ty;
+    }
+
+    fn projectedType(types: V.Types, parent: F.ValueTypeId, offset: u32, projection: ?G.Projection) ?F.ValueTypeId {
+        const ty = inlinePayload(types, parent);
+        const shape = F.layout(types, ty);
+        if (projection) |step| if (step == .result_arm) {
+            if (offset != 0 or shape != .result) return null;
+            return if (step.result_arm == .ok) shape.result.ok else shape.result.err;
+        };
+        switch (shape) {
+            .object, .copy_view, .c_object => {},
+            else => return null,
+        }
+        const decl = types[ty.source.namedIndex() orelse return null];
+        if (decl.array != null) return null;
+        if (projection) |step| {
+            const f = step.field;
+            const member = if (decl.variants) |arms| blk: {
+                const arm = f.arm orelse return null;
+                if (arm >= arms.len or f.index >= arms[arm].fields.len) return null;
+                break :blk V.variantField(types, ty, arm, f.index);
+            } else blk: {
+                if (f.arm != null or f.index >= decl.fields.len) return null;
+                break :blk V.field(types, ty, f.index);
+            };
+            return if (member.offset == offset and !member.indirect) member.stored(types, ty) else null;
+        }
+        // Untagged constant projections may name a unique record field, but
+        // never supply the identity of an arm in overlapping storage.
+        if (decl.variants != null or decl.c_record != null) return null;
+        var cursor: V.MemberCursor = .{};
+        var found: ?F.ValueTypeId = null;
+        for (decl.fields) |field| {
+            const member = cursor.next(types, field);
+            if (member.offset > offset) break;
+            if (member.offset != offset) continue;
+            if (found != null or member.indirect) return null;
+            found = member.stored(types, ty);
+        }
+        return found;
+    }
+
+    fn validItem(v: *Verifier, item: G.ItemBounds) std.mem.Allocator.Error!bool {
+        const d = v.def(item.pointer) orelse return false;
+        const c = v.checkAt(item.guard) orelse return false;
+        if (!c.fatal or c.pred != .index or !v.dominates(c.success, d.block)) return false;
+        const index, const count = c.pred.index;
+        const base, const offset = v.op(item.pointer, .ptr_add) orelse return false;
+        const mul = v.op(offset, .arithmetic) orelse return false;
+        if (mul.op != .mul or mul.operands[0] != index or v.op(mul.operands[1], .iconst) != item.stride) return false;
+        switch (item.backing) {
+            .array => |len| {
+                if (v.op(count, .iconst) != len) return false;
+                // Check the layout independently of the recipe that made
+                // the witness. Rewriters preserve slot layouts and remap the
+                // verified receipts, but do not carry projection identities.
+                if (after_pass != null and v.op(base, .slot_addr) == null) return true;
+                switch (try v.storageAt(base)) {
+                    .opaque_address => {},
+                    .invalid => return false,
+                    .cell => |cell| if (!holdsArray(v.g.layout_types orelse &.{}, cell.ty, cell.room, len, item.stride)) return false,
+                }
+            },
+            .descriptor => |desc| {
+                const count_ptr = (v.op(count, .load) orelse return false).pointer;
+                const items_ptr = (v.op(base, .load) orelse return false).pointer;
+                if (desc.count == desc.items or !v.addressAt(count_ptr, desc.base, desc.count) or
+                    !v.addressAt(items_ptr, desc.base, desc.items)) return false;
+                if (!v.dominates(c.success, (v.def(base) orelse return false).block)) return false;
+            },
+        }
+        return true;
+    }
+
+    /// Storage of `ty` with `room` bytes holds exactly a `len`-item array of
+    /// `stride`-byte items at its address, an optional's payload included.
+    fn holdsArray(types: V.Types, ty: F.ValueTypeId, room: u32, len: u32, stride: u32) bool {
+        const layout = V.layout(types, inlinePayload(types, ty)) orelse return false;
+        return layout == .array and layout.array.count == len and layout.array.item.size == stride and
+            @as(u64, len) * stride <= room;
+    }
+
+    fn access(v: Verifier, pointer: G.Value, bytes: u8) error{InvalidBounds}!void {
+        require(v.use(pointer) == .ptr);
+        if (v.itemBytes(pointer)) |size| if (bytes > size) return error.InvalidBounds;
+    }
+};
+
+const Bounds = @import("bounds.zig");
+pub const Memory = @import("descriptor_words.zig").Memory;
+
+/// Local premises for replacing a checked terminator. The original check
+/// supplies the claim (including types, operands and destination), not the
+/// producer of the proof. These receipts are consumed before IDs are remapped.
+pub const CheckWitness = union(enum) {
+    unsigned_interval: Bounds.Edges,
+    taken_index: G.Block,
+};
+
+/// The only success-edge rewrite of a reachable fatal check. Consume the
+/// witness while the checked uses still name the original check and the
+/// verifier can read exactly the graph on which the proof depends.
+pub fn checkEdit(name: image.Name, ix: *const Index, b: G.Block, proposed: G.Term, witness: ?CheckWitness, memory: ?*const Memory) void {
+    validateCheckEdit(ix, b, proposed, witness, memory) catch
+        failEdit(name, ix, b, null, if (witness == null) "missing check witness" else "invalid check witness");
+}
+
+fn validateCheckEdit(ix: *const Index, b: G.Block, proposed: G.Term, witness: ?CheckWitness, memory: ?*const Memory) error{InvalidCheckWitness}!void {
+    const success = try checkedSuccess(ix, b, witness, memory);
+    if (proposed != .jump or proposed.jump.to != success or proposed.jump.args.len != 0) return error.InvalidCheckWitness;
+}
+
+fn checkedSuccess(ix: *const Index, b: G.Block, witness: ?CheckWitness, memory: ?*const Memory) error{InvalidCheckWitness}!G.Block {
+    const term = ix.g.basic(b).term.?;
+    if (term != .check or !term.check.fatal) return error.InvalidCheckWitness;
+    const c = term.check;
+    switch (witness orelse return error.InvalidCheckWitness) {
+        .unsigned_interval => |edges| {
+            if (c.pred != .fits or c.pred.fits.op == .div) return error.InvalidCheckWitness;
+            const facts = replay(ix, b, &edges) orelse return error.InvalidCheckWitness;
+            if (!facts.fits(c.pred.fits.op, c.pred.fits.operands)) return error.InvalidCheckWitness;
+        },
+        .taken_index => |side| {
+            if (c.pred != .index) return error.InvalidCheckWitness;
+            const observations = memory orelse return error.InvalidCheckWitness;
+            if (observations.ix != ix) return error.InvalidCheckWitness;
+            const facts = Bounds.Facts.replay(ix, b, &.{side}) orelse return error.InvalidCheckWitness;
+            if (facts.indexEdge(c.pred.index, observations.*) == null) return error.InvalidCheckWitness;
+        },
+    }
+    return c.success;
+}
+
+fn replay(ix: *const Index, b: G.Block, edges: *const Bounds.Edges) ?Bounds.Facts {
+    if (edges.len > edges.blocks.len) return null;
+    return Bounds.Facts.replay(ix, b, edges.blocks[0..edges.len]);
+}
+
+/// The same interval rules justify selecting a signed converter for a u64.
+pub fn signedFloat(name: image.Name, ix: *const Index, b: G.Block, source: G.Value, edges: Bounds.Edges) void {
+    const facts = replay(ix, b, &edges);
+    if (facts == null or !same(ix.g.ty(source), G.word) or
+        (facts.?.range(source) orelse unreachable).hi > std.math.maxInt(i64))
+        failEdit(name, ix, b, null, "invalid signed conversion witness");
+}
+
+/// Word identity uses the same no-clobber evidence as the index proof, not
+/// equality of descriptor addresses alone. The replacement must also be
+/// available at the old read.
+pub fn reuseWord(name: image.Name, memory: Memory, value: G.Value, replacement: G.Value) void {
+    const ix = memory.ix;
+    const at = ix.def(value).?;
+    if (!available(ix, at, replacement) or !memory.same(value, replacement))
+        failEdit(name, ix, at.block, at.order, "invalid descriptor word witness");
+}
+
+pub fn reuseItem(name: image.Name, memory: Memory, item: G.ItemBounds, prior: G.ItemBounds) void {
+    const ix = memory.ix;
+    const at = ix.def(item.pointer).?;
+    const x = itemAddress(ix, item);
+    const y = itemAddress(ix, prior);
+    if (x == null or y == null or !available(ix, at, prior.pointer) or item.stride != prior.stride or
+        x.?[1] != y.?[1] or !memory.same(x.?[0], y.?[0]))
+        failEdit(name, ix, at.block, at.order, "invalid item address witness");
+}
+
+fn itemAddress(ix: *const Index, item: G.ItemBounds) ?G.Pair {
+    const term = ix.g.basic(item.guard).term.?;
+    if (term != .check or term.check.pred != .index) return null;
+    const add = ix.op(item.pointer) orelse return null;
+    if (add.* != .ptr_add) return null;
+    const offset = ix.op(add.ptr_add[1]) orelse return null;
+    const index = term.check.pred.index[0];
+    if (offset.* != .arithmetic or offset.arithmetic.op != .mul or
+        offset.arithmetic.operands[0] != index or ix.constant(offset.arithmetic.operands[1]) != item.stride) return null;
+    return .{ add.ptr_add[0], index };
+}
+
+fn available(ix: *const Index, at: Ix.Def, value: G.Value) bool {
+    const d = ix.def(value) orelse return false;
+    return if (d.block == at.block) d.order < at.order else ix.dominates(d.block, at.block);
+}
+
+fn failEdit(name: image.Name, ix: *const Index, b: G.Block, order: ?u32, reason: []const u8) noreturn {
+    context = .{ .name = name, .g = ix.g, .block = n(b), .order = order orelse ix.g.basic(b).count + 1 };
+    fail(reason);
+}
+
+/// Whether an array receipt whose base is `slot` verifies against its stored
+/// layout: a rewrite that moves a receipt onto a slot asks this first.
+pub fn slotHoldsArray(g: *const G.Graph, slot: G.Slot, len: u32, stride: u32) bool {
+    const storage = g.slots.items[n(slot)];
+    return Verifier.holdsArray(g.layout_types orelse &.{}, storage.stored, storage.size, len, stride);
+}
+
+pub fn body(g: *const G.Graph, entries: []const G.Shape, imports: []const G.Shape, callbacks: usize, outlines: usize, closures: usize) !void {
+    return withWitnesses(.{ .scope = "core", .spelling = "body" }, g, entries, imports, callbacks, outlines, closures, 0);
+}
+
+/// Verify one frozen body before selection. A failed check panics with an
+/// internal compiler error; `error.InvalidBounds` and `error.InvalidEdge`
+/// leave their position for `fail`.
+pub fn withWitnesses(name: image.Name, g: *const G.Graph, entries: []const G.Shape, imports: []const G.Shape, callbacks: usize, outlines: usize, closures: usize, witnesses: usize) !void {
+    _ = try indexed(name, g, entries, imports, callbacks, outlines, closures, witnesses);
+}
+
+/// `withWitnesses`, giving back the index it built, valid until `g` changes.
+pub fn indexed(name: image.Name, g: *const G.Graph, entries: []const G.Shape, imports: []const G.Shape, callbacks: usize, outlines: usize, closures: usize, witnesses: usize) !Index {
+    context = .{ .name = name, .g = g };
+    const a = g.a;
+    require(g.blocks.items.len != 0 and g.blocks.items[0].term != null and g.current == null);
+    var fault: Ix.Fault = .{};
+    const ix = Ix.build(a, g, &fault) catch |err| {
+        context.block = fault.block;
+        context.order = fault.order;
+        switch (err) {
+            error.InvalidGraph => fail("invalid graph"),
+            else => |e| return e,
+        }
+    };
+    var projected: std.AutoHashMapUnmanaged(G.Value, Verifier.StorageAt) = .empty;
+    var graph: Verifier = .{ .g = g, .ix = &ix, .projected = &projected, .item_bytes = if (g.item_bounds.items.len == 0) &.{} else try a.alloc(u32, g.types.items.len) };
+    @memset(graph.item_bytes, Ix.unset);
+    for (g.item_bounds.items, 1..) |item, k| {
+        context.order = @intCast(k);
+        if (!try graph.validItem(item)) return error.InvalidBounds;
+        if (graph.item_bytes[n(item.pointer)] != Ix.unset) return error.InvalidBounds;
+        graph.item_bytes[n(item.pointer)] = item.stride;
+    }
+    const insts: []const G.Inst = g.insts.items;
+    const named = checked and g.trace == .linked and g.trace.linked != null;
+    for (g.blocks.items, ix.rank, 0..) |b, r, i| {
+        context.block = @intCast(i);
+        context.order = 0;
+        require((r != Ix.unset) == (b.term != null));
+        const term = b.term orelse continue;
+        var v = graph;
+        v.block = @fromBackingInt(@intCast(i));
+        v.order = 1;
+        // Read the payload of the dispatched opcode, not the whole wide row.
+        for (insts[b.start..][0..b.count]) |*inst| {
+            context.order = v.order;
+            const out = if (inst.result) |id| g.ty(id) else null;
+            switch (inst.op) {
+                .lifetime, .store, .mem_copy, .mem_fill, .runtime_call, .foreign_call, .call, .call_indirect => {},
+                else => require(out != null),
+            }
+            // A named frame of a development trace shows the line of the call it is in. A
+            // checked compiler stops at a call without one; a release compiler's trace shows
+            // the latest line the frame recorded instead, as the code itself is sound.
+            if (named) switch (inst.op) {
+                inline .call, .call_indirect, .foreign_call => |*c| if (!namesLine(c.site)) fail("a call in a named frame of the trace names no line"),
+                else => {},
+            };
+            switch (inst.op) {
+                .iconst => require(out != null and (out.? == .int or out.? == .bool_)),
+                .fconst => |bits| require(out.?.isFloat() and (out.? == .f64 or bits <= std.math.maxInt(u32))),
+                .slot_addr => |slot| require(out.? == .ptr and n(slot) < g.slots.items.len),
+                .ptr_add => |p| require(out.? == .ptr and v.use(p[0]) == .ptr and same(v.use(p[1]), G.word)),
+                .load => |l| {
+                    require(out != null);
+                    try v.access(l.pointer, out.?.bytes());
+                },
+                .store => |s| {
+                    const bytes = v.use(s.value).bytes();
+                    require(out == null and bytes <= 8);
+                    try v.access(s.pointer, bytes);
+                },
+                .mem_copy => |c| {
+                    require(out == null);
+                    v.bulkRange(c.dest, c.bytes);
+                    v.bulkRange(c.src, c.bytes);
+                },
+                .mem_fill => |f| {
+                    require(out == null and same(v.use(f.byte), G.status));
+                    v.bulkRange(f.dest, f.bytes);
+                },
+                .convert => |x| {
+                    const from = v.use(x);
+                    require(out.? == .int and (from == .int or from == .bool_));
+                },
+                .bitcast => |x| {
+                    const from = v.use(x);
+                    require((from.isFloat() and same(out.?, from.floatBits())) or (out.?.isFloat() and same(from, out.?.floatBits())) or
+                        (from == .ptr and same(out.?, G.word)) or (out.? == .ptr and same(from, G.word)));
+                },
+                .float_sqrt => |x| {
+                    const ty = v.use(x);
+                    require(ty.isFloat() and same(out.?, ty));
+                },
+                .numeric_convert => |x| {
+                    const from = v.use(x.value);
+                    const to = out.?;
+                    require((to == .int and (from.isFloat() or from == .int or from == .bool_)) or
+                        (to.isFloat() and (from == .int or (from.isFloat() and !same(to, from)))));
+                    require(to.needsConversionCheck(from) == (x.checked_at != null));
+                    if (x.checked_at) |at| {
+                        const proof = v.guard(at, .conversion);
+                        require(proof.value == x.value and std.meta.eql(proof.to, to));
+                    }
+                },
+                .arithmetic => |x| {
+                    const ty = v.pair(x.operands);
+                    require(same(out.?, ty));
+                    if (ty.isFloat()) {
+                        require(x.checked_at == null and x.overflow_at == null and
+                            (x.op == .add or x.op == .sub or x.op == .mul or x.op == .div));
+                    } else {
+                        require(ty == .int);
+                        if (x.op == .div or x.op == .rem or x.op == .shl or x.op == .shr) require(x.checked_at != null);
+                        if (x.checked_at) |at| {
+                            switch (x.op) {
+                                .div, .rem => require(v.guard(at, .nonzero) == x.operands[1]),
+                                .shl, .shr => {
+                                    const proof = v.guard(at, .unsigned_limit);
+                                    require(proof.value == x.operands[1] and proof.bound == ty.int.bits - 1);
+                                },
+                                .add, .sub, .mul => {
+                                    const proof = v.guard(at, .fits);
+                                    require(proof.op == x.op and std.meta.eql(proof.operands, x.operands));
+                                },
+                                else => require(false),
+                            }
+                        }
+                        require((x.op == .div and ty.int.signed) == (x.overflow_at != null));
+                        if (x.overflow_at) |at| {
+                            const proof = v.guard(at, .fits);
+                            require(proof.op == .div and std.meta.eql(proof.operands, x.operands));
+                            require(v.dominates(v.checkAt(x.checked_at.?).?.success, at));
+                        }
+                    }
+                },
+                .compare => |x| require(out.? == .bool_ and (v.pair(x.operands) != .ptr or x.op == .eq or x.op == .ne)),
+                .pnull => require(out.? == .ptr),
+                .closure_addr => |c| require(out.? == .ptr and n(c) < closures),
+                .entry_addr => |entry| require(out.? == .ptr and n(entry) < entries.len),
+                .outline_addr => |c| require(out.? == .ptr and n(c) < outlines),
+                .call_indirect => |*c| {
+                    require(v.use(c.code) == .ptr and std.meta.eql(c.shape.result, out));
+                    v.arguments(c.shape, c.args);
+                },
+                .sym_addr => |c| require(out.? == .ptr and n(c) < callbacks),
+                .import_addr => |c| require(out.? == .ptr and n(c) < imports.len),
+                .witness_addr => |c| require(out.? == .ptr and n(c) < witnesses),
+                .select => |x| require(validSelect(v.use(x.cond), v.use(x.yes), v.use(x.no), out.?)),
+                .data_addr => require(out.? == .ptr),
+                .static_addr => |*s| {
+                    require(out.? == .ptr and std.math.isPowerOfTwo(s.alignment));
+                    var end: u32 = 0;
+                    for (s.texts) |text| {
+                        require(text.offset % 8 == 0 and text.offset >= end and text.offset + 8 <= s.bytes.len);
+                        end = text.offset + 8;
+                    }
+                },
+                // A bounded home's markers are frame layout's to check (`core/frame.zig`).
+                .lifetime => |l| require(out == null and n(l.slot) < g.slots.items.len and
+                    (if (g.sanitize == .address) g.slots.items[n(l.slot)].source else g.sanitize == .none)),
+                .runtime_call => |*c| {
+                    const shape = @import("runtime.zig").shape(c.callee);
+                    const args = shape.params;
+                    const result = shape.result;
+                    require(args.len == c.args.len and std.meta.eql(result, out));
+                    for (args, c.args) |expected, arg| require(same(expected, v.use(arg)));
+                },
+                .foreign_call => |*c| {
+                    require(n(c.callee) < imports.len);
+                    const shape = imports[n(c.callee)];
+                    require(shape.foreign and c.shape.foreign and std.meta.eql(shape.result, out) and @import("foreign.zig").sameLanes(shape, c.shape));
+                    v.arguments(shape, c.args);
+                },
+                .call => |*c| {
+                    require(n(c.callee) < entries.len);
+                    const shape = entries[n(c.callee)];
+                    require(std.meta.eql(shape.result, out) and shape.params.len == c.args.len);
+                    for (shape.params, c.args) |wanted, arg| require(same(wanted, v.use(arg)));
+                },
+            }
+            v.order += 1;
+        }
+        context.order = v.order;
+        switch (term) {
+            .jump => |edge| for (edge.args, 0..) |arg, k| {
+                if (!same(v.use(arg), g.ty(g.param(edge.to, k)))) return error.InvalidEdge;
+            },
+            .branch => |br| require(v.use(br.cond) == .bool_),
+            .ret => |ret| require(std.meta.eql(g.shape.result, if (ret) |id| @as(?G.Ty, v.use(id)) else null)),
+            .panic => |p| switch (p.reason) {
+                .index => |idx| require(same(v.pair(idx), G.word)),
+                .slice => |s| v.slice(s),
+                .dynamic => |addr| require(v.use(addr) == .ptr),
+                .message => {},
+                .inline_message => |frame| {
+                    require(g.trace != .none and !p.site.inherited);
+                    require(frame.caller.recordsFrame());
+                },
+            },
+            .check => |c| {
+                require(ix.preds(c.success).len == 1 and ix.preds(c.failure).len == 1 and c.success != c.failure);
+                if (c.fatal) {
+                    const failed = g.basic(c.failure);
+                    require(failed.count == 0 and failed.term.? == .panic);
+                    require(validCheckFault(c.pred, failed.term.?.panic.reason));
+                }
+                switch (c.pred) {
+                    .fits => |f| {
+                        const ty = v.pair(f.operands);
+                        require(ty == .int and
+                            (f.op == .add or f.op == .sub or f.op == .mul or (f.op == .div and ty.int.signed)));
+                    },
+                    .conversion => |x| require(x.to.needsConversionCheck(v.use(x.value))),
+                    .nonzero => |x| require(v.use(x) == .int),
+                    .unsigned_limit => |x| require(v.use(x.value) == .int),
+                    .index => |p| require(same(v.pair(p), G.word)),
+                    .slice => |s| v.slice(s),
+                }
+            },
+        }
+    }
+    context = .{};
+    return ix;
+}
+
+fn validCheckFault(check: G.Check, reason: @FieldType(G.Panic, "reason")) bool {
+    return switch (check.fault()) {
+        .message => |msg| switch (reason) {
+            .message => |text| std.mem.eql(u8, text, msg),
+            .inline_message => |inlined| std.mem.eql(u8, inlined.message, msg),
+            else => false,
+        },
+        .index => |p| reason == .index and std.meta.eql(p, reason.index),
+        .slice => |p| reason == .slice and std.meta.eql(p, reason.slice),
+        .dynamic, .inline_message => unreachable,
+    };
+}
+
+test "conversion guards must check a partial conversion and report its fault" {
+    const i8_lane: G.Ty = .{ .int = .{ .bits = 8, .signed = true } };
+    const i64_lane: G.Ty = .{ .int = .{ .bits = 64, .signed = true } };
+    const check: G.Check = .{ .conversion = .{ .value = @fromBackingInt(0), .to = i8_lane } };
+    try std.testing.expect(i8_lane.int.needsConversionCheck(.f64));
+    try std.testing.expect(i8_lane.int.needsConversionCheck(i64_lane));
+    try std.testing.expect(!i64_lane.int.needsConversionCheck(i8_lane));
+    try std.testing.expect(validCheckFault(check, .{ .message = "conversion out of range" }));
+    try std.testing.expect(!validCheckFault(check, .{ .message = "division by zero" }));
+}
+
+test "division zero and overflow guards report distinct faults" {
+    const lhs: G.Value = @fromBackingInt(0);
+    const rhs: G.Value = @fromBackingInt(1);
+    const nonzero: G.Check = .{ .nonzero = rhs };
+    const fits: G.Check = .{ .fits = .{ .op = .div, .operands = .{ lhs, rhs } } };
+    const overflow: @FieldType(G.Panic, "reason") = .{ .message = "integer overflow" };
+    const zero: @FieldType(G.Panic, "reason") = .{ .message = "division by zero" };
+    try std.testing.expect(validCheckFault(nonzero, zero));
+    try std.testing.expect(validCheckFault(fits, overflow));
+    try std.testing.expect(!validCheckFault(nonzero, overflow));
+    try std.testing.expect(!validCheckFault(fits, zero));
+}
+
+/// Whether a call's return address has its own line in the PC table: a site of
+/// the caller's source, not one it inherits, and not a whole file.
+fn namesLine(site: ?G.Site) bool {
+    const s = site orelse return false;
+    return !s.inherited and s.line != 0;
+}
+
+fn n(id: anytype) u32 {
+    return @backingInt(id);
+}
+fn require(ok: bool) void {
+    if (!ok) fail("invalid graph");
+}
+
+/// Report the failed check at the current body position. Every build runs
+/// the verifier, so this is the release compiler's report too.
+pub fn fail(reason: []const u8) noreturn {
+    var buf: [1024]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    describe(&w, reason) catch {};
+    std.debug.panic("internal compiler error: core verifier: {s}", .{w.buffered()});
+}
+
+/// The reason, body and operation or edge of the failed check, with the
+/// operation's source site when it carries one.
+fn describe(w: *std.Io.Writer, reason: []const u8) std.Io.Writer.Error!void {
+    const c = context;
+    try w.print("{s} in {s}:{s}", .{ reason, c.name.scope, c.name.spelling });
+    if (after_pass) |pass| try w.print(" after {s}", .{pass});
+    const g = c.g orelse return;
+    const index = c.block orelse return if (c.order == 0)
+        w.writeAll(", control flow")
+    else
+        w.print(", item bounds witness {d}", .{c.order - 1});
+    try w.print(", block {d}", .{index});
+    const b = g.blocks.items[index];
+    const term = b.term orelse return;
+    if (c.order == 0) return;
+    var at: ?G.Site = null;
+    if (c.order > b.count) {
+        try w.print(" terminator ({s})", .{@tagName(term)});
+        if (term == .panic) at = term.panic.site;
+        if (term == .check and n(term.check.failure) < g.blocks.items.len) {
+            const failure = g.basic(term.check.failure).term;
+            if (failure != null and failure.? == .panic) at = failure.?.panic.site;
+        }
+    } else {
+        const op = g.insts.items[b.start + c.order - 1].op;
+        try w.print(" instruction {d} ({s})", .{ c.order, @tagName(op) });
+        at = switch (op) {
+            inline .call, .call_indirect, .foreign_call => |call| call.site,
+            else => null,
+        };
+    }
+    if (at) |site| try w.print(" at {s}:{d}:{d}", .{ site.file, site.line, site.col });
+}
+fn validSelect(cond: G.Ty, yes: G.Ty, no: G.Ty, out: G.Ty) bool {
+    return cond == .bool_ and same(out, yes) and same(out, no);
+}
+
+test "select needs a bool condition and exactly matching choice and result lanes" {
+    const s64: G.Ty = .{ .int = .{ .bits = 64, .signed = true } };
+    try std.testing.expect(validSelect(.bool_, .ptr, .ptr, .ptr));
+    try std.testing.expect(validSelect(.bool_, .f32, .f32, .f32));
+    try std.testing.expect(!validSelect(G.status, .ptr, .ptr, .ptr));
+    try std.testing.expect(!validSelect(.bool_, G.word, s64, G.word));
+    try std.testing.expect(!validSelect(.bool_, .f32, .f32, .f64));
+}
+
+fn same(x: G.Ty, y: G.Ty) bool {
+    return std.meta.eql(x, y);
+}
+const Source = @FieldType(F.ValueTypeId, "source");
+const words: Source = .ofNamed(0);
+const byte_array: Source = .ofNamed(1);
+const rows: Source = .ofNamed(2);
+const record: Source = .ofNamed(3);
+const variant: Source = .ofNamed(4);
+const halves: Source = .ofNamed(5);
+const Field = @import("../checked.zig").TypeDecl.Field;
+const fixture_types: V.Types = &.{
+    .{ .name = "words", .c_name = "", .fields = @constCast(&[_]Field{.{ .name = "items", .type = .u64 }}), .variants = null, .array = 4 },
+    .{ .name = "byte_array", .c_name = "", .fields = @constCast(&[_]Field{.{ .name = "items", .type = .u8 }}), .variants = null, .array = 2 },
+    .{ .name = "rows", .c_name = "", .fields = @constCast(&[_]Field{.{ .name = "items", .type = halves }}), .variants = null, .array = 2 },
+    .{ .name = "record", .c_name = "", .fields = @constCast(&[_]Field{ .{ .name = "prefix", .type = .u64 }, .{ .name = "value", .type = byte_array.optional() } }), .variants = null },
+    .{ .name = "variant", .c_name = "", .fields = &.{}, .variants = &.{
+        .{ .name = "short", .fields = &.{.{ .name = "value", .type = halves }} },
+        .{ .name = "long", .fields = &.{.{ .name = "value", .type = words }} },
+    } },
+    .{ .name = "halves", .c_name = "", .fields = @constCast(&[_]Field{.{ .name = "items", .type = .u64 }}), .variants = null, .array = 2 },
+    .{ .name = "narrow", .c_name = "", .fields = @constCast(&[_]Field{.{ .name = "items", .type = .u32 }}), .variants = null, .array = 8 },
+};
+
+const ItemFixture = struct {
+    stored: Source = words,
+    offset: ?u32 = null,
+    projection: ?G.Projection = null,
+    dynamic_offset: bool = false,
+    aggregate: bool = false,
+    stride: u32 = 8,
+    declared_stride: ?u32 = null,
+    guard_here: bool = true,
+    count: u32 = 4,
+    index: ?u32 = null,
+};
+
+fn testItem(f: ItemFixture) !void {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const g = try itemGraph(arena.allocator(), f);
+    try body(&g, &.{}, &.{}, 0, 0, 0);
+}
+
+fn itemGraph(a: std.mem.Allocator, f: ItemFixture) !G.Graph {
+    var g = try G.Graph.init(a, .{ .params = &.{G.word}, .result = null });
+    g.layout_types = fixture_types;
+    const index = if (f.index) |i| try g.emit(G.word, .{ .iconst = i }) else @as(G.Value, @fromBackingInt(0));
+    const len = try g.emit(G.word, .{ .iconst = f.count });
+    const ty: F.ValueTypeId = .{ .source = f.stored };
+    const home = try V.reserveTyped(&g, V.layout(fixture_types, ty).?, ty);
+    // Construct the graph under test directly, including explicit zero
+    // projections and invalid offsets that a producer must not invent.
+    const displacement = if (f.dynamic_offset) @as(G.Value, @fromBackingInt(0)) else if (f.offset) |offset| try g.emit(G.word, .{ .iconst = offset }) else null;
+    const base = if (displacement) |d| try g.emit(.ptr, .{ .ptr_add = .{ home, d } }) else home;
+    if (f.projection) |projection| try g.projections.put(g.a, base, projection);
+    const scale = try g.emit(G.word, .{ .iconst = f.stride });
+    const offset = try g.emit(G.word, .{ .arithmetic = .{ .op = .mul, .operands = .{ index, scale } } });
+    const site: G.Site = .{ .file = "test.kova", .line = 1, .col = 1 };
+    if (f.guard_here) _ = try g.guard(.{ .index = .{ index, len } }, site);
+    const item = try g.emit(.ptr, .{ .ptr_add = .{ base, offset } });
+    try g.item_bounds.append(g.a, .{ .pointer = item, .guard = .entry, .stride = f.declared_stride orelse f.stride, .backing = .{ .array = f.count } });
+    if (f.aggregate) {
+        _ = try g.emit(G.word, .{ .load = .{ .pointer = item } });
+        const eight = try g.emit(G.word, .{ .iconst = 8 });
+        const field = try g.emit(.ptr, .{ .ptr_add = .{ item, eight } });
+        _ = try g.emit(G.word, .{ .load = .{ .pointer = field } });
+    } else {
+        const value = if (f.stride == 1) try g.emit(G.status, .{ .iconst = 0 }) else scale;
+        try g.effect(.{ .store = .{ .pointer = item, .value = value } });
+    }
+    if (!f.guard_here) _ = try g.guard(.{ .index = .{ index, len } }, site);
+    g.end(.{ .ret = null });
+    return g;
+}
+
+fn expectFailure(g: *const G.Graph, reason: []const u8, expected: []const u8) !void {
+    try std.testing.expectError(error.InvalidBounds, withWitnesses(.{ .scope = "test", .spelling = "items" }, g, &.{}, &.{}, 0, 0, 0, 0));
+    var buf: [256]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try describe(&w, reason);
+    context = .{};
+    try std.testing.expectEqualStrings(expected, w.buffered());
+}
+
+test "a verifier failure names the body and the operation or witness" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const wide = try itemGraph(arena.allocator(), .{ .stored = .ofNamed(6), .stride = 4, .count = 8 });
+    try expectFailure(&wide, "wide store", "wide store in test:items, block 1 instruction 2 (store)");
+    const unchecked = try itemGraph(arena.allocator(), .{ .guard_here = false });
+    try expectFailure(&unchecked, "unchecked item", "unchecked item in test:items, item bounds witness 0");
+}
+
+test "array witnesses match the slot's array rather than its byte size" {
+    try testItem(.{});
+    try std.testing.expectError(error.InvalidBounds, testItem(.{ .count = 3 }));
+    try std.testing.expectError(error.InvalidBounds, testItem(.{ .count = 5 }));
+    try std.testing.expectError(error.InvalidBounds, testItem(.{ .stride = 4, .count = 8 }));
+    try std.testing.expectError(error.InvalidBounds, testItem(.{ .guard_here = false }));
+    try std.testing.expectError(error.InvalidBounds, testItem(.{ .stride = 16, .declared_stride = 8 }));
+}
+
+test "optional array bounds exclude both tags of a nested optional" {
+    const optional = byte_array.optional().optional();
+    try testItem(.{ .stored = words.optional() });
+    try testItem(.{ .stored = optional, .stride = 1, .count = 2, .index = 1 });
+    try std.testing.expectError(error.InvalidBounds, testItem(.{ .stored = optional, .stride = 1, .count = 3, .index = 2 }));
+}
+
+test "array bounds follow nonzero record field offsets" {
+    try testItem(.{ .stored = record, .offset = 8, .stride = 1, .count = 2 });
+    try std.testing.expectError(error.InvalidBounds, testItem(.{ .stored = record, .offset = 8, .stride = 1, .count = 3 }));
+    try std.testing.expectError(error.InvalidBounds, testItem(.{ .stored = record, .offset = 0, .stride = 1, .count = 2 }));
+    try std.testing.expectError(error.InvalidBounds, testItem(.{ .stored = record, .offset = 9, .stride = 1, .count = 2, .projection = .{ .field = .{ .index = 1, .arm = null } } }));
+}
+
+test "a recorded field projection needs a constant offset" {
+    const raw: ItemFixture = .{ .stored = record, .dynamic_offset = true, .stride = 1, .count = 2 };
+    try testItem(raw);
+    var field = raw;
+    field.projection = .{ .field = .{ .index = 1, .arm = null } };
+    try std.testing.expectError(error.InvalidBounds, testItem(field));
+}
+
+test "array witnesses still match direct slot layouts after rewriting" {
+    after_pass = "test rewrite";
+    defer after_pass = null;
+    try testItem(.{ .stored = words.optional() });
+    try std.testing.expectError(error.InvalidBounds, testItem(.{ .count = 3 }));
+    try std.testing.expectError(error.InvalidBounds, testItem(.{ .stored = byte_array.optional().optional(), .stride = 1, .count = 3, .index = 2 }));
+}
+
+test "array bounds require the selected arm in overlapping storage" {
+    const result = Source.errorUnion(halves, words);
+    try testItem(.{ .stored = variant, .offset = 0, .projection = .{ .field = .{ .index = 0, .arm = 0 } }, .count = 2 });
+    try testItem(.{ .stored = variant, .offset = 0, .projection = .{ .field = .{ .index = 0, .arm = 1 } } });
+    try std.testing.expectError(error.InvalidBounds, testItem(.{ .stored = variant, .offset = 0 }));
+    try std.testing.expectError(error.InvalidBounds, testItem(.{ .stored = variant, .offset = 0, .projection = .{ .field = .{ .index = 0, .arm = 0 } } }));
+    try testItem(.{ .stored = result, .offset = 0, .projection = .{ .result_arm = .ok }, .count = 2 });
+    try testItem(.{ .stored = result, .offset = 0, .projection = .{ .result_arm = .err } });
+    try std.testing.expectError(error.InvalidBounds, testItem(.{ .stored = result, .offset = 0, .projection = .{ .result_arm = .ok } }));
+}
+
+test "aggregate reads require a checked address with the full item stride" {
+    const good: ItemFixture = .{ .stored = rows, .aggregate = true, .stride = 16, .count = 2 };
+    try testItem(good);
+    var bad = good;
+    bad.guard_here = false;
+    try std.testing.expectError(error.InvalidBounds, testItem(bad));
+    bad.guard_here = true;
+    bad.declared_stride = 8;
+    try std.testing.expectError(error.InvalidBounds, testItem(bad));
+}
+
+test "descriptor item bounds use count and items from one descriptor, reading items on success" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var g = try G.Graph.init(arena.allocator(), .{ .params = &.{ .ptr, .ptr, G.word }, .result = null });
+    const base: G.Value = @fromBackingInt(0);
+    const other: G.Value = @fromBackingInt(1);
+    const index: G.Value = @fromBackingInt(2);
+    const eight = try g.emit(G.word, .{ .iconst = 8 });
+    const count_addr = try g.emit(.ptr, .{ .ptr_add = .{ base, eight } });
+    const count = try g.emit(G.word, .{ .load = .{ .pointer = count_addr } });
+    const early_items = try g.emit(.ptr, .{ .load = .{ .pointer = base } });
+    const guard = try g.guard(.{ .index = .{ index, count } }, .{ .file = "test.kova", .line = 1, .col = 1 });
+    const items = try g.emit(.ptr, .{ .load = .{ .pointer = base } });
+    const offset = try g.emit(G.word, .{ .arithmetic = .{ .op = .mul, .operands = .{ index, eight } } });
+    const pointer_inst = g.insts.items.len;
+    const pointer = try g.emit(.ptr, .{ .ptr_add = .{ items, offset } });
+    try g.effect(.{ .store = .{ .pointer = pointer, .value = index } });
+    g.end(.{ .ret = null });
+    try g.item_bounds.append(g.a, .{ .pointer = pointer, .guard = guard, .stride = 8, .backing = .{ .descriptor = .{ .base = base, .count = 8, .items = 0 } } });
+    try body(&g, &.{}, &.{}, 0, 0, 0);
+    g.item_bounds.items[0].backing.descriptor.base = other;
+    try std.testing.expectError(error.InvalidBounds, body(&g, &.{}, &.{}, 0, 0, 0));
+    g.item_bounds.items[0].backing.descriptor.base = base;
+    g.insts.items[pointer_inst].op.ptr_add[0] = early_items;
+    try std.testing.expectError(error.InvalidBounds, body(&g, &.{}, &.{}, 0, 0, 0));
+}
+
+/// A loop whose header carries a counter and a running sum, and a join that
+/// passes the sum on; `mutate` breaks one edge rule before verifying.
+fn edgeGraph(a: std.mem.Allocator, mutate: enum { none, arity, ty, branch_target, entry }) !G.Graph {
+    var g = try G.Graph.init(a, .{ .params = &.{G.word}, .result = G.word });
+    const count: G.Value = @fromBackingInt(0);
+    const zero = try g.emit(G.word, .{ .iconst = 0 });
+    const head = try g.blockWith(&.{ G.word, G.word });
+    const body_block = try g.block();
+    const done = try g.blockWith(&.{G.word});
+    try g.jumpWith(head, &.{ zero, zero });
+    g.begin(head);
+    const i = g.param(head, 0);
+    const total = g.param(head, 1);
+    const more = try g.emit(.bool_, .{ .compare = .{ .op = .lt, .operands = .{ i, count } } });
+    g.end(.{ .branch = .{ .cond = more, .yes = body_block, .no = if (mutate == .branch_target) done else try g.block() } });
+    if (mutate != .branch_target) {
+        g.begin(g.basic(head).term.?.branch.no);
+        try g.jumpWith(done, &.{total});
+    }
+    g.begin(body_block);
+    const one = try g.emit(G.word, .{ .iconst = 1 });
+    const next = try g.emit(G.word, .{ .arithmetic = .{ .op = .bit_xor, .operands = .{ i, one } } });
+    // The backedge passes the header's own parameters, swapped.
+    switch (mutate) {
+        .arity => try g.jumpWith(head, &.{next}),
+        .ty => try g.jumpWith(head, &.{ next, more }),
+        else => try g.jumpWith(head, &.{ total, i }),
+    }
+    g.begin(done);
+    g.end(.{ .ret = g.param(done, 0) });
+    if (mutate == .entry) g.blocks.items[0].params = g.basic(done).params;
+    return g;
+}
+
+test "a jump passes one argument of each parameter's type to a block reached only by jumps" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const ok = try edgeGraph(a, .none);
+    try body(&ok, &.{}, &.{}, 0, 0, 0);
+    inline for (.{ .arity, .ty, .branch_target, .entry }) |mutate| {
+        const bad = try edgeGraph(a, mutate);
+        try std.testing.expectError(error.InvalidEdge, body(&bad, &.{}, &.{}, 0, 0, 0));
+        context = .{};
+    }
+}
+
+const proof_site: G.Site = .{ .file = "proof.kova", .line = 9, .col = 4 };
+
+test "fatal check verifier rejects missing, wrong-edge, wrong-step and signed interval witnesses" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    for ([_]bool{ false, true }) |signed| {
+        const ty: G.Ty = .{ .int = .{ .signed = signed, .bits = 64 } };
+        var g = try G.Graph.init(arena.allocator(), .{ .params = &.{ ty, ty }, .result = ty });
+        const i: G.Value = @fromBackingInt(0);
+        const limit: G.Value = @fromBackingInt(1);
+        const step = try g.emit(ty, .{ .iconst = 1 });
+        const less = try g.emit(.bool_, .{ .compare = .{ .op = .lt, .operands = .{ i, limit } } });
+        const yes = try g.block();
+        const no = try g.block();
+        g.end(.{ .branch = .{ .cond = less, .yes = yes, .no = no } });
+        g.begin(no);
+        g.end(.{ .ret = i });
+        g.begin(yes);
+        const pair: G.Pair = .{ i, step };
+        const at = try g.guard(.{ .fits = .{ .op = .add, .operands = pair } }, proof_site);
+        const next = try g.emit(ty, .{ .arithmetic = .{ .op = .add, .operands = pair, .checked_at = at } });
+        g.end(.{ .ret = next });
+        const ix = try indexed(.{ .scope = "test", .spelling = "integer" }, &g, &.{}, &.{}, 0, 0, 0, 0);
+        var edges: Bounds.Edges = .{ .len = 1 };
+        edges.blocks[0] = yes;
+        const witness: CheckWitness = .{ .unsigned_interval = edges };
+        const bad = error.InvalidCheckWitness; // checkEdit reports this as an ICE in all builds
+        const proposed: G.Term = .{ .jump = .{ .to = g.basic(at).term.?.check.success } };
+        if (signed) {
+            try std.testing.expectError(bad, validateCheckEdit(&ix, at, proposed, witness, null));
+            continue;
+        }
+        try validateCheckEdit(&ix, at, proposed, witness, null);
+        try std.testing.expectError(bad, validateCheckEdit(&ix, at, .{ .jump = .{ .to = no } }, witness, null));
+        try std.testing.expectError(bad, validateCheckEdit(&ix, at, proposed, null, null));
+        edges.blocks[0] = no;
+        try std.testing.expectError(bad, validateCheckEdit(&ix, at, proposed, .{ .unsigned_interval = edges }, null));
+        // The witness is still on the correct edge, but no longer proves
+        // the actual step. i may be MAX-1 when i < limit.
+        g.insts.items[ix.def(step).?.order - 1].op = .{ .iconst = 2 };
+        try std.testing.expectError(bad, validateCheckEdit(&ix, at, proposed, witness, null));
+    }
+}
+
+test "fatal check verifier rejects a descriptor clobbered between the compared and checked reads" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    for ([_]bool{ false, true }) |clobber| {
+        var g = try G.Graph.init(arena.allocator(), .{ .params = &.{G.word}, .result = G.word });
+        const i: G.Value = @fromBackingInt(0);
+        const count = try g.emit(G.word, .{ .iconst = 3 });
+        const zero = try g.emit(G.word, .{ .iconst = 0 });
+        const p = try g.emit(.ptr, .{ .slot_addr = try g.slot(16, 8) });
+        try g.effect(.{ .store = .{ .pointer = p, .value = count } });
+        const earlier = try g.emit(G.word, .{ .load = .{ .pointer = p } });
+        const less = try g.emit(.bool_, .{ .compare = .{ .op = .lt, .operands = .{ i, earlier } } });
+        const yes = try g.block();
+        const no = try g.block();
+        g.end(.{ .branch = .{ .cond = less, .yes = yes, .no = no } });
+        g.begin(no);
+        g.end(.{ .ret = zero });
+        g.begin(yes);
+        if (clobber) try g.effect(.{ .store = .{ .pointer = p, .value = zero } });
+        const later = try g.emit(G.word, .{ .load = .{ .pointer = p } });
+        const at = try g.guard(.{ .index = .{ i, later } }, proof_site);
+        g.end(.{ .ret = i });
+        var ix = try indexed(.{ .scope = "test", .spelling = "descriptor" }, &g, &.{}, &.{}, 0, 0, 0, 0);
+        try ix.analyse(g.a);
+        const observations = try Memory.inspect(g.a, &ix);
+        const witness: CheckWitness = .{ .taken_index = yes };
+        const proposed: G.Term = .{ .jump = .{ .to = g.basic(at).term.?.check.success } };
+        if (clobber) {
+            try std.testing.expectError(error.InvalidCheckWitness, validateCheckEdit(&ix, at, proposed, witness, &observations));
+        } else {
+            try validateCheckEdit(&ix, at, proposed, witness, &observations);
+        }
+    }
+}
+
+test "fatal check verifier rejects index witnesses from a sibling path, a weak or unrelated test, or a wrapping square" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const Case = enum { checked_square, sibling, non_strict, not_equal, other_count, wrapping_square };
+    for (std.enums.values(Case)) |case| {
+        var g = try G.Graph.init(arena.allocator(), .{ .params = &.{ G.word, G.word, G.word }, .result = G.word });
+        const i: G.Value = @fromBackingInt(0);
+        const count: G.Value = @fromBackingInt(1);
+        const other: G.Value = @fromBackingInt(2);
+        const square = switch (case) {
+            .checked_square => blk: {
+                const at = try g.guard(.{ .fits = .{ .op = .mul, .operands = .{ i, i } } }, proof_site);
+                break :blk try g.emit(G.word, .{ .arithmetic = .{ .op = .mul, .operands = .{ i, i }, .checked_at = at } });
+            },
+            .wrapping_square => try g.emit(G.word, .{ .arithmetic = .{ .op = .mul, .operands = .{ i, i } } }),
+            else => i,
+        };
+        const op: G.Comparison = switch (case) {
+            .non_strict => .le,
+            .not_equal => .ne,
+            else => .lt,
+        };
+        const tested = try g.emit(.bool_, .{ .compare = .{ .op = op, .operands = .{ square, count } } });
+        const yes = try g.block();
+        const no = try g.block();
+        g.end(.{ .branch = .{ .cond = tested, .yes = yes, .no = no } });
+        if (case == .sibling) {
+            const join = try g.block();
+            g.begin(no);
+            g.end(.{ .jump = .{ .to = join } });
+            g.begin(yes);
+            g.end(.{ .jump = .{ .to = join } });
+            g.begin(join);
+        } else {
+            g.begin(no);
+            g.end(.{ .ret = i });
+            g.begin(yes);
+        }
+        const at = try g.guard(.{ .index = .{ i, if (case == .other_count) other else count } }, proof_site);
+        g.end(.{ .ret = i });
+        var ix = try indexed(.{ .scope = "test", .spelling = "forged" }, &g, &.{}, &.{}, 0, 0, 0, 0);
+        try ix.analyse(g.a);
+        const observations = try Memory.inspect(g.a, &ix);
+        const proposed: G.Term = .{ .jump = .{ .to = g.basic(at).term.?.check.success } };
+        const result = validateCheckEdit(&ix, at, proposed, .{ .taken_index = yes }, &observations);
+        if (case == .checked_square) try result else try std.testing.expectError(error.InvalidCheckWitness, result);
+    }
+}
+
+test "fatal check verifier rejects a descriptor word written through an unknown pointer between its reads" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    for ([_]bool{ false, true }) |clobber| {
+        var g = try G.Graph.init(arena.allocator(), .{ .params = &.{ G.word, G.word, .ptr }, .result = G.word });
+        const i: G.Value = @fromBackingInt(0);
+        const count: G.Value = @fromBackingInt(1);
+        const out: G.Value = @fromBackingInt(2);
+        const zero = try g.emit(G.word, .{ .iconst = 0 });
+        const home = try g.emit(.ptr, .{ .slot_addr = try g.slot(16, 8) });
+        // The home escapes, so only the local no-clobber interval can relate its reads.
+        try g.effect(.{ .store = .{ .pointer = out, .value = home } });
+        const unknown = try g.emit(.ptr, .{ .load = .{ .pointer = out } });
+        try g.effect(.{ .store = .{ .pointer = home, .value = count } });
+        const earlier = try g.emit(G.word, .{ .load = .{ .pointer = home } });
+        if (clobber) try g.effect(.{ .store = .{ .pointer = unknown, .value = zero } });
+        const later = try g.emit(G.word, .{ .load = .{ .pointer = home } });
+        const less = try g.emit(.bool_, .{ .compare = .{ .op = .lt, .operands = .{ i, earlier } } });
+        const yes = try g.block();
+        const no = try g.block();
+        g.end(.{ .branch = .{ .cond = less, .yes = yes, .no = no } });
+        g.begin(no);
+        g.end(.{ .ret = zero });
+        g.begin(yes);
+        const at = try g.guard(.{ .index = .{ i, later } }, proof_site);
+        g.end(.{ .ret = i });
+        var ix = try indexed(.{ .scope = "test", .spelling = "unknown-store" }, &g, &.{}, &.{}, 0, 0, 0, 0);
+        try ix.analyse(g.a);
+        const observations = try Memory.inspect(g.a, &ix);
+        const proposed: G.Term = .{ .jump = .{ .to = g.basic(at).term.?.check.success } };
+        const result = validateCheckEdit(&ix, at, proposed, .{ .taken_index = yes }, &observations);
+        if (clobber) try std.testing.expectError(error.InvalidCheckWitness, result) else try result;
+    }
+}

@@ -1,0 +1,162 @@
+---
+id: modules
+title: Modules and Packages
+section: language
+summary: Directory modules, imports, pub and public visibility, kova.toml, git dependencies, and file names
+aliases: [module, package, import, use, pub, public, private, visibility, toml, manifest, deps, dependency, git, hash, cache, layout, file name, attach]
+---
+
+# Modules and Packages
+
+- [Modules](#modules): A package directory holds one module per source directory, not per file.
+- [Imports](#imports): An `import` binds a module name, not an item.
+- [Visibility](#visibility): `pub` exposes a name; `public` exposes submodules to other packages.
+- [Packages](#packages): Put package settings at the top of `kova.toml`, not in `[package]`.
+- [Dependencies](#dependencies): Use a path for live local edits or Git for a tagged, hashed dependency.
+- [Local Git dependencies](#local-git-dependencies): Use a `file://` Git URL to test a tag before publishing it.
+- [File names](#file-names): Name source files and module directories in `snake_case`.
+
+A module is a directory. Imports name modules, never items. A package is `kova.toml` plus `src/`, with git dependencies pinned by content hash and no lockfile or build script.
+
+## Modules
+
+- In a package source directory, the `.kova` files form one module and share one namespace. No file-private scope.
+- Cycles are fine inside a module. Modules can't import each other in a circle (`import-cycle`).
+- In a package, the files directly in `src/` are the root module, imported by the package's name; `src/net/http/` is `<package>::net::http`. Sibling files `src/price.kova` and `src/tax.kova` can call each other's functions without imports; `import shop::tax` would look for a directory, not a file. A standalone `.kova` file shares its module only with its matching `.test.kova` file.
+- A file's top level holds declarations and constants only: importing runs no code, and there are no mutable globals.
+- A function whose first parameter's bare type is a struct or enum of the same module is declared on that value, `fn (r: Rect).area() u32`, not `fn area(r: Rect) u32` (`attach`). Exempt: a first parameter of `?Rect`, `[]Rect` or `List<Rect>`, a function declared on another type (`fn Line.new(a: Rect)`), and `export fn`.
+- Only the module that declares a type attaches functions to it (`foreign-attach`). No extension methods on built-in types either (`extension`).
+- Names, casing, `::` vs `.`: `kova doc syntax#naming`.
+
+## Imports
+
+- `import std::path` binds the last segment: write `path::clean`, not `std::path::clean` (`module-path`).
+- Imports go at the top of each file and apply to that file only. An unused import is a warning in dev and an error with `--release` (`unused-import`).
+- Rejected: `import std::testing::expect` (`import-member`), `import std::fs::*` (`import-names`), `import ./util` (`import-path`), `use` (`use-import`), `pub import` (`misplaced-pub`: no re-exports).
+- `as` is allowed only when two imports in the file share a last segment: `import shop::old::util as old_util` (else `import-alias`). `std::ptr` and `c` never take an alias.
+- `String`, `List<T>`, `Map<K, V>` and `Set<T>` need no import. Other types at the root of `std` are written `std::Name` and need `import std`: `std::Io`, `std::Duration`, `std::Error` (`missing-import`).
+- `import c` binds the package's `c.h`: `kova doc c-abi#calling-c`.
+- Reserved module names: `std`, `c`, `io`, `cpu`, `ptr` (`module-name`).
+
+After a lowercase name, `<` is a comparison unless what follows is shaped like a type argument list and no operand follows the closing `>`. For example, `both(a < MAX_N, MAX_N > b)` is two comparisons, not a generic call.
+
+## Visibility
+
+| Written | Visible to |
+|---|---|
+| nothing | its own module |
+| `pub` | every module of the package |
+| `pub`, in the root module or a module listed in `public` | other packages too |
+| `export` | C callers: `kova doc c-abi#exports` |
+
+- `pub` goes on `fn`, `iterator`, `struct`, `enum`, `interface`, `const`, `type` and struct fields. Enum variant fields and interface functions take the visibility of their enum or interface; `pub` there is `misplaced-pub`.
+- Using a name without `pub` from another module is `private`; the fix names the line to mark.
+- A struct literal compiles only where every field is visible (`private-field`): one private field means outside callers use a constructor.
+- A visible declaration can't expose a type or interface without `pub` in a signature, `pub` field, `pub` type alias, constraint or `extends` (`private-in-pub`). `pub` fields and functions of a non-`pub` type are exempt: nobody outside sees them.
+
+```kova error[private-in-pub]
+struct Coin {
+    value: u32,
+}
+
+pub fn mint(value: u32) Coin {
+    return Coin{ value: value }
+}
+```
+
+## Packages
+
+Run `kova init shop` to start a package, or `kova init` in a directory of loose sources to adopt them. It doesn't add a `main` to adopted files, so a library stays a library. See `kova doc cli#init` for naming and refusal rules.
+
+```text
+shop/
+  kova.toml
+  c.h                 optional: C declarations for `import c`
+  src/
+    shop.kova         root module, imported as `shop`; fn main here is optional
+    shop.test.kova    tests sit beside the code
+    money/
+      money.kova      module `shop::money`
+  cmd/
+    example/
+      main.kova       program `example`, with its own fn main
+      main.test.kova
+      testdata/       fixtures for this program's tests
+  vendor/
+    fold.c            optional: extra C source named in [c]
+prices/               sibling library package used in [deps]
+  kova.toml
+  src/
+    price.kova        no fn main
+```
+
+Here is the complete `shop/kova.toml`. Keys like `name` go at the top level, not in a `[package]` table. The same manifest works for a program or a library; the source decides which.
+
+```toml
+name    = "shop"
+version = "1.4.0"
+public  = ["money"]
+
+[deps]
+prices = { path = "../prices" }
+
+[c]
+libs    = ["m"]
+sources = ["vendor/fold.c"]
+```
+
+- Keys: `name` (snake_case, the root module's import name), `version` (`"X.Y.Z"`, no leading zeros), `public`, `[deps]`, `[c]` (`kova doc c-abi#linking`). Any other key is `manifest-key`.
+- `public` lists the modules below the root that other packages may import; the root module is always public.
+- A `.kova` file beside `kova.toml` is `package-layout`: code lives in `src/`.
+- `fn main` in the root module makes the package a program. Without it the package is a library, and also a C library if a public module has an `export fn` (`kova doc cli#build-outputs`).
+- Each `cmd/<name>/` is a separate program with its own `fn main` and tests. Its name follows the module naming rules and can't be the package's name. Put the program's files directly in its directory; only `testdata/` may be a subdirectory.
+- For example, `cmd/example/` can import `shop` and `shop::money` when `money` is in `public`. It sees only their `pub` names, just as a dependent package does. It also sees `std`, the package's `[deps]` and the package's `c.h` through `import c`.
+
+## Dependencies
+
+From anywhere in the package that will use the library, give `kova add` its Git URL. The command takes the dependency's name from its manifest and writes the `[deps]` line, hash included. Commit the resulting `kova.toml`.
+
+```text
+kova add https://example.com/json          # add the newest vX.Y.Z tag
+kova add https://example.com/json@2.1.0    # add a specific version
+kova add json@2.2.0                        # change the requested minimum
+kova add json                              # show requested, selected and newest versions
+```
+
+Running `kova add` again with a listed URL and no version only shows versions, just like giving the dependency's name. Offline, an explicit version works if its files are already cached; choosing the newest tag for a new dependency needs the repository.
+
+- Each `[deps]` line names the package as its own `kova.toml` does (`deps-name`). A Git dependency is fetched at the tag `v<version>`, whose `kova.toml` must give that version (`deps-version`).
+- A Git line without a hash is `deps-hash`: run `kova add <dep>@<version>` to fill it in. A later mismatch reports both hashes; check what changed at the tag before accepting the new hash.
+- The hash covers the files a build reads: `kova.toml`, `src/`, `c.h` and the `[c]` sources. Editing the repository's README or docs doesn't change it.
+- No lockfile and no solver: each package in the graph states a minimum version, and the build uses the highest minimum asked for anywhere, one copy per package. Two URLs for one package don't build (`deps-source`).
+- A package imports `std`, its own modules, and the root and `public` modules of packages it lists itself. Importing a dependency's dependency needs its own line (`not-a-dependency`); a non-`public` module is `private-module`.
+- A dependency is a library: `fn main` in its root module is `dependency-main`. Its `cmd/` is neither read nor hashed. Its test files aren't read, its files aren't formatted, and its warnings aren't shown.
+- git may use https and ssh only, unless the environment sets `GIT_ALLOW_PROTOCOL`.
+- Fetched sources are cached in `$XDG_CACHE_HOME/kova/deps/` (else `~/.cache/kova/deps/`), shared by every checkout on the machine. If cached files change, the next build fetches them again and checks the fetched files against the manifest hash. The cache budget is in `kova doc cli#flags`.
+
+To develop two packages side by side, run `kova add ../prices` instead of giving a Git URL. Give `kova add` an absolute path or a path from your working directory (`./json` for a child directory). It writes a path relative to the package's `kova.toml`:
+
+See the `[deps]` line in [Packages](#packages).
+
+The directory must contain a package (`kova.toml` and `src/`). The compiler reads the files on each build, with no copy in the dependency cache. Don't combine `path` with `git`, `version` or `hash`. Run `kova add prices` to see the current path. Give the Git URL to `kova add` before publishing to write a portable dependency line again.
+
+A local package can list another local path, but a Git dependency can't. As with Git dependencies, only the library's public API is available to callers. If another package asks for the same name from Git, the whole build uses the local copy and prints a note on standard error.
+
+## Local Git dependencies
+
+Use a path dependency for live edits. To exercise the same tag and hash checks as a published dependency, commit the library (including `kova.toml` and `src/`) to a local Git repository. For a library whose manifest version is `"0.1.0"`, run these commands from the consuming package, with `prices` next to it:
+
+```sh
+git -C ../prices tag v0.1.0
+GIT_ALLOW_PROTOCOL=file kova add "file://$(realpath ../prices)@0.1.0"
+```
+
+The `file://` URL is absolute and machine-local; don't publish that entry. Allow the file protocol only for a repository you trust. When a build needs to fetch it again, set `GIT_ALLOW_PROTOCOL=file` for that command too.
+
+`kova test ../prices` tests the library's working tree, not the tagged copy. To test the tag itself, check it out in a separate Git worktree and run `kova test` there.
+
+## File names
+
+- Source files are `<name>.kova` and tests `<name>.test.kova`, `<name>` in snake_case (`file-name`). Module directories are snake_case with no dots (`module-name`).
+- Any other dotted part is `file-name`, fixed by joining with `_` (`parser.gen.kova` to `parser_gen.kova`).
+- Target suffixes such as `backend.linux.kova` are reserved and rejected (`file-name`), as is the `targets` manifest key (`not-built`): a package builds the same code for every target (`kova doc platforms`).

@@ -1,0 +1,218 @@
+"""Exact case chunks, with row coverage checks."""
+
+from collections import deque
+from dataclasses import dataclass
+from itertools import count
+from pathlib import Path
+import json
+import re
+import shutil
+import sys
+from tempfile import TemporaryDirectory
+
+import verdicts
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from kova_output import has_test_rows  # noqa: E402
+
+CASE_JOBS = 3  # Width of one case admission, shared by working-tree and committed checks.
+
+
+def case_paths(root):
+    return {p.parent.name: p.parent for p in (root / 'tests/cases').glob('*/*/expected.txt') if p.is_file()}
+
+
+def diagnostic_only(path):
+    # Treat any program section in the snapshot conservatively as code-producing.
+    snapshot = (path / 'expected.txt').read_text()
+    return not (has_test_rows(snapshot) or re.search(r'^(?:run: |host:$)', snapshot, re.M))
+
+
+def stage_cases(paths, dest, names):
+    dest.mkdir()
+    for name in names:
+        shutil.copytree(paths[name], dest / name, symlinks=True)
+
+
+def select(names, filters):
+    return {name for name in names if any(part in name for part in filters)}
+
+
+def chunks(names, size):
+    if size < 1:
+        raise ValueError('chunk size must be positive')
+    names = sorted(set(names))
+    for i in range(0, len(names), size):
+        yield names[i:i + size]
+
+
+def case_rows(path, targets):
+    rows = {}
+    for line in path.read_text().splitlines():
+        row = json.loads(line)
+        if not isinstance(row, dict) or not isinstance(row.get('case'), str):
+            raise ValueError(f'{path}: invalid case row')
+        name = row['case']
+        if name in rows:
+            raise ValueError(f'{path}: duplicate case {name}')
+        rows[name] = row
+    if rows.keys() != set(targets):
+        raise ValueError(f'{path}: missing {sorted(set(targets) - rows.keys())}; '
+                         f'unexpected {sorted(rows.keys() - set(targets))}')
+    return rows
+
+
+@dataclass(frozen=True)
+class Lane:
+    name: str
+    names: set[str]
+    size: int
+    route: str | None = None
+    env: dict | None = None
+
+
+def run_chunk(gate, lane, label, targets, jobs):
+    receipt = gate.artifacts / lane.name / f'{label}.jsonl'
+    prefix = gate.prefix / 'bin'
+    # --filter matches substrings. Stage exact copies so no chunk can run a
+    # longer name in another chunk or a different lane partition.
+    with TemporaryDirectory(prefix='chunk-', dir=gate.tmp) as scratch:
+        cases = Path(scratch) / 'cases'
+        argv = [prefix / 'cases', prefix / 'kova', cases, f'--jobs={min(jobs, len(targets))}',
+                f'--report={receipt}']
+        if lane.route:
+            argv.append(f'--mode={lane.route}')
+
+        def stage():
+            stage_cases(case_paths(gate.root), cases, targets)
+
+        step = gate.run(lane.name, label, argv, kind='cases',
+                        suite_cap=True, prepare=stage, env=lane.env, evidence=(receipt,))
+    rows, failures = {}, []
+    if step.rc in (0, 1, 125):
+        try:
+            rows = case_rows(receipt, targets)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            failures.append(str(exc))
+    rejected = {name for name, row in rows.items() if row.get('status') == 'fail'}
+    row_errors = check_rows(rows, lane.route, verdicts.target_skips(step.summary))
+    # Retry only the failed cases if the runner accounts for the whole chunk.
+    # A decline, a skip but by a case's `targets:` mark, a killed runner or an inconsistent verdict
+    # makes the whole chunk red.
+    failures += verdicts.cases(step.summary, lane.route, len(targets), len(rejected))
+    if step.rc != int(bool(rejected)):
+        failures += [f'exit {step.rc} inconsistent with {len(rejected)} failed case rows']
+    if step.wall is None or step.cpu is None:
+        failures.append('missing wall/CPU receipt')
+    if len(row_errors) != len(rejected):
+        failures.append('unreliable case verdicts')
+    bad = set(targets) if failures else rejected
+    return rows, bad, [f'{label}: {error}' for error in failures] + row_errors
+
+
+class CaseRun:
+    def __init__(self, gate, lane, jobs):
+        self.gate, self.lane, self.jobs = gate, lane, jobs
+        self.folder = gate.artifacts / lane.name
+        self.folder.mkdir(exist_ok=True)
+        self.rows, self.errors = {}, []
+        self.failed = gate.directory / lane.name / 'failed-cases'
+        self.red = ({p.name for p in self.failed.iterdir()} & lane.names
+                    if self.failed.is_dir() else set())
+
+    def run(self, index, targets):
+        self.gate.check_interrupt()
+        label = f'{index:04}'
+        if self.gate.verbose:
+            print(f'{self.lane.name}/{label}: {", ".join(targets)}', flush=True)
+        rows, bad, errors = run_chunk(self.gate, self.lane, label, targets, self.jobs)
+        if errors:
+            self.gate.alarm(self.lane.name, label, errors)
+        # Keep scheduling hints only. Record them before honoring an interrupt
+        # so even a completed chunk in an unfinished lane can be retried first.
+        if bad:
+            self.failed.mkdir(parents=True, exist_ok=True)
+            for name in bad:
+                (self.failed / name).touch()
+        for name in self.red.intersection(targets) - bad:
+            (self.failed / name).unlink()
+        return rows, errors
+
+    def collect(self, result):
+        rows, errors = result
+        self.rows.update(rows)
+        self.errors.extend(errors)
+        return not errors
+
+    def finish(self):
+        self.gate.write_jsonl(self.folder / 'cases.jsonl', (self.rows[n] for n in sorted(self.rows)))
+        self.gate.finish(self.lane.name, self.errors)
+
+
+class CaseLanes:
+    """A run's case lanes, each in chunks: previously red cases first (`retry`), then the rest (`run`)."""
+
+    def __init__(self, gate, lanes, jobs):
+        self.gate, self.lanes, self.index = gate, lanes, count()
+        self.runs = []
+        for lane in lanes:
+            if not lane.names:
+                gate.skip(lane.name, 'no matching cases')
+                continue
+            self.runs.append(CaseRun(gate, lane, jobs))
+
+    def retry(self):
+        """One chunk at a time, with only previously red cases (never their siblings); a red stops the run."""
+        for run in self.runs:
+            if run.red:
+                self.gate.start(run.lane.name)
+            for targets in chunks(run.red, run.lane.size):
+                if not run.collect(run.run(next(self.index), targets)):
+                    run.finish()
+                    self.gate.stop_retry(run.lane.name)
+
+    def run(self, pool):
+        """Every other chunk on `pool`; each lane's rows by case."""
+        queue = deque()
+        futures = []
+        for run in self.runs:
+            self.gate.start(run.lane.name)
+            queue.append((run, iter(chunks(run.lane.names - run.red, run.lane.size))))
+        # Round-robin admission: a large lane can't make every other lane wait for its whole queue.
+        # Free slots help the remaining lanes as others drain.
+        while queue:
+            run, batches = queue.popleft()
+            if (targets := next(batches, None)) is not None:
+                futures.append((run, pool.submit(run.run, next(self.index), targets)))
+                queue.append((run, batches))
+        for run, future in futures:
+            run.collect(future.result())
+        for run in self.runs:
+            run.finish()
+        return dict.fromkeys((lane.name for lane in self.lanes), {}) | {run.lane.name: run.rows for run in self.runs}
+
+
+def check_rows(rows, route, skipped=frozenset()):
+    """Each row's verdict: a pass, or not run in a supplemental route or by the case's `targets:` mark (`skipped`)."""
+    errors = []
+    for name, row in rows.items():
+        if row.get('class') not in CLASSES:
+            errors.append(f'{name}: missing or invalid case class')
+        status = row.get('status')
+        if status != 'pass' and not ((route or name in skipped) and status == 'not-run'):
+            why = f': {row["first_blocker"]}' if row.get('first_blocker') else ''
+            errors.append(f'{name}: missing or non-passing {route or "ordinary"} verdict: {status!r}{why}')
+    return errors
+
+
+CLASSES = ('eligible', 'host-only', 'sanitizer-only')
+
+
+def class_counts(rows):
+    counts = dict.fromkeys(CLASSES, 0)
+    for row in rows:
+        cls = row.get('class')
+        if cls not in counts:
+            raise ValueError(f'invalid case class: {cls!r}')
+        counts[cls] += 1
+    return counts

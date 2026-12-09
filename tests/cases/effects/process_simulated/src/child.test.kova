@@ -1,0 +1,185 @@
+// Children beside a test on a simulated world (design/effects.md, Processes, The simulated
+// world): a child runs as a task of the world, a pipe joins two, and a signal reaches a child
+// as `sim.signal` reaches a program: a `std::Stop.on` of the child's that lists it is
+// requested, and with none the child ends, killed by it.
+import std
+import std::fs
+import std::process
+import std::stdout
+import std::testing
+import std::time
+
+// `log`: three commits, one a line.
+fn fake_log(_: []String, io: std::Io) u8!std::IoError {
+    try stdout::print("a1 fix the parser\nb2 add a test\nc3 fix the docs\n", io)
+    return 0
+}
+
+// `grep word`: the lines of its standard input that hold `word`; exit 1 for none.
+fn fake_grep(args: []String, io: std::Io) u8!std::IoError {
+    var input = std::BufferedReader<fs::FileReader>.new(fs::FileReader.stdin(io))
+    var found = false
+    for let line = try input->read_line(4096, io) {
+        if line.contains(args[1]) {
+            try stdout::print("${line}\n", io)
+            found = true
+        }
+    }
+    if found {
+        return 0
+    }
+    return 1
+}
+
+// A server: ready, then it waits for `SIGTERM`, and says goodbye.
+fn fake_server(_: []String, io: std::Io) u8!std::IoError {
+    let shutdown = std::Stop.on([std::Signal.Terminate], io)
+    try stdout::print("ready\n", io)
+    let slept: !std::IoError = time::sleep(1h, io.until(shutdown))
+    if slept.error == std::IoError.Cancelled {
+        try stdout::print("bye\n", io)
+        return 0
+    }
+    return 2
+}
+
+// Waits a day, holding no signal.
+fn fake_sleep(_: []String, io: std::Io) u8!std::IoError {
+    try time::sleep(24h, io)
+    return 0
+}
+
+// A child that starts a child, and waits for it.
+fn fake_shell(args: []String, io: std::Io) u8!std::IoError {
+    var c = try process::Child.open(
+        process::Command.new(args[1], args[2..]),
+        process::Stdin.Empty,
+        process::Stdout.File{ file: fs::FileWriter.stdout(io) },
+        process::Stderr.Discard,
+        io,
+    )
+    let exit: process::Exit = try c->wait(io)
+    try stdout::print("${exit}\n", io)
+    return 0
+}
+
+test "a | b" (sim: testing::World) {
+    sim.set_program("/usr/bin/git", fake_log)
+    sim.set_program("/usr/bin/grep", fake_grep)
+    let io: std::Io = sim.io()
+    let mid = try process::Pipe.open(io)
+    var log = try process::Child.open(
+        process::Command.new("git", ["log"]),
+        process::Stdin.Empty,
+        process::Stdout.File{ file: own mid.writer },
+        process::Stderr.Discard,
+        io,
+    )
+    let found: process::Output = try (
+        process::Command
+        .new("grep", ["fix"])
+        .run(process::Stdin.File{ file: own mid.reader }, io)
+    )
+    let logged: process::Exit = try log->wait(io)
+    testing::expect_eq(logged, process::Exit.Exited{ code: 0 })
+    testing::expect_eq(found.exit, process::Exit.Exited{ code: 0 })
+    testing::expect_eq(found.stdout, "a1 fix the parser\nc3 fix the docs\n")
+}
+
+test "a graceful stop through the child's Stop.on" (sim: testing::World) {
+    sim.set_program("/usr/bin/serve", fake_server)
+    let io: std::Io = sim.io()
+    let pipe = try process::Pipe.open(io)
+    var server = try process::Child.open(
+        process::Command.new("serve", []),
+        process::Stdin.Empty,
+        process::Stdout.File{ file: own pipe.writer },
+        process::Stderr.Discard,
+        io,
+    )
+    var lines = std::BufferedReader<fs::FileReader>.new(own pipe.reader)
+    let ready: ?String = try lines->read_line(4096, io.within(5s))
+    testing::expect_eq(ready, "ready")
+    // A wait its `io` stops leaves it running.
+    testing::expect_err(server->wait(io.within(0s)), std::IoError.TimedOut)
+    try server.signal(std::Signal.Terminate, io)
+    let ended: process::Exit = try server->wait(io.within(2s))
+    testing::expect_eq(ended, process::Exit.Exited{ code: 0 })
+    let bye: ?String = try lines->read_line(4096, io)
+    testing::expect_eq(bye, "bye")
+    let end: ?String = try lines->read_line(4096, io)
+    testing::expect_eq(end, null)
+    // Its end is kept, and a signal now is nothing.
+    let again: process::Exit = try server->wait(io)
+    testing::expect_eq(again, process::Exit.Exited{ code: 0 })
+    try server.signal(std::Signal.Kill, io)
+}
+
+test "a signal no stop holds ends it" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    sim.set_program("/bin/sleep", fake_sleep)
+    sim.set_program("/usr/bin/serve", fake_server)
+    let sleep = process::Command.new("sleep", ["1d"])
+    var child = try process::Child.open(
+        sleep,
+        process::Stdin.Empty,
+        process::Stdout.Discard,
+        process::Stderr.Discard,
+        io,
+    )
+    try child.signal(std::Signal.Terminate, io)
+    let exit: process::Exit = try child->wait(io)
+    testing::expect_eq(exit, process::Exit.Killed{ signal: std::Signal.Terminate })
+    testing::expect_eq("${exit}", "killed by SIGTERM")
+    // A signal the server holds none of.
+    var server = try process::Child.open(
+        process::Command.new("serve", []),
+        process::Stdin.Empty,
+        process::Stdout.Discard,
+        process::Stderr.Discard,
+        io,
+    )
+    testing::expect_err(server->wait(io.within(1s)), std::IoError.TimedOut)
+    try server.signal(std::Signal.Interrupt, io)
+    let interrupted: process::Exit = try server->wait(io)
+    testing::expect_eq(interrupted, process::Exit.Killed{ signal: std::Signal.Interrupt })
+}
+
+test "a stopped run ends its child" (sim: testing::World) {
+    sim.set_program("/bin/sleep", fake_sleep)
+    let sleep = process::Command.new("sleep", ["1d"])
+    let io: std::Io = sim.io()
+    testing::expect_err(sleep.run(process::Stdin.Empty, io.within(1s)), std::IoError.TimedOut)
+    // A child dropped while it runs is ended; one detached lives on, to the world's end.
+    let dropped = try process::Child.open(
+        sleep,
+        process::Stdin.Empty,
+        process::Stdout.Discard,
+        process::Stderr.Discard,
+        io,
+    )
+    testing::expect_eq(dropped.pid(), 102)
+    let detached = try process::Child.open(
+        sleep,
+        process::Stdin.Empty,
+        process::Stdout.Discard,
+        process::Stderr.Discard,
+        io,
+    )
+    (own detached).detach()
+}
+
+test "a child of a child" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    sim.set_program("/bin/sh", fake_shell)
+    sim.set_program("/usr/bin/git", fake_log)
+    let out: process::Output = try (
+        process::Command
+        .new("sh", ["git", "log"])
+        .run(process::Stdin.Empty, io)
+    )
+    testing::expect_eq(
+        out.stdout,
+        "a1 fix the parser\nb2 add a test\nc3 fix the docs\nexit code 0\n",
+    )
+}

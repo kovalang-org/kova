@@ -1,0 +1,114 @@
+import c
+import std
+import std::ptr
+import std::testing
+
+fn read_literal(p: Ptr<u64>, r: WithRow) u64 {
+    ptr::write(p, 137)
+    return r.row.first + r.last
+}
+
+fn read_lane(n: u64, p: Ptr<u64>, other: u64) u64 {
+    ptr::write(p, 138)
+    return n + other
+}
+
+fn read_optional(r: ?c::struct_wide_raw, p: Ptr<u64>) u64 {
+    ptr::write(p, 137)
+    if r != null {
+        return r.first
+    }
+    return 0
+}
+
+enum ReadError implements std::Error {
+    Missing,
+}
+
+fn checked_read(p: Ptr<c::struct_wide_raw>, ok: bool) c::struct_wide_raw!ReadError {
+    if !ok {
+        return ReadError.Missing
+    }
+    return ptr::read(p)
+}
+
+test "a literal, optional injection and try keep the snapshot" {
+    var row: c::struct_wide_raw = c::struct_wide_raw.zero()
+    let p: Ptr<c::struct_wide_raw> = ptr::of(mut row)
+    let word: Ptr<u64> = ptr::of(mut row.first)
+    row.first = 7
+    testing::expect_eq(read_literal(word, WithRow{ row: ptr::read(p), last: overwrite(word) }), 7)
+    row.first = 7
+    testing::expect_eq(read_optional(ptr::read(p), word), 7)
+    row.first = 7
+    testing::expect_eq(write_then_read(word, try checked_read(p, true)), 7)
+    testing::expect_eq(row.first, 137)
+}
+
+#c(never_blocks)
+test "a C by-value argument keeps the snapshot across the next argument and the call" {
+    var row: c::struct_wide_raw = c::struct_wide_raw.zero()
+    let p: Ptr<c::struct_wide_raw> = ptr::of(mut row)
+    let word: Ptr<u64> = ptr::of(mut row.first)
+    row.first = 7
+    testing::expect_eq(c::raw_c_read(ptr::read(p), word, overwrite(word)), 7)
+    testing::expect_eq(row.first, 138)
+}
+
+fn read_short_array(p: Ptr<c::struct_raw_array>, index: usize, word: Ptr<u64>) u64 {
+    return read_lane(ptr::read(p).words[index], word, overwrite(word))
+}
+
+test "truncated raw record projections read selected bytes before the next argument" {
+    var narrow: c::struct_narrow_raw = c::struct_narrow_raw.zero()
+    narrow.first = 7
+    let word: Ptr<u64> = ptr::of(mut narrow.first)
+    let p: Ptr<c::struct_wide_raw> = ptr::cast(word)
+    testing::expect_eq(read_lane(ptr::read(p).first, word, overwrite(word)), 7)
+    testing::expect_eq(narrow.first, 138)
+    narrow.first = 7
+    let array: Ptr<c::struct_raw_array> = ptr::cast(word)
+    testing::expect_eq(read_short_array(array, 0, word), 7)
+    testing::expect_eq(narrow.first, 138)
+}
+
+fn read_run(p: Ptr<u64>, rows: []c::struct_wide_raw) u64 {
+    ptr::write(p, 137)
+    return rows[0].first
+}
+
+fn first_row(rows: []c::struct_wide_raw) c::struct_wide_raw in rows {
+    return rows[0]
+}
+
+test "raw array element, slice and returned view arguments keep detached values" {
+    var rows: c::struct_raw_rows = c::struct_raw_rows.zero()
+    let p: Ptr<c::struct_raw_rows> = ptr::of(mut rows)
+    let word: Ptr<u64> = ptr::of(mut rows.rows[0].first)
+    rows.rows[0].first = 7
+    testing::expect_eq(write_then_read(word, ptr::read(p).rows[0]), 7)
+    rows.rows[0].first = 7
+    testing::expect_eq(read_run(word, ptr::read(p).rows), 7)
+    rows.rows[0].first = 7
+    testing::expect_eq(read_run(word, ptr::read(p).rows[..<1]), 7)
+    rows.rows[0].first = 7
+    testing::expect_eq(write_then_read(word, first_row(ptr::read(p).rows)), 7)
+    testing::expect_eq(rows.rows[0].first, 137)
+}
+
+fn overwrite_at(p: Ptr<u64>) usize {
+    ptr::write(p, 137)
+    return 0
+}
+
+test "a raw array value is snapped before its index expression runs" {
+    var rows: c::struct_raw_rows = c::struct_raw_rows.zero()
+    rows.rows[0].first = 7
+    let word: Ptr<u64> = ptr::of(mut rows.rows[0].first)
+    let p: Ptr<c::struct_raw_rows> = ptr::of(mut rows)
+    testing::expect_eq(ptr::read(p).rows[overwrite_at(word)].first, 7)
+    testing::expect_eq(rows.rows[0].first, 137)
+    rows.rows[0].first = 7
+    testing::expect_eq(write_then_read(word, ptr::read(p).rows[overwrite_at(word)]), 7)
+    testing::expect_eq(rows.rows[0].first, 137)
+}

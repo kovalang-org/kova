@@ -1,0 +1,111 @@
+// fuzz_kova: the fuzzer of what a peer's bytes reach (fuzz.sh), built with AddressSanitizer.
+// Each case of a target draws a seed from the run's, prints `TARGET SEED` before it runs, then
+// mutates real inputs with a generator of that seed and runs them through `std`: a case that
+// panics, or that the sanitizer stops, ends the program after its line, and `case SEED`
+// runs it again alone.
+//
+//   fuzz_kova TARGET LIMBO_LINES BUNDLE run SEED SECONDS   cases until SECONDS have passed
+//   fuzz_kova TARGET LIMBO_LINES BUNDLE case SEED          the one case of SEED, and what came of it
+//   fuzz_kova TARGET LIMBO_LINES BUNDLE tally SEED COUNT   COUNT cases, and how many came to each outcome
+//
+// TARGET: `parse` (x509::Certificate.parse), `pem` (x509::parse_pem), `verify` (x509::verify
+// of limbo's chains), `client` (tls::Connection.client against a fake peer).
+import std
+import std::fs
+import std::random
+import std::stdout
+import std::time
+
+fn main(args: []String, io: std::Io) u8!std::IoError {
+    if (
+        args.len() < 6
+        || (args[4] != "case" && args.len() != 7)
+        || (args[4] != "run" && args[4] != "case" && args[4] != "tally")
+    ) {
+        try stdout::print(
+            "usage: fuzz_kova parse|pem|verify|client LIMBO_LINES BUNDLE run SEED SECONDS | case SEED | tally SEED COUNT\n",
+            io,
+        )
+        return 2
+    }
+    let target: String = args[1].clone()
+    if target != "parse" && target != "pem" && target != "verify" && target != "client" {
+        try stdout::print("fuzz_kova: no target ${target}: parse, pem, verify or client\n", io)
+        return 2
+    }
+    var lines = try fs::FileReader.open(args[2], io)
+    var bundle = try fs::FileReader.open(args[3], io)
+    let lines_text: String = try lines->read_all(64 << 20, io)
+    let bundle_text: String = try bundle->read_all(64 << 20, io)
+    let inputs = Inputs.read(lines_text, bundle_text)
+    if inputs.ders.len() == 0 || inputs.blocks.len() == 0 || inputs.chains.len() == 0 {
+        try stdout::print("fuzz_kova: no certificates read from ${args[2]} and ${args[3]}\n", io)
+        return 2
+    }
+    let seed: ?u64 = u64.parse(args[5])
+    if seed == null {
+        try stdout::print("fuzz_kova: ${args[5]} is no seed: a whole number below 2^64\n", io)
+        return 2
+    }
+    if args[4] == "case" {
+        let outcome: String = run_case(target, seed, inputs)
+        try stdout::print("${target} ${seed}: ${outcome}\n", io)
+        return 0
+    }
+    if args[4] == "tally" {
+        try tally(target, seed, u64.parse(args[6]) ?? 0, inputs, io)
+        return 0
+    }
+    let seconds = i64.parse(args[6]) ?? 0
+    var master = random::PredictableGenerator.new(seed)
+    let start: std::Instant = time::monotonic(io)
+    var count: u64 = 0
+    for time::monotonic(io) - start < seconds * 1s {
+        let case: u64 = master->next_u64()
+        try stdout::print("${target} ${case}\n", io)
+        run_case(target, case, inputs)
+        count += 1
+    }
+    try stdout::print("${target}: ${count} cases from seed ${seed}, passed\n", io)
+    return 0
+}
+
+// Runs the case of `seed` of `target`: what came of it.
+fn run_case(target: String, seed: u64, inputs: Inputs) String {
+    var rng = random::PredictableGenerator.new(seed)
+    if target == "parse" {
+        return parse_case(mut rng, inputs)
+    }
+    if target == "pem" {
+        return pem_case(mut rng, inputs)
+    }
+    if target == "verify" {
+        return verify_case(mut rng, inputs)
+    }
+    return client_case(mut rng, seed, inputs)
+}
+
+// Runs `count` cases of the run of `seed`, and prints each outcome, how many came to it,
+// and the seed of its first case.
+fn tally(target: String, seed: u64, count: u64, inputs: Inputs, io: std::Io) !std::IoError {
+    var master = random::PredictableGenerator.new(seed)
+    var seen = Map<String, u64>.new()
+    var first = Map<String, u64>.new()
+    for _ in 0..<count {
+        let case: u64 = master->next_u64()
+        let outcome: String = run_case(target, case, inputs)
+        let was: u64 = seen.get(outcome) ?? 0
+        if was == 0 {
+            first->put(outcome.clone(), case)
+        }
+        seen->put(own outcome, was + 1)
+    }
+    var lines = List<String>.new()
+    for e in seen.entries() {
+        lines->push("${e.key}: ${e.value}, first ${first.get(e.key) ?? 0}\n")
+    }
+    lines->sort()
+    for line in lines {
+        try stdout::print(line, io)
+    }
+}

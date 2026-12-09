@@ -1,0 +1,129 @@
+// Workloads that exercise small, miss-heavy, remove-heavy and string-keyed maps.
+import std::testing
+
+struct Xorshift {
+    state: u32,
+}
+
+fn Xorshift.new() Xorshift {
+    return Xorshift{ state: 2463534242 }
+}
+
+fn (r: mut Xorshift)->next() u32 {
+    r.state ^= r.state << 13
+    r.state ^= r.state >> 17
+    r.state ^= r.state << 5
+    return r.state
+}
+
+fn (r: mut Xorshift)->next_u64() u64 {
+    let high = u64(r->next())
+    return (high << 32) | u64(r->next())
+}
+
+struct Tally {
+    hits: u64,
+    found: u64,
+}
+
+fn (t: mut Tally)->add(value: ?u64) {
+    if value != null {
+        t.hits += 1
+        t.found += value
+    }
+}
+
+test "small: 100k maps of 48 keys, each looked up 4 times beside a miss, 16 removed" {
+    var random = Xorshift.new()
+    var tally = Tally{ hits: 0, found: 0 }
+    var keys = List<u64>.new()
+    for _ in 0..<100_000 {
+        keys = List<u64>.new()
+        var m = Map<u64, u64>.new()
+        for _ in 0..<48 {
+            let key: u64 = random->next_u64()
+            keys->push(key)
+            m->put(key, key >> 40)
+        }
+        for _ in 0..<4 {
+            for key in keys {
+                tally->add(m.get(key))
+                tally->add(m.get(random->next_u64()))
+            }
+        }
+        for group in keys[0..<48].chunks(3) {
+            m->remove(group[0])
+        }
+        tally.hits += u64(m.len())
+    }
+    testing::expect_eq(tally.hits + tally.found, 161095289373548)
+}
+
+test "churn: 10M operations on keys below 200k, a held key removed, another put" {
+    var random = Xorshift.new()
+    var m = Map<u64, u64>.new()
+    var hits: u64 = 0
+    for i in 0..<u64(10_000_000) {
+        let key = u64(random->next() % 200_000)
+        if m->remove(key) != null {
+            hits += 1
+        } else {
+            m->put(key, i)
+        }
+    }
+    testing::expect_eq(hits + u64(m.len()), 5049987)
+}
+
+test "miss: 1M keys, 10M lookups of which 1 in 16 hits" {
+    let n: usize = 1_000_000
+    var random = Xorshift.new()
+    var keys = List<u64>.new()
+    keys->reserve(n)
+    var m = Map<u64, u64>.new()
+    for _ in 0..<n {
+        let key: u64 = random->next_u64()
+        keys->push(key)
+        m->put(key, key >> 40)
+    }
+    var tally = Tally{ hits: 0, found: 0 }
+    for _ in 0..<10_000_000 {
+        let r: u64 = random->next_u64()
+        if r % 16 == 0 {
+            tally->add(m.get(keys[usize(r % u64(n))]))
+        } else {
+            tally->add(m.get(r))
+        }
+    }
+    testing::expect_eq(tally.hits + tally.found + u64(m.len()), 5251621623064)
+}
+
+test "strings: 500k String keys put, 4 passes looking each up beside a miss, half removed, all again" {
+    let n: usize = 500_000
+    var random = Xorshift.new()
+    var keys = List<String>.new()
+    var misses = List<String>.new()
+    keys->reserve(n)
+    misses->reserve(n)
+    for _ in 0..<n {
+        keys->push("key ${random->next_u64()}")
+        misses->push("key ${random->next_u64()}")
+    }
+    var m = Map<String, u64>.new()
+    for i, key in keys {
+        m->put(key.clone(), u64(i))
+    }
+    var tally = Tally{ hits: 0, found: 0 }
+    for _ in 0..<4 {
+        for i in 0..<n {
+            tally->add(m.get(keys[i]))
+            tally->add(m.get(misses[i]))
+        }
+    }
+    for pair in keys[0..<n].chunks(2) {
+        m->remove(pair[0])
+    }
+    for key in keys {
+        tally->add(m.get(key))
+    }
+    testing::expect_eq(tally.hits + tally.found + u64(m.len()), 562501500000)
+}

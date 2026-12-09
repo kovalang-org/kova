@@ -1,0 +1,69 @@
+import std
+import std::http
+import std::httptest
+import std::testing
+
+fn broad(_: http::Request, _: bool, _: std::Io) http::Response!std::IoError {
+    return http::Response.empty(200)
+}
+
+fn narrow(_: http::Request, _: bool, _: std::Io) http::Response!std::IoError {
+    return http::Response.empty(204)
+}
+
+fn call_route(
+    table: http::Routes<bool>,
+    method: http::Method,
+    path: String,
+    io: std::Io,
+) httptest::Recorded!std::IoError {
+    let req = http::ClientRequest.new(method, "http://routes.test${path}")
+    return try httptest::call(table, false, req, io)
+}
+
+test "a nested tail wins only below its prefix including the slash" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    for broad_first in [false, true] {
+        var table = http::Routes<bool>.new()
+        if broad_first {
+            table->add(http::Method.Get, "/a/{rest...}", broad)
+        }
+        table->add(http::Method.Get, "/a/b/{rest...}", narrow)
+        if !broad_first {
+            table->add(http::Method.Get, "/a/{rest...}", broad)
+        }
+        let slashless: httptest::Recorded = try call_route(table, http::Method.Get, "/a/b", io)
+        let empty: httptest::Recorded = try call_route(table, http::Method.Get, "/a/b/", io)
+        let nested: httptest::Recorded = try call_route(table, http::Method.Get, "/a/b/c", io)
+        testing::expect_eq(slashless.status, 200)
+        testing::expect_eq(empty.status, 204)
+        testing::expect_eq(nested.status, 204)
+    }
+}
+
+test "a narrower HEAD route wins without hiding the GET tail" (sim: testing::World) {
+    var table = http::Routes<bool>.new()
+    table->add(http::Method.Head, "/a/b", narrow)
+    table->add(http::Method.Get, "/a/{rest...}", broad)
+    table->add(http::Method.Post, "/{x}/b", narrow)
+    let io: std::Io = sim.io()
+    let explicit: httptest::Recorded = try call_route(table, http::Method.Head, "/a/b", io)
+    let implicit: httptest::Recorded = try call_route(table, http::Method.Head, "/a/c", io)
+    let get: httptest::Recorded = try call_route(table, http::Method.Get, "/a/b", io)
+    let post: httptest::Recorded = try call_route(table, http::Method.Post, "/a/b", io)
+    testing::expect_eq(explicit.status, 204)
+    testing::expect_eq(implicit.status, 200)
+    testing::expect_eq(get.status, 200)
+    testing::expect_eq(post.status, 204)
+}
+
+test "a tail registered only for OPTIONS still makes other methods 405" (sim: testing::World) {
+    var table = http::Routes<bool>.new()
+    table->add(http::Method.Options, "/a/{rest...}", narrow)
+    let io: std::Io = sim.io()
+    let wrong: httptest::Recorded = try call_route(table, http::Method.Get, "/a/b/c", io)
+    let missing: httptest::Recorded = try call_route(table, http::Method.Get, "/elsewhere", io)
+    testing::expect_eq(wrong.status, 405)
+    testing::expect_eq(wrong.headers.first("allow"), "OPTIONS")
+    testing::expect_eq(missing.status, 404)
+}

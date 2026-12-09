@@ -1,0 +1,180 @@
+// design/c-abi.md's `Db`, grown by the functions a server of notes calls: each prepares,
+// binds, steps and finalizes a statement that never leaves it, and a query ends at a stop
+// that C asks between its steps.
+import std
+import std::ptr
+import c
+
+pub enum DbError implements std::Error, std::Equality {
+    BadPath,
+    BadSql,
+    Open {
+        code: i32,
+    },
+    Query {
+        code: i32,
+    },
+    // The stop happened while the query ran.
+    Stopped,
+}
+
+pub struct Db implements std::Cleanup, std::AnyThread {  // SQLite allows a connection on any thread, one at a time
+    raw: Ptr<c::sqlite3>,  // C owns what this points to
+    progress: indirect Progress,  // C keeps its address: `indirect` holds it in one place
+}
+
+// The stop carried by a C callback: an `export fn` takes a handle to a type of this package.
+struct Progress {
+    stop: std::Stop,
+}
+
+// A connection whose progress callback interrupts queries when `stop.requested()` is true.
+#c(blocks)
+pub fn Db.open(path: String, stop: own std::Stop) Db!DbError {  // no io: C can't be handed one
+    let c_path: ?ptr::CString = ptr::CString.from(path.clone())
+    if c_path == null {
+        return DbError.BadPath
+    }
+    var raw: ?Ptr<c::sqlite3> = null
+    let code: i32 = c::sqlite3_open(c_path, mut raw)
+    if raw == null {
+        return DbError.Open{ code: code }
+    }
+    var db = Db{ raw: raw, progress: Progress{ stop: own stop } }  // from here, drop closes it on every path
+    if code != c::SQLITE_OK {
+        return DbError.Open{ code: code }
+    }
+    c::sqlite3_progress_handler(db.raw, 100, stopped, ptr::of(db.progress))  // C asks it every 100 steps
+    return db
+}
+
+#c(blocks)
+fn (db: mut Db)->cleanup() {
+    c::sqlite3_close(db.raw)
+}
+
+// C calls this during a query, with the address `Db.open` gave it: 1 ends the query.
+export fn stopped(p: Progress) i32 {
+    if p.stop.requested() {
+        return 1
+    }
+    return 0
+}
+
+#c(blocks)
+pub fn (db: mut Db)->exec(sql: String) !DbError {
+    let c_sql: ?ptr::CString = ptr::CString.from(sql.clone())
+    if c_sql == null {
+        return DbError.BadSql
+    }
+    try ended(c::sqlite3_exec(db.raw, c_sql, null, null, null), c::SQLITE_OK)
+}
+
+// C calls this once per row. `count` is the void* that sqlite3_exec was given.
+export fn count_row(count: mut u64, _: i32, _: ?Ptr<?Ptr<u8>>, _: ?Ptr<?Ptr<u8>>) i32 {
+    count.* += 1
+    return 0
+}
+
+#c(blocks)
+pub fn (db: mut Db)->count(sql: String) u64!DbError {  // `mut`: sqlite3_exec takes `sqlite3 *`, with no const
+    var rows: u64 = 0
+    let c_sql: ?ptr::CString = ptr::CString.from(sql.clone())
+    if c_sql == null {
+        return DbError.BadSql
+    }
+    try ended(c::sqlite3_exec(db.raw, c_sql, count_row, mut rows, null), c::SQLITE_OK)
+    return rows
+}
+
+// The stand-in reports one row, then runs until interrupted. Request shutdown at that
+// first row, so the grace starts with a query already in progress.
+#c(blocks)
+pub fn (db: mut Db)->endless(shutdown: own std::Stop) !DbError {
+    let on_row = Progress{ stop: own shutdown }
+    let code: i32 = c::sqlite3_exec(
+        db.raw,
+        "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n) SELECT x FROM n",
+        request_shutdown,
+        ptr::of(on_row),
+        null,
+    )
+    try ended(code, c::SQLITE_OK)
+}
+
+export fn request_shutdown(p: Progress, _: i32, _: ?Ptr<?Ptr<u8>>, _: ?Ptr<?Ptr<u8>>) i32 {
+    p.stop.request()
+    return 0
+}
+
+// Adds a note, and gives its rowid.
+#c(blocks)
+pub fn (db: mut Db)->add(text: String) i64!DbError {
+    var raw: ?Ptr<c::sqlite3_stmt> = null
+    let code: i32 = c::sqlite3_prepare_v2(
+        db.raw,
+        "INSERT INTO notes (text) VALUES (?)",
+        -1,
+        mut raw,
+        null,
+    )
+    if raw == null {
+        return DbError.Query{ code: code }
+    }
+    var st = Stmt{ raw: raw }
+    try ended(
+        c::sqlite3_bind_text(st.raw, 1, text.bytes(), i32(text.len()), c::sqlite_transient()),
+        c::SQLITE_OK,
+    )
+    try ended(c::sqlite3_step(st.raw), c::SQLITE_DONE)
+    return c::sqlite3_last_insert_rowid(db.raw)
+}
+
+// The note of rowid `id`, or null where there is none.
+#c(blocks)
+pub fn (db: mut Db)->text(id: i64) ?String!DbError {
+    var raw: ?Ptr<c::sqlite3_stmt> = null
+    let code: i32 = c::sqlite3_prepare_v2(
+        db.raw,
+        "SELECT text FROM notes WHERE rowid = ?",
+        -1,
+        mut raw,
+        null,
+    )
+    if raw == null {
+        return DbError.Query{ code: code }
+    }
+    var st = Stmt{ raw: raw }
+    try ended(c::sqlite3_bind_int64(st.raw, 1, id), c::SQLITE_OK)
+    let stepped: i32 = c::sqlite3_step(st.raw)
+    if stepped == c::SQLITE_DONE {
+        return null
+    }
+    try ended(stepped, c::SQLITE_ROW)
+    let text: ?Ptr<u8> = c::sqlite3_column_text(st.raw, 0)  // SQLite's, until the next step or finalize
+    if text == null {
+        return null
+    }
+    return ptr::read_string(text)  // a copy
+}
+
+// A prepared statement, finalized when dropped. It never leaves the function of `Db` that
+// prepared it, so the connection's `mut` covers it too.
+struct Stmt implements std::Cleanup, std::AnyThread {
+    raw: Ptr<c::sqlite3_stmt>,
+}
+
+#c(blocks)
+fn (st: mut Stmt)->cleanup() {
+    c::sqlite3_finalize(st.raw)
+}
+
+// A failure where SQLite gave anything but `want`.
+fn ended(code: i32, want: i32) !DbError {
+    if code == c::SQLITE_INTERRUPT {
+        return DbError.Stopped
+    }
+    if code != want {
+        return DbError.Query{ code: code }
+    }
+}

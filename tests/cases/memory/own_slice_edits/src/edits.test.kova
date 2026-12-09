@@ -1,0 +1,156 @@
+// A body that hands a copy of plain items to `own []T` (`append` of a slice, of
+// String bytes or of a literal) is optimised in a release build like any other.
+// The copy is taken where the operand is evaluated: later writes, growth and
+// iterator passes over the source don't reach what was appended.
+import std
+import std::testing
+
+enum Kind implements std::Equality {
+    Plain,
+    Raw,
+}
+
+struct Scanner {
+    end: String,
+    opened: u32,
+}
+
+// LOC's `raw_open`: called once per byte, it builds a marker only for `r#"`.
+fn (sc: mut Scanner)->open(kind: Kind, bytes: []u8, start: usize) usize {
+    if kind == Kind.Raw && bytes[start] == 'r' {
+        var end: usize = start + 1
+        for end < bytes.len() && bytes[end] == '#' {
+            end += 1
+        }
+        if end < bytes.len() && bytes[end] == '"' {
+            var marker = List<u8>.new()
+            marker->push('"')
+            marker->append(bytes[(start + 1)..<end])
+            sc.end = String.from(own marker)
+            sc.opened += 1
+            return end - start + 1
+        }
+    }
+    return 0
+}
+
+fn (sc: mut Scanner)->scan(kind: Kind, bytes: []u8) usize {
+    var skipped: usize = 0
+    var i: usize = 0
+    for i < bytes.len() {
+        let n: usize = sc->open(kind, bytes, i)
+        if n == 0 {
+            i += 1
+        } else {
+            skipped += n
+            i += n
+        }
+    }
+    return skipped
+}
+
+test "a marker copied per opener survives the source being rewritten" {
+    var text = List<u8>.from("x r##\"a\"## r#\"b\"# r\"c\"")
+    var sc = Scanner{ end: "", opened: 0 }
+    testing::expect_eq(sc->scan(Kind.Raw, text), 9)
+    testing::expect_eq(sc.opened, 3)
+    testing::expect(sc.end == "\"")
+    testing::expect_eq(sc->scan(Kind.Plain, text), 0)
+    testing::expect_eq(sc.opened, 3)
+    testing::expect_eq(sc->scan(Kind.Raw, text[..<8]), 4)
+    testing::expect_eq(sc.opened, 4)
+    for i in 0..<text.len() {
+        text[i] = '#'
+    }
+    testing::expect(sc.end == "\"##")
+}
+
+// The slice is of the list it appends to a copy of, which then grows.
+fn grow_from(buf: mut List<u8>, out: mut List<u8>, rounds: u32) {
+    var r: u32 = 0
+    for r < rounds {
+        let n: usize = buf.len()
+        out->append(buf[(n / 2)..])
+        var j: u32 = 0
+        for j < 40 {
+            buf->push(u8(r * 40 + j))
+            j += 1
+        }
+        buf[0] = 255
+        r += 1
+    }
+}
+
+test "appended copies keep the values from before the source grew" {
+    var buf = List<u8>.from([u8(1), 2, 3, 4])
+    var out = List<u8>.new()
+    grow_from(mut buf, mut out, 3)
+    testing::expect_eq(out.len(), 2 + 22 + 42)
+    testing::expect(out[0] == 3 && out[1] == 4)
+    testing::expect(out[2] == 18 && out[23] == 39)
+    testing::expect(out[24] == 38 && out[65] == 79)
+    testing::expect_eq(buf.len(), 124)
+}
+
+// json's `write_string`: literals and String bytes, chosen per byte.
+fn escape(out: mut List<u8>, s: String) {
+    out->append("\"")
+    for b in s.bytes() {
+        if b == '"' {
+            out->append("\\\"")
+        } else if b == '\n' {
+            out->append("\\n")
+        } else if b < 0x20 {
+            out->append("\\u00${b}")
+        } else {
+            out->push(b)
+        }
+    }
+    out->append("\"")
+}
+
+test "literal and formatted bytes appended in a loop" {
+    var out = List<u8>.new()
+    escape(mut out, "a\"b\nc\u{1}")
+    testing::expect(String.from(own out) == "\"a\\\"b\\nc\\u001\"")
+}
+
+iterator halves(bytes: []u8) []u8 in bytes {
+    var at: usize = 0
+    for at < bytes.len() {
+        var n: usize = bytes.len() - at
+        if n > 2 {
+            n = 2
+        }
+        yield bytes[at..<(at + n)]
+        at += n
+    }
+}
+
+fn gather(text: String, src: mut List<u8>) List<u8> {
+    var out = List<u8>.new()
+    for line in text.lines() {
+        out->append(line)
+        out->push('|')
+    }
+    for part in halves(src) {
+        out->append(part)
+        out->push(',')
+    }
+    let seen: usize = out.len()
+    for b in src {
+        if b > 2 {
+            out->append(src[..<1])
+        }
+    }
+    src->push(9)
+    testing::expect(out.len() >= seen)
+    return out
+}
+
+test "appends inside iterator passes over the source" {
+    var src = List<u8>.from([u8(1), 2, 3, 4, 5])
+    let out: List<u8> = gather("ab\ncd", mut src)
+    testing::expect(String.from(own out) == "ab|cd|\u{1}\u{2},\u{3}\u{4},\u{5},\u{1}\u{1}\u{1}")
+    testing::expect_eq(src.len(), 6)
+}

@@ -1,0 +1,247 @@
+import std
+import std::fs
+import std::process
+import std::testing
+import std::time
+
+// `sh -c script`.
+fn shell(script: String) process::Command {
+    return process::Command.new("sh", ["-c", script])
+}
+
+// A child whose standard output goes to `out`, standard input and error the null device.
+fn writing_to(
+    c: process::Command,
+    out: own fs::FileWriter,
+    io: std::Io,
+) process::Child!std::IoError {
+    return try process::Child.open(
+        c,
+        process::Stdin.Empty,
+        process::Stdout.File{ file: own out },
+        process::Stderr.Discard,
+        io,
+    )
+}
+
+// A server read line by line while it runs, then stopped gracefully: a signal, then a wait
+// within a time.
+test "a line from a live child, then a graceful stop" (io: std::Io) {
+    let pipe = try process::Pipe.open(io)
+    var server: process::Child = try writing_to(
+        shell("trap 'echo bye; exit 0' TERM; echo ready; while :; do sleep 0.05; done"),
+        own pipe.writer,
+        io,
+    )
+    testing::expect(server.pid() > 0)
+    var lines = std::BufferedReader<fs::FileReader>.new(own pipe.reader)
+    let ready: ?String = try lines->read_line(4096, io.within(5s))
+    testing::expect_eq(ready, "ready")
+    try server.signal(std::Signal.Terminate, io)
+    let ended: process::Exit = try server->wait(io.within(2s))
+    testing::expect_eq(ended, process::Exit.Exited{ code: 0 })
+    let bye: ?String = try lines->read_line(4096, io.within(5s))
+    testing::expect_eq(bye, "bye")
+    // Its end is kept: a wait again gives it, and a signal now is nothing.
+    let again: process::Exit = try server->wait(io)
+    testing::expect_eq(again, process::Exit.Exited{ code: 0 })
+    try server.signal(std::Signal.Kill, io)
+}
+
+// A wait its `io` stops leaves the child running, to wait for again or signal.
+test "a stopped wait leaves it running" (io: std::Io) {
+    var child = try process::Child.open(
+        process::Command.new("sleep", ["30"]),
+        process::Stdin.Empty,
+        process::Stdout.Discard,
+        process::Stderr.Discard,
+        io,
+    )
+    testing::expect_err(child->wait(io.within(50ms)), std::IoError.TimedOut)
+    testing::expect_err(child->wait(io.within(0s)), std::IoError.TimedOut)
+    let stop = std::Stop.new()
+    stop.request()
+    testing::expect_err(child->wait(io.until(stop)), std::IoError.Cancelled)
+    try child.signal(std::Signal.Kill, io)
+    let killed: process::Exit = try child->wait(io)
+    testing::expect_eq(killed, process::Exit.Killed{ signal: std::Signal.Kill })
+}
+
+// `io.within(0s)` asks once: a child that has ended gives its end.
+test "a wait within 0s asks once" (io: std::Io) {
+    var child = try process::Child.open(
+        shell("exit 7"),
+        process::Stdin.Empty,
+        process::Stdout.Discard,
+        process::Stderr.Discard,
+        io,
+    )
+    var exit: process::Exit!std::IoError = child->wait(io.within(0s))
+    var tries: u32 = 0
+    for exit.error != null && tries < 500 {
+        try time::sleep(10ms, io)
+        exit = child->wait(io.within(0s))
+        tries += 1
+    }
+    testing::expect(exit.error == null)
+    if exit.error == null {
+        testing::expect_eq(exit, process::Exit.Exited{ code: 7 })
+    }
+}
+
+// A child dropped while it runs is killed: the pipe it held ends at once.
+test "a drop kills it" (io: std::Io) {
+    let pipe = try process::Pipe.open(io)
+    var lines = std::BufferedReader<fs::FileReader>.new(own pipe.reader)
+    try start_then_drop(mut lines, own pipe.writer, io)
+    let rest: ?String = try lines->read_line(4096, io.within(5s))
+    testing::expect_eq(rest, null)
+}
+
+fn start_then_drop(
+    lines: mut std::BufferedReader<fs::FileReader>,
+    out: own fs::FileWriter,
+    io: std::Io,
+) !std::IoError {
+    let child: process::Child = try writing_to(shell("echo started; exec sleep 30"), own out, io)
+    let started: ?String = try lines->read_line(4096, io.within(5s))
+    testing::expect_eq(started, "started")
+    testing::expect(child.pid() > 0)
+}  // `child` dropped: `SIGKILL`, and the reaper takes its end
+
+// `a | b`: one pipe, its write end in `a` alone. `b` stops reading after a line, and `a`
+// gets `SIGPIPE`, as under a shell.
+test "a | b with b ending early" (io: std::Io) {
+    let mid = try process::Pipe.open(io)
+    var a: process::Child = try writing_to(process::Command.new("yes", []), own mid.writer, io)
+    let b: process::Output = try (
+        process::Command
+        .new("head", ["-n", "1"])
+        .run(process::Stdin.File{ file: own mid.reader }, io)
+    )
+    testing::expect_eq(b.stdout, "y\n")
+    let ended: process::Exit = try a->wait(io.within(5s))
+    testing::expect_eq(ended, process::Exit.Killed{ signal: std::Signal.BrokenPipe })
+}
+
+// A file given to a child is closed here as it starts: the reader sees the end once the
+// child has ended, with no line here to close it.
+test "a file given is closed at the start" (io: std::Io) {
+    let pipe = try process::Pipe.open(io)
+    var echo: process::Child = try writing_to(
+        process::Command.new("echo", ["hi"]),
+        own pipe.writer,
+        io,
+    )
+    var reader: fs::FileReader = own pipe.reader
+    let text: String = try reader->read_all(1024 * 1024, io.within(5s))
+    testing::expect_eq(text, "hi\n")
+    let ended: process::Exit = try echo->wait(io)
+    testing::expect_eq(ended, process::Exit.Exited{ code: 0 })
+}
+
+// `2>&1`: both streams in one, in the order written.
+test "stderr to stdout, in order" (io: std::Io) {
+    let pipe = try process::Pipe.open(io)
+    var child = try process::Child.open(
+        shell("echo 1; echo 2 >&2; echo 3; echo 4 >&2"),
+        process::Stdin.Empty,
+        process::Stdout.File{ file: own pipe.writer },
+        process::Stderr.Stdout,
+        io,
+    )
+    var reader: fs::FileReader = own pipe.reader
+    let text: String = try reader->read_all(1024 * 1024, io.within(5s))
+    testing::expect_eq(text, "1\n2\n3\n4\n")
+    let ended: process::Exit = try child->wait(io)
+    testing::expect_eq(ended, process::Exit.Exited{ code: 0 })
+}
+
+// `> file`; a child's stdin from a pipe this program writes.
+test "to a file, from a pipe" (io: std::Io) {
+    let dir: String = try fs::mkdtemp(io)
+    let p = "${dir}/out.txt"
+    let input = try process::Pipe.open(io)
+    let out = try fs::FileWriter.open(p, fs::IfExists.Truncate, io)
+    var cat = try process::Child.open(
+        process::Command.new("cat", []),
+        process::Stdin.File{ file: own input.reader },
+        process::Stdout.File{ file: own out },
+        process::Stderr.Discard,
+        io,
+    )
+    try write_all(own input.writer, "written here\n", io)
+    let ended: process::Exit = try cat->wait(io.within(5s))
+    testing::expect_eq(ended, process::Exit.Exited{ code: 0 })
+    var written = try fs::FileReader.open(p, io)
+    let text: String = try written->read_all(1024 * 1024, io)
+    testing::expect_eq(text, "written here\n")
+    try fs::remove_tree(dir, io)
+}
+
+// Writes `text` to `to`, closed at the return: the reader's end of input.
+fn write_all(to: own fs::FileWriter, text: String, io: std::Io) !std::IoError {
+    var w: fs::FileWriter = own to
+    try w->write(text, io)
+}
+
+// A read or a write of a pipe waits on the `io`: a stop ends it.
+test "a pipe's read and write end at a stop" (io: std::Io) {
+    let pipe = try process::Pipe.open(io)
+    var reader: fs::FileReader = own pipe.reader
+    var writer: fs::FileWriter = own pipe.writer
+    testing::expect_err(reader->read_all(1024 * 1024, io.within(50ms)), std::IoError.TimedOut)
+    let big = List<u8>.filled(1048576, 'x')
+    testing::expect_err(writer->write(big, io.within(50ms)), std::IoError.TimedOut)
+}
+
+// `own_group`: a signal reaches what the child started, as `sh -c`'s own child.
+test "own_group ends a grandchild" (io: std::Io) {
+    let pipe = try process::Pipe.open(io)
+    var group: process::Command = shell("sleep 30 & echo started; wait")
+    group.own_group = true
+    var sh: process::Child = try writing_to(group, own pipe.writer, io)
+    var lines = std::BufferedReader<fs::FileReader>.new(own pipe.reader)
+    let started: ?String = try lines->read_line(4096, io.within(5s))
+    testing::expect_eq(started, "started")
+    try sh.signal(std::Signal.Terminate, io)
+    let ended: process::Exit = try sh->wait(io.within(5s))
+    testing::expect_eq(ended, process::Exit.Killed{ signal: std::Signal.Terminate })
+    // The grandchild held the pipe: its end, once the group has ended.
+    let rest: ?String = try lines->read_line(4096, io.within(5s))
+    testing::expect_eq(rest, null)
+    // Without its own group, the grandchild lives on, holding the pipe.
+    let alone = try process::Pipe.open(io)
+    var one: process::Child = try writing_to(
+        shell("sleep 2 & echo started; wait"),
+        own alone.writer,
+        io,
+    )
+    var held = std::BufferedReader<fs::FileReader>.new(own alone.reader)
+    let one_started: ?String = try held->read_line(4096, io.within(5s))
+    testing::expect_eq(one_started, "started")
+    try one.signal(std::Signal.Terminate, io)
+    let one_ended: process::Exit = try one->wait(io.within(5s))
+    testing::expect_eq(one_ended, process::Exit.Killed{ signal: std::Signal.Terminate })
+    testing::expect_err(held->read_line(4096, io.within(100ms)), std::IoError.TimedOut)
+}
+
+// A detached child lives on past its handle, and the reaper takes its end: no zombie, whose
+// `/proc` entry would stay.
+test "detach leaves no zombie" (io: std::Io) {
+    let pipe = try process::Pipe.open(io)
+    let child: process::Child = try writing_to(shell("sleep 0.2; echo lived"), own pipe.writer, io)
+    let pid: u32 = child.pid()
+    (own child).detach()
+    var reader: fs::FileReader = own pipe.reader
+    let text: String = try reader->read_all(1024 * 1024, io.within(5s))
+    testing::expect_eq(text, "lived\n")
+    var entry: ?fs::Stat = try fs::stat("/proc/${pid}", io)
+    var tries: u32 = 0
+    for entry != null && tries < 500 {
+        try time::sleep(10ms, io)
+        entry = try fs::stat("/proc/${pid}", io)
+        tries += 1
+    }
+    testing::expect_eq(entry, null)
+}

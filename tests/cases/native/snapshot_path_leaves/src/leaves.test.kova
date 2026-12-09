@@ -1,0 +1,183 @@
+import std
+import std::testing
+
+struct Node {
+    tag: u64,
+    a: u64,
+    b: u64,
+    words: [8]u64,
+}
+
+fn Node.new(tag: u64, a: u64, b: u64) Node {
+    return Node{ tag: tag, a: a, b: b, words: [8]u64.filled(a + b) }
+}
+
+struct Tree {
+    nodes: List<Node>,
+}
+
+fn Tree.new() Tree {
+    var t = Tree{ nodes: List<Node>.new() }
+    t.nodes->push(Node.new(0, 3, 4))
+    t.nodes->push(Node.new(1, 5, 6))
+    t.nodes->push(Node.new(2, 7, 8))
+    t.nodes->push(Node.new(3, 9, 10))
+    return t
+}
+
+fn (n: Node).total() u64 {
+    return n.a + n.b + n.words[7]
+}
+
+fn (t: mut Tree)->bump(id: usize) u64 {
+    t.nodes[id].a = t.nodes[id].a + 100
+    t.nodes[id].b = t.nodes[id].b + 100
+    return 1
+}
+
+// One arm reads lanes only; one passes the whole snapshot to a call.
+fn (t: Tree).dispatch(id: usize, whole: bool) u64 {
+    let n: Node = t.nodes[id]
+    if n.tag == 0 {
+        return n.a * 10 + n.words[2]
+    }
+    if whole {
+        return n.total()
+    }
+    return n.b
+}
+
+test "only the arm that passes the snapshot on needs its copy" {
+    let t = Tree.new()
+    testing::expect(t.dispatch(0, true) == 37)
+    testing::expect(t.dispatch(1, true) == 22)
+    testing::expect(t.dispatch(1, false) == 6)
+}
+
+// The arm writes the source before it reads the snapshot again.
+fn (t: mut Tree)->overwrite(id: usize) u64 {
+    let n: Node = t.nodes[id]
+    if n.tag == 1 {
+        t.nodes[id].a = 99
+        return n.a * 1000 + t.nodes[id].a
+    }
+    let before: u64 = n.b
+    t.nodes[id].b = 77
+    return before * 1000 + t.nodes[id].b
+}
+
+test "a source write between the copy and a later read leaves the snapshot unchanged" {
+    var t = Tree.new()
+    testing::expect(t->overwrite(1) == 5099)
+    testing::expect(t->overwrite(2) == 8077)
+    testing::expect(t.nodes[2].b == 77)
+}
+
+// The call changes the source; the read after it must not see that.
+fn (t: mut Tree)->after_call(id: usize) u64 {
+    let n: Node = t.nodes[id]
+    if n.tag == 2 {
+        let first: u64 = n.a
+        let changed: u64 = t->bump(id)
+        return first * 1000 + n.a * 10 + changed
+    }
+    return n.a
+}
+
+test "a lane read after a call on a path that never passes the snapshot on" {
+    var t = Tree.new()
+    testing::expect(t->after_call(2) == 7071)
+    testing::expect(t.nodes[2].a == 107)
+    testing::expect(t->after_call(2) == 108071)
+}
+
+enum Problem implements std::Error {
+    Odd {
+        a: u64,
+        b: u64,
+    },
+}
+
+struct Wide {
+    x: u64,
+    y: u64,
+    z: u64,
+    w: u64,
+}
+
+fn (t: Tree).wide(id: usize) Wide!Problem {
+    let n: Node = t.nodes[id]
+    if n.tag == 3 {
+        return Problem.Odd{ a: n.a, b: n.b }
+    }
+    return Wide{ x: n.a, y: n.b, z: n.words[0], w: n.tag }
+}
+
+fn (t: Tree).summary(id: usize) u64 {
+    let result: Wide!Problem = t.wide(id)
+    if result.error != null {
+        let problem: Problem = result.error
+        match problem {
+            Problem.Odd => return problem.a * 100 + problem.b
+        }
+    }
+    return result.x * 1000 + result.y * 100 + result.z * 10 + result.w
+}
+
+test "success and error results read the snapshot's lanes" {
+    let t = Tree.new()
+    testing::expect(t.summary(1) == 5711)
+    testing::expect(t.summary(3) == 910)
+}
+
+// A copy of the snapshot read before the source changes, and a loop that
+// changes the source while it reads the snapshot.
+fn (t: mut Tree)->copy_then_loop(id: usize) u64 {
+    let n: Node = t.nodes[id]
+    let saved: Node = n
+    var sum: u64 = 0
+    for i in 0..<8 {
+        sum = sum + n.words[i]
+        t.nodes[id].words[i] = 1000
+    }
+    return sum * 100 + saved.words[7] + t.nodes[id].words[0]
+}
+
+test "copies of the snapshot and loops keep their bytes" {
+    var t = Tree.new()
+    testing::expect(t->copy_then_loop(0) == 6607)
+}
+
+fn (t: mut Tree)->copy_then_write(id: usize) u64 {
+    let n: Node = t.nodes[id]
+    let saved: Node = n
+    t.nodes[id].a = 500
+    t.nodes[id].b = 600
+    return saved.a * 10000 + n.b * 100 + t.nodes[id].a / 100
+}
+
+test "a copy of the snapshot taken before a source write keeps the old bytes" {
+    var t = Tree.new()
+    testing::expect(t->copy_then_write(1) == 50605)
+}
+
+// The loop is entered only from its arm, so the copy goes on that edge.
+fn (t: mut Tree)->loop_arm(id: usize) u64 {
+    let n: Node = t.nodes[id]
+    if n.tag == 0 {
+        return n.a
+    }
+    var sum: u64 = 0
+    for i in 0..<4 {
+        sum = sum + n.words[i] + n.b
+        t.nodes[id].b = t.nodes[id].b + 1
+    }
+    return sum
+}
+
+test "a loop that changes the source reads the snapshot taken before it" {
+    var t = Tree.new()
+    testing::expect(t->loop_arm(0) == 3)
+    testing::expect(t->loop_arm(1) == 68)
+    testing::expect(t.nodes[1].b == 10)
+}

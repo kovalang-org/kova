@@ -1,0 +1,330 @@
+//! Machine-local, disposable cache for compiler artifacts. Callers supply a domain, schema
+//! and canonical inputs; the store knows neither compiler targets nor payload formats.
+//! All builds share the quota, including old compiler versions. Readers take no lock.
+const std = @import("std");
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+const quota = @import("cache_quota.zig");
+const Blake3 = std.crypto.hash.Blake3;
+
+pub const Key = [32]u8;
+
+pub const KeyBuilder = struct {
+    hash: Blake3 = .init(.{}),
+
+    pub fn init(build: Key, domain: []const u8, schema: []const u8) KeyBuilder {
+        var b: KeyBuilder = .{};
+        b.add("kova store/v1");
+        b.add(&build);
+        b.add(domain);
+        b.add(schema);
+        return b;
+    }
+
+    pub fn add(b: *KeyBuilder, bytes: []const u8) void {
+        var n: [8]u8 = undefined;
+        std.mem.writeInt(u64, &n, bytes.len, .little);
+        b.hash.update(&n);
+        b.hash.update(bytes);
+    }
+
+    pub fn finish(b: *const KeyBuilder) Key {
+        var key: Key = undefined;
+        b.hash.final(&key);
+        return key;
+    }
+};
+
+const tag = "KOVABLOB\x01";
+const overhead = tag.len + 32;
+pub const max_payload = 4 * 1024 * 1024;
+const max_entries_per_shard = 1024;
+const day = quota.day;
+const week = quota.week;
+const temporary = ".writing";
+
+pub const Store = struct {
+    dir: Io.Dir,
+    io: Io,
+    // 256 independent writer locks/quotas: at most 256 Ki published entries.
+    // The quotas count logical bytes (including envelopes), not filesystem overhead.
+    shard_bytes: u64 = 8 * 1024 * 1024,
+    shard_entries: usize = max_entries_per_shard,
+
+    pub fn open(io: Io, env: *const std.process.Environ.Map) ?Store {
+        var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+        const path = if (env.get("XDG_CACHE_HOME")) |base| p: {
+            if (base.len == 0) break :p homePath(env, &buf) orelse return null;
+            break :p std.fmt.bufPrint(&buf, "{s}/kova/store-v1", .{base}) catch return null;
+        } else homePath(env, &buf) orelse return null;
+        const dir = Io.Dir.cwd().createDirPathOpen(io, path, .{ .open_options = .{ .iterate = true } }) catch return null;
+        const s: Store = .{ .dir = dir, .io = io, .shard_bytes = quota.bytes(env, .store) / 256 };
+        s.sweepDaily();
+        return s;
+    }
+
+    pub fn close(s: Store) void {
+        s.dir.close(s.io);
+    }
+
+    /// Caller owns the returned bytes. A smaller limit lets each consumer bound reads.
+    /// An inaccessible, oversized, truncated or damaged entry is a miss.
+    pub fn get(s: Store, allocator: Allocator, key: Key, limit: usize) ?[]const u8 {
+        const path = location(key);
+        const dir = s.dir.openDir(s.io, path[0..2], .{ .follow_symlinks = false }) catch return null;
+        defer dir.close(s.io);
+        const lock = dir.openFile(s.io, ".lock", .{ .lock = .shared }) catch return null;
+        defer lock.close(s.io);
+        const file = dir.openFile(s.io, path[3..], .{ .follow_symlinks = false }) catch return null;
+        defer file.close(s.io);
+        const stat = file.stat(s.io) catch return null;
+        if (stat.kind != .file or stat.size < overhead or stat.size - overhead > @min(limit, max_payload)) return null;
+        var header: [overhead]u8 = undefined;
+        if ((file.readPositionalAll(s.io, &header, 0) catch return null) != overhead or !std.mem.eql(u8, header[0..tag.len], tag)) return null;
+        const data = allocator.alloc(u8, @intCast(stat.size - overhead)) catch return null;
+        var hit = false;
+        defer if (!hit) allocator.free(data);
+        if ((file.readPositionalAll(s.io, data, overhead) catch return null) != data.len) return null;
+        const valid = checksum(key, data);
+        if (!std.mem.eql(u8, &valid, header[tag.len..])) return null;
+        // Preserve read order even on noatime and relatime mounts.
+        file.setTimestamps(s.io, .{ .access_timestamp = .now }) catch {};
+        hit = true;
+        return data;
+    }
+
+    /// Publish by writing a sibling then renaming. Same-key publishers may replace one
+    /// another (and can repair a corrupt value); a reader sees either complete inode.
+    /// Failure to cache is not a build failure. No fsync: crash recovery is a miss.
+    pub fn put(s: Store, key: Key, data: []const u8) void {
+        s.publish(key, data) catch {};
+    }
+
+    fn publish(s: Store, key: Key, data: []const u8) !void {
+        if (data.len > max_payload or data.len + overhead > s.shard_bytes or s.shard_entries == 0) return;
+        const path = location(key);
+        const dir = try s.dir.createDirPathOpen(s.io, path[0..2], .{ .open_options = .{ .iterate = true } });
+        defer dir.close(s.io);
+        const lock = try dir.createFile(s.io, ".lock", .{ .truncate = false, .lock = .exclusive });
+        defer lock.close(s.io);
+        try s.trim(dir, path[3..], data.len + overhead);
+        {
+            const file = try dir.createFile(s.io, temporary, .{ .exclusive = true });
+            errdefer dir.deleteFile(s.io, temporary) catch {};
+            defer file.close(s.io);
+            const digest = checksum(key, data);
+            try file.writeStreamingAll(s.io, tag ++ digest);
+            try file.writeStreamingAll(s.io, data);
+        }
+        defer dir.deleteFile(s.io, temporary) catch {};
+        try dir.rename(temporary, dir, path[3..], s.io);
+    }
+
+    fn sweepDaily(s: Store) void {
+        const gate = s.dir.createFile(s.io, ".sweep", .{ .truncate = false, .read = true, .lock = .exclusive, .lock_nonblocking = true }) catch return;
+        defer gate.close(s.io);
+        const st = gate.stat(s.io) catch return;
+        var previous: [8]u8 = undefined;
+        if (st.size == previous.len and !older(st.mtime, Io.Clock.real.now(s.io), day) and
+            (gate.readPositionalAll(s.io, &previous, 0) catch 0) == previous.len and
+            std.mem.readInt(u64, &previous, .little) == s.shard_bytes) return;
+        var complete = true;
+        var it = s.dir.iterate();
+        while (it.next(s.io) catch return) |e| {
+            if (e.kind != .directory or e.name.len != 2 or !hex(e.name)) continue;
+            const dir = s.dir.openDir(s.io, e.name, .{ .iterate = true, .follow_symlinks = false }) catch {
+                complete = false;
+                continue;
+            };
+            defer dir.close(s.io);
+            const lock = dir.createFile(s.io, ".lock", .{ .truncate = false, .lock = .exclusive, .lock_nonblocking = true }) catch {
+                complete = false;
+                continue;
+            };
+            defer lock.close(s.io);
+            s.trim(dir, null, 0) catch {
+                complete = false;
+            };
+        }
+        if (!complete) return;
+        var current: [8]u8 = undefined;
+        std.mem.writeInt(u64, &current, s.shard_bytes, .little);
+        gate.writePositionalAll(s.io, &current, 0) catch {};
+    }
+
+    const Candidate = struct {
+        name: [62]u8,
+        used: Io.Timestamp,
+        size: u64,
+
+        fn less(_: void, x: Candidate, y: Candidate) bool {
+            return x.used.nanoseconds < y.used.nanoseconds;
+        }
+    };
+
+    // With the shard locked: reclaim interrupted writes, expire old entries, then make
+    // space oldest-first. When replacing a key, count it only once.
+    fn trim(s: Store, dir: Io.Dir, replacing: ?[]const u8, incoming: usize) !void {
+        dir.deleteFile(s.io, temporary) catch |err| switch (err) {
+            error.FileNotFound => {},
+            else => return err,
+        };
+        const now = Io.Clock.real.now(s.io);
+        var entries: std.ArrayList(Candidate) = .empty;
+        const allocator = std.heap.page_allocator;
+        defer entries.deinit(allocator);
+        var size: u64 = incoming;
+        var it = dir.iterate();
+        while (try it.next(s.io)) |e| {
+            if (e.kind != .file or e.name.len != 62 or !hex(e.name)) continue;
+            if (replacing) |name| if (std.mem.eql(u8, name, e.name)) continue;
+            const st = try dir.statFile(s.io, e.name, .{ .follow_symlinks = false });
+            const used = quota.used(st);
+            if (older(used, now, week)) {
+                try dir.deleteFile(s.io, e.name);
+                continue;
+            }
+            try entries.append(allocator, .{ .name = e.name[0..62].*, .used = used, .size = st.size });
+            size +|= st.size;
+        }
+        const extra: usize = @intFromBool(replacing != null);
+        if (size <= s.shard_bytes and entries.items.len + extra <= s.shard_entries) return;
+        std.mem.sort(Candidate, entries.items, {}, Candidate.less);
+        for (entries.items, 0..) |e, i| {
+            try dir.deleteFile(s.io, &e.name);
+            size -= e.size;
+            if (size <= s.shard_bytes and entries.items.len + extra - i - 1 <= s.shard_entries) break;
+        }
+    }
+};
+
+fn homePath(env: *const std.process.Environ.Map, buf: []u8) ?[]const u8 {
+    const home = env.get("HOME") orelse return null;
+    if (home.len == 0) return null;
+    return std.fmt.bufPrint(buf, "{s}/.cache/kova/store-v1", .{home}) catch null;
+}
+
+fn location(key: Key) [65]u8 {
+    const text = std.fmt.bytesToHex(key, .lower);
+    return text[0..2].* ++ "/".* ++ text[2..].*;
+}
+
+fn hex(name: []const u8) bool {
+    for (name) |c| if (!std.ascii.isHex(c)) return false;
+    return true;
+}
+
+fn older(t: Io.Timestamp, now: Io.Timestamp, age: i96) bool {
+    return now.nanoseconds - t.nanoseconds > age;
+}
+
+fn checksum(key: Key, bytes: []const u8) Key {
+    var hash = Blake3.init(.{});
+    hash.update(&key);
+    hash.update(bytes);
+    var out: Key = undefined;
+    hash.final(&out);
+    return out;
+}
+
+const testing = std.testing;
+
+test "key fields, builds and domains do not alias" {
+    const inputs = struct {
+        fn key(build: Key, domain: []const u8, schema: []const u8, x: []const u8, y: []const u8) Key {
+            var b = KeyBuilder.init(build, domain, schema);
+            b.add(x);
+            b.add(y);
+            return b.finish();
+        }
+    };
+    const a = inputs.key(@splat(0), "function", "1", "ab", "c");
+    const different = [_]Key{
+        inputs.key(@splat(0), "function", "1", "a", "bc"),
+        inputs.key(@splat(1), "function", "1", "ab", "c"),
+        inputs.key(@splat(0), "manifest", "1", "ab", "c"),
+        inputs.key(@splat(0), "function", "2", "ab", "c"),
+    };
+    for (different) |k| try testing.expect(!std.mem.eql(u8, &a, &k));
+}
+
+fn expectEntry(s: Store, key: Key, expected: []const u8) !void {
+    const bytes = s.get(testing.allocator, key, max_payload) orelse return error.TestExpectedEntry;
+    defer testing.allocator.free(bytes);
+    try testing.expectEqualStrings(expected, bytes);
+}
+
+test "miss on truncation, wrong key, checksum or read limit; put repairs" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const s: Store = .{ .dir = tmp.dir, .io = testing.io };
+    const key: Key = @splat(7);
+    const path = location(key);
+    s.put(key, "contents");
+    try expectEntry(s, key, "contents");
+    try testing.expect(s.get(testing.allocator, key, 3) == null);
+    for ([_]Key{ @splat(8), key }) |k| {
+        const digest = checksum(k, "contents");
+        try tmp.dir.writeFile(s.io, .{ .sub_path = &path, .data = tag ++ digest ++ "content" });
+        try testing.expect(s.get(testing.allocator, key, max_payload) == null);
+    }
+    const other = checksum(@splat(8), "contents");
+    try tmp.dir.writeFile(s.io, .{ .sub_path = &path, .data = tag ++ other ++ "contents" });
+    try testing.expect(s.get(testing.allocator, key, max_payload) == null);
+    s.put(key, "contents");
+    try expectEntry(s, key, "contents");
+}
+
+test "bounded shards expire and reclaim abandoned writes" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const s: Store = .{ .dir = tmp.dir, .io = testing.io, .shard_bytes = 2 * overhead + 8, .shard_entries = 2 };
+    const a: Key = .{7} ++ @as([31]u8, @splat(1));
+    const b: Key = .{7} ++ @as([31]u8, @splat(2));
+    const c: Key = .{7} ++ @as([31]u8, @splat(3));
+    s.put(a, "aaaa");
+    s.put(b, "bbbb");
+    try expectEntry(s, a, "aaaa");
+    const now = Io.Clock.real.now(s.io).nanoseconds;
+    const yesterday: Io.File.SetTimestamp = .{ .new = .{ .nanoseconds = now - day } };
+    try tmp.dir.setTimestamps(s.io, &location(a), .{ .access_timestamp = yesterday, .modify_timestamp = yesterday });
+    s.put(c, "cccc");
+    try testing.expect(s.get(testing.allocator, a, max_payload) == null);
+    try expectEntry(s, b, "bbbb");
+    try expectEntry(s, c, "cccc");
+    const big: [60]u8 = @splat('a');
+    s.put(a, &big);
+    try testing.expect(s.get(testing.allocator, a, max_payload) == null);
+    const expired: Io.File.SetTimestamp = .{ .new = .{ .nanoseconds = now - 2 * week } };
+    try tmp.dir.setTimestamps(s.io, &location(b), .{ .access_timestamp = expired, .modify_timestamp = expired });
+    try tmp.dir.writeFile(s.io, .{ .sub_path = "07/" ++ temporary, .data = "abandoned" });
+    s.sweepDaily();
+    try testing.expectError(error.FileNotFound, tmp.dir.access(s.io, "07/" ++ temporary, .{}));
+    try testing.expect(s.get(testing.allocator, b, max_payload) == null);
+    try expectEntry(s, c, "cccc");
+}
+
+fn writeMany(s: Store, key: Key, value: u8) void {
+    const payload: [8192]u8 = @splat(value);
+    for (0..16) |_| s.put(key, &payload);
+}
+
+test "concurrent same-key publishers and readers" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const s: Store = .{ .dir = tmp.dir, .io = testing.io };
+    const key: Key = @splat(17);
+    const first: [8192]u8 = @splat(1);
+    s.put(key, &first);
+    var group: Io.Group = .init;
+    defer group.cancel(s.io);
+    try group.concurrent(s.io, writeMany, .{ s, key, 1 });
+    try group.concurrent(s.io, writeMany, .{ s, key, 2 });
+    for (0..128) |_| {
+        const bytes = s.get(testing.allocator, key, max_payload) orelse return error.TestExpectedEntry;
+        defer testing.allocator.free(bytes);
+        try testing.expect(bytes.len == first.len and (bytes[0] == 1 or bytes[0] == 2));
+        try testing.expect(std.mem.allEqual(u8, bytes, bytes[0]));
+    }
+    try group.await(s.io);
+}

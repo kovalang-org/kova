@@ -1,0 +1,98 @@
+import std
+import std::stdout
+import std::testing
+import std::time
+
+// A request that holds the table, shared, for `held` on the world's clock, printing as it
+// comes in and as it leaves.
+fn (r: Routes).slow_find(name: u8, held: std::Duration, io: std::Io) !std::IoError {
+    lock r.table {
+        try stdout::print("${name}<${r.table.len()} ", io)
+        try time::sleep(held, io)
+        try stdout::print(">${name} ", io)
+    }
+}
+
+// A reload after `after` on the world's clock, printing as it comes in and as it leaves.
+fn (r: Routes).slow_reload(after: std::Duration, io: std::Io) !std::IoError {
+    try time::sleep(after, io)
+    lock mut r.table {
+        try stdout::print("reload< ", io)
+        r.table.* = version(1)
+        try stdout::print(">reload ", io)
+    }
+}
+
+// Requests read at once: the second comes in while the first holds the table.
+test "requests share the table" (sim: testing::World) {
+    let routes: Routes = new_routes()
+    let io: std::Io = sim.io()
+    taskgroup (io) {
+        try spawn routes.slow_find(1, 2s, io)
+        try spawn routes.later_find(2, 1s, io)
+    }
+    testing::expect_eq(sim.stdout(), "1<2 2<2 >2 >1 ")
+}
+
+// A reload waits for the requests in progress, and a request that comes while it waits
+// waits behind it, so a stream of requests can't hold a reload off for ever.
+test "a reload waits for the requests, and holds new ones back" (sim: testing::World) {
+    let routes: Routes = new_routes()
+    let io: std::Io = sim.io()
+    taskgroup (io) {
+        try spawn routes.slow_find(1, 3s, io)
+        try spawn routes.slow_reload(1s, io)
+        try spawn routes.later_find(2, 2s, io)
+    }
+    testing::expect_eq(sim.stdout(), "1<2 >1 reload< >reload 2<2 >2 ")
+    let home: ?Route = routes.find("/")
+    testing::expect(home != null && home.target == "home 1")
+}
+
+// A reload lets in the requests that waited for it before the next reload: request 1
+// holds the table; reload 1 comes and waits, then request 2, held back, then reload 2.
+// Each side in turn, so neither starves, on every seed.
+test "a reload lets in the requests that waited for it before the next reload" (
+    sim: testing::World,
+) {
+    let routes: Routes = new_routes()
+    let io: std::Io = sim.io()
+    taskgroup (io) {
+        try spawn routes.slow_find(1, 4s, io)
+        try spawn routes.named_reload(1, 1s, io)
+        try spawn routes.later_find(2, 2s, io)
+        try spawn routes.named_reload(2, 3s, io)
+    }
+    testing::expect_eq(sim.stdout(), "1<2 >1 w1< >w1 2<2 >2 w2< >w2 ")
+}
+
+// Reload `name` after `after` on the world's clock, printing as it comes in and as it
+// leaves.
+fn (r: Routes).named_reload(name: u8, after: std::Duration, io: std::Io) !std::IoError {
+    try time::sleep(after, io)
+    lock mut r.table {
+        try stdout::print("w${name}< ", io)
+        r.table.* = version(u64(name))
+        try stdout::print(">w${name} ", io)
+    }
+}
+
+fn (r: Routes).later_find(name: u8, after: std::Duration, io: std::Io) !std::IoError {
+    try time::sleep(after, io)
+    try r.slow_find(name, 0s, io)
+}
+
+// The sample's requests and reloads on threads: each lookup sees one whole table.
+test "requests and reloads on the real io" (io: std::Io) {
+    let routes: Routes = new_routes()
+    testing::expect(routes.serve_io(io) == 4000)
+    testing::expect(routes.whole())
+}
+
+// The same on a simulated world, where every `lock` is a switch point.
+test "requests and reloads on a simulated world" (sim: testing::World) {
+    let routes: Routes = new_routes()
+    let io: std::Io = sim.io()
+    testing::expect(routes.serve_io(io) == 4000)
+    testing::expect(routes.whole())
+}

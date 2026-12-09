@@ -1,0 +1,61 @@
+import std
+import std::testing
+import std::time
+
+// What `wait_lock` saw: one task holds a mutex for `held`, through `io`; the other waits
+// for it under a deadline of `deadline`, earlier.
+fn locked(deadline: std::Duration, held: std::Duration, io: std::Io) String {
+    let m = std::Mutex<u64>.new(0)
+    let started = std::Channel<u8>.new(1)
+    let said = std::Channel<String>.new(1)
+    taskgroup (io) {
+        spawn grab(m, held, own started.sender, io)
+        spawn wait_lock(m, deadline, own started.receiver, own said.sender, io)
+    }
+    return said.receiver.receive(io) ?? ""
+}
+
+fn grab(m: std::Mutex<u64>, held: std::Duration, started: own std::Sender<u8>, io: std::Io) {
+    lock mut m {
+        if started.send(1, io).error != null || time::sleep(held, io).error != null {
+            return
+        }
+        m.* += 1
+    }
+}
+
+fn wait_lock(
+    m: std::Mutex<u64>,
+    deadline: std::Duration,
+    started: own std::Receiver<u8>,
+    said: own std::Sender<String>,
+    io: std::Io,
+) {
+    let io_timed: std::Io = io.within(deadline)
+    if started.receive(io) == null {
+        return
+    }
+    lock m {
+        let slept: !std::IoError = time::sleep(1s, io_timed)
+        if said.send("locked once held: ${m}, its sleep: ${slept.error}", io).error != null {
+            return
+        }
+    }
+}
+
+// The same on the real clock, in milliseconds.
+test "on the real clock, limits bound a sleep, a lock's calls and a retry" (io: std::Io) {
+    let start: std::Instant = time::monotonic(io)
+    let io_timed: std::Io = io.within(20ms)
+    testing::expect_err(time::sleep(1h, io_timed), std::IoError.TimedOut)
+    testing::expect(!(time::monotonic(io) - start < 20ms))
+    testing::expect_err(timed_then_cancelled(10ms, 50ms, io), Fail.Bad)
+    testing::expect_err(cancelled_then_timed(20ms, io), Fail.Bad)
+    testing::expect_eq(late(io).len(), 3)
+    let locking: std::Instant = time::monotonic(io)
+    testing::expect_eq(
+        locked(10ms, 50ms, io),
+        "locked once held: 1, its sleep: timed out: the time limit of the `io` it went through has passed",
+    )
+    testing::expect(!(time::monotonic(io) - locking < 50ms))
+}

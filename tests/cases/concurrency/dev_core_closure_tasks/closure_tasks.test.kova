@@ -1,0 +1,95 @@
+import std
+import std::testing
+
+fn square(n: u64) u64 {
+    return n * n
+}
+
+fn refuse(n: u64) !std::IoError {
+    if n == 2 {
+        return std::IoError.Other
+    }
+}
+
+fn apply(n: u64, f: fn(u64, std::Io) u64, io: std::Io) u64 {
+    return f(n, io)
+}
+
+fn attempt(n: u64, f: fn(u64, std::Io) !std::IoError, io: std::Io) !std::IoError {
+    try f(n, io)
+}
+
+test "an anonymous function opens a group, spawns and publishes" (io: std::Io) {
+    // The enclosing body has a spawn of its own, numbered apart.
+    var outer = List<u64>.new()
+    taskgroup (io) {
+        outer->push(spawn square(3))
+    }
+    let first: u64 = outer[0]
+    let total: u64 = apply(
+        4,
+        fn(n: u64, io_task: std::Io) u64 {
+            var parts = List<u64>.new()
+            taskgroup (io_task, limit: 1) {
+                parts->push(spawn square(n))
+                parts->push(spawn square(n + 1))
+            }
+            return parts[0] + parts[1] + first
+        },
+        io,
+    )
+    testing::expect(total == 16 + 25 + 9)
+}
+
+test "a group's error leaves the anonymous function that opened it" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let refused: !std::IoError = attempt(
+        2,
+        fn(n: u64, io_task: std::Io) !std::IoError {
+            taskgroup (io_task) {
+                try spawn refuse(n)
+                try spawn refuse(n + 1)
+            }
+        },
+        io,
+    )
+    testing::expect(refused.error == std::IoError.Other)
+    let fine: !std::IoError = attempt(
+        3,
+        fn(n: u64, io_task: std::Io) !std::IoError {
+            taskgroup (io_task) {
+                try spawn refuse(n)
+            }
+        },
+        io,
+    )
+    testing::expect(fine.error == null)
+}
+
+test "anonymous functions nested in one another each have their own tasks" (io: std::Io) {
+    let total: u64 = apply(
+        2,
+        fn(n: u64, io_task: std::Io) u64 {
+            var parts = List<u64>.new()
+            taskgroup (io_task) {
+                parts->push(spawn square(n))
+            }
+            return (
+                parts[0]
+                + apply(
+                    n + 1,
+                    fn(m: u64, io_inner: std::Io) u64 {
+                        var squares = List<u64>.new()
+                        taskgroup (io_inner) {
+                            squares->push(spawn square(m))
+                        }
+                        return squares[0]
+                    },
+                    io_task,
+                )
+            )
+        },
+        io,
+    )
+    testing::expect(total == 4 + 9)
+}

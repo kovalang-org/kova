@@ -1,0 +1,97 @@
+"""Benchmark status builds; each runs under the host gate."""
+
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / 'tools'))
+from kova_output import executable_path  # noqa: E402
+from source_layout import source_target  # noqa: E402
+
+CLASSIC = ('set', 'sort', 'map', 'lru', 'lox', 'trees', 'json')
+SCALE = {'10k': 10_000, '30k': 30_000, '100k': 100_000, 'plain24k': None, 'generic300': None}
+BENCHMARKS = {
+    **{name: f'bench/{name}/kova' for name in (*CLASSIC, 'sieve', 'loc', 'llm_server', 'text_walks', 'http_tls')},
+    'map-cases': 'bench/map/kova-cases', 'heap-strings': 'bench/heap_strings', **dict.fromkeys(SCALE),
+}
+TEST_BENCH = {'map-cases', 'heap-strings'}
+
+
+def call(argv, cwd, env, seconds=120, **kwargs):
+    return subprocess.run(['timeout', '--kill-after=3s', f'{seconds}s', *argv],
+                          check=True, cwd=cwd, env=env, **kwargs)
+
+
+def fresh(path):
+    # An interrupted build may have left mutable fixture or output files.
+    if path.exists():
+        shutil.rmtree(path)
+    path.mkdir(parents=True)
+
+
+def prepare_benchmark(name, pkg):
+    if name in SCALE:
+        sys.path.insert(0, str(ROOT / 'bench'))
+        try:
+            if size := SCALE[name]:
+                from build_scale.gen import write_package
+                write_package(pkg, size, seed=964)
+            else:
+                from build_scale.frontend_inputs import prepare
+                prepare(pkg, name)
+        finally:
+            sys.path.pop(0)
+        return
+    shutil.copytree(ROOT / BENCHMARKS[name], pkg, symlinks=True)
+
+
+def benchmark_tiers(name):
+    return ('release',) if name in CLASSIC else ('dev', 'release')
+
+
+def benchmark(name, kova, work):
+    fresh(work)
+    # The classic fixtures qualify the release executable; the other status
+    # builds cover both program tiers. Each tier gets the same original source.
+    for tier in benchmark_tiers(name):
+        pkg = work / tier / name
+        prepare_benchmark(name, pkg)
+        out = work / tier / 'out'
+        out.mkdir()
+        env = dict(os.environ, CC='/bin/false', KOVA_TEST_FRESH='1',
+                   XDG_CACHE_HOME=str(work / 'cache'))
+        flags = ['--release'] if tier == 'release' else []
+        if name in TEST_BENCH:
+            call([kova, 'test', *flags, source_target(pkg)], out, env)
+        else:
+            built = call([kova, 'build', *flags, pkg], out, env, stdout=subprocess.PIPE, text=True)
+            exe = executable_path(built.stdout, out)
+            elf = call(['readelf', '-lWd', exe], out, env, stdout=subprocess.PIPE, text=True).stdout
+            (out / 'elf.log').write_text(elf)
+            if 'LOAD' not in elf or re.search(r'\b(?:INTERP|NEEDED)\b', elf):
+                raise ValueError(f'{exe}: expected a static executable')
+            if name in CLASSIC or name == 'sieve':
+                args = []
+                if name == 'lox':
+                    (out / 'smoke.lox').write_text('print 42;\n')
+                    args = ['smoke.lox']
+                if name == 'sieve':
+                    call([exe], out, env)
+                else:
+                    run = call([exe, *args], out, env, capture_output=True)
+                    expected = b'42\n' if name == 'lox' else b''
+                    if run.stdout != expected or run.stderr:
+                        raise ValueError(f'{name}: unexpected output: {run.stdout!r}, {run.stderr!r}')
+        print(f'bench: {name} {tier}: pass', flush=True)
+
+
+if __name__ == '__main__':
+    name, kova, work = sys.argv[1:]
+    try:
+        benchmark(name, Path(kova), Path(work))
+    except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+        sys.exit(f'bench: {exc}')

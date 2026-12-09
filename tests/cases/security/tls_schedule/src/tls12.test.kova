@@ -1,0 +1,351 @@
+// `std::tls`'s TLS 1.2 keys and records: the PRF against Joseph Birr-Pixton's known
+// answers (the IETF TLS list, 2013), the master secret, key block and Finished of The
+// Illustrated TLS 1.2 Connection (`illustrated12.kova`), the extended master secret, the
+// key block cut into each suite's keys, records sealed and opened as Python's
+// `cryptography` makes them, and the ServerKeyExchange's signature checked.
+import std::crypto
+import std::testing
+import std::tls
+import std::x509
+
+test "the PRF of SHA-256 and of SHA-384: the known answers" {
+    let sha256: crypto::Secret = tls::prf(
+        crypto::HashAlgorithm.Sha256,
+        crypto::Secret.from(unhex("9bbe436ba940f017b17652849a71db35")),
+        "test label",
+        unhex("a0ba9f936cda311827a6f796ffd5198c"),
+        100,
+    )
+    testing::expect_eq(
+        hex(sha256.bytes()),
+        "e3f229ba727be17b8d122620557cd453c2aab21d07c3d495329b52d4e61edb5a6b301791e90d35c9c9a46b4e14baf9af0fa022f7077def17abfd3797c0564bab4fbc91666e9def9b97fce34f796789baa48082d122ee42c5a72e5a5110fff70187347b66",
+    )
+    let sha384: crypto::Secret = tls::prf(
+        crypto::HashAlgorithm.Sha384,
+        crypto::Secret.from(unhex("b80b733d6ceefcdc71566ea48e5567df")),
+        "test label",
+        unhex("cd665cf6a8447dd6ff8b27555edb7465"),
+        148,
+    )
+    testing::expect_eq(
+        hex(sha384.bytes()),
+        "7b0c18e9ced410ed1804f2cfa34a336a1c14dffb4900bb5fd7942107e81c83cde9ca0faa60be9fe34f82b1233c9146a0e534cb400fed2700884f9dc236f80edd8bfa961144c9e8d792eca722a7b32fc3d416d473ebc2c5fd4abfdad05d9184259b5bf8cd4d90fa0d31e2dec479e4f1a26066f2eea9a69236a3e52655c9e9aee691c8f3a26854308d5eaa3be85e0990703d73e56f",
+    )
+}
+
+// The page's premaster secret, agreed by X25519 of the server's key and the client's share.
+fn premaster() crypto::Secret {
+    var peer = [32]u8.filled(0)
+    peer[..] = unhex(ILLUSTRATED12_CLIENT_PUBLIC)
+    let got: crypto::Secret!crypto::CryptoError = (
+        crypto::Secret
+        .from(unhex(ILLUSTRATED12_SERVER_PRIVATE))
+        .x25519(peer)
+    )
+    if got.error != null {
+        panic("the page's shares agree on no secret")
+    }
+    return got
+}
+
+// The page's master secret, as the client makes it.
+fn master() crypto::Secret {
+    let randoms: List<u8> = illustrated12_randoms()
+    return tls::master_secret(crypto::HashAlgorithm.Sha256, premaster(), false, randoms, "")
+}
+
+test "The Illustrated TLS 1.2 Connection: its premaster and master secrets, and its key block" {
+    testing::expect_eq(hex(premaster().bytes()), ILLUSTRATED12_PREMASTER)
+    testing::expect_eq(hex(master().bytes()), ILLUSTRATED12_MASTER)
+    let randoms: List<u8> = illustrated12_randoms()
+    var seed = List<u8>.from(randoms[32..])
+    seed->append(randoms[..<32])
+    let block: crypto::Secret = tls::prf(
+        crypto::HashAlgorithm.Sha256,
+        master(),
+        "key expansion",
+        seed,
+        104,
+    )
+    testing::expect_eq(hex(block.bytes()), ILLUSTRATED12_KEY_BLOCK)
+}
+
+test "The Illustrated TLS 1.2 Connection: each side's verify_data" {
+    let client: crypto::Secret = tls::prf(
+        crypto::HashAlgorithm.Sha256,
+        master(),
+        "client finished",
+        unhex(ILLUSTRATED12_CLIENT_HASH),
+        12,
+    )
+    testing::expect_eq(hex(client.bytes()), ILLUSTRATED12_CLIENT_VERIFY)
+    let server: crypto::Secret = tls::prf(
+        crypto::HashAlgorithm.Sha256,
+        master(),
+        "server finished",
+        unhex(ILLUSTRATED12_SERVER_HASH),
+        12,
+    )
+    testing::expect_eq(hex(server.bytes()), ILLUSTRATED12_SERVER_VERIFY)
+}
+
+test "the extended master secret is of the transcript's hash, not of the randoms" {
+    let randoms: List<u8> = illustrated12_randoms()
+    let sha256: crypto::Secret = tls::master_secret(
+        crypto::HashAlgorithm.Sha256,
+        premaster(),
+        true,
+        randoms,
+        "the transcript",
+    )
+    testing::expect_eq(hex(sha256.bytes()), EXTENDED_MASTER_SHA256)
+    let sha384: crypto::Secret = tls::master_secret(
+        crypto::HashAlgorithm.Sha384,
+        premaster(),
+        true,
+        randoms,
+        "the transcript",
+    )
+    testing::expect_eq(hex(sha384.bytes()), EXTENDED_MASTER_SHA384)
+}
+
+// One suite's known records.
+struct Known {
+    suite: tls::Suite,
+    client: [2]String,
+    server: [2]String,
+}
+
+fn known() [3]Known {
+    return [
+        Known{
+            suite: tls::Suite.EcdheRsaAes128GcmSha256,
+            client: [AES128_CLIENT_0, AES128_CLIENT_1],
+            server: [AES128_SERVER_0, AES128_SERVER_1],
+        },
+        Known{
+            suite: tls::Suite.EcdheEcdsaAes256GcmSha384,
+            client: [AES256_CLIENT_0, AES256_CLIENT_1],
+            server: [AES256_SERVER_0, AES256_SERVER_1],
+        },
+        Known{
+            suite: tls::Suite.EcdheRsaChaCha20Poly1305Sha256,
+            client: [CHACHA_CLIENT_0, CHACHA_CLIENT_1],
+            server: [CHACHA_SERVER_0, CHACHA_SERVER_1],
+        },
+    ]
+}
+
+// The client's keys of `suite` and the page's master secret.
+fn client_keys(suite: tls::Suite) tls::RecordKeys {
+    let randoms: List<u8> = illustrated12_randoms()
+    return suite.key_block(master(), randoms[..<32], randoms[32..])
+}
+
+// The header of `record`.
+fn header12(record: []u8) [5]u8 {
+    var out = [5]u8.filled(0)
+    out[..] = record[..<5]
+    return out
+}
+
+test "the key block cut into each suite's keys: the client's records sealed, the server's opened, as Python's" {
+    for k in known() {
+        var keys: tls::RecordKeys = client_keys(k.suite)
+        for record in k.client {
+            let sealed: List<u8> = keys.write->seal(23, "ping", 0)
+            testing::expect_eq(hex(sealed), record)
+        }
+        let finished: List<u8> = unhex(k.server[0])
+        let opened: tls::Opened = try keys.read->open(header12(finished), finished[5..])
+        testing::expect_eq(opened.content_type, 22)
+        testing::expect_eq(hex(opened.content), "1400000c000000000000000000000000")
+        let pong: List<u8> = unhex(k.server[1])
+        let data: tls::Opened = try keys.read->open(header12(pong), pong[5..])
+        testing::expect_eq(data.content_type, 23)
+        testing::expect_eq(String.from(own data.content), "pong")
+    }
+}
+
+test "a TLS 1.2 record changed, out of order, of another type, or cut short doesn't open; its header's version is ignored" {
+    for k in known() {
+        let finished: List<u8> = unhex(k.server[0])
+        // A byte of the ciphertext, its explicit nonce where it has one, or its tag changed.
+        for at in [5, 12, finished.len() - 1] {
+            var keys: tls::RecordKeys = client_keys(k.suite)
+            var changed: List<u8> = finished.clone()
+            changed[at] ^= 1
+            testing::expect_err(
+                keys.read->open(header12(changed), changed[5..]),
+                tls::Refused.BadRecordMac,
+            )
+        }
+        // Record 1 first, out of order; the type the header names not the sealer's.
+        var keys: tls::RecordKeys = client_keys(k.suite)
+        let pong: List<u8> = unhex(k.server[1])
+        testing::expect_err(keys.read->open(header12(pong), pong[5..]), tls::Refused.BadRecordMac)
+        var other: [5]u8 = header12(finished)
+        other[0] = 23
+        testing::expect_err(keys.read->open(other, finished[5..]), tls::Refused.BadRecordMac)
+        // Shorter than its explicit nonce, or than a tag.
+        testing::expect_err(
+            keys.read->open(header12(finished), finished[5..<12]),
+            tls::Refused.BadRecordMac,
+        )
+        testing::expect_err(
+            keys.read->open(header12(finished), finished[5..<20]),
+            tls::Refused.BadRecordMac,
+        )
+        // The key opens its own records still: a refusal doesn't move its sequence number.
+        // The additional data names TLS 1.2, not the header's version, which is ignored, as
+        // TLS 1.3's is (RFC 8446, 5.1).
+        other = header12(finished)
+        other[2] = 1
+        let opened: tls::Opened = try keys.read->open(other, finished[5..])
+        testing::expect_eq(opened.content_type, 22)
+    }
+}
+
+test "TLS 1.2's limits: a sealed body of 2^14 + 2048 bytes, of any type, opened to 2^14 at most" {
+    let sealed = try tls::Header.parse([u8(22), 3, 3, 0x48, 0x00], true)
+    testing::expect_eq(sealed.length, 18432)
+    testing::expect_err(
+        tls::Header.parse([u8(21), 3, 3, 0x48, 0x01], true),
+        tls::Refused.RecordOverflow,
+    )
+    testing::expect_err(
+        tls::Header.parse([u8(22), 3, 3, 0x40, 0x01], false),
+        tls::Refused.RecordOverflow,
+    )
+    for k in known() {
+        var keys: tls::RecordKeys = client_keys(k.suite)
+        var peer: tls::RecordKey = server_key(k.suite)
+        // 2^14 bytes go, sealed by the peer; one more doesn't open.
+        let full: List<u8> = peer->seal(23, List<u8>.filled(16384, 7), 0)
+        let opened: tls::Opened = try keys.read->open(header12(full), full[5..])
+        testing::expect_eq(opened.content.len(), usize(16384))
+        let over: List<u8> = sealed_over(mut peer, 16385)
+        testing::expect_err(keys.read->open(header12(over), over[5..]), tls::Refused.RecordOverflow)
+        let body = List<u8>.filled(18433, 0)
+        testing::expect_err(
+            keys.read->open([u8(23), 3, 3, 0x48, 0x01], body),
+            tls::Refused.RecordOverflow,
+        )
+    }
+}
+
+// The server's write key of `suite` and the page's master secret: what seals what the
+// client's read key opens.
+fn server_key(suite: tls::Suite) tls::RecordKey {
+    let randoms: List<u8> = illustrated12_randoms()
+    let block: crypto::Secret = tls::prf(
+        suite.hash_algorithm(),
+        master(),
+        "key expansion",
+        server_first(randoms),
+        2 * (key_len(suite) + iv_len(suite)),
+    )
+    let bytes: []u8 = block.bytes()
+    let n: usize = key_len(suite)
+    let ivs: usize = 2 * n + iv_len(suite)
+    return tls::RecordKey.tls12(suite, bytes[n..<(2 * n)], bytes[ivs..])
+}
+
+fn server_first(randoms: []u8) List<u8> {
+    var seed = List<u8>.from(randoms[32..])
+    seed->append(randoms[..<32])
+    return seed
+}
+
+fn key_len(suite: tls::Suite) usize {
+    if suite.aead() == crypto::AeadAlgorithm.Aes128Gcm {
+        return 16
+    }
+    return 32
+}
+
+fn iv_len(suite: tls::Suite) usize {
+    if suite.explicit_nonce() {
+        return 4
+    }
+    return 12
+}
+
+// A record of `n` bytes of data under `peer`, past what `seal` takes: sealed as `seal12` does,
+// by hand.
+fn sealed_over(peer: mut tls::RecordKey, n: usize) List<u8> {
+    let content = List<u8>.filled(n, 7)
+    var aad = List<u8>.filled(8, 0)
+    aad[7] = u8(peer.next)
+    aad->append([u8(23), 3, 3, u8(n >> 8), u8(n & 0xff)])
+    let nonce: [12]u8 = peer.nonce()
+    let sealed: List<u8> = peer.key.seal(nonce, aad, content)
+    peer.next += 1
+    let explicit: usize
+    if peer.suite.explicit_nonce() {
+        explicit = 8
+    } else {
+        explicit = 0
+    }
+    var record = List<u8>.from([
+        u8(23),
+        3,
+        3,
+        u8((explicit + sealed.len()) >> 8),
+        u8((explicit + sealed.len()) & 0xff),
+    ])
+    record->append(nonce[(12 - explicit)..])
+    record->append(own sealed)
+    return record
+}
+
+// The ServerKeyExchange's signed content: the randoms, then the parameters.
+fn signed() List<u8> {
+    var content: List<u8> = illustrated12_randoms()
+    content->append(unhex(ILLUSTRATED12_PARAMS))
+    return content
+}
+
+// The page's RSA key: its certificate's, as `illustrated.kova`'s TLS 1.3 Certificate holds it.
+fn rsa_key() ?crypto::PublicKey {
+    let message: List<u8> = unhex(SHA384_CERTIFICATE)
+    let parsed: x509::Certificate!x509::ParseError = x509::Certificate.parse(
+        message[11..<(11 + 805)],
+    )
+    if parsed.error != null {
+        panic("the page's certificate doesn't parse")
+    }
+    return parsed.public_key.clone()
+}
+
+test "a ServerKeyExchange signed with PKCS#1 v1.5 and SHA-256: verified; changed, DecryptError" {
+    let signature: List<u8> = unhex(ILLUSTRATED12_SIGNATURE)
+    try tls::verify_signature12(rsa_key(), 0x0401, signed(), signature)
+    var content: List<u8> = signed()
+    content[0] ^= 1
+    testing::expect_err(
+        tls::verify_signature12(rsa_key(), 0x0401, content, signature),
+        tls::Alert.DecryptError,
+    )
+    // The same signature named PKCS#1 v1.5 of SHA-384, or PSS: it doesn't verify.
+    testing::expect_err(
+        tls::verify_signature12(rsa_key(), 0x0501, signed(), signature),
+        tls::Alert.DecryptError,
+    )
+    testing::expect_err(
+        tls::verify_signature12(rsa_key(), 0x0804, signed(), signature),
+        tls::Alert.DecryptError,
+    )
+}
+
+test "a ServerKeyExchange's scheme not offered, SHA-1's among them, or not of the key's kind: illegal_parameter" {
+    let signature: List<u8> = unhex(ILLUSTRATED12_SIGNATURE)
+    // rsa_pkcs1_sha1, ecdsa_sha1, ecdsa_secp256r1_sha256 by an RSA key, ed25519, and
+    // rsa_pss_pss_sha256, none offered.
+    for scheme in [u16(0x0201), 0x0203, 0x0403, 0x0807, 0x0809] {
+        testing::expect_err(
+            tls::verify_signature12(rsa_key(), scheme, signed(), signature),
+            tls::Alert.IllegalParameter,
+        )
+    }
+}

@@ -1,0 +1,64 @@
+import c
+import std
+import std::ptr
+import std::testing
+
+// A C string the struct owns: its pointer is used where it lies, and a C function that
+// may change what it points to, a parameter with no `const`, changes the handle.
+struct Text implements std::Cleanup {
+    p: ?Ptr<u8>,
+}
+
+#c(thread_bound)
+fn Text.of(s: String) Text {
+    let text: ?ptr::CString = ptr::CString.from(s.clone())
+    if text == null {
+        return Text{ p: null }
+    }
+    return Text{ p: c::strdup(text) }
+}
+
+#c(thread_bound)
+fn (t: mut Text)->cleanup() {
+    c::free(t.p)
+}
+
+// `strlen` takes `const char *`: a read, on a read-only `Text`.
+#c(thread_bound)
+fn (t: Text).len() usize {
+    if t.p == null {
+        return 0
+    }
+    return c::strlen(t.p)
+}
+
+fn (t: Text).text() String {
+    return ptr::read_string(t.p) ?? ""
+}
+
+// `memset` takes `void *`, with no `const`: the change of a `mut Text`, called with `->`.
+#c(thread_bound)
+fn (t: mut Text)->shout() {
+    if t.p != null && c::strlen(t.p) > 0 {
+        c::memset(t.p, i32('X'), 1)
+        ptr::write(ptr::add(t.p, 1), '!')
+    }
+}
+
+test "a handle changed through its pointer is mut, and read through it read-only" {
+    var t = Text.of("hello")
+    t->shout()
+    testing::expect(t.len() == 5 && t.text() == "X!llo")
+}
+
+test "a lock mut lets C change the handle, and a lock reads it" {
+    let m = std::Mutex<Text>.new(Text.of("abc"))
+    lock mut m {
+        m->shout()
+    }
+    let n: usize
+    lock m {
+        n = m.len()
+    }
+    testing::expect(n == 3)
+}

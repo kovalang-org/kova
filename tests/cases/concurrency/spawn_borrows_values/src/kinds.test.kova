@@ -1,0 +1,157 @@
+// Borrowed by a task whatever its kind, and dropped once: an interface value,
+// a function value borrowed with `mut`, a capability in a `var`; a block left early waits for
+// its tasks before what they borrow is dropped; a result written over, or dropped by a
+// failure, is freed once.
+import std
+import std::testing
+
+struct Label implements std::Format {
+    text: String,
+}
+
+fn (l: Label).format(out: mut String) {
+    for b in l.text.bytes() {
+        out->push(b)
+    }
+}
+
+fn shown_len(x: std::Format) usize {
+    let text = "${x}"
+    return text.len()
+}
+
+test "a value borrowed as an interface: a name, a field, an item or a loop's item" (io: std::Io) {
+    var label = Label{ text: "abc".clone() }
+    let labels = List<Label>.from([Label{ text: "de".clone() }, Label{ text: "f".clone() }])
+    var lens = List<usize>.new()
+    taskgroup (io) {
+        lens->push(spawn shown_len(label))
+        lens->push(spawn shown_len(label.text))
+        lens->push(spawn shown_len(labels[0]))
+        for l in labels {
+            lens->push(spawn shown_len(l))
+        }
+    }
+    label.text = "changed after the `}`".clone()
+    testing::expect(lens == [3, 3, 2, 2, 1])
+}
+
+fn tripled(n: u64) u64 {
+    return n * 3
+}
+
+fn halved(n: u64) u64 {
+    return n / 2
+}
+
+fn choose(n: u64, f: mut fn(u64) u64) {
+    if n > 1 {
+        f.* = halved
+    }
+}
+
+test "a function value borrowed with `mut` is the task's until the `}`" (io: std::Io) {
+    var f: fn(u64) u64 = tripled
+    taskgroup (io) {
+        spawn choose(2, mut f)
+    }
+    testing::expect_eq(f(8), 4)
+}
+
+fn ticks(n: u64, io: std::Io) u64 {
+    if io.cancelled() {
+        return 0
+    }
+    return n
+}
+
+test "a narrowed `io` in a `var` changes after the `}`" (io: std::Io) {
+    let stop_one = std::Stop.new()
+    let stop_two = std::Stop.new()
+    var io_ended: std::Io = io.until(stop_one)
+    var got = List<u64>.new()
+    taskgroup (io) {
+        got->push(spawn ticks(4, io_ended))
+    }
+    io_ended = io.until(stop_two)
+    taskgroup (io) {
+        got->push(spawn ticks(5, io_ended))
+    }
+    testing::expect(got == [4, 5])
+}
+
+fn summed(xs: List<u64>) u64 {
+    var sum: u64 = 0
+    for x in xs {
+        sum += x
+    }
+    return sum
+}
+
+// Each pass's list is borrowed, then dropped at the pass's end: after the block's `}`, which
+// waits for the task, on every way out of the block.
+fn passes(io: std::Io) u64 {
+    var sums = List<u64>.new()
+    var inner = List<u64>.new()
+    for i in 0..<u64(6) {
+        let xs = List<u64>.from([i, 1])
+        taskgroup (io) {
+            sums->push(spawn summed(xs))
+            if i == 1 {
+                continue
+            }
+            if i == 4 {
+                break
+            }
+            let ys = List<u64>.from([i])
+            taskgroup (io) {
+                inner->push(spawn summed(ys))
+                if i == 3 {
+                    return 100
+                }
+            }
+        }
+    }
+    return 0
+}
+
+test "a block left early waits for its tasks before what they borrow is dropped" (io: std::Io) {
+    testing::expect_eq(passes(io), 100)
+}
+
+fn named(n: u64) String {
+    return "task ${n}"
+}
+
+fn named_or_not(n: u64) String!std::IoError {
+    if n == 0 {
+        return std::IoError.Cancelled
+    }
+    return "task ${n}"
+}
+
+fn last_named(io: std::Io) String {
+    var name: String = "before".clone()
+    taskgroup (io) {
+        name = spawn named(1)
+        name = spawn named(2)  // written second, at the `}`: the first is dropped then
+    }
+    return name
+}
+
+fn all_named(io: std::Io) List<String>!std::IoError {
+    var names = List<String>.new()
+    taskgroup (io) {
+        for n in 0..<u64(4) {
+            names->push(try spawn named_or_not(n))  // one fails: no name is pushed
+        }
+    }
+    return names
+}
+
+test "a result written over is dropped, and so is every result of a block that fails" (
+    io: std::Io,
+) {
+    testing::expect_eq(last_named(io), "task 2")
+    testing::expect_err(all_named(io), std::IoError.Cancelled)
+}

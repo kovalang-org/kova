@@ -1,0 +1,208 @@
+import std
+import std::testing
+
+fn triple(n: u8) ?[3]u8 {
+    if n == 0 {
+        return null
+    }
+    return [n, n, n]
+}
+
+fn head(v: ?[3]u8) u8 {
+    if v == null {
+        return 0
+    }
+    return v[0]
+}
+
+fn apply<T, U>(x: T, op: fn(T) U) U {
+    return op(x)
+}
+
+fn equal<T: std::Equality>(x: T, y: T) bool {
+    return x == y
+}
+
+fn copied<T: std::Clone>(x: T) T {
+    return x.clone()
+}
+
+fn equal_fn<T: std::Equality>(_: T) fn(T, T) bool {
+    return equal
+}
+
+test "a concrete function value reaches a generic caller, and generic values return optionals" {
+    let concrete: fn(?[3]u8) u8 = head
+    testing::expect_eq(apply(triple(2), concrete), 2)
+    testing::expect_eq(apply(triple(0), concrete), 0)
+    let id: fn(?[3]u8) ?[3]u8 = copied
+    testing::expect_eq(head(id(triple(2))), 2)
+    testing::expect(id(triple(0)) == null)
+    testing::expect_eq(head(apply(triple(3), id)), 3)
+}
+
+struct Stored {
+    f: fn(?[3]u8, ?[3]u8) bool,
+}
+
+fn stored_after_reassignment() Stored {
+    var x: ?[3]u8 = triple(1)
+    let stored = Stored{ f: equal_fn(x) }
+    let f: fn(?[3]u8, ?[3]u8) bool = stored.f
+    testing::expect(f(x, triple(1)))
+    x = triple(3)
+    testing::expect(!f(x, triple(1)))
+    testing::expect(f(x, triple(3)))
+    return stored
+}
+
+test "a returned function value reads each call's own argument" {
+    let stored: Stored = stored_after_reassignment()
+    let f: fn(?[3]u8, ?[3]u8) bool = stored.f
+    testing::expect(f(triple(2), triple(2)))
+    testing::expect(!f(triple(2), null))
+}
+
+iterator both<T>(x: T, y: T, cmp: fn(T, T) bool) bool {
+    yield cmp(x, y)
+    yield cmp(y, y)
+}
+
+fn count_equal<T: std::Equality>(x: T, y: T) u32 {
+    let bonus: u32 = 2
+    var sum: u32 = 0
+    for hit in both(x, y, fn(a: T, b: T) bool {
+        return a == b
+    }) {
+        if hit {
+            sum += bonus
+        }
+    }
+    return sum
+}
+
+test "an iterator calls a scoped callback with optional arguments on every pass" {
+    testing::expect_eq(count_equal(triple(0), triple(1)), 2)
+    testing::expect_eq(count_equal(triple(4), triple(4)), 4)
+}
+
+fn written_then_read<T: std::Equality & std::Clone>(a: T, b: mut T, c: T) bool {
+    b.* = c.clone()
+    return a == c
+}
+
+fn replace<T>(out: mut T, value: own T) {
+    out.* = own value
+}
+
+test "a by-value argument beside a mut borrow of the same local reads the value before the write" {
+    var x: ?[3]u8 = triple(1)
+    let f: fn(?[3]u8, mut ?[3]u8, ?[3]u8) bool = written_then_read
+    testing::expect(!f(x, mut x, triple(2)))
+    testing::expect(x == triple(2))
+    testing::expect(f(x, mut x, triple(2)))
+    testing::expect(!f(x, mut x, null))
+    testing::expect(x == null)
+    let set: fn(mut ?[3]u8, ?[3]u8) = replace
+    set(mut x, triple(4))
+    testing::expect_eq(head(x), 4)
+}
+
+fn worker(op: fn(?[3]u8, ?[3]u8) bool, n: u8) bool {
+    return op(triple(n), triple(2))
+}
+
+test "a task calls a generic function value with its own arguments" (sim: testing::World) {
+    let f: fn(?[3]u8, ?[3]u8) bool = equal
+    let io: std::Io = sim.io()
+    let alike: bool
+    let different: bool
+    taskgroup (io) {
+        alike = spawn worker(f, 2)
+        different = spawn worker(f, 0)
+    }
+    testing::expect(alike)
+    testing::expect(!different)
+}
+
+fn present<T>(x: ?T) bool {
+    return x != null
+}
+
+fn matches<T: std::Equality>(x: T, y: T) bool {
+    return apply(x, fn(a: T) bool {
+        return a == y
+    })
+}
+
+fn handle(h: std::Handle<u32>, keep: bool) ?std::Handle<u32> {
+    if keep {
+        return h
+    }
+    return null
+}
+
+test "an optional handle keeps its zero-field presence" {
+    var m = std::HandleMap<u32>.new()
+    let h: ?std::Handle<u32> = handle(m->add(7), true)
+    let none: ?std::Handle<u32> = handle(m->add(8), false)
+    let p: fn(?std::Handle<u32>) bool = present
+    testing::expect(p(h))
+    testing::expect(!p(none))
+    testing::expect(matches(h, h))
+    testing::expect(!matches(h, none))
+    testing::expect(matches(none, none))
+}
+
+enum Shape implements std::Equality {
+    Circle {
+        r: u32,
+    },
+    Square {
+        s: u64,
+    },
+}
+
+fn shape(n: u8) ?Shape {
+    if n == 1 {
+        return Shape.Circle{ r: 3 }
+    }
+    if n == 2 {
+        return Shape.Square{ s: 3 }
+    }
+    return null
+}
+
+test "an optional plain sum reads its arm in place" {
+    testing::expect(matches(shape(1), shape(1)))
+    testing::expect(!matches(shape(1), shape(2)))
+    testing::expect(!matches(shape(0), shape(2)))
+    let p: fn(?Shape) bool = present
+    testing::expect(p(shape(2)) && !p(shape(0)))
+}
+
+struct Named implements std::Equality {
+    name: ?String,
+}
+
+fn named(n: u8) ?Named {
+    if n == 0 {
+        return null
+    }
+    if n == 1 {
+        return Named{ name: null }
+    }
+    return Named{ name: "long enough to keep its bytes on the heap".clone() }
+}
+
+test "an optional record that owns text is borrowed, not dropped by the callee" {
+    let x: ?Named = named(2)
+    let y: ?Named = named(2)
+    let f: fn(?Named, ?Named) bool = equal
+    testing::expect(f(x, y))
+    testing::expect(!f(x, named(1)))
+    testing::expect(!f(named(1), named(0)))
+    testing::expect(matches(x, y))
+    testing::expect(!matches(named(0), x))
+    testing::expect(f(x, y))
+}

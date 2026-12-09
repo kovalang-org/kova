@@ -1,0 +1,91 @@
+// concurrency.md's `crawl`, as written, its `…` a report of each page: each task fetches a
+// page and sends it through a channel; the parent closes its own sender, then receives
+// until every task's sender is gone.
+import std
+import std::http
+import std::stdout
+
+pub enum CrawlError implements std::Error, std::Equality, std::Format {
+    Fetch {
+        url: String,
+        cause: std::IoError,
+    },
+    // The site answered with a status other than 200.
+    Status {
+        url: String,
+        status: u16,
+    },
+    Io {
+        cause: std::IoError,
+    },
+}
+
+pub fn (e: CrawlError).format(out: mut String) {
+    match e {
+        CrawlError.Fetch => out->append("${path_of(e.url)}: ${e.cause}")
+        CrawlError.Status => out->append("${path_of(e.url)}: the site answered ${e.status}")
+        CrawlError.Io => out->append("${e.cause}")
+    }
+}
+
+pub fn crawl(urls: []String, client: http::Client, io: std::Io) !CrawlError {
+    let ch = std::Channel<Page>.new(16)
+    taskgroup (io) {
+        for url in urls {
+            try spawn fetch_to(url, client, ch.sender.clone(), io)  // the task borrows url and client, and is given a sender
+        }
+        (own ch.sender).close()  // the parent keeps no sender: a receive above this line doesn't compile
+        for let page = ch.receiver.receive(io) {  // null once every sender is gone, or io has stopped
+            try page.report(io)
+        }
+    }  // a fetch's error cancels the others, whose senders go with them, and returns here
+}
+
+fn fetch_to(
+    url: String,
+    client: http::Client,
+    out: own std::Sender<Page>,
+    io: std::Io,
+) !CrawlError {
+    let page: Page!std::IoError = fetch(url, client, io)
+    if page.error != null {
+        return CrawlError.Fetch{ url: url.clone(), cause: page.error }
+    }
+    if page.status != 200 {  // a status is data: this crawl stops at a page the site lacks
+        return CrawlError.Status{ url: url.clone(), status: page.status }
+    }
+    if out.send(own page, io).error != null {  // no receiver left, or io has stopped: stop quietly
+        return
+    }
+}
+
+// A page as `fetch` gives it: a 404 is a page too, and its status says so.
+pub struct Page {
+    url: String,
+    status: u16,
+    body: String,
+}
+
+// concurrency.md's `fetch`: the page at `url`, its head and its body within five seconds.
+fn fetch(url: String, client: http::Client, io: std::Io) Page!std::IoError {
+    let io_request: std::Io = io.within(5s)  // five seconds from here, for the head and the body
+    let request = http::ClientRequest.new(http::Method.Get, url.clone())
+    var response: http::ClientResponse = try client.send(request, io_request)  // returns at the head
+    let body: String = try response.body->read_all(1024 * 1024, io_request)
+    return Page{ url: url.clone(), status: response.status, body: own body }
+}
+
+// Prints the page's path and its size.
+fn (page: Page).report(io: std::Io) !CrawlError {
+    let printed: !std::IoError = stdout::print("${path_of(page.url)}: ${page.body.len()}\n", io)
+    if printed.error != null {
+        return CrawlError.Io{ cause: printed.error }
+    }
+}
+
+// The part of `url` after its host, as `/a.example`: the same on every run, where the
+// host's port is the system's pick.
+fn path_of(url: String) String in url {
+    let rest: String = url.trim_prefix("http://")
+    return rest[(rest.index_of("/") ?? rest.len())..]
+}

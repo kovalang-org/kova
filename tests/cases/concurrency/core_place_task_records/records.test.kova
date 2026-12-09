@@ -1,0 +1,119 @@
+// What a task record keeps, what the spawning line keeps, a pass that spawns
+// into its caller's group, and publications at a failed or successful join.
+// Both the captured arguments and publication destinations use checked facts.
+import std
+import std::testing
+
+enum Failure implements std::Error, std::Equality {
+    Bad,
+}
+
+iterator upto(n: u64) u64 {
+    var i: u64 = 1
+    for i <= n {
+        yield i
+        i += 1
+    }
+}
+
+fn text(n: u64) String {
+    return "text number ${n}"
+}
+
+fn wrap(s: String) String {
+    return "[${s}]"
+}
+
+fn len_of(s: String) usize {
+    return s.len()
+}
+
+fn keep(s: own String) usize {
+    let kept: String = own s
+    return kept.len()
+}
+
+fn twice(n: usize) usize {
+    return 2 * n
+}
+
+fn bump_first(items: mut []u64) u64 {
+    items[0] += 1
+    return items[0]
+}
+
+fn fail(_: std::Io) u64!Failure {
+    return Failure.Bad
+}
+
+test "a temporary a call on the spawn line borrows ends with the line" (io: std::Io) {
+    var lens = List<usize>.new()
+    taskgroup (io) {
+        lens->push(spawn twice(len_of(text(1))))
+        lens->push(spawn keep(wrap(wrap(text(4)))))
+        lens->push(spawn len_of(own wrap(text(3))))
+    }
+    testing::expect(lens.len() == 3 && lens[0] == 26)
+}
+
+test "a List given to a task that borrows its items" (io: std::Io) {
+    let list = List<u64>.from([1, 2, 3])
+    var heads = List<u64>.new()
+    taskgroup (io) {
+        heads->push(spawn bump_first(own list))
+    }
+    testing::expect(heads == [2])
+}
+
+test "a pass spawns into its caller's group" (io: std::Io) {
+    var lens = List<usize>.new()
+    var total: usize = 0
+    taskgroup (io) {
+        for k in upto(3) {
+            lens->push(spawn len_of(own text(k)))
+            total += spawn twice(usize(k))
+        }
+    }
+    testing::expect(lens.len() == 3 && total == 12)
+}
+
+fn failed(io: std::Io) usize!Failure {
+    let cpu = io.cpu()
+    var message: String = "old value".clone()
+    testing::expect_eq(message, "old value")
+    var lens = List<usize>.new()
+    let z: u64
+    taskgroup (cpu, limit: 1) {
+        z = try spawn fail(io)
+        message = spawn text(1)
+        for k in 0..<3 {
+            let s: String = text(u64(k))
+            lens->push(spawn keep(own s))
+            lens->push(spawn len_of(own wrap(text(u64(k)))))
+        }
+    }
+    return message.len() + lens.len() + usize(z)
+}
+
+test "a failed group drops its records and keeps the old destination" (io: std::Io) {
+    testing::expect(failed(io).error == Failure.Bad)
+}
+
+test "nested groups publish into destinations outside both" (io: std::Io) {
+    let cpu = io.cpu()
+    var a: String = "old".clone()
+    testing::expect_eq(a, "old")
+    let b: String
+    var all = List<String>.new()
+    taskgroup (io) {
+        b = spawn text(7)
+        taskgroup (cpu) {
+            a = spawn text(8)
+            for i in 0..<2 {
+                all->push(spawn text(u64(i)))
+            }
+        }
+        all->push(a.clone())
+    }
+    testing::expect(a == "text number 8" && b == "text number 7" && all.len() == 3)
+}

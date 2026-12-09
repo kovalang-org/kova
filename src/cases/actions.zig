@@ -1,0 +1,1889 @@
+//! Run case tests, programs, pseudo-terminal sessions and C library hosts.
+
+const native_protocol = @import("../native/report.zig");
+const elf_written = @import("../native/elf_written.zig");
+const std = @import("std");
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+const temp = @import("../host/temp.zig");
+const process = @import("../host/process.zig");
+const lifeline = @import("../host/lifeline.zig");
+const launch = @import("../host/launch.zig");
+const Pty = @import("../host/pty.zig").Pty;
+const cflags = @import("../cflags.zig");
+const io_backend = @import("../io_backend.zig");
+const timing = @import("../cases_time.zig");
+const test_replay = @import("../driver/test_replay.zig");
+const TtyMode = @import("case_files.zig").TtyMode;
+const TtyStep = @import("case_files.zig").TtyStep;
+const caseEnv = @import("case_files.zig").caseEnv;
+const caseFile = @import("case_files.zig").caseFile;
+const runFlags = @import("case_files.zig").runFlags;
+const internalsFlag = @import("case_files.zig").internalsFlag;
+const runWords = @import("case_files.zig").runWords;
+const ttySteps = @import("case_files.zig").ttySteps;
+const checkRewrite = @import("checks.zig").checkRewrite;
+const devCopy = @import("checks.zig").devCopy;
+const hasExecutableAction = @import("checks.zig").hasExecutableAction;
+const kindMismatch = @import("checks.zig").kindMismatch;
+const rejectedProgramOracle = @import("checks.zig").rejectedProgramOracle;
+const rewriteNotice = @import("checks.zig").rewriteNotice;
+const sectionEnd = @import("checks.zig").sectionEnd;
+const snapshotMatches = @import("checks.zig").snapshotMatches;
+const stableDiagnostics = @import("checks.zig").stableDiagnostics;
+const testSummary = @import("checks.zig").testSummary;
+const ActionTiming = @import("report.zig").ActionTiming;
+const Lane = @import("report.zig").Lane;
+const WrittenLane = @import("report.zig").WrittenLane;
+const linesOf = @import("report.zig").linesOf;
+const runOutput = @import("report.zig").runOutput;
+const status = @import("report.zig").status;
+const writeDiff = @import("report.zig").writeDiff;
+const Target = @import("../target.zig").Target;
+const host_target = @import("../host/target.zig").target;
+
+/// The variable `kova run` takes the command that runs a program for another target from,
+/// as `qemu-aarch64-static`; the written lane for a target runs its programs with it too.
+pub const target_runner = "KOVA_INTERNAL_RUNNER";
+
+/// `--ctty PROGRAM ARGS…`: runs the program in a session of its own whose controlling
+/// terminal is the one on stdin, a run's pseudo-terminal (`ttyRun`), with the signals a
+/// terminal sends at their defaults, as a shell runs what it starts at a terminal, though
+/// the case runner was started where they are ignored (a background job): what
+/// `std.process.spawn` can't.
+pub fn ctty(io: Io, out: *Io.Writer, argv: []const [:0]const u8) !u8 {
+    if (!process.takeTerminal()) {
+        try out.writeAll("cases: --ctty: stdin is no terminal this session can take\n");
+        try out.flush();
+        return 127;
+    }
+    const plain = try std.heap.page_allocator.alloc([]const u8, argv.len);
+    for (argv, plain) |a, *p| p.* = a;
+    const err = std.process.replace(io, .{ .argv = plain });
+    try out.print("cases: --ctty: can't run `{s}`: {t}\n", .{ argv[0], err });
+    try out.flush();
+    return 127;
+}
+
+/// What the runs of a case share.
+pub const Runner = struct {
+    arena: Allocator,
+    io: Io,
+    out: *Io.Writer,
+    /// Absolute.
+    kova: []const u8,
+    target: []const u8,
+    tmp: []const u8,
+    env: *const std.process.Environ.Map,
+    update: bool,
+    /// The case keeps `kova`'s threaded-I/O note in its snapshot (`io-note.txt`).
+    show_io_note: bool,
+    lane: Lane = .ordinary,
+    blocker: ?[]const u8 = null,
+    written_lane: bool = false,
+    written_detail: WrittenLane = .{},
+    /// The written lane's target (`--target`), null for the host's.
+    build_for: ?Target = null,
+    /// What runs a program built for `build_for` here: `KOVA_INTERNAL_RUNNER`'s words, empty
+    /// where the target is the host's.
+    exec_runner: []const u8 = "",
+    /// `--internals=` and the module `internals.txt` names, for each `kova test` of the
+    /// case; empty without one.
+    internals: []const []const u8 = &.{},
+    actions: ?*std.ArrayList(ActionTiming) = null,
+    time_path: ?[]const u8 = null,
+    /// Whether a run's write to `/dev/full`, where there is none (macOS), was left to the
+    /// snapshot.
+    unbuilt: bool = false,
+
+    pub const Action = struct {
+        r: *Runner,
+        index: usize,
+        start: timing.Sample,
+
+        pub fn finish(measured: ?Action) void {
+            if (measured) |a| a.r.actions.?.items[a.index].cost = a.start.elapsed(a.r.io);
+        }
+    };
+
+    pub fn startAction(r: *Runner, kind: @FieldType(ActionTiming, "kind"), variant: ?[]const u8) ?Action {
+        const actions = r.actions orelse return null;
+        const index = actions.items.len;
+        actions.append(r.arena, .{ .kind = kind, .variant = variant }) catch return null;
+        return .{ .r = r, .index = index, .start = .start(r.io, .children) };
+    }
+
+    fn timedTests(r: *Runner, dir: Io.Dir, env: *const std.process.Environ.Map, dev: bool, flags: []const []const u8, variant: ?[]const u8) !std.process.RunResult {
+        const measured = r.startAction(if (variant == null) .test_default else .test_variant, variant);
+        defer Action.finish(measured);
+        return r.runTests(dir, env, dev, flags, measured);
+    }
+
+    // This build note has its own snapshots. Keep it out of the
+    // portable program/test snapshots: it describes the build, not its result.
+    fn withoutIoNote(r: Runner, text: []u8) ![]u8 {
+        if (r.show_io_note) return text;
+        var lines = std.mem.splitScalar(u8, text, '\n');
+        while (lines.next()) |line| {
+            if (!std.mem.startsWith(u8, line, io_backend.note_prefix)) continue;
+            const before = text[0 .. @intFromPtr(line.ptr) - @intFromPtr(text.ptr)];
+            // Site rows and the optional overflow row are indented. Keep the first
+            // line after them (if any), not just the text after that line.
+            for (0..io_backend.site_limit + 1) |_| {
+                const rest = lines.rest();
+                if (!std.mem.startsWith(u8, rest, "  ")) break;
+                _ = lines.next();
+            }
+            return std.mem.concat(r.arena, u8, &.{ before, lines.rest() });
+        }
+        return text;
+    }
+
+    /// `text` without the line qemu-user writes as a signal ends the program it runs,
+    /// `qemu: uncaught target signal 6 (Aborted) - core dumped`: the runner's, not the program's,
+    /// which a native run doesn't write. Only where qemu-user writes it: at the end of what a run
+    /// ended by that signal wrote (on the last line if the program didn't end it), the signal as
+    /// `--run-written` reports it, 128 plus its number. Nothing else a runner adds is taken out.
+    fn withoutRunnerNote(r: Runner, text: []u8, term: std.process.Child.Term) []u8 {
+        if (r.exec_runner.len == 0) return text;
+        const signal: u32 = switch (term) {
+            .signal => |sig| @backingInt(sig),
+            .exited => |code| if (code > 128) code - 128 else return text,
+            else => return text,
+        };
+        const prefix = "qemu: uncaught target signal ";
+        const at = std.mem.lastIndexOf(u8, text, prefix) orelse return text;
+        const note = text[at + prefix.len ..];
+        const digits = std.mem.indexOfNone(u8, note, "0123456789") orelse return text;
+        const number = std.fmt.parseInt(u32, note[0..digits], 10) catch return text;
+        if (number != signal or !std.mem.startsWith(u8, note[digits..], " (")) return text;
+        return if (std.mem.indexOfScalar(u8, note, '\n') == note.len - 1) text[0..at] else text;
+    }
+
+    /// `text`, a `kova test` report, without the lines qemu-user wrote as a signal ended a
+    /// test it ran, `qemu: uncaught target signal 6 (Aborted) - core dumped`, among what a
+    /// failing test wrote: the runner's, not the test's.
+    fn withoutRunnerNotes(r: Runner, text: []const u8) ![]const u8 {
+        if (r.exec_runner.len == 0) return text;
+        var out: std.ArrayList(u8) = .empty;
+        var lines = std.mem.splitScalar(u8, text, '\n');
+        while (lines.next()) |line| {
+            if (qemuSignalNote(std.mem.trimStart(u8, line, " "))) continue;
+            try out.appendSlice(r.arena, line);
+            if (lines.peek() != null) try out.append(r.arena, '\n');
+        }
+        return out.items;
+    }
+
+    /// Whether `line` is qemu-user's whole note of a signal: `qemu: uncaught target signal`,
+    /// its number, its name in parentheses, then nothing or ` - core dumped`.
+    fn qemuSignalNote(line: []const u8) bool {
+        const rest = std.mem.cutPrefix(u8, line, "qemu: uncaught target signal ") orelse return false;
+        const digits = std.mem.indexOfNone(u8, rest, "0123456789") orelse return false;
+        if (digits == 0 or !std.mem.startsWith(u8, rest[digits..], " (")) return false;
+        return std.mem.endsWith(u8, rest, ")") or std.mem.endsWith(u8, rest, ") - core dumped");
+    }
+
+    /// Each run in the environment the runner gives it, locale included: `LC_ALL=C` (`pool.zig`)
+    /// unless a line of `tests.txt` or `runs.txt` sets another, which reaches `kova` as a user's.
+    pub fn run(r: *Runner, options: temp.RunOptions) !std.process.RunResult {
+        var given = options;
+        given.program = true;
+        return temp.run(r.arena, r.io, given);
+    }
+
+    fn runTests(r: *Runner, dir: Io.Dir, env: *const std.process.Environ.Map, dev: bool, flags: []const []const u8, measured: ?Action) !std.process.RunResult {
+        const original = try r.argv("test", dev, flags);
+        const fix = if (measured != null and hasFlag(flags, "--fixes")) r.fixTimeArg(original, measured.?.index) catch null else null;
+        const result_or_error = r.run(.{
+            .argv = if (fix) |f| f.argv else original,
+            .cwd = .{ .dir = dir },
+            .environ_map = env,
+        });
+        if (fix) |f| r.actions.?.items[measured.?.index].fix_rechecks = timing.read(timing.Cost, r.arena, r.io, f.path);
+        var result = try result_or_error;
+        const release = !dev or hasFlag(flags, "--release");
+        const runtime = r.laneRuntime(flags);
+        // The flags the lane adds that a replay names, in its order: the sanitizer, then a
+        // target other than this machine's.
+        var injected: std.ArrayList([]const u8) = .empty;
+        if (runtime) |flag| if (std.mem.startsWith(u8, flag, "--sanitize")) try injected.append(r.arena, flag);
+        if (r.build_for) |t| if (!t.eql(host_target)) try injected.append(r.arena, try std.mem.concat(r.arena, u8, &.{ "--target=", t.name() }));
+        result.stdout = try portableTestReplay(r.arena, result.stdout, r.kova, release, injected.items);
+        r.blocker = native_protocol.blocker(result.term, result.stderr, native_protocol.test_blocked);
+        return result;
+    }
+
+    fn fixTimeArg(r: *Runner, original: []const []const u8, action_index: usize) !?struct { argv: []const []const u8, path: []const u8 } {
+        const base = r.time_path orelse return null;
+        const arg = try std.fmt.allocPrint(r.arena, timing.fix_flag ++ "{s}.fix-{d}", .{ base, action_index });
+        return .{
+            .argv = try std.mem.concat(r.arena, []const u8, &.{ original[0 .. original.len - 1], &.{ arg, original[original.len - 1] } }),
+            .path = arg[timing.fix_flag.len..],
+        };
+    }
+
+    /// Whether this lane leaves `action` to the ordinary pass, which runs every action of a
+    /// case once. An action whose own flags choose its runtime (a sanitizer, the checking
+    /// heap) runs alike in every runtime lane. The checking-heap lane also executes actions
+    /// explicitly requesting that heap so its census has an execution receipt. A C host
+    /// always uses its own runtime (sanitized); the front-end checks (formatting,
+    /// `kova doc`) don't depend on a lane. A left action's section of the snapshot stands in
+    /// for its output (`snapshotSection`).
+    fn leaves(r: *const Runner, action: enum { variant, run, host, front_end }, flags: []const []const u8) bool {
+        return switch (r.lane) {
+            .ordinary => false,
+            .@"checked-heap" => action == .host or action == .front_end or
+                (ownRuntime(flags) and !hasFlag(flags, native_protocol.checked_heap)),
+            else => action == .host or action == .front_end or ownRuntime(flags),
+        };
+    }
+
+    /// Whether `kova` here builds sanitized code for `build_for`, a target's lane: on a
+    /// machine of that target alone, which runs it with no runner.
+    fn sanitizesTarget(r: *const Runner) bool {
+        return r.build_for != null and r.exec_runner.len == 0;
+    }
+
+    fn argv(r: *const Runner, command: []const u8, dev: bool, flags: []const []const u8) ![]const []const u8 {
+        const release: []const []const u8 = if (dev or hasFlag(flags, "--release")) &.{} else &.{"--release"};
+        const runtime: []const []const u8 = if (r.laneRuntime(flags)) |flag| &.{flag} else &.{};
+        const internals: []const []const u8 = if (std.mem.eql(u8, command, "test")) r.internals else &.{native_protocol.report_run_fault};
+        const target: []const []const u8 = if (std.mem.eql(u8, command, "test")) target: {
+            for (flags) |flag| if (!std.mem.startsWith(u8, flag, "-")) break :target &.{};
+            break :target &.{r.target};
+        } else &.{r.target};
+        return std.mem.concat(r.arena, []const u8, &.{ &.{ r.kova, command }, release, runtime, internals, flags, target });
+    }
+
+    fn laneRuntime(r: *const Runner, flags: []const []const u8) ?[]const u8 {
+        if (ownRuntime(flags)) return null;
+        return switch (r.lane) {
+            .@"checked-heap" => native_protocol.checked_heap,
+            // `kova` makes sanitized code for this machine's own target alone: a line that
+            // names another would only show its refusal, and keeps its ordinary runtime.
+            .@"sanitized-runtime" => if (otherTarget(flags)) null else "--sanitize",
+            else => null,
+        };
+    }
+};
+
+test "withoutRunnerNote" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var r: Runner = undefined;
+    r.exec_runner = "qemu-aarch64-static";
+    const abrt: std.process.Child.Term = .{ .signal = .ABRT };
+    const qemu = "qemu: uncaught target signal 6 (Aborted) - core dumped\n";
+    const panicked = "panic: x at main.kova:2:14\n" ++ qemu;
+    try std.testing.expectEqualStrings("panic: x at main.kova:2:14\n", r.withoutRunnerNote(try a.dupe(u8, panicked), abrt));
+    try std.testing.expectEqualStrings("unended", r.withoutRunnerNote(try a.dupe(u8, "unended" ++ qemu), abrt));
+    try std.testing.expectEqualStrings("", r.withoutRunnerNote(try a.dupe(u8, "qemu: uncaught target signal 11 (Segmentation fault)\n"), .{ .signal = .SEGV }));
+    try std.testing.expectEqualStrings("", r.withoutRunnerNote(try a.dupe(u8, qemu), .{ .exited = 134 }));
+    // The program's own text: not the last line, another signal than the one that ended the
+    // run, or a run that exited without one.
+    for ([_][]const u8{ qemu ++ "after\n", "no qemu: uncaught target signal here\n" }) |own| try std.testing.expectEqualStrings(own, r.withoutRunnerNote(try a.dupe(u8, own), abrt));
+    try std.testing.expectEqualStrings(panicked, r.withoutRunnerNote(try a.dupe(u8, panicked), .{ .signal = .SEGV }));
+    try std.testing.expectEqualStrings(panicked, r.withoutRunnerNote(try a.dupe(u8, panicked), .{ .exited = 1 }));
+    try std.testing.expectEqualStrings(panicked, r.withoutRunnerNote(try a.dupe(u8, panicked), .{ .exited = 139 }));
+    r.exec_runner = "";
+    try std.testing.expectEqualStrings(panicked, r.withoutRunnerNote(try a.dupe(u8, panicked), abrt));
+}
+
+test "withoutRunnerNotes" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var r: Runner = undefined;
+    r.arena = arena.allocator();
+    r.exec_runner = "qemu-aarch64-static";
+    const report = "FAIL  a.test.kova \"x\"\n      panic: x at a.kova:1:1\n      qemu: uncaught target signal 6 (Aborted) - core dumped\n    replay: <kova> test\n1 test: 0 passed, 1 failed\n";
+    try std.testing.expectEqualStrings("FAIL  a.test.kova \"x\"\n      panic: x at a.kova:1:1\n    replay: <kova> test\n1 test: 0 passed, 1 failed\n", try r.withoutRunnerNotes(report));
+    const own = "      qemu: uncaught target signal here\n";
+    try std.testing.expectEqualStrings(own, try r.withoutRunnerNotes(own));
+    // A test's own line in the note's words, past what qemu-user writes, stays.
+    const mimic = "      qemu: uncaught target signal (x) and more)\n";
+    try std.testing.expectEqualStrings(mimic, try r.withoutRunnerNotes(mimic));
+    try std.testing.expectEqualStrings("a\n", try r.withoutRunnerNotes("a\nqemu: uncaught target signal 11 (Segmentation fault)\n"));
+    r.exec_runner = "";
+    try std.testing.expectEqualStrings(report, try r.withoutRunnerNotes(report));
+}
+
+test "the census executes explicit checking-heap actions without injecting another runtime" {
+    var r: Runner = undefined;
+    r.lane = .@"checked-heap";
+    try std.testing.expect(!r.leaves(.run, &.{native_protocol.checked_heap}));
+    try std.testing.expect(!r.leaves(.variant, &.{native_protocol.checked_heap}));
+    try std.testing.expect(r.leaves(.run, &.{"--sanitize"}));
+    try std.testing.expect(r.leaves(.host, &.{}));
+    try std.testing.expectEqual(@as(?[]const u8, null), r.laneRuntime(&.{native_protocol.checked_heap}));
+}
+
+/// Replace only a replay record's verified launcher and lane-injected flags, `injected` in
+/// the order the record writes them. `<kova>` is not a shell word the compiler emits, so a
+/// missing or wrong argument still differs.
+fn portableTestReplay(a: Allocator, text: []u8, kova: []const u8, release: bool, injected: []const []const u8) ![]u8 {
+    const record = "\n" ++ test_replay.prefix;
+    if (std.mem.indexOf(u8, text, record) == null) return text;
+    const mode = if (release) " --release" else "";
+    var prefix: std.ArrayList(u8) = .empty;
+    try prefix.print(a, record ++ "{f} test{s}", .{ test_replay.Arg{ .text = kova }, mode });
+    for (injected) |flag| try prefix.print(a, " {s}", .{flag});
+    try prefix.append(a, ' ');
+    const stable = if (release) record ++ "<kova> test --release " else record ++ "<kova> test ";
+    return std.mem.replaceOwned(u8, a, text, prefix.items, stable);
+}
+
+test portableTestReplay {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const captured = "FAIL  fixture\n      replay: '/bin/local kova' test --release --sanitize literal\n";
+    const bad_launcher = test_replay.prefix ++ "kova test --release --sanitize --name='a test' --seed=17 replay.test.kova\n";
+    const bad_runtime = test_replay.prefix ++ "'/bin/local kova' test --release --name='a test' --seed=17 replay.test.kova\n";
+    const good = test_replay.prefix ++ "'/bin/local kova' test --release --sanitize --name='a test' --seed=17 replay.test.kova\n";
+    const normalized = test_replay.prefix ++ "<kova> test --release --name='a test' --seed=17 replay.test.kova\n";
+    const text = try a.dupe(u8, captured ++ bad_launcher ++ bad_runtime ++ good);
+    try t.expectEqualStrings(captured ++ bad_launcher ++ bad_runtime ++ normalized, try portableTestReplay(a, text, "/bin/local kova", true, &.{"--sanitize"}));
+    // A target's lane: a record without its `--target`, or with it before the sanitizer, differs.
+    const no_target = test_replay.prefix ++ "'/bin/local kova' test --sanitize --name=a x.test.kova\n";
+    const misordered = test_replay.prefix ++ "'/bin/local kova' test --target=linux-arm64 --sanitize --name=a x.test.kova\n";
+    const targeted = test_replay.prefix ++ "'/bin/local kova' test --sanitize --target=linux-arm64 --name=a x.test.kova\n";
+    const lane = try a.dupe(u8, captured ++ no_target ++ misordered ++ targeted);
+    try t.expectEqualStrings(captured ++ no_target ++ misordered ++ test_replay.prefix ++ "<kova> test --name=a x.test.kova\n", try portableTestReplay(a, lane, "/bin/local kova", false, &.{ "--sanitize", "--target=linux-arm64" }));
+}
+
+/// Whether an action's own flags name a `--target` other than this machine's.
+fn otherTarget(flags: []const []const u8) bool {
+    for (flags) |flag| if (std.mem.cutPrefix(u8, flag, "--target=")) |name| {
+        const t = Target.parse(name) orelse return true;
+        if (!t.eql(host_target)) return true;
+    };
+    return false;
+}
+
+/// Whether an action's own flags choose its runtime: a sanitizer or the checking heap.
+fn ownRuntime(flags: []const []const u8) bool {
+    for (flags) |flag| if (std.mem.startsWith(u8, flag, "--sanitize") or std.mem.eql(u8, flag, native_protocol.checked_heap)) return true;
+    return false;
+}
+
+/// The section of the snapshot that starts with `header`, the first at or after `cursor.*`,
+/// which then moves past it: what a lane that leaves the action to the ordinary pass puts in
+/// its place. Empty where there is none, so the comparison fails as the ordinary pass's does.
+fn snapshotSection(expected: []const u8, cursor: *usize, header: []const u8) []const u8 {
+    const start = std.mem.indexOfPos(u8, expected, cursor.*, header) orelse return "";
+    cursor.* = sectionEnd(expected, start + 1);
+    return expected[start..cursor.*];
+}
+
+test snapshotSection {
+    const t = std.testing;
+    const snapshot = "pass  a\nexit: 0\n\ntest: --seed=1\nexit: 0\n\ntest: --seed=1\nexit: 1\n\nrun: main\nexit: 0\n";
+    var cursor: usize = 0;
+    try t.expectEqualStrings("\ntest: --seed=1\nexit: 0\n", snapshotSection(snapshot, &cursor, "\ntest: --seed=1\n"));
+    try t.expectEqualStrings("\ntest: --seed=1\nexit: 1\n", snapshotSection(snapshot, &cursor, "\ntest: --seed=1\n"));
+    try t.expectEqualStrings("\nrun: main\nexit: 0\n", snapshotSection(snapshot, &cursor, "\nrun: main\n"));
+    try t.expectEqualStrings("", snapshotSection(snapshot, &cursor, "\nrun: other\n"));
+}
+
+/// A line of `tests.txt`, read: its flags, `heap` made the checking heap's flag (at the end),
+/// a first `check` or `dev` kept, and the case's environment with each `NAME=value` it adds.
+const TestLine = struct {
+    flags: []const []const u8,
+    env: std.process.Environ.Map,
+    heap: bool,
+    /// A first word `check`: `kova check` with the flags after it, the front end alone.
+    check: bool,
+    /// A first word `build`: `kova build` with the flags after it (`buildLine`).
+    build: bool,
+    /// A first word `dev`: a development build, in the copy, with the flags after it.
+    dev: bool,
+};
+
+/// Reads `line`; null when it is malformed, which `r.out` then says.
+fn testLine(r: *Runner, case_env: *const std.process.Environ.Map, name: []const u8, line: []const u8) !?TestLine {
+    const arena = r.arena;
+    var flags: std.ArrayList([]const u8) = .empty;
+    var env = try case_env.clone(arena);
+    const words = runWords(arena, line) catch {
+        try r.out.print("FAIL {s}: a line of tests.txt has a `'` it doesn't close\n\n", .{name});
+        return null;
+    };
+    for (words) |w| if (w.variable()) {
+        try env.put(w.text[0..w.eq.?], w.text[w.eq.? + 1 ..]);
+    } else try flags.append(arena, w.text);
+    // Translate `heap` before the optional `dev` marker.
+    const heap = flags.items.len > 0 and std.mem.eql(u8, flags.items[0], "heap");
+    if (heap) {
+        _ = flags.orderedRemove(0);
+        for (flags.items) |flag| if (std.mem.startsWith(u8, flag, "--sanitize")) {
+            try r.out.print("FAIL {s}: use separate lines for the checking heap and sanitizers ({s})\n", .{ name, line });
+            return null;
+        };
+        try flags.append(arena, native_protocol.checked_heap);
+    }
+    const first = if (flags.items.len > 0) flags.items[0] else "";
+    return .{ .flags = flags.items, .env = env, .heap = heap, .check = std.mem.eql(u8, first, "check"), .build = std.mem.eql(u8, first, "build"), .dev = std.mem.eql(u8, first, "dev") };
+}
+
+const Outcome = enum { passed, failed, written, not_run };
+const doc_header = "\ndoc:\n";
+
+/// Doc output is checked only in the ordinary pass, not read as test or program output.
+fn withoutDocSnapshot(snapshot: []const u8) []const u8 {
+    return snapshot[0 .. std.mem.indexOf(u8, snapshot, doc_header) orelse snapshot.len];
+}
+
+/// The snapshot a case's run is compared with: the first of its overrides that applies to the
+/// lane and target and exists, without its first line, the reason; else `expected.txt`'s
+/// `text`. Null, with the failure printed, for an override without its reason.
+fn snapshotOf(r: *Runner, case_dir: Io.Dir, name: []const u8, text: []const u8) !?struct { file: []const u8, reason: []const u8, text: []const u8 } {
+    const target = r.build_for orelse host_target;
+    for ([_]?[]const u8{
+        if (r.lane == .@"sanitized-runtime") "expected-sanitized-runtime.txt" else null,
+        // Where `kova` chooses the backend, an eligible program runs on epoll.
+        if (io_backend.chooses(target)) "expected-epoll.txt" else null,
+        if (target.os == .macos) "expected-macos.txt" else null,
+    }) |candidate| {
+        const file = candidate orelse continue;
+        const override = case_dir.readFileAlloc(r.io, file, r.arena, .unlimited) catch |err| switch (err) {
+            error.FileNotFound => continue,
+            else => |e| return e,
+        };
+        const newline = std.mem.indexOfScalar(u8, override, '\n') orelse 0;
+        if (newline <= 2 or !std.mem.startsWith(u8, override, "# ") or std.mem.trim(u8, override[2..newline], " \t\r").len == 0) {
+            try r.out.print("FAIL {s}: {s} must start with `# ` and the reason for the difference\n\n", .{ name, file });
+            return null;
+        }
+        return .{ .file = file, .reason = override[0 .. newline + 1], .text = override[newline + 1 ..] };
+    }
+    return .{ .file = "expected.txt", .reason = "", .text = text };
+}
+
+/// Runs the case `name` and compares its output with its snapshot, or with `--update`
+/// writes the snapshot it compares with: `expected.txt`, or the override `snapshotOf` picks.
+pub fn runCase(r: *Runner, dir: Io.Dir, name: []const u8) !Outcome {
+    const arena = r.arena;
+    const io = r.io;
+    const out = r.out;
+    var case_dir = try dir.openDir(io, name, .{ .iterate = true });
+    defer case_dir.close(io);
+    var expected_with_docs = case_dir.readFileAlloc(io, "expected.txt", arena, .unlimited) catch |err|
+        if (r.update and err == error.FileNotFound) "" else return err;
+    const host_fixture = hasHost(io, case_dir);
+    if (r.lane != .ordinary and !hasExecutableAction(withoutDocSnapshot(expected_with_docs))) return .not_run;
+    const snapshot = try snapshotOf(r, case_dir, name, expected_with_docs) orelse return .failed;
+    const expected_file = snapshot.file;
+    // An override's first line, its reason, which `--update` keeps.
+    const reason = snapshot.reason;
+    expected_with_docs = snapshot.text;
+    // Where a program's backend is threads alone, `kova` notes no choice of it.
+    if (r.show_io_note and !io_backend.chooses(r.build_for orelse host_target))
+        expected_with_docs = try @import("checks.zig").withoutIoNotes(arena, expected_with_docs);
+    const expected = withoutDocSnapshot(expected_with_docs);
+    const case_env = switch (try caseEnv(arena, io, r.env, case_dir, r.tmp, name)) {
+        .env => |e| e,
+        .failed => |why| {
+            try out.print("FAIL {s}: {s}\n", .{ name, why });
+            return .failed;
+        },
+    };
+    // A development build may write the case's files, so it runs in a copy, the program's
+    // runs too.
+    var dev_copy: ?Io.Dir = null;
+    defer if (dev_copy) |d| d.close(io);
+    const dev = std.mem.startsWith(u8, name, "dev_");
+    const run_dir = if (dev) try devCopy(r, case_dir, name, &dev_copy) else case_dir;
+    r.internals = try internalsFlag(arena, io, case_dir);
+    // `--fixes`: each fix that is an edit, applied and checked again, follows what it fixes.
+    const result = try r.timedTests(run_dir, &case_env, dev, &.{"--fixes"}, null);
+    if (r.blocker != null) return .failed;
+    if (result.stderr.len > 0) {
+        try out.print("FAIL {s}: kova wrote to stderr:\n{s}\n", .{ name, result.stderr });
+        return .failed;
+    }
+    if (result.term != .exited) {
+        try out.print("FAIL {s}: kova test did not complete ({s}); expected.txt kept\n", .{ name, try status(arena, result.term) });
+        return .failed;
+    }
+    if (try kindMismatch(arena, name, result.stdout)) |problem| {
+        try out.print("FAIL {s}: {s}{s}\n{s}\n", .{ name, problem, if (r.update) "; its expected.txt was not written" else "", result.stdout });
+        return .failed;
+    }
+    const shown = try stableDiagnostics(arena, name, try r.withoutIoNote(result.stdout)) orelse {
+        try out.print("FAIL {s}: expected the C compiler's error before each Kova diagnostic:\n{s}\n", .{ name, result.stdout });
+        return .failed;
+    };
+    var actual: []const u8 = try std.fmt.allocPrint(arena, "{s}exit: {s}\n", .{ shown, try status(arena, result.term) });
+    // The tests run again with other flags, each with what it wrote and its status.
+    if (case_dir.readFileAlloc(io, "tests.txt", arena, .unlimited)) |lines| {
+        var cursor: usize = 0;
+        var it_lines = std.mem.splitScalar(u8, lines, '\n');
+        while (it_lines.next()) |line| {
+            if (line.len == 0 or line[0] == '#') continue;
+            const header = try std.fmt.allocPrint(arena, "\ntest: {s}\n", .{line});
+            const parsed = try testLine(r, &case_env, name, line) orelse return .failed;
+            const flags = parsed.flags;
+            const heap = parsed.heap;
+            if (r.leaves(if (parsed.check or parsed.build) .front_end else .variant, flags)) {
+                actual = try std.mem.concat(arena, u8, &.{ actual, snapshotSection(expected, &cursor, header) });
+                continue;
+            }
+            const line_dir = if (parsed.dev) try devCopy(r, case_dir, name, &dev_copy) else run_dir;
+            const again = if (parsed.check) checked: {
+                const measured = r.startAction(.check, line);
+                defer Runner.Action.finish(measured);
+                const release: []const []const u8 = if (dev) &.{} else &.{"--release"};
+                break :checked try r.run(.{
+                    .argv = try std.mem.concat(arena, []const u8, &.{ &.{ r.kova, "check" }, release, flags[1..], &.{r.target} }),
+                    .cwd = .{ .dir = run_dir },
+                    .environ_map = &parsed.env,
+                });
+            } else if (parsed.build)
+                try buildLine(r, run_dir, &parsed.env, dev, flags[1..], line)
+            else
+                try r.timedTests(line_dir, &parsed.env, dev or parsed.dev, flags[@intFromBool(parsed.dev)..], line);
+            if (r.blocker != null) return .failed;
+            // The C compiler's errors as in the first run, whichever compiler wrote them.
+            const again_out = try r.withoutIoNote(again.stdout);
+            const shown_again = try stableDiagnostics(arena, name, again_out) orelse again_out;
+            const text = try std.fmt.allocPrint(arena, "{s}{s}{s}exit: {s}\n", .{ header, shown_again, again.stderr, try status(arena, again.term) });
+            if (heap and !again.term.success()) {
+                try out.print("FAIL {s}: checking-heap test did not pass\n{s}", .{ name, text });
+                return .failed;
+            }
+            actual = try std.mem.concat(arena, u8, &.{ actual, text });
+        }
+    } else |_| {}
+    // A program's runs, each with what it wrote and its exit status.
+    if (result.term.success()) if (case_dir.readFileAlloc(io, "runs.txt", arena, .unlimited)) |runs| {
+        const ran = programRuns(r, run_dir, &case_env, runs, dev, expected) catch |err| switch (err) {
+            error.NativeDecline => return .failed,
+            error.NativeProgramFault => {
+                try out.print("FAIL {s}: native program crashed; expected.txt kept\n", .{name});
+                return .failed;
+            },
+            error.UnclosedQuote => {
+                try out.print("FAIL {s}: a line of runs.txt has a `'` it doesn't close\n\n", .{name});
+                return .failed;
+            },
+            error.FlagAfterVariable => {
+                try out.print("FAIL {s}: a line of runs.txt has a flag after a variable; put the flags of `kova run` first\n\n", .{name});
+                return .failed;
+            },
+            error.BadRedirect => {
+                try out.print("FAIL {s}: a line of runs.txt has a `|`, `>`, `<` or `&` that isn't `| head -n N` or `> PATH` at its end, or `< PATH` before it, or `& kill -INT`, `-TERM` or `-HUP` after all of them, with no `| head` or `>`, or `& tty PATH` at its end, alone\n\n", .{name});
+                return .failed;
+            },
+            error.BadTtyStep => {
+                try out.print("FAIL {s}: a line of the keys a run of runs.txt types (`& tty PATH`) isn't `MODE TEXT KEYS`, MODE one of `line`, `secret` and `raw`, KEYS escaped with `\\r`, `\\n`, `\\t`, `\\\\` or `\\xHH`\n\n", .{name});
+                return .failed;
+            },
+            error.MissingStdin => {
+                try out.print("FAIL {s}: a line of runs.txt has `< PATH` or `& tty PATH` with no file at PATH, from the case's directory\n\n", .{name});
+                return .failed;
+            },
+            else => |e| return e,
+        };
+        actual = try std.fmt.allocPrint(arena, "{s}{s}", .{ actual, ran });
+    } else |_| {};
+    // A library's host program, under AddressSanitizer, then once for each line of
+    // `host.txt`.
+    if (host_fixture and result.term.success() and r.leaves(.host, &.{})) {
+        const library = std.mem.indexOf(u8, expected, "\nlibrary: ") orelse expected.len;
+        actual = try std.mem.concat(arena, u8, &.{ actual, expected[library..] });
+    } else if (host_fixture and result.term.success()) switch (try hostRuns(r, case_dir, run_dir, &case_env, name)) {
+        .shown => |text| actual = try std.mem.concat(arena, u8, &.{ actual, text }),
+        .declined => |blocked| {
+            r.blocker = blocked;
+            return .failed;
+        },
+        .failed => return .failed,
+    };
+    if (r.leaves(.front_end, &.{}))
+        return if (snapshotMatches(expected, actual)) .passed else mismatch(r, name, expected_file, expected, actual);
+    if (case_dir.readFileAlloc(io, "expected-doc.txt", arena, .unlimited)) |wanted| {
+        const measured = r.startAction(.doc, null);
+        defer Runner.Action.finish(measured);
+        const doc = try r.run(.{ .argv = &.{ r.kova, "doc", "--list" }, .cwd = .{ .dir = run_dir }, .environ_map = &case_env });
+        if (!doc.term.success() or doc.stderr.len != 0 or !std.mem.eql(u8, wanted, doc.stdout)) {
+            try out.print("FAIL {s}: kova doc --list (exit: {s})\n{s}--- expected-doc.txt\n+++ actual\n", .{ name, try status(arena, doc.term), doc.stderr });
+            try writeDiff(arena, out, wanted, doc.stdout);
+            try out.writeAll("\n");
+            return .failed;
+        }
+    } else |err| switch (err) {
+        error.FileNotFound => {},
+        else => |e| return e,
+    }
+    if (case_dir.readFileAlloc(io, "docs.txt", arena, .unlimited)) |doc_lines| {
+        const measured = r.startAction(.doc, "docs.txt");
+        defer Runner.Action.finish(measured);
+        var doc_actual: std.ArrayList(u8) = .empty;
+        var it_lines = std.mem.splitScalar(u8, doc_lines, '\n');
+        var first = true;
+        while (it_lines.next()) |line| {
+            if (line.len == 0 or line[0] == '#') continue;
+            const words = runWords(arena, line) catch {
+                try out.print("FAIL {s}: a line of docs.txt has a `'` it doesn't close\n\n", .{name});
+                return .failed;
+            };
+            const changes_dir = words.len >= 3 and std.mem.eql(u8, words[0].text, "cd") and std.mem.eql(u8, words[2].text, "&&");
+            const doc_dir = if (changes_dir) try run_dir.openDir(io, words[1].text, .{}) else run_dir;
+            defer if (changes_dir) doc_dir.close(io);
+            var argv: std.ArrayList([]const u8) = .empty;
+            try argv.appendSlice(arena, &.{ r.kova, "doc" });
+            for (words[if (changes_dir) 3 else 0..]) |w| try argv.append(arena, w.text);
+            const doc = try r.run(.{ .argv = argv.items, .cwd = .{ .dir = doc_dir }, .environ_map = &case_env });
+            if (!first) try doc_actual.append(arena, '\n');
+            first = false;
+            if (changes_dir) {
+                try doc_actual.print(arena, "$ cd {f} && kova doc", .{test_replay.Arg{ .text = words[1].text }});
+                for (words[3..]) |w| try doc_actual.print(arena, " {f}", .{test_replay.Arg{ .text = w.text }});
+                try doc_actual.append(arena, '\n');
+            } else try doc_actual.print(arena, "$ kova doc {s}\n", .{line});
+            if (doc.stdout.len > 0) try doc_actual.appendSlice(arena, doc.stdout);
+            if (doc.stderr.len > 0) {
+                try doc_actual.appendSlice(arena, "stderr:\n");
+                try doc_actual.appendSlice(arena, doc.stderr);
+            }
+            try doc_actual.print(arena, "exit: {s}\n", .{try status(arena, doc.term)});
+        }
+        const separate = case_dir.readFileAlloc(io, "expected-docs.txt", arena, .unlimited) catch |err| switch (err) {
+            error.FileNotFound => null,
+            else => |e| return e,
+        };
+        if (separate) |wanted| {
+            if (r.update) {
+                try case_dir.writeFile(io, .{ .sub_path = "expected-docs.txt", .data = doc_actual.items });
+            } else if (!std.mem.eql(u8, wanted, doc_actual.items)) {
+                try out.print("FAIL {s}: kova doc (docs.txt)\n--- expected-docs.txt\n+++ actual\n", .{name});
+                try writeDiff(arena, out, wanted, doc_actual.items);
+                try out.writeAll("\n");
+                return .failed;
+            }
+        } else {
+            actual = try std.mem.concat(arena, u8, &.{ actual, doc_header, doc_actual.items });
+        }
+    } else |err| switch (err) {
+        error.FileNotFound => {},
+        else => |e| return e,
+    }
+    const case_tmp = try std.fmt.allocPrint(arena, "{s}/{s}", .{ r.tmp, name });
+    // Release diagnostics, without the reports of their fixes. Development tests may
+    // rewrite their copy before testing, so their output is not a release oracle.
+    const release_output = if (dev) null else result.stdout[0 .. std.mem.indexOf(u8, result.stdout, "\n\nfix of ") orelse result.stdout.len];
+    if (try checkRewrite(r, case_dir, case_tmp, &case_env, release_output, dev or std.mem.startsWith(u8, name, "fmt_"))) |problem| {
+        try out.print("FAIL {s}: {s}\n\n", .{ name, problem });
+        return .failed;
+    }
+    if (r.update) {
+        try case_dir.writeFile(io, .{ .sub_path = expected_file, .data = try std.mem.concat(arena, u8, &.{ reason, actual }) });
+        return .written;
+    }
+    return if (snapshotMatches(expected_with_docs, actual)) .passed else mismatch(r, name, expected_file, expected_with_docs, actual);
+}
+
+fn mismatch(r: *Runner, name: []const u8, expected_file: []const u8, expected: []const u8, actual: []const u8) !Outcome {
+    try r.out.print("FAIL {s}\n--- {s}\n+++ actual\n", .{ name, expected_file });
+    try writeDiff(r.arena, r.out, expected, actual);
+    try r.out.writeAll("\n");
+    return .failed;
+}
+
+/// `--mode=release-compile`: the release compilations of the ordinary pass, and nothing else
+/// it does, to find native declines and compiler crashes cheaply. The default
+/// `kova test --release` must end as the snapshot's first section does, with nothing on
+/// stderr: the same summary line (tests passed and failed, or errors) and exit status; its
+/// tests run: the summary can distinguish a crash from an expected failure even when the
+/// exit status is the same. After a successful test run, `kova build --release` builds a
+/// case whose runs.txt names a program not rejected in the snapshot, or
+/// whose library a C host runs on in the snapshot. Not here: tests.txt variants, fixes, program and host
+/// runs, snapshot comparison, and `dev_` cases (their builds are development builds).
+pub fn runCompileCase(r: *Runner, dir: Io.Dir, name: []const u8) !Outcome {
+    const a = r.arena;
+    const io = r.io;
+    if (std.mem.startsWith(u8, name, "dev_")) return .not_run;
+    var case_dir = try dir.openDir(io, name, .{});
+    defer case_dir.close(io);
+    const expected = withoutDocSnapshot(try case_dir.readFileAlloc(io, "expected.txt", a, .unlimited));
+    const env = switch (try caseEnv(a, io, r.env, case_dir, r.tmp, name)) {
+        .env => |e| e,
+        .failed => |why| {
+            try r.out.print("FAIL {s}: {s}\n", .{ name, why });
+            return .failed;
+        },
+    };
+    r.internals = try internalsFlag(a, io, case_dir);
+    const tested = try r.timedTests(case_dir, &env, false, &.{}, null);
+    if (r.blocker != null) return .failed;
+    const want = defaultTest(expected) orelse {
+        try r.out.print("FAIL {s}: expected.txt's first section doesn't end with `exit: `\n\n", .{name});
+        return .failed;
+    };
+    const got = try status(a, tested.term);
+    const summary = lastLine(tested.stdout);
+    if (tested.stderr.len != 0 or !std.mem.eql(u8, want.exit, got) or !std.mem.eql(u8, want.summary, summary)) {
+        const crashed = tested.stderr.len != 0 or tested.term != .exited;
+        try r.out.print("FAIL {s}: kova test --release {s} (`{s}`, exit: {s}; snapshot: `{s}`, exit: {s})\n{s}{s}\n", .{
+            name, if (crashed) "crashed or wrote to stderr" else "ended otherwise than its snapshot", summary, got, want.summary, want.exit, tested.stdout, tested.stderr,
+        });
+        return .failed;
+    }
+    if (!std.mem.eql(u8, got, "0") or !try buildsSomething(r, case_dir, expected)) return .passed;
+    const measured = r.startAction(.build, null);
+    defer Runner.Action.finish(measured);
+    const output = try std.fs.path.join(a, &.{ r.tmp, "release-build" });
+    try Io.Dir.cwd().createDirPath(io, output);
+    const source = try case_dir.realPathFileAlloc(io, r.target, a);
+    var built = try r.run(.{
+        .argv = &.{ r.kova, "build", "--out-dir=.", "--release", source },
+        .cwd = .{ .path = output },
+        .environ_map = &env,
+    });
+    built.stderr = withoutPackageBanner(built.stderr, source);
+    if (native_protocol.blocker(built.term, built.stderr, native_protocol.build_blocked)) |line| {
+        r.blocker = line;
+        return .failed;
+    }
+    if (!built.term.success()) {
+        try r.out.print("FAIL {s}: kova build --release (exit: {s})\n{s}{s}\n", .{ name, try status(a, built.term), built.stdout, built.stderr });
+        return .failed;
+    }
+    return .passed;
+}
+
+/// `--mode=check`: `kova check` of each case, its front end alone (no code generation, nothing
+/// run), to sweep the full set of cases fast after a checker or `std` change. It must end as the
+/// default test of the snapshot the ordinary pass compares with (`snapshotOf`: a target's C
+/// headers can change the errors) began: where that shows errors, with the same count (`3 errors`)
+/// and exit 1, else with exit 0; nothing on stderr. Errors only a build finds, the C
+/// compiler's and the linker's (`buildOnly`), may be missing whole. `dev_` cases check a
+/// development build, in a copy that must not need rewriting. Not here: a case whose tests see `std`'s internals
+/// (`internals.txt`), which `kova check` doesn't take.
+pub fn runCheckCase(r: *Runner, dir: Io.Dir, name: []const u8) !Outcome {
+    const a = r.arena;
+    const io = r.io;
+    var case_dir = try dir.openDir(io, name, .{ .iterate = true });
+    defer case_dir.close(io);
+    if (try caseFile(io, case_dir, "internals.txt")) return .not_run;
+    const snapshot = try snapshotOf(r, case_dir, name, try case_dir.readFileAlloc(io, "expected.txt", a, .unlimited)) orelse return .failed;
+    const expected = withoutDocSnapshot(snapshot.text);
+    const want = defaultTest(expected) orelse {
+        try r.out.print("FAIL {s}: {s}'s first section doesn't end with `exit: `\n\n", .{ name, snapshot.file });
+        return .failed;
+    };
+    const env = switch (try caseEnv(a, io, r.env, case_dir, r.tmp, name)) {
+        .env => |e| e,
+        .failed => |why| {
+            try r.out.print("FAIL {s}: {s}\n", .{ name, why });
+            return .failed;
+        },
+    };
+    var copy: ?Io.Dir = null;
+    defer if (copy) |d| d.close(io);
+    const dev = std.mem.startsWith(u8, name, "dev_");
+    const run_dir = if (dev) try devCopy(r, case_dir, name, &copy) else case_dir;
+    const checked = checked: {
+        const measured = r.startAction(.check, null);
+        defer Runner.Action.finish(measured);
+        const release: []const []const u8 = if (dev) &.{} else &.{"--release"};
+        break :checked try r.run(.{
+            .argv = try std.mem.concat(a, []const u8, &.{ &.{ r.kova, "check" }, release, &.{r.target} }),
+            .cwd = .{ .dir = run_dir },
+            .environ_map = &env,
+        });
+    };
+    if (dev) if (rewriteNotice(checked.stdout)) |notice| {
+        try r.out.print("FAIL {s}: development case fixtures must not need a rewrite (kova check: {s})\n\n", .{ name, notice });
+        return .failed;
+    };
+    const errors = errorCount(want.summary);
+    const got = try status(a, checked.term);
+    const summary = lastLine(checked.stdout);
+    const same = if (errors)
+        std.mem.eql(u8, got, "1") and std.mem.eql(u8, summary, want.summary) or
+            std.mem.eql(u8, got, "0") and checked.stdout.len == 0 and buildOnly(expected[0..sectionEnd(expected, 0)])
+    else
+        std.mem.eql(u8, got, "0");
+    if (checked.stderr.len != 0 or !same) {
+        try r.out.print("FAIL {s}: kova check ended otherwise than the snapshot's default test began (`{s}`, exit: {s}; snapshot: `{s}`, exit: {s})\n{s}{s}\n", .{
+            name, summary, got, want.summary, want.exit, checked.stdout, checked.stderr,
+        });
+        return .failed;
+    }
+    return .passed;
+}
+
+/// Whether a summary line counts errors, as `1 error` and `3 errors, 1 warning` do.
+fn errorCount(summary: []const u8) bool {
+    const space = std.mem.indexOfScalar(u8, summary, ' ') orelse return false;
+    _ = std.fmt.parseInt(usize, summary[0..space], 10) catch return false;
+    const noun = summary[space + 1 .. std.mem.indexOfScalar(u8, summary, ',') orelse summary.len];
+    return std.mem.eql(u8, noun, "error") or std.mem.eql(u8, noun, "errors");
+}
+
+test errorCount {
+    try std.testing.expect(errorCount("1 error"));
+    try std.testing.expect(errorCount("12 errors"));
+    try std.testing.expect(errorCount("3 errors, 1 warning"));
+    try std.testing.expect(!errorCount("4 tests: 4 passed, 0 failed"));
+    try std.testing.expect(!errorCount("1 warning"));
+    try std.testing.expect(!errorCount("x errors"));
+}
+
+/// Whether every error `section` shows is one only a build finds: the C compiler's on a
+/// header or source, the linker's, or C and Kova disagreeing on what was linked.
+fn buildOnly(section: []const u8) bool {
+    var rest = section;
+    var any = false;
+    while (std.mem.indexOf(u8, rest, "error[")) |i| {
+        rest = rest[i + "error[".len ..];
+        const code = rest[0 .. std.mem.indexOfScalar(u8, rest, ']') orelse return false];
+        for ([_][]const u8{ "c-header", "c-source", "c-lib", "c-link", "c-left-out", "c-disagree" }) |c| {
+            if (std.mem.eql(u8, code, c)) break;
+        } else return false;
+        any = true;
+    }
+    return any;
+}
+
+test buildOnly {
+    try std.testing.expect(buildOnly("a.kova:1:1: error[c-link]: x\nb.kova:2:1: error[c-lib]: y\n\n2 errors\n"));
+    try std.testing.expect(!buildOnly("a.kova:1:1: error[c-link]: x\nb.kova:2:1: error[unknown-type]: y\n"));
+    try std.testing.expect(!buildOnly("1 test: 1 passed, 0 failed\n"));
+}
+
+/// What the snapshot gives the default `kova test`, in its first section (up to the first
+/// section of anything else): the last line kova wrote before its fixes' reports, its
+/// summary, and the exit status after them.
+fn defaultTest(expected: []const u8) ?struct { summary: []const u8, exit: []const u8 } {
+    var end = expected.len;
+    for ([_][]const u8{ "\ntest: ", "\nrun: ", "\nlibrary: " }) |next| {
+        if (std.mem.indexOf(u8, expected, next)) |i| end = @min(end, i);
+    }
+    const section = std.mem.trimEnd(u8, expected[0..end], "\n");
+    const exit_line = if (std.mem.lastIndexOfScalar(u8, section, '\n')) |i| i + 1 else 0;
+    const shown = section[0 .. std.mem.indexOf(u8, section, "\n\nfix of ") orelse exit_line];
+    return .{
+        .summary = lastLine(shown),
+        .exit = std.mem.cutPrefix(u8, section[exit_line..], "exit: ") orelse return null,
+    };
+}
+
+fn lastLine(text: []const u8) []const u8 {
+    const trimmed = std.mem.trimEnd(u8, text, "\n");
+    return trimmed[if (std.mem.lastIndexOfScalar(u8, trimmed, '\n')) |i| i + 1 else 0..];
+}
+
+test defaultTest {
+    const t = std.testing;
+    const passing = defaultTest("pass  a\n1 test: 1 passed, 0 failed\nexit: 0\n").?;
+    try t.expectEqualStrings("1 test: 1 passed, 0 failed", passing.summary);
+    try t.expectEqualStrings("0", passing.exit);
+    const fixed = defaultTest("error[E1]: x\n\n1 error\n\nfix of x\nok\nexit: 1\n\ntest: --seed=1\nexit: 0\n").?;
+    try t.expectEqualStrings("1 error", fixed.summary);
+    try t.expectEqualStrings("1", fixed.exit);
+    try t.expectEqualStrings("125", defaultTest("1 test\nexit: 125\n\nrun: main\nexit: 0\n").?.exit);
+    try t.expectEqual(null, defaultTest("pass  a\n"));
+    try t.expectEqualStrings("2 tests: 1 passed, 1 failed", lastLine("FAIL  b\n2 tests: 1 passed, 1 failed\n"));
+}
+
+/// Whether the snapshot shows a C host run on the case's library, or the case's runs.txt has
+/// a program the snapshot doesn't show rejected.
+fn buildsSomething(r: *Runner, case_dir: Io.Dir, expected: []const u8) !bool {
+    if (hasHost(r.io, case_dir)) if (std.mem.indexOf(u8, expected, "\nlibrary: ")) |start| {
+        if (std.mem.indexOf(u8, expected[start..sectionEnd(expected, start + 1)], "\nhost:\n") != null) return true;
+    };
+    const runs = case_dir.readFileAlloc(r.io, "runs.txt", r.arena, .unlimited) catch |err| switch (err) {
+        error.FileNotFound => return false,
+        else => |e| return e,
+    };
+    var lines = std.mem.splitScalar(u8, runs, '\n');
+    while (lines.next()) |line| {
+        if (line.len == 0 or line[0] == '#') continue;
+        const header = try std.fmt.allocPrint(r.arena, "\nrun: {s}\n", .{line});
+        const start = std.mem.indexOf(u8, expected, header) orelse return true;
+        if (!rejectedProgramOracle(expected[start..sectionEnd(expected, start + 1)])) return true;
+    }
+    return false;
+}
+
+/// Only the snapshot's program sections, `run:`, belong to this lane, and, for another target,
+/// the sections of its tests, the default `kova test` and each line of `tests.txt` that
+/// applies (`targetVariants`), where they show tests that ran, and, where the target is this
+/// machine's, its C hosts: a case without any states nothing that runs, so the lane runs none
+/// rather than invent what one should give.
+pub fn runWrittenCase(r: *Runner, dir: Io.Dir, name: []const u8) !Outcome {
+    const a = r.arena;
+    const io = r.io;
+    var case_dir = try dir.openDir(io, name, .{ .iterate = true });
+    defer case_dir.close(io);
+    const expected_txt = try case_dir.readFileAlloc(io, "expected.txt", a, .unlimited);
+    const chosen = (try snapshotOf(r, case_dir, name, expected_txt) orelse return .failed).text;
+    // Where a program's backend is threads alone, `kova` notes no choice of it, as in `runCase`.
+    const snapshot = withoutDocSnapshot(if (r.show_io_note and !io_backend.chooses(r.build_for orelse host_target))
+        try @import("checks.zig").withoutIoNotes(a, chosen)
+    else
+        chosen);
+    const tests = if (r.build_for != null) defaultTestSection(snapshot) else null;
+    const variants = if (r.build_for != null) try targetVariants(r, case_dir, snapshot) else &.{};
+    const run_start = std.mem.indexOf(u8, snapshot, "\nrun: ");
+    const library_start = std.mem.indexOf(u8, snapshot, "\nlibrary: ");
+    const hosts = r.build_for != null and hasHost(io, case_dir) and
+        std.mem.indexOf(u8, snapshot[library_start orelse snapshot.len ..], "\nhost:\n") != null;
+    if (tests == null and variants.len == 0 and run_start == null and !hosts) return .not_run;
+    const dev = std.mem.startsWith(u8, name, "dev_");
+    const env = switch (try caseEnv(a, io, r.env, case_dir, r.tmp, name)) {
+        .env => |e| e,
+        .failed => |why| {
+            try r.out.print("FAIL {s}: {s}\n", .{ name, why });
+            return .failed;
+        },
+    };
+    var copy: ?Io.Dir = null;
+    defer if (copy) |d| d.close(io);
+    const run_dir = if (dev) try devCopy(r, case_dir, name, &copy) else case_dir;
+    r.internals = try internalsFlag(a, io, case_dir);
+    if (tests) |wanted| if (!try writtenTests(r, run_dir, &env, dev, name, &.{"--fixes"}, null, wanted)) return .failed;
+    for (variants) |v| {
+        if (v.sanitized and !r.sanitizesTarget()) {
+            r.written_detail.actions.skipped += 1;
+            continue;
+        }
+        const parsed = try testLine(r, &env, name, v.line) orelse return .failed;
+        const line_dir = if (parsed.dev) try devCopy(r, case_dir, name, &copy) else run_dir;
+        if (!try writtenTests(r, line_dir, &parsed.env, dev or parsed.dev, name, parsed.flags[@intFromBool(parsed.dev)..], v.line, v.section)) return .failed;
+    }
+    if (run_start) |start| {
+        const runs = case_dir.readFileAlloc(io, "runs.txt", a, .unlimited) catch |err| switch (err) {
+            error.FileNotFound => return error.MissingRunsFile,
+            else => |e| return e,
+        };
+        const expected = snapshot[start .. std.mem.indexOfPos(u8, snapshot, start, "\nlibrary: ") orelse snapshot.len];
+        const actual = try programRuns(r, run_dir, &env, runs, dev, expected);
+        if (!snapshotMatches(expected, actual)) {
+            try r.out.print("FAIL {s}\n--- expected program runs\n+++ written program runs\n", .{name});
+            try writeDiff(a, r.out, expected, actual);
+            try r.out.writeByte('\n');
+            return .failed;
+        }
+        if (r.written_detail.actions.failed != 0) {
+            try r.out.print("FAIL {s}: written program build or execution failed\n", .{name});
+            return .failed;
+        }
+    }
+    // A host's library is built with a sanitizer, and the host by this machine's C compiler.
+    if (hosts and !r.sanitizesTarget()) {
+        r.written_detail.actions.skipped += 1;
+    } else if (hosts) {
+        const expected = snapshot[library_start.?..];
+        r.written_detail.actions.failed += 1;
+        switch (try hostRuns(r, case_dir, run_dir, &env, name)) {
+            .shown => |actual| if (!snapshotMatches(expected, actual)) {
+                try r.out.print("FAIL {s}\n--- expected C hosts\n+++ written C hosts\n", .{name});
+                try writeDiff(a, r.out, expected, actual);
+                try r.out.writeByte('\n');
+                return .failed;
+            },
+            .declined => |why| {
+                r.written_detail.actions.failed -= 1;
+                r.written_detail.decline(why);
+                return .passed;
+            },
+            .failed => return .failed,
+        }
+        r.written_detail.actions.failed -= 1;
+        r.written_detail.actions.passed += 1;
+    }
+    return .passed;
+}
+
+/// A line of `tests.txt` the lane for another target runs, its section of the snapshot, and
+/// whether it asks for a sanitizer, which runs only where the compiler makes sanitized code.
+const Variant = struct { line: []const u8, section: []const u8, sanitized: bool };
+
+/// The lines of the case's `tests.txt` that apply to another target, each with its section,
+/// where it shows tests that ran: not a `check` or `build` line, which runs with the case's
+/// tests on the machine the cases run on.
+fn targetVariants(r: *Runner, case_dir: Io.Dir, snapshot: []const u8) ![]const Variant {
+    const lines = case_dir.readFileAlloc(r.io, "tests.txt", r.arena, .unlimited) catch |err| switch (err) {
+        error.FileNotFound => return &.{},
+        else => |e| return e,
+    };
+    var found: std.ArrayList(Variant) = .empty;
+    var cursor: usize = 0;
+    var it = std.mem.splitScalar(u8, lines, '\n');
+    while (it.next()) |line| {
+        if (line.len == 0 or line[0] == '#') continue;
+        const section = snapshotSection(snapshot, &cursor, try std.fmt.allocPrint(r.arena, "\ntest: {s}\n", .{line}));
+        // Its flags as `testLine` reads them: a first `check` or `build` after the variables.
+        var flags: std.ArrayList([]const u8) = .empty;
+        for (runWords(r.arena, line) catch continue) |w| if (!w.variable()) try flags.append(r.arena, w.text);
+        const first = if (flags.items.len > 0) flags.items[0] else "";
+        if (std.mem.eql(u8, first, "check") or std.mem.eql(u8, first, "build") or !showsTests(section)) continue;
+        const sanitized = for (flags.items) |flag| {
+            if (std.mem.startsWith(u8, flag, "--sanitize")) break true;
+        } else false;
+        try found.append(r.arena, .{ .line = line, .section = section, .sanitized = sanitized });
+    }
+    return found.items;
+}
+
+test targetVariants {
+    const t = std.testing;
+    const io = t.io;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "tests.txt", .data = "--seed=7\n# a comment\ncheck --target=macos-arm64\nbuild --target=linux-arm64\n--sanitize\nheap\n--list\nA=1 check\n--seed=7\n" });
+    var r: Runner = undefined;
+    r.arena = arena.allocator();
+    r.io = io;
+    const snapshot = "pass  a\n1 test: 1 passed, 0 failed\nexit: 0\n\ntest: --seed=7\n1 test: 1 passed, 0 failed\nexit: 0\n" ++
+        "\ntest: check --target=macos-arm64\n1 test: 1 passed, 0 failed\nexit: 0\n\ntest: build --target=linux-arm64\n1 test: 1 passed, 0 failed\nexit: 0\n" ++
+        "\ntest: --sanitize\n1 test: 1 passed, 0 failed\nexit: 0\n" ++
+        "\ntest: heap\n1 test: 1 passed, 0 failed\nexit: 0\n\ntest: --list\na\nexit: 0\n\ntest: A=1 check\n1 test: 1 passed, 0 failed\nexit: 0\n" ++
+        "\ntest: --seed=7\nFAIL  a\n1 test: 0 passed, 1 failed\nexit: 1\n";
+    const found = try targetVariants(&r, tmp.dir, snapshot);
+    try t.expectEqual(4, found.len);
+    try t.expectEqualStrings("\ntest: --seed=7\n1 test: 1 passed, 0 failed\nexit: 0\n", found[0].section);
+    try t.expect(found[1].sanitized and !found[0].sanitized);
+    try t.expectEqualStrings("heap", found[2].line);
+    try t.expectEqualStrings("\ntest: --seed=7\nFAIL  a\n1 test: 0 passed, 1 failed\nexit: 1\n", found[3].section);
+}
+
+/// The snapshot's first section, what the default `kova test` gives (its fixes' reports
+/// included), where it shows at least one test that ran.
+fn defaultTestSection(expected: []const u8) ?[]const u8 {
+    var end = expected.len;
+    for ([_][]const u8{ "\ntest: ", "\nrun: ", "\nlibrary: " }) |next| {
+        if (std.mem.indexOf(u8, expected, next)) |i| end = @min(end, i);
+    }
+    const section = expected[0..end];
+    return if (showsTests(section)) section else null;
+}
+
+/// Whether a section of the snapshot shows at least one test that ran: its summary before
+/// its exit status counts one.
+fn showsTests(section: []const u8) bool {
+    const exit = std.mem.lastIndexOf(u8, section, "\nexit: ") orelse return false;
+    const summary = testSummary(section[0..exit]) orelse return false;
+    return summary.total != 0;
+}
+
+test defaultTestSection {
+    const t = std.testing;
+    try t.expectEqualStrings("pass  a\n1 test: 1 passed, 0 failed\nexit: 0\n", defaultTestSection("pass  a\n1 test: 1 passed, 0 failed\nexit: 0\n\nrun: main\nexit: 0\n").?);
+    try t.expectEqual(null, defaultTestSection("a.kova:1:1: error[x]: y\n\n1 error\nexit: 1\n"));
+    try t.expectEqual(null, defaultTestSection("0 tests: 0 passed, 0 failed\nexit: 0\n"));
+}
+
+/// A `kova test` of a case built for the lane's target and run through its runner, as the
+/// ordinary pass runs it, with `flags`: the default (`variant` null) against the snapshot's
+/// first section, or the line `variant` of `tests.txt` against its section; `wanted` is the
+/// section. A build that stops at a limit the compiler names for the target is "not yet"; any
+/// other difference fails the case. Whether it didn't fail.
+fn writtenTests(r: *Runner, dir: Io.Dir, env: *const std.process.Environ.Map, dev: bool, name: []const u8, flags: []const []const u8, variant: ?[]const u8, wanted: []const u8) !bool {
+    const a = r.arena;
+    r.written_detail.actions.failed += 1;
+    const target = try std.mem.concat(a, u8, &.{ "--target=", r.build_for.?.name() });
+    const result = try r.timedTests(dir, env, dev, try std.mem.concat(a, []const u8, &.{ flags, &.{target} }), variant);
+    // As the ordinary pass.
+    const stdout = try r.withoutIoNote(result.stdout);
+    const shown = try stableDiagnostics(a, name, stdout) orelse stdout;
+    const written = try r.withoutRunnerNotes(try std.mem.concat(a, u8, &.{ shown, result.stderr }));
+    if (targetRefusal(result.term, written)) |why| {
+        r.written_detail.actions.failed -= 1;
+        r.written_detail.decline(why);
+        return true;
+    }
+    const header = if (variant) |line| try std.fmt.allocPrint(a, "\ntest: {s}\n", .{line}) else "";
+    const actual = try std.fmt.allocPrint(a, "{s}{s}exit: {s}\n", .{ header, written, try status(a, result.term) });
+    if (!snapshotMatches(wanted, actual)) {
+        try r.out.print("FAIL {s}\n--- expected tests\n+++ written tests\n", .{name});
+        try writeDiff(a, r.out, wanted, actual);
+        try r.out.writeByte('\n');
+        return false;
+    }
+    r.written_detail.actions.failed -= 1;
+    r.written_detail.actions.passed += 1;
+    return true;
+}
+
+const WrittenExe = struct { path: []const u8, diagnostics: []const u8 };
+
+const WrittenBuild = union(enum) { executable: WrittenExe, declined: []const u8, failed: std.process.RunResult };
+
+fn buildWritten(r: *Runner, src: Io.Dir, env: *const std.process.Environ.Map, flags: []const []const u8, release: bool) !WrittenBuild {
+    const a = r.arena;
+    const io = r.io;
+    const cwd = Io.Dir.cwd();
+    const counts = r.written_detail.actions;
+    const output = try std.fs.path.join(a, &.{ r.tmp, try std.fmt.allocPrint(a, "written-{d}", .{counts.passed + counts.failed + counts.declined}) });
+    try cwd.createDir(io, output, .default_dir);
+    var action_dir = try cwd.openDir(io, output, .{});
+    defer action_dir.close(io);
+    try action_dir.createDir(io, "output", .default_dir);
+    var dest = try action_dir.openDir(io, "output", .{ .iterate = true });
+    defer dest.close(io);
+    // From the directory `kova run` runs in, so a relative path the run names, as a `$CC`
+    // of `./vendor/cc`, finds the same file.
+    const out_dir = try std.mem.concat(a, u8, &.{ "--out-dir=", try dest.realPathFileAlloc(io, ".", a) });
+    const tier: []const []const u8 = if (release and !hasFlag(flags, "--release")) &.{"--release"} else &.{};
+    const target: []const []const u8 = if (r.build_for) |t| &.{try std.mem.concat(a, u8, &.{ "--target=", t.name() })} else &.{};
+    const argv = try std.mem.concat(a, []const u8, &.{ &.{ r.kova, "build", out_dir }, tier, target, flags, &.{r.target} });
+    const result = try r.run(.{ .argv = argv, .cwd = .{ .dir = src }, .environ_map = env });
+    if (writtenBlocker(result.term, result.stderr)) |why| return .{ .declined = why };
+    if (r.build_for != null) if (targetRefusal(result.term, result.stderr)) |why| return .{ .declined = why };
+    if (!result.term.success()) return .{ .failed = result };
+    var it = dest.iterate();
+    const entry = (try it.next(io)) orelse return error.MissingWrittenExecutable;
+    if (entry.kind != .file) return error.MissingWrittenExecutable;
+    const path = try dest.realPathFileAlloc(io, entry.name, a);
+    if (try it.next(io) != null) return error.MultipleWrittenOutputs;
+    // How an x86-64 Linux image links; one for another target is the compiler's own.
+    if (r.build_for == null and host_target.eql(.x86_64_linux)) switch (try elf_written.link(io, path)) {
+        .musl => r.written_detail.actions.musl += 1,
+        .glibc => r.written_detail.actions.glibc_linked += 1,
+    };
+    // Replay build diagnostics inside the launch so tty scripts also see them on the terminal.
+    const diagnostics = if (result.stderr.len == 0) "" else diag: {
+        const rel = "build.stderr";
+        try action_dir.writeFile(io, .{ .sub_path = rel, .data = result.stderr });
+        break :diag try action_dir.realPathFileAlloc(io, rel, a);
+    };
+    return .{ .executable = .{ .path = path, .diagnostics = diagnostics } };
+}
+
+/// A `build` line of `tests.txt`: `kova build`, `--release` but in a `dev_` case, with the
+/// line's flags, of the path among them from the case's directory, else of the case target,
+/// run in an empty folder of its own with `--out-dir=.`, so what it prints is each output's
+/// name and the case's directory gets no `kova-out/`.
+fn buildLine(r: *Runner, run_dir: Io.Dir, env: *const std.process.Environ.Map, dev: bool, flags: []const []const u8, line: []const u8) !std.process.RunResult {
+    const a = r.arena;
+    const io = r.io;
+    const measured = r.startAction(.build, line);
+    defer Runner.Action.finish(measured);
+    var path = r.target;
+    var options: std.ArrayList([]const u8) = .empty;
+    for (flags) |flag| if (std.mem.startsWith(u8, flag, "-")) try options.append(a, flag) else {
+        path = flag;
+    };
+    const package = try run_dir.realPathFileAlloc(io, ".", a);
+    const source = try std.fs.path.join(a, &.{ package, path });
+    const output = try std.fs.path.join(a, &.{ r.tmp, try std.fmt.allocPrint(a, "build-{x}", .{std.hash.Wyhash.hash(0, line)}) });
+    const cwd = Io.Dir.cwd();
+    cwd.deleteTree(io, output) catch {};
+    try cwd.createDirPath(io, output);
+    var dest = try cwd.openDir(io, output, .{});
+    defer dest.close(io);
+    const release: []const []const u8 = if (dev) &.{} else &.{"--release"};
+    var result = try r.run(.{
+        .argv = try std.mem.concat(a, []const u8, &.{ &.{ r.kova, "build", "--out-dir=." }, release, options.items, &.{source} }),
+        .cwd = .{ .dir = dest },
+        .environ_map = env,
+    });
+    result.stderr = withoutPackageBanner(result.stderr, package);
+    return result;
+}
+
+/// These builds use a separate output directory, unlike the hosted commands they're
+/// compared with. Omit only the banner for the package we explicitly built.
+fn withoutPackageBanner(stderr: []u8, source: []const u8) []u8 {
+    if (!std.mem.startsWith(u8, stderr, "package ")) return stderr;
+    const nl = std.mem.indexOfScalar(u8, stderr, '\n') orelse return stderr;
+    if (nl < source.len + " at ".len or !std.mem.endsWith(u8, stderr[0..nl], source)) return stderr;
+    if (!std.mem.eql(u8, stderr[nl - source.len - " at ".len .. nl - source.len], " at ")) return stderr;
+    return stderr[nl + 1 ..];
+}
+
+fn hasFlag(flags: []const []const u8, name: []const u8) bool {
+    for (flags) |flag| if (std.mem.eql(u8, flag, name)) return true;
+    return false;
+}
+
+/// Why a build for another target is "not yet": the compiler ended it (exit 1), though the
+/// snapshot shows the program built for the host, and its first error is one of a limit it
+/// names as its own (`target_limits`): the line. Any other first error, as a type or a link
+/// error only this target gets, a crash or another status is a failure.
+fn targetRefusal(term: std.process.Child.Term, stderr: []const u8) ?[]const u8 {
+    if (term != .exited or term.exited != 1) return null;
+    var lines = std.mem.splitScalar(u8, stderr, '\n');
+    const first = while (lines.next()) |line| {
+        if (std.mem.indexOf(u8, line, "error[") != null) break line;
+    } else return null;
+    for (target_limits) |limit| {
+        if (std.mem.indexOf(u8, first, limit[0]) != null and std.mem.endsWith(u8, first, limit[1])) return first;
+    }
+    return null;
+}
+
+/// The errors of a build for another target that are the compiler's limits there, not the
+/// program's, each a part of the line and its end: a construct it doesn't build for the target
+/// yet, a size past what the target's code addresses, and a C header not found, as a C
+/// library's is where its headers aren't provided for the target yet (not any other C error).
+const target_limits = [_][2][]const u8{
+    .{ "error[not-supported]: ", "" },
+    .{ "error[target-limit]: ", "" },
+    .{ "error[c-header]: '", "' not found" },
+};
+
+test targetRefusal {
+    const gap = "error[not-supported]: `main` uses floats, which the compiler doesn't build for linux-arm64 yet";
+    try std.testing.expectEqualStrings(gap, targetRefusal(.{ .exited = 1 }, "warning: x\n" ++ gap ++ "\n1 error\n").?);
+    const header = "c.h:2:10: error[c-header]: 'stdlib.h' not found";
+    try std.testing.expectEqualStrings(header, targetRefusal(.{ .exited = 1 }, header ++ "\nsrc/main.kova:21:13: error[handle-pointer]: x\n").?);
+    // Another first error, even before a limit; no error; a crash.
+    try std.testing.expectEqual(null, targetRefusal(.{ .exited = 1 }, "src/main.kova:3:5: error[type-mismatch]: x\n" ++ gap ++ "\n"));
+    try std.testing.expectEqual(null, targetRefusal(.{ .exited = 1 }, "error[native-link]: x\n"));
+    try std.testing.expectEqual(null, targetRefusal(.{ .exited = 1 }, "c.h:3:1: error[c-header]: expected ';' after declaration\n"));
+    try std.testing.expectEqual(null, targetRefusal(.{ .exited = 1 }, "error: no `kova.toml` at or above `.`\n"));
+    try std.testing.expectEqual(null, targetRefusal(.{ .exited = 134 }, gap));
+    try std.testing.expectEqual(null, targetRefusal(.{ .signal = .SEGV }, gap));
+}
+
+fn writtenBlocker(term: std.process.Child.Term, stderr: []const u8) ?[]const u8 {
+    const line = native_protocol.blocker(term, stderr, native_protocol.build_blocked) orelse return null;
+    return if (std.mem.startsWith(u8, line, native_protocol.build_blocked)) line[native_protocol.build_blocked.len..] else line;
+}
+
+test writtenBlocker {
+    const declined: std.process.Child.Term = .{ .exited = native_protocol.decline_status };
+    const report = "warning\n" ++ native_protocol.build_blocked ++ "no native body (detail)\n";
+    try std.testing.expectEqualStrings("no native body (detail)", writtenBlocker(declined, report).?);
+    try std.testing.expectEqual(null, writtenBlocker(.{ .exited = 0 }, report));
+    try std.testing.expectEqual(null, writtenBlocker(.{ .exited = 1 }, report));
+    try std.testing.expectEqual(null, writtenBlocker(.{ .signal = .SEGV }, report));
+    try std.testing.expectEqual(null, writtenBlocker(declined, ""));
+    try std.testing.expectEqual(null, writtenBlocker(declined, native_protocol.build_blocked ++ "\n"));
+    try std.testing.expectEqual(null, writtenBlocker(declined, "linked a library\n"));
+}
+
+/// What precedes a written program's path in `--run-written` and `--exec-written` where a
+/// runner runs it: the runner's words, as `KOVA_INTERNAL_RUNNER` gives them.
+const runner_flag = "--runner=";
+
+/// Match kova run's signal scope: scripted TERM targets the supervisor,
+/// while Ctrl-C on a terminal can reach both processes.
+pub fn launchWritten(a: Allocator, io: Io, diagnostics: []const u8, args: []const [:0]const u8) !u8 {
+    var buffer: [4096]u8 = undefined;
+    var report: Io.File.Writer = .initStreaming(.stderr(), io, &buffer);
+    const scope: temp.SignalScope = .init();
+    defer scope.deinit(&report.interface);
+    if (diagnostics.len != 0) {
+        const text = try Io.Dir.cwd().readFileAlloc(io, diagnostics, a, .unlimited);
+        try report.interface.writeAll(text);
+        try report.interface.flush();
+    }
+    const line = try lifeline.ofThisProcess(io);
+    const self = try std.process.executablePathAlloc(io, a);
+    const argv = try std.mem.concat(a, []const u8, &.{ &.{ self, "--exec-written", try std.fmt.allocPrint(a, "{f}", .{line}) }, args });
+    try temp.checkInterrupted();
+    const guard = line.file();
+    var child = try std.process.spawn(io, .{ .argv = argv, .inherit_files = if (guard) |*f| f[0..1] else &.{} });
+    defer child.kill(io);
+    const slot = temp.track(&child, false);
+    defer temp.untrack(slot);
+    return switch (try child.wait(io)) {
+        .exited => |code| normal: {
+            temp.forget();
+            break :normal code;
+        },
+        .signal, .stopped => |sig| signalled: {
+            // Don't collapse a fault into an ordinary numeric exit status.
+            if (native_protocol.hardFault(sig)) try process.raiseDefault(sig);
+            break :signalled 128 +| @as(u8, @truncate(@backingInt(sig)));
+        },
+        .unknown => 1,
+    };
+}
+
+/// A timed-out supervisor is killed even if the program ignores TERM. Don't
+/// leave that program holding the runner's pipes or terminal open.
+pub fn execWritten(a: Allocator, io: Io, lifeline_arg: []const u8, args_and_runner: []const [:0]const u8) !u8 {
+    lifeline.hold(try .parse(lifeline_arg)) catch |err| return switch (err) {
+        error.ParentExited => error.WrittenSupervisorExited,
+        else => |e| e,
+    };
+    // A program for another target runs as its runner's argument, found on the `PATH`.
+    if (std.mem.cutPrefix(u8, args_and_runner[0], runner_flag)) |words| {
+        var runner: std.ArrayList([]const u8) = .empty;
+        var it = std.mem.tokenizeAny(u8, words, " \t\n");
+        while (it.next()) |word| try runner.append(a, word);
+        const path = args_and_runner[1];
+        const argv = try std.mem.concat(a, []const u8, &.{ &.{std.fs.path.basename(path)}, args_and_runner[2..] });
+        return std.process.replace(io, .{ .argv = try launch.runnerArgs(a, runner.items, path, argv) });
+    }
+    const args = args_and_runner;
+    const path = args[0];
+    const argv = try a.alloc([]const u8, args.len);
+    argv[0] = std.fs.path.basename(path);
+    for (args[1..], argv[1..]) |arg, *v| v.* = arg;
+    return std.process.replace(io, .{ .argv = argv, .exe = .{ .explicit = .{ .dir = .cwd(), .path = path } } });
+}
+
+fn checkNativeRun(r: *Runner, term: std.process.Child.Term, text: []const u8) !void {
+    if (r.written_lane) return;
+    if (native_protocol.blocker(term, text, native_protocol.run_blocked)) |line| {
+        r.blocker = line;
+        return error.NativeDecline;
+    }
+    if (native_protocol.runFault(term, text)) return error.NativeProgramFault;
+}
+
+/// Credits a written run whose section, `out` from `start`, is the snapshot's `wanted`.
+fn writtenRan(r: *Runner, out: *std.ArrayList(u8), start: usize, wanted: []const u8, term: std.process.Child.Term) !void {
+    const actual = out.items[start..];
+    if (term == .signal and native_protocol.hardFault(term.signal)) return r.out.print("written program crashed: {s}\n", .{try status(r.arena, term)});
+    if (snapshotMatches(wanted, actual)) {
+        r.written_detail.actions.failed -= 1;
+        r.written_detail.actions.passed += 1;
+    }
+}
+
+/// Each `runs.txt` command runs with `kova run` or the freshly built executable.
+/// Skips and declines reproduce their sections without earning execution credit.
+/// A line is a command line, split into words (see `runWords`): any
+/// flags of `kova run` (see `Runner.argv`), any `NAME=value` that adds a variable to the
+/// environment of the run, the program's name, which `kova run` gives it, and the arguments.
+/// An empty line, or one that starts with `#`, is no run. `# cwd-symlink: NAME`
+/// declares a fixture shared by all program lanes.
+fn programRuns(r: *Runner, dir: Io.Dir, env: *const std.process.Environ.Map, runs: []const u8, dev: bool, expected: []const u8) ![]const u8 {
+    const arena = r.arena;
+    const io = r.io;
+    var out: std.ArrayList(u8) = .empty;
+    var lines = std.mem.splitScalar(u8, runs, '\n');
+    var prior_decline: ?[]const u8 = null;
+    var written_oracle = expected;
+    var cursor: usize = 0;
+    run: while (lines.next()) |line| {
+        const cwd_link = "# cwd-symlink: ";
+        if (std.mem.startsWith(u8, line, cwd_link)) {
+            const name = line[cwd_link.len..];
+            if (name.len == 0 or std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return error.BadCwdSymlink;
+            for (name) |c| if (!std.ascii.isAlphanumeric(c) and c != '.' and c != '-' and c != '_') return error.BadCwdSymlink;
+            const cwd = try dir.realPathFileAlloc(io, ".", arena);
+            const path = try std.fs.path.join(arena, &.{ r.tmp, name });
+            Io.Dir.cwd().symLink(io, cwd, path, .{ .is_directory = true }) catch |err| switch (err) {
+                // The ordinary test may already have made this link.
+                error.PathAlreadyExists => {
+                    const target = try Io.Dir.cwd().realPathFileAlloc(io, path, arena);
+                    if (!std.mem.eql(u8, target, cwd)) return error.BadCwdSymlink;
+                },
+                else => |e| return e,
+            };
+            continue;
+        }
+        if (line.len == 0 or line[0] == '#') continue;
+        const header = try std.fmt.allocPrint(arena, "\nrun: {s}\n", .{line});
+        // The flags of `kova run`, the variables, then the program's name, which `kova run`
+        // gives it, then the arguments, then where stdout goes.
+        var words = try runWords(arena, line);
+        var flags: std.ArrayList([]const u8) = .empty;
+        for (words[0..try runFlags(words)]) |w| try flags.append(arena, w.text);
+        words = words[flags.items.len..];
+        if (!r.written_lane and r.leaves(.run, flags.items)) {
+            try out.appendSlice(arena, snapshotSection(expected, &cursor, header));
+            continue;
+        }
+        // A write to `/dev/full`, which Linux has and macOS hasn't: left to the snapshot there.
+        const no_full = words.len >= 2 and std.mem.eql(u8, words[words.len - 2].text, ">") and
+            std.mem.eql(u8, words[words.len - 1].text, "/dev/full") and
+            if (Io.Dir.cwd().access(io, "/dev/full", .{})) |_| false else |_| true;
+        if (!r.written_lane and no_full) {
+            r.unbuilt = true;
+            try out.appendSlice(arena, snapshotSection(expected, &cursor, header));
+            continue;
+        }
+        const wanted = if (r.written_lane) action: {
+            // The same command can appear twice with different expectations.
+            // Do not search ahead in a stale or reordered snapshot.
+            if (!std.mem.startsWith(u8, written_oracle, header)) {
+                r.written_detail.actions.failed += 1;
+                return error.MissingRunSnapshot;
+            }
+            const end = sectionEnd(written_oracle, 1);
+            const text = written_oracle[0..end];
+            written_oracle = written_oracle[end..];
+            break :action text;
+        } else "";
+        if (r.written_lane) {
+            // A sanitized program is system-linked: a target's lane runs it where it makes one.
+            if (rejectedProgramOracle(wanted) or no_full or !r.sanitizesTarget() and for (flags.items) |flag| {
+                if (std.mem.startsWith(u8, flag, "--sanitize")) break true;
+            } else false) {
+                r.written_detail.actions.skipped += 1;
+                try out.appendSlice(arena, wanted);
+                continue;
+            }
+            // Charge the action before build or I/O, so a timeout still counts.
+            r.written_detail.actions.failed += 1;
+        }
+        const measured = r.startAction(.run, line);
+        defer Runner.Action.finish(measured);
+        var run_env = try env.clone(arena);
+        var args: std.ArrayList([]const u8) = .empty;
+        var named = false;
+        // `$TMPDIR` is the case's temporary directory, which a program may write in.
+        if (env.get("TMPDIR")) |tmp| for (words) |*w| {
+            w.text = try std.mem.replaceOwned(u8, arena, w.text, "$TMPDIR", tmp);
+        };
+        // What a person types at the run's own terminal, at the end of the line.
+        var steps: ?[]const TtyStep = null;
+        if (words.len >= 3 and std.mem.eql(u8, words[words.len - 3].text, "&") and std.mem.eql(u8, words[words.len - 2].text, "tty")) {
+            const keys = dir.readFileAlloc(io, words[words.len - 1].text, arena, .unlimited) catch return error.MissingStdin;
+            steps = try ttySteps(arena, keys);
+            words = words[0 .. words.len - 3];
+        }
+        // The signals sent as the program writes lines, from the end of the line.
+        var signals: std.ArrayList(process.Signal) = .empty;
+        while (words.len >= 3 and std.mem.eql(u8, words[words.len - 3].text, "&") and std.mem.eql(u8, words[words.len - 2].text, "kill")) : (words = words[0 .. words.len - 3]) {
+            const name = words[words.len - 1].text;
+            const sig: process.Signal = if (std.mem.eql(u8, name, "-INT")) .INT else if (std.mem.eql(u8, name, "-TERM")) .TERM else if (std.mem.eql(u8, name, "-HUP")) .HUP else return error.BadRedirect;
+            try signals.insert(arena, 0, sig);
+        }
+        var stdout: @FieldType(temp.RunOptions, "stdout") = .pipe;
+        var file: ?Io.File = null;
+        defer if (file) |f| f.close(io);
+        var stdin: ?Io.File = null;
+        defer if (stdin) |f| f.close(io);
+        if (words.len >= 4 and std.mem.eql(u8, words[words.len - 4].text, "|") and std.mem.eql(u8, words[words.len - 3].text, "head") and std.mem.eql(u8, words[words.len - 2].text, "-n")) {
+            stdout = .{ .head = std.fmt.parseInt(usize, words[words.len - 1].text, 10) catch return error.BadRedirect };
+            words = words[0 .. words.len - 4];
+        } else if (words.len >= 2 and std.mem.eql(u8, words[words.len - 2].text, ">")) {
+            file = try Io.Dir.cwd().createFile(io, words[words.len - 1].text, .{ .truncate = false });
+            stdout = .{ .file = file.? };
+            words = words[0 .. words.len - 2];
+        }
+        if (words.len >= 2 and std.mem.eql(u8, words[words.len - 2].text, "<")) {
+            const path = words[words.len - 1].text;
+            stdin = dir.openFile(io, path, .{}) catch |err| {
+                // A declined program did not write its scratch output. The
+                // consumer can't run with equivalent input (and we must not
+                // run its producer with C to fabricate that prerequisite).
+                if (prior_decline != null and err == error.FileNotFound and
+                    std.mem.startsWith(u8, path, r.tmp) and path.len > r.tmp.len and std.fs.path.isSep(path[r.tmp.len]))
+                {
+                    r.written_detail.actions.failed -= 1;
+                    r.written_detail.actions.skipped += 1;
+                    try out.appendSlice(arena, wanted);
+                    continue :run;
+                }
+                return error.MissingStdin;
+            };
+            words = words[0 .. words.len - 2];
+        }
+        if (signals.items.len > 0 and stdout != .pipe) return error.BadRedirect;
+        for (words) |w| if (std.mem.eql(u8, w.text, "|") or std.mem.eql(u8, w.text, ">") or std.mem.eql(u8, w.text, "<") or std.mem.eql(u8, w.text, "&")) return error.BadRedirect;
+        for (words) |w| {
+            if (!named and w.eq != null) {
+                const key = w.text[0..w.eq.?];
+                const value = w.text[w.eq.? + 1 ..];
+                try run_env.put(key, value);
+            } else if (!named) {
+                named = true;
+            } else try args.append(arena, w.text);
+        }
+        const start = out.items.len;
+        const prefix: []const []const u8 = if (!r.written_lane) try r.argv("run", dev, flags.items) else switch (try buildWritten(r, dir, &run_env, flags.items, !dev or hasFlag(flags.items, "--release"))) {
+            .declined => |reason| {
+                r.written_detail.actions.failed -= 1;
+                r.written_detail.decline(reason);
+                prior_decline = prior_decline orelse reason;
+                try out.appendSlice(arena, wanted);
+                continue;
+            },
+            .failed => |result| {
+                try out.appendSlice(arena, header);
+                try out.appendSlice(arena, "build failed:\n");
+                try runOutput(arena, &out, env, result);
+                continue;
+            },
+            .executable => |exe| try std.mem.concat(arena, []const u8, &.{
+                &.{ try std.process.executablePathAlloc(io, arena), "--run-written", exe.diagnostics },
+                if (r.exec_runner.len != 0) &.{try std.mem.concat(arena, u8, &.{ runner_flag, r.exec_runner })} else &.{},
+                &.{exe.path},
+            }),
+        };
+        const separator: []const []const u8 = if (!r.written_lane and args.items.len > 0) &.{"--"} else &.{};
+        const argv = try std.mem.concat(arena, []const u8, &.{ prefix, separator, args.items });
+        if (steps) |typed| {
+            if (signals.items.len > 0 or stdout != .pipe or stdin != null) return error.BadRedirect;
+            const ran = try ttyRun(r, argv, dir, &run_env, typed);
+            try out.appendSlice(arena, header);
+            const normalized = r.withoutRunnerNote(try std.mem.replaceOwned(u8, arena, ran.shown, "\r\n", "\n"), ran.term);
+            try checkNativeRun(r, ran.term, normalized);
+            const shown = try r.withoutIoNote(normalized);
+            if (shown.len > 0) {
+                try out.appendSlice(arena, "terminal:\n");
+                try linesOf(arena, &out, env, shown);
+            }
+            for (typed[ran.typed..]) |step| try out.print(arena, "not typed: {s}\n", .{step.line});
+            try out.print(arena, "mode: {s}\nexit: {s}\n", .{ if (ran.restored) "as found" else "changed", try status(arena, ran.term) });
+            if (r.written_lane) try writtenRan(r, &out, start, wanted, ran.term);
+            continue;
+        }
+        const result = try r.run(.{ .argv = argv, .cwd = .{ .dir = dir }, .environ_map = &run_env, .stdout = stdout, .stdin = stdin, .signals = signals.items });
+        try out.appendSlice(arena, header);
+        var shown = result;
+        try checkNativeRun(r, result.term, result.stderr);
+        shown.stderr = try sanitizerCut(arena, try r.withoutIoNote(r.withoutRunnerNote(shown.stderr, result.term)));
+        try runOutput(arena, &out, env, shown);
+        if (r.written_lane) try writtenRan(r, &out, start, wanted, result.term);
+    }
+    return out.items;
+}
+
+/// A run's pseudo-terminal's size: neither 80 by 24, which a program might print without
+/// asking.
+const tty_columns = 100;
+
+const tty_rows = 30;
+
+/// How a run on a pseudo-terminal went: what the terminal showed, how many steps were typed,
+/// whether its mode at the end is the one it started with.
+const TtyRun = struct { term: std.process.Child.Term, shown: []const u8, typed: usize, restored: bool };
+
+/// Runs `argv` with a pseudo-terminal of its own as its standard streams and controlling
+/// terminal (`ctty`), types each of `steps` as its time comes, and reads what the terminal
+/// shows until every holder of the terminal's side closes it.
+fn ttyRun(r: *Runner, argv: []const []const u8, dir: Io.Dir, env: *const std.process.Environ.Map, steps: []const TtyStep) !TtyRun {
+    const arena = r.arena;
+    const io = r.io;
+    const pty: Pty = try .open(io, tty_rows, tty_columns);
+    defer pty.close(io);
+    var first: Pty.Mode = undefined;
+    var child = child: {
+        defer pty.side.close(io);
+        first = try pty.mode();
+        const wrapped = try std.mem.concat(arena, []const u8, &.{ &.{ try std.process.executablePathAlloc(io, arena), "--ctty" }, argv });
+        break :child try std.process.spawn(io, .{ .argv = wrapped, .cwd = .{ .dir = dir }, .environ_map = env, .stdin = .{ .file = pty.side }, .stdout = .{ .file = pty.side }, .stderr = .{ .file = pty.side } });
+    };
+    defer child.kill(io);
+    const slot = temp.track(&child, true);
+    defer temp.untrack(slot);
+    var shown: std.ArrayList(u8) = .empty;
+    var typed: usize = 0;
+    // Where the next step looks for its text from.
+    var from: usize = 0;
+    var buf: [4096]u8 = undefined;
+    while (true) {
+        if (try pty.read(&buf, 10)) |n| {
+            // Every holder of the program's side has closed it.
+            if (n == 0) break;
+            try shown.appendSlice(arena, buf[0..n]);
+        }
+        if (typed == steps.len) continue;
+        const step = steps[typed];
+        const at = std.mem.indexOfPos(u8, shown.items, from, step.text) orelse continue;
+        const mode = try pty.mode();
+        const now: TtyMode = if (!mode.lines()) .raw else if (mode.echo()) .line else .secret;
+        if (now != step.mode) continue;
+        pty.write(step.keys);
+        from = at + step.text.len;
+        typed += 1;
+    }
+    const term = try child.wait(io);
+    return .{ .term = term, .shown = shown.items, .typed = typed, .restored = first.same(try pty.mode()) };
+}
+
+/// What a host's build and run showed, and why the case fails, if it does: a host that
+/// didn't compile, or a library with a global symbol the header doesn't name, or one it
+/// names missing. A library that didn't build is what `kova build` reported.
+const Host = struct {
+    text: []const u8,
+    failed: ?[]const u8 = null,
+    declined: ?[]const u8 = null,
+};
+
+/// The case's C host under AddressSanitizer, then once for each line of `host.txt`: what
+/// they showed, for the snapshot; the first build's blocker; or `failed`, which `r.out` then
+/// says why.
+fn hostRuns(r: *Runner, case_dir: Io.Dir, run_dir: Io.Dir, env: *const std.process.Environ.Map, name: []const u8) !union(enum) { shown: []const u8, declined: []const u8, failed } {
+    const arena = r.arena;
+    var lines: std.ArrayList([]const u8) = .empty;
+    try lines.append(arena, "");
+    if (case_dir.readFileAlloc(r.io, "host.txt", arena, .unlimited)) |text| {
+        var it_lines = std.mem.splitScalar(u8, text, '\n');
+        while (it_lines.next()) |line| if (line.len > 0 and line[0] != '#') try lines.append(arena, line);
+    } else |_| {}
+    var shown: []const u8 = "";
+    for (lines.items) |line| {
+        const thread = std.mem.eql(u8, line, "--sanitize=thread");
+        if (line.len > 0 and !thread) {
+            try r.out.print("FAIL {s}: a line of host.txt is `--sanitize=thread`, or a comment after `#`, and `{s}` is neither\n\n", .{ name, line });
+            return .failed;
+        }
+        const host = host: {
+            const measured = r.startAction(.host, if (thread) line else null);
+            defer Runner.Action.finish(measured);
+            break :host try hostRun(r, run_dir, env, name, thread);
+        };
+        if (host.declined) |blocked| return .{ .declined = blocked };
+        shown = try std.mem.concat(arena, u8, &.{ shown, host.text });
+        if (host.failed) |problem| if (!std.mem.startsWith(u8, name, "err_")) {
+            try r.out.print("FAIL {s}: {s}\n{s}\n", .{ name, problem, host.text });
+            return .failed;
+        };
+    }
+    return .{ .shown = shown };
+}
+
+fn hasHost(io: Io, dir: Io.Dir) bool {
+    dir.access(io, "host.c", .{}) catch return false;
+    return true;
+}
+
+/// A sanitizer can exit 1, and a failed build tool's stderr can appear on kova's stdout.
+fn libraryBuildSanitizerFault(stdout: []const u8, stderr: []const u8) bool {
+    for ([_][]const u8{ stdout, stderr }) |text| {
+        for ([_][]const u8{
+            "ERROR: AddressSanitizer",
+            "ERROR: LeakSanitizer",
+            "AddressSanitizer:DEADLYSIGNAL",
+            "WARNING: ThreadSanitizer",
+            "FATAL: ThreadSanitizer",
+            ": runtime error: ",
+        }) |marker| if (std.mem.indexOf(u8, text, marker) != null) return true;
+    }
+    return false;
+}
+
+test libraryBuildSanitizerFault {
+    const expect = std.testing.expect;
+    const rejected = "error: no exports\n";
+    try expect(!libraryBuildSanitizerFault(rejected, ""));
+    try expect(libraryBuildSanitizerFault(rejected, "==42==ERROR: AddressSanitizer: heap-use-after-free\n"));
+    try expect(libraryBuildSanitizerFault("compiler.c:3:5: runtime error: signed integer overflow\n", ""));
+}
+
+/// Builds the library of the case in `dir`, compiles its `host.c` against it and runs it
+/// (see the file's header), under ThreadSanitizer if `thread`, else AddressSanitizer, and gives what each step showed, for
+/// `expected.txt`. A step that fails ends it, with what it wrote. On macOS the shared library
+/// is `lib<name>.dylib`, which what it shows names as Linux's `lib<name>.so`, so one snapshot
+/// holds both; and `nm` shows each C name with the `_` Mach-O gives it, which `globalSymbols`
+/// leaves out.
+fn hostRun(r: *Runner, dir: Io.Dir, env: *const std.process.Environ.Map, name: []const u8, thread: bool) !Host {
+    const shown = try hostRunShown(r, dir, env, name, thread);
+    if (@import("../host/target.zig").target.os != .macos) return shown;
+    return .{ .text = try std.mem.replaceOwned(u8, r.arena, shown.text, ".dylib", ".so"), .failed = shown.failed, .declined = shown.declined };
+}
+
+fn hostRunShown(r: *Runner, dir: Io.Dir, env: *const std.process.Environ.Map, name: []const u8, thread: bool) !Host {
+    const arena = r.arena;
+    const io = r.io;
+    var out: std.ArrayList(u8) = .empty;
+    const case_path = try dir.realPathFileAlloc(io, r.target, arena);
+    const lib_path = try std.fmt.allocPrint(arena, "{s}/{s}-library{s}", .{ r.tmp, name, if (thread) "-thread" else "" });
+    try Io.Dir.cwd().createDirPath(io, lib_path);
+    var lib = try Io.Dir.cwd().openDir(io, lib_path, .{ .iterate = true });
+    defer lib.close(io);
+    const sanitize: []const u8 = if (thread) "--sanitize=thread" else "--sanitize";
+    var built = try r.run(.{ .argv = try std.mem.concat(arena, []const u8, &.{&.{ r.kova, "build", "--out-dir=.", "--release", sanitize, case_path }}), .cwd = .{ .dir = lib }, .environ_map = env });
+    built.stderr = withoutPackageBanner(built.stderr, case_path);
+    if (native_protocol.blocker(built.term, built.stderr, native_protocol.build_blocked)) |line|
+        return .{ .text = "", .declined = line };
+    if (libraryBuildSanitizerFault(built.stdout, built.stderr)) {
+        try runOutput(arena, &out, env, built);
+        return .{ .text = out.items, .failed = "sanitizer reported a fault during the library build" };
+    }
+    var files: std.ArrayList([]const u8) = .empty;
+    var it = lib.iterate();
+    while (try it.next(io)) |e| try files.append(arena, try arena.dupe(u8, e.name));
+    std.mem.sort([]const u8, files.items, {}, struct {
+        fn lessThan(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.lessThan(u8, a, b);
+        }
+    }.lessThan);
+    try out.print(arena, "\nlibrary: {s}{s}\n", .{ if (thread) "--sanitize=thread\n" else "", if (files.items.len == 0) "(no file)" else try std.mem.join(arena, " ", files.items) });
+    const h = for (files.items) |f| {
+        if (std.mem.endsWith(u8, f, ".h")) break f;
+    } else null;
+    if (!built.term.success() or h == null) {
+        // Snapshot a rejected build or a Kova-only library with no products.
+        try runOutput(arena, &out, env, built);
+        const no_products = built.term.success() and files.items.len == 0 and built.stdout.len == 0;
+        const rejected = built.term == .exited and built.term.exited == 1;
+        return .{ .text = out.items, .failed = if (no_products or rejected) null else "library build did not produce a header" };
+    }
+    const header = try lib.readFileAlloc(io, h.?, arena, .unlimited);
+    // A run under ThreadSanitizer shows the header and the symbols once, in the first.
+    if (!thread) {
+        try out.print(arena, "{s}:\n", .{h.?});
+        try linesOf(arena, &out, env, header);
+    }
+    const stem = h.?[0 .. h.?.len - ".h".len];
+    const archive = try std.fmt.allocPrint(arena, "{s}/lib{s}.a", .{ lib_path, stem });
+    var failed: ?[]const u8 = null;
+    if (!thread) {
+        const host_os = @import("../host/target.zig").target.os;
+        const shared = try std.fmt.allocPrint(arena, "lib{s}.{s}", .{ stem, @import("../precompiled.zig").sharedSuffix(host_os) });
+        const symbols = try globalSymbols(r, &out, &.{ "nm", "-g", "--defined-only", archive }) orelse return .{ .text = out.items, .failed = "`nm` failed on the library" };
+        // A Mach-O dynamic library's exports are its global symbols: it has no table of its own.
+        const dynamic = try globalSymbols(r, &out, &.{ "nm", if (host_os == .macos) "-g" else "-D", "--defined-only", try std.fmt.allocPrint(arena, "{s}/{s}", .{ lib_path, shared }) }) orelse return .{ .text = out.items, .failed = "`nm` failed on the library" };
+        try out.print(arena, "symbols: {s}\n", .{symbols});
+        if (!std.mem.eql(u8, symbols, dynamic)) {
+            try out.print(arena, "{s}'s symbols: {s}\n", .{ shared, dynamic });
+            failed = "the .a's global symbols and the .so's differ";
+        } else if (!std.mem.eql(u8, symbols, try headerFunctions(arena, header))) failed = "the library's global symbols aren't the functions its header declares";
+    }
+    var argv: std.ArrayList([]const u8) = .empty;
+    const compiler = @import("../native/system_cc.zig").clangCompiler(env.get("CC"), thread);
+    var words = std.mem.tokenizeScalar(u8, compiler, ' ');
+    while (words.next()) |w| try argv.append(arena, w);
+    const host = try std.fmt.allocPrint(arena, "{s}/host", .{lib_path});
+    // What the header says a program links with the `.a`: `-pthread`, and the libraries of
+    // the package's `[c]`.
+    const with = linkFlags(arena, header, stem) catch return .{ .text = out.items, .failed = "the header has no line `// Link lib<name>.a with …, or lib<name>.so.`" };
+    try argv.appendSlice(arena, if (thread) &cflags.sanitize_thread else &cflags.sanitize_address);
+    try argv.appendSlice(arena, &.{ "-I", lib_path, "host.c", archive });
+    try argv.appendSlice(arena, with);
+    try argv.appendSlice(arena, &.{ "-o", host });
+    try argv.appendSlice(arena, &.{ "-Wall", "-Wextra", "-Werror" });
+    const cc = try r.run(.{ .argv = argv.items, .cwd = .{ .dir = dir }, .environ_map = env });
+    if (!cc.term.success()) {
+        try out.appendSlice(arena, "host.c: the C compiler failed\n");
+        try runOutput(arena, &out, env, cc);
+        return .{ .text = out.items, .failed = "host.c doesn't compile" };
+    }
+    // A report ends the host by `exit(1)`, as on Linux, not Apple's default `abort()`, so one
+    // snapshot holds both. A Kova program's runtime sets that itself (`native_asan.h`), a
+    // library's leaves it to its host.
+    var host_env = try env.clone(arena);
+    if (host_env.get("ASAN_OPTIONS") == null) try host_env.put("ASAN_OPTIONS", "abort_on_error=0");
+    var ran = try r.run(.{ .argv = &.{host}, .cwd = .{ .dir = dir }, .environ_map = &host_env });
+    ran.stderr = try sanitizerCut(arena, ran.stderr);
+    try out.appendSlice(arena, "host:\n");
+    try runOutput(arena, &out, env, ran);
+    return .{ .text = out.items, .failed = failed };
+}
+
+/// The flags the library `stem`'s `header` says a program links its `.a` with, in its line
+/// `// Link lib<stem>.a with -pthread -lz, or lib<stem>.so.`
+fn linkFlags(arena: Allocator, header: []const u8, stem: []const u8) ![]const []const u8 {
+    const start = try std.fmt.allocPrint(arena, "// Link lib{s}.a with ", .{stem});
+    var lines = std.mem.splitScalar(u8, header, '\n');
+    while (lines.next()) |line| {
+        if (!std.mem.startsWith(u8, line, start)) continue;
+        const end = std.mem.indexOf(u8, line, ", or ") orelse return error.NoLinkLine;
+        var flags: std.ArrayList([]const u8) = .empty;
+        var words = std.mem.tokenizeScalar(u8, line[start.len..end], ' ');
+        while (words.next()) |w| try flags.append(arena, w);
+        return flags.items;
+    }
+    return error.NoLinkLine;
+}
+
+test linkFlags {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const flags = try linkFlags(arena_state.allocator(), "// x.h\n// Link libx.a with -pthread -lz, or libx.so.\n", "x");
+    try std.testing.expectEqual(2, flags.len);
+    try std.testing.expectEqualStrings("-lz", flags[1]);
+    try std.testing.expectError(error.NoLinkLine, linkFlags(arena_state.allocator(), "// y.h\n", "y"));
+}
+
+/// The names of the global symbols `nm` lists with `argv`, sorted, joined by a space, but
+/// those AddressSanitizer or the linker adds (`addedSymbol`); null when it fails, which `out` then shows.
+fn globalSymbols(r: *Runner, out: *std.ArrayList(u8), argv: []const []const u8) !?[]const u8 {
+    const arena = r.arena;
+    const ran = r.run(.{ .argv = argv }) catch |err| switch (err) {
+        error.FileNotFound => {
+            try out.appendSlice(arena, "there is no `nm`, which lists the library's symbols: install binutils\n");
+            return null;
+        },
+        else => return err,
+    };
+    if (!ran.term.success()) {
+        try out.print(arena, "`{s}` failed:\n{s}", .{ try std.mem.join(arena, " ", argv), ran.stderr });
+        return null;
+    }
+    var names: std.ArrayList([]const u8) = .empty;
+    var lines = std.mem.tokenizeScalar(u8, ran.stdout, '\n');
+    // `0000000000002010 T cache_new`; an archive's member's name, `cache.o:`, has one word.
+    while (lines.next()) |line| {
+        var words = std.mem.tokenizeScalar(u8, line, ' ');
+        var last: []const u8 = "";
+        var count: usize = 0;
+        while (words.next()) |w| : (count += 1) last = w;
+        // Mach-O's C names start with `_`.
+        const c_name = if (@import("../host/target.zig").target.os == .macos and std.mem.startsWith(u8, last, "_")) last[1..] else last;
+        if (count >= 2 and !addedSymbol(c_name)) try names.append(arena, c_name);
+    }
+    return try sortedJoin(arena, names.items);
+}
+
+/// Whether `name` is a global symbol a sanitizer or the linker adds, not the library: Clang's
+/// AddressSanitizer gives a `-fPIC` object `___asan_globals_registered`, and GNU ld a shared
+/// library a `__start_` and a `__stop_` symbol for each section a C identifier names that
+/// they are used for, hidden or not: `__start_asan_globals`, or a C source's linker set's
+/// (`tests/cases/c-abi/c_library_sections`). An `export fn` so named would be dropped too, and fail the
+/// case, as the header still declares it.
+fn addedSymbol(name: []const u8) bool {
+    if (std.mem.startsWith(u8, name, "__start_") or std.mem.startsWith(u8, name, "__stop_")) return true;
+    return std.mem.startsWith(u8, name, "__") and std.mem.indexOf(u8, name, "san_") != null;
+}
+
+/// The names of the functions `header` declares, sorted, joined by a space: of each line
+/// that ends in `);`, the word before the first `(`.
+fn headerFunctions(arena: Allocator, header: []const u8) ![]const u8 {
+    var names: std.ArrayList([]const u8) = .empty;
+    var lines = std.mem.splitScalar(u8, header, '\n');
+    while (lines.next()) |line| {
+        const code = if (std.mem.indexOf(u8, line, "/*")) |k| std.mem.trimEnd(u8, line[0..k], " ") else line;
+        if (!std.mem.endsWith(u8, code, ");") or std.mem.startsWith(u8, code, "//")) continue;
+        const open = std.mem.indexOfScalar(u8, code, '(') orelse continue;
+        const before = std.mem.trimEnd(u8, code[0..open], " ");
+        const start = if (std.mem.lastIndexOfAny(u8, before, " *")) |k| k + 1 else 0;
+        try names.append(arena, before[start..]);
+    }
+    return sortedJoin(arena, names.items);
+}
+
+fn sortedJoin(arena: Allocator, names: [][]const u8) ![]const u8 {
+    std.mem.sort([]const u8, names, {}, struct {
+        fn lessThan(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.lessThan(u8, a, b);
+        }
+    }.lessThan);
+    return std.mem.join(arena, " ", names);
+}
+
+test headerFunctions {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const header = "// x.h\ntypedef struct Cache Cache;\nCache *cache_new(size_t cap); /* NULL if there is none */\n\nint32_t add(int32_t a, int32_t b);\nvoid cache_free(Cache *cache);\n";
+    try std.testing.expectEqualStrings("add cache_free cache_new", try headerFunctions(arena, header));
+}
+
+/// `text`, a host's or a run's stderr, with a report of AddressSanitizer cut to the line that names the
+/// fault, as `AddressSanitizer: attempting double-free`: the rest, its addresses, stacks
+/// and process, differs on each run.
+fn sanitizerCut(arena: Allocator, text: []u8) ![]u8 {
+    const marker = "ERROR: AddressSanitizer: ";
+    const k = std.mem.indexOf(u8, text, marker) orelse return text;
+    // The report starts at the line of `=` above the one that names it.
+    var start = if (std.mem.lastIndexOfScalar(u8, text[0..k], '\n')) |n| n + 1 else 0;
+    if (start > 0) {
+        const above = if (std.mem.lastIndexOfScalar(u8, text[0 .. start - 1], '\n')) |n| n + 1 else 0;
+        if (std.mem.trim(u8, text[above .. start - 1], "=").len == 0) start = above;
+    }
+    const rest = text[k + marker.len ..];
+    const line = rest[0 .. std.mem.indexOfScalar(u8, rest, '\n') orelse rest.len];
+    const fault = line[0 .. std.mem.indexOf(u8, line, " on ") orelse line.len];
+    return std.mem.concat(arena, u8, &.{ text[0..start], "AddressSanitizer: ", fault, " (the rest of its report differs on each run)\n" });
+}
+
+test sanitizerCut {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const report = "before\n=====\n==12==ERROR: AddressSanitizer: attempting double-free on 0x7b in thread T0:\n    #0 0x4a\nSUMMARY: x\n==12==ABORTING\n";
+    try std.testing.expectEqualStrings("before\nAddressSanitizer: attempting double-free (the rest of its report differs on each run)\n", try sanitizerCut(arena, try arena.dupe(u8, report)));
+    try std.testing.expectEqualStrings("quiet\n", try sanitizerCut(arena, try arena.dupe(u8, "quiet\n")));
+}

@@ -1,0 +1,850 @@
+// `http::serve`: the loop of a server. It accepts, runs a task for each
+// connection, reads each request's head, runs the route's handler and sends the answer it
+// returns, then reads the next request on the connection.
+import std
+import std::ascii
+import std::net
+import std::os
+import std::ptr
+import std::time
+
+// The result of one attempted HTTP exchange, after its answer. No request or connection
+// is borrowed by this record.
+pub struct Exchange {
+    // Parsed HTTP method, or null if the request head could not be parsed.
+    pub method: ?Method,
+    // Raw request target path without query, or null if unparsed.
+    pub escaped_path: ?String,
+    // Matched route pattern, or null if no route matched.
+    pub pattern: ?String,
+    // The final status committed to the connection, not an interim `100 Continue`.
+    pub status: ?u16,
+    // Request payload bytes read, excluding head and chunk framing.
+    pub received: u64,
+    // Response payload bytes written, excluding head and chunk framing.
+    pub sent: u64,
+    // Total elapsed duration of the exchange.
+    pub elapsed: std::Duration,
+    // Whether the full request and response completed cleanly.
+    pub complete: bool,
+    // Internal server fault message when a handler failed or produced an invalid response.
+    pub server_fault: ?String,
+}
+
+fn Exchange.unstarted() Exchange {
+    return Exchange{
+        method: null,
+        escaped_path: null,
+        pattern: null,
+        status: null,
+        received: 0,
+        sent: 0,
+        elapsed: 0ns,
+        complete: false,
+        server_fault: null,
+    }
+}
+
+// Writes only server faults, to standard error through the server's `io`.
+pub fn report_faults_to_stderr<A>(e: Exchange, _: A, io: std::Io) {
+    let fault: ?String = e.server_fault
+    if fault != null {
+        io.write_err("${fault}\n")
+    }
+}
+
+// Serves the requests that come to `listener` with `routes`, whose handlers are each given
+// `app`, until `shutdown` happens: then accepting ends, a connection waiting for its next
+// request closes, and the exchanges in progress go on for the limits' `grace`, when the
+// handlers' `io` stops. It returns once every connection has closed. Every read and write
+// it makes on a connection is held to `limits`. A handler's `io` also stops once its client
+// has gone.
+//
+// A handler that fails with nothing sent is answered with the status its body's read
+// recorded, 413 over the limit, 400 bad framing, form escapes or a JSON body's fault (the
+// fault as its body), 408 `std`'s idle limit, 415 wrong form or JSON media type; else 500
+// and a server fault. An answer `Response.json` couldn't write is a 500 and a server fault. `record` runs once per attempted
+// exchange on the server's `io`, after the answer, including refusals and interrupted responses.
+pub fn serve<A: std::AnyThread>(
+    listener: mut net::Listener,
+    routes: Routes<A>,
+    app: A,
+    limits: Limits,
+    shutdown: std::Stop,
+    record: own fn(Exchange, A, std::Io),
+    io: std::Io,
+) {
+    if limits.head_size < 64 {
+        panic("http::serve with a `head_size` of ${limits.head_size} bytes, which holds no request's head: give it room, as the 65536 of `http::Limits{ .. }`")
+    }
+    let cutoff: std::Stop = shutdown.after(limits.grace)
+    let io_exchanges: std::Io = io.until(cutoff)
+    taskgroup (io) {
+        for {
+            let conn: net::Connection!std::IoError = listener->accept(io.until(shutdown))
+            if conn.error != null {
+                // A failure of the system's, as too many files open: a moment, then again.
+                if time::sleep(10ms, io.until(shutdown)).error != null {
+                    break
+                }
+                continue
+            }
+            spawn connection(own conn, routes, app, limits, shutdown, record, io_exchanges)
+        }
+    }
+}
+
+// One connection: its requests one after another, until the client or `std` closes it.
+fn connection<A>(
+    conn: own net::Connection,
+    routes: Routes<A>,
+    app: A,
+    limits: Limits,
+    shutdown: std::Stop,
+    record: fn(Exchange, A, std::Io),
+    io: std::Io,
+) {
+    var wire: Wire = wire_of(own conn)
+    for {
+        var result = Exchange.unstarted()
+        var attempted = false
+        let end: ExchangeEnd = exchange(
+            own wire,
+            routes,
+            app,
+            limits,
+            shutdown,
+            mut result,
+            mut attempted,
+            io,
+        )
+        if attempted {
+            record(result, app, io)
+        }
+        let next: ?Wire = (own end).next(limits, io)
+        if next == null {
+            return
+        }
+        wire = own next
+    }
+}
+
+// A request's head, read whole before its handler runs.
+struct Head {
+    method: ?Method,
+    escaped_path: ?String,
+    query_text: String,
+    headers: Headers,
+    chunked: bool,
+    length: u64,
+    // The client asked to close the connection after the answer, or spoke HTTP/1.0.
+    close: bool,
+    // The client spoke HTTP/1.0, which has no chunks.
+    http10: bool,
+    continue_owed: bool,
+    // A status `std` answers the head with, then closes: 400, 431, 501, 505; 0 for none.
+    refused: u16,
+    // No answer can be sent: the client has left, the head timed out, or shutdown came.
+    none: bool,
+    // Some of the request came, not just the empty line before its head.
+    started: bool,
+}
+
+// After an answer, the connection is closed, kept, or half-closed with input left to discard.
+enum ExchangeEnd {
+    Closed,
+    Keep {
+        wire: Wire,
+    },
+    Drain {
+        wire: Wire,
+    },
+}
+
+fn (end: own ExchangeEnd).next(limits: Limits, io: std::Io) ?Wire {
+    match end {
+        ExchangeEnd.Keep => return end.wire
+        ExchangeEnd.Drain => end.wire.discard_input(io.within(limits.head_time))
+        ExchangeEnd.Closed => {}
+    }
+    return null
+}
+
+// One request and its answer on `wire`. Transport cleanup after the answer is separate.
+fn exchange<A>(
+    wire: own Wire,
+    routes: Routes<A>,
+    app: A,
+    limits: Limits,
+    shutdown: std::Stop,
+    result: mut Exchange,
+    attempted: mut bool,
+    io: std::Io,
+) ExchangeEnd {
+    var w: Wire = own wire
+    let io_shutdown: std::Io = io.until(shutdown)
+    let io_head: std::Io = io_shutdown.within(limits.head_time)
+    if !w.input->has_input(limits.head_size, io_head) {
+        return ExchangeEnd.Closed
+    }
+    let start: std::Instant = time::monotonic(io)
+    let head: Head = read_head(mut w.input, limits.head_size, io_head)
+    attempted.* = head.started
+    let next: ExchangeEnd = answer_exchange(
+        own w,
+        own head,
+        routes,
+        app,
+        limits,
+        shutdown,
+        mut result,
+        io_shutdown,
+        io,
+    )
+    result.elapsed = time::monotonic(io) - start
+    return next
+}
+
+fn answer_exchange<A>(
+    wire: own Wire,
+    head: own Head,
+    routes: Routes<A>,
+    app: A,
+    limits: Limits,
+    shutdown: std::Stop,
+    result: mut Exchange,
+    io_shutdown: std::Io,
+    io: std::Io,
+) ExchangeEnd {
+    let w: Wire = own wire
+    result.method = head.method
+    result.escaped_path = head.escaped_path.clone()
+    if head.none {
+        return ExchangeEnd.Closed
+    }
+    let method: ?Method = head.method
+    let head_only: bool = method == Method.Head
+    if head.refused != 0 {
+        return (own w).reply(
+            Response.empty(head.refused),
+            head_only,
+            true,
+            true,
+            limits,
+            mut result,
+            io,
+        )
+    }
+    let escaped_path: ?String = own head.escaped_path
+    if method == null || escaped_path == null {
+        panic("an accepted request head has no method or path")
+    }
+    let path: ?List<String> = decode_path(escaped_path)
+    let query: ?Params = decode_pairs(head.query_text)
+    if path == null || query == null {
+        return (own w).reply(Response.empty(400), head_only, true, true, limits, mut result, io)
+    }
+    let found: Lookup = routes.lookup(method, path)
+    let has_body: bool = head.chunked || head.length > 0
+    let route: ?usize = found.route
+    if route == null {
+        // `std`'s own answer: the body is not read, so the connection closes after it.
+        var answer = Response.empty(404)
+        let allowed: []bool = found.allowed
+        if allowed.contains(true) {
+            let status: u16
+            if method == Method.Options {
+                status = 204
+            } else {
+                status = 405
+            }
+            answer = Response.empty(status)
+            answer.headers->put("allow", allow_of(found.allowed))
+        }
+        let close: bool = head.close || has_body || io_shutdown.cancelled()
+        return (own w).reply(answer, head_only, close, has_body, limits, mut result, io)
+    }
+    let r: Route<A> = routes.route(route)
+    result.pattern = r.pattern.clone()
+    let params: List<Field> = r.parameters(path)
+    var back: Ptr<?Borrowed> = ptr::nowhere()
+    back = ptr::resize(back, 1)
+    ptr::move_in(back, null)
+    let released: Ptr<u8> = os::stop_new()
+    let socket: Ptr<u8> = w.socket
+    let borrowed = Borrowed{
+        wire: own w,
+        chunked: head.chunked,
+        http10: head.http10,
+        until_close: false,
+        client: false,
+        left: head.length,
+        boundary: ChunkBoundary.Size,
+        ended: !has_body,
+        continue_owed: head.continue_owed,
+        arrived_only: false,
+        idle: limits.body_idle,
+        write_time: limits.write_time,
+        refused: 0,
+        refusal: "",
+        failed: null,
+        excess: 0,
+        line: "",
+        partial: List<u8>.new(),
+        partial_start: 0,
+        stream: StreamState.Unopened,
+        progress: AnswerProgress.new(),
+        received: 0,
+    }
+    let req = Request{
+        method: method,
+        escaped_path: own escaped_path,
+        query: own query,
+        body: Body{ borrowed: own borrowed, back: back, released: released, home: null, .. },
+        headers: own head.headers,
+        pattern: r.pattern.clone(),
+        params: own params,
+        close: head.close,
+        shutdown: shutdown.after(0ms),
+    }
+    let handler: fn(own Request, A, std::Io) Response!std::IoError = r.handler
+    let gone = std::Stop.new()
+    let io_handler: std::Io = io.until(gone)
+    os::net_watch(io.world(), socket, gone.raw())
+    let answer: Response!std::IoError = handler(own req, app, io_handler)
+    os::net_unwatch(socket)
+    if !os::stop_requested(released) {
+        panic("an http::Request outlived its handler of `${r.pattern}`, which sent or stored it: nothing of a request outlives its handler, so the handler keeps what it needs as a copy, as `req.escaped_path.clone()` or the text `req.body->read_all(limit, io)` gives")
+    }
+    var given: ?Borrowed = null
+    given = ptr::move_out(back)
+    ptr::free(back)
+    os::stop_drop(released)
+    if given == null {
+        panic("an http::Body gave nothing back")
+    }
+    var kept: Borrowed = own given
+    result.received = kept.received
+    if kept.stream != StreamState.Unopened {
+        result.status = kept.progress.status
+        result.sent = kept.progress.sent
+        result.complete = (
+            kept.stream == StreamState.Finished || (head_only && result.status != null)
+        )
+        if answer.error != null {
+            if (
+                !gone.requested()
+                && !io.cancelled()
+                && !io.timed_out()
+                && kept.progress.failure == null
+            ) {
+                result.server_fault = "http::serve: ${method.wire()} ${r.pattern}: the handler failed with ${answer.error} after its stream had started, and the exchange was aborted"
+            }
+            return ExchangeEnd.Closed
+        }
+        // The stream's answer has gone; one the handler made besides is not sent.
+        if !answer.streamed {
+            result.server_fault = "http::serve: ${method.wire()} ${r.pattern}: the handler opened a stream and returned another answer, ${answer.status}, which was not sent: the client has the stream's; return the stream's own, `return try out.finish(io)` or `return out.discard()`"
+        }
+        // `open` drained what had come of the body and advertised any close known then.
+        // Shutdown may have come since the head was sent.
+        if (
+            kept.stream != StreamState.Finished
+            || head.close
+            || io_shutdown.cancelled()
+            || !kept.ended
+        ) {
+            return (own kept.wire).close_after_answer(!kept.ended)
+        }
+        return ExchangeEnd.Keep{ wire: own kept.wire }
+    }
+    if answer.error != null {
+        // No one waits for an answer if the peer has gone or the server's grace is over.
+        if (
+            gone.requested()
+            || io.cancelled()
+            || io.timed_out()
+            || (kept.failed != null && kept.refused == 0)
+        ) {
+            return ExchangeEnd.Closed
+        }
+        var refused = Response.empty(500)
+        if kept.refused == 0 {
+            result.server_fault = "http::serve: ${method.wire()} ${r.pattern}: the handler failed with ${answer.error}, and was answered 500"
+        } else if kept.refusal.len() == 0 {
+            refused = Response.empty(kept.refused)
+        } else {
+            refused = Response.text(kept.refused, kept.refusal.clone())
+        }
+        return (own kept.wire).reply(refused, head_only, true, !kept.ended, limits, mut result, io)
+    }
+    if answer.fault.len() != 0 {
+        // The answer is a whole 500: the connection goes on as after any other.
+        result.server_fault = "http::serve: ${method.wire()} ${r.pattern}: ${answer.fault}, and was answered 500"
+        let close: bool = head.close || io_shutdown.cancelled() || !kept->drain(io)
+        result.received = kept.received
+        return (own kept.wire).reply(
+            Response.empty(500),
+            head_only,
+            close,
+            !kept.ended,
+            limits,
+            mut result,
+            io,
+        )
+    }
+    if answer.headers.check_send(false).error != null {
+        result.server_fault = "http::serve: ${method.wire()} ${r.pattern}: the handler returned BadHeader, and was answered 500"
+        return (own kept.wire).reply(
+            Response.empty(500),
+            head_only,
+            true,
+            !kept.ended,
+            limits,
+            mut result,
+            io,
+        )
+    }
+    // `status` has `pub`, so it may have been set after `empty`, `text` or `json` checked it.
+    let status: u16 = answer.status
+    if status < 200 || status > 599 {
+        panic("the handler of `${r.pattern}` answered ${status}, its `status` set after the answer was made: an answer's status is from 200 to 599; make the answer with the status it has, as `http::Response.empty(404)`")
+    }
+    if (status == 204 || status == 304) && answer.body.len() > 0 {
+        panic("the handler of `${r.pattern}` answered ${status} with a body, its `status` set after the answer was made: an answer of ${status} has none, and the body would be read as the next answer: write `http::Response.empty(${status})`")
+    }
+    let close: bool = head.close || io_shutdown.cancelled() || !kept->drain(io)
+    result.received = kept.received
+    return (own kept.wire).reply(answer, head_only, close, !kept.ended, limits, mut result, io)
+}
+
+// Reads past what has come of a body its handler didn't read, so the connection can go on,
+// before the answer, which says it closes where it can't: as for a client that waits for
+// `100 Continue`, a body that failed, or one not all in what `std` read with the head. It
+// waits for nothing and reads nothing more from the client, so a client that sends the body
+// only once it has the answer, or that stops sending at a refusal, has the answer at once.
+fn (borrowed: mut Borrowed)->drain(io: std::Io) bool {
+    if borrowed.ended {
+        return true
+    }
+    if borrowed.continue_owed || borrowed.failed != null {
+        return false
+    }
+    borrowed.arrived_only = true
+    var buf = List<u8>.filled(4096, 0)
+    for {
+        // The saved bytes are already off the wire; only the framing still unread matters here.
+        let got: ?[]u8!std::IoError = borrowed->read_fresh(mut buf, io)
+        if got.error != null {
+            return false
+        }
+        if got == null {
+            return true
+        }
+    }
+}
+
+// Sends `answer` on `wire`. A failed write closes the connection. `unread` says there
+// may still be bytes of the request to discard when closing after a successful write.
+fn (wire: own Wire).reply(
+    answer: Response,
+    head_only: bool,
+    close: bool,
+    unread: bool,
+    limits: Limits,
+    result: mut Exchange,
+    io: std::Io,
+) ExchangeEnd {
+    let w: Wire = own wire
+    w.send(answer, head_only, close, limits, mut result, io)
+    if !result.complete {
+        return ExchangeEnd.Closed
+    }
+    if close {
+        return (own w).close_after_answer(unread)
+    }
+    return ExchangeEnd.Keep{ wire: own w }
+}
+
+// Close the writing half before recording the exchange. With unread input, closing
+// both halves at once would reset the connection, and the peer could lose the answer.
+fn (wire: own Wire).close_after_answer(unread: bool) ExchangeEnd {
+    if !unread {
+        return ExchangeEnd.Closed
+    }
+    var w: Wire = own wire
+    let output: ?net::WriteHalf = own w.output
+    if output != null {
+        close_writing(own output)
+    }
+    w.output = null
+    return ExchangeEnd.Drain{ wire: own w }
+}
+
+// Discard what the client still sends, past the buffered reader whose failure sticks.
+fn (wire: Wire).discard_input(io: std::Io) {
+    var buf = List<u8>.filled(4096, 0)
+    for os::net_read(io.world(), io.stop(), wire.socket, mut buf) > 0 {}
+}
+
+// Closes the writing half `output`, which ends the stream for the peer.
+fn close_writing(output: own net::WriteHalf) {}
+
+// Writes `answer` to `wire` in one write, held to the limits' `write_time`: without its
+// body for a `HEAD`, and saying the connection closes after it where `close`.
+fn (wire: Wire).send(
+    answer: Response,
+    head_only: bool,
+    close: bool,
+    limits: Limits,
+    result: mut Exchange,
+    io: std::Io,
+) {
+    var out = ""
+    let status: u16 = answer.status
+    out->append("HTTP/1.1 ${status} ${reason(status)}\r\n")
+    answer.headers.write_lines(mut out)
+    if status != 204 && status != 304 {
+        out->append("content-length: ${answer.body.len()}\r\n")
+    }
+    if close {
+        out->append("connection: close\r\n")
+    }
+    out->append("\r\n")
+    let packet: List<u8>
+    if !head_only && answer.body.len() != 0 {
+        packet = wire_bytes(out, answer.body)
+    } else {
+        packet = List<u8>.new()
+    }
+    let bytes: []u8
+    if packet.len() == 0 {
+        bytes = out
+    } else {
+        bytes = packet
+    }
+    var progress = AnswerProgress.new()
+    result.complete = (
+        (
+            wire.write_answer(
+                bytes,
+                out.len(),
+                bytes.len() - out.len(),
+                status,
+                mut progress,
+                io.within(limits.write_time),
+            )
+        ).error
+        == null
+    )
+    result.status = progress.status
+    result.sent = progress.sent
+}
+
+// The reason phrase of `status`, as the status line gives it.
+fn reason(status: u16) String {
+    match status {
+        200 => return "OK"
+        201 => return "Created"
+        202 => return "Accepted"
+        204 => return "No Content"
+        301 => return "Moved Permanently"
+        302 => return "Found"
+        303 => return "See Other"
+        304 => return "Not Modified"
+        307 => return "Temporary Redirect"
+        308 => return "Permanent Redirect"
+        400 => return "Bad Request"
+        401 => return "Unauthorized"
+        403 => return "Forbidden"
+        404 => return "Not Found"
+        405 => return "Method Not Allowed"
+        408 => return "Request Timeout"
+        409 => return "Conflict"
+        410 => return "Gone"
+        411 => return "Length Required"
+        413 => return "Content Too Large"
+        415 => return "Unsupported Media Type"
+        422 => return "Unprocessable Content"
+        429 => return "Too Many Requests"
+        431 => return "Request Header Fields Too Large"
+        500 => return "Internal Server Error"
+        501 => return "Not Implemented"
+        502 => return "Bad Gateway"
+        503 => return "Service Unavailable"
+        504 => return "Gateway Timeout"
+        505 => return "HTTP Version Not Supported"
+        _ => return ""
+    }
+}
+
+// The next request's head from `input`, at most `size` bytes of it, through `io`, or
+// `none`. A head that breaks the protocol has the status to refuse it with.
+fn read_head(input: mut std::BufferedReader<Link>, size: usize, io: std::Io) Head {
+    var head = Head{
+        method: null,
+        escaped_path: null,
+        query_text: "",
+        headers: Headers.new(),
+        chunked: false,
+        length: 0,
+        close: false,
+        http10: false,
+        continue_owed: false,
+        refused: 0,
+        none: false,
+        started: false,
+    }
+    var left: usize = size
+    // The request line; an empty line before it is skipped, as a client may send one after
+    // a body.
+    for {
+        let line: ?String!std::IoError = input->read_line(left, io)
+        if line.error == std::IoError.LineTooLong {
+            head.started = true
+            head.refused = 431
+            return head
+        }
+        if line.error != null || line == null {
+            head.started = input.has_buffered()
+            head.none = true
+            return head
+        }
+        let complete: bool = input.last_line_had_lf()
+        if complete && line.len() == 0 && left == size {
+            left -= 2
+            continue
+        }
+        head.started = true
+        left = if_room(left, line.len() + 2)
+        if !complete || !plain(line) {
+            head.refused = 400
+            return head
+        }
+        head->request_line(line)
+        break
+    }
+    if head.refused != 0 {
+        return head
+    }
+    var expect = false
+    var host = false
+    var repeated_host = false
+    var singletons = RequestSingletons{ seen: 0 }
+    var length: ?u64 = null
+    var encoding: ?String = null
+    for {
+        let line: ?String!std::IoError = read_field_line(mut input, mut left, io)
+        if line.error == std::IoError.LineTooLong {
+            head.refused = 431
+            return head
+        }
+        if line.error != null {
+            head.none = true
+            return head
+        }
+        // EOF after the request line is a truncated head, not an idle close.
+        if line == null || !input.last_line_had_lf() {
+            head.refused = 400
+            return head
+        }
+        if line.len() == 0 {
+            break
+        }
+        let field: Header!FieldError = parse_field(line)
+        if field.error != null {
+            head.refused = 400
+            return head
+        }
+        let name: String = field.name
+        let repeated: bool = singletons->repeats(name)
+        if repeated && name != "host" {
+            head.refused = 400
+            return head
+        }
+        let value: String = field.value
+        if name == "content-length" {
+            let n: ?u64 = decimal(value)
+            if n == null {
+                head.refused = 400
+                return head
+            }
+            length = n
+        } else if name == "transfer-encoding" {
+            if encoding != null {
+                head.refused = 501
+                return head
+            }
+            encoding = ascii::lower(value)
+        } else if name == "connection" {
+            if ascii::eq_ignore_case(value, "close") {
+                head.close = true
+            }
+        } else if name == "expect" {
+            expect = ascii::eq_ignore_case(value, "100-continue")
+        } else if name == "host" {
+            host = true
+            repeated_host = repeated
+        }
+        head.headers->append_field(own field)
+    }
+    if repeated_host || (!host && !head.http10) {
+        // RFC 9112 3.2: a request of HTTP/1.1 names its host once, as Go's.
+        head.refused = 400
+        return head
+    }
+    if encoding != null {
+        if encoding != "chunked" {
+            head.refused = 501
+            return head
+        }
+        if length != null {
+            // Both framings: a request smuggled past a proxy that reads the other.
+            head.refused = 400
+            return head
+        }
+        head.chunked = true
+    }
+    head.length = length ?? 0
+    head.continue_owed = expect && (head.chunked || head.length > 0) && !head.close
+    return head
+}
+
+// Whether `line` holds no control byte but a tab: a bare `\r`, which some proxies read as
+// the end of a line and others don't, is how a request is smuggled past one.
+fn plain(line: String) bool {
+    for b in line.bytes() {
+        if (b < 32 && b != 9) || b == 127 {
+            return false
+        }
+    }
+    return true
+}
+
+// `left` less `used`, at least 0.
+fn if_room(left: usize, used: usize) usize {
+    if used >= left {
+        return 0
+    }
+    return left - used
+}
+
+// Reads the request line `line` into `head`: the method, the path and the version.
+fn (head: mut Head)->request_line(line: String) {
+    let first: ?std::Cut = line.cut(" ")
+    if first == null {
+        head.refused = 400
+        return
+    }
+    head.method = Method.of(first.before)
+    let second: ?std::Cut = first.after.cut(" ")
+    if second == null {
+        head.refused = 400
+        return
+    }
+    let target: String = second.before
+    let version: String = second.after
+    if version == "HTTP/1.0" {
+        head.close = true
+        head.http10 = true
+    } else if version != "HTTP/1.1" {
+        if version.len() == 8 && version.starts_with("HTTP/") {
+            head.refused = 505
+        } else {
+            head.refused = 400
+        }
+    }
+    if head.refused == 0 && head.method == null {
+        head.refused = 501
+    }
+    let start: usize
+    if !target.starts_with("/") {
+        // RFC 9112 3.2.2: a target in absolute form, `http://host/path`, as a client sends
+        // to a proxy, is served by its path; its host, as Go's, isn't read.
+        let found: ?usize = path_start(target)
+        if found == null {
+            if head.refused == 0 {
+                head.refused = 400
+            }
+            return
+        }
+        start = found
+    } else {
+        start = 0
+    }
+    let end: usize
+    let query: ?usize = target[start..].index_of("?")
+    if query != null {
+        end = start + query
+        head.query_text = target[(end + 1)..].clone()
+    } else {
+        end = target.len()
+    }
+    head.escaped_path = target[start..<end].clone()
+}
+
+// Where the path of `target`, a URI in absolute form, `scheme://authority/path?query`,
+// starts: at the `/` or `?` after the authority, or at its end where it has neither; null
+// where `target` is no such URI.
+fn path_start(target: String) ?usize {
+    let colon: ?usize = target.index_of(":")
+    if colon == null || colon == 0 || !token(target[..<colon]) {
+        return null
+    }
+    let rest: String = target[(colon + 1)..]
+    if rest.len() < 3 || !rest.starts_with("//") || rest[2] == '/' || rest[2] == '?' {
+        return null
+    }
+    for i in 2..<rest.len() {
+        if rest[i] == '/' || rest[i] == '?' {
+            return colon + 1 + i
+        }
+    }
+    return target.len()
+}
+
+// Whether `name` is a header's name: letters, digits and `!#$%&'*+-.^_`|~`.
+fn token(name: String) bool {
+    for b in name.bytes() {
+        let ok: bool = (
+            ascii::is_letter(b)
+            || ascii::is_digit(b)
+            || b == '-'
+            || b == '_'
+            || b == '.'
+            || b == '!'
+            || b == '#'
+            || b == '$'
+            || b == '%'
+            || b == '&'
+            || b == '\''
+            || b == '*'
+            || b == '+'
+            || b == '^'
+            || b == '`'
+            || b == '|'
+            || b == '~'
+        )
+        if !ok {
+            return false
+        }
+    }
+    return true
+}
+
+fn lower(text: String) String {
+    return ascii::lower(text)
+}
+
+// The number `text` is written as in decimal digits alone, or null.
+fn decimal(text: String) ?u64 {
+    if text.len() == 0 || text.len() > 18 {
+        return null
+    }
+    for b in text.bytes() {
+        if b < '0' || b > '9' {
+            return null
+        }
+    }
+    return u64.parse(text)
+}

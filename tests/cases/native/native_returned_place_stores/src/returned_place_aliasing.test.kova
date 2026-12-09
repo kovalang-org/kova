@@ -1,0 +1,163 @@
+// Native does not re-prove that a returned cell is the only part of its origin
+// in use: plain reads of the origin beside the borrowed cell, the same
+// cell included, must see each earlier write, and every replaced or failed
+// owner is dropped once.
+import std
+import std::testing
+
+struct Node {
+    xs: List<u64>,
+    ys: List<u64>,
+}
+
+fn (n: mut Node)->same() mut List<u64> in n {
+    return n.ys
+}
+
+fn add(a: mut u64, b: u64) {
+    a.* += b
+}
+
+fn twice(a: mut u64, b: u64, c: u64) {
+    a.* += b * c
+}
+
+test "a loop over the returned cell reads the same cell's first item each time" {
+    var n = Node{ xs: List<u64>.from([9]), ys: List<u64>.from([1, 2, 3]) }
+    for y in mut n->same() {
+        y.* += n.ys[0]
+    }
+    // ys[0] = 2 first, then later items see the new value: no hoisted load.
+    testing::expect(n.ys == [2, 4, 5] && n.xs == [9])
+}
+
+test "a same-cell and sibling plain read beside the returned map cell" {
+    var m = Map<u64, u64>.new()
+    m->put(5, 3)
+    m->put(6, 4)
+    add(mut m->at(5), m.at(5))
+    testing::expect(m.at(5) == 6)
+    add(mut m->at(5), m.at(6))
+    testing::expect(m.at(5) == 10)
+    twice(mut m->at(6), m.at(6), m.at(5))
+    testing::expect(m.at(6) == 44)
+}
+
+test "plain reads of an owning map's cells while one returned item is borrowed" {
+    var big = Map<u64, List<u64>>.new()
+    big->put(5, List<u64>.from([1]))
+    big->put(6, List<u64>.from([1, 2]))
+    add(mut big->at(5)[0], u64(big.at(6).len()) + big.at(5)[0])
+    testing::expect(big.at(5)[0] == 4)
+    for i in 0..<50 {
+        big->put(u64(i) + 100, List<u64>.from([u64(i)]))
+        add(mut big->at(5)[0], big.at(u64(i) + 100)[0])
+    }
+    testing::expect(big.at(5)[0] == 1229 && big.len() == 52)
+}
+
+struct Absent implements std::Error {
+    detail: String,
+}
+
+enum Shape {
+    Dot,
+    Named {
+        name: String,
+        tags: List<String>,
+    },
+}
+
+struct Shelf {
+    names: List<String>,
+    shapes: List<Shape>,
+    rows: List<List<String>>,
+}
+
+fn shelf() Shelf {
+    return Shelf{
+        names: List<String>.from(["a".clone(), "b".clone()]),
+        shapes: List<Shape>.from([
+            Shape.Named{ name: "n".clone(), tags: List<String>.from(["t".clone()]) },
+        ]),
+        rows: List<List<String>>.from([
+            List<String>.from(["r0".clone(), "r1".clone(), "r2".clone()]),
+        ]),
+    }
+}
+
+fn (s: mut Shelf)->name(i: usize) mut String!Absent in s {
+    if i >= s.names.len() {
+        return Absent{ detail: "no name ${i}" }
+    }
+    return s.names[i]
+}
+
+fn (s: mut Shelf)->shape(i: usize) mut Shape in s {
+    return s.shapes[i]
+}
+
+fn (s: mut Shelf)->row(i: usize) mut List<String> in s {
+    return s.rows[i]
+}
+
+fn text(ok: bool, made: mut u32) String!Absent {
+    made.* += 1
+    if !ok {
+        return Absent{ detail: "no text" }
+    }
+    return "made ${made}"
+}
+
+fn (s: mut Shelf)->store(i: usize, ok: bool, made: mut u32) !Absent {
+    try s->name(i).* = try text(ok, mut made)
+}
+
+fn (s: mut Shelf)->rename(i: usize) !Absent {
+    let n: mut String = mut try s->name(i)
+    n.* = "renamed".clone()
+    n.* = "renamed!".clone()
+}
+
+test "fallible destination and fallible value: each failure drops what was made, old cell untouched" {
+    var s: Shelf = shelf()
+    var made: u32 = 0
+    let a: !Absent = s->store(0, false, mut made)
+    testing::expect(
+        a.error != null && a.error.detail == "no text" && made == 1 && s.names[0] == "a",
+    )
+    let b: !Absent = s->store(9, true, mut made)
+    testing::expect(
+        b.error != null && b.error.detail == "no name 9" && made == 2 && s.names[0] == "a",
+    )
+    try s->store(1, true, mut made)
+    testing::expect(made == 3 && s.names[1] == "made 3" && s.names[0] == "a")
+    let c: !Absent = s->rename(7)
+    testing::expect(c.error != null && c.error.detail == "no name 7")
+    try s->rename(0)
+    testing::expect(s.names == ["renamed!", "made 3"])
+}
+
+test "projected and whole owner replacement through a returned place drops each old owner once" {
+    var s: Shelf = shelf()
+    s->row(0)[1] = "new".clone()
+    s->row(0)[1] = "newer".clone()
+    s->row(0).* = List<String>.from(["whole".clone()])
+    s->row(0)->push("pushed".clone())
+    testing::expect(s.rows[0] == ["whole", "pushed"])
+    s->shape(0).* = Shape.Dot
+    s->shape(0).* = Shape.Named{ name: "m".clone(), tags: List<String>.new() }
+    let slot: mut Shape = mut s->shape(0)
+    match slot {
+        Shape.Dot => testing::expect(false)
+        Shape.Named => {
+            slot.name = "replaced".clone()
+            slot.tags->push("x".clone())
+        }
+    }
+    let matched: Shape = s.shapes[0]
+    match matched {
+        Shape.Dot => testing::expect(false)
+        Shape.Named => testing::expect(matched.name == "replaced" && matched.tags == ["x"])
+    }
+}

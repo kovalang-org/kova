@@ -1,0 +1,124 @@
+import std
+import std::testing
+import std::time
+
+enum Failure implements std::Error {
+    Bad {
+        message: String,
+    },
+}
+
+fn value(n: u32) u32 {
+    return n
+}
+
+fn delayed(n: u32, io: std::Io) String!Failure {
+    if n == 1 {
+        try_sleep(io)
+    }
+    return "${n}"
+}
+
+fn try_sleep(io: std::Io) {
+    let result: !std::IoError = time::sleep(1ms, io)
+    testing::expect(result.error == null)
+}
+
+fn bad() String!Failure {
+    return Failure.Bad{ message: "group error".clone() }
+}
+
+fn shared(results: mut List<String>, io: std::Io) !Failure {
+    taskgroup (io) {
+        results->push(try spawn delayed(1, io))
+        results->push(try spawn delayed(2, io))
+    }
+}
+
+fn all_or_nothing(results: mut List<String>, io: std::Io) !Failure {
+    taskgroup (io, limit: 1) {
+        results->push(try spawn delayed(2, io))
+        results->push(try spawn bad())
+        results->push(try spawn delayed(3, io))
+    }
+}
+
+fn before_enqueue(s: own String) u32 {
+    let kept: String = own s
+    return u32(kept.len())
+}
+
+fn bad_index() usize!Failure {
+    return Failure.Bad{ message: "index error".clone() }
+}
+
+fn evaluate_indices(io: std::Io) !Failure {
+    var totals: [2]u32 = [0, 0]
+    taskgroup (io) {
+        totals[try bad_index()] += spawn before_enqueue("unsubmitted".clone())
+    }
+    testing::expect_eq(totals[0], 0)
+}
+
+test "results publish in spawn order after the join" (sim: testing::World) {
+    var results = List<String>.new()
+    let io: std::Io = sim.io()
+    try shared(mut results, io)
+    testing::expect_eq(results.len(), 2)
+    testing::expect(results[0] == "1")
+    testing::expect(results[1] == "2")
+}
+
+test "each enqueue saves its own destination index" (sim: testing::World) {
+    var totals: [2]u32 = [0, 0]
+    let last: u32
+    let io: std::Io = sim.io()
+    taskgroup (io) {
+        for j in 0..<4 {
+            totals[j % 2] += spawn value(u32(j))
+        }
+        last = spawn value(42)
+    }
+    testing::expect_eq(totals[0], 2)
+    testing::expect_eq(totals[1], 4)
+    testing::expect_eq(last, 42)
+}
+
+test "a failed group never publishes and drops initialized results" (sim: testing::World) {
+    var results = List<String>.new()
+    let io: std::Io = sim.io()
+    let result: !Failure = all_or_nothing(mut results, io)
+    testing::expect(result.error != null)
+    testing::expect_eq(results.len(), 0)
+}
+
+test "a failed index drops the prepared argument owner" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    testing::expect(evaluate_indices(io).error != null)
+}
+
+enum PlainFailure implements std::Error {
+    Bad,
+}
+
+fn plain_union(ok: bool) u32!PlainFailure {
+    if ok {
+        return 19
+    }
+    return PlainFailure.Bad
+}
+
+test "without try a union is published and does not cancel" (sim: testing::World) {
+    let first: u32!PlainFailure
+    let second: u32!PlainFailure
+    let io: std::Io = sim.io()
+    taskgroup (io, limit: 1) {
+        first = spawn plain_union(false)
+        second = spawn plain_union(true)
+    }
+    testing::expect(first.error != null)
+    if second.error != null {
+        panic("unexpected error")
+    }
+    testing::expect_eq(second, 19)
+}

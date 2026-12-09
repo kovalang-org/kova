@@ -1,0 +1,144 @@
+// A body read as JSON, one value: a request's, refused with
+// the status `std` answers, and a client's response's; the doors that write one are
+// `Response.json` and `ClientRequest.json`.
+import std
+import std::ascii
+import std::json
+import std::math
+import std::os
+import std::serde
+
+// Reads the request's whole body as JSON, at most `limit` bytes, one `T` through its
+// `deserialize` (`json::deserialize<T>`: unknown keys skipped). A previous body read panics.
+// A `content-type` other than `application/json` or a `+json` type, as
+// `application/merge-patch+json`, is refused before `100 Continue` (415), and a document
+// `T` can't read after the read (400, the fault as the body: `lines[2].qty: expected an
+// integer (byte 41)`, control characters escaped), both with `std::IoError.Other`. A body
+// past the limit fails with `std::IoError.TooLarge` (413).
+pub fn (req: mut Request)->read_json<T: serde::Deserialize>(
+    limit: usize,
+    io: std::Io,
+) T!std::IoError {
+    if req.body.read_started {
+        panic("req->read_json<T>(limit, io) needs an untouched body: call it once, instead of reading `req.body` first")
+    }
+    let content_type: ?String = req.headers.first("content-type")
+    if content_type == null || !json_media(content_type) {
+        return req.body->refuse_read(415, "")
+    }
+    let text: String = try req.body->read_all(limit, io)
+    let value: T!serde::DocumentError = json::deserialize<T>(own text)
+    if value.error != null {
+        return req.body->refuse_read(400, fault_text(value.error))
+    }
+    return value
+}
+
+// Reads the response's whole body as JSON, at most `limit` bytes, one `T` through its
+// `deserialize` (`json::deserialize<T>`: unknown keys skipped), as a request's `read_json`
+// does; its `content-type` isn't looked at. A previous body read panics. A body past the
+// limit fails with `std::IoError.TooLarge`, a document `T` can't read with `BadResponse`.
+// A client wait: `io_timed` needs a time limit somewhere on its chain.
+pub fn (response: mut ClientResponse)->read_json<T: serde::Deserialize>(
+    limit: usize,
+    io_timed: std::Io,
+) T!std::IoError {
+    timed("response->read_json", io_timed)
+    if response.body.read_started {
+        panic("response->read_json<T>(limit, io) needs an untouched body: call it once, instead of reading `response.body` first")
+    }
+    let text: String = try response.body->read_all(limit, io_timed)
+    let value: T!serde::DocumentError = json::deserialize<T>(own text)
+    if value.error != null {
+        return std::IoError.BadResponse
+    }
+    return value
+}
+
+// The most bytes of a 400's fault text, as sent: escaped, its location ` (byte N)` included.
+const FAULT_CAP: usize = 1024
+
+// `e` as a 400's body: its text with control bytes escaped (`escape_controls`), cut to
+// `FAULT_CAP` bytes with `…` where a long path or message (a client's key, a type's quote of
+// the client's text) is cut, the location ` (byte N)` always whole at its end.
+fn fault_text(e: serde::DocumentError) String {
+    let text: String = "${e}"
+    let location = " (byte ${e.offset})"
+    let bare: String = text[..<(text.len() - location.len())]
+    return "${escape_controls(bare, FAULT_CAP - location.len())}${location}"
+}
+
+// `application/json` or `application/…+json`, any case, parameters ignored.
+fn json_media(content_type: String) bool {
+    let end: usize = content_type.index_of(";") ?? content_type.len()
+    let media: String = content_type[..<end].trim()
+    let prefix = "application/"
+    if media.len() <= prefix.len() || !ascii::eq_ignore_case(media[..<prefix.len()], prefix) {
+        return false
+    }
+    let subtype: String = media[prefix.len()..]
+    if ascii::eq_ignore_case(subtype, "json") {
+        return true
+    }
+    let suffix = "+json"
+    return (
+        subtype.len() > suffix.len()
+        && ascii::eq_ignore_case(subtype[(subtype.len() - suffix.len())..], suffix)
+    )
+}
+
+// `text` with each control byte written as an escape, `\n`, `\r`, `\t` or `\xNN`, so a fault
+// that quotes the client's text can't break a log line or a terminal: C0, DEL, and the two
+// bytes of a C1 control in UTF-8 (U+0080 to U+009F, as U+009B, a terminal's CSI). At most
+// `cap` bytes: a longer text is cut where an escape or a character starts and ends in `…`,
+// the escapes `text` holds included (a path's key written `{:?}`: `\x7F`, `\"`, `\\`).
+fn escape_controls(text: String, cap: usize) String {
+    let mark = "…"
+    var out = ""
+    out->reserve(math::min(text.len(), cap))
+    // The length of `out` where it last could be cut, with room for `mark` after.
+    var cut: usize = 0
+    // The second byte of a C1 control, escaped as its first was.
+    var trail = false
+    // The bytes left of an escape `text` holds, after its `\`.
+    var quoted: usize = 0
+    for i in 0..<text.len() {
+        let b: u8 = text[i]
+        // A character's bytes after its first, a C1 control's second, and an escape's after
+        // its `\` go with their first.
+        if quoted == 0 && !trail && (b < 0x80 || b >= 0xc0) && out.len() + mark.len() <= cap {
+            cut = out.len()
+        }
+        if quoted > 0 {
+            quoted -= 1
+        } else if b == '\\' && i + 1 < text.len() && text[i + 1] == 'x' {
+            quoted = 3
+        } else if b == '\\' {
+            quoted = 1
+        }
+        if out.len() > cap {
+            break
+        }
+        let lead: bool = (
+            b == 0xc2 && i + 1 < text.len() && text[i + 1] >= 0x80 && text[i + 1] <= 0x9f
+        )
+        if b == '\n' {
+            out->append("\\n")
+        } else if b == '\r' {
+            out->append("\\r")
+        } else if b == '\t' {
+            out->append("\\t")
+        } else if b < 0x20 || b == 0x7f || lead || trail {
+            out->append("\\x")
+            os::append_hex_byte(mut out, b)
+        } else {
+            out->push(b)
+        }
+        trail = lead
+    }
+    if out.len() > cap {
+        out->keep_first(cut)
+        out->append(mark)
+    }
+    return out
+}

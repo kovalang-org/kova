@@ -1,0 +1,144 @@
+// `std::fs`'s functions on names on the real disk: links, a device, and a directory whose
+// mode refuses. Each test works in a directory of its own under `$TMPDIR`, which it removes
+// at its end; C tells whether the superuser runs it, whom no mode refuses.
+import c
+import std
+import std::env
+import std::fs
+import std::testing
+
+// A new directory, `name`, under `$TMPDIR`.
+fn fresh(name: String, io: std::Io) String!std::IoError {
+    let tmp: ?String = env::get("TMPDIR", io)
+    if tmp == null {
+        panic("TMPDIR is not set")
+    }
+    let dir = "${tmp}/links/${name}"
+    try fs::remove_tree(dir, io)
+    try fs::mkdir(dir, io)
+    return dir
+}
+
+// Writes `text` to a new file at `p`.
+fn create(p: String, text: String, io: std::Io) !std::IoError {
+    var to = try fs::FileWriter.open(p, fs::IfExists.Fail, io)
+    try to->write(text, io)
+}
+
+// The kind of what is at `p`, through links; null where nothing is.
+fn kind(p: String, io: std::Io) ?fs::Kind!std::IoError {
+    let found: ?fs::Stat = try fs::stat(p, io)
+    if found == null {
+        return null
+    }
+    return found.kind
+}
+
+test "stat goes through a link; readdir lists the link itself" (io: std::Io) {
+    let dir: String = try fresh("kinds", io)
+    try create("${dir}/f.txt", "abc", io)
+    try fs::mkdir("${dir}/d", io)
+    try fs::symlink("f.txt", "${dir}/to_file", io)
+    try fs::symlink("d", "${dir}/to_dir", io)
+    try fs::symlink("gone", "${dir}/dangling", io)
+    let through: ?fs::Stat = try fs::stat("${dir}/to_file", io)
+    if through == null {
+        panic("to_file leads nowhere")
+    }
+    testing::expect(through.kind == fs::Kind.File)
+    testing::expect_eq(through.size, 3)
+    let dir_kind: ?fs::Kind = try kind("${dir}/to_dir", io)
+    testing::expect(dir_kind == fs::Kind.Dir)
+    // A link to nothing is nothing there, as a missing part is.
+    let dangling: ?fs::Kind = try kind("${dir}/dangling", io)
+    testing::expect(dangling == null)
+    let listed: ?List<fs::DirEntry> = try fs::readdir(dir, io)
+    if listed == null {
+        panic("${dir} is missing")
+    }
+    testing::expect_eq(listed.len(), usize(5))
+    testing::expect(listed[0] == fs::DirEntry{ name: "d", kind: fs::Kind.Dir })
+    testing::expect(listed[1] == fs::DirEntry{ name: "dangling", kind: fs::Kind.Symlink })
+    testing::expect(listed[2] == fs::DirEntry{ name: "f.txt", kind: fs::Kind.File })
+    testing::expect(listed[3] == fs::DirEntry{ name: "to_dir", kind: fs::Kind.Symlink })
+    testing::expect(listed[4] == fs::DirEntry{ name: "to_file", kind: fs::Kind.Symlink })
+    // A listing through a link to a directory is the directory's.
+    let inside: ?List<fs::DirEntry> = try fs::readdir("${dir}/to_dir", io)
+    testing::expect(inside != null)
+    try fs::remove_tree(dir, io)
+}
+
+test "a device is another kind" (io: std::Io) {
+    let null_kind: ?fs::Kind = try kind("/dev/null", io)
+    testing::expect(null_kind == fs::Kind.Other)
+}
+
+test "mkdir goes through a link to a directory, and refuses one to a file" (io: std::Io) {
+    let dir: String = try fresh("mkdir", io)
+    try fs::mkdir("${dir}/real", io)
+    try create("${dir}/f.txt", "", io)
+    try fs::symlink("real", "${dir}/link", io)
+    try fs::symlink("f.txt", "${dir}/to_file", io)
+    try fs::symlink("gone", "${dir}/dangling", io)
+    try fs::mkdir("${dir}/link", io)
+    try fs::mkdir("${dir}/link/made", io)
+    let made: ?fs::Kind = try kind("${dir}/real/made", io)
+    testing::expect(made == fs::Kind.Dir)
+    testing::expect_err(fs::mkdir("${dir}/to_file", io), std::IoError.AlreadyExists)
+    testing::expect_err(fs::mkdir("${dir}/dangling", io), std::IoError.AlreadyExists)
+    try fs::remove_tree(dir, io)
+}
+
+test "remove and rename act on a link, not its target" (io: std::Io) {
+    let dir: String = try fresh("remove", io)
+    try create("${dir}/f.txt", "kept", io)
+    try fs::symlink("f.txt", "${dir}/link", io)
+    try fs::rename("${dir}/link", "${dir}/moved", io)
+    try fs::remove("${dir}/moved", io)
+    let left: ?List<fs::DirEntry> = try fs::readdir(dir, io)
+    if left == null {
+        panic("${dir} is missing")
+    }
+    testing::expect_eq(left.len(), usize(1))
+    testing::expect_eq(left[0].name, "f.txt")
+    try fs::remove_tree(dir, io)
+}
+
+test "remove_tree never goes through a link" (io: std::Io) {
+    let dir: String = try fresh("tree", io)
+    try fs::mkdir("${dir}/outside", io)
+    try create("${dir}/outside/precious.txt", "", io)
+    try fs::mkdir("${dir}/doomed/deep", io)
+    try fs::symlink("../../outside", "${dir}/doomed/deep/escape", io)
+    try fs::symlink("outside", "${dir}/alias", io)
+    try fs::remove_tree("${dir}/doomed", io)
+    // A link followed by `/` is the link.
+    try fs::remove_tree("${dir}/alias/", io)
+    let left: ?List<fs::DirEntry> = try fs::readdir(dir, io)
+    if left == null {
+        panic("${dir} is missing")
+    }
+    testing::expect_eq(left.len(), usize(1))
+    let precious: ?fs::Kind = try kind("${dir}/outside/precious.txt", io)
+    testing::expect(precious == fs::Kind.File)
+    try fs::remove_tree(dir, io)
+}
+
+#c(never_blocks)
+test "a permission refused is an error, not nothing there" (io: std::Io) {
+    // The superuser is refused nothing.
+    if c::geteuid() == 0 {
+        return
+    }
+    let dir: String = try fresh("modes", io)
+    try fs::mkdir("${dir}/shut/inner", io)
+    try create("${dir}/shut/f.txt", "", io)
+    try fs::chmod("${dir}/shut", 0o000, io)
+    testing::expect_err(fs::stat("${dir}/shut/f.txt", io), std::IoError.PermissionDenied)
+    testing::expect_err(fs::readdir("${dir}/shut", io), std::IoError.PermissionDenied)
+    testing::expect_err(fs::mkdir("${dir}/shut/inner/x", io), std::IoError.PermissionDenied)
+    testing::expect_err(fs::remove("${dir}/shut/f.txt", io), std::IoError.PermissionDenied)
+    testing::expect_err(fs::remove_tree("${dir}/shut", io), std::IoError.PermissionDenied)
+    try fs::chmod("${dir}/shut", 0o755, io)
+    try fs::remove_tree(dir, io)
+}

@@ -1,0 +1,100 @@
+import std
+import std::stdout
+import c
+
+struct Witness implements std::Cleanup {
+    stamp: i32,
+}
+
+// The wrapper that owns the witness ends it on the wrapper's own thread.
+#c(never_blocks)
+fn (witness: mut Witness)->cleanup() {
+    if c::read_stamp() != witness.stamp {
+        panic("an owned argument's cleanup left the wrapper's C thread")
+    }
+}
+
+struct Report {
+    in_place: bool,
+    sum: i64,
+    stamp: i32,
+    entered: i32,
+}
+
+#c(never_blocks)
+fn set_stamp(value: i32) {
+    c::set_stamp(value)
+}
+
+#c(never_blocks)
+fn saw_stamp(value: i32) bool {
+    return c::read_stamp() == value
+}
+
+// C starts an export on the thread that calls it, whatever its mark.
+#c(blocks)
+export fn entered(value: i32) i32 {
+    return c::read_stamp() - value
+}
+
+#c(never_blocks)
+fn from_c(value: i32) i32 {
+    c::set_stamp(value)
+    return c::through_c(entered, value)
+}
+
+// Seven numbers and the witness pass partly on the stack; the record returns through the caller's home.
+#c(blocks)
+fn hop(
+    a: i64,
+    b: i64,
+    c: i64,
+    d: i64,
+    e: i64,
+    f: i64,
+    g: i64,
+    stamp: i32,
+    witness: own Witness,
+    check: own fn(i32) bool,
+) Report {
+    let in_place: bool = c::read_stamp() == stamp
+    c::set_stamp(witness.stamp)
+    if !check(witness.stamp) {
+        panic("the callback left the wrapper's C thread")
+    }
+    return Report{
+        in_place: in_place,
+        sum: a + b + c + d + e + f + g,
+        stamp: witness.stamp,
+        entered: from_c(witness.stamp),
+    }
+}
+
+fn in_io_task(stamp: i32) bool {
+    set_stamp(stamp)
+    let report: Report = hop(1, 2, 3, 4, 5, 6, 7, stamp, Witness{ stamp: stamp + 1 }, saw_stamp)
+    if report.sum != 28 || report.stamp != stamp + 1 || report.entered != 0 {
+        panic("the wrapper's result did not come back whole")
+    }
+    let expected: i32
+    if report.in_place {
+        expected = stamp + 1
+    } else {
+        expected = stamp
+    }
+    if !saw_stamp(expected) {
+        panic("the caller did not resume with the expected C thread state")
+    }
+    if from_c(stamp + 2) != 0 {
+        panic("a C entry left the thread that called it")
+    }
+    return report.in_place
+}
+
+fn main(io: std::Io) !std::IoError {
+    let in_place: bool
+    taskgroup (io) {
+        in_place = spawn in_io_task(i32(41))
+    }
+    try stdout::print("blocking wrapper ran in place: ${in_place}\n", io)
+}

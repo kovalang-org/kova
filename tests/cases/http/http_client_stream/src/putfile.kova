@@ -1,0 +1,66 @@
+// Puts files to a server, each read and sent in pieces of 64 KiB, so a file of any size takes
+// no more memory than a piece; and the server they go to, which stores what fits.
+import std
+import std::fs
+import std::http
+
+// What the server said to a put: its status and its body; and how many pieces of the file
+// were read.
+pub struct Said {
+    pub status: u16,
+    pub text: String,
+    pub pieces: u32,
+}
+
+// Puts the file at `path` to `url`, a piece at a time: ten seconds to open, thirty for each
+// piece and for the answer, no limit on the whole. A server that refuses the upload, as with
+// a 413 for a full disk, stops the reading: the rest of the file would go nowhere.
+pub fn put_file(path: String, url: String, client: http::Client, io: std::Io) Said!std::IoError {
+    var from = try fs::FileReader.open(path, io)
+    let head = http::ClientRequest.new(http::Method.Put, url.clone())
+    var out = try http::ClientStream.open(client, head, io.within(10s))
+    var buf = List<u8>.filled(64 * 1024, 0)
+    var pieces: u32 = 0
+    for let piece = try from->read(mut buf, io) {
+        pieces += 1
+        let sent: http::Upload = try out->write(piece, io.within(30s))
+        if sent == http::Upload.Refused {
+            break
+        }
+    }
+    let io_answer: std::Io = io.within(30s)
+    var response: http::ClientResponse = try (own out).finish(io_answer)
+    let text: String = try response.body->read_all(1024, io_answer)
+    return Said{ status: response.status, text: own text, pieces: pieces }
+}
+
+// The server's disk: how many bytes a file may have, 0 when it is full.
+pub struct Disk {
+    pub room: usize,
+}
+
+pub fn routes() http::Routes<Disk> {
+    var table = http::Routes<Disk>.new()
+    table->add(http::Method.Put, "/files/{name}", store)
+    return table
+}
+
+// Reads the file whole and answers with its size and the sum of its bytes; a full disk
+// answers 413 at once, with the body unread.
+fn store(req: mut http::Request, disk: Disk, io: std::Io) http::Response!std::IoError {
+    if disk.room == 0 {
+        return http::Response.text(413, "the disk is full")
+    }
+    let name: String = req.parameter("name").clone()
+    let body: String = try req.body->read_all(disk.room, io)
+    return http::Response.text(201, "${name}: ${body.len()} bytes, sum ${sum(body)}")
+}
+
+// The sum of `bytes`.
+pub fn sum(bytes: []u8) u64 {
+    var total: u64 = 0
+    for b in bytes {
+        total += u64(b)
+    }
+    return total
+}

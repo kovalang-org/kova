@@ -1,0 +1,59 @@
+import std
+import std::http
+import std::httptest
+import std::net
+import std::testing
+
+pub struct App {}
+
+// Sets the status of an answer made with a body to one that has none, which `std` refuses
+// after the handler returns, in the connection's task.
+fn emptied(_: http::Request, _: App, _: std::Io) http::Response!std::IoError {
+    var answer = http::Response.text(200, "body")
+    answer.status = 204
+    return answer
+}
+
+test "a panic in the task of http::serve's connection names the serve" (sim: testing::World) {
+    var table = http::Routes<App>.new()
+    table->add(http::Method.Get, "/emptied", emptied)
+    let io: std::Io = sim.io()
+    var listener = try net::Listener.open("127.0.0.1:0", io)
+    let address = "127.0.0.1:${listener.port()}"
+    let shutdown = std::Stop.new()
+    taskgroup (io) {
+        spawn http::serve(
+            mut listener,
+            table,
+            App{},
+            http::Limits{ .. },
+            shutdown,
+            http::report_faults_to_stderr,
+            io,
+        )
+        try spawn ask(address, shutdown, io)
+    }
+}
+
+test "a panic in the task of httptest's handler names the call" (sim: testing::World) {
+    var table = http::Routes<App>.new()
+    table->add(http::Method.Get, "/emptied", emptied)
+    let io: std::Io = sim.io()
+    let got: String = try httptest::call_and_leave(
+        table,
+        App{},
+        http::ClientRequest.new(http::Method.Get, "http://httptest.test/emptied"),
+        4,
+        io,
+    )
+    testing::expect_eq(got, "")
+}
+
+fn ask(address: String, shutdown: std::Stop, io: std::Io) !std::IoError {
+    var conn = try net::Connection.open(address, io)
+    try conn->write("GET /emptied HTTP/1.1\r\nhost: shop\r\n\r\n", io)
+    var buf = List<u8>.filled(4096, 0)
+    let received: ?[]u8 = try conn->read(mut buf, io)
+    testing::expect(received == null || received.len() > 0)
+    shutdown.request()
+}

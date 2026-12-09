@@ -1,0 +1,160 @@
+import std
+import std::testing
+
+fn ascending(a: u64, b: u64) bool {
+    return a < b
+}
+
+fn first(xs: []u64) u64 {
+    return xs[0]
+}
+
+fn set_first(xs: mut []u64, value: u64) {
+    if xs.len() == 0 {
+        return
+    }
+    xs[0] = value
+}
+
+enum Empty implements std::Error {
+    List,
+}
+
+fn require_items(xs: mut []u64) !Empty {
+    if xs.len() == 0 {
+        return Empty.List
+    }
+    xs[0] += 1
+}
+
+fn check_items(cell: std::Mutex<List<u64>>) !Empty {
+    lock mut cell {
+        try require_items(mut cell)
+    }
+}
+
+test "held List is a slice operand under Mutex" {
+    let cell = std::Mutex<List<u64>>.new(List<u64>.from([3, 1, 2]))
+    lock mut cell {
+        cell->sort_by(ascending)
+        testing::expect_eq(first(cell), 1)
+        cell->reverse()
+        testing::expect_eq(first(cell), 3)
+        set_first(mut cell, 7)
+    }
+    lock cell {
+        testing::expect(cell.contains(7))
+        testing::expect(!cell.contains(3))
+    }
+}
+
+test "callee error unlocks and an empty held List can regrow" {
+    let cell = std::Mutex<List<u64>>.new(List<u64>.new())
+    testing::expect(check_items(cell).error != null)
+    lock mut cell {
+        set_first(mut cell, 10)
+        cell->push(41)
+        set_first(mut cell, 42)
+        testing::expect_eq(first(cell), 42)
+    }
+}
+
+fn check_write(cell: std::ReadWriteMutex<List<u64>>) {
+    lock mut cell {
+        cell->sort_by(ascending)
+        testing::expect_eq(first(cell), 1)
+        cell->reverse()
+        testing::expect_eq(first(cell), 3)
+        set_first(mut cell, 5)
+    }
+}
+
+fn check_read(cell: std::ReadWriteMutex<List<u64>>) {
+    lock cell {
+        testing::expect_eq(first(cell), 5)
+        testing::expect(cell.contains(2))
+        testing::expect(!cell.contains(3))
+    }
+}
+
+test "held List is read-only under a shared hold and writable under an exclusive hold" {
+    let cell = std::ReadWriteMutex<List<u64>>.new(List<u64>.from([3, 1, 2]))
+    check_write(cell)
+    check_read(cell)
+}
+
+struct OptionalItems {
+    values: ?List<String>,
+}
+
+test "a narrowed optional List and String item length under a read hold" {
+    let cell = std::ReadWriteMutex<OptionalItems>.new(
+        OptionalItems{ values: List<String>.from(["abc".clone()]) },
+    )
+    lock cell {
+        if cell.values != null {
+            testing::expect_eq(cell.values.len(), 1)
+            testing::expect_eq(cell.values[0].len(), 3)
+        } else {
+            panic("missing held List")
+        }
+    }
+}
+
+fn fail_inside(xs: mut []u64, at: usize) {
+    xs[at] = 99
+}
+
+test "panic in a callee with a held slice" panics "index 1 is out of range for a length of 1" {
+    let cell = std::ReadWriteMutex<List<u64>>.new(List<u64>.from([10]))
+    lock mut cell {
+        fail_inside(mut cell, 1)
+    }
+}
+
+fn independent_worker(value: u64) {
+    let cell = std::Mutex<List<u64>>.new(List<u64>.from([value, 1]))
+    lock mut cell {
+        cell->sort_by(ascending)
+        cell->reverse()
+        testing::expect_eq(first(cell), value)
+    }
+}
+
+test "real tasks each form a slice under their own hold" (io: std::Io) {
+    taskgroup (io) {
+        spawn independent_worker(4)
+        spawn independent_worker(5)
+    }
+}
+
+struct SharedItems {
+    cell: std::ReadWriteMutex<List<u64>>,
+}
+
+fn (shared: SharedItems).reorder() {
+    lock mut shared.cell {
+        shared.cell->sort_by(ascending)
+        shared.cell->reverse()
+    }
+}
+
+fn (shared: SharedItems).check() {
+    lock shared.cell {
+        testing::expect(shared.cell.contains(3))
+        testing::expect(shared.cell.contains(1))
+    }
+}
+
+test "real readers and writers borrow slices under the same ReadWriteMutex" (io: std::Io) {
+    let shared = SharedItems{ cell: std::ReadWriteMutex<List<u64>>.new(List<u64>.from([3, 1, 2])) }
+    taskgroup (io) {
+        spawn shared.check()
+        spawn shared.reorder()
+        spawn shared.check()
+        spawn shared.reorder()
+    }
+    lock shared.cell {
+        testing::expect_eq(first(shared.cell), 3)
+    }
+}

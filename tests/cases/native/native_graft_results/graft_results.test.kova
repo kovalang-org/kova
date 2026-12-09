@@ -1,0 +1,236 @@
+// Release grafts whose callee has one `ret` of a value an operation defines hand that
+// operation's result to the caller with no block parameter. Each test
+// puts such a callee where the result's bytes or its ownership could go wrong: a loop of
+// temporaries, a bounds check or a flagged drop between the defining operation and the
+// return, three levels of grafts, chained calls, list slots and early exits in the
+// caller. Each figure is the development build's, which makes calls; `tests.txt` runs
+// the tests under the sanitizers too (a lost or doubled drop).
+import std
+import std::testing
+
+struct Entry {
+    key: String,
+    value: String,
+    weight: u64,
+}
+
+struct Outer {
+    k: u8,
+    e: Entry,
+    w: u64,
+    tail: String,
+}
+
+struct Holder<T> {
+    item: T,
+    n: u64,
+}
+
+enum Bad implements std::Error {
+    Odd,
+}
+
+fn make(i: u64) Entry {
+    return Entry{ key: "key-${i}", value: "value-${i * 7}", weight: i }
+}
+
+fn (e: Entry).score() u64 {
+    return e.weight * 1000 + u64(e.key.len()) * 10 + u64(e.value.len())
+}
+
+// The returned owner is built before a loop of temporaries and returned after it.
+fn looped(i: u64) Entry {
+    var e = Entry{ key: "k${i}", value: "v${i * 3}", weight: i }
+    var n: u64 = 0
+    for j in u64(0)..<(i % 5) {
+        let t: Entry = make(j + i)
+        n += t.weight + u64(t.key.len())
+    }
+    e.weight += n % 3
+    return e
+}
+
+// One return: the local is moved out after later temporaries are made and dropped.
+fn built(i: u64, s: own String) Entry {
+    let r = Entry{ key: own s, value: "v${i}", weight: i }
+    let tmp: Entry = make(i + 1)
+    let tmp2: Entry = make(i + 2)
+    let w: u64 = tmp.weight + tmp2.weight
+    return Entry{ key: own r.key, value: "${r.value}/${w}", weight: r.weight + w }
+}
+
+// A record built, a bounds check, then the outer record returned.
+fn checked_outer(xs: []u64, i: u64, s: own String) Outer {
+    let e = Entry{ key: own s, value: "x${i}", weight: i }
+    let w: u64 = xs[usize(i) % xs.len()]
+    return Outer{ k: u8(i % 200), e: own e, w: w, tail: "t${w}" }
+}
+
+fn nest3(i: u64) Outer {
+    return Outer{ k: 1, e: built(i, "n${i}"), w: i, tail: make(i).key }
+}
+
+fn (a: own Entry).combine(b: Entry) Entry {
+    return Entry{ key: own a.key, value: "${a.value}+${b.value}", weight: a.weight + b.weight }
+}
+
+// A mutable local reassigned in a loop and returned after it.
+fn last(n: u64) Entry {
+    var e: Entry = make(0)
+    var i: u64 = 0
+    for i < n {
+        e = make(i * 2)
+        i += 1
+    }
+    return e
+}
+
+fn held<T>(x: own T, n: u64) Holder<T> {
+    return Holder<T>{ item: own x, n: n }
+}
+
+fn (acc: own Entry).merge(i: u64) Entry {
+    return Entry{ key: own acc.key, value: "${acc.value.len()}:${i}", weight: acc.weight + i }
+}
+
+fn even(i: u64) u64!Bad {
+    if i % 2 == 1 {
+        return Bad.Odd
+    }
+    return i * 3
+}
+
+fn wrap_even(i: u64) u64!Bad {
+    let r: u64 = try even(i)
+    return r + 1
+}
+
+fn maybe(i: u64) ?Entry {
+    let e: ?Entry = make(i)
+    return e
+}
+
+fn (e: own Entry).consume() u64 {
+    let k: String = own e.key
+    return e.weight + u64(k.len()) * 0
+}
+
+// The returned local is moved out before a flagged drop of another local, which runs
+// on one path only, between the move and the return.
+fn cond_move(i: u64) Entry {
+    let a: Entry = make(i)
+    let b: Entry = make(i + 1)
+    if i % 2 == 0 {
+        let n: u64 = (own a).consume()
+        testing::expect_eq(n, i)
+    }
+    return b
+}
+
+fn find_first(limit: u64) u64 {
+    for i in u64(0)..<100 {
+        let e: Entry = cond_move(i)
+        if e.weight > limit {
+            return e.weight * 10 + u64(e.key.len())
+        }
+        let f: Entry = built(i, "q${i}")
+        if f.weight == 3 {
+            break
+        }
+    }
+    return 1
+}
+
+test "a returned owner built before a loop of temporaries" {
+    var total: u64 = 0
+    for i in u64(0)..<40 {
+        let e: Entry = looped(i)
+        let f: Entry = make(i + 100)
+        let g: Entry = make(i + 200)
+        total += e.score() + f.weight + g.weight
+    }
+    testing::expect_eq(total, 818782)
+}
+
+test "results pushed to a list and stored into list slots" {
+    var xs = List<Entry>.new()
+    for i in u64(0)..<30 {
+        xs->push(built(i, "s${i}"))
+    }
+    for i in u64(0)..<30 {
+        xs[usize(i)] = built(i + 50, "r${i}")
+        let t: Entry = make(i)
+        testing::expect_eq(t.weight, i)
+    }
+    var total: u64 = 0
+    for e in xs {
+        total += e.score()
+    }
+    testing::expect_eq(total, 5896010)
+}
+
+test "an outer record whose part is built before a bounds check" {
+    let xs: [4]u64 = [5, 6, 7, 8]
+    var total: u64 = 0
+    for i in u64(0)..<25 {
+        let o: Outer = checked_outer(xs, i, "c${i}")
+        let p: Entry = make(i + 9)
+        total += u64(o.k) + o.e.score() + o.w + u64(o.tail.len()) + p.weight
+    }
+    testing::expect_eq(total, 301751)
+}
+
+test "three levels of grafts and chained calls in one block" {
+    var total: u64 = 0
+    for i in u64(0)..<25 {
+        let o: Outer = nest3(i)
+        let c: Entry = built(i, "a${i}").combine(built(i + 1, "b${i}"))
+        let d: Entry = make(i).combine(looped(i).combine(last(i % 4)))
+        total += o.e.score() + u64(o.tail.len()) + c.score() + d.score()
+    }
+    testing::expect_eq(total, 3654791)
+}
+
+test "a reassigned local returned after its loop; a result carried around a loop" {
+    var acc: Entry = make(1)
+    var total: u64 = 0
+    for i in u64(0)..<30 {
+        acc = (own acc).merge(i)
+        let l: Entry = last(i % 7)
+        total += l.score()
+    }
+    testing::expect_eq(acc.weight, 436)
+    testing::expect_eq(acc.value, "4:29")
+    testing::expect_eq(total, 121770)
+}
+
+test "generic holders, optionals and error unions through grafts" {
+    var total: u64 = 0
+    for i in u64(0)..<20 {
+        let h: Holder<Entry> = held(make(i), i)
+        let hh: Holder<Holder<String>> = held(held("s${i}", i + 1), i + 2)
+        total += h.item.score() + h.n + u64(hh.item.item.len()) + hh.item.n + hh.n
+        let m: ?Entry = maybe(i)
+        if m != null {
+            total += m.weight
+        }
+        let y: u64!Bad = wrap_even(i)
+        if y.error != null {
+            total += 7
+        } else {
+            total += y
+        }
+    }
+    testing::expect_eq(total, 192483)
+}
+
+test "a flagged drop between the moved-out result and its return; early exits in the caller" {
+    var total: u64 = 0
+    for i in u64(0)..<30 {
+        let e: Entry = cond_move(i)
+        let g: Entry = make(i + 7)
+        total += e.score() + g.weight
+        total += find_first(i % 3)
+    }
+    testing::expect_eq(total, 467780)
+}

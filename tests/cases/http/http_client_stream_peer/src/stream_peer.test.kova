@@ -1,0 +1,174 @@
+import std
+import std::fs
+import std::http
+import std::net
+import std::testing
+import std::time
+
+// What the client does after `open`, with a second's pause, which lets the peer act first.
+enum Send implements std::Equality {
+    // Two pieces, then `discard`.
+    Discard,
+    // A piece, then a file's open that fails.
+    Fails,
+    // Three pieces, then `finish`.
+    Whole,
+    // A piece at a time from a source with no end, until the peer refuses, then `finish`.
+    Endless,
+}
+
+// What the peer does with the one connection it accepts.
+enum Peer implements std::Equality {
+    // Reads all that comes to the client's close.
+    Listens,
+    // Reads the head and the body to its last chunk, then answers 201.
+    Answers,
+    // Reads the head, then closes with no answer.
+    Closes,
+    // Reads the head, answers 200, then reads the body to its last chunk.
+    AnswersFirst,
+    // Reads the head, answers 403, then reads all that comes to the client's close.
+    Refuses,
+    // Reads the head, sends `100 Continue`, then reads the body to its last chunk and answers
+    // 201.
+    Continues,
+}
+
+// Runs the peer, `peer`, beside the client stream, `send`.
+fn (send: Send).with_peer(peer: Peer, io: std::Io) String!std::IoError {
+    var listener = try net::Listener.open("peer:80", io)
+    let client = http::Client.new(http::ClientConfig.standard())
+    let read: String!std::IoError
+    let got: String
+    taskgroup (io) {
+        read = spawn peer.run(mut listener, io)
+        got = spawn send.run(client, io)
+    }
+    if read.error != null {
+        return read.error
+    }
+    return "${got} | ${read}"
+}
+
+// What the client stream saw, or the kind of the error that ended it.
+fn (send: Send).run(client: http::Client, io: std::Io) String {
+    let got: String!std::IoError = send.stream(client, io)
+    if got.error != null {
+        return "${got.error}"
+    }
+    return got
+}
+
+fn (send: Send).stream(client: http::Client, io: std::Io) String!std::IoError {
+    let io_stream: std::Io = io.within(30s)
+    var head = http::ClientRequest.new(http::Method.Put, "http://peer/files/a.txt")
+    head.headers->put("content-type", "text/plain")
+    var out = try http::ClientStream.open(client, head, io_stream)
+    try time::sleep(1s, io)
+    if send == Send.Discard {
+        testing::expect(try out->write("one ", io_stream) == http::Upload.Sent)
+        testing::expect(try out->write("two", io_stream) == http::Upload.Sent)
+        (own out).discard()
+        return "discard"
+    }
+    if send == Send.Fails {
+        testing::expect(try out->write("one ", io_stream) == http::Upload.Sent)
+        try fs::FileReader.open("missing.txt", io)
+        (own out).discard()
+        return "never"
+    }
+    var count: u32 = 0
+    if send == Send.Endless {
+        for {
+            let sent: http::Upload = try out->write("tick ", io_stream)
+            if sent == http::Upload.Refused {
+                break
+            }
+            count += 1
+        }
+    } else {
+        for piece in ["one ", "two ", "three"] {
+            let sent: http::Upload = try out->write(piece, io_stream)
+            if sent == http::Upload.Sent {
+                count += 1
+            }
+        }
+    }
+    var response: http::ClientResponse!std::IoError = (own out).finish(io_stream)
+    if response.error != null {
+        return "sent ${count}, ${response.error}"
+    }
+    let text: String = try response.body->read_all(1024, io_stream)
+    return "sent ${count}, ${response.status} ${text}"
+}
+
+fn (peer: Peer).run(listener: mut net::Listener, io: std::Io) String!std::IoError {
+    let conn: net::Connection = try listener->accept(io)
+    let halves: net::Halves = (own conn).split()
+    var input = std::BufferedReader<net::ReadHalf>.new(own halves.reader)
+    var output: net::WriteHalf = own halves.writer
+    if peer == Peer.Listens {
+        return try rest_of(mut input, io)
+    }
+    for {
+        let line: ?String = try input->read_line(65536, io)
+        if line == null || line.len() == 0 {
+            break
+        }
+    }
+    if peer == Peer.Continues {
+        try output->write("HTTP/1.1 100 Continue\r\n\r\n", io)
+    }
+    if peer == Peer.Answers || peer == Peer.Continues {
+        let body: String = try chunks_of(mut input, io)
+        try output->write(answer(201, "stored"), io)
+        return body
+    }
+    if peer == Peer.AnswersFirst {
+        try output->write(answer(200, "early"), io)
+        return try chunks_of(mut input, io)
+    }
+    if peer == Peer.Refuses {
+        try output->write(answer(403, "no"), io)
+        return try rest_of(mut input, io)
+    }
+    return ""
+}
+
+fn answer(status: u16, text: String) String {
+    return "HTTP/1.1 ${status} X\r\ncontent-length: ${text.len()}\r\n\r\n${text}"
+}
+
+// All that comes to the client's close.
+fn rest_of(input: mut std::BufferedReader<net::ReadHalf>, io: std::Io) String!std::IoError {
+    var got = List<u8>.new()
+    var buf = List<u8>.filled(4096, 0)
+    for {
+        let n: ?[]u8 = try input->read(mut buf, io)
+        if n == null {
+            return String.from(own got)
+        }
+        got->append(n)
+    }
+}
+
+// The chunks of a body, to the last, each chunk's bytes on a line of their own, joined by
+// `|`.
+fn chunks_of(input: mut std::BufferedReader<net::ReadHalf>, io: std::Io) String!std::IoError {
+    var got = ""
+    for {
+        let size: ?String = try input->read_line(64, io)
+        if size == null || size == "0" {
+            break
+        }
+        let piece: ?String = try input->read_line(65536, io)
+        if piece == null {
+            break
+        }
+        if got.len() > 0 {
+            got->append("|")
+        }
+        got->append(piece)
+    }
+    return got
+}

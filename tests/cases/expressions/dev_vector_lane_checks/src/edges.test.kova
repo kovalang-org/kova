@@ -1,0 +1,168 @@
+import std::math
+import std::simd
+import std::testing
+
+test "a lone NaN wins on either side without losing its bits" {
+    let n = f64x4.filled(f64.from_bits(0xfff8000000000007))
+    let x = f64x4.filled(1.0)
+    let lo: f64x4 = simd::min(n, x)
+    let hi: f64x4 = simd::max(x, n)
+    testing::expect(f64.to_bits(lo.min()) == 0xfff8000000000007)
+    testing::expect(f64.to_bits(hi.max()) == 0xfff8000000000007)
+    let rlo: f64x4 = simd::min(x, n)
+    let rhi: f64x4 = simd::max(n, x)
+    testing::expect(f64.to_bits(rlo.min()) == 0xfff8000000000007)
+    testing::expect(f64.to_bits(rhi.max()) == 0xfff8000000000007)
+    testing::expect(!(x > n).any())
+    testing::expect(!(n >= x).any())
+}
+
+test "float division is IEEE in both chunks" {
+    let m = mask32x8.lanes_below(4)
+    let p = f32x8.filled(0.0)
+    let n = f32x8.filled(-0.0)
+    let q = f32x8.filled(1.0) / m.select(p, n)
+    testing::expect(((q == f32x8.filled(f32.INF)) & m).count() == 4)
+    testing::expect(((q == f32x8.filled(-f32.INF)) & ~m).count() == 4)
+    testing::expect(((p / p) != (p / p)).all())
+}
+
+test "sum pairs opposite halves before adding the smaller terms" {
+    let p = mask32x8.lanes_below(1)
+    let n = mask32x8.lanes_below(5) & ~mask32x8.lanes_below(4)
+    let ones: mask32x8 = (
+        (mask32x8.lanes_below(2) & ~p) | (mask32x8.lanes_below(6) & ~mask32x8.lanes_below(5))
+    )
+    let v: f32x8 = p.select(
+        f32x8.filled(16777216.0),
+        n.select(f32x8.filled(-16777216.0), ones.select(f32x8.filled(1.0), f32x8.filled(0.0))),
+    )
+    // Lanes 0 and 4 cancel, and lanes 1 and 5 give 2. A sequential sum
+    // or a sum of adjacent pairs loses a 1 in rounding 16777216 + 1.
+    testing::expect(f32.to_bits(v.sum()) == f32.to_bits(2.0))
+}
+
+test "min and max reductions follow the halving tree, not lane order" {
+    let a = f32x8.filled(f32.from_bits(0x7fc00001))
+    let b = f32x8.filled(f32.from_bits(0x7fc00002))
+    let n = f32x8.filled(1.0)
+    let m = mask32x8.lanes_below(4)
+    // Fold order is 0, 4, 2, 6, 1, 5, 3, 7. Lane 4 precedes lane 1.
+    let v: f32x8 = (mask32x8.lanes_below(2) & ~mask32x8.lanes_below(1)).select(
+        a,
+        (mask32x8.lanes_below(5) & ~m).select(b, n),
+    )
+    testing::expect(f32.to_bits(v.min()) == 0x7fc00001)
+    testing::expect(f32.to_bits(v.max()) == 0x7fc00002)
+    let z: f32x8 = m.select(f32x8.filled(-0.0), f32x8.filled(0.0))
+    testing::expect(f32.to_bits(z.min()) == 0x80000000)
+    testing::expect(f32.to_bits(z.max()) == 0)
+}
+
+test "byte multiplication wraps each signed and unsigned lane" {
+    let a: i8x32 = mask8x32.lanes_below(17).select(i8x32.filled(-127), i8x32.filled(100))
+    let b: i8x32 = a *% i8x32.filled(3)
+    testing::expect(b.min() == -125)
+    testing::expect(b.max() == 44)
+    testing::expect(b.sum() == -1465)
+    let c = u8x16.filled(250) *% u8x16.filled(3)
+    testing::expect(c.sum() == 3808)
+}
+
+test "u64 compares across bit 63 and distinguish the low dwords" {
+    let x: u64x4 = (
+        mask64x4
+        .lanes_below(2)
+        .select(u64x4.filled(0x8000000000000000), u64x4.filled(0x8000000000000002))
+    )
+    let y: u64x4 = (
+        mask64x4
+        .lanes_below(2)
+        .select(u64x4.filled(0x7fffffffffffffff), u64x4.filled(0x8000000000000003))
+    )
+    testing::expect(((x > y) & mask64x4.lanes_below(2)).count() == 2)
+    testing::expect(((x < y) & ~mask64x4.lanes_below(2)).count() == 2)
+    testing::expect((x != y).all())
+    testing::expect((x <= x).all())
+    testing::expect((x >= x).all())
+    testing::expect((x == x).all())
+}
+
+test "signed sum checks the exact total, not intermediate overflow" {
+    let v: i64x4 = mask64x4.lanes_below(2).select(i64x4.filled(i64.MAX), i64x4.filled(i64.MIN))
+    testing::expect(v.sum() == -2)
+}
+
+test "maximum allowed variable shift and zero count" {
+    let amounts: u8x32 = mask8x32.lanes_below(17).select(u8x32.filled(0), u8x32.filled(7))
+    testing::expect((u8x32.filled(1) << amounts).sum() == 1937)
+}
+
+test "shift rejects a count equal to the width in the last lane" panics "shift amount out of range" {
+    let amounts: u8x32 = mask8x32.lanes_below(31).select(u8x32.filled(1), u8x32.filled(8))
+    testing::expect((u8x32.filled(1) << amounts).max() == 0)
+}
+
+test "shift rejects a count the CPU would mask to zero" panics "shift amount out of range" {
+    let amounts: u64x4 = mask64x4.lanes_below(3).select(u64x4.filled(1), u64x4.filled(128))
+    testing::expect((u64x4.filled(1) >> amounts).max() == 0)
+}
+
+fn narrow_lane(x: f64x4) i8 {
+    return i8(x.max())
+}
+
+test "float to int checks the truncated scalar after reduction" {
+    testing::expect(narrow_lane(f64x4.filled(127.75)) == 127)
+    testing::expect(narrow_lane(f64x4.filled(-128.75)) == -128)
+}
+
+test "float to int rejects an out of range reduced lane" panics "conversion out of range" {
+    let v: f64x4 = mask64x4.lanes_below(3).select(f64x4.filled(0.0), f64x4.filled(128.0))
+    testing::expect(narrow_lane(v) == 0)
+}
+
+test "float to int rejects a NaN reduced lane" panics "conversion out of range" {
+    let v: f64x4 = mask64x4.lanes_below(3).select(f64x4.filled(0.0), f64x4.filled(f64.NAN))
+    testing::expect(narrow_lane(v) == 0)
+}
+
+fn mixed_bank(
+    a: f64,
+    b: f64,
+    c: f64,
+    d: f64,
+    e: f64,
+    f: f64,
+    g: f64,
+    wide: f64x4,
+    last: f64x2,
+    spill: f64,
+    tail: f64x2,
+) f64 {
+    // XMM7 is still available to last after wide goes entirely to the stack.
+    // The stack then contains a scalar, padding, and another vector.
+    let rounded: f64x4 = simd::round(wide)
+    return a + b + c + d + e + f + g + rounded.sum() + last.sum() + spill + tail.sum()
+}
+
+test "mixed XMM arguments with partial exhaustion, and live vectors across libm" {
+    let last = f64x2.filled(16.0)
+    let tail = f64x2.filled(32.0)
+    let keep: f64x4 = mask64x4.lanes_below(3).select(f64x4.filled(4.0), f64x4.filled(8.0))
+    let total: f64 = mixed_bank(
+        1.0,
+        2.0,
+        3.0,
+        4.0,
+        5.0,
+        6.0,
+        7.0,
+        f64x4.filled(2.5),
+        last,
+        11.0,
+        tail,
+    )
+    testing::expect(total + keep.sum() == 167.0)
+    testing::expect(f64.to_bits(math::copysign(0.0, -1.0)) == 0x8000000000000000)
+}

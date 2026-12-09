@@ -1,0 +1,73 @@
+import std
+import std::http
+import std::net
+import std::testing
+
+test "a buffered response line still needs a time limit" (
+    sim: testing::World,
+) panics "input->read_line waits on an io with no time limit" {
+    let io: std::Io = sim.io()
+    try BufferRead.Line.with_buffered_response(io)
+}
+
+test "buffered response bytes still need a time limit" (
+    sim: testing::World,
+) panics "input->read waits on an io with no time limit" {
+    let io: std::Io = sim.io()
+    try BufferRead.Bytes.with_buffered_response(io)
+}
+
+test "a response line under two buffers still needs a time limit" (
+    sim: testing::World,
+) panics "input->read_line waits on an io with no time limit" {
+    let io: std::Io = sim.io()
+    try BufferRead.NestedLine.with_buffered_response(io)
+}
+
+enum BufferRead implements std::Equality {
+    Line,
+    Bytes,
+    NestedLine,
+}
+
+fn (mode: BufferRead).with_buffered_response(io: std::Io) !std::IoError {
+    var listener = try net::Listener.open("peer:80", io)
+    let plan: [_]String = [ok("one\ntwo\n")]
+    let accepted: u32
+    taskgroup (io) {
+        accepted = try spawn peer(mut listener, plan, io)
+        try spawn mode.read_buffered_response(io)
+    }
+    testing::expect_eq(accepted, 1)
+}
+
+fn (mode: BufferRead).read_buffered_response(io: std::Io) !std::IoError {
+    let client = http::Client.new(http::ClientConfig.standard())
+    let request = http::ClientRequest.new(http::Method.Get, "http://peer/items")
+    let io_request: std::Io = io.within(5s)
+    let response: http::ClientResponse = try client.send(request, io_request)
+    var input = std::BufferedReader<http::Body>.new(own response.body)
+    if mode == BufferRead.NestedLine {
+        var nested = std::BufferedReader<std::BufferedReader<http::Body>>.new(own input)
+        return try read_from_buffer(mut nested, true, io)
+    }
+    try read_from_buffer(mut input, mode == BufferRead.Line, io)
+}
+
+fn read_from_buffer<R: std::Reader>(
+    input: mut std::BufferedReader<R>,
+    line: bool,
+    io: std::Io,
+) !std::IoError {
+    let first: ?String = try input->read_line(32, io.within(5s))
+    testing::expect(first != null && first == "one")
+    testing::expect_err(input->read_line(32, io.within(0s)), std::IoError.TimedOut)
+    if line {
+        let next: ?String = try input->read_line(32, io)
+        testing::expect(next != null && next == "two")
+    } else {
+        var buf: [1]u8 = [0]
+        let count: ?[]u8 = try input->read(mut buf, io)
+        testing::expect(count != null && count.len() == 1 && count[0] == 't')
+    }
+}

@@ -1,0 +1,85 @@
+import std
+import std::http
+import std::net
+import std::testing
+
+// A client wait whose `io` has no time limit anywhere on its chain panics before anything
+// goes out: the call's line, and the fix.
+
+test "a send with no time limit panics" (sim: testing::World) {
+    let client = http::Client.new(http::ClientConfig.standard())
+    let io: std::Io = sim.io()
+    let response: http::ClientResponse!std::IoError = send_untimed(client, io)
+    testing::expect(response.error != null)
+}
+
+test "a body read with no time limit panics" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var listener = try net::Listener.open("shop:80", io)
+    let shutdown = std::Stop.new()
+    let app = App{ client: http::Client.new(http::ClientConfig.standard()) }
+    taskgroup (io) {
+        spawn http::serve(
+            mut listener,
+            own routes(),
+            app,
+            http::Limits{ .. },
+            shutdown,
+            http::report_faults_to_stderr,
+            io,
+        )
+        try spawn read_untimed(shutdown, io)
+    }
+}
+
+// The head within five seconds, then the body through the test's own `io`.
+fn read_untimed(shutdown: std::Stop, io: std::Io) !std::IoError {
+    let client = http::Client.new(http::ClientConfig.standard())
+    var response: http::ClientResponse = try client.send(
+        http::ClientRequest.new(http::Method.Get, "http://shop/items/1"),
+        io.within(5s),
+    )
+    let body: String = try response.body->read_all(1024, io)
+    shutdown.request()
+    testing::expect_eq(body, "item 1")
+}
+
+// A limit narrowed in a task's caller reaches the task's wait: no panic.
+test "a limit anywhere on the chain is enough" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let io_run: std::Io = io.within(30s)
+    var listener = try net::Listener.open("shop:80", io)
+    let shutdown = std::Stop.new()
+    let app = App{ client: http::Client.new(http::ClientConfig.standard()) }
+    let got: String
+    taskgroup (io) {
+        spawn http::serve(
+            mut listener,
+            own routes(),
+            app,
+            http::Limits{ .. },
+            shutdown,
+            http::report_faults_to_stderr,
+            io,
+        )
+        got = try spawn fetch_under(shutdown, io_run)
+    }
+    testing::expect_eq(got, "item 2")
+}
+
+fn fetch_under(shutdown: std::Stop, io: std::Io) String!std::IoError {
+    let client = http::Client.new(http::ClientConfig.standard())
+    var response: http::ClientResponse = try client.send(
+        http::ClientRequest.new(http::Method.Get, "http://shop/items/2"),
+        io.until(shutdown),
+    )
+    let body: String = try response.body->read_all(1024, io)
+    shutdown.request()
+    return body
+}
+
+// The test's own `io` has no time limit, and a wait through it doesn't compile; a helper's
+// `io` is its caller's to narrow, so its wait is left to the panic.
+fn send_untimed(client: http::Client, io: std::Io) http::ClientResponse!std::IoError {
+    return try client.send(http::ClientRequest.new(http::Method.Get, "http://shop/items/1"), io)
+}

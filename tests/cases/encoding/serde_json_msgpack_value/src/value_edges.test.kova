@@ -1,0 +1,78 @@
+// `json::Value`'s edges: a key repeated through an escape, objects equal in any order but
+// written in theirs, number texts a program builds that aren't JSON, and a `Value` refused
+// partway freeing what it built (every prefix of a document, in MessagePack and JSON, and
+// MessagePack bytes with one byte changed, under the sanitizers).
+import std::json
+import std::serde
+import std::testing
+import wire::msgpack
+
+test "MessagePack: a Value cut short at every byte, and a byte changed, frees what it built" {
+    let text = "{\"id\": 7, \"neg\": -3, \"ok\": true, \"none\": null, \"name\": \"Ada\", \"list\": [1, [\"x\", 2.5], {\"k\": \"v\"}], \"big\": 18446744073709551615, \"o\": {\"a\": {\"b\": [\"c\"]}}}"
+    let bytes: List<u8> = pack(text)
+    var faults: usize = 0
+    for n in 0..<bytes.len() {
+        let got: json::Value!serde::DocumentError = msgpack::deserialize<json::Value>(
+            bytes[0..<n].clone(),
+        )
+        if got.error != null {
+            faults += 1
+        }
+    }
+    testing::expect_eq(faults, bytes.len())
+    for i in 0..<bytes.len() {
+        for b in [_]u8([0x00, 0xc1, 0xff, 0xdc, 0xde, 0xa5, 0x81, 0xc4]) {
+            var changed: List<u8> = bytes.clone()
+            changed[i] = b
+            let got: json::Value!serde::DocumentError = msgpack::deserialize<json::Value>(
+                own changed,
+            )
+            if got.error == null {
+                if json::serialize(got).error != null {}
+            }
+        }
+    }
+}
+
+test "JSON: a Value cut short at every byte frees what it built" {
+    let text = "{\"id\": 7, \"neg\": -3, \"ok\": true, \"none\": null, \"name\": \"A\\u00e9da\", \"list\": [1, [\"x\", 2.5e1], {\"k\": \"v\", \"k\": 1}], \"o\": {\"a\": {\"b\": [\"c\"]}}}"
+    let src: []u8 = text
+    for n in 0..<src.len() {
+        let got: json::Value!serde::DocumentError = json::deserialize<json::Value>(
+            String.over(src[0..<n]).clone(),
+        )
+        testing::expect(got.error != null)
+    }
+    let whole: json::Value!serde::DocumentError = json::deserialize<json::Value>(text.clone())
+    if whole.error == null {
+        panic("read")
+    }
+    testing::expect_eq(whole.error.fault, serde::Fault.Duplicate)
+}
+
+test "a key repeated through an escape is a key read twice" {
+    let got: json::Value!serde::DocumentError = json::deserialize<json::Value>(
+        "{\"a\": 1, \"\\u0061\": 2}",
+    )
+    testing::expect_eq("${got.error}", "a: repeated key (byte 9)")
+}
+
+test "objects with the same members are equal in any order, and each is written in its own" {
+    let ab: json::Value = try json::deserialize<json::Value>("{\"a\": 1, \"b\": [true]}")
+    let ba: json::Value = try json::deserialize<json::Value>("{\"b\": [true], \"a\": 1}")
+    testing::expect(ab == ba)
+    testing::expect_eq("${ab}", "{\"a\":1,\"b\":[true]}")
+    testing::expect_eq("${ba}", "{\"b\":[true],\"a\":1}")
+}
+
+test "a number text a program builds is written only if it is one JSON number" {
+    for text in ["abc", "1e", "", "-", "01", "1.", ".5", "+1", " 1", "1 ", "Infinity", "0x10"] {
+        let written: String!serde::SerializeError = json::serialize(
+            json::Value.Number{ text: text.clone() },
+        )
+        testing::expect_eq(written.error, serde::SerializeError.NumberRange)
+    }
+    for text in ["-0", "1E+2", "0.10", "1e999999", "-12.5e-3"] {
+        testing::expect_eq(try json::serialize(json::Value.Number{ text: text.clone() }), text)
+    }
+}

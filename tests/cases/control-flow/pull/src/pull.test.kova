@@ -1,0 +1,210 @@
+// `for let x = value { … }` (design/control-flow.md, Loops over items): the value is worked
+// out before every pass, and the loop ends where it is null. In the body `x` is a `let`,
+// never null, new each pass and dropped at its end. It means exactly the endless loop that
+// binds the value, tests it for null and breaks.
+import std
+import std::testing
+
+// A stack that counts its pops.
+struct Stack {
+    items: List<u32>,
+    pops: u32,
+}
+
+fn (s: mut Stack)->pop() ?u32 {
+    s.pops += 1
+    return s.items->pop()
+}
+
+// A `continue` works the value out again; a `break` leaves without it.
+test "a pop loop with continue and break" {
+    var s = Stack{ items: List<u32>.new(), pops: 0 }
+    for i in 1..=6 {
+        s.items->push(u32(i))
+    }
+    var sum: u32 = 0
+    for let x = s->pop() {
+        if x % 2 == 0 {
+            continue
+        }
+        if x == 3 {
+            break
+        }
+        sum += x
+    }
+    // 6, then 5, 4 and 3: four pops, the last one's pass left by `break`.
+    testing::expect(sum == 5)
+    testing::expect(s.pops == 4)
+    var rest: u32 = 0
+    for let x = s->pop() {
+        rest += x
+    }
+    // 2, 1, then the null that ends the loop.
+    testing::expect(rest == 3)
+    testing::expect(s.pops == 7)
+}
+
+// A stream that gives its text in one read.
+struct Text implements std::Reader {
+    text: String,
+    given: bool,
+}
+
+fn (t: mut Text)->read(buf: mut []u8, _: std::Io) ?[]u8!std::IoError in buf {
+    if t.given {
+        return null
+    }
+    buf[..<t.text.len()] = t.text
+    t.given = true
+    return buf[..<t.text.len()]
+}
+
+// The lines before the first empty one; a line read is a view of the reader's buffer. The
+// `try` in the head leaves the function with a read's error.
+fn headers(input: mut std::BufferedReader<Text>, seen: mut u32, io: std::Io) u32!std::IoError {
+    var n: u32 = 0
+    for let line = try input->read_line(16, io) {
+        seen.* += 1
+        if line == "" {
+            break
+        }
+        n += 1
+    }
+    return n
+}
+
+test "a reader's lines, pulled with try" (sim: testing::World) {
+    var input = std::BufferedReader<Text>.new(Text{ text: "a: 1\nb: 2\n\nbody\n", given: false })
+    var seen: u32 = 0
+    let io: std::Io = sim.io()
+    let n: u32 = try headers(mut input, mut seen, io)
+    testing::expect(n == 2)
+    testing::expect(seen == 3)
+    let body: ?String = try input->read_line(16, io)
+    testing::expect(body == "body")
+    var long = std::BufferedReader<Text>.new(
+        Text{ text: "a: 1\nthis line is too long\n", given: false },
+    )
+    var read: u32 = 0
+    testing::expect_err(headers(mut long, mut read, io), std::IoError.LineTooLong)
+    testing::expect(read == 1)
+}
+
+// Once a line's last read is past, the body may read the next one from the same reader.
+test "a header line, then its value read in the body" (sim: testing::World) {
+    var input = std::BufferedReader<Text>.new(
+        Text{ text: "name:\nkova\nskip\nname:\nfor\n", given: false },
+    )
+    var names = List<String>.new()
+    let io: std::Io = sim.io()
+    for let line = try input->read_line(16, io) {
+        if line != "name:" {
+            continue
+        }
+        let value: ?String = try input->read_line(16, io)
+        if value == null {
+            break
+        }
+        names->push(value.clone())
+    }
+    testing::expect(names.len() == 2)
+    testing::expect(names[0] == "kova" && names[1] == "for")
+}
+
+fn send_range(from: u64, to: u64, out: own std::Sender<u64>, cpu: std::Cpu) {
+    for i in from..=to {
+        if out.send(i, cpu).error != null {
+            return
+        }
+    }
+}
+
+// Receives every value and gives their sum: null once every sender is gone.
+fn sum_all(from: std::Receiver<u64>, cpu: std::Cpu) u64 {
+    var sum: u64 = 0
+    for let x = from.receive(cpu) {
+        sum += x
+    }
+    return sum
+}
+
+test "a channel, received until every sender is gone" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let cpu = io.cpu()
+    let ch = std::Channel<u64>.new(0)
+    taskgroup (io) {
+        spawn send_range(1, 10, ch.sender.clone(), cpu)
+        spawn send_range(11, 20, own ch.sender, cpu)
+        testing::expect_eq(sum_all(ch.receiver, cpu), 210)
+    }
+}
+
+// The item at `at`, a view of `xs`, and `at` moved past it; null past the end.
+fn next(xs: List<String>, at: mut usize) ?String in xs {
+    if at >= xs.len() {
+        return null
+    }
+    at.* += 1
+    return xs[at - 1]
+}
+
+// A worklist: the body pushes onto the list it pulls from, once the item's last read is past.
+test "a worklist whose body pushes" {
+    var jobs = List<String>.new()
+    jobs->push("abcd")
+    var at: usize = 0
+    var lengths: usize = 0
+    for let job = next(jobs, mut at) {
+        let n: usize = job.len()
+        lengths += n
+        if n == 1 {
+            continue
+        }
+        let rest: String = job[1..<n].clone()
+        jobs->push(own rest)
+    }
+    testing::expect(jobs.len() == 4)
+    testing::expect(lengths == 10)
+    testing::expect(jobs[3] == "d")
+}
+
+// An owned item is dropped at the end of its pass, and at a `break` (the sanitizer's leak
+// check would see one that isn't).
+test "an owned item dropped each pass" {
+    var words = List<String>.new()
+    for w in ["one", "two", "three", "four"] {
+        words->push(w.clone())
+    }
+    var bytes: usize = 0
+    for let w = words->pop() {
+        if w == "two" {
+            break
+        }
+        bytes += w.len()
+    }
+    testing::expect(bytes == 9)
+    testing::expect(words.len() == 1)
+}
+
+// A pull inside a pull: each pass of the outer one runs the inner one to its null.
+test "a nested pair" {
+    var rows = List<List<u32>>.new()
+    for r in 0..<3 {
+        var row = List<u32>.new()
+        for c in 0..<4 {
+            row->push(u32(r * 10 + c))
+        }
+        rows->push(own row)
+    }
+    var sum: u32 = 0
+    var pulls: u32 = 0
+    for let row = rows->pop() {
+        var cells: List<u32> = own row
+        for let x = cells->pop() {
+            sum += x
+            pulls += 1
+        }
+    }
+    testing::expect(sum == 138)
+    testing::expect(pulls == 12)
+}

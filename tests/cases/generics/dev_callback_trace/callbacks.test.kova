@@ -1,0 +1,131 @@
+import std
+import std::ptr
+import std::testing
+
+struct Stamp implements std::Cleanup {
+    counter: Ptr<u32>,
+    digit: u32,
+}
+
+fn (s: mut Stamp)->cleanup() {
+    ptr::write(s.counter, ptr::read(s.counter) * 10 + s.digit)
+}
+
+fn apply(x: u32, f: fn(u32) u32) u32 {
+    return f(x)
+}
+
+fn forward(x: u32, f: fn(u32) u32) u32 {
+    return apply(x, f)
+}
+
+test "the borrowed capture stays owned by the caller; a callback local drops on return" {
+    var order: u32 = 0
+    let counter: Ptr<u32> = ptr::of(mut order)
+    if true {
+        let captured = Stamp{ counter: counter, digit: 2 }
+        let offset: u32 = 3
+        let got: u32 = forward(4, fn(x: u32) u32 {
+            let local = Stamp{ counter: counter, digit: x }
+            return captured.digit + local.digit + offset
+        })
+        testing::expect(got == 9 && ptr::read(counter) == 4)
+    }
+    testing::expect(ptr::read(counter) == 42)
+}
+
+struct Wide {
+    a: u64,
+    b: u64,
+    c: u64,
+}
+
+fn spill(
+    a: u64,
+    b: u64,
+    c: u64,
+    d: u64,
+    e: u64,
+    f: u64,
+    cb: fn(u64, u64, u64, u64, u64, u64, f64) Wide,
+    x: f64,
+) Wide {
+    return cb(a, b, c, d, e, f, x)
+}
+
+test "stack callback pair and sret with context, stack integers, and an SSE argument" {
+    let bias: u64 = 30
+    let got: Wide = spill(
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        fn(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, x: f64) Wide {
+            return Wide{ a: a + b + bias, b: c * d, c: (e + f) * u64(x) }
+        },
+        4.0,
+    )
+    testing::expect(got.a == 33 && got.b == 12 && got.c == 44)
+}
+
+test "forwarding keeps different callback codes and their own environments" {
+    let bias: u32 = 11
+    let a: u32 = forward(2, fn(n: u32) u32 {
+        return n + bias
+    })
+    let b: u32 = forward(3, fn(n: u32) u32 {
+        return n * bias
+    })
+    testing::expect(a == 13 && b == 33)
+}
+
+enum CallbackError implements std::Error {
+    Stop,
+}
+
+fn checked(n: u32) u32!CallbackError {
+    if n == 0 {
+        return CallbackError.Stop
+    }
+    return n
+}
+
+fn apply_checked(n: u32, cb: fn(u32) u32!CallbackError) u32!CallbackError {
+    return try cb(n)
+}
+
+fn nested(counter: Ptr<u32>, n: u32) u32!CallbackError {
+    return try apply_checked(n, fn(x: u32) u32!CallbackError {
+        let outer = Stamp{ counter: counter, digit: 3 }
+        return try apply_checked(x, fn(y: u32) u32!CallbackError {
+            let inner = Stamp{ counter: counter, digit: 2 }
+            let value: u32 = try checked(y)
+            return value + outer.digit + inner.digit
+        })
+    })
+}
+
+test "nested callbacks drop inner then outer on return and try error" {
+    var tally: u32 = 0
+    let counter: Ptr<u32> = ptr::of(mut tally)
+    let good: u32 = try nested(counter, 7)
+    testing::expect(good == 12 && ptr::read(counter) == 23)
+    ptr::write(counter, 0)
+    let bad: u32!CallbackError = nested(counter, 0)
+    testing::expect(bad.error != null && ptr::read(counter) == 23)
+}
+
+test "a panic in a nested callback keeps its trace" panics "probe trace on purpose" {
+    let base: u32 = 6
+    let ignored: u32 = apply(2, fn(x: u32) u32 {
+        return apply(x + base, fn(y: u32) u32 {
+            if y == 8 {
+                panic("probe trace")
+            }
+            return y
+        })
+    })
+    testing::expect(ignored < 8)
+}

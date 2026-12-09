@@ -1,0 +1,162 @@
+import std
+import std::testing
+
+// A record of one machine word or less, made of scalar fields, is written with one store:
+// `Pair` (two `u32`), `Mixed` (`u8`, `u16`, `u32`, a padding byte after the `u8`), `Signed`
+// (`i8`, `i16`, `i32`, negative), `Tagged` (an enum, a bool and an `i16`), `Outer` (a
+// four-byte record and a `u32`) and a `[4]u16`. Each is built from values only known at run
+// time, alone and beside constants, then passed, returned, stored (in a list, a field, a
+// slot written again), compared and formatted. Both tiers run it (tests.txt).
+
+enum Color implements std::Equality {
+    Red,
+    Green,
+    Blue,
+}
+
+struct Pair implements std::Equality {
+    a: u32,
+    b: u32,
+}
+
+struct Mixed implements std::Equality {
+    a: u8,
+    b: u16,
+    c: u32,
+}
+
+struct Signed implements std::Equality {
+    a: i8,
+    b: i16,
+    c: i32,
+}
+
+struct Tagged implements std::Equality {
+    color: Color,
+    on: bool,
+    n: i16,
+}
+
+struct Inner implements std::Equality {
+    x: i16,
+    y: u16,
+}
+
+struct Outer implements std::Equality {
+    inner: Inner,
+    z: u32,
+}
+
+struct Holder implements std::Equality {
+    pair: Pair,
+    mixed: Mixed,
+}
+
+// Values the optimiser can't see through: each is read from a list.
+fn numbers() List<u32> {
+    var xs = List<u32>.new()
+    for i in 0..<8 {
+        xs->push(u32(i) *% 1000003 +% 4294000000 -% u32(i) *% 600000000)
+    }
+    return xs
+}
+
+fn pair(a: u32, b: u32) Pair {
+    return Pair{ a: a, b: b }
+}
+
+fn mixed(a: u8, b: u16, c: u32) Mixed {
+    return Mixed{ a: a, b: b, c: c }
+}
+
+fn signed(a: i8, b: i16, c: i32) Signed {
+    return Signed{ a: a, b: b, c: c }
+}
+
+fn color(n: u32) Color {
+    if n % 3 == 0 {
+        return Color.Red
+    }
+    if n % 3 == 1 {
+        return Color.Green
+    }
+    return Color.Blue
+}
+
+fn (p: Pair).swap() Pair {
+    return Pair{ a: p.b, b: p.a }
+}
+
+fn (m: Mixed).sum() u64 {
+    return u64(m.a) + u64(m.b) + u64(m.c)
+}
+
+test "two u32 fields built, passed, returned, stored and compared" {
+    let xs: List<u32> = numbers()
+    let p: Pair = pair(xs[1], xs[2])
+    let q = Pair{ a: xs[2], b: xs[1] }
+    let k = Pair{ a: xs[3], b: 7 }
+    let z = Pair{ a: 0, b: xs[0] }
+    testing::expect(p.swap() == q && q.swap() == p && p != q && k.b == 7 && z.a == 0)
+    testing::expect(p.a == xs[1] && p.b == xs[2] && k.a == xs[3] && z.b == xs[0])
+    var ps = List<Pair>.new()
+    for i in 0..<4 {
+        ps->push(Pair{ a: xs[i], b: xs[i + 4] })
+    }
+    ps->push(Pair{ a: 1, b: 2 })
+    testing::expect(ps[2] == Pair{ a: xs[2], b: xs[6] } && ps[4] == Pair{ a: 1, b: 2 })
+    ps[0] = Pair{ a: xs[7], b: xs[5] }
+    testing::expect(ps[0].a == xs[7] && ps[0].b == xs[5] && ps[0] != ps[1])
+    var h = Holder{ pair: p.swap(), mixed: mixed(1, 2, 3) }
+    h.pair = Pair{ a: xs[4], b: 4294967295 }
+    testing::expect(h.pair.a == xs[4] && h.pair.b == 4294967295)
+    testing::expect("${p}" == "Pair{ a: ${xs[1]}, b: ${xs[2]} }")
+    testing::expect("${ps[4]} ${h.pair.b}" == "Pair{ a: 1, b: 2 } 4294967295")
+}
+
+test "a u8, a u16 and a u32 built, passed, returned, stored and compared" {
+    let xs: List<u32> = numbers()
+    let a = u8.wrap(xs[5])
+    let b = u16.wrap(xs[6])
+    let m: Mixed = mixed(a, b, xs[7])
+    let n = Mixed{ a: 255, b: b, c: xs[7] }
+    let o = Mixed{ a: a, b: 65535, c: 0 }
+    testing::expect(m.a == a && m.b == b && m.c == xs[7] && n.a == 255 && o.b == 65535 && o.c == 0)
+    testing::expect(m != n && m == mixed(a, b, xs[7]) && m.sum() == u64(a) + u64(b) + u64(xs[7]))
+    var ms = List<Mixed>.new()
+    ms->push(m)
+    ms->push(Mixed{ a: u8.wrap(xs[1]), b: u16.wrap(xs[2]), c: xs[3] })
+    ms[0] = o
+    testing::expect(ms[0] == o && ms[1].c == xs[3] && ms[1].b == u16.wrap(xs[2]))
+    let h = Holder{ pair: pair(xs[0], xs[1]), mixed: Mixed{ a: a, b: b, c: 9 } }
+    testing::expect(h.mixed == Mixed{ a: a, b: b, c: 9 } && h != Holder{ pair: h.pair, mixed: m })
+    testing::expect("${o} ${n.a}" == "Mixed{ a: ${a}, b: 65535, c: 0 } 255")
+}
+
+test "negative signed fields, an enum and a bool, a record field and an array" {
+    let xs: List<u32> = numbers()
+    let s: Signed = signed(i8.wrap(xs[1]), i16.wrap(xs[2]), i32.wrap(xs[3]))
+    let neg = Signed{ a: -1, b: i16.wrap(xs[4]), c: -2147483648 }
+    let low: Signed = signed(-128, -32768, i32.wrap(xs[5]))
+    testing::expect(s.a == i8.wrap(xs[1]) && s.b == i16.wrap(xs[2]) && s.c == i32.wrap(xs[3]))
+    testing::expect(
+        neg.a == -1 && neg.c == -2147483648 && low.a == -128 && low.b == -32768 && low != neg,
+    )
+    testing::expect("${low.a} ${low.b} ${neg.a}" == "-128 -32768 -1")
+    let t = Tagged{ color: color(xs[1]), on: xs[2] > xs[3], n: i16.wrap(xs[4]) }
+    let u = Tagged{ color: Color.Blue, on: true, n: -2 }
+    testing::expect(t.color == color(xs[1]) && t.on == (xs[2] > xs[3]) && t.n == i16.wrap(xs[4]))
+    testing::expect(u != t && "${u}" == "Tagged{ color: Color.Blue, on: true, n: -2 }")
+    let inner = Inner{ x: i16.wrap(xs[6]), y: u16.wrap(xs[7]) }
+    let out = Outer{ inner: inner, z: xs[0] }
+    let out2 = Outer{ inner: Inner{ x: -7, y: 7 }, z: xs[1] }
+    testing::expect(out.inner == inner && out.z == xs[0] && out2.inner.x == -7 && out != out2)
+    var outs = List<Outer>.new()
+    outs->push(out)
+    outs->push(out2)
+    testing::expect(outs[1] == out2 && "${outs[1].inner}" == "Inner{ x: -7, y: 7 }")
+    let q: [4]u16 = [u16.wrap(xs[1]), u16.wrap(xs[2]), 3, u16.wrap(xs[3])]
+    testing::expect(
+        q[0] == u16.wrap(xs[1]) && q[1] == u16.wrap(xs[2]) && q[2] == 3 && q[3] == u16.wrap(xs[3]),
+    )
+}

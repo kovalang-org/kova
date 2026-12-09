@@ -1,0 +1,121 @@
+import c
+import std
+import std::ptr
+
+// Records aligned past 16 bytes in frames that also read parameters from the
+// caller's stack, beside a list with a front gap and a task's record.
+
+struct Pair implements std::AnyThread {
+    lead: u8,
+    w: c::struct_w64,
+}
+
+// An exposed byte (the sanitizer slab), a record only Kova touches (a
+// realigned frame) and narrow, wide and float parameters on the stack.
+#c(never_blocks)
+fn stacked(
+    a: u64,
+    b: u64,
+    c_: u64,
+    d: u64,
+    e: u64,
+    f: u64,
+    g: u8,
+    h: i16,
+    i: u32,
+    j: f32,
+    k: f64,
+    l: f64,
+    m: f64,
+    n: f64,
+    o: f64,
+    p: f64,
+    q: f64,
+    r: f32,
+    s: i8,
+) u64 {
+    var byte: u8 = g
+    c::bump(mut byte)
+    var local: c::struct_w64 = w64(a)
+    local.n = local.n + u64(byte)
+    let fl: f64 = f64(j) + k + l + m + n + o + p + q + f64(r)
+    return local.n + b + c_ + d + e + f + u64(i64(h) + 1000) + u64(i) + u64(fl) + u64(i64(s) + 1000)
+}
+
+// The same without an exposed slot: the frame realigns but has no slab.
+fn plain(a: u64, b: u64, c_: u64, d: u64, e: u64, f: u64, g: u64, h: u64) u64 {
+    var local: c::struct_w64 = w64(a + h)
+    local.n = local.n + g
+    return local.n + b + c_ + d + e + f
+}
+
+#c(never_blocks)
+fn (p: Pair).on_worker() c::struct_wpage {
+    if !c::w64_at(p.w, 5) || p.lead != 2 {
+        panic("a task's borrowed record is off its alignment")
+    }
+    var page = c::struct_wpage.zero()
+    page.n = 123
+    return page
+}
+
+#c(never_blocks)
+fn frames(io: std::Io) {
+    if (
+        stacked(
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            200,
+            -7,
+            4000000000,
+            1.5,
+            2.0,
+            3.0,
+            4.0,
+            5.0,
+            6.0,
+            7.0,
+            8.0,
+            9.5,
+            -3,
+        )
+        != 1 + 201 + 2 + 3 + 4 + 5 + 6 + 993 + 4000000000 + 46 + 997
+    ) {
+        panic("a realigned frame read its stack parameters wrong")
+    }
+    if plain(1, 2, 3, 4, 5, 6, 7, 8) != 36 {
+        panic("a realigned frame without a slab read its stack parameters wrong")
+    }
+
+    // Front insertions move the run to fresh backings with a gap before it.
+    var xs = List<c::struct_w64>.new()
+    for i in 0..<20 {
+        xs->insert_at(0, w64(u64(i)))
+    }
+    let first: c::struct_w64 = xs->remove_at(0)
+    xs->drop_first(2)
+    for i in 0..<30 {
+        xs->push(w64(100 + u64(i)))
+    }
+    if !c::w64_at(first, 19) || !c::w64_at(ptr::of(xs[0]), 16) {
+        panic("a list with a front gap lost its items")
+    }
+    for i in 0..<xs.len() {
+        if !c::w64_at(ptr::of(xs[i]), xs[i].n) {
+            panic("a list with a front gap is off its items' alignment")
+        }
+    }
+
+    let pair = Pair{ lead: 2, w: w64(5) }
+    let result: c::struct_wpage
+    taskgroup (io) {
+        result = spawn pair.on_worker()
+    }
+    if !c::wpage_at(result, 123) {
+        panic("a task's page-aligned result is off its alignment")
+    }
+}

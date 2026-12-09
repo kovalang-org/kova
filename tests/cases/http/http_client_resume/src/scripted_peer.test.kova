@@ -1,0 +1,186 @@
+import std
+import std::http
+import std::net
+import std::time
+
+enum Fetch {
+    Once,
+    Twice,
+    TwiceApart,
+    ThenPost,
+    Resumed,
+}
+
+// Runs the peer by `plan` beside `fetch`.
+fn (fetch: Fetch).with_peer(plan: []String, io: std::Io) String!std::IoError {
+    var listener = try net::Listener.open("peer:80", io)
+    let client = http::Client.new(http::ClientConfig.standard())
+    let accepted: u32!std::IoError
+    let got: String
+    taskgroup (io) {
+        accepted = spawn peer(mut listener, plan, io)
+        got = spawn fetch.run(client, io)
+    }
+    if accepted.error != null {
+        return accepted.error
+    }
+    let connections: String
+    if accepted == 1 {
+        connections = "connection"
+    } else {
+        connections = "connections"
+    }
+    return "${got}; ${accepted} ${connections}"
+}
+
+// What the fetches read, or the kind of the error that ended them.
+fn (fetch: Fetch).run(client: http::Client, io: std::Io) String {
+    let got: String!std::IoError = fetch.fetch(client, io)
+    if got.error != null {
+        return named(got.error)
+    }
+    return got
+}
+
+fn (fetch: Fetch).fetch(client: http::Client, io: std::Io) String!std::IoError {
+    match fetch {
+        Fetch.Once => return try once(http::Method.Get, client, io)
+        Fetch.Twice => return try twice(http::Method.Get, 0s, client, io)
+        Fetch.TwiceApart => return try twice(http::Method.Get, 1s, client, io)
+        Fetch.ThenPost => return try twice(http::Method.Post, 0s, client, io)
+        Fetch.Resumed => return try resumed(client, io)
+    }
+}
+
+// A GET, then, `apart` later, a request of `method`; their bodies, or the second's error.
+fn twice(
+    method: http::Method,
+    apart: std::Duration,
+    client: http::Client,
+    io: std::Io,
+) String!std::IoError {
+    let first: String = try once(http::Method.Get, client, io)
+    try time::sleep(apart, io)
+    let second: String!std::IoError = once(method, client, io)
+    if second.error != null {
+        return "${body_of(first)} ${named(second.error)}"
+    }
+    return "${body_of(first)} ${body_of(second)}"
+}
+
+// One request, its status and its body.
+fn once(method: http::Method, client: http::Client, io: std::Io) String!std::IoError {
+    let io_request: std::Io = io.within(5s)
+    var response: http::ClientResponse = try client.send(
+        http::ClientRequest.new(method, "http://peer/items"),
+        io_request,
+    )
+    let body: String = try response.body->read_all(1024, io_request)
+    return "${response.status} ${body}"
+}
+
+// `200 one` as `one`.
+fn body_of(got: String) String {
+    return got[4..].clone()
+}
+
+// The first read stops at its limit, midway; the second goes on from there.
+fn resumed(client: http::Client, io: std::Io) String!std::IoError {
+    var response: http::ClientResponse = try client.send(
+        http::ClientRequest.new(http::Method.Get, "http://peer/items"),
+        io.within(5s),
+    )
+    let first: String!std::IoError = response.body->read_all(1024, io.within(5s))
+    let second: String = try response.body->read_all(1024, io.within(10s))
+    return "${named(first.error)} ${second}"
+}
+
+// A peer that answers by `plan`, a step a request, connection after connection: an
+// answer's bytes, sent once a request is read; `close`, the connection closed at once;
+// `cleanup`, a request read and the connection closed with no answer; `~` and bytes, sent ten
+// seconds after the step before, with no request read. A connection the client closes
+// ends where the plan is, and the next is accepted. Gives how many it accepted.
+fn peer(listener: mut net::Listener, plan: []String, io: std::Io) u32!std::IoError {
+    var accepted: u32 = 0
+    var i: usize = 0
+    for i < plan.len() {
+        let conn: net::Connection = try listener->accept(io)
+        accepted += 1
+        let halves: net::Halves = (own conn).split()
+        var input = std::BufferedReader<net::ReadHalf>.new(own halves.reader)
+        var output: net::WriteHalf = own halves.writer
+        for i < plan.len() {
+            let step: String = plan[i].clone()
+            if step == "close" {
+                i += 1
+                break
+            }
+            if step.len() > 0 && step[0] == '~' {
+                try time::sleep(10s, io)
+                try output->write(step[1..], io)
+                i += 1
+                continue
+            }
+            let asked: bool = try read_request(mut input, io)
+            if !asked {
+                break
+            }
+            i += 1
+            if step == "drop" {
+                break
+            }
+            try output->write(step, io)
+        }
+    }
+    return accepted
+}
+
+// Reads a request's head and its body by its `content-length`; false where the client
+// closed the connection first.
+fn read_request(input: mut std::BufferedReader<net::ReadHalf>, io: std::Io) bool!std::IoError {
+    var length: usize = 0
+    var first = true
+    for {
+        let line: ?String = try input->read_line(65536, io)
+        if line == null {
+            return !first
+        }
+        first = false
+        if line.len() == 0 {
+            break
+        }
+        if line.starts_with("content-length: ") {
+            length = usize.parse(line.trim_prefix("content-length: ")) ?? 0
+        }
+    }
+    var body = List<u8>.filled(length, 0)
+    var got: usize = 0
+    for got < length {
+        let n: ?[]u8 = try input->read(mut body[got..], io)
+        if n == null {
+            break
+        }
+        got += n.len()
+    }
+    return true
+}
+
+// The kind of `e`, as a test names it.
+fn named(e: ?std::IoError) String {
+    if e == std::IoError.BadUrl {
+        return "BadUrl"
+    }
+    if e == std::IoError.BadHeader {
+        return "BadHeader"
+    }
+    if e == std::IoError.BadResponse {
+        return "BadResponse"
+    }
+    if e == std::IoError.TooLarge {
+        return "TooLarge"
+    }
+    if e == std::IoError.TimedOut {
+        return "TimedOut"
+    }
+    return "${e}"
+}

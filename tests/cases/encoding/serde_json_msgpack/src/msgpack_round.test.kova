@@ -1,0 +1,298 @@
+// The fixture types written as MessagePack, compared with the exact bytes, and read back to an
+// equal value: the same `serialize` and `deserialize` JSON calls, on a second format.
+import std
+import std::hex
+import std::json
+import std::serde
+import std::testing
+import wire::msgpack
+
+fn bytes_of(text: String) List<u8> {
+    let bytes: List<u8>!std::DecodeError = hex::decode(text)
+    if bytes.error != null {
+        panic("not hex: ${text}")
+    }
+    return bytes
+}
+
+test "MessagePack: a struct of every scalar, a map of the fields written; bytes as bin" {
+    let flat: Flat = sample_flat()
+    let bytes: List<u8> = try msgpack::serialize(flat)
+    testing::expect_eq(
+        hex::encode(bytes),
+        "89a2696407ac637573746f6d65724e616d65a3416461a6636f75706f6ec0a6737461747573a46f70656ea77265747269657303a6616374697665c3a5746f74616ccb4029000000000000a87072696f7269747902a4626c6f62c4030102ff",
+    )
+    testing::expect_eq(try msgpack::deserialize<Flat>(own bytes), flat)
+}
+
+test "MessagePack: a note that is set is counted and written" {
+    var flat: Flat = sample_flat()
+    flat.note = "fragile"
+    let bytes: List<u8> = try msgpack::serialize(flat)
+    testing::expect_eq(bytes[0], 0x8a)
+    testing::expect_eq(try msgpack::deserialize<Flat>(own bytes), flat)
+}
+
+test "MessagePack: keys with defaults may be absent, keys in any order, a null where null is allowed" {
+    let flat: Flat = try msgpack::deserialize<Flat>(
+        pack(
+            "{\"blob\": \"\", \"priority\": 0, \"total\": 0, \"active\": false, \"customerName\": \"Bo\", \"id\": 1}",
+        ),
+    )
+    testing::expect_eq(flat.status, Status.Open)
+    testing::expect_eq(flat.retries, 3)
+    testing::expect(flat.note == null && flat.coupon == null)
+    let nulls: Flat = try msgpack::deserialize<Flat>(
+        pack(
+            "{\"id\": 1, \"customerName\": \"Bo\", \"retries\": null, \"coupon\": null, \"active\": false, \"total\": 0, \"priority\": 0, \"blob\": \"\"}",
+        ),
+    )
+    testing::expect(nulls.retries == null)
+}
+
+test "MessagePack: an enum without fields is its variant's text, one with fields a map holding its tag" {
+    testing::expect_eq(hex::encode(try msgpack::serialize(Status.Closed)), "a6636c6f736564")
+    testing::expect_eq(try msgpack::deserialize<Status>(bytes_of("a6636c6f736564")), Status.Closed)
+    let card = Payment.Card{ last4: "4242" }
+    testing::expect_eq(
+        hex::encode(try msgpack::serialize(card)),
+        "82a474797065a463617264a56c61737434a434323432",
+    )
+    testing::expect_eq(
+        hex::encode(try msgpack::serialize(Payment.Invoice)),
+        "81a474797065a7696e766f696365",
+    )
+    // The tag after the variant's fields: `look_tag` scans a copy of the cursor.
+    testing::expect_eq(
+        try msgpack::deserialize<Payment>(pack("{\"last4\": \"4242\", \"type\": \"card\"}")),
+        card,
+    )
+}
+
+test "MessagePack: a nested order and a batch read back as JSON reads them" {
+    let order: Order = sample_order()
+    let bytes: List<u8> = try msgpack::serialize(order)
+    testing::expect_eq(try msgpack::deserialize<Order>(own bytes), order)
+    var orders = List<Order>.new()
+    orders->push(sample_order())
+    orders->push(sample_order())
+    let batch = Batch{ orders: own orders }
+    let many: List<u8> = try msgpack::serialize(batch)
+    testing::expect_eq(try msgpack::deserialize<Batch>(own many), batch)
+    let text: String = try json::serialize(batch)
+    testing::expect_eq(
+        try msgpack::deserialize<Batch>(pack(text)),
+        try json::deserialize<Batch>(own text),
+    )
+}
+
+// A list of integers at the top, written by their lists' own `serialize`.
+struct Unsigned implements serde::Serialize, serde::Deserialize {
+    items: List<u64>,
+}
+
+fn (v: Unsigned).serialize(s: mut serde::Serializer) !serde::SerializeError {
+    try v.items.serialize(mut s)
+}
+
+struct Signed implements serde::Serialize, serde::Deserialize {
+    items: List<i64>,
+}
+
+fn (v: Signed).serialize(s: mut serde::Serializer) !serde::SerializeError {
+    try v.items.serialize(mut s)
+}
+
+fn Unsigned.deserialize(d: mut serde::Deserializer) Unsigned!serde::DeserializeError {
+    return Unsigned{ items: try serde::list(mut d, u64.deserialize) }
+}
+
+fn Signed.deserialize(d: mut serde::Deserializer) Signed!serde::DeserializeError {
+    return Signed{ items: try serde::list(mut d, i64.deserialize) }
+}
+
+// An `f64` at the top, as `Single` (round.test.kova) is an `f32`.
+struct Double implements serde::Deserialize {
+    value: f64,
+}
+
+fn Double.deserialize(d: mut serde::Deserializer) Double!serde::DeserializeError {
+    return Double{ value: try f64.deserialize(mut d) }
+}
+
+test "MessagePack: integers in the fewest bytes, any width read" {
+    let unsigned = Unsigned{
+        items: List<u64>.from([
+            0,
+            127,
+            128,
+            255,
+            256,
+            65535,
+            65536,
+            4294967295,
+            4294967296,
+            u64.MAX,
+        ]),
+    }
+    let u: List<u8> = try msgpack::serialize(unsigned)
+    testing::expect_eq(
+        hex::encode(u),
+        "9a007fcc80ccffcd0100cdffffce00010000ceffffffffcf0000000100000000cfffffffffffffffff",
+    )
+    testing::expect_eq((try msgpack::deserialize<Unsigned>(own u)).items, unsigned.items)
+    let signed = Signed{
+        items: List<i64>.from([
+            -1,
+            -32,
+            -33,
+            -128,
+            -129,
+            -32768,
+            -32769,
+            -2147483648,
+            -2147483649,
+            i64.MIN,
+            1,
+        ]),
+    }
+    let i: List<u8> = try msgpack::serialize(signed)
+    testing::expect_eq(
+        hex::encode(i),
+        "9bffe0d0dfd080d1ff7fd18000d2ffff7fffd280000000d3ffffffff7fffffffd3800000000000000001",
+    )
+    testing::expect_eq((try msgpack::deserialize<Signed>(own i)).items, signed.items)
+    // Wider than they need: 128 as an i16, 1 as a u32, -1 as an i64.
+    let wide: Signed = try msgpack::deserialize<Signed>(
+        bytes_of("93d10080ce00000001d3ffffffffffffffff"),
+    )
+    testing::expect_eq(wide.items, List<i64>.from([128, 1, -1]))
+    // A u64 past `i64` read as a `u64`, a signed encoding of a positive number as a `u64`.
+    testing::expect_eq(
+        (try msgpack::deserialize<Count>(bytes_of("cfffffffffffffffff"))).value,
+        u64.MAX,
+    )
+    testing::expect_eq((try msgpack::deserialize<Count>(bytes_of("d07f"))).value, 127)
+}
+
+test "MessagePack: floats at their own width; a float read accepts an integer" {
+    let line = Line{ sku: "A", qty: 1, adjustment: 0, ratio: 0.5 }
+    let bytes: List<u8> = try msgpack::serialize(line)
+    testing::expect(hex::encode(bytes).ends_with("a5726174696fca3f000000"))
+    let three: Line = try msgpack::deserialize<Line>(
+        pack("{\"sku\": \"x\", \"qty\": 1, \"adjustment\": 0, \"ratio\": 3}"),
+    )
+    testing::expect_eq(three.ratio, 3.0)
+    // An f64 read as an `f32`, rounded once: 1 + 2^-24 + 2^-50, just past halfway, up.
+    let up: f32 = (try msgpack::deserialize<Single>(bytes_of("cb3ff0000010000004"))).value
+    testing::expect_eq(f32.to_bits(up), 0x3F800001)
+    testing::expect_eq((try msgpack::deserialize<Double>(bytes_of("ca3fc00000"))).value, 1.5)
+    // NaN and the infinities have a form here, unlike in JSON.
+    var flat: Flat = sample_flat()
+    flat.total = f64.INF
+    let inf: Flat = try msgpack::deserialize<Flat>(try msgpack::serialize(flat))
+    testing::expect_eq(inf.total, f64.INF)
+    flat.total = f64.NAN
+    let nan: Flat = try msgpack::deserialize<Flat>(try msgpack::serialize(flat))
+    testing::expect_eq(f64.to_bits(nan.total), f64.to_bits(f64.NAN))
+}
+
+test "MessagePack: an integer as text keeps its full range without rounding" {
+    testing::expect_eq(
+        hex::encode(try msgpack::serialize(Decimal{ text: "18446744073709551615" })),
+        "cfffffffffffffffff",
+    )
+    testing::expect_eq(hex::encode(try msgpack::serialize(Decimal{ text: "-0" })), "00")
+    let back: Decimal = try msgpack::deserialize<Decimal>(bytes_of("d3ffffffffffffff85"))
+    testing::expect_eq(back.text, "-123")
+    testing::expect_eq(
+        hex::encode(try msgpack::serialize(Decimal{ text: "-9223372036854775808" })),
+        "d38000000000000000",
+    )
+    for text in ["18446744073709551616", "-9223372036854775809", "007", "", "-"] {
+        testing::expect_err(
+            msgpack::serialize(Decimal{ text: text }),
+            serde::SerializeError.NumberRange,
+        )
+    }
+}
+
+test "MessagePack: float text must match the shortest finite f64 decimal" {
+    for text in [
+        "12.50",
+        "1e3",
+        "1E21",
+        "01.5",
+        "1.0000000000000001",
+        "1e400",
+        "1e-400",
+        "nan",
+        "1.",
+    ] {
+        testing::expect_err(
+            msgpack::serialize(Decimal{ text: text }),
+            serde::SerializeError.NumberRange,
+        )
+    }
+    let invoice: Invoice = try msgpack::deserialize<Invoice>(
+        pack(
+            "{\"to\": \"ada@example.com\", \"total\": 12.5, \"note\": {\"text\": \"\", \"children\": []}}",
+        ),
+    )
+    testing::expect_eq(invoice.total.text, "12.5")
+    testing::expect_eq(hex::encode(try msgpack::serialize(invoice.total)), "cb4029000000000000")
+}
+
+test "MessagePack: text as it is, and lengths past the short forms" {
+    var children = List<Comment>.new()
+    for _ in 0..<16 {
+        children->push(
+            Comment{ text: "été 🚀 ${"x".repeat(30)}", children: List<Comment>.new() },
+        )
+    }
+    let comment = Comment{
+        text: "a \"quote\", a \\, a tab\t ${"y".repeat(300)}",
+        children: own children,
+    }
+    let bytes: List<u8> = try msgpack::serialize(comment)
+    let text: String = hex::encode(bytes)
+    // A text of 323 bytes after a 16-bit length, 16 children after a 16-bit count, each text
+    // of 41 bytes after an 8-bit length.
+    testing::expect(text.starts_with("82a474657874da0143"))
+    testing::expect(text.contains("a86368696c6472656edc001082a474657874d929"))
+    testing::expect_eq(try msgpack::deserialize<Comment>(own bytes), comment)
+    testing::expect_err(
+        msgpack::serialize(
+            Line{ sku: String.over([0xc3]).clone(), qty: 1, adjustment: 0, ratio: 1.0 },
+        ),
+        serde::SerializeError.InvalidText,
+    )
+}
+
+test "MessagePack: unknown keys skipped, whatever they hold, an extension and bin too" {
+    let line: Line = try msgpack::deserialize<Line>(
+        pack(
+            "{\"sku\": \"A-1\", \"extra\": {\"a\": [1, 2.5e3, null, true, \"x\"]}, \"qty\": 2, \"adjustment\": 1, \"ratio\": 1, \"extra\": 0}",
+        ),
+    )
+    testing::expect_eq(line.sku, "A-1")
+    // {"x": ext 8 (2 bytes), "y": fixext 4, "z": bin, "orders": []}
+    let batch: Batch = try msgpack::deserialize<Batch>(
+        bytes_of("84a178c702010001a179d60101020304a17ac4020102a66f726465727390"),
+    )
+    testing::expect_eq(batch.orders.len(), 0)
+}
+
+test "MessagePack: Absent written as no key and not counted, Null as nil" {
+    let update = UpdateCustomer{
+        phone: serde::Presence<String>.Null,
+        credit_limit: serde::Presence<u64>.of(5000),
+        ..
+    }
+    let bytes: List<u8> = try msgpack::serialize(update)
+    testing::expect_eq(hex::encode(bytes), "82a570686f6e65c0ab6372656469744c696d6974cd1388")
+    let read: UpdateCustomer = try msgpack::deserialize<UpdateCustomer>(own bytes)
+    testing::expect_eq(intent(read.phone), "clear")
+    testing::expect(read.credit_limit.is_present() && !read.tags.is_present())
+    testing::expect_eq(hex::encode(try msgpack::serialize(UpdateCustomer{ .. })), "80")
+}

@@ -1,0 +1,239 @@
+import std
+
+enum FunctionKind implements std::Equality {
+    None,
+    Function,
+    Method,
+    Init,
+}
+
+enum ClassKind implements std::Equality {
+    None,
+    Class,
+    Subclass,
+}
+
+struct Binding {
+    name: usize,
+    ready: bool,
+    scope: usize,
+}
+
+struct Resolver {
+    bindings: List<Binding>,
+    errors: List<Diagnostic>,
+    scope: usize,
+    function: FunctionKind,
+    class: ClassKind,
+    this_name: usize,
+    super_name: usize,
+    init_name: usize,
+}
+
+fn (r: mut Resolver)->report(p: Program, n: Node, message: String) {
+    r.errors->push(
+        Diagnostic{ line: n.line, where: " at '${p.strings[n.name]}'", message: message.clone() },
+    )
+}
+
+fn (r: mut Resolver)->leave() {
+    for r.bindings.len() > 0 && r.bindings[r.bindings.len() - 1].scope == r.scope {
+        r.bindings->pop()
+    }
+    r.scope -= 1
+}
+
+fn (r: mut Resolver)->define(name: usize) {
+    if r.scope == 0 {
+        return
+    }
+    r.bindings->push(Binding{ name: name, ready: true, scope: r.scope })
+}
+
+fn (r: mut Resolver)->declare(p: Program, n: Node) {
+    if r.scope == 0 {
+        return
+    }
+    var i: usize = r.bindings.len()
+    for i > 0 {
+        i -= 1
+        let binding: Binding = r.bindings[i]
+        if binding.scope != r.scope {
+            break
+        }
+        if binding.name == n.name {
+            r->report(p, n, "Already a variable with this name in this scope.")
+            break
+        }
+    }
+    r.bindings->push(Binding{ name: n.name, ready: false, scope: r.scope })
+}
+
+fn (r: mut Resolver)->ready() {
+    if r.scope > 0 {
+        r.bindings[r.bindings.len() - 1].ready = true
+    }
+}
+
+fn (r: mut Resolver)->local(p: mut Program, id: usize, name: usize, read: bool) {
+    var i: usize = r.bindings.len()
+    for i > 0 {
+        i -= 1
+        let binding: Binding = r.bindings[i]
+        if binding.name != name {
+            continue
+        }
+        if read && binding.scope == r.scope && !binding.ready {
+            r->report(p, p.nodes[id], "Can't read local variable in its own initializer.")
+        }
+        p.nodes[id].depth = r.scope - binding.scope
+        return
+    }
+}
+
+fn (r: mut Resolver)->sequence(p: mut Program, first: usize) {
+    var id: usize = first
+    for id != 0 {
+        r->node(mut p, id)
+        id = p.nodes[id].next
+    }
+}
+
+fn (r: mut Resolver)->resolve_function(p: mut Program, n: Node, kind: FunctionKind) {
+    let old: FunctionKind = r.function
+    r.function = kind
+    r.scope += 1
+    var param: usize = n.a
+    for param != 0 {
+        r->declare(p, p.nodes[param])
+        r->ready()
+        param = p.nodes[param].next
+    }
+    r->sequence(mut p, n.b)
+    r->leave()
+    r.function = old
+}
+
+fn (r: mut Resolver)->resolve_class(p: mut Program, n: Node) {
+    let old: ClassKind = r.class
+    r.class = ClassKind.Class
+    r->declare(p, n)
+    r->ready()
+    if n.a != 0 {
+        r.class = ClassKind.Subclass
+        if p.nodes[n.a].name == n.name {
+            r->report(p, p.nodes[n.a], "A class can't inherit from itself.")
+        }
+        r->node(mut p, n.a)
+        r.scope += 1
+        r->define(r.super_name)
+    }
+    r.scope += 1
+    r->define(r.this_name)
+    var method: usize = n.b
+    for method != 0 {
+        let m: Node = p.nodes[method]
+        let kind: FunctionKind
+        if m.name == r.init_name {
+            kind = FunctionKind.Init
+        } else {
+            kind = FunctionKind.Method
+        }
+        r->resolve_function(mut p, m, kind)
+        method = m.next
+    }
+    r->leave()
+    if n.a != 0 {
+        r->leave()
+    }
+    r.class = old
+}
+
+fn (r: mut Resolver)->node(p: mut Program, id: usize) {
+    if id == 0 {
+        return
+    }
+    let n: Node = p.nodes[id]
+    match n.tag {
+        Tag.Var => {
+            r->declare(p, n)
+            r->node(mut p, n.a)
+            r->ready()
+        }
+        Tag.Variable => r->local(mut p, id, n.name, true)
+        Tag.Assign => {
+            r->node(mut p, n.a)
+            r->local(mut p, id, n.name, false)
+        }
+        Tag.Block => {
+            r.scope += 1
+            r->sequence(mut p, n.a)
+            r->leave()
+        }
+        Tag.Function => {
+            r->declare(p, n)
+            r->ready()
+            r->resolve_function(mut p, n, FunctionKind.Function)
+        }
+        Tag.Class => r->resolve_class(mut p, n)
+        Tag.Return => {
+            var token: Node = n
+            token.name = p->intern("return")
+            if r.function == FunctionKind.None {
+                r->report(p, token, "Can't return from top-level code.")
+            }
+            if n.a != 0 && r.function == FunctionKind.Init {
+                r->report(p, token, "Can't return a value from an initializer.")
+            }
+            r->node(mut p, n.a)
+        }
+        Tag.This => {
+            if r.class == ClassKind.None {
+                r->report(p, n, "Can't use 'this' outside of a class.")
+            }
+            r->local(mut p, id, r.this_name, false)
+        }
+        Tag.Super => {
+            var token: Node = n
+            token.name = r.super_name
+            if r.class == ClassKind.None {
+                r->report(p, token, "Can't use 'super' outside of a class.")
+            }
+            if r.class == ClassKind.Class {
+                r->report(p, token, "Can't use 'super' in a class with no superclass.")
+            }
+            r->local(mut p, id, r.super_name, false)
+        }
+        Tag.Set => {
+            r->node(mut p, n.b)
+            r->node(mut p, n.a)
+        }
+        Tag.Call => {
+            r->node(mut p, n.a)
+            r->sequence(mut p, n.b)
+        }
+        _ => {
+            r->node(mut p, n.a)
+            r->node(mut p, n.b)
+            r->node(mut p, n.c)
+        }
+    }
+}
+
+fn (p: mut Program)->resolve(root: usize) List<Diagnostic> {
+    let this_name: usize = p->intern("this")
+    let super_name: usize = p->intern("super")
+    let init_name: usize = p->intern("init")
+    var r = Resolver{
+        bindings: List<Binding>.new(),
+        errors: List<Diagnostic>.new(),
+        scope: 0,
+        function: FunctionKind.None,
+        class: ClassKind.None,
+        this_name: this_name,
+        super_name: super_name,
+        init_name: init_name,
+    }
+    r->sequence(mut p, root)
+    return r.errors
+}

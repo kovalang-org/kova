@@ -1,0 +1,131 @@
+// zlib.kova: a safe API over zlib. compress produces a zlib stream (RFC 1950) in an owned buffer;
+// decompress reverses it. The z_stream's C-side state is released by Deflater's drop, on every path out.
+import c
+import std
+import std::ptr
+
+enum ZlibError implements std::Error, std::Equality {
+    // Z_STREAM_ERROR: invalid level, or a misused stream
+    Stream,
+    // Z_DATA_ERROR: not zlib data, corrupt, or cut short
+    Data,
+    // Z_NEED_DICT: the stream needs a preset dictionary
+    NeedDict,
+    // Z_MEM_ERROR: zlib couldn't allocate
+    Memory,
+    // Z_VERSION_ERROR: the linked zlib isn't the one c.h was read from
+    Version,
+    // the input, or the output, is larger than the caller or zlib allows
+    TooLarge {
+        limit: usize,
+    },
+    Other {
+        code: i32,
+    },
+}
+
+// avail_in and avail_out are uInt, 32 bits on every target.
+const MAX_AVAIL: usize = usize(u32.MAX)
+
+fn zlib_error(code: i32) ZlibError {
+    match code {
+        c::Z_STREAM_ERROR => return ZlibError.Stream
+        c::Z_DATA_ERROR => return ZlibError.Data
+        c::Z_NEED_DICT => return ZlibError.NeedDict
+        c::Z_MEM_ERROR => return ZlibError.Memory
+        c::Z_VERSION_ERROR => return ZlibError.Version
+        _ => return ZlibError.Other{ code: code }
+    }
+}
+
+// Owns a z_stream. zlib keeps its address from deflateInit on, and its state points back at it, so
+// it must not move: `indirect` keeps its bytes at one place on the heap, wherever the Deflater moves,
+// and deflateInit gets `ptr::of` of it, not a borrow that ends with the call.
+struct Deflater implements std::Cleanup {
+    strm: indirect c::z_stream,
+}
+
+#c(thread_bound)
+fn Deflater.new(level: i32) Deflater!ZlibError {
+    var d = Deflater{ strm: c::z_stream.zero() }  // zalloc, zfree, opaque NULL: zlib's own allocator
+    let rc: i32 = c::cabi_deflate_init(ptr::of(mut d.strm), level)
+    if rc != c::Z_OK {
+        return zlib_error(rc)  // d drops: deflateEnd on a stream with no state does nothing
+    }
+    return d
+}
+
+#c(thread_bound)
+fn (d: mut Deflater)->cleanup() {
+    c::deflateEnd(mut d.strm)  // frees zlib's state; its result only reports an unfinished stream
+}
+
+// level: 0 (store) to 9 (smallest), or c::Z_DEFAULT_COMPRESSION.
+#c(blocks)
+fn compress(src: []u8, level: i32) List<u8>!ZlibError {
+    if src.len() > MAX_AVAIL {
+        return ZlibError.TooLarge{ limit: MAX_AVAIL }
+    }
+    let bound = usize(c::compressBound(c::uLong(src.len())))
+    if bound > MAX_AVAIL {
+        return ZlibError.TooLarge{ limit: MAX_AVAIL }
+    }
+    var out = List<u8>.filled(bound, 0)
+    var d = try Deflater.new(level)
+    // zlib keeps both addresses in d.strm and reads them in deflate: nothing touches src or out
+    // until the stream is finished. An empty src has no first byte, and zlib reads none of it.
+    if src.len() > 0 {
+        d.strm.next_in = ptr::of(src[0])
+    }
+    d.strm.avail_in = c::uInt(src.len())
+    d.strm.next_out = ptr::of(mut out[0])  // bound is never 0: compressBound(0) is 13
+    d.strm.avail_out = c::uInt(bound)
+    // The output holds compressBound bytes, so a single Z_FINISH call always completes the stream.
+    let fin: i32 = c::deflate(mut d.strm, c::Z_FINISH)
+    if fin != c::Z_STREAM_END {
+        return zlib_error(fin)
+    }
+    out->keep_first(usize(d.strm.total_out))
+    return out
+}  // d drops here, and on every early return above: deflateEnd runs exactly once
+
+// Decompresses a whole zlib stream. The output buffer starts at four times the input and doubles until
+// the data fits; more than `limit` bytes of output is an error, which bounds what a hostile input can
+// allocate.
+#c(blocks)
+fn decompress(src: []u8, limit: usize) List<u8>!ZlibError {
+    if src.len() > MAX_AVAIL {
+        return ZlibError.TooLarge{ limit: MAX_AVAIL }
+    }
+    var cap_limit: usize = limit
+    if cap_limit > MAX_AVAIL {
+        cap_limit = MAX_AVAIL
+    }
+    var cap: usize = cap_limit
+    if src.len() < cap_limit / 4 {
+        cap = src.len() * 4 + 64
+    }
+    for {
+        if cap > cap_limit {
+            cap = cap_limit
+        }
+        var out = List<u8>.filled(cap, 0)
+        var out_len = c::uLongf(cap)
+        let rc: i32 = c::uncompress(mut out, mut out_len, src, c::uLong(src.len()))
+        if rc == c::Z_OK {
+            out->keep_first(usize(out_len))
+            return out
+        }
+        if rc != c::Z_BUF_ERROR {
+            return zlib_error(rc)
+        }
+        if cap == cap_limit {
+            return ZlibError.TooLarge{ limit: limit }
+        }
+        if cap > cap_limit / 2 {
+            cap = cap_limit
+        } else {
+            cap *= 2
+        }
+    }
+}

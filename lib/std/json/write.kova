@@ -1,0 +1,230 @@
+// JSON's `serde::Serializer`: UTF-8 out, keys in the order written, only `"`, `\` and
+// control characters escaped. Compact, or indented by `indent` spaces a level.
+import std::base64
+import std::math
+import std::os
+import std::serde
+import std::utf8
+
+struct Writer implements serde::Serializer {
+    out: String,
+    frames: List<Frame>,
+    indent: u32,
+}
+
+struct Frame {
+    list: bool,
+    first: bool = true,
+    keyed: bool = false,
+    left: usize,
+}
+
+fn Writer.new(indent: u32) Writer {
+    return Writer{ out: "", frames: List<Frame>.new(), indent: indent }
+}
+
+fn (w: own Writer).finish() String {
+    return w.out
+}
+
+// Before an item or a key: the comma, and with an indent the new line.
+fn (w: mut Writer)->separator() {
+    let n: usize = w.frames.len()
+    if n > 0 {
+        if !w.frames[n - 1].first {
+            w.out->append(",")
+        }
+        if w.indent != 0 {
+            w->newline(n)
+        }
+        w.frames[n - 1].first = false
+    }
+}
+
+fn (w: mut Writer)->newline(depth: usize) {
+    w.out->append("\n")
+    for _ in 0..<(depth * usize(w.indent)) {
+        w.out->append(" ")
+    }
+}
+
+fn (w: mut Writer)->enter(b: u8, list: bool, count: usize) !serde::SerializeError {
+    if w.frames.len() == 64 {
+        return serde::SerializeError.Depth
+    }
+    w->value()
+    w.out->push(b)
+    w.frames->push(Frame{ list: list, left: count, .. })
+}
+
+fn (w: mut Writer)->close(b: u8) {
+    let n: usize = w.frames.len() - 1
+    if w.frames[n].left != 0 {
+        panic("json: a container ended before the count given to begin_struct, begin_list or begin_map; the count is the exact number written")
+    }
+    let nonempty: bool = !w.frames[n].first
+    w.frames->pop()
+    if w.indent != 0 && nonempty {
+        w->newline(n)
+    }
+    w.out->push(b)
+}
+
+fn (f: Frame).room() {
+    if f.left == 0 {
+        panic("json: a value past the count given to begin_struct, begin_list or begin_map; the count is the exact number written")
+    }
+}
+
+// Counts a value in its parent (including an entire nested container as one value).
+fn (w: mut Writer)->value() {
+    let size: usize = w.frames.len()
+    if size == 0 {
+        return
+    }
+    let n: usize = size - 1
+    w.frames[n].room()
+    if w.frames[n].list {
+        w->separator()
+    } else if !w.frames[n].keyed {
+        panic("json: a value in a struct or map must follow its field key")
+    }
+    w.frames[n].keyed = false
+    w.frames[n].left -= 1
+}
+
+fn (w: mut Writer)->begin_struct(fields: usize) !serde::SerializeError {
+    try w->enter('{', false, fields)
+}
+
+fn (w: mut Writer)->field(key: String) !serde::SerializeError {
+    let n: usize = w.frames.len() - 1
+    w.frames[n].room()
+    if w.frames[n].list || w.frames[n].keyed {
+        panic("json: a field key must precede one value in a struct or map")
+    }
+    if !utf8::is_valid(key) {
+        return serde::SerializeError.InvalidText
+    }
+    w.frames[n].keyed = true
+    w->separator()
+    string(mut w.out, key)
+    w.out->append(":")
+    if w.indent != 0 {
+        w.out->append(" ")
+    }
+}
+
+fn (w: mut Writer)->end_struct() !serde::SerializeError {
+    w->close('}')
+}
+
+fn (w: mut Writer)->begin_list(items: usize) !serde::SerializeError {
+    try w->enter('[', true, items)
+}
+
+fn (w: mut Writer)->end_list() !serde::SerializeError {
+    w->close(']')
+}
+
+fn (w: mut Writer)->begin_map(entries: usize) !serde::SerializeError {
+    try w->enter('{', false, entries)
+}
+
+fn (w: mut Writer)->end_map() !serde::SerializeError {
+    w->close('}')
+}
+
+fn (w: mut Writer)->write_null() !serde::SerializeError {
+    w->value()
+    w.out->append("null")
+}
+
+fn (w: mut Writer)->write_bool(v: bool) !serde::SerializeError {
+    w->value()
+    if v {
+        w.out->append("true")
+    } else {
+        w.out->append("false")
+    }
+}
+
+fn (w: mut Writer)->write_int(v: i64) !serde::SerializeError {
+    w->value()
+    w.out->append("${v}")
+}
+
+fn (w: mut Writer)->write_uint(v: u64) !serde::SerializeError {
+    w->value()
+    w.out->append("${v}")
+}
+
+// The shortest decimal that reads back to `v`; NaN and the infinities have none in JSON.
+fn (w: mut Writer)->write_f32(v: f32) !serde::SerializeError {
+    if !math::is_finite(v) {
+        return serde::SerializeError.NumberRange
+    }
+    w->value()
+    w.out->append("${v}")
+}
+
+fn (w: mut Writer)->write_f64(v: f64) !serde::SerializeError {
+    if !math::is_finite(v) {
+        return serde::SerializeError.NumberRange
+    }
+    w->value()
+    w.out->append("${v}")
+}
+
+// Written as given, once checked to be one JSON number.
+fn (w: mut Writer)->write_number_text(text: String) !serde::SerializeError {
+    if !is_number(text) {
+        return serde::SerializeError.NumberRange
+    }
+    w->value()
+    w.out->append(text)
+}
+
+fn (w: mut Writer)->write_text(v: String) !serde::SerializeError {
+    if !utf8::is_valid(v) {
+        return serde::SerializeError.InvalidText
+    }
+    w->value()
+    string(mut w.out, v)
+}
+
+// Base64 (RFC 4648, padded) in a string.
+fn (w: mut Writer)->write_bytes(v: []u8) !serde::SerializeError {
+    w->value()
+    w.out->append("\"")
+    w.out->append(base64::encode(v))
+    w.out->append("\"")
+}
+
+// Runs without escapes are copied whole.
+fn string(out: mut String, s: String) {
+    out->append("\"")
+    var start: usize = 0
+    for i, b in s.bytes() {
+        if b >= 0x20 && b != '"' && b != '\\' {
+            continue
+        }
+        out->append(s[start..<i])
+        match b {
+            '"' => out->append("\\\"")
+            '\\' => out->append("\\\\")
+            '\n' => out->append("\\n")
+            '\r' => out->append("\\r")
+            '\t' => out->append("\\t")
+            0x08 => out->append("\\b")
+            0x0c => out->append("\\f")
+            _ => {
+                out->append("\\u00")
+                os::append_hex_byte(mut out, b)
+            }
+        }
+        start = i + 1
+    }
+    out->append(s[start..])
+    out->append("\"")
+}

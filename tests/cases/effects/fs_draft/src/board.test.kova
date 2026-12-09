@@ -1,0 +1,137 @@
+// A task board's files on the real disk, each replaced whole with an `fs::Draft`: the next
+// task number, as design/effects.md's sample keeps it, and a settings file rewritten line by
+// line through a buffered writer. A reader sees the old file or the new one, never part of
+// it, and the directory holds nothing else.
+import c
+import std
+import std::fs
+import std::ptr
+import std::testing
+
+fn create(p: String, text: String, io: std::Io) !std::IoError {
+    var to = try fs::FileWriter.open(p, fs::IfExists.Truncate, io)
+    try to->write(text, io)
+}
+
+fn read(p: String, io: std::Io) String!std::IoError {
+    var from = try fs::FileReader.open(p, io)
+    return try from->read_all(1024 * 1024, io)
+}
+
+// The names `dir` holds, a link's with `@` after it.
+fn listing(dir: String, io: std::Io) String!std::IoError {
+    let listed: List<fs::DirEntry> = try fs::readdir(dir, io) ?? List<fs::DirEntry>.new()
+    var out = ""
+    for e in listed {
+        out->append(" ${e.name}")
+        if e.kind == fs::Kind.Symlink {
+            out->append("@")
+        }
+    }
+    return out
+}
+
+// The number after the highest task file's in `board`, written to `board/.next` whole.
+fn next_number(board: String, io: std::Io) u32!std::IoError {
+    let entries: List<fs::DirEntry> = (
+        try fs::readdir("${board}/tasks", io) ?? List<fs::DirEntry>.new()
+    )
+    var highest: u32 = 0
+    for e in entries {
+        if e.kind != fs::Kind.File || e.name.starts_with(".") {
+            continue
+        }
+        let n = u32.parse(e.name.trim_suffix(".md")) ?? 0
+        if n > highest {
+            highest = n
+        }
+    }
+    var draft = try fs::Draft.open("${board}/.next", io)
+    try draft->write("${highest + 1}\n", io)
+    try (own draft).finish(io)
+    return highest + 1
+}
+
+// The settings `lines` written to `p` in place of what it held, a line at a time; with
+// `keep` false, the new lines are given up and the file stays as it was.
+fn save(p: String, lines: []String, keep: bool, io: std::Io) !std::IoError {
+    let draft = try fs::Draft.open(p, io)
+    var out = std::BufferedWriter<fs::Draft>.new(own draft)
+    for line in lines {
+        try out->write("${line}\n", io)
+    }
+    if !keep {
+        (own out).discard()
+        return
+    }
+    let written: fs::Draft = try (own out).finish(io)
+    try (own written).finish(io)
+}
+
+test "the next number, replaced whole" (io: std::Io) {
+    let board: String = try fs::mkdtemp(io)
+    try fs::mkdir("${board}/tasks", io)
+    let first: u32 = try next_number(board, io)
+    testing::expect_eq(first, 1)
+    try create("${board}/tasks/7.md", "", io)
+    try create("${board}/tasks/12.md", "", io)
+    let next: u32 = try next_number(board, io)
+    testing::expect_eq(next, 13)
+    let held: String = try read("${board}/.next", io)
+    testing::expect_eq(held, "13\n")
+    let listed: String = try listing(board, io)
+    testing::expect_eq(listed, " .next tasks")
+    try fs::remove_tree(board, io)
+}
+
+test "settings saved through a buffered writer keep their mode and link" (io: std::Io) {
+    let dir: String = try fs::mkdtemp(io)
+    try create("${dir}/settings.real", "theme = dark\n", io)
+    try fs::chmod("${dir}/settings.real", 0o600, io)
+    try fs::symlink("settings.real", "${dir}/settings", io)
+    try save("${dir}/settings", ["theme = light", "font = 12"], true, io)
+    let saved: String = try read("${dir}/settings.real", io)
+    testing::expect_eq(saved, "theme = light\nfont = 12\n")
+    let found: ?fs::Stat = try fs::stat("${dir}/settings.real", io)
+    if found == null {
+        panic("the settings are gone")
+    }
+    testing::expect_eq(found.mode, 0o600)
+    let link: ?String = try fs::readlink("${dir}/settings", io)
+    testing::expect_eq(own link ?? "", "settings.real")
+    try save("${dir}/settings", ["theme = none"], false, io)
+    let kept: String = try read("${dir}/settings", io)
+    testing::expect_eq(kept, "theme = light\nfont = 12\n")
+    let listed: String = try listing(dir, io)
+    testing::expect_eq(listed, " settings@ settings.real")
+    try fs::remove_tree(dir, io)
+}
+
+// What only the real disk has: a hard link, a second name of the old file, which keeps the
+// old bytes (a cost of a rename), and a device, which a draft refuses, as a rename would put
+// a file in its place.
+#c(thread_bound)
+test "a hard link keeps the old bytes, and a device takes no draft" (io: std::Io) {
+    let dir: String = try fs::mkdtemp(io)
+    try create("${dir}/f.txt", "old", io)
+    let source: ?ptr::CString = ptr::CString.from("${dir}/f.txt")
+    let target: ?ptr::CString = ptr::CString.from("${dir}/second.txt")
+    if source == null || target == null {
+        panic("unexpected NUL in test path")
+    }
+    testing::expect(c::link(source, target) == 0)
+    var draft = try fs::Draft.open("${dir}/f.txt", io)
+    try draft->write("new", io)
+    try (own draft).finish(io)
+    let replaced: String = try read("${dir}/f.txt", io)
+    testing::expect_eq(replaced, "new")
+    let second: String = try read("${dir}/second.txt", io)
+    testing::expect_eq(second, "old")
+    try fs::remove_tree(dir, io)
+    testing::expect_err(fs::Draft.open("/dev/null", io), std::IoError.Other)
+    let device: ?fs::Stat = try fs::stat("/dev/null", io)
+    if device == null {
+        panic("/dev/null is gone")
+    }
+    testing::expect(device.kind == fs::Kind.Other)
+}

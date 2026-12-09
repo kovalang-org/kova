@@ -1,0 +1,115 @@
+#!/usr/bin/env python3
+"""Check the runtime's layout: what differs by OS stays in `lib/runtime/os/`, by processor in `arch/`.
+
+- Outside `os/`, a file includes only the C standard's headers (and the compiler's
+  `<sanitizer/...>`), names no OS and makes no system call: the OS reaches it through `os/sys.h`.
+- An OS's name (`__linux__`, `__APPLE__`, `_WIN32`, ...) appears only in that OS's directory, never
+  in `os/posix/`, and in `prelude.h`, which picks each OS's files; a Linux header, `syscall(` or a path of Linux's own file systems (`"/proc`,
+  `"/sys`, in a string) only in `os/linux/`; a macOS header (`<mach-o/dyld.h>`, `<sys/event.h>`) only
+  in `os/darwin/`.
+- Outside `arch/`, no assembly, no processor intrinsics and none of their headers.
+- A `*_test.c`, a host program of its own around a runtime file, may include system headers.
+- Only `object.c` and `prelude.h` include runtime files (`#include "..."`), by their paths from
+  the runtime's directory, which the system-C route flattens (`src/native/system_cc.zig`).
+
+Comments are skipped, and string literals but for the Linux paths. Exit status 1 lists each line that
+breaks a rule.
+"""
+
+from pathlib import Path
+import re
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+RUNTIME = ROOT / 'lib/runtime'
+
+STANDARD = {
+    'assert.h', 'complex.h', 'ctype.h', 'errno.h', 'fenv.h', 'float.h', 'inttypes.h', 'iso646.h',
+    'limits.h', 'locale.h', 'math.h', 'setjmp.h', 'signal.h', 'stdalign.h', 'stdarg.h',
+    'stdatomic.h', 'stdbool.h', 'stddef.h', 'stdint.h', 'stdio.h', 'stdlib.h', 'stdnoreturn.h',
+    'string.h', 'tgmath.h', 'time.h', 'uchar.h', 'wchar.h', 'wctype.h',
+}
+# Each OS's predefined macros, and the directory under `os/` allowed to test them.
+OS_MACROS = {
+    'linux': ('__linux__', '__linux', 'linux', '__gnu_linux__'),
+    'darwin': ('__APPLE__', '__MACH__'),
+    'windows': ('_WIN32', '_WIN64', '__CYGWIN__', '__MINGW32__', '__MINGW64__'),
+    'bsd': ('__FreeBSD__', '__NetBSD__', '__OpenBSD__', '__DragonFly__'),
+}
+LINUX_HEADERS = re.compile(r'(?:linux|asm|asm-generic)/|sys/(?:epoll|eventfd|syscall|prctl|vfs|statfs|sysmacros|'
+                           r'signalfd|timerfd|inotify|fanotify|personality|sendfile|auxv|memfd)\.h$|'
+                           r'(?:malloc|features|pty)\.h$')
+DARWIN_HEADERS = re.compile(r'(?:mach|mach-o|malloc|os|libkern|dispatch)/|sys/event\.h$|crt_externs\.h$|libproc\.h$')
+# A processor's intrinsics and its own headers: `<immintrin.h>`, `<arm_neon.h>`, `<cpuid.h>`.
+ARCH_HEADERS = re.compile(r'\w*intrin\.h$|arm_(?:neon|acle|sve)\.h$|cpuid\.h$')
+ASM = re.compile(r'\b__asm__\b|\basm\s*(?:volatile\s*)?\(|\b__builtin_ia32_\w+|\b_mm\d*_\w+|\b__m(?:64|128|256|512)\w*')
+INCLUDE = re.compile(r'^\s*#\s*include\s*([<"])([^>"]+)[>"]')
+SYSCALL = re.compile(r'\bsyscall\s*\(')
+LINUX_PATH = re.compile(r'"/(?:proc|sys)(?:/|")')
+ROOT_FILES = {'object.c', 'prelude.h'}
+
+
+def code(text, strings=False):
+    """`text` with comments blanked, and string literals unless `strings`, line breaks kept."""
+    def blank(m):
+        s = m.group(0)
+        if s.startswith('"') or s.startswith("'"):
+            return s if strings else s[0] + ' ' * (len(s) - 2) + s[-1]
+        return re.sub(r'[^\n]', ' ', s)
+    return re.sub(r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'', blank, text, flags=re.S)
+
+
+def check(rel, text):
+    """The rules `rel`, a path from the runtime's directory, breaks: (line, message) pairs."""
+    parts = rel.split('/')
+    in_os = parts[0] == 'os'
+    os_name = parts[1] if in_os and len(parts) > 2 else None
+    in_arch = parts[0] == 'arch'
+    # A test of its own (`find_byte_test.c`) is a host program around a runtime file.
+    test = rel.endswith('_test.c')
+    found = []
+    for n, (line, with_strings) in enumerate(zip(code(text).splitlines(), code(text, strings=True).splitlines()), 1):
+        m = INCLUDE.match(line)
+        if m:
+            quoted, header = m.group(1) == '"', m.group(2)
+            if quoted:
+                if rel not in ROOT_FILES and not test:
+                    found.append((n, f'#include "{header}": only object.c and prelude.h include runtime files'))
+                continue
+            if LINUX_HEADERS.match(header) and os_name != 'linux':
+                found.append((n, f'<{header}> is Linux\'s: only os/linux/ includes it'))
+            elif DARWIN_HEADERS.match(header) and os_name != 'darwin':
+                found.append((n, f'<{header}> is macOS\'s: only os/darwin/ includes it'))
+            elif ARCH_HEADERS.match(header):
+                if not in_arch:
+                    found.append((n, f'<{header}> is a processor\'s: only arch/ includes it'))
+            elif not in_os and not test and header not in STANDARD and not header.startswith('sanitizer/'):
+                found.append((n, f'<{header}> is the system\'s: include it in os/ and reach it through os/sys.h'))
+            continue
+        for os, macros in OS_MACROS.items():
+            for macro in macros:
+                if re.search(rf'\b{macro}\b', line) and os_name != os and rel != 'prelude.h':
+                    found.append((n, f'{macro} names an OS: only os/{os}/ may test it'))
+        if SYSCALL.search(line) and os_name != 'linux':
+            found.append((n, 'syscall( is Linux\'s: only os/linux/ makes one, behind os/sys.h'))
+        if LINUX_PATH.search(with_strings) and os_name != 'linux':
+            found.append((n, '/proc and /sys are Linux\'s: only os/linux/ names them, behind os/sys.h'))
+        if ASM.search(line) and not in_arch:
+            found.append((n, 'assembly or a processor intrinsic: only arch/ has them'))
+    return found
+
+
+def main():
+    failures = 0
+    files = sorted(p for p in RUNTIME.rglob('*') if p.is_file() and p.suffix in ('.c', '.h'))
+    for path in files:
+        rel = path.relative_to(RUNTIME).as_posix()
+        for n, message in check(rel, path.read_text(encoding='utf-8')):
+            print(f'lib/runtime/{rel}:{n}: {message}')
+            failures += 1
+    print(f'runtime layout: {len(files)} files, {failures} violation{"" if failures == 1 else "s"}')
+    return 1 if failures else 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

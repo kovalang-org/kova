@@ -1,0 +1,314 @@
+// Each refusal of a read with its fault, its path and its byte, and of a write with its error.
+import std::json
+import std::serde
+import std::testing
+
+// Reads `text` as a `T`, expecting a refusal of `fault` at `path` and byte `offset`.
+fn refused<T: serde::Deserialize>(
+    text: own String,
+    fault: serde::Fault,
+    path: String,
+    offset: usize,
+) {
+    let got: T!serde::DocumentError = json::deserialize<T>(own text)
+    if got.error == null {
+        panic("read, where a refusal was expected: ${fault} at ${path:?}")
+    }
+    testing::expect_eq(got.error.fault, fault)
+    testing::expect_eq(got.error.path, path)
+    testing::expect_eq(got.error.offset, offset)
+}
+
+fn refused_strict<T: serde::Deserialize>(
+    text: own String,
+    fault: serde::Fault,
+    path: String,
+    offset: usize,
+) {
+    let got: T!serde::DocumentError = json::deserialize_strict<T>(own text)
+    if got.error == null {
+        panic("read, where a refusal was expected: ${fault} at ${path:?}")
+    }
+    testing::expect_eq(got.error.fault, fault)
+    testing::expect_eq(got.error.path, path)
+    testing::expect_eq(got.error.offset, offset)
+}
+
+test "a key without a default is required; the first one missing is named" {
+    refused<Line>("{}", serde::Fault.Missing, "sku", 1)
+    refused<Line>("{\"sku\": \"A-1\", \"ratio\": 1}", serde::Fault.Missing, "qty", 25)
+    refused<Payment>("{\"type\": \"card\"}", serde::Fault.Missing, "last4", 15)
+}
+
+test "a key read twice is refused, in either mode" {
+    let twice = "{\"sku\": \"A-1\", \"qty\": 1, \"sku\": \"B-2\", \"adjustment\": 0, \"ratio\": 1}"
+    refused<Line>(twice.clone(), serde::Fault.Duplicate, "sku", 25)
+    refused_strict<Line>(own twice, serde::Fault.Duplicate, "sku", 25)
+    refused<Stock>("{\"A-1\": 1, \"A-1\": 2}", serde::Fault.Duplicate, "A-1", 11)
+}
+
+test "strict: a key the type doesn't have is refused, at its path" {
+    let extra = "{\"sku\": \"A-1\", \"qty\": 1, \"adjustment\": 0, \"ratio\": 1, \"colour\": \"red\"}"
+    refused_strict<Line>(extra.clone(), serde::Fault.UnknownKey, "colour", 54)
+    let line: Line = try json::deserialize<Line>(own extra)
+    testing::expect_eq(line.sku, "A-1")
+    let nested = """
+        {"orders": [{"lines": [], "labels": [], "stock": {}, "payment": {"type": "invoice"},
+            "profile": {"id": 1, "customerName": "", "active": true, "total": 0, "priority": 0, "blob": "", "vip": true},
+            "comment": {"text": "", "children": []}}]}
+        """
+    refused_strict<Batch>(nested.clone(), serde::Fault.UnknownKey, "orders[0].profile.vip", 185)
+    let batch: Batch = try json::deserialize<Batch>(own nested)
+    testing::expect_eq(batch.orders.len(), 1)
+}
+
+test "a value of another kind, at its path" {
+    refused<Line>("{\"sku\": 1}", serde::Fault.ExpectedText, "sku", 8)
+    refused<Line>("{\"sku\": \"A\", \"qty\": \"2\"}", serde::Fault.ExpectedInteger, "qty", 20)
+    refused<Line>("{\"sku\": \"A\", \"qty\": 2.5}", serde::Fault.ExpectedInteger, "qty", 20)
+    refused<Line>("{\"sku\": \"A\", \"qty\": 2e0}", serde::Fault.ExpectedInteger, "qty", 20)
+    refused<Line>("{\"sku\": \"A\", \"qty\": null}", serde::Fault.ExpectedInteger, "qty", 20)
+    refused<Line>(
+        "{\"sku\": \"A\", \"qty\": 1, \"adjustment\": 1, \"ratio\": \"1\"}",
+        serde::Fault.ExpectedNumber,
+        "ratio",
+        49,
+    )
+    refused<Line>("[]", serde::Fault.ExpectedObject, "", 0)
+    refused<Order>("{\"lines\": {}}", serde::Fault.ExpectedList, "lines", 10)
+    refused<Flat>(
+        "{\"id\": 1, \"customerName\": \"\", \"active\": 1}",
+        serde::Fault.ExpectedBool,
+        "active",
+        40,
+    )
+    refused<Flat>(
+        "{\"id\": 1, \"customerName\": \"\", \"note\": 5}",
+        serde::Fault.ExpectedText,
+        "note",
+        38,
+    )
+    refused<Flat>(
+        "{\"id\": 1, \"customerName\": \"\", \"blob\": [1]}",
+        serde::Fault.ExpectedText,
+        "blob",
+        38,
+    )
+    refused<Flat>(
+        "{\"id\": 1, \"customerName\": \"\", \"blob\": \"!!\"}",
+        serde::Fault.InvalidBytes,
+        "blob",
+        38,
+    )
+}
+
+test "a number past its field's range" {
+    refused<Line>("{\"sku\": \"A\", \"qty\": 4294967296}", serde::Fault.IntegerRange, "qty", 20)
+    refused<Line>("{\"sku\": \"A\", \"qty\": -1}", serde::Fault.IntegerRange, "qty", 20)
+    refused<Line>(
+        "{\"sku\": \"A\", \"qty\": 1, \"adjustment\": 9223372036854775808}",
+        serde::Fault.IntegerRange,
+        "adjustment",
+        37,
+    )
+    refused<Line>(
+        "{\"sku\": \"A\", \"qty\": 1, \"adjustment\": 1, \"ratio\": 1e39}",
+        serde::Fault.NumberRange,
+        "ratio",
+        49,
+    )
+    refused<Flat>(
+        "{\"id\": 1, \"customerName\": \"\", \"total\": 1e400}",
+        serde::Fault.NumberRange,
+        "total",
+        39,
+    )
+    refused<Flat>(
+        "{\"id\": 1, \"customerName\": \"\", \"priority\": 256}",
+        serde::Fault.IntegerRange,
+        "priority",
+        42,
+    )
+    refused<Flat>("{\"id\": 18446744073709551616}", serde::Fault.IntegerRange, "id", 7)
+}
+
+test "a variant no value names, and a tag missing or not text" {
+    refused<Status>("\"pending\"", serde::Fault.UnknownTag, "", 0)
+    refused<Flat>(
+        "{\"id\": 1, \"customerName\": \"\", \"status\": \"pending\"}",
+        serde::Fault.UnknownTag,
+        "status",
+        40,
+    )
+    refused<Payment>("{\"type\": \"cash\"}", serde::Fault.UnknownTag, "type", 9)
+    refused<Payment>("{\"last4\": \"4242\"}", serde::Fault.Missing, "type", 16)
+    refused<Payment>("{\"type\": 1}", serde::Fault.ExpectedText, "type", 9)
+    refused<Payment>("[]", serde::Fault.ExpectedObject, "", 0)
+}
+
+test "a path through lists, maps, structs and enums" {
+    let text: String = try json::serialize(sample_order())
+    refused<Order>(
+        text.replace_all("\"qty\":1", "\"qty\":true"),
+        serde::Fault.ExpectedInteger,
+        "lines[1].qty",
+        79,
+    )
+    refused<Order>(
+        text.replace_all("\"a.b\":0", "\"a.b\":-1"),
+        serde::Fault.IntegerRange,
+        "stock[\"a.b\"]",
+        160,
+    )
+    refused<Order>(
+        text.replace_all("\"thanks\"", "7"),
+        serde::Fault.ExpectedText,
+        "comment.children[0].text",
+        398,
+    )
+    refused<Order>(
+        text.replace_all("\"last4\":\"4242\"", "\"last4\":null"),
+        serde::Fault.ExpectedText,
+        "payment.last4",
+        332,
+    )
+    refused<Order>(
+        text.replace_all("\"open\"", "\"shut\""),
+        serde::Fault.UnknownTag,
+        "profile.status",
+        225,
+    )
+    refused<Batch>("{\"orders\": [1]}", serde::Fault.ExpectedObject, "orders[0]", 12)
+    refused<List<Line>>("[{\"sku\": \"A\"}, 2]", serde::Fault.Missing, "[0].qty", 12)
+    refused<Stock>("{\"\\n\": 1, \"\\n\": 2}", serde::Fault.Duplicate, "[\"\\n\"]", 10)
+}
+
+test "the error as text: the path, what was wrong, the byte" {
+    let got: Line!serde::DocumentError = json::deserialize<Line>("{\"sku\": \"A-1\", \"qty\": -3}")
+    testing::expect_eq("${got.error}", "qty: integer out of range (byte 22)")
+    let wide: Line!serde::DocumentError = json::deserialize<Line>(
+        "{\"sku\": \"A-1\", \"qty\": 4294967296}",
+    )
+    testing::expect_eq("${wide.error}", "qty: integer out of range (byte 22)")
+    let root: Line!serde::DocumentError = json::deserialize<Line>("{\"sku\": \"A-1\",}")
+    testing::expect_eq("${root.error}", "invalid syntax (byte 14)")
+    let missing: Line!serde::DocumentError = json::deserialize<Line>("{}")
+    testing::expect_eq("${missing.error}", "sku: missing required key (byte 1)")
+}
+
+test "a type's own refusal says why" {
+    let text = "{\"to\": \"nobody\", \"total\": 1, \"note\": {\"text\": \"\", \"children\": []}}"
+    refused<Invoice>(text.clone(), serde::Fault.Invalid, "to", 7)
+    let got: Invoice!serde::DocumentError = json::deserialize<Invoice>(own text)
+    testing::expect_eq("${got.error}", "to: not an email address (byte 7)")
+    refused<Invoice>(
+        "{\"to\": \"a@b\", \"total\": \"1\"}",
+        serde::Fault.ExpectedNumber,
+        "total",
+        23,
+    )
+}
+
+test "JSON's syntax" {
+    refused<Line>("", serde::Fault.ExpectedObject, "", 0)
+    refused<Line>("{\"sku\" \"A\"}", serde::Fault.Syntax, "", 7)
+    refused<Line>("{\"sku\": \"A\",}", serde::Fault.Syntax, "", 12)
+    refused<Line>("{\"sku\": \"A\"", serde::Fault.Syntax, "", 11)
+    refused<Line>("{sku: \"A\"}", serde::Fault.Syntax, "", 1)
+    refused<Line>("{\"sku\": \"A", serde::Fault.Syntax, "sku", 10)
+    refused<Line>("{\"sku\": \"a\nb\"}", serde::Fault.Syntax, "sku", 10)
+    refused<Line>("{\"sku\": \"\\x\"}", serde::Fault.BadEscape, "sku", 9)
+    refused<Line>("{\"sku\": \"\\u12\"}", serde::Fault.BadEscape, "sku", 13)
+    refused<Line>("{\"sku\": \"\\ud800\"}", serde::Fault.BadSurrogate, "sku", 9)
+    refused<Line>("{\"sku\": \"\\udc00\\ud800\"}", serde::Fault.BadSurrogate, "sku", 9)
+    refused<Flat>("{\"id\": 01}", serde::Fault.Syntax, "id", 8)
+    refused<Flat>("{\"id\": 1.}", serde::Fault.Syntax, "id", 9)
+    refused<Flat>("{\"id\": +1}", serde::Fault.ExpectedInteger, "id", 7)
+    refused<Line>("{\"extra\": tru}", serde::Fault.Syntax, "extra", 13)
+    refused<Status>("\"open\" \"closed\"", serde::Fault.TrailingData, "", 7)
+    refused<List<Line>>(
+        "[{\"sku\": \"A\", \"qty\": 1, \"adjustment\": 1, \"ratio\": 1}] []",
+        serde::Fault.TrailingData,
+        "",
+        54,
+    )
+}
+
+test "text that isn't UTF-8 is refused, read or written" {
+    refused<Status>(String.over([0x22, 0x6f, 0xff, 0x22]).clone(), serde::Fault.InvalidText, "", 2)
+    refused<Payment>(
+        String.over([0x7b, 0x22, 0xc3, 0x22, 0x3a, 0x31, 0x7d]).clone(),
+        serde::Fault.InvalidText,
+        "",
+        2,
+    )
+    let line = Line{ sku: String.over([0xc3]).clone(), qty: 1, adjustment: 0, ratio: 1.0 }
+    testing::expect_err(json::serialize(line), serde::SerializeError.InvalidText)
+}
+
+test "a number JSON can't hold is refused on write" {
+    var flat: Flat = sample_flat()
+    flat.total = f64.NAN
+    testing::expect_err(json::serialize(flat), serde::SerializeError.NumberRange)
+    flat.total = f64.INF
+    testing::expect_err(json::serialize(flat), serde::SerializeError.NumberRange)
+    testing::expect_err(
+        json::serialize(Decimal{ text: "12.5 EUR" }),
+        serde::SerializeError.NumberRange,
+    )
+    testing::expect_eq(try json::serialize(Decimal{ text: "-1.5e300" }), "-1.5e300")
+}
+
+// A number or a string, anything else refused after a look: the refusal names the value looked at.
+fn read_id(d: mut serde::Deserializer) u64!serde::DeserializeError {
+    let kind: serde::Kind = try d->peek()
+    if kind == serde::Kind.Integer {
+        return try d->read_uint()
+    }
+    if kind == serde::Kind.Text {
+        let text: String = try d->read_text()
+        return u64(text.len())
+    }
+    return serde::invalid("an id is a number or a string")
+}
+
+struct Ids implements serde::Deserialize {
+    ids: List<u64>,
+}
+
+fn Ids.deserialize(d: mut serde::Deserializer) Ids!serde::DeserializeError {
+    return Ids{ ids: try serde::list(mut d, read_id) }
+}
+
+// A list of at most two numbers: a third item is refused before it is read.
+struct Pair implements serde::Deserialize {
+    sum: u64,
+}
+
+fn Pair.deserialize(d: mut serde::Deserializer) Pair!serde::DeserializeError {
+    try d->begin_list()
+    var count: u64 = 0
+    var sum: u64 = 0
+    for try d->next_item() {
+        if count == 2 {
+            return serde::invalid("at most two numbers")
+        }
+        sum += try d->read_uint()
+        count += 1
+    }
+    return Pair{ sum: sum }
+}
+
+// A map at the top, read as a type around it.
+struct Stock implements serde::Deserialize {
+    counts: Map<String, u32>,
+}
+
+fn Stock.deserialize(d: mut serde::Deserializer) Stock!serde::DeserializeError {
+    return Stock{ counts: try serde::map(mut d, u32.deserialize) }
+}
+
+test "a type's refusal of a value it looked at but didn't read names that value" {
+    refused<Ids>("[1, \"ab\", true]", serde::Fault.Invalid, "[2]", 10)
+    refused<Pair>("[1, 2, 3]", serde::Fault.Invalid, "", 7)
+}

@@ -1,0 +1,67 @@
+import std
+import std::ptr
+import std::testing
+
+struct ExitPayload implements std::Cleanup {
+    drops: Ptr<u32>,
+    text: String,
+}
+
+fn (payload: mut ExitPayload)->cleanup() {
+    let count: u32 = ptr::read(payload.drops)
+    if count == 99 {
+        panic("cleanup ran on an abort")
+    }
+    ptr::write(payload.drops, count + 1)
+}
+
+enum ExitFault implements std::Error {
+    Missing,
+}
+
+fn make_for_exit(drops: Ptr<u32>, fail: bool) ExitPayload!ExitFault {
+    if fail {
+        return ExitFault.Missing
+    }
+    return ExitPayload{ drops: drops, text: "first\nsecond\n".clone() }
+}
+
+fn check_exit(fail: bool) !ExitFault {
+    if fail {
+        return ExitFault.Missing
+    }
+}
+
+fn use_on_exit(drops: Ptr<u32>, action: u32) usize!ExitFault {
+    let response: ExitPayload!ExitFault = make_for_exit(drops, action == 3)
+    if response.error != null {
+        return 0
+    }
+    var count: usize = 0
+    for line in response.text.lines() {
+        count += line.len()
+        if response.text.len() == 0 {
+            panic("lost response backing")
+        }
+        try check_exit(action == 1)
+        if action == 2 {
+            panic("abort the pass")
+        }
+    }
+    return count
+}
+
+test "try propagates past the pass and the caller drops the response once" {
+    var count: u32 = 0
+    let drops: Ptr<u32> = ptr::of(mut count)
+    let failed: usize!ExitFault = use_on_exit(drops, 1)
+    testing::expect(failed.error != null && ptr::read(drops) == 1)
+    testing::expect(try use_on_exit(drops, 0) == 11 && ptr::read(drops) == 2)
+    testing::expect(try use_on_exit(drops, 3) == 0 && ptr::read(drops) == 2)
+}
+
+test "panic inside the read pass does not unwind" panics "abort the pass" {
+    var count: u32 = 99
+    let n: usize = try use_on_exit(ptr::of(mut count), 2)
+    testing::expect(n == 11)
+}

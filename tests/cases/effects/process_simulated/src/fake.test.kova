@@ -1,0 +1,157 @@
+// A child's world on a simulated one (design/effects.md, Processes, The simulated world):
+// its arguments, the program as given first, its standard input, its environment, the
+// changes applied, its working directory and its pid are its own; its exit code is what its
+// program returns, and an error it returns is written to its standard error.
+import std
+import std::env
+import std::fs
+import std::process
+import std::stderr
+import std::stdout
+import std::testing
+
+// `sort`, of the lines it reads, with `ORDER=reverse` the other way round.
+fn fake_sort(_: []String, io: std::Io) u8!std::IoError {
+    var input = fs::FileReader.stdin(io)
+    let text: String = try input->read_all(1024 * 1024, io)
+    var lines = List<String>.new()
+    for line in text.lines() {
+        lines->push(line.clone())
+    }
+    if env::get("ORDER", io) == "reverse" {
+        lines->sort_by(fn(a: String, b: String) bool {
+            return a > b
+        })
+    } else {
+        lines->sort()
+    }
+    for line in lines {
+        try stdout::print("${line}\n", io)
+    }
+    return 0
+}
+
+// Says what it was given and where it runs.
+fn fake_show(args: []String, io: std::Io) u8!std::IoError {
+    try stdout::print("${args}\n", io)
+    try stdout::print("${env::all(io)}\n", io)
+    let here: String = try fs::cwd(io)
+    try stdout::print("${here} ${process::pid(io)}\n", io)
+    stderr::print("to stderr\n", io)
+    return 3
+}
+
+// Fails as a program's `main` may: the error is written to its standard error.
+fn fake_fail(_: []String, io: std::Io) u8!std::IoError {
+    try fs::FileReader.open("missing.txt", io)
+    return 0
+}
+
+test "a fake reading bytes and its environment" (sim: testing::World) {
+    sim.set_program("/usr/bin/sort", fake_sort)
+    var sort = process::Command.new("sort", [])
+    let io: std::Io = sim.io()
+    let out: process::Output = try sort.run(process::Stdin.Bytes{ bytes: "pear\napple\nfig\n" }, io)
+    testing::expect_eq(out.exit, process::Exit.Exited{ code: 0 })
+    testing::expect_eq(out.stdout, "apple\nfig\npear\n")
+    sort.env->put("ORDER", "reverse")
+    let reversed: process::Output = try sort.run(
+        process::Stdin.Bytes{ bytes: "pear\napple\nfig\n" },
+        io,
+    )
+    testing::expect_eq(reversed.stdout, "pear\nfig\napple\n")
+    // This program's environment is its own.
+    testing::expect_eq(env::get("ORDER", io), null)
+}
+
+test "a file as its standard input" (sim: testing::World) {
+    sim.set_program("/usr/bin/sort", fake_sort)
+    let io: std::Io = sim.io()
+    var words = try fs::FileWriter.open("words.txt", fs::IfExists.Fail, io)
+    try words->write("b\nc\na\n", io)
+    let input = try fs::FileReader.open("words.txt", io)
+    let out: process::Output = try (
+        process::Command
+        .new("sort", [])
+        .run(process::Stdin.File{ file: own input }, io)
+    )
+    testing::expect_eq(out.stdout, "a\nb\nc\n")
+}
+
+test "its arguments, environment, directory and pid" (sim: testing::World) {
+    sim.set_program("/bin/show", fake_show)
+    let io: std::Io = sim.io()
+    try fs::mkdir("/srv", io)
+    sim.set_env("HOME", "/work")
+    var show = process::Command.new("show", ["a b", "c"])
+    show.cwd = "/srv"
+    show.env->put("LANG", "C")
+    show.env->remove("HOME")
+    let out: process::Output = try show.run(process::Stdin.Empty, io)
+    testing::expect_eq(out.exit, process::Exit.Exited{ code: 3 })
+    testing::expect_eq(
+        out.stdout,
+        "[\"show\", \"a b\", \"c\"]\n[\"PATH\": \"/usr/bin:/bin\", \"LANG\": \"C\"]\n/srv 101\n",
+    )
+    testing::expect_eq(out.stderr, "to stderr\n")
+    // Its standard error where its standard output goes, and a path to the program.
+    var cleared = process::Command.new("/bin/show", [])
+    cleared.env->clear()
+    let both = try fs::FileWriter.open("both.txt", fs::IfExists.Fail, io)
+    var child = try process::Child.open(
+        cleared,
+        process::Stdin.Empty,
+        process::Stdout.File{ file: own both },
+        process::Stderr.Stdout,
+        io,
+    )
+    testing::expect_eq(child.pid(), 102)
+    let exit: process::Exit = try child->wait(io)
+    testing::expect_eq(exit, process::Exit.Exited{ code: 3 })
+    var written = try fs::FileReader.open("both.txt", io)
+    let text: String = try written->read_all(1024 * 1024, io)
+    testing::expect_eq(text, "[\"/bin/show\"]\n[]\n/work 102\nto stderr\n")
+}
+
+test "an error its program returns" (sim: testing::World) {
+    sim.set_program("/usr/bin/fail", fake_fail)
+    let io: std::Io = sim.io()
+    let out: process::Output = try process::Command.new("fail", []).run(process::Stdin.Empty, io)
+    testing::expect_eq(out.exit, process::Exit.Exited{ code: 1 })
+    testing::expect_eq(out.stderr, "${std::IoError.NotFound}\n")
+}
+
+test "a program on the disk" (sim: testing::World) {
+    sim.set_program("/usr/bin/sort", fake_sort)
+    let io: std::Io = sim.io()
+    let found: ?String = try process::find_program("sort", io)
+    testing::expect_eq(found, "/usr/bin/sort")
+    let stat: ?fs::Stat = try fs::stat("/usr/bin/sort", io)
+    if stat == null {
+        panic("no file at /usr/bin/sort")
+    }
+    testing::expect_eq(stat.mode, u32(0o755))
+}
+
+test "a missing program" (sim: testing::World) {
+    sim.set_program("/opt/tools/sort", fake_sort)
+    // Not on the `PATH`, until it is.
+    let sort = process::Command.new("sort", [])
+    let io: std::Io = sim.io()
+    testing::expect_err(sort.run(process::Stdin.Empty, io), std::IoError.UnknownProgram)
+    sim.set_env("PATH", "/opt/tools")
+    let out: process::Output = try sort.run(process::Stdin.Empty, io)
+    testing::expect_eq(out.exit, process::Exit.Exited{ code: 0 })
+    // A file that holds no program, or that may not be run.
+    var plain = try fs::FileWriter.open("/opt/tools/plain", fs::IfExists.Fail, io)
+    try plain->write("text", io)
+    try fs::chmod("/opt/tools/plain", 0o755, io)
+    testing::expect_err(
+        process::Command.new("plain", []).run(process::Stdin.Empty, io),
+        std::IoError.Other,
+    )
+    try fs::chmod("/opt/tools/sort", 0o644, io)
+    testing::expect_err(sort.run(process::Stdin.Empty, io), std::IoError.UnknownProgram)
+    let by_path = process::Command.new("/opt/tools/sort", [])
+    testing::expect_err(by_path.run(process::Stdin.Empty, io), std::IoError.PermissionDenied)
+}

@@ -1,0 +1,52 @@
+import std
+import std::testing
+
+fn fail_when_released(gate: std::Receiver<u8>, cpu: std::Cpu) String!std::IoError {
+    testing::expect(gate.receive(cpu) == null)
+    return std::IoError.Other
+}
+
+fn wait_for_cancel(
+    gate: std::Receiver<u8>,
+    ended: own std::Sender<u8>,
+    io: std::Io,
+) String!std::IoError {
+    testing::expect(ended.send(1, io).error == null)
+    testing::expect(gate.receive(io) == null)
+    let cancelled: bool = io.cancelled()
+    testing::expect(cancelled)
+    (own ended).close()
+    return "cancelled: ${cancelled}"
+}
+
+fn skipped(out: own std::Sender<u8>) String!std::IoError {
+    panic("an unstarted task ran after its group was cancelled")
+}
+
+fn cancel_while_spawning(results: mut List<String>, io: std::Io) !std::IoError {
+    let cpu = io.cpu()
+    let fail = std::Channel<u8>.new(1)
+    let wait = std::Channel<u8>.new(1)
+    let ended = std::Channel<u8>.new(1)
+    let pending = std::Channel<u8>.new(1)
+    taskgroup (io, limit: 2) {
+        results->push(try spawn fail_when_released(fail.receiver, cpu))
+        results->push(try spawn wait_for_cancel(wait.receiver, own ended.sender, io))
+        for _ in 0..<8 {
+            results->push(try spawn skipped(pending.sender.clone()))
+        }
+        testing::expect(ended.receiver.receive(io) == 1)
+        (own fail.sender).close()
+        // The running task closes its end only after it observes the cancellation.
+        testing::expect(ended.receiver.receive(io) == null)
+        results->push(try spawn skipped(own pending.sender))
+        // No pending task's owned end can survive the cancellation, even before the `}`.
+        testing::expect(pending.receiver.receive(io) == null)
+    }
+}
+
+test "real IO cancellation discards both pending and later spawns without writes" (io: std::Io) {
+    var results = List<String>.new()
+    testing::expect_err(cancel_while_spawning(mut results, io), std::IoError.Other)
+    testing::expect(results.len() == 0)
+}

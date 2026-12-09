@@ -1,0 +1,93 @@
+import c
+import std::ptr
+import std::testing
+
+#c(never_blocks)
+fn snapshot_then_overwrite(narrow: Ptr<u32>, wide: Ptr<u64>, dst: mut c::struct_float_lanes) {
+    let before_narrow: u32 = ptr::read(narrow)
+    let before_wide: u64 = ptr::read(wide)
+    c::clear_lanes(narrow, wide)
+    dst.narrow = f32.from_bits(before_narrow)
+    dst.wide = f64.from_bits(before_wide)
+}
+
+fn branched_snapshot(src: Ptr<u32>, dst: mut c::struct_float_lanes, keep_bits: bool) u32 {
+    let bits: u32 = ptr::read(src)
+    dst.narrow = f32.from_bits(bits)
+    if keep_bits {
+        return bits
+    }
+    return 0
+}
+
+fn store_after_check(dst: Ptr<u32>, value: f32, keep: []u32, index: usize) u32 {
+    let integer: u32 = f32.to_bits(value)
+    let item: u32 = keep[index]
+    ptr::write(dst, integer)
+    return item
+}
+
+fn narrow_signed(src: Ptr<i8>) f32 {
+    return f32.from_bits(u32(i32(ptr::read(src)) & 0x7FFF_FFFF))
+}
+
+fn widen_unsigned(src: Ptr<u32>) f64 {
+    return f64.from_bits(u64(ptr::read(src)))
+}
+
+fn load_narrow(src: Ptr<u32>) f32 {
+    return f32.from_bits(ptr::read(src))
+}
+
+fn load_wide(src: Ptr<u64>) f64 {
+    return f64.from_bits(ptr::read(src))
+}
+
+fn store_wide(dst: Ptr<u64>, value: f64) {
+    ptr::write(dst, f64.to_bits(value))
+}
+
+test "a single-use lane survives a call that overwrites the source" {
+    var narrow: u32 = 0x7F80_0123
+    var wide: u64 = 0xFFF0_0000_0000_1234
+    let narrow_ptr: Ptr<u32> = ptr::of(mut narrow)
+    let wide_ptr: Ptr<u64> = ptr::of(mut wide)
+    var dst = c::struct_float_lanes.zero()
+    snapshot_then_overwrite(narrow_ptr, wide_ptr, mut dst)
+    testing::expect(narrow == 0 && wide == 0)
+    testing::expect(f32.to_bits(dst.narrow) == 0x7F80_0123)
+    testing::expect(f64.to_bits(dst.wide) == 0xFFF0_0000_0000_1234)
+    ptr::write(narrow_ptr, 0x8000_0000)
+    let used_in_branch: u32 = branched_snapshot(narrow_ptr, mut dst, ptr::read(wide_ptr) == 0)
+    testing::expect(used_in_branch == 0x8000_0000 && f32.to_bits(dst.narrow) == used_in_branch)
+}
+
+fn check_window(window: Ptr<u8>) {
+    let wide: Ptr<u64> = ptr::cast(window)
+    let narrow: Ptr<u32> = ptr::cast(ptr::add(window, 4))
+    let byte: Ptr<i8> = ptr::cast(ptr::add(window, 7))
+    ptr::write(narrow, 0xFF80_0123)
+    testing::expect(f32.to_bits(load_narrow(narrow)) == 0xFF80_0123)
+    testing::expect(f64.to_bits(widen_unsigned(narrow)) == 0xFF80_0123)
+    testing::expect(f32.to_bits(narrow_signed(byte)) == 0x7FFF_FFFF)
+    store_wide(wide, f64.from_bits(0xFFF0_0000_0000_1234))
+    testing::expect(ptr::read(wide) == 0xFFF0_0000_0000_1234)
+    testing::expect(f64.to_bits(load_wide(wide)) == 0xFFF0_0000_0000_1234)
+    let items: [1]u32 = [37]
+    let bits: u32 = ptr::read(narrow)
+    let sign: u32 = bits & 0x8000_0000
+    testing::expect(store_after_check(narrow, f32.from_bits(sign), items, usize(bits & 1)) == 37)
+    testing::expect(ptr::read(wide) == 0x8000_0000_0000_1234)
+}
+
+#c(thread_bound)
+test "exact lanes stop at a guard page and can straddle two mapped pages" {
+    for cross in [false, true] {
+        let window: ?Ptr<u8> = c::lane_window(cross)
+        if window == null {
+            panic("missing lane window")
+        }
+        check_window(window)
+        c::retire_lane_window()
+    }
+}

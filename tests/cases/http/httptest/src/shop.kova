@@ -1,0 +1,90 @@
+// A shop's routes: design/http.md's `get_item` and `post_item`, which read and answer JSON, a
+// stream of events until the shutdown, and a handler that waits for its client to leave.
+import std
+import std::http
+import std::serde
+import std::time
+
+pub struct App {
+    items: std::Mutex<List<String>>,
+    pub shutdown: std::Stop,
+    // How each wait of `wait` ended.
+    pub waits: std::Mutex<List<String>>,
+}
+
+pub fn App.new(shutdown: own std::Stop) App {
+    return App{
+        items: std::Mutex<List<String>>.new(List<String>.from(["apple", "pear"])),
+        shutdown: own shutdown,
+        waits: std::Mutex<List<String>>.new(List<String>.new()),
+    }
+}
+
+pub fn routes() http::Routes<App> {
+    var table = http::Routes<App>.new()
+    table->add(http::Method.Get, "/items/{id}", get_item)
+    table->add(http::Method.Post, "/items", post_item)
+    table->add(http::Method.Get, "/events", events)
+    table->add(http::Method.Get, "/wait", wait)
+    return table
+}
+
+fn get_item(req: http::Request, app: App, _: std::Io) http::Response!std::IoError {
+    let id: ?usize = usize.parse(req.parameter("id"))
+    lock app.items {
+        if id == null || id >= app.items.len() {
+            return http::Response.empty(404)
+        }
+        return http::Response.json(200, Named{ name: app.items[id].clone() })
+    }
+}
+
+// `{"name": "plum"}`: not JSON 415, past 64 bytes 413, a document `Named` can't read 400.
+fn post_item(req: mut http::Request, app: App, io: std::Io) http::Response!std::IoError {
+    let item: Named = try req->read_json<Named>(64, io)
+    if item.name.len() == 0 {
+        return http::Response.text(422, "an item needs a name")
+    }
+    lock mut app.items {
+        app.items->push(item.name.clone())
+        return http::Response.json(201, Created{ id: u64(app.items.len() - 1) })
+    }
+}
+
+// An item, read and written: {"name":"pear"}.
+struct Named implements serde::Serialize, serde::Deserialize {
+    name: String #key("name"),
+}
+
+// What a POST answers: {"id":2}.
+struct Created implements serde::Serialize {
+    id: u64 #key("id"),
+}
+
+// The items, then a ping every fifteen seconds, until the shutdown.
+fn events(req: own http::Request, app: App, io: std::Io) http::Response!std::IoError {
+    var headers = http::Headers.new()
+    headers->put("content-type", "text/event-stream")
+    var out = try http::Stream.open(own req, 200, headers, io)
+    let io_live: std::Io = io.until(app.shutdown)
+    for {
+        if time::sleep(15s, io_live).error != null {
+            return try (own out).finish(io)
+        }
+        try out->write(": ping\n\n", io)
+    }
+}
+
+// Waits an hour, through the `io` `std` gives: it stops once the client has gone.
+fn wait(req: own http::Request, app: App, io: std::Io) http::Response!std::IoError {
+    var out = try http::Stream.open(own req, 200, http::Headers.new(), io)
+    try out->write("waiting\n", io)
+    let slept: !std::IoError = time::sleep(1h, io)
+    lock mut app.waits {
+        app.waits->push("${slept.error}")
+    }
+    if slept.error != null {
+        return slept.error
+    }
+    return try (own out).finish(io)
+}

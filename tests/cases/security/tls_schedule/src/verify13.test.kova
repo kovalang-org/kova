@@ -1,0 +1,51 @@
+// TLS 1.3's CertificateVerify scheme checked against the server's key (RFC 8446, 4.2.3): an
+// ECDSA scheme names its curve, so a key on the other curve is refused before the signature
+// is read, as a scheme of another kind of key or one not offered is; a key `std::crypto`
+// doesn't verify with is `unsupported_certificate`.
+import std::crypto
+import std::testing
+import std::tls
+
+// Wycheproof's P-256 key (ecdsa_secp256r1_sha256_test) and ISRG Root X2's P-384 key,
+// uncompressed: `0x04`, x, y.
+const P256_POINT: String = "0404aaec73635726f213fb8a9e64da3b8632e41495a944d0045b522eba7240fad587d9315798aaa3a5ba01775787ced05eaaf7b4e09fc81d6d1aa546e8365d525d"
+const P384_POINT: String = "04cd9bd59f80830aec094af3164a3e5ccf77acde67050d1d07b6dc16fb5a8b14dbe27160c4ba459511898eea06dff72a161ca4b9c5c532e003e01e8218388bd745d80a6a6ee60077fb02517d22d80a6e9a5b77dff0fa41ec39dc75ca68070c1fea"
+
+test "TLS 1.3: a scheme of the other curve, another kind of key or not offered is illegal_parameter" {
+    let p256: List<u8> = unhex(P256_POINT)
+    let p384: List<u8> = unhex(P384_POINT)
+    let p256_key = try crypto::PublicKey.p256(p256[1..<33], p256[33..])
+    let p384_key = try crypto::PublicKey.p384(p384[1..<49], p384[49..])
+    // Never read: each scheme is refused first.
+    let signature: List<u8> = unhex("3006020101020101")
+    let content: List<u8> = unhex("00")
+    let illegal = tls::Alert.IllegalParameter
+    // ecdsa_secp384r1_sha384, rsa_pss_rsae_sha256, rsa_pkcs1_sha256, ecdsa_secp521r1_sha512,
+    // ed25519.
+    for scheme in [u16(0x0503), 0x0804, 0x0401, 0x0603, 0x0807] {
+        testing::expect_err(tls::verify_signature(p256_key, scheme, content, signature), illegal)
+    }
+    // ecdsa_secp256r1_sha256, rsa_pss_rsae_sha384, rsa_pkcs1_sha384.
+    for scheme in [u16(0x0403), 0x0805, 0x0501] {
+        testing::expect_err(tls::verify_signature(p384_key, scheme, content, signature), illegal)
+    }
+    // ecdsa_secp256r1_sha256, ecdsa_secp384r1_sha384, rsa_pkcs1_sha256: not PSS.
+    for scheme in [u16(0x0403), 0x0503, 0x0401] {
+        testing::expect_err(tls::verify_signature(rsa_key(), scheme, content, signature), illegal)
+    }
+}
+
+test "TLS 1.3: a signature of the key's scheme that doesn't verify is decrypt_error; no key, unsupported_certificate" {
+    let p256: List<u8> = unhex(P256_POINT)
+    let p256_key = try crypto::PublicKey.p256(p256[1..<33], p256[33..])
+    let signature: List<u8> = unhex("3006020101020101")
+    let content: List<u8> = unhex("00")
+    testing::expect_err(
+        tls::verify_signature(p256_key, 0x0403, content, signature),
+        tls::Alert.DecryptError,
+    )
+    testing::expect_err(
+        tls::verify_signature(null, 0x0403, content, signature),
+        tls::Alert.UnsupportedCertificate,
+    )
+}

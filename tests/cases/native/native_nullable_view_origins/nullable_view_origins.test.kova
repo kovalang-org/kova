@@ -1,0 +1,196 @@
+import std::testing
+
+// Review variants of the nullable view-origin carrier: nested, virtual and generic
+// callees, a snapshot beside another origin, wrapped plain locals, String and
+// zero-sized items, and a returned read place whose origin is the packed carrier.
+
+// A view result of a nullable read place points into the original cell: a
+// snapshot temporary would leave it dangling once the frame is reused.
+
+struct Entry {
+    name: String,
+    nums: [8]u32,
+}
+
+fn tail(x: ?Entry) []u32 in x {
+    if x == null {
+        panic("missing entry")
+    }
+    return x.nums[1..]
+}
+
+fn forward(xs: List<Entry>) []u32 in xs {
+    return tail(xs.get(0))
+}
+
+fn clobber(n: u32) u32 {
+    var a = [64]u32.filled(n)
+    for i in 0..<64 {
+        a[i] = a[i] * 3 + u32(i)
+    }
+    return a[5] + a[63]
+}
+
+test "a result slice borrows the original cell, not a dead temporary" {
+    var xs = List<Entry>.new()
+    xs->push(Entry{ name: "entry".clone(), nums: [10, 11, 12, 13, 14, 15, 16, 17] })
+    let slice: []u32 = forward(xs)
+    let junk: u32 = clobber(77777)
+    testing::expect(junk > 0)
+    testing::expect(slice[0] == 11 && slice[6] == 17)
+    let direct: []u32 = tail(xs.get(0))
+    let junk2: u32 = clobber(88888)
+    testing::expect(junk2 > 0 && direct[0] == 11)
+}
+
+fn optional_tail(x: ?Entry) ?Entry in x {
+    return x
+}
+
+interface Slicer {
+    fn (s: Self).slice(x: ?Entry) []u32 in x
+}
+
+struct Worker implements Slicer {
+    start: usize,
+}
+
+fn (s: Worker).slice(x: ?Entry) []u32 in x {
+    if x == null {
+        panic("missing entry")
+    }
+    return x.nums[s.start..]
+}
+
+fn via_interface(s: Slicer, xs: List<Entry>) []u32 in xs {
+    return s.slice(xs.get(0))
+}
+
+test "nested and virtual calls keep the original inline array" {
+    let xs = List<Entry>.from([Entry{ name: "entry", nums: [10, 11, 12, 13, 14, 15, 16, 17] }])
+    let direct: []u32 = tail(optional_tail(xs.get(0)))
+    let virtual: []u32 = via_interface(Worker{ start: 1 }, xs)
+    testing::expect(clobber(32167) > 0 && direct[0] == 11 && virtual[6] == 17)
+}
+
+struct GenericEntry<T> {
+    name: String,
+    nums: [8]T,
+}
+
+fn generic_tail<T>(x: ?GenericEntry<T>) []T in x {
+    if x == null {
+        panic("missing array")
+    }
+    return x.nums[1..]
+}
+
+fn via_generic(xs: List<GenericEntry<u32>>) []u32 in xs {
+    return generic_tail(xs.get(0))
+}
+
+test "generic nullable argument keeps the original inline array" {
+    let xs = List<GenericEntry<u32>>.from([
+        GenericEntry<u32>{ name: "entry", nums: [10, 11, 12, 13, 14, 15, 16, 17] },
+    ])
+    let part: []u32 = via_generic(xs)
+    testing::expect(clobber(5643) > 0 && part[0] == 11 && part[6] == 17)
+}
+
+fn pick_other(x: ?Entry, ys: List<u32>) []u32 in ys {
+    if x == null {
+        return ys[0..<1]
+    }
+    return ys[1..]
+}
+
+test "a nullable snapshot beside a different view origin" {
+    let xs = List<Entry>.from([Entry{ name: "entry", nums: [10, 11, 12, 13, 14, 15, 16, 17] }])
+    let ys = List<u32>.from([1, 2, 3])
+    let part: []u32 = pick_other(xs.get(0), ys)
+    let none: []u32 = pick_other(xs.get(5), ys)
+    testing::expect(clobber(4242) > 0 && part.len() == 2 && part[1] == 3 && none[0] == 1)
+}
+
+struct Plain {
+    nums: [8]u32,
+}
+
+fn plain_tail(x: ?Plain) []u32 in x {
+    if x == null {
+        panic("missing plain")
+    }
+    return x.nums[2..]
+}
+
+test "a plain local wrapped as the view origin" {
+    let p = Plain{ nums: [20, 21, 22, 23, 24, 25, 26, 27] }
+    let part: []u32 = plain_tail(p)
+    let ps = List<Plain>.from([p])
+    let item: []u32 = plain_tail(ps.get(0))
+    testing::expect(
+        clobber(999) > 0 && part[0] == 22 && part[5] == 27 && item[0] == 22 && item[5] == 27,
+    )
+}
+
+fn relay_view(xs: List<Entry>) []u32 in xs {
+    let inner: []u32 = forward(xs)
+    return inner[1..]
+}
+
+test "the snapshot-free view survives a second forwarding frame" {
+    let xs = List<Entry>.from([Entry{ name: "entry", nums: [10, 11, 12, 13, 14, 15, 16, 17] }])
+    let part: []u32 = relay_view(xs)
+    testing::expect(clobber(31337) > 0 && part[0] == 12 && part[5] == 17)
+}
+
+fn text_of(x: ?String) String in x {
+    if x == null {
+        return "absent"
+    }
+    return x
+}
+
+struct Nothing {}
+
+fn nothing_of(x: ?Nothing) ?Nothing in x {
+    return x
+}
+
+test "optional String origin" {
+    let xs = List<String>.from(["a long heap string that is not inline at all".clone(), "s"])
+    let t: String = text_of(xs.get(0))
+    let u: String = text_of(xs.get(1))
+    let n: String = text_of(xs.get(7))
+    testing::expect(clobber(5) > 0 && t.starts_with("a long heap") && u == "s" && n == "absent")
+}
+
+test "zero-sized optional origin" {
+    let xs = List<Nothing>.from([Nothing{}])
+    let p: ?Nothing = nothing_of(xs.get(0))
+    let q: ?Nothing = nothing_of(xs.get(3))
+    testing::expect(p != null && q == null)
+}
+
+fn same(x: ?Entry) ?Entry in x {
+    return x
+}
+
+fn first_place(xs: List<Entry>) ?Entry in xs {
+    return same(xs[0])
+}
+
+fn second_place(xs: List<Entry>) ?Entry in xs {
+    return same(xs.get(1))
+}
+
+test "a returned read place through a packed origin" {
+    let xs = List<Entry>.from([
+        Entry{ name: "a long heap-allocated entry name", nums: [1, 2, 3, 4, 5, 6, 7, 8] },
+    ])
+    let e: ?Entry = first_place(xs)
+    let n: ?Entry = second_place(xs)
+    testing::expect(
+        clobber(3) > 0 && e != null && e.nums[7] == 8 && e.name.starts_with("a long") && n == null,
+    )
+}

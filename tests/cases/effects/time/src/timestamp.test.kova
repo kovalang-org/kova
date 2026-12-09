@@ -1,0 +1,168 @@
+// The calendar's clock beside the monotonic one (design/effects.md, Clocks): `time::now(io)`
+// gives a `std::Timestamp`, a moment in UTC, `time::monotonic(io)` a `std::Instant`, which
+// measures. Points of either clock take the operators of the table, compare, sort and hash.
+import std
+import std::testing
+import std::time
+
+// A simulated world's calendar starts at 2026-01-01T00:00:00Z, and a wait moves both clocks
+// by the same jump.
+test "a simulated calendar starts at its start, and waits move it" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let start: std::Timestamp = time::now(io)
+    testing::expect_eq(start, testing::simulated_start())
+    testing::expect_eq("${start}", "2026-01-01T00:00:00Z")
+    let measured: std::Instant = time::monotonic(io)
+    try time::sleep(90min, io)
+    testing::expect_eq(time::now(io), start + 90min)
+    testing::expect_eq(time::monotonic(io) - measured, 90min)
+    testing::expect_eq("${time::now(io)}", "2026-01-01T01:30:00Z")
+}
+
+// `sim.set_now` sets the calendar alone, as clock sync does: the monotonic clock
+// stays, no wait ends, and later waits move the calendar on from where it was set.
+test "set_now moves the calendar alone" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let measured: std::Instant = time::monotonic(io)
+    let expired = std::Timestamp.from_unix_seconds(1893456000) ?? testing::simulated_start()
+    taskgroup (io) {
+        try spawn sleep_for(1h, io)
+        try spawn set_after(1min, expired, sim, io)
+    }
+    testing::expect_eq(time::monotonic(io) - measured, 1h)
+    testing::expect_eq(time::now(io) - expired, 59min)
+    testing::expect_eq("${time::now(io)}", "2030-01-01T00:59:00Z")
+    sim.set_now(testing::simulated_start() - 24h)
+    testing::expect_eq("${time::now(io)}", "2025-12-31T00:00:00Z")
+    testing::expect_eq(time::monotonic(io) - measured, 1h)
+}
+
+fn sleep_for(d: std::Duration, io: std::Io) !std::IoError {
+    try time::sleep(d, io)
+}
+
+fn set_after(d: std::Duration, t: std::Timestamp, sim: testing::World, io: std::Io) !std::IoError {
+    try time::sleep(d, io)
+    sim.set_now(t)
+}
+
+// The real clocks: the calendar's is past the simulated start, and the monotonic one
+// measures a sleep.
+test "the real clocks" (io: std::Io) {
+    let now: std::Timestamp = time::now(io)
+    testing::expect(now > testing::simulated_start())
+    let start: std::Instant = time::monotonic(io)
+    try time::sleep(1ms, io)
+    testing::expect(time::monotonic(io) > start)
+    testing::expect(time::now(io) >= now)
+}
+
+// `T - T` is a span, `T + D` and `T - D` a timestamp, with `+=` and `-=` on any place.
+test "timestamps give spans, and move by them" {
+    let start: std::Timestamp = testing::simulated_start()
+    let later: std::Timestamp = start + 36h + 1ns
+    testing::expect_eq(later - start, 129600000000001ns)
+    testing::expect_eq(start - later, -129600000000001ns)
+    testing::expect_eq(later - 1ns - 36h, start)
+    var t: std::Timestamp = start
+    t += 1500ms
+    t -= 2s
+    testing::expect_eq(t - start, -500ms)
+    var marks = List<std::Timestamp>.from([start, start])
+    marks[1] += 24h
+    testing::expect_eq(marks[1] - marks[0], 24h)
+    var job = Job{ name: "backup", due: start }
+    job.due -= 1min
+    testing::expect_eq("${job.due}", "2025-12-31T23:59:00Z")
+}
+
+struct Job {
+    name: String,
+    due: std::Timestamp,
+}
+
+// Points of one clock compare with `==` and `<`, sort, and key a map, as spans do.
+test "points compare, sort and hash" (sim: testing::World) {
+    let start: std::Timestamp = testing::simulated_start()
+    var stamps = List<std::Timestamp>.from([start + 2s, start - 1ns, start, start + 1ns])
+    stamps->sort_by(earlier)
+    let sorted = List<std::Timestamp>.from([start - 1ns, start, start + 1ns, start + 2s])
+    testing::expect_eq(stamps, sorted)
+    let next: std::Timestamp = start + 1ns
+    testing::expect(start < next && next > start && start <= start && start != next)
+    var seen = Map<std::Timestamp, String>.new()
+    seen->put(start, "new year")
+    seen->put(start + 24h, "the day after")
+    testing::expect_eq(seen.at(start + 24h), "the day after")
+    let io: std::Io = sim.io()
+    let begun: std::Instant = time::monotonic(io)
+    let deadline: std::Instant = begun + 5s
+    testing::expect(time::monotonic(io) < deadline && begun <= time::monotonic(io))
+    var laps = Map<std::Instant, u32>.new()
+    laps->put(begun, 1)
+    testing::expect_eq(laps.at(begun), 1)
+    var waits = Map<std::Duration, u32>.new()
+    waits->put(100ms, 3)
+    testing::expect_eq(waits.at(100ms), 3)
+}
+
+fn earlier(a: std::Timestamp, b: std::Timestamp) bool {
+    return a < b
+}
+
+// Unix seconds make a timestamp and give it back, from year 0 to year 9999; a moment
+// before 1970 has negative seconds, rounded down, toward the past, and the rest below a
+// second is `subsecond()`.
+test "unix seconds round-trip" {
+    for n in [_]i64([-62167219200, -86400, -1, 0, 1, 1767225600, 253402300799]) {
+        let t = std::Timestamp.from_unix_seconds(n) ?? testing::simulated_start()
+        testing::expect_eq(t.unix_seconds(), n)
+        testing::expect_eq(t.subsecond(), 0s)
+    }
+    testing::expect(std::Timestamp.from_unix_seconds(-62167219201) == null)
+    testing::expect(std::Timestamp.from_unix_seconds(253402300800) == null)
+    let epoch = std::Timestamp.from_unix_seconds(0) ?? testing::simulated_start()
+    let before: std::Timestamp = epoch - 1ns
+    testing::expect_eq(before.unix_seconds(), -1)
+    testing::expect_eq(before.subsecond(), 999999999ns)
+    let millis: i64 = -1500
+    let from_ms: std::Timestamp = (
+        (std::Timestamp.from_unix_seconds(millis / 1000) ?? epoch) + (millis % 1000) * 1ms
+    )
+    testing::expect_eq(from_ms - epoch, -1500ms)
+    testing::expect_eq(from_ms.unix_seconds() * 1000 + from_ms.subsecond() / 1ms, millis)
+}
+
+// One text form, RFC 3339 in UTC, as text and literal alike: a four-digit year, and a
+// fraction only where there is one, the shortest that reads back.
+test "a timestamp is written in RFC 3339" {
+    let start: std::Timestamp = testing::simulated_start()
+    testing::expect_eq("${start}", "2026-01-01T00:00:00Z")
+    testing::expect_eq("${start:?}", "2026-01-01T00:00:00Z")
+    testing::expect_eq("${start + 500ms}", "2026-01-01T00:00:00.5Z")
+    testing::expect_eq("${start + 1us}", "2026-01-01T00:00:00.000001Z")
+    testing::expect_eq("${start - 1ns}", "2025-12-31T23:59:59.999999999Z")
+    testing::expect_eq("${start + 123456789ns:?}", "2026-01-01T00:00:00.123456789Z")
+    testing::expect_eq("${stamp(-62167219200)}", "0000-01-01T00:00:00Z")
+    testing::expect_eq("${stamp(-62162035200)}", "0000-03-01T00:00:00Z")
+    testing::expect_eq("${stamp(-1)}", "1969-12-31T23:59:59Z")
+    testing::expect_eq("${stamp(951782400)}", "2000-02-29T00:00:00Z")
+    testing::expect_eq("${stamp(253402300799) + 999999999ns}", "9999-12-31T23:59:59.999999999Z")
+    testing::expect_eq("${[start, start + 1s]}", "[2026-01-01T00:00:00Z, 2026-01-01T00:00:01Z]")
+}
+
+fn stamp(seconds: i64) std::Timestamp {
+    return std::Timestamp.from_unix_seconds(seconds) ?? testing::simulated_start()
+}
+
+// `t += d` reads `t` before it works out `d`, as `n += k` does for an integer.
+test "a compound assignment reads the place first" {
+    var t: std::Timestamp = testing::simulated_start()
+    t += postpone(mut t)
+    testing::expect_eq(t - testing::simulated_start(), 1s)
+}
+
+fn postpone(t: mut std::Timestamp) std::Duration {
+    t.* += 1h
+    return 1s
+}

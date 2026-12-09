@@ -1,0 +1,1516 @@
+"""Test routing, plans, receipts, and the initial committed checks."""
+
+from argparse import Namespace
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from dataclasses import dataclass, field
+import fcntl
+from functools import partial
+import io
+from pathlib import Path
+import re
+import shutil
+import signal
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import threading
+import time
+import unittest
+from unittest.mock import patch
+
+import json
+
+from batch import (STAGES, Gate, RetryFailed, Slots, Step, Support, configure, dispatch, execute, kova_check, plan,
+                   print_plan, python_tests, routing, target_lane)
+
+t = routing()
+from target_cases import NATIVE, Ratchet  # noqa: E402 (on the path routing() sets)
+
+
+@dataclass(frozen=True)
+class Diff:
+    """A `test.Changes` without git: paths, and the changed lines of some."""
+    paths: tuple
+    edits: dict = field(default_factory=dict)
+    base: str = 'b' * 40
+    worktree: bool = True
+
+    def lines(self, path):
+        return self.edits.get(path, [])
+
+
+def steps(diff, **kwargs):
+    _, planned, notes = t.fast_plan(diff, **kwargs)
+    return {s.name: s for s in planned}, notes
+
+
+def doc_snapshot_cases(paths):
+    return {name for name, path in paths.items()
+            if (path / 'docs.txt').is_file() or (path / 'expected-doc.txt').is_file()}
+
+
+class Routing(unittest.TestCase):
+    def test_each_route_matches_its_paths_only(self):
+        cases = {
+            'tests/cases/programs/hello/expected.txt': {'case'},
+            'tests/probes/static-io/probe.sh': {'native probe', 'probe tools and fixtures'},
+            'lib/std/fs/fs.kova': {'std', 'link or std I/O'},
+            'lib/std/io.kova': {'std', 'link or std I/O'},
+            'lib/std/io_extra.kova': {'std'},
+            'lib/std/tls/handshake.kova': {'std', 'crypto, x509 or tls'},
+            'lib/runtime/core.c': {'runtime'},
+            'src/native/static_link.zig': {'lowering, optimiser or native', 'link or std I/O'},
+            'src/lower.zig': {'lowering, optimiser or native'},
+            'src/opt/inline.zig': {'lowering, optimiser or native'},
+            'src/host/temp.zig': {'lowering, optimiser or native'},
+            'tools/host_lint.py': {'host isolation', 'tools'},
+            'src/checker/moves.zig': {'checker', 'move, view or spawn rules'},
+            'src/checker/numeric.zig': {'checker'},
+            'src/checker.zig': {'checker'},
+            'bench/lox/kova/src/main.kova': {'bench'},
+            'tools/gate/README.md': {'markdown'},
+            'tools/gate/batch.py': {'tools'},
+            'build.zig': {'compiler source'},
+            'tools/collect_musl.zig': set(),
+            'lib/std/API.txt': {'std'},
+            'src/README.md': {'markdown'},
+            'src/MAP.md': set(),
+            'vendor/aro/README.md': set(),
+            'bench/results/latest.json.gz': {'bench'},
+            'design/memory.md': {'markdown'},
+            'docs/ownership.md': {'docs', 'doc lookup and search'},
+            'docs/nested/ownership.md': {'docs'},
+            'src/driver/doc_topics.zig': {'doc lookup and search'},
+            'tools/check_docs.py': {'docs', 'tools'},
+            'tools/check_docs_integration.py': {'docs', 'tools'},
+            'tools/test_check_docs.py': {'docs', 'tools'},
+            'src/native/arm64/encode.zig': {'lowering, optimiser or native', 'arm64 code or its case lane'},
+            'src/core/emit_arm64.zig': {'arm64 code or its case lane'},
+            'src/cases/actions.zig': {'arm64 code or its case lane'},
+            'tests/targets/linux-arm64.txt': {'arm64 code or its case lane'},
+            'tools/target_cases.py': {'arm64 code or its case lane', 'tools'},
+        }
+        for path, whys in cases.items():
+            if path.startswith(('src/', 'lib/')) and not path.endswith('.md'):
+                whys = whys | {'compiler source'}
+            if path.startswith('src/') and path.endswith('.zig'):
+                whys = whys | {'docs', 'host isolation'}
+            if path.startswith('lib/std/') and path.endswith('.kova'):
+                whys = whys | {'std source', 'doc lookup and search'}
+            if re.match(r'(?:src/(?:core|lower|opt|native)(?:/|\.zig$)|lib/std/)', path) and not path.endswith('.md'):
+                whys = whys | {'code generation or std'}
+            with self.subTest(path=path):
+                self.assertEqual({route.why for route, _ in t.matches(Diff((path,)))}, whys)
+
+    def test_line_routes_need_a_matching_changed_line(self):
+        path = 'lib/std/os/os.kova'
+        quiet = {route.why for route, _ in t.matches(Diff((path,), {path: ['    let x = 1']}))}
+        self.assertEqual(quiet, {'compiler source', 'code generation or std', 'std', 'std source', 'doc lookup and search'})
+        loud = {route.why for route, _ in t.matches(Diff((path,), {path: ['pub fn open() void {', 'export fn f() {']}))}
+        self.assertEqual(loud, quiet | {'std public signature', 'std export fn'})
+
+    def test_gate_lanes_name_their_reasons_and_full_takes_all(self):
+        lanes = t.gate_lanes(Diff(('src/opt/a.zig', 'src/opt/b.zig', 'docs.md')))
+        self.assertEqual(lanes, {'native-probes': ['lowering, optimiser or native (src/opt/a.zig, +1 more)'],
+                                 'value-fuzz': ['compiler source (src/opt/a.zig, +1 more)']})
+        self.assertEqual(t.gate_lanes(Diff(('README.md',))), {})
+        self.assertEqual(set(t.gate_lanes(None, full=True)), {*t.GATE_TRIGGERED, *t.FULL_ONLY})
+        for route in t.ROUTES:
+            self.assertLessEqual(route.gate, set(t.GATE_TRIGGERED), route.why)
+
+    def test_python_suites_only_for_their_routes(self):
+        self.assertEqual(t.python_suites(Diff(('bench/bench.py', 'bench/README.md'))),
+                         {'bench': ['bench (bench/bench.py, +1 more)']})
+        self.assertEqual(t.python_suites(Diff(('src/opt/a.zig', 'README.md'))), {})
+        self.assertEqual(t.python_suites(Diff(('tests/probes/static-io/probe.sh',))),
+                         {'tests/probes': ['probe tools and fixtures (tests/probes/static-io/probe.sh)']})
+        self.assertEqual(t.python_suites(Diff(('tools/soundness/fuzz.py',))),
+                         {'tools/soundness': ['soundness tools (tools/soundness/fuzz.py)'],
+                          **{f: ['tools (tools/soundness/fuzz.py)'] for f in t.GATE_PYTHON}})
+        self.assertEqual(set(t.python_suites(None, full=True)),
+                         {*t.GATE_PYTHON, 'tools/soundness', 'tests/probes', 'bench'})
+        for route in t.ROUTES:
+            for folder in route.python:
+                self.assertTrue(list((t.ROOT / folder).glob('test_*.py')), folder)
+
+
+class Fast(unittest.TestCase):
+    def test_units_run_the_changed_areas_tests(self):
+        self.assertEqual(t.unit_filters(['src/core/frame.zig', 'src/core/abi/tables/sysv.txt']), ['core.'])
+        self.assertEqual(t.unit_filters(['src/checker.zig', 'src/checker/moves.zig', 'src/format.zig', 'README.md']),
+                         ['checker.', 'format.'])
+        self.assertEqual(t.unit_filters(['lib/std/list.kova']), sorted(t.STD_UNIT_TESTS))
+        # Every test: the runtime, the build script, an area with no tests of its own.
+        for path in ('lib/runtime/object.c', 'build.zig', 'src/core/frame.zig\0src/parser/postfix.zig'):
+            with self.subTest(path=path):
+                self.assertEqual(t.unit_filters(path.split('\0')), [])
+        units = steps(Diff(('src/core/frame.zig',)))[0]['units']
+        self.assertIn('-Dunit-filter=core.', units.argv)
+        self.assertTrue(units.why.endswith(': tests named core.'))
+        self.assertNotIn('-Dunit-filter=core.', steps(Diff(('src/core/frame.zig', 'build.zig')))[0]['units'].argv)
+
+    def test_front_end_changes_check_a_sample_of_every_subject_and_the_routed_cases(self):
+        checker, _ = steps(Diff(('src/checker.zig',)))
+        command = checker['check'].argv
+        self.assertEqual(command[:3], [t.HEAVY, 'cases', '--'])
+        self.assertEqual(command[5:7], ['<scratch>/check-cases', '--mode=check'])
+        self.assertEqual(checker['check'].after, ('build',))
+
+        def staged(step):
+            names = []
+            with patch.object(t, 'stage_cases', side_effect=lambda paths, dest, picked: names.extend(picked)):
+                step.prepare()
+            return names
+
+        paths = t.case_paths(t.ROOT)
+        sample = t.target_sample(paths.keys(), paths, t.CHECK_SAMPLE_PER_SUBJECT)
+        self.assertEqual(staged(checker['check']), sorted(sample))
+        # Every subject, a small share of the corpus: main's kova-check lane checks every case.
+        self.assertEqual({paths[name].parent.name for name in sample}, {path.parent.name for path in paths.values()})
+        self.assertLess(len(sample), len(paths) // 4)
+        for path in ('src/parser.zig', 'src/parser/postfix.zig', 'src/lexer.zig', 'src/ast.zig',
+                     'src/format.zig', 'src/doc.zig', 'src/diag.zig',
+                     'src/driver/diagnose.zig', 'src/driver/fixes.zig'):
+            with self.subTest(path=path):
+                planned, _ = steps(Diff((path,)))
+                self.assertEqual(planned['check'].argv, command)
+                self.assertTrue({'cases', 'difftest', 'value-fuzz'}.isdisjoint(planned))
+        planned, _ = steps(Diff(('src/parser/postfix.zig', 'tests/cases/programs/hello/src/main.kova')),
+                           filters=['wordfreq'])
+        self.assertIn('-Dfilter=hello,wordfreq', planned['cases'].argv)
+        self.assertLessEqual({'hello', 'wordfreq'}, set(staged(planned['check'])))
+
+    def test_check_sweep_excludes_files_outside_the_check_path(self):
+        for path in ('src/apply.zig', 'src/driver/doc.zig', 'src/parser/README.md', 'src/parser_extra.zig'):
+            with self.subTest(path=path):
+                self.assertNotIn('check', steps(Diff((path,)))[0])
+
+    def test_doc_search_changes_run_every_doc_snapshot_case(self):
+        paths = t.case_paths(t.ROOT)
+        snapshots = doc_snapshot_cases(paths)
+        self.assertLessEqual({'doc_c_marks', 'doc_lookup', 'path_matches', 'stream_read_exact'}, snapshots)
+        self.assertEqual(t.select(paths, snapshots), snapshots)  # the runner uses substring filters
+        for path in ('src/driver/doc.zig', 'src/driver/doc_search.zig', 'src/driver/doc_topics.zig',
+                     'src/api.zig', 'src/doc_index_gen.zig', 'docs/ownership.md',
+                     'lib/std/list.kova', 'lib/std/ascii/ascii.kova'):
+            with self.subTest(path=path):
+                planned, _ = steps(Diff((path,)))
+                expected = snapshots
+                if path.startswith('lib/std/'):
+                    expected = expected | {'err_internals', 'err_module_names'}
+                self.assertIn('cases', planned)
+                self.assertIn('-Dfilter=' + ','.join(sorted(expected)), planned['cases'].argv)
+
+    def test_doc_search_ignores_other_text(self):
+        for path in ('src/doc.zig', 'docs/nested/ownership.md', 'docs/notes.txt', 'design/doc.md'):
+            with self.subTest(path=path):
+                self.assertNotIn('cases', steps(Diff((path,)))[0])
+        for path in ('lib/std/API.txt', 'lib/std/crypto/VENDOR.md'):
+            with self.subTest(path=path):
+                planned, _ = steps(Diff((path,)))
+                self.assertIn('-Dfilter=err_internals,err_module_names', planned['cases'].argv)
+        planned, _ = steps(Diff(('tests/cases/doc/doc_deps/repos/json/1.0.0/src/json.kova',)))
+        self.assertIn('-Dfilter=doc_deps', planned['cases'].argv)
+
+    def test_cli_output_routes_one_smoke_not_the_heavy_lanes(self):
+        for path in ('src/main.zig', 'src/diag.zig', 'src/native/report.zig',
+                     'src/driver/test_replay.zig', 'src/driver/build_outputs.zig', 'tools/kova_output.py'):
+            with self.subTest(path=path):
+                planned, _ = steps(Diff((path,)))
+                compiler = 'docs' if path.startswith('src/') else 'build'
+                self.assertLess(list(planned).index(compiler), list(planned).index('cli-smoke'))
+                if path == 'src/driver/test_replay.zig':
+                    self.assertNotIn('build', planned)
+                self.assertIn('tools/cli_smoke.py', planned['cli-smoke'].argv)
+                if path != 'src/native/report.zig':  # the separate native-code route still applies there
+                    self.assertNotIn('difftest', planned)
+                    self.assertNotIn('value-fuzz', planned)
+        for path in ('src/checker/members.zig', 'src/driver/std_units.zig', 'lib/std/time/time.kova', 'README.md'):
+            with self.subTest(path=path):
+                planned, _ = steps(Diff((path,)))
+                self.assertNotIn('cli-smoke', planned)
+
+    def test_zig_format_checks_the_whole_snapshot_without_rewriting(self):
+        with TemporaryDirectory(dir='/var/tmp') as tmp:
+            root = Path(tmp)
+            formatted, unformatted = 'const x = 1;\n', 'const x=1;\n'
+            subprocess.run(['git', 'init', '-q'], cwd=root, check=True)
+            (root / '.gitignore').write_text('ignored.zig\n')
+            for name in ('-untouched file.zig', 'deleted.zig', 'vendor/lib.zig'):
+                (root / name).parent.mkdir(exist_ok=True)
+                (root / name).write_text(unformatted)
+            subprocess.run(['git', 'add', '.'], cwd=root, check=True)
+            (root / 'deleted.zig').unlink()
+            (root / 'new.zig').write_text(unformatted)
+            (root / 'ignored.zig').write_text(unformatted)
+            (root / 'directory.zig').mkdir()
+            (root / 'link.zig').symlink_to(root / 'ignored.zig')
+            with patch.object(t, 'ROOT', root), patch.object(t, 'git', partial(t.git, cwd=root)):
+                planned, _ = steps(Diff(('notes.txt',)), only='zig-fmt', snapshot_checks=True)
+            self.assertEqual(list(planned), ['zig-fmt'])
+            step = planned['zig-fmt']
+            self.assertEqual(step.argv, t.zig_fmt_command(['-untouched file.zig', 'new.zig']))
+            ran = subprocess.run(step.argv, cwd=root, stdout=subprocess.PIPE, text=True)
+            self.assertEqual(ran.returncode, 1)
+            self.assertIn('-untouched file.zig', ran.stdout)
+            self.assertEqual((root / 'new.zig').read_text(), unformatted)
+            for name in ('-untouched file.zig', 'new.zig'):
+                (root / name).write_text(formatted)
+            self.assertEqual(subprocess.run(step.argv, cwd=root).returncode, 0)
+
+    def test_std_sources_check_in_report_mode_with_only_the_compiler(self):
+        diff = Diff(('lib/std/ascii/ascii.kova', 'lib/std/flags/flags.kova'))
+        planned, _ = steps(diff, only='std-check')
+        self.assertEqual(list(planned), ['build', 'std-check'])
+        self.assertIn('install', planned['build'].argv)
+        self.assertNotIn('cases-runner', planned['build'].argv)
+        self.assertEqual(planned['std-check'].argv[3:],
+                         ['zig-out/bin/kova', 'check', '--release', '--std=lib/std', 'lib/std'])
+        other = Diff(('lib/std/API.txt', 'tests/example.kova'))
+        self.assertNotIn('std-check', steps(other)[0])
+        self.assertEqual(steps(other, only='std-check')[0], {})
+
+    def test_filter_inference_from_cases_std_runtime_and_export(self):
+        os_kova = 'lib/std/os/os.kova'
+        planned, notes = steps(Diff(('tests/cases/programs/hello/runs.txt', 'tests/cases/tooling/err_x/a.kova', 'lib/runtime/io.c',
+                                     os_kova), {os_kova: ['export fn f() {']}), filters=['tasks'])
+        self.assertEqual(list(planned), ['runtime-layout', 'runtime-conformance', 'units', 'build', 'std-check', 'cases', 'checked-heap',
+                                         'sanitized-runtime', 'written-static', 'linux-arm64', 'api', 'core'])
+        expected = doc_snapshot_cases(t.case_paths(t.ROOT)) | {
+            'c_library', 'cabi', 'err_internals', 'err_module_names', 'err_x', 'export', 'hello', 'tasks',
+        }
+        self.assertIn('-Dfilter=' + ','.join(sorted(expected)), planned['cases'].argv)
+        self.assertEqual(planned['cases'].argv[:3], [t.HEAVY, 'test', '--'])
+        self.assertIn('-Djobs=3', planned['cases'].argv)
+        self.assertEqual(planned['units'].argv[:3], [t.HEAVY, 'test', '--'])
+        self.assertIn('-Dverify-lowered=true', planned['units'].argv)
+        # The gate's rule for a test build's summary: skips pass, counted; anything else is red.
+        units = planned['units'].validate
+        self.assertEqual(units(['Build Summary: 5/5 steps succeeded; 544/545 tests passed (1 skipped)']), [])
+        self.assertTrue(units(['Build Summary: 5/5 steps succeeded; 543/545 tests passed (1 skipped)']))
+        self.assertEqual(notes, [])
+
+    def test_updates_only_explicitly_filtered_cases(self):
+        planned, _ = steps(Diff(('tests/cases/programs/hello/runs.txt',)),
+                           filters=['wanted'], only='cases', update=True)
+        self.assertEqual(list(planned), ['build', 'cases'])
+        self.assertIn('-Dfilter=wanted', planned['cases'].argv)
+        self.assertIn('-Dupdate=true', planned['cases'].argv)
+
+    def test_arm64_lane_runs_its_ratchet_and_touched_cases_under_qemu_or_says_not_run(self):
+        with TemporaryDirectory(dir='/var/tmp') as tmp:
+            root = Path(tmp)
+            paths = {name: root / name for name in ('main_plain', 'known', 'touched', 'other')}
+            for path in paths.values():
+                path.mkdir()
+                (path / 'expected.txt').write_text('run: main\nexit: 0\n')
+            with patch.object(t, 'case_paths', return_value=paths), \
+                    patch.object(t, 'read_ratchet', return_value=Ratchet({'main_plain'}, {'known': 'why'})), \
+                    patch.object(t.shutil, 'which', return_value='/usr/bin/qemu-aarch64-static'):
+                planned, _ = steps(Diff(('src/core/a.zig', 'tests/cases/programs/touched/main.kova')), scratch=root)
+                step = planned['linux-arm64']
+                self.assertEqual(step.argv[3:5], ['env', 'KOVA_INTERNAL_RUNNER=qemu-aarch64-static'])
+                self.assertIn('--target=linux-arm64', step.argv)
+                # The ratchet's passes, sampled, not its known failures.
+                self.assertTrue(step.why.endswith(': main_plain, touched'), step.why)
+                corpus, _ = steps(Diff(('src/native/arm64/encode.zig',)), scratch=root)
+                self.assertIn('tests/cases', corpus['linux-arm64'].argv)
+                self.assertTrue(corpus['linux-arm64'].why.endswith(': every case'))
+                recorded, _ = steps(Diff(('docs/x.md',)), only='linux-arm64', update=True, filters=['oth'], scratch=root)
+                self.assertEqual(list(recorded), ['build', 'linux-arm64'])
+                self.assertTrue(recorded['linux-arm64'].why.endswith(': other'))
+                self.assertNotIn('linux-arm64', steps(Diff(('src/checker/views.zig',)))[0])
+                # A case change alone: no other case's outcome can change.
+                alone, _ = steps(Diff(('tests/cases/programs/touched/main.kova',)), scratch=root)
+                self.assertTrue(alone['linux-arm64'].why.endswith(': touched'), alone['linux-arm64'].why)
+                self.assertTrue(alone['linux-arm64'].why.startswith('case ('), alone['linux-arm64'].why)
+            with patch.object(t.shutil, 'which', return_value=None):
+                missing, _ = steps(Diff(('src/core/a.zig',)))
+            self.assertEqual(missing['linux-arm64'].run(), (True, 'not run: no qemu-aarch64-static on the PATH'))
+
+    def test_codegen_leaves_the_bug_hunts_to_main_and_runs_changed_probes_checker_adds_the_check_sweep(self):
+        diff = Diff(('src/native/emit.zig', 'tests/probes/static-io/probe.sh', 'src/checker/views.zig'))
+        planned, notes = steps(diff)
+        self.assertEqual(list(planned), ['host-lint', 'units', 'py-probes', 'build', 'linux-arm64', 'docs',
+                                         'probes', 'check'])
+        self.assertLessEqual({'native-probes', 'value-fuzz'}, t.gate_lanes(diff).keys())
+        self.assertIn('difftest', t.GATE_ALWAYS)
+        self.assertIn('-Dfilter=static-io', planned['probes'].argv)
+        self.assertEqual(planned['check'].argv[:3], [t.HEAVY, 'cases', '--'])
+        self.assertIn('--mode=check', planned['check'].argv)
+        self.assertIn('--jobs=3', planned['check'].argv)
+        self.assertEqual(notes, ['no cases routed: rerun this command with --filter=CASE'])
+
+    def test_runtime_changes_run_strict_c_hosts_and_walk_growth_oom(self):
+        for path in ('lib/runtime/core/core.h', 'lib/runtime/os/linux/sys.h'):
+            with self.subTest(path=path):
+                planned, _ = steps(Diff((path,)))
+                self.assertNotIn('probes', planned)  # main's runtime-probes lane runs them
+                self.assertIn('runtime-probes', t.gate_lanes(Diff((path,))))
+                self.assertLessEqual({*t.SUPPLEMENTAL}, planned.keys())
+                self.assertEqual(planned['runtime-layout'].argv[-1:], [str(t.ROOT / 'tools/runtime_layout.py')])
+                self.assertEqual(planned['runtime-conformance'].argv[-4:],
+                                 [str(t.ROOT / 'tools/runtime_conformance.py'), 'host', 'aarch64-linux-musl', 'aarch64-macos'])
+
+    def test_walk_growth_oom_probe_runs_in_main_on_walk_changes(self):
+        for path in ('src/core/walk.zig', 'src/core/drop.zig', 'src/core/translate.zig', 'src/checker/format.zig',
+                     'src/checker/operators.zig'):
+            with self.subTest(path=path):
+                self.assertNotIn('probes', steps(Diff((path,)))[0])
+                self.assertIn('runtime-probes', t.gate_lanes(Diff((path,))))
+
+    def test_a_probe_runs_in_fast_only_for_its_own_files_main_runs_it_for_the_rest(self):
+        for path in ('src/objects.zig', 'src/core/abi/sysv.zig', 'src/main.zig', 'src/driver/build_outputs.zig',
+                     'src/package.zig', 'src/deps.zig', 'src/native/emit.zig'):
+            with self.subTest(path=path):
+                self.assertNotIn('probes', steps(Diff((path,)))[0])
+                self.assertIn('native-probes', t.gate_lanes(Diff((path,))))
+        for route in t.ROUTES:
+            if route.probes:
+                self.assertTrue(route.paths.startswith('tests/'), route.why)
+
+    def test_link_and_std_io_changes_leave_the_runtime_modes_to_main(self):
+        for path in ('src/native/static_link.zig', 'lib/std/net/net.kova'):
+            with self.subTest(path=path):
+                planned, _ = steps(Diff((path,)), filters=['hello'])
+                self.assertTrue(set(t.SUPPLEMENTAL).isdisjoint(planned), list(planned))
+                self.assertLessEqual({'sanitized-runtime', 'written-static'}, t.gate_lanes(Diff((path,))).keys())
+
+    def test_deleted_probe_is_not_routed_but_deleted_fixture_of_a_live_probe_is(self):
+        planned, _ = steps(Diff(('tests/probes/retired/probe.sh',
+                                 'tests/probes/static-io/removed-fixture.kova')))
+        self.assertIn('-Dfilter=static-io', planned['probes'].argv)
+
+    def test_an_opt_in_probe_is_not_routed(self):
+        scripts = {'tests/probes/manual/probe.sh': '# opt-in: manual\ntrue\n',
+                   'tests/probes/automatic/probe.sh': 'true\n'}
+        with TemporaryDirectory(dir='/var/tmp') as tmp:
+            root = Path(tmp)
+            for name, script in scripts.items():
+                path = root / name
+                path.parent.mkdir(parents=True)
+                path.write_text(script)
+            with patch.object(t, 'ROOT', root):
+                planned, _ = steps(Diff((*scripts, 'tests/probes/manual/gen.py')))
+        self.assertIn('-Dfilter=automatic', planned['probes'].argv)
+
+    def test_editing_a_shared_source_runs_the_strict_written_probe(self):
+        for case, probe in (
+                ('generics/dev_generic_function_value', 'generic-code-value'),
+                ('memory/dev_nested_view_error_union', 'nested-view-error-union'),
+                ('memory/dev_nullable_writable_place', 'nullable-writable-place')):
+            with self.subTest(case=case):
+                planned, _ = steps(Diff((f'tests/cases/{case}/main.kova',)))
+                self.assertIn('-Dfilter=' + case.split('/')[1], planned['cases'].argv)
+                self.assertIn('-Dfilter=' + probe, planned['probes'].argv)
+
+    def test_never_the_batch_gate_or_a_release_build(self):
+        planned, _ = steps(Diff(tuple(f'{p}x' for p in ('lib/std/', 'lib/runtime/',
+                                                         'src/lower/', 'src/checker/',
+                                                         'tests/cases/programs/hello/'))))
+        for step in planned.values():
+            text = ' '.join(map(str, step.argv or []))
+            self.assertNotIn('batch.py', text)
+            self.assertNotIn('ReleaseSafe', text)
+            self.assertNotIn('--compile-sweep', text)
+
+    def test_only_runs_one_check(self):
+        diff = Diff(('src/lower/a.zig', 'tests/cases/programs/hello/x'))
+        self.assertEqual(list(steps(diff, only='units')[0]), ['units'])
+        self.assertEqual(list(steps(diff, only='cases')[0]), ['build', 'cases'])
+        self.assertEqual(list(steps(diff, only='difftest')[0]), ['difftest'])
+        self.assertEqual(list(steps(diff, only='value-fuzz')[0]), ['build', 'value-fuzz'])
+        check, _ = steps(diff, only='check')
+        self.assertEqual(list(check), ['build', 'check'])
+        self.assertEqual(check['check'].argv[:3], [t.HEAVY, 'cases', '--'])
+        planned, notes = steps(diff, only='probes')
+        self.assertEqual((planned, notes), ({}, ['no native probes routed: no remaining probe has changed files']))
+
+    def test_core_source_runs_the_smoke_sections(self):
+        diff = Diff(('src/core/route.zig',))
+        self.assertEqual(steps(diff)[0]['core'].why, 'sections: scalar, discovery')
+        self.assertEqual(list(steps(diff, only='core')[0]), ['build', 'core'])
+
+    def test_core_case_runs_its_section_and_smoke(self):
+        diff = Diff(('tests/cases/native/dev_core_projected_take/src/main.kova',))
+        all_steps, _ = steps(diff)
+        core_steps, _ = steps(diff, only='core')
+        self.assertEqual(list(core_steps), ['build', 'core'])
+        self.assertEqual(core_steps['core'].why, 'sections: ownership, scalar, discovery')
+        self.assertEqual(all_steps['core'].why, core_steps['core'].why)
+
+    def test_unrelated_change_routes_no_core_sections_even_with_only(self):
+        diff = Diff(('tests/cases/tooling/unrelated/main.kova',))
+        self.assertNotIn('core', steps(diff)[0])
+        self.assertEqual(steps(diff, only='core'), ({}, ['no core sections routed by changed paths']))
+
+    def test_a_tools_change_runs_the_python_tests_not_the_zig_units(self):
+        planned, notes = steps(Diff(('tools/gate/batch.py', 'tools/difftest.py')))
+        self.assertEqual(list(planned), ['py-gate', 'py-tools'])
+        self.assertEqual([s.cwd for s in planned.values()], [t.ROOT / 'tools/gate', t.ROOT / 'tools'])
+        self.assertEqual(notes, [])
+
+    def test_the_self_checking_programs_run_in_fast_for_generator_changes_in_main_for_compiler_changes(self):
+        for path in ('tools/soundness/value_fuzz.py', 'tools/soundness/declines/x/decline.txt'):
+            with self.subTest(path):
+                self.assertIn('value-fuzz', steps(Diff((path,)))[0])
+        for path in ('src/lower/a.zig', 'src/opt/a.zig', 'src/native/a.zig', 'src/checker/a.zig', 'src/driver/a.zig',
+                     'lib/std/a.kova'):
+            with self.subTest(path):
+                self.assertNotIn('value-fuzz', steps(Diff((path,)))[0])
+                self.assertIn('value-fuzz', t.gate_lanes(Diff((path,))))
+        self.assertNotIn('value-fuzz', steps(Diff(('tools/soundness/fuzz.py',)))[0])
+
+    def test_the_host_queue_test_runs_alone_after_a_change_to_the_queue(self):
+        planned, _ = steps(Diff(('tools/gate/batch.py',)))
+        self.assertEqual(planned['py-gate'].env, {t.HEAVY_QUEUE_TEST: 'routed'})  # test_heavy.py skips it
+        self.assertNotIn('heavy-queue', planned)
+        for path in ('tools/heavy.sh', 'tools/gate/check_heavy.py', 'tools/gate/test_heavy.py'):
+            with self.subTest(path=path):
+                planned, _ = steps(Diff((path,)))
+                self.assertEqual(planned['heavy-queue'].argv[-1], str(t.ROOT / 'tools/gate/check_heavy.py'))
+        self.assertEqual(list(steps(Diff(('README.md',)), only='heavy-queue')[0]), ['heavy-queue'])
+
+    def test_a_bench_change_runs_the_bench_python_tests_alone(self):
+        planned, notes = steps(Diff(('bench/bench.py',)))
+        self.assertEqual((list(planned), notes), (['py-bench'], []))
+        step = planned['py-bench']
+        self.assertEqual((step.cwd, step.argv[1:]), (t.ROOT / 'bench',
+                         ['-B', '-m', 'unittest', 'discover', '-s', '.', '-p', 'test_*.py']))
+        self.assertEqual(t.short(step), 'unittest in bench')
+
+    def test_markdown_change_runs_the_unwrap_check_alone(self):
+        self.assertEqual(steps(Diff(('src/MAP.md',))), ({}, []))
+        planned, notes = steps(Diff(('tools/gate/README.md', 'design/gone.md')))
+        self.assertEqual((list(planned), notes), (['markdown'], []))
+        self.assertEqual(planned['markdown'].argv[-2:], ['--check', 'tools/gate/README.md'])
+        self.assertEqual(t.short(planned['markdown']),
+                         'tools/unwrap_md.py --check tools/gate/README.md')
+
+    def test_docs_guide_change_runs_snapshots_and_docs_verifier(self):
+        planned, notes = steps(Diff(('docs/ownership.md',)))
+        self.assertEqual((list(planned), notes), (['build', 'cases', 'docs'], []))
+        self.assertIn('check-docs', planned['docs'].argv)
+
+    def test_supplemental_checks_stage_only_the_exact_touched_and_routed_executable_cases(self):
+        with TemporaryDirectory(dir='/var/tmp') as tmp:
+            root = Path(tmp)
+            paths = {name: root / name for name in ('touched', 'touched_neighbor', 'routed_example', 'err_example')}
+            for name, path in paths.items():
+                path.mkdir()
+                (path / 'expected.txt').write_text('error[x]\n' if name.startswith('err_') else 'pass  main.test.kova "test"\n')
+            diff = Diff(('lib/runtime/io.c', 'src/lower/a.zig', 'tests/cases/programs/touched/main.kova'))
+            with patch.object(t, 'case_paths', return_value=paths):
+                planned, _ = steps(diff, filters=['routed', 'err_'], scratch=root)
+                for mode in t.SUPPLEMENTAL:
+                    self.assertIn(f'--mode={mode}', planned[mode].argv)
+                    planned[mode].prepare()
+                self.assertEqual({p.name for p in (root / 'supplemental-cases').iterdir()}, {'touched', 'routed_example'})
+                unscoped, _ = steps(Diff(('src/lower/a.zig',)))
+                self.assertFalse(set(t.SUPPLEMENTAL) & set(unscoped), unscoped)
+
+    def test_supplemental_pass_requires_a_verdict_for_every_selected_case(self):
+        with TemporaryDirectory(dir='/var/tmp') as tmp:
+            report = Path(tmp) / 'rows.jsonl'
+            lines = ['checked-heap cases: 1 cases, 0 failed']
+            self.assertTrue(t.supplemental_verdict('checked-heap', report, {'hello'}, lines))
+            report.write_text(json.dumps({'case': 'hello', 'class': 'eligible', 'status': 'pass'}) + '\n')
+            self.assertEqual(t.supplemental_verdict('checked-heap', report, {'hello'}, lines), [])
+            self.assertTrue(t.supplemental_verdict('checked-heap', report, {'hello', 'extra'}, lines))
+
+    def dry_run(self, verbose):
+        args = Namespace(update=False, base='main', dry_run=True, filter=['hello'], only=None, verbose=verbose)
+        out = io.StringIO()
+        with (patch('subprocess.call', side_effect=AssertionError('ran')),
+              patch.object(t, 'git', return_value='base\n'),
+              patch.object(t, 'worktree_tree', return_value=('tree', None)),
+              patch.object(t, 'changes', return_value=Diff(('src/opt/a.zig',))),
+              patch.object(t, 'target', return_value='worktree'),
+              patch.object(t, 'read_ratchet', return_value=Ratchet({'main_plain'})),
+              patch.object(t, 'case_paths', return_value={'hello': Path('hello'), 'main_plain': Path('main_plain')}),
+              patch.object(t.shutil, 'which', return_value='/usr/bin/qemu-aarch64-static'), redirect_stdout(out)):
+            self.assertEqual(t.fast(args), 0)
+        return out.getvalue()
+
+    def test_dry_run_prints_the_plan_and_runs_nothing(self):
+        self.assertEqual(self.dry_run(False).splitlines(), [
+            'fast (dry run)  bbbbbbbbbbbb→worktree (1 file: compiler source, code generation or std, docs, '
+            'host isolation, lowering, optimiser or native)',
+            '  step private-refs: tools/private_refs.py --strict (1 changed file)',
+            '  step host-lint: tools/host_lint.py (host isolation (src/opt/a.zig))',
+            '  step units: zig build test-units (compiler source (src/opt/a.zig))',
+            '  step build: zig build install cases-runner (kova and the case runner for the checks below)',
+            '  step cases: zig build cases -Dfilter=hello -Djobs=3 (cases: hello)',
+            "  step linux-arm64: env KOVA_INTERNAL_RUNNER=qemu-aarch64-static zig-out/bin/cases zig-out/bin/kova "
+            "'<scratch>/linux-arm64-cases' --mode=written-static --target=linux-arm64 --jobs=3 "
+            "'--report=<scratch>/linux-arm64.jsonl' (code generation or std (src/opt/a.zig): hello, main_plain)",
+            '  step docs: zig build check-docs (docs (src/opt/a.zig))',
+        ])
+
+    def test_verbose_dry_run_prints_paths_and_whole_commands(self):
+        text = self.dry_run(True)
+        self.assertIn('fast (dry run): 1 changed path(s)', text)
+        self.assertIn('  src/opt/a.zig\n', text)
+        self.assertIn('route: lowering, optimiser or native (src/opt/a.zig)', text)
+        self.assertIn('step cases: $H test -- zig build cases -Dverify-lowered=true -Dfilter=hello', text)
+        self.assertNotIn('step difftest:', text)
+
+
+class MacPlan(unittest.TestCase):
+    """On the Mac, fast runs its commands without heavy.sh, and its cases as the passes of the Mac's own lane."""
+
+    def setUp(self):
+        mac = patch.multiple(t, X86_LINUX=False, HOST_PASSES=t.lane_passes(NATIVE['macos-arm64']))
+        mac.start()
+        self.addCleanup(mac.stop)
+
+    def test_cases_run_as_the_lane_s_passes_judged_by_their_ratchets(self):
+        planned, notes = steps(Diff(('tests/cases/programs/hello/runs.txt', 'lib/runtime/io.c', 'tools/heavy.sh',
+                                     'src/core/frame.zig', 'tools/cli_smoke.py')))
+        self.assertTrue({'sanitized-runtime', 'heavy-queue', 'core', 'cli-smoke'}.isdisjoint(planned))
+        self.assertIn("not run: sanitized-runtime: macos-arm64's lane has no such pass; main runs it on x86-64 Linux",
+                      notes)
+        for name in ('core', 'cli-smoke', 'heavy-queue'):
+            self.assertIn(f'not run: {name}: {t.X86_LINUX_STEPS[name]}; main checks it', notes)
+        self.assertIn(f'not run: py-gate, py-tools: {t.X86_LINUX_STEPS["python"]}; main checks it', notes)
+        self.assertFalse([name for name in planned if name.startswith('py-')])
+        self.assertTrue(all(t.HEAVY not in step.argv for step in planned.values() if step.argv))
+        cases = planned['cases']
+        self.assertEqual(cases.argv[:3], ['zig-out/bin/cases', 'zig-out/bin/kova', 'tests/cases'])
+        self.assertIn('--report=<scratch>/cases.jsonl', cases.argv)
+        self.assertEqual((cases.after, cases.passing), (('build',), (0, 1, 125)))
+        self.assertEqual(cases.validate.args[0], 'macos-arm64')
+        self.assertIn('hello', cases.validate.args[3])
+        written = planned['written-static']
+        self.assertIn('--target=macos-arm64', written.argv)
+        self.assertEqual(written.validate.args[0], 'macos-arm64-written')
+        self.assertEqual(planned['checked-heap'].validate.args[0], 'macos-arm64-checked-heap')
+
+    def test_native_probes_say_they_did_not_run(self):
+        # `zig build native-probes` skips every probe off x86-64 Linux, and passes.
+        planned, notes = steps(Diff(('tests/probes/static-io/probe.sh',)))
+        self.assertNotIn('probes', planned)
+        self.assertIn(f'not run: probes: {t.X86_LINUX_STEPS["probes"]}; main checks it', notes)
+
+
+class FastRun(unittest.TestCase):
+    """`fast` on a tools change: private-refs, then its two Python steps, py-gate and py-tools, answered by
+    `logs` in that order. The steps run at once: a red answer comes after every green one, and a step
+    `logs` doesn't answer is still running when the run stops."""
+
+    scratch_path = r'/[^\s]*/kova-fast\.\w+'
+
+    def run_fast(self, logs, verbose=False, *, refs="", refs_exit=0):
+        answers = {'private_refs.py': (refs, refs_exit), **dict(zip(('gate', 'tools'), logs))}
+        greens = threading.Semaphore(0)
+        stopped = threading.Event()
+        stop = t.Commands.stop
+
+        def call(argv, *, cwd, stdout, **_):
+            name = Path(argv[2]).name if Path(argv[2]).name == 'private_refs.py' else Path(cwd).name
+            if name == 'private_refs.py':
+                self.assertIn('--strict', argv)
+            if name not in answers:
+                self.assertTrue(stopped.wait(5))
+                return -signal.SIGTERM, 0.0
+            text, rc = answers[name]
+            if rc:
+                for _ in range(sum(not code for _, code in answers.values())):
+                    self.assertTrue(greens.acquire(timeout=5))
+            stdout.write(text)
+            if not rc:
+                greens.release()
+            return rc, 1.0
+
+        def stopping(commands):
+            stop(commands)
+            stopped.set()
+
+        out = io.StringIO()
+        args = Namespace(update=False, base='main', dry_run=False, filter=[], only=None, verbose=verbose)
+        with (TemporaryDirectory(dir='/var/tmp') as tmp,
+              patch.object(t, 'receipt_root', return_value=Path(tmp)),
+              patch.object(t, 'worktree_tree', return_value=('tree', None)),
+              patch.object(t, 'git', return_value='c' * 40),
+              patch.object(t, 'changes', return_value=Diff(('tools/gate/batch.py',))),
+              patch.object(t.Commands, 'call', side_effect=call), patch.object(t.Commands, 'stop', stopping),
+              patch.object(t, 'target', return_value='c' * 12),
+              redirect_stdout(out)):
+            status = t.fast(args)
+        text = out.getvalue()
+        if scratch := re.search(f'({self.scratch_path})', text):
+            shutil.rmtree(scratch[1], ignore_errors=True)
+        return status, text
+
+    def test_a_pass_is_a_header_and_one_line(self):
+        status, text = self.run_fast([('Ran 12 tests in 0.1s\nOK\n', 0), ('Ran 3 tests in 0.1s\nOK\n', 0)])
+        self.assertEqual(status, 0)
+        header, result = text.splitlines()
+        self.assertEqual(header, 'fast  bbbbbbbbbbbb→cccccccccccc (1 file: tools)')
+        self.assertRegex(result, r'^PASS \d+\.\ds \(cpu 3s\) · private-refs \d+\.\ds · py-gate \d+\.\ds \(12 tests\) · py-tools \d+\.\ds \(3 tests\)$')
+
+    def test_private_references_fail_fast(self):
+        finding = 'docs/net.md:2: task ID\n'
+        status, text = self.run_fast([], refs=finding, refs_exit=1)
+        self.assertEqual(status, 1)
+        self.assertIn(finding, text)
+        self.assertIn('private-refs failed, not run: py-gate, py-tools', text)
+
+    def test_a_fail_prints_the_failing_step_and_its_log_tail_alone(self):
+        noise = ''.join(f'line {i}\n' for i in range(50))
+        status, text = self.run_fast([('Ran 12 tests in 0.1s\nOK\n', 0),
+                                     (noise + 'FAIL: test_x\nAssertionError: boom\n', 1)])
+        self.assertEqual(status, 1)
+        lines = text.splitlines()
+        self.assertRegex(lines[1], rf'^FAIL py-tools \(exit 1\)  log: {self.scratch_path}/py-tools\.log$')
+        self.assertEqual(lines[2:-1], [f'  line {i}' for i in range(22, 50)]
+                         + ['  FAIL: test_x', '  AssertionError: boom'])
+        self.assertRegex(lines[-1], rf'^FAIL \d+\.\ds · py-tools failed \(logs: {self.scratch_path}\)$')
+        self.assertNotIn('py-gate', text)  # nothing from the step that passed
+
+    def test_a_first_red_names_the_steps_not_run(self):
+        status, text = self.run_fast([('FAILED (failures=1)\n', 1)])
+        self.assertEqual(status, 1)
+        self.assertIn('· py-gate failed, not run: py-tools (logs: ', text.splitlines()[-1])
+
+    def test_verbose_prints_commands_and_the_receipt(self):
+        status, text = self.run_fast([('Ran 12 tests in 0.1s\nOK\n', 0), ('Ran 3 tests in 0.1s\nOK\n', 0)], verbose=True)
+        self.assertEqual(status, 0)
+        self.assertIn('fast: 1 changed path(s) since bbbbbbbbbbbb\n  tools/gate/batch.py\n', text)
+        self.assertIn(f'fast: py-gate: {sys.executable} -B -m unittest discover', text)
+        self.assertRegex(text, r'py-tools  pass +\d+\.\d s +1\.0 cpu-s  OK')
+        self.assertIn('  result: pass', text)
+
+    def test_tally_reads_the_counts_each_check_reports(self):
+        for lines, tally in [(['Build Summary: 5/5 steps succeeded; 545/545 tests passed'], '545/545'),
+                             (['Build Summary: 5/5 steps succeeded; 544/545 tests passed (1 skipped)'], '544/545, 1 skipped'),
+                             (['Build Summary: 3/3 steps succeeded', 'cases: 12 cases, 1 failed'], '11/12'),
+                             (['check cases: 6 of 800 cases (filter: hello), 0 failed'], '6/6'),
+                             (['Ran 7 tests in 0.2s', 'OK'], '7 tests'),
+                             (['Ran 2 tests in 0.2s', 'OK', 'check_docs: 3 files, 10 blocks checked, 0 failed'], '10 blocks'),
+                             (['Build Summary: 3/3 steps succeeded'], None)]:
+            self.assertEqual(t.tally(lines), tally, lines)
+
+
+class FastScope(unittest.TestCase):
+    def dry_run(self, paths, *flags):
+        out = io.StringIO()
+        with (patch.object(t, 'changes', return_value=Diff(paths, base='c' * 40)) as changes,
+              patch.object(t, 'git', return_value='c' * 40) as git,
+              patch.object(t, 'snapshot_zig_files', return_value=[]),
+              patch.object(t, 'worktree_tree', return_value=('tree', None)),
+              patch.object(t, 'target', return_value='worktree'),
+              patch.object(t.subprocess, 'call', side_effect=AssertionError('ran')), redirect_stdout(out)):
+            self.assertEqual(t.main(['fast', '--base', 'abc123', '--dry-run', *flags]), 0)
+        git.assert_called_once_with('merge-base', '--', 'abc123', 'HEAD')
+        changes.assert_called_once_with('c' * 40, worktree=True, end='tree', env=None)
+        return out.getvalue()
+
+    def test_unindexed_markdown_diff_keeps_cheap_checks(self):
+        text = self.dry_run(('design/memory.md', 'tools/gate/README.md'))
+        self.assertEqual([line.split()[1] for line in text.splitlines()[1:]], ['private-refs:', 'markdown:'])
+
+    def test_filter_adds_to_changed_cases_and_markdown_is_routed(self):
+        text = self.dry_run(('tests/cases/programs/hello/runs.txt', 'docs/ownership.md', 'design/memory.md'),
+                            '--filter=err_operators')
+        self.assertIn('(3 files: docs, markdown, case, doc lookup and search)', text)
+        expected = doc_snapshot_cases(t.case_paths(t.ROOT)) | {'err_operators', 'hello'}
+        self.assertIn('step cases: zig build cases -Dfilter=' + ','.join(sorted(expected)), text)
+        self.assertIn('step docs:', text)
+        self.assertIn('tools/unwrap_md.py --check design/memory.md', text)
+
+
+def init_repo(root):
+    git = partial(t.git, cwd=root)
+    git('init', '--quiet', '-b', 'main')
+    (root / 'guide.md').write_text('original\n')
+    git('add', '-A')
+    git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'initial')
+    return git
+
+
+class FastReceipts(unittest.TestCase):
+    def test_routing_uses_the_same_snapshot_as_the_receipt(self):
+        with TemporaryDirectory(dir='/var/tmp') as tmp:
+            root = Path(tmp)
+            git = init_repo(root)
+            doc = root / 'guide.md'
+            git('update-index', '--assume-unchanged', 'guide.md')
+            doc.write_text('edited\n')
+            index = root / '.git/index'
+            before = index.read_bytes()
+            with (patch.object(t, 'ROOT', root), patch.object(t, 'git', git),
+                  patch.object(t, 'run_steps', return_value='PASS 1.0s') as run):
+                self.assertEqual(t.main(['fast']), 0)
+                self.assertIn('markdown', [step.name for step in run.call_args.args[3]])
+                doc.unlink()
+                self.assertEqual(t.main(['fast']), 0)
+                self.assertEqual(run.call_count, 2)
+                self.assertEqual(run.call_args.args[1].paths, ('guide.md',))
+            self.assertEqual(index.read_bytes(), before)
+
+    def test_snapshot_uses_worktree_contents_without_modifying_the_index(self):
+        with TemporaryDirectory(dir='/var/tmp') as tmp:
+            root = Path(tmp) / 'source'
+            root.mkdir()
+            scratch = Path(tmp) / 'scratch'
+            scratch.mkdir()
+            git = partial(t.git, cwd=root)
+            git('init', '--quiet')
+            (root / '.gitignore').write_text('ignored*\n')
+            (root / 'tracked').write_text('original')
+            git('add', '-A')
+            git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'initial')
+            (root / 'tracked').write_text('unstaged')
+            (root / 'untracked').write_text('new')
+            (root / 'ignored-staged').write_text('staged')
+            (root / 'ignored-other').write_text('excluded')
+            git('add', '-f', 'ignored-staged')
+            index = root / '.git/index'
+            before = index.read_bytes()
+            with patch.object(t, 'ROOT', root), patch.object(t, 'git', git):
+                tree, env = t.worktree_tree(scratch)
+                self.assertEqual(git('ls-tree', '--name-only', tree, env=env).splitlines(),
+                                 ['.gitignore', 'ignored-staged', 'tracked', 'untracked'])
+                self.assertEqual(git('show', f'{tree}:tracked', env=env), 'unstaged')
+                (root / 'untracked').write_text('changed')
+                self.assertNotEqual(t.worktree_tree(scratch)[0], tree)
+            self.assertEqual(index.read_bytes(), before)
+
+    def test_linked_checkout_reads_a_receipt_written_by_concurrent_calls(self):
+        with TemporaryDirectory(dir='/var/tmp') as tmp, redirect_stdout(io.StringIO()) as out:
+            root = Path(tmp) / 'source'
+            root.mkdir()
+            git = init_repo(root)
+            linked = Path(tmp) / 'linked'
+            git('worktree', 'add', '--quiet', '--detach', str(linked))
+            (root / 'extra').write_text('same')
+            (linked / 'extra').write_text('same')
+            indexes = [root / '.git/index', Path(git('rev-parse', '--path-format=absolute', '--git-path',
+                                                   f'worktrees/{linked.name}/index').strip())]
+            before = [p.read_bytes() for p in indexes]
+            ready = threading.Barrier(2, timeout=5)
+
+            def passing(*_, **__):
+                ready.wait()
+                return 'PASS 1.0s'
+
+            with (patch.object(t, 'ROOT', root), patch.object(t, 'git', git),
+                  patch.object(t, 'run_steps', side_effect=passing), ThreadPoolExecutor(2) as pool):
+                self.assertEqual(list(pool.map(t.main, [['fast'], ['fast']])), [0, 0])
+            receipts = list((root / '.git/kova-test/fast').iterdir())
+            self.assertEqual([path.read_text() for path in receipts], ['PASS 1.0s\n'])
+            with (patch.object(t, 'ROOT', linked), patch.object(t, 'git', partial(t.git, cwd=linked)),
+                  patch.object(t, 'run_steps', side_effect=AssertionError('reran checks'))):
+                self.assertEqual(t.main(['fast']), 0)
+            self.assertEqual(out.getvalue(), 'PASS 1.0s · saved\n')
+            self.assertEqual([p.read_bytes() for p in indexes], before)
+
+    def test_save_only_passes_and_match_tree_base_filter_and_step(self):
+        with (TemporaryDirectory(dir='/var/tmp') as tmp, redirect_stdout(io.StringIO()) as out,
+              patch.object(t, 'receipt_root', return_value=Path(tmp)),
+              patch.object(t, 'worktree_tree', return_value=('tree', None)) as snapshot,
+              patch.object(t, 'git', side_effect=lambda _, _separator, base, _head: base),
+              patch.object(t, 'snapshot_zig_files', return_value=[]),
+              patch.object(t, 'changes', return_value=Diff(())),
+              patch.object(t, 'run_steps', side_effect=[None, 'PASS 1.0s\nnote: not run: core: why'] + ['PASS 1.0s'] * 4)
+              as run):
+            args = Namespace(update=False, base='main', dry_run=False, filter=None, only=None, verbose=False)
+            self.assertEqual(t.fast(args), 1)
+            scratch = run.call_args.args[5]
+            shutil.rmtree(scratch)
+            self.assertEqual(t.fast(args), 0)
+            self.assertEqual(t.fast(args), 0)
+            # A saved pass keeps its notes: what it didn't run.
+            self.assertEqual(out.getvalue(), 'PASS 1.0s · saved\nnote: not run: core: why\n')
+            t.fast(Namespace(**{**vars(args), 'base': 'other'}))
+            t.fast(Namespace(**{**vars(args), 'filter': ['hello']}))
+            t.fast(Namespace(**{**vars(args), 'only': 'units'}))
+            snapshot.return_value = ('another tree', None)
+            t.fast(args)
+            self.assertEqual(run.call_count, 6)
+
+
+class GatePlan(unittest.TestCase):
+    def config(self, **extra):
+        return {'base': 'b' * 40, 'lanes': {}, **extra}
+
+    def test_main_tier_without_triggers_runs_the_always_on_lanes(self):
+        rows = plan(self.config(), Support(test_slow=True, probe_tier=True))
+        ran = {lane for lane, (run, _) in rows.items() if run}
+        self.assertEqual(ran, {*t.GATE_ALWAYS, 'case-containment', 'case-classes'})
+
+    def test_triggered_lanes_and_test_slow_follow_support(self):
+        cfg = self.config(lanes=t.gate_lanes(Diff(('lib/runtime/a.c',))))
+        rows = plan(cfg, Support(test_slow=False, probe_tier=False))
+        self.assertEqual(rows['test-slow'], (False, 'build.zig defines no test-slow'))
+        for lane in ('sanitized-runtime', 'written-static', 'native-probes'):
+            self.assertTrue(rows[lane][0], lane)
+        self.assertIn('--filter=static-,', rows['native-probes'][1])
+        self.assertEqual(rows['bench'], (False, 'not triggered'))
+
+    def test_full_runs_every_lane_with_full_probes(self):
+        cfg = self.config(full=True, lanes=t.gate_lanes(None, full=True), ownership_fuzz=4)
+        rows = plan(cfg, Support(test_slow=True, probe_tier=True))
+        self.assertEqual({lane for lane, (run, _) in rows.items() if not run}, set())
+        self.assertEqual(rows['matrix'], (True, 'every row soundness/gen.py writes, in all required modes; full'))
+        self.assertIn('--tier=full', rows['native-probes'][1])
+        self.assertIn('4 chunk(s)', rows['ownership-fuzz'][1])
+
+    def test_only_selects_the_lane_and_its_prerequisites(self):
+        for tier, only, wanted in (
+                ('main', 'check-docs', {'check-docs'}),
+                ('main', 'zig-fmt', {'zig-fmt'}),
+                ('main', 'checking-heap', {'release-build', 'case-containment', 'checking-heap'}),
+                ('main', 'native-probes', {'release-build', 'threaded-fixture', 'native-probes'}),
+                ('full', 'release-compile', {'release-build', 'case-containment', 'release-compile'}),
+                ('full', 'facts-matrix', {'release-build', 'facts-matrix'})):
+            cfg = configure(tier, only, Diff(()), Path('/missing.jsonl'))
+            rows = plan(cfg, Support(test_slow=True, probe_tier=True))
+            self.assertEqual({lane for lane, (run, _) in rows.items() if run}, wanted)
+
+    def test_python_tests_add_the_routed_bench_suite(self):
+        bench = Diff(('bench/bench.py',))
+        rows = plan(self.config(python=t.python_suites(bench)), Support(test_slow=True, probe_tier=True))
+        self.assertEqual(rows['python-tests'],
+                         (True, 'gate/ and tools/ Python unit tests, private references in every file; bench: bench (bench/bench.py)'))
+        tools = Diff(('tools/difftest.py',))
+        rows = plan(self.config(python=t.python_suites(tools)), Support(test_slow=True, probe_tier=True))
+        self.assertEqual(rows['python-tests'], (True, 'gate/ and tools/ Python unit tests, private references in every file'))
+
+    def print_plan(self, verbose, *, full=False):
+        diff = Diff(('src/opt/a.zig',))
+        cfg = self.config(base='b' * 40, full=full, lanes=t.gate_lanes(diff, full=full))
+        out = io.StringIO()
+        with redirect_stdout(out):
+            print_plan(cfg, Support(test_slow=True, probe_tier=True), diff, sha='c' * 40, verbose=verbose)
+        return out.getvalue().splitlines()
+
+    def test_dry_run_lists_the_lanes_it_runs_and_one_line_of_skips(self):
+        lines = self.print_plan(False)
+        self.assertEqual(lines[0], 'main (dry run)  bbbbbbbbbbbb→cccccccccccc '
+                                   '(1 file: compiler source, code generation or std, docs, host isolation, '
+                                   'lowering, optimiser or native)')
+        self.assertEqual([line.split()[1] for line in lines[1:-1]],
+                         ['zig-fmt', 'debug-units', 'python-tests', 'kova-check', 'release-build', 'threaded-fixture',
+                          'case-containment', 'case-classes', 'value-fuzz', 'core', 'native-probes',
+                          'cases', 'cases-diagnostics', 'checking-heap', 'test-slow', 'linux-arm64', 'macos-arm64',
+                          'difftest', 'check-docs'])
+        self.assertTrue(all(line.startswith('  run  ') for line in lines[1:-1]))
+        self.assertEqual(lines[-1], '  skip: matrix, ownership-fuzz, facts-matrix, release-compile, facts-probes, release-units, '
+                                    'facts, sanitized-runtime, written-static, core-acceptance, core-lox, '
+                                    'hand-probes, tls-suites, native-accept, linux-arm64-16k, bench, facts-value')
+
+    def test_dry_run_selects_hand_probes_only_in_full(self):
+        self.assertFalse(any(line.startswith('  run   hand-probes ') for line in self.print_plan(False)))
+        self.assertTrue(any(line.startswith('  run   hand-probes ') for line in self.print_plan(False, full=True)))
+
+    def test_verbose_dry_run_prints_every_stage_and_skip_reason(self):
+        lines = self.print_plan(True)
+        self.assertTrue(lines[0].startswith('main (dry run)  bbbbbbbbbbbb'))
+        self.assertIn('  src/opt/a.zig', lines)
+        self.assertIn('Stage 0, beside the builds (a red stops the run):', lines)
+        self.assertTrue(any(line.startswith('  run   checking-heap       ') and
+                            line.endswith(' · after release-build, case-containment') for line in lines), lines)
+        self.assertIn('  run   threaded-fixture    ReleaseSafe -Dverify-lowered=true kova-threads', lines)
+        self.assertIn('  run   test-slow           Debug slow units · after debug-units', lines)
+        self.assertIn('  skip  matrix              not triggered', lines)
+
+
+class GateSummary(unittest.TestCase):
+    def finish(self, failures):
+        """batch.py's stdout for a gate whose `cases` lane ends with `failures`."""
+        def gate(g):
+            for lane, wall, cpu in (('cases', 12.4, 30.0), ('difftest', 40.2, 41.0)):
+                g.start(lane)
+                g.receipts[lane] = [Step(lane, 'run', 0, wall, cpu, [])]
+                g.finish(lane, failures if lane == 'cases' else ())
+            g.skip('bench', 'not triggered')
+
+        out = io.StringIO()
+        with (TemporaryDirectory(prefix='kova-gate-tests.', dir='/var/tmp') as tmp,
+              patch('batch.git', side_effect=['c' * 40, '']),
+              patch.object(Gate, 'preflight'), patch('batch.batch', side_effect=gate), redirect_stdout(out)):
+            diff = Diff(('tests/cases/programs/hello/runs.txt',))
+            status = execute(Path(tmp), configure('main', 'cases', diff, Path('/missing.jsonl')), diff, 'c' * 40)
+            report = (Path(tmp) / 'REPORT.md').read_text()
+        return status, out.getvalue().replace(tmp, 'OUT'), report
+
+    def test_a_pass_is_four_lines_and_the_report_keeps_everything(self):
+        status, text, report = self.finish(())
+        self.assertEqual((status, text.splitlines()), ('pass', [
+            'main  bbbbbbbbbbbb→cccccccccccc (1 file: case) · only cases',
+            'PASS 0s wall · 71s CPU · 2 passed, 1 skipped',
+            '  difftest 40s · cases 12s',
+            'report: OUT/REPORT.md']))
+        self.assertIn('| cases | pass | — | — | 12.40 | 30.00 | — |', report)
+        self.assertIn('### bench: skip', report)
+
+    def test_a_fail_names_the_red_lanes(self):
+        status, text, _ = self.finish(['red'])
+        self.assertEqual((status, text.splitlines()[1:]), ('FAIL', [
+            'FAIL 0s wall · 71s CPU · 1 failed (cases), 1 passed, 1 skipped',
+            'report: OUT/REPORT.md']))
+
+
+class Dispatch(unittest.TestCase):
+    def gate(self, tmp):
+        return Gate(Path(tmp), {}, 'commit')
+
+    def test_a_lane_starts_once_what_it_needs_passed_and_the_rest_side_by_side(self):
+        # Stage 0 and both builds at once; core only after both builds.
+        together = threading.Barrier(4, timeout=5)
+        order = []
+
+        def job(lane, meet=False):
+            def run():
+                if meet:
+                    together.wait()
+                order.append(lane)
+                return True
+            return run
+
+        jobs = {lane: job(lane, meet=True) for lane in ('debug-units', 'python-tests', 'release-build', 'threaded-fixture')}
+        jobs |= {lane: job(lane) for lane in ('kova-check', 'core')}
+        needs = {lane: set() for lane in jobs} | {'kova-check': {'debug-units'},
+                                                 'core': {'release-build', 'threaded-fixture'}}
+        with TemporaryDirectory(prefix='kova-gate-tests.', dir='/var/tmp') as tmp:
+            dispatch(self.gate(tmp), jobs, needs, {})
+        for lane, wanted in needs.items():
+            self.assertTrue(all(order.index(n) < order.index(lane) for n in wanted), (lane, order))
+        self.assertEqual(sorted(order), sorted(jobs))
+
+    def test_a_red_stage0_stops_the_builds_and_starts_nothing_else(self):
+        with TemporaryDirectory(prefix='kova-gate-tests.', dir='/var/tmp') as tmp:
+            g = self.gate(tmp)
+            started = threading.Event()
+
+            def release():
+                g.start('release-build')
+                started.set()
+                while not g.stopping:
+                    time.sleep(0.01)
+                g.finish('release-build', ['exit 143'])
+                return False
+
+            def units():
+                started.wait(5)
+                g.start('debug-units')
+                g.finish('debug-units', ['red'])
+                return False
+
+            jobs = {'release-build': release, 'debug-units': units, 'python-tests': lambda: True,
+                    'kova-check': lambda: self.fail('checked after red units'),
+                    'core': lambda: self.fail('dispatched after a red Stage 0')}
+            needs = {lane: set() for lane in jobs} | {'kova-check': {'debug-units'}, 'core': {'release-build'}}
+            stops = dict.fromkeys(STAGES[1][1], 'Stage 0 is red') | {'release-build': 'build failed'}
+            with self.assertRaisesRegex(ValueError, 'Stage 0 is red'):
+                dispatch(g, jobs, needs, stops)
+            self.assertEqual(g.verdicts['release-build'], ('incomplete', ['stopped: Stage 0 is red']))
+            self.assertEqual(g.verdicts['debug-units'], ('FAIL', ['red']))
+            self.assertNotIn('kova-check', g.verdicts)
+            self.assertFalse(g.failed('release-build'))
+
+    def test_a_retried_red_lane_is_reported_as_a_failure(self):
+        with TemporaryDirectory(prefix='kova-gate-tests.', dir='/var/tmp') as tmp:
+            g = self.gate(tmp)
+
+            def retry():
+                g.start('difftest')
+                g.finish('difftest', ['red'])
+                g.stop_retry('difftest')
+
+            with self.assertRaises(RetryFailed):
+                dispatch(g, {'retry': retry, 'core': lambda: self.fail('dispatched before the retry passed')},
+                         {'retry': set(), 'core': {'retry'}}, {})
+            self.assertEqual(g.state(RetryFailed()), 'FAIL')
+
+    def test_slots_admit_the_lowest_rank_first_and_never_more_than_their_count(self):
+        slots, order, inside = Slots(2), [], []
+        hold = threading.Event()
+
+        def take(rank, name):
+            with slots.hold(rank):
+                inside.append(name)
+                assert len(inside) <= 2
+                order.append(name)
+                hold.wait(5)
+                inside.remove(name)
+
+        first = [threading.Thread(target=take, args=(0, name)) for name in ('a', 'b')]
+        for thread in first:
+            thread.start()
+        while len(order) < 2:
+            time.sleep(0.01)
+        later = [threading.Thread(target=take, args=(rank, name)) for rank, name in ((9, 'late'), (1, 'early'))]
+        for thread in later:
+            thread.start()
+            while len(slots.queue) < len(later[:later.index(thread) + 1]):
+                time.sleep(0.01)
+        hold.set()
+        for thread in first + later:
+            thread.join(5)
+        self.assertEqual(order[2:], ['early', 'late'])
+
+    def test_report_shows_each_lane_s_span_and_the_critical_path(self):
+        with TemporaryDirectory(prefix='kova-gate-tests.', dir='/var/tmp') as tmp:
+            g = Gate(Path(tmp), {'base': 'b' * 40, 'slowest': 1}, 'commit')
+            for lane, start, end in (('release-build', 0, 337), ('threaded-fixture', 0, 300),
+                                     ('difftest', 340, 350), ('core', 341, 700)):
+                g.start(lane)
+                g.receipts[lane] = [Step(lane, 'run', 0, end - start, 1.0, [], start, end, 2048)]
+                g.finish(lane)
+            g.needs = {'core': {'release-build', 'threaded-fixture'}, 'difftest': {'release-build'}}
+            g.report(elapsed=700)
+            report = (Path(tmp) / 'REPORT.md').read_text()
+            saved = json.loads((Path(tmp) / 'verdicts.json').read_text())
+        self.assertIn('| core | pass | 341 | 700 | 359.00 | 1.00 | 2 |', report)
+        self.assertIn('Critical path (each lane after the lane it needed that ended last): '
+                      'release-build 0–337 s → core 341–700 s.', report)
+        self.assertEqual(saved['critical_path'], ['release-build', 'core'])
+        self.assertEqual(saved['timeline']['difftest'], [340, 350])
+
+    def test_interrupt_cancels_an_active_command(self):
+        with TemporaryDirectory(dir='/var/tmp') as tmp:
+            gate = Gate(Path(tmp), {}, 'sha')
+            gate.start('check-docs')
+
+            def wait(timeout=None):
+                gate.interrupted = signal.SIGTERM
+                if timeout is not None and not kill.called:
+                    raise subprocess.TimeoutExpired('check', timeout)
+                return -signal.SIGTERM
+
+            with (patch('batch.subprocess.Popen') as popen, patch('batch.kill_tree') as kill):
+                proc = popen.return_value
+                proc.wait.side_effect = wait
+                with self.assertRaisesRegex(ValueError, 'interrupted by SIGTERM'):
+                    gate.run('check-docs', 'run', ['check'])
+                kill.assert_called_once_with(proc.pid)
+                self.assertEqual(gate.state(), 'incomplete')
+                self.assertFalse(gate.children)
+
+    def test_suites_take_whole_tokens_and_builds_the_host_s_build_tokens(self):
+        # A checkout whose heavy.sh lacks the `whole` class (an older commit) keeps the shared classes.
+        for script, cases in (('case $1 in\n    whole) ;;\nesac\n', 'whole'), ('', 'cases')):
+            with TemporaryDirectory(prefix='kova-gate-tests.', dir='/var/tmp') as tmp:
+                heavy = Path(tmp) / 'heavy'
+                heavy.write_text(f'#!/bin/sh\n{script}shift 2\nexec "$@"\n')
+                heavy.chmod(0o755)
+                with patch('batch.HEAVY', str(heavy)):
+                    g = self.gate(tmp)
+                    for kind, token in (('cases', cases), ('build', 'build'), ('test', 'test')):
+                        g.run(kind, 'run', ['true'], kind=kind)
+                        command = (g.artifacts / kind / 'run.log').read_text().split()
+                        self.assertEqual(command[4:7], [str(heavy), token, '--'], (script, kind))
+
+    def test_a_waiting_lane_ends_when_the_run_is_interrupted(self):
+        with TemporaryDirectory(prefix='kova-gate-tests.', dir='/var/tmp') as tmp:
+            g = self.gate(tmp)
+            release = threading.Event()
+
+            def build():
+                g.interrupted = signal.SIGTERM
+                release.wait(5)  # still running: what waits for it must not wait for it to end
+                return True
+
+            ended = threading.Event()
+            thread = threading.Thread(target=lambda: (dispatch(g, {'release-build': build, 'core': lambda: self.fail(
+                'started after an interrupt')}, {'release-build': set(), 'core': {'release-build'}}, {}), ended.set()))
+            thread.start()
+            # Slots end their waits too: an interrupted run admits nothing.
+            with self.assertRaisesRegex(ValueError, 'interrupted by SIGTERM'):
+                with Slots(0).hold(0, g.check_interrupt):
+                    pass
+            release.set()
+            thread.join(10)
+            self.assertTrue(ended.is_set())
+
+    def test_stop_ends_a_running_command_tree(self):
+        with TemporaryDirectory(prefix='kova-gate-tests.', dir='/var/tmp') as tmp:
+            heavy = Path(tmp) / 'heavy'
+            heavy.write_text('#!/bin/sh\nshift 2\nexec "$@"\n')
+            heavy.chmod(0o755)
+            with patch('batch.HEAVY', str(heavy)):
+                g = self.gate(tmp)
+                g.start('slow')
+                timer = threading.Timer(0.3, g.stop, args=('test',))
+                timer.start()
+                started = time.monotonic()
+                # `timeout` runs its command in a process group of its own.
+                step = g.run('slow', 'run', ['timeout', '30s', 'sleep', '30'])
+                timer.join()
+            self.assertNotEqual(step.rc, 0)
+            self.assertLess(time.monotonic() - started, 10)
+            with self.assertRaisesRegex(ValueError, 'stopped: test'):
+                g.run('slow', 'again', ['true'])
+
+
+class PythonTests(unittest.TestCase):
+    def folders(self, python):
+        with TemporaryDirectory(prefix='kova-gate-tests.', dir='/var/tmp') as tmp:
+            g = Gate(Path(tmp), {'python': python}, 'commit')
+            ok = Step('python-tests', 'x', 0, 1, 1, ['Ran 3 tests in 0.1s', 'OK'])
+            with patch.object(g, 'run', return_value=ok) as run, redirect_stdout(io.StringIO()):
+                self.assertTrue(python_tests(g))
+        return [(call.args[1], call.kwargs['cwd'].relative_to(t.ROOT).as_posix()) for call in run.call_args_list]
+
+    def test_runs_the_gate_suites_and_the_routed_ones(self):
+        always = [('gate', 'tools/gate'), ('tools', 'tools')]
+        refs = ('private-refs', '.')
+        self.assertEqual(self.folders({}), [*always, refs])
+        self.assertEqual(self.folders(t.python_suites(Diff(('tools/test.py',)))), [*always, refs])
+        self.assertEqual(self.folders(t.python_suites(Diff(('bench/bench.py',)))),
+                         [*always, ('bench', 'bench'), refs])
+
+
+class TargetLane(unittest.TestCase):
+    def verdict(self, rc, summary, lane='linux-arm64', tls=False):
+        with TemporaryDirectory(prefix='kova-gate-tests.', dir='/var/tmp') as tmp:
+            g = Gate(Path(tmp), {}, 'commit')
+            with patch.object(g, 'run', return_value=Step(lane, 'run', rc, 1, 1, summary)) as run, \
+                    redirect_stdout(io.StringIO()):
+                target_lane(g, lane, tls)
+            self.assertEqual(run.call_args.args[2][2:5], [t.ROOT / 'tools/target_cases.py', 'remote', lane])
+            self.assertEqual('--tls' in run.call_args.args[2], tls and lane == 'macos-arm64')
+            # The Mac's queue: ahead of other runs, and the cap covers the wait.
+            self.assertIn('--first', run.call_args.args[2])
+            self.assertEqual(run.call_args.kwargs['cap'], '1h')
+            return g.verdicts[lane]
+
+    difftest = 'difftest: 128 seeds (0..127), fast native = optimised native = recorded results; 0 mismatches'
+
+    def test_passes_on_the_vm_verdict_and_skips_an_unreachable_mac(self):
+        host = 'target host: lima-kova-arm64, Linux 7.3.8 aarch64, 4096-byte pages'
+        cases = 'target cases: linux-arm64: 2 passed (0 beyond the ratchet), 139 not yet, 1 failed (1 known), 1384 not run'
+        probes = ('target probes: linux-arm64: 150 passed, 0 failed (0 known), 9 skipped by the table, '
+                  '0 skipped for a missing tool; paired-c-abi: passed')
+        difftest = self.difftest
+        self.assertEqual(self.verdict(0, [host, cases, probes, difftest]), ('pass', []))
+        self.assertEqual(self.verdict(0, [host, cases, probes, difftest], tls=True), ('pass', []))  # none in the VM
+        self.assertEqual(self.verdict(1, [host, cases, probes, difftest])[0], 'FAIL')
+        self.assertEqual(self.verdict(0, [cases, probes, difftest])[0], 'FAIL')  # no host: not the VM's verdict
+        self.assertEqual(self.verdict(0, [host, cases, difftest])[0], 'FAIL')  # the probes didn't run
+        self.assertEqual(self.verdict(0, [host, cases, probes])[0], 'FAIL')  # nor difftest
+        not_run = 'target cases: linux-arm64: not run (the Mac or its VM is out of reach; see remote_run above)'
+        self.assertEqual(self.verdict(75, [not_run]), ('skip', [not_run]))
+        with patch('batch.REMOTE_REQUIRED', {'linux-arm64'}):
+            self.assertEqual(self.verdict(75, [not_run])[0], 'FAIL')
+
+    def test_the_mac_lane_needs_every_pass_its_units_and_suites_and_fails_unreachable(self):
+        lines = ['target host: mac, Darwin 27.2.0 arm64, 16384-byte pages',
+                 'target cases: macos-arm64: 1400 passed (0 beyond the ratchet), 3 not yet, 2 failed (2 known), 90 not run',
+                 'target probes: macos-arm64: 40 passed, 1 failed (1 known), 60 skipped by the table, '
+                 '0 skipped for a missing tool; paired-c-abi: passed', self.difftest,
+                 'target units: macos-arm64: passed']
+        self.assertEqual(self.verdict(0, lines, 'macos-arm64')[0], 'FAIL')  # no written pass
+        lines.insert(2, 'target cases: macos-arm64-written: 900 passed (0 beyond the ratchet), 3 not yet, '
+                        '1 failed (1 known), 600 not run')
+        self.assertEqual(self.verdict(0, lines, 'macos-arm64')[0], 'FAIL')  # no checking-heap pass
+        lines.insert(3, 'target cases: macos-arm64-checked-heap: 660 passed (0 beyond the ratchet), 0 not yet, '
+                        '0 failed (0 known), 890 not run')
+        self.assertEqual(self.verdict(0, lines[:-1], 'macos-arm64')[0], 'FAIL')  # no units
+        self.assertEqual(self.verdict(0, lines, 'macos-arm64'), ('pass', []))
+        self.assertEqual(self.verdict(0, lines, 'macos-arm64', tls=True)[0], 'FAIL')  # no suites
+        suites = ['wycheproof: 10 tests in 2 files, 0 failed, 0 skipped, 0 acceptable listed, 0 rejected before a call',
+                  'x509_diff: 5 certificates, 0 differences, as x509.expected',
+                  'limbo: 9 cases, 9 passed, 0 listed; 0 where x509::verify disagrees with both Go and OpenSSL',
+                  'openssl: 30 cases as openssl.expected',
+                  'bogo: 9 tests: 9 passed, 0 disabled, 0 unimplemented (exit 89), 0 failed, as bogo.expected',
+                  *(f'fuzz: {t}: 12 cases from seed 7, passed, 3 CPU-s' for t in ('parse', 'pem', 'verify', 'client')),
+                  'target tls-suites: macos-arm64: 6 passed, 0 failed']
+        self.assertEqual(self.verdict(0, lines + suites, 'macos-arm64', tls=True), ('pass', []))
+        self.assertEqual(self.verdict(0, lines + suites[:6] + suites[7:], 'macos-arm64', tls=True)[0], 'FAIL')  # no pem
+        not_run = 'target cases: macos-arm64: not run (the Mac or its VM is out of reach; see remote_run above)'
+        self.assertEqual(self.verdict(75, [not_run], 'macos-arm64')[0], 'FAIL')
+
+
+class KovaCheck(unittest.TestCase):
+    def test_sweeps_the_scope_on_the_debug_runner_and_reads_every_row(self):
+        for statuses, verdict in [({'a': 'pass', 'b': 'not-run'}, 'pass'), ({'a': 'pass', 'b': 'fail'}, 'FAIL')]:
+            with self.subTest(statuses=statuses), TemporaryDirectory(prefix='kova-gate-tests.', dir='/var/tmp') as tmp:
+                g = Gate(Path(tmp), {}, 'commit')
+                calls = []
+
+                def run(lane, label, argv, **kwargs):
+                    calls.append((label, argv, kwargs))
+                    if label == 'containment':
+                        return Step(lane, label, 0, 1, 1, ['cases: cgroup v2 containment ready'])
+                    (g.artifacts / lane).mkdir(exist_ok=True)
+                    (g.artifacts / lane / 'cases.jsonl').write_text(''.join(
+                        json.dumps({'case': c, 'class': 'eligible', 'status': v}) + '\n' for c, v in statuses.items()))
+                    failed = list(statuses.values()).count('fail')
+                    return Step(lane, label, int(bool(failed)), 1, 1, [f'check cases: 2 cases, {failed} failed'])
+
+                with patch.object(g, 'run', side_effect=run), redirect_stdout(io.StringIO()):
+                    kova_check(g, Path('/debug'), {'a', 'b'})
+                self.assertEqual(g.verdicts['kova-check'][0], verdict)
+                label, argv, kwargs = calls[1]
+                self.assertEqual(argv[:3], [Path('/debug/bin/cases'), Path('/debug/bin/kova'), g.root / 'tests/cases'])
+                self.assertEqual(argv[3:], ['--jobs=3', f'--report={g.artifacts / "kova-check/cases.jsonl"}',
+                                            '--mode=check'])
+                self.assertEqual((kwargs['kind'], kwargs['suite_cap']), ('cases', True))
+
+
+class EntryPoint(unittest.TestCase):
+    def test_only_three_tiers_and_no_batch_options_on_fast(self):
+        for name in ('dev', 'review', 'gate', 'deep', 'sweep'):
+            argv = [name]
+            with self.subTest(argv=argv), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as exc:
+                t.main(argv)
+            self.assertEqual(exc.exception.code, 2)
+        for argv in (['fast', '--jobs=3'], ['fast', '--only=facts'], ['main', '--only=facts'],
+                     ['main', '--filter=hello'], ['full', '--base=main'], ['full', '--branch', 'x', '--only=core'],
+                     ['main', '--branch', 'x', '--at=old'], ['main', '--branch'], ['fast', '--no-wait']):
+            with self.subTest(argv=argv), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as exc:
+                t.main(argv)
+            self.assertEqual(exc.exception.code, 2)
+
+    def test_all_batch_lanes_have_a_tooling_route(self):
+        self.assertEqual(set(t.batch.available_lanes('full')), t.LANE_PATHS.keys())
+
+    def test_help_lists_each_tiers_scope(self):
+        for tier, option in [('fast', '--filter CASE[,CASE...]'), ('main', '--at SHA'), ('full', '--at SHA')]:
+            with self.subTest(tier=tier), redirect_stdout(io.StringIO()) as out, self.assertRaises(SystemExit) as exc:
+                t.main([tier, '--help'])
+            self.assertEqual(exc.exception.code, 0)
+            self.assertIn(option, out.getvalue())
+
+
+class Checkout(unittest.TestCase):
+    def test_missing_green_ref_compares_with_the_root_unmarked(self):
+        with TemporaryDirectory(dir='/var/tmp') as tmp:
+            root = Path(tmp)
+            git = init_repo(root)
+            ref, tip = 'refs/kova-test/main-green', git('rev-parse', 'HEAD').strip()
+            with patch.object(t, 'ROOT', root), patch.object(t, 'git', git):
+                self.assertEqual(t.green_base(ref, tip), tip)
+                self.assertEqual(git('for-each-ref', ref), '')
+
+    def test_detached_checkout_is_removed_on_failure_and_interrupt(self):
+        with TemporaryDirectory(dir='/var/tmp') as tmp:
+            git = init_repo(Path(tmp))
+            sha = git('rev-parse', 'HEAD').strip()
+            worktrees = git('worktree', 'list', '--porcelain')
+            with patch.object(t, 'git', git):
+                for error in (ValueError, KeyboardInterrupt):
+                    with self.assertRaises(error), t.detached(sha) as checkout:
+                        self.assertIn('\ndetached\n', git('worktree', 'list', '--porcelain'))
+                        (checkout / 'dirty').write_text('run output')
+                        raise error
+                    self.assertFalse(checkout.parent.exists())
+                    self.assertEqual(git('worktree', 'list', '--porcelain'), worktrees)
+
+    def test_only_the_main_worktree_is_the_main_checkout(self):
+        with TemporaryDirectory(dir='/var/tmp') as tmp:
+            main = Path(tmp) / 'main'
+            main.mkdir()
+            git = init_repo(main)
+            linked = Path(tmp) / 'linked'
+            git('worktree', 'add', '--quiet', '--detach', str(linked))
+            bare = Path(tmp) / 'bare.git'
+            git('clone', '--quiet', '--bare', str(main), str(bare))
+            host = Path(tmp) / 'host'
+            subprocess.run(['git', '-C', str(bare), 'worktree', 'add', '--quiet', '--detach', str(host)], check=True)
+            for root, expected in ((main, True), (linked, False), (host, True)):
+                with self.subTest(root=root.name):
+                    self.assertIs(t.main_checkout(root), expected)
+
+
+class IntegratedRun(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory(dir='/var/tmp')))
+        self.enterContext(patch.object(t, 'receipt_root', return_value=self.root))
+        commits = {'refs/heads/main': 'tip', 'old': 'sha', 'feature': 'sha'}
+
+        def commit(name):
+            if name not in commits:
+                raise subprocess.CalledProcessError(128, ['git', 'rev-parse', name])
+            return commits[name]
+
+        self.enterContext(patch.object(t, 'commit', side_effect=commit))
+        self.ancestor = self.enterContext(patch.object(t, 'ancestor', return_value=True))
+        self.main_checkout = self.enterContext(patch.object(t, 'main_checkout', return_value=True))
+        self.base = self.enterContext(patch.object(t, 'green_base', return_value='green'))
+        self.changes = self.enterContext(patch.object(t, 'changes', side_effect=lambda base, **_: Diff((), base=base)))
+        self.git = self.enterContext(patch.object(t, 'git'))
+        self.out = self.enterContext(redirect_stdout(io.StringIO()))
+        self.err = self.enterContext(redirect_stderr(io.StringIO()))
+        self.checkout = self.root / 'checkout'
+
+        @contextmanager
+        def detached(sha):
+            self.assertIn(sha, {'tip', 'sha'})
+            self.checkout.mkdir()
+            try:
+                yield self.checkout
+            finally:
+                self.checkout.rmdir()
+
+        self.enterContext(patch.object(t, 'detached', detached))
+
+    def run_engine(self, directory, cfg, changed, sha, lock_fd, *, verbose):
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / 'REPORT.md').write_text('test report')
+        (directory / 'verdicts.json').write_text(json.dumps({'driver': t.batch.DRIVER}))
+        (directory / 'plan.json').write_text(json.dumps({'version': t.batch.PLAN_VERSION, 'candidate': sha, 'options': cfg}))
+        self.assertEqual(t.batch.ROOT, self.checkout)
+        self.assertTrue(self.checkout.is_dir())
+        with (self.root / 'run.lock').open() as reader, self.assertRaises(BlockingIOError):
+            fcntl.flock(reader, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return self.outcomes.pop(0)
+
+    def test_resumes_the_same_commit_and_saves_a_verdict(self):
+        self.outcomes = ['incomplete', 'pass']
+        args = ['main', '--at', 'old', '--only', 'check-docs']
+        with patch.object(t.batch, 'execute', side_effect=self.run_engine) as engine:
+            self.assertEqual(t.main(args), 1)
+            self.base.return_value = 'new green'
+            self.assertEqual(t.main(args), 0)
+            self.assertEqual(engine.call_args.args[1]['base'], 'green')
+            self.assertEqual(t.main(args), 0)
+            self.assertEqual(engine.call_count, 2)
+        self.git.assert_not_called()  # A scoped pass never advances the green ref.
+        self.assertFalse(self.checkout.exists())
+        self.assertIn(f'PASS · saved; report: {self.root}/main/sha-check-docs/REPORT.md', self.out.getvalue())
+
+    def test_saved_full_result_requires_the_current_driver(self):
+        self.outcomes = ['pass', 'incomplete', 'pass']
+        with patch.object(t.batch, 'execute', side_effect=self.run_engine) as engine:
+            self.assertEqual(t.main(['full']), 0)
+            with patch.object(t.batch, 'DRIVER', 'new driver'):
+                self.base.return_value = 'new green'
+                self.assertEqual(t.main(['full']), 1)
+                self.assertEqual(engine.call_args.args[1]['base'], 'new green')
+                self.assertFalse((self.root / 'full/tip/result').exists())
+                self.assertEqual(t.main(['full']), 0)
+                self.assertEqual(t.main(['full']), 0)
+        self.assertEqual(engine.call_count, 3)
+
+    def test_only_whole_pass_advances_the_tiers_ref(self):
+        self.outcomes = ['pass', 'FAIL']
+        with patch.object(t.batch, 'execute', side_effect=self.run_engine) as engine:
+            self.assertEqual(t.main(['full']), 0)
+            self.assertEqual(t.main(['main']), 1)
+            self.assertEqual(t.main(['main']), 1)
+            self.assertEqual(engine.call_count, 2)
+        self.git.assert_called_once_with('update-ref', 'refs/kova-test/full-green', 'tip')
+        self.assertIn(f'FAIL · saved; report: {self.root}/main/tip/REPORT.md', self.out.getvalue())
+
+    def hold_lock(self):
+        lock = self.enterContext((self.root / 'run.lock').open('w'))
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        lock.write('main running-sha; report: /example/REPORT.md\n')
+        lock.flush()
+        return lock
+
+    def test_no_wait_reports_the_holder_and_exits_75(self):
+        self.hold_lock()
+        with patch.object(t.batch, 'execute') as engine:
+            self.assertEqual(t.main(['full', '--only', 'check-docs', '--no-wait']), 75)
+        engine.assert_not_called()
+        self.assertIn('already running: main running-sha; report: /example/REPORT.md', self.err.getvalue())
+
+    def test_a_second_run_names_the_holder_waits_and_then_runs(self):
+        lock = self.hold_lock()
+        self.outcomes = ['pass']
+        with (patch.object(t.batch, 'execute', side_effect=self.run_engine) as engine,
+              ThreadPoolExecutor(1) as pool):
+            run = pool.submit(t.main, ['main', '--only', 'check-docs'])
+            deadline = time.monotonic() + 30
+            while 'waiting' not in self.err.getvalue() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertIn('waiting for the running check: main running-sha; report: /example/REPORT.md',
+                          self.err.getvalue())
+            with self.assertRaises(TimeoutError):
+                run.result(timeout=0.2)
+            engine.assert_not_called()
+            lock.close()
+            self.assertEqual(run.result(timeout=30), 0)
+        engine.assert_called_once()
+        self.assertEqual((self.root / 'run.lock').read_text(), '')
+
+    def test_runs_only_from_the_main_checkout_but_dry_runs_anywhere(self):
+        self.main_checkout.return_value = False
+        with patch.object(t.batch, 'execute') as engine:
+            for argv in (['main'], ['full'], ['main', '--only', 'core'], ['main', '--at', 'old'],
+                         ['full', '--branch', 'feature'], ['full', '--no-wait']):
+                with self.subTest(argv=argv), self.assertRaises(ValueError) as refused:
+                    t.main(argv)
+                self.assertIn('only from the main checkout', str(refused.exception))
+                self.assertIn('tools/test.py fast', str(refused.exception))
+                self.assertIn('kova test <case dir>', str(refused.exception))
+        engine.assert_not_called()
+        self.assertEqual(list(self.root.iterdir()), [])
+        with patch.object(t.batch.Support, 'at', return_value=Support(True, True)):
+            self.assertEqual(t.main(['main', '--dry-run']), 0)
+            self.assertEqual(t.main(['full', '--branch', 'feature', '--dry-run']), 0)
+
+    def test_off_main_lane_requires_changes_to_its_own_tooling(self):
+        self.ancestor.return_value = False
+        self.git.return_value = 'fork-point\n'
+        args = ['main', '--at', 'old', '--only', 'core', '--dry-run']
+        self.changes.side_effect = lambda base, **_: Diff(('src/core/route.zig',), base=base)
+        with self.assertRaisesRegex(ValueError, 'does not change the tooling for core'):
+            t.main(args)
+        self.changes.side_effect = lambda base, **_: Diff(('tools/core_check.py',), base=base)
+        with patch.object(t.batch.Support, 'at', return_value=Support(True, True)):
+            self.assertEqual(t.main(args), 0)
+        self.changes.assert_any_call('fork-point', worktree=False, end='sha')
+        self.assertIn('core', self.out.getvalue())
+
+    def test_lane_ownership_includes_its_helpers_but_not_documentation(self):
+        self.ancestor.return_value = False
+        self.git.return_value = 'fork-point\n'
+        for lane, path in (('native-probes', 'tests/probes/watchdog.py'),
+                           ('core', 'tools/core_cases/c_boundary/host.c'),
+                           ('matrix', 'tools/soundness/packs.py')):
+            with self.subTest(lane=lane), patch.object(t.batch.Support, 'at', return_value=Support(True, True)):
+                args = ['full', '--at', 'old', '--only', lane, '--dry-run']
+                self.changes.side_effect = lambda base, **_: Diff((path,), base=base)
+                self.assertEqual(t.main(args), 0)
+        self.changes.side_effect = lambda base, **_: Diff(('src/cases/README.md',), base=base)
+        with self.assertRaisesRegex(ValueError, 'does not change the tooling for cases'):
+            t.main(['main', '--at', 'old', '--only', 'cases', '--dry-run'])
+
+    def test_branch_checks_every_lane_of_its_ref_and_never_advances_green(self):
+        self.outcomes = ['pass']
+        self.ancestor.return_value = False
+        with patch.object(t.batch, 'execute', side_effect=self.run_engine) as engine:
+            self.assertEqual(t.main(['main', '--branch', 'feature']), 0)
+            root, cfg, changed, sha, _ = engine.call_args.args
+            self.assertEqual((root.name, sha), ('sha-branch', 'sha'))
+            self.assertTrue(cfg['full'])
+            self.assertIs(cfg['branch'], True)
+            self.assertTrue(all(run for run, _ in plan(cfg, Support(True, True)).values()))
+            self.changes.assert_called_with('green', worktree=False, end='sha')
+            self.assertEqual(t.main(['main', '--branch', 'feature']), 0)
+            self.assertEqual(engine.call_count, 1)
+        self.git.assert_not_called()
+        with self.assertRaisesRegex(ValueError, 'not a commit: missing'):
+            t.main(['main', '--branch', 'missing'])
+
+    def test_uses_ordinary_cases_from_its_green_receipt(self):
+        previous = self.root / 'main/green/ordinary-cases.jsonl'
+        previous.parent.mkdir(parents=True)
+        previous.write_text('{"class":"eligible"}\n')
+        self.outcomes = ['pass']
+        with patch.object(t.batch, 'execute', side_effect=self.run_engine) as engine:
+            self.assertEqual(t.main(['main', '--only', 'check-docs']), 0)
+            cfg = engine.call_args.args[1]
+            self.assertEqual(cfg['previous']['eligible'], 1)
+
+    def test_dry_run_is_read_only_and_checks_ancestry(self):
+        with patch.object(t.batch.Support, 'at', return_value=Support(True, True)) as support:
+            self.assertEqual(t.main(['main', '--at', 'old', '--dry-run']), 0)
+            support.assert_called_once_with('sha')
+            self.base.assert_called_once_with('refs/kova-test/main-green', 'tip')
+            self.assertEqual(list(self.root.iterdir()), [])
+        self.ancestor.return_value = False
+        with self.assertRaisesRegex(ValueError, 'not an ancestor of main'):
+            t.main(['full', '--at', 'old', '--dry-run'])
+
+
+if __name__ == '__main__':
+    unittest.main()

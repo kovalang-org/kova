@@ -1,0 +1,229 @@
+import std
+import std::ptr
+
+struct Mark implements std::Cleanup {
+    count: Ptr<u64>,
+    order: Ptr<u64>,
+    digit: u64,
+    check_deep: bool,
+}
+
+fn (m: mut Mark)->cleanup() {
+    if m.check_deep && m.digit != ptr::read(m.count) + 1 {
+        panic("deep cleanup order")
+    }
+    m->record(m.digit)
+}
+
+fn (m: mut Mark)->record(digit: u64) {
+    ptr::write(m.count, ptr::read(m.count) + 1)
+    ptr::write(m.order, ptr::read(m.order) *% 10 +% digit)
+}
+
+enum Tree {
+    Leaf {
+        mark: Mark,
+    },
+    Fork {
+        links: Links,
+        mark: Mark,
+    },
+}
+
+struct Links {
+    left: indirect Tree,
+    right: indirect Tree,
+}
+
+fn tree(count: Ptr<u64>, order: Ptr<u64>, depth: u32, check_deep: bool) {
+    var t = Tree.Leaf{ mark: Mark{ count: count, order: order, digit: 1, check_deep: check_deep } }
+    for level in 0..<depth {
+        let right: u64
+        let fork: u64
+        if check_deep {
+            // Unique IDs in field order: first the leftmost leaf, then the
+            // right leaf and mark of each fork, innermost to outermost.
+            right = 2 * u64(level) + 2
+            fork = right + 1
+        } else {
+            right = 3
+            fork = 2
+        }
+        t = Tree.Fork{
+            links: Links{
+                left: own t,
+                right: Tree.Leaf{
+                    mark: Mark{ count: count, order: order, digit: right, check_deep: check_deep },
+                },
+            },
+            mark: Mark{ count: count, order: order, digit: fork, check_deep: check_deep },
+        }
+    }
+    // Force the outer fork through the same boxed walker as its children.
+    TreeOwner{ tree: own t }.discard()
+}
+
+// A full binary tree, with an independent expected postorder ID at every node.
+fn wide(count: Ptr<u64>, order: Ptr<u64>, first: u64, depth: u32) Tree {
+    if depth == 0 {
+        return Tree.Leaf{ mark: Mark{ count: count, order: order, digit: first, check_deep: true } }
+    }
+    let half: u64 = u64(1) << u64(depth)
+    return Tree.Fork{
+        links: Links{
+            left: wide(count, order, first, depth - 1),
+            right: wide(count, order, first + half - 1, depth - 1),
+        },
+        mark: Mark{ count: count, order: order, digit: first + 2 * half - 2, check_deep: true },
+    }
+}
+
+struct TreeOwner {
+    tree: indirect Tree,
+}
+
+fn (_: own TreeOwner).discard() {}
+
+// A non-recursive mixed walk: interleave in-place drops and boxes, with
+// three children of different types. The middle child's own hook precedes
+// its fields, even though a field there is itself indirect.
+struct Mixed {
+    before: Mark,
+    left: indirect Tree,
+    between: Mark,
+    middle: indirect Hooked,
+    right: indirect Tree,
+    after: Mark,
+    items: List<Mark>,
+}
+
+struct Hooked implements std::Cleanup {
+    first: Mark,
+    child: indirect Tree,
+}
+
+fn (h: mut Hooked)->cleanup() {
+    h.first->record(4)
+}
+
+struct MixedOwner {
+    value: indirect Mixed,
+}
+
+fn (_: own MixedOwner).discard() {}
+
+fn mixed(count: Ptr<u64>, order: Ptr<u64>) {
+    var items = List<Mark>.new()
+    items->push(Mark{ count: count, order: order, digit: 9, check_deep: false })
+    items->push(Mark{ count: count, order: order, digit: 0, check_deep: false })
+    MixedOwner{
+        value: Mixed{
+            before: Mark{ count: count, order: order, digit: 1, check_deep: false },
+            left: Tree.Leaf{
+                mark: Mark{ count: count, order: order, digit: 2, check_deep: false },
+            },
+            between: Mark{ count: count, order: order, digit: 3, check_deep: false },
+            middle: Hooked{
+                first: Mark{ count: count, order: order, digit: 5, check_deep: false },
+                child: Tree.Leaf{
+                    mark: Mark{ count: count, order: order, digit: 6, check_deep: false },
+                },
+            },
+            right: Tree.Leaf{
+                mark: Mark{ count: count, order: order, digit: 7, check_deep: false },
+            },
+            after: Mark{ count: count, order: order, digit: 8, check_deep: false },
+            items: own items,
+        },
+    }.discard()
+}
+
+enum ArrayTree {
+    End,
+    Node {
+        kids: [2]Kid,
+        mark: Mark,
+    },
+}
+
+struct Kid {
+    tree: indirect ArrayTree,
+}
+
+fn array_tree(count: Ptr<u64>, order: Ptr<u64>, depth: u64) {
+    var t = ArrayTree.End
+    for id in u64(1)..=depth {
+        t = ArrayTree.Node{
+            kids: [Kid{ tree: own t }, Kid{ tree: ArrayTree.End }],
+            mark: Mark{ count: count, order: order, digit: id, check_deep: true },
+        }
+    }
+}
+
+struct Node implements std::Cleanup {
+    next: Edge,
+    at: Ptr<u32>,
+    id: u32,
+}
+
+enum Edge {
+    End,
+    More {
+        tail: indirect Node,
+    },
+}
+
+fn (n: mut Node)->cleanup() {
+    if ptr::read(n.at) + 1 != n.id {
+        panic("hooked chain order")
+    }
+    ptr::write(n.at, n.id)
+}
+
+fn hooked_chain(at: Ptr<u32>, depth: u32) {
+    var next = Edge.End
+    for i in u32(1)..=depth {
+        next = Edge.More{ tail: Node{ next: own next, at: at, id: depth - i + 1 } }
+    }
+}
+
+fn main() {
+    var hooks: u32 = 0
+    let hook_count: Ptr<u32> = ptr::of(mut hooks)
+    hooked_chain(hook_count, 1_000_000)
+    if ptr::read(hook_count) != 1_000_000 {
+        panic("hooked chain count")
+    }
+
+    var count: u64 = 0
+    var order: u64 = 0
+    let c: Ptr<u64> = ptr::of(mut count)
+    let o: Ptr<u64> = ptr::of(mut order)
+    tree(c, o, 2, false)
+    if ptr::read(c) != 5 || ptr::read(o) != 13232 {
+        panic("boxed tree cleanup order")
+    }
+    ptr::write(c, 0)
+    tree(c, o, 500_000, true)
+    if ptr::read(c) != 1_000_001 {
+        panic("deep boxed tree cleanup count")
+    }
+    ptr::write(c, 0)
+    TreeOwner{ tree: wide(c, o, 1, 17) }.discard()
+    if ptr::read(c) != 262_143 {
+        panic("wide boxed tree cleanup count")
+    }
+    ptr::write(c, 0)
+    ptr::write(o, 0)
+    mixed(c, o)
+    if ptr::read(c) != 10 || ptr::read(o) != 1_234_567_890 {
+        panic("mixed boxed cleanup order")
+    }
+    for depth in [u64(1), 15, 16, 17, 63, 64, 65, 1_000, 100_001] {
+        ptr::write(c, 0)
+        array_tree(c, o, depth)
+        if ptr::read(c) != depth {
+            panic("array tree cleanup count")
+        }
+    }
+}

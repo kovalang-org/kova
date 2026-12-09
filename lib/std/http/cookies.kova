@@ -1,0 +1,137 @@
+import std
+import std::ascii
+
+// How a browser may send a cookie on a cross-site request. None requires Secure.
+pub enum SameSite implements std::Equality {
+    // Sent on top-level cross-site navigations and same-site requests.
+    Lax,
+    // Sent only on same-site requests.
+    Strict,
+    // Sent on cross-site requests as well (requires `secure: true`).
+    None,
+}
+
+// A cookie to send with `Headers->add_cookie`. By default it is for this host,
+// all paths, the browser's session, and not available to scripts.
+pub struct Cookie implements std::Equality {
+    // Cookie name.
+    pub name: String,
+    // Cookie value.
+    pub value: String,
+    // URL path prefix the cookie applies to (default `"/"`).
+    pub path: String = "/",
+    // Lifetime before expiry, or null for a session cookie.
+    pub max_age: ?std::Duration = null,
+    // Target domain, or null for the current host only.
+    pub domain: ?String = null,
+    // Whether to hide the cookie from client-side scripts (default `true`).
+    pub http_only: bool = true,
+    // Whether to send the cookie only over HTTPS (default `true`).
+    pub secure: bool = true,
+    // Cross-site sending policy (default `SameSite.Lax`).
+    pub same_site: SameSite = SameSite.Lax,
+}
+
+// The first value with this exact name, in the order the client sent its cookie
+// pairs, or null. The value is a view of the wire text, with no decoding.
+pub fn (req: Request).cookie(name: String) ?String in req {
+    for value in req.headers.values("cookie") {
+        for pair in value.split(";") {
+            let parts: ?std::Cut = pair.trim_start().cut("=")
+            if parts != null && parts.before != "" && parts.before == name {
+                return parts.after
+            }
+        }
+    }
+    return null
+}
+
+// Appends one Set-Cookie line. Like add, this does not fail: a bad cookie
+// is refused where the answer is sent. Set-Cookie is never sent on a request.
+pub fn (headers: mut Headers)->add_cookie(cookie: Cookie) {
+    var out = ""
+    out->append("${cookie.name}=${cookie.value}; Path=${cookie.path}")
+    let age: ?std::Duration = cookie.max_age
+    if age != null {
+        // Divide first, so rounding up cannot overflow even at the largest duration.
+        var seconds: i64 = age / 1s
+        if age / 1ns % 1000000000 > 0 {
+            seconds += 1
+        }
+        out->append("; Max-Age=${seconds}")
+    }
+    let domain: ?String = cookie.domain
+    if domain != null {
+        out->append("; Domain=${domain}")
+    }
+    if cookie.http_only {
+        out->append("; HttpOnly")
+    }
+    if cookie.secure {
+        out->append("; Secure")
+    }
+    out->append("; SameSite=${cookie.same_site.wire()}")
+    headers.lines->push(
+        HeaderLine{
+            field: Header{ name: "set-cookie", value: own out },
+            valid_cookie: cookie.sendable(),
+        },
+    )
+}
+
+fn (site: SameSite).wire() String {
+    match site {
+        SameSite.Lax => return "Lax"
+        SameSite.Strict => return "Strict"
+        SameSite.None => return "None"
+    }
+}
+
+fn (cookie: Cookie).sendable() bool {
+    if cookie.name == "" || !token(cookie.name) {
+        return false
+    }
+    if !cookie_value(cookie.value) {
+        return false
+    }
+    // No attribute separators, whitespace, or control bytes inside a path.
+    for b in cookie.path.bytes() {
+        if b < '!' || b > '~' || b == ';' {
+            return false
+        }
+    }
+    let domain: ?String = cookie.domain
+    if domain != null {
+        if domain == "" {
+            return false
+        }
+        for b in domain.bytes() {
+            if !(ascii::is_letter(b) || ascii::is_digit(b) || b == '.' || b == '-') {
+                return false
+            }
+        }
+    }
+    let age: ?std::Duration = cookie.max_age
+    if age != null && age < 0s {
+        return false
+    }
+    return cookie.secure || cookie.same_site != SameSite.None
+}
+
+fn cookie_value(value: String) bool {
+    // RFC 6265: cookie octets, optionally surrounded by one pair of quotes.
+    // Quoting doesn't allow any additional bytes inside.
+    let octets: []u8 = value
+    let quote: usize
+    if octets.len() >= 2 && octets[0] == '"' && octets[octets.len() - 1] == '"' {
+        quote = 1
+    } else {
+        quote = 0
+    }
+    for b in octets[quote..<(octets.len() - quote)] {
+        if b < '!' || b > '~' || b == '"' || b == ',' || b == ';' || b == '\\' {
+            return false
+        }
+    }
+    return true
+}

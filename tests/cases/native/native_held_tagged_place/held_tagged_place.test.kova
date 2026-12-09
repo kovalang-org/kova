@@ -1,0 +1,73 @@
+import std
+import std::testing
+
+struct HeldCell {
+    data: [3]u32,
+    text: String,
+}
+
+struct LookupFailure implements std::Error {
+    reason: String,
+}
+
+fn held_at(cells: mut List<HeldCell>, ok: bool) mut HeldCell!LookupFailure in cells {
+    if !ok {
+        return LookupFailure{ reason: "owned error from a writable place lookup".clone() }
+    }
+    return cells[0]
+}
+
+fn read_at(cells: List<HeldCell>, ok: bool) HeldCell!LookupFailure in cells {
+    if !ok {
+        return LookupFailure{ reason: "owned error from a read-only place lookup".clone() }
+    }
+    return cells[0]
+}
+
+fn invoke_twice(f: fn(u32) u32) u32 {
+    return f(f(0))
+}
+
+fn held_cells() List<HeldCell> {
+    return List<HeldCell>.from([
+        HeldCell{ data: [7, 11, 13], text: "original heap owner of the projected cell".clone() },
+    ])
+}
+
+fn writable_read(cells: mut List<HeldCell>, ok: bool) u32 {
+    let r: HeldCell!LookupFailure = held_at(mut cells, ok)
+    if r.error != null {
+        testing::expect(r.error.reason == "owned error from a writable place lookup")
+        return 0
+    }
+    testing::expect(r.text == "original heap owner of the projected cell")
+    return r.data[2]
+}
+
+test "an untried writable lookup owns only its error on either exit" {
+    var cells: List<HeldCell> = held_cells()
+    testing::expect(writable_read(mut cells, true) == 13)
+    testing::expect(writable_read(mut cells, false) == 0)
+    try held_at(mut cells, true).text = "replacement heap owner in the same backing cell".clone()
+    testing::expect(cells[0].text == "replacement heap owner in the same backing cell")
+}
+
+test "a captured held result borrows the success and observes or moves the same owned error" {
+    let cells: List<HeldCell> = held_cells()
+    let found: HeldCell!LookupFailure = read_at(cells, true)
+    let missing: HeldCell!LookupFailure = read_at(cells, false)
+    let sum: u32 = invoke_twice(fn(n: u32) u32 {
+        if found.error != null || missing.error == null {
+            return 0
+        }
+        testing::expect(missing.error.reason == "owned error from a read-only place lookup")
+        return n + found.data[1]
+    })
+    testing::expect(sum == 22)
+    if missing.error == null {
+        panic("failure arm expected")
+    }
+    let failure: LookupFailure = own missing.error
+    testing::expect(failure.reason == "owned error from a read-only place lookup")
+    testing::expect(cells[0].text == "original heap owner of the projected cell")
+}

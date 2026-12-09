@@ -1,0 +1,358 @@
+import std
+import std::http
+import std::net
+import std::testing
+import std::time
+
+// Peers read the exact wire bytes, including the body, before answering. Each step holds
+// one connection; the answer says it closes. A wrong method, header, path or body fails.
+struct Exchange {
+    sent: String,
+    reply: String,
+    delay: std::Duration = 0s,
+}
+
+fn script(listener: mut net::Listener, steps: []Exchange, io: std::Io) !std::IoError {
+    for step in steps {
+        var conn: net::Connection = try listener->accept(io)
+        var got = List<u8>.filled(step.sent.len(), 0)
+        var n: usize = 0
+        for n < got.len() {
+            let chunk: ?[]u8 = try conn->read(mut got[n..], io)
+            if chunk == null {
+                return std::IoError.Reset
+            }
+            n += chunk.len()
+        }
+        testing::expect_eq(String.from(own got), step.sent)
+        try time::sleep(step.delay, io)
+        try conn->write(step.reply, io)
+    }
+}
+
+fn redirect(status: u16, to: String) String {
+    // Leave an unread body on the intermediate connection: the client needn't wait for it.
+    return "HTTP/1.1 ${status} Redirect\r\nconnection: close\r\nlocation: ${to}\r\ncontent-length: 100\r\n\r\n"
+}
+
+const OK: String = "HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: 3\r\n\r\nyes"
+
+fn fetch(request: http::ClientRequest, limit: std::Duration, io: std::Io) String!std::IoError {
+    let client = http::Client.new(http::ClientConfig.standard())
+    let io_request: std::Io = io.within(limit)
+    var response: http::ClientResponse = try client.send_following_redirects(request, io_request)
+    let body: String = try response.body->read_all(10, io_request)
+    return "${response.status} ${response.url} ${body}"
+}
+
+test "303 after POST crosses origins as GET, carries four headers, and cannot restore secrets" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    var a = try net::Listener.open("a:80", io)
+    var b = try net::Listener.open("a:81", io)
+    var c = try net::Listener.open("c:80", io)
+    var request = http::ClientRequest.text(http::Method.Post, "http://a/start", "secret body")
+    request.headers->put("Content-Encoding", "identity")
+    request.headers->put("Authorization", "Bearer secret")
+    request.headers->put("Cookie", "cookie=secret")
+    request.headers->put("Proxy-Authorization", "Basic secret")
+    request.headers->put("X-Api-Key", "secret")
+    request.headers->add("Accept", "text/plain")
+    request.headers->add("Accept", "text/html")
+    request.headers->put("Accept-Language", "en")
+    request.headers->put("User-Agent", "test")
+    request.headers->put("Range", "bytes=0-2")
+    let safe = "accept: text/plain\r\naccept: text/html\r\naccept-language: en\r\nuser-agent: test\r\nrange: bytes=0-2\r\n"
+    let on_a: [_]Exchange = [
+        Exchange{
+            sent: "POST /start HTTP/1.1\r\nhost: a\r\ncontent-type: text/plain; charset=utf-8\r\ncontent-encoding: identity\r\nauthorization: Bearer secret\r\ncookie: cookie=secret\r\nproxy-authorization: Basic secret\r\nx-api-key: secret\r\n${safe}content-length: 11\r\n\r\nsecret body",
+            reply: redirect(303, "//a:81/away"),
+            ..
+        },
+        Exchange{ sent: "GET /back HTTP/1.1\r\nhost: a\r\n${safe}\r\n", reply: OK, .. },
+    ]
+    let on_b: [_]Exchange = [
+        Exchange{
+            sent: "GET /away HTTP/1.1\r\nhost: a:81\r\n${safe}\r\n",
+            reply: redirect(302, "http://c/other-host"),
+            ..
+        },
+    ]
+    let on_c: [_]Exchange = [
+        Exchange{
+            sent: "GET /other-host HTTP/1.1\r\nhost: c\r\n${safe}\r\n",
+            reply: redirect(308, "//a/back"),
+            ..
+        },
+    ]
+    let got: String!std::IoError
+    let io_peer: std::Io = io.within(9s)
+    taskgroup (io) {
+        try spawn script(mut a, on_a, io_peer)
+        try spawn script(mut b, on_b, io_peer)
+        try spawn script(mut c, on_c, io_peer)
+        got = spawn fetch(request, 5s, io)
+    }
+    if got.error != null {
+        panic("redirect fetch failed: ${got.error:?}")
+    }
+    testing::expect_eq(got, "200 http://a/back yes")
+    testing::expect(request.method == http::Method.Post)
+    testing::expect_eq(request.url, "http://a/start")
+    testing::expect_eq(request.headers.first("authorization").clone() ?? "", "Bearer secret")
+}
+
+test "307 keeps method, body and headers on the same origin; resolve a relative reference" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    var listener = try net::Listener.open("a:80", io)
+    var request = http::ClientRequest.text(
+        http::Method.Put,
+        "http://a:80/dir/deep/start?old#prev",
+        "body",
+    )
+    request.headers->put("Authorization", "same origin")
+    let fields = "\r\ncontent-type: text/plain; charset=utf-8\r\nauthorization: same origin\r\ncontent-length: 4\r\n\r\nbody"
+    let steps: [_]Exchange = [
+        Exchange{
+            sent: "PUT /dir/deep/start?old HTTP/1.1\r\nhost: a:80${fields}",
+            reply: redirect(307, ".././item//%2E?q=../#new"),
+            ..
+        },
+        Exchange{
+            sent: "PUT /dir/item//%2E?q=../ HTTP/1.1\r\nhost: a:80${fields}",
+            reply: redirect(308, "HTTP://a/last/../sink"),
+            ..
+        },
+        Exchange{ sent: "PUT /sink HTTP/1.1\r\nhost: a${fields}", reply: OK, .. },
+    ]
+    let got: String!std::IoError
+    let io_peer: std::Io = io.within(9s)
+    taskgroup (io) {
+        try spawn script(mut listener, steps, io_peer)
+        got = spawn fetch(request, 5s, io)
+    }
+    if got.error != null {
+        panic("redirect fetch failed: ${got.error:?}")
+    }
+    testing::expect_eq(got, "200 http://a/sink#new yes")
+}
+
+test "301 and 302 of POST, and 303 of GET, drop the body's headers on the same origin" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    for status in [u16(301), 302, 303] {
+        var listener = try net::Listener.open("a:80", io)
+        let method: http::Method
+        let verb: String
+        if status == 303 {
+            method = http::Method.Get
+            verb = "GET"
+        } else {
+            method = http::Method.Post
+            verb = "POST"
+        }
+        var request = http::ClientRequest.text(method, "http://a/start?old", "body")
+        request.headers->put("Content-Language", "en")
+        request.headers->put("Content-Digest", "digest")
+        request.headers->put("Authorization", "same origin")
+        let steps: [_]Exchange = [
+            Exchange{
+                sent: "${verb} /start?old HTTP/1.1\r\nhost: a\r\ncontent-type: text/plain; charset=utf-8\r\ncontent-language: en\r\ncontent-digest: digest\r\nauthorization: same origin\r\ncontent-length: 4\r\n\r\nbody",
+                reply: redirect(status, "?new"),
+                ..
+            },
+            Exchange{
+                sent: "GET /start?new HTTP/1.1\r\nhost: a\r\nauthorization: same origin\r\n\r\n",
+                reply: OK,
+                ..
+            },
+        ]
+        let got: String!std::IoError
+        let io_peer: std::Io = io.within(9s)
+        taskgroup (io) {
+            try spawn script(mut listener, steps, io_peer)
+            got = spawn fetch(request, 5s, io)
+        }
+        if got.error != null {
+            panic("redirect fetch failed: ${got.error:?}")
+        }
+        testing::expect_eq(got, "200 http://a/start?new yes")
+    }
+}
+
+// The refused destination is not listening: trying to reach it would give a connect error.
+fn refused(request: http::ClientRequest, step: Exchange, io: std::Io) !std::IoError {
+    var listener = try net::Listener.open("a:80", io)
+    let got: String!std::IoError
+    let steps: [_]Exchange = [step.clone()]
+    let io_peer: std::Io = io.within(9s)
+    taskgroup (io) {
+        try spawn script(mut listener, steps, io_peer)
+        got = spawn fetch(request, 5s, io)
+    }
+    testing::expect(got.error == std::IoError.RedirectFailed)
+}
+
+test "307 to a different host refuses an empty DELETE and a GET constructed with a body" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    let reply: String = redirect(307, "http://b/sink")
+    try refused(
+        http::ClientRequest.new(http::Method.Delete, "http://a/start"),
+        Exchange{ sent: "DELETE /start HTTP/1.1\r\nhost: a\r\n\r\n", reply: reply.clone(), .. },
+        io,
+    )
+    try refused(
+        http::ClientRequest.text(http::Method.Get, "http://a/start", ""),
+        Exchange{
+            sent: "GET /start HTTP/1.1\r\nhost: a\r\ncontent-type: text/plain; charset=utf-8\r\n\r\n",
+            reply: reply.clone(),
+            ..
+        },
+        io,
+    )
+}
+
+test "a missing, duplicated or invalid Location cannot be followed" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let request = http::ClientRequest.new(http::Method.Get, "http://a/start")
+    let sent = "GET /start HTTP/1.1\r\nhost: a\r\n\r\n"
+    for location in [
+        "",
+        "http://",
+        "//b:99999/",
+        "//[]/",
+        "//[b]/",
+        "//[abc:def]/",
+        "//bad[host]/",
+        "http://user@b/",
+        "ftp://b/",
+        "https:other",
+        "a b",
+        "/%xx",
+        "/a\\b",
+    ] {
+        try refused(request, Exchange{ sent: sent.clone(), reply: redirect(302, location), .. }, io)
+    }
+    for lines in ["", "location: /one\r\nlocation: /two\r\n"] {
+        let reply = "HTTP/1.1 302 Found\r\nconnection: close\r\n${lines}\r\n"
+        try refused(request, Exchange{ sent: sent.clone(), reply: reply, .. }, io)
+    }
+    testing::expect_eq(
+        "${std::IoError.RedirectFailed}",
+        "the HTTP redirect chain could not continue",
+    )
+}
+
+test "the 10th redirect can finish, but an 11th redirect is RedirectFailed" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    for loop in [false, true] {
+        var listener = try net::Listener.open("a:80", io)
+        let request = http::ClientRequest.new(http::Method.Get, "http://a/loop")
+        let sent = "GET /loop HTTP/1.1\r\nhost: a\r\n\r\n"
+        var steps = List<Exchange>.filled(
+            11,
+            Exchange{ sent: sent.clone(), reply: redirect(302, "/loop"), .. },
+        )
+        if !loop {
+            steps[10].reply = OK
+        }
+        let got: String!std::IoError
+        let io_peer: std::Io = io.within(9s)
+        taskgroup (io) {
+            try spawn script(mut listener, steps, io_peer)
+            got = spawn fetch(request, 5s, io)
+        }
+        if loop {
+            testing::expect(got.error == std::IoError.RedirectFailed)
+        } else {
+            if got.error != null {
+                panic("redirect fetch failed: ${got.error:?}")
+            }
+            testing::expect_eq(got, "200 http://a/loop yes")
+        }
+    }
+}
+
+test "the chain uses one deadline; the second peer can't get a fresh one" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var a = try net::Listener.open("a:80", io)
+    var b = try net::Listener.open("b:80", io)
+    let request = http::ClientRequest.new(http::Method.Get, "http://a/start")
+    let first: [_]Exchange = [
+        Exchange{
+            sent: "GET /start HTTP/1.1\r\nhost: a\r\n\r\n",
+            reply: redirect(302, "http://b/last"),
+            delay: 3s,
+        },
+    ]
+    let second: [_]Exchange = [
+        Exchange{ sent: "GET /last HTTP/1.1\r\nhost: b\r\n\r\n", reply: OK, delay: 3s },
+    ]
+    let got: String!std::IoError
+    let b_result: !std::IoError
+    let io_peer: std::Io = io.within(9s)
+    taskgroup (io) {
+        try spawn script(mut a, first, io_peer)
+        b_result = spawn script(mut b, second, io_peer)
+        got = spawn fetch(request, 5s, io)
+    }
+    testing::expect(got.error == std::IoError.TimedOut)
+    // The write after the deadline may find the peer closed.
+    testing::expect(b_result.error == null || b_result.error == std::IoError.Reset)
+}
+
+test "303 preserves HEAD, and 304 is the final response, not a redirect" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var a = try net::Listener.open("a:80", io)
+    var b = try net::Listener.open("[::1]:80", io)
+    let request = http::ClientRequest.new(http::Method.Head, "http://a/start")
+    let first: [_]Exchange = [
+        Exchange{
+            sent: "HEAD /start HTTP/1.1\r\nhost: a\r\n\r\n",
+            reply: redirect(303, "http://[::1]/end"),
+            ..
+        },
+    ]
+    let second: [_]Exchange = [
+        Exchange{
+            sent: "HEAD /end HTTP/1.1\r\nhost: [::1]\r\n\r\n",
+            reply: "HTTP/1.1 304 Not Modified\r\nconnection: close\r\nlocation: /not-a-hop\r\n\r\n",
+            ..
+        },
+    ]
+    let io_peer: std::Io = io.within(5s)
+    let got: String
+    taskgroup (io) {
+        try spawn script(mut a, first, io_peer)
+        try spawn script(mut b, second, io_peer)
+        got = try spawn fetch(request, 5s, io)
+    }
+    testing::expect_eq(got, "304 http://[::1]/end ")
+}
+
+test "send alone hands back a redirect, without visiting the next URL" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var a = try net::Listener.open("a:80", io)
+    let client = http::Client.new(http::ClientConfig.standard())
+    let request = http::ClientRequest.new(http::Method.Get, "http://a/start")
+    let first: [_]Exchange = [
+        Exchange{
+            sent: "GET /start HTTP/1.1\r\nhost: a\r\n\r\n",
+            reply: redirect(303, "http://b/end"),
+            ..
+        },
+    ]
+    let io_request: std::Io = io.within(5s)
+    taskgroup (io) {
+        try spawn script(mut a, first, io_request)
+        let response: http::ClientResponse = try client.send(request, io_request)
+        testing::expect_eq(response.status, 303)
+        testing::expect_eq(response.url, "http://a/start")
+    }
+}

@@ -1,0 +1,171 @@
+import std::testing
+import std::x509
+
+// The DER of crates.io's own certificate.
+fn leaf_der() List<u8> {
+    let chain: List<x509::Certificate> = try_chain()
+    return chain[0].raw().clone()
+}
+
+fn try_chain() List<x509::Certificate> {
+    let chain: List<x509::Certificate>!x509::ParseError = x509::parse_pem(pem(CRATES_IO))
+    if chain.error != null {
+        panic("crates.io's chain parses")
+    }
+    return chain
+}
+
+// Whether `bytes` parse as a certificate.
+fn parses(bytes: []u8) bool {
+    let c: x509::Certificate!x509::ParseError = x509::Certificate.parse(bytes)
+    return c.error == null
+}
+
+fn malformed(at: usize, kind: x509::ParseErrorKind) x509::ParseError {
+    return x509::ParseError{ at: at, kind: kind }
+}
+
+test "every truncation of a certificate is an error" {
+    let der: List<u8> = leaf_der()
+    for n in 0..<der.len() {
+        testing::expect(!parses(der[0..<n]))
+    }
+    testing::expect_err(
+        x509::Certificate.parse(der[0..<1000]),
+        malformed(0, x509::ParseErrorKind.Truncated),
+    )
+}
+
+test "any byte changed parses or is an error, never a panic" {
+    var der: List<u8> = leaf_der()
+    var good: usize = 0
+    for i in 0..<der.len() {
+        let was: u8 = der[i]
+        for change in [0x00, 0x80, 0xff, was ^ 0x01] {
+            der[i] = change
+            if parses(der) {
+                good += 1
+            }
+        }
+        der[i] = was
+    }
+    // A byte inside a key, a signature or a string changes what it says, not whether it
+    // parses.
+    testing::expect(good > 0)
+    testing::expect(parses(der))
+}
+
+test "what DER spells one way only" {
+    var der: List<u8> = leaf_der()
+    der->push(0)
+    testing::expect_err(x509::Certificate.parse(der), malformed(1538, x509::ParseErrorKind.NotDer))
+    testing::expect_err(x509::Certificate.parse([]), malformed(0, x509::ParseErrorKind.Truncated))
+    // An indefinite length, a length with a zero first byte, a short length written long.
+    testing::expect_err(
+        x509::Certificate.parse([0x30, 0x80, 0, 0]),
+        malformed(0, x509::ParseErrorKind.NotDer),
+    )
+    testing::expect_err(
+        x509::Certificate.parse([0x30, 0x82, 0x00, 0x90]),
+        malformed(0, x509::ParseErrorKind.NotDer),
+    )
+    testing::expect_err(
+        x509::Certificate.parse([0x30, 0x81, 0x05]),
+        malformed(0, x509::ParseErrorKind.NotDer),
+    )
+    // A length past four bytes, a tag number past 30.
+    testing::expect_err(
+        x509::Certificate.parse([0x30, 0x85, 1, 0, 0, 0, 0]),
+        malformed(0, x509::ParseErrorKind.TooLarge),
+    )
+    testing::expect_err(
+        x509::Certificate.parse([0x3f, 0x01, 0x00]),
+        malformed(0, x509::ParseErrorKind.NotDer),
+    )
+    testing::expect_err(
+        x509::Certificate.parse([0x31, 0x00]),
+        malformed(0, x509::ParseErrorKind.Unexpected{ tag: 0x31 }),
+    )
+    // The serial number's INTEGER with a zero byte first that its next byte doesn't need.
+    der = leaf_der()
+    der[15] = 0x00
+    der[16] = 0x21
+    testing::expect_err(x509::Certificate.parse(der), malformed(15, x509::ParseErrorKind.NotDer))
+}
+
+test "values a certificate doesn't hold" {
+    // Version 4, and a negative serial number.
+    var der: List<u8> = leaf_der()
+    der[12] = 3
+    testing::expect_err(x509::Certificate.parse(der), malformed(12, x509::ParseErrorKind.BadValue))
+    der = leaf_der()
+    der[15] = 0x8b
+    testing::expect_err(x509::Certificate.parse(der), malformed(15, x509::ParseErrorKind.BadValue))
+    // The signature algorithm outside the signed part differs from the one inside it.
+    der = leaf_der()
+    let at: usize = der.len() - 264
+    testing::expect_eq(der[at], 0x0b)
+    der[at] = 0x0c
+    testing::expect_err(
+        x509::Certificate.parse(der),
+        malformed(at - 10, x509::ParseErrorKind.BadValue),
+    )
+    // notBefore on the 30th of February.
+    der = leaf_der()
+    let found: ?usize = find(der, "230125000000Z")
+    testing::expect(found != null)
+    if found != null {
+        der[found + 2] = '0'
+        der[found + 3] = '2'
+        der[found + 4] = '3'
+        der[found + 5] = '0'
+        testing::expect_err(
+            x509::Certificate.parse(der),
+            malformed(found - 2, x509::ParseErrorKind.BadValue),
+        )
+    }
+}
+
+// The offset of the first run of `bytes` that is `text`, null if none is.
+fn find(bytes: []u8, text: String) ?usize {
+    for i in 0..<(bytes.len() - text.len()) {
+        if bytes[i..<(i + text.len())] == text.bytes() {
+            return i
+        }
+    }
+    return null
+}
+
+test "PEM that isn't" {
+    let good: String = pem(PSS)
+    let one: List<x509::Certificate> = try x509::parse_pem(good)
+    testing::expect_eq(one.len(), 1)
+    let none: List<x509::Certificate> = try x509::parse_pem("no certificate here\n")
+    testing::expect_eq(none.len(), 0)
+    // Another label is passed over.
+    let key = "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n${good}"
+    let after_key: List<x509::Certificate> = try x509::parse_pem(key)
+    testing::expect_eq(after_key.len(), 1)
+    testing::expect_err(
+        x509::parse_pem("-----BEGIN CERTIFICATE-----\nMIIB\n"),
+        malformed(0, x509::ParseErrorKind.BadPem),
+    )
+    testing::expect_err(
+        x509::parse_pem("x\n-----BEGIN CERTIFICATE-----\nMI!B\n-----END CERTIFICATE-----\n"),
+        malformed(32, x509::ParseErrorKind.BadPem),
+    )
+    testing::expect_err(
+        x509::parse_pem(
+            "-----BEGIN CERTIFICATE-----\nProc-Type: 4\nMIIB\n-----END CERTIFICATE-----\n",
+        ),
+        malformed(32, x509::ParseErrorKind.BadPem),
+    )
+    testing::expect_err(
+        x509::parse_pem("-----BEGIN CERTIFICATE-----\nM\n-----END CERTIFICATE-----\n"),
+        malformed(30, x509::ParseErrorKind.BadPem),
+    )
+    testing::expect_err(
+        x509::parse_pem("-----BEGIN CERTIFICATE-----\nMA==\n-----END CERTIFICATE-----\n"),
+        malformed(0, x509::ParseErrorKind.Truncated),
+    )
+}

@@ -1,0 +1,95 @@
+import std
+import std::ptr
+import std::testing
+
+struct Piece implements std::Cleanup {
+    trace: Ptr<u32>,
+    digit: u32,
+}
+
+fn (p: mut Piece)->cleanup() {
+    ptr::write(p.trace, 10 * ptr::read(p.trace) + p.digit)
+}
+
+enum Value {
+    Nil,
+    Object {
+        name: String,
+        pieces: List<Piece>,
+    },
+}
+
+enum Fault implements std::Error, std::Equality {
+    Rejected,
+}
+
+fn object(name: String, trace: Ptr<u32>, digit: u32) Value {
+    var pieces = List<Piece>.new()
+    pieces->push(Piece{ trace: trace, digit: digit })
+    return Value.Object{ name: name.clone(), pieces: own pieces }
+}
+
+fn next(mode: String, trace: Ptr<u32>) ?Value!Fault {
+    match mode {
+        "skip" => return null
+        "fail" => {
+            let abandoned: Value = object("candidate rejected before replacement", trace, 9)
+            match abandoned {
+                Value.Object => testing::expect(abandoned.pieces.len() == 1)
+                Value.Nil => panic("expected a rejected candidate")
+            }
+            return Fault.Rejected
+        }
+        _ => return object("candidate installed in the existing slot", trace, 2)
+    }
+}
+
+struct Store {
+    rows: Map<String, List<Value>>,
+}
+
+fn (s: mut Store)->slot() mut Value in s {
+    return s.rows->at("row")[0]
+}
+
+fn (s: mut Store)->update(mode: String, trace: Ptr<u32>) !Fault {
+    let replacement: ?Value = try next(mode, trace)
+    if replacement == null {
+        return
+    }
+    s->slot().* = own replacement
+}
+
+fn (s: Store).check_name(name: String) {
+    let result: Value = s.rows.at("row")[0]
+    match result {
+        Value.Object => {
+            testing::expect(result.name == name)
+            testing::expect(result.pieces.len() == 1)
+        }
+        Value.Nil => panic("expected an object")
+    }
+}
+
+fn check_update(log: Ptr<u32>) !Fault {
+    var values = List<Value>.new()
+    values->push(object("original value", log, 1))
+    var s = Store{ rows: Map<String, List<Value>>.new() }
+    s.rows->put("row".clone(), own values)
+    try s->update("skip", log)
+    testing::expect(ptr::read(log) == 0)
+    s.check_name("original value")
+    testing::expect_err(s->update("fail", log), Fault.Rejected)
+    testing::expect(ptr::read(log) == 9)
+    s.check_name("original value")
+    try s->update("install", log)
+    testing::expect(ptr::read(log) == 91)
+    s.check_name("candidate installed in the existing slot")
+}
+
+test "optional result replacement retains the old owner on absence and error" {
+    var trace: u32 = 0
+    let log: Ptr<u32> = ptr::of(mut trace)
+    try check_update(log)
+    testing::expect(ptr::read(log) == 912)
+}

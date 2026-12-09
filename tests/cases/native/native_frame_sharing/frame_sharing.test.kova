@@ -1,0 +1,137 @@
+// Release frames share bytes between values whose live ranges don't meet. Each
+// test makes a value whose bytes something reads after the value's last use by name,
+// then temporaries that would take those bytes if the sharing missed it. Each figure is
+// the development build's, which gives every value bytes of its own.
+import std
+import std::testing
+
+struct Entry {
+    key: String,
+    value: String,
+    weight: u64,
+}
+
+fn make(i: u64) Entry {
+    return Entry{ key: "key-${i}", value: "value-${i * 7}", weight: i }
+}
+
+fn take<T>(cs: own []T, extra: u64, more: u64) List<T> {
+    var out = List<T>.new()
+    out->append(own cs)
+    if extra + more == 12345678 {
+        return List<T>.new()
+    }
+    return out
+}
+
+fn fold(xs: List<u64>, extra: u64) u64 {
+    var total: u64 = extra
+    for x in xs {
+        total = total * 3 + x
+    }
+    return total
+}
+
+// The run of `arr`'s items points into the array's own bytes until the call, past the
+// later arguments' temporaries.
+test "a plain array's items given to own []T beside later arguments' temporaries" {
+    var total: u64 = 0
+    for i in u64(0)..<30 {
+        let arr: [5]u64 = [i, i + 1, i * 2, i * 3, 9]
+        total += fold(take(arr, make(i + 1).weight, u64(make(i * 5).key.len())), i)
+    }
+    testing::expect(total == 165510)
+}
+
+// The loop reads each item in place from the literal's bytes while its body makes
+// temporaries.
+test "a loop over an array literal of owners makes temporaries in its body" {
+    var total: u64 = 0
+    for i in u64(0)..<30 {
+        for e in [make(i), make(i + 1), make(i + 2)] {
+            let t: Entry = make(i + 50)
+            let u: Entry = make(i + 60)
+            total += e.weight * 10 + t.weight + u64(e.key.len()) + u.weight
+        }
+        for w in [i, i * 3, i * 5, i * 7] {
+            let t: Entry = make(w)
+            total += w + u64(t.value.len())
+        }
+    }
+    testing::expect(total == 34992)
+}
+
+interface Tagged {
+    fn (t: Self).format(out: mut String)
+}
+
+struct Tag implements Tagged, std::Format {
+    n: u64,
+}
+
+fn (t: Tag).format(out: mut String) {
+    out->append("#${t.n}")
+}
+
+fn pair_text(a: std::Format, b: std::Format) String {
+    return "${a}|${b}"
+}
+
+// `t`, passed on as a `std::Format`, is read through a new pair that points at `t`'s
+// own bytes, which must hold while the second argument's temporaries are made.
+fn relay(t: Tagged, i: u64) String {
+    return pair_text(t, Tag{ n: make(i + 1).weight * 1000 + u64(make(i).key.len()) })
+}
+
+test "an interface value passed on as another beside later arguments' temporaries" {
+    var total: u64 = 0
+    for i in u64(0)..<40 {
+        let s: String = relay(Tag{ n: i * 7 }, i)
+        total += u64(s.len()) * 1000 + u64(s[1])
+    }
+    testing::expect(total == 416030)
+    testing::expect(relay(Tag{ n: 21 }, 3) == "#21|#4005")
+}
+
+// Views into a temporary, read after later temporaries are made and dropped.
+test "views of a local's fields read after later temporaries" {
+    var total: u64 = 0
+    for i in u64(0)..<50 {
+        let e: Entry = make(i)
+        let k: String = e.key
+        let t: String = e.value.trim()
+        let f: Entry = make(i + 100)
+        let g: Entry = make(i + 200)
+        total += u64(f.key.len()) + g.weight
+        let h: Entry = make(i + 300)
+        total += u64(k.len()) * 1000 + u64(t.len()) * 10 + h.weight
+        total += u64(k == "key-${i}") + u64(t == "value-${i * 7}")
+    }
+    testing::expect(total == 322230)
+}
+
+struct Small {
+    tag: u16,
+    bytes: [3]u8,
+}
+
+fn small(i: u64) Small {
+    return Small{ tag: u16(i % 60000), bytes: [u8(i % 256), u8((i + 1) % 256), u8((i + 2) % 256)] }
+}
+
+// Vector lanes (16-byte aligned), 3-byte arrays and records side by side.
+test "values of mixed sizes and alignments" {
+    var total: u64 = 0
+    for i in u64(0)..<50 {
+        let v = f32x4.load([f32(i), 1.5, 2.5, 3.5])
+        let s1: Small = small(i)
+        let w = f64x2.load([f64(i), 0.25])
+        let e: Entry = make(i)
+        let s2: Small = small(i + 7)
+        let u: f32x4 = v * f32x4.filled(2.0)
+        total += u64(s1.bytes[0]) + u64(s1.bytes[2]) + u64(s2.tag) + e.weight
+        let s3: Small = small(i + 11)
+        total += u64(u.sum()) + u64(w.sum()) + u64(s3.bytes[1]) + u64(s2.bytes[2])
+    }
+    testing::expect(total == 13275)
+}

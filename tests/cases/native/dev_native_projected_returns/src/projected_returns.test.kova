@@ -1,0 +1,165 @@
+import std
+import std::testing
+
+struct Row {
+    label: String,
+    bytes: [2]u8,
+}
+
+struct Table {
+    rows: List<Row>,
+}
+
+fn (t: mut Table)->row(i: usize) mut Row in t {
+    return t.rows[i]
+}
+
+fn (t: mut Table)->label_at(i: usize) mut String in t {
+    return t->row(i).label
+}
+
+fn (t: mut Table)->set_label(i: usize, value: own String) {
+    t->label_at(i).* = own value
+}
+
+iterator choices() usize {
+    yield 0
+    yield 1
+    yield 2
+}
+
+fn (t: mut Table)->find(stop: usize, wanted: usize) ?mut Row in t {
+    for i in choices() {
+        if i == stop {
+            break
+        }
+        for j in choices() {
+            if j == i && j == wanted {
+                return t->row(j)
+            }
+        }
+    }
+    return null
+}
+
+test "nested returned addresses keep the caller's storage" {
+    var t = Table{
+        rows: List<Row>.from([
+            Row{ label: "first heap owner, must drop".clone(), bytes: [3, 5] },
+            Row{ label: "second heap owner, must drop".clone(), bytes: [3, 5] },
+        ]),
+    }
+    t->set_label(0, "next heap owner, must drop".clone())
+    testing::expect(t.rows[0].label == "next heap owner, must drop")
+    if true {
+        let row: ?mut Row = mut t->find(2, 1)
+        if row == null {
+            panic("missing row")
+        }
+        row.label = "replacement owner, must drop".clone()
+    }
+    testing::expect(t.rows[1].label == "replacement owner, must drop")
+}
+
+test "break does not publish a place" {
+    var t = Table{
+        rows: List<Row>.from([Row{ label: "untouched heap owner".clone(), bytes: [3, 5] }]),
+    }
+    let row: ?mut Row = mut t->find(0, 1)
+    if row != null {
+        row.label = "wrong branch".clone()
+        panic("break published a place")
+    }
+}
+
+interface RowAccess {
+    fn (r: Self).first() Row in r
+    fn (r: mut Self)->maybe(present: bool) ?mut Row in r
+    fn (r: mut Self)->at(present: bool) mut Row!MissingRow in r
+}
+
+struct MissingRow implements std::Error {
+    reason: String,
+}
+
+struct Holder<T> implements RowAccess {
+    row: Row,
+    extra: T,
+}
+
+fn (h: Holder<T>).first() Row in h {
+    return h.row
+}
+
+fn (h: mut Holder<T>)->maybe(present: bool) ?mut Row in h {
+    if present {
+        return h.row
+    }
+    return null
+}
+
+fn (h: mut Holder<T>)->at(present: bool) mut Row!MissingRow in h {
+    if present {
+        return h.row
+    }
+    return MissingRow{ reason: "allocated error, not part of the receiver".clone() }
+}
+
+fn change(r: mut RowAccess) !MissingRow {
+    if true {
+        let row: ?mut Row = mut r->maybe(true)
+        if row == null {
+            panic("missing first row")
+        }
+        row.label = "changed through the nullable place".clone()
+    }
+    testing::expect(r.first().label == "changed through the nullable place")
+    try r->at(true).label = "changed through the tagged place".clone()
+    try r->at(false).label = "discarded replacement on failure".clone()
+}
+
+test "generic witnesses transport places and owned errors on the same ABI" {
+    var a = Holder<u8>{
+        row: Row{ label: "first heap owner, must drop".clone(), bytes: [3, 5] },
+        extra: 0,
+    }
+    var b = Holder<u32>{
+        row: Row{ label: "second heap owner, must drop".clone(), bytes: [3, 5] },
+        extra: 0,
+    }
+    let failed_a: !MissingRow = change(mut a)
+    let failed_b: !MissingRow = change(mut b)
+    testing::expect(a.row.label == "changed through the tagged place" && b.row.label == a.row.label)
+    testing::expect(failed_a.error != null && failed_b.error != null)
+}
+
+fn (t: mut Table)->checked_row(wanted: usize) mut Row!MissingRow in t {
+    for i in choices() {
+        for j in choices() {
+            if j == i && j == wanted && j < t.rows.len() {
+                return t->row(j)
+            }
+            if j == i && j == wanted {
+                return MissingRow{ reason: "owned failure leaving the inner continuation".clone() }
+            }
+        }
+    }
+    return MissingRow{ reason: "owned failure after iterator exhaustion".clone() }
+}
+
+fn (t: mut Table)->replace_checked_row(i: usize) !MissingRow {
+    try t->checked_row(i).label = "changed through nested status slots".clone()
+}
+
+test "fallible iterator exits transfer only the active owner" {
+    var t = Table{
+        rows: List<Row>.from([Row{ label: "row owner before replacement".clone(), bytes: [3, 5] }]),
+    }
+    try t->replace_checked_row(0)
+    let failed: !MissingRow = t->replace_checked_row(1)
+    if failed.error == null {
+        panic("missing error")
+    }
+    testing::expect(failed.error.reason == "owned failure leaving the inner continuation")
+    testing::expect(t.rows[0].label == "changed through nested status slots")
+}

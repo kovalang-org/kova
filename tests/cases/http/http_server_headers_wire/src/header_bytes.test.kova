@@ -1,0 +1,55 @@
+import std
+import std::http
+import std::testing
+
+fn header_bytes(_: http::Request, _: App, _: std::Io) http::Response!std::IoError {
+    let suffix = "!#$%&'*+-.^_`|~"
+    let opaque: [1]u8 = [255]
+    var answer = http::Response.empty(200)
+    answer.headers->put("x${suffix}", "a\t${String.over(opaque)}")
+    return answer
+}
+
+test "HTTP token punctuation, tabs and opaque field bytes are sent unchanged" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    var table = http::Routes<App>.new()
+    table->add(http::Method.Get, "/header-bytes", header_bytes)
+    let got: List<String> = try header_answers(
+        table,
+        ["GET /header-bytes HTTP/1.1\r\nhost: shop\r\n\r\n"],
+        io,
+    )
+    let opaque: [1]u8 = [255]
+    testing::expect_eq(
+        got[0],
+        "HTTP/1.1 200 OK\nx!#$%&'*+-.^_`|~: a\t${String.over(opaque)}\ncontent-length: 0\n\n",
+    )
+}
+
+test "both client sends reject line breaks, folded values and NUL before connecting" (
+    sim: testing::World,
+) {
+    let client = http::Client.new(http::ClientConfig.standard())
+    let io: std::Io = sim.io()
+    let io_request: std::Io = io.within(1s)
+    for value in ["a\rb", "a\nb", "a\r\n b", "a\u{0}b"] {
+        var req = http::ClientRequest.new(http::Method.Get, "http://no-peer/")
+        req.headers->put("x-id", value)
+        let got: http::ClientResponse!std::IoError = client.send(req, io_request)
+        testing::expect(got.error == std::IoError.BadHeader)
+        if got.error == null {
+            testing::expect_eq(got.status, 0)
+        }
+        let stream: http::ClientStream!std::IoError = http::ClientStream.open(
+            client,
+            req,
+            io_request,
+        )
+        testing::expect(stream.error == std::IoError.BadHeader)
+        if stream.error == null {
+            (own stream).discard()
+        }
+    }
+}

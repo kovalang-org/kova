@@ -1,0 +1,283 @@
+// Channels (design/concurrency.md, Channels): `std::Channel<T>.new(capacity)` gives two owned
+// ends; a send waits while the channel is full, a receive while it is empty; the channel
+// closes as its ends are dropped; `clone()` gives another end. On a simulated world each
+// send and receive is a switch point, so one seed gives one order.
+import std
+import std::random
+import std::stdout
+import std::testing
+import std::time
+
+// Sends `what` and prints that it did, through `io`.
+fn send_one(what: String, out: own std::Sender<String>, io: std::Io) !std::IoError {
+    if out.send(what.clone(), io).error != null {
+        return
+    }
+    try stdout::print("sent ${what} ", io)
+}
+
+test "with cap 0 a send waits for a receive" (sim: testing::World) {
+    let ch = std::Channel<String>.new(0)
+    let io: std::Io = sim.io()
+    taskgroup (io) {
+        try spawn send_one("x", ch.sender.clone(), io)
+        (own ch.sender).close()
+        // Fifty switch points: the task runs, and its send waits all the while.
+        var buf = [1]u8.filled(0)
+        for _ in 0..<50 {
+            random::fill(mut buf, io)
+        }
+        testing::expect_eq(sim.stdout(), "")
+        testing::expect_eq(ch.receiver.receive(io), "x")
+    }
+    testing::expect_eq(sim.stdout(), "sent x ")
+}
+
+test "with room, a send doesn't wait" (sim: testing::World) {
+    let ch = std::Channel<String>.new(1)
+    let io: std::Io = sim.io()
+    taskgroup (io) {
+        try spawn send_one("x", ch.sender.clone(), io)
+        (own ch.sender).close()
+        var buf = [1]u8.filled(0)
+        for _ in 0..<50 {
+            random::fill(mut buf, io)
+        }
+        testing::expect_eq(sim.stdout(), "sent x ")
+        testing::expect_eq(ch.receiver.receive(io), "x")
+    }
+}
+
+// Receives every value and gives their sum.
+fn sum_all(from: std::Receiver<u64>, cpu: std::Cpu) u64 {
+    var sum: u64 = 0
+    for let x = from.receive(cpu) {
+        sum += x
+    }
+    return sum
+}
+
+// Sends `from` to `to`, then drops its sender, which closes the channel once it is the
+// last.
+fn send_range(first: u64, last: u64, out: own std::Sender<u64>, cpu: std::Cpu) {
+    for i in first..=last {
+        if out.send(i, cpu).error != null {
+            return
+        }
+    }
+}
+
+test "the channel closes as the last task's sender drops" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let cpu = io.cpu()
+    let ch = std::Channel<u64>.new(2)
+    taskgroup (io) {
+        spawn send_range(1, 10, ch.sender.clone(), cpu)
+        spawn send_range(11, 20, own ch.sender, cpu)
+        testing::expect_eq(sum_all(ch.receiver, cpu), 210)
+    }
+}
+
+// Sends 1, 2 and 3 through a sender it borrows.
+fn send_three(out: std::Sender<u64>, cpu: std::Cpu) {
+    for i in 1..=3 {
+        if out.send(u64(i), cpu).error != null {
+            return
+        }
+    }
+}
+
+test "a sender given to a task with `own` closes as the task ends" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let cpu = io.cpu()
+    let ch = std::Channel<u64>.new(0)
+    var got = List<u64>.new()
+    taskgroup (io) {
+        spawn send_three(own ch.sender, cpu)  // the task keeps it, passes it on, drops it
+        for let x = ch.receiver.receive(io) {
+            got->push(x)
+        }
+    }
+    testing::expect_eq(got, List<u64>.from([1, 2, 3]))
+}
+
+test "two receivers, clones, share the values" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let cpu = io.cpu()
+    let ch = std::Channel<u64>.new(0)
+    let first: u64
+    let second: u64
+    taskgroup (io) {
+        first = spawn sum_all(own ch.receiver.clone(), cpu)
+        second = spawn sum_all(own ch.receiver.clone(), cpu)
+        send_range(1, 100, own ch.sender, cpu)
+    }
+    testing::expect_eq(first + second, 5050)
+    testing::expect(first > 0 && second > 0)
+}
+
+test "the queued values are received after every sender is gone" (sim: testing::World) {
+    let ch = std::Channel<String>.new(3)
+    let io: std::Io = sim.io()
+    try ch.sender.send("a", io)
+    try ch.sender.send("b", io)
+    (own ch.sender).close()
+    testing::expect_eq(ch.receiver.receive(io), "a")
+    testing::expect_eq(ch.receiver.receive(io), "b")
+    testing::expect(ch.receiver.receive(io) == null)
+}
+
+test "a sender closed on every path lets the function receive" (sim: testing::World) {
+    let ch = std::Channel<u64>.new(1)
+    let io: std::Io = sim.io()
+    if sim.stdout() == "" {
+        try ch.sender.send(7, io)
+        (own ch.sender).close()
+    } else {
+        (own ch.sender).close()
+    }
+    testing::expect_eq(ch.receiver.receive(io), 7)
+}
+
+test "a value not sent is dropped, and the send fails" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let ch = std::Channel<List<String>>.new(1)
+    (own ch.receiver).close()
+    testing::expect_err(
+        ch.sender.send(List<String>.from(["kept by nobody"]), io),
+        std::ChannelError.Closed,
+    )
+}
+
+test "values left in a channel are dropped with it" (sim: testing::World) {
+    let ch = std::Channel<List<String>>.new(4)
+    let io: std::Io = sim.io()
+    try ch.sender.send(List<String>.from(["one"]), io)
+    try ch.sender.send(List<String>.from(["two"]), io)
+    (own ch.sender).close()
+    testing::expect_eq(ch.receiver.receive(io), List<String>.from(["one"]))
+}
+
+// Waits for the receive of a value it sent with cap 0, which the receiver closes first.
+fn send_unseen(out: own std::Sender<String>, cpu: std::Cpu) !std::ChannelError {
+    try out.send("never received", cpu)
+}
+
+test "a rendezvous whose receiver goes fails, and its value is dropped" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let cpu = io.cpu()
+    let ch = std::Channel<String>.new(0)
+    let sent: !std::ChannelError
+    taskgroup (io) {
+        sent = spawn send_unseen(own ch.sender, cpu)
+        (own ch.receiver).close()
+    }
+    testing::expect_err(sent, std::ChannelError.Closed)
+}
+
+// Ends are owned values: stored in a struct, which tasks share read-only, and sent
+// through another channel.
+struct Log {
+    lines: std::Sender<String>,
+}
+
+fn (log: Log).note(line: String, cpu: std::Cpu) {
+    if log.lines.send(line.clone(), cpu).error != null {
+        return
+    }
+}
+
+test "a sender in a struct that tasks borrow is used by each" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let cpu = io.cpu()
+    let ch = std::Channel<String>.new(8)
+    let log = Log{ lines: own ch.sender }
+    taskgroup (io) {
+        spawn log.note("a", cpu)
+        spawn log.note("b", cpu)
+    }
+    var seen = List<String>.new()
+    for _ in 0..<2 {
+        seen->push(ch.receiver.receive(io) ?? "")
+    }
+    seen->sort()
+    testing::expect_eq(seen, List<String>.from(["a", "b"]))
+}
+
+// Answers each request with its number doubled, on the sender that came with it.
+fn serve(requests: own std::Receiver<Request>, cpu: std::Cpu) {
+    for let r = requests.receive(cpu) {
+        if r.reply.send(r.n * 2, cpu).error != null {
+            return
+        }
+    }
+}
+
+struct Request {
+    n: u64,
+    reply: std::Sender<u64>,
+}
+
+test "a sender sent through a channel carries the reply" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let cpu = io.cpu()
+    let requests = std::Channel<Request>.new(0)
+    taskgroup (io) {
+        spawn serve(own requests.receiver, cpu)
+        for n in 1..=3 {
+            let answer = std::Channel<u64>.new(1)
+            try requests.sender.send(Request{ n: u64(n), reply: own answer.sender }, io)
+            testing::expect_eq(answer.receiver.receive(io), u64(n) * 2)
+        }
+        (own requests.sender).close()
+    }
+}
+
+// A timer, a task that sleeps on `io` and sends a tick (design/concurrency.md, Channels).
+fn tick_after(ms: u64, out: own std::Sender<u64>, io: std::Io) !std::IoError {
+    try time::sleep(i64(ms) * 1ms, io)
+    if out.send(ms, io).error != null {
+        return
+    }
+}
+
+// While the timers sleep, the receive waits: no task can run, and the fake clock moves to
+// the earliest sleep's end instead of a deadlock's panic.
+test "a receive waits while the senders sleep on the fake clock" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let start: std::Instant = time::monotonic(io)
+    let ch = std::Channel<u64>.new(0)
+    taskgroup (io) {
+        try spawn tick_after(50, ch.sender.clone(), io)
+        try spawn tick_after(20, own ch.sender, io)
+        testing::expect_eq(ch.receiver.receive(io), 20)
+        testing::expect_eq(time::monotonic(io) - start, 20ms)
+        testing::expect_eq(ch.receiver.receive(io), 50)
+        testing::expect(ch.receiver.receive(io) == null)
+    }
+    testing::expect_eq(time::monotonic(io) - start, 50ms)
+}
+
+test "on the real io, tasks on threads send and one receives" (io: std::Io) {
+    let cpu = io.cpu()
+    let ch = std::Channel<u64>.new(4)
+    taskgroup (io) {
+        for k in 0..<8 {
+            spawn send_range(u64(k) * 100 + 1, u64(k) * 100 + 100, ch.sender.clone(), cpu)
+        }
+        (own ch.sender).close()
+        testing::expect_eq(sum_all(ch.receiver, cpu), 320400)
+    }
+}
+
+test "on the real io, a rendezvous with two receivers" (io: std::Io) {
+    let cpu = io.cpu()
+    let ch = std::Channel<u64>.new(0)
+    var each = List<u64>.new()
+    taskgroup (io) {
+        each->push(spawn sum_all(own ch.receiver.clone(), cpu))
+        each->push(spawn sum_all(ch.receiver, cpu))
+        send_range(1, 1000, own ch.sender, cpu)
+    }
+    testing::expect_eq(each[0] + each[1], 500500)
+}

@@ -1,0 +1,94 @@
+import std
+import std::testing
+
+fn send_until_stop(
+    out: std::Sender<usize>,
+    ready: std::Sender<u8>,
+    reported: std::Sender<u8>,
+    stop: std::Stop,
+    io: std::Io,
+) {
+    testing::expect(ready.send(1, io).error == null)
+    testing::expect_err(out.send(99, io.until(stop)), std::ChannelError.Cancelled)
+    testing::expect(reported.send(1, io).error == null)
+}
+
+fn send_after_space(i: usize, out: own std::Sender<usize>, ready: std::Sender<u8>, cpu: std::Cpu) {
+    testing::expect(ready.send(1, cpu).error == null)
+    testing::expect(out.send(i, cpu).error == null)
+    (own out).close()
+}
+
+fn fill_then_stop(io: std::Io) {
+    let cpu = io.cpu()
+    let ch = std::Channel<usize>.new(2)
+    let ready = std::Channel<u8>.new(8)
+    let reported = std::Channel<u8>.new(4)
+    let stop = std::Stop.new()
+    testing::expect(ch.sender.send(4, io).error == null)
+    testing::expect(ch.sender.send(5, io).error == null)
+    let out: std::Sender<usize> = ch.sender.clone()
+    let start: std::Sender<u8> = ready.sender.clone()
+    let report: std::Sender<u8> = reported.sender.clone()
+    taskgroup (io) {
+        for i in 0..<4 {
+            spawn send_after_space(i, out.clone(), start, cpu)
+            spawn send_until_stop(out, start, report, stop, io)
+        }
+        (own ready.sender).close()
+        (own reported.sender).close()
+        for _ in 0..<8 {
+            testing::expect_eq(ready.receiver.receive(io), 1)
+        }
+        stop.request()
+        for _ in 0..<4 {
+            testing::expect_eq(reported.receiver.receive(io), 1)
+        }
+        drain_live(ch.receiver, cpu)
+    }
+}
+
+fn drain_live(input: std::Receiver<usize>, cpu: std::Cpu) {
+    testing::expect_eq(input.receive(cpu), 4)
+    testing::expect_eq(input.receive(cpu), 5)
+    var seen = [4]bool.filled(false)
+    for _ in 0..<4 {
+        let i: usize = input.receive(cpu) ?? 99
+        testing::expect(i < 4 && !seen[i])
+        seen[i] = true
+    }
+}
+
+test "stopping some full-buffer senders leaves the others able to send" (io: std::Io) {
+    for _ in 0..<32 {
+        fill_then_stop(io)
+    }
+}
+
+fn receive_until_deadline(input: std::Receiver<u8>, io: std::Io) {
+    let io_timed: std::Io = io.within(2ms)
+    testing::expect(input.receive(io_timed) == null)
+    testing::expect(io_timed.timed_out())
+}
+
+fn receive_after_send(input: std::Receiver<u8>, cpu: std::Cpu) {
+    testing::expect_eq(input.receive(cpu), 1)
+}
+
+test "empty-buffer receivers time out without stranding the remaining receivers" (io: std::Io) {
+    let cpu = io.cpu()
+    let ch = std::Channel<u8>.new(2)
+    taskgroup (io) {
+        for _ in 0..<4 {
+            spawn receive_after_send(ch.receiver, cpu)
+        }
+        taskgroup (io) {
+            for _ in 0..<4 {
+                spawn receive_until_deadline(ch.receiver, io)
+            }
+        }
+        for _ in 0..<4 {
+            testing::expect(ch.sender.send(1, io).error == null)
+        }
+    }
+}

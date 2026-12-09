@@ -1,0 +1,275 @@
+// The refusals of refusals.test.kova on MessagePack: each JSON document read as JSON and,
+// packed, as MessagePack, refused with the same fault at the same path; the byte is the
+// MessagePack's. Then what MessagePack's encoding refuses itself.
+import std
+import std::hex
+import std::json
+import std::serde
+import std::testing
+import wire::msgpack
+
+// `offset` null: the byte isn't checked (JSON's are, in refusals.test.kova).
+fn expect_refused(got: ?serde::DocumentError, fault: serde::Fault, path: String, offset: ?usize) {
+    if got == null {
+        panic("read, where a refusal was expected: ${fault} at ${path:?}")
+    }
+    testing::expect_eq(got.fault, fault)
+    testing::expect_eq(got.path, path)
+    if offset != null {
+        testing::expect_eq(got.offset, offset)
+    }
+}
+
+// `text` as JSON, then packed as MessagePack: `fault` at `path` in both, at the MessagePack's
+// byte `offset`.
+fn refused_both<T: serde::Deserialize>(
+    text: String,
+    fault: serde::Fault,
+    path: String,
+    offset: usize,
+) {
+    let as_json: T!serde::DocumentError = json::deserialize<T>(text.clone())
+    expect_refused(as_json.error, fault, path, null)
+    let got: T!serde::DocumentError = msgpack::deserialize<T>(pack(text))
+    expect_refused(got.error, fault, path, offset)
+}
+
+fn refused_both_strict<T: serde::Deserialize>(
+    text: String,
+    fault: serde::Fault,
+    path: String,
+    offset: usize,
+) {
+    let as_json: T!serde::DocumentError = json::deserialize_strict<T>(text.clone())
+    expect_refused(as_json.error, fault, path, null)
+    let got: T!serde::DocumentError = msgpack::deserialize_strict<T>(pack(text))
+    expect_refused(got.error, fault, path, offset)
+}
+
+// A list at the top, read as a type around it.
+struct Lines implements serde::Deserialize {
+    lines: List<Line>,
+}
+
+fn Lines.deserialize(d: mut serde::Deserializer) Lines!serde::DeserializeError {
+    return Lines{ lines: try serde::list(mut d, Line.deserialize) }
+}
+
+// MessagePack given as hex, refused with `fault` at `path` and byte `offset`.
+fn refused_bytes<T: serde::Deserialize>(
+    bytes: String,
+    fault: serde::Fault,
+    path: String,
+    offset: usize,
+) {
+    let decoded: List<u8>!std::DecodeError = hex::decode(bytes)
+    if decoded.error != null {
+        panic("not hex: ${bytes}")
+    }
+    let got: T!serde::DocumentError = msgpack::deserialize<T>(own decoded)
+    expect_refused(got.error, fault, path, offset)
+}
+
+test "MessagePack: a required key missing, named at the map's end" {
+    refused_both<Line>("{}", serde::Fault.Missing, "sku", 1)
+    refused_both<Line>("{\"sku\": \"A-1\", \"ratio\": 1}", serde::Fault.Missing, "qty", 16)
+    refused_both<Payment>("{\"type\": \"card\"}", serde::Fault.Missing, "last4", 11)
+    refused_both<Payment>("{\"last4\": \"4242\"}", serde::Fault.Missing, "type", 12)
+    refused_both<Lines>("[{\"sku\": \"A\"}, 2]", serde::Fault.Missing, "[0].qty", 8)
+}
+
+test "MessagePack: a key read twice, a key the type doesn't have" {
+    let twice = "{\"sku\": \"A-1\", \"qty\": 1, \"sku\": \"B-2\", \"adjustment\": 0, \"ratio\": 1}"
+    refused_both<Line>(twice, serde::Fault.Duplicate, "sku", 14)
+    refused_both_strict<Line>(twice, serde::Fault.Duplicate, "sku", 14)
+    refused_both<Stock>("{\"A-1\": 1, \"A-1\": 2}", serde::Fault.Duplicate, "A-1", 6)
+    refused_both<Stock>("{\"\\n\": 1, \"\\n\": 2}", serde::Fault.Duplicate, "[\"\\n\"]", 4)
+    let extra = "{\"sku\": \"A-1\", \"qty\": 1, \"adjustment\": 0, \"ratio\": 1, \"colour\": \"red\"}"
+    refused_both_strict<Line>(extra, serde::Fault.UnknownKey, "colour", 33)
+    let line: Line = try msgpack::deserialize<Line>(pack(extra))
+    testing::expect_eq(line.sku, "A-1")
+    let nested = """
+        {"orders": [{"lines": [], "labels": [], "stock": {}, "payment": {"type": "invoice"},
+            "profile": {"id": 1, "customerName": "", "active": true, "total": 0, "priority": 0, "blob": "", "vip": true},
+            "comment": {"text": "", "children": []}}]}
+        """
+    refused_both_strict<Batch>(nested, serde::Fault.UnknownKey, "orders[0].profile.vip", 113)
+    let batch: Batch = try msgpack::deserialize<Batch>(pack(nested))
+    testing::expect_eq(batch.orders.len(), 1)
+}
+
+test "MessagePack: a value of another kind" {
+    refused_both<Line>("{\"sku\": 1}", serde::Fault.ExpectedText, "sku", 5)
+    refused_both<Line>("{\"sku\": \"A\", \"qty\": \"2\"}", serde::Fault.ExpectedInteger, "qty", 11)
+    refused_both<Line>("{\"sku\": \"A\", \"qty\": 2.5}", serde::Fault.ExpectedInteger, "qty", 11)
+    refused_both<Line>("{\"sku\": \"A\", \"qty\": 2e0}", serde::Fault.ExpectedInteger, "qty", 11)
+    refused_both<Line>("{\"sku\": \"A\", \"qty\": null}", serde::Fault.ExpectedInteger, "qty", 11)
+    refused_both<Line>(
+        "{\"sku\": \"A\", \"qty\": 1, \"adjustment\": 1, \"ratio\": \"1\"}",
+        serde::Fault.ExpectedNumber,
+        "ratio",
+        30,
+    )
+    refused_both<Line>("[]", serde::Fault.ExpectedObject, "", 0)
+    refused_both<Order>("{\"lines\": {}}", serde::Fault.ExpectedList, "lines", 7)
+    refused_both<Flat>(
+        "{\"id\": 1, \"customerName\": \"\", \"active\": 1}",
+        serde::Fault.ExpectedBool,
+        "active",
+        26,
+    )
+    refused_both<Flat>(
+        "{\"id\": 1, \"customerName\": \"\", \"note\": 5}",
+        serde::Fault.ExpectedText,
+        "note",
+        24,
+    )
+    // `pack` leaves malformed base64 as text, not a `bin` value.
+    let wrong_blob = "{\"id\": 1, \"customerName\": \"\", \"blob\": \"!!\"}"
+    let as_json: Flat!serde::DocumentError = json::deserialize<Flat>(wrong_blob.clone())
+    expect_refused(as_json.error, serde::Fault.InvalidBytes, "blob", 38)
+    let as_bin: Flat!serde::DocumentError = msgpack::deserialize<Flat>(pack(wrong_blob))
+    expect_refused(as_bin.error, serde::Fault.ExpectedBytes, "blob", 24)
+    refused_both<Batch>("{\"orders\": [1]}", serde::Fault.ExpectedObject, "orders[0]", 9)
+}
+
+test "MessagePack: a number past its field's range" {
+    refused_both<Line>(
+        "{\"sku\": \"A\", \"qty\": 4294967296}",
+        serde::Fault.IntegerRange,
+        "qty",
+        11,
+    )
+    refused_both<Line>("{\"sku\": \"A\", \"qty\": -1}", serde::Fault.IntegerRange, "qty", 11)
+    refused_both<Line>(
+        "{\"sku\": \"A\", \"qty\": 1, \"adjustment\": 9223372036854775808}",
+        serde::Fault.IntegerRange,
+        "adjustment",
+        23,
+    )
+    refused_both<Line>(
+        "{\"sku\": \"A\", \"qty\": 1, \"adjustment\": 1, \"ratio\": 1e39}",
+        serde::Fault.NumberRange,
+        "ratio",
+        30,
+    )
+    refused_both<Flat>(
+        "{\"id\": 1, \"customerName\": \"\", \"priority\": 256}",
+        serde::Fault.IntegerRange,
+        "priority",
+        28,
+    )
+}
+
+test "MessagePack: a variant no value names, a tag not text" {
+    refused_both<Status>("\"pending\"", serde::Fault.UnknownTag, "", 0)
+    refused_both<Flat>(
+        "{\"id\": 1, \"customerName\": \"\", \"status\": \"pending\"}",
+        serde::Fault.UnknownTag,
+        "status",
+        26,
+    )
+    refused_both<Payment>("{\"type\": \"cash\"}", serde::Fault.UnknownTag, "type", 6)
+    refused_both<Payment>("{\"type\": 1}", serde::Fault.ExpectedText, "type", 6)
+    refused_both<Payment>("[]", serde::Fault.ExpectedObject, "", 0)
+}
+
+test "MessagePack: a path through lists, maps, structs and enums" {
+    let text: String = try json::serialize(sample_order())
+    refused_both<Order>(
+        text.replace_all("\"qty\":1", "\"qty\":true"),
+        serde::Fault.ExpectedInteger,
+        "lines[1].qty",
+        62,
+    )
+    refused_both<Order>(
+        text.replace_all("\"a.b\":0", "\"a.b\":-1"),
+        serde::Fault.IntegerRange,
+        "stock[\"a.b\"]",
+        124,
+    )
+    refused_both<Order>(
+        text.replace_all("\"thanks\"", "7"),
+        serde::Fault.ExpectedText,
+        "comment.children[0].text",
+        305,
+    )
+    refused_both<Order>(
+        text.replace_all("\"last4\":\"4242\"", "\"last4\":null"),
+        serde::Fault.ExpectedText,
+        "payment.last4",
+        252,
+    )
+    refused_both<Order>(
+        text.replace_all("\"open\"", "\"shut\""),
+        serde::Fault.UnknownTag,
+        "profile.status",
+        170,
+    )
+}
+
+test "MessagePack: a type's own refusal, the error as text" {
+    let to = "{\"to\": \"nobody\", \"total\": 1, \"note\": {\"text\": \"\", \"children\": []}}"
+    refused_both<Invoice>(to, serde::Fault.Invalid, "to", 4)
+    let invoice: Invoice!serde::DocumentError = msgpack::deserialize<Invoice>(pack(to))
+    testing::expect_eq("${invoice.error}", "to: not an email address (byte 4)")
+    refused_both<Invoice>(
+        "{\"to\": \"a@b\", \"total\": \"1\"}",
+        serde::Fault.ExpectedNumber,
+        "total",
+        14,
+    )
+    refused_both<Ids>("[1, \"ab\", true]", serde::Fault.Invalid, "[2]", 5)
+    refused_both<Pair>("[1, 2, 3]", serde::Fault.Invalid, "", 3)
+    let line: Line!serde::DocumentError = msgpack::deserialize<Line>(
+        pack("{\"sku\": \"A-1\", \"qty\": -3}"),
+    )
+    testing::expect_eq("${line.error}", "qty: integer out of range (byte 13)")
+    let update: UpdateCustomer!serde::DocumentError = msgpack::deserialize<UpdateCustomer>(
+        pack("{\"creditLimit\": \"lots\"}"),
+    )
+    testing::expect_eq("${update.error}", "creditLimit: expected an integer (byte 13)")
+}
+
+test "MessagePack's bytes are bin: a text or a list is refused" {
+    // {"blob": "AQL/"}: a text where `bin` is wanted.
+    refused_bytes<Flat>("81a4626c6f62a441514c2f", serde::Fault.ExpectedBytes, "blob", 6)
+    // {"blob": [1]}: both refuse a list, but JSON wants base64 text.
+    let bytes: List<u8> = try hex::decode("81a4626c6f629101")
+    let bin: Flat!serde::DocumentError = msgpack::deserialize<Flat>(own bytes)
+    expect_refused(bin.error, serde::Fault.ExpectedBytes, "blob", 6)
+    testing::expect_eq("${bin.error}", "blob: expected bytes (byte 6)")
+    let text: Flat!serde::DocumentError = json::deserialize<Flat>("{\"blob\": [1]}")
+    expect_refused(text.error, serde::Fault.ExpectedText, "blob", 9)
+    testing::expect_eq("${text.error}", "blob: expected text (byte 9)")
+    // {"customerName": bin "Ada"}: bytes where text is wanted.
+    refused_bytes<Flat>(
+        "81ac637573746f6d65724e616d65c403416461",
+        serde::Fault.ExpectedText,
+        "customerName",
+        14,
+    )
+}
+
+test "MessagePack's encoding: a value cut short, a reserved tag, a key not text, data after the value" {
+    let bytes: List<u8> = try msgpack::serialize(sample_order())
+    for n in 0..<bytes.len() {
+        let got: Order!serde::DocumentError = msgpack::deserialize<Order>(bytes[0..<n].clone())
+        testing::expect(got.error != null)
+    }
+    refused_bytes<Line>("", serde::Fault.Syntax, "", 0)
+    refused_bytes<Line>("c1", serde::Fault.Syntax, "", 0)
+    // An extension has no `serde::Kind`: read, it is `Syntax`; skipped, it is passed over.
+    refused_bytes<Line>("d6ff00000000", serde::Fault.Syntax, "", 0)
+    // A map of 2^32 - 1 entries in 5 bytes: refused before anything is read.
+    refused_bytes<Line>("dfffffffff", serde::Fault.Syntax, "", 5)
+    refused_bytes<Line>("dfffff", serde::Fault.Syntax, "", 1)
+    // {"sku": a text of 2^32 - 1 bytes, cut short}
+    refused_bytes<Line>("81a3736b75dbffffffff41", serde::Fault.Syntax, "sku", 10)
+    // {0: null}: a key that isn't text.
+    refused_bytes<Line>("8100c0", serde::Fault.Syntax, "", 1)
+    // {"sku": "\xff"}
+    refused_bytes<Line>("81a3736b75a1ff", serde::Fault.InvalidText, "sku", 6)
+    // "open" "closed"
+    refused_bytes<Status>("a46f70656ea6636c6f736564", serde::Fault.TrailingData, "", 5)
+}

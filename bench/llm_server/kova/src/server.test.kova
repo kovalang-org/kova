@@ -1,0 +1,93 @@
+import std
+import std::http
+import std::httptest
+import std::testing
+
+fn fake() App {
+    return App{
+        config: Config{ tokens: 2, api_key: "secret", .. },
+        client: http::Client.new(http::ClientConfig.standard()),
+    }
+}
+
+fn post(body: String) http::ClientRequest {
+    var req = http::ClientRequest.bytes(
+        http::Method.Post,
+        "http://fake.test/v1/chat/completions",
+        "application/json",
+        body,
+    )
+    req.headers->put("authorization", "Bearer secret")
+    return req
+}
+
+test "models and authorization" (sim: testing::World) {
+    let app: App = fake()
+    var req = http::ClientRequest.new(http::Method.Get, "http://fake.test/v1/models")
+    let io: std::Io = sim.io()
+    let refused: httptest::Recorded = try httptest::call(app.routes(), app, req, io)
+    testing::expect_eq(refused.status, 401)
+    req.headers->put("authorization", "Bearer wrong")
+    let wrong: httptest::Recorded = try httptest::call(app.routes(), app, req, io)
+    testing::expect_eq(wrong.status, 401)
+    req.headers->put("authorization", "Bearer secret")
+    let listed: httptest::Recorded = try httptest::call(app.routes(), app, req, io)
+    testing::expect_eq(listed.status, 200)
+    testing::expect(listed.body.contains("\"id\":\"fake\""))
+}
+
+test "chat and refusals" (sim: testing::World) {
+    let app: App = fake()
+    let io: std::Io = sim.io()
+    for body in ["{", "{\"model\":\"fake\"}"] {
+        let bad: httptest::Recorded = try httptest::call(app.routes(), app, post(body), io)
+        testing::expect_eq(bad.status, 400)
+        testing::expect(bad.body.contains("\"code\":\"invalid_request\""))
+    }
+    let not_found: httptest::Recorded = try httptest::call(
+        app.routes(),
+        app,
+        post("{\"model\":\"other\",\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}]}"),
+        io,
+    )
+    testing::expect_eq(not_found.status, 404)
+    testing::expect(not_found.body.contains("\"code\":\"model_not_found\""))
+    let got: httptest::Recorded = try httptest::call(
+        app.routes(),
+        app,
+        post("{\"model\":\"fake\",\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}]}"),
+        io,
+    )
+    testing::expect_eq(got.status, 200)
+    testing::expect(got.body.contains("\"completion_tokens\":2"))
+}
+
+test "a tool call is data, including in the stream" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let app: App = fake()
+    let got: httptest::Recorded = try httptest::call(
+        app.routes(),
+        app,
+        post(
+            "{\"model\":\"fake\",\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"call bash: echo hé\"}]}",
+        ),
+        io,
+    )
+    testing::expect_eq(got.status, 200)
+    testing::expect_eq(got.headers.first("content-type"), "text/event-stream")
+    testing::expect(got.body.contains("echo hé"))
+    testing::expect(got.body.ends_with("data: [DONE]\n\n"))
+}
+
+test "mixed roles, unknown keys and max_tokens" (sim: testing::World) {
+    let app: App = fake()
+    let body = "{\"model\":\"fake\",\"max_tokens\":1,\"temperature\":0.5,\"extra\":{},\"messages\":[\"ignored\"]}"
+    let io: std::Io = sim.io()
+    let bad: httptest::Recorded = try httptest::call(app.routes(), app, post(body), io)
+    testing::expect_eq(bad.status, 400)
+    let mixed = "{\"model\":\"fake\",\"max_tokens\":1,\"temperature\":0.5,\"extra\":{},\"messages\":[{\"role\":\"system\",\"content\":\"test\"},{\"role\":\"user\",\"content\":\"old\"},{\"role\":\"assistant\",\"tool_calls\":[{\"id\":\"a\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{}\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"a\",\"content\":\"out\"},{\"role\":\"user\",\"content\":\"hello\"}]}"
+    let got: httptest::Recorded = try httptest::call(app.routes(), app, post(mixed), io)
+    testing::expect_eq(got.status, 200)
+    testing::expect(got.body.contains("\"completion_tokens\":1"))
+    testing::expect(got.body.contains("\"content\":\" cloud\""))
+}

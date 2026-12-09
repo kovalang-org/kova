@@ -1,0 +1,743 @@
+import std
+import std::fs
+import std::stderr
+import std::stdout
+import std::testing
+import std::time
+
+test "numbers standard input into a file" (sim: testing::World) {
+    sim.set_stdin("alpha\r\nbeta\n\ngamma\r")
+    let io: std::Io = sim.io()
+    try run(["streams", "numbered.txt"], io)
+    var from = try fs::FileReader.open("numbered.txt", io)
+    let text: String = try from->read_all(1024 * 1024, io)
+    testing::expect_eq(text, "1: alpha\n2: beta\n3: \n4: gamma\n")
+    testing::expect_eq(sim.stdout(), "numbered 4 lines into numbered.txt\n")
+}
+
+test "numbers standard input onto standard output" (sim: testing::World) {
+    sim.set_stdin("one\ntwo\n")
+    let io: std::Io = sim.io()
+    try run(["streams"], io)
+    testing::expect_eq(sim.stdout(), "1: one\n2: two\n")
+}
+
+// A simulated world's standard input holds nothing until a test sets it.
+test "an empty standard input has no line" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var input = std::BufferedReader<fs::FileReader>.new(fs::FileReader.stdin(io))
+    let line: ?String = try input->read_line(16, io)
+    testing::expect(line == null)
+}
+
+test "what stdout::print writes comes before what a buffered writer holds" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var out = std::BufferedWriter<fs::FileWriter>.new(fs::FileWriter.stdout(io))
+    try out->write("held\n", io)
+    try stdout::print("printed\n", io)
+    testing::expect_eq(sim.stdout(), "printed\n")
+    try (own out).finish(io)
+    testing::expect_eq(sim.stdout(), "printed\nheld\n")
+}
+
+test "flush writes what the writer holds, and the writer goes on" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var out = std::BufferedWriter<fs::FileWriter>.new(fs::FileWriter.stdout(io))
+    try out->write("a prompt: ", io)
+    testing::expect_eq(sim.stdout(), "")
+    try out->flush(io)
+    testing::expect_eq(sim.stdout(), "a prompt: ")
+    try out->write("more\n", io)
+    try (own out).finish(io)
+    testing::expect_eq(sim.stdout(), "a prompt: more\n")
+}
+
+test "finish gives the stream back, after what the writer held" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let to = try fs::FileWriter.open("log.txt", fs::IfExists.Truncate, io)
+    var out = std::BufferedWriter<fs::FileWriter>.new(own to)
+    try out->write("buffered\n", io)
+    var file: fs::FileWriter = try (own out).finish(io)
+    try file->write("direct\n", io)
+    try file.sync(io)
+    var from = try fs::FileReader.open("log.txt", io)
+    let text: String = try from->read_all(1024 * 1024, io)
+    testing::expect_eq(text, "buffered\ndirect\n")
+}
+
+test "discard drops what the writer held" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var out = std::BufferedWriter<fs::FileWriter>.new(fs::FileWriter.stdout(io))
+    try out->write("lost\n", io)
+    (own out).discard()
+    testing::expect_eq(sim.stdout(), "")
+}
+
+// The ways a buffered writer leaves its scope that compile (`unfinished-writer`,
+// design/effects.md, Cleanup): `finish` and `discard` above, and each function here.
+
+// Given away with `own`: the writer is `ending`'s to end.
+fn ending(out: own std::BufferedWriter<fs::FileWriter>, io: std::Io) !std::IoError {
+    try out->write("the end\n", io)
+    try (own out).finish(io)
+}
+
+fn given_away(io: std::Io) !std::IoError {
+    var out = std::BufferedWriter<fs::FileWriter>.new(fs::FileWriter.stdout(io))
+    try out->write("given away, ", io)
+    try ending(own out, io)
+}
+
+// Returned: the caller ends it.
+fn started(io: std::Io) std::BufferedWriter<fs::FileWriter>!std::IoError {
+    var out = std::BufferedWriter<fs::FileWriter>.new(fs::FileWriter.stdout(io))
+    try out->write("started, ", io)
+    return out
+}
+
+// Left by a `try` that fails, and by a `return` of an error: the function is failing, and
+// the writer's drop discards what it holds, with no panic.
+fn left_by_try(io: std::Io) !std::IoError {
+    var out = std::BufferedWriter<fs::FileWriter>.new(fs::FileWriter.stdout(io))
+    try out->write("never written\n", io)
+    var missing = try fs::FileReader.open("missing.txt", io)
+    let text: String = try missing->read_all(1024 * 1024, io)
+    try out->write(text, io)
+    try (own out).finish(io)
+}
+
+fn left_by_error(lines: usize, io: std::Io) !std::IoError {
+    var out = std::BufferedWriter<fs::FileWriter>.new(fs::FileWriter.stdout(io))
+    try out->write("never written\n", io)
+    if lines == 0 {
+        return std::IoError.Other
+    }
+    try (own out).finish(io)
+}
+
+// In a field, a writer isn't checked; it is ended by moving it out.
+struct Report {
+    out: std::BufferedWriter<fs::FileWriter>,
+    lines: usize,
+}
+
+fn (r: mut Report)->line(text: String, io: std::Io) !std::IoError {
+    try r.out->write("${text}\n", io)
+    r.lines += 1
+}
+
+// A writer for each pass of a loop, ended before each `continue`, `break` and `}`.
+fn one_each(names: []String, io: std::Io) !std::IoError {
+    for name in names {
+        var out = std::BufferedWriter<fs::FileWriter>.new(fs::FileWriter.stdout(io))
+        try out->write("${name}: ", io)
+        if name == "skipped" {
+            (own out).discard()
+            continue
+        }
+        if name == "last" {
+            try (own out).finish(io)
+            break
+        }
+        try out->write("written; ", io)
+        try (own out).finish(io)
+    }
+}
+
+// A `var` given a second writer once the first is ended.
+fn one_after_another(io: std::Io) !std::IoError {
+    var out = std::BufferedWriter<fs::FileWriter>.new(fs::FileWriter.stdout(io))
+    try out->write("first, ", io)
+    try (own out).finish(io)
+    out = std::BufferedWriter<fs::FileWriter>.new(fs::FileWriter.stdout(io))
+    try out->write("second\n", io)
+    try (own out).finish(io)
+}
+
+// A function with no error to pass up says so where it gives up on its writer, as
+// design/concurrency.md's `session` does on each path that ends a connection.
+fn session(from: own fs::FileReader, to: own fs::FileWriter, io: std::Io) {
+    var input = std::BufferedReader<fs::FileReader>.new(own from)
+    var output = std::BufferedWriter<fs::FileWriter>.new(own to)
+    for {
+        let line: ?String!std::IoError = input->read_line(4096, io)
+        if line.error != null {
+            (own output).discard()
+            return
+        }
+        if line == null {
+            break
+        }
+        if line == "quit" {
+            (own output).discard()
+            return
+        }
+        if output->write("ok ${line}\n", io).error != null {
+            (own output).discard()
+            return
+        }
+    }
+    let ended: fs::FileWriter!std::IoError = (own output).finish(io)
+    if ended.error != null {
+        stderr::print("the replies were lost: ${ended.error}\n", io)
+    }
+}
+
+test "a session with no error result ends its writer on every path" (sim: testing::World) {
+    sim.set_stdin("get a\nset b\n")
+    let io: std::Io = sim.io()
+    session(fs::FileReader.stdin(io), fs::FileWriter.stdout(io), io)
+    testing::expect_eq(sim.stdout(), "ok get a\nok set b\n")
+    sim.set_stdin("get c\nquit\n")
+    session(fs::FileReader.stdin(io), fs::FileWriter.stdout(io), io)
+    testing::expect_eq(sim.stdout(), "ok get a\nok set b\n")
+    testing::expect_eq(sim.stderr(), "")
+}
+
+test "a writer given away, returned, kept in a field" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    try given_away(io)
+    testing::expect_eq(sim.stdout(), "given away, the end\n")
+    let out: std::BufferedWriter<fs::FileWriter> = try started(io)
+    try ending(own out, io)
+    testing::expect_eq(sim.stdout(), "given away, the end\nstarted, the end\n")
+    var report = Report{
+        out: std::BufferedWriter<fs::FileWriter>.new(fs::FileWriter.stderr(io)),
+        lines: 0,
+    }
+    try report->line("one", io)
+    try report->line("two", io)
+    testing::expect_eq(report.lines, 2)
+    try (own report.out).finish(io)
+    testing::expect_eq(sim.stderr(), "one\ntwo\n")
+}
+
+test "a writer left by an error discards what it held" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    testing::expect_err(left_by_try(io), std::IoError.NotFound)
+    testing::expect_err(left_by_error(0, io), std::IoError.Other)
+    testing::expect_eq(sim.stdout(), "")
+}
+
+test "a writer for each pass of a loop, and one after another" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    try one_each(["a", "skipped", "b", "last", "never"], io)
+    testing::expect_eq(sim.stdout(), "a: written; b: written; last: ")
+    try one_after_another(io)
+    testing::expect_eq(sim.stdout(), "a: written; b: written; last: first, second\n")
+}
+
+// A local that may hold a writer, a `T!E` or a `?T` of one, is ended on the paths where it
+// holds one, and a path where it holds the error or null has nothing to end.
+fn open_out(path: String, io: std::Io) std::BufferedWriter<fs::FileWriter>!std::IoError {
+    let file = try fs::FileWriter.open(path, fs::IfExists.Fail, io)
+    return std::BufferedWriter<fs::FileWriter>.new(own file)
+}
+
+// With no error to pass up: `return false` where the open failed, and past that test a
+// writer, ended on each path.
+fn saved(path: String, text: String, io: std::Io) bool {
+    var out: std::BufferedWriter<fs::FileWriter>!std::IoError = open_out(path, io)
+    if out.error != null {
+        return false
+    }
+    if out->write(text, io).error != null {
+        (own out).discard()
+        return false
+    }
+    let ended: fs::FileWriter!std::IoError = (own out).finish(io)
+    return ended.error == null
+}
+
+// Tested the other way round, and never used as a writer but to end it.
+fn can_write(path: String, io: std::Io) bool {
+    let out: std::BufferedWriter<fs::FileWriter>!std::IoError = open_out(path, io)
+    if out.error == null {
+        (own out).discard()
+        return true
+    }
+    return false
+}
+
+// Given a writer on one path, and ended inside the test that finds it.
+fn noted(path: ?String, text: String, io: std::Io) !std::IoError {
+    var out: ?std::BufferedWriter<fs::FileWriter> = null
+    if path != null {
+        out = try open_out(path, io)
+    }
+    try stdout::print(text, io)
+    if out != null {
+        try out->write(text, io)
+        try (own out).finish(io)
+    }
+}
+
+// One file after another: the writer in use is ended before the next takes its place, and
+// the last one after the loop.
+fn split(lines: []String, io: std::Io) !std::IoError {
+    var out: ?std::BufferedWriter<fs::FileWriter> = null
+    for line in lines {
+        if line.starts_with("> ") {
+            if out != null {
+                try (own out).finish(io)
+            }
+            out = try open_out(line.trim_prefix("> "), io)
+        } else if out != null {
+            try out->write("${line}\n", io)
+        }
+    }
+    if out != null {
+        try (own out).finish(io)
+    }
+}
+
+// An optional writer from a call that may fail: one test for its error, one for null.
+fn open_log(path: ?String, io: std::Io) ?std::BufferedWriter<fs::FileWriter>!std::IoError {
+    if path == null {
+        return null
+    }
+    return try open_out(path, io)
+}
+
+fn logged(path: ?String, text: String, io: std::Io) bool {
+    var out: ?std::BufferedWriter<fs::FileWriter>!std::IoError = open_log(path, io)
+    if out.error != null {
+        return false
+    }
+    if out == null {
+        return true
+    }
+    if out->write(text, io).error != null {
+        (own out).discard()
+        return false
+    }
+    return (own out).finish(io).error == null
+}
+
+// Borrowed with `mut` as what may hold a writer, it may hold one after the call; and an `own`
+// parameter that may hold one is the function's to end.
+fn start(out: mut ?std::BufferedWriter<fs::FileWriter>, io: std::Io) {
+    if out == null {
+        out.* = std::BufferedWriter<fs::FileWriter>.new(fs::FileWriter.stdout(io))
+    }
+}
+
+fn closing(out: own ?std::BufferedWriter<fs::FileWriter>, io: std::Io) !std::IoError {
+    if out != null {
+        try out->write("closing\n", io)
+        try (own out).finish(io)
+    }
+}
+
+fn started_late(text: String, io: std::Io) !std::IoError {
+    var out: ?std::BufferedWriter<fs::FileWriter> = null
+    start(mut out, io)
+    if out != null {
+        try out->write(text, io)
+    }
+    try closing(own out, io)
+}
+
+fn expect_file(path: String, want: String, io: std::Io) !std::IoError {
+    var from = try fs::FileReader.open(path, io)
+    let text: String = try from->read_all(1024 * 1024, io)
+    testing::expect_eq(text, want)
+}
+
+test "a writer a call may fail to give is ended where it is given" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    testing::expect(saved("kept.txt", "kept\n", io))
+    // The file is there now, so the open fails: nothing is written, and nothing ended.
+    testing::expect(!saved("kept.txt", "again\n", io))
+    try expect_file("kept.txt", "kept\n", io)
+    testing::expect(!can_write("kept.txt", io))
+    testing::expect(can_write("new.txt", io))
+    try expect_file("new.txt", "", io)
+}
+
+test "a writer one path gives is ended inside the test that finds it" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    try noted("note.txt", "noted\n", io)
+    try noted(null, "said\n", io)
+    try expect_file("note.txt", "noted\n", io)
+    testing::expect_eq(sim.stdout(), "noted\nsaid\n")
+    try started_late("late\n", io)
+    try closing(null, io)
+    testing::expect_eq(sim.stdout(), "noted\nsaid\nlate\nclosing\n")
+}
+
+test "one file after another, each ended before the next is opened" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    try split(["dropped", "> a.txt", "one", "two", "> b.txt", "three", "> c.txt"], io)
+    try expect_file("a.txt", "one\ntwo\n", io)
+    try expect_file("b.txt", "three\n", io)
+    try expect_file("c.txt", "", io)
+    try split(["dropped"], io)
+}
+
+test "an optional writer from a call that may fail" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    testing::expect(logged(null, "nowhere\n", io))
+    testing::expect(logged("log.txt", "logged\n", io))
+    testing::expect(!logged("log.txt", "again\n", io))
+    try expect_file("log.txt", "logged\n", io)
+}
+
+// Hands out its text a few bytes at a time, as a pipe or a socket may.
+struct Pieces implements std::Reader {
+    text: String,
+    at: usize,
+    size: usize,
+}
+
+fn (p: mut Pieces)->read(buf: mut []u8, _: std::Io) ?[]u8!std::IoError in buf {
+    if p.at == p.text.len() {
+        return null
+    }
+    var n: usize = p.size
+    if n > buf.len() {
+        n = buf.len()
+    }
+    if n > p.text.len() - p.at {
+        n = p.text.len() - p.at
+    }
+    buf[..<n] = p.text.bytes()[p.at..<(p.at + n)]
+    p.at += n
+    return buf[..<n]
+}
+
+// Every line `input` holds, to its end, none longer than `longest`: a line kept past the
+// next read is a copy.
+fn read_lines<R: std::Reader>(
+    input: mut std::BufferedReader<R>,
+    longest: usize,
+    io: std::Io,
+) List<String>!std::IoError {
+    var lines = List<String>.new()
+    for {
+        let line: ?String = try input->read_line(longest, io)
+        if line == null {
+            return lines
+        }
+        lines->push(line.clone())
+    }
+}
+
+test "a line arrives in pieces, the longest whole" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    for size in 1..<12 {
+        let pieces = Pieces{ text: "abcd\nef\r\n\nghij\nk\rl\nmno\r", at: 0, size: size }
+        var input = std::BufferedReader<Pieces>.new(own pieces)
+        let lines: List<String> = try read_lines(mut input, 4, io)
+        testing::expect_eq(lines, List<String>.from(["abcd", "ef", "", "ghij", "k\rl", "mno"]))
+    }
+}
+
+test "a last line past the longest is an error too" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    for size in 1..<8 {
+        let pieces = Pieces{ text: "ab\nabcde", at: 0, size: size }
+        var input = std::BufferedReader<Pieces>.new(own pieces)
+        testing::expect_err(read_lines(mut input, 4, io), std::IoError.LineTooLong)
+    }
+}
+
+test "the longest line is each call's own" (sim: testing::World) {
+    let pieces = Pieces{ text: "abcdef\nabcdef\n", at: 0, size: 3 }
+    var input = std::BufferedReader<Pieces>.new(own pieces)
+    let io: std::Io = sim.io()
+    let first: ?String = try input->read_line(6, io)
+    testing::expect_eq(first, "abcdef")
+    testing::expect_err(input->read_line(5, io), std::IoError.LineTooLong)
+}
+
+// The largest `usize` is a longest too: the buffer still grows only as a line needs.
+test "a longest no line reaches" (sim: testing::World) {
+    let pieces = Pieces{ text: "ab\ncd", at: 0, size: 3 }
+    var input = std::BufferedReader<Pieces>.new(own pieces)
+    let io: std::Io = sim.io()
+    let first: ?String = try input->read_line(18446744073709551615, io)
+    testing::expect_eq(first, "ab")
+    let last: ?String = try input->read_line(18446744073709551615, io)
+    testing::expect_eq(last, "cd")
+}
+
+test "a line past the longest is an error, which sticks" (sim: testing::World) {
+    let pieces = Pieces{ text: "ab\nabcdef\nc\n", at: 0, size: 3 }
+    var input = std::BufferedReader<Pieces>.new(own pieces)
+    let io: std::Io = sim.io()
+    let first: ?String = try input->read_line(4, io)
+    testing::expect_eq(first, "ab")
+    testing::expect_err(input->read_line(4, io), std::IoError.LineTooLong)
+    testing::expect_err(input->read_line(4096, io), std::IoError.LineTooLong)
+    var buf = List<u8>.filled(8, 0)
+    let failed: ?[]u8!std::IoError = input->read(mut buf, io)
+    testing::expect_eq(failed.error, std::IoError.LineTooLong)
+    testing::expect_eq(
+        "${std::IoError.LineTooLong}",
+        "the line is longer than the longest the reader takes",
+    )
+}
+
+// The reader looks for a `\n` eight bytes at a time: a line of each length up to 20 puts it
+// at every place in those eight and after them, among bytes beside it in value (`\t`, `\v`)
+// and past 0x7F (`é`).
+test "a newline at every place in eight bytes" (sim: testing::World) {
+    var text = ""
+    var want = List<String>.new()
+    for n in 0..<21 {
+        var line = ""
+        for k in 0..<n {
+            let b: u8 = [_]u8([9, 11, 195, 169, 97])[k % 5]
+            line->push(b)
+            text->push(b)
+        }
+        text->append("\n")
+        want->push(own line)
+    }
+    let all: String = text
+    let io: std::Io = sim.io()
+    for size in [_]usize([1, 5, 8, 4096]) {
+        var input = std::BufferedReader<Pieces>.new(Pieces{ text: all.clone(), at: 0, size: size })
+        let lines: List<String> = try read_lines(mut input, 64, io)
+        testing::expect_eq(lines, want)
+    }
+}
+
+// More lines than the buffer's 4096 bytes hold: the part of a line at its end moves to the
+// front, under no line a caller still reads.
+test "lines that cross the end of the buffer" (sim: testing::World) {
+    var text = ""
+    for i in 0..<1000 {
+        text->append("line ${i}\r\n")
+    }
+    let all: String = text
+    let io: std::Io = sim.io()
+    for size in [_]usize([7, 1000, 4096, 9000]) {
+        var input = std::BufferedReader<Pieces>.new(Pieces{ text: all.clone(), at: 0, size: size })
+        for i in 0..<1000 {
+            let line: ?String = try input->read_line(16, io)
+            testing::expect_eq(line, "line ${i}")
+        }
+        let end: ?String = try input->read_line(16, io)
+        testing::expect(end == null)
+    }
+}
+
+// A line that crosses the end of the buffer after a short one moves to the front over its own
+// bytes, as it is longer than where it starts.
+test "a line that moves to the front over its own bytes" (sim: testing::World) {
+    var long = ""
+    for k in 0..<5000 {
+        long->push(u8(48 + k % 10))
+    }
+    let want: String = long
+    let all = "ab\n${want}\n"
+    let io: std::Io = sim.io()
+    for size in [_]usize([7, 4096, 9000]) {
+        var input = std::BufferedReader<Pieces>.new(Pieces{ text: all.clone(), at: 0, size: size })
+        let short: ?String = try input->read_line(8192, io)
+        testing::expect_eq(short, "ab")
+        let line: ?String = try input->read_line(8192, io)
+        testing::expect_eq(line, want)
+    }
+}
+
+// The buffer starts at 4096 bytes and grows as a line needs, to one byte past the longest
+// the call takes: a line of 64 KiB is read whole, and one byte more is too long.
+test "a line of 64 KiB under a longest of 65536" (sim: testing::World) {
+    var text = List<u8>.filled(65536, 97)
+    text->append("\nshort\n")
+    let all = String.from(own text)
+    var input = std::BufferedReader<Pieces>.new(Pieces{ text: all.clone(), at: 0, size: 5000 })
+    let io: std::Io = sim.io()
+    let long: ?String = try input->read_line(65536, io)
+    testing::expect(long != null && long.len() == 65536 && long == all[..<65536])
+    let short: ?String = try input->read_line(65536, io)
+    testing::expect_eq(short, "short")
+    var tight = std::BufferedReader<Pieces>.new(Pieces{ text: all.clone(), at: 0, size: 5000 })
+    testing::expect_err(tight->read_line(65535, io), std::IoError.LineTooLong)
+}
+
+// A response as an HTTP server sends it: a status line and headers, read as lines, then a
+// body of `content-length` bytes, read as bytes through the same reader, which gives those
+// its buffer holds first.
+fn response<R: std::Reader>(input: mut std::BufferedReader<R>, io: std::Io) String!std::IoError {
+    let status: ?String = try input->read_line(4096, io)
+    if status == null || status != "HTTP/1.1 200 OK" {
+        return std::IoError.Other
+    }
+    var length: usize = 0
+    for {
+        let header: ?String = try input->read_line(4096, io)
+        if header == null {
+            return std::IoError.Other
+        }
+        if header == "" {
+            break
+        }
+        if header.starts_with("content-length: ") {
+            length = usize.parse(header.trim_prefix("content-length: ")) ?? 0
+        }
+    }
+    var body = List<u8>.filled(length, 0)
+    var got: usize = 0
+    for got < length {
+        let n: ?[]u8 = try input->read(mut body[got..], io)
+        if n == null {
+            return std::IoError.Other
+        }
+        got += n.len()
+    }
+    return String.from(own body)
+}
+
+test "a status line and headers by line, then a body by its length" (sim: testing::World) {
+    let sent = "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: 11\r\n\r\nhello\nworldHTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok"
+    let io: std::Io = sim.io()
+    for size in [_]usize([1, 3, 20, 64, 4096]) {
+        var input = std::BufferedReader<Pieces>.new(Pieces{ text: sent.clone(), at: 0, size: size })
+        let first: String = try response(mut input, io)
+        testing::expect_eq(first, "hello\nworld")
+        let second: String = try response(mut input, io)
+        testing::expect_eq(second, "ok")
+        var buf = List<u8>.filled(8, 0)
+        let end: ?[]u8 = try input->read(mut buf, io)
+        testing::expect(end == null)
+    }
+}
+
+// The number of bytes left in any stream.
+fn count_bytes(from: mut std::Reader, io: std::Io) usize!std::IoError {
+    var buf = List<u8>.filled(16, 0)
+    var total: usize = 0
+    for {
+        let n: ?[]u8 = try from->read(mut buf, io)
+        if n == null {
+            return total
+        }
+        total += n.len()
+    }
+}
+
+test "a buffered reader is a std::Reader, as the stream it owns" (sim: testing::World) {
+    let pieces = Pieces{ text: "first\nthe rest is read as bytes, all 39 of it", at: 0, size: 9 }
+    var input = std::BufferedReader<Pieces>.new(own pieces)
+    let io: std::Io = sim.io()
+    let first: ?String = try input->read_line(64, io)
+    testing::expect_eq(first, "first")
+    let rest: usize = try count_bytes(mut input, io)
+    testing::expect_eq(rest, 39)
+    // A reader of a reader: the type argument is any `std::Reader`.
+    let inner = std::BufferedReader<Pieces>.new(Pieces{ text: "a\nb\n", at: 0, size: 1 })
+    var outer = std::BufferedReader<std::BufferedReader<Pieces>>.new(own inner)
+    let a: ?String = try outer->read_line(64, io)
+    testing::expect_eq(a, "a")
+    let b: ?String = try outer->read_line(64, io)
+    testing::expect_eq(b, "b")
+}
+
+// Gives "par", fails once with `fails`, then gives "tial\nnext\n".
+struct Stalls implements std::Reader {
+    fails: std::IoError,
+    step: usize,
+}
+
+fn (s: mut Stalls)->read(buf: mut []u8, _: std::Io) ?[]u8!std::IoError in buf {
+    s.step += 1
+    let text: String
+    match s.step {
+        1 => text = "par"
+        2 => return s.fails
+        3 => text = "tial\nnext\n"
+        _ => return null
+    }
+    buf[..<text.len()] = text
+    return buf[..<text.len()]
+}
+
+// `Cancelled` and `TimedOut` say the `io` a call went through stopped, not that the stream
+// failed: the part of a line read stays in the reader, and the next call goes on from it.
+test "a read cancelled in the middle of a line goes on through a live io" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    for fails in [std::IoError.Cancelled, std::IoError.TimedOut] {
+        var input = std::BufferedReader<Stalls>.new(Stalls{ fails: fails, step: 0 })
+        testing::expect_err(input->read_line(64, io), fails)
+        let line: ?String = try input->read_line(64, io)
+        testing::expect_eq(line, "partial")
+        let next: ?String = try input->read_line(64, io)
+        testing::expect_eq(next, "next")
+    }
+}
+
+test "any other failure of the stream sticks, for lines and bytes" (sim: testing::World) {
+    var input = std::BufferedReader<Stalls>.new(Stalls{ fails: std::IoError.Device, step: 0 })
+    let io: std::Io = sim.io()
+    testing::expect_err(input->read_line(64, io), std::IoError.Device)
+    testing::expect_err(input->read_line(64, io), std::IoError.Device)
+    var buf = List<u8>.filled(8, 0)
+    let failed: ?[]u8!std::IoError = input->read(mut buf, io)
+    testing::expect_eq(failed.error, std::IoError.Device)
+}
+
+// A call through an `io` that has stopped fails at once, whatever the reader holds
+// A read through a live capability still gives the byte.
+test "a read through a stopped io fails with a line in the buffer" (sim: testing::World) {
+    sim.set_stdin("one\ntwo\nrest")
+    let io: std::Io = sim.io()
+    var input = std::BufferedReader<fs::FileReader>.new(fs::FileReader.stdin(io))
+    let first: ?String = try input->read_line(64, io)
+    testing::expect_eq(first, "one")
+    let io_timed: std::Io = io.within(1s)
+    try time::sleep(2s, io)
+    var buf = List<u8>.filled(8, 0)
+    testing::expect_err(input->read_line(64, io_timed), std::IoError.TimedOut)
+    let failed: ?[]u8!std::IoError = input->read(mut buf, io_timed)
+    testing::expect_eq(failed.error, std::IoError.TimedOut)
+    let second: ?String = try input->read_line(64, io)
+    testing::expect_eq(second, "two")
+    let rest: ?[]u8 = try input->read(mut buf, io)
+    testing::expect(rest != null && rest.len() == 4)
+    testing::expect(rest != null && rest == "rest".bytes())
+}
+
+test "a write past the buffer goes straight through" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var out = std::BufferedWriter<fs::FileWriter>.new(fs::FileWriter.stdout(io))
+    try out->write("a", io)
+    let long = List<u8>.filled(5000, 98)
+    try out->write(long, io)
+    testing::expect_eq(sim.stdout().len(), 5001)
+    try out->write("c", io)
+    testing::expect_eq(sim.stdout().len(), 5001)
+    try (own out).finish(io)
+    testing::expect_eq(sim.stdout().len(), 5002)
+}
+
+test "a file read in pieces" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var to = try fs::FileWriter.open("five.txt", fs::IfExists.Truncate, io)
+    try to->write("hello", io)
+    var from = try fs::FileReader.open("five.txt", io)
+    var buf = List<u8>.filled(2, 0)
+    let first: ?[]u8 = try from->read(mut buf, io)
+    testing::expect(first != null && first.len() == 2)
+    testing::expect_eq(buf, List<u8>.from([104, 101]))
+    let second: ?[]u8 = try from->read(mut buf, io)
+    testing::expect(second != null && second.len() == 2)
+    let third: ?[]u8 = try from->read(mut buf[0..<1], io)
+    testing::expect(third != null && third.len() == 1)
+    testing::expect_eq(buf, List<u8>.from([111, 108]))
+    let end: ?[]u8 = try from->read(mut buf, io)
+    testing::expect(end == null)
+}
+
+test "standard input read whole" (sim: testing::World) {
+    sim.set_stdin("all of it\n")
+    let io: std::Io = sim.io()
+    var from = fs::FileReader.stdin(io)
+    let text: String = try from->read_all(1024 * 1024, io)
+    testing::expect_eq(text, "all of it\n")
+    let rest: String = try from->read_all(1024 * 1024, io)
+    testing::expect_eq(rest, "")
+}

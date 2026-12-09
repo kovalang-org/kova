@@ -1,0 +1,545 @@
+// `tls::Connection`: a TLS 1.3 or 1.2 connection over a `net::Connection`, a `std::Reader` and a
+// `std::Writer` of the application's data. Records are read whole into a buffer before one
+// is opened, so if `io` stops a read partway through a record, the next read resumes
+// with the bytes already buffered. Any other failure persists across later calls. This
+// includes a write stopped partway, which may have sent only part of a record.
+import std
+import std::crypto
+import std::net
+import std::os
+
+// The most bytes a record holds as it arrives: its header, then a sealed body, TLS 1.2's the
+// longer.
+const MAX_RECORD: usize = HEADER_LEN + MAX_SEALED12
+
+// The most records in a row a peer may send that give the reader nothing, empty ones,
+// tickets, KeyUpdates and TLS 1.2's warning alerts, or the handshake a change_cipher_spec, as
+// Go's `maxUselessRecords` (Go counts KeyUpdates among them too; BoringSSL allows 32
+// KeyUpdates): past them, `UnexpectedMessage`.
+const MAX_USELESS: usize = 16
+
+// The level of an alert (RFC 5246, 7.2): every alert of TLS 1.3 is fatal but close_notify,
+// which is a warning (RFC 8446, 6). This side sends TLS 1.2's no_renegotiation fatal too, as
+// BoringSSL, since the connection ends with it: RFC 5246 has it a warning where one goes on.
+const WARNING: u8 = 1
+const FATAL: u8 = 2
+
+// The alert user_canceled (RFC 8446, 6.1), which a peer may send before its close_notify.
+const USER_CANCELED: u8 = 90
+
+// The alert insufficient_security (RFC 8446, 6.2), which a server may send, as
+// handshake_failure, where it shares no suite with the client.
+const INSUFFICIENT_SECURITY: u8 = 71
+
+// A TLS connection of a client, after its handshake: what it reads is the server's
+// application data, opened and checked, and what it writes goes sealed. `close(io)` ends it:
+// it sends close_notify, which tells the peer the data is whole. Dropped without it, the
+// connection closes, and the peer sees it end with no close_notify, as it would a
+// truncation. A peer that ends with no close_notify is `std::IoError.Reset`.
+pub struct Connection implements std::Reader, std::Writer {
+    conn: net::Connection,
+    // The peer's bytes read and not yet a whole record: `input[..<have]`.
+    input: List<u8>,
+    have: usize,
+    // The keys of the stage the connection is at: none before the ServerHello, then the
+    // handshake's, then the application's.
+    keys: ?RecordKeys,
+    // Handshake bytes read and not yet a whole message.
+    messages: List<u8>,
+    // Application data opened and not yet given: `plain[taken..]`.
+    plain: List<u8>,
+    taken: usize,
+    // The peer has sent its close_notify: the reader gives null from now on.
+    closed: bool,
+    // The peer has asked for this side's KeyUpdate (RFC 8446, 4.6.3): the next write sends
+    // it first.
+    update_owed: bool,
+    // A failure every later call returns.
+    failed: ?std::IoError,
+    // The records `sealed` gave last are going, and haven't all gone (`sent`): nothing this
+    // side sends may follow them yet.
+    writing: bool,
+    // The description of the alert the peer ended the handshake with, once it has sent one
+    // (RFC 8446, 6).
+    peer_alert: ?u8,
+    // The version the server chose, TLS13 or TLS12; 0 before its ServerHello.
+    version: u16,
+    // TLS 1.2's read side still in the clear, its key set: from this client's
+    // ChangeCipherSpec to the server's (RFC 5246, 7.1).
+    read_clear: bool,
+}
+
+// Shakes hands with the server at the other end of `conn`, which it owns from now on, as a
+// client, and gives the connection that carries the program's data. `name` is the server's
+// name, a host name the server's certificate must list, sent in the ClientHello (SNI), or
+// an IP address, its certificate's, sent nowhere; its certificate must chain to one of
+// `roots`, at the wall time of `io`'s world. It offers TLS 1.3 and 1.2, which the server
+// chooses between, and AES-GCM where the machine runs it (`crypto::aes_gcm_available()`),
+// else ChaCha20-Poly1305 alone, which a server that takes AES-GCM alone refuses:
+// `TlsNeedsAesGcm`. A certificate refused is `CertificateUntrusted`,
+// `CertificateExpired` or `CertificateWrongName`; any other failure of the handshake is
+// `TlsFailed`, after the alert that says why, as the peer's alert is; the stream ended in it
+// is `Reset`; a stop of `io` is `Cancelled` or `TimedOut`. A failed handshake drops `conn`.
+pub fn Connection.client(
+    conn: own net::Connection,
+    name: String,
+    roots: Roots,
+    io: std::Io,
+) Connection!std::IoError {
+    let suites: List<Suite> = offered_suites(crypto::aes_gcm_available())
+    return try handshake_client(own conn, name, roots, suites, io)
+}
+
+// A connection over `conn`, with no record read yet nor keys.
+fn Connection.over(conn: own net::Connection) Connection {
+    return Connection{
+        conn: own conn,
+        input: List<u8>.filled(MAX_RECORD, 0),
+        have: 0,
+        keys: null,
+        messages: List<u8>.new(),
+        plain: List<u8>.new(),
+        taken: 0,
+        closed: false,
+        update_owed: false,
+        failed: null,
+        writing: false,
+        peer_alert: null,
+        version: 0,
+        read_clear: false,
+    }
+}
+
+// Puts the server's next bytes in `buf` and gives the filled prefix, at least one byte, or null once it has
+// sent close_notify. A `buf` of no bytes panics.
+#must_use
+pub fn (c: mut Connection)->read(buf: mut []u8, io: std::Io) ?[]u8!std::IoError in buf {
+    if buf.len() == 0 {
+        panic("conn->read(mut buf, io) with a `buf` of no bytes, which can hold none: give it room, as `List<u8>.filled(4096, 0)`")
+    }
+    try c.ready(io)
+    var useless: usize = 0
+    for c.taken == c.plain.len() {
+        if c.closed {
+            return null
+        }
+        if useless > MAX_USELESS {
+            return c->abort(Alert.UnexpectedMessage, io)
+        }
+        useless += 1
+        try c->take_record(io)
+    }
+    var n: usize = c.plain.len() - c.taken
+    if n > buf.len() {
+        n = buf.len()
+    }
+    buf[0..<n] = c.plain[c.taken..<(c.taken + n)]
+    c.taken += n
+    return buf[..<n]
+}
+
+// Reads the peer's next record and takes it in: its data kept for the reader, a handshake
+// message after the handshake or an alert heard; any other type ends the connection.
+fn (c: mut Connection)->take_record(io: std::Io) !std::IoError {
+    let record: Opened = try c->next_record(io)
+    if record.content_type == HANDSHAKE {
+        try c->after_handshake(record.content, io)
+    } else if c.messages.len() > 0 {
+        // Part of a handshake message, then a record of another type (RFC 8446, 5.1).
+        return c->abort(Alert.UnexpectedMessage, io)
+    } else if record.content_type == APPLICATION_DATA {
+        c.plain = own record.content
+        c.taken = 0
+    } else if record.content_type == ALERT {
+        try c->heard(record.content, io)
+    } else {
+        return c->abort(Alert.UnexpectedMessage, io)
+    }
+}
+
+// Takes in the records the peer has sent so far, waiting only for the rest of one begun, and
+// gives whether a read now gives something with no wait for the peer: data, or the end its
+// close_notify makes. `std::http`'s client asks it where the peer is heard while a request
+// goes, as a NewSessionTicket or a KeyUpdate is no answer.
+fn (c: mut Connection)->arrived(io: std::Io) bool!std::IoError {
+    try c.ready(io)
+    var useless: usize = 0
+    for c.taken == c.plain.len() && !c.closed {
+        if !c.whole_record() && !os::net_stale(io.world(), c.conn.socket()) {
+            return false
+        }
+        if useless > MAX_USELESS {
+            return c->abort(Alert.UnexpectedMessage, io)
+        }
+        useless += 1
+        try c->take_record(io)
+    }
+    return true
+}
+
+// Whether it holds nothing read past what it gave, a part of a record included, has neither
+// ended nor failed, and sent all it sealed (`std`'s own): `std::http`'s client keeps such a
+// connection for the next request.
+fn (c: Connection).drained() bool {
+    return c.have == 0 && c.taken == c.plain.len() && !c.closed && c.failed == null && !c.writing
+}
+
+// Whether the peer's bytes read hold a whole record.
+fn (c: Connection).whole_record() bool {
+    if c.have < HEADER_LEN {
+        return false
+    }
+    let length = usize(u16.from_big_endian(c.input[3..<5]))
+    return c.have - HEADER_LEN >= length
+}
+
+// Writes all of `bytes` to the server, sealed, in records of at most 2^14 bytes each, after
+// this side's KeyUpdate where one is owed or due (`update_write`). A failure, a stop partway
+// included, is the connection's from then on: part of a record may have gone.
+pub fn (c: mut Connection)->write(bytes: []u8, io: std::Io) !std::IoError {
+    let records: List<u8> = try c->sealed(bytes, io)
+    if records.len() == 0 {
+        return
+    }
+    let wrote: !std::IoError = c.conn->write(records, io)
+    if wrote.error != null {
+        c.failed = wrote.error
+        return wrote.error
+    }
+    c->sent()
+}
+
+// The records that carry `bytes`, sealed, as `write` sends them, none for no bytes: so
+// `std::http`'s client sends them itself, watching for the peer's answer, and says when they
+// have all gone (`sent`). The records sealed are the connection's from then on: a failure to
+// send them all is its caller's to keep, and until they have gone, an abort sends no alert.
+fn (c: mut Connection)->sealed(bytes: []u8, io: std::Io) List<u8>!std::IoError {
+    try c.ready(io)
+    var records = List<u8>.new()
+    var at: usize = 0
+    for at < bytes.len() {
+        var n: usize = bytes.len() - at
+        if n > MAX_CONTENT {
+            n = MAX_CONTENT
+        }
+        c->update_write(mut records)
+        records->append(c->seal(APPLICATION_DATA, bytes[at..<(at + n)]))
+        at += n
+    }
+    if records.len() > 0 {
+        // No bytes sealed leave `writing` as it was: a write cut short before stays unsent.
+        c.writing = true
+    }
+    return records
+}
+
+// The records `sealed` gave last have all gone: what this side sends itself, as an abort's
+// alert, may follow them.
+fn (c: mut Connection)->sent() {
+    c.writing = false
+}
+
+// Adds this side's KeyUpdate to `records`, sealed, then updates the write key, where the peer
+// asked for one, or where the key has room for one record more only, its suite's limit
+// next (RFC 8446, 4.6.3, 5.5). Called before each record of data, it sends one however many
+// KeyUpdates asked, before the next data, as 4.6.3 asks; never from a read, which so never
+// waits for the peer to read.
+fn (c: mut Connection)->update_write(records: mut List<u8>) {
+    if c.keys == null || (!c.update_owed && !c.keys.write.due()) {
+        return
+    }
+    records->append(c.keys->update_write())
+    c.update_owed = false
+}
+
+// Ends the connection: sends close_notify, which tells the server that what this side wrote
+// is whole, then drops it. A connection that has failed sends nothing and gives its failure.
+pub fn (c: own Connection).close(io: std::Io) !std::IoError {
+    try c.ready(io)
+    try c->send(ALERT, [WARNING, Alert.CloseNotify.code()], io)
+}
+
+// Fails where a call can't go on: after a failure, with it again; and through an `io` that
+// has stopped, with its reason, whatever is buffered.
+fn (c: Connection).ready(io: std::Io) !std::IoError {
+    let failed: ?std::IoError = c.failed
+    if failed != null {
+        return failed
+    }
+    try std::IoError.of(os::stopped(io.stop()))
+}
+
+// Reads the peer's next record whole, and gives it opened: as it came before the keys are
+// set, else under the read key. A change_cipher_spec comes as it is under a key too, for the
+// handshake to pass over (RFC 8446, 5).
+fn (c: mut Connection)->next_record(io: std::Io) Opened!std::IoError {
+    for c.have < HEADER_LEN {
+        try c->fill(io)
+    }
+    var header = [5]u8.filled(0)
+    header[..] = c.input[..<HEADER_LEN]
+    let clear: bool = c.keys == null || c.read_clear
+    let parsed: Header!Refused = Header.parse(header, !clear && c.version == TLS12)
+    if parsed.error != null {
+        return c->abort(parsed.error.alert(), io)
+    }
+    let end: usize = HEADER_LEN + parsed.length
+    for c.have < end {
+        try c->fill(io)
+    }
+    let content_type: u8 = header[0]
+    let opened: Opened
+    if c.keys == null || c.read_clear || content_type == CHANGE_CIPHER_SPEC {
+        if content_type == APPLICATION_DATA {
+            return c->abort(Alert.UnexpectedMessage, io)
+        }
+        opened = Opened{ content_type: content_type, content: c.input[HEADER_LEN..<end].clone() }
+    } else {
+        let unsealed: Opened!Refused = c.keys.read->open(header, c.input[HEADER_LEN..<end])
+        if unsealed.error != null {
+            return c->abort(unsealed.error.alert(), io)
+        }
+        opened = own unsealed
+    }
+    c.input[..<(c.have - end)] = c.input[end..<c.have]
+    c.have -= end
+    return opened
+}
+
+// Reads more of the peer's bytes into the buffer, which has room for the rest of the record
+// it holds. The stream's end is `Reset`: a peer ends with close_notify.
+fn (c: mut Connection)->fill(io: std::Io) !std::IoError {
+    let got: ?[]u8!std::IoError = c.conn->read(mut c.input[c.have..], io)
+    if got.error != null {
+        return c->lost(got.error)
+    }
+    if got == null {
+        return c->lost(std::IoError.Reset)
+    }
+    c.have += got.len()
+}
+
+// The failure `e` of the connection under it, kept for every later call unless it says only
+// that the `io` stopped.
+fn (c: mut Connection)->lost(e: std::IoError) std::IoError {
+    if e != std::IoError.Cancelled && e != std::IoError.TimedOut {
+        c.failed = e
+    }
+    return e
+}
+
+// The record of `content`, of type `content_type`: as it is before the keys are set, and a
+// change_cipher_spec always; else sealed under the write key.
+fn (c: mut Connection)->seal(content_type: u8, content: []u8) List<u8> {
+    if c.keys == null || content_type == CHANGE_CIPHER_SPEC {
+        return plain_record(content_type, LEGACY_VERSION, content)
+    }
+    return c.keys.write->seal(content_type, content, 0)
+}
+
+// The record of `content`, of type `content_type`, as it is, naming `version`.
+fn plain_record(content_type: u8, version: u16, content: []u8) List<u8> {
+    var record = List<u8>.new()
+    record->push(content_type)
+    put16(mut record, version)
+    put_vector16(mut record, content)
+    return record
+}
+
+// Sends `content`, of type `content_type`, in one record.
+fn (c: mut Connection)->send(content_type: u8, content: []u8, io: std::Io) !std::IoError {
+    let record: List<u8> = c->seal(content_type, content)
+    try c.conn->write(record, io)
+}
+
+// Ends the connection for `alert`, which it sends the peer as well as it can, and gives
+// `TlsFailed`, the connection's failure from now on. While `std::http`'s client sends records
+// `sealed` gave it (`writing`), the connection fails with no alert sent, never to be: it would
+// land inside a record sent in part, or follow records the peer never gets, sealed past their
+// sequence numbers, and the client stops sending them at the failure. BoringSSL holds its
+// alert until its write buffer drains; a write cut short never drains.
+fn (c: mut Connection)->abort(alert: Alert, io: std::Io) std::IoError {
+    return c->abort_as(alert, std::IoError.TlsFailed, io)
+}
+
+// Ends the connection for `alert`, as `abort`, with the failure `e`.
+fn (c: mut Connection)->abort_as(alert: Alert, e: std::IoError, io: std::Io) std::IoError {
+    if c.failed == null {
+        c.failed = e
+        if c.writing {
+            return e
+        }
+        let sent: !std::IoError = c->send(ALERT, [FATAL, alert.code()], io)
+        if sent.error != null {
+            return e
+        }
+    }
+    return e
+}
+
+// The peer's next handshake message, whole, read from as many records as it takes. A
+// change_cipher_spec before the server's Finished, sent only for middleboxes, is passed over
+// (RFC 8446, 5), but in TLS 1.2, where it turns a key on (`change_cipher_spec`); a warning
+// alert, unless TLS 1.3 is chosen (`passed_over`). Any other record, an alert among them, ends
+// the handshake: the peer's alert is `TlsFailed`, with none sent back.
+fn (c: mut Connection)->next_message(io: std::Io) List<u8>!std::IoError {
+    var useless: usize = 0
+    for {
+        let whole: ?List<u8>!Alert = c->take_message()
+        if whole.error != null {
+            return c->abort(whole.error, io)
+        }
+        if whole != null {
+            return whole
+        }
+        let record: Opened = try c->next_record(io)
+        if record.content_type == HANDSHAKE && record.content.len() > 0 {
+            c.messages->append(own record.content)
+        } else if (
+            ((record.middlebox() && c.version != TLS12) || c.passed_over(record))
+            && c.messages.len() == 0
+            && useless < MAX_USELESS
+        ) {
+            useless += 1
+        } else if record.content_type == ALERT {
+            return c->heard_in_handshake(record)
+        } else {
+            return c->abort(Alert.UnexpectedMessage, io)
+        }
+    }
+}
+
+// The peer's alert `record` in the handshake, which ends it: `TlsFailed`, with none sent back.
+fn (c: mut Connection)->heard_in_handshake(record: Opened) std::IoError {
+    if record.content.len() == 2 {
+        c.peer_alert = record.content[1]
+    }
+    c.failed = std::IoError.TlsFailed
+    return std::IoError.TlsFailed
+}
+
+// Whether `record` is an alert a reader passes over: a warning but close_notify, which TLS
+// 1.2 allows a peer to send (RFC 5246, 7.2), as Go and BoringSSL pass it over, before the
+// server has chosen its version too. TLS 1.3 has none: its alerts but close_notify and
+// user_canceled are fatal, whatever their level (RFC 8446, 6).
+fn (c: Connection).passed_over(record: Opened) bool {
+    return (
+        c.version != TLS13
+        && record.content_type == ALERT
+        && record.content.len() == 2
+        && record.content[0] == WARNING
+        && record.content[1] != Alert.CloseNotify.code()
+    )
+}
+
+// Fails the handshake unless the message `got` is of type `kind`.
+fn (c: mut Connection)->expect(got: []u8, kind: u8, io: std::Io) !std::IoError {
+    if got[0] != kind {
+        return c->abort(Alert.UnexpectedMessage, io)
+    }
+}
+
+// The next whole message the handshake bytes hold, taken from them; null while they hold part
+// of one. One longer than a peer may send is refused as soon as its header is there.
+fn (c: mut Connection)->take_message() ?List<u8>!Alert {
+    if c.messages.len() < 4 {
+        return null
+    }
+    var r = Cursor.over(c.messages)
+    let kind: u8 = try r->byte(c.messages)
+    let n: usize = try r->uint24(c.messages)
+    let most: usize
+    if kind == CERTIFICATE {
+        most = MAX_CERTIFICATE
+    } else {
+        most = MAX_MESSAGE
+    }
+    if n > most {
+        return Alert.IllegalParameter
+    }
+    if r.end - r.at < n {
+        return null
+    }
+    let whole: List<u8> = c.messages[..<(4 + n)].clone()
+    c.messages->drop_first(4 + n)
+    return whole
+}
+
+// The handshake bytes `content` of a record after the handshake (RFC 8446, 4.6): a
+// NewSessionTicket is read for its shape and dropped, as this client resumes no session; a
+// KeyUpdate updates the read key, and where it asks for this side's, the next write sends it
+// (`update_write`). A KeyUpdate changes the key, so it ends its record (5.1). In TLS 1.2, a
+// HelloRequest, the server's ask to renegotiate, is refused: no_renegotiation, and the
+// connection ends, as BoringSSL's and Go's (RFC 5246, 7.4.1.1; RFC 5746, 4.2). An
+// empty record, or any other message, a CertificateRequest among them (this client offers no
+// post-handshake authentication, 4.6.2), ends the connection, unexpected_message.
+fn (c: mut Connection)->after_handshake(content: []u8, io: std::Io) !std::IoError {
+    if content.len() == 0 {
+        return c->abort(Alert.UnexpectedMessage, io)
+    }
+    c.messages->append(content)
+    for {
+        let whole: ?List<u8>!Alert = c->take_message()
+        if whole.error != null {
+            return c->abort(whole.error, io)
+        }
+        if whole == null {
+            return
+        }
+        if c.version == TLS12 {
+            if whole[0] != HELLO_REQUEST {
+                return c->abort(Alert.UnexpectedMessage, io)
+            }
+            if whole.len() != 4 {
+                return c->abort(Alert.DecodeError, io)
+            }
+            return c->abort(Alert.NoRenegotiation, io)
+        } else if whole[0] == NEW_SESSION_TICKET {
+            let ticket: !Alert = read_new_session_ticket(whole)
+            if ticket.error != null {
+                return c->abort(ticket.error, io)
+            }
+        } else if whole[0] == KEY_UPDATE {
+            let requested: bool!Alert = read_key_update(whole)
+            if requested.error != null {
+                return c->abort(requested.error, io)
+            }
+            if c.messages.len() > 0 || c.keys == null {
+                return c->abort(Alert.UnexpectedMessage, io)
+            }
+            c.keys.read = c.keys.read.updated()
+            if requested {
+                c.update_owed = true
+            }
+        } else {
+            return c->abort(Alert.UnexpectedMessage, io)
+        }
+    }
+}
+
+// The peer's alert `content` after the handshake (RFC 8446, 6): close_notify ends what it
+// sends; user_canceled, which comes before one, is passed over, as is a TLS 1.2 warning
+// (RFC 5246, 7.2); any other ends the connection, `TlsFailed`, with none sent back.
+fn (c: mut Connection)->heard(content: []u8, io: std::Io) !std::IoError {
+    if content.len() != 2 {
+        return c->abort(Alert.DecodeError, io)
+    }
+    if content[1] == Alert.CloseNotify.code() {
+        c.closed = true
+        return
+    }
+    if content[1] == USER_CANCELED || (c.version == TLS12 && content[0] == WARNING) {
+        return
+    }
+    c.failed = std::IoError.TlsFailed
+    return std::IoError.TlsFailed
+}
+
+// Whether `record` is the change_cipher_spec a peer sends only for middleboxes, one byte, 1.
+fn (record: Opened).middlebox() bool {
+    return (
+        record.content_type == CHANGE_CIPHER_SPEC
+        && record.content.len() == 1
+        && record.content[0] == 1
+    )
+}

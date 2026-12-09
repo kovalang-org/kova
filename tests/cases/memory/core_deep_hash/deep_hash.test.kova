@@ -1,0 +1,116 @@
+import std
+import std::testing
+
+// A derived hash walks a value of any depth in constant native stack. Each expected hash is
+// folded bottom-up in a loop from the recipe in `std`'s map: a struct starts from 0, a variant
+// from its number's hash, each field's hash is mixed in order, an absent optional is a constant
+// and an array mixes its items from 0.
+
+fn mix(prefix: u64, field: u64) u64 {
+    var x: u64 = (prefix *% 0x9e3779b97f4a7c15) +% field
+    x = (x ^ (x >> 30)) *% 0xbf58476d1ce4e5b9
+    x = (x ^ (x >> 27)) *% 0x94d049bb133111eb
+    return x ^ (x >> 31)
+}
+
+const ABSENT: u64 = 0x9e3779b97f4a7c15
+
+// A variant whose payload is boxed.
+struct Node implements std::Equality, std::Hash {
+    v: u64,
+    next: Tail,
+}
+
+enum Tail implements std::Equality, std::Hash {
+    End,
+    More {
+        n: indirect Node,
+    },
+}
+
+fn chain(n: u64) Tail {
+    var t = Tail.End
+    for i in 0..<n {
+        t = Tail.More{ n: Node{ v: i, next: own t } }
+    }
+    return t
+}
+
+fn chain_hash(n: u64) u64 {
+    var h = u64(0).hash()
+    for i in 0..<n {
+        h = mix(u64(1).hash(), mix(mix(0, i.hash()), h))
+    }
+    return h
+}
+
+// An optional field, with a field after the boxed one.
+struct Pair implements std::Equality, std::Hash {
+    name: String,
+    next: ?Link,
+}
+
+struct Link implements std::Equality, std::Hash {
+    pair: indirect Pair,
+    weight: u8,
+}
+
+fn pairs(n: u64) Pair {
+    var p = Pair{ name: "end".clone(), next: null }
+    for _ in 0..<n {
+        p = Pair{ name: "p".clone(), next: Link{ pair: own p, weight: 7 } }
+    }
+    return p
+}
+
+fn pairs_hash(n: u64) u64 {
+    var h: u64 = mix(mix(0, "end".hash()), ABSENT)
+    for _ in 0..<n {
+        h = mix(mix(0, "p".hash()), mix(mix(0, h), u8(7).hash()))
+    }
+    return h
+}
+
+// An array of variants, the boxed one first.
+struct Tree implements std::Equality, std::Hash {
+    label: u8,
+    kids: [2]Branch,
+}
+
+enum Branch implements std::Equality, std::Hash {
+    Leaf,
+    Fork {
+        t: indirect Tree,
+    },
+}
+
+fn tree(n: u64) Tree {
+    var t = Tree{ label: 0, kids: [Branch.Leaf, Branch.Leaf] }
+    for _ in 0..<n {
+        t = Tree{ label: 1, kids: [Branch.Fork{ t: own t }, Branch.Leaf] }
+    }
+    return t
+}
+
+fn tree_hash(n: u64) u64 {
+    let leaf = u64(0).hash()
+    var h: u64 = mix(mix(0, u8(0).hash()), mix(mix(0, leaf), leaf))
+    for _ in 0..<n {
+        h = mix(mix(0, u8(1).hash()), mix(mix(0, mix(u64(1).hash(), h)), leaf))
+    }
+    return h
+}
+
+test "shallow recursive values hash as their fields fold" {
+    for n in 0..<4 {
+        testing::expect(chain(u64(n)).hash() == chain_hash(u64(n)))
+        testing::expect(pairs(u64(n)).hash() == pairs_hash(u64(n)))
+        testing::expect(tree(u64(n)).hash() == tree_hash(u64(n)))
+    }
+}
+
+test "deep recursive values hash as their fields fold" {
+    testing::expect(chain(100000).hash() == chain_hash(100000))
+    testing::expect(pairs(100000).hash() == pairs_hash(100000))
+    testing::expect(tree(100000).hash() == tree_hash(100000))
+}

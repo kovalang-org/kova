@@ -1,0 +1,103 @@
+import std
+import std::http
+import std::net
+import std::testing
+import std::time
+
+// On the real OS, at 127.0.0.1, port 0: one stream, then the shutdown.
+test "one stream on the real network" (io: std::Io) {
+    var listener = try net::Listener.open("127.0.0.1:0", io)
+    let address = "127.0.0.1:${listener.port()}"
+    let channel = std::Channel<String>.new(1)
+    let app = App{
+        feed: Feed{ events: own channel.receiver },
+        shutdown: std::Stop.new(),
+        notes: std::Mutex<List<String>>.new(List<String>.new()),
+    }
+    let got: List<String>
+    taskgroup (io) {
+        spawn http::serve(
+            mut listener,
+            own routes(),
+            app,
+            http::Limits{ .. },
+            app.shutdown,
+            http::report_faults_to_stderr,
+            io,
+        )
+        got = try spawn hello_once(address, app.shutdown, io)
+    }
+    testing::expect_eq(got[0], "HTTP/1.1 200 OK\ntransfer-encoding: chunked\n\n")
+    testing::expect_eq(got[1], "hello")
+    testing::expect_eq(got[2], "end")
+}
+
+fn hello_once(address: String, shutdown: std::Stop, io: std::Io) List<String>!std::IoError {
+    let got: List<String>!std::IoError = read_hello(address, io)
+    shutdown.request()
+    if got.error != null {
+        return got.error
+    }
+    return got
+}
+
+fn read_hello(address: String, io: std::Io) List<String>!std::IoError {
+    var got = List<String>.new()
+    var c = try Client.open(address, io)
+    try c->get("/hello", false, io)
+    let head: String = try c->head(io)
+    got->push(own head)
+    for _ in 0..<2 {
+        let piece: String = try c->chunk(io)
+        got->push(own piece)
+    }
+    return got
+}
+
+// A client that reads the head and then nothing: the stream's write waits `write_time`, then
+// fails, and the exchange is aborted.
+test "a client that reads nothing: the write fails at write_time" (io: std::Io) {
+    var listener = try net::Listener.open("127.0.0.1:0", io)
+    let address = "127.0.0.1:${listener.port()}"
+    let channel = std::Channel<String>.new(1)
+    let app = App{
+        feed: Feed{ events: own channel.receiver },
+        shutdown: std::Stop.new(),
+        notes: std::Mutex<List<String>>.new(List<String>.new()),
+    }
+    let limits = http::Limits{ write_time: 200ms, .. }
+    taskgroup (io) {
+        spawn http::serve(
+            mut listener,
+            own routes(),
+            app,
+            limits,
+            app.shutdown,
+            http::report_faults_to_stderr,
+            io,
+        )
+        try spawn reads_nothing(address, app.shutdown, io)
+    }
+    lock app.notes {
+        testing::expect_eq(app.notes.len(), 1)
+        testing::expect_eq(
+            app.notes[0],
+            "flood: timed out: the time limit of the `io` it went through has passed",
+        )
+    }
+}
+
+fn reads_nothing(address: String, shutdown: std::Stop, io: std::Io) !std::IoError {
+    let got: !std::IoError = head_then_wait(address, io)
+    shutdown.request()
+    if got.error != null {
+        return got.error
+    }
+}
+
+fn head_then_wait(address: String, io: std::Io) !std::IoError {
+    var c = try Client.open(address, io)
+    try c->get("/flood", false, io)
+    try c->head(io)
+    try time::sleep(2s, io)
+}

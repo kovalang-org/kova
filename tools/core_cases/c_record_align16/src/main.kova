@@ -1,0 +1,144 @@
+import c
+import std
+
+struct Nested {
+    prefix: u8,
+    flag: c::struct_flagword,
+    suffix: u8,
+}
+
+#c(never_blocks)
+fn check(f: mut c::struct_flagword, level: u32, count: i32) {
+    if !c::flagword_fill(mut f, level) || c::flagword_level(f) != level || f.count != count {
+        panic("a 16-byte-aligned C record lost its address or its bytes")
+    }
+}
+
+// A variant payload, an optional and an error union: each tag follows the record.
+enum Slot {
+    Empty {
+        pad: u8,
+    },
+    Full {
+        tag: u8,
+        f: c::struct_flagword,
+    },
+}
+
+enum Fail implements std::Error {
+    Bad,
+}
+
+fn maybe(n: i32) ?c::struct_flagword {
+    if n < 0 {
+        return null
+    }
+    var f = c::struct_flagword.zero()
+    f.count = n
+    return f
+}
+
+fn made(n: i32) c::struct_flagword!Fail {
+    if n < 0 {
+        return Fail.Bad
+    }
+    var f = c::struct_flagword.zero()
+    f.count = n
+    return f
+}
+
+// Taken by value and returned through the caller's result storage.
+#c(never_blocks)
+fn bumped(f: c::struct_flagword) c::struct_flagword {
+    var g: c::struct_flagword = f
+    g.count += 1
+    check(mut g, 4, f.count + 1)
+    return g
+}
+
+// Each frame holds an exposed byte and a record; the sum checks every level kept both.
+#c(never_blocks)
+fn deep(n: u32, b: u8) i32 {
+    var odd: u8 = b
+    c::bump(mut odd)
+    var f = c::struct_flagword.zero()
+    f.count = i32(n)
+    check(mut f, n % 8, i32(n))
+    if n == 0 {
+        return f.count + i32(odd)
+    }
+    return deep(n - 1, odd) + f.count
+}
+
+#c(never_blocks)
+fn main() {
+    // A word-aligned exposed slot first, so the record's slot needs padding.
+    var byte: u8 = 0
+    c::bump(mut byte)
+    var f = c::struct_flagword.zero()
+    if !c::flagword_fill(mut f, 5) {
+        panic("a local record is off its alignment")
+    }
+    f.count = 2
+    check(mut f, 5, 2)
+    var copy: c::struct_flagword = f
+    copy.count = 12
+    check(mut copy, 5, 12)
+    check(mut f, 5, 2)
+    var items = [3]c::struct_flagword.filled(c::struct_flagword.zero())
+    for i in 0..<3 {
+        if !c::flagword_fill(mut items[i], u32(i)) {
+            panic("an array item is off its alignment")
+        }
+        items[i].count = i32(i)
+    }
+    for i in 0..<3 {
+        check(mut items[i], u32(i), i32(i))
+    }
+    var nested = Nested{ prefix: byte, flag: f, suffix: 3 }
+    if !c::flagword_fill(mut nested.flag, 7) || nested.prefix != 1 || nested.suffix != 3 {
+        panic("a record field is off its alignment")
+    }
+    check(mut nested.flag, 7, 2)
+    var list = List<c::struct_flagword>.new()
+    for i in 0..<5 {
+        copy.count = i32(i)
+        list->push(copy)
+    }
+    for i in 0..<5 {
+        check(mut list[i], 5, i32(i))
+    }
+    var s = Slot.Full{ tag: 1, f: copy }
+    match s {
+        Slot.Full => {
+            check(mut s.f, 3, 4)
+            var g: c::struct_flagword = bumped(s.f)
+            check(mut g, 6, 5)
+            if s.tag != 1 {
+                panic("a variant's tag field changed")
+            }
+        }
+        Slot.Empty => panic("a variant payload lost its tag")
+    }
+    var o: ?c::struct_flagword = maybe(6)
+    if o == null || maybe(-1) != null {
+        panic("an optional record lost its presence")
+    }
+    check(mut o, 2, 6)
+    var r: c::struct_flagword!Fail = made(8)
+    if r.error != null || made(-1).error == null {
+        panic("an error union of a record lost its tag")
+    }
+    check(mut r, 1, 8)
+    if deep(9, 0) != 45 + 10 {
+        panic("a recursive frame lost a record or a byte")
+    }
+    f = c::struct_flagword.zero()
+    if f.count != 0 || c::flagword_level(f) != 99 {
+        panic("zero() left bytes behind")
+    }
+    c::bump(mut byte)
+    if byte != 2 {
+        panic("the word slot beside the record changed")
+    }
+}

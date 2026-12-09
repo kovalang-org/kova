@@ -1,0 +1,169 @@
+import std
+import std::http
+import std::net
+import std::stdout
+import std::testing
+import std::time
+
+// The site the tests fetch from, at `site:80` on their simulated world: `/{seconds}/{name}`
+// answers `name` once it has taken `seconds`.
+struct Site {}
+
+// Serves the site until `shutdown` happens.
+fn serve_site(listener: mut net::Listener, shutdown: std::Stop, io: std::Io) {
+    http::serve(
+        mut listener,
+        routes(),
+        Site{},
+        http::Limits{ .. },
+        shutdown,
+        http::report_faults_to_stderr,
+        io,
+    )
+}
+
+fn routes() http::Routes<Site> {
+    var table = http::Routes<Site>.new()
+    table->add(http::Method.Get, "/{seconds}/{name}", slow_page)
+    return table
+}
+
+fn slow_page(req: http::Request, _: Site, io: std::Io) http::Response!std::IoError {
+    let seconds = u64.parse(req.parameter("seconds")) ?? 0
+    try time::sleep(i64(seconds) * 1s, io)
+    return http::Response.text(200, req.parameter("name").clone())
+}
+
+// `fetch`'s deadline bounds the call on the fake clock: a server that answers in a second
+// is fetched, one that takes eight is cut off at five.
+test "a five-second deadline bounds a fetch" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var listener = try net::Listener.open("site:80", io)
+    let shutdown = std::Stop.new()
+    let client = http::Client.new(http::ClientConfig.standard())
+    taskgroup (io) {
+        spawn serve_site(mut listener, shutdown, io)
+        let start: std::Instant = time::monotonic(io)
+        let fast: Page = try fetch("http://site/1/fast", client, io)
+        testing::expect_eq(fast.body, "fast")
+        testing::expect_eq(time::monotonic(io) - start, 1s)
+        let slow: Page!std::IoError = fetch("http://site/8/slow", client, io)
+        testing::expect_err(slow, std::IoError.TimedOut)
+        testing::expect_eq(time::monotonic(io) - start, 6s)
+        // The `io` it was made from runs on.
+        testing::expect(!io.timed_out() && !io.cancelled())
+        try stdout::print("still printing\n", io)
+        testing::expect_eq(sim.stdout(), "still printing\n")
+        shutdown.request()
+    }
+}
+
+// Each fetch a task of a block, at once: each bounded by its own five seconds.
+test "fetches at once, each under its deadline" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var listener = try net::Listener.open("site:80", io)
+    let shutdown = std::Stop.new()
+    let client = http::Client.new(http::ClientConfig.standard())
+    taskgroup (io) {
+        spawn serve_site(mut listener, shutdown, io)
+        let start: std::Instant = time::monotonic(io)
+        let urls: [_]String = ["http://site/2/a", "http://site/7/b", "http://site/4/c"]
+        testing::expect_err(fetch_each(urls, client, io), std::IoError.TimedOut)
+        testing::expect_eq(time::monotonic(io) - start, 5s)
+        shutdown.request()
+    }
+}
+
+fn fetch_each(urls: []String, client: http::Client, io: std::Io) List<Page>!std::IoError {
+    var pages = List<Page>.new()
+    taskgroup (io) {
+        for url in urls {
+            pages->push(try spawn fetch(url, client, io))
+        }
+    }
+    return pages
+}
+
+// `transfer`'s one limit bounds its three calls: in time, all three are made; past it the
+// commit fails; and a refused move rolls back through `io`, past the limit too.
+test "one limit for a transfer's three calls" (sim: testing::World) {
+    var db = Db{ takes: 2s, refuse: false, log: "" }
+    let io: std::Io = sim.io()
+    try db->transfer(10, 10s, io)
+    testing::expect_eq(db.log, "begin\nmove 10\ncommit\n")
+    db.log = ""
+    let start: std::Instant = time::monotonic(io)
+    testing::expect_err(db->transfer(10, 5s, io), DbError.Io{ cause: std::IoError.TimedOut })
+    testing::expect_eq(time::monotonic(io) - start, 5s)
+    testing::expect_eq(
+        db.log,
+        "begin\nmove 10\ncommit: timed out: the time limit of the `io` it went through has passed\n",
+    )
+}
+
+test "a transfer's rollback is not under its limit" (sim: testing::World) {
+    var db = Db{ takes: 3s, refuse: false, log: "" }
+    let io: std::Io = sim.io()
+    let start: std::Instant = time::monotonic(io)
+    testing::expect_err(db->transfer(10, 5s, io), DbError.Io{ cause: std::IoError.TimedOut })
+    testing::expect_eq(time::monotonic(io) - start, 8s)
+    testing::expect_eq(
+        db.log,
+        "begin\nmove 10: timed out: the time limit of the `io` it went through has passed\nrollback\n",
+    )
+    db = Db{ takes: 1s, refuse: true, log: "" }
+    testing::expect_err(db->transfer(10, 5s, io), DbError.Refused)
+    testing::expect_eq(db.log, "begin\nmove 10\nrollback\n")
+}
+
+// A request's limit, and a run's: two requests' and a little more.
+const REQUEST_LIMIT: std::Duration = 5s
+
+const RUN_LIMIT: std::Duration = 2 * REQUEST_LIMIT + 2s
+
+// A request's deadline inside a run's: two requests cut off by their own,
+// tried again, then the run's ends the third.
+test "a request's deadline and a run's told apart" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var listener = try net::Listener.open("site:80", io)
+    let shutdown = std::Stop.new()
+    let client = http::Client.new(http::ClientConfig.standard())
+    taskgroup (io) {
+        spawn serve_site(mut listener, shutdown, io)
+        let start: std::Instant = time::monotonic(io)
+        let got: Page!std::IoError = fetch_retrying(
+            "http://site/8/busy",
+            client,
+            RUN_LIMIT,
+            REQUEST_LIMIT,
+            io,
+        )
+        testing::expect_err(got, std::IoError.TimedOut)
+        testing::expect_eq(time::monotonic(io) - start, RUN_LIMIT)
+        testing::expect_eq(
+            sim.stderr(),
+            "attempt 1: timed out: the time limit of the `io` it went through has passed: the request's deadline, again\nattempt 2: timed out: the time limit of the `io` it went through has passed: the request's deadline, again\nattempt 3: timed out: the time limit of the `io` it went through has passed: the run's deadline, the end\n",
+        )
+        shutdown.request()
+    }
+}
+
+test "a request in time needs no retry" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var listener = try net::Listener.open("site:80", io)
+    let shutdown = std::Stop.new()
+    let client = http::Client.new(http::ClientConfig.standard())
+    taskgroup (io) {
+        spawn serve_site(mut listener, shutdown, io)
+        let got: Page = try fetch_retrying(
+            "http://site/3/quick",
+            client,
+            RUN_LIMIT,
+            REQUEST_LIMIT,
+            io,
+        )
+        testing::expect_eq(got.body, "quick")
+        testing::expect_eq(sim.stderr(), "")
+        shutdown.request()
+    }
+}

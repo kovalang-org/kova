@@ -1,0 +1,172 @@
+// `tls::Connection.client` against fake peers on the simulated network (question TLS-f: no
+// handshake completes there): each peer answers the ClientHello with bytes a full handshake
+// never sees, and the client fails with its `std::IoError`, after the alert that says why,
+// which the peer reads. A stop or a time limit of the `io` ends the handshake too.
+import std
+import std::net
+import std::testing
+import std::time
+
+test "a peer that answers in HTTP: TlsFailed, after unexpected_message" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var listener = try net::Listener.open("example.com:443", io)
+    let heard: Heard
+    let outcome: String
+    taskgroup (io) {
+        heard = try spawn peer(mut listener, http_answer, io)
+        outcome = spawn connect("example.com:443", "example.com", io)
+    }
+    testing::expect_eq(outcome, FAILED)
+    testing::expect_eq(heard.rest, alert(10))
+}
+
+fn http_answer(_: []u8) List<u8> {
+    return "HTTP/1.1 400 Bad Request\r\n\r\n".bytes().clone()
+}
+
+test "a peer's alert: TlsFailed, with none sent back" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var listener = try net::Listener.open("example.com:443", io)
+    let heard: Heard
+    let outcome: String
+    taskgroup (io) {
+        heard = try spawn peer(mut listener, handshake_failure, io)
+        outcome = spawn connect("example.com:443", "example.com", io)
+    }
+    testing::expect_eq(outcome, FAILED)
+    testing::expect_eq(heard.rest.len(), 0)
+}
+
+test "a ServerHello of TLS 1.1: TlsFailed, after protocol_version" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var listener = try net::Listener.open("example.com:443", io)
+    let heard: Heard
+    let outcome: String
+    taskgroup (io) {
+        heard = try spawn peer(mut listener, tls11_hello, io)
+        outcome = spawn connect("example.com:443", "example.com", io)
+    }
+    testing::expect_eq(outcome, FAILED)
+    testing::expect_eq(heard.rest, alert(70))
+}
+
+// A ServerHello of TLS 1.1, which has no extensions.
+fn tls11_hello(hello: []u8) List<u8> {
+    return server_hello(hello, 0x0302, 0x1303, "")
+}
+
+test "a ServerHello of a suite not offered: TlsFailed, after illegal_parameter" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    var listener = try net::Listener.open("example.com:443", io)
+    let heard: Heard
+    let outcome: String
+    taskgroup (io) {
+        heard = try spawn peer(mut listener, ccm_hello, io)
+        outcome = spawn connect("example.com:443", "example.com", io)
+    }
+    testing::expect_eq(outcome, FAILED)
+    testing::expect_eq(heard.rest, alert(47))
+}
+
+// A ServerHello of TLS 1.3 that picks TLS_AES_128_CCM_SHA256, which the client doesn't
+// offer.
+fn ccm_hello(hello: []u8) List<u8> {
+    return server_hello(hello, 0x0303, 0x1304, tls13_extensions())
+}
+
+test "a ServerHello with an extension not asked for: TlsFailed, after unsupported_extension" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    var listener = try net::Listener.open("example.com:443", io)
+    let heard: Heard
+    let outcome: String
+    taskgroup (io) {
+        heard = try spawn peer(mut listener, ticket_hello, io)
+        outcome = spawn connect("example.com:443", "example.com", io)
+    }
+    testing::expect_eq(outcome, FAILED)
+    testing::expect_eq(heard.rest, alert(110))
+}
+
+// A ServerHello of TLS 1.3 with `pre_shared_key`, which the client didn't send.
+fn ticket_hello(hello: []u8) List<u8> {
+    var extensions: List<u8> = tls13_extensions()
+    extensions->append([u8(0), 41, 0, 2, 0, 0])
+    return server_hello(hello, 0x0303, 0x1303, extensions)
+}
+
+test "the stream ended in the handshake: Reset" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var listener = try net::Listener.open("example.com:443", io)
+    let outcome: String
+    taskgroup (io) {
+        try spawn peer_ends(mut listener, half_a_header, io)
+        outcome = spawn connect("example.com:443", "example.com", io)
+    }
+    testing::expect_eq(outcome, "std::IoError.Reset: the connection was reset by the peer")
+}
+
+// The first 3 bytes of a record's header.
+fn half_a_header(_: []u8) List<u8> {
+    return List<u8>.from([u8(22), 3, 3])
+}
+
+test "a record past 2^14 bytes: TlsFailed, after record_overflow" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var listener = try net::Listener.open("example.com:443", io)
+    let heard: Heard
+    let outcome: String
+    taskgroup (io) {
+        heard = try spawn peer(mut listener, overflow, io)
+        outcome = spawn connect("example.com:443", "example.com", io)
+    }
+    testing::expect_eq(outcome, FAILED)
+    testing::expect_eq(heard.rest, alert(22))
+}
+
+// The header of a handshake record of 2^14 + 1 bytes, one past a plain record's limit.
+fn overflow(_: []u8) List<u8> {
+    return List<u8>.from([u8(22), 3, 3, 0x40, 0x01])
+}
+
+test "a peer that never answers: TimedOut at the io's limit" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var listener = try net::Listener.open("example.com:443", io)
+    let start: std::Instant = time::monotonic(io)
+    let io_limited: std::Io = io.within(30s)
+    let outcome: String
+    taskgroup (io) {
+        try spawn peer_silent(mut listener, io)
+        outcome = spawn connect("example.com:443", "example.com", io_limited)
+    }
+    testing::expect_eq(
+        outcome,
+        "std::IoError.TimedOut: timed out: the time limit of the `io` it went through has passed",
+    )
+    testing::expect_eq(time::monotonic(io) - start, 30s)
+}
+
+// Accepts one connection, reads the ClientHello record, sends what `answer` makes of it,
+// then ends the connection.
+fn peer_ends(listener: mut net::Listener, answer: fn([]u8) List<u8>, io: std::Io) !std::IoError {
+    var conn: net::Connection = try listener->accept(io)
+    let hello: List<u8> = try read_record(mut conn, io)
+    try conn->write(answer(hello), io)
+}
+
+// Accepts one connection, reads the ClientHello record, then reads on until the client
+// closes, sending nothing: a server that never answers.
+fn peer_silent(listener: mut net::Listener, io: std::Io) !std::IoError {
+    var conn: net::Connection = try listener->accept(io)
+    try read_record(mut conn, io)
+    var buf = List<u8>.filled(4096, 0)
+    for {
+        let got: ?[]u8 = try conn->read(mut buf, io)
+        if got == null {
+            return
+        }
+    }
+}

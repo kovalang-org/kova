@@ -1,0 +1,224 @@
+// Mutexes (design/concurrency.md, Mutexes): concurrency.md's `App` as written. Tasks share
+// one borrowed `App`: every task reads `router` with no lock, and changes `sessions` under
+// `lock mut`. `mutex io` runs the handlers on the real io, a thread each; `mutex cpu` on the
+// pool; `mutex simulated <seed>` on a simulated world of its own, where each lock is a
+// switch point, then prints what the tasks printed there: one seed, one order. `mutex
+// deadlock <seed>` has two tasks lock two mutexes in opposite orders on such a world, which
+// panics; `mutex twice` locks a mutex its task holds, through a function, which panics;
+// `mutex mixed` locks, in a simulated world's turns, a mutex a task on the real io holds,
+// which panics.
+import std
+import std::stdout
+import std::testing
+import std::time
+
+struct Router {
+    prefix: String,
+}
+
+struct Session {
+    user: String,
+}
+
+struct App {
+    router: Router,  // read by every task, with no lock
+    sessions: std::Mutex<Map<u64, Session>>,  // changed by any task, under `lock mut`
+}
+
+fn (app: App).remember(id: u64, session: own Session) {
+    lock mut app.sessions {
+        app.sessions->put(id, own session)
+    }
+}
+
+fn (app: App).is_known(id: u64) bool {
+    lock app.sessions {
+        return app.sessions.contains(id)
+    }
+}
+
+fn new_app() App {
+    return App{
+        router: Router{ prefix: "/shop" },
+        sessions: std::Mutex<Map<u64, Session>>.new(Map<u64, Session>.new()),
+    }
+}
+
+// A handler: it reads the router, shared with no lock, and remembers a session.
+fn handle(id: u64, app: App) {
+    app.remember(id, Session{ user: "${app.router.prefix}/user${id}" })
+}
+
+// The sessions `app` knows of the first `n`, and their users, in order.
+fn (app: App).report(n: u64) String {
+    var known: u64 = 0
+    for id in 0..<n {
+        if app.is_known(id) {
+            known += 1
+        }
+    }
+    var users: List<String> = List<String>.new()
+    lock app.sessions {
+        for id in 0..<n {
+            let session: ?Session = app.sessions.get(id)
+            if session != null {
+                users->push(session.user.clone())
+            }
+        }
+    }
+    return "${known} known: ${users}"
+}
+
+fn main(args: []String, io: std::Io) !std::IoError {
+    let cpu = io.cpu()
+    let mode: String = args[1].clone()
+    let app: App = new_app()
+    if mode == "io" {
+        taskgroup (io) {
+            for id in 0..<16 {
+                spawn handle(u64(id), app)  // every handler borrows app
+            }
+        }
+        try stdout::print("${app.report(20)}\n", io)
+    } else if mode == "cpu" {
+        taskgroup (cpu) {
+            for id in 0..<16 {
+                spawn handle(u64(id), app)
+            }
+        }
+        try stdout::print("${app.report(20)}\n", io)
+    } else if mode == "simulated" {
+        try stdout::print(simulated(number(args[2])), io)
+    } else if mode == "deadlock" {
+        try stdout::print(crossed(number(args[2])), io)
+    } else if mode == "mixed" {
+        mixed(io)
+    } else if mode == "twice" {
+        lock mut app.sessions {
+            app.sessions->put(1, Session{ user: "first" })
+            app.count()
+        }
+    }
+}
+
+// The number `digits` writes.
+fn number(digits: String) u64 {
+    var n: u64 = 0
+    for b in digits.bytes() {
+        n = n * 10 + u64(b) - 48
+    }
+    return n
+}
+
+// Tasks on a world made with `seed` take a ticket under a lock each, printing before and
+// after: no two tickets' prints interleave, since a task waits at `lock` while another
+// holds the mutex, whatever order the seed picks.
+fn simulated(seed: u64) String {
+    let sim = testing::World.new(seed)
+    let tickets = std::Mutex<u64>.new(0)
+    let io_sim: std::Io = sim.io()
+    if take_all(tickets, io_sim).error != null {
+        panic("a simulated world's output can't fail")
+    }
+    return "${sim.stdout()}\n"
+}
+
+fn take_all(tickets: std::Mutex<u64>, io: std::Io) !std::IoError {
+    taskgroup (io) {
+        for name in 1..=4 {
+            try spawn take(u8(name), tickets, io)
+        }
+    }
+}
+
+fn take(name: u8, tickets: std::Mutex<u64>, io: std::Io) !std::IoError {
+    for _ in 0..<2 {
+        lock mut tickets {
+            try stdout::print("${name} takes ", io)  // a switch point, inside the lock
+            tickets.* += 1
+            try stdout::print("#${tickets}; ", io)
+        }
+    }
+}
+
+// Two tasks on a world made with `seed`, each locking `a` and `b`, in opposite orders: once
+// each holds one, each waits for the other's, and the world panics.
+fn crossed(seed: u64) String {
+    let sim = testing::World.new(seed)
+    let a = std::Mutex<u64>.new(0)
+    let b = std::Mutex<u64>.new(0)
+    let io_sim: std::Io = sim.io()
+    if lock_both(a, b, io_sim).error != null {
+        panic("a simulated world's output can't fail")
+    }
+    return sim.stdout()
+}
+
+fn lock_both(a: std::Mutex<u64>, b: std::Mutex<u64>, io: std::Io) !std::IoError {
+    taskgroup (io) {
+        try spawn both(a, b, io)
+        try spawn both(b, a, io)
+    }
+}
+
+fn both(first: std::Mutex<u64>, second: std::Mutex<u64>, io: std::Io) !std::IoError {
+    lock mut first {
+        try stdout::print("locked one; ", io)  // a switch point: the other task locks its first
+        lock mut second {
+            first.* += 1
+            second.* += 1
+        }
+    }
+}
+
+// The sessions `app` holds: a `lock` of the mutex that the caller's `lock` holds already.
+fn (app: App).count() {
+    lock app.sessions {
+        if app.sessions.len() > 0 {
+            panic("the task's own lock let it in")
+        }
+    }
+}
+
+// A task on the real io holds `m` and says so; then a task in a simulated world's turns
+// locks it, and panics, since the order of their waits would be the threads', not the
+// seed's.
+fn mixed(io: std::Io) {
+    let cpu = io.cpu()
+    let m = std::Mutex<u64>.new(0)
+    let held = std::Channel<u8>.new(1)
+    taskgroup (io) {
+        spawn hold_for_an_hour(m, own held.sender, io)
+        spawn lock_in_world(m, own held.receiver, cpu)
+    }
+}
+
+// Holds `m` for an hour, once it has said it holds it.
+fn hold_for_an_hour(m: std::Mutex<u64>, held: own std::Sender<u8>, io: std::Io) {
+    lock mut m {
+        m.* += 1
+        if held.send(1, io).error != null {
+            return
+        }
+        if time::sleep(1h, io).error != null {
+            return
+        }
+    }
+}
+
+fn lock_in_world(m: std::Mutex<u64>, held: own std::Receiver<u8>, cpu: std::Cpu) {
+    if held.receive(cpu) == null {
+        return
+    }
+    let sim = testing::World.new(1)
+    let io_sim: std::Io = sim.io()
+    taskgroup (io_sim) {
+        spawn add_one(m)
+    }
+}
+
+fn add_one(m: std::Mutex<u64>) {
+    lock mut m {
+        m.* += 1
+    }
+}

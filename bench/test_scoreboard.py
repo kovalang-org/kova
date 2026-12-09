@@ -1,0 +1,525 @@
+"""Unit checks for scoreboard row selection, oracles, counters and receipts."""
+
+from contextlib import redirect_stdout
+from copy import deepcopy
+import hashlib
+import io
+import json
+from pathlib import Path
+import subprocess as sp
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+from unittest import mock
+
+import bench as board
+import common
+import core_llvm
+import references
+import scoreboard_inputs as inputs
+from spills import classify, count_body
+
+
+def setUpModule():
+    # Timing chunks snapshot host memory from /proc; keep this host's fragmentation out of these checks.
+    unittest.enterModuleContext(mock.patch.object(common, 'PROC', Path('/nonexistent')))
+
+
+class CoreLLVMTest(unittest.TestCase):
+    def test_quick_round_uses_nonquiet_timing(self):
+        with TemporaryDirectory() as d:
+            out = Path(d).resolve() / 'run'
+            argv = ['core_llvm.py', str(out), '--only', 'sort-main', '--reps', '1']
+            with mock.patch.object(sys, 'argv', argv), mock.patch.object(board.sp, 'run') as run:
+                core_llvm.main()
+            prepare, timing = [call.args[0] for call in run.call_args_list]
+            self.assertEqual(prepare[:3], [board.HEAVY, 'build', '--'])
+            self.assertEqual(prepare[-3:], [out, (inputs.ROOT / 'zig-out/bin/kova').resolve(), 'sort-main'])
+            self.assertEqual(timing[:3], [board.HEAVY, 'measure', '--'])
+            self.assertEqual(timing[-3:], ['_measure', out, '1'])
+
+    def test_default_timing_matches_published_quiet_method(self):
+        with TemporaryDirectory() as d:
+            for opts in ([], ['--hold-tests']):
+                with self.subTest(opts=opts), mock.patch.object(sys, 'argv', ['core_llvm.py', d, *opts]), \
+                        mock.patch.object(board.sp, 'run') as run:
+                    core_llvm.main()
+                    prepare, timing = [call.args[0] for call in run.call_args_list]
+                    self.assertEqual(tuple(prepare[-7:]), core_llvm.ROWS)
+                    self.assertEqual(timing[:3 + len(opts)], [board.HEAVY, 'measure-quiet', *opts, '--'])
+                    self.assertEqual(timing[-1], '7')
+
+    def test_preparation_records_the_source_checkout_not_the_callers_checkout(self):
+        with TemporaryDirectory() as d, mock.patch.multiple(
+                inputs, open_frozen=mock.DEFAULT, build_launcher=mock.DEFAULT, compiler_info=mock.DEFAULT,
+                tools=mock.DEFAULT, provenance=mock.DEFAULT), mock.patch.object(core_llvm, 'capture') as capture, \
+                mock.patch.object(board, 'save'):
+            core_llvm.prepare(Path(d) / 'out', Path('kova'), [])
+        capture.assert_called_once_with('git', '-C', inputs.ROOT, 'rev-parse', 'HEAD')
+
+    def test_rejects_wrong_llvm_tracing_mode(self):
+        for release, ir in ((True, '  %trace = alloca { ptr, ptr, ptr }, align 8\n'), (False, '')):
+            with self.subTest(release=release), TemporaryDirectory() as d:
+                out = Path(d) / 'lane'
+
+                def build(*args, **kwargs):
+                    (out / 'core.ll').write_text(ir)
+                    (out / 'sieve').touch()
+
+                with mock.patch.object(inputs, 'logged', side_effect=build), mock.patch.object(inputs, 'require_static'):
+                    with self.assertRaisesRegex(ValueError, 'expected .* call tracing'):
+                        core_llvm.core_binary(out, Path('source'), 'sieve', Path('kova'), oracle=True, release=release)
+
+
+class ScoreboardTest(unittest.TestCase):
+    def test_hold_tests_wraps_only_timing(self):
+        for opts in ([], ['--hold-tests']):
+            with self.subTest(opts=opts), TemporaryDirectory() as d:
+                out = Path(d) / 'run'
+                argv = ['bench.py', str(out), '--kova', sys.executable, '--full', '--runtime-only', '--only', 'map', *opts]
+                with mock.patch.object(sys, 'argv', argv), redirect_stdout(io.StringIO()), \
+                        mock.patch.object(board.sp, 'run', return_value=mock.Mock(returncode=0)) as prepare, \
+                        mock.patch.object(board.os, 'execv') as timing:
+                    board.main()
+                prepare.assert_called_once_with([board.HEAVY, 'test', '--', *board.SCRIPT, '_prepare', out])
+                timing.assert_called_once_with(
+                    board.HEAVY, [board.HEAVY, 'measure-quiet', *opts, '--', *board.SCRIPT, '_timing', out])
+                conf = board.read(out / 'config.json')
+                self.assertEqual('hold_tests' in conf, bool(opts))
+                self.assertEqual(conf.get('hold_tests', False), bool(opts))
+
+    def test_inventory(self):
+        rows = inputs.select(None, True)
+        self.assertEqual(len(rows), 40)
+        quick = inputs.select(None, False)
+        self.assertEqual(len(quick), 26)
+        standalone = {'raytrace-main', 'nbody-main', 'spectralnorm-main', 'mandelbrot-main'}
+        self.assertTrue(standalone <= set(quick))
+        self.assertTrue(standalone.isdisjoint(core_llvm.ROWS))
+        self.assertEqual([k for k in quick if k.startswith('loc/')], ['loc/5000'])
+        self.assertFalse([k for k in quick if k.endswith('/full')])
+        self.assertEqual(inputs.select(['map', 'map-main', 'text_walks/words'], False),
+                         ['map-main', 'text_walks/words'])
+        self.assertEqual(inputs.select(['lox/equality'], True), ['lox/equality/smoke', 'lox/equality/full'])
+        self.assertEqual(inputs.select(['lox/equality'], False), ['lox/equality/smoke'])
+        # An exact row is selected in any mode.
+        self.assertEqual(inputs.select(['loc', 'loc/zig-lib'], False), ['loc/5000', 'loc/zig-lib'])
+        self.assertEqual(inputs.action_key('loc/zig-lib'), 'loc-zig-w1')
+        with self.assertRaisesRegex(ValueError, 'unknown row'):
+            inputs.select(['missing'], False)
+
+    def test_oracles(self):
+        row = dict(kind='quiet', graph='map-main', checksum=25154809613445)
+        self.assertEqual(inputs.oracle(row, 'native', b''), 9_000_000)
+        self.assertEqual(inputs.oracle(row, 'go', b'25154809613445\n'), 9_000_000)
+        self.assertEqual(inputs.oracle(row, 'c-handwritten', b'25154809613445\n'), 9_000_000)
+        with self.assertRaisesRegex(inputs.NotComparable, 'differs from scoreboard'):
+            inputs.oracle(row, 'c-handwritten', b'1\n')
+        with self.assertRaisesRegex(ValueError, 'failed quiet oracle'):
+            inputs.oracle(row, 'go', b'')
+        row = dict(kind='lox', benchmark='zoo_batch', size='smoke', expected=[])
+        self.assertEqual(inputs.oracle(row, 'clang', b'12000\n2\n0.1\n'), 12000)
+        with self.assertRaises(ValueError):
+            inputs.oracle(row, 'clang', b'12001\n2\n0.1\n')
+        for broken in (b'bad\n2\n0.1\n', b'12000\n2\n0.1\nextra\n'):
+            with self.assertRaises(ValueError):
+                inputs.oracle(row, 'clang', broken)
+        equality = dict(row, benchmark='equality', expected=['loop', 'elapsed', 'equals'])
+        with self.assertRaises(ValueError):
+            inputs.oracle(equality, 'go', b'loop\n0.1\nelapsed\n0.2\nequals\n')
+        zoo = dict(row, benchmark='zoo', expected=['30000'])
+        with self.assertRaises(ValueError):
+            inputs.oracle(zoo, 'rust', b'30000.9\n0.1\n')
+        self.assertEqual(inputs.oracle(dict(kind='text', argv=['lines'], checksum=317232048),
+                                       'native', b'317232048 0\n'), 3_360_000)
+
+    def test_standalone_rows_prepare_without_the_frozen_archive(self):
+        with (TemporaryDirectory() as d, redirect_stdout(io.StringIO()),
+              mock.patch.object(inputs, 'open_frozen') as frozen,
+              mock.patch.object(inputs, 'build_launcher'), mock.patch.object(inputs, 'compiler_info'),
+              mock.patch.object(inputs, 'tools', return_value={'cpu': 'example CPU'}), mock.patch.object(board, 'capture'),
+              mock.patch.object(board, 'native', return_value={}),
+              mock.patch.object(inputs, 'handwritten', return_value={}), mock.patch.object(inputs, 'port', return_value={}),
+              mock.patch.object(inputs, 'seed_rust') as seed_rust):
+            conf = dict(only=list(inputs.STANDALONE_OUTPUTS), compile_only=[], runtime_only=False, build_only=False,
+                        kova='kova', cached=False, smoke=True)
+            for pair in (None, 'older-kova'):
+                prep = board.prepare(Path(d) / ('pair' if pair else 'live'), dict(conf, pair=pair))
+                self.assertIsNone(prep['frozen'])
+                self.assertEqual(set(prep['rows']), set(inputs.STANDALONE_OUTPUTS))
+                for name in inputs.STANDALONE_MAINS:
+                    lanes = prep['packages'][name]['lanes']
+                    self.assertEqual(list(lanes), ['native', 'base'] if pair else ['native', 'c-handwritten', 'go', 'rust'])
+                    self.assertEqual(list(prep['build_rows'][name]['lanes']),
+                                     ['native', 'base'] if pair else ['native', 'go', 'rust'])
+            frozen.assert_not_called()
+            seed_rust.assert_not_called()
+
+    def test_standalone_text_oracles(self):
+        for name, output, work in (
+            ('raytrace-main', b'200 112 5089453943324736248\n', 89_600),
+            ('nbody-main', b'-0.169075164\n-0.169083134\n', 5_000_000),
+            ('spectralnorm-main', b'1.274224153\n30417.857888383\n', 409_600_000),
+        ):
+            with self.subTest(name=name):
+                row = inputs.action(None, None, name)
+                self.assertEqual(inputs.oracle(row, 'native', output), work)
+                with self.assertRaisesRegex(ValueError, 'failed checksum oracle'):
+                    inputs.oracle(row, 'c-handwritten', output[:-1])
+
+    def test_text_oracles_reject_one_fewer_step(self):
+        for name, output in (
+            ('nbody-main', b'-0.169075164\n-0.169083161\n'),
+            # The norm on the first line has already converged at nine steps.
+            ('spectralnorm-main', b'1.274224153\n11538.392158934\n'),
+        ):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, 'failed checksum oracle'):
+                inputs.oracle(inputs.action(None, None, name), 'base', output)
+
+    def test_binary_oracle_keeps_bytes_in_log_and_digest_in_receipt(self):
+        row = inputs.action(None, None, 'mandelbrot-main')
+        self.assertRegex(row['expected_sha256'], r'^[0-9a-f]{64}$')
+        image = b'P4\n7 1\n\xfe'
+        row['expected_sha256'] = hashlib.sha256(image).hexdigest()
+
+        def run(cmd, *, env, **kwargs):
+            Path(env['SCORE_THREADS_LOG']).write_text('1\n')
+            return board.sp.CompletedProcess(cmd, 0, image, b'')
+
+        with (TemporaryDirectory() as d, mock.patch.object(board.sp, 'run', side_effect=run),
+              mock.patch.object(board, 'uptime', return_value='load average: 1.0, 1.0, 1.0')):
+            sample = board.sample(Path(d), row, 'native', {'exe': 'program'}, 'launcher', 'smoke', False)
+            self.assertEqual(sample['work'], 3001**2)
+            self.assertEqual(sample['stdout_sha256'], row['expected_sha256'])
+            self.assertNotIn('stdout', sample)
+            self.assertEqual(Path(d, 'smoke-native.stdout').read_bytes(), image)
+        for bad in (image[:-1], image[:-1] + b'\x7e', image[:-1] + b'\xff', b'P4\n7 2\n\xfe'):
+            with self.assertRaisesRegex(ValueError, 'failed checksum oracle'):
+                inputs.oracle(row, 'base', bad)
+
+    def test_standalone_ports_build_for_the_x86_64_baseline(self):
+        with (TemporaryDirectory() as d, mock.patch.object(inputs, 'logged') as logged,
+              mock.patch.object(inputs, 'binary'), mock.patch.object(inputs, 'verify_host')):
+            for name in inputs.STANDALONE_MAINS:
+                package = Path(d) / name
+                package.mkdir()
+                src = inputs.BENCH / name
+                inputs.handwritten(package, src / 'c', None)
+                cc = logged.call_args.args[0]
+                self.assertEqual(cc[4:], ['--no-default-config', '-march=x86-64', '-O2', '-ffp-contract=off', '-lm'])
+                for lane, key, value in (('go', 'GOAMD64', 'v1'), ('rust', 'RUSTFLAGS', '-Ctarget-cpu=x86-64')):
+                    inputs.port(package, src / lane, lane)
+                    call = logged.call_args
+                    self.assertEqual(call.kwargs['env'][key], value)
+                    if lane == 'rust':
+                        self.assertIn('--release', call.args[0])
+                    spec = dict(source=src / lane, binary=name)
+                    plan = board.build_cost.plan(lane, 'release', 'cold', name, spec, {}, package / f'build-{lane}')
+                    self.assertEqual(plan['env'][key], value)
+
+    def test_changed_handwritten_port_is_not_built(self):
+        with TemporaryDirectory() as d:
+            root = Path(d)
+            src = root / 'c'
+            src.mkdir()
+            (src / 'main.c').write_text('int main(void) { return 0; }\n')
+            with self.assertRaises(inputs.NotComparable):
+                inputs.handwritten(root / 'map', src, {})
+            self.assertFalse((root / 'map/c-handwritten').exists())
+
+    def test_quiet_main_cannot_replace_the_frozen_source(self):
+        m = {'graphs': {'map-main': {'clang': {'capture': {'argv': ['/scratch/source/map']}}}},
+             'files': {'graphs/map-main/clang/tree/source/map/main.kova': 'pinned'}}
+        self.assertIsNone(inputs.require_frozen_source(m, 'map-main', {'src/main.kova': 'pinned'}))
+        with self.assertRaisesRegex(ValueError, 'differs from frozen capture: main.kova'):
+            inputs.require_frozen_source(m, 'map-main', {'src/main.kova': 'noop'})
+        with self.assertRaisesRegex(ValueError, 'differs from frozen capture'):
+            inputs.require_frozen_source(m, 'map-main', {'src/nested/main.kova': 'pinned'})
+
+    def test_only_an_allowed_source_change_compares_against_the_capture(self):
+        m = {'graphs': {'loc': {'clang': {'capture': {'argv': ['/scratch/source/loc']}}}},
+             'files': {'graphs/loc/clang/tree/source/loc/src/main.kova': 'captured',
+                       'graphs/loc/clang/tree/source/loc/src/count.kova': 'count'}}
+        (allowed, reason), = [inputs.SOURCE_CHANGES['loc']]
+        now = dict(allowed, **{'src/count.kova': 'count'})
+        self.assertEqual(inputs.require_frozen_source(m, 'loc', now),
+                         f'source changed since capture: src/main.kova ({reason})')
+        # The allowance names a file and its content: another file, or the allowed one edited again, refuses.
+        for drift in [dict(now, **{'src/count.kova': 'edited'}), dict(now, **{'src/main.kova': 'edited again'}),
+                      dict(now, **{'src/new.kova': 'added'})]:
+            with self.assertRaisesRegex(ValueError, r'^loc: Kova application differs from frozen capture: src/\w+\.kova$'):
+                inputs.require_frozen_source(m, 'loc', drift)
+        # Another package's drift still refuses, even in the allowed file's path.
+        m['graphs']['lox'] = m['graphs'].pop('loc')
+        m['files'] = {p.replace('/loc/', '/lox/', 1): sha for p, sha in m['files'].items()}
+        with self.assertRaisesRegex(ValueError, 'lox: Kova application differs from frozen capture: src/main.kova'):
+            inputs.require_frozen_source(m, 'lox', now)
+
+    def test_checkout_sources_match_the_capture_or_an_allowed_change(self):
+        # An edit to a frozen workload's Kova source fails here, not at the next full scoreboard run.
+        try:
+            archive = inputs.frozen_archive()
+        except FileNotFoundError:
+            self.skipTest('frozen C reference not downloaded')
+        m = json.loads(sp.check_output(['tar', '-I', 'zstd', '-xOf', archive, 'final/manifest.json']))
+        graphs = [(src, m['actions'][inputs.action_key(keys[0])]['graph'])
+                  for src, _, keys in inputs.packages() if keys[0] not in inputs.STANDALONE_OUTPUTS]
+        for src, graph in [*graphs, (inputs.BENCH / 'llm_server/kova', 'llm_server')]:
+            with self.subTest(graph=graph):
+                inputs.require_frozen_source(m, graph, inputs.file_hashes(src, '*.kova'))
+
+    def test_json_main_remains_comparable_after_result_spelling_change(self):
+        files = {f'graphs/json-main/clang/tree/source/json/{name}.kova': 'captured'
+                 for name in ('json', 'main', 'parse', 'write')}
+        m = {'graphs': {'json-main': {'clang': {'capture': {'argv': ['/scratch/source/json']}}}},
+             'files': files}
+        current = inputs.file_hashes(inputs.ROOT / 'bench/json/kova', '*.kova')
+        self.assertIn('result spelling', inputs.require_frozen_source(m, 'json-main', current))
+
+    def test_packaged_sources_remain_comparable_after_result_spelling_change(self):
+        for graph, path in [('lox', 'src/main.kova'), ('llm_server', 'src/proxy.test.kova')]:
+            with self.subTest(graph=graph):
+                m = {'graphs': {graph: {'clang': {'capture': {'argv': [f'/scratch/source/{graph}']}}}},
+                     'files': {f'graphs/{graph}/clang/tree/source/{graph}/{path}': 'captured'}}
+                current = {path: inputs.digest(inputs.BENCH / graph / 'kova' / path)}
+                self.assertIn('result spelling', inputs.require_frozen_source(m, graph, current))
+
+    def test_lox_parser_drift_must_keep_the_eager_diagnostic_clone(self):
+        path = 'src/parser.kova'
+        m = {'graphs': {'lox': {'clang': {'capture': {'argv': ['/scratch/source/lox']}}}},
+             'files': {'graphs/lox/clang/tree/source/lox/' + path:
+                       '08e32ed40aac44d26d97e9dba2813f6554d6e1a41741338e8536b49342617b6b'}}
+        # Moving the clone into the EOF branch changes heap work without changing stderr.
+        lazy_clone = 'f66fdd9e5ea8af8ca8f50c9d343c09739f686f33d8f7cd1c44b533b2a9821574'
+        with self.assertRaisesRegex(ValueError, r'differs from frozen capture: src/parser\.kova$'):
+            inputs.require_frozen_source(m, 'lox', {path: lazy_clone})
+        current = {path: inputs.digest(inputs.BENCH / 'lox/kova' / path)}
+        self.assertIn('src/parser.kova', inputs.require_frozen_source(m, 'lox', current))
+
+    def test_strict_perf(self):
+        with TemporaryDirectory() as d:
+            path = Path(d) / 'sample.perf'
+            valid = '2179;;cycles:u;500;100.00\n0;;branch-misses:u;500;100.00\n333;;instructions:u;500;100.00\n'
+            events = ('cycles:u', 'branch-misses:u', 'instructions:u')
+            path.write_text(valid)
+            self.assertEqual(board.counts(path, events), dict(zip(events, (2179, 0, 333))))
+            for changed in (valid.replace('2179', '<not counted>'), valid.replace('100.00', '98.00'),
+                            valid.replace('instructions:u', 'unrelated'), valid + valid):
+                path.write_text(changed)
+                with self.assertRaises(ValueError):
+                    board.counts(path, events)
+
+    def test_frame_access_is_not_a_spill_or_an_address(self):
+        self.assertEqual(classify('lea rax,[rbp-0x20]', set()).frame, 0)
+        self.assertEqual(classify('mov rax,QWORD PTR [rsp+0x10]', set()).frame, 1)
+        self.assertEqual(classify('mov rax,QWORD PTR [rbp+rax*8-0x20]', set()).reloads, 0)
+        body = dict(symbol='example', slots=[dict(offset=-8, bytes=8)],
+                    blocks=[dict(id=0, start=0, end=2, weight=8), dict(id=1, start=2, end=3, weight=1)])
+        result = count_body(body, 3, [(0, 1, 'mov rax,QWORD PTR [rbp-0x8]'),
+                                     (1, 1, 'mov QWORD PTR [rbp-0x20],rax'),
+                                     (2, 1, 'mov QWORD PTR [rbp-0x30],rax')])
+        self.assertEqual(result['loop']['reloads'], 8)
+        self.assertEqual(result['loop']['stores'], 0)
+        self.assertEqual(result['loop']['frame'], 2)
+
+    def test_partial_or_failed_lane_is_not_scored(self):
+        a = dict(series=1, round=0, lane='native', work=2, variable_work=True, **{'cycles:u': 100})
+        result = dict(samples=[dict(a, series=0), a], spread=[{}, {}], errors={})
+        self.assertEqual(board.median_metric(result, 'native', 1, 'cycles:u'), 50)
+        self.assertIsNone(board.median_metric(result, 'native', 2, 'cycles:u'))
+        result['errors']['native'] = 'bad oracle'
+        self.assertIsNone(board.median_metric(result, 'native', 1, 'cycles:u'))
+
+    def test_receipt_diff_requires_comparable_mode_and_fixture(self):
+        samples = [{'series': 0, 'round': 0, 'lane': 'native', 'cycles:u': 100, 'cpu_us': 90, 'max_rss_kib': 400}]
+        old = dict(mode='shared', config={'reps': 1},
+                   prepare=dict(rows={'r': dict(input_sha256='abc', argv=['old/path'])},
+                                frozen={'manifest': 'xyz'}, tools={'cpu': 'example CPU'}),
+                   results={'r': dict(samples=samples, spread=[{}], errors={})})
+        new = deepcopy(old)
+        new['prepare']['rows']['r']['argv'] = ['new/path']
+        new['results']['r']['samples'][0].update({'cycles:u': 105, 'cpu_us': 81, 'max_rss_kib': 500})
+        self.assertEqual(board.diff(old, new, 'r', ['native']), [('r', 'native', '-10.00%', '+25.00%', '+5.00%')])
+        new['mode'] = 'quiet'
+        self.assertEqual(board.diff(old, new, 'r', ['native']),
+                         [('r', '—', 'different mode, fixture or CPU configuration', '—', '—')])
+
+    def test_resource_fields_and_headline_ratios(self):
+        with TemporaryDirectory() as d:
+            path = Path(d) / 'sample.usage'
+            path.write_text('9000000 2500 3500 200\n')
+            usage = board.usage_counts(path)
+            self.assertEqual(usage, dict(wall_ns=9_000_000, user_us=2500, sys_us=3500, cpu_us=6000, max_rss_kib=200))
+            path.write_text('0 2500 3500 200\n')
+            with self.assertRaises(ValueError):
+                board.usage_counts(path)
+        usage.update({'cycles:u': 100, 'instructions:u': 90, 'branch-misses:u': 0})
+        native = dict(usage, lane='native', round=0, series=0, work=1)
+        clang = dict(native, lane='clang', cpu_us=4000, max_rss_kib=400, wall_ns=3_000_000)
+        r = dict(samples=[native, clang], spread=[{'native': {'cycles:u': .06, 'instructions:u': 0}}], errors={},
+                 excluded={}, checks={'clang': {'peak_threads_observed': 4}})
+        go = {k: v * 2 for k, v in native.items() if k in references.RUNTIME_FIELDS}
+        prep = dict(git='abc', rows={'r': {'package': 'p', 'kind': 'quiet'}}, build_rows={},
+                    packages={'p': dict(errors={}, excluded={}, lanes={'native': {}, 'clang': {}},
+                                        cached={'go': {'r': dict(date='2026-12-01T00:32:58+08:00', samples=[go])}},
+                                        live={'rust': 'key changed: toolchain'},
+                                        drift={'r': dict(date='2026-12-01T00:32:58+08:00',
+                                                         samples=[dict(clang, cpu_us=2000)])})})
+        conf = dict(reps=1, build_reps=1, full=False, smoke=False)
+        report = board.report(dict(config=conf, prepare=prep, results={'r': r}, mode='shared'), None)
+        self.assertIn('| clang | pass | 1 | 4 | 4.000 [4.000, 4.000] | 1.500× | '
+                      '400.000 [400.000, 400.000] | 0.500× | 0.003 [0.003, 0.003] | 3.000× |', report)
+        self.assertIn('| go (cached 2026-12-01) | pass | 1 | — | 12.000 [12.000, 12.000] | 0.500× |', report)
+        self.assertIn('| p | runtime | rust | key changed: toolchain |', report)
+        self.assertIn('Spread over 5% (flagged): r native.', report)
+        self.assertIn('| r | **2.000×** | 2026-12-01 |', report)
+        self.assertIn('**6.0%**', report)
+        # A row with cached lanes and no cached Clang run says its drift is unknown; one without cached lanes
+        # has no drift row.
+        prep['packages']['p']['drift'] = {}
+        report = board.report(dict(config=conf, prepare=prep, results={'r': r}, mode='shared'), None)
+        self.assertIn('| r | **unknown**: no cached Clang run | — |', report)
+        prep['packages']['p'].update(cached={}, drift={'r': dict(date='2026-12-01', samples=[clang])})
+        report = board.report(dict(config=conf, prepare=prep, results={'r': r}, mode='shared'), None)
+        self.assertNotIn('Host drift', report)
+        self.assertLess(report.index('Headline'), report.index('Instruments'))
+        # A refused row (no lane built: source differs from the frozen capture, cached lanes still read) and a row
+        # whose native build failed don't stop the rest of the report.
+        refused = 'loc: Kova application differs from frozen capture: src/main.kova'
+        prep['rows'].update(loc={'package': 'loc', 'kind': 'loc'}, n={'package': 'n', 'kind': 'quiet'})
+        prep['packages'].update(
+            loc=dict(errors={'source': refused}, excluded={}, lanes={}, live={}, drift={},
+                     cached={'go': {'loc': dict(date='2026-12-01', samples=[go])}}),
+            n=dict(errors={'native': 'build failed'}, excluded={}, lanes={'clang': {}}, cached={}, live={}, drift={}))
+        empty = dict(samples=[], checks={}, errors={}, excluded={})
+        report = board.report(dict(config=conf, prepare=prep, results={'loc': empty, 'n': r, 'r': r},
+                                   mode='shared'), None)
+        self.assertIn(f'### loc\n\nrefused: source: {refused}\n\n### n', report)
+        self.assertIn(f'| loc | source | {refused} |', report)
+        self.assertIn('| n | native | build failed |', report)
+        self.assertIn('| clang | pass | 1 | 4 | 4.000 [4.000, 4.000] | — |', report)
+        self.assertIn('### r', report)
+        # An allowed drift runs and labels the row beside its ratios.
+        prep['packages']['p']['source_changed'] = 'source changed since capture: src/main.kova (why)'
+        report = board.report(dict(config=conf, prepare=prep, results={'r': r}, mode='shared'), None)
+        self.assertIn('### r\n\nsource changed since capture: src/main.kova (why)\n\n| Lane |', report)
+        self.assertIn('| r (source changed since capture) | native |', report)
+        # Host memory per row series: a fragmented chunk is flagged near the top; smoke has no section.
+        start = dict(time=0, free_2m={'Normal': 0}, compact_stall=0, compact_fail=0, thp_fault_alloc=0,
+                     thp_fault_fallback=0)
+        r['series'] = [dict(series=0, memory_start=start, memory_end=dict(start, time=1, compact_stall=9))]
+        report = board.report(dict(config=conf, prepare=prep, results={'r': r}, mode='shared'), None)
+        self.assertLess(report.index('**Fragmented host: 1 of 1 chunks**'), report.index('Headline'))
+        self.assertIn('| r | 1.0 | 9 | 0 | 0 | 0 |', report)
+        report = board.report(dict(config=dict(conf, smoke=True), prepare=prep, results={'r': r}, mode='smoke'), None)
+        self.assertNotIn('Host memory', report)
+        self.assertEqual(board.values([dict(native, variable_work=True, work=2)], 'max_rss_kib'), [200])
+        self.assertEqual(board.values([dict(native, variable_work=True, work=2)], 'cpu_us'), [3000])
+
+    def test_default_reads_cached_ports_and_times_clang_and_matched_live(self):
+        tools = dict(cpu='Model name: Example CPU', ldd='glibc', clang='clang', go='go', rustc='rustc')
+        key = lambda lane, **kw: references.runtime_key(lane, dict(tools, **kw), 'm', board.reference_info('sort', lane))
+        entry = lambda key: dict(key=key, rows={'sort-main': dict(date='2026-12-01', samples=[])})
+        cache = dict(runtime={'sort': {'clang': entry(key('clang')), 'c-handwritten': entry(key('c-handwritten')),
+                                       'go': entry(key('go', go='older')), 'matched': entry({})}}, build={})
+        conf = dict(pair=None)
+        wanted, refs = board.runtime_references('sort', ['sort-main'], conf, tools, 'm', cache)
+        self.assertEqual(wanted, ['clang', 'matched', 'go', 'rust'])
+        self.assertEqual(list(refs['cached']), ['c-handwritten'])
+        self.assertEqual(refs['live'], {'go': 'key changed: toolchain', 'rust': 'not cached'})
+        self.assertEqual(list(refs['drift']), ['sort-main'])
+        self.assertNotIn('matched', refs['keys'])
+        # --full and --pair read nothing; a missing Clang entry leaves the drift gauge empty and says so.
+        self.assertEqual(board.runtime_references('sort', ['sort-main'], conf, tools, 'm', None)[0],
+                         ['clang', 'c-handwritten', 'matched', 'go', 'rust'])
+        self.assertEqual(board.runtime_references('sort', ['sort-main'], dict(pair='base'), tools, 'm', cache)[0], [])
+        del cache['runtime']['sort']['clang']
+        refs = board.runtime_references('sort', ['sort-main'], conf, tools, 'm', cache)[1]
+        self.assertEqual((refs['drift'], refs['live']['clang']), ({}, 'not cached; no drift gauge'))
+
+    def test_pair_matches_round_not_start_order(self):
+        rounds = [(100, 102), (100, 97), (100, 100), (100, 104), (100, 95)]
+        samples = [dict(series=0, round=i, lane=lane, cpu_us=pair[lane], **{'cycles:u': 3 * pair[lane]})
+                   for i, (base, native) in enumerate(rounds)
+                   for pair in [dict(base=base, native=native)]
+                   for lane in board.pair(['native', 'base'], i)]
+        r = dict(samples=samples, spread=[{}], errors={})
+        self.assertEqual([s['lane'] for s in samples[:4]], ['native', 'base', 'base', 'native'])
+        self.assertEqual(board.paired_deltas(r, 5, 'cycles:u'), [6, -9, 0, 12, -15])
+        self.assertEqual(board.paired_deltas(r, 5, 'cpu_us'), [2, -3, 0, 4, -5])
+        r['errors']['base'] = 'oracle'
+        self.assertEqual(board.paired_deltas(r, 5, 'cpu_us'), [])
+
+    def test_shared_timing_admits_per_step_and_quiet_once(self):
+        # Shared timing scopes expire after ten minutes; exclusive sessions cover the whole run.
+        prep = dict(rows={'a': dict(package='p'), 'b': dict(package='p')}, packages={'p': dict(errors=[], live=[])},
+                    build_rows={'x': dict(errors=[], live=[])})
+        for quiet in (False, True):
+            conf = dict(smoke=False, quiet=quiet, full=False, pair=None, burst=False, reps=3, build_reps=2)
+            with TemporaryDirectory() as tmp, mock.patch.object(board.sp, 'run') as run, \
+                    mock.patch.object(board, 'measure') as rows, mock.patch.object(board, 'report', return_value=''), \
+                    mock.patch.object(board.build_cost, 'lanes', return_value=['native']), \
+                    mock.patch.object(board.build_cost, 'measure', return_value=dict(samples=[])) as builds, \
+                    redirect_stdout(io.StringIO()):
+                run.return_value.returncode = 0
+                out = Path(tmp)
+                board.save(out / 'prepare.json', prep)
+                board.run_timing(out, conf, None)
+                gates = [c.args[0][:4] for c in run.call_args_list]
+                steps = [[c.args[0][6], *c.args[0][8:]] for c in run.call_args_list]
+            if quiet:
+                self.assertEqual((gates, rows.call_count, builds.call_count), ([], 2, 4))
+            else:
+                self.assertEqual(gates, [[board.HEAVY, 'measure', '--', sys.executable]] * 6)
+                self.assertEqual(steps[:3], [['_measure', 'a', '0'], ['_measure', 'b', '0'],
+                                             ['_build', 'x', 'dev', '1', '0']])
+                self.assertEqual((rows.call_count, builds.call_count), (0, 0))
+
+    def test_fragmented_chunk_is_flagged_and_stops_required_timing(self):
+        def snapshot(t, events):
+            return dict(time=t, free_2m={'Normal': 0}, compact_stall=events, compact_fail=events, thp_fault_alloc=0,
+                        thp_fault_fallback=events)
+
+        def measure(out, key, conf, prep, series):
+            record = dict(series=series, memory_start=snapshot(0, 0), memory_end=snapshot(1, 60))
+            board.save(out / 'runs' / key / 'result.json', dict(samples=[], checks={}, errors={}, excluded={},
+                                                                series=[record]))
+
+        prep = dict(rows={'a': dict(package='p'), 'b': dict(package='p')}, packages={'p': dict(errors=[], live=[])},
+                    build_rows={})
+        for mode, measured, code in (('auto', 2, 0), ('1', 1, 1)):
+            conf = dict(smoke=False, quiet=True, full=False, pair=None, burst=False, reps=3, build_reps=1,
+                        bench_mode=mode)
+            with (self.subTest(mode=mode), TemporaryDirectory() as tmp,
+                  mock.patch.object(board, 'measure', side_effect=measure) as rows,
+                  mock.patch.object(board, 'report', return_value='') as report,
+                  redirect_stdout(io.StringIO()), mock.patch.object(sys, 'stderr', new=io.StringIO()) as stderr):
+                out = Path(tmp)
+                (out / 'runs' / 'a').mkdir(parents=True)
+                (out / 'runs' / 'b').mkdir(parents=True)
+                board.save(out / 'prepare.json', prep)
+                self.assertEqual(board.run_timing(out, conf, None), code)
+            self.assertEqual(rows.call_count, measured)
+            data = report.call_args.args[0]
+            self.assertEqual([label for label, _ in board.chunks(data)], ['a', 'b'][:measured])
+            self.assertEqual('a: host memory is fragmented' in stderr.getvalue(), mode == '1')
+        data['build_results'] = {'x': {'dev': {'1': [{}, {}]}}}
+        data['results']['a']['series'].append(dict(series=1))
+        self.assertEqual([label for label, _ in board.chunks(data)],
+                         ['a', 'a (repeat)', 'x build dev K=1 round 1', 'x build dev K=1 round 2'])
+
+    def test_seed_evidence(self):
+        with TemporaryDirectory() as d:
+            p = Path(d) / 'run'
+            seed = bytes.fromhex('0123456789abcdef')
+            for data, okay in ((seed, True), (b'', False), (seed * 2, False), (b'12345678', False)):
+                p.with_suffix('.seed').write_bytes(data)
+                if okay:
+                    self.assertEqual(inputs.verify_seed({'seed': seed.hex()}, p), 1)
+                else:
+                    with self.assertRaises(ValueError):
+                        inputs.verify_seed({'seed': seed.hex()}, p)
+
+
+if __name__ == '__main__':
+    unittest.main()

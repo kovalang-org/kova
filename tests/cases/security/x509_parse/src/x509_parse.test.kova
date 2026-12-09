@@ -1,0 +1,135 @@
+import std::crypto
+import std::testing
+import std::x509
+
+// The bytes in lowercase hex, two digits each.
+fn hex(bytes: []u8) String {
+    var out = ""
+    for b in bytes {
+        out->append("${b:02x}")
+    }
+    return out
+}
+
+test "a real chain parses, each certificate naming the next as its issuer" {
+    let chain: List<x509::Certificate> = try x509::parse_pem(pem(CRATES_IO))
+    testing::expect_eq(chain.len(), 3)
+    check_leaf(chain[0])
+    check_issuers(chain[0], chain[1], chain[2])
+}
+
+// crates.io's own certificate.
+fn check_leaf(leaf: x509::Certificate) {
+    testing::expect_eq(leaf.version, 3)
+    testing::expect_eq(hex(leaf.serial), "0ba1e6f16562526b7cf3e56b10f3442f")
+    testing::expect_eq(leaf.signature_algorithm, crypto::SignatureAlgorithm.RsaPkcs1Sha256)
+    testing::expect_eq("${leaf.not_before}", "2023-01-25T00:00:00Z")
+    testing::expect_eq("${leaf.not_after}", "2024-02-23T23:59:59Z")
+    testing::expect_eq(leaf.dns_names.len(), 4)
+    testing::expect_eq(leaf.dns_names[0], "crates.io")
+    testing::expect_eq(leaf.dns_names[3], "static.crates.io")
+    testing::expect_eq(leaf.ip_addresses.len(), 0)
+    testing::expect_eq(leaf.key_usage, 5)
+    testing::expect_eq(leaf.extended_key_usage.len(), 2)
+    testing::expect_eq(leaf.extended_key_usage[0], "1.3.6.1.5.5.7.3.1")
+    testing::expect_eq(leaf.extended_key_usage[1], "1.3.6.1.5.5.7.3.2")
+    testing::expect_eq(hex(leaf.subject_key_id), "1da3a520a8ed8deb5edc4e9903e78bfbd0f0885d")
+    testing::expect_eq(leaf.unhandled_critical.len(), 0)
+    let leaf_constraints: ?x509::BasicConstraints = leaf.basic_constraints
+    testing::expect(leaf_constraints != null && !leaf_constraints.is_ca)
+    testing::expect(leaf.public_key != null)
+    // The views lie in the certificate's own DER, in order.
+    let raw: []u8 = leaf.raw()
+    testing::expect_eq(raw.len(), 1538)
+    testing::expect(raw[4..<(4 + leaf.raw_tbs().len())] == leaf.raw_tbs())
+    testing::expect_eq(leaf.signature().len(), 256)
+    testing::expect(raw[(raw.len() - 256)..] == leaf.signature())
+}
+
+// Each certificate's issuer is the next: by name, and by key identifier.
+fn check_issuers(leaf: x509::Certificate, middle: x509::Certificate, root: x509::Certificate) {
+    testing::expect_eq(hex(middle.subject_key_id), "c03152cd5a50c3827c7471cecbe99cf97aeb82e2")
+    testing::expect(leaf.authority_key_id == middle.subject_key_id)
+    testing::expect(leaf.raw_issuer() == middle.raw_subject())
+    testing::expect(middle.raw_issuer() == root.raw_subject())
+    testing::expect(middle.authority_key_id == root.subject_key_id)
+    let middle_constraints: ?x509::BasicConstraints = middle.basic_constraints
+    testing::expect(middle_constraints != null && middle_constraints.is_ca)
+    if middle_constraints != null {
+        testing::expect_eq(middle_constraints.max_path_len, 0)
+    }
+    testing::expect_eq("${middle.not_after}", "2030-08-23T22:25:30Z")
+    // The middle's key, RSA's, verifies the leaf's signature.
+    let key: ?crypto::PublicKey = middle.public_key
+    let alg: ?crypto::SignatureAlgorithm = leaf.signature_algorithm
+    testing::expect(key != null && alg != null)
+    if key != null && alg != null {
+        testing::expect(key.verify(alg, leaf.raw_tbs(), leaf.signature()).error == null)
+    }
+}
+
+// Whether `c`'s own key verifies its signature, as a root's does.
+fn self_signed(c: x509::Certificate) bool {
+    let key: ?crypto::PublicKey = c.public_key
+    let alg: ?crypto::SignatureAlgorithm = c.signature_algorithm
+    return key != null && alg != null && key.verify(alg, c.raw_tbs(), c.signature()).error == null
+}
+
+test "keys on P-256 and P-384, signed with ECDSA" {
+    let x2: List<x509::Certificate> = try x509::parse_pem(pem(ISRG_ROOT_X2))
+    testing::expect_eq(x2.len(), 1)
+    testing::expect_eq(x2[0].signature_algorithm, crypto::SignatureAlgorithm.EcdsaSha384Der)
+    testing::expect_eq(x2[0].key_usage, 96)
+    testing::expect_eq("${x2[0].not_after}", "2040-09-17T16:00:00Z")
+    // Its key, on P-384, verifies its own signature.
+    testing::expect(self_signed(x2[0]))
+    testing::expect(x2[0].raw_issuer() == x2[0].raw_subject())
+
+    let amazon: List<x509::Certificate> = try x509::parse_pem(pem(AMAZON_ROOT_CA_3))
+    testing::expect_eq(amazon[0].signature_algorithm, crypto::SignatureAlgorithm.EcdsaSha256Der)
+    // Its key, on P-256, verifies its own signature.
+    testing::expect(self_signed(amazon[0]))
+}
+
+test "every extension it reads, and one it doesn't" {
+    let rich: List<x509::Certificate> = try x509::parse_pem(pem(RICH))
+    check_rich(rich[0])
+}
+
+fn check_rich(c: x509::Certificate) {
+    testing::expect_eq(hex(c.serial), "0123456789abcdef01")
+    testing::expect_eq("${c.not_before}", "2026-01-01T00:00:00Z")
+    // A GeneralizedTime: the year is past 2049.
+    testing::expect_eq("${c.not_after}", "2051-06-15T12:00:30Z")
+    let constraints: ?x509::BasicConstraints = c.basic_constraints
+    testing::expect(constraints != null && constraints.is_ca)
+    if constraints != null {
+        testing::expect_eq(constraints.max_path_len, 2)
+    }
+    testing::expect_eq(c.key_usage, 97)
+    testing::expect_eq(c.dns_names.len(), 2)
+    testing::expect_eq(c.dns_names[1], "*.rich.example")
+    testing::expect_eq(c.ip_addresses.len(), 2)
+    testing::expect_eq(hex(c.ip_addresses[0]), "c0000207")
+    testing::expect_eq(hex(c.ip_addresses[1]), "20010db8000000000000000000000001")
+    testing::expect_eq(c.permitted_dns.len(), 1)
+    testing::expect_eq(c.permitted_dns[0], ".example")
+    testing::expect_eq(c.excluded_dns.len(), 1)
+    testing::expect_eq(c.excluded_dns[0], "bad.example")
+    testing::expect_eq(c.permitted_ips.len(), 1)
+    testing::expect_eq(hex(c.permitted_ips[0].address), "c0000200")
+    testing::expect_eq(hex(c.permitted_ips[0].mask), "ffffff00")
+    testing::expect_eq(c.excluded_ips.len(), 0)
+    testing::expect_eq(hex(c.subject_key_id), "d8120d4b823716132c787e6bc88ac47cd90cb465")
+    testing::expect_eq(c.authority_key_id.len(), 0)
+    // The name constraints' email address is read for its kind alone (a TLS client matches
+    // none), so only the extension this parser doesn't know is unhandled.
+    testing::expect_eq(c.unhandled_critical.len(), 1)
+    testing::expect_eq(c.unhandled_critical[0], "1.2.3.4.5")
+}
+
+test "RSA-PSS's parameters" {
+    let pss: List<x509::Certificate> = try x509::parse_pem(pem(PSS))
+    testing::expect_eq(pss[0].signature_algorithm, crypto::SignatureAlgorithm.RsaPssSha256)
+    testing::expect_eq(pss[0].dns_names[0], "pss.example")
+}
