@@ -32,7 +32,7 @@ Every call here that touches the OS takes `io` last (`kova doc io#capabilities`)
 ## Reading lines
 
 - `std::BufferedReader<fs::FileReader>.new(own file)`; `input->read_line(longest, io) ?String!std::IoError in input`: the next line without `\n` (or `\r\n`), the last one even with no `\n`, then null. Longer than `longest` bytes is `LineTooLong`.
-- The line is a view into the buffer, valid until the next read: keep it with `.clone()`; reading again while it is in use is `borrowed`. `??` on it is `view-store`: test it for null instead.
+- The line is a view into the buffer, valid until the next read: keep it with `.clone()`; reading again while it is in use is `borrowed`. `??` on it gives a view of the buffer or of the default.
 - A read error, `LineTooLong` or `TooLarge` repeats on every later read. `Cancelled` and `TimedOut` don't stick.
 - `input->read` and `input->read_all` also work. For a small file, `read_all` then `text.lines()` is simpler.
 

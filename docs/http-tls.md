@@ -45,7 +45,7 @@ import std::httptest
 import std::testing
 
 fn get_item(req: http::Request, _: u8, _: std::Io) http::Response!std::IoError {
-    let format: String = req.query.first("format").clone() ?? "text"
+    let format: String = req.query.first("format") ?? "text"
     return http::Response.text(200, "item ${req.parameter("id")} as ${format}")
 }
 

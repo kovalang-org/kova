@@ -107,7 +107,7 @@ fn create(incoming: own http::Request, app: App, io: std::Io) http::Response!std
 }
 
 fn list(req: http::Request, app: App, _: std::Io) http::Response!std::IoError {
-    let page = req.query.first("page").clone() ?? "1"  // decoded; a bad `%` was a 400 before the handler
+    let page = req.query.first("page") ?? "1"  // decoded; a bad `%` was a 400 before the handler
     for tag in req.query.values("tag") { … }
     …
 }

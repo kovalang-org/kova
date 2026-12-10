@@ -825,7 +825,7 @@ fn checkArguments(c: *Checker, state: *const Arguments, want: ?Type, pass: enum 
                 else if (own)
                     try c.moveValue(arg, null, to)
                 else if (inner.kind == .binary and inner.kind.binary.op == .default)
-                    try asSlice(c, try c.coalesce(inner, null, .{ .into = "into the value of `??`", .span = .{ inner.start, inner.end }, .none = to.none, .generic = to.generic }), p.type)
+                    try asSlice(c, try c.coalesce(inner, null, .{ .into = "into the value of `??`", .span = .{ inner.start, inner.end }, .none = to.none, .generic = to.generic, .sides = true }), p.type)
                 else if (any)
                     try c.exprAny(arg, null)
                 else

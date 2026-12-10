@@ -55,6 +55,8 @@ const resultSpelling = @import("types.zig").resultSpelling;
 const Fresh = @import("views.zig").Fresh;
 const Borrowing = @import("views.zig").Borrowing;
 const throughItem = @import("views.zig").throughItem;
+const leftView = @import("views.zig").leftView;
+const defaultView = @import("views.zig").defaultView;
 
 /// What `Checker` holds about the statement being checked: `c.statement`.
 pub const CheckerState = struct {
@@ -989,11 +991,12 @@ fn catchDefault(c: *Checker, e: *const ast.Expr) !*C.Expr {
 /// there is none. `a` must be an optional, and is moved as a value bound is; `b` is a
 /// value of the type it holds, which runs only when `a` is null, so for moves and
 /// narrowings it counts as possibly run, as the right side of `&&` does. The result is
-/// what `a` holds, or `b`, wrapped when `want` asks for that.
+/// what `a` holds, or `b`, wrapped when `want` asks for that. Where `a` is a view, nothing
+/// moves: the result is a view of what either side lies in (`defaultView`).
 pub fn coalesce(c: *Checker, e: *const ast.Expr, want: ?Type, sink_: ?Sink) !*C.Expr {
     const b = e.kind.binary;
     if (b.@"catch") return catchDefault(c, e);
-    // `??` moves the optional, so a view can't be one of its values.
+    // `??` of an owner moves the optional, so a view can't be one of its values.
     var sink = sink_ orelse Sink{ .into = "into the value of `??`", .span = .{ e.start, e.end } };
     sink.to = .default;
     sink.string_from = false; // Neither operand alone is the whole argument of `String.from`.
@@ -1032,28 +1035,37 @@ pub fn coalesce(c: *Checker, e: *const ast.Expr, want: ?Type, sink_: ?Sink) !*C.
         return c.err_expr;
     };
     const item: Type = if (opt) |o| o.type.item() else .err;
+    // A view on the left: neither side moves.
+    const left_view = if (opt) |o| try leftView(c, b.lhs, o) else null;
     // `a` is moved once it is known to be an optional, so a value of another type gets
     // one error; and neither side is when the `??` gives a type that doesn't fit.
     if (opt) |o| {
         if (try c.misfit(try c.new(item, .{ .default = .{ .optional = o, .alt = o } }), want, sink)) sink.none = true;
-        try c.moveOut(b.lhs, o, sink);
+        if (left_view == null) try c.moveOut(b.lhs, o, sink);
     }
     const before = try c.save();
     const notes = c.flow.notes.items.len;
-    const alt = try defaultValue(c, b.rhs, item, b.lhs, sink);
+    const alt = try defaultValue(c, b.rhs, item, b.lhs, if (left_view != null) null else sink);
     // The code after is reached with or without the right side run: what it narrows
     // doesn't hold after, and what it ends stays ended.
     c.flow.notes.shrinkRetainingCapacity(notes);
     try c.skippable(before, .{ .why = .right_side, .at = b.op_start });
     const o = opt orelse return c.err_expr;
     const v = alt orelse return c.err_expr;
-    return c.coerce(try c.new(item, .{ .default = .{ .optional = o, .alt = v } }), want);
+    const made = try c.new(item, .{ .default = .{ .optional = o, .alt = v } });
+    const result = try c.coerce(made, want);
+    if (left_view) |ws| return defaultView(c, e, ws, made, result, sink_);
+    return result;
 }
 
 /// Checks `v`, the value `??` gives when `value` is null: a value of `item`, the type
-/// `value` holds, moved to `sink`. Returns null after an error.
-fn defaultValue(c: *Checker, v: *const ast.Expr, item: Type, value: *const ast.Expr, sink: Sink) !?*C.Expr {
-    const checked = try c.moveValue(v, item, sink);
+/// `value` holds, moved to `sink`, or only read where there is none, beside a view.
+/// Returns null after an error.
+fn defaultValue(c: *Checker, v: *const ast.Expr, item: Type, value: *const ast.Expr, sink: ?Sink) !?*C.Expr {
+    const checked = if (sink) |s| try c.moveValue(v, item, s) else read: {
+        const x = pastOwn(v);
+        break :read try c.coerce(try c.wholeSlice(x, try c.expr(x, item), item), item);
+    };
     if (checked.type == .err) return null;
     if (item == .err or checked.type == item) return checked;
     if (checked.type.isOptional() and checked.type.item() == item) {

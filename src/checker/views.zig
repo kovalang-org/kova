@@ -1421,11 +1421,15 @@ pub fn viewMoved(c: *Checker, e: *const ast.Expr, v: *const C.Expr, ws: []const 
             else if (owner) |o| try c.print("{s} an owner: `{s}`", .{ said.word, o }) else no_copy;
             // A `return` takes the place it hands back with no word.
             const handed = if (given) |g| try c.print("{s} the place itself, which gives it up: `{s} {s}`; or ", .{ said.word, said.word, g[1] }) else "";
-            const fix = if (ws.len == 1 and borrow != null) try viewFirst(c, try c.print("{s}: `{s}`", .{ said.views, try viewHeader(c, sig.*, borrow.?) }), copy, c.isPlain(t)) else try c.print("{s}{s}", .{ handed, copy });
+            // A literal beside it, as `find(s) ?? ""` has, lies in no parameter.
+            var places: usize = 0;
+            for (ws) |w| places += @intFromBool(w != .static);
+            const fix = if (places == 1 and borrow != null) try viewFirst(c, try c.print("{s}: `{s}`", .{ said.views, try viewHeader(c, sig.*, borrow.?) }), copy, c.isPlain(t)) else try c.print("{s}{s}", .{ handed, copy });
             try c.report(e.start, "view-return", try c.print("`{s}` {s} an owner, and `{s}` is a view of {s}", .{ try c.named(sig), said.gives, x, of }), fix);
         },
         .field => {},
-        .default => try c.report(e.start, "view-store", try c.print("`{s}` is a view of {s}, and `??` moves the optional it is given: only an owner can be moved", .{ x, of }), if (owner) |o| try c.print("move an owner: `{s}`", .{o}) else no_copy),
+        // Beside a view on the left, `??` gives a view (`defaultView`): here the left is an owner.
+        .default => try c.report(e.start, "view-store", try c.print("`{s}` is a view of {s}, and the left side of `??` is an owner, which it moves, so its value is an owner too: a view can't stand in for one", .{ x, of }), if (owner) |o| try c.print("move an owner: `{s}`", .{o}) else no_copy),
         .owner => {
             // An item of an `own []T`, as a loop over it gives: moving one out is deferred.
             const own_items = for (ws) |w| {
@@ -1450,6 +1454,70 @@ pub fn viewMoved(c: *Checker, e: *const ast.Expr, v: *const C.Expr, ws: []const 
             try c.report(e.start, "view-store", try c.print("`{s}` is a view of {s}, so it can't be moved {s}: only an owner can", .{ x, of, sink.into }), walk);
         },
     }
+}
+
+/// What `a`, the left side of `a ?? b`, checked as `o`, lies in where it is a view of
+/// something that isn't plain data: the `??` gives a view then, and moves neither side
+/// (`defaultView`). `own` before such a view has its error here. Null for any other value,
+/// which `??` moves, or copies.
+pub fn leftView(c: *Checker, a: *const ast.Expr, o: *const C.Expr) !?[]const Within {
+    if (o.type == .err or copiedView(c, o.type.item())) return null;
+    const ws = viewIn(c, pastOwn(a), o.type) orelse return null;
+    if (ownMark(a)) |g| try c.ownNothing(g, .view);
+    return ws;
+}
+
+/// Makes `e`, `a ?? b` checked as `made` and coerced to `result` (wrapped where an
+/// optional is wanted), `a` a view of `left` (`leftView`), a view of what either side
+/// lies in: `b` is a view, a literal or a place, never a new value, which nothing would
+/// drop on the path that made it (design/memory.md, Returning a view). The value then
+/// goes to `sink` as any view does.
+pub fn defaultView(c: *Checker, e: *const ast.Expr, left: []const Within, made: *const C.Expr, result: *C.Expr, sink: ?Sink) !*C.Expr {
+    const b = e.kind.binary;
+    const alt = made.kind.default.alt;
+    const a = c.source(stripParens(pastOwn(b.lhs)));
+    const rhs = pastOwn(b.rhs);
+    const x = c.source(stripParens(rhs));
+    const of = try withinText(c, left);
+    if (ownMark(b.rhs)) |g| {
+        try c.judge(g);
+        try c.reportEdit(g.start, "view-owner", try c.print("`{s}` is a view of {s}, so `??` gives a view, which nothing drops: `own` would give up `{s}` to it", .{ a, of, x }), .{ .start = g.start, .end = g.end, .text = c.source(rhs), .lead = "remove `own`, and the value is a view of both: " });
+        return c.err_expr;
+    }
+    const right = viewIn(c, rhs, alt.type) orelse right: {
+        if (literalOfLiterals(c, alt) != null) break :right &[_]Within{.static};
+        const ws = try withinOf(c, rhs);
+        // A new value, which only the path that made it would drop.
+        if (ws.len == 1 and ws[0] == .temp and std.mem.eql(u8, ws[0].temp, x)) {
+            const y = try c.freshNamed("fallback");
+            // `b` keeps its parentheses beside the `??`: a `??` in it needs them.
+            const copy = if (try c.copyOf(a, made.kind.default.optional.type)) |o| try c.print("; or make the value an owner: `{s} ?? {s}`", .{ o, c.source(rhs) }) else "";
+            try c.report(rhs.start, "view-owner", try c.print("`{s}` is a view of {s}, so `??` gives a view, and `{s}` is a new value, which nothing would drop", .{ a, of, x }), try c.print("name it first, `let {s} = {s}`, then `{s} ?? {s}`, a view of both{s}", .{ y, try c.letText(stripParens(rhs)), a, y, copy }));
+            return c.err_expr;
+        }
+        break :right ws;
+    };
+    var ws: std.ArrayList(Within) = .empty;
+    for ([_][]const Within{ left, right }) |side| for (side) |w| {
+        for (ws.items) |o| {
+            if (sameWithin(o, w)) break;
+        } else try ws.append(c.arena, w);
+    };
+    try c.views.within.put(c.arena, stripParens(e), ws.items);
+    // Lowering drops a value made where it stands unless it is marked a view here: a
+    // `??` checked as an argument or a literal's part never passes through `Checker.expr`.
+    // Wrapped where an optional is wanted, the `??` inside is the view too.
+    if (c.table.export_facts) {
+        var v = result;
+        while (true) {
+            try @import("facts.zig").note(c, v, e);
+            v = if (v.kind == .wrap) v.kind.wrap else break;
+        }
+    }
+    // A `return` of a function that returns a view checks what it lies in (`viewReturn`);
+    // a value only read takes nothing.
+    if (sink) |s| if (!s.sides and !(s.to == .ret and c.sig.?.view != null)) try c.moveOut(e, result, s);
+    return result;
 }
 
 /// `rest`, a fix, with `view`, the fix that returns a view, before it, or after it for
@@ -1888,7 +1956,14 @@ pub fn viewReturn(c: *Checker, r: ast.Return, e: *const ast.Expr, ret: Type, k: 
                     try c.print("`{s}` {s} a view into `{s}`, and `{s}` is the parameter `{s}`", .{ try c.named(sig), said.gives, p, x, l.name })
                 else
                     try c.print("`{s}` {s} a view into `{s}`, and `{s}` lies in the parameter `{s}`", .{ try c.named(sig), said.gives, p, x, l.name });
-                try c.report(e.start, "view-lies", message, try c.print("name the parameter it lies in: `{s}`; or {s} an owner, {s}, from `{s}`", .{ try viewHeader(c, sig.*, l.name), said.word, copy, owner }));
+                // Of `a ?? b`, a view that may lie in either parameter: `in` names one.
+                const both = for (ws) |o| {
+                    if (o == .place and o.place.local.? == k) break true;
+                } else false;
+                if (both)
+                    try c.report(e.start, "view-lies", try c.print("`{s}` {s} a view into `{s}`, and `{s}` may lie in the parameter `{s}` instead: a view {s}ed lies in one parameter", .{ try c.named(sig), said.gives, p, x, l.name, said.word }), try c.print("{s} an owner, {s}, from `{s}`; or give a default that lies in `{s}`, or a literal", .{ said.word, copy, owner, p }))
+                else
+                    try c.report(e.start, "view-lies", message, try c.print("name the parameter it lies in: `{s}`; or {s} an owner, {s}, from `{s}`", .{ try viewHeader(c, sig.*, l.name), said.word, copy, owner }));
             } else {
                 // A `let` given a view on one path and an owner on another owns it on
                 // that path only.

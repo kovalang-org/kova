@@ -95,6 +95,7 @@ A view names a place without copying or moving it: `let x: T = place` of an owne
 - **Returning a view:** write `in` and one read-only or `mut` parameter after the return type. The body returns a part of that parameter (a new value is `view-lies`). The argument stays borrowed while the result is in use.
 - **Writable results** hand out a place: `mut V in m`, `?mut V in m`. `#also_mut` on a read-only method returning a view of its receiver also declares its `->` twin with a `mut` result: `m.get(k)` / `m->get(k)`. In an explicit function with a writable result, put `mut` on the result type, not on the `return` expression.
 - A struct literal holding views is itself a view (`std::Cut` from `s.cut(sep)`).
+- `a ?? b` with a view on the left is a view of either side: `hit.optional("port") ?? "0"`, `find(line) ?? fallback`. Both stay borrowed while it is in use. A new value on the right is `view-owner`: bind it with `let` first. A copy of it all is `(a ?? b).clone()`.
 
 ```kova
 pub fn first_word(s: String) String in s {

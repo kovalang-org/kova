@@ -216,6 +216,9 @@ pub const Sink = struct {
     /// argument gave yet: that type and the type arguments so far, which the value's type
     /// completes (see `Checker.misfit`).
     generic: ?struct { params: []const Type, bound: []const ?Type, type: Type } = null,
+    /// Given to `Checker.coalesce` for the sides of `??` alone: its value is read where it
+    /// stands, as a read-only argument of a generic call.
+    sides: bool = false,
 };
 
 /// A part of a local moved out of it: a field, a field of a field, or a field of the
@@ -1645,7 +1648,26 @@ pub fn copyOf(c: *Checker, x_: []const u8, t: ?Type) !?[]const u8 {
         if (!c.moves(u)) return x;
         if (try noCopy(c, u) != null) return null;
     }
+    // `.clone()` after `a ?? b` would copy `b` alone.
+    if (topLevelDefault(x)) return try c.print("({s}).clone()", .{x});
     return try c.print("{s}.clone()", .{x});
+}
+
+/// Whether `x`, an expression as written, is `a ?? b` outside any brackets or string: a
+/// `??T` in a type's arguments is inside `<…>`.
+fn topLevelDefault(x: []const u8) bool {
+    var depth: usize = 0;
+    var quoted = false;
+    var k: usize = 0;
+    while (k < x.len) : (k += 1) switch (x[k]) {
+        '\\' => k += @intFromBool(quoted),
+        '"' => quoted = !quoted,
+        '(', '[', '{', '<' => depth += @intFromBool(!quoted),
+        ')', ']', '}', '>' => depth -|= @intFromBool(!quoted),
+        '?' => if (!quoted and depth == 0 and k + 1 < x.len and x[k + 1] == '?') return true,
+        else => {},
+    };
+    return false;
 }
 
 /// `start`, as `line = `, then a copy of `e`, a value of type `t`, as a fix writes it

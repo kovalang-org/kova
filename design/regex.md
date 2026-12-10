@@ -154,7 +154,6 @@ RE2's, as Go parses it: `.`; classes `[abc]`, `[^a-z]`, `[[:alpha:]]`, `\pL`, `\
 
 - **A cap of 32 capturing groups, and a `Groups` of about 0.5 KB by value.** A tokenizer written as one alternation with a group per token kind doesn't fit past 32 kinds. The size is copied wherever a `Groups` is returned.
 - **A name is looked up at every read**, its key made and compared with each group's, and a misspelt name panics at the first read of a match rather than where the pattern is made.
-- **`hit.optional("agent") ?? "-"` doesn't compile yet**: `??` moves its left side, and a view can't be moved into a new value (`view-store`). The absent group's commonest use waits on `??` taking a view.
 - **A habit of reading `group(1)` meets a type error**, whose fix must name the group. The dry run's writers never wrote one (0 of 24 drafts), so its recovery is unmeasured.
 - **A cliff past the DFA budget**: such a pattern searches 20 to 40 times slower, and nothing warns where it is made.
 - **Walking every match isn't linear in every case**: `.*[^A-Z]|[A-Z]` over a run of `A` is quadratic in every engine of this family (rebar's `quadratic` group; golang/go#11181). One search is.
