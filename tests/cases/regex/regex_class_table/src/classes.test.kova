@@ -1,0 +1,169 @@
+// `std::regex`'s classes of the code points from 0x80 up, read from its table of blocks and by
+// its own decoding of UTF-8, forwards and backwards, against a search of the classes' ranges
+// and std's UTF-8 decoder: every code point below 0x10000, alone and as UTF-8, and random
+// bytes, broken UTF-8 among them, under patterns whose classes split blocks in several ways.
+import std::random
+import std::regex
+import std::testing
+import std::utf8
+
+const PATTERNS: [_]String = [
+    // Every code point from 0x80 up in one class.
+    "a",
+    ".",
+    // Classes that split many blocks, and blocks of one class between them.
+    r"\pL",
+    r"\p{Han}+|\p{Greek}\p{Cyrillic}",
+    "(?i)шерлок|холмс|ватсон",
+    // Case folding: `K`, `k` and the Kelvin sign; `é` and `É`.
+    "(?i)k[ék]",
+    // Around the bounds of two- and three-byte characters, the surrogates, and 0x10000.
+    r"[\x{7FF}-\x{800}]",
+    r"\x{80}[\x{BF}-\x{C0}]",
+    r"[\x{D7FF}\x{E000}]",
+    r"[\x{FFC0}-\x{FFFF}]\x{10000}",
+    r"[^\x{800}-\x{FFFF}]",
+    // Blocks of more than one class, each unlike the one before it in one code point only: the
+    // last of the block (U+047F), then the first (U+0480).
+    r"[\x{400}\x{440}\x{47F}\x{4BF}]",
+    // Assertions that set a line feed and the word characters apart.
+    r"(?m)^\b\w+é$",
+]
+
+test "the table and the inline decoding agree with the search and the decoder" {
+    for pattern in PATTERNS {
+        check(pattern)
+    }
+    // Every other code point of U+0400..U+04FF and U+0600..U+063F: blocks of two classes, alike,
+    // one after another and with blocks of one class between them.
+    var every_other: String = "["
+    var r: u32 = 0x400
+    for r < 0x640 {
+        if r < 0x500 || r >= 0x600 {
+            utf8::push(mut every_other, r)
+        }
+        r += 2
+    }
+    every_other->append("]")
+    check(every_other)
+    // 64 code points of one block, each its own class.
+    var each: String = ""
+    r = 0x4E00
+    for r < 0x4E40 {
+        utf8::push(mut each, r)
+        r += 1
+    }
+    check(each)
+}
+
+fn check(pattern: String) {
+    let re: regex::Regex = regex::Regex.new(pattern)
+    check_code_points(re.prog.alphabet, pattern)
+    check_random_bytes(re.prog.alphabet, pattern)
+}
+
+fn check_code_points(a: regex::Alphabet, pattern: String) {
+    var r: u32 = 0x80
+    for r < 0x11000 {
+        let want: u32 = a.searched_class(r)
+        expect_class(pattern, "U+${r:X}", usize(a.class_of(r)), 0, usize(want), 0)
+        if r < 0xD800 || r > 0xDFFF {
+            var s: String = ""
+            utf8::push(mut s, r)
+            var width: usize = 0
+            let ahead: usize = a.unit_class(s, 0, mut width)
+            expect_class(pattern, "U+${r:X} ahead", ahead, width, usize(want), s.len())
+            width = 0
+            let back: usize = a.class_before(s, s.len(), mut width)
+            expect_class(pattern, "U+${r:X} back", back, width, usize(want), s.len())
+        }
+        r += 1
+    }
+}
+
+// Pieces of random texts: ASCII, leading bytes of each length and those no character starts
+// with, continuation bytes, and bytes of the bounds the decoding checks.
+const BYTES: [_]u8 = [
+    0x61,
+    0x0A,
+    0x80,
+    0x8F,
+    0x90,
+    0x9F,
+    0xA0,
+    0xBF,
+    0xC0,
+    0xC1,
+    0xC2,
+    0xC3,
+    0xD0,
+    0xDF,
+    0xE0,
+    0xE1,
+    0xE4,
+    0xEC,
+    0xED,
+    0xEE,
+    0xEF,
+    0xF0,
+    0xF1,
+    0xF4,
+    0xF5,
+    0xFF,
+]
+
+fn check_random_bytes(a: regex::Alphabet, pattern: String) {
+    var rng: random::PredictableGenerator = random::PredictableGenerator.new(20261211)
+    var bytes: List<u8> = List<u8>.new()
+    for _ in 0..<20000 {
+        bytes->clear()
+        let n: usize = 1 + rng->below(usize(8))
+        for _ in 0..<n {
+            bytes->push(BYTES[rng->below(BYTES.len())])
+        }
+        let s: String = String.over(bytes)
+        for i in 0..<n {
+            if s[i] >= 0x80 {
+                let d: ?utf8::Decoded = utf8::get(s, i)
+                if d != null {
+                    var width: usize = 0
+                    let got: usize = a.unit_class(s, i, mut width)
+                    let want: usize = usize(a.searched_class(d.code_point))
+                    expect_class(pattern, "${s:?} at ${i}", got, width, want, d.encoded_length)
+                }
+            }
+            if s[i] >= 0x80 {
+                let d: ?utf8::Decoded = utf8::get_before(s, i + 1)
+                if d != null {
+                    var width: usize = 0
+                    let got: usize = a.class_before(s, i + 1, mut width)
+                    let want: usize = usize(a.searched_class(d.code_point))
+                    expect_class(
+                        pattern,
+                        "${s:?} before ${i + 1}",
+                        got,
+                        width,
+                        want,
+                        d.encoded_length,
+                    )
+                }
+            }
+        }
+    }
+}
+
+fn expect_class(
+    pattern: String,
+    at: String,
+    class: usize,
+    width: usize,
+    want: usize,
+    want_width: usize,
+) {
+    if class != want || width != want_width {
+        testing::expect_eq(
+            "${pattern}: ${at}: class ${class}, width ${width}",
+            "${pattern}: ${at}: class ${want}, width ${want_width}",
+        )
+    }
+}
