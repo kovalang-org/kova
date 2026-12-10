@@ -625,12 +625,15 @@ def apply_late_requests():
         self.assertEqual(self.helper('status').stdout, 'lease-v1 off\n')
         self.assert_restored()
 
-    def cpu5(self):
-        if subprocess.run(['taskset', '-c', '5', 'true'], stderr=subprocess.DEVNULL).returncode:
-            self.skipTest('CPU 5 is not available in the current cgroup')
+    def fake_cpu5(self):
+        # heavy.sh pins timing to CPU 5 with taskset. The real one can't be used here: CPU 5 may be absent (a runner
+        # with fewer CPUs), and a real timing lease takes it out of this cgroup whenever one starts on the host,
+        # failing the pin mid-test. The fake accepts only CPU 5 and passes the pin on to the command as KOVA_PINNED.
+        self.write('bin/taskset', '#!/bin/sh\n[ "$1" = -c ] && shift && { [ "$1" != -- ] || shift; } && [ "$1" = 5 ] &&'
+                   ' shift && KOVA_PINNED=5 exec "$@"\necho "taskset: not CPU 5: $*" >&2\nexit 1\n').chmod(0o755)
 
     def heavy(self, mode, *args, code=0):
-        self.cpu5()
+        self.fake_cpu5()
         return self.command(TOOLS / 'heavy.sh', mode, *args, code=code)
 
     def sudo(self, script='exec "$HELPER" "$@"\n'):
@@ -642,8 +645,8 @@ def apply_late_requests():
 
     def test_fallback_warns_once_and_preserves_exit_status(self):
         self.sudo('exit 1\n')
-        result = self.heavy('measure', '--', 'sh', '-c', 'taskset -pc $$; exit 7', code=7)
-        self.assertTrue(result.stdout.rstrip().endswith(': 5'))
+        result = self.heavy('measure', '--', 'sh', '-c', 'echo "$KOVA_PINNED"; exit 7', code=7)
+        self.assertEqual(result.stdout, '5\n')
         self.assertEqual(result.stderr.count('CPU affinity only'), 1)
         self.assertNotIn('CPU affinity only', self.heavy('measure-quiet', '--', 'true').stderr)
         self.env['KOVA_BENCH_MODE'] = '1'
@@ -687,7 +690,7 @@ def apply_late_requests():
                 self.assert_sudo('status on')
 
     def test_int_and_term_restore(self):
-        self.cpu5()
+        self.fake_cpu5()
         self.sudo()
         for sig in (signal.SIGINT, signal.SIGTERM):
             with self.subTest(sig=sig):
@@ -707,7 +710,7 @@ def apply_late_requests():
         self.assert_restored()
 
     def test_monitor_sigkill_restores_without_wrapper_cleanup(self):
-        self.cpu5()
+        self.fake_cpu5()
         self.sudo()
         p = self.spawn(TOOLS / 'heavy.sh', 'measure-quiet', '--', 'sh', '-c', 'echo "$PPID $$"; exec sleep 60')
         monitor, worker = map(int, p.stdout.readline().split())
@@ -720,7 +723,7 @@ def apply_late_requests():
         self.assert_sudo('status on')
 
     def test_measured_command_timeout_restores(self):
-        self.cpu5()
+        self.fake_cpu5()
         self.sudo()
         script = (TOOLS / 'heavy.sh').read_text()
         key = 'cap_seconds = 10 * 60 if hold_tests or not quiet else 2 * 60 * 60'
