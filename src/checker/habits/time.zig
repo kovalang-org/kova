@@ -3,6 +3,7 @@
 const std = @import("std");
 const ast = @import("../../ast.zig");
 const C = @import("../../checked.zig");
+const diag = @import("../../diag.zig");
 const Type = C.Type;
 const Checker = @import("../../checker.zig").Checker;
 const Os = @import("../../target.zig").Os;
@@ -320,7 +321,7 @@ fn deadlineIo(c: *Checker, s: Shape) habits.Error!bool {
 }
 
 fn signalType(c: *Checker, s: Shape) habits.Error!bool {
-    return signalTypeHabit(c, s.e, s.name_at, s.qualifier, s.name, s.args);
+    return signalTypeHabit(c, s.e, s.name_at, s.qualifier, s.name, s.args, s.want);
 }
 
 /// A time limit made by a function of a type of `std`, as `std::Io.with_deadline(io, ms)`,
@@ -850,35 +851,67 @@ fn signalArgsAlone(c: *Checker, args: []const *ast.Expr) !void {
     }
 }
 
-/// Reports a call that tries to make a `std::Signal` from its OS number.
-/// The fix for a literal number names its signal variant. Returns whether it reported one.
-fn signalFromNumber(c: *Checker, e: *const ast.Expr, at: u32, name: []const u8, args: []const *ast.Expr) !bool {
-    const literal = if (args.len == 1 and stripParens(args[0]).kind == .int) stripParens(args[0]).kind.int else null;
-    if (std.mem.indexOf(u8, name, "number") == null and literal == null) return false;
+/// Reports `std::Signal.name(args)`, `e`, when it makes a signal from its OS number another
+/// language's way: `name` says so (`isFromNumber`), as Rust's `Signal::try_from(9)`, or its
+/// one argument goes where a `std::Signal`, `signal`, is what the call's place takes
+/// (`want`), as `init(15)` there. A literal number has its variant on the target's OS, which
+/// the fix writes where the place takes a `std::Signal`; a place of another type keeps the
+/// fix in words, as does a number the OS numbers no signal. Returns whether it reported one.
+fn signalFromNumber(c: *Checker, e: *const ast.Expr, at: u32, name: []const u8, args: []const *ast.Expr, signal: Type, want: ?Type) !bool {
+    const known = want != null and want.? != .err;
+    if (!isFromNumber(name) and !(args.len == 1 and known and holds(want, signal))) return false;
     const message = try c.print("`std::Signal` has no public function `{s}`: a program names a signal by its variant", .{name});
+    const literal = if (args.len == 1 and stripParens(args[0]).kind == .int) stripParens(args[0]).kind.int else null;
     if (literal) |n| if (!n.negative and n.magnitude > 0 and n.magnitude < 256) {
+        const os = c.table.list.target.os;
+        if (lastSignal(os)) |last| if (n.magnitude > last) {
+            try c.report(at, "unknown-function", message, try c.print("{s}{d}, so no signal has the number {d}; write the variant, as `std::Signal.Terminate`", .{ past_last, last, n.magnitude }));
+            return true;
+        };
         const variant = for (signals) |s| {
-            if (s.numbered(c.table.list.target.os, n.magnitude)) break try c.print("std::Signal.{s}", .{s.variant});
+            if (s.numbered(os, n.magnitude)) break try c.print("std::Signal.{s}", .{s.variant});
         } else try c.print("std::Signal.Other{{ number: {d} }}", .{n.magnitude});
-        try c.reportEdit(at, "unknown-function", message, .{ .start = e.start, .end = e.end, .text = variant, .note = ", the signal of that number", .import = "std" });
+        if (holds(want, signal)) {
+            try c.reportEdit(at, "unknown-function", message, .{ .start = e.start, .end = e.end, .text = variant, .note = ", the signal of that number", .import = "std" });
+        } else {
+            try c.report(at, "unknown-function", message, try c.print("the signal of that number is `{s}`, a `std::Signal`, and this place takes {f}", .{ variant, diag.an(try c.tn(want.?)) }));
+        }
         return true;
     };
     try c.report(at, "unknown-function", message, "write the variant, as `std::Signal.Terminate`, or `std::Signal.Other{ number: n }` for a signal with no named variant");
     return true;
 }
 
+/// Whether `name`, of no function of `std::Signal`, makes one from a number: `from` and
+/// `try_from` and their kin, as Rust's `from_c_int`, `of`, `new`, and any that says
+/// `number`. Another, as `listen(9)`, is no conversion whatever its argument.
+fn isFromNumber(name: []const u8) bool {
+    const prefixes = [_][]const u8{ "from", "try_from", "tryfrom" };
+    for (prefixes) |p| if (std.ascii.startsWithIgnoreCase(name, p)) return true;
+    return habits.isOneOfLoose(name, &.{ "of", "new", "valueof" }) or std.ascii.findIgnoreCase(name, "number") != null;
+}
+
+/// Whether a place that takes `want`, null or `.err` where not known, takes a `t`: as it
+/// is, or as an optional's or an error union's value.
+fn holds(want: ?Type, t: Type) bool {
+    const w = want orelse return true;
+    if (w == .err) return true;
+    const value = if (w.isUnion()) w.unionValue() else w;
+    return value == t or value == t.optional();
+}
+
 /// Reports `T.name(args)` on `std::Stop` or `std::Signal`, `s`, which has no function
 /// `name`, when it is a stop on a signal spelled another way:
 /// `std::Stop.on_signal(io)` and its kin, and any function of `std::Signal`, which only
 /// names one. Returns whether it did.
-fn signalTypeHabit(c: *Checker, e: *const ast.Expr, at: u32, written: []const u8, name: []const u8, args: []const *ast.Expr) !bool {
+fn signalTypeHabit(c: *Checker, e: *const ast.Expr, at: u32, written: []const u8, name: []const u8, args: []const *ast.Expr, want: ?Type) !bool {
     if (c.src.in_std or !isOneOf(written, &.{ "std::Stop", "std::Signal" })) return false;
     const s = c.table.stdType(written) orelse return false;
     // `std`'s own, as `Signal.of_number`, is none of the program's.
     if (c.table.findAttached(s, name)) |i| if (c.reaches(i)) return false;
     if (std.mem.eql(u8, written, "std::Signal")) {
         for (args) |a| try c.argAlone(a);
-        if (try signalFromNumber(c, e, at, name, args)) return true;
+        if (try signalFromNumber(c, e, at, name, args, Type.ofNamed(s), want)) return true;
         try c.report(at, "unknown-function", try c.print("`std::Signal` has no function `{s}`: it only names a signal, which a `std::Stop.on` lists; {s}", .{ name, signal_why }), try stopOnFix(c, null, args));
         return true;
     }
