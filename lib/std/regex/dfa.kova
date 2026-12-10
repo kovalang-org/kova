@@ -48,12 +48,16 @@ enum DfaKind implements std::Equality {
 
 // A DFA ready to search. `trans[s + c]` is the state after state `s` on class `c`, a state
 // named by its first entry; column `stride - 1` is 1 where a match ends at the text's end
-// after `s`. State 0 is dead, and the states below `special` are those entered when a match
-// has just ended (the earliest DFA's one: a match was found). No transitions: no DFA.
+// after `s`. State 0 is dead, the states below `skip_at` are those entered when a match has
+// just ended (the earliest DFA's one: a match was found), and those from `skip_at` up to
+// `special` (none, or the unanchored start where no thread is alive) are left by `skip`, so a
+// search tests one bound a character. No transitions: no DFA.
 struct Dfa {
     trans: List<u32>,
     stride: usize,
     special: usize,
+    skip_at: usize,
+    skip: Skip,
     // The start states by the context before the start, `context_index`: unanchored, then
     // anchored at the start.
     starts: [8]u32,
@@ -66,9 +70,107 @@ fn no_dfa() Dfa {
         trans: List<u32>.new(),
         stride: 0,
         special: 0,
+        skip_at: 0,
+        skip: no_skip(),
         starts: [0, 0, 0, 0, 0, 0, 0, 0],
         states: 0,
     }
+}
+
+// Where a match can start, for a search in the unanchored start with no thread alive: at one
+// of `count` ASCII bytes, found by the runtime's byte search rather than by reading a state a
+// character. A literal prefix is skipped to by its first byte: the runtime's substring search
+// tries every position of a short text, slower than the DFA, and the DFA reads the rest.
+struct Skip {
+    bytes: [3]u8,
+    count: usize,
+}
+
+fn no_skip() Skip {
+    return Skip{ bytes: [0, 0, 0], count: 0 }
+}
+
+// The first place at or after `at` where a match can start, or the text's length. `near`
+// holds where each byte was found last, 0 before the first search of `s`, for searches from
+// places that only grow: each byte's search covers the text once however often the start is
+// left and come back to, within one search of the DFA and across those of an iterator.
+fn (k: Skip).next(s: String, at: usize, near: mut [3]usize) usize {
+    var best: usize = s.len()
+    for j in 0..<k.count {
+        if near[j] <= at {
+            near[j] = at + os::find_byte(s[at..], k.bytes[j])
+        }
+        if near[j] < best {
+            best = near[j]
+        }
+    }
+    return best
+}
+
+// Gives the DFA a `Skip` where its unanchored start, the same state in every context, is left
+// only on at most 3 ASCII bytes (a literal prefix's first, the first letter of `(?i)abc` in
+// both cases, those of `ab|cd`), and numbers that state last below `special`. A text with few
+// of them is then searched at the byte search's speed, as Go's and RE2's searches skip to a
+// prefix.
+fn (d: mut Dfa)->add_skip(a: Alphabet) {
+    if !d.built() {
+        return
+    }
+    let stride: usize = d.stride
+    let start: u32 = d.starts[0]
+    let at: usize = usize(start)
+    if at < d.special || d.starts[1] != start || d.starts[2] != start || d.starts[3] != start {
+        return
+    }
+    for c in a.hi_class {
+        if d.trans[at + usize(c)] != start {
+            return
+        }
+    }
+    var skip: Skip = no_skip()
+    for b in 0..<128 {
+        if d.trans[at + usize(a.ascii[b])] != start {
+            if skip.count == 3 {
+                return
+            }
+            skip.bytes[skip.count] = u8(b)
+            skip.count += 1
+        }
+    }
+    if skip.count == 0 {
+        return
+    }
+    // Swaps the start with the state at `special`, the first of the rest.
+    let other: usize = d.special
+    if other != at {
+        for c in 0..<stride {
+            let t: u32 = d.trans[at + c]
+            d.trans[at + c] = d.trans[other + c]
+            d.trans[other + c] = t
+        }
+        var row: usize = 0
+        for row < d.trans.len() {
+            for c in 0..<(stride - 1) {
+                let t: usize = usize(d.trans[row + c])
+                if t == at {
+                    d.trans[row + c] = u32(other)
+                } else if t == other {
+                    d.trans[row + c] = u32(at)
+                }
+            }
+            row += stride
+        }
+        for i in 0..<8 {
+            if usize(d.starts[i]) == at {
+                d.starts[i] = u32(other)
+            } else if usize(d.starts[i]) == other {
+                d.starts[i] = u32(at)
+            }
+        }
+    }
+    d.skip_at = other
+    d.special = other + stride
+    d.skip = skip
 }
 
 fn (d: Dfa).built() bool {
@@ -280,7 +382,15 @@ fn (b: Builder).finish(starts_in: [8]u32) Dfa {
     for i in 0..<8 {
         starts[i] = number[usize(starts_in[i])] * u32(stride)
     }
-    return Dfa{ trans: own trans, stride: stride, special: special, starts: starts, states: count }
+    return Dfa{
+        trans: own trans,
+        stride: stride,
+        special: special,
+        skip_at: special,
+        skip: no_skip(),
+        starts: starts,
+        states: count,
+    }
 }
 
 // Fills in the transitions of state `s`; false where the DFA passes its budget.
@@ -760,7 +870,7 @@ fn (p: Program).build_dfas(budget: Budget) Dfas {
     }
     // A pattern that starts with `\A` is tried at the start of the text alone.
     let unanchored: bool = (p.start_cond & EMPTY_BEGIN_TEXT) == 0
-    let forward: Dfa = build_dfa(
+    var forward: Dfa = build_dfa(
         p.insts,
         p.bits,
         p.alphabet,
@@ -771,7 +881,7 @@ fn (p: Program).build_dfas(budget: Budget) Dfas {
         budget,
         0,
     )
-    let earliest: Dfa = build_dfa(
+    var earliest: Dfa = build_dfa(
         p.insts,
         p.bits,
         p.alphabet,
@@ -782,6 +892,10 @@ fn (p: Program).build_dfas(budget: Budget) Dfas {
         budget,
         0,
     )
+    if unanchored {
+        forward->add_skip(p.alphabet)
+        earliest->add_skip(p.alphabet)
+    }
     // The reversed program takes about three times the program's instructions.
     let reverse: Dfa
     if p.insts.len() * INST_BYTES * 3 > budget.bytes {
@@ -811,8 +925,12 @@ fn (a: Alphabet).unit_class(s: String, at: usize, width: mut usize) usize {
     return usize(a.class_of(r))
 }
 
-// The end of the leftmost-first match from `from`, or `NO_POS`; `start` is the start state.
-fn (d: Dfa).find_end(a: Alphabet, s: String, from: usize, start: u32) usize {
+// The end of the leftmost-first match from `from`, or `NO_POS`; `start` is the start state,
+// `near` the skip's memory of `s` (`Skip.next`).
+fn (d: Dfa).find_end(a: Alphabet, s: String, from: usize, start: u32, near: mut [3]usize) usize {
+    if d.skip_at < d.special {
+        return d.find_end_skipping(a, s, from, start, mut near)
+    }
     let trans: []u32 = d.trans
     let ascii: []u32 = a.ascii
     let special: usize = d.special
@@ -831,6 +949,55 @@ fn (d: Dfa).find_end(a: Alphabet, s: String, from: usize, start: u32) usize {
         }
         state = usize(trans[state + class])
         if state < special {
+            if state == 0 {
+                return last
+            }
+            last = i
+        }
+        i += width
+    }
+    if trans[state + d.stride - 1] != 0 {
+        last = n
+    }
+    return last
+}
+
+// `find_end` for a DFA with a `Skip`: its own loop, as a call in `find_end`'s would cost that
+// loop registers it keeps its state in.
+fn (d: Dfa).find_end_skipping(
+    a: Alphabet,
+    s: String,
+    from: usize,
+    start: u32,
+    near: mut [3]usize,
+) usize {
+    let trans: []u32 = d.trans
+    let ascii: []u32 = a.ascii
+    let special: usize = d.special
+    let skip_at: usize = d.skip_at
+    var state: usize = usize(start)
+    var last: usize = NO_POS
+    var i: usize = from
+    let n: usize = s.len()
+    if state >= skip_at && state < special {
+        i = d.skip.next(s, i, mut near)
+    }
+    for i < n {
+        let b: u8 = s[i]
+        var width: usize = 1
+        let class: usize
+        if b < 0x80 {
+            class = usize(ascii[usize(b)])
+        } else {
+            class = a.unit_class(s, i, mut width)
+        }
+        state = usize(trans[state + class])
+        if state < special {
+            if state >= skip_at {
+                // Back in the start with nothing found: on to where a match can start.
+                i = d.skip.next(s, i + width, mut near)
+                continue
+            }
             if state == 0 {
                 return last
             }
@@ -902,6 +1069,9 @@ fn (d: Dfa).find_start(p: Program, s: String, lo: usize, end: usize) usize {
 
 // Whether a match starts at `from` or after: the earliest DFA's search.
 fn (d: Dfa).any_match(a: Alphabet, s: String, from: usize, start: u32) bool {
+    if d.skip_at < d.special {
+        return d.any_match_skipping(a, s, from, start)
+    }
     let trans: []u32 = d.trans
     let ascii: []u32 = a.ascii
     let special: usize = d.special
@@ -920,6 +1090,41 @@ fn (d: Dfa).any_match(a: Alphabet, s: String, from: usize, start: u32) bool {
         state = usize(trans[state + class])
         if state < special {
             return state != 0
+        }
+        i += width
+    }
+    return trans[state + d.stride - 1] != 0
+}
+
+// `any_match` for a DFA with a `Skip`, as `find_end_skipping`.
+fn (d: Dfa).any_match_skipping(a: Alphabet, s: String, from: usize, start: u32) bool {
+    let trans: []u32 = d.trans
+    let ascii: []u32 = a.ascii
+    let special: usize = d.special
+    let skip_at: usize = d.skip_at
+    var near: [3]usize = [0, 0, 0]
+    var state: usize = usize(start)
+    var i: usize = from
+    let n: usize = s.len()
+    if state >= skip_at && state < special {
+        i = d.skip.next(s, i, mut near)
+    }
+    for i < n {
+        let b: u8 = s[i]
+        var width: usize = 1
+        let class: usize
+        if b < 0x80 {
+            class = usize(ascii[usize(b)])
+        } else {
+            class = a.unit_class(s, i, mut width)
+        }
+        state = usize(trans[state + class])
+        if state < special {
+            if state < skip_at {
+                return state != 0
+            }
+            i = d.skip.next(s, i + width, mut near)
+            continue
         }
         i += width
     }

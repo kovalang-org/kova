@@ -1,0 +1,183 @@
+// The DFAs' skip from the unanchored start to where a match can start: to one of at most 3
+// ASCII bytes, a literal prefix's first among them. Each search must find what NFA
+// simulation finds, with matches at the start and the end of the text, prefixes that overlap,
+// `^` and `\b`, and non-ASCII text before the prefix.
+import std::regex
+import std::testing
+
+fn made(pattern: String, budget: regex::Budget) regex::Regex {
+    let re: regex::Regex!regex::SyntaxError = regex::make_regex(pattern, regex::PERL, budget)
+    if re.error != null {
+        panic("${pattern}: ${re.error}")
+    }
+    return re
+}
+
+fn span(m: ?regex::Match) String {
+    if m == null {
+        return "-"
+    }
+    return "${m.start}-${m.end}"
+}
+
+// Every search of `s` that runs the forward or the earliest DFA, written out.
+fn searches(re: regex::Regex, s: String) String {
+    var out: String = "${re.found_in(s)} ${span(re.first_match(s))} ["
+    for m in re.all_matches(s) {
+        out->append(" ${m.start}-${m.end}")
+    }
+    out->append(" ] at")
+    for at in 0..=s.len() {
+        out->append(" ${span(re.match_at(s, at))}")
+    }
+    return out
+}
+
+// The bytes both DFAs skip to, 0 where they don't skip.
+fn skips(re: regex::Regex) usize {
+    let f: regex::Dfa = re.dfas.forward
+    let e: regex::Dfa = re.dfas.earliest
+    if f.skip_at == f.special || e.skip_at == e.special || f.skip.count != e.skip.count {
+        return 0
+    }
+    return f.skip.count
+}
+
+fn all(re: regex::Regex, s: String) String {
+    var out: String = ""
+    for m in re.all_matches(s) {
+        out->append("${m.start}-${m.end} ")
+    }
+    return out
+}
+
+const TEXTS: [_]String = [
+    "",
+    "a",
+    "ab",
+    "abc",
+    "abcab",
+    "xxabc",
+    "xxab",
+    "aabc",
+    "ababc",
+    "abab_abc",
+    "abc\nabc",
+    "x\nabc ab",
+    "éabc",
+    "世世abc",
+    "é\u{FFFD}ab abc",
+    "\xff\xfeabc",
+    "\xe4\xb8abc",
+    "abcé",
+    "ABC aBc",
+    "zzz",
+    "x\u{212A}abs \u{17F}ab kab",
+    "ab\nab\n",
+]
+
+const PATTERNS: [_]String = [
+    "abc",
+    "ab+c?",
+    "ab(?:c|$)",
+    r"ab\b",
+    r"ab\B",
+    r"abc|ab\z",
+    "(?m)ab$",
+    "(?m)^abc",
+    r"\babc",
+    "(?i)abc",
+    "abc|xx",
+    "a|é",
+    "é?abc",
+    "(?i)ab",
+    "ab|b",
+    "(?s).abc",
+    r"\Bab",
+    "(?m)ab|$",
+    "(?i)k",
+    "(?i)s",
+    "abs|kab",
+]
+
+test "every search agrees with NFA simulation, skipping or not" {
+    let none: regex::Budget = regex::Budget{ states: 0, bytes: 0, work: 0, visited: 0 }
+    var failures: List<String> = List<String>.new()
+    for p in PATTERNS {
+        let dfa: regex::Regex = made(p, regex::BUDGET)
+        let nfa: regex::Regex = made(p, none)
+        testing::expect(dfa.dfas.forward.built() && dfa.dfas.earliest.built())
+        for s in TEXTS {
+            let want: String = searches(nfa, s)
+            let have: String = searches(dfa, s)
+            if have != want {
+                failures->push("${p} on ${s}:\n  nfa ${want}\n  dfa ${have}")
+            }
+        }
+    }
+    if failures.len() > 0 {
+        panic("${failures.len()} disagreements:\n${failures.join("\n")}")
+    }
+}
+
+test "a literal prefix is skipped to by its first byte" {
+    let re: regex::Regex = made("ab+c?", regex::BUDGET)
+    testing::expect_eq(skips(re), 1)
+    testing::expect_eq(re.dfas.forward.skip.bytes[0], 'a')
+    // At the start, at the end, overlapping, after non-ASCII and broken UTF-8.
+    testing::expect_eq(all(re, "abbxab"), "0-3 4-6 ")
+    testing::expect_eq(all(re, "aababbbc"), "1-3 3-8 ")
+    testing::expect_eq(all(re, "世é\xffab"), "6-8 ")
+    testing::expect(re.found_in("xxxxab"))
+    testing::expect(!re.found_in("xxxxa"))
+    testing::expect_eq(span(re.match_at("xabx", 1)), "1-3")
+    testing::expect_eq(span(re.match_at("xabx", 0)), "-")
+}
+
+test "a prefix followed by \\b or (?m)$ is skipped to, and the assertion still holds" {
+    let word: regex::Regex = made(r"ab\b", regex::BUDGET)
+    testing::expect_eq(skips(word), 1)
+    testing::expect_eq(all(word, "abc ab éab_ab"), "4-6 12-14 ")
+    let line: regex::Regex = made("(?m)ab$", regex::BUDGET)
+    testing::expect_eq(skips(line), 1)
+    testing::expect_eq(all(line, "abx\nab\nab"), "4-6 7-9 ")
+}
+
+test "a pattern that starts with ^ or \\b doesn't skip: its start depends on what is before it" {
+    let line: regex::Regex = made("(?m)^abc", regex::BUDGET)
+    testing::expect_eq(skips(line), 0)
+    testing::expect_eq(all(line, "abc xabc\nabc"), "0-3 9-12 ")
+    let word: regex::Regex = made(r"\babc", regex::BUDGET)
+    testing::expect_eq(skips(word), 0)
+    testing::expect_eq(all(word, "xabc éabc_abc abc"), "7-10 15-18 ")
+}
+
+test "a start left on at most 3 ASCII bytes is skipped by a byte search" {
+    let folded: regex::Regex = made("(?i)abc", regex::BUDGET)
+    testing::expect_eq(skips(folded), 2)
+    testing::expect_eq(all(folded, "xAbC é abc aBx"), "1-4 8-11 ")
+    let either: regex::Regex = made("abc|xyz|klm", regex::BUDGET)
+    testing::expect_eq(skips(either), 3)
+    testing::expect_eq(all(either, "klxyzabkabc"), "2-5 8-11 ")
+    // One byte appears far later than the others: each byte's search runs once over the text,
+    // across the searches `all_matches` makes too.
+    testing::expect_eq(all(either, "abcabcabcxyz"), "0-3 3-6 6-9 9-12 ")
+    testing::expect(!either.found_in("世界 ab xy kl"))
+    // Empty matches at line ends: the searches `all_matches` makes after them skip on.
+    let ends: regex::Regex = made("(?m)ab|$", regex::BUDGET)
+    testing::expect_eq(skips(ends), 2)
+    testing::expect_eq(all(ends, "xab\nab\nx"), "1-3 4-6 8-8 ")
+    // Four first bytes, or a non-ASCII one (a prefix's too), run the DFA a character at a time.
+    testing::expect_eq(skips(made("éab", regex::BUDGET)), 0)
+    testing::expect_eq(skips(made("ab|cd|ef|gh", regex::BUDGET)), 0)
+    // A letter whose case folds to a non-ASCII one, K to the Kelvin sign and s to ſ, too.
+    let kelvin: regex::Regex = made("(?i)k", regex::BUDGET)
+    testing::expect_eq(skips(kelvin), 0)
+    testing::expect_eq(all(kelvin, "x\u{212A}k"), "1-4 4-5 ")
+    let long_s: regex::Regex = made("(?i)s", regex::BUDGET)
+    testing::expect_eq(skips(long_s), 0)
+    testing::expect_eq(all(long_s, "x\u{17F}S"), "1-3 3-4 ")
+    let wide: regex::Regex = made("é|a", regex::BUDGET)
+    testing::expect_eq(skips(wide), 0)
+    testing::expect_eq(all(wide, "xéya"), "1-3 4-5 ")
+}
