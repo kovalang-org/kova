@@ -226,6 +226,9 @@ pub fn parseFor(p: *Parser) Error!ast.For {
         open_what = if (header == .range) "`{` after the range" else "`{` after what the loop is over";
     } else if (t.tag == .kw_var or t.tag == .kw_let) {
         return parsePull(p, kw);
+    } else if (goRangeAhead(p)) {
+        header = try parseGoRange(p);
+        open_what = "`{` after what the loop is over";
     } else if (p.peekNext().tag == .kw_in or twoNamesAhead(p, p.pos)) {
         header = try parseRangeMut(p, null, &stride);
         open_what = if (header == .range) "`{` after the range" else "`{` after what the loop is over";
@@ -249,6 +252,44 @@ pub fn parseFor(p: *Parser) Error!ast.For {
         return habits.ignored(p, kw, body);
     }
     return .{ .start = kw.start, .header = header, .body = body, .has_break = has_break };
+}
+
+/// Whether Go's loop header comes next, after the `for`: `i, x := range xs`, `x := range
+/// xs`, or `range xs` with no names.
+fn goRangeAhead(p: *Parser) bool {
+    var i = p.pos;
+    const bare = p.isWord(p.tokens[i], "range") and switch (p.tokens[i + 1].tag) {
+        .ident, .int => true,
+        else => false,
+    };
+    if (bare) return true;
+    if (p.tokens[i].tag != .ident) return false;
+    if (p.tokens[i + 1].tag == .comma and p.tokens[i + 2].tag == .ident) i += 2;
+    if (p.tokens[i + 1].tag != .colon or p.tokens[i + 2].tag != .equal) return false;
+    return p.tokens[i + 1].end == p.tokens[i + 2].start and p.isWord(p.tokens[i + 3], "range");
+}
+
+/// Go's `for i, x := range xs`, `for x := range xs` or `for range xs`, from after the
+/// `for`: read as `for i, x in xs`, `for x in xs` or `for _ in xs`, which the checker
+/// reports with what Go's names mean for the type of `xs` (`ast.For.Each.go_range`).
+fn parseGoRange(p: *Parser) Error!ast.For.Header {
+    var position: ?ast.Name = null;
+    var item: ?ast.Name = null;
+    if (p.peekNext().tag == .comma or p.peekNext().tag == .colon) {
+        const first = p.advance();
+        item = .{ .text = p.text(first), .start = first.start };
+        if (p.peek().tag == .comma) {
+            _ = p.advance();
+            const second = p.advance();
+            position = item;
+            item = .{ .text = p.text(second), .start = second.start };
+        }
+        _ = p.advance();
+        _ = p.advance();
+    }
+    const word = p.advance();
+    const items = try p.parseDefault();
+    return .{ .each = .{ .item = item orelse .{ .text = "_", .start = word.start }, .position = position, .items = items, .go_range = word.start } };
 }
 
 /// `for let x = value { … }`, from the `let`, `kw` the `for`: read as the endless loop it

@@ -920,7 +920,9 @@ pub fn check(arena: Allocator, input: []const Unit, std_modules: []const []const
     // For its errors, each function a table or an instance may call counts as reached, with
     // what it calls: whether a test reaches its type is known only once the instances are
     // made, from bodies checked. The errors in the body of any other function are marked,
-    // but a missing import stays an error: it is the file's, reported at its first use.
+    // but a missing import stays an error: it is the file's, reported at its first use; and
+    // so does Go's `for … := range`, syntax the parse reads only for the checker to pick its
+    // fix by the type, as a parse error does.
     const kept = try arena.dupe(bool, reached);
     try roots.appendSlice(arena, table.implementing);
     try walk(arena, kept, &roots, fn_calls, null, functions.items);
@@ -929,7 +931,7 @@ pub fn check(arena: Allocator, input: []const Unit, std_modules: []const []const
         if (r) continue;
         // The function as its own file writes it, where its body's errors are.
         for (diags.items.items[span[0]..span[1]]) |*d| {
-            if (!std.mem.eql(u8, d.name, "missing-import")) d.unreached = ownName(sig);
+            if (!std.mem.eql(u8, d.name, "missing-import") and !std.mem.eql(u8, d.name, "range-loop")) d.unreached = ownName(sig);
         }
     }
 

@@ -778,7 +778,7 @@ fn runLength(c: *const Checker, end: *const C.Expr) ?u32 {
 
 /// Normalize foreign loop spellings before checking the receiver, so the same loop
 /// checks (including the writable borrow and chaining rules) apply after the edit.
-fn reverseHabit(c: *Checker, e: *const ast.Expr) !?*ast.Expr {
+fn reverseHabit(c: *Checker, e: *const ast.Expr, report: bool) !?*ast.Expr {
     const source: *ast.Expr = switch (e.kind) {
         .call => |call| blk: {
             if (call.args.len != 1 or !std.mem.eql(u8, call.callee.text, "reversed") or c.findLocal("reversed") != null or c.findFn("reversed") != null) return null;
@@ -799,7 +799,7 @@ fn reverseHabit(c: *Checker, e: *const ast.Expr) !?*ast.Expr {
         },
         else => return null,
     };
-    try c.reportEdit(e.start, "reverse-loop", "walk a run backwards with `.reversed()`", .{ .start = e.start, .end = e.end, .text = try c.print("{s}.reversed()", .{c.source(source)}) });
+    if (report) try c.reportEdit(e.start, "reverse-loop", "walk a run backwards with `.reversed()`", .{ .start = e.start, .end = e.end, .text = try c.print("{s}.reversed()", .{c.source(source)}) });
     const replacement = try c.arena.create(ast.Expr);
     replacement.* = .{ .start = e.start, .end = e.end, .kind = .{ .method_call = .{ .object = source, .name = .{ .start = e.start, .text = "reversed" }, .args = &.{} } } };
     return replacement;
@@ -816,7 +816,9 @@ fn each(c: *Checker, f: ast.For, written: ast.For.Each, br: *Branches) !?C.Stmt 
     // `xs.chunks(n)`, once `methodCall` finds `xs` a list, a slice or an array, loops
     // over runs of `xs`; for `mut`, `xs` is read as a place.
     const written_header = stripParens(x.items);
-    if (try reverseHabit(c, written_header)) |replacement| x.items = replacement;
+    // Go's `for _, x := range slices.Backward(xs)`: its own error writes the `.reversed()`.
+    const habit_reversed = try reverseHabit(c, written_header, x.go_range == null);
+    if (habit_reversed) |replacement| x.items = replacement;
     const header = stripParens(x.items);
     const outer_form = c.loop.form;
     const form_call = header.kind == .method_call;
@@ -838,11 +840,14 @@ fn each(c: *Checker, f: ast.For, written: ast.For.Each, br: *Branches) !?C.Stmt 
     else if (x.mut != null and !form_call)
         try c.placeExpr(x.items)
     else
-        try c.expr(x.items, null);
+        // Go's `for i := range 10` counts to a literal, which a range's `usize` types.
+        try c.expr(x.items, if (x.go_range != null and header.kind == .int) .usize else null);
     const form = c.loop.form;
     c.loop.form = outer_form;
     if (first.kind == .call and first.kind.call.through == null and c.table.sigs[first.kind.call.func].iterator) {
         const sig = c.table.sigs[first.kind.call.func];
+        // Go's range over a function gives its values, as a loop over an iterator does.
+        if (x.go_range != null) try goRange(c, f, x, c.source(header), null, false);
         // A read-only iterator with no twin can't supply a writable yield path. Keep its
         // item read-only so the yield has the error, not a `mut` nobody wrote on the loop.
         return iterate(c, f, if (sig.twin) x else written, first, br);
@@ -862,7 +867,18 @@ fn each(c: *Checker, f: ast.For, written: ast.For.Each, br: *Branches) !?C.Stmt 
     const found = if (list.type != .err) c.table.list.listOf(list.type) else null;
     const invalid = list.type != .err and found == null;
     const map_loop = invalid and c.table.list.mapOf(list.type) != null;
-    if (invalid and !map_loop) try notIterable(c, f, x, list.type);
+    // Go's `for i := range xs`: one name over a list, a string or a map is its index or
+    // its key.
+    const go = x.go_range != null;
+    if (go and x.position == null and (found != null or map_loop or list.type == .string)) {
+        x.position = x.item;
+        x.item = .{ .text = "_", .start = x.item.start };
+    }
+    if (invalid and !map_loop) {
+        const before = c.diags.items.items.len;
+        try notIterable(c, f, x, list.type);
+        if (go) try goReported(c, before, f, x);
+    }
     const map_backing = if (map_loop and x.mut == null) try c.withinOf(x.items) else &.{};
     // `for x in mut xs` borrows the list with `mut` for the loop, which changes its items.
     var borrowed = false;
@@ -879,15 +895,19 @@ fn each(c: *Checker, f: ast.For, written: ast.For.Each, br: *Branches) !?C.Stmt 
             borrowed = true;
         }
     }
+    if (go and found != null) {
+        const over = if (habit_reversed != null) try c.print("{s}.reversed()", .{c.source(list_e)}) else text_;
+        try goRange(c, f, x, over, if (reversed) c.source(list_e) else null, true);
+    }
     // A run has no position of its own (provisional: the stricter side).
-    if (chunk != null) if (x.position) |n| {
+    if (chunk != null and !go) if (x.position) |n| {
         try c.report(n.start, "loop-position", try c.print("a loop over `{s}` gives its runs alone, each a slice, with no index", .{text_}), try c.print("write `for {s} in {s}{s} {{`; to count the runs, add to a counter in the body", .{ x.item.text, if (x.mut != null) "mut " else "", text_ }));
     };
-    if (reversed) if (x.position) |n| {
+    if (reversed and !go) if (x.position) |n| {
         const run_text = c.source(list_e);
         try c.report(n.start, "loop-position", "a reversed loop gives items alone, not an index or a pass count", try c.print("for the index, write `for {s} in (0..<{s}.len()).reversed() {{`; for a pass count, increment a counter in the body", .{ n.text, run_text }));
     };
-    const misnamed = (reversed and x.position != null) or (found != null and chunk == null and !reversed and try loopNames(c, f, x, text_, .list));
+    const misnamed = (reversed and x.position != null) or (found != null and chunk == null and !reversed and !go and try loopNames(c, f, x, text_, .list));
     const item_type: Type = if (found) |l| (if (chunk != null) try c.table.list.slice(l.item) else l.item) else .err;
     const p = try c.pathOf(list_e);
     const lies = try itemsWithin(c, list_e, p);
@@ -930,7 +950,11 @@ fn each(c: *Checker, f: ast.For, written: ast.For.Each, br: *Branches) !?C.Stmt 
     try c.exitLoop(br, .zero);
     const changes = c.spawn.change_log.items.len;
     const body = (try repeat(c, f, br, null)).body;
-    if (map_loop) try mapLoop(c, f, x, list.type, x.mut == null and mapChanged(c, changes, p, map_backing));
+    if (map_loop) {
+        const before = c.diags.items.items.len;
+        try mapLoop(c, f, x, list.type, x.mut == null and mapChanged(c, changes, p, map_backing));
+        if (go) try goReported(c, before, f, x);
+    }
     const l = found orelse return null;
     if (x.mut != null and !borrowed) return null;
     // A place a call hands out, `for x in mut grid->row(3).cells`: the call is made where the
@@ -1165,6 +1189,51 @@ fn mapChanged(c: *const Checker, start: usize, receiver: Path, backing: []const 
     return false;
 }
 
+/// The message of Go's `for i, x := range xs` (`x.go_range`), with `then`, why the loop
+/// Kova writes is what it is, after it.
+fn goRangeMessage(c: *Checker, x: ast.For.Each, then: []const u8) ![]const u8 {
+    const bare = x.item.start == x.go_range.?;
+    return c.print("there is no {s} in a `for`: {s}", .{ if (bare) "`range`" else "`:= range`", then });
+}
+
+/// Reports Go's `for i, x := range xs` (`x.go_range`), its names as Go means them, over
+/// `over`, the items of a list as written, or an iterator (`list` false): one name over a
+/// list is its index. A reversed walk of a list, `run.reversed()` or Go's
+/// `slices.Backward(run)`, gives its items alone, so the index and the item are words.
+fn goRange(c: *Checker, f: ast.For, x: ast.For.Each, over: []const u8, run: ?[]const u8, list: bool) !void {
+    const position = if (x.position) |n| bindsName(n) else null;
+    const item = bindsName(x.item);
+    const message = try goRangeMessage(c, x, "a loop names what it binds before `in`, the index first, then the item");
+    if (list) if (position) |i| {
+        if (item != null and run != null) return c.report(x.go_range.?, "range-loop", message, try c.print("write `for {s} in (0..<{s}.len()).reversed()`, and `{s}[{s}]` for `{s}`", .{ i, run.?, run.?, i, item.? }));
+        if (item == null) return c.reportEdit(x.go_range.?, "range-loop", message, .{ .start = f.start, .end = x.items.end, .text = if (run) |r|
+            try c.print("for {s} in (0..<{s}.len()).reversed()", .{ i, r })
+        else
+            try c.print("for {s} in 0..<{s}.len()", .{ i, over }) });
+    };
+    const names = if (position) |i| try c.print("{s}, {s}", .{ i, item orelse "_" }) else item orelse "_";
+    try c.reportEdit(x.go_range.?, "range-loop", message, .{ .start = f.start, .end = x.items.end, .text = try c.print("for {s} in {s}", .{ names, over }) });
+}
+
+/// The name a loop binds, null for `_`.
+fn bindsName(n: ast.Name) ?[]const u8 {
+    return if (std.mem.eql(u8, n.text, "_")) null else n.text;
+}
+
+/// Gives the errors from `before` on, those of Go's `for i, x := range xs` (`x.go_range`)
+/// over what is no list, the name and the words of Go's loop. An edit that leaves the
+/// `:= range` as written is dropped: its words say what to write.
+fn goReported(c: *Checker, before: usize, f: ast.For, x: ast.For.Each) !void {
+    for (c.diags.items.items[before..]) |*d| {
+        d.name = "range-loop";
+        d.message = try goRangeMessage(c, x, d.message);
+        const whole = for (d.edit) |piece| {
+            if (piece.file == null and piece.start <= f.start and piece.end > x.go_range.?) break true;
+        } else false;
+        if (!whole) d.edit = &.{};
+    }
+}
+
 fn notIterableMessage(c: *Checker, text_: []const u8, t: Type) ![]const u8 {
     return c.print("`{s}` is {f}, and a `for` loops over the items of an array, a `List` or a slice, counts over a range, or names an iterator after `in`", .{ text_, diag.an(try c.tn(t)) });
 }
@@ -1173,14 +1242,31 @@ fn notIterableMessage(c: *Checker, text_: []const u8, t: Type) ![]const u8 {
 fn notIterable(c: *Checker, f: ast.For, x: ast.For.Each, t: Type) !void {
     const text_ = c.source(stripParens(x.items));
     if (t.isOptional()) return c.optionalUse(x.items, t, "its items can't be looped over", .{ try c.print("write `for {s} in ", .{x.item.text}), "`" }, false);
+    // Go's `for i, r := range s`: `i` the index, as one name over a string is.
+    if (t == .string and x.go_range != null) {
+        const message = try c.print("a loop over `{s}`, a `String`, says whether it walks its bytes or its code points, and Go's walks its code points", .{text_});
+        return habits.utf8.goRangeFix(c, x.items.start, message, f.start, x.items.end, text_, if (x.position) |n| bindsName(n) else null, bindsName(x.item));
+    }
     if (t == .string) return c.report(x.items.start, "not-iterable", try c.print("a loop over `{s}`, a `String`, doesn't say whether it is over its bytes or its code points", .{text_}), try habits.utf8.stringLoopFix(c, text_));
     const message = try notIterableMessage(c, text_, t);
     if (c.table.list.setOf(t) != null) {
         if (x.mut != null) return c.report(x.items.start, "not-iterable", message, try c.print("an item of a set can't change in place, as the set finds it by its hash: loop with `for {s} in {s}.items() {{`, add each item, changed, to a new set, and after the loop replace the old one", .{ x.item.text, text_ }));
-        return c.reportEdit(x.items.start, "not-iterable", message, .{ .start = x.items.start, .end = x.items.end, .text = try c.print("{s}.items()", .{text_}), .lead = "loop over its items, read in place: write ", .note = if (x.position != null) ", whose first name counts the passes" else "" });
+        const note = if (x.position != null) ", whose first name counts the passes" else "";
+        // Go's `for x := range s` writes the whole header.
+        if (x.go_range != null) return c.reportEdit(x.items.start, "not-iterable", message, .{ .start = f.start, .end = x.items.end, .text = try c.print("for {s}{s}{s} in {s}.items()", .{ if (x.position) |n| n.text else "", if (x.position != null) ", " else "", x.item.text, text_ }), .lead = "loop over its items, read in place: write ", .note = note });
+        return c.reportEdit(x.items.start, "not-iterable", message, .{ .start = x.items.start, .end = x.items.end, .text = try c.print("{s}.items()", .{text_}), .lead = "loop over its items, read in place: write ", .note = note });
     }
     const receiver = if (t.namedIndex()) |k| c.channelKind(k) == .receiver else false;
-    if (receiver) return c.reportEdit(x.items.start, "not-iterable", message, .{ .start = f.start, .end = x.items.end, .text = try c.print("for let {s} = {s}.receive({s})", .{ x.item.text, text_, c.waitCapability() }), .lead = "receive until null: write " });
+    if (receiver) {
+        // A loop that binds nothing tests what it receives for null.
+        const head = if (std.mem.eql(u8, x.item.text, "_"))
+            try c.print("for {s}.receive({s}) != null", .{ text_, c.waitCapability() })
+        else
+            try c.print("for let {s} = {s}.receive({s})", .{ x.item.text, text_, c.waitCapability() });
+        return c.reportEdit(x.items.start, "not-iterable", message, .{ .start = f.start, .end = x.items.end, .text = head, .lead = "receive until null: write " });
+    }
+    // Go's `for i := range n` counts.
+    if (x.go_range != null and t.isInt()) return c.reportEdit(x.items.start, "not-iterable", message, .{ .start = f.start, .end = x.items.end, .text = try c.print("for {s} in 0..<{s}", .{ x.item.text, try c.boundText(x.items) }), .lead = "count with a range: write " });
     // A type of the module: the loop is over the list or the map it holds, or its own
     // position, stepped in a `for let`.
     const ours: ?u32 = if (t.namedIndex()) |s| (if (c.table.types()[s].src.in_std) null else s) else null;

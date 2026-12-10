@@ -1325,7 +1325,25 @@ const Formatter = struct {
                 try out.append(f.arena, .{ .text = " " });
             },
             // What the loop is over is a whole value, as a condition is.
-            .each => |x| {
+            // Go's `for i, x := range xs`, which the checker reports, as written.
+            .each => |x| if (x.go_range) |word| {
+                if (x.item.start < word) {
+                    if (x.position != null) {
+                        try f.take(&out, .ident, true);
+                        try f.take(&out, .comma, true);
+                        try out.append(f.arena, .{ .text = " " });
+                    }
+                    try f.take(&out, .ident, true);
+                    try out.append(f.arena, .{ .text = " " });
+                    try f.take(&out, .colon, true);
+                    try f.take(&out, .equal, true);
+                    try out.append(f.arena, .{ .text = " " });
+                }
+                try f.take(&out, .ident, true);
+                try out.append(f.arena, .{ .text = " " });
+                try out.append(f.arena, try f.bracketedValue(x.items));
+                try out.append(f.arena, .{ .text = " " });
+            } else {
                 // `mut` goes before the list: `for x in mut xs`. Rust's spelling, before a
                 // name, is an error, and its file isn't formatted; were it, the word stays
                 // where it is.
@@ -2115,7 +2133,7 @@ fn isEquality(e: *const Expr) bool {
 /// an optional offset, as the `mut` of `lock mut m` or the `->` of C's `p->x`, it compares whether there is one, and of
 /// a list, how many. `break` and `continue` are statements whose payload is their offset. A
 /// field of one of these names that is no offset, as a slice's `start`, is compared.
-const positions = [_][]const u8{ "start", "end", "type_end", "op_start", "sep_start", "name_start", "spec_start", "open", "at", "around", "mut", "rest", "rest_comma", "debug_prints", "break", "continue", "exported", "arrow", "mark_at", "omit_at", "after", "colon" };
+const positions = [_][]const u8{ "start", "end", "type_end", "op_start", "sep_start", "name_start", "spec_start", "open", "at", "around", "mut", "rest", "rest_comma", "debug_prints", "break", "continue", "exported", "arrow", "mark_at", "omit_at", "after", "colon", "go_range" };
 
 fn isPosition(comptime T: type, comptime name: []const u8) bool {
     if (T != u32 and T != ?u32 and T != []const u32) return false;

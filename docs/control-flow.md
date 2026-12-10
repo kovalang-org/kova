@@ -81,7 +81,7 @@ pub fn sign(n: i32) i8 {
 
 ## Loops
 
-No `while` (`while-loop`), no three-part `for` (`loop-header`).
+No `while` (`while-loop`), no three-part `for` (`loop-header`), no `:= range` (`range-loop`).
 
 | Shape | Runs |
 |---|---|

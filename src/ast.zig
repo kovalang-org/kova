@@ -1079,6 +1079,11 @@ pub const For = struct {
         /// Rust's `for mut item in items`, which the parser has reported.
         mut: ?u32 = null,
         items: *Expr,
+        /// The offset of the `range` of Go's `for i, x := range xs`, `for x := range xs` or
+        /// `for range xs`, read as `for i, x in xs`, `for x in xs` or `for _ in xs` (with an
+        /// `item` of `_` at the `range`), which the checker reports: what a single name
+        /// means, the index or the item, depends on the type of `items`.
+        go_range: ?u32 = null,
     };
 
     /// `for counter in start..<end` or `start..=end`. A counter of `_` binds nothing.

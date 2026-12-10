@@ -24,7 +24,12 @@ fn binding(c: *Checker) habits.Error!Binding {
 }
 
 fn edit(b: Binding, c: *Checker, e: *const ast.Expr, at: u32, code: []const u8, msg: []const u8, text: []const u8) habits.Error!void {
-    const piece: @import("../../diag.zig").Piece = .{ .start = e.start, .end = e.end, .text = text };
+    return editSpan(b, c, e.start, e.end, at, code, msg, text);
+}
+
+/// `edit` of the source from `start` to `end`.
+fn editSpan(b: Binding, c: *Checker, start: u32, end: u32, at: u32, code: []const u8, msg: []const u8, text: []const u8) habits.Error!void {
+    const piece: @import("../../diag.zig").Piece = .{ .start = start, .end = end, .text = text };
     if (try b.importLine(c.arena)) |line| {
         if (try c.file.replaceUnusedImport(c.arena, piece, line)) |swap| {
             return c.reportFix(at, code, msg, .{
@@ -38,7 +43,7 @@ fn edit(b: Binding, c: *Checker, e: *const ast.Expr, at: u32, code: []const u8, 
             .edit = try c.arena.dupe(@TypeOf(piece), &.{ piece, gone.piece }),
         });
     }
-    try c.reportEdit(at, code, msg, .{ .start = e.start, .end = e.end, .text = text, .import = path });
+    try c.reportEdit(at, code, msg, .{ .start = start, .end = end, .text = text, .import = path });
 }
 
 pub const call_rows = [_]habits.Row{
@@ -294,6 +299,18 @@ pub fn countFix(c: *Checker, text: []const u8) habits.Error![]const u8 {
 pub fn stringLoopFix(c: *Checker, text: []const u8) habits.Error![]const u8 {
     const b = try binding(c);
     return c.print("loop over its bytes, `for b in {s}.bytes() {{`, or its pieces, as `for line in {s}.lines() {{`, `.split(sep)` or `.words()`; for code points write `for cp in {s}::code_points({s}) {{`{s}", .{ text, text, b.name, text, try b.hint(c.arena) });
+}
+
+/// Go's `for i, r := range s` over `text`, a string, the header from `start` to `end`: it
+/// walks the code points, `i` (`index`) the byte offset each starts at, which a
+/// `code_points` loop doesn't give, so with one the fix is words.
+pub fn goRangeFix(c: *Checker, at: u32, msg: []const u8, start: u32, end: u32, text: []const u8, index: ?[]const u8, item: ?[]const u8) habits.Error!void {
+    const b = try binding(c);
+    const i = index orelse return editSpan(b, c, start, end, at, "not-iterable", msg, try c.print("for {s} in {s}::code_points({s})", .{ item orelse "_", b.name, text }));
+    const next = try c.freshAvoiding("next", &.{ i, item orelse "_" });
+    const u = try c.freshAvoiding("u", &.{ i, item orelse "_", next });
+    const r = if (item) |r| try c.print(", and `{s}.code_point` for `{s}`", .{ u, r }) else "";
+    try c.report(at, "not-iterable", msg, try c.print("for the byte offset each code point starts at, `{s}`, write `var {s}: usize = 0` and `for let {s} = {s}::get({s}, {s}) {{`, whose body starts `let {s} = {s}` and `{s} += {s}.encoded_length`{s}{s}", .{ i, next, u, b.name, text, next, i, next, next, u, r, try b.hint(c.arena) }));
 }
 
 pub const iterator_rows = [_]habits.IteratorRow{.{ .module = path, .function = "code_points", .value = iteratorValue }};
