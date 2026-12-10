@@ -527,6 +527,16 @@ const Builder = struct {
         };
     }
 
+    /// The original storage a writable result projects from. A `?mut` name
+    /// holds a nullable place of its payload, not a stored optional: its
+    /// narrowed payload is the place it holds.
+    fn originalPlace(b: *Builder, e: C.Expr) Mode {
+        return switch (e.kind) {
+            .local => |i| if (b.bindings.items[i].mode == .write_place_leaf) .write_place_leaf else .write_place,
+            else => .write_place,
+        };
+    }
+
     fn exprMode(b: *Builder, ptr: *const C.Expr) Mode {
         return b.exprModeFor(ptr, false);
     }
@@ -553,8 +563,7 @@ const Builder = struct {
             // A success injection builds the result itself, so it has the declared
             // mode, whatever its operand reads as (an `in` formal reads as its place).
             if ((mode == .value or mode == .copy or ptr.intent.output == .borrow_success) and ptr.type == b.signature.result.source) mode = b.signature.result.mode;
-            const place = b.writableResult();
-            if (place and ptr.type != b.signature.result.source and mode != .write_place) mode = .write_place;
+            if (b.writableResult() and ptr.type != b.signature.result.source) mode = b.originalPlace(ptr.*);
         }
         const id = try b.open(.expression, .{ .source = ptr.type, .mode = mode });
         // An unwrap is a projection: what it owns is its operand's (checked there).
