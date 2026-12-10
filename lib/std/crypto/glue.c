@@ -194,26 +194,39 @@ int32_t kova_crypto_chacha20poly1305_open(const uint8_t *key, const uint8_t *non
     return Hacl_AEAD_Chacha20Poly1305_decrypt(out, (uint8_t *)in, len, (uint8_t *)aad, (uint32_t)aad_n, (uint8_t *)key, (uint8_t *)nonce, (uint8_t *)in + len) == 0 ? 0 : 1;
 }
 
-// AES-GCM: Vale's verified assembly where `hacl/config.h` builds it, x86-64 Linux, and on a
-// CPU with its instructions; elsewhere BearSSL's portable constant-time C, at the end of this
-// file. `-DKOVA_CRYPTO_AES_PORTABLE` takes the portable C on x86-64 Linux too, for tests.
-#if HACL_CAN_COMPILE_VALE && !defined(KOVA_CRYPTO_AES_PORTABLE)
-#define AES_GCM_VALE 1
-#else
-#define AES_GCM_VALE 0
-#endif
+// AES-GCM: Vale's verified assembly where `hacl/config.h` builds it, x86-64 Linux, on a CPU
+// with its instructions; else BearSSL's portable constant-time C, at the end of this file: on
+// every other target, and on an x86-64 Linux CPU without them, as a VM's default CPU type
+// often is. The two expand a key to different bytes, so which one runs is decided once a
+// process, by `aes_gcm_vale`, and every expand, seal and open asks it: a key is always read
+// by the code that expanded it.
+static void portable_aes_gcm_expand(const uint8_t *key, size_t key_n, uint8_t *out);
+static int32_t portable_aes_gcm_seal(const uint8_t *expanded, const uint8_t *nonce, const uint8_t *aad, size_t aad_n, const uint8_t *in, size_t n, uint8_t *out);
+static int32_t portable_aes_gcm_open(const uint8_t *expanded, const uint8_t *nonce, const uint8_t *aad, size_t aad_n, const uint8_t *in, size_t n, uint8_t *out);
 
-#if AES_GCM_VALE
-// EverCrypt's AES-GCM asks AutoConfig2 what the CPU has, which `init` finds out once.
+#if HACL_CAN_COMPILE_VALE
+// EverCrypt's AES-GCM asks AutoConfig2 what the CPU has, which `init` finds out once:
+// AES-NI, PCLMULQDQ, AVX (and the OS saving its registers), SSE2, SSSE3, SSE4.1 and MOVBE,
+// as `EverCrypt_AEAD` checks them. `-DKOVA_CRYPTO_AES_PORTABLE` makes the answer no, for
+// tests: the portable C then runs, as on a CPU without them.
 static pthread_once_t aes_gcm_once = PTHREAD_ONCE_INIT;
+static bool aes_gcm_cpu;
 
-int32_t kova_crypto_aes_gcm_available(void) {
-    pthread_once(&aes_gcm_once, EverCrypt_AutoConfig2_init);
-    return EverCrypt_AutoConfig2_has_aesni() && EverCrypt_AutoConfig2_has_pclmulqdq() && EverCrypt_AutoConfig2_has_avx() && EverCrypt_AutoConfig2_has_sse() && EverCrypt_AutoConfig2_has_movbe();
+static void aes_gcm_init(void) {
+    EverCrypt_AutoConfig2_init();
+    aes_gcm_cpu = EverCrypt_AutoConfig2_has_aesni() && EverCrypt_AutoConfig2_has_pclmulqdq() && EverCrypt_AutoConfig2_has_avx() && EverCrypt_AutoConfig2_has_sse() && EverCrypt_AutoConfig2_has_movbe();
+#ifdef KOVA_CRYPTO_AES_PORTABLE
+    aes_gcm_cpu = false;
+#endif
 }
 
-// EverCrypt's status, as `c.h` gives it: `UnsupportedAlgorithm` where the CPU lacks an
-// instruction, `AuthenticationFailure` where a tag differs.
+static bool aes_gcm_vale(void) {
+    pthread_once(&aes_gcm_once, aes_gcm_init);
+    return aes_gcm_cpu;
+}
+
+// EverCrypt's status, as `c.h` gives it: `AuthenticationFailure` where a tag differs; its
+// `UnsupportedAlgorithm`, where the CPU lacks an instruction, `aes_gcm_vale` rules out.
 static int32_t aes_gcm_status(EverCrypt_Error_error_code e) {
     if (e == EverCrypt_Error_Success) return 0;
     if (e == EverCrypt_Error_AuthenticationFailure) return 1;
@@ -222,18 +235,22 @@ static int32_t aes_gcm_status(EverCrypt_Error_error_code e) {
 
 // Vale's key expansion, as `EverCrypt_AEAD_create_in` makes it, but into Kova's bytes
 // rather than a `malloc`'d state: the round keys, then GHASH's powers of the hash key.
-int32_t kova_crypto_aes128gcm_expand(const uint8_t *key, uint8_t *out) {
-    if (!kova_crypto_aes_gcm_available()) return -2;
+void kova_crypto_aes128gcm_expand(const uint8_t *key, uint8_t *out) {
+    if (!aes_gcm_vale()) {
+        portable_aes_gcm_expand(key, 16, out);
+        return;
+    }
     aes128_key_expansion((uint8_t *)key, out);
     aes128_keyhash_init(out, out + 176);
-    return 0;
 }
 
-int32_t kova_crypto_aes256gcm_expand(const uint8_t *key, uint8_t *out) {
-    if (!kova_crypto_aes_gcm_available()) return -2;
+void kova_crypto_aes256gcm_expand(const uint8_t *key, uint8_t *out) {
+    if (!aes_gcm_vale()) {
+        portable_aes_gcm_expand(key, 32, out);
+        return;
+    }
     aes256_key_expansion((uint8_t *)key, out);
     aes256_keyhash_init(out, out + 240);
-    return 0;
 }
 
 // EverCrypt's state of an expanded key, on the stack: the key, then the scratch room Vale
@@ -244,7 +261,7 @@ int32_t kova_crypto_aes256gcm_expand(const uint8_t *key, uint8_t *out) {
 
 int32_t kova_crypto_aes128gcm_seal(const uint8_t *expanded, const uint8_t *nonce, const uint8_t *aad, size_t aad_n, const uint8_t *in, size_t n, uint8_t *out) {
     if (aad_n > UINT32_MAX || n > UINT32_MAX) return -1;
-    if (!kova_crypto_aes_gcm_available()) return -2;
+    if (!aes_gcm_vale()) return portable_aes_gcm_seal(expanded, nonce, aad, aad_n, in, n, out);
     uint8_t ek[AES128_STATE] = { 0 };
     memcpy(ek, expanded, KOVA_CRYPTO_AES128GCM_EXPANDED);
     EverCrypt_AEAD_state_s s = { .impl = Spec_Cipher_Expansion_Vale_AES128, .ek = ek };
@@ -256,7 +273,7 @@ int32_t kova_crypto_aes128gcm_seal(const uint8_t *expanded, const uint8_t *nonce
 int32_t kova_crypto_aes128gcm_open(const uint8_t *expanded, const uint8_t *nonce, const uint8_t *aad, size_t aad_n, const uint8_t *in, size_t n, uint8_t *out) {
     if (aad_n > UINT32_MAX || n > (size_t)UINT32_MAX + 16) return -1;
     if (n < 16) return 1;
-    if (!kova_crypto_aes_gcm_available()) return -2;
+    if (!aes_gcm_vale()) return portable_aes_gcm_open(expanded, nonce, aad, aad_n, in, n, out);
     uint32_t len = (uint32_t)(n - 16);
     uint8_t ek[AES128_STATE] = { 0 };
     memcpy(ek, expanded, KOVA_CRYPTO_AES128GCM_EXPANDED);
@@ -269,7 +286,7 @@ int32_t kova_crypto_aes128gcm_open(const uint8_t *expanded, const uint8_t *nonce
 
 int32_t kova_crypto_aes256gcm_seal(const uint8_t *expanded, const uint8_t *nonce, const uint8_t *aad, size_t aad_n, const uint8_t *in, size_t n, uint8_t *out) {
     if (aad_n > UINT32_MAX || n > UINT32_MAX) return -1;
-    if (!kova_crypto_aes_gcm_available()) return -2;
+    if (!aes_gcm_vale()) return portable_aes_gcm_seal(expanded, nonce, aad, aad_n, in, n, out);
     uint8_t ek[AES256_STATE] = { 0 };
     memcpy(ek, expanded, KOVA_CRYPTO_AES256GCM_EXPANDED);
     EverCrypt_AEAD_state_s s = { .impl = Spec_Cipher_Expansion_Vale_AES256, .ek = ek };
@@ -281,7 +298,7 @@ int32_t kova_crypto_aes256gcm_seal(const uint8_t *expanded, const uint8_t *nonce
 int32_t kova_crypto_aes256gcm_open(const uint8_t *expanded, const uint8_t *nonce, const uint8_t *aad, size_t aad_n, const uint8_t *in, size_t n, uint8_t *out) {
     if (aad_n > UINT32_MAX || n > (size_t)UINT32_MAX + 16) return -1;
     if (n < 16) return 1;
-    if (!kova_crypto_aes_gcm_available()) return -2;
+    if (!aes_gcm_vale()) return portable_aes_gcm_open(expanded, nonce, aad, aad_n, in, n, out);
     uint32_t len = (uint32_t)(n - 16);
     uint8_t ek[AES256_STATE] = { 0 };
     memcpy(ek, expanded, KOVA_CRYPTO_AES256GCM_EXPANDED);
@@ -455,9 +472,8 @@ void kova_crypto_wipe(uint8_t *p, size_t n) {
     Lib_Memzero0_memzero0(p, n);
 }
 
-#if !AES_GCM_VALE
-// AES-GCM off Vale's target: BearSSL's constant-time C, which neither looks up a table by a
-// secret nor branches on one: AES bitsliced over 64-bit words (`aes_ct64`) in counter mode,
+// AES-GCM where Vale doesn't run it: BearSSL's constant-time C, which neither looks up a table
+// by a secret nor branches on one: AES bitsliced over 64-bit words (`aes_ct64`) in counter mode,
 // and GHASH by integer multiplications whose carries can't reach the bits kept
 // (`ghash_ctmul64`). GCM over the two is here (NIST SP 800-38D, a 96-bit nonce), each called
 // directly: BearSSL's own GCM calls the cipher through a table of functions cast to another
@@ -479,24 +495,11 @@ void kova_crypto_wipe(uint8_t *p, size_t n) {
 // it, copied whole: its fields are BearSSL's to read, not ours.
 _Static_assert(sizeof(br_aes_ct64_ctr_keys) <= KOVA_CRYPTO_AES128GCM_EXPANDED, "aes_ct64's context fits an expanded AES-128-GCM key");
 
-int32_t kova_crypto_aes_gcm_available(void) {
-    return 1;
-}
-
-static int32_t aes_gcm_expand(const uint8_t *key, size_t key_n, uint8_t *out) {
+static void portable_aes_gcm_expand(const uint8_t *key, size_t key_n, uint8_t *out) {
     br_aes_ct64_ctr_keys keys;
     br_aes_ct64_ctr_init(&keys, key, key_n);
     memcpy(out, &keys, sizeof keys);
     Lib_Memzero0_memzero0(&keys, sizeof keys);
-    return 0;
-}
-
-int32_t kova_crypto_aes128gcm_expand(const uint8_t *key, uint8_t *out) {
-    return aes_gcm_expand(key, 16, out);
-}
-
-int32_t kova_crypto_aes256gcm_expand(const uint8_t *key, uint8_t *out) {
-    return aes_gcm_expand(key, 32, out);
 }
 
 // GCM's tag of `aad` and the ciphertext `c`, `c_n` bytes, under the context `keys` and
@@ -524,7 +527,7 @@ static void aes_gcm_tag(const br_aes_ct64_ctr_keys *keys, const uint8_t *nonce, 
 // The context is copied from `expanded` to the stack for the call and wiped there after; the
 // stack frames of BearSSL's own functions are not wiped. The message is encrypted in place in
 // `out`, from counter 2.
-static int32_t aes_gcm_seal(const uint8_t *expanded, const uint8_t *nonce, const uint8_t *aad, size_t aad_n, const uint8_t *in, size_t n, uint8_t *out) {
+static int32_t portable_aes_gcm_seal(const uint8_t *expanded, const uint8_t *nonce, const uint8_t *aad, size_t aad_n, const uint8_t *in, size_t n, uint8_t *out) {
     if (aad_n > UINT32_MAX || n > UINT32_MAX) return -1;
     br_aes_ct64_ctr_keys keys;
     memcpy(&keys, expanded, sizeof keys);
@@ -537,7 +540,7 @@ static int32_t aes_gcm_seal(const uint8_t *expanded, const uint8_t *nonce, const
 
 // The tag is checked, in constant time, before anything is decrypted: where it differs,
 // `out` is only zeroed, as on Vale's path.
-static int32_t aes_gcm_open(const uint8_t *expanded, const uint8_t *nonce, const uint8_t *aad, size_t aad_n, const uint8_t *in, size_t n, uint8_t *out) {
+static int32_t portable_aes_gcm_open(const uint8_t *expanded, const uint8_t *nonce, const uint8_t *aad, size_t aad_n, const uint8_t *in, size_t n, uint8_t *out) {
     if (aad_n > UINT32_MAX || n > (size_t)UINT32_MAX + 16) return -1;
     if (n < 16) return 1;
     size_t len = n - 16;
@@ -557,19 +560,29 @@ static int32_t aes_gcm_open(const uint8_t *expanded, const uint8_t *nonce, const
     return ok ? 0 : 1;
 }
 
+// Off x86-64 Linux, the portable C alone.
+#if !HACL_CAN_COMPILE_VALE
+void kova_crypto_aes128gcm_expand(const uint8_t *key, uint8_t *out) {
+    portable_aes_gcm_expand(key, 16, out);
+}
+
+void kova_crypto_aes256gcm_expand(const uint8_t *key, uint8_t *out) {
+    portable_aes_gcm_expand(key, 32, out);
+}
+
 int32_t kova_crypto_aes128gcm_seal(const uint8_t *expanded, const uint8_t *nonce, const uint8_t *aad, size_t aad_n, const uint8_t *in, size_t n, uint8_t *out) {
-    return aes_gcm_seal(expanded, nonce, aad, aad_n, in, n, out);
+    return portable_aes_gcm_seal(expanded, nonce, aad, aad_n, in, n, out);
 }
 
 int32_t kova_crypto_aes128gcm_open(const uint8_t *expanded, const uint8_t *nonce, const uint8_t *aad, size_t aad_n, const uint8_t *in, size_t n, uint8_t *out) {
-    return aes_gcm_open(expanded, nonce, aad, aad_n, in, n, out);
+    return portable_aes_gcm_open(expanded, nonce, aad, aad_n, in, n, out);
 }
 
 int32_t kova_crypto_aes256gcm_seal(const uint8_t *expanded, const uint8_t *nonce, const uint8_t *aad, size_t aad_n, const uint8_t *in, size_t n, uint8_t *out) {
-    return aes_gcm_seal(expanded, nonce, aad, aad_n, in, n, out);
+    return portable_aes_gcm_seal(expanded, nonce, aad, aad_n, in, n, out);
 }
 
 int32_t kova_crypto_aes256gcm_open(const uint8_t *expanded, const uint8_t *nonce, const uint8_t *aad, size_t aad_n, const uint8_t *in, size_t n, uint8_t *out) {
-    return aes_gcm_open(expanded, nonce, aad, aad_n, in, n, out);
+    return portable_aes_gcm_open(expanded, nonce, aad, aad_n, in, n, out);
 }
 #endif

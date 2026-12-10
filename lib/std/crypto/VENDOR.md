@@ -46,7 +46,7 @@ To refresh: the same files from another commit (`https://raw.githubusercontent.c
 
 ## BearSSL
 
-`bearssl/` holds BearSSL's constant-time AES and GHASH, which `glue.c` includes and runs AES-GCM with wherever Vale's assembly isn't built: every target but x86-64 Linux (`hacl/config.h`'s `HACL_CAN_COMPILE_VALE`), or any target compiled with `-DKOVA_CRYPTO_AES_PORTABLE`, which the AES-GCM test case does on x86-64 Linux. Nothing in it is edited. AES is bitsliced over 64-bit words (`aes_ct64`), in counter mode, and GHASH is integer multiplications whose carries can't reach the bits kept (`ghash_ctmul64`): no table is looked up by a secret, and no branch depends on one. GCM over the two is `glue.c`'s, not BearSSL's `gcm.c`, which calls the cipher through a table of functions cast to another type: undefined behaviour in C that the sanitizers stop at. Unlike the rest of `std::crypto`, this C is not formally verified: it is tested, against the specification's examples, Wycheproof and another implementation.
+`bearssl/` holds BearSSL's constant-time AES and GHASH, which `glue.c` includes and runs AES-GCM with wherever Vale's assembly doesn't run: on every target but x86-64 Linux (`hacl/config.h`'s `HACL_CAN_COMPILE_VALE`), and on an x86-64 Linux CPU without its instructions, which `glue.c` asks once a process. Compiled with `-DKOVA_CRYPTO_AES_PORTABLE`, that check answers no, as the AES-GCM test case's second run does on x86-64 Linux. Nothing in it is edited. AES is bitsliced over 64-bit words (`aes_ct64`), in counter mode, and GHASH is integer multiplications whose carries can't reach the bits kept (`ghash_ctmul64`): no table is looked up by a secret, and no branch depends on one. GCM over the two is `glue.c`'s, not BearSSL's `gcm.c`, which calls the cipher through a table of functions cast to another type: undefined behaviour in C that the sanitizers stop at. Unlike the rest of `std::crypto`, this C is not formally verified: it is tested, against the specification's examples, Wycheproof and another implementation.
 
 - Source: release 0.6 (2018-08-14), https://bearssl.org/bearssl-0.6.tar.gz, SHA-256 `6705bba1714961b41a728dfc5debbe348d2966c117649392f8c8139efc83ff14` (as Void Linux's and FreeBSD's packages record it), fetched 2026-12-08; the same tree as tag `v0.6`, commit `8ef7680081c61b486622f2d983c0d3d21e83caad`, of https://www.bearssl.org/git/BearSSL. The repository's later commits, to 2026-04, change none of the `.c` files here.
 - Licence: MIT, `bearssl/LICENSE.txt`, as each file's header gives it.
@@ -70,7 +70,7 @@ tar xzf "$d/bearssl-0.6.tar.gz" -C "$d"
 for f in bearssl/*; do cmp "$f" "$(find "$d/bearssl-0.6" -name "$(basename "$f")")"; done
 ```
 
-To refresh: the same files of another release, then the AES-GCM test case, with its portable run, and the Wycheproof suite, built with `--sanitize` and `CC='clang -DKOVA_CRYPTO_AES_PORTABLE'` to take the portable C (a pure program links the shipped objects, which take Vale on x86-64 Linux). A target's own AES-GCM instructions (ARMv8's) come only where measured worth their code.
+To refresh: the same files of another release, then the AES-GCM test case, with its portable run, and the Wycheproof suite, built with `--sanitize` and `CC='clang -DKOVA_CRYPTO_AES_PORTABLE'` to take the portable C (a pure program links the shipped objects, which take Vale on an x86-64 Linux CPU with its instructions). A target's own AES-GCM instructions (ARMv8's) come only where measured worth their code.
 
 ## mlkem-native
 

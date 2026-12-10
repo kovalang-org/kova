@@ -85,12 +85,12 @@ int32_t kova_crypto_chacha20poly1305_seal(const uint8_t *key, const uint8_t *non
 // ciphertext and `aad` under `key` and `nonce`, `out` then left as it was.
 int32_t kova_crypto_chacha20poly1305_open(const uint8_t *key, const uint8_t *nonce, const uint8_t *aad, size_t aad_n, const uint8_t *in, size_t n, uint8_t *out);
 
-// 1 where this machine runs AES-GCM. On x86-64 Linux, Vale's assembly runs it, on a CPU with
-// AES-NI, PCLMULQDQ, AVX (and the OS saving its registers), SSE2, SSSE3, SSE4.1 and MOVBE, as
-// `EverCrypt_AEAD` checks them; else 0, and the functions below give -2. On every other target,
-// BearSSL's portable constant-time C runs it, and this is always 1.
-int32_t kova_crypto_aes_gcm_available(void);
-
+// AES-GCM runs on every machine: on x86-64 Linux in Vale's assembly, on a CPU with AES-NI,
+// PCLMULQDQ, AVX (and the OS saving its registers), SSE2, SSSE3, SSE4.1 and MOVBE, as
+// `EverCrypt_AEAD` checks them; else, and on every other target, in BearSSL's portable
+// constant-time C. Which one is decided once a process, so a key expanded by one is sealed
+// and opened by the same.
+//
 // The bytes of an AES-128-GCM key expanded, as `kova_crypto_aes128gcm_expand` writes them,
 // and of an AES-256-GCM one: Vale's, the round keys (176 and 240 bytes), then GHASH's powers
 // of the hash key (128 bytes), as its assembly reads them. BearSSL's context, its round keys,
@@ -99,25 +99,23 @@ int32_t kova_crypto_aes_gcm_available(void);
 #define KOVA_CRYPTO_AES256GCM_EXPANDED 368
 
 // AES-128-GCM's 16-byte `key` expanded once for every seal and open under it, into the
-// `KOVA_CRYPTO_AES128GCM_EXPANDED` bytes at `out`; -2 where `kova_crypto_aes_gcm_available`
-// is 0. The bytes are as secret as the key.
-int32_t kova_crypto_aes128gcm_expand(const uint8_t *key, uint8_t *out);
+// `KOVA_CRYPTO_AES128GCM_EXPANDED` bytes at `out`. The bytes are as secret as the key.
+void kova_crypto_aes128gcm_expand(const uint8_t *key, uint8_t *out);
 
 // AES-256-GCM's 32-byte `key` expanded, into `KOVA_CRYPTO_AES256GCM_EXPANDED` bytes, as
 // `kova_crypto_aes128gcm_expand`.
-int32_t kova_crypto_aes256gcm_expand(const uint8_t *key, uint8_t *out);
+void kova_crypto_aes256gcm_expand(const uint8_t *key, uint8_t *out);
 
 // AES-128-GCM (NIST SP 800-38D), a 16-byte tag: the `n` bytes at `in` sealed under the key
 // `expanded`, as `kova_crypto_aes128gcm_expand` gives it, and the 12-byte `nonce`, as
-// `kova_crypto_chacha20poly1305_seal`; -2 where `kova_crypto_aes_gcm_available` is 0. The
-// expanded key is copied, beside Vale's scratch room where Vale runs, to the stack for the
-// call, and wiped there after it.
+// `kova_crypto_chacha20poly1305_seal`. The expanded key is copied, beside Vale's scratch
+// room where Vale runs, to the stack for the call, and wiped there after it.
 int32_t kova_crypto_aes128gcm_seal(const uint8_t *expanded, const uint8_t *nonce, const uint8_t *aad, size_t aad_n, const uint8_t *in, size_t n, uint8_t *out);
 
 // AES-128-GCM's open, as `kova_crypto_chacha20poly1305_open`, but where it gives 1 with `n`
 // at least 16, `out` holds zeros: Vale decrypts before it compares the tag, and what a forged
 // ciphertext decrypts to gives away the keystream at `nonce`, which the glue wipes (the
-// portable C compares first, and decrypts nothing); -2 as `kova_crypto_aes128gcm_seal`.
+// portable C compares first, and decrypts nothing).
 int32_t kova_crypto_aes128gcm_open(const uint8_t *expanded, const uint8_t *nonce, const uint8_t *aad, size_t aad_n, const uint8_t *in, size_t n, uint8_t *out);
 
 // AES-256-GCM's seal, under a key `kova_crypto_aes256gcm_expand` expanded, as
