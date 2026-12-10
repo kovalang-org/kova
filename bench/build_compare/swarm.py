@@ -81,6 +81,46 @@ def usage(root, tracked=frozenset()):
     return out
 
 
+def compression(path):
+    """How the filesystem holding path compresses the files it writes, from its mount options: `zstd:1`, or
+    `none`."""
+    options = capture('findmnt', '-n', '-o', 'OPTIONS', '-T', str(path)).split(',')
+    return next((o.partition('=')[2] for o in options if o.startswith(('compress=', 'compress-force='))), 'none')
+
+
+def compsize(paths):
+    """What the files under paths occupy on a btrfs disk, read by `compsize` (it needs root: `sudo -n`, so a password
+    prompt fails instead of waiting): bytes on disk after compression ('disk'), the same extents uncompressed, and
+    the bytes the files reference. An extent shared between files (a reflinked copy) counts once in the first two.
+    The filesystem is synced first: btrfs compresses what it writes when it writes it back. A path not yet created (a
+    build directory before its first build) holds nothing; the sync goes through its nearest existing parent."""
+    sp.run(['sync', '-f', str(next(p for p in (paths[0], *paths[0].parents) if p.exists()))], check=True)
+    p = sp.run(['sudo', '-n', 'compsize', '-b', *map(str, paths)], capture_output=True, text=True)
+    if p.returncode and p.stderr.strip() == 'No files.':
+        return dict(disk=0, uncompressed=0, referenced=0)
+    if p.returncode:
+        raise ValueError(f'compsize exited {p.returncode}: {p.stderr.strip()}')
+    total = next(line.split() for line in p.stdout.splitlines() if line.startswith('TOTAL '))
+    return dict(disk=int(total[2]), uncompressed=int(total[3]), referenced=int(total[4]))
+
+
+def on_disk_here(out, filesystem):
+    """Whether the run can read what its files occupy on this disk: on btrfs, with `sudo -n compsize` allowed. A
+    directory without files is the probe: compsize walks it as root and finds none."""
+    if filesystem != 'btrfs':
+        return False
+    try:
+        p = sp.run(['sudo', '-n', 'compsize', '-b', str(out)], capture_output=True, text=True)
+    except FileNotFoundError:  # no sudo
+        return False
+    return p.returncode == 0 or p.stderr.strip() == 'No files.'
+
+
+def entries(root):
+    """What `usage` counts under root: its entries but `.git` (a worktree's pointer to the repository)."""
+    return [path for path in sorted(Path(root).iterdir()) if path.name != '.git']
+
+
 def commands(lane, binary=BIN):
     """Each tool's default commands. `split` is the separate step that splits the test command (ape's cells): a
     command that builds the tests without running any, before the test command; Kova's test command has none."""
@@ -440,8 +480,21 @@ def cell(root, lane, size, k, seed, loop, env, args, cpus, states):
     env = dict(env, XDG_CACHE_HOME=str(root / 'xdg-cache'), GOCACHE=str(root / 'go-cache'), TMPDIR=str(root / 'tmp'))
     machine = root / MACHINE[lane] if MACHINE[lane] else None
 
+    # Each reading of disk use, off the clock: allocated bytes, and with `args.on_disk` what btrfs holds for the same
+    # files after compression ('on_disk'), for a worktree as a whole.
     def machine_usage():
-        return usage(machine)['tool'] if machine else None  # the lane keeps none
+        if not machine:
+            return None  # the lane keeps none
+        out = usage(machine)['tool']
+        if args.on_disk:
+            out['on_disk'] = compsize([machine])
+        return out
+
+    def worktree_usage(wt):
+        out = usage(wt, tracked)
+        if args.on_disk:
+            out['on_disk'] = compsize(entries(wt))
+        return out
 
     disk = dict(machine=dict(start=machine_usage()))
     env = tuned(lane, env, root)
@@ -501,7 +554,7 @@ def cell(root, lane, size, k, seed, loop, env, args, cpus, states):
         return dict(lane=lane, size=size, k=k, seed=seed, loop=loop, setup=setup, dev=dev, release=dev,
                     failures=phase_failures('dev', dev))
     disk['machine']['dev'] = machine_usage()
-    disk['worktrees'] = [dict(dev=usage(wt, tracked)) for wt in expected]
+    disk['worktrees'] = [dict(dev=worktree_usage(wt)) for wt in expected]
     for wt, (files, _, _) in expected.items():
         for name, text in files.items():
             if (wt / name).read_text() != text:
@@ -516,7 +569,11 @@ def cell(root, lane, size, k, seed, loop, env, args, cpus, states):
     if 'failed' not in release:
         disk['machine']['release'] = machine_usage()
         for record, wt in zip(disk['worktrees'], expected):
-            record['release'] = usage(wt, tracked)
+            record['release'] = worktree_usage(wt)
+        if args.on_disk:
+            # The K worktrees and the machine-level state read together: an extent they share (a file one tool
+            # copied from its cache into a worktree, reflinked) counts once, as it does on the disk.
+            disk['on_disk'] = compsize([p for wt in expected for p in entries(wt)] + ([machine] if machine else []))
         if real and loop == 'test':
             wt, (_, _, last) = next(iter(expected.items()))
             try:
@@ -593,6 +650,7 @@ def run_matrix(args):
     if not args.smoke and filesystem == 'tmpfs':
         # Files there stay in memory: a large cell's worktrees would fill its memory limit.
         raise ValueError('output must be on a disk-backed filesystem, not tmpfs')
+    args.on_disk = on_disk_here(args.out, filesystem)
     began = time.monotonic()
     # The run's start in local time with its UTC offset, as the runtime benchmarks keep theirs; pages show its date.
     date = datetime.now().astimezone().isoformat(timespec='seconds')
@@ -606,7 +664,7 @@ def run_matrix(args):
     machine = dict(cpus=cpus, cpu=next(line.partition(':')[2].strip() for line in
                                        Path('/proc/cpuinfo').read_text().splitlines() if line.startswith('model name')),
                    kernel=os.uname().release, mem_total=Path('/proc/meminfo').read_text().splitlines()[0],
-                   filesystem=filesystem)
+                   filesystem=filesystem, compression=compression(args.out))
     tools = dict(zip(('zig', 'go', 'rustc', 'cargo', 'git'),
                      (capture('zig', 'version'), capture('go', 'version'), capture('rustc', '-Vv'),
                       capture('cargo', '-V'), capture('git', '--version'))))

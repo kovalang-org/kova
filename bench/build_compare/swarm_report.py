@@ -80,6 +80,15 @@ def stats(rounds):
         machine=[c['disk']['machine']['release']['blocks'] - c['disk']['machine']['setup']['blocks']
                  for c in measured if c['disk']['machine']['setup']],
         repo=[c['disk']['repo']['tool']['blocks'] for c in measured],
+        # What the disk holds for the same files after compression, where the run could read it (`compsize`): each
+        # worktree whole, the machine-level state's growth, and the K worktrees with that growth, read together so an
+        # extent they share counts once. Receipts from before it was read, or from a host that can't, have none.
+        worktree_here=[w['release']['on_disk']['disk'] for c in measured for w in c['disk']['worktrees']
+                       if 'on_disk' in w['release']],
+        machine_here=[c['disk']['machine']['release']['on_disk']['disk'] - c['disk']['machine']['setup']['on_disk']['disk']
+                      for c in measured if 'on_disk' in (c['disk']['machine']['setup'] or {})],
+        total_here=[c['disk']['on_disk']['disk'] - (c['disk']['machine']['setup'] or {}).get('on_disk', {}).get('disk', 0)
+                    for c in measured if 'on_disk' in c['disk']],
         # Retries per worktree add; receipts from before adds were retried have none.
         adds=[o.get('retries', 0) for c in dev for o in ops(c, 'dev', 'worktree')])
 
@@ -163,8 +172,18 @@ def lifecycle(data, size):
                   'Build wall s (median)', release))
 
 
+def here(data):
+    """The on-disk columns' label, naming the filesystem and its compression; None when no cell has them."""
+    if not any('on_disk' in c.get('disk', {}) for c in data['cells']):
+        return None
+    machine = data['machine']
+    compression = machine['compression']
+    return f'on disk here ({machine["filesystem"]} {compression if compression != "none" else "uncompressed"})'
+
+
 def disk(data, size):
     cells = group(data['cells'])
+    label = here(data)
     rows = []
     for k in data['widths']:
         base = stats(cells[('kova', size, k)]) if ('kova', size, k) in cells else None
@@ -172,11 +191,16 @@ def disk(data, size):
             if (lane, size, k) not in cells:
                 continue
             s = stats(cells[(lane, size, k)])
-            rows.append([NAMES[lane], k, num(s['sources'], MIB), num(s['output'], MIB), num(s['worktree'], MIB)
-                         + versus(lane, s, base, 'worktree'), num(s['machine'], MIB) + versus(lane, s, base, 'machine'),
-                         num(s['repo'], MIB)])
+
+            def vs(key):
+                return num(s[key], MIB) + versus(lane, s, base, key)
+
+            rows.append([NAMES[lane], k, num(s['sources'], MIB), num(s['output'], MIB), vs('worktree'),
+                         *([vs('worktree_here')] if label else []), vs('machine'),
+                         *([vs('machine_here')] if label else []), num(s['repo'], MIB)])
     return table('Lane,K,Sources per worktree MiB,Tool output per worktree MiB,Worktree MiB,'
-                 'Machine-level growth MiB,Main checkout output MiB', rows)
+                 + (f'Worktree {label} MiB,' if label else '') + 'Machine-level growth MiB,'
+                 + (f'Machine-level growth {label} MiB,' if label else '') + 'Main checkout output MiB', rows)
 
 
 def versus(lane, s, base, key, f=median, how=ratio):
@@ -396,7 +420,7 @@ def real(data):
     return (
         f'## The real program: ape\n\n{about_real(data)}\n\n'
         f'### ape: development loop\n\n{dev}\n\n### ape: release build at the end\n\n{release}\n\n'
-        f'### ape: disk at the end of the tasks (allocated MiB)\n\n{disk(data, NAME)}\n\n'
+        f'{disk_section(data, NAME, NAME)}\n\n'
         + (f'### ape: {STEPS[data["loop"]]} by edit kind at K=1 (median wall s / CPU s)\n\n{kinds}\n\n'
            if (kinds := edits(data, [NAME])) else '') +
         f'### ape: tests run per test command (median [min, max] of all)\n\n{REPLAYS}\n\n{ran(data)}\n\n'
@@ -534,6 +558,7 @@ def phases(data, size, k):
 def disk_totals(data, size, k):
     """Per worktree at the tasks' end, what the K tasks added outside the worktrees, and the two together."""
     cells = group(data['cells'])
+    label = here(data)
     rows, base = [], None
     for lane in ordered(data):
         measured = [c for c in cells.get((lane, size, k), []) if 'disk' in c and 'failed' not in c['release']]
@@ -546,9 +571,43 @@ def disk_totals(data, size, k):
         def vs(key):
             return three(s[key], MIB) + versus(lane, s, base, key, how=times)
 
-        rows.append([NAMES[lane] + TUNED.get(lane, ''), vs('worktree'), vs('machine') if s['machine'] else 'none',
-                     vs('total')])
-    return table(f'Lane,Per worktree MiB,Added outside the worktrees by {k} tasks MiB,Total for {k} tasks MiB', rows)
+        def both(key):  # allocated bytes, then what this disk holds where the receipt has it
+            return [vs(key), vs(key + '_here')] if label else [vs(key)]
+
+        rows.append([NAMES[lane] + TUNED.get(lane, ''), *both('worktree'),
+                     *(both('machine') if s['machine'] else ['none'] * len(both('machine'))), *both('total')])
+
+    def heads(head):
+        return [head, label.capitalize() + ' MiB'] if label else [head]
+
+    return table(','.join(['Lane', *heads('Per worktree MiB'), *heads(f'Added outside the worktrees by {k} tasks MiB'),
+                           *heads(f'Total for {k} tasks MiB')]), rows)
+
+
+def on_disk(data):
+    """What the on-disk columns count, or '' when the receipt has none."""
+    label = here(data)
+    if not label:
+        return ''
+    return ('Allocated bytes are uncompressed: what a filesystem that doesn\'t compress (ext4; APFS and NTFS by '
+            f'default) holds for these files. {label.capitalize()}: what this host\'s disk holds for the same files '
+            'after its filesystem compressed them, an extent shared between files (a copy the filesystem cloned) '
+            'counted once, read with `compsize`.')
+
+
+def disk_section(data, size, name):
+    """A full table of disk use at the tasks' end, headed by what its columns count, the on-disk ones explained."""
+    note = on_disk(data)
+    unit = 'allocated MiB, and on disk here' if note else 'allocated MiB'
+    return f'### {name}: disk at the end of the tasks ({unit})\n\n' + (note + '\n\n' if note else '') + disk(data, size)
+
+
+def filesystem(machine):
+    """The worktrees' filesystem with its compression, where the receipt has it; older receipts lack both."""
+    if 'filesystem' not in machine:
+        return ''
+    compression = machine.get('compression', 'none')
+    return machine['filesystem'] + (f' (compress={compression})' if compression != 'none' else '')
 
 
 def day(data):
@@ -596,7 +655,7 @@ def conditions(data):
         + (f'every one of its {host} logical CPUs' if cpus == host else f'{cpus} of its {host} logical CPUs')
         + f' available to the tasks; {int(machine["mem_total"].split()[1]) / 1024**2:.1f} GiB of memory; Linux '
         f'{machine["kernel"]}'
-        + (f'; worktrees on {machine["filesystem"]}' if 'filesystem' in machine else '')  # older receipts lack it
+        + (f'; worktrees on {filesystem(machine)}' if 'filesystem' in machine else '')
         + '. Cells ran one at a time.',
         shared])
 
@@ -753,7 +812,9 @@ def page(data):
               f'## Disk at K={k}',
               f'Allocated MiB when the tasks end. Per worktree: its sources and {written(test)}. Outside the '
               f'worktrees: what the {k} tasks added to the cache each tool keeps across projects (Go keeps its '
-              f'compiled packages there; default Cargo keeps none). The total is {k} worktrees and that.',
+              f'compiled packages there; default Cargo keeps none). The total is {k} worktrees and that.'
+              + (on_disk(data) and f' {on_disk(data)} The total on disk reads the {k} worktrees and the cache '
+                 'together, less the cache before the tasks.'),
               disk_totals(data, size, k),
               f'## A real program: ape, at K={k}']
     if (NAME in data['sizes']) and ('kova', NAME, k) in cells:
@@ -782,7 +843,7 @@ def page(data):
         + ', '.join(NAMES[c['lane']] for c in data['cells'] if (c['size'], c['k'], c['round']) == (size, k, 0)) + '.',
         f'- Host: {machine["cpu"]}, {len(machine["cpus"])} logical CPUs available to the tasks; '
         f'{int(machine["mem_total"].split()[1]) / 1024**2:.1f} GiB of memory; Linux {machine["kernel"]}; worktrees '
-        f'on {machine["filesystem"]}. Each cell\'s tasks run in a fresh systemd scope that may not swap.',
+        f'on {filesystem(machine)}. Each cell\'s tasks run in a fresh systemd scope that may not swap.',
         f'- Toolchains: {toolchains(tools)}. Kova: compiler {compiler}, built with Zig {tools["zig"]}, at benchmark '
         f'checkout `{tools["repo_head"][:12]}`.',
         '- Admission: ' + ('none, an untimed check. ' if data['smoke'] else
@@ -839,7 +900,7 @@ def tables(data):
             continue
         dev, release = lifecycle(data, size)
         out.append(f'### {size}: development loop\n\n{dev}\n\n### {size}: release build at the end\n\n{release}\n\n'
-                   f'### {size}: disk at the end of the tasks (allocated MiB)\n\n{disk(data, size)}\n')
+                   f'{disk_section(data, size, size)}\n')
         if counts := ran(data, size):
             out.append(f'### {size}: tests run per test command (median [min, max] of all)\n\n{REPLAYS}\n\n{counts}\n')
     if kinds := edits(data, generated):

@@ -127,6 +127,7 @@ class AdmissionTest(unittest.TestCase):
                 mock.patch.object(swarm, 'AdmissionWatch', lambda gate: watch), \
                 mock.patch.object(swarm, 'capture', lambda *argv: 'btrfs' if argv[0] == 'stat' else '0' * 40), \
                 mock.patch.object(swarm, 'cell', cell), mock.patch.object(swarm.run, 'warm'), \
+                mock.patch.object(swarm, 'on_disk_here', lambda out, fs: False), \
                 mock.patch.object(swarm.os, 'sched_getaffinity', lambda pid: set(range(usable))), \
                 mock.patch.object(swarm.os, 'cpu_count', lambda: host), \
                 mock.patch.object(swarm.os, 'getloadavg', lambda: (loads.pop(0) if loads else 0.5, 0, 0)), \
@@ -188,11 +189,17 @@ KINDS = ['leaf'] * 12 + ['core'] * 4 + ['signature'] * 4
 SCALE = {'kova': 1, 'go': 2, 'rust': 3, 'go-trimpath': 1.5}
 
 
-def usage(blocks):
-    return dict(bytes=blocks, blocks=blocks)
+def usage(blocks, here=None):
+    """Allocated bytes, and with `here` what compsize read for the same files."""
+    out = dict(bytes=blocks, blocks=blocks)
+    if here is not None:
+        out['on_disk'] = dict(disk=int(here), uncompressed=blocks, referenced=blocks)
+    return out
 
 
-def fixture_cell(lane, size, k, other=0, holders=(), tests=None, loop='test'):
+def fixture_cell(lane, size, k, other=0, holders=(), tests=None, loop='test', here=False):
+    """With `here`, what compsize read too: the lane's scale in MiB per worktree, twice it of the cache's growth from
+    4 MiB, and the K worktrees with the cache read together sharing half a MiB."""
     scale = SCALE[lane]
     task = ops(scale, KINDS, loop)
     if tests:
@@ -200,8 +207,16 @@ def fixture_cell(lane, size, k, other=0, holders=(), tests=None, loop='test'):
             if o['op'] == 'test':
                 o.update(tests_run=tests, tests=100)
     wall = sum(o['wall_ns'] for o in task)
-    machine = None if lane == 'rust' else usage(10 * MIB)
-    grown = None if lane == 'rust' else usage(int((10 + 10 * scale) * MIB))
+    machine = None if lane == 'rust' else usage(10 * MIB, 4 * MIB if here else None)
+    grown = None if lane == 'rust' else usage(int((10 + 10 * scale) * MIB), (4 + 2 * scale) * MIB if here else None)
+    worktree = dict(sources=usage(MIB), tool=usage(int(scale * MIB)))
+    disk = dict(repo=dict(sources=usage(MIB), tool=usage(MIB)),
+                machine=dict(start=machine, setup=machine, dev=grown, release=grown),
+                worktrees=[dict(dev=worktree, release=dict(worktree, **(dict(on_disk=dict(
+                    disk=int(scale * MIB), uncompressed=MIB, referenced=MIB)) if here else {})))] * k)
+    if here:
+        together = k * scale + (0 if lane == 'rust' else 4 + 2 * scale) - .5
+        disk['on_disk'] = dict(disk=int(together * MIB), uncompressed=MIB, referenced=MIB)
     return dict(
         lane=lane, size=size, k=k, seed=1, loop=loop, round=0, failures=[], setup={},
         dev=dict(tasks=[dict(end_ns=wall, ops=task)] * k, wall_ns=wall, peak_bytes=int(100 * scale * MIB),
@@ -211,21 +226,17 @@ def fixture_cell(lane, size, k, other=0, holders=(), tests=None, loop='test'):
                                                      user_us=int(2e6 * scale), sys_us=0, max_rss_kib=1, retries=0)])] * k,
                      wall_ns=int(4 * scale * S), peak_bytes=MIB, process_peak_bytes=MIB, other_cpu_us=0,
                      host_cpus=12),
-        disk=dict(repo=dict(sources=usage(MIB), tool=usage(MIB)),
-                  machine=dict(start=machine, setup=machine, dev=grown, release=grown),
-                  worktrees=[dict(dev=dict(sources=usage(MIB), tool=usage(int(scale * MIB))),
-                                  release=dict(sources=usage(MIB), tool=usage(int(scale * MIB))))] * k),
-        load_before=[1.25, 1, 1], load_after=[3.5, 1, 1], holders_before=[], holders_after=list(holders),
+        disk=disk, load_before=[1.25, 1, 1], load_after=[3.5, 1, 1], holders_before=[], holders_after=list(holders),
         holding_events=[], cell_s=60)
 
 
-def fixture(real=False, loop='test'):
+def fixture(real=False, loop='test', here=False):
     """A headline receipt of the loop at 50k: the default lanes at K=1, 4 and 16, Go `-trimpath` at 16 with a ticket
     holder after it, Kova at K=4 beside other work, Go at K=4 failed, Rust's shared build directory absent; with
-    `real`, ape at K=16 too."""
-    cells = [fixture_cell(lane, '50k', k, other=.25 if (lane, k) == ('kova', 4) else 0, loop=loop)
+    `real`, ape at K=16 too; with `here`, what compsize read on a btrfs disk compressing with zstd:1."""
+    cells = [fixture_cell(lane, '50k', k, other=.25 if (lane, k) == ('kova', 4) else 0, loop=loop, here=here)
              for k in (1, 4, 16) for lane in ('kova', 'go', 'rust')]
-    cells.append(fixture_cell('go-trimpath', '50k', 16, holders=['holding cases pid=7'], loop=loop))
+    cells.append(fixture_cell('go-trimpath', '50k', 16, holders=['holding cases pid=7'], loop=loop, here=here))
     step = dict(failed="['go', 'test', './...'] exited 1 in /run/r0-50k-k4-go-0/wt02; see log", task=2,
                 step=dict(op='test', edit=7, kind='leaf'), log='dev/task02.log')
     failed = dict(failed='failed steps: 1', failures=[step])
@@ -241,6 +252,8 @@ def fixture(real=False, loop='test'):
                            cargo='cargo 1.98.0 (def)', git='git version 2.56.0', kova='/opt/k/bin/kova',
                            kova_sha256='f' * 64, kova_revision=['1234567890abcdef', 'ReleaseFast'],
                            repo_head='abcdef1234567890'))
+    if here:
+        data['machine']['compression'] = 'zstd:1'
     if real:
         data['sizes'].append(REAL)
         data['cells'] += [fixture_cell(lane, REAL, 16, tests=70 + i) for i, lane in enumerate(('kova', 'go', 'rust'))]
@@ -295,6 +308,28 @@ class PageTest(unittest.TestCase):
         self.assertNotIn('Untimed check', text)
         # One round: no ranges, no long decimals.
         self.assertIsNone(re.search(r'\[\d|\d\.\d{4}', text))
+
+    def test_bytes_on_this_disk_beside_allocated_bytes_where_the_receipt_has_them(self):
+        here = 'On disk here (btrfs zstd:1) MiB'
+        text = page(fixture(here=True))
+        self.assertIn(f'| Lane | Per worktree MiB | {here} | Added outside the worktrees by 16 tasks MiB | {here} | '
+                      f'Total for 16 tasks MiB | {here} |', text)
+        # Kova: 1 MiB a worktree, the cache grew from 4 to 6 MiB; the total reads 16 + 6 less 0.5 shared, less 4.
+        self.assertIn('| Kova | 2.00 | 1.00 | 10.0 | 2.00 | 42.0 | 17.5 |', text)
+        self.assertIn('| Rust | 4.00 · 2.0× | 3.00 · 3.0× | none | none | 64.0 · 1.5× | 47.5 · 2.7× |', text)
+        self.assertIn('Allocated bytes are uncompressed: what a filesystem that doesn\'t compress', text)
+        self.assertIn('worktrees on btrfs (compress=zstd:1).', text)
+        tables = swarm_report.tables(fixture(here=True))
+        self.assertIn('### 50k: disk at the end of the tasks (allocated MiB, and on disk here)\n\nAllocated bytes', tables)
+        self.assertIn('| Lane | K | Sources per worktree MiB | Tool output per worktree MiB | Worktree MiB | Worktree on '
+                      'disk here (btrfs zstd:1) MiB | Machine-level growth MiB | Machine-level growth on disk here '
+                      '(btrfs zstd:1) MiB | Main checkout output MiB |', tables)
+        self.assertIn('| Go | 16 | 1.000 | 2.000 | 3.000 · 1.500× | 2.000 · 2.000× | 20.000 · 2.000× | 4.000 · 2.000× |',
+                      tables)
+        # A receipt without them (an older one, or a host where compsize can't run): no such column, no note.
+        for text in page(fixture()), swarm_report.tables(fixture()):
+            self.assertNotIn('on disk here', text.lower())
+            self.assertNotIn('uncompressed', text)
 
     def test_each_column_is_defined_under_the_first_table_and_the_objections_are_on_the_page(self):
         text = page(fixture())

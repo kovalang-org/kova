@@ -1,6 +1,7 @@
 """The worktree-swarm report renders a receipt's memory columns, old receipts without sampled process memory
 included, its retried worktree adds and its failed steps; the sampler keeps the peak of the parts' sum and of each
-part; a worktree add is retried a bounded number of times; a failed step names itself and stops a task."""
+part; a worktree add is retried a bounded number of times; a failed step names itself and stops a task; what files
+occupy on a compressing disk is read with compsize where it may run."""
 
 import os
 from pathlib import Path
@@ -12,7 +13,8 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 
-sys.path.append(str(Path(__file__).resolve().parent / 'build_compare'))
+BENCH = Path(__file__).resolve().parent
+sys.path.append(str(BENCH / 'build_compare'))
 import swarm  # noqa: E402
 from swarm import PROCESS, WORKTREE_TRIES, sample, task  # noqa: E402
 from swarm_report import MIB, S, failures, headline, lifecycle  # noqa: E402
@@ -133,9 +135,10 @@ class SwarmReportTest(unittest.TestCase):
                                 swarm.operation(op, {}, None)
                     return dict(tasks=[], wall_ns=1, peak_bytes=1)
 
-                args = SimpleNamespace(kova='kova', out=Path(tmp), smoke=True)
+                args = SimpleNamespace(kova='kova', out=Path(tmp), smoke=True, on_disk=True)
                 with mock.patch.object(swarm, 'scope', scope), \
-                        mock.patch.object(swarm, 'account', lambda *a, **k: (b'', {})):
+                        mock.patch.object(swarm, 'account', lambda *a, **k: (b'', {})), \
+                        mock.patch.object(swarm, 'compsize', lambda paths: dict(disk=len(paths))):
                     swarm.cell(root, 'rust', 'hello', 1, 1, loop, os.environ.copy(), args, 1, states)
             [[dev], [[release]]] = phases
             steps = [op for op in dev if 'copy' not in op]
@@ -170,6 +173,62 @@ class SwarmReportTest(unittest.TestCase):
                 sample(stat, stop, peaks)
         # The parts peak in different reads: the total is the highest sum of one read, not the parts' peaks added.
         self.assertEqual(peaks, dict(total=13, anon=10, shmem=6, kernel_stack=1, pagetables=2))
+
+
+class OnDiskTest(unittest.TestCase):
+    OUT = ('Processed 4 files, 17 regular extents (33 refs), 1 inline, 34 fragments.\n'
+           'Type       Perc     Disk Usage   Uncompressed Referenced  \n'
+           'TOTAL       15%     368643       2306051      4308995     \n'
+           'none       100%     303107       303107       303107      \n'
+           'zstd         3%     65536        2002944      4005888     \n')
+
+    def run_compsize(self, returncode, stdout='', stderr=''):
+        calls = []
+
+        def run(argv, **kw):
+            calls.append(argv)
+            return SimpleNamespace(returncode=0 if argv[0] == 'sync' else returncode, stdout=stdout, stderr=stderr)
+
+        with mock.patch.object(swarm.sp, 'run', run):
+            return swarm.compsize([BENCH / 'build_compare', BENCH]), calls
+
+    def test_compsize_reads_the_total_after_syncing_the_filesystem(self):
+        got, calls = self.run_compsize(0, self.OUT)
+        self.assertEqual(got, dict(disk=368643, uncompressed=2306051, referenced=4308995))
+        a, b = str(BENCH / 'build_compare'), str(BENCH)
+        self.assertEqual(calls, [['sync', '-f', a], ['sudo', '-n', 'compsize', '-b', a, b]])
+        self.assertEqual(self.run_compsize(1, stderr='No files.\n')[0], dict(disk=0, uncompressed=0, referenced=0))
+        with self.assertRaisesRegex(ValueError, 'a password is required'):
+            self.run_compsize(1, stderr='sudo: a password is required\n')
+
+    def test_a_directory_not_yet_written_reads_as_empty(self):
+        # rust-shared's build directory doesn't exist at the cell's start: the reading is zero, not a failed sync.
+        real = swarm.sp.run
+
+        def run(argv, **kw):
+            if argv[0] == 'sudo':
+                return SimpleNamespace(returncode=1, stdout='', stderr='No files.\n')
+            return real(argv, **kw)
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(swarm.sp, 'run', run):
+            self.assertEqual(swarm.compsize([Path(tmp) / 'rust-build']), dict(disk=0, uncompressed=0, referenced=0))
+
+    def test_the_run_reads_bytes_on_disk_only_on_btrfs_with_compsize_allowed(self):
+        def probe(fs, returncode, stderr=''):
+            with mock.patch.object(swarm.sp, 'run', lambda argv, **kw: SimpleNamespace(
+                    returncode=returncode, stdout='', stderr=stderr)):
+                return swarm.on_disk_here(Path('/out'), fs)
+
+        self.assertTrue(probe('btrfs', 1, 'No files.\n'))  # compsize ran as root on the empty output directory
+        self.assertFalse(probe('btrfs', 1, 'sudo: a password is required\n'))
+        self.assertFalse(probe('btrfs', 1, 'sudo: compsize: command not found\n'))
+        self.assertFalse(probe('ext2/ext3', 0))
+
+    def test_compression_is_read_from_the_mount_options(self):
+        for options, want in (('rw,relatime,compress=zstd:1,ssd', 'zstd:1'), ('rw,compress-force=lzo', 'lzo'),
+                              ('rw,relatime', 'none')):
+            with mock.patch.object(swarm, 'capture', lambda *argv: options):
+                self.assertEqual(swarm.compression(Path('/out')), want)
 
 
 if __name__ == '__main__':
