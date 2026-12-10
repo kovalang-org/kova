@@ -1956,12 +1956,15 @@ pub fn viewReturn(c: *Checker, r: ast.Return, e: *const ast.Expr, ret: Type, k: 
                     try c.print("`{s}` {s} a view into `{s}`, and `{s}` is the parameter `{s}`", .{ try c.named(sig), said.gives, p, x, l.name })
                 else
                     try c.print("`{s}` {s} a view into `{s}`, and `{s}` lies in the parameter `{s}`", .{ try c.named(sig), said.gives, p, x, l.name });
-                // Of `a ?? b`, a view that may lie in either parameter: `in` names one.
+                // A view that lies in `p` and this parameter too, as `a ?? b` or a literal of
+                // both parameters' views gives: `in` names one, so no `in` fits it.
                 const both = for (ws) |o| {
                     if (o == .place and o.place.local.? == k) break true;
                 } else false;
-                if (both)
+                if (both and default)
                     try c.report(e.start, "view-lies", try c.print("`{s}` {s} a view into `{s}`, and `{s}` may lie in the parameter `{s}` instead: a view {s}ed lies in one parameter", .{ try c.named(sig), said.gives, p, x, l.name, said.word }), try c.print("{s} an owner, {s}, from `{s}`; or give a default that lies in `{s}`, or a literal", .{ said.word, copy, owner, p }))
+                else if (both)
+                    try c.report(e.start, "view-lies", try c.print("`{s}` {s} a view into `{s}`, and `{s}` lies in the parameter `{s}` too: a view {s}ed lies in one parameter", .{ try c.named(sig), said.gives, p, x, l.name, said.word }), try c.print("{s} an owner, {s}, from `{s}`", .{ said.word, copy, owner }))
                 else
                     try c.report(e.start, "view-lies", message, try c.print("name the parameter it lies in: `{s}`; or {s} an owner, {s}, from `{s}`", .{ try viewHeader(c, sig.*, l.name), said.word, copy, owner }));
             } else {
