@@ -67,9 +67,10 @@ pub fn emit(a: std.mem.Allocator, p: *const Plan, record: Task.Record, role: Tas
                             next += 1;
                         },
                         else => |layout| {
-                            // A borrowed snapshot is the record's own copy.
-                            const copied = layout == .address and V.layout(types, arg.stored).? != .address;
-                            input.* = if (layout.isHome() or copied) addr else try V.read(&g, layout.laneFor().?, addr);
+                            // A borrowed snapshot reads the record's own copy.
+                            input.* = if (!std.meta.eql(arg.stored, arg.formal))
+                                V.address(try V.readStored(&g, types, .{ .type = arg.formal }, arg.stored, addr))
+                            else if (layout.isHome()) addr else try V.read(&g, layout.laneFor().?, addr);
                         },
                     },
                 }

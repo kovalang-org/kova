@@ -1,0 +1,220 @@
+// A worker that borrows plain data reads the task's copy of it, made on the `spawn`'s line,
+// not the place it came from: a local of a loop's body is reused by the next pass, so each
+// test spawns in a loop on a simulated world, whose tasks run after the loop has ended.
+import std
+import std::testing
+
+struct Packet {
+    words: [12]u64,
+}
+
+fn read(p: ?Packet) u64 {
+    if p == null {
+        return u64(0)
+    }
+    return p.words[11]
+}
+
+test "a worker reads the optional from its own iteration" (sim: testing::World) {
+    let cpu: std::Cpu = sim.io().cpu()
+    var total: u64 = 0
+    taskgroup (cpu) {
+        for i in 1..<4 {
+            let p: ?Packet = Packet{ words: [12]u64.filled(u64(i)) }
+            total += spawn read(p)
+        }
+    }
+    testing::expect_eq(total, 6)
+}
+
+fn (p: Packet).last() u64 {
+    return p.words[11]
+}
+
+// A record of a few numbers: a borrow of it is a copy of its bytes.
+struct Small {
+    a: u64,
+    b: u64,
+}
+
+fn (s: Small).second() u64 {
+    return s.b
+}
+
+fn second_or_zero(s: ?Small) u64 {
+    if s == null {
+        return u64(0)
+    }
+    return s.second()
+}
+
+fn last_or_zero(a: ?[4]u64) u64 {
+    if a == null {
+        return u64(0)
+    }
+    return a[3]
+}
+
+enum Frame {
+    Empty,
+    Full {
+        words: [6]u64,
+    },
+}
+
+fn (f: Frame).last() u64 {
+    match f {
+        Frame.Full => return f.words[5]
+        Frame.Empty => return 0
+    }
+}
+
+fn frame_or_zero(f: ?Frame) u64 {
+    if f == null {
+        return u64(0)
+    }
+    return f.last()
+}
+
+test "records, arrays and enums, wide and narrow, optional or not" (sim: testing::World) {
+    let cpu: std::Cpu = sim.io().cpu()
+    var wide: u64 = 0
+    var wide_optional: u64 = 0
+    var narrow: u64 = 0
+    var narrow_optional: u64 = 0
+    var array_optional: u64 = 0
+    var frame: u64 = 0
+    var frame_optional: u64 = 0
+    taskgroup (cpu) {
+        for i in 1..<4 {
+            let n = u64(i)
+            let p = Packet{ words: [12]u64.filled(n) }
+            let po: ?Packet = p
+            let s = Small{ a: 0, b: n }
+            let so: ?Small = s
+            let ao: ?[4]u64 = [4]u64.filled(n)
+            let f = Frame.Full{ words: [6]u64.filled(n) }
+            let fo: ?Frame = Frame.Full{ words: [6]u64.filled(n) }
+            wide += spawn p.last()
+            wide_optional += spawn read(po)
+            narrow += spawn s.second()
+            narrow_optional += spawn second_or_zero(so)
+            array_optional += spawn last_or_zero(ao)
+            frame += spawn f.last()
+            frame_optional += spawn frame_or_zero(fo)
+        }
+    }
+    testing::expect([wide, wide_optional, narrow, narrow_optional] == [6, 6, 6, 6])
+    testing::expect([array_optional, frame, frame_optional] == [6, 6, 6])
+}
+
+fn nested(p: ??Packet) u64 {
+    if p == null {
+        return u64(100)
+    }
+    let inner: ?Packet = p
+    if inner == null {
+        return u64(10)
+    }
+    return inner.words[11]
+}
+
+struct Holder {
+    packet: ?Packet,
+}
+
+test "an absent pass, an optional of an optional, a field set again" (sim: testing::World) {
+    let cpu: std::Cpu = sim.io().cpu()
+    var plain: u64 = 0
+    var twice: u64 = 0
+    var field: u64 = 0
+    var h = Holder{ packet: null }
+    taskgroup (cpu) {
+        for i in 1..<4 {
+            let po: ?Packet
+            if i != 2 {
+                po = Packet{ words: [12]u64.filled(u64(i)) }
+            } else {
+                po = null
+            }
+            let poo: ??Packet = po
+            plain += spawn read(po)
+            twice += spawn nested(poo)
+            h.packet = po
+            field += spawn read(h.packet)
+        }
+        h.packet = null
+    }
+    testing::expect([plain, twice, field] == [4, 14, 4])
+}
+
+fn relay<T>(value: own T) T {
+    return value
+}
+
+test "an `own` formal takes a copy too" (sim: testing::World) {
+    let cpu: std::Cpu = sim.io().cpu()
+    var packets = List<Packet>.new()
+    var optionals = List<?Packet>.new()
+    taskgroup (cpu) {
+        for i in 1..<4 {
+            let p = Packet{ words: [12]u64.filled(u64(i)) }
+            let po: ?Packet = p
+            packets->push(spawn relay(p))
+            optionals->push(spawn relay(po))
+        }
+    }
+    var total: u64 = 0
+    for p in packets {
+        total += p.last()
+    }
+    for po in optionals {
+        total += read(po)
+    }
+    testing::expect_eq(total, 12)
+}
+
+fn make(n: u64) ?Packet {
+    if n == 2 {
+        return null
+    }
+    return Packet{ words: [12]u64.filled(n) }
+}
+
+fn packet(n: u64) Packet {
+    return Packet{ words: [12]u64.filled(n) }
+}
+
+test "a value made on the `spawn`'s line" (sim: testing::World) {
+    let cpu: std::Cpu = sim.io().cpu()
+    var made: u64 = 0
+    var literal: u64 = 0
+    var wrapped: u64 = 0
+    taskgroup (cpu) {
+        for i in 1..<4 {
+            let n = u64(i)
+            made += spawn read(make(n))
+            literal += spawn read(Packet{ words: [12]u64.filled(n) })
+            wrapped += spawn read(packet(n))
+        }
+    }
+    testing::expect([made, literal, wrapped] == [4, 6, 6])
+}
+
+iterator numbered(n: u64) ?Packet {
+    for i in 1..=n {
+        let p: ?Packet = Packet{ words: [12]u64.filled(i) }
+        yield p
+    }
+}
+
+test "an iterator's item" (sim: testing::World) {
+    let cpu: std::Cpu = sim.io().cpu()
+    var total: u64 = 0
+    taskgroup (cpu) {
+        for p in numbered(3) {
+            total += spawn read(p)
+        }
+    }
+    testing::expect_eq(total, 6)
+}

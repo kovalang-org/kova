@@ -1424,8 +1424,13 @@ const Translate = struct {
                     var lanes: [2]G.Value = undefined;
                     const n = try t.callOperand(worker, call_id, @intCast(ordinal), operand, &lanes, false);
                     const layout = V.layout(types, arg.stored).?;
-                    const copied = V.layout(types, arg.formal).? == .address and layout != .address;
-                    if (layout.isHome() or copied) {
+                    if (!std.meta.eql(arg.stored, arg.formal)) {
+                        // A borrow of plain data: the record keeps a copy of
+                        // the value it reads, not its address.
+                        const formal = V.layout(types, arg.formal).?;
+                        const repr: @FieldType(V.Value, "repr") = if (formal.isHome()) .{ .object = .{ .address = lanes[0] } } else .{ .backing = lanes[0] };
+                        try V.install(&t.g, types, arg.stored, field, V.fromFacts(.{ .type = arg.formal }, repr));
+                    } else if (layout.isHome()) {
                         try V.copyBytes(&t.g, field, lanes[0], layout.bytes());
                     } else for (lanes[0..n], 0..) |lane, k| try t.write(try V.itemAddress(&t.g, field, 8 * k), lane);
                     if (arg.transport == .receiver) {

@@ -3115,8 +3115,17 @@ const Scan = struct {
                 .take => if (!retained and (capture.delivery != .passed_to_worker or layout_ == .address)) return s.gap(id, "task take transport"),
                 // The record holds its own copy of plain data, even where the
                 // worker borrows it: the operand may end before the task runs.
-                .snapshot => if (layout_ == .address) {
-                    stored = layout_.address;
+                // A borrow whose bytes address the operand (a record holding an
+                // array, or an optional of one) is stored as the value it reads.
+                .snapshot => {
+                    const data: F.ValueTypeId = .{ .source = formal.source };
+                    if (!V.sameRepr(types, formal, data)) switch (formal.mode) {
+                        .read_view, .read_place, .read_place_leaf => {
+                            if (V.layout(types, data) == null or data.needsDrop(types) or !V.installs(types, data, formal)) return s.gap(id, "task borrowed copy");
+                            stored = data;
+                        },
+                        else => {},
+                    };
                 },
                 .forward => {},
                 else => return s.gap(id, "task capture transport"),

@@ -21,7 +21,9 @@ pub const Argument = struct {
 
 /// What the record holds for an argument, and what the worker gets from it.
 pub const Transport = union(enum) {
-    /// The formal's representation, written on the spawn line.
+    /// The formal's representation, written on the spawn line; for a borrow
+    /// of plain data that addresses its operand, a copy of the value it
+    /// reads (`stored`), which the worker borrows in the record.
     value,
     /// A whole List, split into items and backing at invocation.
     list: List,
