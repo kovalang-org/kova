@@ -298,6 +298,25 @@ A local may hold a view and a field may not; an array holds none, so `[2][]u8` a
 
 An empty literal with nothing to type its items doesn't compile, and the fix writes the type, `let xs: [0]u32 = []`. Read as an empty slice of any type, it would compile wherever a `[]T` is expected.
 
+### Question 355: May a second name keep "maybe no place"? (built as A, provisional)
+
+`let found = mut m->get(k)` is a `?mut V`: maybe no place. A second name of it either waits for the test or keeps the maybe form:
+
+```kova
+if found != null {
+    let again = mut found       // A: a `mut V`, the place itself
+}
+let again: ?mut V = mut found   // B: also allowed, before any test
+```
+
+- **A: refuse until tested** (recommended) — a second name is always a `mut V`.
+  + one form; the reader always sees the test before a write  − a second untested name needs the test first
+- **B: allow the maybe form** — a plain alias of the maybe place.
+  + aliasing without a test  − two names hold one maybe place, and each needs its own test
+Why A: a write through either name needs the test anyway; A puts it once, where the name is made.
+Confidence: medium; a program that passes a maybe place through several names untested would change it.
+Easiest to reverse: A (allowing B later breaks no program).
+
 ### Deferred until a program needs it
 
 103. **An optional or array `indirect`**, such as `next: indirect ?Node`. Go (a nil `*Node`) and Rust (`Option<Box<Node>>`) end a linked list or a tree's branch this way. For now the error suggests an enum with an end variant: `enum Tail { End, More { next: indirect Node } }`.
