@@ -332,6 +332,9 @@ pub const Variant = struct {
     value: ?WireMark = null,
     /// A mark after its name had an error, so its absence has none.
     marked: bool = false,
+    /// Written as a tuple variant, `Move(i32, i32)`, an error read as named fields in the
+    /// order of the types: a call `Move(1, 2)` gives them in that order.
+    tuple: bool = false,
 };
 
 /// A name with its module, as `std::Order`, or a name alone.

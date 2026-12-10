@@ -255,6 +255,8 @@ pub const TypeInfo = struct {
     pub const Variant = struct {
         name: ast.Name,
         fields: []Field = &.{},
+        /// See `ast.Variant.tuple`.
+        tuple: bool = false,
     };
 
     pub fn field(s: TypeInfo, name: []const u8) ?u32 {
@@ -831,7 +833,7 @@ pub const Types = struct {
         var variants: ?[]TypeInfo.Variant = null;
         if (d.variants) |vs| {
             const out = try ts.arena.alloc(TypeInfo.Variant, vs.len);
-            for (vs, out) |v, *o| o.* = .{ .name = v.name };
+            for (vs, out) |v, *o| o.* = .{ .name = v.name, .tuple = v.tuple };
             variants = out;
         }
         const i: u32 = @intCast(ts.list.items.len);

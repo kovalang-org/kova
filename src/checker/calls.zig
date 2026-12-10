@@ -1909,13 +1909,13 @@ fn methodCallAs(c: *Checker, e: *const ast.Expr, want: ?Type) !ResolvedMethod {
             return .{};
         }
         if (c.table.types()[s].variant(name)) |v| {
-            for (call.args) |a| try c.argAlone(a);
             const r = c.table.types()[s].variantRecord(v);
             if (r.fields.len > 0) {
                 const written = try c.print("{s}.{s}", .{ object.kind.name, name });
                 const message = try c.print("`{s}` is a variant, not a function: its value is a literal that gives each field by name", .{written});
-                try c.reportFix(call.name.start, "variant-call", message, try c.fixIf(call.args.len == r.fields.len, .of(e, try @import("exprs.zig").namedLiteralOf(c, written, r, call.args))));
+                try c.reportFix(call.name.start, "variant-call", message, try @import("exprs.zig").positionalLiteral(c, e, written, r, call.args));
             } else {
+                for (call.args) |a| try c.argAlone(a);
                 try c.reportEdit(call.name.start, "variant-call", try c.print("`{s}.{s}` is a variant, not a function, so it takes no parentheses", .{ object.kind.name, name }), .of(e, try c.print("{s}.{s}", .{ object.kind.name, name })));
             }
             return .{};

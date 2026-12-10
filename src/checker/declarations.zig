@@ -2052,7 +2052,7 @@ fn checkVariants(arena: Allocator, diags: *diag.List, src: *const diag.Source, e
                 break;
             }
         }
-        o.* = .{ .name = v.name };
+        o.* = .{ .name = v.name, .tuple = v.tuple };
     }
     return out;
 }

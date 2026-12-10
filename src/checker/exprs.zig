@@ -1935,7 +1935,7 @@ pub fn structCall(c: *Checker, e: *const ast.Expr, ty: Type, callee: ast.Name, a
         try c.report(callee.start, "struct-call", message, try c.madeByFix(s));
         return c.err_expr;
     }
-    try c.report(callee.start, "struct-call", try c.print("`{s}` is a struct, which is made with a literal, not called", .{try c.named(info)}), try c.print("write `{s}`", .{try namedLiteralOf(c, callee.text, info.record(), args)}));
+    try c.reportFix(callee.start, "struct-call", try c.print("`{s}` is a struct, which is made with a literal, not called", .{try c.named(info)}), try positionalLiteral(c, e, callee.text, info.record(), args));
     return c.err_expr;
 }
 
@@ -2136,7 +2136,9 @@ pub fn argAloneValue(c: *Checker, a: *const ast.Expr) !*C.Expr {
     const borrowed = c.views.borrowed_place;
     defer c.views.borrowed_place = borrowed;
     if (a.kind == .borrow_mut) c.views.borrowed_place = v;
-    return expr(c, v, if (needsContext(v)) .err else null);
+    // A value that takes its type from where it goes, as `null` or `[]`, has none here, and
+    // no error for that: the call's own error is what stands in its way.
+    return expr(c, v, if (takesType(v)) .err else null);
 }
 
 /// Reports `object.name(args)` on an optional of type `t`. The habits of other languages
@@ -2251,9 +2253,9 @@ pub fn literalExample(c: *Checker, t: Type) error{OutOfMemory}![]const u8 {
     if (info.variants) |vs| {
         if (vs.len == 0) return c.named(info);
         if (vs[0].fields.len == 0) return c.named(info.variantRecord(0));
-        return literalOf(c, info.variantRecord(0), null);
+        return literalOf(c, info.variantRecord(0));
     }
-    return literalOf(c, info.record(), null);
+    return literalOf(c, info.record());
 }
 
 /// The call that makes a value of `t`, a type whose fields are hidden here: `List<u8>.new()`,
@@ -2272,16 +2274,148 @@ fn makerOf(c: *Checker, t: Type) !?[]const u8 {
     return try c.print("{s}.new({s})", .{ try c.named(c.table.types()[s]), args.items });
 }
 
-/// The literal of `r`, with `args` as its values when they are as many as its fields,
-/// and otherwise `…` for each.
-pub fn literalOf(c: *Checker, r: Record, args: ?[]const *ast.Expr) ![]const u8 {
-    return namedLiteralOf(c, try c.named(r), r, args);
+/// The literal of `r`, with `…` for each value.
+pub fn literalOf(c: *Checker, r: Record) ![]const u8 {
+    const values = try c.arena.alloc([]const u8, r.fields.len);
+    @memset(values, "…");
+    return c.writeFields(try c.named(r), r.fields, values);
 }
 
-/// A fix for a written type or variant uses that spelling, including a module alias
-/// or type alias: the original declaration may not be in scope.
-pub fn namedLiteralOf(c: *Checker, name: []const u8, r: Record, args: ?[]const *ast.Expr) ![]const u8 {
-    const values = try c.arena.alloc([]const u8, r.fields.len);
-    for (values, 0..) |*v, k| v.* = if (args != null and args.?.len == r.fields.len) c.source(args.?[k]) else "…";
-    return c.writeFields(name, r.fields, values);
+/// The fix for `e`, `name(args)`: the struct or variant `r` called, as a constructor is
+/// in C++, Rust, TypeScript and Python, where its value is a literal that gives each field
+/// by name. `name` is the spelling written, a module or type alias included, as the
+/// declaration may not be in scope. Checks `args`. An argument goes to a field only where
+/// its type fits no other field, so the literal is an edit only when the types place every
+/// argument; else words, with `…` for the fields left: which field an argument meant is the
+/// writer's guess at an order, and a wrong guess between two fields of one type would
+/// compile. No argument is placed by elimination, as `2` into `n` once `1.5` has taken
+/// `x` of `F{ n: i32, x: f64 }`: that the other fields are taken says what the writer's
+/// order would have to be, not what it was. A variant written as a tuple, `Move(i32, i32)`,
+/// has its fields in the order of its types, so there the call's order is the field's.
+pub fn positionalLiteral(c: *Checker, e: *const ast.Expr, name: []const u8, r: Record, args: []const *ast.Expr) !Checker.Fix {
+    const n = r.fields.len;
+    if (r.variant) |v| if (r.of.variants.?[v].tuple and args.len == n) {
+        const values = try c.arena.alloc([]const u8, n);
+        for (values, args) |*x, a| {
+            try argAlone(c, a);
+            x.* = c.source(a);
+        }
+        return c.fixOf(.of(e, try c.writeFields(name, r.fields, values)));
+    };
+    // `fits[i * n + k]`: argument `i` fits field `k`.
+    const fits = try c.arena.alloc(bool, args.len * n);
+    for (args, 0..) |a, i| {
+        const v = try argAloneValue(c, a);
+        for (r.fields, 0..) |f, k| fits[i * n + k] = try fitsField(c, a, v, f.type);
+    }
+    // `taken[k]`: the argument field `k` gives, once placed.
+    const taken = try c.arena.alloc(?usize, n);
+    @memset(taken, null);
+    const placed = try c.arena.alloc(bool, args.len);
+    @memset(placed, args.len != n);
+    // An argument whose type fits one field takes it, unless another fits only that one too.
+    const only = try c.arena.alloc(?usize, args.len);
+    for (only, placed, 0..) |*o, p, i| o.* = if (p) null else onlyField(fits[i * n ..][0..n]);
+    for (only, 0..) |o, i| if (o) |k| if (std.mem.count(?usize, only, &.{k}) == 1) {
+        taken[k] = i;
+        placed[i] = true;
+    };
+    // The rest, one constant written alike that fits just the fields left, as `0` in
+    // `Point(0, 0)`, gives the same literal in any order.
+    if (sameRest(c, args, placed, fits, taken)) {
+        var i: usize = 0;
+        for (taken) |*t| if (t.* == null) {
+            while (placed[i]) i += 1;
+            t.* = i;
+            placed[i] = true;
+        };
+    }
+    const values = try c.arena.alloc([]const u8, n);
+    for (values, taken) |*v, t| v.* = if (t) |i| c.source(args[i]) else "…";
+    const literal = try c.writeFields(name, r.fields, values);
+    if (args.len != n) return .{ .text = try c.print("write `{s}`", .{literal}) };
+    if (std.mem.indexOfScalar(bool, placed, false) == null) {
+        if (keepsOrder(args, taken)) return c.fixOf(.of(e, literal));
+        // The literal evaluates its values in the order of the fields, not of the arguments.
+        var moved: std.ArrayList(*const ast.Expr) = .empty;
+        for (taken) |t| if (!fixedValue(args[t.?])) try moved.append(c.arena, args[t.?]);
+        return .{ .text = try c.print("write `{s}` if {s} may be evaluated in that order: a literal evaluates its values in the order of its fields", .{ literal, try listOf(c, moved.items) }) };
+    }
+    var left: std.ArrayList(*const ast.Expr) = .empty;
+    for (args, placed) |a, p| if (!p) try left.append(c.arena, a);
+    return .{ .text = try c.print("write `{s}`, with {s}{s} after the field it is for: the order of the arguments doesn't say which", .{ literal, try listOf(c, left.items), if (left.items.len == 1) "" else " each" }) };
+}
+
+/// `xs` as code, each quoted, joined with `, ` and a last ` and `.
+fn listOf(c: *Checker, xs: []const *const ast.Expr) ![]const u8 {
+    var list: std.ArrayList(u8) = .empty;
+    for (xs, 0..) |x, k| try list.print(c.arena, "{s}`{s}`", .{ if (k == 0) "" else if (k + 1 == xs.len) " and " else ", ", c.source(x) });
+    return list.items;
+}
+
+/// Whether the literal whose field `k` gives `args[taken[k]]` evaluates the arguments in an order
+/// that means what the call's would: a constant may move, and so may anything where no
+/// argument calls; else a call and a place it may change, as `n` beside `bump(mut n)`, keep
+/// the call's order.
+fn keepsOrder(args: []const *ast.Expr, taken: []const ?usize) bool {
+    for (args) |a| {
+        if (!@import("helpers.zig").callFree(a) and !takesType(a)) break;
+    } else return true;
+    var last: usize = 0;
+    for (taken) |t| if (!fixedValue(args[t.?])) {
+        if (t.? < last) return false;
+        last = t.?;
+    };
+    return true;
+}
+
+/// Whether `a` is a constant written as one, whose value no code before it changes.
+fn fixedValue(a: *const ast.Expr) bool {
+    const x = stripParens(a);
+    return takesType(x) or x.kind == .bool or x.kind == .string or x.kind == .char;
+}
+
+/// The one field an argument fits, of `fits`; null for none or more than one.
+fn onlyField(fits: []const bool) ?usize {
+    var one: ?usize = null;
+    for (fits, 0..) |f, k| if (f) {
+        if (one != null) return null;
+        one = k;
+    };
+    return one;
+}
+
+/// Whether the arguments `positionalLiteral` left unplaced are one constant, written alike,
+/// that fits the fields left open and no other: which of them each copy takes doesn't
+/// change the literal, and none is placed by the fields the others have taken.
+fn sameRest(c: *Checker, args: []const *ast.Expr, placed: []const bool, fits: []const bool, taken: []const ?usize) bool {
+    var first: ?[]const u8 = null;
+    for (args, placed, 0..) |a, p, i| if (!p) {
+        const x = stripParens(a);
+        if (x.kind == .match or !(needsContext(x) or x.kind == .bool or x.kind == .string)) return false;
+        if (first) |f| if (!std.mem.eql(u8, f, c.source(a))) return false;
+        first = c.source(a);
+        for (taken, 0..) |t, k| if (fits[i * taken.len + k] != (t == null)) return false;
+    };
+    return first != null;
+}
+
+/// Whether `a`, an argument whose value is `v`, could be a field of type `t`: a number
+/// literal where `t` is a number of its kind (an integer one for an integer or a float, a
+/// float one for a float), and another value where it is of `t`, or an optional or a `T!E`
+/// of `t` (a test of it is what is missing). An argument with no type of its own, or a
+/// field of a type parameter, fits any. A literal's range doesn't place it: `-1` and `200`
+/// would go to `u8` and `i8` the other way round from a writer who meant `-1` as all bits
+/// set; one a field can't hold gets its own error once written there.
+fn fitsField(c: *Checker, a: *const ast.Expr, v: *C.Expr, t: Type) !bool {
+    if (t == .err or c.table.list.isOpen(t)) return true;
+    const x = stripParens(a);
+    if (needsContext(x) and x.kind != .match) {
+        const b = t.base();
+        const w = if (b.isUnion()) b.unionValue().base() else b;
+        return w.isFloat() or w.isLanes() or (w.isInt() and !@import("helpers.zig").hasFloat(x));
+    }
+    if (v.type == .err) return true;
+    const r = try c.coerce(try c.asSlice(v, t), t);
+    return r.type == t or (r.type.isOptional() and r.type.item() == t) or (r.type.isUnion() and r.type.unionValue() == t);
 }

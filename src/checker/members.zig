@@ -1415,7 +1415,7 @@ fn fieldReadIn(c: *Checker, e: *const ast.Expr, through_pointer: *bool) !*C.Expr
         if (info.variant(f.name.text)) |v| {
             const r = info.variantRecord(v);
             if (r.fields.len == 0) return c.new(Type.ofNamed(s), .{ .variant = .{ .index = v } });
-            try c.report(object.start, "variant-fields", try c.print("`{s}` has fields, so a value of it is a literal that gives each one", .{try c.named(r)}), try c.print("write `{s}`", .{try c.literalOf(r, null)}));
+            try c.report(object.start, "variant-fields", try c.print("`{s}` has fields, so a value of it is a literal that gives each one", .{try c.named(r)}), try c.print("write `{s}`", .{try c.literalOf(r)}));
             return c.err_expr;
         }
         if (c.table.findAttached(s, f.name.text)) |i| {

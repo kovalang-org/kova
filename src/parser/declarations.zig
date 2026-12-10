@@ -306,7 +306,7 @@ fn parseVariants(p: *Parser, kw: Token) Error![]ast.Variant {
             if (fields.len == 0) try p.report(open.start, "syntax", try p.diags.print("`{s}` has braces and no fields: a variant with no fields is written without braces", .{name.text}), try p.diags.print("write `{s},`", .{name.text}));
         } else if (open.tag == .l_paren) fields = try tuplePayload(p, name);
         if (p.peek().tag == .equal) try variantValue(p, name);
-        try variants.append(p.arena, .{ .name = name, .fields = fields, .value = mark.mark, .marked = mark.marked });
+        try variants.append(p.arena, .{ .name = name, .fields = fields, .value = mark.mark, .marked = mark.marked, .tuple = open.tag == .l_paren });
         const next = p.peek();
         if (next.tag == .r_brace) break;
         if (next.tag != .comma) return p.fail(next.start, try p.diags.print("expected `,` or `}}` after a variant, found {s}", .{try p.describe(next)}), "end each variant with `,`");
