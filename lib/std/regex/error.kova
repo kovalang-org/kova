@@ -1,0 +1,209 @@
+// Why a pattern can't be read: where, what, and the fix.
+import std
+
+// What is wrong with a pattern.
+enum SyntaxErrorKind implements std::Equality {
+    // The pattern isn't valid UTF-8.
+    InvalidUtf8,
+    // A `[` with no `]`.
+    MissingBracket,
+    // A `(` with no `)`.
+    MissingParen,
+    // A `)` with no `(`.
+    UnexpectedParen,
+    // A `\` at the end.
+    TrailingBackslash,
+    // A `\` before a letter or digit that names nothing.
+    InvalidEscape,
+    // A range whose ends are backwards, `[z-a]`.
+    BadRange,
+    // A class name nobody defines: `\p{Foo}`, `[[:foo:]]`.
+    UnknownClass,
+    // A group name that is empty or holds what isn't a letter, digit or `_`.
+    InvalidNamedCapture,
+    // A group name used twice.
+    DuplicateName,
+    // A flag in `(?…)` that isn't `i`, `m`, `s`, `U` or `x`.
+    UnknownFlag,
+    // A repetition operator straight after another, `a**`.
+    NestedRepeat,
+    // A repetition operator with nothing before it to repeat.
+    MissingRepeatArgument,
+    // A repeat count past the limit, or a minimum past the maximum.
+    RepeatSize,
+    // Bare whitespace inside a class in verbose mode.
+    VerboseClassSpace,
+    // Lookahead or lookbehind, `(?=`, `(?!`, `(?<=`, `(?<!`.
+    Lookaround,
+    // A backreference, `\1`, `\k<name>`, `(?P=name)`.
+    Backreference,
+    // A possessive repeat or an atomic group, `a++`, `(?>`.
+    Possessive,
+    // Another language's code point escape, `\u1234`.
+    UnicodeEscape,
+    // A pattern longer than the limit.
+    TooLong,
+    // Groups and operators nested past the limit.
+    TooDeep,
+    // A pattern whose program or classes would be past the limit.
+    TooLarge,
+}
+
+// A pattern that can't be read: the byte offset where the fault starts, what it is, and the
+// text at fault.
+struct SyntaxError implements std::Error, std::Format {
+    at: usize,
+    kind: SyntaxErrorKind,
+    text: String,
+}
+
+// The error `kind` at the text `src[at..<end]`.
+fn syntax_error(src: String, at: usize, end: usize, kind: SyntaxErrorKind) SyntaxError {
+    var text: String = ""
+    if kind == SyntaxErrorKind.InvalidUtf8 {
+        for b in src[at..<end].bytes() {
+            text->append("\\x${b:02X}")
+        }
+    } else {
+        text = src[at..<end].clone()
+    }
+    return SyntaxError{ at: at, kind: kind, text: own text }
+}
+
+fn (e: SyntaxError).format(out: mut String) {
+    out->append("${e.kind.what()} at byte ${e.at} of the pattern")
+    if e.text != "" {
+        out->append(": `${e.text}`")
+    }
+    out->append("; ")
+    e.fix(mut out)
+}
+
+fn (kind: SyntaxErrorKind).what() String {
+    match kind {
+        SyntaxErrorKind.InvalidUtf8 => return "a byte that isn't UTF-8"
+        SyntaxErrorKind.MissingBracket => return "a class with no closing `]`"
+        SyntaxErrorKind.MissingParen => return "a group with no closing `)`"
+        SyntaxErrorKind.UnexpectedParen => return "a `)` with no group open"
+        SyntaxErrorKind.TrailingBackslash => return "a `\\` at the end"
+        SyntaxErrorKind.InvalidEscape => return "an escape that names nothing"
+        SyntaxErrorKind.BadRange => return "a range that isn't one"
+        SyntaxErrorKind.UnknownClass => return "a class name that isn't known"
+        SyntaxErrorKind.InvalidNamedCapture => return "a group name that isn't one"
+        SyntaxErrorKind.DuplicateName => return "a group name used twice"
+        SyntaxErrorKind.UnknownFlag => return "a flag that isn't known"
+        SyntaxErrorKind.NestedRepeat => return "a repetition of a repetition"
+        SyntaxErrorKind.MissingRepeatArgument => return "a repetition with nothing to repeat"
+        SyntaxErrorKind.RepeatSize => {
+            return "a repeat count past 1000, or a minimum past the maximum"
+        }
+        SyntaxErrorKind.VerboseClassSpace => return "whitespace in a class in verbose mode"
+        SyntaxErrorKind.Lookaround => return "unsupported lookaround"
+        SyntaxErrorKind.Backreference => return "an unsupported backreference"
+        SyntaxErrorKind.Possessive => return "an unsupported possessive repeat or atomic group"
+        SyntaxErrorKind.UnicodeEscape => return "another language's code point escape"
+        SyntaxErrorKind.TooLong => return "a pattern longer than 1 MiB"
+        SyntaxErrorKind.TooDeep => return "groups and operators nested more than 1000 deep"
+        SyntaxErrorKind.TooLarge => return "a pattern too large to run"
+    }
+}
+
+fn (e: SyntaxError).fix(out: mut String) {
+    match e.kind {
+        SyntaxErrorKind.InvalidUtf8 => {
+            out->append("a pattern is text: write the character, or `\\x{…}` for its code point")
+        }
+        SyntaxErrorKind.MissingBracket => {
+            out->append("close the class with `]`, or write `\\[` for a `[` itself")
+        }
+        SyntaxErrorKind.MissingParen => {
+            out->append("close the group with `)`, or write `\\(` for a `(` itself")
+        }
+        SyntaxErrorKind.UnexpectedParen => out->append("remove it, or write `\\)` for a `)` itself")
+        SyntaxErrorKind.TrailingBackslash => out->append("write `\\\\` for a `\\` itself")
+        SyntaxErrorKind.InvalidEscape => {
+            if e.text == "\\Z" {
+                out->append("write `\\z` for the end of the text")
+            } else {
+                out->append(
+                    "the escapes are `\\a \\f \\n \\r \\t \\v`, `\\x41`, `\\x{263A}`, octal `\\101`, `\\d \\s \\w \\b \\A \\z`, `\\pL`, `\\p{Greek}`, `\\Q…\\E`; any other letter or digit is itself unescaped, and punctuation escaped is itself",
+                )
+            }
+        }
+        SyntaxErrorKind.BadRange => {
+            out->append(
+                "write the lower end first, `[a-z]`; a `-` itself goes first or last, `[a-]`, or escaped, `\\-`",
+            )
+        }
+        SyntaxErrorKind.UnknownClass => {
+            out->append(
+                "name a general category (`\\pL`, `\\p{Lu}`, `\\p{Uppercase_Letter}`), a script (`\\p{Greek}`), `\\p{Any}`, `\\p{ASCII}` or `\\p{Assigned}`; or a POSIX class, `[[:alpha:]]`, `[[:digit:]]`, `[[:space:]]` and their kin",
+            )
+        }
+        SyntaxErrorKind.InvalidNamedCapture => {
+            out->append(
+                "name a group with letters, digits and `_`: `(?<name>…)` or `(?P<name>…)`",
+            )
+        }
+        SyntaxErrorKind.DuplicateName => out->append("give each group a name of its own")
+        SyntaxErrorKind.UnknownFlag => {
+            out->append(
+                "the flags are `i` (case-insensitive), `m` (multi-line), `s` (`.` matches `\\n`), `U` (lazy repeats) and `x` (verbose): `(?i)`, `(?i:…)`, `(?-i)`; `(?:…)` groups without capturing",
+            )
+        }
+        SyntaxErrorKind.NestedRepeat => {
+            out->append(
+                "put the repeated part in a group, `(?:a*)*`; a lazy repeat is written with no space, `a*?`",
+            )
+        }
+        SyntaxErrorKind.MissingRepeatArgument => {
+            out->append(
+                "put something before it to repeat, or escape it, `\\*`, for the character itself",
+            )
+        }
+        SyntaxErrorKind.RepeatSize => {
+            out->append(
+                "write a count from 0 to 1000, the smaller first, `{2,5}`, with the counts of repeats inside a repeat multiplying to 1000 at most",
+            )
+        }
+        SyntaxErrorKind.VerboseClassSpace => {
+            out->append(
+                "write a space in a class as `\\x20` or `\\ `, and other whitespace escaped as well",
+            )
+        }
+        SyntaxErrorKind.Lookaround => {
+            out->append(
+                "match the text around it as part of the pattern and take the part you need from a group, or check it in code",
+            )
+        }
+        SyntaxErrorKind.Backreference => {
+            out->append("capture the group and compare its text in code")
+        }
+        SyntaxErrorKind.Possessive => {
+            if e.text.starts_with("(?>") {
+                out->append("write the group as `(?:…)`")
+            } else {
+                out->append("write the plain repeat, `${e.text[..<(e.text.len() - 1)]}`")
+            }
+            out->append(": a search here takes time linear in the input without it")
+        }
+        SyntaxErrorKind.UnicodeEscape => {
+            if e.text.len() > 2 && e.text[2] == '{' {
+                out->append("write `\\x${e.text[2..]}`")
+            } else if e.text.len() > 2 {
+                out->append("write `\\x{${e.text[2..]}}`")
+            } else {
+                out->append("write `\\x{…}` with the code point in hex")
+            }
+        }
+        SyntaxErrorKind.TooLong => {
+            out->append("split the pattern, or match a long list of words in code")
+        }
+        SyntaxErrorKind.TooDeep => out->append("nest groups and repeats less deeply")
+        SyntaxErrorKind.TooLarge => {
+            out->append(
+                "repeat less, or split the pattern: large counted repeats and many Unicode classes multiply its size",
+            )
+        }
+    }
+}

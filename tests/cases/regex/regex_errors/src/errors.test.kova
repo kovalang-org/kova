@@ -1,0 +1,137 @@
+// What `std::regex` refuses that Go's parser takes or names no fix for: other engines'
+// habits, a group name used twice, and broken UTF-8; each error with where it starts, the text
+// at fault and a fix.
+import std::regex
+import std::testing
+
+// Checks that `pattern` is refused as `kind`, at byte `at`, over `text`.
+fn expect_error(pattern: String, kind: regex::SyntaxErrorKind, at: usize, text: String) {
+    let re: regex::Regexp!regex::SyntaxError = regex::parse(pattern, regex::PERL)
+    if re.error == null {
+        panic("\"${pattern}\" parsed")
+    }
+    testing::expect_eq(re.error.kind, kind)
+    testing::expect_eq(re.error.at, at)
+    testing::expect_eq(re.error.text, text)
+}
+
+// The message `pattern` is refused with.
+fn message(pattern: String) String {
+    let re: regex::Regexp!regex::SyntaxError = regex::parse(pattern, regex::PERL)
+    if re.error == null {
+        panic("\"${pattern}\" parsed")
+    }
+    return "${re.error}"
+}
+
+test "lookahead and lookbehind are refused" {
+    expect_error("(?=a)", regex::SyntaxErrorKind.Lookaround, 0, "(?=")
+    expect_error("a(?!b)", regex::SyntaxErrorKind.Lookaround, 1, "(?!")
+    expect_error("(?<=a)b", regex::SyntaxErrorKind.Lookaround, 0, "(?<=")
+    expect_error("(?<!a)b", regex::SyntaxErrorKind.Lookaround, 0, "(?<!")
+    testing::expect_eq(
+        message("a(?=b)"),
+        "unsupported lookaround at byte 1 of the pattern: `(?=`; match the text around it as part of the pattern and take the part you need from a group, or check it in code",
+    )
+}
+
+test "backreferences are refused, and an octal escape still reads" {
+    expect_error("(a)\\1", regex::SyntaxErrorKind.Backreference, 3, "\\1")
+    expect_error("(a)\\9", regex::SyntaxErrorKind.Backreference, 3, "\\9")
+    expect_error("(?<n>a)\\k<n>", regex::SyntaxErrorKind.Backreference, 7, "\\k")
+    expect_error("(?P<n>a)(?P=n)", regex::SyntaxErrorKind.Backreference, 8, "(?P=")
+    expect_error("[\\1]", regex::SyntaxErrorKind.Backreference, 1, "\\1")
+    let octal: regex::Regexp = try regex::parse("\\12", regex::PERL)
+    testing::expect_eq(octal.text(octal.root), "\\n")
+    testing::expect_eq(
+        message("(a)\\1"),
+        "an unsupported backreference at byte 3 of the pattern: `\\1`; capture the group and compare its text in code",
+    )
+}
+
+test "possessive repeats and atomic groups are refused, a repeat of a repeat named apart" {
+    expect_error("a++", regex::SyntaxErrorKind.Possessive, 1, "++")
+    expect_error("a*+", regex::SyntaxErrorKind.Possessive, 1, "*+")
+    expect_error("a?+", regex::SyntaxErrorKind.Possessive, 1, "?+")
+    expect_error("a{2}+", regex::SyntaxErrorKind.Possessive, 1, "{2}+")
+    expect_error("(?>a)", regex::SyntaxErrorKind.Possessive, 0, "(?>")
+    expect_error("a**", regex::SyntaxErrorKind.NestedRepeat, 1, "**")
+    expect_error("a+?*", regex::SyntaxErrorKind.NestedRepeat, 1, "+?*")
+    testing::expect_eq(
+        message("a++"),
+        "an unsupported possessive repeat or atomic group at byte 1 of the pattern: `++`; write the plain repeat, `+`: a search here takes time linear in the input without it",
+    )
+}
+
+test "another language's code point escape gets the fix that names Kova's" {
+    expect_error("caf\\u00e9", regex::SyntaxErrorKind.UnicodeEscape, 3, "\\u00e9")
+    expect_error("[\\U0001F600]", regex::SyntaxErrorKind.UnicodeEscape, 1, "\\U0001F600")
+    testing::expect_eq(
+        message("caf\\u00e9"),
+        "another language's code point escape at byte 3 of the pattern: `\\u00e9`; write `\\x{00e9}`",
+    )
+    expect_error("\\u{e9}x", regex::SyntaxErrorKind.UnicodeEscape, 0, "\\u{e9}")
+    testing::expect_eq(
+        message("caf\\u{e9}"),
+        "another language's code point escape at byte 3 of the pattern: `\\u{e9}`; write `\\x{e9}`",
+    )
+    testing::expect_eq(
+        message("(?>a)"),
+        "an unsupported possessive repeat or atomic group at byte 0 of the pattern: `(?>`; write the group as `(?:…)`: a search here takes time linear in the input without it",
+    )
+    testing::expect_eq(
+        message("\\u"),
+        "another language's code point escape at byte 0 of the pattern: `\\u`; write `\\x{…}` with the code point in hex",
+    )
+}
+
+test "a group name used twice is refused" {
+    expect_error("(?<n>a)(?<n>b)", regex::SyntaxErrorKind.DuplicateName, 7, "(?<n>")
+    expect_error("(?P<n>a)|(?<n>b)", regex::SyntaxErrorKind.DuplicateName, 9, "(?<n>")
+}
+
+test "broken UTF-8 is refused one maximal subpart at a time, as std::utf8 reads it" {
+    expect_error("a\xFFb", regex::SyntaxErrorKind.InvalidUtf8, 1, "\\xFF")
+    // A cut three-byte character is one unit.
+    expect_error("ab\xE2\x82", regex::SyntaxErrorKind.InvalidUtf8, 2, "\\xE2\\x82")
+    testing::expect_eq(
+        message("a\xFF"),
+        "a byte that isn't UTF-8 at byte 1 of the pattern: `\\xFF`; a pattern is text: write the character, or `\\x{…}` for its code point",
+    )
+}
+
+test "the position of a group left open, and of a parenthesis closing none" {
+    expect_error("a(b(c)", regex::SyntaxErrorKind.MissingParen, 1, "(")
+    expect_error("(?:a", regex::SyntaxErrorKind.MissingParen, 0, "(")
+    expect_error("ab)", regex::SyntaxErrorKind.UnexpectedParen, 2, "")
+    testing::expect_eq(
+        message("ab)"),
+        "a `)` with no group open at byte 2 of the pattern; remove it, or write `\\)` for a `)` itself",
+    )
+}
+
+test "the other errors name the text at fault" {
+    expect_error("[a", regex::SyntaxErrorKind.MissingBracket, 0, "[a")
+    expect_error("a\\", regex::SyntaxErrorKind.TrailingBackslash, 1, "\\")
+    expect_error("\\q", regex::SyntaxErrorKind.InvalidEscape, 0, "\\q")
+    expect_error("[z-a]", regex::SyntaxErrorKind.BadRange, 1, "z-a")
+    expect_error("\\p{Klingon}", regex::SyntaxErrorKind.UnknownClass, 0, "\\p{Klingon}")
+    expect_error("[[:alpah:]]", regex::SyntaxErrorKind.UnknownClass, 1, "[:alpah:]")
+    expect_error("(?<a b>x)", regex::SyntaxErrorKind.InvalidNamedCapture, 0, "(?<a b>")
+    expect_error("(?z)", regex::SyntaxErrorKind.UnknownFlag, 0, "(?z")
+    expect_error("*a", regex::SyntaxErrorKind.MissingRepeatArgument, 0, "*")
+    expect_error("a{3,2}", regex::SyntaxErrorKind.RepeatSize, 1, "{3,2}")
+    testing::expect_eq(
+        message("\\Z"),
+        "an escape that names nothing at byte 0 of the pattern: `\\Z`; write `\\z` for the end of the text",
+    )
+}
+
+test "a script whose name holds an underscore is found by any spelling" {
+    let a: regex::Regexp = try regex::parse("\\p{Old_Italic}", regex::PERL)
+    testing::expect_eq(a.text(a.root), "[𐌀-𐌣𐌭-𐌯]")
+    for spelling in ["\\p{OldItalic}", "\\p{old italic}", "\\p{old-italic}"] {
+        let b: regex::Regexp = try regex::parse(spelling, regex::PERL)
+        testing::expect_eq(b.text(b.root), a.text(a.root))
+    }
+}

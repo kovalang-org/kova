@@ -1,0 +1,435 @@
+// Copyright 2011 The Go Authors. All rights reserved.
+// Translated to Kova from Go's regexp/syntax (go1.26.10). Go's licence, BSD-3-Clause, is in
+// LICENSE-GO beside this file.
+// SPDX-License-Identifier: BSD-3-Clause AND Apache-2.0 WITH LLVM-exception
+
+// Character classes: a class is a list of code points read in pairs, the first and last of
+// each range. A clean class has its ranges ascending, apart and not touching.
+
+// The largest code point.
+const MAX_RUNE: u32 = 0x10FFFF
+
+// A run of `RANGES`, one table of `tables.kova`.
+struct Table {
+    start: u32,
+    end: u32,
+}
+
+// A category or script and the code points it adds under case folding.
+struct NamedTable {
+    table: Table,
+    fold: Table,
+}
+
+// One range of a class, to sort.
+struct Range {
+    lo: u32,
+    hi: u32,
+}
+
+// Sorts the ranges of `r` (lo increasing, hi decreasing to break ties), merges those that
+// overlap or touch, and drops duplicates.
+fn clean_class(r: mut List<u32>) {
+    if r.len() < 4 {
+        return
+    }
+    var ranges: List<Range> = List<Range>.new()
+    ranges->reserve(r.len() / 2)
+    var i: usize = 0
+    for i < r.len() {
+        ranges->push(Range{ lo: r[i], hi: r[i + 1] })
+        i += 2
+    }
+    ranges->sort_by(fn(a: Range, b: Range) bool {
+        return a.lo < b.lo || (a.lo == b.lo && a.hi > b.hi)
+    })
+    // Merge abutting, overlapping.
+    var w: usize = 2
+    r[0] = ranges[0].lo
+    r[1] = ranges[0].hi
+    for k in 1..<ranges.len() {
+        let lo: u32 = ranges[k].lo
+        let hi: u32 = ranges[k].hi
+        if lo <= r[w - 1] + 1 {
+            // merge with previous range
+            if hi > r[w - 1] {
+                r[w - 1] = hi
+            }
+            continue
+        }
+        // new disjoint range
+        r[w] = lo
+        r[w + 1] = hi
+        w += 2
+    }
+    r->keep_first(w)
+}
+
+// Whether `r` is in the clean class `class`.
+fn in_char_class(r: u32, class: []u32) bool {
+    var lo: usize = 0
+    var hi: usize = class.len() / 2
+    for lo < hi {
+        let m: usize = lo + (hi - lo) / 2
+        if r > class[2 * m + 1] {
+            lo = m + 1
+        } else if r < class[2 * m] {
+            hi = m
+        } else {
+            return true
+        }
+    }
+    return false
+}
+
+// Appends the literal `x` to the class `r`, with its case-folding equivalents if `fold`.
+fn append_literal(r: mut List<u32>, x: u32, fold: bool) {
+    if fold {
+        append_folded_range(mut r, x, x)
+        return
+    }
+    append_range(mut r, x, x)
+}
+
+// Appends the range lo-hi to the class `r`, widening the last or next to last range where it
+// overlaps or touches. Checking two ranges helps when appending case-folded alphabets, so that
+// one range can be expanding A-Z and the other expanding a-z.
+fn append_range(r: mut List<u32>, lo: u32, hi: u32) {
+    let n: usize = r.len()
+    var i: usize = 2
+    for i <= 4 {
+        if n >= i {
+            let rlo: u32 = r[n - i]
+            let rhi: u32 = r[n - i + 1]
+            if lo <= rhi + 1 && rlo <= hi + 1 {
+                if lo < rlo {
+                    r[n - i] = lo
+                }
+                if hi > rhi {
+                    r[n - i + 1] = hi
+                }
+                return
+            }
+        }
+        i += 2
+    }
+    r->push(lo)
+    r->push(hi)
+}
+
+// Appends the range lo-hi and every code point case folding makes equivalent to one in it.
+fn append_folded_range(r: mut List<u32>, lo_in: u32, hi_in: u32) {
+    var lo: u32 = lo_in
+    var hi: u32 = hi_in
+    if lo <= MIN_FOLD && hi >= MAX_FOLD {
+        // Range is full: folding can't add more.
+        append_range(mut r, lo, hi)
+        return
+    }
+    if hi < MIN_FOLD || lo > MAX_FOLD {
+        // Range is outside folding possibilities.
+        append_range(mut r, lo, hi)
+        return
+    }
+    if lo < MIN_FOLD {
+        // [lo, MIN_FOLD-1] needs no folding.
+        append_range(mut r, lo, MIN_FOLD - 1)
+        lo = MIN_FOLD
+    }
+    if hi > MAX_FOLD {
+        // [MAX_FOLD+1, hi] needs no folding.
+        append_range(mut r, MAX_FOLD + 1, hi)
+        hi = MAX_FOLD
+    }
+    // The range itself, then the orbit of each code point in it that folding changes: only
+    // those `SIMPLE_FOLD` lists. Go tries every code point of the range, some 120,000 for
+    // `(?i)[\x{42}-\x{1E942}]`; the set is the same, in an order a clean puts right.
+    append_range(mut r, lo, hi)
+    let pairs: []u32 = SIMPLE_FOLD
+    var k: usize = fold_index(lo)
+    for k < pairs.len() / 2 && pairs[2 * k] <= hi {
+        let c: u32 = pairs[2 * k]
+        var f: u32 = pairs[2 * k + 1]
+        for f != c {
+            append_range(mut r, f, f)
+            f = simple_fold(f)
+        }
+        k += 1
+    }
+}
+
+// The index in `SIMPLE_FOLD` of the first code point at or past `r`.
+fn fold_index(r: u32) usize {
+    let pairs: []u32 = SIMPLE_FOLD
+    var lo: usize = 0
+    var hi: usize = pairs.len() / 2
+    for lo < hi {
+        let m: usize = lo + (hi - lo) / 2
+        if pairs[2 * m] < r {
+            lo = m + 1
+        } else {
+            hi = m
+        }
+    }
+    return lo
+}
+
+// Appends the clean class `x` to the class `r`.
+fn append_class(r: mut List<u32>, x: []u32) {
+    var i: usize = 0
+    for i < x.len() {
+        append_range(mut r, x[i], x[i + 1])
+        i += 2
+    }
+}
+
+// Appends the case folding of the class `x` to the class `r`.
+fn append_folded_class(r: mut List<u32>, x: []u32) {
+    var i: usize = 0
+    for i < x.len() {
+        append_folded_range(mut r, x[i], x[i + 1])
+        i += 2
+    }
+}
+
+// Appends the negation of the clean class `x` to the class `r`.
+fn append_negated_class(r: mut List<u32>, x: []u32) {
+    var next_lo: u32 = 0
+    var i: usize = 0
+    for i < x.len() {
+        let lo: u32 = x[i]
+        let hi: u32 = x[i + 1]
+        if next_lo < lo {
+            append_range(mut r, next_lo, lo - 1)
+        }
+        next_lo = hi + 1
+        i += 2
+    }
+    if next_lo <= MAX_RUNE {
+        append_range(mut r, next_lo, MAX_RUNE)
+    }
+}
+
+// Appends the table `t` to the class `r`.
+fn append_table(r: mut List<u32>, t: Table) {
+    append_class(mut r, RANGES[usize(t.start)..<usize(t.end)])
+}
+
+// Appends the negation of the table `t` to the class `r`.
+fn append_negated_table(r: mut List<u32>, t: Table) {
+    append_negated_class(mut r, RANGES[usize(t.start)..<usize(t.end)])
+}
+
+// Whether the table `t` holds `r`.
+fn in_table(r: u32, t: Table) bool {
+    return in_char_class(r, RANGES[usize(t.start)..<usize(t.end)])
+}
+
+// Replaces the clean class `r` with its negation.
+fn negate_class(r: mut List<u32>) {
+    var next_lo: u32 = 0
+    var w: usize = 0
+    var i: usize = 0
+    for i < r.len() {
+        let lo: u32 = r[i]
+        let hi: u32 = r[i + 1]
+        if next_lo < lo {
+            r[w] = next_lo
+            r[w + 1] = lo - 1
+            w += 2
+        }
+        next_lo = hi + 1
+        i += 2
+    }
+    r->keep_first(w)
+    if next_lo <= MAX_RUNE {
+        // The negation may have one more range than the class.
+        r->push(next_lo)
+        r->push(MAX_RUNE)
+    }
+}
+
+// The next larger code point equivalent to `r` under Unicode's simple case folding, wrapping
+// to the smallest; `r` itself where folding changes nothing.
+fn simple_fold(r: u32) u32 {
+    if r < MIN_FOLD || r > MAX_FOLD {
+        return r
+    }
+    let pairs: []u32 = SIMPLE_FOLD
+    var lo: usize = 0
+    var hi: usize = pairs.len() / 2
+    for lo < hi {
+        let m: usize = lo + (hi - lo) / 2
+        let c: u32 = pairs[2 * m]
+        if c == r {
+            return pairs[2 * m + 1]
+        }
+        if c < r {
+            lo = m + 1
+        } else {
+            hi = m
+        }
+    }
+    return r
+}
+
+// The smallest code point equivalent to `r` under case folding.
+fn min_fold_rune(r: u32) u32 {
+    if r < MIN_FOLD || r > MAX_FOLD {
+        return r
+    }
+    var m: u32 = r
+    var f: u32 = simple_fold(r)
+    for f != r {
+        if f < m {
+            m = f
+        }
+        f = simple_fold(f)
+    }
+    return m
+}
+
+// Whether `r` prints as itself: a letter, mark, number, punctuation, symbol or U+0020.
+fn is_print(r: u32) bool {
+    return in_table(r, PRINT)
+}
+
+// A Perl or POSIX class: its ranges, negated where `sign` is negative.
+struct Group {
+    sign: i32,
+    class: List<u32>,
+}
+
+// The Perl class escape `\d`, `\s`, `\w` or its negation `\D`, `\S`, `\W`, from its letter.
+// `\d` and `\w` are ASCII's; `\s` is Unicode's White_Space, as `String.trim` reads whitespace.
+fn perl_group(letter: u8) ?Group {
+    var class: List<u32> = List<u32>.new()
+    match letter {
+        'd', 'D' => class->append([0x30, 0x39])
+        's', 'S' => {
+            class->append([
+                0x9,
+                0xD,
+                0x20,
+                0x20,
+                0x85,
+                0x85,
+                0xA0,
+                0xA0,
+                0x1680,
+                0x1680,
+                0x2000,
+                0x200A,
+                0x2028,
+                0x2029,
+                0x202F,
+                0x202F,
+                0x205F,
+                0x205F,
+                0x3000,
+                0x3000,
+            ])
+        }
+        'w', 'W' => class->append([0x30, 0x39, 0x41, 0x5A, 0x5F, 0x5F, 0x61, 0x7A])
+        _ => return null
+    }
+    let sign: i32
+    if letter >= 'A' && letter <= 'Z' {
+        sign = -1
+    } else {
+        sign = 1
+    }
+    return Group{ sign: sign, class: own class }
+}
+
+// The POSIX class `[:name:]` or its negation `[:^name:]`, from `name`: always ASCII's.
+fn posix_group(name: String) ?Group {
+    let base: String = name.trim_prefix("^")
+    let sign: i32
+    if base.len() < name.len() {
+        sign = -1
+    } else {
+        sign = 1
+    }
+    var class: List<u32> = List<u32>.new()
+    match base {
+        "alnum" => class->append([0x30, 0x39, 0x41, 0x5A, 0x61, 0x7A])
+        "alpha" => class->append([0x41, 0x5A, 0x61, 0x7A])
+        "ascii" => class->append([0x0, 0x7F])
+        "blank" => class->append([0x9, 0x9, 0x20, 0x20])
+        "cntrl" => class->append([0x0, 0x1F, 0x7F, 0x7F])
+        "digit" => class->append([0x30, 0x39])
+        "graph" => class->append([0x21, 0x7E])
+        "lower" => class->append([0x61, 0x7A])
+        "print" => class->append([0x20, 0x7E])
+        "punct" => class->append([0x21, 0x2F, 0x3A, 0x40, 0x5B, 0x60, 0x7B, 0x7E])
+        "space" => class->append([0x9, 0xD, 0x20, 0x20])
+        "upper" => class->append([0x41, 0x5A])
+        "word" => class->append([0x30, 0x39, 0x41, 0x5A, 0x5F, 0x5F, 0x61, 0x7A])
+        "xdigit" => class->append([0x30, 0x39, 0x41, 0x46, 0x61, 0x66])
+        _ => return null
+    }
+    return Group{ sign: sign, class: own class }
+}
+
+// The canonical lookup name for a Unicode class: a leading uppercase letter and then
+// lowercase letters, with every underscore, space and hyphen left out.
+fn canonical_name(name: String) String {
+    var out: String = ""
+    var first = true
+    for c in name.bytes() {
+        if c == '_' || c == '-' || c == ' ' {
+            continue
+        }
+        if first {
+            first = false
+            if c >= 'a' && c <= 'z' {
+                out->push(c - ('a' - 'A'))
+                continue
+            }
+        } else if c >= 'A' && c <= 'Z' {
+            out->push(c + ('a' - 'A'))
+            continue
+        }
+        out->push(c)
+    }
+    return out
+}
+
+// A Unicode class by name: its table, what it adds under case folding (an empty table: it
+// isn't folded), and whether it is negated.
+struct UnicodeClass {
+    table: Table,
+    fold: Table,
+    negated: bool,
+}
+
+// The Unicode class `name` names, any spelling `canonical_name` reads alike: a general
+// category, short or long (`Lu`, `Uppercase_Letter`), a script (`Greek`), `Any`, `ASCII`, or
+// `Assigned`.
+fn unicode_class(name: String) ?UnicodeClass {
+    let canonical: String = canonical_name(name)
+    match canonical {
+        "Any" => return UnicodeClass{ table: ANY, fold: ANY, negated: false }
+        "Ascii" => return UnicodeClass{ table: ASCII, fold: ASCII_FOLD, negated: false }
+        _ => {}
+    }
+    let key: String
+    let negated: bool
+    if canonical == "Assigned" {
+        // Every code point but the unassigned ones.
+        key = "Cn"
+        negated = true
+    } else {
+        key = canonical.clone()
+        negated = false
+    }
+    let named: ?NamedTable = unicode_table_named(key)
+    if named == null {
+        return null
+    }
+    if negated {
+        return UnicodeClass{ table: named.table, fold: named.table, negated: true }
+    }
+    return UnicodeClass{ table: named.table, fold: named.fold, negated: false }
+}

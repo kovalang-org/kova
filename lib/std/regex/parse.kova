@@ -1,0 +1,1817 @@
+// Copyright 2011 The Go Authors. All rights reserved.
+// Translated to Kova from Go's regexp/syntax (go1.26.10). Go's licence, BSD-3-Clause, is in
+// LICENSE-GO beside this file.
+// SPDX-License-Identifier: BSD-3-Clause AND Apache-2.0 WITH LLVM-exception
+
+// The parser: a stack machine over the pattern's bytes, with no recursion on its nesting.
+// Where Go's parser panics at a limit and recovers, this one returns the error.
+import std::ascii
+import std::utf8
+
+// The longest pattern read, in bytes.
+const MAX_PATTERN_BYTES: usize = 1 << 20
+// The tallest tree, counting each operator a level: Go's figure, which the simplifier and the
+// printer, which recurse, stay well inside on a task's stack.
+const MAX_HEIGHT: u32 = 1000
+// The largest repeat count, and the largest product of nested repeat counts.
+const MAX_REPEAT: i32 = 1000
+// The most instructions the program of a pattern may take, worked out from its tree: Go's
+// budget, 128 MiB of its 40-byte instructions, until this program's instruction is laid out.
+const MAX_PROGRAM_SIZE: i64 = (128 << 20) / 40
+// The most code points the pattern's literals and range bounds its classes may hold, in all:
+// 16 MiB of them.
+const MAX_CLASS_RUNES: usize = 1 << 22
+
+struct Parser {
+    // How the pattern is read here: the flags in force.
+    flags: u16,
+    tree: Regexp,
+    // The parse stack.
+    stack: List<u32>,
+    // Nodes no longer in the tree, to be used again.
+    free: List<u32>,
+    // Capturing groups seen.
+    num_cap: u32,
+    // Their names.
+    names: Set<String>,
+    // Nodes made, not counting reuses.
+    num_regexp: usize,
+    // Code points in literals and range bounds in classes, pushed so far.
+    num_runes: usize,
+    // The product of the repeat counts seen.
+    repeats: i64,
+    // How deep `collapse` and `factor` recurse in factoring an alternation.
+    factor_depth: u32,
+    // Heights and program sizes worked out, once the counts above call for tracking them.
+    tracking_height: bool,
+    height: Map<u32, u32>,
+    tracking_size: bool,
+    size: Map<u32, i64>,
+    // Where the token being read starts, for an error a limit gives.
+    pos: usize,
+}
+
+fn Parser.new(flags: u16) Parser {
+    return Parser{
+        flags: flags,
+        tree: Regexp{ nodes: List<Node>.new(), root: 0 },
+        stack: List<u32>.new(),
+        free: List<u32>.new(),
+        num_cap: 0,
+        names: Set<String>.new(),
+        num_regexp: 0,
+        num_runes: 0,
+        repeats: 0,
+        factor_depth: 0,
+        tracking_height: false,
+        height: Map<u32, u32>.new(),
+        tracking_size: false,
+        size: Map<u32, i64>.new(),
+        pos: 0,
+    }
+}
+
+#also_mut
+fn (p: Parser).node(at: u32) Node in p {
+    return p.tree.nodes[usize(at)]
+}
+
+fn (p: mut Parser)->new_node(op: Op) u32 {
+    let reused: ?u32 = p.free->pop()
+    if reused != null {
+        let re: mut Node = mut p->node(reused)
+        re.op = op
+        re.flags = 0
+        re.subs->clear()
+        re.runes->clear()
+        re.min = 0
+        re.max = 0
+        re.cap = 0
+        re.name = ""
+        re.at = 0
+        return reused
+    }
+    p.tree.nodes->push(Node.new(op))
+    p.num_regexp += 1
+    return u32(p.tree.nodes.len() - 1)
+}
+
+fn (p: mut Parser)->reuse(re: u32) {
+    if p.tracking_height {
+        p.height->remove(re)
+    }
+    p.free->push(re)
+}
+
+fn (p: Parser).error(kind: SyntaxErrorKind) SyntaxError {
+    return SyntaxError{ at: p.pos, kind: kind, text: "" }
+}
+
+fn (p: mut Parser)->check_limits(re: u32) !SyntaxError {
+    if p.num_runes > MAX_CLASS_RUNES {
+        return p.error(SyntaxErrorKind.TooLarge)
+    }
+    try p->check_size(re)
+    try p->check_height(re)
+}
+
+fn (p: mut Parser)->check_size(re: u32) !SyntaxError {
+    if !p.tracking_size {
+        // Not tracking size yet: keep the product of the repeats seen, and don't track while
+        // the nodes made times that product is in budget.
+        if p.repeats == 0 {
+            p.repeats = 1
+        }
+        let n: Node = p.node(re)
+        if n.op == Op.Repeat {
+            var count: i32 = n.max
+            if count == NO_MAX {
+                count = n.min
+            }
+            if count <= 0 {
+                count = 1
+            }
+            if i64(count) > MAX_PROGRAM_SIZE / p.repeats {
+                p.repeats = MAX_PROGRAM_SIZE
+            } else {
+                p.repeats *= i64(count)
+            }
+        }
+        if i64(p.num_regexp) < MAX_PROGRAM_SIZE / p.repeats {
+            return
+        }
+        // Start tracking, with what has been built so far.
+        p.tracking_size = true
+        for i in 0..<p.stack.len() {
+            try p->check_size(p.stack[i])
+        }
+    }
+    if p->calc_size(re, true) > MAX_PROGRAM_SIZE {
+        return p.error(SyntaxErrorKind.TooLarge)
+    }
+}
+
+fn (p: mut Parser)->calc_size(re: u32, force: bool) i64 {
+    if !force {
+        let known: ?i64 = p.size.get(re)
+        if known != null {
+            return known
+        }
+    }
+    var size: i64 = 0
+    let op: Op = p.node(re).op
+    match op {
+        Op.Literal => size = i64(p.node(re).runes.len())
+        // star can be 1+ or 2+; assume 2 pessimistically
+        Op.Capture, Op.Star => size = 2 + p->calc_size(p.node(re).subs[0], false)
+        Op.Plus, Op.Quest => size = 1 + p->calc_size(p.node(re).subs[0], false)
+        Op.Concat, Op.Alternate => {
+            let count: usize = p.node(re).subs.len()
+            for i in 0..<count {
+                size += p->calc_size(p.node(re).subs[i], false)
+            }
+            if op == Op.Alternate && count > 1 {
+                size += i64(count) - 1
+            }
+        }
+        Op.Repeat => {
+            let sub: i64 = p->calc_size(p.node(re).subs[0], false)
+            let min: i64 = i64(p.node(re).min)
+            let max: i32 = p.node(re).max
+            if max == NO_MAX {
+                if min == 0 {
+                    // x*
+                    size = 2 + sub
+                } else {
+                    // xxx+
+                    size = 1 + min * sub
+                }
+            } else {
+                // x{2,5} = xx(x(x(x)?)?)?
+                size = i64(max) * sub + (i64(max) - min)
+            }
+        }
+        _ => {}
+    }
+    if size < 1 {
+        size = 1
+    }
+    p.size->put(re, size)
+    return size
+}
+
+fn (p: mut Parser)->check_height(re: u32) !SyntaxError {
+    if p.num_regexp < usize(MAX_HEIGHT) {
+        return
+    }
+    if !p.tracking_height {
+        p.tracking_height = true
+        for i in 0..<p.stack.len() {
+            try p->check_height(p.stack[i])
+        }
+    }
+    if p->calc_height(re, true) > MAX_HEIGHT {
+        return p.error(SyntaxErrorKind.TooDeep)
+    }
+}
+
+fn (p: mut Parser)->calc_height(re: u32, force: bool) u32 {
+    if !force {
+        let known: ?u32 = p.height.get(re)
+        if known != null {
+            return known
+        }
+    }
+    var h: u32 = 1
+    for i in 0..<p.node(re).subs.len() {
+        let sub: u32 = p->calc_height(p.node(re).subs[i], false)
+        if h < 1 + sub {
+            h = 1 + sub
+        }
+    }
+    p.height->put(re, h)
+    return h
+}
+
+// Pushes `re` onto the parse stack; null where a single code point joined the literal below.
+fn (p: mut Parser)->push(re: u32) ?u32!SyntaxError {
+    p.num_runes += p.node(re).runes.len()
+    let n: Node = p.node(re)
+    let class: bool = n.op == Op.CharClass
+    if class && n.runes.len() == 2 && n.runes[0] == n.runes[1] {
+        // Single rune.
+        let r: u32 = n.runes[0]
+        if p->maybe_concat(r, p.flags & ~FOLD_CASE) {
+            return null
+        }
+        let flags: u16 = p.flags & ~FOLD_CASE
+        let lit: mut Node = mut p->node(re)
+        lit.op = Op.Literal
+        lit.runes->keep_first(1)
+        lit.flags = flags
+    } else if class && is_fold_pair(n.runes) {
+        // Case-insensitive rune like [Aa] or [Δδ].
+        let r: u32 = n.runes[0]
+        if p->maybe_concat(r, p.flags | FOLD_CASE) {
+            return null
+        }
+        // Rewrite as (case-insensitive) literal.
+        let flags: u16 = p.flags | FOLD_CASE
+        let lit: mut Node = mut p->node(re)
+        lit.op = Op.Literal
+        lit.runes->keep_first(1)
+        lit.flags = flags
+    } else {
+        // Incremental concatenation.
+        p->maybe_concat(null, 0)
+    }
+    p.stack->push(re)
+    try p->check_limits(re)
+    return re
+}
+
+// Whether the class `runes` is one code point and the one it folds to, alone in its orbit,
+// like `[Aa]` or `[Δδ]`.
+fn is_fold_pair(runes: []u32) bool {
+    if runes.len() == 4 && runes[0] == runes[1] && runes[2] == runes[3] {
+        return simple_fold(runes[0]) == runes[2] && simple_fold(runes[2]) == runes[0]
+    }
+    if runes.len() == 2 && runes[0] + 1 == runes[1] {
+        return simple_fold(runes[0]) == runes[1] && simple_fold(runes[1]) == runes[0]
+    }
+    return false
+}
+
+// Joins the literal on top of the stack into the literal below it, where their folding
+// agrees: the parser calls it before each push, so only the top of the stack needs it, and
+// the topmost literal is no longer subject to operators like `*` (else `ab*` would become
+// `(ab)*`). If `r` is given and a node is left over, it holds `r` with `flags`, and the
+// result says so.
+fn (p: mut Parser)->maybe_concat(r: ?u32, flags: u16) bool {
+    let n: usize = p.stack.len()
+    if n < 2 {
+        return false
+    }
+    let re1: u32 = p.stack[n - 1]
+    let re2: u32 = p.stack[n - 2]
+    if (
+        p.node(re1).op != Op.Literal
+        || p.node(re2).op != Op.Literal
+        || (p.node(re1).flags & FOLD_CASE) != (p.node(re2).flags & FOLD_CASE)
+    ) {
+        return false
+    }
+    // Push re1 into re2.
+    p->append_runes(re2, re1)
+    // Reuse re1 if possible.
+    if r != null {
+        let lit: mut Node = mut p->node(re1)
+        lit.runes->clear()
+        lit.runes->push(r)
+        lit.flags = flags
+        return true
+    }
+    p.stack->pop()
+    p->reuse(re1)
+    return false
+}
+
+// Appends the runes of node `src` to those of node `dst`.
+fn (p: mut Parser)->append_runes(dst: u32, src: u32) {
+    for i in 0..<p.node(src).runes.len() {
+        let r: u32 = p.node(src).runes[i]
+        p->node(dst).runes->push(r)
+    }
+}
+
+// Pushes a literal for the code point `r`.
+fn (p: mut Parser)->literal(r: u32) !SyntaxError {
+    let re: u32 = p->new_node(Op.Literal)
+    let flags: u16 = p.flags
+    let c: u32
+    if (flags & FOLD_CASE) != 0 {
+        c = min_fold_rune(r)
+    } else {
+        c = r
+    }
+    let lit: mut Node = mut p->node(re)
+    lit.flags = flags
+    lit.runes->push(c)
+    try p->push(re)
+}
+
+// Pushes a node with the operator `op` and returns it.
+fn (p: mut Parser)->op(op: Op) u32!SyntaxError {
+    let re: u32 = p->new_node(op)
+    p->node(re).flags = p.flags
+    try p->push(re)
+    return re
+}
+
+// Replaces the top of the stack with itself repeated by `op`, `min` and `max`. `before` is
+// where the operator starts, `after` where the text after it starts, and `last_repeat` where
+// the repetition operator just before it started, if one did. Gives the new `after`.
+fn (p: mut Parser)->repeat(
+    src: String,
+    op: Op,
+    min: i32,
+    max: i32,
+    before: usize,
+    after_op: usize,
+    last_repeat: ?usize,
+) usize!SyntaxError {
+    var flags: u16 = p.flags
+    var after: usize = after_op
+    if (p.flags & PERL_X) != 0 {
+        if after < src.len() && src[after] == '?' {
+            after += 1
+            flags ^= NON_GREEDY
+        }
+        if last_repeat != null {
+            // In Perl a repetition operator can't repeat another: `a**` is an error, not a
+            // doubled star, and `a++` is possessive, which isn't supported.
+            if src[before] == '+' {
+                return syntax_error(src, last_repeat, after, SyntaxErrorKind.Possessive)
+            }
+            return syntax_error(src, last_repeat, after, SyntaxErrorKind.NestedRepeat)
+        }
+    }
+    let n: usize = p.stack.len()
+    if n == 0 || p.node(p.stack[n - 1]).op.is_pseudo() {
+        return syntax_error(src, before, after, SyntaxErrorKind.MissingRepeatArgument)
+    }
+    let sub: u32 = p.stack[n - 1]
+    let re: u32 = p->new_node(op)
+    let rep: mut Node = mut p->node(re)
+    rep.min = min
+    rep.max = max
+    rep.flags = flags
+    rep.subs->push(sub)
+    p.stack[n - 1] = re
+    try p->check_limits(re)
+    if op == Op.Repeat && (min >= 2 || max >= 2) && !p.repeat_is_valid(re, MAX_REPEAT) {
+        return syntax_error(src, before, after, SyntaxErrorKind.RepeatSize)
+    }
+    return after
+}
+
+// Whether the repetition `re` with the repetitions inside it makes at most `n` copies of the
+// innermost thing. It walks the tree again for each repetition, so to keep the parser from
+// going quadratic it is called only where `min` or `max` is 2 or more: such nesting stops
+// within 10 levels, so each subtree is walked at most 10 times.
+fn (p: Parser).repeat_is_valid(re: u32, n_in: i32) bool {
+    var n: i32 = n_in
+    let node: Node = p.node(re)
+    if node.op == Op.Repeat {
+        var m: i32 = node.max
+        if m == 0 {
+            return true
+        }
+        if m < 0 {
+            m = node.min
+        }
+        if m > n {
+            return false
+        }
+        if m > 0 {
+            n /= m
+        }
+    }
+    for sub in node.subs {
+        if !p.repeat_is_valid(sub, n) {
+            return false
+        }
+    }
+    return true
+}
+
+// The nodes on top of the stack above the topmost `|` or `(`, taken off it.
+fn (p: mut Parser)->pop_operands() List<u32> {
+    var i: usize = p.stack.len()
+    for i > 0 && !p.node(p.stack[i - 1]).op.is_pseudo() {
+        i -= 1
+    }
+    let subs: List<u32> = p.stack[i..].clone()
+    p.stack->keep_first(i)
+    return subs
+}
+
+// Replaces the top of the stack above the topmost `|` or `(` with its concatenation.
+fn (p: mut Parser)->concat() !SyntaxError {
+    p->maybe_concat(null, 0)
+    let subs: List<u32> = p->pop_operands()
+    // Empty concatenation is special case.
+    if subs.len() == 0 {
+        try p->push(p->new_node(Op.EmptyMatch))
+        return
+    }
+    try p->push(try p->collapse(subs, Op.Concat))
+}
+
+// Replaces the top of the stack above the topmost `(` with its alternation.
+fn (p: mut Parser)->alternate() !SyntaxError {
+    // There are no | above the topmost (.
+    let subs: List<u32> = p->pop_operands()
+    // Make sure the top class is clean; the others already are (see swap_vertical_bar).
+    if subs.len() > 0 {
+        p->clean_alt(subs[subs.len() - 1])
+    }
+    // Empty alternate is special case (shouldn't happen but easy to handle).
+    if subs.len() == 0 {
+        try p->push(p->new_node(Op.NoMatch))
+        return
+    }
+    try p->push(try p->collapse(subs, Op.Alternate))
+}
+
+// Cleans `re` for eventual inclusion in an alternation.
+fn (p: mut Parser)->clean_alt(re: u32) {
+    let n: mut Node = mut p->node(re)
+    if n.op != Op.CharClass {
+        return
+    }
+    clean_class(mut n.runes)
+    if n.runes.len() == 2 && n.runes[0] == 0 && n.runes[1] == MAX_RUNE {
+        n.runes->clear()
+        n.op = Op.AnyChar
+        return
+    }
+    if (
+        n.runes.len() == 4
+        && n.runes[0] == 0
+        && n.runes[1] == 0x09
+        && n.runes[2] == 0x0B
+        && n.runes[3] == MAX_RUNE
+    ) {
+        n.runes->clear()
+        n.op = Op.AnyCharNotNl
+    }
+}
+
+// The result of applying `op` to `subs`. Nodes of `op` among them are opened up, so there is
+// never a concatenation of a concatenation or an alternation of an alternation.
+fn (p: mut Parser)->collapse(subs: List<u32>, op: Op) u32!SyntaxError {
+    if subs.len() == 1 {
+        return subs[0]
+    }
+    var re: u32 = p->new_node(op)
+    for sub in subs {
+        if p.node(sub).op == op {
+            for i in 0..<p.node(sub).subs.len() {
+                let inner: u32 = p.node(sub).subs[i]
+                p->node(re).subs->push(inner)
+            }
+            p->reuse(sub)
+        } else {
+            p->node(re).subs->push(sub)
+        }
+    }
+    if op == Op.Alternate {
+        // Each level of factoring nests a concatenation inside the one before, so a recursion
+        // deeper than the tallest tree allowed can only end in `TooDeep`: give it before the
+        // recursion takes the stack. A pattern of 1 MiB could reach some 1450 levels.
+        if p.factor_depth >= MAX_HEIGHT {
+            return p.error(SyntaxErrorKind.TooDeep)
+        }
+        p.factor_depth += 1
+        let factored: List<u32> = try p->factor(p.node(re).subs.clone())
+        p.factor_depth -= 1
+        p->node(re).subs = own factored
+        if p.node(re).subs.len() == 1 {
+            let old: u32 = re
+            re = p.node(re).subs[0]
+            p->reuse(old)
+        }
+    }
+    return re
+}
+
+// A leading literal and its folding.
+struct Leading {
+    runes: List<u32>,
+    flags: u16,
+}
+
+// Factors common prefixes out of the alternation `sub`, freeing what it removes. For example
+//
+//     ABC|ABD|AEF|BCX|BCY
+//
+// becomes, by taking out literal prefixes,
+//
+//     A(B(C|D)|EF)|BC(X|Y)
+//
+// and then, by making classes,
+//
+//     A(B[CD]|EF)|BC[XY]
+fn (p: mut Parser)->factor(sub_in: own List<u32>) List<u32>!SyntaxError {
+    var sub: List<u32> = own sub_in
+    if sub.len() < 2 {
+        return sub
+    }
+
+    // Round 1: Factor out common literal prefixes.
+    var str: List<u32> = List<u32>.new()
+    var strflags: u16 = 0
+    var start: usize = 0
+    var out: List<u32> = List<u32>.new()
+    for i in 0..=sub.len() {
+        // Invariant: sub[start..<i] all begin with str, folded as strflags says.
+        let istr: List<u32>
+        let iflags: u16
+        if i < sub.len() {
+            let leading: Leading = p.leading_string(sub[i])
+            istr = own leading.runes
+            iflags = leading.flags
+            if iflags == strflags {
+                var same: usize = 0
+                for same < str.len() && same < istr.len() && str[same] == istr[same] {
+                    same += 1
+                }
+                if same > 0 {
+                    // Matches at least one rune in current range. Keep going around.
+                    str->keep_first(same)
+                    continue
+                }
+            }
+        } else {
+            istr = List<u32>.new()
+            iflags = 0
+        }
+        // Found the end of a run with a common leading literal string: sub[start..<i] all
+        // begin with str, but sub[i] doesn't even begin with str[0]. Factor out the common
+        // string and append the factored expression to out.
+        if i == start + 1 {
+            // Just one: don't bother factoring.
+            out->push(sub[start])
+        } else if i > start + 1 {
+            // Construct the factored form: prefix(suffix1|suffix2|...)
+            let prefix: u32 = p->new_node(Op.Literal)
+            p->node(prefix).flags = strflags
+            p->node(prefix).runes->append(str.clone())
+            for j in start..<i {
+                sub[j] = p->remove_leading_string(sub[j], str.len())
+                try p->check_limits(sub[j])
+            }
+            let suffix: u32 = try p->collapse(sub[start..<i].clone(), Op.Alternate)
+            let re: u32 = p->new_node(Op.Concat)
+            p->node(re).subs->append([prefix, suffix])
+            out->push(re)
+        }
+        // Prepare for next iteration.
+        start = i
+        str = own istr
+        strflags = iflags
+    }
+    sub = own out
+
+    // Round 2: Factor out common simple prefixes, just the first piece of each
+    // concatenation. This is good enough a lot of the time. Complex subexpressions (those
+    // with quantifiers, say) are not safe to factor, as that joins their distinct paths
+    // through the automaton, which can change what matches.
+    start = 0
+    out = List<u32>.new()
+    var first: ?u32 = null
+    for i in 0..=sub.len() {
+        // Invariant: sub[start..<i] all begin with first.
+        let ifirst: ?u32
+        if i >= sub.len() {
+            ifirst = null
+        } else {
+            ifirst = p.leading_regexp(sub[i])
+            if first != null && ifirst != null && p.tree.equal(first, ifirst) {
+                // first must be a character class OR a fixed repeat of a character class.
+                let f: Node = p.node(first)
+                if (
+                    p.is_char_class(first)
+                    || (f.op == Op.Repeat && f.min == f.max && p.is_char_class(f.subs[0]))
+                ) {
+                    continue
+                }
+            }
+        }
+        // Found the end of a run with a common leading node: sub[start..<i] all begin with
+        // first but sub[i] doesn't. Factor out the common node and append the factored
+        // expression to out.
+        if i == start + 1 {
+            // Just one: don't bother factoring.
+            out->push(sub[start])
+        } else if i > start + 1 && first != null {
+            // Construct the factored form: prefix(suffix1|suffix2|...)
+            let prefix: u32 = first
+            for j in start..<i {
+                // The prefix came from sub[start].
+                sub[j] = p->remove_leading_regexp(sub[j], j != start)
+                try p->check_limits(sub[j])
+            }
+            let suffix: u32 = try p->collapse(sub[start..<i].clone(), Op.Alternate)
+            let re: u32 = p->new_node(Op.Concat)
+            p->node(re).subs->append([prefix, suffix])
+            out->push(re)
+        }
+        // Prepare for next iteration.
+        start = i
+        first = ifirst
+    }
+    sub = own out
+
+    // Round 3: Collapse runs of single literals into character classes.
+    start = 0
+    out = List<u32>.new()
+    for i in 0..=sub.len() {
+        // Invariant: sub[start..<i] are literal runes or character classes.
+        if i < sub.len() && p.is_char_class(sub[i]) {
+            continue
+        }
+        // sub[i] is not a char or char class; emit char class for sub[start..<i]...
+        if i == start + 1 {
+            out->push(sub[start])
+        } else if i > start + 1 {
+            // Make a new class, starting with the most complex node in sub[start..<i].
+            var max: usize = start
+            for j in (start + 1)..<i {
+                let a: Node = p.node(sub[max])
+                let b: Node = p.node(sub[j])
+                if a.op.rank() < b.op.rank() || (a.op == b.op && a.runes.len() < b.runes.len()) {
+                    max = j
+                }
+            }
+            sub->swap(start, max)
+            for j in (start + 1)..<i {
+                p->merge_char_class(sub[start], sub[j])
+                p->reuse(sub[j])
+            }
+            p->clean_alt(sub[start])
+            out->push(sub[start])
+        }
+        // ... and then emit sub[i].
+        if i < sub.len() {
+            out->push(sub[i])
+        }
+        start = i + 1
+    }
+    sub = own out
+
+    // Round 4: Collapse runs of empty matches into a single empty match.
+    out = List<u32>.new()
+    for i in 0..<sub.len() {
+        if (
+            i + 1 < sub.len()
+            && p.node(sub[i]).op == Op.EmptyMatch
+            && p.node(sub[i + 1]).op == Op.EmptyMatch
+        ) {
+            continue
+        }
+        out->push(sub[i])
+    }
+    return out
+}
+
+// The literal string `re` begins with.
+fn (p: Parser).leading_string(re_in: u32) Leading {
+    var re: u32 = re_in
+    if p.node(re).op == Op.Concat && p.node(re).subs.len() > 0 {
+        re = p.node(re).subs[0]
+    }
+    let n: Node = p.node(re)
+    if n.op != Op.Literal {
+        return Leading{ runes: List<u32>.new(), flags: 0 }
+    }
+    return Leading{ runes: n.runes.clone(), flags: n.flags & FOLD_CASE }
+}
+
+// Removes the first `n` code points from the beginning of `re`, and returns what replaces it.
+fn (p: mut Parser)->remove_leading_string(re: u32, n: usize) u32 {
+    if p.node(re).op == Op.Concat && p.node(re).subs.len() > 0 {
+        // Removing a leading string in a concatenation might simplify the concatenation.
+        let sub: u32 = p->remove_leading_string(p.node(re).subs[0], n)
+        p->node(re).subs[0] = sub
+        if p.node(sub).op == Op.EmptyMatch {
+            p->reuse(sub)
+            let count: usize = p.node(re).subs.len()
+            if count <= 1 {
+                // Impossible but handle.
+                p->node(re).op = Op.EmptyMatch
+                p->node(re).subs->clear()
+            } else if count == 2 {
+                let rest: u32 = p.node(re).subs[1]
+                p->reuse(re)
+                return rest
+            } else {
+                p->node(re).subs->remove_at(0)
+            }
+        }
+        return re
+    }
+    if p.node(re).op == Op.Literal {
+        let lit: mut Node = mut p->node(re)
+        lit.runes->drop_first(n)
+        if lit.runes.len() == 0 {
+            lit.op = Op.EmptyMatch
+        }
+    }
+    return re
+}
+
+// The node `re` begins with, if any.
+fn (p: Parser).leading_regexp(re: u32) ?u32 {
+    let n: Node = p.node(re)
+    if n.op == Op.EmptyMatch {
+        return null
+    }
+    if n.op == Op.Concat && n.subs.len() > 0 {
+        let sub: u32 = n.subs[0]
+        if p.node(sub).op == Op.EmptyMatch {
+            return null
+        }
+        return sub
+    }
+    return re
+}
+
+// Removes the node `re` begins with and returns what replaces `re`. Where `reuse`, a node
+// removed is freed.
+fn (p: mut Parser)->remove_leading_regexp(re: u32, reuse: bool) u32 {
+    if p.node(re).op == Op.Concat && p.node(re).subs.len() > 0 {
+        if reuse {
+            p->reuse(p.node(re).subs[0])
+        }
+        p->node(re).subs->remove_at(0)
+        let count: usize = p.node(re).subs.len()
+        if count == 0 {
+            p->node(re).op = Op.EmptyMatch
+        } else if count == 1 {
+            let rest: u32 = p.node(re).subs[0]
+            p->reuse(re)
+            return rest
+        }
+        return re
+    }
+    if reuse {
+        p->reuse(re)
+    }
+    return p->new_node(Op.EmptyMatch)
+}
+
+// Whether `re` can be read as a class: a single code point, a class, `.`, or `.` with `\n`.
+fn (p: Parser).is_char_class(re: u32) bool {
+    let n: Node = p.node(re)
+    return (
+        (n.op == Op.Literal && n.runes.len() == 1)
+        || n.op == Op.CharClass
+        || n.op == Op.AnyCharNotNl
+        || n.op == Op.AnyChar
+    )
+}
+
+// Whether `re` matches the code point `r`.
+fn (p: Parser).match_rune(re: u32, r: u32) bool {
+    let n: Node = p.node(re)
+    match n.op {
+        Op.Literal => return n.runes.len() == 1 && n.runes[0] == r
+        Op.CharClass => {
+            var i: usize = 0
+            for i < n.runes.len() {
+                if n.runes[i] <= r && r <= n.runes[i + 1] {
+                    return true
+                }
+                i += 2
+            }
+            return false
+        }
+        Op.AnyCharNotNl => return r != 0x0A
+        Op.AnyChar => return true
+        _ => return false
+    }
+}
+
+// Makes `dst` match what it and `src` match. `dst` must be at least as complex an operator
+// as `src`.
+fn (p: mut Parser)->merge_char_class(dst: u32, src: u32) {
+    let s: Node = p.node(src)
+    let src_op: Op = s.op
+    let src_flags: u16 = s.flags
+    let src_runes: List<u32> = s.runes.clone()
+    let matches_nl: bool = p.match_rune(src, 0x0A)
+    let d: mut Node = mut p->node(dst)
+    match d.op {
+        // src adds nothing.
+        Op.AnyChar => {}
+        // src might add \n.
+        Op.AnyCharNotNl => {
+            if matches_nl {
+                d.op = Op.AnyChar
+            }
+        }
+        // src is simpler, so either a literal or a class.
+        Op.CharClass => {
+            if src_op == Op.Literal {
+                append_literal(mut d.runes, src_runes[0], (src_flags & FOLD_CASE) != 0)
+            } else {
+                append_class(mut d.runes, src_runes)
+            }
+        }
+        // Both literals.
+        Op.Literal => {
+            if src_runes[0] == d.runes[0] && src_flags == d.flags {
+                return
+            }
+            let r: u32 = d.runes[0]
+            d.op = Op.CharClass
+            d.runes->clear()
+            append_literal(mut d.runes, r, (d.flags & FOLD_CASE) != 0)
+            append_literal(mut d.runes, src_runes[0], (src_flags & FOLD_CASE) != 0)
+        }
+        _ => {}
+    }
+}
+
+// Handles a `|`.
+fn (p: mut Parser)->parse_vertical_bar() !SyntaxError {
+    try p->concat()
+    // The concatenation just parsed is on top of the stack. If it sits above a `|`, swap it
+    // below (what is below a `|` becomes an alternation); else push a new `|`.
+    if !p->swap_vertical_bar() {
+        try p->op(Op.VerticalBar)
+    }
+}
+
+// If the top of the stack is a node above a `|`, swaps the two and says so.
+fn (p: mut Parser)->swap_vertical_bar() bool {
+    // If above and below the vertical bar are a literal or class, they can merge into one
+    // class.
+    let n: usize = p.stack.len()
+    if (
+        n >= 3
+        && p.node(p.stack[n - 2]).op == Op.VerticalBar
+        && p.is_char_class(p.stack[n - 1])
+        && p.is_char_class(p.stack[n - 3])
+    ) {
+        var re1: u32 = p.stack[n - 1]
+        var re3: u32 = p.stack[n - 3]
+        // Make re3 the more complex of the two.
+        if p.node(re1).op.rank() > p.node(re3).op.rank() {
+            let swap: u32 = re1
+            re1 = re3
+            re3 = swap
+            p.stack[n - 3] = re3
+        }
+        p->merge_char_class(re3, re1)
+        p->reuse(re1)
+        p.stack->pop()
+        return true
+    }
+    if n >= 2 {
+        let re1: u32 = p.stack[n - 1]
+        let re2: u32 = p.stack[n - 2]
+        if p.node(re2).op == Op.VerticalBar {
+            if n >= 3 {
+                // Now out of reach. Clean opportunistically.
+                p->clean_alt(p.stack[n - 3])
+            }
+            p.stack[n - 2] = re1
+            p.stack[n - 1] = re2
+            return true
+        }
+    }
+    return false
+}
+
+// Handles a `)`.
+fn (p: mut Parser)->parse_right_paren() !SyntaxError {
+    try p->concat()
+    if p->swap_vertical_bar() {
+        // pop vertical bar
+        p.stack->pop()
+    }
+    try p->alternate()
+    let n: usize = p.stack.len()
+    if n < 2 {
+        return p.error(SyntaxErrorKind.UnexpectedParen)
+    }
+    let re1: u32 = p.stack[n - 1]
+    let re2: u32 = p.stack[n - 2]
+    p.stack->keep_first(n - 2)
+    if p.node(re2).op != Op.LeftParen {
+        return p.error(SyntaxErrorKind.UnexpectedParen)
+    }
+    // Restore the flags in force at the paren.
+    p.flags = p.node(re2).flags
+    if p.node(re2).cap == 0 {
+        // Just for grouping.
+        try p->push(re1)
+    } else {
+        let group: mut Node = mut p->node(re2)
+        group.op = Op.Capture
+        group.subs->push(re1)
+        try p->push(re2)
+    }
+}
+
+// The decoded code point at `at` and its length in bytes: 0 at the end. The pattern was
+// checked to be UTF-8 before parsing.
+struct Rune {
+    r: u32,
+    size: usize,
+}
+
+fn next_rune(src: String, at: usize) Rune {
+    let unit: ?utf8::Decoded = utf8::get(src, at)
+    if unit == null {
+        return Rune{ r: utf8::REPLACEMENT_CHARACTER, size: 0 }
+    }
+    return Rune{ r: unit.code_point, size: unit.encoded_length }
+}
+
+// A code point read from an escape or a class, and where the text after it starts.
+struct Escaped {
+    r: u32,
+    rest: usize,
+}
+
+// Parses the escape sequence at `s`.
+fn parse_escape(src: String, s: usize) Escaped!SyntaxError {
+    var t: usize = s + 1
+    if t >= src.len() {
+        return syntax_error(src, s, t, SyntaxErrorKind.TrailingBackslash)
+    }
+    let first: Rune = next_rune(src, t)
+    t += first.size
+    if first.r >= 0x80 {
+        return syntax_error(src, s, t, SyntaxErrorKind.InvalidEscape)
+    }
+    let c: u8 = u8(first.r)
+    match c {
+        // Octal escapes. A single nonzero digit is a backreference, which isn't supported.
+        '0'..='7' => {
+            if c != '0' && (t >= src.len() || src[t] < '0' || src[t] > '7') {
+                return syntax_error(src, s, t, SyntaxErrorKind.Backreference)
+            }
+            // Consume up to three octal digits; already have one.
+            var r: u32 = u32(c - '0')
+            for _ in 1..<3 {
+                if t >= src.len() || src[t] < '0' || src[t] > '7' {
+                    break
+                }
+                r = r * 8 + u32(src[t] - '0')
+                t += 1
+            }
+            return Escaped{ r: r, rest: t }
+        }
+        '8', '9', 'g', 'k' => return syntax_error(src, s, t, SyntaxErrorKind.Backreference)
+        // Hexadecimal escapes.
+        'x' => {
+            if t >= src.len() {
+                return syntax_error(src, s, t, SyntaxErrorKind.InvalidEscape)
+            }
+            let second: Rune = next_rune(src, t)
+            t += second.size
+            if second.r == u32('{') {
+                // Any number of digits in braces. Perl accepts any text at all and ignores what
+                // follows the first non-hex digit; here only hex digits, at least one.
+                var nhex: usize = 0
+                var r: u32 = 0
+                for {
+                    if t >= src.len() {
+                        return syntax_error(src, s, t, SyntaxErrorKind.InvalidEscape)
+                    }
+                    let d: Rune = next_rune(src, t)
+                    t += d.size
+                    if d.r == u32('}') {
+                        break
+                    }
+                    let v: ?u32 = unhex(d.r)
+                    if v == null {
+                        return syntax_error(src, s, t, SyntaxErrorKind.InvalidEscape)
+                    }
+                    r = r * 16 + v
+                    if r > MAX_RUNE {
+                        return syntax_error(src, s, t, SyntaxErrorKind.InvalidEscape)
+                    }
+                    nhex += 1
+                }
+                if nhex == 0 {
+                    return syntax_error(src, s, t, SyntaxErrorKind.InvalidEscape)
+                }
+                return Escaped{ r: r, rest: t }
+            }
+            // Easy case: two hex digits.
+            let x: ?u32 = unhex(second.r)
+            let third: Rune = next_rune(src, t)
+            t += third.size
+            let y: ?u32 = unhex(third.r)
+            if x == null || y == null {
+                return syntax_error(src, s, t, SyntaxErrorKind.InvalidEscape)
+            }
+            return Escaped{ r: x * 16 + y, rest: t }
+        }
+        // C escapes. There is no `\b`, so as not to take Perl's word boundary for C's
+        // backspace (Perl's `[\b]` is a backspace; not here: write `\x08`).
+        'a' => return Escaped{ r: 0x07, rest: t }
+        'f' => return Escaped{ r: 0x0C, rest: t }
+        'n' => return Escaped{ r: 0x0A, rest: t }
+        'r' => return Escaped{ r: 0x0D, rest: t }
+        't' => return Escaped{ r: 0x09, rest: t }
+        'v' => return Escaped{ r: 0x0B, rest: t }
+        'u', 'U' => {
+            // Another language's code point escape: its hex digits, braced as Kova's string
+            // escape and Rust's are, `\u{e9}`, or bare, for the fix.
+            let braced: bool = t < src.len() && src[t] == '{'
+            var at: usize = t
+            if braced {
+                at += 1
+            }
+            var digits: usize = 0
+            for digits < 8 && at < src.len() && unhex(u32(src[at])) != null {
+                at += 1
+                digits += 1
+            }
+            if !braced {
+                t = at
+            } else if digits > 0 && at < src.len() && src[at] == '}' {
+                t = at + 1
+            }
+            return syntax_error(src, s, t, SyntaxErrorKind.UnicodeEscape)
+        }
+        _ => {
+            if !is_alnum(first.r) {
+                // Escaped punctuation is always itself. PCRE is less strict, taking `\q` too;
+                // `\_` is allowed, as too many people write it.
+                return Escaped{ r: first.r, rest: t }
+            }
+        }
+    }
+    return syntax_error(src, s, t, SyntaxErrorKind.InvalidEscape)
+}
+
+// Parses one character of a class at `s`, escaped or not. `whole_class` is where the class
+// starts.
+fn parse_class_char(src: String, s: usize, whole_class: usize) Escaped!SyntaxError {
+    if s >= src.len() {
+        return syntax_error(src, whole_class, src.len(), SyntaxErrorKind.MissingBracket)
+    }
+    // Allow regular escape sequences even though many need not be escaped in a class.
+    if src[s] == '\\' {
+        return try parse_escape(src, s)
+    }
+    let c: Rune = next_rune(src, s)
+    return Escaped{ r: c.r, rest: s + c.size }
+}
+
+// Parses a Perl class escape like `\d` at `s`, appending its code points to `r`; null if
+// there is none.
+fn (p: Parser).parse_perl_class_escape(src: String, s: usize, r: mut List<u32>) ?usize {
+    if (p.flags & PERL_X) == 0 || s + 1 >= src.len() || src[s] != '\\' {
+        return null
+    }
+    let g: ?Group = perl_group(src[s + 1])
+    if g == null {
+        return null
+    }
+    p.append_group(mut r, g)
+    return s + 2
+}
+
+// Parses a POSIX class like `[:alnum:]` at `s`, appending its code points to `r`; null if
+// there is none.
+fn (p: Parser).parse_named_class(src: String, s: usize, r: mut List<u32>) ?usize!SyntaxError {
+    if s + 1 >= src.len() || src[s] != '[' || src[s + 1] != ':' {
+        return null
+    }
+    let i: ?usize = src[(s + 2)..].index_of(":]")
+    if i == null {
+        return null
+    }
+    let end: usize = s + 2 + i + 2
+    let g: ?Group = posix_group(src[(s + 2)..<(s + 2 + i)])
+    if g == null {
+        return syntax_error(src, s, end, SyntaxErrorKind.UnknownClass)
+    }
+    p.append_group(mut r, g)
+    return end
+}
+
+fn (p: Parser).append_group(r: mut List<u32>, g: Group) {
+    if (p.flags & FOLD_CASE) == 0 {
+        if g.sign < 0 {
+            append_negated_class(mut r, g.class)
+        } else {
+            append_class(mut r, g.class)
+        }
+        return
+    }
+    var tmp: List<u32> = List<u32>.new()
+    append_folded_class(mut tmp, g.class)
+    clean_class(mut tmp)
+    if g.sign < 0 {
+        append_negated_class(mut r, tmp)
+    } else {
+        append_class(mut r, tmp)
+    }
+}
+
+// Parses a Unicode class like `\p{Han}` at `s`, appending its code points to `r`; null if
+// there is none.
+fn (p: Parser).parse_unicode_class(src: String, s: usize, r: mut List<u32>) ?usize!SyntaxError {
+    if (
+        (p.flags & UNICODE_GROUPS) == 0
+        || s + 1 >= src.len()
+        || src[s] != '\\'
+        || (src[s + 1] != 'p' && src[s + 1] != 'P')
+    ) {
+        return null
+    }
+    // Committed to parse or return error.
+    var negated: bool = src[s + 1] == 'P'
+    var t: usize = s + 2
+    let c: Rune = next_rune(src, t)
+    t += c.size
+    var name_start: usize = s + 2
+    let name_end: usize
+    if c.r == u32('{') {
+        // Name is in braces.
+        let close: ?usize = src[s..].index_of("}")
+        if close == null {
+            return syntax_error(src, s, src.len(), SyntaxErrorKind.UnknownClass)
+        }
+        t = s + close + 1
+        name_start = s + 3
+        name_end = s + close
+    } else {
+        name_end = t
+    }
+    // A class can have a leading negation too: \p{^Han} == \P{Han}, \P{^Han} == \p{Han}.
+    if name_start < name_end && src[name_start] == '^' {
+        negated = !negated
+        name_start += 1
+    }
+    let class: ?UnicodeClass = unicode_class(src[name_start..<name_end])
+    if class == null {
+        return syntax_error(src, s, t, SyntaxErrorKind.UnknownClass)
+    }
+    if class.negated {
+        negated = !negated
+    }
+    if (p.flags & FOLD_CASE) == 0 || class.fold.start == class.fold.end {
+        if negated {
+            append_negated_table(mut r, class.table)
+        } else {
+            append_table(mut r, class.table)
+        }
+        return t
+    }
+    // Merge and clean the table and its fold in a scratch class: needed for the negation,
+    // and tidy otherwise.
+    var tmp: List<u32> = List<u32>.new()
+    append_table(mut tmp, class.table)
+    append_table(mut tmp, class.fold)
+    clean_class(mut tmp)
+    if negated {
+        append_negated_class(mut r, tmp)
+    } else {
+        append_class(mut r, tmp)
+    }
+    return t
+}
+
+// Parses the class at `s` and pushes it.
+fn (p: mut Parser)->parse_class(src: String, s: usize) usize!SyntaxError {
+    var t: usize = s + 1
+    let re: u32 = p->new_node(Op.CharClass)
+    p->node(re).flags = p.flags
+    var class: List<u32> = List<u32>.new()
+    let negated: bool
+    if t < src.len() && src[t] == '^' {
+        negated = true
+        t += 1
+        // If the class doesn't match \n, add it here, so that negation does the right thing.
+        if (p.flags & CLASS_NL) == 0 {
+            class->append([u32('\n'), u32('\n')])
+        }
+    } else {
+        negated = false
+    }
+    // ] and - are okay as the first character of a class.
+    var first = true
+    // A class may name a table many times, `[\pL\pL…]`: cleaned as it grows, it holds about
+    // what it matches rather than every copy, and the clean at the end gives the same class.
+    var clean_at: usize = 4096
+    for t >= src.len() || src[t] != ']' || first {
+        if class.len() > clean_at {
+            clean_class(mut class)
+            clean_at = 2 * class.len() + 4096
+        }
+        if (p.flags & VERBOSE) != 0 && t < src.len() && is_white_space(next_rune(src, t).r) {
+            let c: Rune = next_rune(src, t)
+            return syntax_error(src, t, t + c.size, SyntaxErrorKind.VerboseClassSpace)
+        }
+        // POSIX: - is only okay unescaped as first or last in class. Perl: - is okay anywhere.
+        if (
+            t < src.len()
+            && src[t] == '-'
+            && (p.flags & PERL_X) == 0
+            && !first
+            && (t + 1 == src.len() || src[t + 1] != ']')
+        ) {
+            let size: usize = next_rune(src, t + 1).size
+            return syntax_error(src, t, t + 1 + size, SyntaxErrorKind.BadRange)
+        }
+        first = false
+        // Look for POSIX [:alnum:] etc.
+        if t + 2 < src.len() && src[t] == '[' && src[t + 1] == ':' {
+            let nt: ?usize = try p.parse_named_class(src, t, mut class)
+            if nt != null {
+                t = nt
+                continue
+            }
+        }
+        // Look for a Unicode class like \p{Han}.
+        let nt: ?usize = try p.parse_unicode_class(src, t, mut class)
+        if nt != null {
+            t = nt
+            continue
+        }
+        // Look for Perl class escapes (extension).
+        let pt: ?usize = p.parse_perl_class_escape(src, t, mut class)
+        if pt != null {
+            t = pt
+            continue
+        }
+        // Single character or simple range.
+        let range_start: usize = t
+        let lo: Escaped = try parse_class_char(src, t, s)
+        t = lo.rest
+        var hi: u32 = lo.r
+        // [a-] means (a|-), so check for a final ].
+        if t + 1 < src.len() && src[t] == '-' && src[t + 1] != ']' {
+            t += 1
+            let high: Escaped = try parse_class_char(src, t, s)
+            t = high.rest
+            hi = high.r
+            if hi < lo.r {
+                return syntax_error(src, range_start, t, SyntaxErrorKind.BadRange)
+            }
+        }
+        if (p.flags & FOLD_CASE) == 0 {
+            append_range(mut class, lo.r, hi)
+        } else {
+            append_folded_range(mut class, lo.r, hi)
+        }
+    }
+    // chop ]
+    t += 1
+    clean_class(mut class)
+    if negated {
+        negate_class(mut class)
+    }
+    p->node(re).runes = own class
+    try p->push(re)
+    return t
+}
+
+// The bounds of a counted repetition and where the text after it starts; `min` is -1 where a
+// number was too big.
+struct RepeatSpec {
+    min: i32,
+    max: i32,
+    rest: usize,
+}
+
+// Parses `{min}` (max = min), `{min,}` (max = NO_MAX) or `{min,max}` at `s`; null if the text
+// there has no such form. In verbose mode whitespace may stand around the numbers.
+fn (p: Parser).parse_repeat(src: String, start: usize) ?RepeatSpec {
+    var s: usize = start
+    if s >= src.len() || src[s] != '{' {
+        return null
+    }
+    s = p.skip_repeat_space(src, s + 1)
+    let low: ?Int = parse_int(src, s)
+    if low == null {
+        return null
+    }
+    var min: i32 = low.n
+    var max: i32 = min
+    s = p.skip_repeat_space(src, low.rest)
+    if s >= src.len() {
+        return null
+    }
+    if src[s] == ',' {
+        s = p.skip_repeat_space(src, s + 1)
+        if s >= src.len() {
+            return null
+        }
+        if src[s] == '}' {
+            max = NO_MAX
+        } else {
+            let high: ?Int = parse_int(src, s)
+            if high == null {
+                return null
+            }
+            max = high.n
+            s = p.skip_repeat_space(src, high.rest)
+            if max < 0 {
+                // parse_int found too big a number
+                min = -1
+            }
+        }
+    }
+    if s >= src.len() || src[s] != '}' {
+        return null
+    }
+    return RepeatSpec{ min: min, max: max, rest: s + 1 }
+}
+
+fn (p: Parser).skip_repeat_space(src: String, at: usize) usize {
+    var s: usize = at
+    if (p.flags & VERBOSE) != 0 {
+        for s < src.len() && is_white_space(next_rune(src, s).r) {
+            s += next_rune(src, s).size
+        }
+    }
+    return s
+}
+
+// Parses the flags or the group that doesn't capture, or both, at `s`, which starts with
+// `(?`: `(?i)`, `(?:`, `(?i:`, or a named group, `(?P<name>` or `(?<name>`.
+fn (p: mut Parser)->parse_perl_flags(src: String, s: usize) usize!SyntaxError {
+    // Other engines' groups, refused with a fix.
+    if s + 2 < src.len() {
+        let c: u8 = src[s + 2]
+        let d: ?u8 = src.get(s + 3)
+        if c == '=' || c == '!' {
+            return syntax_error(src, s, s + 3, SyntaxErrorKind.Lookaround)
+        }
+        if c == '<' && (d == '=' || d == '!') {
+            return syntax_error(src, s, s + 4, SyntaxErrorKind.Lookaround)
+        }
+        if c == '>' {
+            return syntax_error(src, s, s + 3, SyntaxErrorKind.Possessive)
+        }
+        if c == 'P' && (d == '=' || d == '>') {
+            return syntax_error(src, s, s + 4, SyntaxErrorKind.Backreference)
+        }
+    }
+
+    // Named groups: Python's (?P<name>expr), and (?<name>expr), .NET's adopted by Perl 5.10.
+    let starts_with_p: bool = src.len() - s > 4 && src[s + 2] == 'P' && src[s + 3] == '<'
+    let starts_with_name: bool = src.len() - s > 3 && src[s + 2] == '<'
+    if starts_with_p || starts_with_name {
+        var name_start: usize = s + 4
+        if starts_with_name {
+            name_start = s + 3
+        }
+        // Pull out the name.
+        let close: ?usize = src[s..].index_of(">")
+        if close == null {
+            return syntax_error(src, s, src.len(), SyntaxErrorKind.InvalidNamedCapture)
+        }
+        let end: usize = s + close
+        let name: String = src[name_start..<end]
+        if !is_valid_capture_name(name) {
+            return syntax_error(src, s, end + 1, SyntaxErrorKind.InvalidNamedCapture)
+        }
+        if p.names.contains(name) {
+            return syntax_error(src, s, end + 1, SyntaxErrorKind.DuplicateName)
+        }
+        p.names->add(name.clone())
+        // Like an ordinary group, but named.
+        p.num_cap += 1
+        let re: u32 = try p->op(Op.LeftParen)
+        let cap: u32 = p.num_cap
+        let group: mut Node = mut p->node(re)
+        group.cap = cap
+        group.name = name.clone()
+        group.at = s
+        return end + 1
+    }
+
+    // A group that doesn't capture. Might also change flags.
+    var t: usize = s + 2
+    var flags: u16 = p.flags
+    var negative = false
+    var saw_flag = false
+    for t < src.len() {
+        let c: Rune = next_rune(src, t)
+        t += c.size
+        if c.r >= 0x80 {
+            break
+        }
+        match u8(c.r) {
+            'i' => {
+                flags |= FOLD_CASE
+                saw_flag = true
+            }
+            'm' => {
+                flags &= ~ONE_LINE
+                saw_flag = true
+            }
+            's' => {
+                flags |= DOT_NL
+                saw_flag = true
+            }
+            'U' => {
+                flags |= NON_GREEDY
+                saw_flag = true
+            }
+            'x' => {
+                flags |= VERBOSE
+                saw_flag = true
+            }
+            // Switch to negation.
+            '-' => {
+                if negative {
+                    break
+                }
+                negative = true
+                // Invert flags so that the | above turn into &~ and back; inverted again
+                // before use below.
+                flags = ~flags
+                saw_flag = false
+            }
+            // End of flags, starting a group or not.
+            ':', ')' => {
+                if negative {
+                    if !saw_flag {
+                        break
+                    }
+                    flags = ~flags
+                }
+                if c.r == u32(':') {
+                    // Open a new group.
+                    let re: u32 = try p->op(Op.LeftParen)
+                    p->node(re).at = s
+                }
+                p.flags = flags
+                return t
+            }
+            _ => break
+        }
+    }
+    return syntax_error(src, s, t, SyntaxErrorKind.UnknownFlag)
+}
+
+// Whether `name` can name a group: letters, digits and `_`, at least one. PCRE limits names to
+// 32 bytes and Python refuses a name starting with a digit; neither is enforced here.
+fn is_valid_capture_name(name: String) bool {
+    if name == "" {
+        return false
+    }
+    for c in name.bytes() {
+        if c != '_' && !is_alnum(u32(c)) {
+            return false
+        }
+    }
+    return true
+}
+
+// A decimal integer and where the text after it starts.
+struct Int {
+    n: i32,
+    rest: usize,
+}
+
+// Parses a decimal integer at `s`, with no leading zero; `n` is -1 where it is too big.
+fn parse_int(src: String, s: usize) ?Int {
+    if s >= src.len() || src[s] < '0' || src[s] > '9' {
+        return null
+    }
+    // Disallow leading zeros.
+    if s + 1 < src.len() && src[s] == '0' && src[s + 1] >= '0' && src[s + 1] <= '9' {
+        return null
+    }
+    var t: usize = s
+    var n: i32 = 0
+    for t < src.len() && src[t] >= '0' && src[t] <= '9' {
+        // Avoid overflow.
+        if n >= 100000000 {
+            n = -1
+        } else if n >= 0 {
+            n = n * 10 + i32(src[t] - '0')
+        }
+        t += 1
+    }
+    return Int{ n: n, rest: t }
+}
+
+fn is_alnum(c: u32) bool {
+    return c < 0x80 && (ascii::is_letter(u8(c)) || ascii::is_digit(u8(c)))
+}
+
+fn unhex(c: u32) ?u32 {
+    if c >= 0x80 || !ascii::is_hex_digit(u8(c)) {
+        return null
+    }
+    let b: u8 = u8(c)
+    if b <= '9' {
+        return u32(b - '0')
+    }
+    return u32((b | 0x20) - 'a' + 10)
+}
+
+// Unicode's White_Space, as `String.trim` reads whitespace: what verbose mode skips.
+fn is_white_space(c: u32) bool {
+    match c {
+        0x09..=0x0D,
+        0x20,
+        0x85,
+        0xA0,
+        0x1680,
+        0x2000..=0x200A,
+        0x2028,
+        0x2029,
+        0x202F,
+        0x205F,
+        0x3000 => return true
+        _ => return false
+    }
+}
+
+// Skips verbose mode's whitespace and `#` comments, which run to the end of the line.
+fn skip_verbose(src: String, at: usize) usize {
+    var t: usize = at
+    for t < src.len() {
+        let c: Rune = next_rune(src, t)
+        if is_white_space(c.r) {
+            t += c.size
+        } else if c.r == u32('#') {
+            let end: ?usize = src[t..].index_of("\n")
+            if end == null {
+                return src.len()
+            }
+            t += end + 1
+        } else {
+            break
+        }
+    }
+    return t
+}
+
+// The tree for the literal text `src`.
+fn literal_regexp(src: String, flags: u16) Regexp {
+    var lit: Node = Node.new(Op.Literal)
+    lit.flags = flags
+    for c in utf8::code_points(src) {
+        lit.runes->push(c)
+    }
+    var nodes: List<Node> = List<Node>.new()
+    nodes->push(own lit)
+    return Regexp{ nodes: own nodes, root: 0 }
+}
+
+// Parses the pattern `src`, read as `flags` say, into a tree.
+fn parse(src: String, flags: u16) Regexp!SyntaxError {
+    if src.len() > MAX_PATTERN_BYTES {
+        return SyntaxError{ at: MAX_PATTERN_BYTES, kind: SyntaxErrorKind.TooLong, text: "" }
+    }
+    let bad: ?usize = utf8::index_of_invalid(src)
+    if bad != null {
+        let unit: Rune = next_rune(src, bad)
+        return syntax_error(src, bad, bad + unit.size, SyntaxErrorKind.InvalidUtf8)
+    }
+    if (flags & LITERAL) != 0 {
+        return literal_regexp(src, flags)
+    }
+
+    var p: Parser = Parser.new(flags)
+    var t: usize = 0
+    // Where the repetition operator just read starts, if the last token was one.
+    var last_repeat: ?usize = null
+    for t < src.len() {
+        if (p.flags & VERBOSE) != 0 {
+            t = skip_verbose(src, t)
+            if t >= src.len() {
+                break
+            }
+        }
+        p.pos = t
+        var repeat: ?usize = null
+        match src[t] {
+            '(' => {
+                if (p.flags & PERL_X) != 0 && t + 1 < src.len() && src[t + 1] == '?' {
+                    // Flag changes and groups that don't capture.
+                    t = try p->parse_perl_flags(src, t)
+                } else {
+                    p.num_cap += 1
+                    let re: u32 = try p->op(Op.LeftParen)
+                    p->node(re).cap = p.num_cap
+                    p->node(re).at = t
+                    t += 1
+                }
+            }
+            '|' => {
+                try p->parse_vertical_bar()
+                t += 1
+            }
+            ')' => {
+                try p->parse_right_paren()
+                t += 1
+            }
+            '^' => {
+                if (p.flags & ONE_LINE) != 0 {
+                    try p->op(Op.BeginText)
+                } else {
+                    try p->op(Op.BeginLine)
+                }
+                t += 1
+            }
+            '$' => {
+                if (p.flags & ONE_LINE) != 0 {
+                    let re: u32 = try p->op(Op.EndText)
+                    p->node(re).flags |= WAS_DOLLAR
+                } else {
+                    try p->op(Op.EndLine)
+                }
+                t += 1
+            }
+            '.' => {
+                if (p.flags & DOT_NL) != 0 {
+                    try p->op(Op.AnyChar)
+                } else {
+                    try p->op(Op.AnyCharNotNl)
+                }
+                t += 1
+            }
+            '[' => t = try p->parse_class(src, t)
+            '*', '+', '?' => {
+                let op: Op
+                if src[t] == '+' {
+                    op = Op.Plus
+                } else if src[t] == '?' {
+                    op = Op.Quest
+                } else {
+                    op = Op.Star
+                }
+                let after: usize = try p->repeat(src, op, 0, 0, t, t + 1, last_repeat)
+                repeat = t
+                t = after
+            }
+            '{' => {
+                let spec: ?RepeatSpec = p.parse_repeat(src, t)
+                if spec == null {
+                    // If the repeat cannot be parsed, { is a literal.
+                    try p->literal(u32('{'))
+                    t += 1
+                } else {
+                    if (
+                        spec.min < 0
+                        || spec.min > MAX_REPEAT
+                        || spec.max > MAX_REPEAT
+                        || (spec.max >= 0 && spec.min > spec.max)
+                    ) {
+                        // Numbers were too big, or max is present and min > max.
+                        return syntax_error(src, t, spec.rest, SyntaxErrorKind.RepeatSize)
+                    }
+                    let after: usize = try p->repeat(
+                        src,
+                        Op.Repeat,
+                        spec.min,
+                        spec.max,
+                        t,
+                        spec.rest,
+                        last_repeat,
+                    )
+                    repeat = t
+                    t = after
+                }
+            }
+            '\\' => t = try p->parse_backslash(src, t)
+            _ => {
+                let c: Rune = next_rune(src, t)
+                try p->literal(c.r)
+                t += c.size
+            }
+        }
+        last_repeat = repeat
+    }
+
+    p.pos = src.len()
+    try p->concat()
+    if p->swap_vertical_bar() {
+        // pop vertical bar
+        p.stack->pop()
+    }
+    try p->alternate()
+    if p.stack.len() != 1 {
+        // The innermost group left open.
+        var open: usize = 0
+        for re in p.stack {
+            if p.node(re).op == Op.LeftParen {
+                open = p.node(re).at
+            }
+        }
+        return syntax_error(src, open, open + 1, SyntaxErrorKind.MissingParen)
+    }
+    p.tree.root = p.stack[0]
+    return (p).tree
+}
+
+// Parses what starts with the `\` at `t` and gives where the text after it starts.
+fn (p: mut Parser)->parse_backslash(src: String, t: usize) usize!SyntaxError {
+    if (p.flags & PERL_X) != 0 && t + 1 < src.len() {
+        match src[t + 1] {
+            'A' => {
+                try p->op(Op.BeginText)
+                return t + 2
+            }
+            'b' => {
+                try p->op(Op.WordBoundary)
+                return t + 2
+            }
+            'B' => {
+                try p->op(Op.NoWordBoundary)
+                return t + 2
+            }
+            // any byte; not supported
+            'C' => return syntax_error(src, t, t + 2, SyntaxErrorKind.InvalidEscape)
+            'Q' => {
+                // \Q ... \E: the ... is always literals
+                var end: usize = src.len()
+                var rest: usize = src.len()
+                let close: ?usize = src[(t + 2)..].index_of("\\E")
+                if close != null {
+                    end = t + 2 + close
+                    rest = end + 2
+                }
+                var i: usize = t + 2
+                for i < end {
+                    let c: Rune = next_rune(src, i)
+                    try p->literal(c.r)
+                    i += c.size
+                }
+                return rest
+            }
+            'z' => {
+                try p->op(Op.EndText)
+                return t + 2
+            }
+            _ => {}
+        }
+    }
+
+    let re: u32 = p->new_node(Op.CharClass)
+    p->node(re).flags = p.flags
+    var class: List<u32> = List<u32>.new()
+
+    // Look for a Unicode class like \p{Han}.
+    if t + 1 < src.len() && (src[t + 1] == 'p' || src[t + 1] == 'P') {
+        let rest: ?usize = try p.parse_unicode_class(src, t, mut class)
+        if rest != null {
+            p->node(re).runes = own class
+            try p->push(re)
+            return rest
+        }
+    }
+
+    // Perl class escape.
+    let rest: ?usize = p.parse_perl_class_escape(src, t, mut class)
+    if rest != null {
+        p->node(re).runes = own class
+        try p->push(re)
+        return rest
+    }
+    p->reuse(re)
+
+    // Ordinary single-character escape.
+    let e: Escaped = try parse_escape(src, t)
+    try p->literal(e.r)
+    return e.rest
+}

@@ -1,0 +1,153 @@
+// Copyright 2011 The Go Authors. All rights reserved.
+// Translated to Kova from Go's regexp/syntax (go1.26.10). Go's licence, BSD-3-Clause, is in
+// LICENSE-GO beside this file.
+// SPDX-License-Identifier: BSD-3-Clause AND Apache-2.0 WITH LLVM-exception
+
+// Simplification: a tree with no counted repetition.
+
+// Adds a node of `op` with `flags` and the one subexpression `sub`, and gives its position.
+fn (t: mut Regexp)->add(op: Op, flags: u16, subs: []u32) u32 {
+    var re: Node = Node.new(op)
+    re.flags = flags
+    re.subs->append(subs)
+    t.nodes->push(own re)
+    return u32(t.nodes.len() - 1)
+}
+
+// A tree equivalent to the subtree at `at` but with no counted repetition, and simpler
+// otherwise where it can be: `(?:a+)+` becomes `a+`. It runs as the original, but printed it
+// doesn't parse back to the same tree, since a group may be copied or dropped: `(x){1,2}`
+// becomes `(x)(x)?`, both groups capturing as group 1. The result is added to the tree's
+// nodes and may share them with the original, or be it. The functions this one recurses
+// through keep their frames small: the work of each operator is in a function of its own.
+fn (t: mut Regexp)->simplify(at: u32) u32 {
+    let op: Op = t.nodes[usize(at)].op
+    match op {
+        Op.Capture, Op.Concat, Op.Alternate => return t->simplify_subs(at)
+        Op.Star, Op.Plus, Op.Quest => {
+            let sub: u32 = t->simplify(t.nodes[usize(at)].subs[0])
+            return t->simplify1(op, t.nodes[usize(at)].flags, sub, at)
+        }
+        Op.Repeat => {
+            // Special case: x{0} matches the empty string and doesn't even need to consider x.
+            if t.nodes[usize(at)].min == 0 && t.nodes[usize(at)].max == 0 {
+                return t->add(Op.EmptyMatch, 0, [])
+            }
+            let sub: u32 = t->simplify(t.nodes[usize(at)].subs[0])
+            return t->simplify_repeat(at, sub)
+        }
+        _ => return at
+    }
+}
+
+// Simplifies the subexpressions of the capture, concatenation or alternation at `at`, making a
+// new node only if one changes.
+fn (t: mut Regexp)->simplify_subs(at: u32) u32 {
+    var subs: List<u32> = List<u32>.new()
+    var changed = false
+    let count: usize = t.nodes[usize(at)].subs.len()
+    for i in 0..<count {
+        let sub: u32 = t.nodes[usize(at)].subs[i]
+        let nsub: u32 = t->simplify(sub)
+        if nsub != sub {
+            changed = true
+        }
+        subs->push(nsub)
+    }
+    if !changed {
+        return at
+    }
+    return t->copy_with_subs(at, own subs)
+}
+
+// A copy of the node at `at` with the subexpressions `subs`.
+fn (t: mut Regexp)->copy_with_subs(at: u32, subs: own List<u32>) u32 {
+    let old: Node = t.nodes[usize(at)]
+    var copy: Node = Node.new(old.op)
+    copy.flags = old.flags
+    copy.min = old.min
+    copy.max = old.max
+    copy.cap = old.cap
+    copy.name = old.name.clone()
+    copy.at = old.at
+    copy.subs = own subs
+    t.nodes->push(own copy)
+    return u32(t.nodes.len() - 1)
+}
+
+// The repetition at `at`, of the simplified `sub`, with no counted repetition.
+fn (t: mut Regexp)->simplify_repeat(at: u32, sub: u32) u32 {
+    let min: i32 = t.nodes[usize(at)].min
+    let max: i32 = t.nodes[usize(at)].max
+    let flags: u16 = t.nodes[usize(at)].flags
+    // x{n,} means at least n matches of x.
+    if max == NO_MAX {
+        // Special case: x{0,} is x*.
+        if min == 0 {
+            return t->simplify1(Op.Star, flags, sub, null)
+        }
+        // Special case: x{1,} is x+.
+        if min == 1 {
+            return t->simplify1(Op.Plus, flags, sub, null)
+        }
+        // General case: x{4,} is xxxx+.
+        var subs: List<u32> = List<u32>.new()
+        for _ in 0..<(min - 1) {
+            subs->push(sub)
+        }
+        subs->push(t->simplify1(Op.Plus, flags, sub, null))
+        return t->add(Op.Concat, 0, subs)
+    }
+    // Special case: x{1} is just x.
+    if min == 1 && max == 1 {
+        return sub
+    }
+    // General case: x{n,m} means n copies of x and m copies of x?. The machine does less work
+    // if the final m copies nest, so x{2,5} = xx(x(x(x)?)?)?
+
+    // Build the leading prefix: xx.
+    var prefix: List<u32> = List<u32>.new()
+    for _ in 0..<min {
+        prefix->push(sub)
+    }
+    // Build and attach the suffix: (x(x(x)?)?)?
+    if max > min {
+        var suffix: u32 = t->simplify1(Op.Quest, flags, sub, null)
+        for _ in (min + 1)..<max {
+            let nre2: u32 = t->add(Op.Concat, 0, [sub, suffix])
+            suffix = t->simplify1(Op.Quest, flags, nre2, null)
+        }
+        if min == 0 {
+            return suffix
+        }
+        prefix->push(suffix)
+    }
+    if min > 0 {
+        return t->add(Op.Concat, 0, prefix)
+    }
+    // Some degenerate case like min > max or min < max < 0. Handle as impossible match.
+    return t->add(Op.NoMatch, 0, [])
+}
+
+// Simplifies the unary `op` (`Star`, `Plus` or `Quest`) with `flags` over `sub`, which is
+// already simple, without first making that node; gives `re` itself where the result would
+// be equal to it.
+fn (t: mut Regexp)->simplify1(op: Op, flags: u16, sub: u32, re: ?u32) u32 {
+    // Special case: repeat the empty string as much as you want, but it's still the empty
+    // string.
+    let s: Node = t.nodes[usize(sub)]
+    if s.op == Op.EmptyMatch {
+        return sub
+    }
+    // The operators are idempotent if the flags match.
+    if op == s.op && (flags & NON_GREEDY) == (s.flags & NON_GREEDY) {
+        return sub
+    }
+    if re != null {
+        let r: Node = t.nodes[usize(re)]
+        if r.op == op && (r.flags & NON_GREEDY) == (flags & NON_GREEDY) && sub == r.subs[0] {
+            return re
+        }
+    }
+    return t->add(op, flags, [sub])
+}

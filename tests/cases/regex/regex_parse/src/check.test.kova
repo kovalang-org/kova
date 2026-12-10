@@ -1,0 +1,244 @@
+// The checks Go's tests for `regexp/syntax` make, and `dump`, the form of a tree they
+// compare. Translated from Go's parse_test.go and simplify_test.go (go1.26.10): Copyright 2011
+// The Go Authors, BSD-3-Clause.
+import std::regex
+import std::testing
+import std::utf8
+
+// The flags of Go's `TestParseSimple`.
+const TEST_FLAGS: u16 = regex::MATCH_NL | regex::PERL_X | regex::UNICODE_GROUPS
+
+// The name each operator has in a dump.
+fn op_name(op: regex::Op) String {
+    match op {
+        regex::Op.NoMatch => return "no"
+        regex::Op.EmptyMatch => return "emp"
+        regex::Op.Literal => return "lit"
+        regex::Op.CharClass => return "cc"
+        regex::Op.AnyCharNotNl => return "dnl"
+        regex::Op.AnyChar => return "dot"
+        regex::Op.BeginLine => return "bol"
+        regex::Op.EndLine => return "eol"
+        regex::Op.BeginText => return "bot"
+        regex::Op.EndText => return "eot"
+        regex::Op.WordBoundary => return "wb"
+        regex::Op.NoWordBoundary => return "nwb"
+        regex::Op.Capture => return "cap"
+        regex::Op.Star => return "star"
+        regex::Op.Plus => return "plus"
+        regex::Op.Quest => return "que"
+        regex::Op.Repeat => return "rep"
+        regex::Op.Concat => return "cat"
+        regex::Op.Alternate => return "alt"
+        _ => return "op"
+    }
+}
+
+// The subtree at `at` with its structure spelled out, to tell apart trees that print alike.
+fn dump(t: regex::Regexp, at: u32) String {
+    var out: String = ""
+    dump_into(mut out, t, at)
+    return out
+}
+
+fn dump_into(b: mut String, t: regex::Regexp, at: u32) {
+    let re: regex::Node = t.nodes[usize(at)]
+    match re.op {
+        regex::Op.Star, regex::Op.Plus, regex::Op.Quest, regex::Op.Repeat => {
+            if (re.flags & regex::NON_GREEDY) != 0 {
+                b->append("n")
+            }
+            b->append(op_name(re.op))
+        }
+        regex::Op.Literal => {
+            if re.runes.len() > 1 {
+                b->append("str")
+            } else {
+                b->append("lit")
+            }
+            if (re.flags & regex::FOLD_CASE) != 0 {
+                for r in re.runes {
+                    if regex::simple_fold(r) != r {
+                        b->append("fold")
+                        break
+                    }
+                }
+            }
+        }
+        _ => b->append(op_name(re.op))
+    }
+    b->append("{")
+    match re.op {
+        regex::Op.EndText => {
+            if (re.flags & regex::WAS_DOLLAR) == 0 {
+                b->append("\\z")
+            }
+        }
+        regex::Op.Literal => {
+            for r in re.runes {
+                utf8::push(mut b, r)
+            }
+        }
+        regex::Op.Concat, regex::Op.Alternate => {
+            for sub in re.subs {
+                dump_into(mut b, t, sub)
+            }
+        }
+        regex::Op.Star, regex::Op.Plus, regex::Op.Quest => dump_into(mut b, t, re.subs[0])
+        regex::Op.Repeat => {
+            b->append("${re.min},${re.max} ")
+            dump_into(mut b, t, re.subs[0])
+        }
+        regex::Op.Capture => {
+            if re.name != "" {
+                b->append("${re.name}:")
+            }
+            dump_into(mut b, t, re.subs[0])
+        }
+        regex::Op.CharClass => {
+            var i: usize = 0
+            for i < re.runes.len() {
+                if i > 0 {
+                    b->append(" ")
+                }
+                let lo: u32 = re.runes[i]
+                let hi: u32 = re.runes[i + 1]
+                if lo == hi {
+                    b->append("0x${lo:x}")
+                } else {
+                    b->append("0x${lo:x}-0x${hi:x}")
+                }
+                i += 2
+            }
+        }
+        _ => {}
+    }
+    b->append("}")
+}
+
+// Parses `pattern`; records a failure where it doesn't parse or its dump isn't `want`.
+fn expect_dump(failures: mut List<String>, flags: u16, pattern: String, want: String) {
+    let re: regex::Regexp!regex::SyntaxError = regex::parse(pattern, flags)
+    if re.error != null {
+        failures->push("parse(\"${pattern}\"): ${re.error}")
+        return
+    }
+    let got: String = dump(re, re.root)
+    if got != want {
+        failures->push("parse(\"${pattern}\") dumps as ${got}, want ${want}")
+    }
+}
+
+// Records a failure where `pattern` doesn't parse.
+fn expect_parses(failures: mut List<String>, flags: u16, pattern: String) {
+    let re: regex::Regexp!regex::SyntaxError = regex::parse(pattern, flags)
+    if re.error != null {
+        failures->push("parse(\"${pattern}\"): ${re.error}")
+    }
+}
+
+// Records a failure where `pattern` parses.
+fn expect_fails(failures: mut List<String>, flags: u16, pattern: String) {
+    let re: regex::Regexp!regex::SyntaxError = regex::parse(pattern, flags)
+    if re.error == null {
+        failures->push("parse(\"${pattern}\", ${flags}) = ${dump(re, re.root)}, should have failed")
+    }
+}
+
+// Go's `TestToStringEquivalentParse` for one pattern: its dump is `want`, and if it prints as
+// another pattern, that one parses to the same tree and prints the same.
+fn expect_round_trip(failures: mut List<String>, pattern: String, want: String) {
+    let re: regex::Regexp!regex::SyntaxError = regex::parse(pattern, TEST_FLAGS)
+    if re.error != null {
+        failures->push("parse(\"${pattern}\"): ${re.error}")
+        return
+    }
+    let d: String = dump(re, re.root)
+    if d != want {
+        failures->push("parse(\"${pattern}\") dumps as ${d}, want ${want}")
+        return
+    }
+    let s: String = re.text(re.root)
+    if s == pattern {
+        return
+    }
+    // If the text isn't the original pattern, it must be one with fewer parens.
+    let again: regex::Regexp!regex::SyntaxError = regex::parse(s, TEST_FLAGS)
+    if again.error != null {
+        failures->push(
+            "parse(\"${pattern}\") prints as \"${s}\", which doesn't parse: ${again.error}",
+        )
+        return
+    }
+    let nd: String = dump(again, again.root)
+    if nd != d {
+        failures->push("parse(\"${pattern}\") prints as \"${s}\", which dumps as ${nd}, not ${d}")
+    }
+    let ns: String = again.text(again.root)
+    if ns != s {
+        failures->push("parse(\"${pattern}\") prints as \"${s}\", which prints as \"${ns}\"")
+    }
+}
+
+// Records a failure where `pattern`, read as Perl's, doesn't print as `want`.
+fn expect_text(failures: mut List<String>, pattern: String, want: String) {
+    let re: regex::Regexp!regex::SyntaxError = regex::parse(pattern, regex::PERL)
+    if re.error != null {
+        failures->push("parse(\"${pattern}\"): ${re.error}")
+        return
+    }
+    let got: String = re.text(re.root)
+    if got != want {
+        failures->push("parse(\"${pattern}\") prints as \"${got}\", want \"${want}\"")
+    }
+}
+
+// Records a failure where `pattern`, simplified, doesn't print as `want`.
+fn expect_simple(failures: mut List<String>, pattern: String, want: String) {
+    var re: regex::Regexp!regex::SyntaxError = regex::parse(
+        pattern,
+        regex::MATCH_NL | (regex::PERL & ~regex::ONE_LINE),
+    )
+    if re.error != null {
+        failures->push("parse(\"${pattern}\"): ${re.error}")
+        return
+    }
+    let root: u32 = re.root
+    let simple: u32 = re->simplify(root)
+    let got: String = re.text(simple)
+    if got != want {
+        failures->push("simplify(\"${pattern}\") prints as \"${got}\", want \"${want}\"")
+    }
+}
+
+fn expect_none(failures: List<String>) {
+    testing::expect_eq(failures.join("\n"), "")
+}
+
+// Go's `TestFoldConstants`.
+test "the fold constants are the least and greatest code points folding changes" {
+    var last: ?u32 = null
+    var first: ?u32 = null
+    for i in 0..=regex::MAX_RUNE {
+        if regex::simple_fold(i) == i {
+            continue
+        }
+        if first == null {
+            first = i
+        }
+        last = i
+    }
+    testing::expect_eq(first, regex::MIN_FOLD)
+    testing::expect_eq(last, regex::MAX_FOLD)
+}
+
+// Go's `TestAppendRangeCollapse`: `append_range` merges each new range into the earlier
+// ones, looking back two ranges, so the class never grows large.
+test "appending A-Z and a-z interleaved gives two ranges" {
+    var r: List<u32> = List<u32>.new()
+    for i in u32('A')..=u32('Z') {
+        regex::append_range(mut r, i, i)
+        regex::append_range(mut r, i + 0x20, i + 0x20)
+    }
+    testing::expect_eq(r, List<u32>.from([u32('A'), u32('Z'), u32('a'), u32('z')]))
+}

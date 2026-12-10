@@ -123,7 +123,7 @@ RE2's, as Go parses it: `.`; classes `[abc]`, `[^a-z]`, `[[:alpha:]]`, `\pL`, `\
 
 ## Limits
 
-`Regex.compile` reads text from outside, and a program stops on memory exhaustion or a stack overflow, so every bound on a pattern is a `SyntaxError` (and a panic from `new`), never a crash. The parser runs no recursion on a pattern's nesting.
+`Regex.compile` reads text from outside, and a program stops on memory exhaustion or a stack overflow, so every bound on a pattern is a `SyntaxError` (and a panic from `new`), never a crash. The parser is a stack machine that doesn't recurse on a pattern's nesting; what does recurse on the tree (factoring an alternation's common prefixes, the simplifier, the printer) is bounded by the nesting limit, and the worst pattern of 1 MiB takes under 5 MiB of stack in a development build and 2 MiB in a release build, inside Linux's default 8 MiB.
 
 | Bound | Value | Kind |
 |---|---|---|
@@ -131,7 +131,7 @@ RE2's, as Go parses it: `.`; classes `[abc]`, `[^a-z]`, `[[:alpha:]]`, `\pL`, `\
 | Nesting of groups and operators | 1,000 levels (Go's) | `TooDeep` |
 | A repeat count, and the product of nested ones | 1,000 (Go's) | `RepeatSize` |
 | Program size | 3,355,443 instructions: Go's 128 MiB of 40-byte instructions, until this program's instruction is laid out | `TooLarge` |
-| Code points in all the pattern's classes | 4,194,304 (16 MiB of ranges) | `TooLarge` |
+| Code points in the pattern's literals and range bounds in its classes, in all | 4,194,304 (16 MiB) | `TooLarge` |
 | Capturing groups | 32 | `TooManyGroups` |
 | A DFA | 4,096 states and 4 MB, and a cap on the work of building it | none: the pattern is searched without a DFA ([below](#the-engines)) |
 

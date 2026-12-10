@@ -1,0 +1,586 @@
+// Copyright 2011 The Go Authors. All rights reserved.
+// Translated to Kova from Go's regexp/syntax (go1.26.10). Go's licence, BSD-3-Clause, is in
+// LICENSE-GO beside this file.
+// SPDX-License-Identifier: BSD-3-Clause AND Apache-2.0 WITH LLVM-exception
+
+import std
+import std::math
+import std::utf8
+
+// The syntax tree of a pattern: its nodes live in one list and name each other by position,
+// so the simplifier can share a subtree between several parents, as Go's pointers do.
+
+// An operator of the tree, listed in precedence order, tightest binding to weakest. The
+// character class operators run from simplest to most complex (`Literal`, `CharClass`,
+// `AnyCharNotNl`, `AnyChar`). `LeftParen` and `VerticalBar` live only on the parser's stack.
+enum Op implements std::Equality {
+    // Matches no strings.
+    NoMatch,
+    // Matches the empty string.
+    EmptyMatch,
+    // Matches `runes` in sequence.
+    Literal,
+    // Matches one code point of `runes`, read as ranges.
+    CharClass,
+    // Matches any character but a line feed.
+    AnyCharNotNl,
+    // Matches any character.
+    AnyChar,
+    // Matches the empty string at the beginning of a line.
+    BeginLine,
+    // Matches the empty string at the end of a line.
+    EndLine,
+    // Matches the empty string at the beginning of the text.
+    BeginText,
+    // Matches the empty string at the end of the text.
+    EndText,
+    // `\b`.
+    WordBoundary,
+    // `\B`.
+    NoWordBoundary,
+    // A group with index `cap` and maybe a name.
+    Capture,
+    // `subs[0]` zero or more times.
+    Star,
+    // `subs[0]` one or more times.
+    Plus,
+    // `subs[0]` zero or one times.
+    Quest,
+    // `subs[0]` at least `min` and at most `max` times (`NO_MAX`: no limit).
+    Repeat,
+    // The concatenation of `subs`.
+    Concat,
+    // The alternation of `subs`.
+    Alternate,
+    // An open group, on the parser's stack.
+    LeftParen,
+    // A `|`, on the parser's stack.
+    VerticalBar,
+}
+
+// The operator's place in the precedence order, which the parser and printer compare.
+fn (op: Op).rank() u8 {
+    match op {
+        Op.NoMatch => return 1
+        Op.EmptyMatch => return 2
+        Op.Literal => return 3
+        Op.CharClass => return 4
+        Op.AnyCharNotNl => return 5
+        Op.AnyChar => return 6
+        Op.BeginLine => return 7
+        Op.EndLine => return 8
+        Op.BeginText => return 9
+        Op.EndText => return 10
+        Op.WordBoundary => return 11
+        Op.NoWordBoundary => return 12
+        Op.Capture => return 13
+        Op.Star => return 14
+        Op.Plus => return 15
+        Op.Quest => return 16
+        Op.Repeat => return 17
+        Op.Concat => return 18
+        Op.Alternate => return 19
+        Op.LeftParen => return 128
+        Op.VerticalBar => return 129
+    }
+}
+
+// Whether the operator lives only on the parser's stack.
+fn (op: Op).is_pseudo() bool {
+    return op == Op.LeftParen || op == Op.VerticalBar
+}
+
+// Flags: how the parser reads a pattern, and what a node remembers of its context.
+// Case-insensitive match.
+const FOLD_CASE: u16 = 1
+// The pattern is a literal string.
+const LITERAL: u16 = 2
+// Classes like `[^a-z]` and `[[:space:]]` may match a line feed.
+const CLASS_NL: u16 = 4
+// `.` matches a line feed.
+const DOT_NL: u16 = 8
+// `^` and `$` match only at the beginning and end of the text.
+const ONE_LINE: u16 = 16
+// Repetition operators are non-greedy by default.
+const NON_GREEDY: u16 = 32
+// Perl's extensions: `\d`, `(?:`, `(?i)`, `\A`, lazy repeats and so on.
+const PERL_X: u16 = 64
+// `\p{Han}` and `\P{Han}` name Unicode classes.
+const UNICODE_GROUPS: u16 = 128
+// This `EndText` was written `$`, not `\z`.
+const WAS_DOLLAR: u16 = 256
+// Verbose: whitespace is ignored and `#` starts a comment to the end of the line, `(?x)`.
+const VERBOSE: u16 = 512
+
+const MATCH_NL: u16 = CLASS_NL | DOT_NL
+// As close to Perl as possible: the syntax `std::regex` reads.
+const PERL: u16 = CLASS_NL | ONE_LINE | PERL_X | UNICODE_GROUPS
+// POSIX's syntax.
+const POSIX: u16 = 0
+
+// `max` of a `Repeat` with no upper bound.
+const NO_MAX: i32 = -1
+
+// A node of the tree.
+struct Node {
+    op: Op,
+    flags: u16,
+    // Positions of the subexpressions in the tree's list.
+    subs: List<u32>,
+    // The code points of a `Literal`, or the ranges of a `CharClass` in pairs.
+    runes: List<u32>,
+    // The bounds of a `Repeat`; `max` is `NO_MAX` for none.
+    min: i32,
+    max: i32,
+    // The index of a `Capture` (or of a `LeftParen` that will become one; 0 for a group that
+    // doesn't capture).
+    cap: u32,
+    // The name of a `Capture`, or empty.
+    name: String,
+    // Where a `LeftParen` or `Capture` starts in the pattern, in bytes.
+    at: usize,
+}
+
+fn Node.new(op: Op) Node {
+    return Node{
+        op: op,
+        flags: 0,
+        subs: List<u32>.new(),
+        runes: List<u32>.new(),
+        min: 0,
+        max: 0,
+        cap: 0,
+        name: "",
+        at: 0,
+    }
+}
+
+// A parsed pattern: every node, and the position of the root.
+struct Regexp {
+    nodes: List<Node>,
+    root: u32,
+}
+
+// Whether the subtrees at `x` and `y` have the same structure.
+fn (t: Regexp).equal(x: u32, y: u32) bool {
+    let a: Node = t.nodes[usize(x)]
+    let b: Node = t.nodes[usize(y)]
+    if a.op != b.op {
+        return false
+    }
+    match a.op {
+        Op.EndText => {
+            // The parse flags remember whether this is \z or \Z.
+            if (a.flags & WAS_DOLLAR) != (b.flags & WAS_DOLLAR) {
+                return false
+            }
+        }
+        Op.Literal, Op.CharClass => {
+            return (a.flags & FOLD_CASE) == (b.flags & FOLD_CASE) && a.runes == b.runes
+        }
+        Op.Alternate, Op.Concat => {
+            if a.subs.len() != b.subs.len() {
+                return false
+            }
+            for i, sub in a.subs {
+                if !t.equal(sub, b.subs[i]) {
+                    return false
+                }
+            }
+        }
+        Op.Star, Op.Plus, Op.Quest => {
+            if (a.flags & NON_GREEDY) != (b.flags & NON_GREEDY) || !t.equal(a.subs[0], b.subs[0]) {
+                return false
+            }
+        }
+        Op.Repeat => {
+            if (
+                (a.flags & NON_GREEDY) != (b.flags & NON_GREEDY)
+                || a.min != b.min
+                || a.max != b.max
+                || !t.equal(a.subs[0], b.subs[0])
+            ) {
+                return false
+            }
+        }
+        Op.Capture => {
+            if a.cap != b.cap || a.name != b.name || !t.equal(a.subs[0], b.subs[0]) {
+                return false
+            }
+        }
+        _ => {}
+    }
+    return true
+}
+
+// Which flags to print around a subexpression, including groups that don't capture.
+// (?i:
+const PRINT_I: u8 = 1
+// (?m:
+const PRINT_M: u8 = 2
+// (?s:
+const PRINT_S: u8 = 4
+// )
+const PRINT_OFF: u8 = 8
+// (?: )
+const PRINT_PREC: u8 = 16
+// PRINT_I << NEG_SHIFT is (?-i:
+const NEG_SHIFT: u8 = 5
+
+// Flags that must or can't be active around a subexpression.
+struct MustCant {
+    must: u8,
+    cant: u8,
+}
+
+// Enables the flags `f` around the subexpressions `start` to `last`.
+fn add_span(start: u32, last: u32, f: u8, flags: mut Map<u32, u8>) {
+    flags->put(start, f)
+    flags->put(last, (flags.get(last) ?? 0) | PRINT_OFF)
+}
+
+// Works out the flags to print around each subexpression of the subtree at `at` into
+// `flags`, and returns the flags that must be active or can't be active around it. A
+// simplified tree can be some 3000 levels deep, so the functions this one recurses through
+// keep their frames small, the work of each operator in a function of its own.
+fn (t: Regexp).calc_flags(at: u32, flags: mut Map<u32, u8>) MustCant {
+    let op: Op = t.nodes[usize(at)].op
+    match op {
+        Op.Literal => return t.literal_flags(at)
+        Op.CharClass => return t.class_flags(at)
+        // (?-s).
+        Op.AnyCharNotNl => return MustCant{ must: 0, cant: PRINT_S }
+        // (?s).
+        Op.AnyChar => return MustCant{ must: PRINT_S, cant: 0 }
+        // (?m)^ (?m)$
+        Op.BeginLine, Op.EndLine => return MustCant{ must: PRINT_M, cant: 0 }
+        Op.EndText => {
+            if (t.nodes[usize(at)].flags & WAS_DOLLAR) != 0 {
+                // (?-m)$
+                return MustCant{ must: 0, cant: PRINT_M }
+            }
+            return MustCant{ must: 0, cant: 0 }
+        }
+        Op.Capture, Op.Star, Op.Plus, Op.Quest, Op.Repeat => {
+            return t.calc_flags(t.nodes[usize(at)].subs[0], mut flags)
+        }
+        Op.Concat, Op.Alternate => return t.list_flags(at, mut flags)
+        _ => return MustCant{ must: 0, cant: 0 }
+    }
+}
+
+// A literal that folding changes has (?i) active around it, or not.
+fn (t: Regexp).literal_flags(at: u32) MustCant {
+    let re: Node = t.nodes[usize(at)]
+    for r in re.runes {
+        if r >= MIN_FOLD && r <= MAX_FOLD && simple_fold(r) != r {
+            if (re.flags & FOLD_CASE) != 0 {
+                return MustCant{ must: PRINT_I, cant: 0 }
+            }
+            return MustCant{ must: 0, cant: PRINT_I }
+        }
+    }
+    return MustCant{ must: 0, cant: 0 }
+}
+
+// A class that folding would change can't have (?i) around it: it has been compiled out.
+fn (t: Regexp).class_flags(at: u32) MustCant {
+    let runes: []u32 = t.nodes[usize(at)].runes
+    var i: usize = 0
+    for i < runes.len() {
+        let lo: u32 = math::max(MIN_FOLD, runes[i])
+        let hi: u32 = math::min(MAX_FOLD, runes[i + 1])
+        var r: u32 = lo
+        for r <= hi {
+            var f: u32 = simple_fold(r)
+            for f != r {
+                if !(lo <= f && f <= hi) && !in_char_class(f, runes) {
+                    return MustCant{ must: 0, cant: PRINT_I }
+                }
+                f = simple_fold(f)
+            }
+            r += 1
+        }
+        i += 2
+    }
+    return MustCant{ must: 0, cant: 0 }
+}
+
+// Gathers the must and cant of each subexpression of a concatenation or alternation. At a
+// conflicting one, puts the flags around the span found so far and starts over.
+fn (t: Regexp).list_flags(at: u32, flags: mut Map<u32, u8>) MustCant {
+    let subs: []u32 = t.nodes[usize(at)].subs
+    var must: u8 = 0
+    var cant: u8 = 0
+    var all_cant: u8 = 0
+    var start: usize = 0
+    var last: usize = 0
+    var did = false
+    for i, sub in subs {
+        let sub_flags: MustCant = t.calc_flags(sub, mut flags)
+        if (must & sub_flags.cant) != 0 || (sub_flags.must & cant) != 0 {
+            if must != 0 {
+                add_span(subs[start], subs[last], must, mut flags)
+            }
+            must = 0
+            cant = 0
+            start = i
+            did = true
+        }
+        must |= sub_flags.must
+        cant |= sub_flags.cant
+        all_cant |= sub_flags.cant
+        if sub_flags.must != 0 {
+            last = i
+        }
+        if must == 0 && start == i {
+            start += 1
+        }
+    }
+    if !did {
+        // No conflicts: pass the accumulated must and cant upward.
+        return MustCant{ must: must, cant: cant }
+    }
+    if must != 0 {
+        // Conflicts found; finish the final span.
+        add_span(subs[start], subs[last], must, mut flags)
+    }
+    return MustCant{ must: 0, cant: all_cant }
+}
+
+// Writes the subtree at `at` in Perl's syntax to `b`, inside the flag groups `f_in` and those
+// `flags` gives it.
+fn (t: Regexp).write(b: mut String, at: u32, f_in: u8, flags: Map<u32, u8>) {
+    let f: u8 = open_flags(mut b, f_in | (flags.get(at) ?? 0))
+    let op: Op = t.nodes[usize(at)].op
+    match op {
+        Op.Capture => {
+            t.write_capture_open(mut b, at)
+            let sub: u32 = t.nodes[usize(at)].subs[0]
+            if t.nodes[usize(sub)].op != Op.EmptyMatch {
+                t.write(mut b, sub, flags.get(sub) ?? 0, flags)
+            }
+            b->append(")")
+        }
+        Op.Star, Op.Plus, Op.Quest, Op.Repeat => {
+            let sub: u32 = t.nodes[usize(at)].subs[0]
+            t.write(mut b, sub, t.repeated_flags(sub), flags)
+            t.write_repeat(mut b, at)
+        }
+        Op.Concat => {
+            for sub in t.nodes[usize(at)].subs {
+                t.write(mut b, sub, t.concat_flags(sub), flags)
+            }
+        }
+        Op.Alternate => {
+            for i, sub in t.nodes[usize(at)].subs {
+                if i > 0 {
+                    b->append("|")
+                }
+                t.write(mut b, sub, 0, flags)
+            }
+        }
+        _ => t.write_leaf(mut b, at)
+    }
+    close_flags(mut b, f)
+}
+
+// Opens the flag groups `f_in` asks for and gives the flags to close.
+fn open_flags(b: mut String, f_in: u8) u8 {
+    var f: u8 = f_in
+    if (f & PRINT_PREC) != 0 && (f & ~(PRINT_OFF | PRINT_PREC)) != 0 && (f & PRINT_OFF) != 0 {
+        // PRINT_PREC is redundant with other flags being added and terminated.
+        f &= ~PRINT_PREC
+    }
+    if (f & ~(PRINT_OFF | PRINT_PREC)) != 0 {
+        b->append("(?")
+        if (f & PRINT_I) != 0 {
+            b->append("i")
+        }
+        if (f & PRINT_M) != 0 {
+            b->append("m")
+        }
+        if (f & PRINT_S) != 0 {
+            b->append("s")
+        }
+        if (f & ((PRINT_M | PRINT_S) << NEG_SHIFT)) != 0 {
+            b->append("-")
+            if (f & (PRINT_M << NEG_SHIFT)) != 0 {
+                b->append("m")
+            }
+            if (f & (PRINT_S << NEG_SHIFT)) != 0 {
+                b->append("s")
+            }
+        }
+        b->append(":")
+    }
+    if (f & PRINT_PREC) != 0 {
+        b->append("(?:")
+    }
+    return f
+}
+
+// Closes the flag groups `open_flags` opened.
+fn close_flags(b: mut String, f: u8) {
+    if (f & PRINT_PREC) != 0 {
+        b->append(")")
+    }
+    if (f & PRINT_OFF) != 0 {
+        b->append(")")
+    }
+}
+
+// The group a repeated subexpression needs: a multi-character literal or an operator looser
+// than a capture.
+fn (t: Regexp).repeated_flags(sub: u32) u8 {
+    let n: Node = t.nodes[usize(sub)]
+    if n.op.rank() > Op.Capture.rank() || (n.op == Op.Literal && n.runes.len() > 1) {
+        return PRINT_PREC
+    }
+    return 0
+}
+
+// The group a subexpression of a concatenation needs: an alternation's.
+fn (t: Regexp).concat_flags(sub: u32) u8 {
+    if t.nodes[usize(sub)].op == Op.Alternate {
+        return PRINT_PREC
+    }
+    return 0
+}
+
+fn (t: Regexp).write_capture_open(b: mut String, at: u32) {
+    let name: String = t.nodes[usize(at)].name
+    if name != "" {
+        b->append("(?P<${name}>")
+    } else {
+        b->append("(")
+    }
+}
+
+// Writes the operator of a repetition.
+fn (t: Regexp).write_repeat(b: mut String, at: u32) {
+    let re: Node = t.nodes[usize(at)]
+    match re.op {
+        Op.Star => b->append("*")
+        Op.Plus => b->append("+")
+        Op.Quest => b->append("?")
+        _ => {
+            b->append("{${re.min}")
+            if re.max != re.min {
+                b->append(",")
+                if re.max >= 0 {
+                    b->append("${re.max}")
+                }
+            }
+            b->append("}")
+        }
+    }
+    if (re.flags & NON_GREEDY) != 0 {
+        b->append("?")
+    }
+}
+
+// Writes a node with no subexpressions.
+fn (t: Regexp).write_leaf(b: mut String, at: u32) {
+    let re: Node = t.nodes[usize(at)]
+    match re.op {
+        Op.NoMatch => b->append("[^\\x00-\\x{10FFFF}]")
+        Op.EmptyMatch => b->append("(?:)")
+        Op.Literal => {
+            for r in re.runes {
+                escape(mut b, r, false)
+            }
+        }
+        Op.CharClass => write_class(mut b, re.runes)
+        Op.AnyCharNotNl, Op.AnyChar => b->append(".")
+        Op.BeginLine => b->append("^")
+        Op.EndLine => b->append("$")
+        Op.BeginText => b->append("\\A")
+        Op.EndText => {
+            if (re.flags & WAS_DOLLAR) != 0 {
+                b->append("$")
+            } else {
+                b->append("\\z")
+            }
+        }
+        Op.WordBoundary => b->append("\\b")
+        Op.NoWordBoundary => b->append("\\B")
+        _ => b->append("<invalid op>")
+    }
+}
+
+fn write_class(b: mut String, rs: []u32) {
+    if rs.len() % 2 != 0 {
+        b->append("[invalid char class]")
+        return
+    }
+    b->append("[")
+    if rs.len() == 0 {
+        b->append("^\\x00-\\x{10FFFF}")
+    } else if rs[0] == 0 && rs[rs.len() - 1] == MAX_RUNE && rs.len() > 2 {
+        // Holds 0 and the largest code point: probably a negated class. Print the gaps.
+        b->append("^")
+        var i: usize = 1
+        for i < rs.len() - 1 {
+            write_range(mut b, rs[i] + 1, rs[i + 1] - 1)
+            i += 2
+        }
+    } else {
+        var i: usize = 0
+        for i < rs.len() {
+            write_range(mut b, rs[i], rs[i + 1])
+            i += 2
+        }
+    }
+    b->append("]")
+}
+
+fn write_range(b: mut String, lo: u32, hi: u32) {
+    escape(mut b, lo, lo == u32('-'))
+    if lo != hi {
+        if hi != lo + 1 {
+            b->append("-")
+        }
+        escape(mut b, hi, hi == u32('-'))
+    }
+}
+
+// The subtree at `at` in Perl's syntax, with the fewest flag groups that keep its meaning.
+fn (t: Regexp).text(at: u32) String {
+    var flags: Map<u32, u8> = Map<u32, u8>.new()
+    let found: MustCant = t.calc_flags(at, mut flags)
+    var must: u8 = found.must | ((found.cant & ~PRINT_I) << NEG_SHIFT)
+    if must != 0 {
+        must |= PRINT_OFF
+    }
+    var b: String = ""
+    t.write(mut b, at, must, flags)
+    return b
+}
+
+// Writes the code point `r` as a pattern reads it: itself where it prints, escaped where it is
+// a metacharacter or `force`, else an escape.
+fn escape(b: mut String, r: u32, force: bool) {
+    if is_print(r) {
+        if (r < 0x80 && "\\.+*?()|[]{}^$".contains(String.over([u8(r)]))) || force {
+            b->append("\\")
+        }
+        utf8::push(mut b, r)
+        return
+    }
+    match r {
+        0x07 => b->append("\\a")
+        0x0C => b->append("\\f")
+        0x0A => b->append("\\n")
+        0x0D => b->append("\\r")
+        0x09 => b->append("\\t")
+        0x0B => b->append("\\v")
+        _ => {
+            if r < 0x100 {
+                b->append("\\x${r:02x}")
+            } else {
+                b->append("\\x{${r:x}}")
+            }
+        }
+    }
+}
