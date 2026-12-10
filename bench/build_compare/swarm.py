@@ -28,13 +28,11 @@ DEFAULT_LANES = LANES[:3]  # each tool as installed; the others change one setti
 PROGRAMS = (*SIZES, ape.NAME)  # the generated program's sizes, and the real program
 WIDTHS = (1, 4, 8, 16, 32)
 LOOPS = ('build', 'test')
-# What a run measures unless a flag says otherwise. The full matrix is every lane at every width, size and round. The
-# headline is what the project README quotes: one round of the test loop; the generated program at every width with
-# the default lanes and at the widest with the tuned ones too, and the real program at the widest, default lanes.
-FULL = dict(loop='build', tests_per_unit=1, rounds=3, sizes=['hello', '1k', '10k', '50k'], widths=list(WIDTHS),
-            lanes=list(LANES))
-HEADLINE = dict(loop='test', tests_per_unit=10, rounds=1, sizes=['50k', ape.NAME], widths=[1, 4, 16],
-                lanes=list(LANES))
+# What a run measures unless a flag says otherwise. The full matrix is every lane at every width, program and round.
+# The headline is what the project README quotes and nothing else: three rounds of the test loop on the 50k program,
+# the default lanes at 1 and 16 tasks at once, and Kova alone at 1 task on each smaller size (its floor per task).
+FULL = dict(loop='build', tests_per_unit=1, rounds=3, sizes=list(PROGRAMS), widths=list(WIDTHS), lanes=list(LANES))
+HEADLINE = dict(loop='test', tests_per_unit=10, rounds=3, sizes=list(SIZES), widths=[1, 16], lanes=list(DEFAULT_LANES))
 BIN = run.BIN
 MEMORY_MAX = '18G'
 # Seconds between reads of a scope's memory.stat (REPORT.md quotes it). A read costs the worker tens of µs of CPU.
@@ -598,11 +596,18 @@ def keep_logs(root, dest):
         shutil.copy2(path, dest / path.relative_to(root))
 
 
+def quoted(sizes):
+    """The size of the generated program a headline quotes: its largest; None without one."""
+    return max((size for size in sizes if size != ape.NAME), key=list(SIZES).index, default=None)
+
+
 def plan(args):
     """Each round's cells in the order they run: (size, K, lane). Every round rotates the lane order by one. A lane
-    whose real-program build fails the end-to-end suite is left out when the run finds it, not here."""
+    whose real-program build fails the end-to-end suite is left out when the run finds it, not here. The headline runs
+    every lane at every width on its quoted size only (a tuned lane at the widest only), Kova alone at the narrowest
+    width on each smaller size, and the real program in the default lanes at the widest."""
     rounds = []
-    widest = max(args.widths)
+    widest, narrowest, top = max(args.widths), min(args.widths), quoted(args.sizes)
     for rep in range(1 if args.smoke else args.rounds):
         order = args.lanes[rep % len(args.lanes):] + args.lanes[:rep % len(args.lanes)]
         cells = []
@@ -611,9 +616,9 @@ def plan(args):
                 for lane in order:
                     if size == 'hello' and lane != 'kova':
                         continue
-                    if args.headline and (k < widest or size == ape.NAME) and lane not in DEFAULT_LANES:
-                        continue  # the headline runs the tuned lanes at its one widest cell of the generated program
-                    if args.headline and size == ape.NAME and k < widest:
+                    if args.headline and (size == ape.NAME and (k < widest or lane not in DEFAULT_LANES)
+                                          or size not in (ape.NAME, top) and (lane != 'kova' or k > narrowest)
+                                          or size == top and k < widest and lane not in DEFAULT_LANES):
                         continue
                     if lane == 'rust-shared' and k > 1 and not args.shared_k:
                         # Concurrent worktrees sharing one build directory get each other's binaries (REPORT.md).
@@ -743,10 +748,10 @@ def main():
     parser.add_argument('--gate', type=Path, default=run.ROOT / 'tools/heavy.sh', help='heavy.sh to observe')
     parser.add_argument('--smoke', action='store_true', help='one round, checksums only; use the gate test class')
     parser.add_argument('--headline', action='store_true',
-                        help='the cells the project README quotes, once, in the test loop with 10 tests per unit: '
-                        '50k at K=1 and 4 (kova, go, rust) and 16 (every lane), and ape at K=16 (kova, go, rust); '
+                        help='the cells the project README quotes, 3 rounds of the test loop with 10 tests per '
+                        'unit: 50k at K=1 and 16 (kova, go, rust), and kova alone at K=1 on hello, 1k and 10k; '
                         'records the load and gate holders instead of waiting for an idle host; flags given '
-                        'override the preset')
+                        'override the preset (the largest size given is the quoted one)')
     parser.add_argument('--loop', choices=LOOPS)
     parser.add_argument('--lanes', nargs='+', choices=LANES)
     parser.add_argument('--sizes', nargs='+', choices=PROGRAMS,
@@ -764,9 +769,6 @@ def options(args):
     for name, value in (HEADLINE if args.headline else FULL).items():
         if getattr(args, name) is None:
             setattr(args, name, value)
-    if args.headline and len([size for size in args.sizes if size != ape.NAME]) > 1:
-        raise SystemExit('--headline measures one size of the generated program: give --sizes one size, with or '
-                         'without ape; the full run (without --headline) measures several')
     return args
 
 

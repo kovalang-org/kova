@@ -66,7 +66,7 @@ The lifecycle (`swarm.py`, described in the [README](README.md)) has [results](#
 
 ## Worktree-swarm lifecycle on a real program: fairness notes
 
-The lifecycle also runs on ape, a real program (`--sizes ape`), in a section of its own after the generated program's; the headline stays the generated program's. ape is a command-line task board kept as Markdown files in a git repository ([the original](https://github.com/AaronCQL/ape), MIT). Its results follow the generated program's in [the results](#worktree-swarm-lifecycle-results).
+The lifecycle also runs on ape, a real program (`--sizes ape`), in a section of its own after the generated program's; the headline stays the generated program's. ape is a command-line task board kept as Markdown files in a git repository ([the original](https://github.com/AaronCQL/ape), MIT). Its results come from the [earlier headline run](#worktree-swarm-lifecycle-an-earlier-headline-run), after that run's tables of the generated program.
 
 - **One original, two ports by this benchmark's authors.** The [Go version](../../bench/ape/go/README.md) is the original's source at one commit, unchanged. The [Rust](../../bench/ape/rust/README.md) and [Kova](../../bench/ape/kova/README.md) versions are ports of it, written for this comparison by the authors of Kova and of this benchmark. All three use their standard library only. Equivalence is checked two ways: every Go unit test has a test of the same name in each port (snake_case in Rust) with the same cases and assertions, and the original's end-to-end suite, unmodified, runs once per run before any cell, off the clock, against each lane's unedited development and release builds; a lane whose binary fails it is reported red and not timed. Each port's README lists where its behaviour or tests differ.
 - **Program size.** Lines that are neither blank nor comments, program and unit tests apart, the end-to-end suite in neither: Go 2,910 and 3,700 (101 tests), Rust 3,303 and 5,094 (102), Kova 3,674 and 4,094 (102). Rust's extra test is the helper process of a locking test; Kova's checks its embedded text against the original's files. Each formatter wraps at 100 columns where `gofmt` doesn't wrap, which spreads the ports over more lines. The report prints these counts.
@@ -83,7 +83,143 @@ The lifecycle also runs on ape, a real program (`--sizes ape`), in a section of 
 
 ## Worktree-swarm lifecycle: results
 
-From the [headline run](README.md#headline-run): its stored receipt, [`swarm-headline.json.gz`](../results/swarm-headline.json.gz), rendered by `swarm_report.py ../results/swarm-headline.json.gz`. Its page for readers, [SWARM-HEADLINE.md](../results/SWARM-HEADLINE.md), gives the same numbers to three significant figures, with each step of a task at K=16. The cells: the test loop (each lane's test command alone after each edit) on the 50k program with 10 tests per unit, Kova, Go and Rust at K=1, 4 and 16 and Go `-trimpath` at K=16; and ape at K=16 in the default lanes. Rust with a shared build directory runs at K=1 only (fairness notes above) and a headline run has the tuned lanes at K=16 only, so it is not in this run; the other sizes, widths and the build loop are the full run's. Ratios are lane / Kova at the same width.
+From the [headline run](README.md#headline-run): its stored receipt, [`swarm-headline.json.gz`](../results/swarm-headline.json.gz), rendered by `swarm_report.py ../results/swarm-headline.json.gz`. Its page for readers, [SWARM-HEADLINE.md](../results/SWARM-HEADLINE.md), gives the same numbers to three significant figures, with each step of a task at K=16. The cells, three rounds of each: the test loop (each lane's test command alone after each edit) with 10 tests per unit, on the 50k program with Kova, Go and Rust at K=1 and 16, and with Kova alone at K=1 on `hello`, 1k and 10k, which gives the Kova floor per task at the end. K=4, the tuned lanes and ape are the full run's; an earlier headline run measured them, [below](#worktree-swarm-lifecycle-an-earlier-headline-run). Ratios are lane / Kova at the same width.
+
+Run started 2026-12-10, 38 minutes; a headline run (`--headline`). Test run after each edit; 3 rounds per cell. Kova compiler `e9a8ee780` (ReleaseFast), built with Zig 0.17.1, at benchmark checkout `a04a9be06bd3`. Toolchains: go version go1.26.10-X:nodwarf5 linux/amd64; rustc 1.98.0 (88d9e12ae 2026-08-18); cargo 1.98.0 (797e8a9bc 2026-08-05); Zig 0.17.1; git version 2.56.0. Host: AMD Ryzen 5 8600G w/ Radeon 760M Graphics, every one of its 12 logical CPUs available to the tasks; 30.4 GiB of memory; Linux 7.2.13-100.fc43.x86_64; worktrees on btrfs (compress=zstd:1). Cells ran one at a time. No cell ran beside other work: no `tools/heavy.sh` ticket holder before, during or after any cell, and the host's other processes used at most 4.0% of its CPU time during any cell's development loop or release builds (a cell is marked above 5%). Group peak process memory is read every 5 ms, so it is a lower bound; what each memory column counts: the fairness notes.
+
+### 1k: development loop
+
+| Lane | K | Task wall s (median) | Task wall s (p95) | Wall to last s | Total CPU s | Group peak MiB | Group peak process memory MiB | Tasks/hour | First test run s (median) | Edit test run s (median) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Kova | 1 | 0.559 | 0.561 | 0.559 [0.558, 0.561] | 0.735 [0.729, 0.738] | 36.770 [36.648, 36.938] | 31.340 [30.281, 31.844] | 6,445 | 0.025 | 0.026 |
+
+### 1k: release build at the end
+
+| Lane | K | Wall to last s | Total CPU s | Group peak MiB | Group peak process memory MiB | Build wall s (median) |
+| --- | --- | --- | --- | --- | --- | --- |
+| Kova | 1 | 0.048 [0.045, 0.048] | 0.042 [0.041, 0.044] | 37.605 [37.547, 37.797] | 35.926 [35.523, 35.930] | 0.047 |
+
+### 1k: disk at the end of the tasks (allocated MiB, and on disk here)
+
+Allocated bytes are uncompressed: what a filesystem that doesn't compress (ext4; APFS and NTFS by default) holds for these files. On disk here (btrfs zstd:1): what this host's disk holds for the same files after its filesystem compressed them, an extent shared between files (a copy the filesystem cloned) counted once, read with `compsize`. Two things weigh on it beside the files' contents. Go's linker reserves its executable's space before writing it, and btrfs doesn't compress data written into reserved space; each cell keeps its temporary files on the same disk, so `go build` moves the executable into the worktree as the linker wrote it, uncompressed (with temporary files on another filesystem, such as a `/tmp` in memory, `go build` copies it and the copy compresses). And the generated program's modules are near-copies of one another, so Kova's executable of it, much of whose machine code repeats, compresses far more than a real program's would.
+
+| Lane | K | Sources per worktree MiB | Tool output per worktree MiB | Worktree MiB | Worktree on disk here (btrfs zstd:1) MiB | Machine-level growth MiB | Machine-level growth on disk here (btrfs zstd:1) MiB | Main checkout output MiB |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Kova | 1 | 0.078 | 0.270 | 0.348 | 0.122 | 0.398 | 0.152 | 0.355 |
+
+### 1k: tests run per test command (median [min, max] of all)
+
+Each tool's default replays passing tests its own way, so the lanes' test commands run different numbers of tests: `go test` replays a package whose test binary and inputs are unchanged, `kova test` a test that takes no real `Io` and whose code is unchanged, `cargo test` none. Kova's replays and those of Go with `-trimpath` are machine-wide, so a new worktree replays what the main checkout passed.
+
+| Lane | K | First run in the worktree | After a leaf edit | After a core edit | After a signature edit |
+| --- | --- | --- | --- | --- | --- |
+| Kova | 1 | 0 [0, 0] of 41 | 11 [11, 11] of 41 | 26 [11, 41] of 41 | 21 [21, 21] of 41 |
+
+### 10k: development loop
+
+| Lane | K | Task wall s (median) | Task wall s (p95) | Wall to last s | Total CPU s | Group peak MiB | Group peak process memory MiB | Tasks/hour | First test run s (median) | Edit test run s (median) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Kova | 1 | 2.170 | 2.173 | 2.170 [2.134, 2.173] | 2.535 [2.493, 2.536] | 75.484 [75.266, 75.969] | 69.145 [68.387, 69.809] | 1,659 | 0.092 | 0.103 |
+
+### 10k: release build at the end
+
+| Lane | K | Wall to last s | Total CPU s | Group peak MiB | Group peak process memory MiB | Build wall s (median) |
+| --- | --- | --- | --- | --- | --- | --- |
+| Kova | 1 | 0.196 [0.192, 0.207] | 0.191 [0.187, 0.202] | 72.578 [72.371, 73.004] | 68.930 [68.211, 70.152] | 0.195 |
+
+### 10k: disk at the end of the tasks (allocated MiB, and on disk here)
+
+Allocated bytes are uncompressed: what a filesystem that doesn't compress (ext4; APFS and NTFS by default) holds for these files. On disk here (btrfs zstd:1): what this host's disk holds for the same files after its filesystem compressed them, an extent shared between files (a copy the filesystem cloned) counted once, read with `compsize`. Two things weigh on it beside the files' contents. Go's linker reserves its executable's space before writing it, and btrfs doesn't compress data written into reserved space; each cell keeps its temporary files on the same disk, so `go build` moves the executable into the worktree as the linker wrote it, uncompressed (with temporary files on another filesystem, such as a `/tmp` in memory, `go build` copies it and the copy compresses). And the generated program's modules are near-copies of one another, so Kova's executable of it, much of whose machine code repeats, compresses far more than a real program's would.
+
+| Lane | K | Sources per worktree MiB | Tool output per worktree MiB | Worktree MiB | Worktree on disk here (btrfs zstd:1) MiB | Machine-level growth MiB | Machine-level growth on disk here (btrfs zstd:1) MiB | Main checkout output MiB |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Kova | 1 | 0.441 | 1.113 | 1.555 | 0.201 | 0.406 | 0.157 | 1.207 |
+
+### 10k: tests run per test command (median [min, max] of all)
+
+Each tool's default replays passing tests its own way, so the lanes' test commands run different numbers of tests: `go test` replays a package whose test binary and inputs are unchanged, `kova test` a test that takes no real `Io` and whose code is unchanged, `cargo test` none. Kova's replays and those of Go with `-trimpath` are machine-wide, so a new worktree replays what the main checkout passed.
+
+| Lane | K | First run in the worktree | After a leaf edit | After a core edit | After a signature edit |
+| --- | --- | --- | --- | --- | --- |
+| Kova | 1 | 0 [0, 0] of 101 | 11 [11, 11] of 101 | 56 [11, 101] of 101 | 31 [31, 31] of 101 |
+
+### 50k: development loop
+
+| Lane | K | Task wall s (median) | Task wall s (p95) | Wall to last s | Total CPU s | Group peak MiB | Group peak process memory MiB | Tasks/hour | First test run s (median) | Edit test run s (median) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Kova | 1 | 9.291 | 9.315 | 9.291 [9.280, 9.315] | 10.418 [10.400, 10.453] | 243.539 [241.348, 245.766] | 234.707 [232.965, 234.996] | 387 | 0.405 | 0.442 |
+| Go | 1 | 25.504 · 2.745× | 25.823 | 25.504 [25.210, 25.823] | 259.746 [255.813, 264.715] · 24.933× | 781.496 [773.086, 823.195] · 3.209× | 348.289 [341.852, 349.188] · 1.484× | 141 | 2.123 | 0.665 |
+| Rust | 1 | 18.320 · 1.972× | 18.387 | 18.320 [18.301, 18.387] | 34.403 [34.077, 34.428] · 3.302× | 388.473 [387.000, 405.391] · 1.595× | 336.398 [334.797, 337.020] · 1.433× | 197 | 2.999 | 0.754 |
+| Kova | 16 | 22.380 | 22.846 | 22.834 [22.572, 22.932] | 264.922 [260.387, 265.301] | 2,717.605 [2,694.941, 2,753.051] | 2,669.961 [2,641.504, 2,710.617] | 2,523 | 0.850 | 1.056 |
+| Go | 16 | 399.238 · 17.839× | 404.886 | 401.591 [400.981, 405.647] | 4,562.187 [4,560.584, 4,614.729] · 17.221× | 9,706.156 [9,694.238, 9,840.711] · 3.572× | 5,274.875 [4,819.309, 5,286.992] · 1.976× | 143 | 37.357 | 15.139 |
+| Rust | 16 | 66.833 · 2.986× | 67.706 | 67.687 [67.484, 67.734] | 772.948 [772.680, 776.562] · 2.918× | 5,273.801 [4,975.566, 5,440.414] · 1.941× | 4,619.238 [4,205.770, 4,851.324] · 1.730× | 851 | 12.144 | 2.734 |
+
+Kova at K=16: 3 of 48 worktree adds retried (3 retries), on the task's clock.
+
+Go at K=16: 2 of 48 worktree adds retried (2 retries), on the task's clock.
+
+Rust at K=16: 1 of 48 worktree adds retried (1 retry), on the task's clock.
+
+### 50k: release build at the end
+
+| Lane | K | Wall to last s | Total CPU s | Group peak MiB | Group peak process memory MiB | Build wall s (median) |
+| --- | --- | --- | --- | --- | --- | --- |
+| Kova | 1 | 0.880 [0.872, 0.892] | 0.860 [0.856, 0.865] | 224.113 [224.000, 224.441] | 217.527 [217.520, 217.527] | 0.878 |
+| Go | 1 | 0.131 [0.129, 0.139] | 0.238 [0.233, 0.244] · 0.276× | 63.363 [62.719, 63.559] · 0.283× | 55.871 [54.789, 55.883] · 0.257× | 0.128 |
+| Rust | 1 | 11.610 [11.579, 11.648] | 81.966 [81.908, 82.071] · 95.265× | 980.543 [977.973, 995.820] · 4.375× | 977.660 [971.457, 993.047] · 4.494× | 11.607 |
+| Kova | 16 | 2.189 [2.122, 2.213] | 23.192 [23.185, 23.348] | 2,979.066 [2,977.246, 3,002.277] | 2,969.906 [2,968.719, 2,994.387] | 1.954 |
+| Go | 16 | 0.466 [0.466, 0.471] | 5.001 [4.996, 5.014] · 0.216× | 653.918 [640.098, 668.035] · 0.220× | 626.293 [617.648, 628.289] · 0.211× | 0.431 |
+| Rust | 16 | 138.727 [138.522, 138.750] | 1,626.975 [1,623.208, 1,627.461] · 70.151× | 10,335.469 [9,891.871, 10,840.223] · 3.469× | 10,316.000 [9,872.664, 10,816.277] · 3.474× | 137.938 |
+
+### 50k: disk at the end of the tasks (allocated MiB, and on disk here)
+
+Allocated bytes are uncompressed: what a filesystem that doesn't compress (ext4; APFS and NTFS by default) holds for these files. On disk here (btrfs zstd:1): what this host's disk holds for the same files after its filesystem compressed them, an extent shared between files (a copy the filesystem cloned) counted once, read with `compsize`. Two things weigh on it beside the files' contents. Go's linker reserves its executable's space before writing it, and btrfs doesn't compress data written into reserved space; each cell keeps its temporary files on the same disk, so `go build` moves the executable into the worktree as the linker wrote it, uncompressed (with temporary files on another filesystem, such as a `/tmp` in memory, `go build` copies it and the copy compresses). And the generated program's modules are near-copies of one another, so Kova's executable of it, much of whose machine code repeats, compresses far more than a real program's would.
+
+| Lane | K | Sources per worktree MiB | Tool output per worktree MiB | Worktree MiB | Worktree on disk here (btrfs zstd:1) MiB | Machine-level growth MiB | Machine-level growth on disk here (btrfs zstd:1) MiB | Main checkout output MiB |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Kova | 1 | 2.160 | 4.855 | 7.016 | 0.603 | 0.441 | 0.194 | 4.984 |
+| Go | 1 | 1.969 | 5.008 | 6.977 · 0.994× | 5.222 · 8.663× | 403.625 · 914.407× | 55.452 · 286.342× | 5.008 |
+| Rust | 1 | 1.773 | 136.293 | 138.066 · 19.680× | 62.125 · 103.061× | — | — | 145.797 |
+| Kova | 16 | 2.160 | 4.855 | 7.016 | 0.603 | 1.250 | 1.002 | 4.984 |
+| Go | 16 | 1.969 | 5.008 | 6.977 · 0.994× | 5.222 · 8.663× | 6,459.504 · 5167.603× | 886.405 · 884.415× | 5.008 |
+| Rust | 16 | 1.773 | 136.289 | 138.062 · 19.679× | 62.266 · 103.294× | — | — | 145.797 |
+
+### 50k: tests run per test command (median [min, max] of all)
+
+Each tool's default replays passing tests its own way, so the lanes' test commands run different numbers of tests: `go test` replays a package whose test binary and inputs are unchanged, `kova test` a test that takes no real `Io` and whose code is unchanged, `cargo test` none. Kova's replays and those of Go with `-trimpath` are machine-wide, so a new worktree replays what the main checkout passed.
+
+| Lane | K | First run in the worktree | After a leaf edit | After a core edit | After a signature edit |
+| --- | --- | --- | --- | --- | --- |
+| Kova | 1 | 0 [0, 0] of 501 | 11 [11, 11] of 501 | 256 [11, 501] of 501 | 101 [101, 101] of 501 |
+| Go | 1 | 501 [501, 501] of 501 | 11 [11, 11] of 501 | 256 [11, 501] of 501 | 101 [101, 101] of 501 |
+| Rust | 1 | 501 [501, 501] of 501 | 501 [501, 501] of 501 | 501 [501, 501] of 501 | 501 [501, 501] of 501 |
+| Kova | 16 | 0 [0, 0] of 501 | 11 [11, 11] of 501 | 256 [11, 501] of 501 | 101 [101, 101] of 501 |
+| Go | 16 | 501 [501, 501] of 501 | 11 [11, 11] of 501 | 256 [11, 501] of 501 | 101 [101, 101] of 501 |
+| Rust | 16 | 501 [501, 501] of 501 | 501 [501, 501] of 501 | 501 [501, 501] of 501 | 501 [501, 501] of 501 |
+
+### Test runs by edit kind at K=1 (median wall s / CPU s)
+
+| Lane | Size | First test run | Leaf body edit | Core body edit | Core signature edit |
+| --- | --- | --- | --- | --- | --- |
+| Kova | hello | 0.012 / 0.012 | 0.012 / 0.012 | 0.012 / 0.012 | 0.012 / 0.012 |
+| Kova | 1k | 0.025 / 0.025 | 0.026 / 0.033 | 0.027 / 0.040 | 0.026 / 0.037 |
+| Kova | 10k | 0.092 / 0.091 | 0.102 / 0.113 | 0.103 / 0.139 | 0.103 / 0.126 |
+| Kova | 50k | 0.405 / 0.403 | 0.440 / 0.453 | 0.457 / 0.629 | 0.447 / 0.522 |
+| Go | 50k | 2.123 / 22.506 | 0.583 / 5.368 | 2.044 / 21.819 | 2.118 / 22.442 |
+| Rust | 50k | 2.999 / 5.724 | 0.754 / 1.351 | 0.746 / 1.347 | 0.824 / 1.740 |
+
+### Kova floor per task
+
+| Size | K | Hello task CPU s | Task CPU s | Floor share | Grows with the program s |
+| --- | --- | --- | --- | --- | --- |
+| 1k | 1 | 0.258 | 0.735 | 35% | 0.477 |
+| 10k | 1 | 0.258 | 2.535 | 10% | 2.277 |
+| 50k | 1 | 0.258 | 10.418 | 2% | 10.159 |
+
+
+## Worktree-swarm lifecycle: an earlier headline run
+
+From an earlier headline run of a wider preset, one round of each cell, with an older compiler: its stored receipt, [`swarm-headline-2f58852fa.json.gz`](../results/swarm-headline-2f58852fa.json.gz), and its page, [SWARM-HEADLINE-2f58852fa.md](../results/SWARM-HEADLINE-2f58852fa.md). It has the cells the run above doesn't: Kova, Go and Rust at K=4 and Go `-trimpath` at K=16 on the 50k program, and ape at K=16 in the default lanes. Its 50k cells at K=1 and 16 are the run above's, measured once with the older compiler; the run above replaces them. It read disk use as allocated bytes only.
 
 Run started 2026-12-10, 47 minutes; a headline run (`--headline`). Test run after each edit; 1 round per cell, so values are single readings without a spread. Kova compiler `2f58852fa` (ReleaseFast), built with Zig 0.17.1, at benchmark checkout `2f58852fa23e`. Toolchains: go version go1.26.10-X:nodwarf5 linux/amd64; rustc 1.98.0 (88d9e12ae 2026-08-18); cargo 1.98.0 (797e8a9bc 2026-08-05); Zig 0.17.1; git version 2.56.0. Host: AMD Ryzen 5 8600G w/ Radeon 760M Graphics, every one of its 12 logical CPUs available to the tasks; 30.4 GiB of memory; Linux 7.2.13-100.fc43.x86_64; worktrees on btrfs. Cells ran one at a time. No cell ran beside other work: no `tools/heavy.sh` ticket holder before, during or after any cell, and the host's other processes used at most 0.4% of its CPU time during any cell's development loop or release builds (a cell is marked above 5%). Group peak process memory is read every 5 ms, so it is a lower bound; what each memory column counts: the fairness notes.
 
@@ -189,5 +325,6 @@ Measured after the tasks, off the clock, in one worktree per cell: three more ed
 | Kova | 16 | 0.118 / 0.110 | none: one command builds and runs | 2.026 / 6.053 | 78 of 102 |
 | Go | 16 | 0.261 / 0.607 | 0.350 / 1.796 | 4.129 / 5.118 | 73 of 101 |
 | Rust | 16 | 0.271 / 0.408 | 0.400 / 0.621 | 2.065 / 6.075 | 102 of 102 |
+
 
 [Rerun instructions](README.md).

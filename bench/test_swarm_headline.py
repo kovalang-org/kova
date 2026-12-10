@@ -56,39 +56,48 @@ def old_plan(args):
 
 class PlanTest(unittest.TestCase):
     def test_headline_preset(self):
-        for smoke in False, True:
-            args = parsed(headline=True, smoke=smoke)
-            self.assertEqual((args.loop, args.tests_per_unit, args.rounds), ('test', 10, 1))
-            default = ['kova', 'go', 'rust']
-            self.assertEqual(plan(args), [[*(('50k', 1, lane) for lane in default),
-                                           *(('50k', 4, lane) for lane in default),
-                                           *(('50k', 16, lane) for lane in default), ('50k', 16, 'go-trimpath'),
-                                           *((REAL, 16, lane) for lane in default)]])
+        """The cells the README quotes, three rounds, lanes rotated per round; Kova's floor at each smaller size."""
+        args = parsed(headline=True)
+        self.assertEqual((args.loop, args.tests_per_unit, args.rounds), ('test', 10, 3))
+
+        def cells(order):
+            return [('hello', 1, 'kova'), ('1k', 1, 'kova'), ('10k', 1, 'kova'),
+                    *(('50k', 1, lane) for lane in order), *(('50k', 16, lane) for lane in order)]
+
+        self.assertEqual(plan(args), [cells(['kova', 'go', 'rust']), cells(['go', 'rust', 'kova']),
+                                      cells(['rust', 'kova', 'go'])])
+        self.assertEqual(plan(parsed(headline=True, smoke=True)), plan(args)[:1])
         # Shared Cargo build directories at K > 1 only when asked for, as in the full run.
-        self.assertIn(('50k', 16, 'rust-shared'), plan(parsed(headline=True, shared_k=True))[0])
+        lanes = ['kova', 'rust-shared']
+        self.assertNotIn(('50k', 16, 'rust-shared'), plan(parsed(headline=True, lanes=lanes))[0])
+        self.assertIn(('50k', 16, 'rust-shared'), plan(parsed(headline=True, lanes=lanes, shared_k=True))[0])
 
     def test_flags_override_the_headline_preset(self):
-        args = parsed(headline=True, smoke=True, sizes=['1k', REAL], widths=[1, 2])
-        self.assertEqual(plan(args), [[('1k', 1, 'kova'), ('1k', 1, 'go'), ('1k', 1, 'rust'), ('1k', 2, 'kova'),
-                                       ('1k', 2, 'go'), ('1k', 2, 'rust'), ('1k', 2, 'go-trimpath'),
+        """The largest size given is the quoted one; tuned lanes there at the widest only; ape at the widest."""
+        args = parsed(headline=True, smoke=True, sizes=['hello', '1k', REAL], widths=[1, 2], lanes=list(LANES[:4]))
+        self.assertEqual(plan(args), [[('hello', 1, 'kova'), ('1k', 1, 'kova'), ('1k', 1, 'go'), ('1k', 1, 'rust'),
+                                       ('1k', 2, 'kova'), ('1k', 2, 'go'), ('1k', 2, 'rust'), ('1k', 2, 'go-trimpath'),
                                        (REAL, 2, 'kova'), (REAL, 2, 'go'), (REAL, 2, 'rust')]])
-        args = parsed(headline=True, lanes=['kova', 'go-trimpath'], loop='build', rounds=2)
+        args = parsed(headline=True, lanes=['kova', 'go-trimpath'], loop='build', rounds=2, widths=[4, 1])
         self.assertEqual((args.loop, args.rounds, args.tests_per_unit), ('build', 2, 10))
-        self.assertEqual([cells[:2] for cells in plan(args)], [[('50k', 1, 'kova'), ('50k', 4, 'kova')]] * 2)
-        with self.assertRaisesRegex(SystemExit, 'one size'):
-            parsed(headline=True, sizes=['1k', '10k'])
+        floor = [('hello', 1, 'kova'), ('1k', 1, 'kova'), ('10k', 1, 'kova')]
+        self.assertEqual(plan(args), [[*floor, ('50k', 4, 'kova'), ('50k', 4, 'go-trimpath'), ('50k', 1, 'kova')],
+                                      [*floor, ('50k', 4, 'go-trimpath'), ('50k', 4, 'kova'), ('50k', 1, 'kova')]])
+        self.assertEqual(plan(parsed(headline=True, sizes=['10k', '1k'], widths=[16], lanes=['go', 'kova']))[0],
+                         [('10k', 16, 'go'), ('10k', 16, 'kova'), ('1k', 16, 'kova')])
 
     def test_full_plan_is_unchanged(self):
         args = parsed()
         self.assertEqual((args.loop, args.tests_per_unit, args.rounds, args.sizes, args.widths, args.lanes),
-                         ('build', 1, 3, ['hello', '1k', '10k', '50k'], list(WIDTHS), list(LANES)))
-        self.assertEqual(sum(map(len, plan(args))), 3 * (5 + 3 * (5 * 4 + 1)))
+                         ('build', 1, 3, ['hello', '1k', '10k', '50k', REAL], list(WIDTHS), list(LANES)))
+        # ape, K=4 and the tuned lanes are the full run's.
+        self.assertEqual(sum(map(len, plan(args))), 3 * (5 + 4 * (5 * 4 + 1)))
         for given in ({}, dict(smoke=True), dict(shared_k=True), dict(loop='test', sizes=[REAL], widths=[1, 8, 16]),
                       dict(sizes=['10k'], widths=[1, 8], lanes=['rust-shared', 'go', 'kova'], rounds=5)):
             with self.subTest(given=given):
                 args = parsed(**given)
                 self.assertEqual(plan(args), old_plan(args))
-        self.assertEqual(FULL['sizes'], [size for size in PROGRAMS if size != REAL])
+        self.assertEqual(FULL['sizes'], list(PROGRAMS))
 
 
 class FakeWatch:
@@ -165,7 +174,7 @@ class AdmissionTest(unittest.TestCase):
     def test_the_headline_records_instead_of_waiting(self):
         # No holder at the start; one appears during the cell and the load is high: the cell is kept, once.
         watch = FakeWatch([[], [], ['holding cases pid=3']])
-        ran, slept, receipt = self.matrix(watch, [40.0, 40.0], headline=True)
+        ran, slept, receipt = self.matrix(watch, [40.0, 40.0], headline=True, rounds=1)
         self.assertEqual((len(ran), slept, receipt['discarded']), (1, [], []))
         [kept] = receipt['cells']
         self.assertEqual((kept['load_before'][0], kept['holders_after']), (40.0, ['holding cases pid=3']))
@@ -294,7 +303,10 @@ class PageTest(unittest.TestCase):
         # Disk: 16 worktrees of 2 MiB and 10 MiB of cache growth; default Cargo keeps no machine-level state.
         self.assertIn('| Kova | 2.00 | 10.0 | 42.0 |', text)
         self.assertIn('| Rust | 4.00 · 2.0× | none | 64.0 · 1.5× |', text)
-        self.assertIn('Not in this receipt: the run measured the generated program only.', text)
+        self.assertIn('This run, 1 round: the 50k program: Kova, Go and Rust with 1, 4 and 16 tasks at once and Go '
+                      '`-trimpath` with 16 tasks at once.', text)
+        self.assertNotIn('## A real program', text)
+        self.assertNotIn('earlier run', text)
         self.assertIn('The load peaked at 3.5, after Kova 50k at K=1;', text)
         self.assertIn('at 16 tasks the lanes ran in this order: Kova, Go, Rust, Go `-trimpath`.', text)
         self.assertIn('Marked: Kova 50k at K=4: other processes used 25.0% of the host\'s CPU time during its '
@@ -308,6 +320,54 @@ class PageTest(unittest.TestCase):
         self.assertNotIn('Untimed check', text)
         # One round: no ranges, no long decimals.
         self.assertIsNone(re.search(r'\[\d|\d\.\d{4}', text))
+
+    def test_rounds_give_a_spread_and_the_page_names_its_cells_and_an_earlier_runs(self):
+        """The preset's receipt: three rounds of the default lanes at K=1 and 16 on 50k, Kova alone at K=1 on the
+        smaller sizes; an earlier receipt with K=4, Go `-trimpath` and ape."""
+        cells = []
+        for r, f in enumerate((1, 1.25, .75)):
+            for size, k, lane in [('hello', 1, 'kova'), ('1k', 1, 'kova'), ('10k', 1, 'kova'),
+                                  *(('50k', k, lane) for k in (1, 16) for lane in ('kova', 'go', 'rust'))]:
+                c = fixture_cell(lane, size, k, here=True)
+                c['round'] = r
+                c['dev']['wall_ns'] = int(c['dev']['wall_ns'] * f)
+                c['disk']['on_disk']['disk'] = int(c['disk']['on_disk']['disk'] * f)
+                cells.append(c)
+        data = dict(fixture(here=True), cells=cells, sizes=['hello', '1k', '10k', '50k'], widths=[1, 16],
+                    lanes=['kova', 'go', 'rust'])
+        earlier = fixture(real=True)
+        earlier['date'] = '2026-12-09T02:42:07+08:00'
+        earlier['tools']['kova_revision'] = ['fedcba987654', 'ReleaseFast']
+        text = page(data, (earlier, 'SWARM-EARLIER.md'))
+        self.assertIn('This run, 3 rounds (the 3 values\' median [lowest, highest] in the tables): the 50k program: '
+                      'Kova, Go and Rust with 1 and 16 tasks at once; the hello, 1k and 10k programs: Kova alone with '
+                      '1 task at once. Kova\'s cells on smaller programs give its fixed cost per task', text)
+        # Wall 64 s at the first round, × 1.25 and × 0.75 after; CPU the same each round; a ratio of the medians.
+        self.assertIn('| Kova | 64.0 [48.0, 80.0] | 900 [720, 1,200] | 512 [512, 512] | 100 [100, 100] | 50.0 [50.0, '
+                      '50.0] | 2.00 | 10.0 [10.0, 10.0] |', text)
+        self.assertIn('| Go | 128 [96.0, 160] · 2.0× |', text)
+        self.assertIn('| 1 | Rust | 192 [144, 240] · 3.0× |', text)
+        self.assertIn('## 1 and 16 tasks at once', text)
+        # Disk: a worktree pooled over the rounds' worktrees, the totals per round.
+        self.assertIn('| Kova | 2.00 | 1.00 | 10.0 [10.0, 10.0] | 2.00 [2.00, 2.00] | 42.0 [42.0, 42.0] | 17.5 [12.1, '
+                      '22.9] |', text)
+        self.assertIn('over the 16 tasks of each of the 3 rounds', text)
+        self.assertIn('3 rounds: each cell ran 3 times.', text)
+        self.assertIn('at 16 tasks the lanes ran in this order in the first round, each later round starting one lane '
+                      'further on: Kova, Go, Rust.', text)
+        self.assertNotIn('Rows marked tuned', text)
+        self.assertIn('so it runs at K=1 only. Neither is in this run: see the [earlier run]', text)
+        self.assertIn('An earlier run has more cells: [below](#cells-from-an-earlier-run).', text)
+        earlier_section = text.split('## Cells from an earlier run')[1].split('## How it was measured')[0]
+        self.assertIn('An earlier headline run measured cells this one doesn\'t: the 50k program: Kova, Go and Rust with '
+                      '4 tasks at once and Go `-trimpath` with 16 tasks at once; ape: Kova, Go and Rust with 16 tasks '
+                      'at once. It ran on 2026-12-09 with compiler `fedcba987` (ReleaseFast), 1 round', earlier_section)
+        self.assertIn('[its page](SWARM-EARLIER.md)', earlier_section)
+        self.assertNotIn('## A real program', text)
+        # Without the earlier receipt: no such section; the full tables give Kova's floor per size.
+        self.assertNotIn('earlier run', page(data).lower())
+        floor = swarm_report.tables(data).split('### Kova floor per task')[1]
+        self.assertIn('| 50k | 1 |', floor)
 
     def test_bytes_on_this_disk_beside_allocated_bytes_where_the_receipt_has_them(self):
         here = 'On disk here (btrfs zstd:1) MiB'
@@ -480,17 +540,24 @@ class StoreTest(unittest.TestCase):
         self.assertNotIn(str(Path.home()), json.dumps(stored))
         self.assertEqual(page(stored), page(strip(data, run)))
 
-    def test_published_page_matches_its_receipt(self):
-        path = BENCH / 'results/swarm-headline.json.gz'
-        if not path.exists():
-            self.skipTest('no published worktree-swarm headline receipt')
-        data = read_receipt(path)
-        self.assertEqual(page(data), (BENCH / 'results/SWARM-HEADLINE.md').read_text())
-        # REPORT.md's lifecycle results are the same receipt's tables.
-        self.assertTrue('\n\n' + swarm_report.tables(data) in (BENCH / 'build_compare/REPORT.md').read_text(),
-                        'rerender REPORT.md\'s lifecycle results: swarm_report.py ' + str(path))
-        self.assertNotIn(str(Path.home()), json.dumps(data))
-        self.assertEqual(data, strip(data, Path(tempfile.gettempdir()) / 'nonexistent'))
+    def test_published_pages_match_their_receipts(self):
+        """The current headline receipt's page points to the earlier run's for the cells only it has; REPORT.md's
+        lifecycle results are both receipts' tables."""
+        results = BENCH / 'results'
+        earlier = 'SWARM-HEADLINE-2f58852fa.md'
+        published = [(results / 'swarm-headline-2f58852fa.json.gz', results / earlier, None),
+                     (results / 'swarm-headline.json.gz', results / 'SWARM-HEADLINE.md', earlier)]
+        report = (BENCH / 'build_compare/REPORT.md').read_text()
+        for path, rendered, link in published:
+            with self.subTest(receipt=path.name):
+                if not path.exists():
+                    self.skipTest(f'no published receipt {path.name}')
+                data = read_receipt(path)
+                self.assertEqual(page(data, link and (read_receipt(published[0][0]), link)), rendered.read_text())
+                self.assertTrue('\n\n' + swarm_report.tables(data) in report,
+                                'rerender REPORT.md\'s lifecycle results: swarm_report.py ' + str(path))
+                self.assertNotIn(str(Path.home()), json.dumps(data))
+                self.assertEqual(data, strip(data, Path(tempfile.gettempdir()) / 'nonexistent'))
 
 
 class OthersTest(unittest.TestCase):
