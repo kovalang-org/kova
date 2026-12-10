@@ -14,6 +14,7 @@ const Type = C.Type;
 const Path = @import("flow.zig").Path;
 const Checker = @import("../checker.zig").Checker;
 const twins = @import("twins.zig");
+const statements = @import("statements.zig");
 const writable = @import("../checker.zig").Checker.writable;
 const placeIn = @import("../checker.zig").Checker.placeIn;
 const WritablePlace = views.WritablePlace;
@@ -332,6 +333,12 @@ pub fn standPlace(c: *Checker, a: ast.Assign, root: *const ast.Expr) !?u32 {
         if (pre == null) try c.argAlone(a.value);
         if (v.type.isUnion()) {
             try c.resultUse(root, v.type);
+            return null;
+        }
+        // `next(p).* = v`, C's `*next(p) = v`: written through the raw pointer it gives.
+        const star = statements.cStar(a.target);
+        if (c.table.list.pointee(v.type) != null and stripParens(a.target.wholeWrite() orelse star orelse a.target) == root) {
+            _ = try statements.pointerWrite(c, a, root, v.type, star != null);
             return null;
         }
         const symbol = if (a.op) |op| try c.print("{s}=", .{op.symbol()}) else "=";

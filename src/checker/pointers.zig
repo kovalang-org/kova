@@ -778,6 +778,12 @@ fn addressFix(c: *Checker, place: *const ast.Expr, base: *const ast.Expr, t: Typ
 /// `ptr::read(p)`, and of Rust's `*p.add(i)`, `ptr::read(ptr::add(p, i))`; of any other
 /// value it is the value itself.
 pub fn dereference(c: *Checker, e: *const ast.Expr) !*C.Expr {
+    return dereferenceIn(c, e, e);
+}
+
+/// `dereference` of `e` written inside `whole`, the parentheses around it, as C's
+/// `(*p).x` is: the fix writes over them.
+pub fn dereferenceIn(c: *Checker, e: *const ast.Expr, whole: *const ast.Expr) !*C.Expr {
     const u = e.kind.unary;
     const x = c.source(u.operand);
     const operand = stripParens(u.operand);
@@ -785,12 +791,12 @@ pub fn dereference(c: *Checker, e: *const ast.Expr) !*C.Expr {
     const t = if (operand.kind == .name) (if (c.findLocal(operand.kind.name)) |i| c.locals.items[i].type else Type.err) else (try c.expr(u.operand, null)).type;
     const added = if (t == .err) try rustAdd(c, operand) else null;
     if (added != null or (t != .err and c.table.list.pointee(t) != null)) {
-        try c.reportEdit(u.op_start, "dereference", "there is no dereference: what a raw pointer points to is read with `ptr::read(p)`, which copies it, and marks its line", .{ .start = e.start, .end = e.end, .text = try c.print("ptr::read({s})", .{added orelse x}), .import = "std::ptr" });
+        try c.reportEdit(u.op_start, "dereference", "there is no dereference: what a raw pointer points to is read with `ptr::read(p)`, which copies it, and marks its line", .{ .start = whole.start, .end = whole.end, .text = try c.print("ptr::read({s})", .{added orelse x}), .import = "std::ptr" });
     } else if (u.op == .deref_after) {
         // Zig's `p.*` outside the left of `=`: the whole write through a view stands only there.
-        try c.reportEdit(u.op_start, "dereference", try c.print("`.*` stands only left of `=`, where the whole value is written through a writable view; read, borrowed, or with a field or an item after it, `{s}` is written alone", .{x}), .of(e, try c.takenText(e, u.operand, t)));
+        try c.reportEdit(u.op_start, "dereference", try c.print("`.*` stands only left of `=`, where the whole value is written through a writable view; read, borrowed, or with a field or an item after it, `{s}` is written alone", .{x}), .of(whole, try c.takenText(e, u.operand, t)));
     } else {
-        try c.reportEdit(u.op_start, "dereference", "there is no dereference: a name is the value itself, a field marked `indirect` is read as any other field, and a raw pointer is read with `ptr::read(p)`", .of(e, try c.takenText(e, u.operand, t)));
+        try c.reportEdit(u.op_start, "dereference", "there is no dereference: a name is the value itself, a field marked `indirect` is read as any other field, and a raw pointer is read with `ptr::read(p)`", .of(whole, try c.takenText(e, u.operand, t)));
     }
     return c.err_expr;
 }

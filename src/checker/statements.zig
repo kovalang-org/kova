@@ -34,6 +34,7 @@ const hasMinus = @import("helpers.zig").hasMinus;
 const isArrayType = @import("helpers.zig").isArrayType;
 const isCall = @import("helpers.zig").isCall;
 const isCopyWord = @import("helpers.zig").isCopyWord;
+const isPlace = @import("helpers.zig").isPlace;
 const needsContext = @import("helpers.zig").needsContext;
 const startsWith = @import("helpers.zig").startsWith;
 const stripParens = @import("helpers.zig").stripParens;
@@ -1089,10 +1090,13 @@ pub fn checkAssign(c: *Checker, a: ast.Assign) !?C.Stmt {
 fn assignTo(c: *Checker, a: ast.Assign) !?C.Stmt {
     // `x.* = v`: the whole value written through `x`, a writable name (design/memory.md,
     // Names for places).
-    const through = a.target.wholeWrite();
+    // C's, Go's and Rust's `*x = v` is checked as `x.* = v`, so its fix is that one's, and
+    // where that one is right, the fix writes it.
+    const star = cStar(a.target);
+    const through = a.target.wholeWrite() orelse star;
     const written = through orelse stripParens(a.target);
     const symbol = if (a.op) |op| try c.print("{s}=", .{op.symbol()}) else "=";
-    if (through) |x| if (x.kind != .name and !isCall(stripParens(x))) return wholeWriteOf(c, a, x);
+    if (through) |x| if (x.kind != .name and !isCall(stripParens(x))) return wholeWriteOf(c, a, x, star != null);
     // `xs[a..<b] = src`: a run of items changes, and the place is what it is a run of, a
     // list, an array or a slice (design/memory.md, Arrays and slices).
     const run: ?*const ast.Expr = if (written.kind == .slice) written else null;
@@ -1133,10 +1137,11 @@ fn assignTo(c: *Checker, a: ast.Assign) !?C.Stmt {
             return null;
         }
     }
-    // `x.*.f = v`: a field or an item through a view takes no `.*`, whose error the
-    // read gives.
-    if (root.kind == .unary and root.kind.unary.op == .deref_after) {
-        _ = try c.expr(root, null);
+    // `x.*.f = v`, C's `(*x).f = v`: a field or an item through a view takes no `.*`,
+    // whose error the read gives.
+    if (root.kind == .unary and (root.kind.unary.op == .deref_after or root.kind.unary.op == .deref)) {
+        const object = if (path.items[0].kind == .field) path.items[0].kind.field.object else path.items[0].kind.index.object;
+        _ = if (root.kind.unary.op == .deref) try c.dereferenceIn(root, object) else try c.expr(root, null);
         try c.argAlone(a.value);
         return null;
     }
@@ -1219,27 +1224,27 @@ fn assignTo(c: *Checker, a: ast.Assign) !?C.Stmt {
     // name is then checked as written bare, for no error its fix doesn't leave.
     if (through != null and !view and l.type != .err and c.table.list.pointee(l.type) != null) {
         try c.argAlone(a.value);
-        return pointerWrite(c, a, name);
+        return pointerWrite(c, a, written, l.type, star != null);
     }
-    if (through != null and !view and l.type != .err and (l.mutable or l.once)) {
+    const strings = @import("habits/strings.zig");
+    // Appending also writes through the view. Don't first propose an assignment
+    // that would still be rejected as a string join: its fix writes the line.
+    const joins = l.type == .string and (a.op == .add or strings.selfJoin(c, a) != null);
+    const adds_bytes = a.op == .add and (if (c.table.list.listOf(l.type)) |list| list.item == .u8 else false);
+    if (through != null and !view and l.type != .err and (l.mutable or l.once) and !joins and !adds_bytes) {
         const what = if (l.own_param)
             "a parameter taken with `own`, the function's own"
         else if (l.once)
             "a `let` declared without a value, given its value here"
         else
             "a `var`, the function's own";
-        try c.reportEdit(target.start, "dereference", try c.print("`.*` writes the whole value through a writable view, and `{s}` is {s}: `=` assigns it by its name", .{ name, what }), try assignEdit(c, a, name));
+        try c.reportEdit(a.target.start, "dereference", try c.print("{s}, and `{s}` is {s}: `=` assigns it by its name", .{ wholeLead(star != null), name, what }), try assignEdit(c, a, name));
     }
     // A bare name left of `=` is the function's own: the whole value through a view is
     // written `x.* = v`. It is then checked as that write. The data of a `lock` that
     // only reads has `lock-read`, whose fix leaves this one.
     const reads_lock = if (l.tasks.locked) |k| k.mut == null else false;
-    const strings = @import("habits/strings.zig");
-    // Appending also writes through the view. Don't first propose an assignment
-    // that would still be rejected as a string join.
-    const joins = l.type == .string and (a.op == .add or strings.selfJoin(c, a) != null);
-    const adds_bytes = a.op == .add and (if (c.table.list.listOf(l.type)) |list| list.item == .u8 else false);
-    if (whole and view and through == null and !reads_lock and !joins and !adds_bytes) {
+    if (whole and view and !joins and !adds_bytes and !reads_lock and (star != null or through == null)) {
         const what = if (l.tasks.locked) |k|
             try c.print("the data of the `lock mut` on line {d}, a place the mutex keeps", .{c.lineOf(k.at)})
         else if (l.binding) |b| if (b.stands)
@@ -1249,7 +1254,11 @@ fn assignTo(c: *Checker, a: ast.Assign) !?C.Stmt {
             try c.print("an item of `{s}`, which the loop changes in place", .{list})
         else
             "a parameter taken `mut`, the caller's value";
-        try c.reportEdit(target.start, "write-through", try c.print("`{s}` is {s}, and a bare name left of `{s}` is the function's own: the whole value through a view is written with `.*`", .{ name, what, symbol }), try assignEdit(c, a, try c.print("{s}.*", .{name})));
+        const edit = try assignEdit(c, a, try c.print("{s}.*", .{name}));
+        if (star != null)
+            try c.reportEdit(a.target.start, "dereference", try c.print("`{s}` is {s}, and there is no dereference: the whole value through a view is written with `.*`", .{ name, what }), edit)
+        else
+            try c.reportEdit(target.start, "write-through", try c.print("`{s}` is {s}, and a bare name left of `{s}` is the function's own: the whole value through a view is written with `.*`", .{ name, what, symbol }), edit);
     }
     // The items of an `own []T` may lie where the caller holds them, as a string's
     // bytes do: a body reads them and passes them on.
@@ -1600,35 +1609,70 @@ fn assignEdit(c: *Checker, a: ast.Assign, target: []const u8) !Checker.Edit {
     return .{ .start = a.target.start, .end = a.value.end, .text = try c.print("{s}{s}", .{ target, rest }) };
 }
 
-/// Reports `a`, whose target is `x.*` with `x` no name, as `p.next.*` or `xs[0].*`: `.*`
-/// writes through a writable name alone, so a field or an item is assigned without it,
-/// what a raw pointer points to with `ptr::write`, and a call's result not at all.
-fn wholeWriteOf(c: *Checker, a: ast.Assign, x: *const ast.Expr) !?C.Stmt {
+/// The operand of `target`, C's `*x`; null for another target.
+pub fn cStar(target: *const ast.Expr) ?*const ast.Expr {
+    const t = stripParens(target);
+    if (t.kind != .unary or t.kind.unary.op != .deref) return null;
+    return stripParens(t.kind.unary.operand);
+}
+
+/// How an error of a whole write starts: of `x.* = v`, what `.*` does; of C's `*x = v`
+/// (`star`), that there is no dereference.
+fn wholeLead(star: bool) []const u8 {
+    return if (star) "there is no dereference" else "`.*` writes the whole value through a writable view";
+}
+
+/// Reports `a`, whose target is `x.*` with `x` no name, as `p.next.*` or `xs[0].*`, or C's
+/// `*x` (`star`): `.*` writes through a writable name alone, so a field or an item is
+/// assigned without it, what a raw pointer points to with `ptr::write`, and a call's
+/// result not at all.
+fn wholeWriteOf(c: *Checker, a: ast.Assign, x: *const ast.Expr, star: bool) !?C.Stmt {
     const v = try c.placeExpr(x);
     try c.argAlone(a.value);
     if (v.type == .err) return null;
-    if (c.table.list.pointee(v.type) != null) return pointerWrite(c, a, c.source(x));
+    if (c.table.list.pointee(v.type) != null) return pointerWrite(c, a, x, v.type, star);
     const symbol = if (a.op) |op| try c.print("{s}=", .{op.symbol()}) else "=";
     var root = stripParens(x);
     while (root.kind == .field or root.kind == .index) root = stripParens(if (root.kind == .field) root.kind.field.object else root.kind.index.object);
     // A field or an item of a place a call hands out is assigned as it is.
     if (root.kind != .name and !isCall(root)) {
-        try c.report(x.start, "assign-target", try c.print("`.*` writes the whole value through a writable view, and `{s}` is no place a name reaches: only a variable, or a field or an item of one, can be on the left of `{s}`", .{ c.source(x), symbol }), "assign to a `var` by its name, as in `total = 2`, or to a field or an item of one, as in `p.x = 2` or `xs[0] = 2`");
+        try c.report(a.target.start, "assign-target", try c.print("{s}, and `{s}` is no place a name reaches: only a variable, or a field or an item of one, can be on the left of `{s}`", .{ wholeLead(star), c.source(x), symbol }), "assign to a `var` by its name, as in `total = 2`, or to a field or an item of one, as in `p.x = 2` or `xs[0] = 2`");
         return null;
     }
-    try c.reportEdit(x.start, "dereference", try c.print("`.*` stands after the name of a writable view alone, and `{s}` is a field or an item, which `{s}` assigns as it is", .{ c.source(x), symbol }), try assignEdit(c, a, c.source(x)));
+    const lead = if (star) wholeLead(star) else "`.*` stands after the name of a writable view alone";
+    try c.reportEdit(a.target.start, "dereference", try c.print("{s}, and `{s}` is a field or an item, which `{s}` assigns as it is", .{ lead, c.source(x), symbol }), try assignEdit(c, a, c.source(x)));
     return null;
 }
 
-/// Reports `a`, `p.* = v` or `p.* += v` with `p`, written so, a raw pointer: the fix
-/// writes through it with `ptr::write`.
-fn pointerWrite(c: *Checker, a: ast.Assign, p: []const u8) !?C.Stmt {
+/// Reports `a`, `p.* = v` or `p.* += v` (C's `*p`: `star`) with `p`, the expression
+/// `x` of type `t`, a raw pointer: the fix writes through it with `ptr::write`. `+=`
+/// reads it too, so a pointer worked out by a call, `ps[i()]`, is bound first, for the
+/// call to run once.
+pub fn pointerWrite(c: *Checker, a: ast.Assign, x: *const ast.Expr, t: Type, star: bool) !?C.Stmt {
+    const p = c.source(stripParens(x));
     const v = c.source(a.value);
-    const text = if (a.op) |op|
-        try c.print("ptr::write({s}, ptr::read({s}) {s} {s})", .{ p, p, op.symbol(), if (stripParens(a.value).kind == .binary) try c.print("({s})", .{v}) else v })
-    else
-        try c.print("ptr::write({s}, {s})", .{ p, v });
-    try c.reportEdit(a.target.start, "dereference", try c.print("`.*` writes the whole value through a writable view, and `{s}` is a raw pointer, which is written through with `ptr::write`, marking its line", .{p}), .{ .start = a.target.start, .end = a.value.end, .text = text, .import = "std::ptr" });
+    const message = try c.print("{s}, and `{s}` is a raw pointer, which is written through with `ptr::write`, marking its line", .{ wholeLead(star), p });
+    const op = a.op orelse {
+        try c.reportEdit(a.target.start, "dereference", message, .{ .start = a.target.start, .end = a.value.end, .text = try c.print("ptr::write({s}, {s})", .{ p, v }), .import = "std::ptr" });
+        return null;
+    };
+    const once = isPlace(x);
+    const q = if (once) p else try c.freshNamed("p");
+    const write = try c.print("ptr::write({s}, ptr::read({s}) {s} {s})", .{ q, q, op.symbol(), if (stripParens(a.value).kind == .binary) try c.print("({s})", .{v}) else v });
+    if (once) {
+        try c.reportEdit(a.target.start, "dereference", message, .{ .start = a.target.start, .end = a.value.end, .text = write, .import = "std::ptr" });
+        return null;
+    }
+    const bind = try c.print("let {s} = {s}", .{ try typed_locals.typedName(c, q, t, p, a.target.start), p });
+    const file = c.src.text;
+    const line = if (std.mem.lastIndexOfScalar(u8, file[0..a.target.start], '\n')) |n| n + 1 else 0;
+    const indent = file[line..a.target.start];
+    // Alone on its line, the statement becomes two; else the fix is said.
+    if (std.mem.trim(u8, indent, " \t").len == 0) {
+        try c.reportEdit(a.target.start, "dereference", message, .{ .start = a.target.start, .end = a.value.end, .text = try c.print("{s}\n{s}{s}", .{ bind, indent, write }), .import = "std::ptr" });
+    } else {
+        try c.report(a.target.start, "dereference", message, try c.print("bind the pointer first, so `{s}` runs once: `{s}`, then `{s}`", .{ p, bind, write }));
+    }
     return null;
 }
 

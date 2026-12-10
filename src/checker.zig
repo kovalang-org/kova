@@ -1331,6 +1331,7 @@ pub const Checker = struct {
     pub const packagePtrCall = @import("checker/pointers.zig").call;
     pub const packagePtrStmt = @import("checker/pointers.zig").stmt;
     pub const dereference = @import("checker/pointers.zig").dereference;
+    pub const dereferenceIn = @import("checker/pointers.zig").dereferenceIn;
     pub const handleInPlace = @import("checker/pointers.zig").inPlace;
     pub const pointerField = @import("checker/pointers.zig").pointerField;
     pub const arrowField = @import("checker/pointers.zig").arrowField;
