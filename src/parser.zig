@@ -989,6 +989,7 @@ pub const Parser = struct {
     pub const parseWhileLet = @import("parser/loops.zig").parseWhileLet;
     pub const parseZigWhile = @import("parser/loops.zig").parseZigWhile;
     pub const rangeDraw = @import("parser/loops.zig").rangeDraw;
+    pub const patternRange = @import("parser/loops.zig").patternRange;
     pub const zigCaptureAhead = @import("parser/loops.zig").zigCaptureAhead;
 
     // parser/marks.zig

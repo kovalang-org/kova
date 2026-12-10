@@ -166,6 +166,17 @@ pub fn rangeDraw(p: *Parser, start: *Expr, op: Token, end: *Expr) !bool {
     return true;
 }
 
+/// Notes `start`, `op` and `end`, a range read and reported in a pattern as the one
+/// argument of a call, as Rust's `Some(1..=5)`: the checker may read it as the pattern it
+/// is (`range_draws`).
+pub fn patternRange(p: *Parser, start: *Expr, op: Token, end: *Expr) !void {
+    if (!p.in_pattern or op.tag == .dot_dot or p.peek().tag != .r_paren) return;
+    var k = p.pos;
+    while (k > 0 and p.tokens[k].start != start.start) k -= 1;
+    if (k < 2 or p.tokens[k - 1].tag != .l_paren or p.tokens[k - 2].tag != .ident) return;
+    try p.found.range_draws.append(p.arena, .{ .at = start.start, .lo = start, .hi = end, .inclusive = op.tag == .dot_dot_equal });
+}
+
 /// Rust's `xs.drain(..n)` on `object`, `arrow` written before `drain`, its `(` ahead
 /// holding a range: a range is no value. Reported, and read as the call given a bad
 /// value; on a list the checker writes the error anew, with `keep_first` or

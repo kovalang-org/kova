@@ -264,6 +264,7 @@ pub fn parseExpr(p: *Parser) Error!*Expr {
     try p.report(e.start, "range-value", "a range is not a value: it is written only after `in`, in a `for`", try p.diags.print("to count, write `for i in {s}{s}{s}{s}{s} {{`", .{
         if (reversed) "(" else "", try p.boundText(e), if (op.tag == .dot_dot) "..<" else p.text(op), try p.boundText(end), if (reversed) ").reversed()" else "",
     }));
+    try p.patternRange(e, op, end);
     return p.newExpr(e.start, end.end, .bad);
 }
 

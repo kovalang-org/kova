@@ -905,39 +905,56 @@ fn wildcardLast(c: *Checker, arms: []const ast.Match.Arm) !void {
 fn matchNull(c: *Checker, e: *const ast.Expr) !void {
     const m = e.kind.match;
     const yes = m.arms[0].body;
-    const no = m.arms[1].body;
     const raw_subject = c.source(m.subject);
     const subject = if (m.subject.kind == .binary and m.subject.kind.binary.op == .default)
         try c.print("({s})", .{raw_subject})
     else
         raw_subject;
     const file = c.src.text;
-    const yes_end = armBodyEnd(file, yes);
-    const no_end = armBodyEnd(file, no);
-    const yes_text = file[yes.start..yes_end];
-    const yes_empty = std.mem.eql(u8, yes_text, "{}");
-    const neg = if (yes_empty) "!=" else "==";
+    const yes_empty = std.mem.eql(u8, file[yes.start..armBodyEnd(file, yes)], "{}");
     const words = if (yes_empty)
         try c.print("write `if {s} != null {{ … }}`", .{subject})
     else
         try c.print("write `if {s} == null {{ … }} else {{ … }}`", .{subject});
     const message = "a `match` with only `null` and `_` tests for null, not for any value";
+    const text = try armsAsIf(c, e, try c.print("{s} == null", .{subject}), try c.print("{s} != null", .{subject}), &.{}) orelse
+        return c.report(e.start, "match-null", message, words);
+    try c.reportFix(e.start, "match-null", message, .{ .text = words, .edit = try c.arena.dupe(diag.Piece, &.{.{ .start = e.start, .end = e.end, .text = text }}) });
+}
+
+/// `e`, a `match` of two arms, written as an `if` on `test_` with the first arm's body in
+/// its block and the second's in its `else`, or, where the first is `{}`, as an `if` on
+/// `negated` with the second's alone. Each body is as written, after the `edits` in it,
+/// whose offsets are the file's. Null where the `if` can't be laid out.
+fn armsAsIf(c: *Checker, e: *const ast.Expr, test_: []const u8, negated: []const u8, edits: []const diag.Piece) !?[]const u8 {
+    const m = e.kind.match;
+    const yes = m.arms[0].body;
+    const no = m.arms[1].body;
+    const file = c.src.text;
+    const yes_end = armBodyEnd(file, yes);
+    const no_end = armBodyEnd(file, no);
+    const yes_empty = std.mem.eql(u8, file[yes.start..yes_end], "{}");
     // Reuse the bodies verbatim and leave the new `if`'s layout to the formatter.
     // Comments on the match header or around the arms go inside the new blocks,
     // without changing their order or dropping an end-of-line note.
     const yes_notes = try armNotes(c, &.{ file[e.start..m.subject.start], file[m.subject.end..yes.start] });
     const no_notes = try armNotes(c, &.{file[yes_end..no.start]});
     const end_notes = try armNotes(c, &.{file[no_end..e.end]});
-    const yes_body = if (bracedArm(file, yes)) file[yes.start + 1 .. yes.end] else yes_text;
-    const no_body = if (bracedArm(file, no)) file[no.start + 1 .. no.end] else file[no.start..no_end];
+    const yes_body = try editedSpan(c, if (bracedArm(file, yes)) yes.start + 1 else yes.start, if (bracedArm(file, yes)) yes.end else yes_end, edits);
+    const no_body = try editedSpan(c, if (bracedArm(file, no)) no.start + 1 else no.start, if (bracedArm(file, no)) no.end else no_end, edits);
     const replacement = if (yes_empty)
-        try c.print("if {s} {s} null {{\n{s}{s}{s}\n{s}}}", .{ subject, neg, yes_notes, no_notes, no_body, end_notes })
+        try c.print("if {s} {{\n{s}{s}{s}\n{s}}}", .{ negated, yes_notes, no_notes, no_body, end_notes })
     else
-        try c.print("if {s} {s} null {{\n{s}{s}\n}} else {{\n{s}{s}\n{s}}}", .{ subject, neg, yes_notes, yes_body, no_notes, no_body, end_notes });
+        try c.print("if {s} {{\n{s}{s}\n}} else {{\n{s}{s}\n{s}}}", .{ test_, yes_notes, yes_body, no_notes, no_body, end_notes });
     const indent = indentOf(file[lineStart(file, e.start)..]);
-    const text = try @import("../format.zig").replacementStmt(c.arena, replacement, @intCast(indent), c.src.in_std) orelse
-        return c.report(e.start, "match-null", message, words);
-    try c.reportFix(e.start, "match-null", message, .{ .text = words, .edit = try c.arena.dupe(diag.Piece, &.{.{ .start = e.start, .end = e.end, .text = text }}) });
+    return @import("../format.zig").replacementStmt(c.arena, replacement, @intCast(indent), c.src.in_std);
+}
+
+/// The file's text from `start` to `end`, after the `edits` that fall in it.
+fn editedSpan(c: *Checker, start: u32, end: u32, edits: []const diag.Piece) ![]const u8 {
+    var inside: std.ArrayList(diag.Piece) = .empty;
+    for (edits) |p| if (p.start >= start and p.end <= end) try inside.append(c.arena, .{ .start = p.start - start, .end = p.end - start, .text = p.text });
+    return diag.applyEdit(c.arena, c.src.text[start..end], inside.items);
 }
 
 /// Comments in the gaps around the match subject and arms. Only keywords and
@@ -1002,9 +1019,19 @@ const ArmReferences = struct {
     sure: bool = true,
     /// The arm changes the subject, or what holds it.
     changed: bool = false,
+    /// The one name Rust's `Ok(v)` or `Err(e)` binds, and what the fix reads for it, in
+    /// place of `fields`.
+    bound: ?struct { name: []const u8, as: []const u8 } = null,
 
     fn field(w: ArmReferences, name: []const u8) ?[]const u8 {
         return bindingField(w.fields, name);
+    }
+
+    /// What the fix reads for the name `name` the pattern binds; null for any other name.
+    fn read(w: ArmReferences, name: []const u8) !?[]const u8 {
+        if (w.bound) |b| return if (std.mem.eql(u8, name, b.name)) b.as else null;
+        const part = w.field(name) orelse return null;
+        return try w.c.print("{s}.{s}", .{ w.subject, part });
     }
 
     /// A change to the subject, or to what holds it, ends the narrowing the rewritten
@@ -1027,13 +1054,13 @@ const ArmReferences = struct {
             else => {},
         }
         if (e.wholeWrite()) |inner| {
-            if (inner.kind == .name) if (w.field(inner.kind.name)) |name| {
-                return w.edits.append(w.c.arena, .{ .start = e.start, .end = e.end, .text = try w.c.print("{s}.{s}", .{ w.subject, name }) });
+            if (inner.kind == .name) if (try w.read(inner.kind.name)) |text| {
+                return w.edits.append(w.c.arena, .{ .start = e.start, .end = e.end, .text = text });
             };
         }
         switch (e.kind) {
-            .name => |name| if (w.field(name)) |part| return w.edits.append(w.c.arena, .{ .start = e.start, .end = e.end, .text = try w.c.print("{s}.{s}", .{ w.subject, part }) }),
-            .call => |call| if (w.field(call.callee.text) != null) {
+            .name => |name| if (try w.read(name)) |text| return w.edits.append(w.c.arena, .{ .start = e.start, .end = e.end, .text = text }),
+            .call => |call| if (try w.read(call.callee.text) != null) {
                 w.sure = false;
             },
             // Binding scope and captures can change the meaning of a substitution.
@@ -1262,8 +1289,15 @@ fn matchArms(c: *Checker, e: *const ast.Expr) !MatchParts {
     const reader = c.flow.error_reader;
     c.flow.error_reader = .{ .at = e, .side = m.subject };
     const before = c.diags.items.items.len;
-    var subject = try c.expr(m.subject, null);
+    // Rust's `Ok(v)` and `Err(e)` arms match a `T!E` whole, which Kova matches by its error.
+    const ok_err = m.if_let == null and old_mut == null and okErrArms(c, m);
+    var subject = if (ok_err) try c.exprAny(m.subject, null) else try c.expr(m.subject, null);
     c.flow.error_reader = reader;
+    if (ok_err and subject.type.isUnion()) {
+        try resultArms(c, e, m, subject.type);
+        try openRanges(c, m);
+        return none;
+    }
     if (m.if_let) |habit| {
         if (habit.indent) |indent| {
             if (old_mut == null and subject.type != .err and !c.erredSince(before)) habit.edit = try ifLetEdit(c, e, m, subject.type, indent);
@@ -1636,11 +1670,7 @@ fn pattern(c: *Checker, p: ast.Pattern, t: Type, optional: ?OptionalArm, subject
         .value => |v| if (stripParens(v).kind == .field) try c.arrowField(stripParens(v)),
     }
     switch (p.kind) {
-        .range => |r| {
-            if (t == .string) return stringRange(c, p, r, subject);
-            if (r.start == null or r.end == null) return openRange(c, p, r, if (t.isInt()) t else null);
-            return if (t.isInt()) rangePattern(c, p, r, t, subject) else notAPattern(c, p.start, c.src.text[p.start..p.end], t);
-        },
+        .range => |r| return rangeIn(c, p, r, t, subject),
         .value => |v| {
             const e = stripParens(v);
             if (optional) |o| if (try optionalHabit(c, e, t, o, subject, strings)) |habit| return habit;
@@ -1649,7 +1679,16 @@ fn pattern(c: *Checker, p: ast.Pattern, t: Type, optional: ?OptionalArm, subject
     }
 }
 
+/// Checks `p`, the range `r`, as a pattern of a `match` on `subject`, of type `t`.
+fn rangeIn(c: *Checker, p: ast.Pattern, r: ast.Pattern.Range, t: Type, subject: *const ast.Expr) !Pattern {
+    if (t == .string) return stringRange(c, p, r, subject);
+    if (r.start == null or r.end == null) return openRange(c, p, r, if (t.isInt()) t else null);
+    return if (t.isInt()) rangePattern(c, p, r, t, subject) else notAPattern(c, p.start, c.src.text[p.start..p.end], t);
+}
+
 fn valuePattern(c: *Checker, e: *const ast.Expr, t: Type, subject: *const ast.Expr, strings: *std.ArrayList(MatchString)) !Pattern {
+    // The parser has reported it.
+    if (e.kind == .bad) return .bad;
     if (e.kind == .name and std.mem.eql(u8, e.kind.name, "_")) return .wildcard;
     if (t == .string) return stringPattern(c, e, subject, strings);
     return if (t.isInt()) numberPattern(c, e, t, subject) else variantPattern(c, e, t.namedIndex().?, subject);
@@ -1677,10 +1716,18 @@ fn optionalHabit(c: *Checker, e: *const ast.Expr, t: Type, arm: OptionalArm, sub
             if (own) |info| if (info.variant("Some") != null) return null;
             const message = try c.print("there is no `Some`: a pattern of a `match` on {f} matches the value it holds as it is", .{diag.an(try c.tn(arm.type))});
             const inner = stripParens(call.args[0]);
-            const every = inner.kind == .name and !ast.isTypeShaped(inner.kind.name) and c.findConst(inner.kind.name) == null;
-            if (!every) {
-                // `Some(7)` is `7`, once `7` is a pattern of a `t`.
-                const p = try valuePattern(c, inner, t, subject, strings);
+            if (binding(c, inner) == null) {
+                // `Some(7)` is `7`, once `7` is a pattern of a `t`, and `Some(1..=5)` is
+                // `1..=5`, which the parser read as a value, and reported, in place of
+                // which this error stands.
+                const range = if (inner.kind == .bad) for (c.file.range_draws) |*r| {
+                    if (r.at == inner.start) break r;
+                } else null else null;
+                const p = if (range) |r| blk: {
+                    r.claimed = true;
+                    const bounds: ast.Pattern.Range = .{ .start = r.lo, .end = r.hi, .inclusive = r.inclusive, .bare = false };
+                    break :blk try rangeIn(c, .{ .start = inner.start, .end = inner.end, .kind = .{ .range = bounds } }, bounds, t, subject);
+                } else try valuePattern(c, inner, t, subject, strings);
                 if (p != .bad) try c.reportEdit(call.callee.start, "some", message, .of(e, c.source(inner)));
                 return p;
             }
@@ -1704,6 +1751,171 @@ fn optionalHabit(c: *Checker, e: *const ast.Expr, t: Type, arm: OptionalArm, sub
         else => {},
     }
     return null;
+}
+
+/// The name `e` binds as the argument of another language's pattern, as `v` in Rust's
+/// `Some(v)`: a name that is no type's or constant's, or `_`. Null for a value to compare.
+fn binding(c: *Checker, e: *const ast.Expr) ?[]const u8 {
+    const x = stripParens(e);
+    if (x.kind != .name or ast.isTypeShaped(x.kind.name) or c.findConst(x.kind.name) != null) return null;
+    return x.kind.name;
+}
+
+const OkErr = enum { ok, err };
+
+/// Which of Rust's `Ok(…)` and `Err(…)` the pattern `e` is, where this module has no
+/// function of that name.
+fn okErr(c: *Checker, e: *const ast.Expr) ?OkErr {
+    const x = stripParens(e);
+    if (x.kind != .call or x.kind.call.args.len != 1) return null;
+    const name = x.kind.call.callee.text;
+    const side: OkErr = if (std.mem.eql(u8, name, "Ok")) .ok else if (std.mem.eql(u8, name, "Err")) .err else return null;
+    return if (@import("exprs.zig").findFn(c, name) == null) side else null;
+}
+
+/// Whether a pattern of `m` is Rust's `Ok(…)` or `Err(…)`.
+fn okErrArms(c: *Checker, m: ast.Match) bool {
+    for (m.arms) |arm| for (arm.patterns) |p| if (p.kind == .value and okErr(c, p.kind.value) != null) return true;
+    return false;
+}
+
+/// The side of a `T!E` arm `k` of `m` takes when the `match` is Rust's `Ok(v)` or `Err(e)`
+/// arm and one other: Rust's `_` in the second is the side the first leaves. Null for
+/// any other arm.
+fn pairSide(c: *Checker, m: ast.Match, k: usize) ?OkErr {
+    if (m.arms.len != 2 or m.arms[0].patterns.len != 1 or m.arms[1].patterns.len != 1) return null;
+    const p = m.arms[k].patterns[0];
+    if (p.kind != .value) return null;
+    const x = stripParens(p.kind.value);
+    if (k == 1 and x.kind == .name and std.mem.eql(u8, x.kind.name, "_")) {
+        const other = pairSide(c, m, 0) orelse return null;
+        return if (other == .ok) .err else .ok;
+    }
+    const side = okErr(c, x) orelse return null;
+    return if (binding(c, x.kind.call.args[0]) != null) side else null;
+}
+
+/// Reports the `match` `m` on a `T!E` of type `t` whose arms are Rust's `Ok(v)` and
+/// `Err(e)`. Kova's is on its error, null where it holds a value, so the fix writes
+/// `match y.error {`, with `null` for `Ok(v)` and the error's own patterns for `Err(…)`,
+/// `y` read for `v` and `y.error` for `e`. A `match` of an `Ok` arm and an `Err` arm alone
+/// would be one of `null` and `_`, which is an `if` (`matchNull`). The fix is an edit
+/// where the arms' reads of what they bind are sure (`boundReads`), but for an `Ok` arm
+/// that compares a value.
+fn resultArms(c: *Checker, e: *const ast.Expr, m: ast.Match, t: Type) !void {
+    const subject = m.subject;
+    const file = c.src.text;
+    const local = (try c.pathOf(subject)).narrowable().local != null;
+    const y = if (local) c.source(stripParens(subject)) else try c.freshNamed("matched");
+    const first = if (local) "write " else try c.print("name the subject first, `let {s} = {s}`, then write ", .{ y, c.source(subject) });
+    // The edit: the arms' reads, then the subject named on the match's own line where it
+    // is no local, then what the arms become.
+    var edits: std.ArrayList(diag.Piece) = .empty;
+    const indent = file[lineStart(file, e.start)..e.start];
+    var sure = try boundReads(c, m, y, &edits) and (local or std.mem.trim(u8, indent, " \t").len == 0);
+    const bind = if (local) "" else try c.print("let {s} = {s}\n{s}", .{ try @import("typed_locals.zig").typedName(c, y, t, c.source(subject), e.start), c.source(subject), indent });
+    const message = try c.print("there is no `Ok` or `Err`: a `match` on {f} is on its error, which is null where it holds a value", .{diag.an(try c.tn(t))});
+    // What each arm's name stands for in the fix, and what the arms compare.
+    var reads: std.ArrayList(u8) = .empty;
+    var oks: usize = 0;
+    var compares = false;
+    var named: usize = 0;
+    for (m.arms) |arm| for (arm.patterns) |p| {
+        if (p.kind != .value) continue;
+        const side = okErr(c, p.kind.value) orelse continue;
+        if (side == .ok) oks += 1;
+        const n = binding(c, stripParens(p.kind.value).kind.call.args[0]) orelse {
+            if (side == .ok) compares = true else named += 1;
+            continue;
+        };
+        if (std.mem.eql(u8, n, "_")) continue;
+        const read = if (side == .ok) y else try c.print("{s}.error", .{y});
+        const ty = if (side == .ok) t.unionValue() else t.unionError();
+        try reads.print(c.arena, "{s}`{s}` for `{s}`, where it is {f}", .{ if (reads.items.len == 0) "; read " else ", and ", read, n, diag.an(try c.tn(ty)) });
+    };
+    if (pairSide(c, m, 0)) |side| if (pairSide(c, m, 1) != null) {
+        const word = [2][]const u8{ armWord(c, m.arms[0]), armWord(c, m.arms[1]) };
+        const ops = if (side == .ok) [2][]const u8{ "==", "!=" } else .{ "!=", "==" };
+        const form = try c.print("`if {s}.error {s} null {{ … }} else {{ … }}` in place of the `match`, with the {s} arm's body in the `if` and the {s} arm's in the `else`", .{ y, ops[0], word[0], word[1] });
+        const words = try c.print("{s}{s}{s}", .{ first, form, reads.items });
+        const text = if (sure) try armsAsIf(c, e, try c.print("{s}.error {s} null", .{ y, ops[0] }), try c.print("{s}.error {s} null", .{ y, ops[1] }), edits.items) else null;
+        const whole = (text orelse return c.report(subject.start, "ok-err", message, words));
+        return c.reportFix(subject.start, "ok-err", message, .{ .text = words, .edit = try c.arena.dupe(diag.Piece, &.{.{ .start = e.start, .end = e.end, .text = try c.print("{s}{s}", .{ bind, whole }) }}) });
+    };
+    // `Ok(0)`, or two `Ok` arms: the value is compared in the one `null` arm.
+    if (compares or oks > 1) {
+        const form = if (named == 0)
+            try c.print("`if {s}.error == null {{ … }} else {{ … }}` in place of the `match`, with the `Ok` arms in the `if`, as an `if` on `{s}` for each value they compare, and the other arm's body in the `else`", .{ y, y })
+        else
+            try c.print("`match {s}.error {{`, with the `Ok` arms in its `null` arm, as an `if` on `{s}` for each value they compare, and for each `Err` arm the error it names, or `_`", .{ y, y });
+        return c.report(subject.start, "ok-err", message, try c.print("{s}{s}{s}", .{ first, form, reads.items }));
+    }
+    // Whether the `Err` arms name every error, so that a `_` takes only the value.
+    const listed = if (t.unionError().namedIndex()) |s| if (c.table.types()[s].variants) |vs| named >= vs.len else false else false;
+    // Each pattern written another way: `null` for `Ok(v)`, `_` for `Err(e)`, the error
+    // itself for `Err(Bad.Empty)`.
+    var with: std.ArrayList(u8) = .empty;
+    var count: usize = 0;
+    for (m.arms, 0..) |arm, k| for (arm.patterns) |p| {
+        if (p.kind != .value) continue;
+        const x = stripParens(p.kind.value);
+        const as, const last = if (okErr(c, x)) |side| blk: {
+            const inner = x.kind.call.args[0];
+            const every = binding(c, inner) != null;
+            if (side == .ok) break :blk .{ "null", "" };
+            break :blk .{ if (every) "_" else c.source(stripParens(inner)), if (every and k + 1 < m.arms.len) ", in the last arm" else "" };
+        } else if (oks == 0 and x.kind == .name and std.mem.eql(u8, x.kind.name, "_"))
+            // Rust's `_` takes what the other arms leave: the value, and any error unnamed.
+            .{ if (listed) "null" else "null, _", "" }
+        else
+            continue;
+        count += 1;
+        try with.print(c.arena, "{s}`{s}` for `{s}`{s}", .{ if (count == 1) ", with " else ", ", as, c.source(x), last });
+        // An arm the fix moves is no edit's.
+        if (last.len > 0) sure = false;
+        try edits.append(c.arena, .{ .start = p.start, .end = p.end, .text = as });
+    };
+    const words = try c.print("{s}`match {s}.error {{`{s}{s}", .{ first, y, with.items, reads.items });
+    if (!sure) return c.report(subject.start, "ok-err", message, words);
+    try edits.append(c.arena, if (local)
+        .{ .start = subject.end, .end = subject.end, .text = ".error" }
+    else
+        .{ .start = e.start, .end = subject.end, .text = try c.print("{s}match {s}.error", .{ bind, y }) });
+    try c.reportFix(subject.start, "ok-err", message, .{ .text = words, .edit = edits.items });
+}
+
+/// Adds to `edits` each read, in an arm of `m`, of the name its Rust pattern binds, as
+/// `y` for `Ok(v)` and `y.error` for `Err(e)`. Whether the reads are sure: the arm has
+/// that one pattern, every other place its text names the name is a read the walk found
+/// (no `let` of the name of its own, no field or string that spells it), and the arm
+/// neither changes `y` nor holds a function literal.
+fn boundReads(c: *Checker, m: ast.Match, y: []const u8, edits: *std.ArrayList(diag.Piece)) !bool {
+    const file = c.src.text;
+    for (m.arms) |arm| for (arm.patterns) |p| {
+        if (p.kind != .value) continue;
+        const side = okErr(c, p.kind.value) orelse continue;
+        const n = binding(c, stripParens(p.kind.value).kind.call.args[0]) orelse continue;
+        if (std.mem.eql(u8, n, "_")) continue;
+        if (arm.patterns.len != 1) return false;
+        const as = if (side == .ok) y else try c.print("{s}.error", .{y});
+        const before = edits.items.len;
+        var refs: ArmReferences = .{ .c = c, .subject = y, .fields = &.{}, .edits = edits, .bound = .{ .name = n, .as = as } };
+        try ast.walk(arm.body.stmts, &refs);
+        if (!refs.sure or refs.changed) return false;
+        var words = std.mem.tokenizeAny(u8, file[arm.body.start..armBodyEnd(file, arm.body)], " \t\n()[]{}<>,.:;!?=+-*/%&|^~\"'@");
+        var named: usize = 0;
+        while (words.next()) |w| named += @intFromBool(std.mem.eql(u8, w, n));
+        if (named != edits.items.len - before) return false;
+    };
+    return true;
+}
+
+/// How an arm of Rust's is named in a fix: by its `Ok` or `Err`, or its `_`.
+fn armWord(c: *Checker, arm: ast.Match.Arm) []const u8 {
+    return switch (okErr(c, arm.patterns[0].kind.value) orelse return "`_`") {
+        .ok => "`Ok`",
+        .err => "`Err`",
+    };
 }
 
 /// Checks a pattern of a `match` on `subject`, a `String`: a string literal with no

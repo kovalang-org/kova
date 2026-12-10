@@ -70,7 +70,7 @@ pub fn parse_all(items: []String) List<u16>!ParseError {
 `r.error` is a `?E`, null on success. Testing it narrows both sides:
 
 - Inside `if r.error != null { ... }`, `r.error` is the `E`. If that block leaves (`return`, `break`, `continue`, `panic`), `r` is the `T` after it. Its `else`, or `if r.error == null`, makes `r` the `T`.
-- `match r.error` takes a `null =>` arm, where `r` is the `T`, and an arm per error.
+- `match r.error` takes a `null =>` arm, where `r` is the `T`, and an arm per error. There is no `Ok(v)` or `Err(e)` pattern (`ok-err`).
 - Moving an owned error out of a temporary `f().error` is `error-temp`: bind the result first.
 - On `?T!E`, test the error before testing for null (`error-first`).
 - Using `r` as a `T` without a test is `result-value`; tested on some paths only, `maybe-error`; inside the error branch, `error-here`. A test that can't fail is `never-error`.

@@ -24,9 +24,10 @@ pub const File = struct {
     constant_shaped_types: []const u32 = &.{},
     /// `as` targets whose edit needs a type that supports conversion.
     cast_targets: []const Name = &.{},
-    /// Each range read, and reported, as the one argument of Rust's `rng.gen_range(lo..hi)`,
-    /// a value the parser gives up on: on a generator the checker, which knows the types,
-    /// writes the error's fix anew.
+    /// Each range read, and reported, as the one argument of Rust's `rng.gen_range(lo..hi)`
+    /// or of a call in a pattern, as Rust's `Some(1..=5)`, a value the parser gives up on:
+    /// the checker, which knows the types, may write the error's fix anew, or report the
+    /// pattern its own way in place of the parser's error.
     range_draws: []RangeDraw = &.{},
     /// The error of each anonymous function written in another language's form, or with
     /// a type left out (see `Anon.reported`).
@@ -94,6 +95,9 @@ pub const RangeDraw = struct {
     inclusive: bool,
     /// The fix the checker wrote, which replaces the parser's.
     fix: ?[]const u8 = null,
+    /// Whether the checker read it as the pattern it is and reported that: the parser's
+    /// error is dropped.
+    claimed: bool = false,
 };
 
 /// A range, `lo..<hi`, `lo..=hi`, `..hi`, `lo..` or `..`, the one argument of a call of

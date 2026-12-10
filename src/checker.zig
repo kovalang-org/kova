@@ -951,6 +951,15 @@ pub fn check(arena: Allocator, input: []const Unit, std_modules: []const []const
         };
     };
 
+    // A range in a pattern the checker read as the pattern it is, and reported its own way.
+    for (units) |unit| for (unit.file.range_draws) |r| if (r.claimed) {
+        const lc = unit.src.lineCol(r.at);
+        for (diags.items.items, 0..) |d, i| if (d.line == lc.line and d.col == lc.col and std.mem.eql(u8, d.file, unit.src.name) and std.mem.eql(u8, d.name, "range-value")) {
+            _ = diags.items.orderedRemove(i);
+            break;
+        };
+    };
+
     // A range as the argument of `drain`: on a list, its error is the checker's.
     for (units) |unit| for (unit.file.drain_ranges) |r| if (r.written) |w| {
         const lc = unit.src.lineCol(r.at);
