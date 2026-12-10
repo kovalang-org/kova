@@ -126,8 +126,7 @@ static uint8_t kova_io_submit(struct kova_io_job *job, const char *at) {
     if (stopped != 0) return (uint8_t)stopped;
     if (kova_native.threads < kova_native_threads && kova_native.running + kova_native.count >= kova_native.threads) {
         pthread_attr_t attr;
-        if (pthread_attr_init(&attr) != 0 || pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED) != 0)
-            kova_panic("the system can't configure a native I/O helper thread", at);
+        kova_thread_attr(&attr, true, at);
         pthread_t id;
         if (pthread_create(&id, &attr, kova_io_native_worker, NULL) != 0)
             kova_panic("the system can't start a native I/O helper thread", at);

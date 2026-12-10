@@ -130,7 +130,7 @@ static uintptr_t kova_trace_hi(uintptr_t lo) {
 #ifdef KOVA_INTERNAL_IO_EPOLL
     const struct kova_fiber_guard *guard = kova_io_guard;
     if (guard != NULL) {
-        const uintptr_t top = guard->lo + guard->size + kova_io_stack_size;
+        const uintptr_t top = guard->lo + guard->size + KOVA_STACK_SIZE;
         if (lo - guard->lo < top - guard->lo) return top;
     }
 #endif

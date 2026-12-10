@@ -414,13 +414,16 @@ __attribute__((unused)) static void kova_thread_go(void (*run)(void *), void *jo
     if (scope == NULL) kova_panic("a library runtime thread needs an export call", at);
     struct kova_thread *t = kova_alloc(sizeof *t, at);
     *t = (struct kova_thread){.scope = scope, .run = run, .job = job};
+    pthread_attr_t attr;
+    kova_thread_attr(&attr, false, at);
     pthread_mutex_lock(&scope->lock);
     // Don't retain every finished thread's stack until a long call returns.
     kova_thread_reap(scope);
     scope->running++;
     // Keep completion from publishing t before pthread_create sets its id.
-    const int e = pthread_create(&t->id, NULL, kova_thread_main, t);
+    const int e = pthread_create(&t->id, &attr, kova_thread_main, t);
     pthread_mutex_unlock(&scope->lock);
+    pthread_attr_destroy(&attr);
     if (e != 0) kova_panic("the system can't start another thread", at);
 }
 #else
@@ -517,8 +520,7 @@ __attribute__((unused)) static void kova_thread_go(void (*run)(void *), void *jo
     *t = (struct kova_thread){.run = run, .job = job};
     pthread_cond_init(&t->wake, NULL);
     pthread_attr_t attr;
-    pthread_attr_init(&attr);
-    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    kova_thread_attr(&attr, true, at);
     pthread_t id;
     const int e = pthread_create(&id, &attr, kova_thread_main, t);
     pthread_attr_destroy(&attr);

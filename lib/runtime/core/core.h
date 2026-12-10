@@ -389,6 +389,21 @@ KOVA_RT bool kova_testing;
 // The main thread's alternate stack, touched only if a handler runs on it.
 KOVA_STATE char kova_alt_main[KOVA_ALT_STACK];
 
+// Every stack the runtime makes for the program's code is 8 MiB: a thread's that runs tasks,
+// simulated worlds or `#c(blocks)` calls (`kova_thread_attr`) and an epoll fiber's. The C
+// library's default is 128 KiB with musl, glibc's is the stack limit, or 2 MiB with none, and
+// macOS's 512 KiB, so a recursion that fits in one task would overflow in another build's,
+// host's or shell's. It is address space: a page is backed only once touched. Below it the C
+// library's guard page, or the fiber's own.
+#define KOVA_STACK_SIZE ((size_t)8 << 20)
+
+// The attributes of a thread that runs the program's code: a stack of `KOVA_STACK_SIZE`.
+__attribute__((unused)) static void kova_thread_attr(pthread_attr_t *attr, bool detached, const char *at) {
+    if (pthread_attr_init(attr) != 0 || pthread_attr_setstacksize(attr, KOVA_STACK_SIZE) != 0 ||
+        (detached && pthread_attr_setdetachstate(attr, PTHREAD_CREATE_DETACHED) != 0))
+        kova_panic("the system can't configure a thread", at);
+}
+
 // The top of this thread's stack, near enough: where its frames were as it first ran the
 // program's code or a lookup (start-up, `kova_stack_start`); 0 on a thread that hasn't.
 KOVA_STATE _Thread_local uintptr_t kova_stack_top;
@@ -396,9 +411,9 @@ KOVA_STATE _Thread_local uintptr_t kova_stack_top;
 // A worker may run both tasks and lookups. This names only the active lookup (`net.h`).
 KOVA_STATE _Thread_local volatile sig_atomic_t kova_in_dns_lookup;
 
-// How far below its top a fault is on a thread's stack: the stack's limit, which a thread's
-// stack is no larger than by default, and 1 MiB below it, the most the kernel leaves free
-// below the main thread's; with no limit, 1 GiB.
+// How far below its top a fault is on a thread's stack: the larger of the stack's limit (the
+// main thread's) and `KOVA_STACK_SIZE` (another's), and 1 MiB below it, the most the kernel
+// leaves free below the main thread's; with no limit, 1 GiB.
 KOVA_STATE uintptr_t kova_stack_reach;
 
 // Whether this thread has no alternate stack yet, as a sanitizer gives each.
@@ -573,7 +588,8 @@ KOVA_RT void kova_start(void) {
     if (sigaction(SIGCHLD, NULL, &child) == 0 && child.sa_handler == SIG_IGN) signal(SIGCHLD, SIG_DFL);
     struct rlimit limit;
     const bool bounded = getrlimit(RLIMIT_STACK, &limit) == 0 && limit.rlim_cur != RLIM_INFINITY;
-    kova_stack_reach = (bounded ? (uintptr_t)limit.rlim_cur : (uintptr_t)1 << 30) + ((uintptr_t)1 << 20);
+    const uintptr_t main_stack = bounded ? (uintptr_t)limit.rlim_cur : (uintptr_t)1 << 30;
+    kova_stack_reach = (main_stack > KOVA_STACK_SIZE ? main_stack : KOVA_STACK_SIZE) + ((uintptr_t)1 << 20);
     kova_stack_top = (uintptr_t)__builtin_frame_address(0);
 #ifdef KOVA_TRACE
     kova_stack_hi = kova_sys_stack_top();

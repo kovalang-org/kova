@@ -135,9 +135,6 @@ struct kova_io_wait {
 // Runtime helpers on this thread share the worker and its current fiber.
 KOVA_STATE _Thread_local struct kova_io_fiber *kova_io_current;
 KOVA_STATE _Thread_local struct kova_io_worker *kova_io_owner;
-// A #c(never_blocks) body can call C directly. Reserve a normal Linux thread's
-// stack capacity per fiber; the anonymous mapping is backed only as touched.
-static const size_t kova_io_stack_size = 8 * 1024 * 1024;
 static const size_t kova_io_remote_staging = 16;
 static void kova_io_boot(struct kova_group *g, const char *at);
 
@@ -209,7 +206,7 @@ static void kova_io_restore(struct kova_io_locals l) {
 }
 
 static void kova_io_unmap_stack(struct kova_io_worker *w, void *mapping) {
-    if (munmap(mapping, w->page + kova_io_stack_size) != 0)
+    if (munmap(mapping, w->page + KOVA_STACK_SIZE) != 0)
         kova_panic("can't release an internal fiber stack", "a block's wait");
 }
 
@@ -218,16 +215,18 @@ static void kova_io_cache_stack(struct kova_io_worker *w, void *mapping) {
     // The advised range has physical pages only where the fiber touched it.
     const size_t keep = (16 * 1024 / w->page) * w->page;
     if (w->stack_count < sizeof w->stacks / sizeof w->stacks[0] &&
-        madvise((char *)mapping + w->page, kova_io_stack_size - keep, MADV_DONTNEED) == 0) {
+        madvise((char *)mapping + w->page, KOVA_STACK_SIZE - keep, MADV_DONTNEED) == 0) {
         w->stacks[w->stack_count++] = mapping;
     } else {
         kova_io_unmap_stack(w, mapping);
     }
 }
 
+// A fiber's stack is a thread's (`KOVA_STACK_SIZE`), as a #c(never_blocks) body calls C on
+// it directly, above a guard page; the anonymous mapping is backed only as touched.
 static char *kova_io_stack(struct kova_io_worker *w, const char *at) {
     if (w->stack_count != 0) return w->stacks[--w->stack_count];
-    const size_t len = w->page + kova_io_stack_size;
+    const size_t len = w->page + KOVA_STACK_SIZE;
     char *stack = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_STACK, -1, 0);
     if (stack == MAP_FAILED || mprotect(stack, w->page, PROT_NONE) != 0)
         kova_panic("can't make a guarded internal fiber stack", at);
@@ -543,7 +542,7 @@ static struct kova_task *kova_io_take(struct kova_io_worker *w) {
 static void kova_io_start(struct kova_io_worker *w, struct kova_task *t) {
     char *stack = kova_io_stack(w, t->at);
     struct kova_io_fiber *f = kova_alloc(sizeof *f, t->at);
-    *f = (struct kova_io_fiber){.context = kova_fiber_enter(stack + w->page, kova_io_stack_size, kova_io_entry),
+    *f = (struct kova_io_fiber){.context = kova_fiber_enter(stack + w->page, KOVA_STACK_SIZE, kova_io_entry),
                                .guard = {(uintptr_t)stack, w->page}, .locals = {.caller = t->at},
                                .owner = w, .job = t};
     kova_io_run(f);
@@ -860,7 +859,7 @@ static void kova_io_boot(struct kova_group *g, const char *at) {
     const int saved = errno;
     bool compatible = kova_fiber_abi_supported();
     const long page = sysconf(_SC_PAGESIZE);
-    compatible = compatible && page >= 16 && kova_io_stack_size % (size_t)page == 0;
+    compatible = compatible && page >= 16 && KOVA_STACK_SIZE % (size_t)page == 0;
     if (!compatible) {
         errno = saved;
         return; // No worker or stack exists yet; the group runs on threads.

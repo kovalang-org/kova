@@ -1,0 +1,69 @@
+// A `cpu` task's stack is 8 MiB on every system and under every stack limit, where the C
+// library's default for a thread is 128 KiB with musl, the stack limit with glibc, or 2 MiB
+// with none, and 512 KiB on macOS. So a recursion 6 MiB deep passes in a task at the limit
+// this program is given and in a copy of it run with the limit as high as it goes, unlimited
+// on Linux as a rule. Each call of `deep` holds an array of 60,000 bytes and touches one of
+// them, and the `%` keeps the C compiler from making it a loop.
+import std
+import std::process
+import std::stdout
+
+fn deep(n: usize) usize {
+    if n == 0 {
+        return 0
+    }
+    var pad = [60000]u8.filled(0)
+    pad[n % 60000] = 1
+    return deep(n - 1) % 1000 + usize(pad[n % 60000])
+}
+
+fn endless(n: usize) usize {
+    var pad = [60000]u8.filled(0)
+    pad[n % 60000] = 1
+    return endless(n + 1) % 1000 + usize(pad[0])
+}
+
+// `deep`: the recursion in a task, then in a copy of this program with the highest stack
+// limit. `deep low`: a copy with a limit of 1 MiB, far below a task's stack, whose task
+// recurses forever: the overflow is still a panic. `once` and `endless` are the copies'
+// recursions.
+fn main(args: []String, io: std::Io) !std::IoError {
+    if args.len() == 1 {
+        try recurse("deep", io)
+        return try again("ulimit -s \"$(ulimit -H -s)\" && exec \"$0\" once", io)
+    }
+    if args[1] == "low" {
+        return try again("ulimit -s 1024 && exec \"$0\" endless", io)
+    }
+    return try recurse(args[1], io)
+}
+
+// `deep` or `endless` in a cpu task.
+fn recurse(which: String, io: std::Io) !std::IoError {
+    let cpu = io.cpu()
+    let calls: usize
+    taskgroup (cpu) {
+        if which == "endless" {
+            calls = spawn endless(0)
+        } else {
+            calls = spawn deep(100)
+        }
+    }
+    try stdout::print("${calls} calls of 60,000 bytes in a cpu task\n", io)
+}
+
+// Runs this program again under `sh` with `script`, and says how it ended, what it wrote to
+// stdout and the first line of its stderr: the next, under qemu-user, is qemu's own.
+fn again(script: String, io: std::Io) !std::IoError {
+    let me: String = try process::executable(io)
+    let out: process::Output = try (
+        process::Command
+        .new("/bin/sh", ["-c", script, me])
+        .run(process::Stdin.Empty, io)
+    )
+    try stdout::print("again: ${out.exit}\n${out.stdout}", io)
+    let first: ?std::Cut = out.stderr.cut("\n")
+    if first != null {
+        try stdout::print("${first.before}\n", io)
+    }
+}
