@@ -733,7 +733,15 @@ pub const Parser = struct {
                 seen_decl = true;
                 continue;
             }
-            switch (t.tag) {
+            if (p.isWord(t, "package") and p.peekNext().tag == .ident) {
+                try p.packageLine(t);
+                continue;
+            }
+            // Go's `func` and JavaScript's `function`, reported and read as `fn`.
+            const fn_word = p.fnWordAt(t);
+            if (fn_word) try p.fnWord(t);
+            const tag: Tag = if (fn_word) .kw_fn else t.tag;
+            switch (tag) {
                 .eof => break,
                 .kw_import => {
                     if (seen_decl) try p.report(t.start, "import-placement", "an `import` must come before everything else in the file", "move it to the top of the file, with the other imports");
@@ -750,7 +758,7 @@ pub const Parser = struct {
                     seen_decl = true;
                     p.exporting = exported != null;
                     defer p.exporting = false;
-                    const decl: ast.Decl = (switch (t.tag) {
+                    const decl: ast.Decl = (switch (tag) {
                         .kw_test => p.parseTest(),
                         .kw_fn => p.parseFn(),
                         .kw_struct => p.parseStruct(),
@@ -1030,6 +1038,11 @@ pub const Parser = struct {
     pub const asyncPrefix = @import("parser/recovery.zig").asyncPrefix;
     pub const castFix = @import("parser/recovery.zig").castFix;
     const declHabit = @import("parser/recovery.zig").declHabit;
+    pub const fnWord = @import("parser/recovery.zig").fnWord;
+    pub const fnWordAt = @import("parser/recovery.zig").fnWordAt;
+    pub const goTypeAhead = @import("parser/recovery.zig").goTypeAhead;
+    pub const goTypeColon = @import("parser/recovery.zig").goTypeColon;
+    const packageLine = @import("parser/recovery.zig").packageLine;
     const notBuiltPrefix = @import("parser/recovery.zig").notBuiltPrefix;
     pub const orElse = @import("parser/recovery.zig").orElse;
     const pubPrefix = @import("parser/recovery.zig").pubPrefix;

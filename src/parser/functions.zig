@@ -67,7 +67,9 @@ pub fn localFn(p: *Parser) Error!ast.Stmt {
     var header = ast.FnHeader.of(f);
     header.name = "";
     const anon = try std.mem.replaceOwned(u8, p.arena, try p.diags.print("{f}", .{header}), "fn (", "fn(");
-    try p.report(kw.start, "local-function", try p.diags.print("`{s}` is declared inside a body, and a function is declared at the top level of a file, or written without its name as an argument", .{f.name.text}), try p.diags.print("move it to the top level, where it reads only its parameters; or where `{s}` is passed, write the function there without its name: `{s} {{ … }}`", .{ f.name.text, anon }));
+    // Go's `func name(…)`: its word is `fn` wherever it goes.
+    const word = if (kw.tag == .kw_fn) "" else try p.diags.print("write `fn` for `{s}`, and ", .{p.text(kw)});
+    try p.report(kw.start, "local-function", try p.diags.print("`{s}` is declared inside a body, and a function is declared at the top level of a file, or written without its name as an argument", .{f.name.text}), try p.diags.print("{s}move it to the top level, where it reads only its parameters; or where `{s}` is passed, write the function there without its name: `{s} {{ … }}`", .{ word, f.name.text, anon }));
     var inherited: std.ArrayList(ast.TypeParam) = .empty;
     for (around) |t| {
         const own = for (f.type_params) |x| {
@@ -180,7 +182,13 @@ fn anonReport(p: *Parser, a: *ast.Anon, at: u32, name: []const u8, message: []co
     var filled = a.ret == null or a.ret.?.text.len > 0;
     for (a.params) |q| filled = filled and q.type_name.text.len > 0;
     const fill = if (filled and !std.mem.endsWith(u8, header.items, " T")) "" else ", each `T` the type it takes or returns";
-    try p.report(at, name, message, try p.diags.print("write `{s} {s}`{s}", .{ header.items, body, fill }));
+    // The whole value of a `let`, as Go's `f := func(…) { … }`: no argument, so a
+    // function declared under the local's name.
+    const into = if (p.into) |i| if (i.keyword != null and i.value_start == at and Parser.endsStatement(p.peek().tag)) i else null else null;
+    if (into) |i| {
+        const named = try p.diags.print("fn {s}{s}", .{ i.name, header.items["fn".len..] });
+        try p.report(at, name, try p.diags.print("{s}, and is only an argument: it can't be bound to a local", .{message}), try p.diags.print("declare it at the top level, as `{s} {s}`{s}, and use `{s}`, a value that can be stored", .{ named, body, fill, i.name }));
+    } else try p.report(at, name, message, try p.diags.print("write `{s} {s}`{s}", .{ header.items, body, fill }));
     const r = try p.arena.create(ast.Anon.Reported);
     r.* = .{ .name = name, .at = at };
     try p.found.anon_errors.append(p.arena, r);
@@ -240,22 +248,41 @@ pub fn parseHabitAnon(p: *Parser, form: ast.Anon.Form) Error!*Expr {
     var params: std.ArrayList(ast.Param) = .empty;
     var first = true;
     var depth: usize = 0;
-    for (p.tokens[open + 1 .. close]) |t| switch (t.tag) {
-        .l_paren, .l_bracket, .less => depth += 1,
-        .r_paren, .r_bracket, .greater => depth -|= 1,
-        .comma => if (depth == 0) {
-            first = true;
-        },
-        .ident => if (first and depth == 0) {
-            first = false;
-            try params.append(p.arena, .{ .name = .{ .text = p.text(t), .start = t.start }, .mode = null, .type_name = .{ .text = "", .start = t.start } });
-        },
-        .newline => {},
-        else => first = false,
-    };
+    // Go's types, as `int` of `x int`, written as they are: the error's fix keeps them.
+    // A name with none, as `a` of `a, b int`, takes the next one's.
+    var type_from: ?u32 = null;
+    for (p.tokens[open + 1 .. close + 1]) |t| {
+        const ends = t.tag == .r_paren and depth == 0 or t.tag == .comma and depth == 0;
+        if (ends and form == .func and params.items.len > 0) if (type_from) |from| {
+            const written = std.mem.trim(u8, p.src.text[from..t.start], " \t\r\n:");
+            var k = params.items.len;
+            while (k > 0 and params.items[k - 1].type_name.text.len == 0) : (k -= 1) params.items[k - 1].type_name = .{ .text = written, .start = from };
+            type_from = null;
+        };
+        switch (t.tag) {
+            .l_paren, .l_bracket, .less => depth += 1,
+            .r_paren, .r_bracket, .greater => depth -|= 1,
+            .comma => if (depth == 0) {
+                first = true;
+            },
+            .ident => if (first and depth == 0) {
+                first = false;
+                type_from = t.end;
+                try params.append(p.arena, .{ .name = .{ .text = p.text(t), .start = t.start }, .mode = null, .type_name = .{ .text = "", .start = t.start } });
+            },
+            .newline => {},
+            else => first = false,
+        }
+    }
     p.pos = close + 1;
+    var ret: ?ast.Name = null;
     if (form == .arrow) {
         _ = p.advance();
-    } else while (p.peek().tag != .l_brace) _ = p.advance();
-    return habitAnon(p, start, form, params.items, null);
+    } else {
+        const from = p.peek().start;
+        while (p.peek().tag != .l_brace) _ = p.advance();
+        const written = std.mem.trim(u8, p.src.text[from..p.peek().start], " \t");
+        if (form == .func and written.len > 0) ret = .{ .text = written, .start = from };
+    }
+    return habitAnon(p, start, form, params.items, ret);
 }

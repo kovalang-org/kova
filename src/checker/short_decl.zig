@@ -28,6 +28,8 @@ pub const Pending = struct {
     also: []const diag.Piece = &.{},
     /// Written in the header of an `if`.
     header: bool = false,
+    /// Written in the header of Go's `switch`, which the edit writes `match`.
+    match: bool = false,
     /// In the header of an `if` the edit can't move it from, the words that say where.
     words: ?[]const u8 = null,
     /// In the header of an `if`, a later declaration of the name in the block, which Go's
@@ -86,7 +88,8 @@ pub fn stmt(c: *Checker, l: ast.Local, go: *const ast.Local.Go) !?C.Stmt {
             _ = try c.exprAny(value, if (needsContext(value)) .err else null);
             const fresh = try c.freshNamed(l.name.text);
             const where = before.?.words orelse std.mem.trimStart(u8, before.?.note, " ");
-            try c.report(go.at, name, try c.print("there is no `:=`, and `{s}` is declared already, on line {d}: Go's `{s}` in the header of an `if` is a second one, for the `if` only, and a name means one thing throughout {s}", .{ l.name.text, c.locals.items[i].line, l.name.text, body }), try c.print("declare it under another name, as `let {s} = {s}`, {s}; and write `{s}` for `{s}` in the `if`", .{ fresh, shown, where, fresh, l.name.text }));
+            const word = if (moved.?.match) "`switch`" else "`if`";
+            try c.report(go.at, name, try c.print("there is no `:=`, and `{s}` is declared already, on line {d}: Go's `{s}` in the header of {s} {s} is a second one, for the {s} only, and a name means one thing throughout {s}", .{ l.name.text, c.locals.items[i].line, l.name.text, if (moved.?.match) "a" else "an", word, word, body }), try c.print("declare it under another name, as `let {s} = {s}`, {s}; and write `{s}` for `{s}` in the {s}", .{ fresh, shown, where, fresh, l.name.text, if (moved.?.match) "`match`" else "`if`" }));
             return null;
         }
         const checked = try c.stmt(.{ .assign = .{ .target = target, .op = null, .op_start = go.at, .value = read.value.? } });
@@ -118,6 +121,7 @@ pub fn stmt(c: *Checker, l: ast.Local, go: *const ast.Local.Go) !?C.Stmt {
             .note = if (before) |b| b.note else note,
             .also = if (before) |b| b.also else &.{},
             .header = moved != null,
+            .match = if (moved) |h| h.match else false,
             .words = if (before) |b| b.words else null,
             .err = if (go.check != null) go.more[0].text else null,
             .imports = if (typed) |t| t.imports else &.{},
@@ -132,12 +136,13 @@ pub fn report(c: *Checker, l: Checker.LocalDecl) !void {
     const changes = l.writes > 0;
     // In an `if`'s header, the local moves to a line of its own.
     const where = if (p.header) " on a line of its own" else "";
-    const message = if (p.err) |err| try pairMessage(c, err) else if (changes) try c.print("there is no `:=`{s}: a local that changes, as `{s}` does, is declared{s} with `var`", .{ if (p.header) ", and no statement before the condition of an `if`" else "", l.name, where }) else try c.print("there is no `:=`{s}: a local is declared{s} with `let`, or with `var` if it changes", .{ if (p.header) ", and no statement before the condition of an `if`" else "", where });
+    const before = if (p.match) " or `switch`, and no statement before the value of a `match`" else if (p.header) ", and no statement before the condition of an `if`" else "";
+    const message = if (p.err) |err| try pairMessage(c, err) else if (changes) try c.print("there is no `:=`{s}: a local that changes, as `{s}` does, is declared{s} with `var`", .{ before, l.name, where }) else try c.print("there is no `:=`{s}: a local is declared{s} with `let`, or with `var` if it changes", .{ before, where });
     const keyword = if (changes) "var" else "let";
     // A later declaration of the name: this one is renamed, in words, as its uses are.
     if (p.again) |a| {
         const w = p.words orelse std.mem.trimStart(u8, p.note, " ");
-        return c.report(p.at, name, message, try c.print("declare it under another name, as line {d} declares `{s}` again: write `{s} {s}{s}` {s}; and write `{s}` for `{s}` in the `if`", .{ a.line, l.name, keyword, a.rename, p.rest, w, a.rename, l.name }));
+        return c.report(p.at, name, message, try c.print("declare it under another name, as line {d} declares `{s}` again: write `{s} {s}{s}` {s}; and write `{s}` for `{s}` in the {s}", .{ a.line, l.name, keyword, a.rename, p.rest, w, a.rename, l.name, if (p.match) "`match`" else "`if`" }));
     }
     const decl = try c.print("{s} {s}{s}", .{ keyword, l.name, p.rest });
     if (p.words) |w| return c.report(p.at, name, message, try c.print("write `{s}` {s}", .{ decl, w }));
@@ -153,14 +158,19 @@ fn beforeIf(c: *Checker, h: ast.Local.Go.Header) !struct { start: u32, end: u32,
     const line = c.src.lineSpan(h.at)[0];
     const indent = file[line..h.at];
     if (!h.first or std.mem.trim(u8, indent, " \t").len != 0) {
-        const words_ = if (h.first)
+        const words_ = if (h.match)
+            "on a line of its own before the `switch`, and write `match` and the value alone"
+        else if (h.first)
             "on a line of its own before the `if`, and remove it and the `;` from the condition"
         else
             "inside the `else`, on a line of its own: write `} else {`, the declaration and the `if` without it, and close the `else` after the `if`'s `}`";
         return .{ .start = h.at, .end = h.at, .note = "", .also = &.{}, .words = words_ };
     }
-    const also = try c.arena.dupe(diag.Piece, &.{.{ .start = h.at + 2, .end = h.after, .text = try c.print("\n{s}if ", .{indent}) }});
-    return .{ .start = h.at, .end = h.at + 2, .note = " on a line of its own before the `if`, and remove it and the `;` from the condition", .also = also, .words = null };
+    // Go's `switch`, whose word the edit writes `match`.
+    const word: []const u8 = if (h.match) "switch" else "if";
+    const also = try c.arena.dupe(diag.Piece, &.{.{ .start = h.at + @as(u32, @intCast(word.len)), .end = h.after, .text = try c.print("\n{s}{s} ", .{ indent, if (h.match) "match" else "if" }) }});
+    const note = if (h.match) " on a line of its own before the `match`, which takes the value alone" else " on a line of its own before the `if`, and remove it and the `;` from the condition";
+    return .{ .start = h.at, .end = h.at + @as(u32, @intCast(word.len)), .note = note, .also = also, .words = null };
 }
 
 fn pairMessage(c: *Checker, err: []const u8) ![]const u8 {

@@ -1859,8 +1859,10 @@ const Formatter = struct {
     /// have independent groups, so a long statement needn't split its patterns.
     fn matchExpr(f: *Formatter, m: ast.Match) Error!Doc {
         var out: std.ArrayList(Doc) = .empty;
-        try f.take(&out, .kw_match, true);
+        // Go's `switch x := v; x {`, which the checker reports, as written.
+        try f.take(&out, if (m.go != null) .ident else .kw_match, true);
         try out.append(f.arena, .{ .text = " " });
+        if (m.go) |l| try f.goShort(&out, l.*);
         try out.append(f.arena, try f.header(m.subject));
         try out.append(f.arena, .{ .text = " " });
         const in_header = f.bracketed();

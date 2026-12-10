@@ -400,6 +400,7 @@ fn tupleInner(p: *Parser) Error!*Expr {
 /// conversion to one, as `[_]u32([5, 1, 4])`, a call, as `u32(5)` is.
 pub fn arrayLiteral(p: *Parser) Error!*Expr {
     const open = p.peek();
+    if (try goListLiteral(p)) |e| return e;
     if (arrayTypeAhead(p)) {
         const node = try p.typeNode("a type");
         const name: ast.Name = .{ .text = try node.text(p.arena), .start = open.start };
@@ -436,6 +437,136 @@ pub fn arrayLiteral(p: *Parser) Error!*Expr {
     _ = p.advance();
     p.paren_depth -= 1;
     return p.newExpr(open.start, close.end, .{ .array_lit = items.items });
+}
+
+/// Go's `make([]u32, n)` and `make(map[string]u32)`, from `make`: reported, with the
+/// `List` or the `Map` its fix makes, and read as nothing more.
+fn goMake(p: *Parser) Error!*Expr {
+    const kw = p.advance();
+    const open = p.advance();
+    const paren_depth = p.paren_depth;
+    defer p.paren_depth = paren_depth;
+    p.paren_depth += 1;
+    var made: []const u8 = undefined;
+    var list_item: ?*TypeNode = null;
+    if (p.isWord(p.peek(), "map")) {
+        _ = p.advance();
+        _ = try p.expect(.l_bracket, "`[` and the type of the keys after `map`");
+        const key = try p.typeNode("the type of the keys");
+        _ = try p.expect(.r_bracket, "`]` after the type of the keys");
+        const value = try p.typeNode("the type of the values");
+        made = try p.diags.print("Map<{s}, {s}>", .{ try key.text(p.arena), try value.text(p.arena) });
+    } else {
+        const node = try p.typeNode("a type");
+        if (node.kind != .slice) return p.fail(kw.start, "there is no function `make`: a list is made by `List<T>.new()`, and an array is written `[a, b, c]`", null);
+        list_item = node.kind.slice;
+        made = try p.diags.print("List<{s}>", .{try node.kind.slice.text(p.arena)});
+    }
+    var args: std.ArrayList(*Expr) = .empty;
+    while (p.peek().tag == .comma) {
+        _ = p.advance();
+        try args.append(p.arena, try p.parseValue());
+    }
+    const close = try p.closeParen(open);
+    const message = "there is no function `make`: a list or a map is made by a function of its type, `new` for an empty one, and grows as items go in";
+    // A list's length, its items each the type's zero, which `filled` gives where it has
+    // one; a map's size hint, which `new` has no need of.
+    const len: ?*Expr = if (list_item != null and args.items.len > 0 and !isZero(args.items[0])) args.items[0] else null;
+    const capacity: ?*Expr = if (list_item != null and args.items.len > 1) args.items[1] else null;
+    const zero: ?[]const u8 = if (list_item) |item| try item.startValue(p.arena) else null;
+    if (len) |n| {
+        if (zero) |z| {
+            try p.reportEdit(kw.start, "unknown-function", message, .{ kw.start, close.end }, try p.diags.print("{s}.filled({s}, {s})", .{ made, p.source(n), z }), ", which holds that many, each the same");
+        } else try p.report(kw.start, "unknown-function", message, try p.diags.print("write `{s}.new()`, and `->push(x)` each item; or `{s}.filled({s}, x)` for that many of one `x`", .{ made, made, p.source(n) }));
+    } else if (capacity) |cap| {
+        // Go's capacity: room the list keeps, which `->reserve` makes on a line of its own.
+        const name = if (p.into) |i| i.name else "xs";
+        try p.report(kw.start, "unknown-function", message, try p.diags.print("write `{s}.new()`, and `{s}->reserve({s})` on the next line, which makes room for that many", .{ made, name, p.source(cap) }));
+    } else try p.reportEdit(kw.start, "unknown-function", message, .{ kw.start, close.end }, try p.diags.print("{s}.new()", .{made}), "");
+    return p.newExpr(kw.start, close.end, .bad);
+}
+
+/// Whether Go's `make([]T…` or `make(map[K]V…` is next: a type after the `[]` or the
+/// `map[K]`, so a function `make` given `[]` or `map[k..]` is called as any other.
+fn goMakeAhead(p: *Parser) bool {
+    if (!p.isWord(p.peek(), "make") or p.peekNext().tag != .l_paren) return false;
+    var i = p.pos + 2;
+    if (p.isWord(p.tokens[i], "map")) {
+        i += 1;
+        if (p.tokens[i].tag != .l_bracket) return false;
+        var depth: u32 = 0;
+        while (true) : (i += 1) switch (p.tokens[i].tag) {
+            .l_bracket => depth += 1,
+            .r_bracket => {
+                depth -= 1;
+                if (depth == 0) break;
+            },
+            .newline, .eof, .r_paren, .l_brace => return false,
+            else => {},
+        };
+    } else if (p.tokens[i].tag == .l_bracket and p.tokens[i + 1].tag == .r_bracket) {
+        i += 1;
+    } else return false;
+    return switch (p.tokens[i + 1].tag) {
+        .ident, .l_bracket, .question => true,
+        else => false,
+    };
+}
+
+/// Whether `e` is the literal `0`.
+fn isZero(e: *const Expr) bool {
+    return e.kind == .int and e.kind.int.magnitude == 0;
+}
+
+/// Go's `[]u32{1, 2, 3}`, and `[3]u32{…}`, from the `[`: reported, with the array
+/// literal its fix writes, and read as nothing more. Null where no `{` follows the type.
+fn goListLiteral(p: *Parser) Error!?*Expr {
+    const open = p.peek();
+    if (p.tokens[p.pos + 1].tag != .r_bracket and p.arrayLengthAt(p.pos) == null) return null;
+    const pos = p.pos;
+    const reported = p.diags.items.items.len;
+    const node = p.typeNode("a type") catch |err| switch (err) {
+        error.Syntax => null,
+        else => |x| return x,
+    };
+    if (node == null or p.peek().tag != .l_brace or (node.?.kind != .slice and node.?.kind != .array)) {
+        p.pos = pos;
+        p.diags.items.shrinkRetainingCapacity(reported);
+        return null;
+    }
+    const item = try (if (node.?.kind == .slice) node.?.kind.slice else node.?.kind.array.item).text(p.arena);
+    const written = std.mem.trimEnd(u8, p.src.text[open.start..p.advance().start], " \t");
+    const paren_depth = p.paren_depth;
+    defer p.paren_depth = paren_depth;
+    p.paren_depth += 1;
+    var items: std.ArrayList(u8) = .empty;
+    while (p.peek().tag != .r_brace) {
+        const v = p.parseValue() catch |err| switch (err) {
+            error.Syntax => {
+                p.skipPastClose();
+                return error.Syntax;
+            },
+            else => |x| return x,
+        };
+        try items.print(p.arena, "{s}{s}", .{ if (items.items.len == 0) "" else ", ", p.source(v) });
+        if (p.peek().tag != .comma) break;
+        _ = p.advance();
+    }
+    const close = try p.expect(.r_brace, "`}` after the items");
+    p.paren_depth = paren_depth;
+    const literal = try p.diags.print("[{s}]", .{items.items});
+    const message = try p.diags.print("`{s}{{ … }}` is no literal: an array's items are written in `[ ]`, and take their type from where they go", .{written});
+    const grows = try p.diags.print("; for a list that grows, `List<{s}>.from({s})`", .{ item, literal });
+    // The whole value of a `let` or a `var` with no type: the type goes on the name.
+    const into = if (p.into) |i| if (i.keyword != null and i.type_text == null and i.value_start == open.start and Parser.endsStatement(p.peek().tag)) i else null else null;
+    if (into) |i| {
+        const eq = std.mem.lastIndexOfScalar(u8, p.src.text[0..open.start], '=').?;
+        const name_end: u32 = @intCast(std.mem.trimEnd(u8, p.src.text[0..eq], " \t").len);
+        const typed = try p.diags.print(": [_]{s}", .{item});
+        const pieces = try p.arena.dupe(diag.Piece, &.{ .{ .start = name_end, .end = name_end, .text = typed }, .{ .start = open.start, .end = close.end, .text = literal } });
+        try p.diags.addEdit(p.src, open.start, "list-literal", message, try p.diags.print("write `{s} {s}{s} = {s}`{s}", .{ i.keyword.?, i.name, typed, literal, grows }), pieces);
+    } else try p.reportEdit(open.start, "list-literal", message, .{ open.start, close.end }, literal, grows);
+    return p.newExpr(open.start, close.end, .bad);
 }
 
 /// Whether an array type starts at the `[` next, as `[4]u8` or `[2][n]u8`: a length in
@@ -697,6 +828,11 @@ pub fn parsePrimary(p: *Parser) Error!*Expr {
             // `var wg = waitgroup using io {`, the word the block had before.
             // Not in a header, as `if waitgroup {`, where the `{` is the body's.
             if (std.mem.eql(u8, p.text(t), "waitgroup") and !p.in_header and p.startsGroupHeader()) return p.taskGroupValue(t);
+            // Go's `func(x int) int { … }` and JavaScript's `function(x) { … }`, where a
+            // value goes, as an argument is read. Not in a header, as `if func(n) > 3 {`,
+            // where a value named `func` is called and the `{` is the body's.
+            if (!p.in_header) if (p.habitAnonAhead()) |form| return p.parseHabitAnon(form);
+            if (goMakeAhead(p)) return goMake(p);
             // Rust's `todo!()` and `unimplemented!()`.
             if (p.peekNext().tag == .bang and (std.mem.eql(u8, p.text(t), "todo") or std.mem.eql(u8, p.text(t), "unimplemented"))) {
                 return noPanicWord(p, try p.diags.print("`{s}!()`", .{p.text(t)}));

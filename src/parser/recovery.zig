@@ -62,6 +62,46 @@ pub fn returnArrow(p: *Parser) !void {
     try p.diags.addEdit(p.src, t.start, "return-arrow", "there is no `->` before a function's result: its type follows the `)` of the parameters, as in `fn f(x: u32) bool`", "remove `->`", edit);
 }
 
+/// Whether `t`, the next token, is another language's word for `fn` before a function's
+/// name or, for a method, its receiver: Go's `func`, JavaScript's `function`.
+pub fn fnWordAt(p: *Parser, t: Token) bool {
+    if (!p.isWord(t, "func") and !p.isWord(t, "function")) return false;
+    const next = p.peekNext().tag;
+    return next == .ident or next == .l_paren;
+}
+
+/// Reports `t`, a word `fnWordAt` takes for `fn`, whose declaration is still read: its
+/// edit writes `fn`.
+pub fn fnWord(p: *Parser, t: Token) !void {
+    try p.reportEdit(t.start, "fn-form", try p.diags.print("there is no `{s}`: a function is declared with `fn`", .{p.text(t)}), .{ t.start, t.end }, "fn", "");
+}
+
+/// Go's `package main` at `t`: reported, with the edit that removes its line and the blank
+/// lines after it, and skipped.
+pub fn packageLine(p: *Parser, t: Token) !void {
+    p.skipStatement();
+    while (p.tokens[p.pos].tag == .newline) p.pos += 1;
+    const end = if (p.tokens[p.pos].tag == .eof) p.src.text.len else p.src.lineSpan(p.tokens[p.pos].start)[0];
+    try p.reportPiece(t.start, "package-line", "there is no `package` line: a file's module is named by its path in the package, and a program starts at its `fn main`", "remove this line", .{ t.start, @intCast(end) }, "");
+}
+
+/// Whether a type starts at the next token, on the line of the name just read before it,
+/// with no `:` between them, as Go writes `n int` and `var x int = 3`.
+pub fn goTypeAhead(p: *Parser) bool {
+    return switch (p.tokens[p.pos].tag) {
+        .ident, .l_bracket, .star, .question => true,
+        else => false,
+    };
+}
+
+/// Reports Go's `name T`, `name`, of a `what`, declared with its type after it, from
+/// `type_start` to the last token read, and no `:`: the edit writes the `:`.
+pub fn goTypeColon(p: *Parser, name: ast.Name, type_start: u32, what: []const u8) !void {
+    const written = p.src.text[type_start..p.lastEnd()];
+    const name_end: u32 = name.start + @as(u32, @intCast(name.text.len));
+    try p.reportPiece(type_start, "type-colon", try p.diags.print("{s} {s}'s type follows its name and `:`", .{ diag.article(what), what }), try p.diags.print("write `{s}: {s}`", .{ name.text, written }), .{ name_end, type_start }, ": ");
+}
+
 /// Reads `pub` before a declaration at the top level. Returns null when what follows
 /// takes no `pub`, which is reported: a test, an import, or no declaration.
 pub fn pubPrefix(p: *Parser) !bool {
@@ -69,6 +109,7 @@ pub fn pubPrefix(p: *Parser) !bool {
     const next = p.peek();
     if (p.isWord(next, "extern") or p.isWord(next, "type") or p.isWord(next, "builtin") or p.isKeyword(next, "export")) return true;
     if (p.isWord(next, "async") and p.peekNext().tag == .kw_fn) return true;
+    if (fnWordAt(p, next)) return true;
     switch (next.tag) {
         .kw_fn, .kw_struct, .kw_enum, .kw_let, .kw_var => return true,
         .kw_test => try p.report(kw.start, "misplaced-pub", "a test is never called, so it has no `pub`: the test runner finds every test", "remove `pub`"),
@@ -231,7 +272,10 @@ pub fn topLevelHabit(p: *Parser, kw: Token, name: ast.Name, typed: bool, value: 
     // The rest of the line, its name spelled as a constant's, `LIMIT` for `limit`
     // (design/modules.md); a new name is given at each use too, so in words.
     const renamed = if (ast.isConstantName(name.text)) name.text else try ast.toConstantName(p.arena, name.text);
-    const rest = try std.mem.concat(p.arena, u8, &.{ renamed, std.mem.trimEnd(u8, p.src.text[name.start + name.text.len .. (std.mem.indexOfScalarPos(u8, p.src.text, name.start, '\n') orelse p.src.text.len)], " \t\r") });
+    const after = std.mem.trimEnd(u8, p.src.text[name.start + name.text.len .. (std.mem.indexOfScalarPos(u8, p.src.text, name.start, '\n') orelse p.src.text.len)], " \t\r");
+    // Go's `var x int = 3`, its type with no `:` before it.
+    const colon = if (typed and !std.mem.startsWith(u8, std.mem.trimStart(u8, after, " \t"), ":")) ":" else "";
+    const rest = try std.mem.concat(p.arena, u8, &.{ renamed, colon, after });
     const uses = if (renamed.ptr == name.text.ptr) "" else try p.diags.print(", and `{s}` at each use of `{s}`", .{ renamed, name.text });
     const ty: ?[]const u8 = if (value) |v| try literalType(p.arena, v) else null;
     const as_const = if (typed)
@@ -243,7 +287,7 @@ pub fn topLevelHabit(p: *Parser, kw: Token, name: ast.Name, typed: bool, value: 
     if (kw.tag == .kw_let) {
         const message = "a value at the top level of a file is a constant, declared with `const` and its type: a `let` is a local, and runs when its line is reached";
         if (typed and uses.len == 0) {
-            try p.reportEdit(kw.start, "top-level-let", message, .{ kw.start, name.start + @as(u32, @intCast(rest.len)) }, try p.diags.print("const {s}", .{rest}), "");
+            try p.reportEdit(kw.start, "top-level-let", message, .{ kw.start, name.start + @as(u32, @intCast(name.text.len + after.len)) }, try p.diags.print("const {s}", .{rest}), "");
         } else try p.report(kw.start, "top-level-let", message, try p.diags.print("write {s}", .{as_const}));
     } else {
         try p.report(kw.start, "top-level-var", "there are no mutable globals: importing a module runs nothing, so a value that changes lives in a function", try p.diags.print("declare it in the function that changes it, and pass it to those that need it; for a value that never changes, write {s}", .{as_const}));

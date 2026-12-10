@@ -1167,6 +1167,8 @@ pub const Local = struct {
             after: u32,
             /// The header of the first `if` of the chain, not of an `else if`.
             first: bool,
+            /// Go's `switch x := v; x {`, whose `switch` is at `at`: the fix writes `match`.
+            match: bool = false,
         };
 
         pub const Check = struct {
@@ -1289,6 +1291,9 @@ pub const Match = struct {
     skipped: bool = false,
     /// Recovery for `if let` with a braced variant pattern, not a source `match`.
     if_let: ?*IfLet = null,
+    /// Go's `switch x := v; x {`: the local of its header, which the block holds before
+    /// the `match` (`Local.Go.Header.match`).
+    go: ?*const Local = null,
 
     pub const IfLet = struct {
         at: u32,

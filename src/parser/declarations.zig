@@ -47,6 +47,17 @@ pub fn parseAlias(p: *Parser) Error!ast.Decl {
     const kw = p.advance();
     const name = try p.parseDeclName("type", "`type`");
     const eq = p.peek();
+    // Go's `type Point struct {` and `type Shape interface {`: the keyword comes first.
+    if (eq.tag == .kw_struct or eq.tag == .kw_enum or p.isKeyword(eq, "interface")) {
+        const word = p.text(eq);
+        try p.reportEdit(kw.start, "type-declaration", try p.diags.print("{f} is declared with `{s}` and its name, and `type` names an alias", .{ diag.an(word), word }), .{ kw.start, eq.end }, try p.diags.print("{s} {s}", .{ word, name.text }), "");
+        // Read from the `type`, where the declaration starts.
+        return switch (p.advance().tag) {
+            .kw_struct => structAfter(p, kw, name),
+            .kw_enum => enumAfter(p, kw, name),
+            else => interfaceAfter(p, kw, name),
+        };
+    }
     if (eq.tag == .less) return p.fail(eq.start, "a type alias takes no type parameters: it names one existing type", "leave out the parameters and give a concrete type, as in `type Scores = List<u32>`");
     if (eq.tag != .equal) return p.fail(eq.start, "a type alias has `=` before the type it names", try p.diags.print("write `type {s} = T`, with the existing type in place of `T`", .{name.text}));
     _ = p.advance();
@@ -64,21 +75,26 @@ pub fn parseConst(p: *Parser) Error!ast.Decl {
     // `let mut x`, `var mut x`: the `mut` is dropped, and the line reported as at any
     // top-level `let` or `var`; `const mut x` once its value is read.
     const muts = p.takeMuts();
+    if (!habit and p.peek().tag == .l_paren) return constBlock(p);
     const reserved = lexer.isReserved(p.peek().tag);
     const name = try p.parseDeclName("constant", try p.diags.print("`{s}`", .{keyword}));
     // A `let` or `var` line with no type is reported once its value is read, whose
     // type the fix names where its literals show it.
     var untyped_habit = false;
+    // Go's `const MAX int = 10`, read as `const MAX: int = 10`.
+    const go_typed = p.peek().tag != .colon and p.goTypeAhead();
     if (habit) {
-        if (p.peek().tag == .colon) try p.topLevelHabit(kw, name, true, null) else untyped_habit = true;
+        if (p.peek().tag == .colon or go_typed) try p.topLevelHabit(kw, name, true, null) else untyped_habit = true;
     }
     var type_name: ?ast.Name = null;
     var type_node: ?*TypeNode = null;
-    if (p.peek().tag == .colon) {
-        _ = p.advance();
+    if (p.peek().tag == .colon or go_typed) {
+        if (!go_typed) _ = p.advance();
         const first = p.peek();
         type_node = try p.typeNode("a type after `:`");
         type_name = .{ .text = try type_node.?.text(p.arena), .start = first.start };
+        // A `let` or a `var` here has had its error, whose fix writes the `:`.
+        if (go_typed and !habit) try p.goTypeColon(name, first.start, "constant");
     }
     const eq = p.peek();
     if (eq.tag != .equal) {
@@ -120,11 +136,65 @@ pub fn parseConst(p: *Parser) Error!ast.Decl {
     return .{ .@"const" = .{ .start = kw.start, .name = name, .name_reported = habit or reserved, .missing_type = missing_type, .type_name = type_name, .value = value } };
 }
 
+/// Go's grouped constants, `const (`, from the `(`: one error, and the block skipped. Its
+/// names are recorded as erred (`ast.File.erred`), so their uses give no errors of their
+/// own. Go's `iota` numbers names, which an enum's variants are.
+fn constBlock(p: *Parser) Error {
+    const open = p.advance();
+    var first: ?[]const u8 = null;
+    var value: []const u8 = "…";
+    var iota = false;
+    var depth: u32 = 0;
+    var line_start = true;
+    while (true) : (p.pos += 1) {
+        const t = p.tokens[p.pos];
+        switch (t.tag) {
+            .eof => break,
+            .l_paren => depth += 1,
+            .r_paren => if (depth == 0) {
+                p.pos += 1;
+                break;
+            } else {
+                depth -= 1;
+            },
+            .newline => {
+                line_start = true;
+                continue;
+            },
+            .ident => {
+                if (p.isWord(t, "iota")) iota = true;
+                if (line_start and depth == 0) {
+                    try p.found.erred.append(p.arena, .{ .text = p.text(t), .start = t.start });
+                    if (first == null) {
+                        first = p.text(t);
+                        // `A = 1`: its value, to the end of the line.
+                        const next = p.tokens[p.pos + 1];
+                        if (next.tag == .equal) value = std.mem.trim(u8, p.src.text[next.end..p.src.lineSpan(next.end)[1]], " \t\r\n");
+                    }
+                }
+            },
+            else => {},
+        }
+        line_start = false;
+    }
+    const name = first orelse "MAX";
+    const fix = if (iota)
+        "for Go's `iota`, declare an `enum` with a variant for each name, as `enum Color { Red, Green, Blue }`: its variants are the values, with no numbers to keep apart; where a number is needed, a `const` for each, with its value written"
+    else
+        try p.diags.print("remove `const (` and its `)`, and write each on a line of its own, with its type: `const {s}: u32 = {s}`", .{ name, value });
+    try p.report(open.start, "const-block", "there are no grouped constants: a constant is declared on a line of its own, `const NAME: T = v`", fix);
+    return error.Syntax;
+}
+
 /// `struct Name { field: Type, … }`. A field list that can't be read is skipped to its
 /// `}`, so the rest of the file is still read.
 pub fn parseStruct(p: *Parser) Error!ast.Decl {
-    const kw = p.advance();
-    const head = try parseTypeHead(p, "struct");
+    return structAfter(p, p.advance(), null);
+}
+
+/// The rest of a struct after its keyword `kw`, and its name if it is `named` already.
+fn structAfter(p: *Parser, kw: Token, named: ?ast.Name) Error!ast.Decl {
+    const head = try parseTypeHead(p, "struct", named);
     const fields = parseFields(p, kw, .@"struct") catch |err| switch (err) {
         error.Syntax => {
             p.skipPastClose();
@@ -139,8 +209,12 @@ pub fn parseStruct(p: *Parser) Error!ast.Decl {
 
 /// `enum Name { Variant, … }`, read as a struct is.
 pub fn parseEnum(p: *Parser) Error!ast.Decl {
-    const kw = p.advance();
-    const head = try parseTypeHead(p, "enum");
+    return enumAfter(p, p.advance(), null);
+}
+
+/// The rest of an enum after its keyword `kw`, and its name if it is `named` already.
+fn enumAfter(p: *Parser, kw: Token, named: ?ast.Name) Error!ast.Decl {
+    const head = try parseTypeHead(p, "enum", named);
     const variants = parseVariants(p, kw) catch |err| switch (err) {
         error.Syntax => {
             p.skipPastClose();
@@ -155,8 +229,8 @@ pub fn parseEnum(p: *Parser) Error!ast.Decl {
 
 /// The name of a struct or an enum, after `keyword`, and its `implements` list, up to
 /// and with the `{`.
-fn parseTypeHead(p: *Parser, keyword: []const u8) Error!struct { name: ast.Name, params: []ast.TypeParam, implements: []ast.Path, conditions: []ast.Condition } {
-    const name = try p.parseDeclName(keyword, try p.diags.print("`{s}`", .{keyword}));
+fn parseTypeHead(p: *Parser, keyword: []const u8, named: ?ast.Name) Error!struct { name: ast.Name, params: []ast.TypeParam, implements: []ast.Path, conditions: []ast.Condition } {
+    const name = named orelse try p.parseDeclName(keyword, try p.diags.print("`{s}`", .{keyword}));
     const lt = p.peek();
     const params: []ast.TypeParam = if (lt.tag == .less) try p.parseTypeParams() else &.{};
     try habitName(p, keyword, name, if (params.len > 0) p.src.text[lt.start..p.tokens[p.pos - 1].end] else "");
@@ -818,8 +892,12 @@ pub fn finishFn(p: *Parser, kw: Token, head: ast.Fn) Error!ast.Decl {
 /// with no body. A body, type parameters on the interface or on a function, and a line
 /// that is not a signature are reported.
 pub fn parseInterface(p: *Parser) Error!ast.Decl {
-    const kw = p.advance();
-    const name = try p.parseDeclName("interface", "`interface`");
+    return interfaceAfter(p, p.advance(), null);
+}
+
+/// The rest of an interface after its keyword `kw`, and its name if it is `named` already.
+fn interfaceAfter(p: *Parser, kw: Token, named: ?ast.Name) Error!ast.Decl {
+    const name = named orelse try p.parseDeclName("interface", "`interface`");
     try habitName(p, "interface", name, "");
     if (p.peek().tag == .less) {
         const lt = p.peek();
@@ -1019,7 +1097,9 @@ pub fn parseFnHead(p: *Parser, iface: ?[]const u8) Error!ast.Fn {
     const habit = r.tag == .star or r.tag == .amp or (r.tag == .keyword and std.mem.eql(u8, p.text(r), "indirect"));
     // `own` before it is read for its error too.
     const own = r.tag == .keyword and std.mem.eql(u8, p.text(r), "own");
-    if (habit or own or r.tag == .ellipsis or r.tag == .ident or r.tag == .question or r.tag == .l_paren or r.tag == .l_bracket or r.tag == .kw_fn or r.tag == .bang or (r.tag == .keyword and (std.mem.eql(u8, p.text(r), "Self") or std.mem.eql(u8, p.text(r), "export")))) {
+    if (r.tag == .l_paren and goResultsAhead(p)) {
+        ret = try goResults(p);
+    } else if (habit or own or r.tag == .ellipsis or r.tag == .ident or r.tag == .question or r.tag == .l_paren or r.tag == .l_bracket or r.tag == .kw_fn or r.tag == .bang or (r.tag == .keyword and (std.mem.eql(u8, p.text(r), "Self") or std.mem.eql(u8, p.text(r), "export")))) {
         p.type_place = .ret;
         defer p.type_place = .other;
         ret = try p.parseType("a type");
@@ -1057,6 +1137,58 @@ pub fn parseFnHead(p: *Parser, iface: ?[]const u8) Error!ast.Fn {
         .body = &.{},
         .end = 0,
     };
+}
+
+/// Whether Go's results, as `(u32, bool)`, start at the `(` next: a `,` inside it.
+fn goResultsAhead(p: *Parser) bool {
+    var depth: u32 = 0;
+    var i = p.pos;
+    while (true) : (i += 1) switch (p.tokens[i].tag) {
+        .l_paren, .l_bracket, .less => depth += 1,
+        .r_paren, .r_bracket, .greater => {
+            depth -|= 1;
+            if (depth == 0) return false;
+        },
+        .comma => if (depth == 1) return true,
+        .l_brace, .newline, .eof => return false,
+        else => {},
+    };
+}
+
+/// Go's results, `(u32, bool)` or `(n u32, err error)`, from the `(`: reported, and read
+/// as the first, so the body is still checked.
+fn goResults(p: *Parser) Error!ast.Name {
+    const open = p.advance();
+    p.paren_depth += 1;
+    var types: std.ArrayList([]const u8) = .empty;
+    var first: ?ast.Name = null;
+    while (true) {
+        // A named result, `err error`: the name before the type.
+        if (p.peek().tag == .ident and switch (p.peekNext().tag) {
+            .ident, .l_bracket, .star => true,
+            else => false,
+        }) _ = p.advance();
+        const start = p.peek().start;
+        const t = try p.parseType("a type");
+        if (first == null) first = t;
+        try types.append(p.arena, p.src.text[start..p.lastEnd()]);
+        if (p.peek().tag != .comma) break;
+        _ = p.advance();
+    }
+    const close = try p.expect(.r_paren, "`)` after the results");
+    p.paren_depth -= 1;
+    const t0 = types.items[0];
+    const last = types.items[types.items.len - 1];
+    const fix = if (std.mem.eql(u8, last, "error") and types.items.len == 2)
+        try p.diags.print("for a result or an error, write `{s}!E`, with `E` an enum of the ways it fails: Go's `return v, nil` is then `return v`, and `return 0, err` is `return err`", .{t0})
+    else if (std.mem.eql(u8, last, "error"))
+        "for results or an error, declare a struct with a field for each result, and return it or an error, `S!E`, with `E` an enum of the ways it fails"
+    else if (std.mem.eql(u8, last, "bool") and types.items.len == 2)
+        try p.diags.print("for a value that may be absent, write `?{s}`: Go's `return v, true` is then `return v`, and `return 0, false` is `return null`; for two values, a struct with a field for each", .{t0})
+    else
+        "declare a struct with a field for each value, and return it";
+    try p.report(open.start, "multi-result", try p.diags.print("a function returns one value, and `{s}` is {d}", .{ p.src.text[open.start..close.end], types.items.len }), fix);
+    return first.?;
 }
 
 fn operatorArity(p: *Parser, at: u32) Error {
@@ -1108,27 +1240,59 @@ fn parseValues(p: *Parser, reported: *bool) Error![]ast.Param {
         }
         return p.fail(p.peekAt(2).start, try p.diags.print("the value `{s}` has no type: it is a parameter, and a parameter is written with its type", .{word}), try p.diags.print("write `fn ({s}: Point).{s}(…)`, with the struct that `{s}` belongs to in place of `Point`", .{ word, name, name }));
     }
-    // Go's `(p Point)`, read as `p: Point` so the body is still checked. `(Point p)`
-    // is left to the parameter error, since `p: Point` would be a guess at the order.
-    const ty = p.peekAt(2);
-    if (t.tag == .ident and ty.tag == .ident and p.peekAt(3).tag == .r_paren and
+    // Go's `(p Point)` and `(p *Point)`, read as `p: Point`, or `p: mut Point` where the
+    // body changes `p`, so the body is still checked. `(Point p)` is left to the parameter
+    // error, since `p: Point` would be a guess at the order.
+    const star = p.peekAt(2).tag == .star;
+    const ty = p.peekAt(if (star) 3 else 2);
+    if (t.tag == .ident and ty.tag == .ident and p.peekAt(if (star) 4 else 3).tag == .r_paren and
         !(std.ascii.isUpper(p.text(t)[0]) and !std.ascii.isUpper(p.text(ty)[0])))
     {
-        _ = p.advance();
+        const open = p.advance();
         p.paren_depth += 1;
         _ = p.advance();
+        const star_at = if (star) p.advance().start else 0;
         _ = p.advance();
-        _ = p.advance();
+        const close = p.advance();
         p.paren_depth -= 1;
-        const value: ast.Param = .{ .name = .{ .text = p.text(t), .start = t.start }, .mode = null, .type_name = .{ .text = p.text(ty), .start = ty.start } };
-        reported.* = p.peek().tag == .ident;
-        const dot = if (reported.*) ", and `.` before the function's name, as in its call" else "";
-        try p.report(ty.start, "syntax", try p.diags.print("expected `:` between the value `{s}` and its type `{s}`{s}", .{ value.name.text, value.type_name.text, dot }), try p.diags.print("write `fn ({f}).{s}(…)`", .{ value, name }));
+        // A pointer receiver changes the value where the body does: `mut`, and `->`.
+        const changes = star and changesBody(p, p.text(t));
+        const mode: ?ast.Mode = if (changes) .{ .kind = .mut, .start = ty.start } else null;
+        const value: ast.Param = .{ .name = .{ .text = p.text(t), .start = t.start }, .mode = mode, .type_name = .{ .text = p.text(ty), .start = ty.start } };
+        const after = p.peek();
+        reported.* = after.tag == .ident;
+        const sep = if (changes) "->" else ".";
+        const shown = try p.diags.print("({f}){s}", .{ value, sep });
+        // Over the separator written, or up to the name where there is none.
+        const end = if (after.tag == .dot or after.tag == .arrow) after.end else if (after.tag == .ident) after.start else close.end;
+        const code = if (end == close.end) try p.diags.print("({f})", .{value}) else shown;
+        const fix = try p.diags.print("write `fn {s}{s}(…)`", .{ shown, name });
+        if (star) {
+            const message = if (changes)
+                try p.diags.print("a function that changes the value it is declared on takes it with `mut`, and its name follows `->`: Go's `({s} *{s})` is `({f})`", .{ value.name.text, value.type_name.text, value })
+            else
+                try p.diags.print("a function reads the value it is declared on as a parameter, with no pointer: Go's `({s} *{s})` is `({f})`, or `({s}: mut {s})` with `->` where it changes it", .{ value.name.text, value.type_name.text, value, value.name.text, value.type_name.text });
+            try p.reportPiece(star_at, "syntax", message, fix, .{ open.start, end }, code);
+        } else {
+            const dot = if (reported.*) ", and `.` before the function's name, as in its call" else "";
+            try p.reportPiece(ty.start, "syntax", try p.diags.print("expected `:` between the value `{s}` and its type `{s}`{s}", .{ value.name.text, value.type_name.text, dot }), fix, .{ open.start, end }, code);
+        }
         const values = try p.arena.alloc(ast.Param, 1);
         values[0] = value;
         return values;
     }
     return parseParams(p);
+}
+
+/// Whether the body of the function whose header is being read changes `name`: assigns
+/// it or a part of it, or calls a method on it with `->` (`changedFrom`).
+fn changesBody(p: *Parser, name: []const u8) bool {
+    var i = p.pos;
+    while (p.tokens[i].tag != .l_brace) : (i += 1) switch (p.tokens[i].tag) {
+        .newline, .eof => return false,
+        else => {},
+    };
+    return @import("statements.zig").changedFrom(p, i + 1, name);
 }
 
 /// The function's name after the value it is declared on, whose `(` is next, for a fix
@@ -1188,13 +1352,25 @@ pub fn parseParamsOf(p: *Parser, untyped: bool) Error![]ast.Param {
     var buffers: std.ArrayList(NullableBuffer) = .empty;
     while (p.peek().tag != .r_paren) {
         const misplaced = modeBeforeName(p);
-        const param_name = try p.parseDeclName("parameter", "`(` or `,`");
+        var param_name = try p.parseDeclName("parameter", "`(` or `,`");
+        // Go's `a, b int`: the names before the one its type follows, which share it.
+        var group: std.ArrayList(ast.Name) = .empty;
+        if (goGroupAhead(p)) {
+            while (p.peek().tag == .comma) {
+                _ = p.advance();
+                try group.append(p.arena, param_name);
+                param_name = try p.parseDeclName("parameter", "`,`");
+            }
+        }
         if (untyped and (p.peek().tag == .comma or p.peek().tag == .r_paren)) {
             try params.append(p.arena, .{ .name = param_name, .mode = null, .type_name = .{ .text = "", .start = param_name.start } });
             if (p.peek().tag == .comma) _ = p.advance();
             continue;
         }
-        _ = try p.expect(.colon, try p.diags.print("`:` and a type after `{s}`, as in `{s}: u32`", .{ param_name.text, param_name.text }));
+        // Go's `n int`, read as `n: int`, and reported once the type is read.
+        const go_typed = misplaced == null and p.goTypeAhead();
+        if (!go_typed) _ = try p.expect(.colon, try p.diags.print("`:` and a type after `{s}`, as in `{s}: u32`", .{ param_name.text, param_name.text }));
+        const type_start = p.peek().start;
         var mode: ?ast.Mode = null;
         const optional_mut = blk: {
             const q = p.peek();
@@ -1249,6 +1425,10 @@ pub fn parseParamsOf(p: *Parser, untyped: bool) Error![]ast.Param {
         if (habit) |w| {
             try p.report(w.start, "parameter-mode", try p.diags.print("`{s}` is not a mode: a parameter whose value the function takes is marked `own`", .{p.text(w)}), try p.diags.print("write `{s}: own {s}`", .{ param_name.text, ty.text }));
         }
+        if (group.items.len > 0) {
+            try goGroup(p, group.items, param_name, type_start);
+            for (group.items) |n| try params.append(p.arena, .{ .name = n, .mode = mode, .type_name = ty });
+        } else if (go_typed) try p.goTypeColon(param_name, type_start, "parameter");
         try params.append(p.arena, .{ .name = param_name, .mode = mode, .type_name = ty });
         const next = p.peek();
         if (next.tag == .ident) return p.fail(next.start, try p.diags.print("expected `,` or `)` after a parameter, found {s}", .{try p.describe(next)}), "separate the parameters with `,`");
@@ -1274,6 +1454,35 @@ pub fn parseParamsOf(p: *Parser, untyped: bool) Error![]ast.Param {
         if (!has_len) try params.insert(p.arena, buf.param + 1, .{ .name = .{ .text = len_name, .start = buf.start }, .mode = null, .type_name = .{ .text = "usize", .start = buf.start } });
     }
     return params.items;
+}
+
+/// Whether Go's `a, b int` comes next, after the first name: names after `,`, the last
+/// with a type after it on its line and no `:`.
+fn goGroupAhead(p: *Parser) bool {
+    var i = p.pos;
+    while (p.tokens[i].tag == .comma and p.tokens[i + 1].tag == .ident) i += 2;
+    if (i == p.pos) return false;
+    const saved = p.pos;
+    defer p.pos = saved;
+    p.pos = i;
+    return p.goTypeAhead();
+}
+
+/// Reports Go's `a, b int`, `names` before `last`, whose type starts at `type_start` and
+/// was the last read: the edit gives each name the type.
+fn goGroup(p: *Parser, names: []const ast.Name, last: ast.Name, type_start: u32) !void {
+    const written = p.src.text[type_start..p.lastEnd()];
+    var pieces: std.ArrayList(diag.Piece) = .empty;
+    var shown: std.ArrayList(u8) = .empty;
+    for (names) |n| {
+        const end: u32 = n.start + @as(u32, @intCast(n.text.len));
+        try pieces.append(p.arena, .{ .start = end, .end = end, .text = try p.diags.print(": {s}", .{written}) });
+        try shown.print(p.arena, "{s}: {s}, ", .{ n.text, written });
+    }
+    try pieces.append(p.arena, .{ .start = last.start + @as(u32, @intCast(last.text.len)), .end = type_start, .text = ": " });
+    try shown.print(p.arena, "{s}: {s}", .{ last.text, written });
+    const first_end = names[0].start + @as(u32, @intCast(names[0].text.len));
+    try p.diags.addEdit(p.src, first_end, "type-colon", "each parameter is written with its own type, after its name and `:`: Go's `a, b int` gives one to several", try p.diags.print("write `{s}`", .{shown.items}), pieces.items);
 }
 
 /// A parameter mode before `name:`, instead of in the type or absent on a field.

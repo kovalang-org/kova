@@ -2107,8 +2107,14 @@ pub fn signature(arena: Allocator, diags: *diag.List, resolver: *Resolver, src: 
     const params = try arena.alloc(Signature.Param, f.params.len);
     for (f.params, params, 0..) |p, *sp, k| {
         // The type of the value a function is declared on has had its check, and its error.
+        // Go's `a, b int`, read as `a: int, b: int`: one type written, read once. Not a
+        // parameter the parser adds at the same place, as `out_len: usize` after an exported
+        // `out: ?mut []u8`, whose type is another.
+        const shared = k > 0 and !(k == 1 and f.on_value) and f.params[k - 1].type_name.start == p.type_name.start and std.mem.eql(u8, f.params[k - 1].type_name.text, p.type_name.text);
         const t = if (k == 0 and f.on_value)
             if (attached) |a| a.type else Type.fromName(p.type_name.text) orelse .err
+        else if (shared)
+            params[k - 1].type
         else
             try resolver.resolve(src, is_test_file, if (f.operator != null and std.mem.indexOf(u8, p.type_name.text, ": ") != null)
                 .{ .start = p.type_name.start, .text = try ast.withoutTypeConstraints(arena, p.type_name.text) }
