@@ -69,7 +69,8 @@ ALLOWED = {
         'const list = &@field(r, field);': 1,
         'inline for (@typeInfo(Rows).@"struct".field_names) |field| @field(b, field).deinit(b.rowAlloc());': 1,
         # Local evaluation, projection, and literal facts.
-        'return switch (e.kind) {': 1,
+        # The second reads whether a returned local holds a nullable place (`?mut` name).
+        'return switch (e.kind) {': 2,
         'if (output and b.writableResult()) switch (ptr.kind) {': 1,
         'const unwrap = ptr.kind == .payload or ptr.kind == .error_of;': 1,
         'try b.fresh.append(b.rowAlloc(), .{ .value = id, .kind = ptr.kind });': 1,
