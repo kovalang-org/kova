@@ -295,14 +295,10 @@ KOVA_RT size_t kova_os_find_byte(const uint8_t *items, size_t count, uint8_t b, 
 }
 
 // `os::find(bytes, part)`: where the first match of the `n` bytes at `part`, one or more,
-// starts in the `count` at `items`, or `count` when there is none. `kova_find_byte` for one
-// byte, `memmem` for more.
+// starts in the `count` at `items`, or `count` when there is none (`find.h`).
 KOVA_RT size_t kova_os_find(const uint8_t *items, size_t count, const uint8_t *part, size_t n, const char *at) {
     (void)at;
-    if (count < n) return count;
-    if (n == 1) return kova_find_byte(items, count, part[0]);
-    const uint8_t *p = memmem(items, count, part, n);
-    return p == NULL ? count : (size_t)(p - items);
+    return kova_find(items, count, part, n);
 }
 
 // `os::find_last(bytes, part)`: where the last match starts, else `count`. A loop for one

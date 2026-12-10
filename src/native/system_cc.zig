@@ -167,7 +167,7 @@ test "write a PIC object without resolving its C imports" {
     try std.testing.expectEqual(@as(usize, 2), decoded.fragment.fixups.len);
 }
 
-test "the runtime's byte search agrees with a byte loop at every alignment, length 0..64, page edge and random range" {
+test "the runtime's byte and substring searches agree with byte loops at every alignment, length, page edge and random range" {
     const io = std.testing.io;
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
@@ -178,10 +178,11 @@ test "the runtime's byte search agrees with a byte loop at every alignment, leng
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
-    // The host's own search, which `cc` compiles: SSE2 on x86-64, `memchr` on arm64.
+    // The host's own searches, which `cc` compiles: SSE2 on x86-64, NEON on arm64.
     const arch = @tagName(@import("../host/target.zig").target.arch);
     try tmp.dir.writeFile(io, .{ .sub_path = "find_byte.h", .data = @embedFile("runtime/arch/" ++ arch ++ "/find_byte.h") });
-    try tmp.dir.writeFile(io, .{ .sub_path = "test.c", .data = @embedFile("runtime/arch/x86_64/find_byte_test.c") });
+    try tmp.dir.writeFile(io, .{ .sub_path = "find.h", .data = @embedFile("runtime/core/find.h") });
+    try tmp.dir.writeFile(io, .{ .sub_path = "test.c", .data = @embedFile("runtime/core/find_test.c") });
     const test_c = try std.fs.path.join(arena, &.{ root, "test.c" });
     const exe = try std.fs.path.join(arena, &.{ root, "test" });
     // The development runtime's -O0 and the release runtime's -O2.

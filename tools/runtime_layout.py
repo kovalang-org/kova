@@ -67,7 +67,7 @@ def check(rel, text):
     in_os = parts[0] == 'os'
     os_name = parts[1] if in_os and len(parts) > 2 else None
     in_arch = parts[0] == 'arch'
-    # A test of its own (`find_byte_test.c`) is a host program around a runtime file.
+    # A test of its own (`find_test.c`) is a host program around a runtime file.
     test = rel.endswith('_test.c')
     found = []
     for n, (line, with_strings) in enumerate(zip(code(text).splitlines(), code(text, strings=True).splitlines()), 1):

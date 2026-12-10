@@ -2,7 +2,9 @@
 // under `String.lines`, `split`, `find` and the line readers. The `memchr` a written static
 // program links is a byte at a time (Zig's `libzigc.a`, which comes before musl's); this one
 // compares 16 bytes at a time with SSE2, which every x86-64 has, and is the one search in
-// every build, glibc's included. Self-contained: `find_byte_test.c` compiles it alone.
+// every build, glibc's included. Also the 16 starts at a time of the substring search
+// (`kova_find_pair`, under `core/find.h`). Self-contained: `core/find_test.c` compiles it
+// alone.
 //
 // Every load is an aligned 16-byte block that holds at least one byte of the range, so none
 // crosses into a page the range doesn't touch: the bytes before the start and past the end
@@ -24,7 +26,7 @@
 #endif
 #endif
 
-#ifndef KOVA_FIND_BYTE_LIBC
+#ifdef __SSE2__
 #include <emmintrin.h>
 #endif
 
@@ -69,3 +71,16 @@ static inline __attribute__((unused)) size_t kova_find_byte(const uint8_t *items
     return count;
 #endif
 }
+
+#ifdef __SSE2__
+// For the substring search (`core/find.h`): bit `j << KOVA_FIND_PAIR_SHIFT` of the result is
+// set when `at[o1 + j]` is `b1` and `at[o2 + j]` is `b2`, for each `j` in 0..16; the other
+// bits are clear. Unaligned loads of the 16 bytes from `at + o1` and from `at + o2`, which the
+// caller has: none reads outside them, so a sanitized build uses it too.
+#define KOVA_FIND_PAIR_SHIFT 0
+static inline __attribute__((unused)) uint64_t kova_find_pair(const uint8_t *at, size_t o1, size_t o2, uint8_t b1, uint8_t b2) {
+    const __m128i x = _mm_cmpeq_epi8(_mm_loadu_si128((const __m128i *)(at + o1)), _mm_set1_epi8((char)b1));
+    const __m128i y = _mm_cmpeq_epi8(_mm_loadu_si128((const __m128i *)(at + o2)), _mm_set1_epi8((char)b2));
+    return (unsigned)_mm_movemask_epi8(_mm_and_si128(x, y));
+}
+#endif

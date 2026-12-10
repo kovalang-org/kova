@@ -49,6 +49,7 @@
 #else
 #error "the runtime has no arch/ files for this processor"
 #endif
+#include "core/find.h"
 #if defined(__x86_64__)
 #include "arch/x86_64/fault.h"
 #elif defined(__aarch64__)
