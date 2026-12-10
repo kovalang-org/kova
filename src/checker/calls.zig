@@ -2598,12 +2598,7 @@ pub fn moduleUnknown(c: *Checker, e: *const ast.Expr, m: u32) !void {
         return;
     }
     if (try habits.call(c, habits.Shape.path(e, m))) return;
-    // `geo::Point(1, 2)`: a call of the module's struct, reported as `geo::Point<u32>(1, 2)` is.
-    const written: ast.Name = .{ .text = c.src.text[e.start .. call.name.start + name.len], .start = e.start };
-    if (!call.value and ast.isTypeShaped(name) and c.namesType(written.text)) {
-        _ = try c.structCall(e, try c.resolveType(written), written, call.args);
-        return;
-    }
+    if (try typeCalled(c, e, null)) return;
     _ = try argsAlone(c, call.args);
     const module = c.file.modules.path(m);
     const message = try c.print("`{s}` has no function `{s}`", .{ module, name });
@@ -2959,6 +2954,7 @@ pub fn pathModule(c: *Checker, e: *const ast.Expr) !?u32 {
     // names for them without `mem::`, get the call that does the job.
     if (std.mem.eql(u8, module, "std")) {
         if (try habits.call(c, habits.Shape.path(e, Modules.root))) return null;
+        if (try typeCalled(c, e, want)) return null;
         _ = try argsAlone(c, call.args);
         try stdUnknown(c, e);
         return null;
@@ -2990,6 +2986,25 @@ fn stdOnlyCall(c: *Checker, e: *const ast.Expr, m: u32) !bool {
         (if (call.args.len == 2) try c.print("the position of the first byte equal to `{s}` is `{s}.index_of({s})`, null where there is none", .{ c.source(call.args[1]), c.source(call.args[0]), c.source(call.args[1]) }) else "the position of the first byte equal to `b` is `bytes.index_of(b)`, null where there is none")
     else if (os) "do I/O through a function of a module that takes `io`, as `stdout::print(text, io)`" else only.instead;
     try c.report(call.module.start, "not-built", try c.print("`{s}::` holds {s}, which only `std` {s} so far", .{ lastName(only.path), only.holds, only.verb }), fix);
+    return true;
+}
+
+/// Reports `module::Name(args)`, `e`, a call of a type the module has, as `geo::Point(1, 2)`
+/// or `std::Signal(9)`, as the call of the type written bare is, `Point(1, 2)`; `std::Signal`
+/// of a number gets that number's variant where the call's place takes one, `want` (null
+/// where not known). Its arguments are checked. Returns whether it was one.
+fn typeCalled(c: *Checker, e: *const ast.Expr, want: ?Type) !bool {
+    const call = e.kind.path_call;
+    const name = call.name.text;
+    const written: ast.Name = .{ .text = c.src.text[e.start .. call.name.start + name.len], .start = e.start };
+    if (call.value or !ast.isTypeShaped(name) or !c.namesType(written.text)) return false;
+    const ty = try c.resolveType(written);
+    if (!c.src.in_std and c.isStdType(ty, "std::Signal")) {
+        for (call.args) |a| try c.argAlone(a);
+        try @import("habits/time.zig").signalOfNumber(c, e, e.start, "enum-call", "`std::Signal` is an enum, which is not called: a program names a signal by its variant, and there is no conversion to one", call.args, ty, want);
+        return true;
+    }
+    _ = try c.structCall(e, ty, written, call.args);
     return true;
 }
 

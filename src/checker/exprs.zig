@@ -48,6 +48,7 @@ const Modules = @import("tables.zig").Modules;
 const Record = @import("tables.zig").Record;
 const TypeInfo = @import("types.zig").TypeInfo;
 const lastName = @import("tables.zig").lastName;
+const editableSource = @import("tables.zig").editableSource;
 const ofDep = @import("tables.zig").ofDep;
 const sameModule = @import("tables.zig").sameModule;
 const seesOwn = @import("tables.zig").seesOwn;
@@ -1928,7 +1929,12 @@ pub fn structCall(c: *Checker, e: *const ast.Expr, ty: Type, callee: ast.Name, a
     const info = c.table.types()[s];
     if (info.isEnum()) {
         for (args) |a| try argAlone(c, a);
-        try c.report(callee.start, "enum-call", try c.print("`{s}` is an enum, which is not called: a value of it is one of its variants, and there is no conversion to an enum", .{try c.named(info)}), try c.print("write a variant, as in `{s}`, or a function that makes one, as in `fn {s}.from_code(n: u8) {s}`", .{ try literalExample(c, ty), try c.named(info), try c.named(info) }));
+        // Only the enum's own module attaches a function to it, and `std`'s or a dependency's
+        // isn't the program's to change.
+        const maker = if (sameModule(c.src, info.src))
+            try c.print(", or a function that makes one, as in `fn {s}.from_code(n: u8) {s}`", .{ try c.named(info), try c.named(info) })
+        else if (!editableSource(info.src)) "" else try c.print(", or a function of `{s}` that makes one, declared there as `fn {s}.from_code(n: u8) {s}`", .{ info.src.module, lastName(info.name), lastName(info.name) });
+        try c.report(callee.start, "enum-call", try c.print("`{s}` is an enum, which is not called: a value of it is one of its variants, and there is no conversion to an enum", .{try c.named(info)}), try c.print("write a variant, as in `{s}`{s}", .{ try literalExample(c, ty), maker }));
         return c.err_expr;
     }
     // A struct whose fields this body can't see, as `List<u32>`, has no literal here: the call

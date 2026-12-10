@@ -37,6 +37,8 @@ pub const call_rows = [_]habits.Row{
     // `time.strftime(fmt, t)`, JS's `Date.parse(s)`, Rust's `DateTime::parse_from_rfc3339(s)`;
     // before the clock's rows, which take any `time.f(…)`.
     .{ .module = "std::time", .names = &text_call_names, .loose = true, .handler = textCall },
+    // Go's conversion `time.Duration(n)`: the types of time are `std`'s, and none is called.
+    .{ .module = "std::time", .names = &.{ "Duration", "Instant", "Timestamp" }, .handler = timeTypeCall },
     .{ .qualifiers = &.{ "datetime", "datetime.datetime", "Date", "DateTime", "" }, .names = &text_call_names, .loose = true, .on_types = true, .handler = textCall },
     // Go's `time.Sleep(d)`, `time.Now()` and `time.Since(start)`, Python's `time.time()`, and
     // `time::wall(io)` and its kin; after the rows above, whose texts say more of
@@ -113,6 +115,16 @@ fn clockDot(c: *Checker, s: Shape) habits.Error!bool {
     }
     const fix = if (std.ascii.eqlIgnoreCase(s.name, "since")) try c.print("`time::monotonic(io) - {s}`", .{arg}) else "`time::now(io)`, the time on the calendar, `time::monotonic(io)`, to measure a span, or `try time::sleep(d, io)`";
     try c.report(s.at, "unknown-function", message, try c.print("write {s}{s}", .{ fix, try c.file.importIt(c.arena, c.file.modules.find("std::time").?) }));
+    return true;
+}
+
+/// `time::Duration(n)`, Go's conversion, and the same of `Instant` and `Timestamp`: the type
+/// is `std`'s, which a call doesn't make.
+fn timeTypeCall(c: *Checker, s: Shape) habits.Error!bool {
+    if (s.form != .path) return false;
+    const t = c.table.stdType(try c.print("std::{s}", .{s.name})) orelse return false;
+    for (s.args) |a| try c.argAlone(a);
+    try c.report(s.name_at, "unknown-function", try c.print("`std::time` has no function `{s}`: spans and points of time are types of `std`, which `std::time`'s functions take and give, and `std::{s}` is not called", .{ s.name, s.name }), try c.madeByFix(t));
     return true;
 }
 
@@ -860,26 +872,33 @@ fn signalArgsAlone(c: *Checker, args: []const *ast.Expr) !void {
 fn signalFromNumber(c: *Checker, e: *const ast.Expr, at: u32, name: []const u8, args: []const *ast.Expr, signal: Type, want: ?Type) !bool {
     const known = want != null and want.? != .err;
     if (!isFromNumber(name) and !(args.len == 1 and known and holds(want, signal))) return false;
-    const message = try c.print("`std::Signal` has no public function `{s}`: a program names a signal by its variant", .{name});
+    try signalOfNumber(c, e, at, "unknown-function", try c.print("`std::Signal` has no public function `{s}`: a program names a signal by its variant", .{name}), args, signal, want);
+    return true;
+}
+
+/// Reports `e`, at `at`, which makes a `std::Signal`, `signal`, from the OS's number `args`
+/// give, under `kind` and `message`: the fix is the variant of a literal number on the
+/// target's OS, an edit where the place takes a `std::Signal` (`want`, null where not
+/// known), else the variants in words. The arguments are checked already.
+pub fn signalOfNumber(c: *Checker, e: *const ast.Expr, at: u32, kind: []const u8, message: []const u8, args: []const *ast.Expr, signal: Type, want: ?Type) !void {
     const literal = if (args.len == 1 and stripParens(args[0]).kind == .int) stripParens(args[0]).kind.int else null;
     if (literal) |n| if (!n.negative and n.magnitude > 0 and n.magnitude < 256) {
         const os = c.table.list.target.os;
         if (lastSignal(os)) |last| if (n.magnitude > last) {
-            try c.report(at, "unknown-function", message, try c.print("{s}{d}, so no signal has the number {d}; write the variant, as `std::Signal.Terminate`", .{ past_last, last, n.magnitude }));
-            return true;
+            try c.report(at, kind, message, try c.print("{s}{d}, so no signal has the number {d}; write the variant, as `std::Signal.Terminate`", .{ past_last, last, n.magnitude }));
+            return;
         };
         const variant = for (signals) |s| {
             if (s.numbered(os, n.magnitude)) break try c.print("std::Signal.{s}", .{s.variant});
         } else try c.print("std::Signal.Other{{ number: {d} }}", .{n.magnitude});
         if (holds(want, signal)) {
-            try c.reportEdit(at, "unknown-function", message, .{ .start = e.start, .end = e.end, .text = variant, .note = ", the signal of that number", .import = "std" });
+            try c.reportEdit(at, kind, message, .{ .start = e.start, .end = e.end, .text = variant, .note = ", the signal of that number", .import = "std" });
         } else {
-            try c.report(at, "unknown-function", message, try c.print("the signal of that number is `{s}`, a `std::Signal`, and this place takes {f}", .{ variant, diag.an(try c.tn(want.?)) }));
+            try c.report(at, kind, message, try c.print("the signal of that number is `{s}`, a `std::Signal`, and this place takes {f}", .{ variant, diag.an(try c.tn(want.?)) }));
         }
-        return true;
+        return;
     };
-    try c.report(at, "unknown-function", message, "write the variant, as `std::Signal.Terminate`, or `std::Signal.Other{ number: n }` for a signal with no named variant");
-    return true;
+    try c.report(at, kind, message, "write the variant, as `std::Signal.Terminate`, or `std::Signal.Other{ number: n }` for a signal with no named variant");
 }
 
 /// Whether `name`, of no function of `std::Signal`, makes one from a number: `from` and
