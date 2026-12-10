@@ -55,6 +55,19 @@ PLATFORMS = {
 # (cases.py) before it publishes.
 OPTIMIZE = 'ReleaseFast'
 
+# What a crash of a released `kova` prints, a panic and a fault (SIGSEGV and the like) alike: the line
+# saying where to report it (`src/bug_report.zig`), then Zig's message and stack trace. Linux's `kova`
+# keeps its DWARF, so a frame names its function and source line. The macOS `kova` keeps only its symbol
+# table: Zig's Mach-O linker leaves the line information in the build's object files, which a user's Mac
+# doesn't have, so a frame names its function and address and no line, as on a Mac with this archive:
+#     ???:?:?: 0x10056f4fb in _main (.../kova-macos-arm64/kova)
+# That is enough for a report: the line asks for the source, the command and what `kova version` prints,
+# and a build of that commit with its lines, run on them, shows where the crash is. Lines in the archive would
+# take a `kova.dSYM` beside `kova`, which Zig's trace reads, made by LLVM's `dsymutil` from the object
+# files right after the build: about the DWARF's size (with it, x86-64 Linux's `kova` is 103 MiB and its
+# archive 33; without it, the macOS ones are 26 and 17), in every download, for the rare report whose
+# source doesn't reproduce the crash.
+
 # Each licence text the archive's parts need (THIRD_PARTY_NOTICES.md says which part each covers):
 # its path in the archive's `licenses/`, its source (`zig:` = in the Zig installation), and the platforms
 # whose archive holds the part (None: all).
