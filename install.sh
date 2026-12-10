@@ -156,7 +156,7 @@ main() {
         esac
         say ""
         say "$bin isn't on your PATH. Add it, for example to $rc:"
-        if [ "${SHELL##*/}" = fish ]; then
+        if [ "$rc" = "~/.config/fish/config.fish" ]; then
             say "  fish_add_path $bin"
         else
             say "  export PATH=\"$bin:\$PATH\""

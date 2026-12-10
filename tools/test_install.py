@@ -4,6 +4,7 @@ import hashlib
 import io
 import os
 import platform
+import shutil
 import subprocess
 import tarfile
 import tempfile
@@ -29,6 +30,7 @@ def fake_archive(version):
 
 
 @unittest.skipUnless(TARGET, 'install.sh supports only Linux and Apple-silicon macOS')
+@unittest.skipUnless(shutil.which('curl') or shutil.which('wget'), 'install.sh downloads with curl or wget')
 class Install(unittest.TestCase):
     def setUp(self):
         scratch = tempfile.TemporaryDirectory()

@@ -14,27 +14,19 @@ Kova's goals are (in priority order):
 
 ## Quick Start
 
-Install the latest release (Linux `x86-64`/`arm64`, macOS on Apple silicon):
+Install the latest release (Linux x86-64/arm64, macOS on Apple silicon):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/kovalang-org/kova/main/install.sh | sh
 ```
 
-This unpacks Kova into `~/.kova` and links `kova` into `~/.local/bin`. Rerun it to update; set `KOVA_VERSION=0.1.0` to pin a version. No Zig or C compiler is needed. Prefer to do it by hand? Download your platform's archive from [Releases](https://github.com/kovalang-org/kova/releases), check it against `SHA256SUMS`, unpack it, and run `kova` from the directory it makes.
-
-Then write and run a program:
+Then, write and run a program:
 
 ```sh
 kova init hello && cd hello
 kova run    # Hello, Kova!
 kova test
 ```
-
-> [!NOTE]
-> Minimum system requirements:
->
-> - Linux: glibc 2.34+ (Ubuntu 22.04, Debian 12, RHEL 9+)
-> - macOS: 15+ (Apple silicon)
 
 **Using Kova with an agent?** Point it at `kova doc`, which contains all the docs necessary for an agent to write semantic Kova code.
 
