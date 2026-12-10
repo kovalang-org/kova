@@ -491,7 +491,7 @@ const Emit = struct {
                 .kind = switch (move) {
                     .move, .swap => .move,
                     .reload => .reload,
-                    .spill, .argument => .spill,
+                    .spill, .save, .argument => .spill,
                     .remat => unreachable,
                 },
             });
@@ -506,7 +506,7 @@ const Emit = struct {
             else
                 try w.e.mov(X.gpr(v.to), X.gpr(v.from)),
             .reload => |v| try w.frame(true, v.to, w.spillOffset(v.spill)),
-            .spill, .argument => |v| try w.frame(false, v.from, w.spillOffset(v.spill)),
+            .spill, .save, .argument => |v| try w.frame(false, v.from, w.spillOffset(v.spill)),
             .swap => |v| if (X.isXmm(v.a)) {
                 try w.e.floatXor(X.xmm(v.a), X.xmm(v.b));
                 try w.e.floatXor(X.xmm(v.b), X.xmm(v.a));

@@ -729,7 +729,7 @@ const Emit = struct {
                 3 => try w.e.vectorMove(E.vec(v.to), E.vec(v.from)),
             },
             .reload => |v| try w.spillSlot(.load, v.to, v.spill),
-            .spill, .argument => |v| try w.spillSlot(.store, v.from, v.spill),
+            .spill, .save, .argument => |v| try w.spillSlot(.store, v.from, v.spill),
             // Through the environment's scratch: three moves, no flags.
             .swap => |v| if (E.isVec(v.a)) {
                 const t = E.vec_scratch[0];

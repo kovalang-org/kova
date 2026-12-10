@@ -127,7 +127,7 @@ fn pack(m: *const M.Func, p: A.Plan, start: u64, positions: []u64) !Layout {
     if (spill_count < p.slots.len) {
         const remapped = try m.a.dupe(A.Edit, edits);
         for (remapped) |*edit| switch (edit.*) {
-            .spill, .argument => |*s| s.spill = spills[s.spill],
+            .spill, .save, .argument => |*s| s.spill = spills[s.spill],
             .reload => |*r| r.spill = spills[r.spill],
             else => {},
         };
@@ -139,7 +139,7 @@ fn pack(m: *const M.Func, p: A.Plan, start: u64, positions: []u64) !Layout {
 fn recordEdit(lives: []Life, m: *const M.Func, block: G.Block, at: u32, edit: A.Edit) void {
     const slots = m.slots.len;
     switch (edit) {
-        .spill => |s| lives[slots + s.spill].record(block, at, true),
+        .spill, .save => |s| lives[slots + s.spill].record(block, at, true),
         .reload => |r| lives[slots + r.spill].record(block, at, false),
         .argument => |s| lives[slots + s.spill].pinned = true,
         // The original address instruction need not have emitted any code.

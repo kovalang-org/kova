@@ -12,6 +12,17 @@ pub const LoopAlign = struct { first: u32, full_skip: bool };
 const tight_loop_rows = 16;
 const max_aligned_loop_rows = 32;
 
+/// Each block's predecessors, by block index: `list[start[k]..start[k + 1]]`.
+/// Empty for a body without loops.
+pub const Preds = struct {
+    start: []const u32 = &.{},
+    list: []const u32 = &.{},
+
+    pub fn of(p: Preds, k: usize) []const u32 {
+        return p.list[p.start[k]..p.start[k + 1]];
+    }
+};
+
 /// Blocks in instruction order; every per-block array is by this index.
 pub const Cfg = struct {
     ids: []G.Block,
@@ -92,7 +103,7 @@ pub const Cfg = struct {
     /// loop depth: the natural loops of the depth-first back edges that
     /// contain it. Also collect leaf-loop alignment points when requested.
     /// An irreducible body only gets odd depths and layout hints.
-    pub fn order(c: *const Cfg, a: std.mem.Allocator, layout: bool) !struct { post: []u32, depth: []u8, inner_loops: []const LoopAlign } {
+    pub fn order(c: *const Cfg, a: std.mem.Allocator, layout: bool) !struct { post: []u32, depth: []u8, inner_loops: []const LoopAlign, preds: Preds = .{} } {
         const n = c.len();
         const post = try a.alloc(u32, n);
         const depth = try a.alloc(u8, n);
@@ -202,7 +213,7 @@ pub const Cfg = struct {
                 return x.first < y.first;
             }
         }.less);
-        return .{ .post = post, .depth = depth, .inner_loops = inner_loops.items };
+        return .{ .post = post, .depth = depth, .inner_loops = inner_loops.items, .preds = .{ .start = pred_start, .list = preds } };
     }
 
     fn onlyGuardExit(c: *const Cfg, header: u32, stamp: []const u32, members: []const u32) bool {
@@ -346,6 +357,7 @@ pub fn writeAt(at: usize) u32 {
 pub const Live = struct {
     cfg: Cfg,
     depth: []u8,
+    preds: Preds,
     inner_loops: []const LoopAlign,
     /// By value: its defining instruction, or `none` for a block parameter.
     def_at: []u32,
@@ -547,6 +559,7 @@ pub fn analyze(a: std.mem.Allocator, m: *const M.Func, budget: usize) !?Live {
     return .{
         .cfg = c,
         .depth = shape.depth,
+        .preds = shape.preds,
         .inner_loops = shape.inner_loops,
         .def_at = def_at,
         .def_block = def_block,

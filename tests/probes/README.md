@@ -41,6 +41,7 @@ Direct runs of threaded probes need `kova-threads` beside `kova` (`zig build ins
 | Drops, allocation, clone, recursive values and helpers | `allocator,checked-heap,container-drop,drop-,owned-drop,recursive,value-walk` |
 | Formatting, fixed arrays and vectors | `tags-format,lanes` |
 | Frame layout: homes, spill slots and places shared across live ranges | `frame-sharing` |
+| Register allocation: values kept in registers across calls | `registers-` |
 | Copies of small records and sums: each lane read inside one store | `copy-widths` |
 | How deep code may nest: the parser's limit, and code at it in both tiers | `nesting` |
 | Hosted, written and sanitized execution, I/O and launch | `decline,helper-protocol,hosted,launch-state,main-,nonblocking,paired-test-io,ptr-,static-io,test-fork,tty-,written` |

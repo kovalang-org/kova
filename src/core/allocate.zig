@@ -18,11 +18,15 @@ inline fn bit(r: Reg) Mask {
 }
 
 pub const Mode = enum { fast, full };
+const none_slot = std.math.maxInt(u32);
 
 pub const Edit = union(enum) {
     move: struct { to: Reg, from: Reg },
     reload: struct { to: Reg, spill: u32 },
     spill: Store,
+    /// Before a call: a register global's value into its own slot, which a
+    /// reload after the call reads (`assign.Save`).
+    save: Store,
     /// After a jump's arguments are in registers: one into its parameter's slot.
     argument: Store,
     /// Exchange two registers: a cycle in a jump's parallel move.
@@ -118,9 +122,37 @@ const Scan = struct {
             .reload => |e| s.written |= bit(e.to),
             .remat => |e| s.written |= bit(e.to),
             .swap => |e| s.written |= bit(e.a) | bit(e.b),
-            .spill, .argument => {},
+            .spill, .save, .argument => {},
         }
         try s.edits.append(s.a, edit);
+    }
+
+    /// The saves of the instruction `saves[at.*]` is at (`assign.Save`):
+    /// each global's reload after it, queued with the cuts' reloads. Returns
+    /// their registers, which the call's clobbers don't cut.
+    noinline fn restoreSaved(s: *Scan, saves: []const assign.Save, at: *usize, operands: []const M.Operand, slots: []u32) !Mask {
+        var saved: Mask = 0;
+        const n = saves[at.*].at;
+        while (at.* < saves.len and saves[at.*].at == n) : (at.* += 1) {
+            const x = saves[at.*];
+            if (s.active & bit(x.reg) == 0 or s.owners[@backingInt(x.reg)] != x.value) return error.Retreat;
+            // Only its own operand may be in its register.
+            for (operands) |u| if (u.fixed == x.reg and u.value != x.value) return error.Retreat;
+            saved |= bit(x.reg);
+            const slot = &slots[@backingInt(x.value)];
+            if (slot.* == none_slot) {
+                slot.* = @intCast(s.slots.items.len);
+                try s.slots.append(s.a, x.value);
+            }
+            s.restores[s.n_restores] = .{ .reload = .{ .to = x.reg, .spill = slot.* } };
+            s.n_restores += 1;
+        }
+        return saved;
+    }
+
+    /// Before the call, the stores of those saves that come first in their block.
+    noinline fn storeSaved(s: *Scan, saves: []const assign.Save, slots: []const u32) !void {
+        for (saves) |x| if (x.store) try s.add(.{ .save = .{ .from = x.reg, .spill = slots[@backingInt(x.value)] } });
     }
 
     fn restore(s: *Scan) !void {
@@ -257,6 +289,13 @@ fn local(m: *const M.Func, pool: Mask, comptime mode: Mode, full: if (mode == .f
     const uses = try a.alloc(Reg, m.operands.items.len);
     var act: usize = 0;
     var act_end: usize = 0;
+    var save: usize = 0;
+    // Full mode: by value, the slot a register global is saved in around calls.
+    const save_slot: []u32 = if (mode == .full and full.saves.len != 0) slots: {
+        const slots = try a.alloc(u32, m.types.items.len);
+        @memset(slots, none_slot);
+        break :slots slots;
+    } else &.{};
     var n = points.len;
     while (n != 0) {
         n -= 1;
@@ -312,9 +351,16 @@ fn local(m: *const M.Func, pool: Mask, comptime mode: Mode, full: if (mode == .f
             s.active &= ~bit(r);
             if (mode == .full) s.globals &= ~bit(r);
         }
+        // Globals a call writes that assignment saves around it: reloaded
+        // after it, stored before it (below).
+        const saves_here = save;
+        const saved: Mask = if (mode == .full and save < full.saves.len and full.saves[save].at == n)
+            try s.restoreSaved(full.saves, &save, operands, save_slot)
+        else
+            0;
         // Fixed input assignments also overwrite registers. Evict before
         // assigning any inputs, so parallel copies cannot consume a new value.
-        var conflicts = s.active & (fixed | i.clobbers |
+        var conflicts = s.active & ~saved & (fixed | i.clobbers |
             (if (i.dst) |d| if (d.fixed) |r| bit(r) else 0 else 0));
         while (conflicts != 0) {
             const r = s.first(conflicts);
@@ -344,6 +390,7 @@ fn local(m: *const M.Func, pool: Mask, comptime mode: Mode, full: if (mode == .f
         if (p.def) |r| s.written |= bit(r);
         const dst_mask: Mask = if (p.def) |r| bit(r) else 0;
         p.before.start = @intCast(s.edits.items.len);
+        if (saved != 0) try s.storeSaved(full.saves[saves_here..save], save_slot);
         var taken: Mask = pinned | dst_mask;
         const params: G.Range = if (i.op == .jump) m.params[@backingInt(i.op.jump)] else .{ .start = 0, .len = 0 };
         for (operands, regs, 0..) |u, *reg, j| {
@@ -534,20 +581,23 @@ pub fn check(m: *const M.Func, p: Plan) error{ OutOfMemory, UnwrittenSpill, Inva
         }
     };
     const flow: Flow = .{ .states = states, .queued = queued, .queue = &queue, .a = m.a };
+    // The slots saved so far in the block being replayed (`Edit.save`).
+    var saved: std.ArrayList(u32) = .empty;
     var head: usize = 0;
     while (head < queue.items.len) : (head += 1) {
         const k = queue.items[head];
         queued[k] = false;
         var regs = states[k].?;
+        saved.clearRetainingCapacity();
         for (c.first[k]..c.end[k]) |at| {
             const i = m.insts.items[at];
             const q = p.points[at];
             var passed: u32 = 0;
             if (i.dst != null and q.def == null) {
-                try checkEdits(m, p, &regs, written, at, q.after, true, &passed);
+                try checkEdits(m, p, &regs, written, &saved, at, q.after, true, &passed);
                 continue;
             }
-            try checkEdits(m, p, &regs, written, at, q.before, false, &passed);
+            try checkEdits(m, p, &regs, written, &saved, at, q.before, false, &passed);
             const inputs = p.uses[i.src.start..][0..i.src.len];
             for (m.uses(i), inputs) |u, r| {
                 if ((u.fixed != null and u.fixed != r) or regs[@backingInt(r)] != u.value) return error.WrongOperand;
@@ -564,7 +614,7 @@ pub fn check(m: *const M.Func, p: Plan) error{ OutOfMemory, UnwrittenSpill, Inva
                 if (M.exitTarget(i.op)) |target| try flow.into(c.index[@backingInt(target)], &regs);
                 regs[@backingInt(r)] = d.value;
             } else if (M.exitTarget(i.op)) |target| try flow.into(c.index[@backingInt(target)], &regs);
-            try checkEdits(m, p, &regs, written, at, q.after, true, &passed);
+            try checkEdits(m, p, &regs, written, &saved, at, q.after, true, &passed);
             switch (i.op) {
                 .jump => |target| {
                     // Each parameter in its home holds its argument; then it is the parameter.
@@ -592,7 +642,8 @@ pub fn check(m: *const M.Func, p: Plan) error{ OutOfMemory, UnwrittenSpill, Inva
 }
 
 /// `passed`: the parameters of a jump whose argument edits stored them.
-fn checkEdits(m: *const M.Func, p: Plan, regs: *State, written: []const ?SpillWrite, at: usize, range: G.Range, after: bool, passed: *u32) error{ UnwrittenSpill, InvalidSpill }!void {
+/// `saved`: the slots a save earlier in the block wrote.
+fn checkEdits(m: *const M.Func, p: Plan, regs: *State, written: []const ?SpillWrite, saved: *std.ArrayList(u32), at: usize, range: G.Range, after: bool, passed: *u32) error{ OutOfMemory, UnwrittenSpill, InvalidSpill }!void {
     const inst = m.insts.items[at];
     for (p.edits[range.start..][0..range.len], range.start..) |edit, j| switch (edit) {
         .move => |v| regs[@backingInt(v.to)] = regs[@backingInt(v.from)],
@@ -605,6 +656,11 @@ fn checkEdits(m: *const M.Func, p: Plan, regs: *State, written: []const ?SpillWr
         },
         .reload => |v| {
             if (v.spill >= written.len) return error.InvalidSpill;
+            // A slot holds only its own value: once saved, the rest of the block reads it.
+            if (std.mem.indexOfScalar(u32, saved.items, v.spill) != null) {
+                regs[@backingInt(v.to)] = p.slots[v.spill];
+                continue;
+            }
             const write = written[v.spill] orelse return error.UnwrittenSpill;
             if (!write.entry and m.insts.items[write.inst].block == m.insts.items[at].block and
                 (write.inst > at or (write.inst == at and (!after or write.edit >= j)))) return error.UnwrittenSpill;
@@ -613,6 +669,11 @@ fn checkEdits(m: *const M.Func, p: Plan, regs: *State, written: []const ?SpillWr
         .spill => |v| {
             if (!after or v.spill >= p.slots.len or regs[@backingInt(v.from)] != p.slots[v.spill])
                 return error.InvalidSpill;
+        },
+        .save => |v| {
+            if (after or v.spill >= p.slots.len or regs[@backingInt(v.from)] != p.slots[v.spill])
+                return error.InvalidSpill;
+            try saved.append(m.a, v.spill);
         },
         .argument => |v| {
             if (!after or inst.op != .jump or v.spill >= p.slots.len) return error.InvalidSpill;
@@ -867,5 +928,65 @@ test "full mode keeps a value read after calls in a loop in a preserved register
         bad.edits = edits;
         bad.uses = uses;
         try std.testing.expectError(error.WrongOperand, check(&m, bad));
+    }
+}
+
+test "the checker reads a slot after a call only where its block saved it before" {
+    for (test_envs) |env| {
+        const t = testRegs(env);
+        // entry: x = 7; call (save x, reload x); jump next
+        // next: call (save x, reload x); ret x
+        const empty: G.Range = .{ .start = 0, .len = 0 };
+        const save: G.Range = .{ .start = 0, .len = 1 };
+        const reload: G.Range = .{ .start = 1, .len = 1 };
+        const x: G.Value = @fromBackingInt(0);
+        const next: G.Block = @fromBackingInt(1);
+        const call: M.Op = .{ .call = .{ .entry = @fromBackingInt(0) } };
+        var insts = [_]M.Inst{
+            .{ .block = .entry, .op = .{ .imm = 7 }, .src = empty, .dst = .{ .value = x } },
+            .{ .block = .entry, .op = call, .src = empty, .dst = null, .clobbers = env.call_clobbers },
+            .{ .block = .entry, .op = .{ .jump = next }, .src = empty, .dst = null },
+            .{ .block = next, .op = call, .src = empty, .dst = null, .clobbers = env.call_clobbers },
+            .{ .block = next, .op = .{ .ret = null }, .src = .{ .start = 0, .len = 1 }, .dst = null },
+        };
+        var operands = [_]M.Operand{.{ .value = x }};
+        var blocks = [_]?u32{ 0, 3 };
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const m: M.Func = .{
+            .env = env,
+            .a = arena.allocator(),
+            .blocks = &blocks,
+            .params = &.{ empty, empty },
+            .types = .empty,
+            .slots = &.{},
+            .insts = .fromOwnedSlice(&insts),
+            .operands = .fromOwnedSlice(&operands),
+        };
+        var edits = [_]Edit{ .{ .save = .{ .from = t.r0, .spill = 0 } }, .{ .reload = .{ .to = t.r0, .spill = 0 } } };
+        var points = [_]Point{
+            .{ .before = empty, .after = empty, .def = t.r0 },
+            .{ .before = save, .after = reload, .def = null },
+            .{ .before = empty, .after = empty, .def = null },
+            .{ .before = save, .after = reload, .def = null },
+            .{ .before = empty, .after = empty, .def = null },
+        };
+        const p: Plan = .{ .points = &points, .edits = &edits, .uses = &.{t.r0}, .slots = &.{x}, .written = bit(t.r0), .homes = &.{} };
+        try check(&m, p);
+        // A save in an earlier block doesn't serve this one's reload.
+        points[3].before = empty;
+        try std.testing.expectError(error.UnwrittenSpill, check(&m, p));
+        points[3].before = save;
+        // Nor one after it.
+        points[1] = .{ .before = empty, .after = .{ .start = 0, .len = 2 }, .def = null };
+        try std.testing.expectError(error.InvalidSpill, check(&m, p));
+        points[1] = .{ .before = reload, .after = empty, .def = null };
+        points[2].before = save;
+        try std.testing.expectError(error.UnwrittenSpill, check(&m, p));
+        points[1] = .{ .before = save, .after = reload, .def = null };
+        points[2].before = empty;
+        // A save of a register that doesn't hold the value.
+        edits[0].save.from = t.r1;
+        try std.testing.expectError(error.InvalidSpill, check(&m, p));
     }
 }
