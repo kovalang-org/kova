@@ -11,9 +11,7 @@
 # that must be bogo.expected, else the difference is printed and the run fails; `--update`
 # rewrites bogo.expected instead.
 # Needs go (1.26), python3, curl and the network once (the runner's tree, fetch.sh, and
-# its Go modules, into Go's module cache), sha256sum, tar, a C compiler, and a CPU that runs
-# AES-GCM (`crypto::aes_gcm_available()`): bogo.expected is such a machine's, whose client
-# offers it.
+# its Go modules, into Go's module cache), sha256sum, tar and a C compiler.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 kova=$(realpath "${1:-$here/../../zig-out/bin/kova}")

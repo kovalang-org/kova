@@ -10,8 +10,7 @@
 # cases of one suite take X25519 alone, whose share it sends beside it.
 # `p256-group` takes P-256 alone, so the server asks for its share by a HelloRetryRequest;
 # `aes256-p256-group` too, under TLS_AES_256_GCM_SHA384, whose hash, SHA-384, the
-# HelloRetryRequest's transcript takes. `aes-only` takes the AES-GCM suites alone, which a
-# client on a machine without AES-GCM doesn't offer (there: `TlsNeedsAesGcm`).
+# HelloRetryRequest's transcript takes. `aes-only` takes the AES-GCM suites alone.
 # `lines` cases exchange two lines with a `-rev` server, which then sends close_notify;
 # `close` sends this client's close_notify to a server that tells it from a truncation,
 # which `drop` makes (its server sends no session ticket, which the client would leave unread:
@@ -43,8 +42,7 @@
 # 1.3 alone (`-tls1_3`), else the server would agree on TLS 1.2.
 # Needs openssl (3.5 or a later 3.x: openssl.expected holds its answers, and an older one has
 # no ML-KEM group nor `-no_ems`, words its alerts otherwise and fails to make the certificates;
-# OpenSSL 4 words them otherwise too), python3 (a free port), a C compiler, and a CPU that runs
-# AES-GCM (`crypto::aes_gcm_available()`): openssl.expected is such a machine's, whose client offers it.
+# OpenSSL 4 words them otherwise too), python3 (a free port) and a C compiler.
 # Bash 3.2 (macOS's) takes an empty array under `set -u` as unset: `${a[@]+"${a[@]}"}` expands it.
 set -euo pipefail
 version=$(openssl version)

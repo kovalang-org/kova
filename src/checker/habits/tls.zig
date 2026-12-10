@@ -72,7 +72,7 @@ pub const TlsHabit = enum {
             .connection => "write `tls::Connection`, made with `tls::Connection.client(conn, name, roots, io)` over a `net::Connection`",
             .config => "pass the roots, a `tls::Roots`, to `tls::Connection.client(conn, name, roots, io)`",
             .roots => roots_fix,
-            .err => "write `std::IoError`, whose kinds for TLS are `CertificateUntrusted`, `CertificateExpired`, `CertificateWrongName`, `TlsFailed` and `TlsNeedsAesGcm`",
+            .err => "write `std::IoError`, whose kinds for TLS are `CertificateUntrusted`, `CertificateExpired`, `CertificateWrongName` and `TlsFailed`",
         };
     }
 };

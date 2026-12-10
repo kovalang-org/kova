@@ -10,9 +10,7 @@
 # message's, or its salt of another length than the hash's), must be wycheproof.expected;
 # `--update` rewrites that instead. Exits 1 on a difference or a failure.
 # Needs python3, curl (the first run only: the files are fetched once into
-# $XDG_CACHE_HOME/kova/suites/, sha256-checked, never vendored), sha256sum, a C compiler, and
-# a CPU that runs AES-GCM (`crypto::aes_gcm_available()`): wycheproof.expected is such a
-# machine's, where the AES-GCM tests run.
+# $XDG_CACHE_HOME/kova/suites/, sha256-checked, never vendored), sha256sum and a C compiler.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 kova=$(realpath "${1:-$here/../../zig-out/bin/kova}")

@@ -195,8 +195,8 @@ import std::testing
 
 #c(never_blocks)
 test "shipped std C" {
-    let first: bool = crypto::aes_gcm_available()
-    testing::expect(first == crypto::aes_gcm_available())
+    let digest: [32]u8 = crypto::sha256("abc")
+    testing::expect(digest[0] == 0xba)
 }
 KOVA
 CC=/dev/null "$kova" test --release "$scratch/std-only/shipped.test.kova" > "$scratch/std.out" 2> "$scratch/std.err"

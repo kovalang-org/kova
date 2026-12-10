@@ -538,9 +538,9 @@ const slow_tests = struct {
     // test frees, and none of the key's. So too a forged AES-GCM record's plaintext, which Vale
     // decrypts before it compares the tag: 32 zeros under a bad tag open to the keystream at that
     // nonce, which the blocks freed hold once, the sealed 32 zeros the test frees, and not the
-    // plaintext `open` drops (where the CPU has AES-GCM); and an AES-256 key, 32 of 0x3c, whose
-    // expanded bytes, kept for every seal and open, begin with it: no block freed holds it. With
-    // no `cc` the test is skipped.
+    // plaintext `open` drops; and an AES-256 key, 32 of 0x3c, whose expanded bytes, kept for
+    // every seal and open, begin with it: no block freed holds it. With no `cc` the test is
+    // skipped.
     test "a crypto::Secret's cleanup wipes its bytes before they are freed" {
         if (!@import("../host/target.zig").linux) return error.SkipZigTest;
         const io = std.testing.io;
@@ -630,14 +630,14 @@ const slow_tests = struct {
                 \\    testing::expect_eq(bytes.len(), 32)
                 \\}
                 \\
-                \\fn seal() !crypto::CryptoError {
-                \\    let key = try crypto::AeadKey.new(crypto::AeadAlgorithm.ChaCha20Poly1305, [32]u8.filled(0xa5))
+                \\fn seal() {
+                \\    let key = crypto::AeadKey.new(crypto::AeadAlgorithm.ChaCha20Poly1305, [32]u8.filled(0xa5))
                 \\    testing::expect_eq(key.seal([12]u8.filled(0), "", "x").len(), 17)
                 \\}
                 \\
                 \\#c(never_blocks)
-                \\fn forge() !crypto::CryptoError {
-                \\    let key = try crypto::AeadKey.new(crypto::AeadAlgorithm.Aes256Gcm, [32]u8.filled(0x3c))
+                \\fn forge() {
+                \\    let key = crypto::AeadKey.new(crypto::AeadAlgorithm.Aes256Gcm, [32]u8.filled(0x3c))
                 \\    let keystream: List<u8> = key.seal([12]u8.filled(0), "", [32]u8.filled(0))
                 \\    c::probe_keystream(keystream)
                 \\    testing::expect_err(
@@ -652,13 +652,11 @@ const slow_tests = struct {
                 \\    testing::expect(c::probe_wiped() == 1)
                 \\    plain()
                 \\    testing::expect(c::probe_keys_freed() == 1)
-                \\    try seal()
+                \\    seal()
                 \\    testing::expect(c::probe_keys_freed() == 1)
-                \\    if crypto::aes_gcm_available() {
-                \\        try forge()
-                \\        testing::expect(c::probe_keystreams_freed() == 1)
-                \\        testing::expect(c::probe_aes_keys_freed() == 0)
-                \\    }
+                \\    forge()
+                \\    testing::expect(c::probe_keystreams_freed() == 1)
+                \\    testing::expect(c::probe_aes_keys_freed() == 0)
                 \\}
                 \\
             },

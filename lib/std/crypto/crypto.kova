@@ -41,9 +41,6 @@ pub enum CryptoError implements std::Error, std::Equality, std::Format {
     // `verify`: the signature algorithm is for another kind of key than the one given, an
     // RSA one for an ECDSA key or the other way round.
     WrongKey,
-    // `AeadKey.new` of an AES-GCM where `aes_gcm_available()` is false, which it is on no
-    // machine `std` runs on: AES-GCM runs on every one, as ChaCha20-Poly1305 does.
-    AesGcmUnavailable,
     // Password verification failed: the password does not match the stored hash.
     PasswordMismatch,
     // Stored password record is not a valid canonical Argon2id PHC string.
@@ -83,9 +80,6 @@ fn (e: CryptoError).format(out: mut String) {
             out->append(
                 "the signature algorithm is for another kind of key: an RSA algorithm given an ECDSA key, or an ECDSA one given an RSA key",
             )
-        }
-        CryptoError.AesGcmUnavailable => {
-            out->append("this machine can't run AES-GCM: use ChaCha20-Poly1305")
         }
         CryptoError.PasswordMismatch => out->append("the password does not match the stored record")
         CryptoError.MalformedPasswordRecord => {
@@ -177,7 +171,7 @@ fn (s: mut Secret)->cleanup() {
 pub enum AeadAlgorithm implements std::Equality {
     // ChaCha20-Poly1305 (RFC 8439), a 32-byte key: on every machine.
     ChaCha20Poly1305,
-    // AES-128-GCM (NIST SP 800-38D), a 16-byte key: on every machine (`aes_gcm_available()`).
+    // AES-128-GCM (NIST SP 800-38D), a 16-byte key: on every machine.
     Aes128Gcm,
     // AES-256-GCM, a 32-byte key: on every machine.
     Aes256Gcm,
@@ -191,14 +185,6 @@ fn (aead: AeadAlgorithm).key_len() usize {
     }
 }
 
-// Whether this machine runs AES-GCM: always. On x86-64 Linux it runs in verified assembly
-// where the CPU has AES-NI, PCLMULQDQ, AVX, SSE2 to SSE4.1 and MOVBE, else in portable
-// constant-time C, as on every other target, about 35 times slower: a virtual machine's
-// default CPU type often hides those instructions, and given the host's, the assembly runs.
-pub fn aes_gcm_available() bool {
-    return true
-}
-
 // A key of an AEAD, which seals and opens with it. Its bytes are a `Secret`, wiped as it is
 // dropped: ChaCha20-Poly1305's as given, AES-GCM's expanded once, as every seal and open
 // under it reads them: its round keys, then, where the assembly runs, GHASH's powers of its
@@ -209,18 +195,13 @@ pub struct AeadKey {
 }
 
 // The key of `aead` whose bytes are `bytes`, 16 for AES-128-GCM, 32 for the others; another
-// length panics. An AES-GCM where `aes_gcm_available()` is false would be
-// `CryptoError.AesGcmUnavailable`, not a panic, but every machine runs AES-GCM.
-pub fn AeadKey.new(aead: AeadAlgorithm, bytes: []u8) AeadKey!CryptoError {
-    return try AeadKey.on(aead, bytes, aes_gcm_available())
-}
-
-// `AeadKey.new` on a machine that runs AES-GCM where `aes` holds: `new` passes
-// `aes_gcm_available()`, and a test of `std`'s own code false, to take this machine for one
-// that doesn't. C's key expansion picks the assembly or the portable C (the first callers
-// wait on C's `pthread_once`).
+// length panics. Every machine runs AES-GCM: on x86-64 Linux in verified assembly where the
+// CPU has AES-NI, PCLMULQDQ, AVX, SSE2 to SSE4.1 and MOVBE, else in portable constant-time C,
+// as on every other target, about 35 times slower (a virtual machine's default CPU type often
+// hides those instructions; given the host's, the assembly runs). C's key expansion picks
+// one (the first callers wait on C's `pthread_once`).
 #c(blocks)
-fn AeadKey.on(aead: AeadAlgorithm, bytes: []u8, aes: bool) AeadKey!CryptoError {
+pub fn AeadKey.new(aead: AeadAlgorithm, bytes: []u8) AeadKey {
     if bytes.len() != aead.key_len() {
         panic("crypto::AeadKey.new of ${aead} takes a key of ${aead.key_len()} bytes, not ${bytes.len()}")
     }
@@ -228,16 +209,10 @@ fn AeadKey.on(aead: AeadAlgorithm, bytes: []u8, aes: bool) AeadKey!CryptoError {
     match aead {
         AeadAlgorithm.ChaCha20Poly1305 => return AeadKey{ aead: aead, key: Secret.from(bytes) }
         AeadAlgorithm.Aes128Gcm => {
-            if !aes {
-                return CryptoError.AesGcmUnavailable
-            }
             expanded.data = List<u8>.filled(c::KOVA_CRYPTO_AES128GCM_EXPANDED, 0)
             c::kova_crypto_aes128gcm_expand(bytes, mut expanded.data)
         }
         AeadAlgorithm.Aes256Gcm => {
-            if !aes {
-                return CryptoError.AesGcmUnavailable
-            }
             expanded.data = List<u8>.filled(c::KOVA_CRYPTO_AES256GCM_EXPANDED, 0)
             c::kova_crypto_aes256gcm_expand(bytes, mut expanded.data)
         }

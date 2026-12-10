@@ -365,7 +365,7 @@ fn (db: mut Db)->transfer(amount: u64, io: std::Io) !DbError {
 - **There are two routes to standard output**: `stdout::print(text, io)` for one text in one write, and `fs::FileWriter.stdout(io)` for the stream as a value, to buffer or to pass on.
 - **Each `stdout::print` is a system call**, so many small writes go through a `std::BufferedWriter`. A `stdout::print` shows before bytes a buffered writer on the same stream still holds, so a program that mixes the two flushes before it prints.
 - **`stderr::print` reports nothing when standard error is gone.**
-- **A `match` on a failed write names kinds a write can't give**, such as `NotFound` or `CertificateUntrusted`, because one `std::IoError` holds every I/O call's kinds. A new kind, such as `TlsNeedsAesGcm`, is one more arm in every exhaustive `match`.
+- **A `match` on a failed write names kinds a write can't give**, such as `NotFound` or `CertificateUntrusted`, because one `std::IoError` holds every I/O call's kinds. A new kind, such as `UnknownProgram`, is one more arm in every exhaustive `match`.
 - **Errors from closing are discarded.** Code that cares calls `sync` or `finish` first.
 - **Work that needs I/O at an exit, such as a rollback, is written by hand** on each failure path, with no `defer`.
 - **A buffered writer in a field or a container isn't checked.** A forgotten `finish` there loses its output with no panic, and only a test that reads the output catches it.
