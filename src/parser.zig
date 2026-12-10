@@ -227,6 +227,9 @@ pub const Parser = struct {
     export_params: []const ast.Param = &.{},
     /// Set by a `break` in the body of the loop being read; null outside a loop body.
     loop_has_break: ?*bool = null,
+    /// The new names the loop repairs gave their counters in the function `fn_start`
+    /// (`loop_habits.counterName`).
+    counter_names: struct { in: ?u32 = null, names: std.ArrayList([]const u8) = .empty } = .{},
     /// The name of the field whose type is being read, so a pointer or a box written there
     /// can be read as `indirect`, and its fix can write the field.
     field: ?[]const u8 = null,

@@ -84,10 +84,12 @@ fn readRemoved(p: *Parser, kw: Token) Error!ast.For {
             return ignored(p, kw, body);
         };
         const tail = reachesTail(body);
-        const init = if (declared) try declaration(p, name, type_text, initial, tail or bodyWrites(p, body, name)) else try p.diags.print("{s} = {s}", .{ name, p.source(initial) });
-        const cond = try operand(p, condition);
+        const counter = if (declared) try counterName(p, name, body.end) else name;
+        const rename: ?Rename = if (std.mem.eql(u8, counter, name)) null else .{ .from = name, .to = counter };
+        const init = if (declared) try declaration(p, counter, type_text, initial, tail or bodyWrites(p, body, name)) else try p.diags.print("{s} = {s}", .{ name, p.source(initial) });
+        const cond = try renameWords(p, try operand(p, condition), rename);
         if (declared and type_text == null) try guessedCounter(p, kw.start, kw.start, initial, compared(condition, name), init);
-        try conditionFix(p, kw.start, kw.start, head_end, body, init, cond, if (tail) s.text else null, "loop-header", removed, "");
+        try conditionFix(p, kw.start, kw.start, head_end, body, init, cond, if (tail) try renameWords(p, s.text, rename) else null, rename, "loop-header", removed, try renameNote(p, rename));
     } else try p.report(kw.start, "loop-header", removed, advice);
     return ignored(p, kw, body);
 }
@@ -271,9 +273,140 @@ fn reachesTail(body: ast.Block) bool {
     };
 }
 
+/// A counter's name as written, and the one its declaration before the loop takes.
+const Rename = struct { from: []const u8, to: []const u8 };
+
+/// The name for the counter `written` of a loop whose body ends at `body_end`, declared
+/// before the loop. A range's or a header's counter is in scope in its loop alone, and a
+/// `var` before the loop to the end of the block that holds it, so that rest of the block
+/// is where the name can collide: with a later local, or the next loop's counter. There
+/// the counter takes a name the file never mentions, as `_`, which can't be read, does.
+fn counterName(p: *Parser, written: []const u8, body_end: u32) ![]const u8 {
+    const discard = std.mem.eql(u8, written, "_");
+    if (!discard and !mentionedAfter(p, written, body_end)) return written;
+    if (discard) for ([_][]const u8{ "i", "j", "k" }) |name| if (try claim(p, name)) return name;
+    var n: usize = 2;
+    while (true) : (n += 1) {
+        const name = try p.diags.print("{s}{d}", .{ if (discard) "i" else written, n });
+        if (try claim(p, name)) return name;
+    }
+}
+
+/// Whether the rest of the block that holds the loop ending at `body_end` mentions `word`
+/// other than as a field.
+fn mentionedAfter(p: *Parser, word: []const u8, body_end: u32) bool {
+    var depth: usize = 0;
+    for (p.tokens, 0..) |t, i| {
+        if (t.start <= body_end) continue;
+        switch (t.tag) {
+            .l_brace => depth += 1,
+            .r_brace => if (depth == 0) return false else {
+                depth -= 1;
+            },
+            .eof => return false,
+            else => if (mentions(p, i, word) and !isField(p, i)) return true,
+        }
+    }
+    return false;
+}
+
+/// `name`, for a counter, where no token of the file mentions it and no other loop's
+/// counter in the function took it.
+fn claim(p: *Parser, name: []const u8) !bool {
+    const taken = &p.counter_names;
+    if (!std.meta.eql(taken.in, p.fn_start)) taken.* = .{ .in = p.fn_start };
+    for (taken.names.items) |other| if (std.mem.eql(u8, other, name)) return false;
+    for (0..p.tokens.len) |i| if (mentions(p, i, name)) return false;
+    try taken.names.append(p.arena, name);
+    return true;
+}
+
+/// Whether token `i` is the name `word`, or a string whose interpolation may read it.
+fn mentions(p: *Parser, i: usize, word: []const u8) bool {
+    const t = p.tokens[i];
+    return switch (t.tag) {
+        .ident => std.mem.eql(u8, p.text(t), word),
+        .string => std.mem.indexOf(u8, p.text(t), "${") != null and wordAt(p.text(t), word, 0) != null,
+        else => false,
+    };
+}
+
+/// Whether the name at token `i` is a field's or a method's, as in `x.i` or `S{ i: v }`, not
+/// a local's or a parameter's with its type, as `let i: T` or `fn(i: T)`.
+fn isField(p: *Parser, i: usize) bool {
+    if (i == 0) return false;
+    const before = p.tokens[i - 1].tag;
+    return before == .dot or (i + 1 < p.tokens.len and p.tokens[i + 1].tag == .colon and before != .kw_let and before != .kw_var and before != .l_paren);
+}
+
+/// The first offset at or past `from` where `word` stands in `text` as a word of its own.
+fn wordAt(text: []const u8, word: []const u8, from: usize) ?usize {
+    var at = from;
+    while (std.mem.indexOfPos(u8, text, at, word)) |i| : (at = i + 1) {
+        const end = i + word.len;
+        if ((i == 0 or !isWordByte(text[i - 1])) and (end == text.len or !isWordByte(text[end]))) return i;
+    }
+    return null;
+}
+
+fn isWordByte(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or c == '_';
+}
+
+/// `text`, a header's condition or step, with the counter renamed, but not a field.
+fn renameWords(p: *Parser, text: []const u8, rename: ?Rename) ![]const u8 {
+    const r = rename orelse return text;
+    var out: std.ArrayList(u8) = .empty;
+    var last: usize = 0;
+    var at: usize = 0;
+    while (wordAt(text, r.from, at)) |i| : (at = i + r.from.len) {
+        const end = i + r.from.len;
+        if ((i > 0 and text[i - 1] == '.') or (end < text.len and text[end] == ':' and (end + 1 == text.len or text[end + 1] != ':'))) continue;
+        try out.appendSlice(p.arena, text[last..i]);
+        try out.appendSlice(p.arena, r.to);
+        last = end;
+    }
+    try out.appendSlice(p.arena, text[last..]);
+    return out.items;
+}
+
+/// A piece for each use of the counter from `start` to `end`, in a loop's body, that renames
+/// it, so the edit leaves the rest of the body, and another fix there, alone; null where a
+/// string's interpolation mentions it, which no sure edit renames.
+fn renamedUses(p: *Parser, start: usize, end: usize, r: Rename) !?[]const diag.Piece {
+    var out: std.ArrayList(diag.Piece) = .empty;
+    for (p.tokens, 0..) |t, i| {
+        if (t.start < start) continue;
+        if (t.start >= end) break;
+        if (!mentions(p, i, r.from) or isField(p, i)) continue;
+        if (t.tag != .ident) return null;
+        try out.append(p.arena, .{ .start = t.start, .end = t.end, .text = r.to });
+    }
+    return out.items;
+}
+
+/// The source from `start` to `end` with `pieces`, which lie in it in order, put in.
+fn withPieces(p: *Parser, start: usize, end: usize, pieces: []const diag.Piece) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var last = start;
+    for (pieces) |x| {
+        try out.appendSlice(p.arena, p.src.text[last..x.start]);
+        try out.appendSlice(p.arena, x.text);
+        last = x.end;
+    }
+    try out.appendSlice(p.arena, p.src.text[last..end]);
+    return out.items;
+}
+
+fn renameNote(p: *Parser, rename: ?Rename) ![]const u8 {
+    const r = rename orelse return "";
+    return p.diags.print("; the counter is `{s}` in the body too: declared before the loop, it is in scope after it, where `{s}` is used", .{ r.to, r.from });
+}
+
 /// Step at the tail of a condition loop. If a `continue` occurs, the writer needs to
 /// place a step on that path as well. Keep advice rather than moving arbitrary control flow.
-fn conditionFix(p: *Parser, offset: u32, from: u32, head_end: u32, body: ast.Block, init: []const u8, cond: []const u8, tail_step: ?[]const u8, code: []const u8, message: []const u8, note: []const u8) !void {
+/// `rename` renames the counter in the body as well.
+fn conditionFix(p: *Parser, offset: u32, from: u32, head_end: u32, body: ast.Block, init: []const u8, cond: []const u8, tail_step: ?[]const u8, rename: ?Rename, code: []const u8, message: []const u8, note: []const u8) !void {
     const fix = if (tail_step) |step|
         try p.diags.print("write `{s}`, then `for {s} {{`; put `{s}` at the end of each pass and before any `continue`{s}", .{ init, cond, step, note })
     else
@@ -290,22 +423,27 @@ fn conditionFix(p: *Parser, offset: u32, from: u32, head_end: u32, body: ast.Blo
     const tail_line = if (std.mem.lastIndexOfScalar(u8, src[0..body.end], '\n')) |i| i + 1 else 0;
     const standalone_close = tail_line > body.start and std.mem.trim(u8, src[tail_line..body.end], " \t").len == 0;
     const head = try p.diags.print("{s}\n{s}for {s}", .{ init, indent, cond });
-    const step = tail_step orelse return p.reportPiece(offset, code, message, fix, .{ from, head_end }, head);
-    const pieces: [2]diag.Piece = if (standalone_close) .{
-        .{ .start = from, .end = head_end, .text = head },
-        .{ .start = @intCast(tail_line), .end = @intCast(tail_line), .text = try p.diags.print("{s}    {s}\n", .{ indent, step }) },
-    } else blk: {
-        const inside = std.mem.trim(u8, src[body.start + 1 .. body.end], " \t");
+    if (std.mem.indexOf(u8, head, "…") != null) return p.report(offset, code, message, fix);
+    var pieces: std.ArrayList(diag.Piece) = .empty;
+    const uses = if (rename) |r| try renamedUses(p, body.start + 1, body.end, r) orelse return p.report(offset, code, message, fix) else &.{};
+    if (tail_step == null or standalone_close) {
+        try pieces.append(p.arena, .{ .start = from, .end = head_end, .text = head });
+        try pieces.appendSlice(p.arena, uses);
+        if (tail_step) |step| try pieces.append(p.arena, .{ .start = @intCast(tail_line), .end = @intCast(tail_line), .text = try p.diags.print("{s}    {s}\n", .{ indent, step }) });
+    } else {
+        const step = tail_step.?;
+        const kept = try withPieces(p, body.start + 1, body.end, uses);
+        const inside = std.mem.trim(u8, kept, " \t");
         if (std.mem.indexOfScalar(u8, inside, '\n') != null or std.mem.indexOf(u8, inside, "//") != null) return p.report(offset, code, message, fix);
-        break :blk .{
+        try pieces.appendSlice(p.arena, &.{
             .{ .start = from, .end = body.start + 1, .text = try p.diags.print("{s} {{\n", .{head}) },
             .{ .start = body.start + 1, .end = body.end, .text = if (inside.len == 0)
                 try p.diags.print("{s}    {s}\n{s}", .{ indent, step, indent })
             else
                 try p.diags.print("{s}    {s}\n{s}    {s}\n{s}", .{ indent, inside, indent, step, indent }) },
-        };
-    };
-    try p.diags.addEdit(p.src, offset, code, message, fix, try p.arena.dupe(diag.Piece, &pieces));
+        });
+    }
+    try p.diags.addEdit(p.src, offset, code, message, fix, pieces.items);
 }
 
 /// A range's `.step_by(step)`, at `at`; `chain` spans from its `.` to the end of the last
@@ -317,11 +455,15 @@ pub fn strideFix(p: *Parser, kw: Token, stride: Stride, head_end: u32, body: ast
     // A counter no pass reads, `_`, takes its passes in either order.
     if (r.reversed and !std.mem.eql(u8, r.counter.text, "_")) return reversedStride(p, kw, stride, body);
     const tail = reachesTail(body);
-    const init = try declaration(p, r.counter.text, null, r.start, tail or bodyWrites(p, body, r.counter.text));
-    const cond = try p.diags.print("{s} {s} {s}", .{ r.counter.text, if (r.inclusive) "<=" else "<", try operand(p, r.end) });
+    const written = r.counter.text;
+    const name = try counterName(p, written, body.end);
+    // `_` is never read, so nothing in the body is renamed.
+    const rename: ?Rename = if (std.mem.eql(u8, written, "_") or std.mem.eql(u8, name, written)) null else .{ .from = written, .to = name };
+    const init = try declaration(p, name, null, r.start, tail or bodyWrites(p, body, written));
+    const cond = try p.diags.print("{s} {s} {s}", .{ name, if (r.inclusive) "<=" else "<", try operand(p, r.end) });
     try guessedCounter(p, stride.at, kw.start, r.start, r.end, init);
-    const step = if (tail) try p.diags.print("{s} += {s}", .{ r.counter.text, p.source(stride.step) }) else null;
-    try conditionFix(p, stride.at, kw.start, head_end, body, init, cond, step, "range-value", stride_message, stride_note);
+    const step = if (tail) try p.diags.print("{s} += {s}", .{ name, p.source(stride.step) }) else null;
+    try conditionFix(p, stride.at, kw.start, head_end, body, init, cond, step, rename, "range-value", stride_message, try p.diags.print("{s}{s}", .{ try renameNote(p, rename), stride_note }));
 }
 
 const stride_message = "a range is not a value and has no `.step_by()`";
