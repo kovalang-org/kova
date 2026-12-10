@@ -95,6 +95,7 @@ fn clockDot(c: *Checker, s: Shape) habits.Error!bool {
     const sleep = std.ascii.eqlIgnoreCase(s.name, "sleep");
     // The clock of a point: a timestamp's is the calendar's.
     const clock: Clock = if (c.isStdType(given_type, "std::Timestamp")) .calendar else .monotonic;
+    const wanted = Clock.wanted(c);
     const code: ?[]const u8 = if (sleep)
         try c.print("time::sleep({s}, io)", .{given orelse "100ms"})
     else if (std.ascii.eqlIgnoreCase(s.name, "since") and given != null)
@@ -102,7 +103,7 @@ fn clockDot(c: *Checker, s: Shape) habits.Error!bool {
     else if (std.ascii.eqlIgnoreCase(s.name, "until") and given != null)
         try c.print("{s} - {s}", .{ arg, clock.read() })
     else if (Clock.named(s.name)) |k|
-        k.read()
+        (wanted orelse k).read()
     else
         null;
     if (code) |x| {
@@ -117,12 +118,13 @@ fn clockDot(c: *Checker, s: Shape) habits.Error!bool {
 /// `time::wall(io)`, `time::utc(io)`, `time::timestamp(io)`: the calendar's clock is
 /// `time::now(io)`; `time::perf_counter(io)` and its kin, the monotonic clock's.
 fn clockPath(c: *Checker, s: Shape) habits.Error!bool {
-    const k: Clock = if (isOneOfLoose(s.name, &.{ "wall", "walltime", "utc", "utcnow", "nowutc", "timestamp", "calendar", "realtime", "system", "systemtime", "today" }))
+    const named: Clock = if (isOneOfLoose(s.name, &.{ "wall", "walltime", "utc", "utcnow", "nowutc", "timestamp", "calendar", "realtime", "system", "systemtime", "today" }))
         .calendar
     else if (isOneOfLoose(s.name, &.{ "instant", "perfcounter", "mono", "monotime", "monotonicnow", "steady", "stopwatch" }))
         .monotonic
     else
         return false;
+    const k = Clock.wanted(c) orelse named;
     for (s.args) |a| try c.argAlone(a);
     try c.reportFix(s.name_at, "unknown-function", try c.print("`std::time` has no function `{s}`: {s}", .{ s.name, k.why() }), try c.callFix(.{ .start = s.e.start, .end = s.e.end, .text = k.read(), .import = "std::time", .io = true }, .void));
     return true;
@@ -131,12 +133,14 @@ fn clockPath(c: *Checker, s: Shape) habits.Error!bool {
 /// Another language's read of a clock, as JS's `Date.now()`, Python's `datetime.now()` and
 /// `perf_counter()`, Rust's `SystemTime::now()` and `Instant::now()`, Java's `Instant.now()`
 /// and `System.nanoTime()`, C#'s `Stopwatch.StartNew()`: `time::now(io)` or
-/// `time::monotonic(io)`, by the clock it reads (design/effects.md, Clocks);
-/// and Python's `datetime.fromtimestamp(s)`, a timestamp from Unix seconds.
+/// `time::monotonic(io)`, by the point the place needs, else by the clock it reads
+/// (design/effects.md, Clocks); and Python's `datetime.fromtimestamp(s)`, a timestamp
+/// from Unix seconds.
 fn clockRead(c: *Checker, s: Shape) habits.Error!bool {
     const q = s.qualifier;
     const last = lastName(q);
-    const k: Clock = blk: {
+    const wanted = Clock.wanted(c);
+    const named: Clock = blk: {
         if (q.len == 0) {
             if (isOneOfLoose(s.name, &.{ "perfcounter", "perfcounterns" })) break :blk .monotonic;
             return false;
@@ -155,15 +159,17 @@ fn clockRead(c: *Checker, s: Shape) habits.Error!bool {
             return false;
         }
         if (!eqlLoose(s.name, "now")) return false;
-        // Rust's `Instant::now()` reads the monotonic clock, Java's `Instant.now()` the
-        // calendar; `std::Instant.now()` is `std`'s type's (`timeHabit`).
+        // An `Instant` is the monotonic clock's point, `std`'s and Rust's; Java's
+        // `Instant.now()` reads the calendar, which a place that needs a
+        // `std::Timestamp` shows. `std::Instant.now()` is `std`'s type's (`timeHabit`).
         if (std.mem.eql(u8, last, "Instant")) {
             if (std.mem.eql(u8, q, "std::Instant")) return false;
-            break :blk if (s.form == .path) .monotonic else .calendar;
+            break :blk .monotonic;
         }
         if (std.mem.eql(u8, last, "performance")) break :blk .monotonic;
         break :blk .calendar;
     };
+    const k = wanted orelse named;
     for (s.args) |a| try c.argAlone(a);
     try c.reportFix(s.at, "unknown-function", try c.print("there is no `{s}`: {s}", .{ try s.what(c), k.why() }), try c.callFix(.{ .start = s.e.start, .end = s.e.end, .text = k.read(), .import = "std::time", .io = true }, .void));
     return true;
@@ -171,9 +177,20 @@ fn clockRead(c: *Checker, s: Shape) habits.Error!bool {
 
 /// The two clocks (design/effects.md, Clocks): the calendar's, read by `time::now(io)`, a
 /// `std::Timestamp`, and the monotonic one, `time::monotonic(io)`, a `std::Instant`.
-const Clock = enum {
+pub const Clock = enum {
     calendar,
     monotonic,
+
+    /// The clock whose point the place of the expression being checked needs, as
+    /// `std::Instant` of `let start: std::Instant = …`; null where it needs neither. A
+    /// habit's spelling only guesses the clock (Java's `Instant` is the calendar's, Rust's
+    /// the monotonic clock's), and a fix that reads the other clock fails as the wrong type.
+    pub fn wanted(c: *Checker) ?Clock {
+        const t = c.type_hint orelse return null;
+        if (c.isStdType(t, "std::Timestamp")) return .calendar;
+        if (c.isStdType(t, "std::Instant")) return .monotonic;
+        return null;
+    }
 
     fn read(k: Clock) []const u8 {
         return if (k == .calendar) "time::now(io)" else "time::monotonic(io)";
@@ -577,7 +594,7 @@ fn timeHabit(c: *Checker, m: habits.Method) habits.Error!bool {
             // Rust's `Instant::now()`, and Java's `Instant.now()` spelt with `std`'s type.
             if (!span and eqlLoose(name, "now")) break :blk .{
                 try c.print("`{s}` has no function `now`: the time now is read from the clock through `io`, as all I/O is", .{try c.named(c.table.types()[s])}),
-                .{ .start = m.e.start, .end = m.e.end, .text = if (stamp) "time::now(io)" else "time::monotonic(io)", .import = "std::time", .io = true },
+                .{ .start = m.e.start, .end = m.e.end, .text = (Clock.wanted(c) orelse if (stamp) Clock.calendar else Clock.monotonic).read(), .import = "std::time", .io = true },
                 true,
             };
             if (!span) return false;

@@ -965,12 +965,31 @@ fn bitsFix(c: *Checker, e: *const ast.Expr, t: Type, got: Type, given: []const u
 
 /// The side of `e`, `l op r`, that isn't a literal, `l` where `left`, checked as a comparison
 /// checks it, where a search's fix sees the comparison (`containers.searchTest`).
-fn searchSide(c: *Checker, e: *const ast.Expr, op: ast.BinOp, l: *const ast.Expr, r: *const ast.Expr, left: bool) !*C.Expr {
+fn searchSide(c: *Checker, e: *const ast.Expr, op: ast.BinOp, l: *const ast.Expr, r: *const ast.Expr, left: bool, want: ?Type) !*C.Expr {
     const side = if (left) l else r;
     const saved = c.containers.search_test;
     c.containers.search_test = containers.searchTest(e, op, l, r);
     defer c.containers.search_test = saved;
-    return if (op == .eq or op == .ne) c.exprAny(side, null) else c.expr(side, null);
+    return if (op == .eq or op == .ne) c.exprAny(side, want) else c.expr(side, want);
+}
+
+/// The point of time the left side of `l op r` is, where the right side or the place
+/// shows it before the left is checked: `r`'s declared type for `P - P` or a comparison
+/// of points when `r` is a local or a field of one, the place's type for `P + D` and
+/// `P - D`. So another language's clock read on the left reads that point's clock, as
+/// `Date.now() - start` (`Clock.wanted`), and its fix doesn't mix the two clocks.
+fn pointLeft(c: *Checker, op: ast.BinOp, r: *const ast.Expr, want: ?Type) !?Type {
+    if (op == .sub or op.isComparison()) {
+        if (@import("views.zig").pathType(c, try c.pathOf(stripParens(r)))) |t| if (isPoint(c, t.base())) return t.base();
+    }
+    if (op == .add or op == .sub) if (want) |w| if (isPoint(c, w.base())) return w.base();
+    return null;
+}
+
+/// Whether the right side of `l op r` is a point of `l`'s type `t`, as `start - Date.now()`
+/// (see `pointLeft`).
+fn pointRight(c: *Checker, op: ast.BinOp, t: Type) bool {
+    return (op == .sub or op.isComparison()) and isPoint(c, t);
 }
 
 /// `null` in place of `e`, a value that is always null; `null` alone has no type, so in
@@ -2582,7 +2601,8 @@ pub fn binary(c: *Checker, e: *const ast.Expr, op: ast.BinOp, op_start: u32, l: 
         // An array literal of number literals alone takes its type from the other side
         // too, as in `out == [1, 1, 3]`.
         const l_ctx = try calls.scanLiteral(c, l) or (stripParens(l).kind == .array_lit and calls.literalOnly(l));
-        if (!l_ctx and calls.scansCall(c, r)) lhs = try searchSide(c, e, op, l, r, true);
+        const l_point = try pointLeft(c, op, r, want);
+        if (!l_ctx and calls.scansCall(c, r)) lhs = try searchSide(c, e, op, l, r, true, l_point);
         const r_ctx = try calls.scanLiteral(c, r) or (stripParens(r).kind == .array_lit and calls.literalOnly(r));
         if (l_ctx and r_ctx) {
             // In arithmetic `want` is a number type here (see `expr`). A comparison asks
@@ -2616,7 +2636,7 @@ pub fn binary(c: *Checker, e: *const ast.Expr, op: ast.BinOp, op_start: u32, l: 
         } else if (l_ctx) {
             // The scan checked `l`'s effects at its turn. Only its literal typing
             // waits for `r`, so there is no flow to replay against an earlier state.
-            rhs = try searchSide(c, e, op, l, r, false);
+            rhs = try searchSide(c, e, op, l, r, false, null);
             if (try indexTest(c, containers.searchTest(e, op, l, r), rhs.?)) return c.err_expr;
             if (try minusOneTest(c, containers.sideTest(e, op, l, r, false), rhs.?)) return c.err_expr;
             if (givesContext(c, op, rhs.?.type) and !rhs.?.type.isUnion())
@@ -2624,7 +2644,7 @@ pub fn binary(c: *Checker, e: *const ast.Expr, op: ast.BinOp, op_start: u32, l: 
             else if (timeLiteralContext(c, op, rhs.?.type, l, true) orelse try declared.scalarContext(c, op, rhs.?.type, true)) |t|
                 lhs = try c.expr(l, t);
         } else if (r_ctx) {
-            if (lhs == null) lhs = try searchSide(c, e, op, l, r, true);
+            if (lhs == null) lhs = try searchSide(c, e, op, l, r, true, l_point);
             if (try indexTest(c, containers.searchTest(e, op, l, r), lhs.?)) return c.err_expr;
             if (try minusOneTest(c, containers.sideTest(e, op, l, r, true), lhs.?)) return c.err_expr;
             // A literal amount too wide is reported before it is given the type, which
@@ -2635,9 +2655,9 @@ pub fn binary(c: *Checker, e: *const ast.Expr, op: ast.BinOp, op_start: u32, l: 
             else if (timeLiteralContext(c, op, lhs.?.type, r, false) orelse try declared.scalarContext(c, op, lhs.?.type, false)) |t|
                 rhs = try c.expr(r, t);
         } else {
-            if (lhs == null) lhs = if (any) try c.exprAny(l, null) else try c.expr(l, null);
+            if (lhs == null) lhs = if (any) try c.exprAny(l, l_point) else try c.expr(l, l_point);
             // `op == .Add` is reported with the enum of the other side.
-            const hint = if (stripParens(r).kind == .dot_variant) lhs.?.type else null;
+            const hint = if (stripParens(r).kind == .dot_variant or pointRight(c, op, lhs.?.type)) lhs.?.type else null;
             rhs = if (any) try c.exprAny(r, hint) else try c.expr(r, hint);
         }
         for ([_]?*C.Expr{ lhs, rhs }, [_]*const ast.Expr{ l, r }) |v, side| {

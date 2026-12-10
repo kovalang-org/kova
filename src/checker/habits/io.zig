@@ -20,6 +20,7 @@ const isDeadlineHabit = @import("time.zig").isDeadlineHabit;
 const isTimedOutHabit = @import("time.zig").isTimedOutHabit;
 const isUntilHabit = @import("time.zig").isUntilHabit;
 const leave_fix = @import("time.zig").leave_fix;
+const Clock = @import("time.zig").Clock;
 const isFailureHabit = @import("net.zig").isFailureHabit;
 const isPeerHabit = @import("net.zig").isPeerHabit;
 const octalMode = @import("paths.zig").octalMode;
@@ -1793,8 +1794,10 @@ fn capabilityCall(c: *Checker, e: *const ast.Expr, cap: Capability) !void {
     // Time as a function of the capability, as `io.sleep(d)` and `io.now()`.
     if (cap == .io and (std.ascii.eqlIgnoreCase(name, "sleep") or std.ascii.eqlIgnoreCase(name, "now"))) {
         const now = std.ascii.eqlIgnoreCase(name, "now");
-        const code = if (now) try c.print("time::monotonic({s})", .{x}) else try c.print("time::sleep({s}, {s})", .{ if (call.args.len > 0) first else "100ms", x });
-        return c.reportFix(call.name.start, "unknown-function", try c.print("`{s}` has no function `{s}`: the clock is reached through the functions of `std::time`, which take `{s}`, as all I/O is", .{ cap.typeName(), name, x }), try c.callFix(.{ .start = e.start, .end = e.end, .text = code, .import = "std::time" }, c.stdRet("std::time", if (now) "monotonic" else "sleep")));
+        const clock = Clock.wanted(c) orelse .monotonic;
+        const read = if (clock == .calendar) "now" else "monotonic";
+        const code = if (now) try c.print("time::{s}({s})", .{ read, x }) else try c.print("time::sleep({s}, {s})", .{ if (call.args.len > 0) first else "100ms", x });
+        return c.reportFix(call.name.start, "unknown-function", try c.print("`{s}` has no function `{s}`: the clock is reached through the functions of `std::time`, which take `{s}`, as all I/O is", .{ cap.typeName(), name, x }), try c.callFix(.{ .start = e.start, .end = e.end, .text = code, .import = "std::time" }, c.stdRet("std::time", if (now) read else "sleep")));
     }
     if (cap == .io and (isFailureHabit(name) or isPeerHabit(name))) return c.peerHabit(call.name.start, try c.print("`{s}` has no function `{s}`", .{ cap.typeName(), name }));
     if (cap == .io) if (RawIo.named(name)) |r| {
