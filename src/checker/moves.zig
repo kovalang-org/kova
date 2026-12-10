@@ -1450,13 +1450,14 @@ fn either(c: *Checker, first: ?[]const u8, second: ?[]const u8) ![]const u8 {
 /// Reports `e`, which can't be moved to `sink`, as `code` and `message`, with `fix`; where
 /// `own` stands on a `let`'s value, the edit that drops it comes first: the `let` then
 /// names the place, a read-only view of it, and moves nothing. Not where the rest of the
-/// block gives the name away, which no view can be (see `givenAway`).
+/// block gives the name away, which no view can be, or changes the place, which a view
+/// of it would forbid (see `viewBreaks`).
 fn refuse(c: *Checker, e: *const ast.Expr, sink: Sink, ty: Type, code: []const u8, message: []const u8, fix: []const u8) !void {
     const g = sink.own_let orelse return c.report(e.start, code, message, fix);
     // A `let` declared without a value is given away anywhere after its declaration,
     // past the branch that assigns it.
     const after = if (!sink.once) c.statement.after else if (c.findLocal(sink.local.?)) |i| c.locals.items[i].after else return c.report(e.start, code, message, fix);
-    if (givenAway(c, sink.local.?, after)) return c.report(e.start, code, message, fix);
+    if (viewBreaks(c, sink.local.?, g.kind.give, after)) return c.report(e.start, code, message, fix);
     const t = c.src.text;
     const line = try c.print("{s}{s}{s}", .{ t[sink.span[0]..g.start], c.source(g.kind.give), t[g.end..sink.span[1]] });
     var edit: Checker.Edit = .{ .start = sink.span[0], .end = sink.span[1], .text = line, .lead = "remove `own`: ", .note = try c.print(", a read-only view of it; or {s}", .{fix}) };
@@ -1474,35 +1475,90 @@ fn refuse(c: *Checker, e: *const ast.Expr, sink: Sink, ty: Type, code: []const u
     try c.reportEdit(e.start, code, message, edit);
 }
 
-/// Whether `name`, the `let` being checked, is given away in `after`, the statements after
-/// it in its block: under `own` (`keep(own n)`, `Pair{ a: own n }`), or returned whole by a
-/// function that returns an owner. Read from the text: a later `let` of the same name
-/// counts too.
-fn givenAway(c: *Checker, name: []const u8, after: []const ast.Stmt) bool {
-    const Gives = struct {
+/// Whether `name`, the `let` being checked, made a view of `place` would break in `after`,
+/// the statements after it in its block: given away under `own` (`keep(own n)`,
+/// `Pair{ a: own n }`) or returned whole by a function that returns an owner; or read
+/// after a change of the place's root (`msg->append("!")`, `msg = …`, `f(mut msg)`,
+/// `for x in mut msgs`), which a view of it forbids while the view is in use. Read from the
+/// text: a later `let` of the same name counts too; a change by a call counts from the
+/// call's start, as the call holds what it reads while it changes the place
+/// (`msg->append(s)`, an anonymous function that reads `s`); one by an assignment from
+/// after its value; one in a loop from the loop's start, as the next pass reads after it.
+/// A second view made of it isn't followed.
+fn viewBreaks(c: *Checker, name: []const u8, place: *const ast.Expr, after: []const ast.Stmt) bool {
+    const Uses = struct {
         name: []const u8,
+        root: ?[]const u8,
         owner: bool,
-        found: bool = false,
+        given: bool = false,
+        /// The start of the last read of `name`.
+        read: u32 = 0,
+        /// Where the first change of the place starts to count.
+        changed: u32 = std.math.maxInt(u32),
+        /// The start of the outermost loop being walked.
+        loop_start: ?u32 = null,
+        /// The start of the innermost call being walked.
+        call: ?u32 = null,
 
-        fn named(g: *const @This(), x: *const ast.Expr) bool {
+        fn named(u: *const @This(), x: *const ast.Expr) bool {
             const y = stripParens(x);
-            return y.kind == .name and std.mem.eql(u8, y.kind.name, g.name);
+            return y.kind == .name and std.mem.eql(u8, y.kind.name, u.name);
         }
 
-        pub fn expr(g: *@This(), x: *const ast.Expr) void {
-            if (x.kind == .give and g.named(x.kind.give)) g.found = true;
-            x.children(g);
+        fn changes(u: *@This(), x: *const ast.Expr, at: u32) void {
+            const root = u.root orelse return;
+            const y = @import("views.zig").partRoot(x.wholeWrite() orelse x);
+            if (y.kind == .name and std.mem.eql(u8, y.kind.name, root)) u.changed = @min(u.changed, u.loop_start orelse at);
         }
 
-        pub fn ret(g: *@This(), r: ast.Return) void {
+        pub fn assign(u: *@This(), a: ast.Assign) void {
+            u.changes(a.target, a.value.end);
+            u.expr(a.target);
+            u.expr(a.value);
+        }
+
+        pub fn loop(u: *@This(), f: ast.For) void {
+            const outer = u.loop_start == null;
+            if (outer) u.loop_start = f.start;
+            if (f.header == .each) if (f.header.each.mut != null) u.changes(f.header.each.items, f.start);
+            ast.walk(f.header, u);
+            ast.walk(f.body, u);
+            if (outer) u.loop_start = null;
+        }
+
+        pub fn expr(u: *@This(), x: *const ast.Expr) void {
+            switch (x.kind) {
+                .name => |n| if (std.mem.eql(u8, n, u.name)) {
+                    u.read = @max(u.read, x.start);
+                },
+                .give => |given| if (u.named(given)) {
+                    u.given = true;
+                },
+                .borrow_mut => |inner| u.changes(inner, u.call orelse x.start),
+                .method_call => |call| if (call.arrow) u.changes(call.object, x.start),
+                else => {},
+            }
+            switch (x.kind) {
+                .call, .method_call, .path_call => {
+                    const outer = u.call;
+                    u.call = x.start;
+                    x.children(u);
+                    u.call = outer;
+                },
+                else => x.children(u),
+            }
+        }
+
+        pub fn ret(u: *@This(), r: ast.Return) void {
             const v = r.value orelse return;
-            if (g.owner and g.named(v)) g.found = true;
-            g.expr(v);
+            if (u.owner and u.named(v)) u.given = true;
+            u.expr(v);
         }
     };
-    var g: Gives = .{ .name = name, .owner = if (c.sig) |s| s.view == null else true };
-    ast.walk(after, &g);
-    return g.found;
+    const root = @import("views.zig").partRoot(place);
+    var u: Uses = .{ .name = name, .root = if (root.kind == .name) root.kind.name else null, .owner = if (c.sig) |s| s.view == null else true };
+    ast.walk(after, &u);
+    return u.given or u.read >= u.changed;
 }
 
 /// The fix for moving `e`, of type `ty`, to `sink`, out of a place that only borrows it,

@@ -1705,7 +1705,8 @@ pub const Unwrap = struct { message: []const u8, fix: []const u8, detail: []cons
 /// or an error union of `void` written out (an inferred one would be a dependency loop),
 /// which `walk` gives back. With `pub fn assign(v, Assign) R` too, each assignment
 /// goes to `assign` in place of its parts; with
-/// `pub fn ret(v, Return) R`, each `return` to `ret`.
+/// `pub fn ret(v, Return) R`, each `return` to `ret`; with `pub fn loop(v, For) R`, each
+/// `for` to `loop`, which goes on into its `header` and `body` with `walk`.
 pub fn walk(node: anytype, v: anytype) Walked(@TypeOf(v)) {
     const W = Walker(@TypeOf(v));
     if (Walked(@TypeOf(v)) == void) return W.parts(@TypeOf(node), node, v) catch unreachable;
@@ -1740,6 +1741,7 @@ fn Walker(comptime V: type) type {
             }
             if (comptime @hasDecl(S, "assign") and T == Assign) return v.assign(x);
             if (comptime @hasDecl(S, "ret") and T == Return) return v.ret(x);
+            if (comptime @hasDecl(S, "loop") and T == For) return v.loop(x);
             if (comptime !holds(T)) return;
             switch (@typeInfo(T)) {
                 .optional => |o| if (x) |y| try parts(o.child, y, v),
