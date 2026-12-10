@@ -144,12 +144,12 @@ The memory layout of an ordinary struct is unspecified. Use C-layout types at a 
 
 ## Enums
 
-A closed tagged union with at least one variant. A variant has no payload, or named fields; no tuple variants.
+A closed tagged union with at least one variant. A variant has no payload, or named fields; no tuple variants: `Good(u64)` is `tuple-variant`, whose fix writes `Good { value: u64 }`.
 
 - Variants are always qualified: `Shape.Dot`, `Shape.Circle{ radius: 1.0 }` (`bare-variant`).
 - A variant's fields are read inside a `match` arm for that variant (`enum-field`): `kova doc control-flow#match`.
 - Variant fields take no `pub` (`misplaced-pub`) and no defaults.
-- An enum doesn't convert to a number. `==` needs `implements std::Equality`, as for structs.
+- An enum doesn't convert to a number: `Low = 1` and `Read = "read"` are `enum-value` (a variant's text on the wire is its `#value`). `==` needs `implements std::Equality`, as for structs.
 - A recursive variant needs an `indirect` field: `kova doc ownership#recursive-data`.
 
 ## Type aliases

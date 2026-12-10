@@ -304,7 +304,8 @@ fn parseVariants(p: *Parser, kw: Token) Error![]ast.Variant {
             _ = p.advance();
             fields = try parseFields(p, kw, .variant);
             if (fields.len == 0) try p.report(open.start, "syntax", try p.diags.print("`{s}` has braces and no fields: a variant with no fields is written without braces", .{name.text}), try p.diags.print("write `{s},`", .{name.text}));
-        }
+        } else if (open.tag == .l_paren) fields = try tuplePayload(p, name);
+        if (p.peek().tag == .equal) try variantValue(p, name);
         try variants.append(p.arena, .{ .name = name, .fields = fields, .value = mark.mark, .marked = mark.marked });
         const next = p.peek();
         if (next.tag == .r_brace) break;
@@ -313,6 +314,87 @@ fn parseVariants(p: *Parser, kw: Token) Error![]ast.Variant {
     }
     _ = p.advance();
     return variants.items;
+}
+
+/// C's, Rust's, TypeScript's and Python's `A = 1` and `A = "a"`: reported, and read as `A`,
+/// which the edit writes. A text's note names the `#value` mark, which only an enum that
+/// implements `serde`'s interfaces reads, so the edit doesn't write it.
+fn variantValue(p: *Parser, name: ast.Name) Error!void {
+    const eq = p.advance();
+    const from: u32 = @intCast(std.mem.trimEnd(u8, p.src.text[0..eq.start], " \t").len);
+    const value = try p.parseValue();
+    const fix = if (value.kind == .string)
+        try p.diags.print("write `{s}`; its text on the wire, if it has one, is its mark `{s} #value({s})`", .{ name.text, name.text, p.src.text[value.start..value.end] })
+    else
+        try p.diags.print("write `{s}`", .{name.text});
+    try p.reportPiece(eq.start, "enum-value", "a variant has no value after `=`: an enum doesn't convert to a number or a text, and a `match` on it says what each variant stands for", fix, .{ from, value.end }, "");
+}
+
+/// Rust's and Swift's tuple variant, `Good(u64)`: its `(`, the types and the `)`, reported
+/// and read as the named fields its edit writes, so the enum and its uses are checked, and
+/// the uses' fixes write the same names. Swift's label, `Move(x: i32, y: i32)`, names its
+/// field; else one field is `value`, several `a`, `b`, … (none a label takes), which the fix
+/// asks the writer to rename.
+fn tuplePayload(p: *Parser, name: ast.Name) Error![]ast.Field {
+    const before = p.lastEnd();
+    const open = p.advance();
+    p.paren_depth += 1;
+    defer p.paren_depth -= 1;
+    // The names come first, so a type's own error, as `Box<T>`'s, names its field as the
+    // fix does: the labels, and whether there is one type, up to the `)`.
+    var labels: std.ArrayList([]const u8) = .empty;
+    var single = true;
+    var depth: u32 = 0;
+    for (p.tokens[p.pos..], p.pos..) |t, i| switch (t.tag) {
+        .l_paren, .l_bracket, .less => depth += 1,
+        .r_paren, .r_bracket, .greater => if (depth == 0) break else {
+            depth -= 1;
+        },
+        .comma => if (depth == 0 and p.tokens[i + 1].tag != .r_paren) {
+            single = false;
+        },
+        .ident => if (depth == 0 and p.tokens[i + 1].tag == .colon) try labels.append(p.arena, p.text(t)),
+        .eof => break,
+        else => {},
+    };
+    var fields: std.ArrayList(ast.Field) = .empty;
+    var letters: u32 = 0;
+    var lettered = false;
+    while (p.peek().tag != .r_paren) {
+        const label = p.peek().tag == .ident and p.peekNext().tag == .colon;
+        const field_name: ast.Name = if (label) named: {
+            const t = p.advance();
+            _ = p.advance();
+            break :named .{ .text = p.text(t), .start = t.start };
+        } else .{ .text = if (single) "value" else letter: while (true) : (letters += 1) {
+            const text = if (letters < 26) try p.diags.print("{c}", .{@as(u8, @intCast('a' + letters))}) else try p.diags.print("field{d}", .{letters});
+            for (labels.items) |l| {
+                if (std.mem.eql(u8, l, text)) break;
+            } else {
+                letters += 1;
+                lettered = true;
+                break :letter text;
+            }
+        }, .start = p.peek().start };
+        var field = try p.fieldType(field_name);
+        field.mark_at = p.lastEnd();
+        try fields.append(p.arena, field);
+        if (p.peek().tag == .r_paren) break;
+        _ = try p.expect(.comma, "`,` or `)` after a variant's type");
+    }
+    const close = p.advance();
+    var named: std.ArrayList(u8) = .empty;
+    for (fields.items, 0..) |f, k| try named.print(p.arena, "{s}{s}: {s}{s}", .{ if (k == 0) "" else ", ", f.name.text, if (f.indirect) "indirect " else "", f.type_name.text });
+    // The name and its marks, which the edit keeps.
+    const written = p.src.text[name.start..before];
+    const message = "there are no tuple variants, as there are no tuples: a variant's payload is named fields, as a struct's, and a `match` arm reads them by name";
+    const fix = if (fields.items.len == 0)
+        try p.diags.print("write `{s},`: a variant with no fields is written without parentheses", .{written})
+    else
+        try p.diags.print("write `{s} {{ {s} }},`{s}", .{ written, named.items, if (lettered) ", then rename each lettered field for what it holds, here and where it is read" else "" });
+    const code = if (fields.items.len == 0) "" else try p.diags.print(" {{ {s} }}", .{named.items});
+    try p.reportPiece(open.start, "tuple-variant", message, fix, .{ before, close.end }, code);
+    return fields.items;
 }
 
 /// The fields of a struct or of a variant, after its `{`, and the `}`. A newline inside
