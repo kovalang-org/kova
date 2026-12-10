@@ -1,0 +1,673 @@
+// A fake TLS 1.2 server on the simulated network, written apart from `std::tls`, over
+// `std::crypto`'s public calls alone (RFC 5246, 7.3; RFC 8422; RFC 7627): it reads the
+// ClientHello, answers with the flight a `Plan` says, its key exchange signed by its leaf's
+// key (`sign.kova`), reads the client's flight, agrees on the keys, checks the client's
+// Finished, sends its own, then answers the client's "ping" with "pong" and close_notify.
+// A flaw the plan names changes one thing of it. What it heard is its outcome: each record
+// the client sent after its ClientHello, opened where it was sealed.
+import std
+import std::crypto
+import std::net
+import std::x509
+
+// One thing of the peer's side changed, which the client must refuse.
+enum Flaw implements std::Equality {
+    Unflawed,
+    // The ServerKeyExchange's signature, a byte changed.
+    Signature,
+    // The server's Finished, a byte of its verify_data changed.
+    Finished,
+    // No ServerKeyExchange: an ECDHE suite's key exchange left out.
+    NoKeyExchange,
+    // A ServerHelloDone with a byte.
+    DoneNotEmpty,
+    // A HelloRequest before the Certificate, in the handshake.
+    HelloRequestInFlight,
+    // A Certificate of no certificates.
+    NoCertificates,
+    // A NewSessionTicket, not asked for, before the change_cipher_spec.
+    TicketBeforeCcs,
+    // A change_cipher_spec of another byte.
+    BadCcs,
+    // The Finished with no change_cipher_spec before it.
+    NoCcs,
+    // Application data before the Finished, under the key.
+    DataBeforeFinished,
+    // The ServerHelloDone and the client's turn, with the Certificate in one record.
+    PackedFlight,
+    // A warning alert, unrecognized_name, before the ServerHello: passed over.
+    WarningFirst,
+    // No Certificate: the ServerKeyExchange right after the ServerHello.
+    NoCertificate,
+    // The CertificateRequest twice.
+    RequestTwice,
+    // A change_cipher_spec in the server's first flight, before its ServerHelloDone.
+    EarlyCcs,
+    // A second change_cipher_spec, after the first, before the Finished.
+    CcsTwice,
+    // Application data in the clear before the change_cipher_spec.
+    DataInClear,
+    // A change_cipher_spec, as one is sent, after the Finished and the records `after`.
+    CcsAfter,
+    // The client's empty Certificate refused, as a server that requires one does: a fatal
+    // handshake_failure once the client's first bytes after its ClientHello come, then the
+    // connection closed.
+    RequiresCertificate,
+}
+
+// What the peer sends.
+struct Plan {
+    // The ServerHello's version.
+    legacy: u16,
+    suite: u16,
+    // The group its ServerKeyExchange names, and the scheme it signs with.
+    group: u16,
+    scheme: u16,
+    // Its leaf: the RSA one, else the ECDSA one.
+    rsa: bool,
+    // Whether it takes the extended master secret.
+    ems: bool,
+    // ServerHello extensions after its own (renegotiation_info, extended_master_secret,
+    // ec_point_formats), or in their place where `own_extensions` is false.
+    extensions: List<u8>,
+    own_extensions: bool,
+    // The last bytes of its random.
+    random_end: List<u8>,
+    // Whether it echoes the client's session ID, as a TLS 1.3 server does.
+    echo: bool,
+    // The ServerHello's compression method.
+    compression: u8,
+    // The key its ServerKeyExchange sends in place of its share, where it holds any.
+    share: List<u8>,
+    // Whether it asks for the client's certificate.
+    request: bool,
+    flaw: Flaw,
+    // Records it sends after its Finished, each its type then its content, sealed.
+    after: List<List<u8>>,
+    // Whether it answers "ping" with "pong" and close_notify.
+    answer: bool,
+}
+
+// The plan of an honest server of `suite` and `group`, signing as its leaf's kind does
+// with SHA-256.
+fn Plan.new(suite: u16, group: u16) Plan {
+    let rsa: bool = suite == 0xc02f || suite == 0xc030 || suite == 0xcca8
+    let scheme: u16
+    if rsa {
+        scheme = 0x0401
+    } else {
+        scheme = 0x0403
+    }
+    return Plan{
+        legacy: 0x0303,
+        suite: suite,
+        group: group,
+        scheme: scheme,
+        rsa: rsa,
+        ems: true,
+        extensions: List<u8>.new(),
+        own_extensions: true,
+        random_end: List<u8>.new(),
+        echo: false,
+        compression: 0,
+        share: List<u8>.new(),
+        request: false,
+        flaw: Flaw.Unflawed,
+        after: List<List<u8>>.new(),
+        answer: true,
+    }
+}
+
+// The suite's hash, its PRF's.
+fn (p: Plan).prf_hash() crypto::HashAlgorithm {
+    if p.suite == 0xc02c || p.suite == 0xc030 {
+        return crypto::HashAlgorithm.Sha384
+    }
+    return crypto::HashAlgorithm.Sha256
+}
+
+// The suite's AEAD.
+fn (p: Plan).aead() crypto::AeadAlgorithm {
+    if p.suite == 0xc02b || p.suite == 0xc02f {
+        return crypto::AeadAlgorithm.Aes128Gcm
+    }
+    if p.suite == 0xc02c || p.suite == 0xc030 {
+        return crypto::AeadAlgorithm.Aes256Gcm
+    }
+    return crypto::AeadAlgorithm.ChaCha20Poly1305
+}
+
+// The server's random: 70 to 8f, its end `random_end`.
+fn (p: Plan).random() List<u8> {
+    var random = List<u8>.new()
+    for i in 0..<32 {
+        random->push(u8(0x70 + i))
+    }
+    let n: usize = p.random_end.len()
+    random[(32 - n)..] = p.random_end
+    return random
+}
+
+// The server's private key of `group`: X25519's 32 fives, P-256's 3.
+fn server_key(group: u16) crypto::Secret {
+    if group == 0x0017 {
+        var scalar = [32]u8.filled(0)
+        scalar[31] = 3
+        return crypto::Secret.from(scalar)
+    }
+    return crypto::Secret.from([32]u8.filled(5))
+}
+
+// The server's key share of `group`: X25519's or P-256's public key; 32 nines for another.
+fn server_share(group: u16) List<u8> {
+    if group == 0x001d {
+        return List<u8>.from(server_key(group).x25519_public())
+    }
+    if group == 0x0017 {
+        let public: [65]u8!crypto::CryptoError = server_key(group).p256_public()
+        if public.error != null {
+            panic("3 isn't a P-256 key")
+        }
+        return List<u8>.from(public)
+    }
+    return List<u8>.filled(32, 9)
+}
+
+// The (EC)DHE secret of the server's key of `group` and the client's share `peer`.
+fn premaster(group: u16, peer: []u8) crypto::Secret {
+    if group == 0x0017 {
+        var point = [65]u8.filled(0)
+        if peer.len() != point.len() {
+            panic("the client sent a P-256 share of ${peer.len()} bytes, expected 65")
+        }
+        point[..] = peer
+        let shared: crypto::Secret!crypto::CryptoError = server_key(group).p256(point)
+        if shared.error != null {
+            panic("the client's P-256 share isn't a point")
+        }
+        return shared
+    }
+    var point = [32]u8.filled(0)
+    point[..] = peer
+    let shared: crypto::Secret!crypto::CryptoError = server_key(group).x25519(point)
+    if shared.error != null {
+        panic("the client's X25519 share is of low order")
+    }
+    return shared
+}
+
+// The handshake message of type `kind` with `body` (RFC 5246, 7.4).
+fn message(kind: u8, body: []u8) List<u8> {
+    var out = List<u8>.from([
+        kind,
+        u8(body.len() >> 16),
+        u8((body.len() >> 8) & 0xff),
+        u8(body.len() & 0xff),
+    ])
+    out->append(body)
+    return out
+}
+
+// The plaintext record of `content`, of type `content_type`.
+fn record(content_type: u8, content: []u8) List<u8> {
+    var out = List<u8>.from([
+        content_type,
+        0x03,
+        0x03,
+        u8(content.len() >> 8),
+        u8(content.len() & 0xff),
+    ])
+    out->append(content)
+    return out
+}
+
+fn put16(out: mut List<u8>, v: u16) {
+    out->push(u8(v >> 8))
+    out->push(u8(v & 0xff))
+}
+
+// The extension of type `kind` and `data`.
+fn extension(kind: u16, data: []u8) List<u8> {
+    var out = List<u8>.new()
+    put16(mut out, kind)
+    put16(mut out, u16(data.len()))
+    out->append(data)
+    return out
+}
+
+// The ServerHello that answers the ClientHello record `hello`: the plan's version, random,
+// suite and extensions; its own session ID, none, or the client's where it echoes it.
+fn (p: Plan).server_hello(hello: []u8) List<u8> {
+    var body = List<u8>.new()
+    put16(mut body, p.legacy)
+    body->append(p.random())
+    if p.echo {
+        body->append(hello[43..<(44 + usize(hello[43]))])
+    } else {
+        body->push(0)
+    }
+    put16(mut body, p.suite)
+    body->push(p.compression)
+    var extensions = List<u8>.new()
+    if p.own_extensions {
+        extensions->append(extension(0xff01, [u8(0)]))
+        if p.ems {
+            extensions->append(extension(23, ""))
+        }
+        extensions->append(extension(11, [u8(1), 0]))
+    }
+    extensions->append(p.extensions.clone())
+    put16(mut body, u16(extensions.len()))
+    body->append(own extensions)
+    return message(2, body)
+}
+
+// The Certificate (RFC 5246, 7.4.2) of the plan's leaf, or of none.
+fn (p: Plan).certificate() List<u8> {
+    var text: String = pem(ECDSA_LEAF)
+    if p.rsa {
+        text = pem(RSA_LEAF)
+    }
+    let parsed: List<x509::Certificate>!x509::ParseError = x509::parse_pem(text)
+    if parsed.error != null {
+        panic("a leaf of roots.kova doesn't parse")
+    }
+    let der: []u8 = parsed[0].raw()
+    var list = List<u8>.new()
+    if p.flaw != Flaw.NoCertificates {
+        list->push(u8(der.len() >> 16))
+        list->push(u8((der.len() >> 8) & 0xff))
+        list->push(u8(der.len() & 0xff))
+        list->append(der)
+    }
+    var body = List<u8>.from([u8(0), u8(list.len() >> 8), u8(list.len() & 0xff)])
+    body->append(own list)
+    return message(11, body)
+}
+
+// The ServerKeyExchange (RFC 8422, 5.4) of the plan's group and its share, signed with its
+// scheme over the client's random, then its own, then the parameters.
+fn (p: Plan).key_exchange(client_random: []u8) List<u8> {
+    var share: List<u8> = server_share(p.group)
+    if p.share.len() > 0 {
+        share = p.share.clone()
+    }
+    var params = List<u8>.from([u8(3)])
+    put16(mut params, p.group)
+    params->push(u8(share.len()))
+    params->append(own share)
+    var content = List<u8>.from(client_random)
+    content->append(p.random())
+    content->append(params.clone())
+    var signature = List<u8>.new()
+    if p.scheme == 0x0401 {
+        signature = rsa_signature(crypto::sha256(content))
+    } else if p.scheme == 0x0503 {
+        signature = ecdsa_signature(crypto::sha384(content))
+    } else {
+        signature = ecdsa_signature(crypto::sha256(content))
+    }
+    if p.flaw == Flaw.Signature {
+        signature[signature.len() - 1] ^= 1
+    }
+    var body: List<u8> = params.clone()
+    put16(mut body, p.scheme)
+    put16(mut body, u16(signature.len()))
+    body->append(own signature)
+    return message(12, body)
+}
+
+// The CertificateRequest (RFC 5246, 7.4.4): ECDSA's and RSA's types, ECDSA P-256 with
+// SHA-256, no names.
+fn certificate_request() List<u8> {
+    return message(13, [u8(2), 64, 1, 0, 2, 4, 3, 0, 0])
+}
+
+// What the peer heard, as text, and what the client's connection came to.
+struct Seen {
+    outcome: String,
+    heard: String,
+}
+
+// One direction's key of TLS 1.2 (RFC 5246, 6.2.3.3; RFC 5288; RFC 7905): its AEAD key, its
+// IV, 12 bytes, AES-GCM's 4 of salt then 8 zeros, and the sequence number.
+struct Key12 {
+    key: crypto::AeadKey,
+    iv: List<u8>,
+    explicit: bool,
+    next: u64,
+}
+
+// The nonce of the record numbered `next`: the IV, its last 8 bytes XORed with it.
+fn (k: Key12).nonce() [12]u8 {
+    var nonce = [12]u8.filled(0)
+    nonce[..] = k.iv
+    for i in 0..<8 {
+        nonce[11 - i] ^= u8((k.next >> u64(8 * i)) & 0xff)
+    }
+    return nonce
+}
+
+// The additional data of the next record, of type `content_type` and `n` bytes of content.
+fn (k: Key12).aad(content_type: u8, n: usize) List<u8> {
+    var aad = List<u8>.new()
+    for i in 0..<8 {
+        aad->push(u8((k.next >> u64(56 - 8 * i)) & 0xff))
+    }
+    aad->push(content_type)
+    put16(mut aad, 0x0303)
+    put16(mut aad, u16(n))
+    return aad
+}
+
+// The next record of `content`, of type `content_type`, sealed.
+fn (k: mut Key12)->seal(content_type: u8, content: []u8) List<u8> {
+    let nonce: [12]u8 = k.nonce()
+    let sealed: List<u8> = k.key.seal(nonce, k.aad(content_type, content.len()), content)
+    k.next += 1
+    var body = List<u8>.new()
+    if k.explicit {
+        body->append(nonce[4..])
+    }
+    body->append(own sealed)
+    return record(content_type, body)
+}
+
+// The content of the next record, of type `content_type` and body `body`, opened; null where
+// it doesn't open.
+fn (k: mut Key12)->open(content_type: u8, body: []u8) ?List<u8> {
+    var nonce: [12]u8 = k.nonce()
+    let from: usize
+    if k.explicit {
+        if body.len() < 8 {
+            return null
+        }
+        nonce[4..] = body[..<8]
+        from = 8
+    } else {
+        from = 0
+    }
+    if body.len() < from + 16 {
+        return null
+    }
+    let opened: List<u8>!crypto::CryptoError = k.key.open(
+        nonce,
+        k.aad(content_type, body.len() - from - 16),
+        body[from..],
+    )
+    if opened.error != null {
+        return null
+    }
+    k.next += 1
+    return opened
+}
+
+// TLS 1.2's PRF (RFC 5246, 5) of `secret`, `label` and `seed`, `n` bytes, with `hash`.
+fn prf(
+    hash: crypto::HashAlgorithm,
+    secret: crypto::Secret,
+    label: String,
+    seed: []u8,
+    n: usize,
+) List<u8> {
+    var full = List<u8>.from(label)
+    full->append(seed)
+    var a: List<u8> = secret.hmac(hash, full)
+    var out = List<u8>.new()
+    for out.len() < n {
+        var input: List<u8> = a.clone()
+        input->append(full.clone())
+        out->append(secret.hmac(hash, input))
+        a = secret.hmac(hash, a)
+    }
+    out->keep_first(n)
+    return out
+}
+
+// The two keys of the master secret `master`, the server's to write and the client's.
+struct Keys12 {
+    server: Key12,
+    client: Key12,
+}
+
+fn (p: Plan).keys(master: crypto::Secret, client_random: []u8) Keys12 {
+    let aead: crypto::AeadAlgorithm = p.aead()
+    let key_len: usize
+    if aead == crypto::AeadAlgorithm.Aes128Gcm {
+        key_len = 16
+    } else {
+        key_len = 32
+    }
+    let iv_len: usize
+    if aead == crypto::AeadAlgorithm.ChaCha20Poly1305 {
+        iv_len = 12
+    } else {
+        iv_len = 4
+    }
+    var seed: List<u8> = p.random()
+    seed->append(client_random)
+    let block: List<u8> = prf(p.prf_hash(), master, "key expansion", seed, 2 * (key_len + iv_len))
+    let ivs: usize = 2 * key_len
+    return Keys12{
+        server: key12(aead, block[key_len..<ivs], block[(ivs + iv_len)..]),
+        client: key12(aead, block[..<key_len], block[ivs..<(ivs + iv_len)]),
+    }
+}
+
+fn key12(aead: crypto::AeadAlgorithm, key: []u8, iv: []u8) Key12 {
+    let made: crypto::AeadKey = crypto::AeadKey.new(aead, key)
+    var nonce = List<u8>.filled(12, 0)
+    nonce[..<iv.len()] = iv
+    return Key12{
+        key: own made,
+        iv: own nonce,
+        explicit: aead != crypto::AeadAlgorithm.ChaCha20Poly1305,
+        next: 0,
+    }
+}
+
+// Reads one record whole; null where the stream ends first.
+fn read_record(conn: mut net::Connection, io: std::Io) ?List<u8>!std::IoError {
+    var bytes = List<u8>.new()
+    var buf = List<u8>.filled(1, 0)
+    for bytes.len() < 5 || bytes.len() < 5 + ((usize(bytes[3]) << 8) | usize(bytes[4])) {
+        let got: ?[]u8!std::IoError = conn->read(mut buf, io)
+        if got.error == std::IoError.Reset {
+            return null
+        }
+        if got.error != null {
+            return got.error
+        }
+        if got == null {
+            return null
+        }
+        bytes->push(got[0])
+    }
+    return bytes
+}
+
+// Accepts one connection and serves it as `plan` says: what it heard, a line an event.
+fn serve(listener: mut net::Listener, plan: Plan, io: std::Io) String!std::IoError {
+    var conn: net::Connection = try listener->accept(io)
+    let first: ?List<u8> = try read_record(mut conn, io)
+    if first == null {
+        return "nothing"
+    }
+    let hello: List<u8> = own first
+    let client_random: []u8 = hello[11..<43]
+    var transcript = List<u8>.from(hello[5..])
+    var flight = List<List<u8>>.new()
+    flight->push(plan.server_hello(hello))
+    if plan.flaw == Flaw.HelloRequestInFlight {
+        flight->push(message(0, ""))
+    }
+    if plan.flaw != Flaw.NoCertificate {
+        flight->push(plan.certificate())
+    }
+    if plan.flaw != Flaw.NoKeyExchange {
+        flight->push(plan.key_exchange(client_random))
+    }
+    if plan.request || plan.flaw == Flaw.RequestTwice {
+        flight->push(certificate_request())
+    }
+    if plan.flaw == Flaw.RequestTwice {
+        flight->push(certificate_request())
+    }
+    if plan.flaw == Flaw.DoneNotEmpty {
+        flight->push(message(14, [u8(0)]))
+    } else {
+        flight->push(message(14, ""))
+    }
+    var out = List<u8>.new()
+    if plan.flaw == Flaw.WarningFirst {
+        out->append(record(21, [u8(1), 112]))
+    }
+    var one = List<u8>.new()
+    for m in flight {
+        if m[0] != 0 {
+            transcript->append(m.clone())
+        }
+        if plan.flaw == Flaw.EarlyCcs && m[0] == 14 {
+            out->append(record(20, [u8(1)]))
+        }
+        if plan.flaw == Flaw.PackedFlight {
+            one->append(m.clone())
+        } else {
+            out->append(record(22, m))
+        }
+    }
+    if one.len() > 0 {
+        out->append(record(22, one))
+    }
+    try conn->write(out, io)
+    if plan.flaw == Flaw.RequiresCertificate {
+        // What has come of the client's flight, at least a byte: its Certificate first.
+        var buf = List<u8>.filled(4096, 0)
+        let received: ?[]u8 = try conn->read(mut buf, io)
+        if received == null {
+            return "closed"
+        }
+        try conn->write(record(21, [u8(2), 40]), io)
+        return "refused"
+    }
+
+    var events = List<String>.new()
+    var keys: ?Keys12 = null
+    var sealed = false
+    var master = crypto::Secret.from("")
+    for let got = try read_record(mut conn, io) {
+        let whole: List<u8> = own got
+        let content_type: u8 = whole[0]
+        var content: List<u8> = whole[5..].clone()
+        if sealed && keys != null {
+            let opened: ?List<u8> = keys.client->open(content_type, whole[5..])
+            if opened == null {
+                events->push("unopened")
+                continue
+            }
+            content = own opened
+        }
+        if content_type == 21 && content.len() == 2 {
+            if content[0] == 1 {
+                events->push("warning ${content[1]}")
+            } else {
+                events->push("alert ${content[1]}")
+            }
+        } else if content_type == 20 {
+            events->push("ccs")
+            sealed = true
+        } else if content_type == 23 {
+            let text = String.from(own content)
+            events->push("data ${text}")
+            if text == "ping" && plan.answer && keys != null {
+                var reply: List<u8> = keys.server->seal(23, "pong")
+                reply->append(keys.server->seal(21, [u8(1), 0]))
+                let wrote: !std::IoError = conn->write(reply, io)
+                if wrote.error != null {
+                    events->push("write ${wrote.error:?}")
+                }
+            }
+        } else if content_type == 22 && content.len() >= 4 {
+            let kind: u8 = content[0]
+            if kind == 11 {
+                events->push("certificate of ${content.len() - 7} bytes")
+                transcript->append(content.clone())
+            } else if kind == 16 {
+                events->push("key exchange")
+                transcript->append(content.clone())
+                let shared: crypto::Secret = premaster(plan.group, content[5..])
+                var randoms = List<u8>.from(client_random)
+                randoms->append(plan.random())
+                let made: List<u8>
+                if plan.ems {
+                    let hash: List<u8> = plan.prf_hash().digest(transcript)
+                    made = prf(plan.prf_hash(), shared, "extended master secret", hash, 48)
+                } else {
+                    made = prf(plan.prf_hash(), shared, "master secret", randoms, 48)
+                }
+                master = crypto::Secret.from(made)
+                keys = plan.keys(master, client_random)
+            } else if kind == 20 && keys != null {
+                let hash: List<u8> = plan.prf_hash().digest(transcript)
+                let expected: List<u8> = prf(plan.prf_hash(), master, "client finished", hash, 12)
+                if content[4..] == expected {
+                    events->push("finished")
+                } else {
+                    events->push("finished wrong")
+                }
+                transcript->append(content.clone())
+                let mine: List<u8> = plan.turn(mut keys, master, transcript)
+                let wrote: !std::IoError = conn->write(mine, io)
+                if wrote.error != null {
+                    events->push("write ${wrote.error:?}")
+                }
+            } else {
+                events->push("handshake ${kind}")
+            }
+        } else {
+            events->push("record ${content_type}")
+        }
+    }
+    return events.join(", ")
+}
+
+// The server's turn after the client's Finished, whose transcript `transcript` ends with
+// it: its change_cipher_spec, its Finished under `keys.server`, then the records `after`.
+fn (p: Plan).turn(keys: mut Keys12, master: crypto::Secret, transcript: []u8) List<u8> {
+    var out = List<u8>.new()
+    if p.flaw == Flaw.TicketBeforeCcs {
+        out->append(record(22, message(4, [u8(0), 0, 0, 1, 0, 1, 7])))
+    }
+    if p.flaw == Flaw.DataInClear {
+        out->append(record(23, "early"))
+    }
+    if p.flaw == Flaw.BadCcs {
+        out->append(record(20, [u8(2)]))
+    } else if p.flaw != Flaw.NoCcs {
+        out->append(record(20, [u8(1)]))
+    }
+    if p.flaw == Flaw.CcsTwice {
+        out->append(record(20, [u8(1)]))
+    }
+    if p.flaw == Flaw.DataBeforeFinished {
+        out->append(keys.server->seal(23, "early"))
+    }
+    let hash: List<u8> = p.prf_hash().digest(transcript)
+    var verify: List<u8> = prf(p.prf_hash(), master, "server finished", hash, 12)
+    if p.flaw == Flaw.Finished {
+        verify[0] ^= 1
+    }
+    let finished: List<u8> = message(20, verify)
+    if p.flaw == Flaw.NoCcs {
+        out->append(record(22, finished))
+    } else {
+        out->append(keys.server->seal(22, finished))
+    }
+    for r in p.after {
+        out->append(keys.server->seal(r[0], r[1..]))
+    }
+    if p.flaw == Flaw.CcsAfter {
+        out->append(record(20, [u8(1)]))
+    }
+    return out
+}

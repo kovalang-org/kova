@@ -4,7 +4,9 @@ Keep each group a separate case: hosted native tests lower and verify shared TLS
 
 | TLS 1.2 case | Coverage |
 | --- | --- |
-| `tls12` | Cipher-suite handshakes across key groups |
+| `tls12` | ChaCha20-Poly1305 handshakes across key kinds and groups |
+| `tls12_aes128` | AES-128-GCM handshakes across key kinds and groups |
+| `tls12_aes256` | AES-256-GCM handshakes (SHA-384's PRF) across key kinds and groups |
 | `tls12_flight` | Server flight, extensions, and client certificate request |
 | `tls12_ccs` | Message ordering and record handling around ChangeCipherSpec |
 | `tls12_client` | ClientHello and HTTPS integration |
