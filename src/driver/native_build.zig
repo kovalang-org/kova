@@ -200,6 +200,14 @@ fn compileWith(a: Allocator, io: Io, env: *std.process.Environ.Map, out: *Io.Wri
     var runtime_source: Io.Writer.Allocating = .init(a);
     try native_cc.runtimeSource(&runtime_source.writer, sanitizer_mode);
     const runtime_obj = if (darwin) |d| d.runtime else (try ccSupportObject(a, io, out, &cache, try c_build.runtime(a), "native-runtime.c", try ns.prelude(a, runtime_source.written()))) orelse return .failed;
+    // The C compiler, or its flags, may refuse the epoll backend chosen for the runtime.
+    const refused: ?io_backend.Refusal = if (c_build.io_auto and darwin == null) refused: {
+        const bytes = try Io.Dir.cwd().readFileAlloc(io, runtime_obj, a, .unlimited);
+        break :refused io_backend.Refusal.of(object_symbols.object(a, bytes) catch |err| switch (err) {
+            error.InvalidObject => &.{},
+            else => |e| return e,
+        }, ns);
+    } else null;
     const support = try std.mem.concat(a, []const u8, &.{ &.{runtime_obj}, std_objs });
     var built: NativeCc = .{ .built = .{
         .objects = .{ .package = package_objs, .std = support },
@@ -260,6 +268,7 @@ fn compileWith(a: Allocator, io: Io, env: *std.process.Environ.Map, out: *Io.Wri
         }
     }
     if (entry == .program) try eligibility.note(out);
+    if (refused) |r| try r.note(out, chosen);
     return built;
 }
 

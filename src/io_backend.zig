@@ -21,6 +21,33 @@ const Sites = std.AutoArrayHashMapUnmanaged(Location, Site);
 pub const site_limit = 8;
 pub const note_prefix = "note[threaded-io]: ";
 
+/// Why a runtime compiled per build has no epoll backend though `select` chose it: the symbol
+/// the runtime's `os/linux/io_backend.h` leaves in its object for a C compiler, or flags of
+/// its, it refuses.
+pub const Refusal = enum {
+    /// Neither Clang nor GCC 13 or later.
+    compiler,
+    /// A sanitizer or stack instrumentation the fiber switch can't run under.
+    flags,
+
+    /// The refusal among `symbols`, the runtime object's, under the names `ns` gives them.
+    pub fn of(symbols: []const @import("object_symbols.zig").Symbol, ns: @import("c_namespace.zig").Namespace) ?Refusal {
+        for (symbols) |s| inline for (comptime std.enums.values(Refusal)) |r| {
+            if (std.mem.eql(u8, s.name, ns.private("kova_io_refused_" ++ @tagName(r)))) return r;
+        };
+        return null;
+    }
+
+    /// Once a build, as the threaded note: `cc` is `$CC`'s words, or the compiler kova chose.
+    pub fn note(r: Refusal, w: *std.Io.Writer, cc: []const u8) !void {
+        try w.writeAll(note_prefix ++ "This program uses one thread per I/O task because ");
+        switch (r) {
+            .compiler => try w.print("the C compiler `{s}` can't build the epoll runtime, which needs Clang or GCC 13 or later. Set `CC=clang` to use it.\n", .{cc}),
+            .flags => try w.print("the epoll runtime can't run under the sanitizer or stack instrumentation `{s}` turns on. Leave it out of `$CC` to use it.\n", .{cc}),
+        }
+    }
+};
+
 pub const Eligibility = union(enum) {
     not_considered,
     eligible,

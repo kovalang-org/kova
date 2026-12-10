@@ -7,6 +7,12 @@
 #if !defined(__linux__) && !defined(__APPLE__)
 #error "the runtime has no os/ files for this system"
 #endif
+// GCC before 14 has no `__has_feature`: there each feature the runtime asks about, a sanitizer or
+// stack instrumentation, reads as off. A GCC sanitizer keeps the epoll backend off by GCC's own
+// macros (`os/linux/io_backend.h`), so under one such GCC only the thread backend misses it.
+#ifndef __has_feature
+#define __has_feature(x) 0
+#endif
 #include "os/posix/system.h"
 #if defined(__linux__)
 #include "os/linux/system.h"

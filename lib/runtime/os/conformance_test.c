@@ -831,7 +831,7 @@ __attribute__((noreturn)) static void fiber_entry(void) {
 
 static void test_fibers(void) {
     if (!kova_fiber_abi_supported()) {
-        printf("os conformance: fiber switch not run (a shadow stack or split stacks are on)\n");
+        printf("os conformance: fiber switch not run (a shadow stack, split stacks or GCC's LeakSanitizer is on)\n");
         return;
     }
     char *stacks = aligned_alloc(64, (size_t)FIBERS * FIBER_STACK);

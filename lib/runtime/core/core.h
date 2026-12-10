@@ -468,11 +468,9 @@ __attribute__((noreturn, unused)) static void kova_panic_overflow(void) {
 // stack, and the process died by SIGSEGV instead of this panic. Native calls count their
 // depth and panic as a stack overflow past 32Ki, leaving the other half for the runtime's,
 // C's and the sanitizer's own entries. A fiber keeps its own count (`io_epoll.h`).
-#ifdef __has_feature
 #if __has_feature(thread_sanitizer)
 #define KOVA_CALL_DEPTH_MAX 32768u
 KOVA_STATE _Thread_local unsigned kova_call_depth;
-#endif
 #endif
 
 // What handled SIGSEGV and SIGBUS before start-up: a fault that isn't a stack overflow

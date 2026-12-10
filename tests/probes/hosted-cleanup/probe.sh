@@ -15,8 +15,6 @@ printf 'name = "hosted_cleanup"\nversion = "0.1.0"\n' >"$scratch/pkg/kova.toml"
 cp "$here/hosted_cleanup.test.kova" "$here/hosted_turn.test.kova" "$scratch/pkg/src/"
 cp "$here/hosted_cleanup_main.kova" "$scratch/written/written.kova"
 read -r -a cc <<< "${CC:-cc}"
-# The hosted runtime whose layouts this compiler sees (`hosted-suffix.h`).
-hosted=$("${cc[@]}" -E -P -I "$here/../../../lib" "$here/../static-runtime/hosted-suffix.h" | tr -d '[:space:]')
 
 for mode in dev release; do
     flags=(--internals=std::tty --internals=std::fs)
@@ -41,7 +39,7 @@ for mode in dev release; do
     support="$(dirname "$kova")/kova-runtime"
     fixture=("$opt" -Wno-psabi -D_GNU_SOURCE -I "$here/../../../lib" "$here/hosted-cleanup.c" -pthread -lm)
     "${cc[@]}" "${fixture[@]}" -Wl,-rpath,"$support" \
-        "$support/libkova-runtime-$mode$hosted.so" -o "$scratch/cleanup-hosted"
+        "$support/libkova-runtime-$mode.so" -o "$scratch/cleanup-hosted"
     "$zig" cc -target "$(uname -m)-linux-musl" -static "${fixture[@]}" \
         "$support/$(uname -m)-linux-musl/libkova-runtime-$mode.a" -o "$scratch/cleanup-static"
     "$scratch/cleanup-hosted"

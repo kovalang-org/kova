@@ -448,13 +448,11 @@ __attribute__((unused)) static void kova_thread_go(void (*run)(void *), void *jo
 // `halt_on_error=1`) does so by `exit`, not Apple's default `abort()`, as AddressSanitizer's
 // (`native_asan.h`, which says why it is visible). A library defines none: they are its host's,
 // and its only global symbols are its exports.
-#ifdef __has_feature
 #if __has_feature(thread_sanitizer)
 const char *__tsan_default_options(void);
 __attribute__((used, visibility("default"))) const char *__tsan_default_options(void) {
     return "atexit_sleep_ms=0:abort_on_error=0";
 }
-#endif
 #endif
 struct kova_thread {
     pthread_cond_t wake;

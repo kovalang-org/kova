@@ -107,9 +107,17 @@ KOVA_FN struct kova_fiber_context kova_fiber_enter(char *bottom, size_t size, vo
 // compiler exposes -fsplit-stack to the preprocessor. This companion of
 // __morestack is linked with the GNU split-stack runtime when it is used.
 extern void __morestack_get_guard(void) __attribute__((weak));
+// LeakSanitizer doesn't look for pointers on a fiber's stack. GCC's alone sets no macro the
+// build can refuse (`os/linux/io_backend.h`) and adds no code but its runtime's, found here.
+#ifndef __clang__
+extern void __lsan_do_leak_check(void) __attribute__((weak));
+#endif
 
 KOVA_FN bool kova_fiber_abi_supported(void) {
     if (__morestack_get_guard != NULL) return false;
+#ifndef __clang__
+    if (__lsan_do_leak_check != NULL) return false;
+#endif
     // A loader or host could turn on CET even when this file has no SHSTK bit.
     return kova_sys_shadow_stack_off();
 }
