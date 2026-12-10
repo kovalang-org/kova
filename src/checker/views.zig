@@ -51,6 +51,9 @@ pub const CheckerState = struct {
     borrowed_log: std.ArrayList(BorrowedPlace) = .empty,
     /// The place being checked to be borrowed with `mut` or `->` (see `placeExpr`).
     borrowed_place: ?*const ast.Expr = null,
+    /// The place `ptr::of` without `mut` is taking the address of: checked as a borrowed
+    /// place, but only read, so a byte of a `String` may be one (see `indexRead`).
+    read_address: ?*const ast.Expr = null,
     /// Destinations excluded while checking a direct append's interpolation argument.
     append_use: ?*const AppendUse = null,
     /// What the view each call marked `in` and slice gives lies in, by the
@@ -69,6 +72,7 @@ pub const CheckerState = struct {
         .reported_views = .grown,
         .borrowed_log = .grown,
         .borrowed_place = .unchanged, // `placeExpr` restores it
+        .read_address = .unchanged, // `addressOf` restores it
         .append_use = .unchanged, // `methodCall` restores it
         .within = .grown,
         .borrowed = .grown,

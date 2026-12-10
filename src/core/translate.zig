@@ -2890,7 +2890,15 @@ const Translate = struct {
                 break :blk (try t.expr(binding.then)).repr;
             },
             .ptr_of => |operand| blk: {
-                const addr = (try t.expr(operand)).repr.backing;
+                var ahead = t.cursor;
+                const at = ahead.take(.expression);
+                const value = try t.expr(operand);
+                // A borrowed place gives its address; a byte of a `String`, read in place,
+                // has its place's: where its checked index found it.
+                const addr = switch (value.repr) {
+                    .backing => |backing| backing,
+                    else => try t.placeAddress(t.cursor.value(at).place.?),
+                };
                 t.unbindOpen();
                 t.g.expose(addr);
                 break :blk .{ .lane = addr };

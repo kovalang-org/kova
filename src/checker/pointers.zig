@@ -651,7 +651,10 @@ fn addressOf(c: *Checker, e: *const ast.Expr, arg: *const ast.Expr, want: ?Type)
     const place = if (with_mut) arg.kind.borrow_mut else arg;
     const how: How = .{ .arrow = false, .callee = "ptr::of", .param = "the place", .short = "of", .want = .err };
     try enter(c, place);
+    const outer = c.views.read_address;
+    if (!with_mut) c.views.read_address = place;
     const checked = c.placeExpr(place);
+    c.views.read_address = outer;
     leave(c);
     const v = try checked;
     if (v.type == .err) return c.err_expr;
@@ -665,6 +668,9 @@ fn addressOf(c: *Checker, e: *const ast.Expr, arg: *const ast.Expr, want: ?Type)
     if (want) |w| if (try buffer(c, e, place, v.type, w, with_mut)) return c.err_expr;
     if (!try stays(c, place, v, with_mut)) return c.err_expr;
     if (with_mut and !try c.borrowable(place, how, v)) return c.err_expr;
+    // A byte of a `String`, read only (`indexRead` refuses one with `mut`): its address is
+    // where its checked index finds it in the string's bytes, which nothing borrows.
+    if (v.kind == .list_index and v.kind.list_index.object.kind == .str_bytes) return c.new(try c.table.list.pointer(v.type), .{ .ptr_of = v });
     const borrow = try c.borrowedRef(place, v, v.type, how) orelse return c.err_expr;
     // A field C put off its alignment is borrowed as a copy, whose address stays nowhere:
     // projected from a local or from a place a call hands out.
@@ -722,14 +728,11 @@ fn stays(c: *Checker, place: *const ast.Expr, v: *const C.Expr, with_mut: bool) 
             if (li.at.of != .array) heap = true;
             break :blk li.object;
         },
+        // A `String`'s bytes lie outside it, in the binary or on the heap, never in a copy;
+        // read only, as no `mut` place reaches them.
+        .str_bytes => |object| if (with_mut) return madeHere(c, place, base, at.type, array, with_mut) else object,
         .local => break,
-        else => {
-            // `borrowable` already handles a writable address of a whole temporary.
-            if (with_mut and base == inner) return true;
-            const message = try c.print("`ptr::of` takes the address of a place that stays, and `{s}` is a value made here, which ends with its line", .{x});
-            try c.report(place.start, "borrow-value", message, try addressFix(c, inner, base, at.type, array, with_mut));
-            return false;
-        },
+        else => return madeHere(c, place, base, at.type, array, with_mut),
     };
     const l = c.locals.items[at.kind.local];
     // A view held as a copy keeps nothing of the place it views but what a String or
@@ -746,6 +749,17 @@ fn stays(c: *Checker, place: *const ast.Expr, v: *const C.Expr, with_mut: bool) 
     if (with_mut or !l.param or l.mut_param or heap) return true;
     const t = try c.tn(l.type);
     try c.report(place.start, "borrow-parameter", try c.print("`{s}` is a parameter taken read-only, which may be a copy of the caller's value, so its address ends with the call", .{l.name}), try c.print("take it as `mut`, `{s}: mut {s}`, and write `ptr::of(mut {s})`", .{ l.name, t, x }));
+    return false;
+}
+
+/// Reports `place`, given to `ptr::of`, whose value, of type `t` where `base` holds it, is
+/// made where it is written; false then.
+fn madeHere(c: *Checker, place: *const ast.Expr, base: *const ast.Expr, t: Type, array: ?Array, with_mut: bool) !bool {
+    const inner = stripParens(place);
+    // `borrowable` already handles a writable address of a whole temporary.
+    if (with_mut and base == inner) return true;
+    const message = try c.print("`ptr::of` takes the address of a place that stays, and `{s}` is a value made here, which ends with its line", .{c.source(inner)});
+    try c.report(place.start, "borrow-value", message, try addressFix(c, inner, base, t, array, with_mut));
     return false;
 }
 
@@ -876,6 +890,10 @@ pub fn returnedAddress(c: *Checker, v: *const ast.Expr) !bool {
             // An iterator takes no `mut` parameter (`iterator-param`): its item is the value.
             const fix = if (c.iter.sig != null)
                 try c.print("yield `{s}` itself", .{place})
+            else if (l.type.base() == .string)
+                // A byte of a `String` is never borrowed to change, so a `mut` parameter
+                // would change nothing.
+                try c.print("return `{s}` itself, or take its address with `ptr::of` where the string outlives its use", .{place})
             else
                 try c.print("return `{s}` itself, or take the place as a `mut` parameter, `{s}: mut {s}`, and return its address", .{ place, l.name, try c.tn(l.type) });
             try c.report(e.start, "return-address", try c.print("`{s}` is {s}: its address would point at nothing once {s} {s}", .{ l.name, what, said.body, said.ends }), fix);

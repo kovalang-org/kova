@@ -1985,7 +1985,8 @@ pub const Expr = struct {
         /// `ptr::item(ptr, index)`: item `index` of those `ptr` points to, read in place and
         /// unchecked: a view, which owns nothing.
         ptr_at: struct { ptr: *Expr, index: *Expr },
-        /// `ptr::of(mut place)`: the address of `place`, a `ref`, as the raw pointer `type`.
+        /// `ptr::of(mut place)`: the address of `place`, a `ref`, as the raw pointer `type`; or of
+        /// `s[i]`, a `list_index` of a `String`'s bytes, where its checked index finds it.
         ptr_of: *Expr,
         /// A raw pointer, `Ptr<T>` or `?Ptr<T>`, where an `AnyPtr` or a `?AnyPtr`, `type`, is expected:
         /// the same pointer.

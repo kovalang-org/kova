@@ -366,11 +366,12 @@ pub fn indexRead(c: *Checker, e: *const ast.Expr) !*C.Expr {
         return c.err_expr;
     }
     if (!try indexable(c, x.object, x.open, object.type, .{ .read = e })) return c.err_expr;
-    if (object.type == .string and c.placeAround(e) != null) {
-        // This byte is a value, never a place that can be named, borrowed or handed out.
+    if (object.type == .string) if (c.placeAround(e)) |place| if (place != c.views.read_address) {
+        // This byte is a value, never a place that can be named, borrowed to change or
+        // handed out; `ptr::of` without `mut` only reads it, as through a `[]u8` view.
         try c.report(x.open, "string-bytes", try c.print("the bytes of a `String` can't change, so `{s}` can't be used as a writable place", .{c.source(e)}), string_bytes_edit);
         return c.err_expr;
-    }
+    };
     // Reuse the slice bounds check and byte load without exposing a writable slice.
     const indexed = if (object.type == .string)
         try c.new(try c.table.list.slice(.u8), .{ .str_bytes = object })
@@ -380,7 +381,11 @@ pub fn indexRead(c: *Checker, e: *const ast.Expr) !*C.Expr {
     const value = try c.new(at.item, .{ .list_index = .{ .object = indexed, .at = at.step } });
     // An item of a place borrowed is found where it is borrowed, after its index, unless what
     // holds it is an item too, found before the index, as `xs[0]` in `mut xs[0][i]`.
-    if (c.inBorrowedPlace(e) and !throughItem(x.object)) return value;
+    if (c.inBorrowedPlace(e) and !throughItem(x.object)) {
+        // A read-only address takes `s[i]` itself, a byte of the string where it lies.
+        if (c.views.read_address == c.views.borrowed_place and try @import("habits/strings.zig").byteRead(c, e, x.object, object)) return c.err_expr;
+        return value;
+    }
     if (try laterIndex(c, e, object.type, mark)) return c.err_expr;
     if (try @import("habits/strings.zig").byteRead(c, e, x.object, object)) return c.err_expr;
     return value;
