@@ -39,6 +39,9 @@ pub const File = struct {
     powers: []Power = &.{},
     /// The parser's errors for braced variant bindings in `if let` (see `Match.if_let`).
     if_lets: []const *Match.IfLet = &.{},
+    /// The name of each top-level declaration that failed to parse, which the checker never
+    /// sees: a use of the name has the declaration's error, and none of its own.
+    erred: []const Name = &.{},
     /// For a file of `std`'s read with its bodies left unread (`Fn.pending`), the calls and
     /// function values its declarations write of the names the reach of `std` asks after
     /// (`std_reach.zig`, `written`); null where the tree is whole, which it walks instead.

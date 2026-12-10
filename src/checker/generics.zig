@@ -1349,6 +1349,8 @@ pub fn attachTo(arena: Allocator, diags: *diag.List, resolver: *Resolver, type_b
         try resolver.constrain(src, params, scope);
         return .{ .decl = null, .type = scope[0].type.optional(), .scope = scope };
     };
+    // A type whose declaration failed to parse: that error is the function's.
+    if (resolver.fileOf(src).erred(base)) return null;
     if (std.mem.eql(u8, base, "Self")) {
         try selfOwner(diags, src, f, returnedType(resolver, src, f));
         return null;

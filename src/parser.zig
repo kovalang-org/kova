@@ -295,6 +295,7 @@ pub const Parser = struct {
         if_lets: std.ArrayList(*ast.Match.IfLet) = .empty,
         drain_ranges: std.ArrayList(ast.DrainRange) = .empty,
         powers: std.ArrayList(ast.Power) = .empty,
+        erred: std.ArrayList(ast.Name) = .empty,
     };
 
     pub const Into = struct {
@@ -629,6 +630,8 @@ pub const Parser = struct {
                 if (e.public) public = decls.items.len;
             }
             const t = p.peek();
+            const decl_at = p.pos;
+            const reported = p.diags.items.items.len;
             if (t.tag == .ident and std.mem.eql(u8, p.text(t), "use") and p.peekNext().tag == .ident) {
                 if (seen_decl) try p.report(t.start, "import-placement", "an `import` must come before everything else in the file", "move it to the top of the file, with the other imports");
                 if (try p.useHabit()) |imp| try p.imports.append(p.arena, imp);
@@ -638,6 +641,7 @@ pub const Parser = struct {
                 seen_decl = true;
                 const decl = p.parseInterface() catch |err| switch (err) {
                     error.Syntax => {
+                        try p.erredDecl(decl_at, reported);
                         p.skipStatement();
                         continue;
                     },
@@ -662,6 +666,7 @@ pub const Parser = struct {
                 seen_decl = true;
                 const decl = p.parseAlias() catch |err| switch (err) {
                     error.Syntax => {
+                        try p.erredDecl(decl_at, reported);
                         p.skipStatement();
                         if (p.peek().tag == .r_brace) _ = p.advance();
                         continue;
@@ -676,6 +681,7 @@ pub const Parser = struct {
                 seen_decl = true;
                 var decl = p.parseConst() catch |err| switch (err) {
                     error.Syntax => {
+                        try p.erredDecl(decl_at, reported);
                         p.skipStatement();
                         continue;
                     },
@@ -689,6 +695,7 @@ pub const Parser = struct {
                 seen_decl = true;
                 const decl = p.parseIterator() catch |err| switch (err) {
                     error.Syntax => {
+                        try p.erredDecl(decl_at, reported);
                         p.skipStatement();
                         continue;
                     },
@@ -727,6 +734,7 @@ pub const Parser = struct {
                         else => p.parseEnum(),
                     }) catch |err| switch (err) {
                         error.Syntax => {
+                            try p.erredDecl(decl_at, reported);
                             p.skipStatement();
                             continue;
                         },
@@ -774,7 +782,37 @@ pub const Parser = struct {
             } else i += 1;
         }
         try qualifiedNames(p.arena, p.src.text, p.tokens, &p.found.qualified);
-        return .{ .imports = p.imports.items, .decls = decls.items, .debug_prints = p.found.debug_prints.items, .uses_c = p.found.uses_c, .names_lanes = namesLanes(p.src.text, p.tokens), .qualified = p.found.qualified.items, .constant_shaped_types = p.found.constant_shaped_types.items, .cast_targets = p.found.cast_targets.items, .range_draws = p.found.range_draws.items, .anon_errors = p.found.anon_errors.items, .drain_ranges = p.found.drain_ranges.items, .powers = p.found.powers.items, .if_lets = p.found.if_lets.items };
+        return .{ .imports = p.imports.items, .decls = decls.items, .debug_prints = p.found.debug_prints.items, .uses_c = p.found.uses_c, .names_lanes = namesLanes(p.src.text, p.tokens), .qualified = p.found.qualified.items, .constant_shaped_types = p.found.constant_shaped_types.items, .cast_targets = p.found.cast_targets.items, .range_draws = p.found.range_draws.items, .anon_errors = p.found.anon_errors.items, .drain_ranges = p.found.drain_ranges.items, .powers = p.found.powers.items, .if_lets = p.found.if_lets.items, .erred = p.found.erred.items };
+    }
+
+    /// Records the name of the declaration whose keyword is token `at`, which failed to
+    /// parse after the diagnostics were `reported` long: its error is the one a use of the
+    /// name needs (`ast.File.erred`), so a name is recorded only beside an error. A test
+    /// names nothing a use could write, and a function attached to a type, `fn Point.new`,
+    /// `fn Box<T>.new` or the habit `fn Point::new`, no declaration of its own.
+    fn erredDecl(p: *Parser, at: usize, reported: usize) !void {
+        if (p.diags.items.items.len == reported or p.tokens[at].tag == .kw_test) return;
+        if (at + 1 >= p.tokens.len or p.tokens[at + 1].tag != .ident) return;
+        var k = at + 2;
+        // Past the type parameters, `<T: std::Clone>`, on the header's line.
+        if (k < p.tokens.len and p.tokens[k].tag == .less) {
+            var depth: usize = 0;
+            while (k < p.tokens.len) : (k += 1) switch (p.tokens[k].tag) {
+                .less => depth += 1,
+                .greater => {
+                    depth -= 1;
+                    if (depth == 0) {
+                        k += 1;
+                        break;
+                    }
+                },
+                .newline, .eof, .l_brace => break,
+                else => {},
+            };
+        }
+        if (k < p.tokens.len and (p.tokens[k].tag == .dot or p.tokens[k].tag == .colon_colon)) return;
+        const name = p.tokens[at + 1];
+        try p.found.erred.append(p.arena, .{ .text = p.text(name), .start = name.start });
     }
 
     /// The offset of the end of the line the next token is on.

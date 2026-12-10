@@ -79,6 +79,11 @@ pub fn checkCall(c: *Checker, e: *const ast.Expr) !?C.Call {
     // A local's name is no function's, so the call is of the function value it holds.
     if (c.findLocal(name) != null) return callThrough(c, e);
     const i = c.findFn(name) orelse {
+        // A function whose declaration failed to parse: that error is the call's.
+        if (c.file.erred(name)) {
+            for (call.args) |a| try c.argAlone(a);
+            return null;
+        }
         if (try written_args.parseHabit(c, e, null, false)) return null;
         var shape = habits.Shape.bare(e);
         shape.want = c.call.want;
@@ -2585,9 +2590,14 @@ pub fn nearFunctions(c: *Checker, near: *Nearest, m: u32) !void {
 /// Reports `module::name(args)`, `e`, of a function module `m` of `std`'s source doesn't
 /// have, with the one that does the job when there is one. The arguments are checked.
 pub fn moduleUnknown(c: *Checker, e: *const ast.Expr, m: u32) !void {
-    if (try habits.call(c, habits.Shape.path(e, m))) return;
     const call = e.kind.path_call;
     const name = call.name.text;
+    // A function or type whose declaration failed to parse: that error is the call's.
+    if (c.file.modules.erredIn(m, name)) {
+        _ = try argsAlone(c, call.args);
+        return;
+    }
+    if (try habits.call(c, habits.Shape.path(e, m))) return;
     // `geo::Point(1, 2)`: a call of the module's struct, reported as `geo::Point<u32>(1, 2)` is.
     const written: ast.Name = .{ .text = c.src.text[e.start .. call.name.start + name.len], .start = e.start };
     if (!call.value and ast.isTypeShaped(name) and c.namesType(written.text)) {

@@ -40,6 +40,9 @@ pub const Modules = struct {
     /// module's (`find`).
     by_path: std.StringHashMapUnmanaged(u32),
     by_names: std.StringHashMapUnmanaged(u32),
+    /// The names of the declarations that failed to parse (`ast.File.erred`), each as the
+    /// table knows it, after its module's prefix (`keyOf`).
+    erred: std.StringHashMapUnmanaged(void) = .empty,
 
     pub const root: u32 = 0;
     pub const ptr: u32 = 1;
@@ -82,7 +85,21 @@ pub const Modules = struct {
                 names = names[(std.mem.indexOf(u8, names, "::") orelse break) + 2 ..];
             }
         }
-        return .{ .paths = paths.items, .prefixes = prefixes.items, .packages = packages.items, .user = user, .by_path = by_path, .by_names = by_names };
+        var erred: std.StringHashMapUnmanaged(void) = .empty;
+        for (units) |u| for (u.file.erred) |name| try erred.put(arena, try keyOf(arena, u.src.prefix(), name.text), {});
+        return .{ .paths = paths.items, .prefixes = prefixes.items, .packages = packages.items, .user = user, .by_path = by_path, .by_names = by_names, .erred = erred };
+    }
+
+    /// Whether module `m`'s declaration `name` failed to parse (`erred`).
+    pub fn erredIn(modules: Modules, m: u32, name: []const u8) bool {
+        return modules.erredKey(modules.prefixes[m], name);
+    }
+
+    fn erredKey(modules: Modules, prefix: []const u8, name: []const u8) bool {
+        if (modules.erred.count() == 0) return false;
+        if (prefix.len == 0) return modules.erred.contains(name);
+        var buf: [256]u8 = undefined;
+        return modules.erred.contains(std.fmt.bufPrint(&buf, "{s}::{s}", .{ prefix, name }) catch return false);
     }
 
     /// Whether module `i` is one only `std`'s own source imports: `std::os`, `std::der`
@@ -466,6 +483,17 @@ pub const FileScope = struct {
     pub fn rejectedImport(f: FileScope, name: []const u8) ?RejectedImport {
         for (f.bad_imports) |bad| if (std.mem.eql(u8, bad.name, name)) return bad;
         return null;
+    }
+
+    /// Whether `text`, a name as `f` writes it, bare or after a module (`keys::Kind`), names
+    /// a declaration that failed to parse: a use of it has that declaration's error, and
+    /// none of its own, whose fix would be a guess at another name.
+    pub fn erred(f: FileScope, text: []const u8) bool {
+        if (f.modules.erred.count() == 0) return false;
+        const name = text[0 .. std.mem.indexOfScalar(u8, text, '<') orelse text.len];
+        const sep = std.mem.lastIndexOf(u8, name, "::") orelse return f.modules.erredKey(f.src.prefix(), name);
+        const m = f.lookup(name[0..sep]) orelse return false;
+        return f.modules.erredIn(m, name[sep + 2 ..]);
     }
 
     /// The module a name before `::` names in this file: one it imports under that name,

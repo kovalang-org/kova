@@ -2506,6 +2506,8 @@ pub const Checker = struct {
             }
             if (l.param and runtimeBody(c.src, c.sig.?.*) != null) {
                 // The compiler writes the body, which reads each parameter.
+            } else if (l.param and i == 0 and c.sig.?.on_value and l.type == .err) {
+                // The type it is declared on erred, and its error is the function's.
             } else if (l.param and i == 0 and c.sig.?.on_value) {
                 // Removing the value a function is declared on changes how it is called.
                 const sig = c.sig.?;
@@ -2696,6 +2698,14 @@ pub const Checker = struct {
     pub fn unknownName(c: *Checker, offset: u32, name: []const u8, keyword: []const u8) !void {
         if (std.mem.eql(u8, name, "_")) {
             try c.report(offset, "unknown-name", "`_` binds nothing, so it can't be read or assigned", "to use the value, give it a name in place of `_`, as in `n: u32`");
+            return;
+        }
+        // A type, function or constant whose declaration failed to parse: that error is
+        // the use's. A module the file doesn't import is still the use's own error.
+        if (c.file.erred(name)) {
+            const k = std.mem.lastIndexOf(u8, name, "::") orelse return;
+            const m = c.file.lookup(name[0..k]).?;
+            if (!c.file.imported(m)) try c.report(offset, "missing-import", try c.print("`{s}` is not imported in this file", .{name[0..k]}), try c.print("add `import {s}` at the top of the file", .{c.file.modules.path(m)}));
             return;
         }
         var locked: ?@TypeOf(c.locks.items[0]) = null;

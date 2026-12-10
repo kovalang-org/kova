@@ -250,6 +250,8 @@ pub fn moduleType(diags: *diag.List, file: *const FileScope, name: ast.Name, rep
         }
         if (!imported and report_missing and dotted_import == null) try report(diags, src, name.start, "missing-import", try diags.print("`{s}` is not imported in this file", .{head}), try diags.print("add `import {s}` at the top of the file", .{file.modules.path(m)}));
         if (exists) return null;
+        // A type whose declaration failed to parse: that error is the use's.
+        if (file.modules.erredIn(m, name.text[k + 2 ..])) return .err;
         if (std.mem.eql(u8, file.modules.path(m), "std::fs") and try streamHabit(diags, src, name.start, written, written[0..j], written[j + 2 ..], true)) return .err;
         const last = name.text[k + 2 ..];
         if (@import("habits/flags.zig").typeReplacement(file.modules.path(m), last)) |to| {
@@ -1389,6 +1391,8 @@ pub fn otherModuleType(file: *const FileScope, map: *const std.StringHashMapUnma
 /// arguments written after it, for the declaration a fix shows. `map` and `all` are the
 /// table's types, by name and in order; `types`, the declared ones.
 pub fn unknownType(diags: *diag.List, file: *const FileScope, name: ast.Name, arity: usize, types: []const TypeInfo, map: *const std.StringHashMapUnmanaged(u32), all: []const TypeInfo) !void {
+    // A type whose declaration failed to parse: that error is the use's.
+    if (file.erred(name.text)) return;
     const src = file.src;
     // Whether the file imports `std`, for a fix that names `std::HandleMap`.
     const std_imported = file.imported(Modules.root);
