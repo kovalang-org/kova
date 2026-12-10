@@ -65,7 +65,10 @@ class Routing(unittest.TestCase):
             'lib/std/fs/fs.kova': {'std', 'link or std I/O'},
             'lib/std/io.kova': {'std', 'link or std I/O'},
             'lib/std/io_extra.kova': {'std'},
-            'lib/std/tls/handshake.kova': {'std', 'crypto, x509 or tls'},
+            'lib/std/tls/handshake.kova': {'std', 'crypto, x509 or tls', 'TLS'},
+            'lib/std/x509/names.kova': {'std', 'crypto, x509 or tls', 'certificates'},
+            'lib/std/http/client.kova': {'std', 'HTTP client'},
+            'lib/std/http/serve.kova': {'std'},
             'lib/runtime/core.c': {'runtime'},
             'tests/probes/static-runtime/layout.h': {'native probe', 'probe tools and fixtures', 'probe C hosts'},
             'tests/probes/compile_c.py': {'tools', 'probe tools and fixtures', 'probe C hosts'},
@@ -73,21 +76,21 @@ class Routing(unittest.TestCase):
             'src/lower.zig': {'lowering, optimiser or native'},
             'src/opt/inline.zig': {'lowering, optimiser or native'},
             'src/host/temp.zig': {'lowering, optimiser or native'},
-            'tools/host_lint.py': {'host isolation', 'tools'},
+            'tools/host_lint.py': {'tools'},
             'src/checker/moves.zig': {'checker', 'move, view or spawn rules'},
             'src/checker/numeric.zig': {'checker'},
             'src/checker.zig': {'checker'},
             'bench/lox/kova/src/main.kova': {'bench'},
-            'tools/gate/README.md': {'markdown'},
+            'tools/gate/README.md': set(),
             'tools/gate/batch.py': {'tools'},
             'build.zig': {'compiler source'},
             'tools/collect_musl.zig': set(),
             'lib/std/API.txt': {'std'},
-            'src/README.md': {'markdown'},
+            'src/README.md': set(),
             'src/MAP.md': set(),
             'vendor/aro/README.md': set(),
             'bench/results/latest.json.gz': {'bench'},
-            'design/memory.md': {'markdown'},
+            'design/memory.md': set(),
             'docs/ownership.md': {'docs', 'doc lookup and search'},
             'docs/nested/ownership.md': {'docs'},
             'src/driver/doc_topics.zig': {'doc lookup and search'},
@@ -96,15 +99,13 @@ class Routing(unittest.TestCase):
             'tools/test_check_docs.py': {'docs', 'tools'},
             'src/native/arm64/encode.zig': {'lowering, optimiser or native', 'arm64 code'},
             'src/core/emit_arm64.zig': {'arm64 code'},
-            'src/cases/actions.zig': {'arm64 case lane'},
+            'src/cases/actions.zig': {'arm64 case lane', 'case runner'},
             'tests/targets/linux-arm64.txt': {'arm64 case lane'},
             'tools/target_cases.py': {'arm64 case lane', 'tools'},
         }
         for path, whys in cases.items():
             if path.startswith(('src/', 'lib/')) and not path.endswith('.md'):
                 whys = whys | {'compiler source'}
-            if path.startswith('src/') and path.endswith('.zig'):
-                whys = whys | {'host isolation'}
             if path.startswith('lib/std/') and path.endswith('.kova'):
                 whys = whys | {'std source', 'doc lookup and search'}
             if re.match(r'(?:src/(?:core|lower|opt|native)(?:/|\.zig$)|lib/std/)', path) and not path.endswith('.md'):
@@ -348,11 +349,11 @@ class Fast(unittest.TestCase):
 
     def test_filter_inference_from_cases_std_runtime_and_export(self):
         os_kova = 'lib/std/os/os.kova'
-        planned, notes = steps(Diff(('tests/cases/programs/hello/runs.txt', 'tests/cases/tooling/err_x/a.kova', 'lib/runtime/io.c',
+        planned, notes = steps(Diff(('tests/cases/programs/hello/runs.txt', 'tests/cases/tooling/err_cleanup/a.kova', 'lib/runtime/io.c',
                                      os_kova), {os_kova: ['export fn f() {']}), filters=['tasks'])
-        self.assertEqual(list(planned), ['runtime-layout', 'probe-c', 'runtime-conformance', 'units', 'build', 'std-check', 'cases', 'checked-heap',
-                                         'linux-arm64', 'api', 'core'])
-        expected = whole(doc_snapshot_cases(t.case_paths(t.ROOT)) | {'err_x', 'hello'}) | {
+        self.assertEqual(list(planned), ['doc-links', 'runtime-layout', 'probe-c', 'runtime-conformance', 'units', 'build',
+                                         'std-check', 'cases', 'checked-heap', 'linux-arm64', 'api', 'core'])
+        expected = whole(doc_snapshot_cases(t.case_paths(t.ROOT)) | {'err_cleanup', 'hello'}) | {
             'c_library', 'cabi', 'err_internals', 'err_module_names', 'export', 'tasks',
         }
         self.assertIn('-Dfilter=' + ','.join(sorted(expected)), planned['cases'].argv)
@@ -432,7 +433,8 @@ class Fast(unittest.TestCase):
     def test_codegen_leaves_the_bug_hunts_and_samples_to_main_and_runs_changed_probes(self):
         diff = Diff(('src/native/emit.zig', 'tests/probes/static-io/probe.sh', 'src/checker/views.zig'))
         planned, notes = steps(diff)
-        self.assertEqual(list(planned), ['host-lint', 'units', 'py-probes', 'build', 'probes'])
+        self.assertEqual(list(planned), ['doc-links', 'src-map', 'core-lint', 'host-lint', 'units', 'py-probes', 'build',
+                                         'probes'])
         self.assertEqual(planned['build'].why, 'compiler source (src/native/emit.zig, +1 more)')
         self.assertEqual(planned['build'].argv[3:7], ['zig', 'build', 'install', 'cases-runner'])
         self.assertLessEqual({'native-probes', 'value-fuzz'}, t.gate_lanes(diff).keys())
@@ -570,8 +572,8 @@ class Fast(unittest.TestCase):
 
     def test_a_tools_change_runs_the_python_tests_not_the_zig_units(self):
         planned, notes = steps(Diff(('tools/gate/batch.py', 'tools/difftest.py')))
-        self.assertEqual(list(planned), ['py-gate', 'py-tools'])
-        self.assertEqual([s.cwd for s in planned.values()], [t.ROOT / 'tools/gate', t.ROOT / 'tools'])
+        self.assertEqual(list(planned), ['doc-links', 'py-gate', 'py-tools'])
+        self.assertEqual([s.cwd for s in planned.values()], [t.ROOT, t.ROOT / 'tools/gate', t.ROOT / 'tools'])
         self.assertEqual(notes, [])
 
     def test_the_self_checking_programs_run_in_fast_for_generator_changes_in_main_for_compiler_changes(self):
@@ -597,22 +599,27 @@ class Fast(unittest.TestCase):
 
     def test_a_bench_change_runs_the_bench_python_tests_alone(self):
         planned, notes = steps(Diff(('bench/bench.py',)))
-        self.assertEqual((list(planned), notes), (['py-bench'], []))
+        self.assertEqual((list(planned), notes), (['doc-links', 'py-bench'], []))
         step = planned['py-bench']
         self.assertEqual((step.cwd, step.argv), (t.ROOT / 'bench', t.batch.UNITTESTS))
         self.assertEqual(t.short(step), 'unittest in bench')
 
-    def test_markdown_change_runs_the_unwrap_check_alone(self):
-        self.assertEqual(steps(Diff(('src/MAP.md',))), ({}, []))
+    def test_markdown_change_runs_the_unwrap_and_link_checks_alone(self):
+        # The generated map: its own check, never the unwrap check.
+        self.assertEqual(list(steps(Diff(('src/MAP.md',)))[0]), ['doc-links', 'src-map'])
+        # A README's links are checked as well as its prose, never by a build.
+        planned, notes = steps(Diff(('bench/README.md',)))
+        self.assertEqual((list(planned), notes), (['markdown', 'doc-links', 'py-bench'], []))
+        self.assertEqual(t.short(planned['doc-links']), 'tools/doc_links.py --check')
         planned, notes = steps(Diff(('tools/gate/README.md', 'design/gone.md')))
-        self.assertEqual((list(planned), notes), (['markdown'], []))
+        self.assertEqual((list(planned), notes), (['markdown', 'doc-links'], []))
         self.assertEqual(planned['markdown'].argv[-2:], ['--check', 'tools/gate/README.md'])
         self.assertEqual(t.short(planned['markdown']),
                          'tools/unwrap_md.py --check tools/gate/README.md')
 
     def test_docs_guide_change_runs_snapshots_and_docs_verifier(self):
         planned, notes = steps(Diff(('docs/ownership.md',)))
-        self.assertEqual((list(planned), notes), (['build', 'cases', 'docs'], []))
+        self.assertEqual((list(planned), notes), (['doc-links', 'build', 'cases', 'docs'], []))
         self.assertIn('check-docs', planned['docs'].argv)
 
     def test_supplemental_checks_stage_only_the_exact_touched_and_routed_executable_cases(self):
@@ -669,9 +676,12 @@ class Fast(unittest.TestCase):
     def test_dry_run_prints_the_plan_and_runs_nothing(self):
         self.assertEqual(self.dry_run(False).splitlines(), [
             'fast (dry run)  bbbbbbbbbbbb→worktree (1 file: compiler source, code generation or std, '
-            'host isolation, lowering, optimiser or native)',
+            'lowering, optimiser or native)',
             '  step private-refs: tools/private_refs.py --strict (1 changed file)',
-            '  step host-lint: tools/host_lint.py (host isolation (src/opt/a.zig))',
+            '  step doc-links: tools/doc_links.py --check (reads src/opt/a.zig)',
+            '  step src-map: tools/src_map.py --check (reads src/opt/a.zig)',
+            '  step core-lint: tools/core_lint.py (reads src/opt/a.zig)',
+            '  step host-lint: tools/host_lint.py (reads src/opt/a.zig)',
             '  step units: zig build test-units (compiler source (src/opt/a.zig))',
             '  step build: zig build install cases-runner (kova and the case runner for the checks below)',
             '  step cases: zig build cases -Dfilter=hello -Djobs=3 (cases: hello)',
@@ -692,6 +702,160 @@ class Fast(unittest.TestCase):
         self.assertIn('route: lowering, optimiser or native (src/opt/a.zig)', text)
         self.assertIn('step cases: $H test -- zig build cases -Dverify-lowered=true -Dfilter=hello', text)
         self.assertNotIn('step difftest:', text)
+
+
+# Runs a lint with an audit hook and writes, one a line, every file it opened.
+OPENED = """
+import os, runpy, sys
+script, out = sys.argv[1:3]
+opened = set()
+sys.addaudithook(lambda event, args: opened.add(os.path.abspath(os.fsdecode(args[0])))
+                 if event == 'open' and isinstance(args[0], (str, bytes, os.PathLike)) else None)
+sys.argv = [script, *sys.argv[3:]]
+sys.path.insert(0, os.path.dirname(script))
+try:
+    runpy.run_path(script, run_name='__main__')
+except SystemExit:
+    pass
+finally:
+    names = sorted(opened)
+    with open(out, 'w') as file:
+        file.write('\\n'.join(names))
+"""
+# Lints whose run compiles C with zig cc, too slow for a unit test from a cold cache: their READS go unaudited here;
+# main's python-tests lane runs them over the whole tree.
+COMPILES = {'std-c-names', 'heap-names'}
+
+
+class Lints(unittest.TestCase):
+    """Each lint declares what it reads; fast runs it after a change to any of that, and to nothing else."""
+
+    def test_each_lint_reads_only_what_it_declares(self):
+        def opened(name):
+            lint = t.LINTS[name]
+            with TemporaryDirectory(dir='/var/tmp') as tmp:
+                out = Path(tmp) / 'opened'
+                subprocess.run([sys.executable, '-B', '-c', OPENED, str(t.ROOT / lint.script), str(out), *lint.args],
+                               cwd=t.ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120)
+                return [Path(line) for line in out.read_text().splitlines()]
+
+        audited = [name for name, lint in t.LINTS.items() if not lint.each and name not in COMPILES]
+        self.assertLessEqual({'doc-links', 'src-map', 'core-lint', 'host-lint', 'runtime-layout'}, set(audited))
+        with ThreadPoolExecutor() as pool:
+            for name, paths in zip(audited, pool.map(opened, audited)):
+                read = [path.relative_to(t.ROOT).as_posix() for path in paths
+                        if path.is_relative_to(t.ROOT) and '__pycache__' not in path.parts]
+                with self.subTest(lint=name):
+                    self.assertTrue(read)
+                    self.assertEqual([path for path in read if not t.LINT_PATHS[name].match(path)], [])
+
+    def test_the_scripts_the_unit_tests_run_are_lints(self):
+        # `zig build test-units` runs them, but fast runs the units only after a compiler change.
+        build = (t.ROOT / 'build.zig').read_text()
+        scripts = {script for step, script in re.findall(r'(\w+)\.addFileArg\(b\.path\("(tools/\w+\.py)"\)\)', build)
+                   if f'test_step.dependOn(&{step}.step)' in build}
+        self.assertLessEqual({'tools/doc_links.py', 'tools/src_map.py'}, scripts)
+        self.assertLessEqual(scripts, {lint.script for lint in t.LINTS.values()})
+
+    def test_a_lint_runs_after_a_change_to_what_it_reads_or_to_itself_alone(self):
+        for path, lints in (('src/checker/facts.zig', ['doc-links', 'src-map', 'core-lint', 'host-lint']),
+                            ('lib/runtime/core/core.h', ['doc-links', 'runtime-layout']),
+                            ('lib/std/kova.toml', ['doc-links', 'std-c-names']),
+                            ('vendor/mimalloc/src/static.c', ['doc-links', 'heap-names']),
+                            ('tools/core_lint.py', ['doc-links', 'core-lint']),
+                            ('tools/test_runtime_layout.py', ['doc-links', 'runtime-layout']),
+                            ('tools/unwrap_md.py', ['doc-links'])):
+            with self.subTest(path=path):
+                planned = steps(Diff((path,)))[0]
+                self.assertEqual([name for name in planned if name in t.LINTS], lints)
+                for name in lints:
+                    self.assertEqual(planned[name].argv[:3], [sys.executable, '-B', str(t.ROOT / t.LINTS[name].script)])
+                    self.assertEqual(planned[name].after, ())
+        planned, notes = steps(Diff(('README.md',)), only='core-lint')
+        self.assertEqual((list(planned), planned['core-lint'].why, notes), (['core-lint'], '--only=core-lint', []))
+
+    def test_a_lint_that_declares_no_reads_is_refused(self):
+        with TemporaryDirectory(dir='/var/tmp') as tmp, patch.object(t, 'ROOT', Path(tmp)):
+            (Path(tmp) / 'lint.py').write_text('PATTERN = r"src/"\n')
+            with self.assertRaisesRegex(SystemExit, 'lint.py declares no READS'):
+                t.declared_reads('lint.py')
+            (Path(tmp) / 'lint.py').write_text('"""A lint."""\nREADS = (r"src/"\n         r"|lib/")\n')
+            self.assertEqual(t.declared_reads('lint.py'), 'src/|lib/')
+
+
+class Shapes(unittest.TestCase):
+    """Changes that fast once routed to too few checks or too many."""
+
+    def setUp(self):
+        self.enterContext(patch.object(t, 'SHARED_HOST', True))
+
+    def test_a_readme_alone_checks_its_links_and_builds_nothing(self):
+        planned, _ = steps(Diff(('bench/README.md',)))
+        self.assertIn('doc-links', planned)
+        self.assertNotIn('build', planned)
+
+    def test_the_checked_facts_exporter_runs_the_core_lint(self):
+        planned, _ = steps(Diff(('src/checker/facts.zig',)))
+        self.assertEqual(planned['core-lint'].argv[-1], str(t.ROOT / 'tools/core_lint.py'))
+
+    def test_the_arm64_lane_s_own_tooling_runs_its_tests_and_a_sample_not_the_lane(self):
+        with patch.object(t, 'read_ratchet', return_value=Ratchet(set(t.case_paths(t.ROOT)))), \
+                patch.object(t.shutil, 'which', return_value='/usr/bin/qemu-aarch64-static'):
+            planned, notes = steps(Diff(('tools/target_cases.py',)))
+        self.assertEqual(list(planned), ['doc-links', 'py-gate', 'py-tools', 'build', 'linux-arm64'])
+        names = planned['linux-arm64'].why.split(': ', 1)[1].split(', ')
+        self.assertLess(len(names), 100)
+        self.assertNotIn('tests/cases', planned['linux-arm64'].argv)
+        self.assertTrue(any(note.startswith('not run: linux-arm64 over every case') for note in notes))
+
+    def test_the_case_runner_checks_a_sample_in_check_mode(self):
+        with patch.object(t, 'read_ratchet', return_value=Ratchet(set())), \
+                patch.object(t.shutil, 'which', return_value='/usr/bin/qemu-aarch64-static'):
+            planned, notes = steps(Diff(('src/cases/actions.zig',)))
+        self.assertIn('--mode=check', planned['check'].argv)
+        self.assertTrue(planned['check'].why.startswith('case runner (src/cases/actions.zig): a sample of each subject'),
+                        planned['check'].why)
+        self.assertFalse([note for note in notes if 'kova check' in note])
+        paths = t.case_paths(t.ROOT)
+        with patch.object(t, 'stage_cases') as stage:
+            planned['check'].prepare()
+        self.assertEqual(stage.call_args.args[2], sorted(t.target_sample(paths.keys(), paths, t.CHECK_SAMPLE_PER_SUBJECT)))
+        # A front-end change still leaves the sample to main.
+        self.assertNotIn('check', steps(Diff(('src/parser.zig',)))[0])
+
+    def test_http_tls_and_certificate_sources_run_their_own_cases_not_the_external_suites(self):
+        for path, cases in (
+                ('lib/std/http/client.kova', {'=http_client', '=http_client_stream', '=http_client_redirects'}),
+                ('lib/std/http/redirects.kova', {'=http_client', '=http_client_stream', '=http_client_redirects'}),
+                ('lib/std/tls/handshake.kova', {'=tls13', '=tls12_flight', '=http_client_tls'}),
+                ('lib/std/x509/names.kova', {'=x509_verify', '=tls13_flight_certificate'})):
+            with self.subTest(path=path):
+                planned, _ = steps(Diff((path,)))
+                filters = set(next(arg for arg in planned['cases'].argv if arg.startswith('-Dfilter='))
+                              .removeprefix('-Dfilter=').split(','))
+                self.assertLessEqual(cases, filters)
+                self.assertNotIn('tls-suites', planned)
+        self.assertIn('tls-suites', t.gate_lanes(Diff(('lib/std/tls/handshake.kova',))))
+        self.assertNotIn('-Dfilter==http_client', ','.join(steps(Diff(('lib/std/http/serve.kova',)))[0]['cases'].argv))
+
+    def test_every_case_a_route_names_whole_exists(self):
+        paths = t.case_paths(t.ROOT)
+        for route in t.ROUTES:
+            for name in route.cases:
+                if name.startswith('='):
+                    with self.subTest(route=route.why, case=name):
+                        self.assertIn(name[1:], paths)
+
+    def test_a_removed_case_is_not_selected_but_one_left_without_its_snapshot_is(self):
+        gone = ('tests/cases/programs/gone_case/expected.txt', 'tests/cases/programs/gone_case/main.kova')
+        planned, _ = steps(Diff(gone))
+        self.assertNotIn('cases', planned)
+        self.assertNotIn('build', planned)
+        with TemporaryDirectory(dir='/var/tmp') as tmp, patch.object(t, 'ROOT', Path(tmp)):
+            (Path(tmp) / 'tests/cases/programs/kept').mkdir(parents=True)
+            (Path(tmp) / 'tests/cases/programs/kept/main.kova').write_text('fn main() {}\n')
+            planned, _ = steps(Diff(('tests/cases/programs/kept/expected.txt',)))
+        self.assertIn('-Dfilter==kept', planned['cases'].argv)
 
 
 class MacPlan(unittest.TestCase):
@@ -754,13 +918,14 @@ class FastRun(unittest.TestCase):
     scratch_path = r'/[^\s]*/kova-fast\.\w+'
 
     def run_fast(self, logs, verbose=False, *, refs="", refs_exit=0):
-        answers = {'private_refs.py': (refs, refs_exit), **dict(zip(('gate', 'tools'), logs))}
+        answers = {'private_refs.py': (refs, refs_exit), 'doc_links.py': ('doc links: OK (9 files)\n', 0),
+                   **dict(zip(('gate', 'tools'), logs))}
         greens = threading.Semaphore(0)
         stopped = threading.Event()
         stop = t.Commands.stop
 
         def call(argv, *, cwd, stdout, **_):
-            name = Path(argv[2]).name if Path(argv[2]).name == 'private_refs.py' else Path(cwd).name
+            name = Path(argv[2]).name if Path(argv[2]).name in answers else Path(cwd).name
             if name == 'private_refs.py':
                 self.assertIn('--strict', argv)
             if name not in answers:
@@ -800,7 +965,7 @@ class FastRun(unittest.TestCase):
         self.assertEqual(status, 0)
         header, result = text.splitlines()
         self.assertEqual(header, 'fast  bbbbbbbbbbbb→cccccccccccc (1 file: tools)')
-        self.assertRegex(result, r'^PASS \d+\.\ds \(cpu 3s\) · private-refs \d+\.\ds · py-gate \d+\.\ds \(12 tests\) · py-tools \d+\.\ds \(3 tests\)$')
+        self.assertRegex(result, r'^PASS \d+\.\ds \(cpu 4s\) · private-refs \d+\.\ds · doc-links \d+\.\ds · py-gate \d+\.\ds \(12 tests\) · py-tools \d+\.\ds \(3 tests\)$')
 
     def test_private_references_fail_fast(self):
         finding = 'docs/net.md:2: task ID\n'
@@ -878,12 +1043,12 @@ class FastScope(unittest.TestCase):
 
     def test_unindexed_markdown_diff_keeps_cheap_checks(self):
         text = self.dry_run(('design/memory.md', 'tools/gate/README.md'))
-        self.assertEqual([line.split()[1] for line in text.splitlines()[1:]], ['private-refs:', 'markdown:'])
+        self.assertEqual([line.split()[1] for line in text.splitlines()[1:]], ['private-refs:', 'markdown:', 'doc-links:'])
 
     def test_filter_adds_to_changed_cases_and_markdown_is_routed(self):
         text = self.dry_run(('tests/cases/programs/hello/runs.txt', 'docs/ownership.md', 'design/memory.md'),
                             '--filter=err_operators')
-        self.assertIn('(3 files: docs, markdown, case, doc lookup and search)', text)
+        self.assertIn('(3 files: docs, case, doc lookup and search)', text)
         expected = whole(doc_snapshot_cases(t.case_paths(t.ROOT)) | {'hello'}) | {'err_operators'}
         self.assertIn('step cases: zig build cases -Dfilter=' + ','.join(sorted(expected)), text)
         self.assertIn('step docs:', text)
@@ -1060,10 +1225,12 @@ class GatePlan(unittest.TestCase):
         bench = Diff(('bench/bench.py',))
         rows = plan(self.config(python=t.python_suites(bench)), Support(test_slow=True, probe_tier=True))
         self.assertEqual(rows['python-tests'],
-                         (True, 'gate/ and tools/ Python unit tests, private references in every file; bench: bench (bench/bench.py)'))
+                         (True, 'gate/ and tools/ Python unit tests, private references in every file, every lint; '
+                                'bench: bench (bench/bench.py)'))
         tools = Diff(('tools/difftest.py',))
         rows = plan(self.config(python=t.python_suites(tools)), Support(test_slow=True, probe_tier=True))
-        self.assertEqual(rows['python-tests'], (True, 'gate/ and tools/ Python unit tests, private references in every file'))
+        self.assertEqual(rows['python-tests'],
+                         (True, 'gate/ and tools/ Python unit tests, private references in every file, every lint'))
 
     def print_plan(self, verbose, *, full=False, slots=(12, 1)):
         diff = Diff(('src/opt/a.zig',))
@@ -1076,7 +1243,7 @@ class GatePlan(unittest.TestCase):
     def test_dry_run_lists_the_lanes_it_runs_and_one_line_of_skips(self):
         lines = self.print_plan(False)
         self.assertEqual(lines[0], 'main (dry run)  bbbbbbbbbbbb→cccccccccccc '
-                                   '(1 file: compiler source, code generation or std, host isolation, '
+                                   '(1 file: compiler source, code generation or std, '
                                    'lowering, optimiser or native)')
         self.assertEqual([line.split()[1] for line in lines[1:-1]],
                          ['zig-fmt', 'debug-units', 'python-tests', 'kova-check', 'release-build', 'threaded-fixture',
@@ -1403,11 +1570,20 @@ class PythonTests(unittest.TestCase):
 
     def test_runs_the_gate_suites_and_the_routed_ones(self):
         always = [('gate', 'tools/gate'), ('tools', 'tools')]
-        refs = ('private-refs', '.')
-        self.assertEqual(self.folders({}), [*always, refs])
-        self.assertEqual(self.folders(t.python_suites(Diff(('tools/test.py',)))), [*always, refs])
+        # The private references and every lint, over the whole tree.
+        tree = [('private-refs', '.'), *((name, '.') for name in t.LINTS)]
+        self.assertEqual(self.folders({}), [*always, *tree])
+        self.assertEqual(self.folders(t.python_suites(Diff(('tools/test.py',)))), [*always, *tree])
         self.assertEqual(self.folders(t.python_suites(Diff(('bench/bench.py',)))),
-                         [*always, ('bench', 'bench'), refs])
+                         [*always, ('bench', 'bench'), *tree])
+
+    def test_the_whole_tree_lints_take_every_file_a_lint_of_files_reads(self):
+        lints = t.whole_lints()
+        self.assertEqual(list(lints), list(t.LINTS))
+        markdown = lints['markdown'][lints['markdown'].index('--check') + 1:]
+        self.assertIn('tools/gate/README.md', markdown)
+        self.assertNotIn('src/MAP.md', markdown)
+        self.assertEqual(lints['core-lint'], [sys.executable, '-B', str(t.ROOT / 'tools/core_lint.py')])
 
 
 class TargetLane(unittest.TestCase):

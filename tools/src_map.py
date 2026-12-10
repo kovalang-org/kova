@@ -8,6 +8,8 @@ import re
 import sys
 
 SRC = Path(__file__).resolve().parents[1] / "src"
+# The paths it reads, from the repository root: `test.py fast` runs it after a change to one.
+READS = r"src/"
 MAP = SRC / "MAP.md"
 REGENERATE = "python3 tools/src_map.py"
 SOURCE_SUFFIXES = {".zig", ".kova", ".c", ".h", ".s", ".S", ".inc", ".py", ".sh"}

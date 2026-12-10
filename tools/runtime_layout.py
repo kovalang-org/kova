@@ -22,6 +22,8 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 RUNTIME = ROOT / 'lib/runtime'
+# The paths it reads, from the repository root: `test.py fast` runs it after a change to one.
+READS = r'lib/runtime/'
 
 STANDARD = {
     'assert.h', 'complex.h', 'ctype.h', 'errno.h', 'fenv.h', 'float.h', 'inttypes.h', 'iso646.h',

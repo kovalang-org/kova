@@ -15,6 +15,8 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
+# The paths it reads, from the repository root: `test.py fast` runs it after a change to one.
+READS = r'src/.*\.zig$'
 HOST = 'src/host/'
 STD = r'(?:\bstd|@import\("std"\))'
 BANNED = re.compile(STD + r'\.(?:os|posix|c|zig\.system)\b|\bextern "c"|'

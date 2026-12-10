@@ -14,6 +14,9 @@ import sys
 from urllib.parse import unquote
 
 ROOT = Path(__file__).resolve().parents[1]
+# The paths it reads, from the repository root: `test.py fast` runs it after a change to one;
+# every path: a link or a literal path may name any file, or a line of it.
+READS = r''
 REPO_PREFIX = r"(?:lib|tests|tools|vendor|bench|design)/|src/(?=[^\s`]*\.(?:zig|md)(?:$|[:#]))"
 SRC_PREFIX = r"(?:native|opt|checker|emit)/"
 PATH_PREFIX = re.compile(rf"(?:/|(?:\.\.?/)*)(?:{REPO_PREFIX}|{SRC_PREFIX})")

@@ -32,6 +32,8 @@ import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 STD = ROOT / 'lib/std'
+# The paths it reads, from the repository root: `test.py fast` runs it after a change to one.
+READS = r'lib/std/(?:.*\.(?:c|h|S|inc)|kova\.toml)$'
 TARGETS = ('x86_64-linux-gnu', 'aarch64-linux-gnu')
 
 

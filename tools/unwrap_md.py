@@ -23,6 +23,12 @@ from pathlib import Path
 import re
 import sys
 
+# The Markdown `test.py fast` checks with --check after a change to it, the changed files alone: hand-written
+# Markdown outside docs/ (check_docs.py checks docs/), not generated or vendored, nor the text a ported program
+# embeds byte for byte.
+READS = (r'(?!docs/|vendor/|src/MAP\.md$|lib/std/password_kdf/monocypher/|bench/ap[e]/[^/]+/framework/'
+         r'|AGENTS\.md$).*\.md$')
+
 FENCE = re.compile(r"(`{3,}|~{3,})(.*)")
 LIST_ITEM = re.compile(r"(?:[-*+]|\d{1,9}[.)])(?=[ \t]|$)")
 QUESTION_LINE = re.compile(r"−|Why [A-Z]:|Confidence:|Easiest to reverse:|Evidence:")

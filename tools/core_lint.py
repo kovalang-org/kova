@@ -10,6 +10,9 @@ from pathlib import Path
 import re
 
 
+# The paths it reads, from the repository root: `test.py fast` runs it after a change to one; any Zig file of the
+# compiler may import the MIR.
+READS = r'src/.*\.zig$'
 TAG = re.compile(r'\.\s*kind\b(?!\s*=\s*[^=])|"kind"|@field\s*\(')
 ALLOWED = {
     'core/action_audit.zig': collections.Counter({

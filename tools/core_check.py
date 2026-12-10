@@ -2323,7 +2323,7 @@ SECTIONS = {
                                               'discovery_iterator_signature', 'discovery_witness')),
 }
 SMOKE = ('scalar', 'discovery')
-SMOKE_FILES = ('tools/core_check.py', 'tools/core_lint.py', 'tools/no_core_dumps.py')
+SMOKE_FILES = ('tools/core_check.py', 'tools/no_core_dumps.py')
 SMOKE_PREFIXES = ('src/core/', 'tests/cases/native/dev_core_', 'tools/core_cases/')
 
 

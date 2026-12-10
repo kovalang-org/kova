@@ -22,6 +22,8 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 HEAP = ROOT / 'vendor/mimalloc'
 HEADER = HEAP / 'kova_names.h'
+# The paths it reads, from the repository root: `test.py fast` runs it after a change to one.
+READS = r'(?:vendor/mimalloc/|src/target\.zig$)'
 # The runtime's target: the oldest macOS Kova supports, as `src/target.zig` names it.
 TARGET = 'aarch64-macos.' + re.search(r'^pub const macos_min = "(.+)";$', (ROOT / 'src/target.zig').read_text(), re.M)[1]
 
