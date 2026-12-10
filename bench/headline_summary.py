@@ -25,6 +25,14 @@ SYSTEM_SHARE_POINTS = .02
 # A workload whose programs all peak below this holds almost no data: its peak is each process's own baseline
 # (loader, C library, stack), so such workloads share one row of the memory table.
 SMALL_RSS_KIB = 4 * 1024
+# What a headline run calls, with what provides it: it refuses to start without one, rather than publish a page short a
+# lane.
+TOOLS = {'clang': 'Clang', 'cargo': 'Rust with Cargo', 'rustc': 'Rust with Cargo', 'go': 'Go',
+         'cc': 'a C compiler as cc', 'readelf': 'GNU binutils', 'nm': 'GNU binutils', 'lscpu': 'util-linux',
+         'uptime': 'procps'}
+# A plain machine keeps no CPU free for timing: other work on more than this share of its CPUs (the 1-minute load
+# average, less the run itself) competes for caches, memory bandwidth and the timing CPU, so the page warns.
+BUSY_SHARE = .5
 
 
 def host_state():
@@ -34,11 +42,39 @@ def host_state():
     except OSError:
         cgroup = ''
     return dict(load=load(uptime()), memory=memory(), affinity=sorted(os.sched_getaffinity(0)),
-                isolated='kova-bench-' in cgroup)
+                isolated='kova-bench-' in cgroup, cpus=os.cpu_count())
 
 
 def load(text):
     return text[text.index('load average'):] if 'load average' in text else text
+
+
+def load_1m(text):
+    """The 1-minute load average in an `uptime` line, or None."""
+    try:
+        return float(load(text).split(':')[1].split(',')[0])
+    except (IndexError, ValueError):
+        return None
+
+
+def peak_load(data):
+    """The highest 1-minute load average read from the start of timing to its end, or None."""
+    readings = [data.get('host', {}).get('load', '')] + [
+        c.get(k, '') for r in data['results'].values() for c in r.get('series', []) for k in ('load_start', 'load_end')]
+    return max(filter(None, map(load_1m, readings)), default=None)
+
+
+def busy_warning(data):
+    """The warning for a timed plain-machine run whose load shows other work on many CPUs, or None."""
+    cpus, peak = (data.get('host') or {}).get('cpus'), peak_load(data)
+    if data['config'].get('machine') != 'plain' or data['config']['smoke'] or not cpus or peak is None:
+        return None
+    if peak - 1 <= BUSY_SHARE * cpus:
+        return None
+    return (f'the machine was busy: the 1-minute load average reached {peak:.2f} during timing, on {cpus} CPUs (the '
+            'run itself adds about 1). Other work shared caches and memory bandwidth with the timed programs and could '
+            'run on the timing CPU, which a plain machine does not keep free. Each round runs every language, so drift '
+            'reaches all of them, but rerun on an idle machine before comparing these figures with others.')
 
 
 def free_2m(state):
@@ -91,8 +127,10 @@ def provenance(kova):
 
 
 def comparison(data, lane):
-    """Per row: the lane's time against Kova's (median and per round); the median over complete rows with the range
-    of the same median computed from each round alone."""
+    """Per row: the lane's time against Kova's (median and per round). Over complete rows: the median of the rows'
+    ratios, the figure (the CPU table's median row), and its range, the same median of the rows' lowest and of their
+    highest round. A row's ratio of medians lies within its rounds' range, and a median never falls as its inputs rise,
+    so the figure always lies within its range; the median of each round alone need not contain it."""
     reps = data['config']['reps']
     rows, missing = [], []
     for key in data['prepare']['rows']:
@@ -106,9 +144,8 @@ def comparison(data, lane):
         rows.append(dict(key=key, ratio=cpu[1] / cpu[0], rounds=rounds))
     if not rows:
         return dict(rows=rows, missing=missing)
-    per_round = [median(r['rounds'][i] for r in rows) for i in range(reps)]
     return dict(rows=rows, missing=missing, median=median(r['ratio'] for r in rows),
-                spread=(min(per_round), max(per_round)))
+                spread=(median(min(r['rounds']) for r in rows), median(max(r['rounds']) for r in rows)))
 
 
 def verdict(low, high):
@@ -225,18 +262,29 @@ def between_rounds(data):
         rounds = [next((r['rounds'] for r in c['rows'] if r['key'] == key), None) for c in comps.values()]
         lines.append(f'| {name(key)} | ' + ' | '.join('—' if r is None else f'{span(min(r), max(r))}<br>'
                                                       f'{verdict(min(r), max(r))}' for r in rounds) + ' |')
-    notes = [figure(c, NAMES[lane]) for lane, c in comps.items()]
-    notes += [f'Not in the {NAMES[lane]} figure (a lane failed or was not comparable): {rows_text(c["missing"], None)}.'
-              for lane, c in comps.items() if c['missing']]
     return ['## Between rounds',
             'Each language\'s time relative to Kova\'s, computed from each round alone: the lowest and highest of the '
             f'{data["config"]["reps"]} rounds, rounded outwards, and what they say. Where they span 1.0×, the '
-            'difference is too close to call. Each figure below is the median over the workloads, with the range of '
-            'the same median computed from each round alone.', '\n'.join(lines), '\n'.join(f'- {n}' for n in notes)]
+            'difference is too close to call.', '\n'.join(lines)]
+
+
+def ratios(data):
+    """The lead section: each language's median CPU time ratio to Kova's, with its range over the rounds."""
+    comps = {lane: comparison(data, lane) for lane in LANES[1:]}
+    notes = [figure(c, NAMES[lane]) for lane, c in comps.items()]
+    notes += [f'Not in the {NAMES[lane]} figure (a lane failed or was not comparable): {rows_text(c["missing"], None)}.'
+              for lane, c in comps.items() if c['missing']]
+    return ['## Ratios',
+            'The figures to compare between machines are these: each language\'s CPU time relative to Kova\'s, all four '
+            'measured on the same CPU in the same session. Absolute times, in the tables below, depend on the CPU. Each '
+            'figure is the median of the workloads\' ratios, the median row of [CPU time](#cpu-time); its range is the '
+            'same median of their lowest and of their highest round, from [Between rounds](#between-rounds).',
+            '\n'.join(f'- {n}' for n in notes)]
 
 
 def figure(c, other):
-    """A lane's median against Kova with its per-round range; too close to call where that range straddles 1.0×."""
+    """A lane's median against Kova with its range over the rounds; too close to call where that range straddles
+    1.0×."""
     if 'median' not in c:
         return f'{other}: no figure, no workload has complete Kova and {other} measurements.'
     low, high = c['spread']
@@ -329,9 +377,11 @@ def render(data):
     kernel = tools['kernel'].split()
     stamp = prep.get('kova_revision')
     compiler = f'`{stamp[0][:9]}` ({stamp[1]})' if stamp else 'unstamped build'
+    plain = conf.get('machine') == 'plain'
+    machine = 'plain machine' if plain else 'shared host'
     parts = ['# Kova runtime headline',
              f'**Date:** {data["date"][:10]} · **Benchmark checkout:** `{prep["git"]}` · **Compiler:** {compiler} · '
-             f'**Host:** {cpu_model(tools)} ({kernel[0]} {kernel[1]}).',
+             f'**Host:** {cpu_model(tools)} ({kernel[0]} {kernel[1]}), {machine}.',
              f'CPU time (user plus system, not wall time) and peak memory of the same programs in Kova and in '
              f'hand-written C, Rust and Go, on the {len(every)} workloads written in all four languages: '
              f'{rows_text(every, None)}. These are all the workloads with a hand-written C port; the set follows from '
@@ -345,7 +395,7 @@ def render(data):
     host = data.get('host') or {}
     chunks = [c for r in data['results'].values() for c in r.get('series', [])]
     fragmented = sum(bool((s := stalls(c)) and s['fragmented']) for c in chunks)
-    warnings = [w for w in (memory_warning(host),) if w]
+    warnings = [w for w in (memory_warning(host), busy_warning(data)) if w]
     if fragmented and not smoke:
         warnings.append(f'{fragmented} of {len(chunks)} rows ran while the kernel was stalling in memory compaction: '
                         'read their Kova CPU time as inflated and rerun.')
@@ -365,7 +415,7 @@ def render(data):
         parts += ['**Untimed check (`--smoke`): no figures.** Output checks per lane:', '\n'.join(lines)]
     else:
         memory, small = memory_table(data)
-        parts += ['## CPU time',
+        parts += [*ratios(data), '## CPU time',
                   f'Each program\'s CPU time, the median of the {conf["reps"]} rounds; in brackets, that time relative '
                   'to Kova\'s. Lower is better; the lowest in each row is bold. The median row is the median of each '
                   'language\'s ratios over the workloads.', cpu_table(data),
@@ -381,13 +431,16 @@ def render(data):
     for lane, commands in builds(prep).items():
         lines += [f'- {NAMES[lane]}: {command}' + ('' if keys == every else f' ({rows_text(keys, every)})')
                   for command, keys in commands.items()]
-    toolchain = ', '.join(('zig ' if k == 'zig' else '') + tools[k] for k in ('clang', 'rustc', 'go', 'zig', 'ldd')
-                          if k in tools)
-    isolation = ('bench mode (isolated CPU, cache and memory bandwidth)' if host.get('isolated') else
-                 'CPU affinity only, no bench mode') if host else '—'
+    toolchain = ', '.join(('zig ' if k == 'zig' else '') + tools[k]
+                          for k in ('clang', 'rustc', 'cargo', 'go', 'zig', 'ldd') if k in tools)
+    isolation = ('plain machine: pinned to that CPU, other work not kept off it' if plain else
+                 'shared host, bench mode (isolated CPU, cache and memory bandwidth)' if host.get('isolated') else
+                 'shared host, CPU affinity only, no bench mode') if host else '—'
     policy = tools.get('cpu_policy', {})
+    limits = [int(policy[k]) / 1e6 for k in ('scaling_min_freq', 'scaling_max_freq') if policy.get(k, '').isdecimal()]
     start = host.get('load', '—')
     end = chunks[-1].get('load_end', '—') if chunks else '—'
+    peak = peak_load(data)
     free = [free_2m(host), free_2m(dict(memory=chunks[-1].get('memory_end'))) if chunks else None]
     parts += ['## How it was built and run',
               'Kova programs are optimised release builds with runtime safety checks on: each package manifest leaves '
@@ -408,8 +461,11 @@ def render(data):
               f'- Toolchains: {toolchain}.',
               f'- Host: {cpu_model(tools)}; {tools["kernel"].split(" #")[0]}; timing CPU {tools.get("measurement_cpu", "—")}'
               + (f', governor {policy["scaling_governor"]}' if 'scaling_governor' in policy else '')
+              + (f', {limits[0]:.2f}–{limits[1]:.2f} GHz' if len(limits) == 2 else '')
               + f'; {isolation}' + ('; test jobs held' if conf.get('hold_tests') else '') + '.',
-              f'- Load at the start of timing: {start}; at the end: {load(end)}.',
+              f'- Load at the start of timing: {start}; at the end: {load(end)}'
+              + (f'; highest 1-minute load during timing {peak:.2f}' if peak is not None and not smoke else '')
+              + (f' on {host["cpus"]} CPUs' if host.get('cpus') and not smoke else '') + '.',
               '- Free 2 MiB blocks (order 9 and up in `/proc/buddyinfo`) at the start of timing'
               + (', after bench mode compacted memory: ' if host.get('isolated') else ': ')
               + '; at the end: '.join('—' if n is None else f'{n:,}' for n in free)

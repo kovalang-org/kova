@@ -5,7 +5,8 @@
 # here. Every other machine, CI's runners included, runs them directly (on Linux in a delegated cgroup scope); a
 # test.py main or full run takes no token here for its own commands, on any machine (facts_check.py, which its facts
 # lanes start, still queues its own). The timing tools (bench/bench.py, bench/baseline_pair.py, bench/core_llvm.py)
-# run only on a shared host. Its limits are fixed for that one machine: no other should opt in.
+# time here; elsewhere only bench.py's --smoke and --headline run, directly. Its limits are fixed for that one machine:
+# no other should opt in.
 #
 # From your worktree: tools/heavy.sh CLASS -- COMMAND [ARG...]
 #   cases         whole-tree case sweeps (including dev check), case chunks, census and soundness

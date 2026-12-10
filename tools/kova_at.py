@@ -142,6 +142,11 @@ def main(argv=None):
         print(install(resolve(args.ref), args.optimize))
     except sp.CalledProcessError as e:
         raise SystemExit(f'kova_at: {" ".join(map(str, e.cmd))} failed (exit {e.returncode})') from None
+    except FileNotFoundError as e:
+        if e.filename not in ('git', 'zig'):
+            raise
+        raise SystemExit(f'kova_at: {e.filename} is not on PATH; it builds Kova with git and Zig (the version in '
+                         'build.zig.zon, minimum_zig_version)') from None
 
 
 if __name__ == '__main__':

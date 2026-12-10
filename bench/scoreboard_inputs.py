@@ -13,6 +13,7 @@ from build_job import logged_failure
 from common import ROOT, capture
 from loc.generate import generate
 from lox.oracle import lox_signature
+from shared_host import TIMING_CPU
 
 BENCH = ROOT / 'bench'
 FROZEN = BENCH / 'frozen'
@@ -426,11 +427,11 @@ def provenance(out, m):
             'toolchains': m.get('toolchains'), 'seed': m['hash_entropy']['bytes'], 'in_tree': in_tree(m)}
 
 
-def tools():
+def tools(timing_cpu=TIMING_CPU):
     cpu = [line for line in capture('lscpu').splitlines() if not line.startswith('CPU(s) scaling MHz:')]
     result = {'kernel': capture('uname', '-srvmo'), 'cpu': '\n'.join(cpu),
-              'build_affinity': sorted(os.sched_getaffinity(0)), 'measurement_cpu': 5}
-    policy = Path('/sys/devices/system/cpu/cpu5/cpufreq')
+              'build_affinity': sorted(os.sched_getaffinity(0)), 'measurement_cpu': timing_cpu}
+    policy = Path(f'/sys/devices/system/cpu/cpu{timing_cpu}/cpufreq')
     result['cpu_policy'] = {name: p.read_text().strip() for name in
                             ('scaling_governor', 'scaling_min_freq', 'scaling_max_freq', 'energy_performance_preference')
                             if (p := policy / name).is_file()}

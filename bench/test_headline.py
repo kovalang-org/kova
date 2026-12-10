@@ -6,8 +6,10 @@ import gzip
 import io
 import json
 from pathlib import Path
+import random
 import sys
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
@@ -20,6 +22,10 @@ from results_summary import BENCH, read_receipt
 def setUpModule():
     # The shared host's timing tool, wherever the tests run.
     unittest.enterModuleContext(mock.patch.object(board, 'SHARED_HOST', True))
+    # An x86-64 Linux machine with every toolchain, wherever the tests run.
+    unittest.enterModuleContext(mock.patch.object(board, 'platform', SimpleNamespace(
+        system=lambda: 'Linux', machine=lambda: 'x86_64')))
+    unittest.enterModuleContext(mock.patch.object(board, 'shutil', SimpleNamespace(which=lambda tool: f'/usr/bin/{tool}')))
 
 FLAGS = ['--no-default-config', '-march=x86-64', '-O2', '-ffp-contract=off', '-lm']
 # CPU ms per round: Kova is 10-12% slower than C on nbody and level on sort; level with Rust; faster than Go on
@@ -117,10 +123,14 @@ class HeadlineTest(unittest.TestCase):
         self.assertIn('- Kova: `kova build --release`\n', text)
         self.assertIn('runtime safety checks on', text)
         self.assertIn('**Compiler:** `4ce910cc4` (ReleaseFast)', text)
-        self.assertIn('Example CPU; Linux 7.2.13; timing CPU 5, governor powersave; bench mode', text)
+        self.assertIn('**Host:** Example CPU (Linux 7.2.13), shared host.', text)
+        self.assertIn('Example CPU; Linux 7.2.13; timing CPU 5, governor powersave; shared host, bench mode', text)
         self.assertIn('test jobs held', text)
         self.assertIn('- Load at the start of timing: load average: 1.00, 1.00, 1.00; at the end: load average: 2.00, '
-                      '1.50, 1.00.', text)
+                      '1.50, 1.00; highest 1-minute load during timing 2.00.', text)
+        # The ratios lead, before any absolute time.
+        self.assertLess(text.index('## Ratios'), text.index('## CPU time'))
+        self.assertIn("## Ratios\n\nThe figures to compare between machines are these", text)
         self.assertIn('at the start of timing, after bench mode compacted memory: 100; at the end: 90.', text)
         self.assertIn('- Target CPU: every lane builds for the baseline x86-64 instruction set', text)
         self.assertIn('integer overflow wraps, because Cargo\'s release profile turns overflow checks off', text)
@@ -215,6 +225,25 @@ class HeadlineTest(unittest.TestCase):
         readme = (BENCH.parent / 'README.md').read_text()
         self.assertIn(headline.readme_summary(data), readme)
 
+    def test_containerfile_pins_the_published_toolchains(self):
+        """bench/Containerfile gives a reader the published receipt's Zig, Go, Rust and Clang, and the project's Zig."""
+        path = BENCH / 'results/headline.json.gz'
+        if not path.exists():
+            self.skipTest('no published headline receipt')
+        tools = read_receipt(path)['prepare']['tools']
+        text = (BENCH / 'Containerfile').read_text()
+        pins = dict(line.removeprefix('ARG ').split('=', 1) for line in text.splitlines() if line.startswith('ARG '))
+        self.assertEqual(tools['go'].split()[2].split('-')[0], f'go{pins["GO"]}')
+        self.assertEqual(tools['rustc'].split()[1], pins['RUST'])
+        self.assertEqual(tools['cargo'].split()[1], pins['RUST'])
+        self.assertEqual(tools['clang'].split()[2], pins['LLVM'])
+        self.assertEqual(tools['zig'], pins['ZIG'])
+        from remote_run import ZIG, ZIG_LINUX_X64_SHA256
+        self.assertEqual((pins['ZIG'], pins['ZIG_SHA256']), (ZIG, ZIG_LINUX_X64_SHA256))
+        # The distribution, and so the C library, of the receipt's host.
+        self.assertIn('FROM registry.fedoraproject.org/fedora:43\n', text)
+        self.assertIn('.fc43.', tools['kernel'])
+
     def test_system_reference_from_a_full_receipt(self):
         data = receipt()
         data['config']['reps'] = 3
@@ -233,6 +262,31 @@ class HeadlineTest(unittest.TestCase):
         self.assertEqual(headline.span(.993, 1.005), '0.99–1.01×')
         self.assertEqual(headline.span(1.04, 1.07), '1.04–1.07×')  # exact values stay put
         self.assertEqual(headline.span(.996, .999), '0.99–1.00×')
+
+    def test_figure_lies_within_its_range_on_a_noisy_run(self):
+        def data(rows):
+            """A receipt of C / Kova round ratios per row, Kova at 100 ms every round."""
+            samples = lambda ratios: [dict(lane=lane, series=0, round=i, cpu_us=cpu) for i, r in enumerate(ratios)
+                                      for lane, cpu in (('native', 100_000), ('c-handwritten', round(r * 100_000)))]
+            return dict(config=dict(reps=len(rows[0])), prepare=dict(rows={f'r{i}': {} for i in range(len(rows))}),
+                        results={f'r{i}': dict(samples=samples(r), errors={}, spread=[{}]) for i, r in enumerate(rows)})
+
+        # Three rows fast in two rounds each, each in another round; every round's own median is 1.00×, while the
+        # median row is 0.88×. The range is the same median of the rows' lowest and highest rounds.
+        noisy = [(1, .88, .88), (.88, 1, .88), (.88, .88, 1), (1, 1, 1), (1, 1, 1)]
+        c = headline.comparison(data(noisy), 'c-handwritten')
+        self.assertEqual((round(c['median'], 6), *(round(v, 6) for v in c['spread'])), (.88, .88, 1))
+        self.assertEqual(headline.figure(c, 'C'), "C: the median workload takes 0.88× Kova's CPU time (rounds "
+                                                  "0.88–1.00×) across 5 workloads, too close to call.")
+        rng = random.Random(1)
+        for _ in range(500):
+            reps, n = rng.randint(3, 5), rng.randint(1, 9)
+            receipt_ = data([[rng.uniform(.7, 1.3) for _ in range(reps)] for _ in range(n)])
+            receipt_['results'] = {k: dict(r, samples=[dict(s, cpu_us=round(s['cpu_us'] * rng.uniform(.8, 1.2)))
+                                                       for s in r['samples']]) for k, r in receipt_['results'].items()}
+            c = headline.comparison(receipt_, 'c-handwritten')
+            self.assertLessEqual(c['spread'][0], c['median'] + 1e-12)
+            self.assertLessEqual(c['median'], c['spread'][1] + 1e-12)
 
 
 class HeadlineRunTest(unittest.TestCase):
@@ -286,7 +340,8 @@ class HeadlineRunTest(unittest.TestCase):
     def test_other_modes_plan_the_same_rows_and_lanes(self):
         """--headline leaves the default, --full and --pair configurations as they were."""
         common_conf = dict(pair=None, compile_only=['10k', '30k', '100k', 'llm_server', 'http_tls'], smoke=False,
-                           build_only=False, runtime_only=False, burst=False, bench_mode='auto')
+                           build_only=False, runtime_only=False, burst=False, bench_mode='auto', machine='shared',
+                           timing_cpu=5)
         expected = {
             (): dict(common_conf, only=board.inputs.select(None, False), full=False, quiet=False, cached=True, reps=3,
                      build_reps=1),
@@ -304,6 +359,126 @@ class HeadlineRunTest(unittest.TestCase):
                 for key in ('kova', 'argv'):
                     conf.pop(key)
                 self.assertEqual(conf, deepcopy(want))
+
+
+
+class PlainMachineTest(unittest.TestCase):
+    """A machine without the shared-host marker: a reader's Linux, a CI runner, a container."""
+
+    def setUp(self):
+        self.enterContext(mock.patch.object(board, 'SHARED_HOST', False))
+
+    def run_main(self, out, *opts):
+        argv = ['bench.py', str(out), '--kova', sys.executable, *opts]
+        with mock.patch.object(sys, 'argv', argv), redirect_stdout(io.StringIO()), \
+                redirect_stderr(io.StringIO()) as stderr, \
+                mock.patch.object(board.sp, 'run', return_value=mock.Mock(returncode=0)) as run, \
+                mock.patch.object(board.os, 'execv') as execv, \
+                mock.patch.object(board.os, 'sched_setaffinity') as pin, \
+                mock.patch.object(board, 'timing_cpu', return_value=3), \
+                mock.patch.object(board, 'run_timing', return_value=0) as timing:
+            try:
+                code = board.main()
+            except SystemExit as e:
+                code = e.code
+        return code, run, execv, pin, timing, stderr.getvalue()
+
+    def test_headline_runs_its_steps_directly_and_times_on_one_cpu(self):
+        with TemporaryDirectory() as d:
+            out = Path(d) / 'run'
+            code, run, execv, pin, timing, _ = self.run_main(out, '--headline')
+            self.assertEqual(code, 0)
+            conf = board.read(out / 'config.json')
+            self.assertEqual((conf['machine'], conf['timing_cpu'], conf['quiet'], board.mode(conf)),
+                             ('plain', 3, True, 'headline'))
+            self.assertFalse(board.counted(conf))
+            run.assert_called_once_with([*board.SCRIPT, '_prepare', out])
+            execv.assert_not_called()
+            pin.assert_called_once_with(0, {3})
+            timing.assert_called_once_with(out, conf, None)
+
+    def test_smoke_runs_anywhere_without_the_queue(self):
+        for opts in (['--smoke'], ['--headline', '--smoke'], ['--smoke', '--only', 'sort'], ['--smoke', '--full']):
+            with self.subTest(opts=opts), TemporaryDirectory() as d:
+                out = Path(d) / 'run'
+                code, run, execv, pin, _, _ = self.run_main(out, *opts)
+                self.assertEqual(code, 0)
+                self.assertEqual([c.args[0] for c in run.call_args_list],
+                                 [[*board.SCRIPT, '_prepare', out], [*board.SCRIPT, '_timing', out]])
+                execv.assert_not_called()
+                pin.assert_not_called()
+
+    def test_shared_host_modes_are_refused_by_name(self):
+        for opts in ([], ['--quiet'], ['--full'], ['--pair', sys.executable], ['--headline', '--hold-tests']):
+            with self.subTest(opts=opts), TemporaryDirectory() as d:
+                code, run, *_, stderr = self.run_main(Path(d) / 'run', *opts)
+                self.assertEqual(code, 2)
+                run.assert_not_called()
+                self.assertIn('shared host', stderr)
+                if '--hold-tests' not in opts:
+                    self.assertIn('A plain machine runs --smoke and --headline', stderr)
+
+    def test_other_platforms_are_refused(self):
+        with TemporaryDirectory() as d, mock.patch.object(board.platform, 'machine', return_value='aarch64'):
+            code, run, *_, stderr = self.run_main(Path(d) / 'run', '--headline', '--smoke')
+        self.assertEqual(code, 2)
+        run.assert_not_called()
+        self.assertIn('x86-64 Linux programs', stderr)
+
+    def test_missing_toolchains_are_named_before_anything_runs(self):
+        found = lambda tool: None if tool in ('go', 'cargo', 'rustc') else f'/usr/bin/{tool}'
+        for opts in (['--headline'], ['--headline', '--smoke']):
+            with self.subTest(opts=opts), TemporaryDirectory() as d, mock.patch.object(board.shutil, 'which', found):
+                code, run, *_, stderr = self.run_main(Path(d) / 'run', *opts)
+                self.assertEqual(code, 2)
+                run.assert_not_called()
+                self.assertIn('these are not on PATH: cargo (Rust with Cargo), rustc (Rust with Cargo), go (Go). '
+                              'Install them, or run in the image of bench/Containerfile', stderr)
+
+    def test_timing_cpu_is_the_fastest_highest_numbered(self):
+        with TemporaryDirectory() as d, mock.patch.object(board, 'CPU_SYSFS', Path(d)), \
+                mock.patch.object(board.os, 'sched_getaffinity', return_value={0, 1, 2, 3, 4}):
+            self.assertEqual(board.timing_cpu(), 4)  # no cpufreq: the highest-numbered
+            for cpu, khz in [(0, 5000000), (1, 5000000), (2, 3800000), (3, 3800000)]:
+                (Path(d) / f'cpu{cpu}/cpufreq').mkdir(parents=True)
+                (Path(d) / f'cpu{cpu}/cpufreq/cpuinfo_max_freq').write_text(f'{khz}\n')
+            self.assertEqual(board.timing_cpu(), 1)  # a performance core of a hybrid CPU
+            # A container's cpuset: only the CPUs it may use count, down to one.
+            for allowed, cpu in [({0, 2, 3}, 0), ({2, 3}, 3), ({9}, 9)]:
+                with mock.patch.object(board.os, 'sched_getaffinity', return_value=allowed):
+                    self.assertEqual(board.timing_cpu(), cpu)
+
+    def plain(self, load_1m, cpus=4):
+        data = receipt()
+        data['config'].update(machine='plain', hold_tests=False)
+        data['host'].update(isolated=False, cpus=cpus, affinity=[3])
+        data['prepare']['tools'].update(measurement_cpu=3, cpu_policy=dict(
+            scaling_governor='schedutil', scaling_min_freq='400000', scaling_max_freq='4200000'))
+        for r in data['results'].values():
+            r['series'][0]['load_end'] = f'12:00 up 1 day, load average: {load_1m:.2f}, 1.50, 1.00'
+        return data
+
+    def test_receipt_and_page_are_marked(self):
+        text = headline.render(self.plain(1.5))
+        self.assertIn('**Host:** Example CPU (Linux 7.2.13), plain machine.', text)
+        self.assertIn('timing CPU 3, governor schedutil, 0.40–4.20 GHz; plain machine: pinned to that CPU, other work '
+                      'not kept off it.', text)
+        self.assertIn('highest 1-minute load during timing 1.50 on 4 CPUs.', text)
+        self.assertNotIn('the machine was busy', text)
+        self.assertNotIn('bench mode', text.split('## How it was built and run')[1].split('## Between rounds')[0])
+
+    def test_busy_machine_warns(self):
+        # Other work on more than half the CPUs, beside the run itself.
+        self.assertIsNone(headline.busy_warning(self.plain(3.0)))
+        warning = headline.busy_warning(self.plain(3.01))
+        self.assertIn('the machine was busy: the 1-minute load average reached 3.01 during timing, on 4 CPUs', warning)
+        self.assertIn(f'**Warning:** {warning}', headline.render(self.plain(3.01)))
+        smoke = self.plain(9)
+        smoke['config']['smoke'] = True
+        self.assertIsNone(headline.busy_warning(smoke))
+        shared = receipt()
+        shared['host']['cpus'] = 1
+        self.assertIsNone(headline.busy_warning(shared))
 
 
 if __name__ == '__main__':

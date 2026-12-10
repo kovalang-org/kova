@@ -24,6 +24,7 @@ HERE = Path(__file__).resolve().parent
 from frozen.replay import replay_steps, sandbox
 from frozen.reference import environment, toolchain
 from build_scale.gen import write_package
+from shared_host import SHARED_HOST
 
 SIZES = {'10k': 10_000, '30k': 30_000, '100k': 100_000}
 ONLY = (*SIZES, 'llm_server', 'http_tls')
@@ -316,7 +317,7 @@ def delegated_build(scope, argv, **kwargs):
 def scope(script, raw, jobs, smoke):
     path = raw / 'plan.json'
     path.write_text(json.dumps(dict(jobs=jobs, smoke=smoke), indent=2) + '\n')
-    parent = ['--slice=kova-heavy.slice'] if smoke else []
+    parent = ['--slice=kova-heavy.slice'] if smoke and SHARED_HOST else []
     uid = os.getuid()
     env = dict(os.environ)
     env.setdefault('XDG_RUNTIME_DIR', f'/run/user/{uid}')

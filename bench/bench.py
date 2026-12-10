@@ -6,6 +6,8 @@ from datetime import datetime
 import json
 import os
 from pathlib import Path
+import platform
+import shutil
 import statistics
 import subprocess as sp
 import sys
@@ -22,7 +24,7 @@ import results_summary
 import spills
 import scoreboard_inputs as inputs
 from scoreboard_inputs import digest
-from shared_host import SHARED_HOST, TIMING_ONLY
+from shared_host import SHARED_HOST, TIMING_CPU, TIMING_ONLY
 
 HEAVY = ROOT / 'tools/heavy.sh'
 EVENTS = ('cycles:u', 'instructions:u', 'branch-misses:u')
@@ -32,6 +34,7 @@ ENV = {'PATH': os.environ['PATH'], 'LC_ALL': 'C', 'TZ': 'UTC',
 SCRIPT = [sys.executable, '-B', str(Path(__file__).resolve())]
 NOISY, NOISY_FULL = .05, .03  # spread flagged; --full repeats a row over its limit
 DRIFT = .10  # Kova via C live / cached CPU beyond this is flagged
+CPU_SYSFS = Path('/sys/devices/system/cpu')
 RUN_TIMEOUT = 300  # s per program run; the longest full input takes about 35 s
 
 
@@ -45,7 +48,7 @@ def read(path):
     return json.loads(path.read_text())
 
 
-def native(out, kova, src, name, timed):
+def native(out, kova, src, name, counted):
     out.mkdir(parents=True)
     selected = out / 'selected.jsonl'
     output_flags = build_output_flags(kova)
@@ -54,7 +57,7 @@ def native(out, kova, src, name, timed):
     tmp.mkdir()
     env = dict(ENV, CC='/bin/false', TMPDIR=str(tmp), XDG_CACHE_HOME=str(out / 'cache'))
     build_perf = out / 'compile.perf'
-    full = perf(build_perf, ('instructions:u',), command) if timed else command
+    full = perf(build_perf, ('instructions:u',), command) if counted else command
     with (out / 'build.log').open('w') as log:
         p = sp.run(full, cwd=out, env=env, stdout=sp.PIPE, stderr=log, text=True, timeout=180)
     if p.returncode:
@@ -73,7 +76,7 @@ def native(out, kova, src, name, timed):
     allocation = spills.decode(selected, out / 'selected.bin', out / 'functions.jsonl')
     return {'exe': str(exe), 'sha256': digest(exe), 'build': command, 'env': env,
             'bytes': exe.stat().st_size, 'code_bytes': code_bytes, 'static': vars(allocation),
-            'compile': counts(build_perf, ('instructions:u',)) if timed else {}}
+            'compile': counts(build_perf, ('instructions:u',)) if counted else {}}
 
 
 def reference_info(package, lane):
@@ -148,7 +151,7 @@ def prepare(out, conf):
                                    extra_graphs if not conf['pair'] else (), frozen_build if not conf['pair'] else ())
                 if frozen_runtime or frozen_build or extra_graphs else None)
     frozen = inputs.provenance(out, manifest) if manifest else None
-    tools = inputs.tools()
+    tools = inputs.tools(conf['timing_cpu'])
     cache = (references.collect(results_summary.read_receipt(results_summary.LATEST))
              if conf['cached'] and not conf['smoke'] else None)
     launcher = inputs.build_launcher(out) if runtime else None
@@ -176,7 +179,7 @@ def prepare(out, conf):
             for lane, path in [('native', conf['kova']), ('base', conf['pair'])]:
                 if path and 'source' not in errors:
                     try:
-                        lanes[lane] = native(package / lane, path, src, name, not conf['smoke'])
+                        lanes[lane] = native(package / lane, path, src, name, counted(conf) and not conf['smoke'])
                     except (OSError, ValueError, sp.SubprocessError) as e:
                         errors[lane] = str(e)
             wanted, refs = runtime_references(name, keys, conf, tools, frozen['manifest'] if graph else None, cache)
@@ -220,12 +223,12 @@ def usage_counts(path):
     return dict(wall_ns=wall, user_us=user, sys_us=system, cpu_us=user + system, max_rss_kib=rss)
 
 
-def sample(out, action, lane, binary, launcher, tag, timed):
+def sample(out, action, lane, binary, launcher, tag, timed, counted=True):
     log = out / f'{tag}-{lane}'
     exe = binary['exe']
     env = dict(ENV, **action.get('env', {}))
     cmd, env = inputs.launch(launcher, exe, action['argv'], binary, log, env)
-    full = perf(log.with_suffix('.perf'), EVENTS, cmd) if timed else cmd
+    full = perf(log.with_suffix('.perf'), EVENTS, cmd) if timed and counted else cmd
     evidence = log.with_suffix('.usage' if timed else '.threads')
     env['SCORE_USAGE_LOG' if timed else 'SCORE_THREADS_LOG'] = str(evidence)
     p = sp.run(full, env=env, cwd=out, stdin=sp.DEVNULL, capture_output=True, timeout=RUN_TIMEOUT)
@@ -243,7 +246,7 @@ def sample(out, action, lane, binary, launcher, tag, timed):
     else:
         rec['stdout'] = output.decode()
     if timed:
-        rec.update(usage_counts(evidence), **counts(log.with_suffix('.perf'), EVENTS))
+        rec.update(usage_counts(evidence), **(counts(log.with_suffix('.perf'), EVENTS) if counted else {}))
     else:
         peak = int(evidence.read_text())
         if peak <= 0:
@@ -305,7 +308,7 @@ def measure(out, key, conf, prep, series):
                 if lane in result['errors'] or lane in result['excluded']:
                     continue
                 try:
-                    s = sample(here, action, lane, lanes[lane], launcher, f'{series}-{round_}', True)
+                    s = sample(here, action, lane, lanes[lane], launcher, f'{series}-{round_}', True, counted(conf))
                     result['samples'].append(dict(s, series=series, round=round_,
                                                   variable_work=action.get('benchmark') == 'zoo_batch'))
                 except inputs.NotComparable as e:
@@ -314,7 +317,7 @@ def measure(out, key, conf, prep, series):
                     result['errors'][lane] = str(e)
                 save(path, result)
         rows = [s for s in result['samples'] if s['series'] == series]
-        noise = {lane: {e: spread(values(samples, e)) for e in EVENTS[:2]}
+        noise = {lane: {e: spread(values(samples, e)) for e in (EVENTS[:2] if counted(conf) else ('cpu_us',))}
                  for lane in valid if lane not in result['excluded']
                  and (samples := [s for s in rows if s['lane'] == lane])}
         result.setdefault('spread', []).append(noise)
@@ -440,9 +443,11 @@ def report(data, previous):
             head_rows.append((label, 'pass' if first else '—', len(samples),
                               (check or {}).get('peak_threads_observed', '—'), *measurements,
                               cell([s['work'] * 1e9 / s['wall_ns'] for s in samples])))
-            instrument.append((inputs.marked(key, pkg.get('source_changed')), label, *(cell(values(samples, e)) for e in EVENTS),
-                               relative(lane, 'cycles:u'), relative(lane, 'instructions:u'),
-                               ' → '.join(f'**{v:.1%}**' if v > limit else f'{v:.1%}' for v in spreads)))
+            if counted(conf):
+                instrument.append((inputs.marked(key, pkg.get('source_changed')), label,
+                                   *(cell(values(samples, e)) for e in EVENTS),
+                                   relative(lane, 'cycles:u'), relative(lane, 'instructions:u'),
+                                   ' → '.join(f'**{v:.1%}**' if v > limit else f'{v:.1%}' for v in spreads)))
             if action['kind'] in ('text', 'loc') and first:
                 aux.append((key, label, first['work'], first.get('physical_lines', '—'),
                             cell([s['walk_ns_per_item'] for s in samples if 'walk_ns_per_item' in s])))
@@ -498,8 +503,9 @@ def report(data, previous):
         'Threads are sampled during the untimed oracle run (`--full`, `--smoke`); short-lived threads can be missed.',
         *([f"Spread over {limit:.0%} (flagged): {', '.join(noisy)}."] if noisy else []),
         '## Headline: CPU time and peak RSS', *headline,
-        '## Instruments', f'Spread is the larger of cycle and instruction spreads; over {limit:.0%} is bold.',
-        table('Action,Lane,Cycles:u,Instructions:u,Branch misses:u,Cycle ratio,Instruction ratio,Spread', instrument),
+        *(['## Instruments', f'Spread is the larger of cycle and instruction spreads; over {limit:.0%} is bold.',
+           table('Action,Lane,Cycles:u,Instructions:u,Branch misses:u,Cycle ratio,Instruction ratio,Spread',
+                 instrument)] if counted(conf) else []),
         '## Native compile and code size',
         table(','.join(('Action', 'Lane', 'Compile instructions:u', 'ELF bytes', 'Executable segment bytes', *spills.COLUMNS,
                        'Frame memory ops in loops')), static),
@@ -530,6 +536,29 @@ def selections(only, runtime_only, full):
 def mode(conf):
     return ('smoke' if conf['smoke'] else 'pair' if conf['pair'] else 'full' if conf['full'] else
             'headline' if conf.get('headline') else 'quiet' if conf['quiet'] else 'shared')
+
+
+def counted(conf):
+    """Whether timed runs take hardware counters (`perf stat`): on a shared host only. A plain machine reads CPU time
+    and memory from wait4 alone, so it needs no perf, which a container or a distribution's default
+    perf_event_paranoid often forbids. A receipt without `machine` comes from a shared host."""
+    return conf.get('machine', 'shared') == 'shared'
+
+
+def timing_cpu():
+    """The CPU a plain machine times on: of the CPUs this process may use, the one with the highest maximum frequency
+    (a performance core of a hybrid CPU), the highest-numbered among equals (CPU 0 takes most interrupts)."""
+    def top(cpu):
+        try:
+            return int((CPU_SYSFS / f'cpu{cpu}/cpufreq/cpuinfo_max_freq').read_text())
+        except (OSError, ValueError):
+            return 0
+    return max(os.sched_getaffinity(0), key=lambda cpu: (top(cpu), cpu))
+
+
+def queued(token):
+    """A step's command prefix: through heavy.sh's `token` on a shared host, directly on a plain machine."""
+    return [HEAVY, token, '--'] if SHARED_HOST else []
 
 
 def run_step(out, conf, prep, step, args):
@@ -632,6 +661,8 @@ def run_timing(out, conf, previous):
                         return 1
         write_report()
     write_report()
+    if conf.get('headline') and (warning := headline_summary.busy_warning(data)):
+        print(f'bench: WARNING: {warning}', file=sys.stderr, flush=True)
     live = sum(len(pkg['live']) for pkg in prep['packages'].values()) + sum(
         len(row['live']) for row in prep['build_rows'].values())
     print(f'bench: {len(results) - runtime_blocked}/{len(results)} runtime actions passed; '
@@ -707,8 +738,13 @@ def main():
         except (OSError, ValueError, KeyError) as e:
             p.error(str(e))
         return 0
-    if not SHARED_HOST:
-        p.error(TIMING_ONLY)
+    if (platform.system(), platform.machine()) != ('Linux', 'x86_64'):
+        p.error(f'it measures x86-64 Linux programs (every lane builds for baseline x86-64), and this machine is '
+                f'{platform.system()} {platform.machine()}')
+    if not SHARED_HOST and not (args.smoke or args.headline):
+        p.error(f'{TIMING_ONLY}. A plain machine runs --smoke and --headline (bench/README.md "Run").')
+    if not SHARED_HOST and args.hold_tests:
+        p.error("--hold-tests holds a shared host's test jobs (tools/heavy.sh); this machine is plain and has none")
     if args.output is None or args.kova is None:
         p.error('output and --kova are required to run benchmarks')
     if args.full and args.pair:
@@ -717,6 +753,10 @@ def main():
                           or args.burst):
         p.error('--headline measures a fixed set of rows and lanes; it takes only --smoke, --hold-tests, --reps '
                 'and --previous')
+    if args.headline and (missing := ', '.join(f'{tool} ({what})' for tool, what in headline_summary.TOOLS.items()
+                                               if not shutil.which(tool))):
+        p.error(f'--headline builds and runs every lane, and these are not on PATH: {missing}. Install them, or run '
+                'in the image of bench/Containerfile (bench/README.md "The published toolchains")')
     if args.hold_tests and (args.smoke or not (args.quiet or args.full or args.headline)):
         p.error('--hold-tests requires --quiet or a timed --full or --headline run')
     if args.reps is not None and not (1 if args.build_only else 3) <= args.reps <= 9:
@@ -739,7 +779,8 @@ def main():
                 cached=not long, reps=args.reps or (5 if long else 3),
                 build_reps=1 if args.smoke else args.reps or (5 if long else 1), argv=sys.argv,
                 build_only=args.build_only, runtime_only=args.runtime_only, burst=args.burst,
-                bench_mode=os.environ.get('KOVA_BENCH_MODE', 'auto'))
+                bench_mode=os.environ.get('KOVA_BENCH_MODE', 'auto'), machine='shared' if SHARED_HOST else 'plain',
+                timing_cpu=TIMING_CPU if SHARED_HOST else timing_cpu())
     if args.hold_tests:
         conf['hold_tests'] = True
     if args.headline:
@@ -747,17 +788,22 @@ def main():
         conf.update(headline=True, runtime_only=True, quiet=not args.smoke, cached=False,
                     reps=args.reps or headline_summary.REPS)
     save(out / 'config.json', conf)
-    print(f'Preparing {len(keys)} runtime/build action(s) and {len(extra)} compile-only row(s) in a test scope',
-          flush=True)
-    if sp.run([HEAVY, 'test', '--', *SCRIPT, '_prepare', out]).returncode:
+    print(f'Preparing {len(keys)} runtime/build action(s) and {len(extra)} compile-only row(s)'
+          + (' in a test scope' if SHARED_HOST else ''), flush=True)
+    if sp.run([*queued('test'), *SCRIPT, '_prepare', out]).returncode:
         p.exit(1, 'bench: preparation failed; no timing attempted\n')
     # Keep the validated comparison receipt across preparation and the queue wait.
     if previous is not None:
         save(out / 'previous.json', previous)
     if args.smoke:
         # A child, not an exec: under an outer `heavy.sh test` this PID already owns a scope.
-        print('Timing in one test admission', flush=True)
-        return sp.run([HEAVY, 'test', '--', *SCRIPT, '_timing', out]).returncode
+        print('Checking outputs' + (' in one test admission' if SHARED_HOST else ''), flush=True)
+        return sp.run([*queued('test'), *SCRIPT, '_timing', out]).returncode
+    if not SHARED_HOST:
+        # Every timed program inherits this one CPU, as under `taskset`.
+        print(f'Timing on CPU {conf["timing_cpu"]} of this plain machine', flush=True)
+        os.sched_setaffinity(0, {conf['timing_cpu']})
+        return run_timing(out, conf, previous)
     if not conf['quiet']:
         print('Timing with one measure admission per row series and build round', flush=True)
         return run_timing(out, conf, previous)

@@ -12,7 +12,10 @@ from pathlib import Path
 
 MARKER = Path.home() / '.config/kova/shared-host'
 SHARED_HOST = MARKER.is_file()
-# Why a timing tool (bench/bench.py, bench/baseline_pair.py) refuses another machine: its numbers come from heavy.sh's
-# timing core.
-TIMING_ONLY = (f"it times on a shared host's timing core (tools/heavy.sh measure, CPU 5), and this machine is none: "
-               f'{MARKER} is missing (tools/shared_host.py)')
+# heavy.sh's timing core, kept free of its other work.
+TIMING_CPU = 5
+# Why a shared host's timing mode refuses another machine: its numbers come from heavy.sh's timing core. bench/bench.py's
+# --smoke and --headline run on any x86-64 Linux machine; its other timed modes, bench/baseline_pair.py and
+# bench/core_llvm.py only here.
+TIMING_ONLY = (f"this mode times on a shared host's timing core (tools/heavy.sh measure, CPU {TIMING_CPU}), and this "
+               f'machine is none: {MARKER} is missing (tools/shared_host.py)')

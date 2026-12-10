@@ -154,7 +154,7 @@ class ScoreboardTest(unittest.TestCase):
               mock.patch.object(inputs, 'handwritten', return_value={}), mock.patch.object(inputs, 'port', return_value={}),
               mock.patch.object(inputs, 'seed_rust') as seed_rust):
             conf = dict(only=list(inputs.STANDALONE_OUTPUTS), compile_only=[], runtime_only=False, build_only=False,
-                        kova='kova', cached=False, smoke=True)
+                        kova='kova', cached=False, smoke=True, timing_cpu=5)
             for pair in (None, 'older-kova'):
                 prep = board.prepare(Path(d) / ('pair' if pair else 'live'), dict(conf, pair=pair))
                 self.assertIsNone(prep['frozen'])
@@ -209,7 +209,7 @@ class ScoreboardTest(unittest.TestCase):
               mock.patch.object(inputs, 'seed_rust') as seed_rust):
             rows = ['sort-main', 'map-main', 'lru-main', 'trees-main', 'sieve-main']
             conf = dict(only=rows, compile_only=[], runtime_only=False, build_only=False, kova='kova', cached=False,
-                        smoke=True, pair=None)
+                        smoke=True, pair=None, timing_cpu=5)
             prep = board.prepare(Path(d), conf)
             self.assertTrue(prep['frozen']['in_tree'])
             self.assertEqual(set(prep['rows']), set(rows))

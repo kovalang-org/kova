@@ -1,10 +1,18 @@
 # Kova runtime headline
 
-**Date:** 2026-12-10 · **Benchmark checkout:** `96a8da7d9cbd0b6410e645180f19b3b1d40884be` · **Compiler:** `e9a8ee780` (ReleaseFast) · **Host:** AMD Ryzen 5 8600G w/ Radeon 760M Graphics (Linux 7.2.13-100.fc43.x86_64).
+**Date:** 2026-12-10 · **Benchmark checkout:** `96a8da7d9cbd0b6410e645180f19b3b1d40884be` · **Compiler:** `e9a8ee780` (ReleaseFast) · **Host:** AMD Ryzen 5 8600G w/ Radeon 760M Graphics (Linux 7.2.13-100.fc43.x86_64), shared host.
 
 CPU time (user plus system, not wall time) and peak memory of the same programs in Kova and in hand-written C, Rust and Go, on the 9 workloads written in all four languages: `sort-main`, `map-main`, `lru-main`, `trees-main`, `sieve-main`, `raytrace-main`, `nbody-main`, `spectralnorm-main`, `mandelbrot-main`. These are all the workloads with a hand-written C port; the set follows from which ports exist, not from any result, and every table uses it. The full results (`bench/RESULTS.md`) also compare Kova with Rust and Go on workloads that have no C port.
 
 Every program was built and timed in this session, on one CPU. Each workload ran one untimed output check per program, then 3 rounds back to back; a round runs the four programs once, in an order that rotates from round to round, and checks each output.
+
+## Ratios
+
+The figures to compare between machines are these: each language's CPU time relative to Kova's, all four measured on the same CPU in the same session. Absolute times, in the tables below, depend on the CPU. Each figure is the median of the workloads' ratios, the median row of [CPU time](#cpu-time); its range is the same median of their lowest and of their highest round, from [Between rounds](#between-rounds).
+
+- C: the median workload takes 0.96× Kova's CPU time (rounds 0.94–0.99×) across 9 workloads.
+- Rust: the median workload takes 1.03× Kova's CPU time (rounds 1.03–1.06×) across 9 workloads.
+- Go: the median workload takes 1.55× Kova's CPU time (rounds 1.52–1.58×) across 9 workloads; Kova is faster on 8 of 9, slower on 1 and too close to call on 0.
 
 ## CPU time
 
@@ -53,14 +61,14 @@ Kova programs are optimised release builds with runtime safety checks on: each p
 - What each language checks at run time: Kova checks integer overflow, bounds, handles to removed entries, narrowing conversions, shift amounts and division by zero. Rust checks bounds and division by zero; integer overflow wraps, because Cargo's release profile turns overflow checks off (the ports set no profile and use no `unsafe`). Go checks bounds, nil pointers and division by zero; integer overflow wraps. C checks nothing.
 - Target CPU: every lane builds for the baseline x86-64 instruction set (SSE2, no AVX): Kova by its release default; C, Rust and Go by their toolchains' defaults (Clang `-march=x86-64`, Rust `-Ctarget-cpu=x86-64`, Go `GOAMD64=v1`), which some of the commands above also state.
 - Go runs with `GOMAXPROCS=1`, what Go itself picks on the one CPU the programs run on; its garbage collector's work still counts, as CPU time includes every thread.
-- Toolchains: clang version 21.1.8 (Fedora 21.1.8-6.fc43), rustc 1.98.0 (88d9e12ae 2026-08-18), go version go1.26.10-X:nodwarf5 linux/amd64, zig 0.17.1, ldd (GNU libc) 2.42.
-- Host: AMD Ryzen 5 8600G w/ Radeon 760M Graphics; Linux 7.2.13-100.fc43.x86_64; timing CPU 5, governor powersave; bench mode (isolated CPU, cache and memory bandwidth); test jobs held.
-- Load at the start of timing: load average: 0.37, 1.38, 25.84; at the end: load average: 1.27, 1.38, 23.46.
+- Toolchains: clang version 21.1.8 (Fedora 21.1.8-6.fc43), rustc 1.98.0 (88d9e12ae 2026-08-18), cargo 1.98.0 (797e8a9bc 2026-08-05), go version go1.26.10-X:nodwarf5 linux/amd64, zig 0.17.1, ldd (GNU libc) 2.42.
+- Host: AMD Ryzen 5 8600G w/ Radeon 760M Graphics; Linux 7.2.13-100.fc43.x86_64; timing CPU 5, governor powersave, 2.38–5.08 GHz; shared host, bench mode (isolated CPU, cache and memory bandwidth); test jobs held.
+- Load at the start of timing: load average: 0.37, 1.38, 25.84; at the end: load average: 1.27, 1.38, 23.46; highest 1-minute load during timing 1.27.
 - Free 2 MiB blocks (order 9 and up in `/proc/buddyinfo`) at the start of timing, after bench mode compacted memory: 1,432; at the end: 1,453. Fewer than 512 reads as fragmented.
 
 ## Between rounds
 
-Each language's time relative to Kova's, computed from each round alone: the lowest and highest of the 3 rounds, rounded outwards, and what they say. Where they span 1.0×, the difference is too close to call. Each figure below is the median over the workloads, with the range of the same median computed from each round alone.
+Each language's time relative to Kova's, computed from each round alone: the lowest and highest of the 3 rounds, rounded outwards, and what they say. Where they span 1.0×, the difference is too close to call.
 
 | Workload | C / Kova | Rust / Kova | Go / Kova |
 | --- | --- | --- | --- |
@@ -73,10 +81,6 @@ Each language's time relative to Kova's, computed from each round alone: the low
 | `nbody` | 0.85–0.90×<br>Kova slower | 0.58–0.61×<br>Kova slower | 0.92–0.97×<br>Kova slower |
 | `spectralnorm` | 0.96–1.01×<br>too close to call | 1.03–1.06×<br>Kova faster | 1.03–1.07×<br>Kova faster |
 | `mandelbrot` | 0.94–0.99×<br>Kova slower | 1.03–1.06×<br>Kova faster | 1.03–1.07×<br>Kova faster |
-
-- C: the median workload takes 0.96× Kova's CPU time (rounds 0.94–0.97×) across 9 workloads.
-- Rust: the median workload takes 1.03× Kova's CPU time (rounds 1.03–1.06×) across 9 workloads.
-- Go: the median workload takes 1.55× Kova's CPU time (rounds 1.52–1.58×) across 9 workloads; Kova is faster on 8 of 9, slower on 1 and too close to call on 0.
 
 ## User and system time
 
