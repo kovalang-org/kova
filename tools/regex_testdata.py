@@ -6,20 +6,23 @@ case's tests read:
   `std::regex` is translated from: `re2-search.txt` (RE2's search tests, BSD-3-Clause, The Go
   Authors and RE2's) and Glenn Fowler's POSIX tests `basic.dat`, `nullsubexpr.dat` and
   `repetition.dat` (AT&T's licence, kept in the file). Fetched and SHA-256 checked.
-- tests/cases/regex/regex_conformance/src/go_records.kova: what Go's own `regexp` answers for
-  a corpus of patterns and texts, by `regex_go_diff.go` beside this script, run with the Go of
-  that release.
+- tests/cases/regex/regex_conformance_go_N/: what Go's own `regexp` answers for a corpus of
+  patterns and texts, by `regex_go_diff.go` beside this script, run with the Go of that release,
+  in parts that each fit a case's CPU cap when the runtime is sanitized (`go_records.kova`).
+  The parts' test file is the first part's, and their `check.test.kova` regex_conformance's,
+  copied.
 - tests/cases/regex/regex_conformance/src/rust_records.kova: what Rust's `regex` answers for the syntax
   where `std::regex` chose otherwise than Go and Rust has the feature, `\\s` as Unicode's
   White_Space and verbose mode, by `regex_rust_kept/` beside this script (cargo, offline, its
   lock file pinning the crate).
 - tests/cases/regex/regex_exhaustive_N/: RE2's exhaustive tests, `re2-exhaustive.txt.bz2` of the
-  same `regexp/testdata` (64 MB expanded), in parts that each fit a case's CPU cap. RE2 writes
-  each pattern in four forms, as it is and anchored at its start, its end and both, and a part
-  keeps the pattern once, with an FNV-1a hash of the results its four forms record over the
-  block's texts in the modes a program can ask for (the whole text and the leftmost match,
-  leftmost-first, with their groups); `--exhaustive-lines PATTERN` prints what the file records
-  for a pattern a part says disagrees. The parts' test file is the first part's, copied.
+  same `regexp/testdata` (64 MB expanded), in parts that each fit a case's CPU cap when the
+  runtime is sanitized. RE2 writes each pattern in four forms, as it is and anchored at its start,
+  its end and both, and a part keeps the pattern once, with an FNV-1a hash of the results its four
+  forms record over the block's texts in the modes a program can ask for (the whole text and the
+  leftmost match, leftmost-first, with their groups); `--exhaustive-lines PATTERN` prints what the
+  file records for a pattern a part says disagrees. The parts' test file is the first part's,
+  copied.
 
 Each file's text is held in a raw literal over lines, `r\"\"\"`, so its bytes need no escapes. Three
 changes keep the files' meaning and make them fit one: a control character inside a quoted
@@ -55,10 +58,11 @@ FILES = {
     'all_test.go': '3448ea6eadf660d367a73fb19df6ed981ff197f3253d17264aad514a24738165',
 }
 GO_DATA = ROOT / 'tests/cases/regex/regex_conformance/src/data.kova'
-GO_DIFF = ROOT / 'tests/cases/regex/regex_conformance/src/go_records.kova'
-RUST_KEPT = ROOT / 'tests/cases/regex/regex_conformance/src/rust_records.kova'
+CONFORMANCE = ROOT / 'tests/cases/regex/regex_conformance'
+RUST_KEPT = CONFORMANCE / 'src/rust_records.kova'
+GO_DIFF_PARTS = 2
 EXHAUSTIVE = ROOT / 'tests/cases/regex'
-EXHAUSTIVE_PARTS = 4
+EXHAUSTIVE_PARTS = 8
 
 FOWLER_NOTICE = """\
 // Glenn Fowler's regex(3) tests, AT&T Research, as Go keeps them (edited there for RE2's and
@@ -246,18 +250,24 @@ def exhaustive_block(block):
     return lines, len(cores) * 4, sum(len(texts) + 20 for _ in cores)
 
 
+def split(items, cost, n):
+    """`items` in order, in `n` parts of about the same `cost`."""
+    total = sum(cost(item) for item in items)
+    parts, so_far = [[]], 0
+    for item in items:
+        if so_far >= total * len(parts) / n and len(parts) < n:
+            parts.append([])
+        parts[-1].append(item)
+        so_far += cost(item)
+    return parts
+
+
 def exhaustive(go):
     """The parts of re2-exhaustive.txt, each case's `data.kova` by its path, split by blocks so
     each part's cost (texts searched, and patterns made) is about the same."""
     text = bz2.decompress((go / 'testdata/re2-exhaustive.txt.bz2').read_bytes()).decode('utf-8')
     blocks = [exhaustive_block(b) for b in exhaustive_blocks(text)]
-    total = sum(cost for _, _, cost in blocks)
-    parts, cost = [[]], 0
-    for block in blocks:
-        if cost >= total * len(parts) / EXHAUSTIVE_PARTS and len(parts) < EXHAUSTIVE_PARTS:
-            parts.append([])
-        parts[-1].append(block)
-        cost += block[2]
+    parts = split(blocks, lambda block: block[2], EXHAUSTIVE_PARTS)
     test = (EXHAUSTIVE / 'regex_exhaustive_1/src/exhaustive.test.kova').read_text()
     out = {}
     for n, part in enumerate(parts, 1):
@@ -292,8 +302,35 @@ def go_diff(go, scratch):
     records = subprocess.run(
         ['go', 'run', str(ROOT / 'tools/regex_go_diff.go'), str(go)],
         capture_output=True, text=True, check=True, cwd=scratch).stdout
-    return ("// What Go " + GO_RELEASE + "'s `regexp` answers: written by tools/regex_testdata.py with\n"
-            '// tools/regex_go_diff.go, never edited by hand.\n\n' + raw('GO_RECORDS', records))
+    return go_parts(records)
+
+
+def go_parts(records):
+    """Go's records in parts, each case's files by their paths, split at patterns so each part
+    checks about as many texts; a part's `TEXTS` is how many it checks (a pattern Go refuses has
+    none)."""
+    patterns = []
+    for line in records.rstrip('\n').split('\n'):
+        if line.startswith('p'):
+            patterns.append([])
+        patterns[-1].append(line)
+    parts = split(patterns, len, GO_DIFF_PARTS)
+    test = (CONFORMANCE.parent / 'regex_conformance_go_1/src/go.test.kova').read_text()
+    check = (CONFORMANCE / 'src/check.test.kova').read_text()
+    out = {}
+    for n, part in enumerate(parts, 1):
+        case = CONFORMANCE.parent / f'regex_conformance_go_{n}'
+        texts = sum(len(lines) - 1 for lines in part)
+        out[case / 'src/go_records.kova'] = (
+            f"// Part {n} of {len(parts)} of what Go {GO_RELEASE}'s `regexp` answers: written by\n"
+            '// tools/regex_testdata.py with tools/regex_go_diff.go, never edited by hand.\n\n'
+            f'const TEXTS: usize = {texts}\n\n'
+            + raw('GO_RECORDS', '\n'.join(line for lines in part for line in lines)))
+        out[case / 'src/go.test.kova'] = test
+        out[case / 'src/check.test.kova'] = check
+        out[case / 'kova.toml'] = f'name = "regex_conformance_go_{n}"\nversion = "0.1.0"\n'
+        out[case / 'internals.txt'] = 'std::regex\n'
+    return out
 
 
 def rust_kept(scratch):
@@ -320,7 +357,7 @@ def main():
         if args.exhaustive_lines is not None:
             exhaustive_lines(go, args.exhaustive_lines)
             return
-        want = {GO_DATA: go_data(go), GO_DIFF: go_diff(go, scratch), RUST_KEPT: rust_kept(scratch),
+        want = {GO_DATA: go_data(go), RUST_KEPT: rust_kept(scratch), **go_diff(go, scratch),
                 **exhaustive(go)}
     stale = []
     for path, text in want.items():

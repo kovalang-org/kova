@@ -1,0 +1,301 @@
+// `std::regex`'s DFAs and one-pass tables against its NFA simulation, on random patterns and
+// random texts from a fixed seed: every search a program can make, with its groups, by a
+// pattern with its DFAs and table, one with a budget of a few states (some of them built, some
+// not) that runs the backtracker wherever it can, and one with none and no backtracker, must
+// agree; and where a pattern has a one-pass table, the table and the backtracker must read the
+// groups of every match as NFA simulation over the match does. The patterns are split
+// over several cases, each drawing from its own seed (`seed.kova`) to stay under a case's CPU
+// time when the runtime is sanitized. This file is the same in every part.
+import std::random
+import std::regex
+import std::testing
+
+const PATTERNS: usize = 1125
+const TEXTS: usize = 12
+
+// Pieces of patterns: characters and classes, and the assertions.
+const ATOMS: [_]String = [
+    "a",
+    "b",
+    "c",
+    "_",
+    r"\x20",
+    r"\n",
+    "é",
+    "世",
+    "s",
+    "k",
+    r"\x{FFFD}",
+    ".",
+    r"\d",
+    r"\w",
+    r"\s",
+    r"\W",
+    r"\S",
+    "[a-c]",
+    "[^ab]",
+    "[[:alpha:]]",
+    r"\pL",
+    r"[^\n]",
+    "[ék]",
+    "(?i:s)",
+    "(?i:k)",
+    "(?i:é)",
+]
+const ASSERTIONS: [_]String = ["^", "$", r"\A", r"\z", r"\b", r"\B"]
+const REPEATS: [_]String = ["*", "+", "?", "{0,2}", "{1,3}", "{2}", "*?", "+?", "??", "{1,2}?"]
+const FLAGS: [_]String = ["(?m)", "(?s)", "(?i)", "(?U)", "(?ms)"]
+
+// Pieces of texts: those of the patterns, folded forms, and broken UTF-8.
+const UNITS: [_]String = [
+    "a",
+    "b",
+    "c",
+    "_",
+    " ",
+    "\n",
+    "é",
+    "É",
+    "世",
+    "s",
+    "S",
+    "k",
+    "K",
+    "\u{17F}",
+    "\u{212A}",
+    "1",
+    "\u{FFFD}",
+    "\xFF",
+    "\xE2\x82",
+    "\xC3",
+    "ab",
+    "ba",
+]
+
+fn pick(rng: mut random::PredictableGenerator, items: []String) String in items {
+    return items[rng->below(items.len())]
+}
+
+// A random pattern of nesting at most `depth`, written to `out`.
+fn gen(rng: mut random::PredictableGenerator, depth: usize, out: mut String) {
+    let roll: usize = rng->below(usize(10))
+    if depth == 0 || roll < 3 {
+        if rng->below(usize(5)) == 0 {
+            out->append(pick(mut rng, ASSERTIONS))
+        } else {
+            out->append(pick(mut rng, ATOMS))
+        }
+        return
+    }
+    if roll < 6 {
+        // A concatenation.
+        let n: usize = 2 + rng->below(usize(3))
+        for _ in 0..<n {
+            gen(mut rng, depth - 1, mut out)
+        }
+        return
+    }
+    if roll < 8 {
+        // An alternation, an empty side now and then.
+        out->append("(?:")
+        let n: usize = 2 + rng->below(usize(2))
+        for i in 0..<n {
+            if i > 0 {
+                out->append("|")
+            }
+            if rng->below(usize(6)) != 0 {
+                gen(mut rng, depth - 1, mut out)
+            }
+        }
+        out->append(")")
+        return
+    }
+    if roll < 9 {
+        out->append("(?:")
+        gen(mut rng, depth - 1, mut out)
+        out->append(")")
+        out->append(pick(mut rng, REPEATS))
+        return
+    }
+    // A group that captures, with flags now and then, repeated now and then.
+    out->append("(")
+    if rng->below(usize(3)) == 0 {
+        out->append(pick(mut rng, FLAGS))
+    }
+    gen(mut rng, depth - 1, mut out)
+    out->append(")")
+    if rng->below(usize(3)) == 0 {
+        out->append(pick(mut rng, REPEATS))
+    }
+}
+
+fn text(rng: mut random::PredictableGenerator) String {
+    var out: String = ""
+    let n: usize = rng->below(usize(9))
+    for _ in 0..<n {
+        out->append(pick(mut rng, UNITS))
+    }
+    return out
+}
+
+fn made(pattern: String, budget: regex::Budget) ?regex::Regex {
+    let re: regex::Regex!regex::SyntaxError = regex::make_regex(pattern, regex::PERL, budget)
+    if re.error != null {
+        return null
+    }
+    return re
+}
+
+fn span(m: ?regex::Match) String {
+    if m == null {
+        return "-"
+    }
+    return "${m.start}-${m.end}"
+}
+
+// A match with every group: start and end of each, `-` for one that took no part.
+fn written(re: regex::Regex, g: ?regex::Groups) String {
+    if g == null {
+        return "-"
+    }
+    var out: String = "${g.start}-${g.end}"
+    for i in u32(1)..=re.prog.groups {
+        let sp: regex::GroupSpan = g.table.span(i)
+        if sp.start == regex::NO_SPAN {
+            out->append(" -")
+        } else {
+            out->append(" ${g.start + usize(sp.start)}-${g.start + usize(sp.end)}")
+        }
+    }
+    return out
+}
+
+// Whether the one-pass table, where the pattern has one, and the backtracker then read the
+// groups of the match `s[start..<end]` as NFA simulation over the match does. (Where it has
+// none, the searches of the budget of a few states read every match's groups by the
+// backtracker.)
+fn onepass_agrees(re: regex::Regex, s: String, start: usize, end: usize) bool {
+    if !re.onepass.built() {
+        return true
+    }
+    var slots: [64]u32 = [64]u32.filled(regex::NO_SPAN)
+    if !re.onepass.run(re.prog, s, start, end, mut slots) {
+        return false
+    }
+    var best: List<usize> = List<usize>.new()
+    if !re.prog.groups_in(s, start, end, mut best) {
+        return false
+    }
+    // The backtracker wherever it can run, on any text.
+    let plan: regex::Backtrack = re.prog.plan_backtrack(0xFFFFFFFFFFFFFFFF)
+    var back: List<usize> = List<usize>.new()
+    let how: regex::Search = regex::Search{
+        anchored: true,
+        to_end: false,
+        longest: false,
+        ncap: best.len(),
+    }
+    if !re.prog.backtrack(plan, s, start, end, how, mut back) || back != best {
+        return false
+    }
+    for i in 2..<best.len() {
+        if best[i] == regex::NO_POS {
+            if slots[i - 2] != regex::NO_SPAN {
+                return false
+            }
+        } else if usize(slots[i - 2]) + start != best[i] {
+            return false
+        }
+    }
+    return true
+}
+
+// Every search of `s` by `re`, written out, with a `!` after a match whose groups the one-pass
+// table or the backtracker reads otherwise than NFA simulation.
+fn searches(re: regex::Regex, s: String) String {
+    var out: String = "${re.found_in(s)} ${re.matches_whole(s)} ${span(re.whole_match(s))} ${span(re.first_match(s))} ["
+    for m in re.all_matches(s) {
+        out->append(" ${m.start}-${m.end}")
+    }
+    out->append(
+        " ] groups ${written(re, re.whole_groups(s))}, ${written(re, re.first_groups(s))} [",
+    )
+    for g in re.all_groups(s) {
+        out->append(" ${written(re, g)}")
+        if !onepass_agrees(re, s, g.start, g.end) {
+            out->append("!")
+        }
+    }
+    out->append(" ] at")
+    // Inside a character too.
+    for at in 0..=s.len() {
+        out->append(" ${span(re.match_at(s, at))} ${written(re, re.groups_at(s, at))};")
+    }
+    return out
+}
+
+test "the DFAs agree with NFA simulation on random patterns and texts" {
+    var rng: random::PredictableGenerator = random::PredictableGenerator.new(SEED)
+    let none: regex::Budget = regex::Budget{ states: 0, bytes: 0, work: 0, visited: 0 }
+    let few: regex::Budget = regex::Budget{
+        states: 6,
+        bytes: 1 << 20,
+        work: 1 << 20,
+        visited: 0xFFFFFFFFFFFFFFFF,
+    }
+    var failures: List<String> = List<String>.new()
+    var built: usize = 0
+    var with_groups: usize = 0
+    var onepass: usize = 0
+    var checked: usize = 0
+    for _ in 0..<PATTERNS {
+        var pattern: String = ""
+        let depth: usize = 1 + rng->below(usize(4))
+        gen(mut rng, depth, mut pattern)
+        let dfa: ?regex::Regex = made(pattern, regex::BUDGET)
+        if dfa == null {
+            continue
+        }
+        let nfa: ?regex::Regex = made(pattern, none)
+        let some: ?regex::Regex = made(pattern, few)
+        if nfa == null || some == null {
+            failures->push("${pattern}: refused under a budget only")
+            continue
+        }
+        if dfa.dfas.forward.built() && dfa.dfas.reverse.built() && dfa.dfas.earliest.built() {
+            built += 1
+        }
+        if dfa.prog.groups > 0 {
+            with_groups += 1
+        }
+        if dfa.onepass.built() {
+            onepass += 1
+        }
+        for _ in 0..<TEXTS {
+            let s: String = text(mut rng)
+            let want: String = searches(nfa, s)
+            let have: String = searches(dfa, s)
+            let mixed: String = searches(some, s)
+            checked += 1
+            if have != want || mixed != want {
+                if failures.len() < 20 {
+                    failures->push(
+                        "${pattern} on \"${s}\":\n  nfa ${want}\n  dfa ${have}\n  few ${mixed}",
+                    )
+                } else {
+                    failures->push("")
+                }
+            }
+        }
+    }
+    if failures.len() > 0 {
+        panic("${failures.len()} disagreements:\n${failures.join("\n")}")
+    }
+    // Most patterns have all three DFAs.
+    testing::expect(built * 10 > PATTERNS * 9)
+    testing::expect(checked * 10 > PATTERNS * TEXTS * 9)
+    // Patterns with groups are many, and a part of them one-pass.
+    testing::expect(with_groups * 4 > PATTERNS)
+    testing::expect(onepass * 10 > with_groups)
+    testing::expect(onepass * 10 < with_groups * 9)
+}

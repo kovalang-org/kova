@@ -1,0 +1,127 @@
+// What the tests of RE2's and Fowler's files share beyond `check.test.kova`, which the cases
+// checking Go's records also hold.
+import std::regex
+
+// Whether `prog` finds a match in `s` in the mode `how`, asking only that.
+fn found(prog: regex::Program, s: String, how: regex::Search) bool {
+    var slots: List<usize> = List<usize>.new()
+    let yes_no: regex::Search = regex::Search{
+        anchored: how.anchored,
+        to_end: how.to_end,
+        longest: how.longest,
+        ncap: 0,
+    }
+    return prog.search(s, 0, yes_no, mut slots)
+}
+
+// The groups the one-pass table reads in the match `s[start..<end]`, as `find` writes them; `-`
+// where the pattern has no table or it can't read the match.
+fn onepass_find(re: regex::Regex, s: String, start: usize, end: usize) String {
+    var slots: [64]u32 = [64]u32.filled(regex::NO_SPAN)
+    if !re.onepass.built() || !re.onepass.run(re.prog, s, start, end, mut slots) {
+        return "-"
+    }
+    var out: String = "${start}-${end}"
+    for i in 0..<usize(re.prog.groups) {
+        if slots[2 * i] == regex::NO_SPAN {
+            out->append(" -")
+        } else {
+            out->append(" ${start + usize(slots[2 * i])}-${start + usize(slots[2 * i + 1])}")
+        }
+    }
+    return out
+}
+
+// Whether the one-pass table, where the pattern has one, and the backtracker then read the
+// groups of the match `s[start..<end]` as NFA simulation over the match does. (Where it has
+// none, the searches of `FEW_STATES` read every match's groups by the backtracker.)
+fn onepass_agrees(re: regex::Regex, s: String, start: usize, end: usize) bool {
+    if !re.onepass.built() {
+        return true
+    }
+    var best: List<usize> = List<usize>.new()
+    if !re.prog.groups_in(s, start, end, mut best) {
+        return false
+    }
+    var want: String = "${start}-${end}"
+    var i: usize = 2
+    for i < best.len() {
+        if best[i] == regex::NO_POS {
+            want->append(" -")
+        } else {
+            want->append(" ${best[i]}-${best[i + 1]}")
+        }
+        i += 2
+    }
+    // The backtracker wherever it can run, on any text.
+    let plan: regex::Backtrack = re.prog.plan_backtrack(0xFFFFFFFFFFFFFFFF)
+    var back: List<usize> = List<usize>.new()
+    let how: regex::Search = regex::Search{
+        anchored: true,
+        to_end: false,
+        longest: false,
+        ncap: best.len(),
+    }
+    return (
+        onepass_find(re, s, start, end) == want
+        && re.prog.backtrack(plan, s, start, end, how, mut back)
+        && back == best
+    )
+}
+
+// Every search of `s` by `re` a program can make, written out, with a `!` after a match whose
+// groups the one-pass table or the backtracker reads otherwise than NFA simulation.
+fn searches(re: regex::Regex, s: String) String {
+    var out: String = "${re.found_in(s)} ${re.matches_whole(s)} ${span(re.whole_match(s))} ${span(re.first_match(s))} ["
+    for m in re.all_matches(s) {
+        out->append(" ${m.start}-${m.end}")
+    }
+    out->append(
+        " ] groups ${written(re, re.whole_groups(s))}, ${written(re, re.first_groups(s))} [",
+    )
+    for g in re.all_groups(s) {
+        out->append(" ${written(re, g)}")
+        if !onepass_agrees(re, s, g.start, g.end) {
+            out->append("!")
+        }
+    }
+    out->append(" ] at")
+    for at in 0..=s.len() {
+        out->append(" ${span(re.match_at(s, at))} ${written(re, re.groups_at(s, at))};")
+    }
+    return out
+}
+
+// Checks that the pattern's DFAs agree with its NFA simulation on every search of each of
+// `texts`, with all its DFAs, a few, and none; gives how many DFAs it has.
+fn compare_engines(
+    pattern: String,
+    syntax: u16,
+    texts: []String,
+    failures: mut List<String>,
+) usize {
+    let dfa: regex::Regex!regex::SyntaxError = regex::make_regex(pattern, syntax, regex::BUDGET)
+    let few: regex::Regex!regex::SyntaxError = regex::make_regex(pattern, syntax, FEW_STATES)
+    let nfa: regex::Regex!regex::SyntaxError = regex::make_regex(pattern, syntax, NO_DFA)
+    if dfa.error != null || few.error != null || nfa.error != null {
+        failures->push("${pattern}: refused")
+        return 0
+    }
+    for s in texts {
+        let want: String = searches(nfa, s)
+        let have: String = searches(dfa, s)
+        let mixed: String = searches(few, s)
+        if have != want || mixed != want {
+            failures->push(
+                "${pattern} on ${quote(s)}:\n  nfa ${want}\n  dfa ${have}\n  few ${mixed}",
+            )
+        }
+    }
+    var built: usize = 0
+    for d in [dfa.dfas.forward, dfa.dfas.reverse, dfa.dfas.earliest] {
+        if d.built() {
+            built += 1
+        }
+    }
+    return built
+}

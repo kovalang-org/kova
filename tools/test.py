@@ -213,7 +213,8 @@ ROUTES = (
     # The parser, its limits and the searches, about 11 CPU-s together; main's whole corpus runs the differential and
     # exhaustive cases.
     Route('regex', r'lib/std/regex/', cases=('=regex_limit_length', '=regex_limit_depth', '=regex_limit_repeat',
-                                             '=regex_limit_size', '=regex_parse', '=regex_search')),
+                                             '=regex_limit_size', '=regex_limit_class', '=regex_parse',
+                                             '=regex_search')),
 )
 
 
