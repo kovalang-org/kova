@@ -1,0 +1,231 @@
+// A match's table of groups and the assertions the one-pass table and the backtracker test:
+// the text's edges, line feeds, word characters, non-ASCII and broken UTF-8 beside a position;
+// names read by their keys; groups a match didn't take read as missing.
+import std::regex
+import std::testing
+import std::utf8
+
+// The one-pass table's reading of `s[start..<end]` as a whole match, the text around it seen
+// by the assertions: `none` where there is none, else each group's start and end, `-` for one
+// that took no part.
+fn onepass_reading(re: regex::Regex, s: String, start: usize, end: usize) String {
+    var slots: [64]u32 = [64]u32.filled(regex::NO_SPAN)
+    if !re.onepass.run(re.prog, s, start, end, mut slots) {
+        return "none"
+    }
+    var out: String = ""
+    for i in 0..<(usize(re.prog.groups) * 2) {
+        if slots[i] == regex::NO_SPAN {
+            out->append(" -")
+        } else {
+            out->append(" ${start + usize(slots[i])}")
+        }
+    }
+    return out
+}
+
+// The same reading by NFA simulation, or by the backtracker where `back`.
+fn search_reading(re: regex::Regex, s: String, start: usize, end: usize, back: bool) String {
+    var best: List<usize> = List<usize>.new()
+    let found: bool
+    if back {
+        let plan: regex::Backtrack = re.prog.plan_backtrack(0xFFFFFFFFFFFFFFFF)
+        let how: regex::Search = regex::Search{
+            anchored: true,
+            to_end: false,
+            longest: false,
+            ncap: usize(re.prog.groups + 1) * 2,
+        }
+        found = re.prog.backtrack(plan, s, start, end, how, mut best)
+    } else {
+        found = re.prog.groups_in(s, start, end, mut best)
+    }
+    if !found {
+        return "none"
+    }
+    var out: String = ""
+    for i in 2..<best.len() {
+        if best[i] == regex::NO_POS {
+            out->append(" -")
+        } else {
+            out->append(" ${best[i]}")
+        }
+    }
+    return out
+}
+
+test "the one-pass table and the backtracker test assertions as NFA simulation, on every span" {
+    let patterns: [_]String = [
+        r"\A(a*)",
+        r"(a*)\z",
+        r"(\A)",
+        r"(\z)",
+        r"(?m)^(a*)",
+        r"(?m)(a*)$",
+        r"(?m)^($)",
+        r"(\b)",
+        r"(\B)",
+        r"\b(a+)\b",
+        r"\B(a*)\B",
+        r"(?s)(.)\b",
+        r"(?s)\B(.)",
+        r"(?m)(?s)(.)$",
+        r"(?m)(?s)^(.)",
+    ]
+    let texts: [_]String = [
+        "",
+        "a",
+        "aa a",
+        "a\n",
+        "\na",
+        "a\r\na",
+        "\r\n",
+        "éa",
+        "aé",
+        "a\xFF",
+        "\xFFa",
+        "\xE2\x82a",
+        "a\xE2\x82",
+        "_a\u{FFFD}",
+        "世\n世",
+    ]
+    var matched: usize = 0
+    var refused: usize = 0
+    var failures: List<String> = List<String>.new()
+    for pattern in patterns {
+        let re: regex::Regex = regex::Regex.new(pattern)
+        testing::expect(re.onepass.built())
+        for s in texts {
+            // Every start, inside a character too, as `groups_at` takes; every end a search
+            // from it can reach, a whole character (or broken sequence) at a time.
+            for start in 0..=s.len() {
+                var end: usize = start
+                for {
+                    let want: String = search_reading(re, s, start, end, false)
+                    let one: String = onepass_reading(re, s, start, end)
+                    let back: String = search_reading(re, s, start, end, true)
+                    if one != want || back != want {
+                        failures->push(
+                            "${pattern} on \"${s}\" ${start}..<${end}: nfa ${want}, one-pass ${one}, backtracker ${back}",
+                        )
+                    } else if want == "none" {
+                        refused += 1
+                    } else {
+                        matched += 1
+                    }
+                    let unit: ?utf8::Decoded = utf8::get(s, end)
+                    if unit == null {
+                        break
+                    }
+                    end += unit.encoded_length
+                }
+            }
+        }
+    }
+    if failures.len() > 0 {
+        panic("${failures.len()} disagreements:\n${failures.join("\n")}")
+    }
+    testing::expect(matched > 100)
+    testing::expect(refused > 100)
+}
+
+test "\\A and \\z are the edges of the whole text, not of a search from a later start" {
+    let first: regex::Regex = regex::Regex.new(r"\A(?P<w>a)")
+    var starts: List<String> = List<String>.new()
+    for g in first.all_groups("aaa") {
+        starts->push("${g.start}:${g.group("w")}")
+    }
+    testing::expect_eq(starts.join(" "), "0:a")
+    testing::expect_eq(first.groups_at("aaa", 1), null)
+    let last: regex::Regex = regex::Regex.new(r"(?P<w>a)\z")
+    testing::expect_eq(last.groups_at("aaa", 1), null)
+    let at: ?regex::Groups = last.groups_at("aaa", 2)
+    if at == null {
+        panic("no match")
+    }
+    testing::expect_eq(at.group("w"), "a")
+    // The empty text is both edges.
+    let empty: ?regex::Groups = regex::Regex.new(r"\A(?P<e>)\z").whole_groups("")
+    if empty == null {
+        panic("no match")
+    }
+    testing::expect_eq(empty.group("e"), "")
+}
+
+test "names that share a start, short and long, are read apart" {
+    let re: regex::Regex = regex::Regex.new(
+        r"(?P<abcdefg>.)(?P<abcdefgh>.)(?P<abcdefghi>.)(?P<abcdefghij>.)(?P<abcdXXXXXX>.)(?P<a>.)",
+    )
+    let hit: ?regex::Groups = re.whole_groups("123456")
+    if hit == null {
+        panic("no match")
+    }
+    testing::expect_eq(hit.group("abcdefg"), "1")
+    testing::expect_eq(hit.group("abcdefgh"), "2")
+    testing::expect_eq(hit.group("abcdefghi"), "3")
+    testing::expect_eq(hit.group("abcdefghij"), "4")
+    testing::expect_eq(hit.group("abcdXXXXXX"), "5")
+    testing::expect_eq(hit.group("a"), "6")
+    // A long name's key keeps its first 4 bytes, the first highest, for the panic's list.
+    testing::expect_eq(regex::key_text(regex::name_key("abcdefghij")), "abcd…")
+    testing::expect_eq(regex::key_text(regex::name_key("zyxwvuts")), "zyxwvuts")
+    testing::expect_eq(regex::name_key("abcdefghié"), 0)
+    testing::expect_eq(regex::name_key("éabcdefghi"), 0)
+}
+
+test "a match reads only its own groups: none, one, or 32, none left from the match before" {
+    let none: regex::Regex = regex::Regex.new("ab")
+    var count: usize = 0
+    for g in none.all_groups("abab") {
+        testing::expect_eq(g.text, "ab")
+        testing::expect_eq(g.table.span(1), regex::NO_GROUP)
+        count += 1
+    }
+    testing::expect_eq(count, 2)
+    let one: regex::Regex = regex::Regex.new(r"(?P<x>a)|b")
+    var ones: List<String> = List<String>.new()
+    for g in one.all_groups("abab") {
+        ones->push("${g.optional("x").clone() ?? "-"}")
+    }
+    testing::expect_eq(ones.join(" "), "a - a -")
+    // 32 groups, each match taking one: every other reads missing.
+    var pattern: String = "(?:"
+    let letters: String = "abcdefghijklmnopqrstuvwxyzABCDEF"
+    for i in 0..<32 {
+        if i > 0 {
+            pattern->append("|")
+        }
+        pattern->append("(?P<g${i + 1}>${letters[i..<i + 1]})")
+    }
+    pattern->append(")")
+    let many: regex::Regex = regex::Regex.new(pattern)
+    testing::expect_eq(many.prog.groups, 32)
+    testing::expect(many.onepass.built())
+    var seen: usize = 0
+    for g in many.all_groups("aFbE") {
+        var took: List<String> = List<String>.new()
+        for i in 1..=32 {
+            let v: ?String = g.optional("g${i}")
+            if v != null {
+                took->push("g${i}=${v}")
+            }
+        }
+        testing::expect_eq(took.len(), 1)
+        seen += 1
+    }
+    testing::expect_eq(seen, 4)
+    let last: ?regex::Groups = many.whole_groups("F")
+    if last == null {
+        panic("no match")
+    }
+    testing::expect_eq(last.optional("g32"), "F")
+    testing::expect_eq(last.optional("g1"), null)
+    // The backtracker's matches alike: `(.*) (.*)` isn't one-pass.
+    let split: regex::Regex = regex::Regex.new(r"(?:(?P<a>a)|(?P<b>b))(?P<l>.*) (?P<r>.*)")
+    testing::expect(!split.onepass.built())
+    var pairs: List<String> = List<String>.new()
+    for g in split.all_groups("a x\nb y") {
+        pairs->push("${g.optional("a").clone() ?? "-"}${g.optional("b").clone() ?? "-"}")
+    }
+    testing::expect_eq(pairs.join(" "), "a- -b")
+}
