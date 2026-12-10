@@ -7,6 +7,7 @@
 # number of connections that sent a request, any other GET its path without the `/`, and a
 # POST the length of its body. Prints `ready` once it listens.
 import http.server
+import socketserver
 import ssl
 import sys
 
@@ -49,7 +50,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
 context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
 context.minimum_version = ssl.TLSVersion.TLSv1_3
 context.load_cert_chain(chain, key)
-server = http.server.HTTPServer(("127.0.0.1", port), Handler)
+# Not http.server's HTTPServer: between binding and listening it looks up the host's name,
+# which takes 20 s on some machines (a macOS runner), and a connection meanwhile is refused.
+server = socketserver.TCPServer(("127.0.0.1", port), Handler)
 server.socket = context.wrap_socket(server.socket, server_side=True)
 print("ready", flush=True)
 server.serve_forever()

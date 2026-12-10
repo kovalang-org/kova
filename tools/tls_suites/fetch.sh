@@ -10,17 +10,23 @@ limbo_rev=b12423782a88abead01141fa6582254e3eb49e74
 bogo_rev=784fcafc464b219638e1e7dcad923d7476093ab0
 bogo_sum=2c5c15d661a782095676744b033ab733628e3f1fe4b9fcac09d1912248c796a1
 
+# Suites that start together on an empty cache each fetch into a file of their own, then move
+# it into place: one never moves away another's half-checked download.
 fetch() {
   local url=$1 sum=$2 file=$3
   if [ ! -f "$file" ] || ! echo "$sum  $file" | sha256sum -c --quiet - 2>/dev/null; then
     mkdir -p "$(dirname "$file")"
-    if ! curl -sSfL -o "$file.tmp" "$url"; then
+    local tmp=$file.$$.tmp
+    if ! curl -sSfL -o "$tmp" "$url"; then
       echo "fetch: $url failed; the suites need the network once, to fill $suites" >&2
-      rm -f "$file.tmp"
+      rm -f "$tmp"
       return 1
     fi
-    echo "$sum  $file.tmp" | sha256sum -c --quiet -
-    mv "$file.tmp" "$file"
+    if ! echo "$sum  $tmp" | sha256sum -c --quiet -; then
+      rm -f "$tmp"
+      return 1
+    fi
+    mv "$tmp" "$file"
   fi
 }
 

@@ -131,6 +131,11 @@ verdicts(run(), **cold)  # Neither override writes a receipt.
 out = run()
 verdicts(out, **warm)
 assert test_counts(out, 10, cached=8) and ': not cached\n' in out, out
+# A report of what the compiler checked changes nothing it sends a test, so the passes stay.
+(work / 'census').mkdir()
+verdicts(run(KOVA_INTERNAL_FACTS_CENSUS=str(work / 'census')), **warm)
+assert any((work / 'census').iterdir())
+verdicts(run(KOVA_INTERNAL_WALK_GROWTH_OOM='off'), **cold)  # One the runtime reads.
 verdicts(run(LD_BIND_NOW='1'), **cold)
 verdicts(run('--seed=17'), **cold)
 verdicts(run('--internal-checked-heap'), **cold)

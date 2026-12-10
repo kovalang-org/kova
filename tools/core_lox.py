@@ -30,7 +30,7 @@ def stable_output(action, output):
 
 def check(kova, out):
     out.mkdir()
-    manifest = score.open_frozen(out, (*score.LOX_ROWS, *DIAGNOSTICS), references=False)
+    actions = json.loads((score.LOX_ORACLE / 'actions.json').read_text())
     package = ROOT / 'bench/lox/kova'
     env = dict(os.environ, LC_ALL='C', XDG_CACHE_HOME=str(out / 'cache'))
     artifacts = {}
@@ -57,8 +57,8 @@ def check(kova, out):
             assert built.returncode == 0, (lane, built)
             artifacts[lane] = (work / 'lox', flag)
     for key in (*score.LOX_ROWS, *DIAGNOSTICS):
-        action = score.action(out, manifest, key) if key in score.LOX_ROWS else manifest['actions'][key]
-        argv = [out / 'final/oracle' / action['input']] if 'input' in action else action['argv']
+        action = actions[score.action_key(key)]
+        argv = [score.LOX_ORACLE / action['input']] if 'input' in action else action['argv']
         stable = {}
         full = key.endswith('/full')
         for lane, (exe, flag) in artifacts.items():

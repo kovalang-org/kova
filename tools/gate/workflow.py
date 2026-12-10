@@ -87,6 +87,11 @@ DESCRIPTION_CHARS = 140
 WAITING = 'waiting for its machine, unless a newer run replaced it'
 # What the macOS image lacks: GNU time and timeout, and the OpenSSL 3 the macOS lane's TLS suites run.
 BREW = ['coreutils', 'gnu-time', 'openssl@3']
+BREW_ENV = {'HOMEBREW_NO_AUTO_UPDATE': '1', 'HOMEBREW_NO_INSTALL_UPGRADE': '1', 'HOMEBREW_NO_INSTALL_CLEANUP': '1'}
+# x86-64 Linux, whose job runs the TLS suites, takes the same OpenSSL from Homebrew, which its image has off the PATH:
+# the suites' expected files are OpenSSL 3.5's, and Ubuntu 24.04's is 3.0, which takes no ML-KEM group nor `-no_ems`,
+# can't date a certificate in the past and words its alerts otherwise.
+LINUXBREW = Path('/home/linuxbrew/.linuxbrew')
 # GitHub keeps a step summary up to 1 MiB.
 SUMMARY_BYTES = 900_000
 
@@ -134,10 +139,12 @@ def setup(directory):
                          f'to the Mac: KOVA_REMOTE_HOST=<the Mac> python3 tools/test.py full --only {only}')
     as_main()
     if sys.platform == 'darwin':
-        subprocess.run(['brew', 'install', '--quiet', *BREW], check=True,
-                       env=dict(os.environ, HOMEBREW_NO_AUTO_UPDATE='1', HOMEBREW_NO_INSTALL_UPGRADE='1',
-                                HOMEBREW_NO_INSTALL_CLEANUP='1'))
+        subprocess.run(['brew', 'install', '--quiet', *BREW], check=True, env=dict(os.environ, **BREW_ENV))
     else:
+        if host_target() == 'linux-x86_64':
+            subprocess.run([LINUXBREW / 'bin/brew', 'install', '--quiet', 'openssl@3'], check=True,
+                           env=dict(os.environ, **BREW_ENV))
+            output('GITHUB_PATH', str(LINUXBREW / 'opt/openssl@3/bin'))
         subprocess.run(['sudo', 'apt-get', 'update', '-qq'], check=True)
         subprocess.run(['sudo', 'apt-get', 'install', '-y', '-qq', '--no-install-recommends', *PACKAGES], check=True)
         subprocess.run(['sudo', 'tee', '/etc/apparmor.d/bwrap'], input=BWRAP_PROFILE, text=True,

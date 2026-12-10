@@ -270,6 +270,21 @@ class ScoreboardTest(unittest.TestCase):
             with self.subTest(graph=graph):
                 inputs.require_frozen_source(m, graph, inputs.file_hashes(src, '*.kova'))
 
+    def test_lox_oracle_is_the_archives(self):
+        try:
+            archive = inputs.frozen_archive()
+        except FileNotFoundError:
+            self.skipTest('frozen C reference not downloaded')
+        m = json.loads(sp.check_output(['tar', '-I', 'zstd', '-xOf', archive, 'final/manifest.json']))
+        actions = json.loads((inputs.LOX_ORACLE / 'actions.json').read_text())
+        files = {p.relative_to(inputs.LOX_ORACLE).as_posix() for p in inputs.LOX_ORACLE.rglob('*') if p.is_file()}
+        self.assertEqual(files, {'actions.json', *(a['input'] for a in actions.values() if 'input' in a)})
+        for key, action in actions.items():
+            with self.subTest(key=key):
+                self.assertEqual(action, m['actions'][key])
+                if 'input' in action:
+                    self.assertEqual(inputs.digest(inputs.LOX_ORACLE / action['input']), m['files']['oracle/' + action['input']])
+
     def test_json_main_remains_comparable_after_result_spelling_change(self):
         files = {f'graphs/json-main/clang/tree/source/json/{name}.kova': 'captured'
                  for name in ('json', 'main', 'parse', 'write')}

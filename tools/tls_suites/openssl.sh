@@ -41,10 +41,18 @@
 # renegotiate (`R` through a FIFO, as `keyupdate`), which the client refuses with
 # no_renegotiation. A TLS 1.3 case that names its suites alone (`-ciphersuites`) takes TLS
 # 1.3 alone (`-tls1_3`), else the server would agree on TLS 1.2.
-# Needs openssl (3.x), python3 (a free port), a C compiler, and a CPU that runs AES-GCM
-# (`crypto::aes_gcm_available()`): openssl.expected is such a machine's, whose client offers it.
+# Needs openssl (3.5 or a later 3.x: openssl.expected holds its answers, and an older one has
+# no ML-KEM group nor `-no_ems`, words its alerts otherwise and fails to make the certificates;
+# OpenSSL 4 words them otherwise too), python3 (a free port), a C compiler, and a CPU that runs
+# AES-GCM (`crypto::aes_gcm_available()`): openssl.expected is such a machine's, whose client offers it.
 # Bash 3.2 (macOS's) takes an empty array under `set -u` as unset: `${a[@]+"${a[@]}"}` expands it.
 set -euo pipefail
+version=$(openssl version)
+minor=$(echo "$version" | sed -n 's/^OpenSSL 3\.\([0-9]*\)\..*/\1/p')
+if [ -z "$minor" ] || [ "$minor" -lt 5 ]; then
+  echo "openssl: needs OpenSSL 3.5 or a later 3.x, found $(command -v openssl): $version" >&2
+  exit 1
+fi
 here=$(cd "$(dirname "$0")" && pwd)
 kova=$(realpath "${1:-$here/../../zig-out/bin/kova}")
 
@@ -136,7 +144,10 @@ until_line() {
 
 # run_keyupdate: the `keyupdate` case, a server whose standard input, a FIFO, sends it `K`,
 # its command for a KeyUpdate that asks for the peer's, once the client's `hello` is in,
-# then the line `ping`.
+# then the line `ping`, a second later: the server reads `K` and `ping` in two reads (one read
+# holding both is taken as the command alone), and its `SSL_do_handshake` line, which would show
+# that it took `K`, stays in its output buffer until it exits, so there is nothing to wait for.
+# The client has 10 s in all.
 run_keyupdate() {
   local case=keyupdate port client client_pid
   port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
@@ -150,7 +161,7 @@ run_keyupdate() {
   client_pid=$!
   until_line "$case.server" '^hello$'
   printf 'K\n' >&3
-  until_line "$case.server" 'SSL_do_handshake'
+  sleep 1
   printf 'ping\n' >&3
   wait "$client_pid" || echo "(status $?)" >>"$case.client"
   until_line "$case.server" "^pong$"

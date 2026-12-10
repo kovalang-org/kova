@@ -64,7 +64,7 @@ class PrivateReferences(unittest.TestCase):
                        'saved["ref"]', "\"grape\"", "'spikes in CPU use'", "'dry run'", '"spikes\' xyz',
                        'stage 2 of the parser', 'a batch of 11 tasks', 'shape/vector',
                        '0xD5, T123_value, x86_64', r'\u{D800}', 'sanitizer thread T0:',
-                       'signed URLs for Amazon S' '3', 'bench/ap' 'e/rust/'):
+                       'signed URLs for Amazon S' '3', 'bench/ap' 'e/rust/', '/hom' 'e/linuxbrew/.linuxbrew'):
             with self.subTest(sample=sample):
                 self.assertEqual(list(refs.matches(sample, refs.PRIVATE_SCAN)), [])
         for sample in ('BRIE' 'F', 'questio' 'n 12', 'questio' 'ns 64a', 'tests/case' 's/err',

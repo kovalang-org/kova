@@ -15,6 +15,9 @@ from lox.oracle import lox_signature
 
 BENCH = ROOT / 'bench'
 FROZEN = BENCH / 'frozen'
+# The Lox rows' and diagnostics' frozen actions (`actions.json`, by action key) and inputs (by their `input`),
+# copied from the archive: tools/core_lox.py checks the interpreter against them where the archive isn't downloaded.
+LOX_ORACLE = FROZEN / 'lox-oracle'
 FROZEN_MAINS = ('sort', 'map', 'lru', 'trees', 'json', 'sieve', 'set')
 # Standalone mains check the same output in every lane and have no frozen graph.
 STANDALONE_OUTPUTS = {

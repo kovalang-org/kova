@@ -33,12 +33,13 @@ pub const Cache = struct {
     pub fn open(a: Allocator, io: Io, env: *const std.process.Environ.Map, package: ?[]const u8, tests: []const Test, graph: ?reach.Graph, backend: build.IoBackend) !?Cache {
         if (std.mem.eql(u8, env.get("KOVA_TEST_FRESH") orelse "", "1")) return null;
         // A loader/allocator override can change what the hosted image executes, and so can
-        // the runtime's internal fault injection.
+        // the runtime's internal fault injection: any internal variable but a report's.
         var vars = env.iterator();
         while (vars.next()) |entry| {
             const name = entry.key_ptr.*;
             if (std.mem.startsWith(u8, name, "LD_") or std.mem.startsWith(u8, name, "DYLD_") or std.mem.startsWith(u8, name, "MIMALLOC_") or
-                std.mem.startsWith(u8, name, "MALLOC_") or std.mem.eql(u8, name, "GLIBC_TUNABLES") or std.mem.startsWith(u8, name, "KOVA_INTERNAL_")) return null;
+                std.mem.startsWith(u8, name, "MALLOC_") or std.mem.eql(u8, name, "GLIBC_TUNABLES") or
+                (std.mem.startsWith(u8, name, "KOVA_INTERNAL_") and !reportOnly(name))) return null;
         }
         for (tests) |t| {
             if (t.io != .real) break;
@@ -344,6 +345,21 @@ comptime {
     std.debug.assert(fields.are(wire.Test, &.{ "note", "seed", "capability", "backend" }));
     std.debug.assert(fields.are(wire.TestIo, &.{ "none", "real", "simulated" }));
     std.debug.assert(fields.are(@FieldType(wire.TestIo, "simulated"), &.{"testdata"}));
+}
+
+/// Internal variables that only have the compiler write a report of what it checked or built:
+/// the tests it sends are the same bytes, and their keys hash those. (A run that writes the
+/// backend report still runs every test, for the report's rows: `runWithCore`'s `receipt`.)
+fn reportOnly(name: []const u8) bool {
+    for ([_][]const u8{
+        "KOVA_INTERNAL_FACTS_CENSUS",
+        "KOVA_INTERNAL_INSTANCE_CENSUS",
+        "KOVA_INTERNAL_BACKEND_REPORT",
+        "KOVA_INTERNAL_OPT_REPORT",
+    }) |report| {
+        if (std.mem.eql(u8, name, report)) return true;
+    }
+    return false;
 }
 
 /// A runtime function whose result depends on the host: a test sent a fragment that names

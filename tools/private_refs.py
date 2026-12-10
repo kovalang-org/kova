@@ -47,7 +47,8 @@ PRIVATE = {
     'private directory': COMPONENT + r'(?:(?<!bench/)ap[e]|re[f]|dryru[n]|spike[s]|agent-lang-w[t])/',
     # A bare `ref` is also a Git ref or a reference in the compiler, not necessarily a path.
     'quoted private directory': r'''(?P<dir_quote>["'`])(?:ap[e]|dryru[n]|spike[s]|agent-lang-w[t])(?P=dir_quote)''',
-    'absolute path': r'(?<![\w./])/(?:hom[e]|var/tm[p])/',
+    # Homebrew's fixed prefix on Linux is the same on every machine, not one of ours.
+    'absolute path': r'(?<![\w./])/(?:hom[e]/(?!linuxbrew/)|var/tm[p]/)',
     # The build and test pipeline itself uses phases numbered zero and one.
     'numbered plan': (r'(?i:\b(?:stage\s+(?:[2-9]|[1-9][0-9]+)|'
                       r'(?:batch|gate)\s+[0-9]+)[a-z]?\b)(?!\s+of\b)'),
