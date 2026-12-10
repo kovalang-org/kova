@@ -1480,6 +1480,9 @@ const Formatter = struct {
         else
             try f.expr(inner);
         for (0..depth) |_| try f.take(&unused, .r_paren, false);
+        // A comment after the last `)` on its line trails the value, as it does after the
+        // pair the formatter writes around a broken value, so formatting twice agrees.
+        if (depth > 0 and !f.hasPending(f.tokens[f.ti - 1].start)) f.last_end = f.tokens[f.ti - 1].end;
         return value;
     }
 
