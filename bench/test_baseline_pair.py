@@ -155,6 +155,7 @@ class BaselinePairTest(unittest.TestCase):
         conf['lanes']['new']['rev'] = 'candidate'
         with (TemporaryDirectory() as folder, redirect_stdout(io.StringIO()),
               patch.object(bp, 'archive', side_effect=archive), patch.object(bp, 'generator'),
+              patch.object(bp, 'present', return_value=set()),
               patch.object(bp.inputs, 'build_launcher', return_value={'exe': 'launcher'}),
               patch.object(bp.inputs, 'tools', return_value={}),
               patch.object(bp, 'compile_runtime', return_value='exe') as compile_runtime):
@@ -171,6 +172,26 @@ class BaselinePairTest(unittest.TestCase):
                 self.assertEqual(build_lanes['base']['hashes'], bp.inputs.file_hashes(base))
                 self.assertEqual(build_lanes['native']['hashes'], bp.inputs.file_hashes(new))
                 self.assertEqual(plan['runtime'][f'{name}-main']['action'], bp.inputs.action(None, None, f'{name}-main'))
+
+    def test_a_package_the_base_cannot_build_is_left_unpaired(self):
+        conf = dict(config(), rows=['sort-main', 'regex_logs-main', 'build_scale/10k'], builds=['10k', 'regex_logs', 'sort'])
+        with patch.object(bp, 'predates', return_value=True) as predates:
+            skipped, rows, builds = bp.unpaired(conf)
+        predates.assert_called_once_with(bp.BASE_REV, bp.NEEDS['regex_logs'][0])
+        self.assertEqual(list(skipped), ['regex_logs'])
+        self.assertIn('predates std::regex', skipped['regex_logs'])
+        self.assertEqual((rows, builds), (['sort-main', 'build_scale/10k'], ['10k', 'sort']))
+        with patch.object(bp, 'predates', return_value=False):
+            self.assertEqual(bp.unpaired(conf), ({}, conf['rows'], conf['builds']))
+        with patch.object(bp, 'predates', side_effect=AssertionError('not selected')):
+            self.assertEqual(bp.unpaired(dict(conf, rows=['sort-main'], builds=['sort']))[0], {})
+        # A checkout that can't tell (it lacks the commit) stops rather than reading the base as older.
+        for code, older in ((0, False), (1, True)):
+            with patch.object(bp.sp, 'run', return_value=bp.sp.CompletedProcess([], code)):
+                self.assertIs(bp.predates('base', 'since'), older)
+        with (patch.object(bp.sp, 'run', return_value=bp.sp.CompletedProcess([], 128)),
+              self.assertRaisesRegex(ValueError, 'exit 128')):
+            bp.predates('base', 'since')
 
     def test_base_revision_must_name_a_commit_and_match_the_base_stamp(self):
         other = 'c' * 40
@@ -209,6 +230,7 @@ class BaselinePairTest(unittest.TestCase):
         conf['lanes']['base']['rev'], conf['lanes']['new']['rev'] = 'start', 'candidate'
         with (TemporaryDirectory() as folder, redirect_stdout(io.StringIO()),
               patch.object(bp, 'archive', side_effect=archive), patch.object(bp, 'generator'),
+              patch.object(bp, 'present', side_effect=lambda rev, paths: set(paths)),
               patch.object(bp.inputs, 'build_launcher', return_value={'exe': 'launcher'}),
               patch.object(bp.inputs, 'tools', return_value={}),
               patch.object(bp, 'compile_runtime', return_value='exe') as compile_runtime):
@@ -252,6 +274,7 @@ class BaselinePairTest(unittest.TestCase):
         with (TemporaryDirectory() as folder, redirect_stdout(io.StringIO()),
               patch.dict(os.environ, KOVA_INTERNAL_OPT='off'), patch.object(bp, 'no_core_dumps'),
               patch.object(bp, 'capture', return_value=bp.BASE_REV), patch.object(bp, 'archive', side_effect=archive),
+              patch.object(bp, 'present', side_effect=lambda rev, paths: set(paths)),
               patch.object(bp, 'generator'), patch.object(bp.inputs, 'tools', return_value={}),
               patch.object(bp.inputs, 'build_launcher', return_value={'exe': 'launcher'}),
               patch.object(bp, 'uptime', return_value=LOAD), patch.object(bp.build_cost, 'uptime', return_value=LOAD),

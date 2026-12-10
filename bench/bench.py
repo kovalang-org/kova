@@ -99,8 +99,9 @@ def runtime_references(name, rows, conf, tools, manifest, cache):
     if conf.get('headline'):
         return [lane for lane in headline_summary.LANES if lane != 'native'], refs
     if manifest is None:
-        # Standalone rows require live ports, without a historical drift gauge.
-        return ['c-handwritten', 'go', 'rust'], refs
+        # Standalone rows require live ports, without a historical drift gauge: Go and Rust always, C where a
+        # qualified C port is registered, so a missing port directory fails its lane rather than dropping it.
+        return ['c-handwritten'] * (name in inputs.HANDWRITTEN) + ['go', 'rust'], refs
     lanes = [lane for lane in inputs.REFERENCES
              if lane in ('clang', 'matched') or inputs.reference_source(name, lane)]
     for lane in lanes:

@@ -50,6 +50,7 @@ KOVA_EDITS = {
     'nbody': ('src/main.kova', 'const STEPS: usize = 5_000_000', 'const STEPS: usize = 5_000_001'),
     'spectralnorm': ('src/main.kova', 'const SIZE: usize = 3200', 'const SIZE: usize = 3201'),
     'mandelbrot': ('src/main.kova', 'const SIZE: usize = 3001', 'const SIZE: usize = 3002'),
+    'regex_logs': ('src/main.kova', 'workers > 65536', 'workers > 65535'),
     'lox': ('src/interpreter.kova', 'Io) Value!Fault {\n    if id == 0 {', 'Io) Value!Fault {\n    if id < 1 {'),
     'loc': ('src/main.kova', 'name == "zig-out"', 'name == "zig-result"'),
     'text_walks': ('src/main.kova', 'const WALKS: u64 = 6', 'const WALKS: u64 = 7'),

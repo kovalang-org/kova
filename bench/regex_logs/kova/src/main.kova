@@ -1,0 +1,181 @@
+import std
+import std::env
+import std::fs
+import std::math
+import std::regex
+import std::stderr
+import std::stdout
+
+const LINE: String = r#"\A[!-~]+ [!-~]+ [!-~]+ \[[0-9]{2}/[A-Za-z]{3}/[0-9]{4}:(?P<hour>[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9] [+-][0-9]{4}\] "[!#$%&'*+.^_\x60|~0-9A-Za-z-]+ (?P<path>(?:[!#-\x5b\x5d-~]|\\[!-~])+) HTTP/[0-9]+\.[0-9]+" (?P<class>[1-5])[0-9]{2} (?P<bytes>[0-9]{1,10}|-) "(?:[ -!#-\x5b\x5d-~]|\\[ -~])*" "(?P<agent>(?:[ -!#-\x5b\x5d-~]|\\[ -~])*)"\z"#
+const BOT: String = r"(?i)bot|crawler|spider"
+
+struct Class {
+    requests: u64 = 0,
+    bytes: u64 = 0,
+}
+
+struct Counts {
+    classes: [6]Class,
+    hours: [24]u64,
+    paths: Map<String, u64>,
+    bots: u64 = 0,
+    malformed: u64 = 0,
+}
+
+struct Row {
+    path: String,
+    requests: u64,
+}
+
+fn Counts.new() Counts {
+    return Counts{
+        classes: [6]Class.filled(Class{ .. }),
+        hours: [24]u64.filled(0),
+        paths: Map<String, u64>.new(),
+        ..
+    }
+}
+
+fn boundary(data: String, offset: usize) usize {
+    var i: usize = offset
+    for i > 0 && i < data.len() && data[i - 1] != '\n' {
+        i += 1
+    }
+    return i
+}
+
+fn (counts: mut Counts)->add_path(path: String, n: u64) {
+    let value: ?mut u64 = mut counts.paths->get(path)
+    if value == null {
+        counts.paths->put(path.clone(), n)
+    } else {
+        value.* += n
+    }
+}
+
+fn scan(data: String, start: usize, end: usize, line_re: regex::Regex, bot: regex::Regex) Counts {
+    var counts = Counts.new()
+    for line in data[start..<end].lines() {
+        let hit: ?regex::Groups = line_re.whole_groups(line)
+        if hit == null {
+            counts.malformed += 1
+            continue
+        }
+        let class: usize = decimal(hit.group("class"))
+        let hour: usize = decimal(hit.group("hour"))
+        let bytes = u64.parse(hit.group("bytes")) ?? 0
+        counts.classes[class].requests += 1
+        counts.classes[class].bytes += bytes
+        counts.hours[hour] += 1
+        counts->add_path(hit.group("path"), 1)
+        if bot.found_in(hit.group("agent")) {
+            counts.bots += 1
+        }
+    }
+    return counts
+}
+
+fn decimal(text: String) usize {
+    let n: ?usize = usize.parse(text)
+    if n == null {
+        panic("not a decimal: ${text}")
+    }
+    return n
+}
+
+fn (counts: mut Counts)->merge(other: Counts) {
+    for i in 1..<6 {
+        counts.classes[i].requests += other.classes[i].requests
+        counts.classes[i].bytes += other.classes[i].bytes
+    }
+    for i in 0..<24 {
+        counts.hours[i] += other.hours[i]
+    }
+    for entry in other.paths.entries() {
+        counts->add_path(entry.key, entry.value)
+    }
+    counts.bots += other.bots
+    counts.malformed += other.malformed
+}
+
+fn (a: Row).rank(b: Row) bool {
+    if a.requests != b.requests {
+        return a.requests > b.requests
+    }
+    return a.path < b.path
+}
+
+fn (counts: Counts).report(io: std::Io) !std::IoError {
+    for class in 1..<6 {
+        let row: Class = counts.classes[class]
+        try stdout::print("status ${class}xx ${row.requests} ${row.bytes}\n", io)
+    }
+    var rows = List<Row>.new()
+    for entry in counts.paths.entries() {
+        rows->push(Row{ path: entry.key.clone(), requests: entry.value })
+    }
+    rows->sort_by(Row.rank)
+    for i in 0..<math::min(rows.len(), 20) {
+        try stdout::print("path ${rows[i].path} ${rows[i].requests}\n", io)
+    }
+    for hour in 0..<24 {
+        try stdout::print("hour ${hour} ${counts.hours[hour]}\n", io)
+    }
+    try stdout::print("bots ${counts.bots}\nmalformed ${counts.malformed}\n", io)
+}
+
+fn analyse(data: String, workers: usize, cpu: std::Cpu) Counts {
+    let line_re = regex::Regex.new(LINE)
+    let bot = regex::Regex.new(BOT)
+    if workers == 1 {
+        return scan(data, 0, data.len(), line_re, bot)
+    }
+    var parts = List<Counts>.new()
+    taskgroup (cpu) {
+        var start: usize = 0
+        for i in 1..<workers {
+            let end: usize = boundary(data, i * data.len() / workers)
+            if end > start {
+                parts->push(spawn scan(data, start, end, line_re, bot))
+            }
+            start = end
+        }
+        if start < data.len() {
+            parts->push(spawn scan(data, start, data.len(), line_re, bot))
+        }
+    }
+    var counts = Counts.new()
+    for part in parts {
+        counts->merge(part)
+    }
+    return counts
+}
+
+fn run(path: String, io: std::Io) u8!std::IoError {
+    let workers: ?usize
+    let value: ?String = env::get("REGEX_LOGS_WORKERS", io)
+    if value != null {
+        workers = usize.parse(value)
+        if workers == null || workers == 0 || workers > 65536 {
+            stderr::print("REGEX_LOGS_WORKERS must be in 1..65536\n", io)
+            return 2
+        }
+    } else {
+        workers = null
+    }
+    let cpu = io.cpu()
+    let n: usize = workers ?? cpu.parallelism()
+    var file = try fs::FileReader.open(path, io)
+    let data: String = try file->read_all(usize.MAX, io)
+    let result: Counts = analyse(data, n, cpu)
+    try result.report(io)
+    return 0
+}
+
+fn main(args: []String, io: std::Io) u8!std::IoError {
+    if args.len() != 2 {
+        stderr::print("usage: regex_logs FILE\n", io)
+        return 2
+    }
+    return try run(args[1], io)
+}

@@ -17,6 +17,7 @@ import bench as board
 import common
 import core_llvm
 import references
+from regex_logs.generate import generate as generate_log
 import scoreboard_inputs as inputs
 from spills import classify, count_body
 
@@ -102,10 +103,10 @@ class ScoreboardTest(unittest.TestCase):
 
     def test_inventory(self):
         rows = inputs.select(None, True)
-        self.assertEqual(len(rows), 40)
+        self.assertEqual(len(rows), 41)
         quick = inputs.select(None, False)
-        self.assertEqual(len(quick), 26)
-        standalone = {'raytrace-main', 'nbody-main', 'spectralnorm-main', 'mandelbrot-main'}
+        self.assertEqual(len(quick), 27)
+        standalone = {'raytrace-main', 'nbody-main', 'spectralnorm-main', 'mandelbrot-main', 'regex_logs-main'}
         self.assertTrue(standalone <= set(quick))
         self.assertTrue(standalone.isdisjoint(core_llvm.ROWS))
         self.assertEqual([k for k in quick if k.startswith('loc/')], ['loc/5000'])
@@ -152,6 +153,7 @@ class ScoreboardTest(unittest.TestCase):
               mock.patch.object(inputs, 'tools', return_value={'cpu': 'example CPU'}), mock.patch.object(board, 'capture'),
               mock.patch.object(board, 'native', return_value={}),
               mock.patch.object(inputs, 'handwritten', return_value={}), mock.patch.object(inputs, 'port', return_value={}),
+              mock.patch.object(inputs, 'generated_log', return_value=Path('access.log')),
               mock.patch.object(inputs, 'seed_rust') as seed_rust):
             conf = dict(only=list(inputs.STANDALONE_OUTPUTS), compile_only=[], runtime_only=False, build_only=False,
                         kova='kova', cached=False, smoke=True, timing_cpu=5)
@@ -161,11 +163,17 @@ class ScoreboardTest(unittest.TestCase):
                 self.assertEqual(set(prep['rows']), set(inputs.STANDALONE_OUTPUTS))
                 for name in inputs.STANDALONE_MAINS:
                     lanes = prep['packages'][name]['lanes']
-                    self.assertEqual(list(lanes), ['native', 'base'] if pair else ['native', 'c-handwritten', 'go', 'rust'])
+                    ports = ['c-handwritten', 'go', 'rust'] if name in inputs.HANDWRITTEN else ['go', 'rust']
+                    self.assertEqual(list(lanes), ['native', 'base'] if pair else ['native', *ports])
+                    self.assertEqual(prep['packages'][name]['errors'], {})
                     self.assertEqual(list(prep['build_rows'][name]['lanes']),
                                      ['native', 'base'] if pair else ['native', 'go', 'rust'])
             frozen.assert_not_called()
             seed_rust.assert_not_called()
+            # A registered C port whose directory is gone fails its lane; it is not dropped.
+            with mock.patch.object(inputs, 'reference_source', return_value=None):
+                prep = board.prepare(Path(d) / 'missing', dict(conf, only=['raytrace-main'], pair=None))
+            self.assertEqual(set(prep['packages']['raytrace']['errors']), {'c-handwritten', 'go', 'rust'})
 
     def test_rows_read_the_in_tree_copy_without_the_frozen_archive(self):
         # Not published: only what needs it stops, saying so, with no fetch command.
@@ -244,6 +252,21 @@ class ScoreboardTest(unittest.TestCase):
             with self.subTest(name=name), self.assertRaisesRegex(ValueError, 'failed checksum oracle'):
                 inputs.oracle(inputs.action(None, None, name), 'base', output)
 
+    def test_generated_log_is_made_once_and_checked_against_its_digest(self):
+        with TemporaryDirectory() as d:
+            out = Path(d)
+            reference = out / 'reference.log'
+            generate_log(reference, 50)
+            want = inputs.digest(reference)
+            path = inputs.generated_log(out, 50, want)
+            self.assertEqual(path, out / 'inputs/access-50.log')
+            path.write_bytes(b'drifted\n')
+            with self.assertRaisesRegex(ValueError, 'differs from the recorded one'):
+                inputs.generated_log(out, 50, want)
+        log = inputs.STANDALONE_OUTPUTS['regex_logs-main']['log']
+        self.assertEqual(inputs.STANDALONE_OUTPUTS['regex_logs-main']['work'], log['lines'])
+        self.assertEqual(inputs.STANDALONE_OUTPUTS['regex_logs-main']['env'], {'REGEX_LOGS_WORKERS': '1'})
+
     def test_binary_oracle_keeps_bytes_in_log_and_digest_in_receipt(self):
         row = inputs.action(None, None, 'mandelbrot-main')
         self.assertRegex(row['expected_sha256'], r'^[0-9a-f]{64}$')
@@ -272,9 +295,10 @@ class ScoreboardTest(unittest.TestCase):
                 package = Path(d) / name
                 package.mkdir()
                 src = inputs.BENCH / name
-                inputs.handwritten(package, src / 'c', None)
-                cc = logged.call_args.args[0]
-                self.assertEqual(cc[4:], ['--no-default-config', '-march=x86-64', '-O2', '-ffp-contract=off', '-lm'])
+                if name in inputs.HANDWRITTEN:
+                    inputs.handwritten(package, src / 'c', None)
+                    cc = logged.call_args.args[0]
+                    self.assertEqual(cc[4:], ['--no-default-config', '-march=x86-64', '-O2', '-ffp-contract=off', '-lm'])
                 for lane, key, value in (('go', 'GOAMD64', 'v1'), ('rust', 'RUSTFLAGS', '-Ctarget-cpu=x86-64')):
                     inputs.port(package, src / lane, lane)
                     call = logged.call_args

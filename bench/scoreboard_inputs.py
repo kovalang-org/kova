@@ -13,6 +13,7 @@ from build_job import logged_failure
 from common import ROOT, capture
 from loc.generate import generate
 from lox.oracle import lox_signature
+from regex_logs.generate import generate as generate_log
 from shared_host import TIMING_CPU
 
 BENCH = ROOT / 'bench'
@@ -35,13 +36,19 @@ C_LANES = ('clang', 'matched')
 NEEDS_ARCHIVE = ('the Kova via C and matched C lanes need the frozen C reference, a private capture '
                  '(bench/README.md, "Frozen C reference")')
 FROZEN_MAINS = ('sort', 'map', 'lru', 'trees', 'json', 'sieve', 'set')
-# Standalone mains check the same output in every lane and have no frozen graph.
+# Standalone mains check the same output in every lane and have no frozen graph. A `log` input is generated where
+# it is read (generated_log) and checked against its digest.
 STANDALONE_OUTPUTS = {
     'raytrace-main': dict(expected='200 112 5089453943324736248\n', work=200 * 112 * 4),
     'nbody-main': dict(expected='-0.169075164\n-0.169083134\n', work=5_000_000),
     'spectralnorm-main': dict(expected='1.274224153\n30417.857888383\n', work=40 * 3200**2),
     'mandelbrot-main': dict(expected_sha256='903950a93b36af655e34a80d30b59177e20d8fd22886db375e87c8f21083d592',
                            work=3001**2),
+    # One worker: rows are timed on one CPU.
+    'regex_logs-main': dict(expected_sha256='4a24ad39abd7bb93f216f7b1522b60b7aeeb2552b9d75575c0de6cd57e56bb99',
+                            work=500_000, env={'REGEX_LOGS_WORKERS': '1'},
+                            log=dict(lines=500_000,
+                                     sha256='6c4eb2f5a7fde58f2205a29ced2d5e8de304807c6dfdffba2bcbf99f841bd42c')),
 }
 # Workloads with a live handwritten C runtime target: aim, maximum (Kova CPU / C CPU).
 C_CPU_TARGETS = {'raytrace-main': (1.5, 2.0)}
@@ -648,9 +655,27 @@ def verify_seed(binary, log):
     return 0
 
 
+def generated_log(out, lines, sha256):
+    """The regex log row's input under `out`: generated once (bench/regex_logs/generate.py, its default seed),
+    then checked against the digest it had when the row's expected output was recorded."""
+    path = out / 'inputs' / f'access-{lines}.log'
+    if not path.exists():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        partial = path.with_suffix('.partial')
+        generate_log(partial, lines)
+        partial.replace(path)
+    if digest(path) != sha256:
+        raise ValueError(f'{path}: the input made by bench/regex_logs/generate.py differs from the recorded one')
+    return path
+
+
 def action(out, m, key):
     if key in STANDALONE_OUTPUTS:
-        return dict(kind='checksum', graph=key, argv=[], **STANDALONE_OUTPUTS[key])
+        a = dict(kind='checksum', graph=key, argv=[], **STANDALONE_OUTPUTS[key])
+        if log := a.pop('log', None):
+            a['argv'] = [str(generated_log(out, **log))]
+            a['input_sha256'] = log['sha256']
+        return a
     a = m['actions'][action_key(key)].copy()
     a['argv'] = a.get('argv', [])
     if 'input' in a:

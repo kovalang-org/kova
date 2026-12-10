@@ -42,8 +42,10 @@ BASE_PACKAGE_REVS = {
     'nbody': '016c0fc1390e46584fa295126315b71edaa46a30',
     'raytrace': 'fbcd8d9c44d207ec99e0e578240abf5b8ccff31b',
 }
-# Other packages introduced after the pinned revision build the candidate source in both lanes.
-SHARED_PACKAGES = frozenset(inputs.STANDALONE_MAINS) - BASE_PACKAGE_REVS.keys()
+# A package the base revision lacks builds the candidate's source in both lanes (`present`). A package whose program
+# needs more than an older compiler offers names the first revision that builds it; with an older base its rows are
+# left unpaired, with the reason, rather than failed.
+NEEDS = {'regex_logs': ('d733de9471684fa57315e1d33ed5d6dfacc5ca07', 'std::regex with groups by name')}
 # Compare spellings without rewriting the sources each compiler actually builds.
 SPELLING = (
     (re.compile(r'->sort(?=\(\s*[^\s)])'), '->sort_by'),
@@ -110,6 +112,31 @@ def revision(name):
         raise ValueError(f'--base-rev {name} names no commit in this repository') from None
 
 
+def present(rev, paths):
+    """Those of `paths` that revision `rev` has."""
+    return set(capture('git', '-C', ROOT, 'ls-tree', '--name-only', rev, '--', *paths).splitlines()) if paths else set()
+
+
+def predates(rev, since):
+    """Whether `rev` lacks commit `since` in its history."""
+    code = sp.run(['git', '-C', ROOT, 'merge-base', '--is-ancestor', since, rev], stderr=sp.DEVNULL).returncode
+    if code not in (0, 1):
+        # Not an older base: this checkout lacks `since` (a shallow clone, say), so it can't tell.
+        raise ValueError(f'git merge-base --is-ancestor {since[:9]} {rev[:9]}: exit {code}')
+    return code == 1
+
+
+def unpaired(conf):
+    """The selected packages the base compiler can't build, with the reason, and the rows and builds left."""
+    base = conf['lanes']['base']['rev']
+    package = {k: name for _, name, keys in inputs.packages() for k in keys}
+    selected = {package.get(k) for k in conf['rows']} | set(conf['builds'])
+    skipped = {name: f'base `{base[:9]}` predates {what} (`{since[:9]}`)' for name, (since, what) in NEEDS.items()
+               if name in selected and predates(base, since)}
+    return (skipped, [k for k in conf['rows'] if package.get(k) not in skipped],
+            [k for k in conf['builds'] if k not in skipped])
+
+
 def archive(dest, rev, paths):
     dest.mkdir(parents=True, exist_ok=True)
     git = sp.Popen(['git', '-C', ROOT, 'archive', rev, *paths], stdout=sp.PIPE)
@@ -149,11 +176,15 @@ def compile_runtime(work, kova, source, *, env, release):
 
 def prepare(out, conf):
     lanes = conf['lanes']
-    rows = set(conf['rows'])
+    skipped, row_keys, build_names = unpaired(conf)
+    conf = dict(conf, rows=row_keys, builds=build_names)
+    rows = set(row_keys)
     packages = {name for _, name, keys in inputs.packages() if rows.intersection(keys)}
     packages.update(name for name in conf['builds'] if name not in build_cost.SIZES)
-    # Another base revision builds its own sources of every package.
-    pinned, shared = ((BASE_PACKAGE_REVS, SHARED_PACKAGES) if lanes['base']['rev'] == BASE_REV else ({}, frozenset()))
+    # Another base revision builds its own sources of every package it has.
+    pinned = BASE_PACKAGE_REVS if lanes['base']['rev'] == BASE_REV else {}
+    own = present(lanes['base']['rev'], [f'bench/{p}/kova' for p in sorted(packages - pinned.keys())])
+    shared = {p for p in packages - pinned.keys() if f'bench/{p}/kova' not in own}
     trees, write = {}, {}
     for lane in LANES:
         trees[lane] = out / 'src' / lane
@@ -216,7 +247,7 @@ def prepare(out, conf):
         if name not in errors:
             # build_cost names the candidate lane `native` and the compared one `base`.
             builds[name] = dict(lanes={'base': specs['base'], 'native': specs['new']}, errors={}, excluded={})
-    return dict(runtime=actions, builds=builds, errors=errors, launcher=launcher, tools=inputs.tools())
+    return dict(runtime=actions, builds=builds, errors=errors, skipped=skipped, launcher=launcher, tools=inputs.tools())
 
 
 def groups(plan):
@@ -493,6 +524,8 @@ def report(out, counter_failure=None):
            '[u] marks user-space fallback; different event scopes are not compared.',
            table('Kind,Tier,Cache,Row,Pairs,' + ','.join(EVENTS) + ',Status', counter_rows(counters))] if counters else []),
         *(['## Failures', table('Row or chunk,Reason', failures)] if failures else []),
+        *(['## Not paired', 'The base compiler predates what these packages need; their rows are left out, not failed.',
+           table('Package,Reason', plan.get('skipped', {}).items())] if plan.get('skipped') else []),
     ]) + '\n'
     home = str(Path.home())
     swaps = [(str(out), '.'), *((str(Path(lanes[lane]['kova']).parents[1]), f'<{lane} install>') for lane in LANES),
@@ -567,7 +600,7 @@ def main():
     p.add_argument('--base', type=Path, required=True, metavar='PREFIX', help='baseline install of --base-rev')
     p.add_argument('--base-rev', default=BASE_REV, metavar='SHA',
                    help=f'baseline revision (default {BASE_REV[:9]}); another revision builds its own sources of every '
-                   'package')
+                   'package it has')
     p.add_argument('--only', nargs='+', action='extend', metavar='ROW',
                    help='runtime rows or packages (scoreboard names, build_scale/10k, build_scale/100k) and build rows ('
                    + ', '.join(BUILD_ROWS) + '); a package name selects both')
@@ -606,6 +639,8 @@ def main():
     plan = read(out / 'plan.json')
     for name, msg in plan['errors'].items():
         print(f'{name}: {msg}', flush=True)
+    for name, msg in plan.get('skipped', {}).items():
+        print(f'{name}: not paired: {msg}', flush=True)
     if args.smoke:
         code = sp.run([HEAVY, 'test', '--', *SCRIPT, '_smoke', out]).returncode
         results = [read(path) for gid in groups(plan) if (path := group_path(out, gid)).exists()]

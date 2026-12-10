@@ -297,7 +297,7 @@ def measure(args):
             lanes, errors = build_lanes(kova, name, keys, work)
             for key in keys:
                 if key in inputs.STANDALONE_OUTPUTS:
-                    action = inputs.action(None, None, key)
+                    action = inputs.action(work, None, key)
                 elif key in actions:
                     action = dict(actions[key], argv=[str(Path(args.inputs).resolve() / a) for a in actions[key]['argv']])
                 else:
