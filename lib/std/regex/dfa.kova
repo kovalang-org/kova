@@ -1,11 +1,20 @@
-// The DFAs of a program, each built whole when the pattern is made and only read afterwards, so
-// a `Regex` needs no cache and no lock. Three of them, as RE2 has (its `dfa.cc` is the design
-// followed here, on classes of code points rather than bytes):
+// The DFAs of a program, built by the searches as they need them, a transition at a time, into
+// tables the `Regex` holds. Three of them, as RE2 has (its `dfa.cc` is the design followed here,
+// on classes of code points rather than bytes):
 // - forward, leftmost-first: where the match ends, its threads in order of priority;
 // - reverse, over the reversed program: where the match that ends there starts, the leftmost;
 // - earliest: whether there is a match at all, which stops at the first.
-// A DFA that would pass its budget isn't built, and the searches it serves run the NFA
-// simulation instead.
+//
+// The three tables lie in one run of memory sized to their budgets (`os::map_zeroed`), mapped
+// by the first search that needs a state and never moved or cleared, so a search reads it with
+// no lock. Each entry goes once from 0, unknown, to its value, and the memory held nothing
+// before, so a search on any processor reads 0 or the value, never anything else. Nor does a
+// word need another written first: a search that sees a new entry may still read 0 in the row
+// it names (arm64 shows another thread's writes in any order), and reads it as any 0. So it
+// needs no ordering at all. On 0 it takes the pattern's lock, builds the state the transition
+// leads to (or finds it built, or finds it in the table now) and writes the entry. Past the
+// budget no state is added: a search that needs a new one goes on by NFA simulation from where
+// it is, with the threads of the state it is in, and the table keeps serving the states it has.
 //
 // A state is the list of instructions its threads go on from, in order of priority, with what
 // the assertions need to know of the character before it, whether a match ended just before
@@ -16,10 +25,11 @@
 // assertion held back; that can reorder threads, so `(?:\b|a)+` on `aa_aaaa` would match
 // `aa` there, where Go's and this NFA simulation match the empty text at 0.)
 import std
+import std::mem
 import std::os
-import std::utf8
+import std::ptr
 
-// The most a DFA may take, past which it isn't built.
+// The most a DFA may take over the life of its `Regex`, past which no state is added.
 struct Budget {
     // States, the dead one included.
     states: usize,
@@ -46,135 +56,228 @@ enum DfaKind implements std::Equality {
     Earliest,
 }
 
-// A DFA ready to search. `trans[s + c]` is the state after state `s` on class `c`, a state
-// named by its first entry; column `stride - 1` is 1 where a match ends at the text's end
-// after `s`. State 0 is dead, the states below `skip_at` are those entered when a match has
-// just ended (the earliest DFA's one: a match was found), and those from `skip_at` up to
-// `special` (none, or the unanchored start where no thread is alive) are left by `skip`, so a
-// search tests one bound a character. No transitions: no DFA.
+// An entry of a table. A state is named by the offset of its row, `stride` entries: one per
+// class, then whether a match ends at the text's end after it (`END_NO`, `END_YES`), then its
+// word (`INFO_TAG`). The tags of an entry say what entering the state it leads to asks beside
+// a table read, so the loop tests one bound a character, `v -% 1 >= INFO_TAG - 1`, which
+// catches unknown, every tag, dead and found.
+const UNKNOWN: u32 = 0
+// The state is entered just after a match ended.
+const MATCH_TAG: u32 = 0x80000000
+// The state has a word, the last of its row, that a search reads on entering it: the bytes it
+// can skip to (a state left on few bytes), or 0 where that isn't known yet.
+const INFO_TAG: u32 = 0x40000000
+const ROW_MASK: u32 = 0x3FFFFFFF
+const DEAD: u32 = 0xFFFFFFFF
+// The earliest DFA's: a match was found.
+const SINK: u32 = 0xFFFFFFFE
+const END_NO: u32 = 1
+const END_YES: u32 = 2
+// The first entries of a table: the start states by `context_index`, unanchored then
+// anchored, and whether the DFA is full.
+const FULL_AT: usize = 8
+const HEAD: usize = 9
+// What a search gives where the DFA can't start (full, or the system has no memory for it):
+// the caller runs another engine.
+const GAVE_UP: usize = 0xFFFFFFFFFFFFFFFE
+
+// Where a DFA's table lies in the memory the three share: `rows` rows of `stride` entries from
+// entry `at`, the first `reserved` rows holding the head. No rows: the searches don't use it,
+// as the program is too large for it, or nothing matches.
 struct Dfa {
-    trans: List<u32>,
+    at: usize,
+    rows: usize,
     stride: usize,
-    special: usize,
-    skip_at: usize,
-    skip: Skip,
-    // The start states by the context before the start, `context_index`: unanchored, then
-    // anchored at the start.
-    starts: [8]u32,
-    states: usize,
-}
-
-// No DFA: the searches it would serve run the NFA simulation.
-fn no_dfa() Dfa {
-    return Dfa{
-        trans: List<u32>.new(),
-        stride: 0,
-        special: 0,
-        skip_at: 0,
-        skip: no_skip(),
-        starts: [0, 0, 0, 0, 0, 0, 0, 0],
-        states: 0,
-    }
-}
-
-// Where a match can start, for a search in the unanchored start with no thread alive: at one
-// of `count` ASCII bytes, found by the runtime's byte search rather than by reading a state a
-// character. A literal prefix is skipped to by its first byte: the runtime's substring search
-// tries every position of a short text, slower than the DFA, and the DFA reads the rest.
-struct Skip {
-    bytes: [3]u8,
-    count: usize,
-}
-
-fn no_skip() Skip {
-    return Skip{ bytes: [0, 0, 0], count: 0 }
-}
-
-// The first place at or after `at` where a match can start, or the text's length. `near`
-// holds where each byte was found last, 0 before the first search of `s`, for searches from
-// places that only grow: each byte's search covers the text once however often the start is
-// left and come back to, within one search of the DFA and across those of an iterator.
-fn (k: Skip).next(s: String, at: usize, near: mut [3]usize) usize {
-    var best: usize = s.len()
-    for j in 0..<k.count {
-        if near[j] <= at {
-            near[j] = at + os::find_byte(s[at..], k.bytes[j])
-        }
-        if near[j] < best {
-            best = near[j]
-        }
-    }
-    return best
-}
-
-// Gives the DFA a `Skip` where its unanchored start, the same state in every context, is left
-// only on at most 3 ASCII bytes (a literal prefix's first, the first letter of `(?i)abc` in
-// both cases, those of `ab|cd`), and numbers that state last below `special`. A text with few
-// of them is then searched at the byte search's speed, as Go's and RE2's searches skip to a
-// prefix.
-fn (d: mut Dfa)->add_skip(a: Alphabet) {
-    if !d.built() {
-        return
-    }
-    let stride: usize = d.stride
-    let start: u32 = d.starts[0]
-    let at: usize = usize(start)
-    if at < d.special || d.starts[1] != start || d.starts[2] != start || d.starts[3] != start {
-        return
-    }
-    for c in a.hi_class {
-        if d.trans[at + usize(c)] != start {
-            return
-        }
-    }
-    var skip: Skip = no_skip()
-    for b in 0..<128 {
-        if d.trans[at + usize(a.ascii[b])] != start {
-            if skip.count == 3 {
-                return
-            }
-            skip.bytes[skip.count] = u8(b)
-            skip.count += 1
-        }
-    }
-    if skip.count == 0 {
-        return
-    }
-    // Swaps the start with the state at `special`, the first of the rest.
-    let other: usize = d.special
-    if other != at {
-        for c in 0..<stride {
-            let t: u32 = d.trans[at + c]
-            d.trans[at + c] = d.trans[other + c]
-            d.trans[other + c] = t
-        }
-        var row: usize = 0
-        for row < d.trans.len() {
-            for c in 0..<(stride - 1) {
-                let t: usize = usize(d.trans[row + c])
-                if t == at {
-                    d.trans[row + c] = u32(other)
-                } else if t == other {
-                    d.trans[row + c] = u32(at)
-                }
-            }
-            row += stride
-        }
-        for i in 0..<8 {
-            if usize(d.starts[i]) == at {
-                d.starts[i] = u32(other)
-            } else if usize(d.starts[i]) == other {
-                d.starts[i] = u32(at)
-            }
-        }
-    }
-    d.skip_at = other
-    d.special = other + stride
-    d.skip = skip
+    reserved: usize,
 }
 
 fn (d: Dfa).built() bool {
-    return d.trans.len() > 0
+    return d.rows > 0
+}
+
+// The three DFAs of a program.
+struct Dfas {
+    forward: Dfa,
+    reverse: Dfa,
+    earliest: Dfa,
+    // The entries of a row: one per class, the end's, the state's word.
+    stride: usize,
+    // The entries of the three tables, which the first search that needs one maps.
+    entries: usize,
+    budget: Budget,
+}
+
+// What the searches of a `Regex` have built, read by any search with no lock: two words, the
+// DFAs' tables (`Dfas.entries` of them) and the one-pass table (`OnePass`), each going once
+// from null to its value under the lock, and a byte, whether the pattern has no one-pass table,
+// once from false to true. Each is read and written alone, never as part of a record, whose
+// copy may be split anywhere (by the C library's `memmove`). A `std` type's `Ptr<T>` counts as
+// the `T`s it holds, so a `Regex` that holds one goes to other tasks.
+struct Built {
+    tables: Ptr<TableAt>,
+    none: Ptr<bool>,
+}
+
+// A table's address, one word.
+struct TableAt {
+    at: ?Ptr<u32>,
+}
+
+fn new_built(no_onepass: bool) Built {
+    var tables: Ptr<TableAt> = ptr::nowhere()
+    tables = ptr::resize(tables, 2)
+    ptr::write(tables, TableAt{ at: null })
+    ptr::write(ptr::add(tables, 1), TableAt{ at: null })
+    var none: Ptr<bool> = ptr::nowhere()
+    none = ptr::resize(none, 1)
+    ptr::write(none, no_onepass)
+    return Built{ tables: tables, none: none }
+}
+
+fn (b: Built).free() {
+    ptr::free(b.tables)
+    ptr::free(b.none)
+}
+
+fn (b: Built).dfas() ?Ptr<u32> {
+    return ptr::item(b.tables, 0).at
+}
+
+fn (b: Built).onepass() ?Ptr<u32> {
+    return ptr::item(b.tables, 1).at
+}
+
+// Whether the pattern has no one-pass table: it has no groups, or it was tried.
+fn (b: Built).no_onepass() bool {
+    return ptr::item(b.none, 0)
+}
+
+// What builds the tables, behind the `Regex`'s lock.
+struct Builders implements std::Cleanup {
+    built: Built,
+    // The DFAs' memory, and whether the system refused it.
+    region: ?Ptr<u32>,
+    region_bytes: usize,
+    no_region: bool,
+    // The one-pass table's memory, and whether it was tried.
+    onepass: ?Ptr<u32>,
+    onepass_bytes: usize,
+    onepass_tried: bool,
+    forward: Builder,
+    reverse: Builder,
+    earliest: Builder,
+}
+
+fn (l: mut Builders)->cleanup() {
+    let region: ?Ptr<u8> = ptr::cast(l.region)
+    if region != null {
+        os::unmap(region, l.region_bytes)
+    }
+    let onepass: ?Ptr<u8> = ptr::cast(l.onepass)
+    if onepass != null {
+        os::unmap(onepass, l.onepass_bytes)
+    }
+}
+
+// Writes what is built where the searches read it. Each word written again keeps its value.
+fn (l: Builders).publish() {
+    ptr::write(l.built.tables, TableAt{ at: l.region })
+    ptr::write(ptr::add(l.built.tables, 1), TableAt{ at: l.onepass })
+    if l.onepass_tried && l.onepass == null {
+        ptr::write(l.built.none, true)
+    }
+}
+
+// The DFAs' memory, mapped where it isn't yet; false where the system gives none.
+fn (l: mut Builders)->map(dfas: Dfas) bool {
+    if l.region != null {
+        return true
+    }
+    if l.no_region {
+        return false
+    }
+    let bytes: usize = dfas.entries * 4
+    let mapped: Ptr<u8> = os::map_zeroed(bytes)
+    let table: ?Ptr<u32> = ptr::cast(mapped)
+    if table == null {
+        l.no_region = true
+        return false
+    }
+    l.region = table
+    l.region_bytes = bytes
+    l.publish()
+    return true
+}
+
+// The region's address, once `map` has made it.
+fn (l: Builders).table(d: Dfa) Ptr<u32> {
+    let region: ?Ptr<u32> = l.region
+    if region == null {
+        panic("regex: a DFA's table is used before it is made")
+    }
+    return ptr::add(region, d.at)
+}
+
+// The entry for class `c` of the state at `at` of the DFA `which`, built where it is unknown;
+// `UNKNOWN` where it is past the budget. `c` of `stride - 2` is whether a match ends at the end.
+fn (l: mut Builders)->fill(which: DfaKind, p: Program, dfas: Dfas, at: usize, c: usize) u32 {
+    if !l->map(dfas) {
+        return UNKNOWN
+    }
+    match which {
+        DfaKind.First => {
+            let table: Ptr<u32> = l.table(dfas.forward)
+            return l.forward->fill(p.insts, p, table, at, c)
+        }
+        DfaKind.Earliest => {
+            let table: Ptr<u32> = l.table(dfas.earliest)
+            return l.earliest->fill(p.insts, p, table, at, c)
+        }
+        DfaKind.All => {
+            let table: Ptr<u32> = l.table(dfas.reverse)
+            l.reverse->reverse_of(p)
+            let back: List<Inst> = mem::replace(mut l.reverse.back, List<Inst>.new())
+            let v: u32 = l.reverse->fill(back, p, table, at, c)
+            l.reverse.back = own back
+            return v
+        }
+    }
+}
+
+// The start state `i` of the DFA `which`, as `starts` numbers them, built where it is unknown;
+// `UNKNOWN` past the budget.
+fn (l: mut Builders)->fill_start(which: DfaKind, p: Program, dfas: Dfas, i: usize) u32 {
+    if !l->map(dfas) {
+        return UNKNOWN
+    }
+    match which {
+        DfaKind.First => {
+            let table: Ptr<u32> = l.table(dfas.forward)
+            return l.forward->fill_start(p.insts, p, table, i)
+        }
+        DfaKind.Earliest => {
+            let table: Ptr<u32> = l.table(dfas.earliest)
+            return l.earliest->fill_start(p.insts, p, table, i)
+        }
+        DfaKind.All => {
+            let table: Ptr<u32> = l.table(dfas.reverse)
+            l.reverse->reverse_of(p)
+            let back: List<Inst> = mem::replace(mut l.reverse.back, List<Inst>.new())
+            let v: u32 = l.reverse->fill_start(back, p, table, i)
+            l.reverse.back = own back
+            return v
+        }
+    }
+}
+
+// The threads of the state at `at` of the DFA `which`, in order of priority, into `out`; whether
+// the unanchored start is still tried there.
+fn (l: Builders).threads(which: DfaKind, at: usize, out: mut List<u32>) bool {
+    match which {
+        DfaKind.First => return l.forward.threads(at, mut out)
+        DfaKind.Earliest => return l.earliest.threads(at, mut out)
+        DfaKind.All => return l.reverse.threads(at, mut out)
+    }
 }
 
 // The four contexts a search can start in: the start of the text, after a line feed, after a
@@ -206,25 +309,44 @@ const FAILED: u32 = 0xFFFFFFFF
 // the context.
 const MATCHES_FREELY: u8 = 0x80
 
+const NO_STATE: usize = 0xFFFFFFFFFFFFFFFF
+
 struct Builder {
     kind: DfaKind,
     start: u32,
+    unanchored: bool,
+    anchored: bool,
+    // Whether the lists below are made: by the first state the DFA needs.
+    started: bool,
     classes: usize,
     stride: usize,
+    // Rows of the table: before the first state's, `reserved`, for its head; in all, `rows`.
+    reserved: usize,
+    rows: usize,
     budget: Budget,
     work: usize,
+    full: bool,
+    // The table, from its head.
+    table: Ptr<u32>,
+    // The reversed program, for the reverse DFA, made with its first state, and its bytes.
+    back: List<Inst>,
+    back_bytes: usize,
+    // The last closure: of which state, under which assertions, and whether it matched.
+    closed_state: usize,
+    closed_ctx: u8,
+    closed_matched: bool,
+    // Whether the unanchored start's skip was worked out.
+    skip_done: bool,
     // Per instruction: the assertions reached from it by empty steps, and `MATCHES_FREELY`.
     need: List<u8>,
-    // The classes in order of their flags, so the classes of one context come together.
-    class_order: List<u32>,
     // Every state's key, one after another: its flags, then its instructions; state `s`'s
     // from `key_at[s]` to `key_at[s + 1]`.
     keys: List<u32>,
     key_at: List<usize>,
+    // Each state's word, the last of its row: 0 for none.
+    info: List<u32>,
     // An open-addressed table of the states by their keys: a state plus 1, or 0.
     slots: List<u32>,
-    // The transitions of the states found so far, `stride` a state.
-    next: List<u32>,
     // Following empty steps: the instructions reached, `visited[pc] == visit`.
     visited: List<u32>,
     visit: u32,
@@ -241,169 +363,304 @@ struct Builder {
     fixed_bytes: usize,
 }
 
-// The DFA of kind `kind` for the program `insts`, which starts at `start`, with the start
+// What builds the DFA of kind `kind` for a program that starts at `start`, with the start
 // states `unanchored` and `anchored` asks for (one of them stands in for the other where only
-// one is asked for); no DFA where it passes `budget`. `extra_bytes` is memory its building
-// holds already.
-fn build_dfa(
-    insts: []Inst,
-    bits: []u64,
-    alphabet: Alphabet,
+// one is asked for), in the table `d` places, within `budget`. It holds nothing until the
+// first state is needed.
+fn (kind: DfaKind).new_builder(
     start: u32,
-    kind: DfaKind,
     unanchored: bool,
     anchored: bool,
+    d: Dfa,
     budget: Budget,
-    extra_bytes: usize,
-) Dfa {
-    let classes: usize = usize(alphabet.num_classes)
-    let size: usize = insts.len()
-    // need, visited, seen, and the predecessors `assertions_reached` builds.
-    let fixed: usize = extra_bytes + size * 17 + classes * 4
-    if fixed > budget.bytes || budget.states < 2 {
-        return no_dfa()
-    }
-    var order: List<u32> = List<u32>.new()
-    for flags in [0, UNIT_WORD, UNIT_NL, UNIT_WORD | UNIT_NL] {
-        for c in 0..<classes {
-            if alphabet.flags[c] == flags {
-                order->push(u32(c))
-            }
-        }
-    }
-    var b: Builder = Builder{
+) Builder {
+    return Builder{
         kind: kind,
         start: start,
-        classes: classes,
-        stride: classes + 1,
+        unanchored: unanchored,
+        anchored: anchored,
+        started: false,
+        classes: d.stride - 2,
+        stride: d.stride,
+        reserved: d.reserved,
+        rows: d.rows,
         budget: budget,
         work: 0,
-        need: assertions_reached(insts),
-        class_order: own order,
+        full: d.rows == 0,
+        table: ptr::nowhere(),
+        back: List<Inst>.new(),
+        back_bytes: 0,
+        closed_state: NO_STATE,
+        closed_ctx: 0,
+        closed_matched: false,
+        skip_done: false,
+        need: List<u8>.new(),
         keys: List<u32>.new(),
         key_at: List<usize>.new(),
-        slots: List<u32>.filled(64, 0),
-        next: List<u32>.new(),
-        visited: List<u32>.filled(size, 0),
+        info: List<u32>.new(),
+        slots: List<u32>.new(),
+        visited: List<u32>.new(),
         visit: 0,
         stack: List<u32>.new(),
         leaves: List<u32>.new(),
         matched: false,
         target: List<u32>.new(),
-        seen: List<u32>.filled(size, 0),
+        seen: List<u32>.new(),
         stamp: 0,
-        fixed_bytes: fixed,
+        fixed_bytes: 0,
     }
+}
+
+// The reverse DFA's program, made where it isn't yet.
+fn (b: mut Builder)->reverse_of(p: Program) {
+    if b.started || b.full {
+        return
+    }
+    let back: Reversed = reverse_program(p.insts, p.start)
+    b.start = back.start
+    b.back_bytes = back.insts.len() * INST_BYTES
+    b.back = own back.insts
+}
+
+// Makes the lists of building for the program `insts`, and the dead state (and the earliest
+// DFA's state of a match found), once.
+fn (b: mut Builder)->begin(insts: []Inst, table: Ptr<u32>) {
+    if b.started {
+        return
+    }
+    b.started = true
+    b.table = table
+    let size: usize = insts.len()
+    // need, visited, seen, and the predecessors `assertions_reached` builds; the reversed
+    // program.
+    b.fixed_bytes = size * 17 + b.classes * 4 + b.back_bytes
+    if b.fixed_bytes > b.budget.bytes || b.budget.states < 2 {
+        b->give_up()
+        return
+    }
+    b.need = assertions_reached(insts)
+    b.visited = List<u32>.filled(size, 0)
+    b.seen = List<u32>.filled(size, 0)
+    b.slots = List<u32>.filled(64, 0)
     b.key_at->push(0)
-    // State 0: dead. The earliest DFA's state 1: a match was found.
     b.target->clear()
-    if b->intern(0) == FAILED {
-        return no_dfa()
+    if b->intern(0) == FAILED || (b.kind == DfaKind.Earliest && b->intern(STATE_SINK) == FAILED) {
+        b->give_up()
     }
-    if kind == DfaKind.Earliest && b->intern(STATE_SINK) == FAILED {
-        return no_dfa()
+}
+
+// No state is added from now on: searches that need one go on by NFA simulation.
+fn (b: mut Builder)->give_up() {
+    b.full = true
+    if b.rows > 0 && b.started {
+        ptr::write(ptr::add(b.table, FULL_AT), 1)
     }
-    var starts: [8]u32 = [0, 0, 0, 0, 0, 0, 0, 0]
-    for half in 0..<2 {
-        let wanted: bool
-        if half == 0 {
-            wanted = unanchored
-        } else {
-            wanted = anchored
+}
+
+// The row of state `s`.
+fn (b: Builder).row(s: usize) usize {
+    return (s + b.reserved) * b.stride
+}
+
+// The entry that leads to state `t`.
+fn (b: Builder).entry(t: u32) u32 {
+    if t == 0 {
+        return DEAD
+    }
+    if t == 1 && b.kind == DfaKind.Earliest {
+        return SINK
+    }
+    var v: u32 = u32(b.row(usize(t)))
+    if (b.keys[b.key_at[usize(t)]] & STATE_MATCH) != 0 {
+        v |= MATCH_TAG
+    }
+    if b.info[usize(t)] != 0 {
+        v |= INFO_TAG
+    }
+    return v
+}
+
+// The entry for class `c` of the state at `at`, built and written where it is unknown;
+// `UNKNOWN` past the budget.
+fn (b: mut Builder)->fill(insts: []Inst, p: Program, table: Ptr<u32>, at: usize, c: usize) u32 {
+    b->begin(insts, table)
+    if b.full {
+        return UNKNOWN
+    }
+    let have: u32 = ptr::item(b.table, at + c)
+    if have != UNKNOWN {
+        return have
+    }
+    let v: u32 = b->transition(insts, p.bits, p.alphabet.flags, at / b.stride - b.reserved, c)
+    if v == UNKNOWN {
+        b->give_up()
+        return UNKNOWN
+    }
+    ptr::write(ptr::add(b.table, at + c), v)
+    return v
+}
+
+// The start state `i`: unanchored for 0 to 3, anchored for 4 to 7, each by `context_index`;
+// `UNKNOWN` past the budget.
+fn (b: mut Builder)->fill_start(insts: []Inst, p: Program, table: Ptr<u32>, i: usize) u32 {
+    b->begin(insts, table)
+    if b.full {
+        return UNKNOWN
+    }
+    let have: u32 = ptr::item(b.table, i)
+    if have != UNKNOWN {
+        return have
+    }
+    var half: usize = i / 4
+    if half == 0 && !b.unanchored {
+        half = 1
+    } else if half == 1 && !b.anchored {
+        half = 0
+    }
+    b.target->clear()
+    let need: u8 = b.need[usize(b.start)]
+    var flags: u32 = u32(before_flags(CONTEXTS[i % 4], need))
+    if half == 0 {
+        flags |= STATE_START
+    } else {
+        b.target->push(b.start)
+    }
+    let s: u32 = b->intern(flags)
+    if s == FAILED {
+        b->give_up()
+        return UNKNOWN
+    }
+    if flags == STATE_START && !b.skip_done && b.kind != DfaKind.All {
+        b.skip_done = true
+        let info: u32 = b->skip_info(insts, p.bits, p.alphabet, usize(s))
+        if b.work > b.budget.work {
+            b->give_up()
+            return UNKNOWN
         }
-        if !wanted {
+        if info != 0 {
+            b.info[usize(s)] = info
+            // Before any entry that leads to the state, the start's included; a search on
+            // another processor may still read 0 here after the entry, and skips nothing.
+            ptr::write(ptr::add(b.table, b.row(usize(s)) + b.stride - 1), info)
+        }
+    }
+    let v: u32 = b.entry(s)
+    ptr::write(ptr::add(b.table, i), v)
+    return v
+}
+
+// The word of the unanchored start `s`, where no thread is alive: where every character but
+// at most 3 ASCII bytes (a literal prefix's first, the first letter of `(?i)abc` in both cases,
+// those of `ab|cd`) leads back to it, whatever came before, those bytes, so a search jumps
+// from it to the next of them by the runtime's byte search, as Go's and RE2's searches skip to
+// a prefix; else 0. Bits 0 to 23 hold the bytes, 8 bits each; 24 to 25 their count.
+fn (b: mut Builder)->skip_info(insts: []Inst, bits: []u64, a: Alphabet, s: usize) u32 {
+    let need: u8 = b.need[usize(b.start)]
+    let before: u8 = (
+        EMPTY_WORD_BOUNDARY | EMPTY_NO_WORD_BOUNDARY | EMPTY_BEGIN_LINE | EMPTY_BEGIN_TEXT
+    )
+    if (need & before) != 0 {
+        // The character before tells states apart: the next state isn't this one.
+        return 0
+    }
+    // Whether each class leaves the state: a thread takes it, or a match ends before it.
+    var leaves: List<bool> = List<bool>.filled(b.classes, false)
+    var context: u16 = 0x100
+    var matched = false
+    for c in 0..<b.classes {
+        let ctx: u8 = empty_context(0, a.flags[c]) & need
+        if u16(ctx) != context {
+            matched = b->closure(insts, s, ctx)
+            context = u16(ctx)
+        }
+        b.work += b.leaves.len()
+        if matched {
+            leaves[c] = true
             continue
         }
-        for i in 0..<4 {
-            b.target->clear()
-            let need: u8 = b.need[usize(start)]
-            var flags: u32 = u32(before_flags(CONTEXTS[i], need))
-            if half == 0 {
-                flags |= STATE_START
-            } else {
-                b.target->push(start)
+        for pc in b.leaves {
+            if insts[usize(pc)].takes(bits, c) {
+                leaves[c] = true
+                break
             }
-            let s: u32 = b->intern(flags)
-            if s == FAILED {
-                return no_dfa()
+        }
+    }
+    b.closed_state = NO_STATE
+    for c in a.hi_class {
+        if leaves[usize(c)] {
+            return 0
+        }
+    }
+    var info: u32 = 0
+    var count: u32 = 0
+    for x in 0..<128 {
+        if leaves[usize(a.ascii[x])] {
+            if count == 3 {
+                return 0
             }
-            starts[half * 4 + i] = s
+            info |= u32(x) << (8 * count)
+            count += 1
         }
     }
-    for i in 0..<4 {
-        if !unanchored {
-            starts[i] = starts[4 + i]
-        } else if !anchored {
-            starts[4 + i] = starts[i]
-        }
-    }
-    var s: usize = 0
-    for s + 1 < b.key_at.len() {
-        if !b->expand(insts, bits, alphabet.flags, s) {
-            return no_dfa()
-        }
-        s += 1
-    }
-    return b.finish(starts)
+    return info | (count << 24)
 }
 
-// The DFA of the states found: dead first, then those entered when a match ended (the
-// earliest DFA's sink), then the rest, each named by its first entry.
-fn (b: Builder).finish(starts_in: [8]u32) Dfa {
-    let count: usize = b.key_at.len() - 1
-    let stride: usize = b.stride
-    var number: List<u32> = List<u32>.filled(count, 0)
-    var placed: u32 = 1
-    for s in 1..<count {
-        let flags: u32 = b.keys[b.key_at[s]]
-        if (flags & (STATE_MATCH | STATE_SINK)) != 0 {
-            number[s] = placed
-            placed += 1
-        }
-    }
-    let special: usize = usize(placed) * stride
-    for s in 1..<count {
-        let flags: u32 = b.keys[b.key_at[s]]
-        if (flags & (STATE_MATCH | STATE_SINK)) == 0 {
-            number[s] = placed
-            placed += 1
-        }
-    }
-    var trans: List<u32> = List<u32>.filled(count * stride, 0)
-    for s in 0..<count {
-        let from: usize = s * stride
-        let to: usize = usize(number[s]) * stride
-        for c in 0..<b.classes {
-            trans[to + c] = number[usize(b.next[from + c])] * u32(stride)
-        }
-        trans[to + b.classes] = b.next[from + b.classes]
-    }
-    var starts: [8]u32 = [0, 0, 0, 0, 0, 0, 0, 0]
-    for i in 0..<8 {
-        starts[i] = number[usize(starts_in[i])] * u32(stride)
-    }
-    return Dfa{
-        trans: own trans,
-        stride: stride,
-        special: special,
-        skip_at: special,
-        skip: no_skip(),
-        starts: starts,
-        states: count,
-    }
+// The bytes `info` skips to, and their count.
+fn skip_count(info: u32) usize {
+    return usize((info >> 24) & 3)
 }
 
-// Fills in the transitions of state `s`; false where the DFA passes its budget.
-fn (b: mut Builder)->expand(insts: []Inst, bits: []u64, unit_flags: []u8, s: usize) bool {
+fn skip_byte(info: u32, j: usize) u8 {
+    return u8((info >> u32(8 * j)) & 0x7F)
+}
+
+// The first place at or after `at` where the state of word `info` is left, or the text's
+// length; `at` itself where it has no skip. `near` holds where each byte was found last, 0
+// before the first search of `s`, for searches from places that only grow: each byte's search
+// covers the text once however often the state is left and come back to, within one search
+// and across those of an iterator.
+fn skip_to(info: u32, s: String, at: usize, near: mut [3]usize) usize {
+    let count: usize = skip_count(info)
+    if count == 0 {
+        return at
+    }
+    var best: usize = s.len()
+    for j in 0..<count {
+        if near[j] <= at {
+            near[j] = at + os::find_byte(s[at..], skip_byte(info, j))
+        }
+        if near[j] < best {
+            best = near[j]
+        }
+    }
+    return best
+}
+
+// The threads of the state at `at`, its instructions in order of priority, into `out`;
+// whether the unanchored start is still tried there.
+fn (b: Builder).threads(at: usize, out: mut List<u32>) bool {
+    let s: usize = at / b.stride - b.reserved
+    let from: usize = b.key_at[s]
+    for k in (from + 1)..<b.key_at[s + 1] {
+        out->push(b.keys[k])
+    }
+    return (b.keys[from] & STATE_START) != 0
+}
+
+// The entry for class `c` of state `s`, or for `c == classes` whether a match ends at the
+// end after it; `UNKNOWN` past the budget.
+fn (b: mut Builder)->transition(
+    insts: []Inst,
+    bits: []u64,
+    unit_flags: []u8,
+    s: usize,
+    c: usize,
+) u32 {
     let at: usize = b.key_at[s]
     let end: usize = b.key_at[s + 1]
     let flags: u32 = b.keys[at]
-    let row: usize = s * b.stride
     if (flags & STATE_SINK) != 0 {
-        for c in 0..<b.stride {
-            b.next[row + c] = 1
-        }
-        return true
+        return SINK
     }
     let before: u8 = u8(flags & 0xFF)
     let start_alive: bool = (flags & STATE_START) != 0
@@ -414,31 +671,32 @@ fn (b: mut Builder)->expand(insts: []Inst, bits: []u64, unit_flags: []u8, s: usi
     if start_alive {
         need |= b.need[usize(b.start)]
     }
-    // The threads' leaves depend on the class only through the context it makes.
-    var context: u16 = 0x100
-    var matched = false
-    for i in 0..<b.classes {
-        let c: usize = usize(b.class_order[i])
-        let ctx: u8 = empty_context(before, unit_flags[c]) & need
-        if u16(ctx) != context {
-            matched = b->closure(insts, s, ctx)
-            context = u16(ctx)
+    if c == b.classes {
+        let at_end: bool = b->closure(insts, s, empty_context(before, UNIT_EDGE) & need)
+        b.closed_state = NO_STATE
+        if b.work > b.budget.work {
+            return UNKNOWN
         }
-        let t: u32 = b->step(insts, bits, c, unit_flags[c], matched, start_alive)
-        // Checked at each class, not each state: a state's classes times its threads can
-        // pass the cap a thousand times over.
-        if t == FAILED || b.work > b.budget.work {
-            return false
+        if at_end {
+            return END_YES
         }
-        b.next[row + c] = t
+        return END_NO
     }
-    let at_end: bool = b->closure(insts, s, empty_context(before, UNIT_EDGE) & need)
-    if at_end {
-        b.next[row + b.classes] = 1
-    } else {
-        b.next[row + b.classes] = 0
+    // The threads' leaves depend on the class only through the context it makes: the closure
+    // of the state's last class is kept for the next.
+    let ctx: u8 = empty_context(before, unit_flags[c]) & need
+    if b.closed_state != s || b.closed_ctx != ctx {
+        b.closed_matched = b->closure(insts, s, ctx)
+        b.closed_state = s
+        b.closed_ctx = ctx
     }
-    return b.work <= b.budget.work
+    let t: u32 = b->step(insts, bits, c, unit_flags[c], b.closed_matched, start_alive)
+    // Checked at each class, not each state: a state's classes times its threads can pass the
+    // cap a thousand times over.
+    if t == FAILED || b.work > b.budget.work {
+        return UNKNOWN
+    }
+    return b.entry(t)
 }
 
 // Follows the empty steps of state `s`'s threads under the assertions `ctx`, collecting the
@@ -637,11 +895,11 @@ fn (b: mut Builder)->intern(flags: u32) u32 {
     let s: usize = b.key_at.len() - 1
     let bytes: usize = (
         b.fixed_bytes
-        + (s + 1) * (b.stride * 4 + 8)
+        + (s + 1) * (b.stride * 4 + 12)
         + (b.keys.len() + b.target.len() + 1) * 4
         + b.slots.len() * 4
     )
-    if s + 1 > b.budget.states || bytes > b.budget.bytes {
+    if s + 1 > b.budget.states || bytes > b.budget.bytes || s + b.reserved >= b.rows {
         return FAILED
     }
     b.keys->push(flags)
@@ -649,9 +907,7 @@ fn (b: mut Builder)->intern(flags: u32) u32 {
         b.keys->push(pc)
     }
     b.key_at->push(b.keys.len())
-    for _ in 0..<b.stride {
-        b.next->push(0)
-    }
+    b.info->push(0)
     b.slots[i] = u32(s + 1)
     if 2 * (s + 1) > b.slots.len() {
         b->grow()
@@ -857,125 +1113,200 @@ fn swap_ends(op: u8) u8 {
     return r
 }
 
-// The three DFAs of a program, each no DFA where it passes the budget.
-struct Dfas {
-    forward: Dfa,
-    reverse: Dfa,
-    earliest: Dfa,
+// The tables of a program's DFAs within `budget`, placed one after another in the memory the
+// three share; none for a DFA the program is too large for, or where nothing matches.
+fn (p: Program).dfas(budget: Budget) Dfas {
+    let classes: usize = usize(p.alphabet.num_classes)
+    let stride: usize = classes + 2
+    let reserved: usize = (HEAD + stride - 1) / stride
+    var most: usize = budget.bytes / (stride * 4)
+    if most > budget.states {
+        most = budget.states
+    }
+    let size: usize = p.insts.len()
+    let on: bool = p.start_cond != 0xFF && most >= 2 && size * 17 + classes * 4 <= budget.bytes
+    // The reversed program takes about three times the program's instructions.
+    let back: bool = on && size * INST_BYTES * 3 <= budget.bytes
+    let rows: usize = reserved + most
+    let forward: Dfa = placed(on, 0, rows, stride, reserved)
+    let earliest: Dfa = placed(on, forward.rows * stride, rows, stride, reserved)
+    let reverse: Dfa = placed(back, (forward.rows + earliest.rows) * stride, rows, stride, reserved)
+    return Dfas{
+        forward: forward,
+        reverse: reverse,
+        earliest: earliest,
+        stride: stride,
+        entries: (forward.rows + earliest.rows + reverse.rows) * stride,
+        budget: budget,
+    }
 }
 
-fn (p: Program).build_dfas(budget: Budget) Dfas {
-    if p.start_cond == 0xFF {
-        return Dfas{ forward: no_dfa(), reverse: no_dfa(), earliest: no_dfa() }
+fn placed(on: bool, at: usize, rows: usize, stride: usize, reserved: usize) Dfa {
+    if !on {
+        return Dfa{ at: 0, rows: 0, stride: stride, reserved: reserved }
     }
+    return Dfa{ at: at, rows: rows, stride: stride, reserved: reserved }
+}
+
+// What builds the DFAs of `p`, placed as `dfas` says, nothing built yet.
+fn (p: Program).new_builders(dfas: Dfas, built: Built) Builders {
     // A pattern that starts with `\A` is tried at the start of the text alone.
     let unanchored: bool = (p.start_cond & EMPTY_BEGIN_TEXT) == 0
-    var forward: Dfa = build_dfa(
-        p.insts,
-        p.bits,
-        p.alphabet,
-        p.start,
-        DfaKind.First,
-        unanchored,
-        true,
-        budget,
-        0,
-    )
-    var earliest: Dfa = build_dfa(
-        p.insts,
-        p.bits,
-        p.alphabet,
-        p.start,
-        DfaKind.Earliest,
-        unanchored,
-        !unanchored,
-        budget,
-        0,
-    )
-    if unanchored {
-        forward->add_skip(p.alphabet)
-        earliest->add_skip(p.alphabet)
-    }
-    // The reversed program takes about three times the program's instructions.
-    let reverse: Dfa
-    if p.insts.len() * INST_BYTES * 3 > budget.bytes {
-        reverse = no_dfa()
-    } else {
-        let back: Reversed = reverse_program(p.insts, p.start)
-        reverse = build_dfa(
-            back.insts,
-            p.bits,
-            p.alphabet,
-            back.start,
-            DfaKind.All,
-            false,
-            true,
+    let budget: Budget = dfas.budget
+    return Builders{
+        built: built,
+        region: null,
+        region_bytes: 0,
+        no_region: false,
+        onepass: null,
+        onepass_bytes: 0,
+        onepass_tried: p.groups == 0,
+        forward: DfaKind.First.new_builder(p.start, unanchored, true, dfas.forward, budget),
+        reverse: DfaKind.All.new_builder(0, false, true, dfas.reverse, budget),
+        earliest: DfaKind.Earliest.new_builder(
+            p.start,
+            unanchored,
+            !unanchored,
+            dfas.earliest,
             budget,
-            back.insts.len() * INST_BYTES,
-        )
+        ),
     }
-    return Dfas{ forward: own forward, reverse: own reverse, earliest: own earliest }
 }
 
-// The searches.
-
-// The end of the leftmost-first match from `from`, or `NO_POS`; `start` is the start state,
-// `near` the skip's memory of `s` (`Skip.next`).
-fn (d: Dfa).find_end(a: Alphabet, s: String, from: usize, start: u32, near: mut [3]usize) usize {
-    if d.skip_at < d.special {
-        return d.find_end_skipping(a, s, from, start, mut near)
-    }
-    let trans: []u32 = d.trans
-    let ascii: []u32 = a.ascii
-    let special: usize = d.special
-    var state: usize = usize(start)
-    var last: usize = NO_POS
-    var i: usize = from
-    let n: usize = s.len()
-    for i < n {
-        let b: u8 = s[i]
-        var width: usize = 1
-        let class: usize
-        if b < 0x80 {
-            class = usize(ascii[usize(b)])
-        } else {
-            class = a.unit_class(s, i, mut width)
-        }
-        state = usize(trans[state + class])
-        if state < special {
-            if state == 0 {
-                return last
-            }
-            last = i
-        }
-        i += width
-    }
-    if trans[state + d.stride - 1] != 0 {
-        last = n
-    }
-    return last
+// What a DFA holds now, for tests and measurements: its states (the dead one included),
+// whether it is full, and the steps of building it so far.
+struct DfaStats {
+    states: usize,
+    full: bool,
+    work: usize,
 }
 
-// `find_end` for a DFA with a `Skip`: its own loop, as a call in `find_end`'s would cost that
-// loop registers it keeps its state in.
-fn (d: Dfa).find_end_skipping(
-    a: Alphabet,
+fn (b: Builder).stats() DfaStats {
+    let states: usize
+    if b.key_at.len() > 0 {
+        states = b.key_at.len() - 1
+    } else {
+        states = 0
+    }
+    return DfaStats{ states: states, full: b.full, work: b.work }
+}
+
+fn (re: Regex).dfa_stats(which: DfaKind) DfaStats {
+    let out: DfaStats
+    lock re.builders {
+        match which {
+            DfaKind.First => out = re.builders.forward.stats()
+            DfaKind.Earliest => out = re.builders.earliest.stats()
+            DfaKind.All => out = re.builders.reverse.stats()
+        }
+    }
+    return out
+}
+
+// The searches. Each reads its DFA's table with no lock while the entries are known, and
+// leaves its loop only for an entry it can't just follow (unknown, a match, a skip, dead):
+// that work is a call, out of the loop.
+
+// The entry of the start state `i` of the DFA `which`, whose table starts at entry `at`, as
+// `Builder.fill_start` numbers them, built where unknown; `UNKNOWN` where the DFA can't give it:
+// it is full, or the system gave no memory for it.
+fn (re: Regex).start_of(which: DfaKind, at: usize, i: usize) u32 {
+    let region: ?Ptr<u32> = re.built.dfas()
+    if region != null {
+        let v: u32 = ptr::item(region, at + i)
+        if v != UNKNOWN {
+            return v
+        }
+    }
+    return re.start_slow(which, at, i)
+}
+
+// `start_of` where the start state isn't known yet.
+fn (re: Regex).start_slow(which: DfaKind, at: usize, i: usize) u32 {
+    let region: ?Ptr<u32> = re.built.dfas()
+    if region != null && ptr::item(region, at + FULL_AT) != 0 {
+        return UNKNOWN
+    }
+    let v: u32
+    lock mut re.builders {
+        v = re.builders->fill_start(which, re.prog, re.dfas, i)
+    }
+    return v
+}
+
+// The table that starts at entry `at`, once a search has its start state.
+fn (re: Regex).table_at(at: usize) Ptr<u32> {
+    let region: ?Ptr<u32> = re.built.dfas()
+    if region == null {
+        panic("regex: a DFA's table is read before it is made")
+    }
+    return ptr::add(region, at)
+}
+
+// The entry for class `c` of the state at `at` of the DFA `which`, built where it is
+// unknown; `UNKNOWN` where the DFA is full. A full DFA is known without the lock.
+fn (re: Regex).fill(which: DfaKind, table: Ptr<u32>, at: usize, c: usize) u32 {
+    if ptr::item(table, FULL_AT) != 0 {
+        return UNKNOWN
+    }
+    let v: u32
+    lock mut re.builders {
+        v = re.builders->fill(which, re.prog, re.dfas, at, c)
+    }
+    return v
+}
+
+// The search of a full DFA, by NFA simulation from `at` with the threads of its state at
+// `state`, a match found before ending at `last` (or `NO_POS`): the end of the match, or
+// `NO_POS`; with `ncap` 0, 0 where there is a match.
+fn (re: Regex).resume(
+    which: DfaKind,
     s: String,
-    from: usize,
-    start: u32,
-    near: mut [3]usize,
+    at: usize,
+    state: usize,
+    last: usize,
+    ncap: usize,
 ) usize {
-    let trans: []u32 = d.trans
+    var seeds: List<u32> = List<u32>.new()
+    let alive: bool
+    lock re.builders {
+        alive = re.builders.threads(which, state, mut seeds)
+    }
+    return re.prog.resume(s, at, seeds, alive, last, ncap)
+}
+
+// Where a search goes on after an entry its loop doesn't follow: in the state at `state` at
+// `at`, the last match ended at `last`; or it is `done`, its answer in `last`.
+struct Step {
+    state: usize,
+    at: usize,
+    last: usize,
+    done: bool,
+}
+
+fn finished(answer: usize) Step {
+    return Step{ state: 0, at: 0, last: answer, done: true }
+}
+
+// The end of the leftmost-first match from `from`, or `NO_POS`; `GAVE_UP` where the forward
+// DFA can't start. `start` is the start state's number, as `Builder.fill_start` takes it,
+// `near` the skip's memory of `s` (`skip_to`).
+fn (re: Regex).find_end(s: String, from: usize, start: usize, near: mut [3]usize) usize {
+    let at: usize = re.dfas.forward.at
+    let entry: u32 = re.start_of(DfaKind.First, at, start)
+    if entry == UNKNOWN {
+        return GAVE_UP
+    }
+    let table: Ptr<u32> = re.table_at(at)
+    let a: Alphabet = re.prog.alphabet
     let ascii: []u32 = a.ascii
-    let special: usize = d.special
-    let skip_at: usize = d.skip_at
-    var state: usize = usize(start)
+    var state: usize = usize(entry & ROW_MASK)
     var last: usize = NO_POS
     var i: usize = from
-    let n: usize = s.len()
-    if state >= skip_at && state < special {
-        i = d.skip.next(s, i, mut near)
+    if (entry & INFO_TAG) != 0 {
+        i = skip_to(ptr::item(table, state + re.dfas.stride - 1), s, i, mut near)
     }
+    let n: usize = s.len()
     for i < n {
         let b: u8 = s[i]
         var width: usize = 1
@@ -985,40 +1316,115 @@ fn (d: Dfa).find_end_skipping(
         } else {
             class = a.unit_class(s, i, mut width)
         }
-        state = usize(trans[state + class])
-        if state < special {
-            if state >= skip_at {
-                // Back in the start with nothing found: on to where a match can start.
-                i = d.skip.next(s, i + width, mut near)
-                continue
-            }
-            if state == 0 {
-                return last
-            }
-            last = i
+        let next: u32 = ptr::item(table, state + class)
+        // The common case first: a state entered with nothing to do but read on.
+        if next -% 1 < INFO_TAG - 1 {
+            state = usize(next)
+            i += width
+            continue
         }
-        i += width
+        if (next >> 30) == 2 {
+            last = i
+            state = usize(next & ROW_MASK)
+            i += width
+            continue
+        }
+        if next == DEAD {
+            return last
+        }
+        if next != UNKNOWN {
+            // A state with a word: on to where it is left.
+            if (next & MATCH_TAG) != 0 {
+                last = i
+            }
+            state = usize(next & ROW_MASK)
+            i = skip_to(ptr::item(table, state + re.dfas.stride - 1), s, i + width, mut near)
+            continue
+        }
+        let step: Step = re.forward_step(table, s, i, width, state, class, next, last, mut near)
+        if step.done {
+            return step.last
+        }
+        state = step.state
+        i = step.at
+        last = step.last
     }
-    if trans[state + d.stride - 1] != 0 {
-        last = n
+    return re.forward_end(table, s, state, last)
+}
+
+// `find_end`'s step on an entry that isn't a known state alone or after a match: unknown, dead,
+// or a state with a skip.
+fn (re: Regex).forward_step(
+    table: Ptr<u32>,
+    s: String,
+    i: usize,
+    width: usize,
+    state: usize,
+    class: usize,
+    entry: u32,
+    last: usize,
+    near: mut [3]usize,
+) Step {
+    var next: u32 = entry
+    if next == UNKNOWN {
+        next = re.fill(DfaKind.First, table, state, class)
+        if next == UNKNOWN {
+            return finished(re.resume(DfaKind.First, s, i, state, last, 2))
+        }
+    }
+    if next == DEAD {
+        return finished(last)
+    }
+    let ended: usize
+    if (next & MATCH_TAG) != 0 {
+        ended = i
+    } else {
+        ended = last
+    }
+    let row: usize = usize(next & ROW_MASK)
+    var at: usize = i + width
+    if (next & INFO_TAG) != 0 {
+        at = skip_to(ptr::item(table, row + re.dfas.stride - 1), s, at, mut near)
+    }
+    return Step{ state: row, at: at, last: ended, done: false }
+}
+
+// Whether a match ends at the end of `s`, the forward DFA in the state at `state` there.
+fn (re: Regex).forward_end(table: Ptr<u32>, s: String, state: usize, last: usize) usize {
+    let column: usize = re.dfas.stride - 2
+    var end: u32 = ptr::item(table, state + column)
+    if end == UNKNOWN {
+        end = re.fill(DfaKind.First, table, state, column)
+        if end == UNKNOWN {
+            return re.resume(DfaKind.First, s, s.len(), state, last, 2)
+        }
+    }
+    if end == END_YES {
+        return s.len()
     }
     return last
 }
 
-// The start of the leftmost match that ends at `end` and starts at `lo` or after, or `NO_POS`;
-// the reverse DFA's search, back from `end`, with what lies outside as context.
-fn (d: Dfa).find_start(p: Program, s: String, lo: usize, end: usize) usize {
+// The start of the leftmost match that ends at `end` and starts at `lo` or after, or `NO_POS`,
+// or `GAVE_UP` where the reverse DFA is full; its search, back from `end`, with what lies
+// outside as context.
+fn (re: Regex).find_start(s: String, lo: usize, end: usize) usize {
+    let p: Program = re.prog
     let a: Alphabet = p.alphabet
-    let trans: []u32 = d.trans
     let ascii: []u32 = a.ascii
-    let special: usize = d.special
     let after: u8
     if end < s.len() {
         after = p.flags_of(p.unit_at(s, end))
     } else {
         after = UNIT_EDGE
     }
-    var state: usize = usize(d.starts[4 + context_index(after)])
+    let at: usize = re.dfas.reverse.at
+    let entry: u32 = re.start_of(DfaKind.All, at, 4 + context_index(after))
+    if entry == UNKNOWN {
+        return GAVE_UP
+    }
+    let table: Ptr<u32> = re.table_at(at)
+    var state: usize = usize(entry & ROW_MASK)
     var last: usize = NO_POS
     var i: usize = end
     for i > lo {
@@ -1030,74 +1436,83 @@ fn (d: Dfa).find_start(p: Program, s: String, lo: usize, end: usize) usize {
         } else {
             class = a.class_before(s, i, mut width)
         }
-        state = usize(trans[state + class])
-        if state < special {
-            if state == 0 {
+        var next: u32 = ptr::item(table, state + class)
+        if next -% 1 < INFO_TAG - 1 {
+            state = usize(next)
+            i -= width
+            continue
+        }
+        if (next >> 30) != 2 {
+            next = re.reverse_entry(table, state, class, next)
+            if next == UNKNOWN {
+                return GAVE_UP
+            }
+            if next == DEAD {
                 return last
             }
+        }
+        if (next & MATCH_TAG) != 0 {
             last = i
         }
+        state = usize(next & ROW_MASK)
         i -= width
     }
     // Whether a match starts at `lo`, which the character before it decides.
     if lo == 0 {
-        if trans[state + d.stride - 1] != 0 {
+        let column: usize = re.dfas.stride - 2
+        let at_end: u32 = re.reverse_entry(table, state, column, ptr::item(table, state + column))
+        if at_end == UNKNOWN {
+            return GAVE_UP
+        }
+        if at_end == END_YES {
             last = 0
         }
     } else {
-        let unit: ?utf8::Decoded = utf8::get_before(s, lo)
-        if unit != null {
-            let next: usize = usize(trans[state + usize(a.class_of(unit.code_point))])
-            if next != 0 && next < special {
-                last = lo
-            }
+        let b: u8 = s[lo - 1]
+        var width: usize = 1
+        let class: usize
+        if b < 0x80 {
+            class = usize(ascii[usize(b)])
+        } else {
+            class = a.class_before(s, lo, mut width)
+        }
+        let next: u32 = re.reverse_entry(table, state, class, ptr::item(table, state + class))
+        if next == UNKNOWN {
+            return GAVE_UP
+        }
+        if next != DEAD && (next & MATCH_TAG) != 0 {
+            last = lo
         }
     }
     return last
 }
 
-// Whether a match starts at `from` or after: the earliest DFA's search.
-fn (d: Dfa).any_match(a: Alphabet, s: String, from: usize, start: u32) bool {
-    if d.skip_at < d.special {
-        return d.any_match_skipping(a, s, from, start)
+// The reverse DFA's entry `entry`, filled where it is unknown; `UNKNOWN` where it is full.
+fn (re: Regex).reverse_entry(table: Ptr<u32>, state: usize, class: usize, entry: u32) u32 {
+    if entry != UNKNOWN {
+        return entry
     }
-    let trans: []u32 = d.trans
-    let ascii: []u32 = a.ascii
-    let special: usize = d.special
-    var state: usize = usize(start)
-    var i: usize = from
-    let n: usize = s.len()
-    for i < n {
-        let b: u8 = s[i]
-        var width: usize = 1
-        let class: usize
-        if b < 0x80 {
-            class = usize(ascii[usize(b)])
-        } else {
-            class = a.unit_class(s, i, mut width)
-        }
-        state = usize(trans[state + class])
-        if state < special {
-            return state != 0
-        }
-        i += width
-    }
-    return trans[state + d.stride - 1] != 0
+    return re.fill(DfaKind.All, table, state, class)
 }
 
-// `any_match` for a DFA with a `Skip`, as `find_end_skipping`.
-fn (d: Dfa).any_match_skipping(a: Alphabet, s: String, from: usize, start: u32) bool {
-    let trans: []u32 = d.trans
-    let ascii: []u32 = a.ascii
-    let special: usize = d.special
-    let skip_at: usize = d.skip_at
-    var near: [3]usize = [0, 0, 0]
-    var state: usize = usize(start)
-    var i: usize = from
-    let n: usize = s.len()
-    if state >= skip_at && state < special {
-        i = d.skip.next(s, i, mut near)
+// Whether a match starts at `from` or after: the earliest DFA's search from its unanchored
+// start at the start of the text. 1 yes, 0 no, 2 where the DFA can't start.
+fn (re: Regex).any_match(s: String, from: usize) u8 {
+    let at: usize = re.dfas.earliest.at
+    let entry: u32 = re.start_of(DfaKind.Earliest, at, 0)
+    if entry == UNKNOWN {
+        return 2
     }
+    let table: Ptr<u32> = re.table_at(at)
+    let a: Alphabet = re.prog.alphabet
+    let ascii: []u32 = a.ascii
+    var near: [3]usize = [0, 0, 0]
+    var state: usize = usize(entry & ROW_MASK)
+    var i: usize = from
+    if (entry & INFO_TAG) != 0 {
+        i = skip_to(ptr::item(table, state + re.dfas.stride - 1), s, i, mut near)
+    }
+    let n: usize = s.len()
     for i < n {
         let b: u8 = s[i]
         var width: usize = 1
@@ -1107,15 +1522,115 @@ fn (d: Dfa).any_match_skipping(a: Alphabet, s: String, from: usize, start: u32) 
         } else {
             class = a.unit_class(s, i, mut width)
         }
-        state = usize(trans[state + class])
-        if state < special {
-            if state < skip_at {
-                return state != 0
-            }
-            i = d.skip.next(s, i + width, mut near)
+        let next: u32 = ptr::item(table, state + class)
+        if next -% 1 < INFO_TAG - 1 {
+            state = usize(next)
+            i += width
             continue
         }
-        i += width
+        if next == SINK {
+            return 1
+        }
+        if next == DEAD {
+            return 0
+        }
+        if next != UNKNOWN {
+            // A state with a word: on to where it is left.
+            state = usize(next & ROW_MASK)
+            i = skip_to(ptr::item(table, state + re.dfas.stride - 1), s, i + width, mut near)
+            continue
+        }
+        let step: Step = re.earliest_step(table, s, i, width, state, class, next, mut near)
+        if step.done {
+            return u8(step.last)
+        }
+        state = step.state
+        i = step.at
     }
-    return trans[state + d.stride - 1] != 0
+    let column: usize = re.dfas.stride - 2
+    var end: u32 = ptr::item(table, state + column)
+    if end == UNKNOWN {
+        end = re.fill(DfaKind.Earliest, table, state, column)
+        if end == UNKNOWN {
+            return any_of(re.resume(DfaKind.Earliest, s, n, state, NO_POS, 0))
+        }
+    }
+    if end == END_YES {
+        return 1
+    }
+    return 0
+}
+
+fn any_of(end: usize) u8 {
+    if end == NO_POS {
+        return 0
+    }
+    return 1
+}
+
+// `any_match`'s step on an entry it doesn't just follow.
+fn (re: Regex).earliest_step(
+    table: Ptr<u32>,
+    s: String,
+    i: usize,
+    width: usize,
+    state: usize,
+    class: usize,
+    entry: u32,
+    near: mut [3]usize,
+) Step {
+    var next: u32 = entry
+    if next == UNKNOWN {
+        next = re.fill(DfaKind.Earliest, table, state, class)
+        if next == UNKNOWN {
+            return finished(usize(any_of(re.resume(DfaKind.Earliest, s, i, state, NO_POS, 0))))
+        }
+    }
+    if next == SINK {
+        return finished(1)
+    }
+    if next == DEAD {
+        return finished(0)
+    }
+    let row: usize = usize(next & ROW_MASK)
+    var at: usize = i + width
+    if (next & INFO_TAG) != 0 {
+        at = skip_to(ptr::item(table, row + re.dfas.stride - 1), s, at, mut near)
+    }
+    return Step{ state: row, at: at, last: 0, done: false }
+}
+
+// The bytes the DFA `which` (forward or earliest) skips to from its unanchored start, the start
+// built where it isn't yet: for tests.
+fn (re: Regex).skip_bytes(which: DfaKind) List<u8> {
+    var out: List<u8> = List<u8>.new()
+    var d: Dfa = re.dfas.forward
+    if which == DfaKind.Earliest {
+        d = re.dfas.earliest
+    }
+    if !d.built() {
+        return out
+    }
+    let entry: u32 = re.start_of(which, d.at, 3)
+    if entry == UNKNOWN || (entry & INFO_TAG) == 0 {
+        return out
+    }
+    let info: u32 = ptr::item(re.table_at(d.at), usize(entry & ROW_MASK) + d.stride - 1)
+    for j in 0..<skip_count(info) {
+        out->push(skip_byte(info, j))
+    }
+    return out
+}
+
+// Whether any of the DFAs is full: for tests.
+fn (re: Regex).dfas_full() bool {
+    let full: bool
+    lock re.builders {
+        full = (
+            re.builders.forward.stats().full
+            || re.builders.earliest.stats().full
+            || re.builders.reverse.stats().full
+        )
+    }
+    return full
 }

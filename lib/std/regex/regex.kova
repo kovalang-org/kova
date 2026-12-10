@@ -38,12 +38,16 @@
 // nested 1000 deep; a repeat count, or a product of nested ones, past 1000; and a program of
 // more than 32 MiB, or classes too large to run.
 //
-// Making a pattern builds its DFAs, which a search runs over the text a character at a time.
-// A DFA that would pass 4096 states, 4 MB or a cap on the time to build it isn't built, and
-// the searches it serves run without it: on a short text by backtracking, as below, and on a
-// longer one by simulating the pattern's NFA, some 20 to 40 times slower than the DFA. Few
-// patterns written by hand pass it; those that do are mostly long alternations of words, and
-// counted repeats after a start that can be anywhere, as `a.{20}b` searched for in a text.
+// A search runs DFAs over the text a character at a time. Their states are built by the
+// searches as they need them, once for every search and task that shares the pattern, so the
+// first searches of a pattern are slower than the rest, by a few microseconds for most
+// patterns. A pattern's DFAs take at most 4096 states and 4 MB each, and a cap on the time to
+// build them, over the pattern's life; once a DFA is full, it still runs the states it has, and
+// a search that needs a new one goes on from there by simulating the pattern's NFA, some 20 to
+// 40 times slower. So a full pattern is as fast as the text lets it stay on the states built,
+// which depends on what it searched before. Few patterns written by hand fill one; those that do
+// are mostly long alternations of words, and counted repeats after a start that can be anywhere,
+// as `a.{20}b`, over text that leads them through many states.
 //
 // The `_groups` searches find the match as the others do, then read its groups in a second pass
 // over the match alone: by a table, one read a character, where at each character one path
@@ -56,15 +60,19 @@ import std
 import std::os
 import std::utf8
 
-// A compiled pattern. It never changes once made, holds no cache, and is shared like any
-// value read, between functions and between tasks, with no lock. Making one costs far more
+// A compiled pattern. What it matches never changes once made, and it is shared like any value
+// read, between functions and between tasks: its searches fill in its DFAs' tables, each entry
+// once, behind a lock taken only to add one, and read them with none. Making one costs far more
 // than a search: make a pattern once, where the program starts or a value that holds it is
 // made, and pass it down, never once per line or per call.
-pub struct Regex {
+pub struct Regex implements std::Cleanup, std::Clone {
     prog: Program,
+    // Where the DFAs' tables lie.
     dfas: Dfas,
-    // The groups' table, where the pattern has groups and is one-pass.
-    onepass: OnePass,
+    // What the searches have built, read with no lock.
+    built: Built,
+    // What builds it, one search at a time.
+    builders: std::Mutex<Builders>,
     // What the backtracker needs of the program.
     backtrack: Backtrack,
 }
@@ -99,13 +107,32 @@ pub fn Regex.compile(pattern: String) Regex!SyntaxError {
 // The compiled pattern `pattern`, read with the syntax `flags`, with DFAs within `budget`.
 fn make_regex(pattern: String, flags: u16, budget: Budget) Regex!SyntaxError {
     let prog: Program = try make_program(pattern, flags)
-    let dfas: Dfas = prog.build_dfas(budget)
-    var onepass: OnePass = no_onepass()
-    if prog.groups > 0 {
-        onepass = prog.build_onepass(budget)
-    }
+    return (own prog).regex_of(budget)
+}
+
+// The pattern of the program `prog`, its tables to be built within `budget`.
+fn (prog: own Program).regex_of(budget: Budget) Regex {
+    let dfas: Dfas = prog.dfas(budget)
+    let built: Built = new_built(prog.groups == 0)
+    let builders: Builders = prog.new_builders(dfas, built)
     let backtrack: Backtrack = prog.plan_backtrack(budget.visited)
-    return Regex{ prog: own prog, dfas: own dfas, onepass: own onepass, backtrack: own backtrack }
+    return Regex{
+        prog: own prog,
+        dfas: dfas,
+        built: built,
+        builders: std::Mutex<Builders>.new(own builders),
+        backtrack: own backtrack,
+    }
+}
+
+// A copy of the pattern, which matches what it matches; the tables its searches build start
+// empty.
+pub fn (re: Regex).clone() Regex {
+    return re.prog.clone().regex_of(re.dfas.budget)
+}
+
+fn (re: mut Regex)->cleanup() {
+    re.built.free()
 }
 
 // The program of `pattern` read with the syntax `flags`.
@@ -164,39 +191,54 @@ fn (re: Regex).find_from(s: String, from: usize, anchored_in: bool, near: mut [3
         return null
     }
     let anchored: bool = anchored_in || begin_only
-    let forward: Dfa = re.dfas.forward
-    if !forward.built() || (!anchored && !re.dfas.reverse.built()) {
-        var slots: List<usize> = List<usize>.new()
-        let how: Search = Search{ anchored: anchored, to_end: false, longest: false, ncap: 2 }
-        if !re.simulate(s, from, NO_POS, how, mut slots) {
+    if re.dfas.forward.built() && (anchored || re.dfas.reverse.built()) {
+        let half: usize
+        if anchored {
+            half = 4
+        } else {
+            half = 0
+        }
+        let end: usize = re.find_end(
+            s,
+            from,
+            half + context_index(p.flags_before(s, from)),
+            mut near,
+        )
+        if end == NO_POS {
             return null
         }
-        return Span{ start: slots[0], end: slots[1] }
+        if end != GAVE_UP {
+            if anchored {
+                return Span{ start: from, end: end }
+            }
+            let begin: usize = re.find_start(s, from, end)
+            if begin != GAVE_UP {
+                return Span{ start: begin, end: end }
+            }
+            // The reverse DFA is full: the start is that of the match the NFA finds ending
+            // there.
+            let ends: Search = Search{ anchored: false, to_end: false, longest: false, ncap: 2 }
+            var starts: List<usize> = List<usize>.new()
+            if re.simulate(s, from, end, ends, mut starts) {
+                return Span{ start: starts[0], end: end }
+            }
+        }
     }
-    let half: usize
-    if anchored {
-        half = 4
-    } else {
-        half = 0
-    }
-    let start: u32 = forward.starts[half + context_index(p.flags_before(s, from))]
-    let end: usize = forward.find_end(p.alphabet, s, from, start, mut near)
-    if end == NO_POS {
+    var slots: List<usize> = List<usize>.new()
+    let how: Search = Search{ anchored: anchored, to_end: false, longest: false, ncap: 2 }
+    if !re.simulate(s, from, NO_POS, how, mut slots) {
         return null
     }
-    if anchored {
-        return Span{ start: from, end: end }
-    }
-    return Span{ start: re.dfas.reverse.find_start(p, s, from, end), end: end }
+    return Span{ start: slots[0], end: slots[1] }
 }
 
 // Whether the pattern matches the whole of `s`, as if it were written `\A(?:…)\z`.
 pub fn (re: Regex).matches_whole(s: String) bool {
     if re.dfas.reverse.built() {
-        if re.prog.start_cond == 0xFF {
-            return false
+        let begin: usize = re.find_start(s, 0, s.len())
+        if begin != GAVE_UP {
+            return begin == 0
         }
-        return re.dfas.reverse.find_start(re.prog, s, 0, s.len()) == 0
     }
     var slots: List<usize> = List<usize>.new()
     let how: Search = Search{ anchored: true, to_end: true, longest: false, ncap: 0 }
@@ -205,16 +247,14 @@ pub fn (re: Regex).matches_whole(s: String) bool {
 
 // Whether the pattern matches some part of `s`.
 pub fn (re: Regex).found_in(s: String) bool {
-    let p: Program = re.prog
-    if p.prefix_complete {
-        return os::find(s, p.prefix) < s.len()
+    if re.prog.prefix_complete {
+        return os::find(s, re.prog.prefix) < s.len()
     }
-    let earliest: Dfa = re.dfas.earliest
-    if earliest.built() {
-        if p.start_cond == 0xFF {
-            return false
+    if re.dfas.earliest.built() {
+        let found: u8 = re.any_match(s, 0)
+        if found != 2 {
+            return found == 1
         }
-        return earliest.any_match(p.alphabet, s, 0, earliest.starts[0])
     }
     var slots: List<usize> = List<usize>.new()
     let how: Search = Search{ anchored: false, to_end: false, longest: false, ncap: 0 }
@@ -405,18 +445,23 @@ iterator (re: Regex).replaced(s: String) Span {
 // none.
 pub fn (re: Regex).whole_groups(s: String) ?Groups in s {
     let p: Program = re.prog
-    if s.len() < usize(NO_SPAN) && (re.onepass.built() || !re.dfas.reverse.built()) {
+    if s.len() < usize(NO_SPAN) {
         // The table, or a search without the reverse DFA, reads a whole text alone, and its
         // groups with it.
         var slots: [64]u32 = [64]u32.filled(NO_SPAN)
-        if re.onepass.built() {
-            if !re.onepass.run(p, s, 0, s.len(), mut slots) {
-                return null
-            }
-        } else if !re.search_groups(s, 0, s.len(), mut slots) {
+        let table: u8 = re.onepass_run(s, 0, s.len(), mut slots)
+        if table == RUN_NO {
             return null
         }
-        return p.groups_of(s, 0, s.len(), slots)
+        if table == RUN_YES {
+            return p.groups_of(s, 0, s.len(), slots)
+        }
+        if !re.dfas.reverse.built() {
+            if !re.search_groups(s, 0, s.len(), mut slots) {
+                return null
+            }
+            return p.groups_of(s, 0, s.len(), slots)
+        }
     }
     if !re.matches_whole(s) {
         return null
@@ -463,7 +508,7 @@ fn (re: Regex).groups_at_span(s: String, start: usize, end: usize) Groups in s {
         if end - start >= usize(NO_SPAN) {
             panic("regex: a match of ${end - start} bytes with groups: a `Groups` holds a match of under 4 GiB")
         }
-        if !re.onepass.built() || !re.onepass.run(p, s, start, end, mut slots) {
+        if re.onepass_run(s, start, end, mut slots) != RUN_YES {
             if !re.search_groups(s, start, end, mut slots) {
                 panic("regex: no match where a search found one, at ${start}..<${end}")
             }

@@ -1,3 +1,4 @@
+import std
 import std::regex
 import std::testing
 
@@ -7,16 +8,131 @@ test "(?:\\b|a)+ matches the empty text at a boundary, as Go's regexp" {
     testing::expect_eq(re.first_match("aa_aaaa"), regex::Match{ text: "", start: 0, end: 0 })
 }
 
-test "a pattern past the budget searches without the DFAs it would pass" {
-    // After a start that can be anywhere, each of the last 20 characters may begin a match.
+// `n` letters of `a`, `b` and `c`, from a fixed seed.
+fn letters(n: usize) String {
+    var out: String = ""
+    var x: u64 = 1
+    for _ in 0..<n {
+        x = x *% 6364136223846793005 +% 1442695040888963407
+        out->push(u8(0x61 + (x >> 33) % 3))
+    }
+    return out
+}
+
+fn spans(re: regex::Regex, s: String) String {
+    var out: String = ""
+    for m in re.all_matches(s) {
+        out->append("${m.start}-${m.end} ")
+    }
+    return out
+}
+
+test "a pattern past the budget fills its DFAs, then goes on by NFA simulation from where they stop" {
+    // After a start that can be anywhere, each of the last 20 characters may begin a match: on
+    // random letters the forward and earliest DFAs fill their budget.
     let re: regex::Regex = regex::Regex.new("a.{20}b")
-    testing::expect(!re.dfas.forward.built())
-    testing::expect(!re.dfas.earliest.built())
-    // Anchored at the end, the reverse DFA fits.
-    testing::expect(re.dfas.reverse.built())
-    let hay: String = "xxaaaaaaaaaaaaaaaaaaaaaaaaaaaab"
-    testing::expect(re.found_in(hay))
-    testing::expect_eq(re.first_match(hay), regex::Match{ text: hay[9..], start: 9, end: 31 })
-    testing::expect(!re.matches_whole(hay))
-    testing::expect(re.matches_whole(hay[9..]))
+    let none: regex::Budget = regex::Budget{ states: 0, bytes: 0, work: 0, visited: 0 }
+    let nfa: regex::Regex = try regex::make_regex("a.{20}b", regex::PERL, none)
+    testing::expect(re.dfas.forward.built() && re.dfas.earliest.built())
+    let small: String = "xxaaaaaaaaaaaaaaaaaaaaaaaaaaaab"
+    testing::expect(re.found_in(small))
+    testing::expect_eq(re.first_match(small), regex::Match{ text: small[9..], start: 9, end: 31 })
+    testing::expect(!re.dfas_full())
+    let many: String = letters(20000)
+    testing::expect_eq(spans(re, many), spans(nfa, many))
+    testing::expect(re.dfa_stats(regex::DfaKind.First).full)
+    // Full, the forward DFA still serves the states it has, and the rest by NFA simulation.
+    testing::expect(re.found_in(many))
+    testing::expect(re.found_in(small))
+    testing::expect_eq(re.first_match(small), regex::Match{ text: small[9..], start: 9, end: 31 })
+    testing::expect(!re.matches_whole(small))
+    testing::expect(re.matches_whole(small[9..]))
+    for at in [_]usize([0, 1, 17, 18000, 19990]) {
+        testing::expect_eq(re.match_at(many, at), nfa.match_at(many, at))
+        testing::expect_eq(re.first_match(many[at..]), nfa.first_match(many[at..]))
+    }
+}
+
+fn start_of(re: regex::Regex, s: String) usize {
+    let m: ?regex::Match = re.first_match(s)
+    if m == null {
+        return s.len() + 1
+    }
+    return m.start
+}
+
+test "a search builds only the states it meets, and a pattern holds none until searched" {
+    let re: regex::Regex = regex::Regex.new("[0-9]{4}-[0-9]{2}-[0-9]{2}")
+    testing::expect_eq(re.dfa_stats(regex::DfaKind.First).states, 0)
+    testing::expect(re.found_in("on 2024-01-31"))
+    testing::expect_eq(re.dfa_stats(regex::DfaKind.First).states, 0)
+    testing::expect(re.dfa_stats(regex::DfaKind.Earliest).states > 2)
+    testing::expect_eq(start_of(re, "on 2024-01-31"), 3)
+    let states: usize = re.dfa_stats(regex::DfaKind.First).states
+    testing::expect(states > 2)
+    testing::expect_eq(start_of(re, "2025-12-11"), 0)
+    // A copy starts with nothing built, and finds the same.
+    let copy: regex::Regex = re.clone()
+    testing::expect_eq(copy.dfa_stats(regex::DfaKind.First).states, 0)
+    testing::expect_eq(start_of(copy, "on 2024-01-31"), 3)
+}
+
+// Every search of each line of `lines` by `re`, written out: whether it has a match, whether it
+// is one, every match, and the groups of the first.
+fn written_searches(re: regex::Regex, lines: String) String {
+    var out: String = ""
+    for line in lines.lines() {
+        out->append("${re.found_in(line)} ${re.matches_whole(line)} [")
+        for m in re.all_matches(line) {
+            out->append(" ${m.start}-${m.end}")
+        }
+        out->append(" ]")
+        let g: ?regex::Groups = re.first_groups(line)
+        if g != null {
+            for i in u32(0)..=re.prog.groups {
+                let sp: regex::GroupSpan = g.table.span(i)
+                out->append(" ${sp.start}-${sp.end}")
+            }
+        }
+        out->append("\n")
+    }
+    return out
+}
+
+const RACED: [_]String = [
+    "a.{20}b",
+    "[0-9]{4}-[0-9]{2}-[0-9]{2}",
+    r"(?i)\b(?:bot|crawl\w*|spider)\b",
+    r"(\w+)\s+(\w+)$",
+    r"(?m)^(?:[a-c]{3}|x)+$|(c+)(a?)",
+]
+
+test "tasks that fill a fresh pattern's few states at once, and go on past them, find what NFA simulation finds" (
+    io: std::Io,
+) {
+    var lines: String = ""
+    for i in 0..<120 {
+        lines->append("on 2024-01-${i % 30} bot ${letters(30 + i % 7)}\n")
+        lines->append("${letters(i % 40)} Crawler x\n")
+    }
+    let none: regex::Budget = regex::Budget{ states: 0, bytes: 0, work: 0, visited: 0 }
+    let few: regex::Budget = regex::Budget{ states: 6, bytes: 1 << 20, work: 1 << 20, visited: 0 }
+    let cpu: std::Cpu = io.cpu()
+    for pattern in RACED {
+        let nfa: regex::Regex = try regex::make_regex(pattern, regex::PERL, none)
+        let want: String = written_searches(nfa, lines)
+        let re: regex::Regex = try regex::make_regex(pattern, regex::PERL, few)
+        var outs: List<String> = List<String>.new()
+        taskgroup (cpu) {
+            for _ in 0..<8 {
+                outs->push(spawn written_searches(re, lines))
+            }
+        }
+        for out in outs {
+            if out != want {
+                panic("${pattern}: a task found otherwise than NFA simulation")
+            }
+        }
+        testing::expect(re.dfas_full())
+    }
 }

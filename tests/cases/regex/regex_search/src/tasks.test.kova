@@ -1,5 +1,6 @@
-// A pattern is made once and read by many tasks at once: its DFAs never change after it is
-// made, so the tasks share it with no lock and find what one task alone finds.
+// A pattern is made once and read by many tasks at once: its searches build its DFAs' states and
+// its groups' table as they need them, each once, and the tasks find what one task alone finds,
+// whether they start on a pattern already searched or on a fresh one, all at once.
 import std
 import std::regex
 import std::testing
@@ -16,6 +17,9 @@ fn tally(re: regex::Regex, text: String) usize {
         if re.matches_whole(line) {
             n += 1000
         }
+        for g in re.all_groups(line) {
+            n += 10 * (g.end - g.start)
+        }
     }
     return n
 }
@@ -27,7 +31,11 @@ test "tasks search with one pattern at once" (io: std::Io) {
         text->append("Mozilla ${i} Googlebot crawler éé spider BOT x\nbot\n")
     }
     let alone: usize = tally(re, text)
-    testing::expect_eq(alone, 500 * (1 + 7 + 4 + 6 + 3) + 500 * (1 + 3 + 1000))
+    // Each match's length again, ten times, from `all_groups`.
+    testing::expect_eq(
+        alone,
+        500 * (1 + 7 + 4 + 6 + 3) + 500 * (1 + 3 + 1000) + 10 * 500 * (20 + 3),
+    )
     let cpu: std::Cpu = io.cpu()
     var counts: List<usize> = List<usize>.new()
     taskgroup (cpu) {
@@ -36,4 +44,44 @@ test "tasks search with one pattern at once" (io: std::Io) {
         }
     }
     testing::expect_eq(counts, List<usize>.filled(8, alone))
+}
+
+const COLD: [_]String = [
+    "[0-9]{4}-[0-9]{2}-[0-9]{2}",
+    r"(?i)bot|crawler|spider",
+    "a.{20}b",
+    r"(?P<user>\w+)@(?P<host>\w+)\.com",
+    r"(\w+)\s+(\w+)",
+    r"(?:[A-Z][a-z]+\s*){2,5}",
+]
+
+test "tasks that start at once on a fresh pattern build its tables once and find what one task finds" (
+    io: std::Io,
+) {
+    var text: String = ""
+    var x: u64 = 7
+    for i in 0..<300 {
+        text->append("Line ${i} on 2024-01-${i % 30} by bob@example.com: Googlebot Crawler ")
+        for _ in 0..<40 {
+            x = x *% 6364136223846793005 +% 1442695040888963407
+            text->push(u8(0x61 + (x >> 33) % 3))
+        }
+        text->append(" Some Words Here\n")
+    }
+    let cpu: std::Cpu = io.cpu()
+    for round in 0..<4 {
+        for pattern in COLD {
+            let alone: usize = tally(regex::Regex.new(pattern), text)
+            let re: regex::Regex = regex::Regex.new(pattern)
+            var counts: List<usize> = List<usize>.new()
+            taskgroup (cpu) {
+                for _ in 0..<12 {
+                    counts->push(spawn tally(re, text))
+                }
+            }
+            if counts != List<usize>.filled(12, alone) {
+                panic("round ${round}, ${pattern}: one task ${alone}, twelve ${counts}")
+            }
+        }
+    }
 }

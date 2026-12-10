@@ -287,6 +287,20 @@ KOVA_RT_COLD kova_copy_run_fail(size_t count, size_t n, const char *fix, const c
     kova_panic(reason, at);
 }
 
+// `os::map_zeroed(n)`: `n` bytes of zeroed memory that are committed only as they are touched,
+// or NULL (none for 0 bytes). A value read from it is 0 or what was written there, on every
+// processor and from every thread, as no other use of the memory came before.
+KOVA_RT void *kova_os_map_zeroed(size_t n, const char *at) {
+    (void)at;
+    return n == 0 ? NULL : kova_sys_map_zeroed(n);
+}
+
+// `os::unmap(p, n)`: frees what `os::map_zeroed(n)` gave.
+KOVA_RT void kova_os_unmap(void *p, size_t n, const char *at) {
+    (void)at;
+    if (p != NULL) (void)munmap(p, n);
+}
+
 // `os::find_byte(bytes, b)`: the index of the first `b` in the `count` bytes
 // at `items`, or `count` when there is none.
 KOVA_RT size_t kova_os_find_byte(const uint8_t *items, size_t count, uint8_t b, const char *at) {

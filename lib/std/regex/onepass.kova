@@ -5,16 +5,19 @@
 // or end before it, and a search is one read of the table a character, as a DFA's. It runs
 // anchored at both ends, with the rest of the text around it for `^`, `\b` and `\B`: on a match
 // a DFA has found, and alone for the match of a whole text. RE2 takes one-pass patterns of up to
-// 4 groups, as it packs a node's actions in 32 bits; this table takes every pattern's.
+// 4 groups, as it packs a node's actions in 32 bits; this table takes every pattern's. The first
+// search that reads groups builds it, whole, for every search after it.
+import std::os
+import std::ptr
 
-// A one-pass table: `acts[node + c]`, for the node at `node` (a multiple of `stride`) and the
-// class `c`, is the next node in its low 32 bits, 0 where the match can't go on; in bits 32 to
-// 55 the capture slots to set before the character, an index into `lists`; and in its top 8 bits
-// the assertions (`EMPTY_` bits) on the way. Column `stride - 1` is 1 where the match may end
-// after the node, with the slots and assertions of its end above it. Node 0 is dead. `next` is
-// the next node alone, with `ACTS` where there are slots or assertions too, so the search's
-// loop reads `acts` only then. No table: groups come from NFA simulation.
-struct OnePass {
+// A one-pass table as it is built: `acts[node + c]`, for the node at `node` (a multiple of
+// `stride`) and the class `c`, is the next node in its low 32 bits, 0 where the match can't go
+// on; in bits 32 to 55 the capture slots to set before the character, an index into `lists`; and
+// in its top 8 bits the assertions (`EMPTY_` bits) on the way. Column `stride - 1` is 1 where
+// the match may end after the node, with the slots and assertions of its end above it. Node 0
+// is dead. `next` is the next node alone, with `ACTS` where there are slots or assertions too,
+// so the search's loop reads `acts` only then.
+struct OnePassTable {
     next: List<u32>,
     acts: List<u64>,
     stride: usize,
@@ -24,25 +27,96 @@ struct OnePass {
     lists: List<u8>,
 }
 
-fn no_onepass() OnePass {
-    return OnePass{
-        next: List<u32>.new(),
-        acts: List<u64>.new(),
-        stride: 0,
-        start: 0,
-        lists: List<u8>.new(),
-    }
-}
-
-fn (o: OnePass).built() bool {
-    return o.next.len() > 0
-}
-
-// In `OnePass.next`: the entry of `acts` has slots or assertions.
+// In `next`: the entry of `acts` has slots or assertions.
 const ACTS: u32 = 0x80000000
 
 const LIST_END: u8 = 0xFF
 const NO_LIST: u64 = 0xFFFFFFFF
+
+// The table as the searches read it, made whole by the first search that needs it and written
+// into memory of its own that held nothing before (`os::map_zeroed`), then left as it is. A
+// search reads it with no lock: every word of it is nonzero once written, so a 0 is one not
+// seen yet (another processor's write not yet visible), and the search takes the lock, after
+// which it sees all of it, and runs again. Its words, from `next`: a header row (the start node,
+// then the count of entries), the dead node's row, then the nodes', each node's offset a
+// stride more than as built; then `acts`, 8-aligned, entry for entry; then `lists`, each slot
+// one more than as built. An end column with no match holds `END_NONE`.
+struct OnePass {
+    next: Ptr<u32>,
+    acts: Ptr<u64>,
+    lists: Ptr<u8>,
+    stride: usize,
+    start: u32,
+}
+
+const END_NONE: u32 = 0x7FFFFFFF
+
+// What `OnePass.run` gives.
+const RUN_NO: u8 = 0
+const RUN_YES: u8 = 1
+// A word not seen yet.
+const RUN_UNSEEN: u8 = 2
+
+// The table at `at`, whose rows have `stride` entries; a start of 0 where the header isn't
+// seen yet.
+fn onepass_at(at: Ptr<u32>, stride: usize) OnePass {
+    let start: u32 = ptr::item(at, 0)
+    let entries: usize = usize(ptr::item(at, 1))
+    let acts_at: usize = (entries + 1) & ~usize(1)
+    let acts: Ptr<u64> = ptr::cast(ptr::add(at, acts_at))
+    let lists: Ptr<u8> = ptr::cast(ptr::add(acts, entries))
+    let shown: u32
+    if entries == 0 {
+        shown = 0
+    } else {
+        shown = start
+    }
+    return OnePass{ next: at, acts: acts, lists: lists, stride: stride, start: shown }
+}
+
+// Copies the table `t` into memory of its own, as `OnePass` reads it; its bytes into `bytes`;
+// null where the system gives none.
+fn (t: OnePassTable).publish(bytes: mut usize) ?Ptr<u32> {
+    let stride: usize = t.stride
+    let entries: usize = t.next.len() + stride
+    let acts_at: usize = (entries + 1) & ~usize(1)
+    bytes.* = acts_at * 4 + entries * 8 + t.lists.len()
+    let mapped: Ptr<u8> = os::map_zeroed(bytes)
+    let at: ?Ptr<u32> = ptr::cast(mapped)
+    if at == null {
+        return null
+    }
+    let next: Ptr<u32> = at
+    let acts: Ptr<u64> = ptr::cast(ptr::add(next, acts_at))
+    let lists: Ptr<u8> = ptr::cast(ptr::add(acts, entries))
+    for k, x in t.lists {
+        let v: u8
+        if x != LIST_END {
+            v = x + 1
+        } else {
+            v = x
+        }
+        ptr::write(ptr::add(lists, k), v)
+    }
+    for i in 0..<t.next.len() {
+        let act: u64 = t.acts[i]
+        var v: u32 = t.next[i]
+        var a: u64 = act
+        if i % stride == stride - 1 {
+            if v == 0 {
+                v = END_NONE
+            }
+        } else {
+            v = ((t.next[i] & ~ACTS) + u32(stride)) | (t.next[i] & ACTS)
+            a = (act & 0xFFFFFFFF00000000) | ((act & 0x7FFFFFFF) + u64(stride))
+        }
+        ptr::write(ptr::add(next, i + stride), v)
+        ptr::write(ptr::add(acts, i + stride), a)
+    }
+    ptr::write(ptr::add(next, 1), u32(entries))
+    ptr::write(next, t.start + u32(stride))
+    return next
+}
 
 // The work and memory of building one table.
 struct OnePassBuilder {
@@ -69,12 +143,12 @@ struct OnePassBuilder {
 
 // The one-pass table of the program, or none where it isn't one-pass or the table would pass
 // `budget`.
-fn (p: Program).build_onepass(budget: Budget) OnePass {
+fn (p: Program).build_onepass(budget: Budget) ?OnePassTable {
     let classes: usize = usize(p.alphabet.num_classes)
     let size: usize = p.insts.len()
     // node_of, mark, mark_slots, mark_conds.
     if size * 17 > budget.bytes || budget.states < 2 {
-        return no_onepass()
+        return null
     }
     var b: OnePassBuilder = OnePassBuilder{
         stride: classes + 1,
@@ -97,12 +171,12 @@ fn (p: Program).build_onepass(budget: Budget) OnePass {
     b.list_of->put(0, 0)
     let start: u32 = b->node(p.start)
     if start == 0 {
-        return no_onepass()
+        return null
     }
     var k: usize = 0
     for k < b.entries.len() {
         if !b->fill(p, k) {
-            return no_onepass()
+            return null
         }
         k += 1
     }
@@ -113,7 +187,7 @@ fn (p: Program).build_onepass(budget: Budget) OnePass {
             next[i] |= ACTS
         }
     }
-    return OnePass{
+    return OnePassTable{
         next: own next,
         acts: own b.table,
         stride: b.stride,
@@ -260,10 +334,10 @@ fn (b: mut OnePassBuilder)->fill(p: Program, k: usize) bool {
 
 // Whether the pattern matches `s[start..<end]` whole, the text around it seen by its
 // assertions, and if so its groups, into `slots`: a start and an end for each in turn, counted
-// from `start`.
-fn (o: OnePass).run(p: Program, s: String, start: usize, end: usize, slots: mut [64]u32) bool {
+// from `start`. `RUN_UNSEEN` where a word of the table isn't seen yet.
+fn (o: OnePass).run(p: Program, s: String, start: usize, end: usize, slots: mut [64]u32) u8 {
     let a: Alphabet = p.alphabet
-    let next: []u32 = o.next
+    let next: Ptr<u32> = o.next
     let ascii: []u32 = a.ascii
     var node: usize = usize(o.start)
     var i: usize = start
@@ -278,10 +352,14 @@ fn (o: OnePass).run(p: Program, s: String, start: usize, end: usize, slots: mut 
         }
         // Past a character no thread takes, the dead node's row leads to itself, so the loop
         // needn't test for it: its end column says there is no match.
-        var to: u32 = next[node + class]
-        if to >= ACTS {
-            if !o.act(s, start, i, node + class, mut slots) {
-                return false
+        var to: u32 = ptr::item(next, node + class)
+        if to -% 1 >= ACTS - 1 {
+            if to == 0 {
+                return RUN_UNSEEN
+            }
+            let acted: u8 = o.act(s, start, i, node + class, mut slots)
+            if acted != RUN_YES {
+                return acted
             }
             to &= ~ACTS
         }
@@ -289,27 +367,110 @@ fn (o: OnePass).run(p: Program, s: String, start: usize, end: usize, slots: mut 
         i += width
     }
     let at: usize = node + o.stride - 1
-    if next[at] == 0 {
-        return false
+    let last: u32 = ptr::item(next, at)
+    if last == 0 {
+        return RUN_UNSEEN
+    }
+    if last == END_NONE {
+        return RUN_NO
     }
     return o.act(s, start, end, at, mut slots)
 }
 
 // Checks the assertions of `acts[at]` at `i` and sets its slots.
-fn (o: OnePass).act(s: String, start: usize, i: usize, at: usize, slots: mut [64]u32) bool {
-    let act: u64 = o.acts[at]
+fn (o: OnePass).act(s: String, start: usize, i: usize, at: usize, slots: mut [64]u32) u8 {
+    let act: u64 = ptr::item(o.acts, at)
+    if act == 0 {
+        return RUN_UNSEEN
+    }
     let conds: u8 = u8(act >> 56)
     if conds != 0 && !holds_at(conds, s, i) {
-        return false
+        return RUN_NO
     }
-    set_slots(o.lists, usize((act >> 32) & 0xFFFFFF), u32(i - start), mut slots)
-    return true
-}
-
-fn set_slots(lists: []u8, at: usize, pos: u32, slots: mut [64]u32) {
-    var k: usize = at
-    for lists[k] != LIST_END {
-        slots[usize(lists[k])] = pos
+    var k: usize = usize((act >> 32) & 0xFFFFFF)
+    let pos: u32 = u32(i - start)
+    for {
+        let slot: u8 = ptr::item(o.lists, k)
+        if slot == LIST_END {
+            return RUN_YES
+        }
+        if slot == 0 {
+            return RUN_UNSEEN
+        }
+        slots[usize(slot - 1)] = pos
         k += 1
     }
+}
+
+// The one-pass table of `p`, made and published where it wasn't tried yet.
+fn (l: mut Builders)->make_onepass(p: Program, budget: Budget) {
+    if l.onepass_tried {
+        return
+    }
+    l.onepass_tried = true
+    let t: ?OnePassTable = p.build_onepass(budget)
+    if t != null {
+        var bytes: usize = 0
+        l.onepass = t.publish(mut bytes)
+        l.onepass_bytes = bytes
+    }
+    l.publish()
+}
+
+// The groups of `s[start..<end]` by the one-pass table, as `OnePass.run` gives them, into
+// `slots`: `RUN_YES`, `RUN_NO`, or `RUN_UNSEEN` where the pattern has no table. The first
+// search that needs the table makes it.
+fn (re: Regex).onepass_run(s: String, start: usize, end: usize, slots: mut [64]u32) u8 {
+    let stride: usize = usize(re.prog.alphabet.num_classes) + 1
+    if re.built.no_onepass() {
+        return RUN_UNSEEN
+    }
+    let at: ?Ptr<u32> = re.built.onepass()
+    if at != null {
+        let o: OnePass = onepass_at(at, stride)
+        if o.start != 0 {
+            let r: u8 = o.run(re.prog, s, start, end, mut slots)
+            if r != RUN_UNSEEN {
+                return r
+            }
+            slots.* = [64]u32.filled(NO_SPAN)
+        }
+    }
+    lock mut re.builders {
+        re.builders->make_onepass(re.prog, re.dfas.budget)
+    }
+    // Read after the lock: the whole table is seen.
+    let after: ?Ptr<u32> = re.built.onepass()
+    if after == null {
+        return RUN_UNSEEN
+    }
+    let r: u8 = onepass_at(after, stride).run(re.prog, s, start, end, mut slots)
+    if r == RUN_UNSEEN {
+        slots.* = [64]u32.filled(NO_SPAN)
+    }
+    return r
+}
+
+// Whether the pattern has a one-pass table, made where it wasn't tried yet.
+fn (re: Regex).onepass_built() bool {
+    if re.built.no_onepass() {
+        return false
+    }
+    lock mut re.builders {
+        re.builders->make_onepass(re.prog, re.dfas.budget)
+    }
+    return re.built.onepass() != null
+}
+
+// The nodes of the pattern's one-pass table, the dead one aside; 0 where it has none.
+fn (re: Regex).onepass_nodes() usize {
+    if !re.onepass_built() {
+        return 0
+    }
+    let at: ?Ptr<u32> = re.built.onepass()
+    if at == null {
+        return 0
+    }
+    let stride: usize = usize(re.prog.alphabet.num_classes) + 1
+    return usize(ptr::item(at, 1)) / stride - 2
 }

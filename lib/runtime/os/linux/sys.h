@@ -91,6 +91,13 @@ KOVA_SYS void kova_sys_drop_pages(void *p, size_t n) {
     (void)madvise(p, n, MADV_DONTNEED);
 }
 
+KOVA_SYS void *kova_sys_map_zeroed(size_t n) {
+    void *p = mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (p == MAP_FAILED) return NULL;
+    (void)madvise(p, n, MADV_NOHUGEPAGE);
+    return p;
+}
+
 // glibc's and musl's `abort()` raise `SIGABRT` without flushing a stream.
 KOVA_SYS void kova_sys_abort(void) {
     abort();

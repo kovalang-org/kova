@@ -76,6 +76,16 @@ fn (p: Program).flags_before(s: String, at: usize) u8 {
     if at == 0 {
         return UNIT_EDGE
     }
+    let b: u8 = s[at - 1]
+    if b < 0x80 {
+        return p.alphabet.flags[usize(p.alphabet.ascii[usize(b)])]
+    }
+    return p.flags_before_wide(s, at)
+}
+
+// `flags_before` where the byte before `at` isn't ASCII: a call of its own, so that
+// `flags_before` stays small enough to be spliced into each search's start.
+fn (p: Program).flags_before_wide(s: String, at: usize) u8 {
     let d: ?utf8::Decoded = utf8::get_before(s, at)
     if d == null {
         return UNIT_EDGE
@@ -145,7 +155,7 @@ fn (p: Program).search_to(
         threads_len: [0, 0],
         matched: false,
     }
-    let found: bool = p.run(s, from, end, how, anchored, mut m)
+    let found: bool = p.run(s, from, end, how, anchored, [], mut m)
     if found {
         let at: usize = (2 * size + 1) * ncap
         for i in 0..<ncap {
@@ -156,13 +166,15 @@ fn (p: Program).search_to(
 }
 
 // The simulation's loop: Go's `machine.match`, for a match that ends at `end` unless it is
-// `NO_POS`.
+// `NO_POS`. Its threads at `from` are first those of `seeds`, a DFA's state where it stopped,
+// with no start known; where there are seeds, `anchored` says the start is tried no more.
 fn (p: Program).run(
     s: String,
     from: usize,
     end: usize,
     how: Search,
     anchored: bool,
+    seeds: []u32,
     m: mut Machine,
 ) bool {
     let ncap: usize = how.ncap
@@ -172,6 +184,13 @@ fn (p: Program).run(
     var cur: Unit = p.unit_at(s, pos)
     // The queue the step runs, 0 or 1; the other gets the threads that take its unit.
     var runq: usize = 0
+    for pc in seeds {
+        for i in 0..<ncap {
+            m.nums[scratch + i] = NO_POS
+        }
+        p.add(mut m, 0, pc, pos, empty_context(before, p.flags_of(cur)))
+    }
+    let seeded: bool = seeds.len() > 0
     for {
         if m.threads_len[runq] == 0 {
             if (anchored && pos != from) || m.matched {
@@ -192,7 +211,7 @@ fn (p: Program).run(
             }
         }
         let after: u8 = p.flags_of(cur)
-        if !m.matched && (!anchored || pos == from) {
+        if !m.matched && (!anchored || (pos == from && !seeded)) {
             for i in 0..<ncap {
                 m.nums[scratch + i] = NO_POS
             }
@@ -352,4 +371,40 @@ fn (p: Program).add(m: mut Machine, q: usize, pc_in: u32, pos: usize, ctx: u8) {
             }
         }
     }
+}
+
+// The search of a DFA that has stopped at `at`, past its budget, by NFA simulation from there:
+// its state's threads are `seeds`, in order of priority, and the unanchored start is still tried
+// where `start_alive`; a match found before ended at `last`, or `NO_POS`. Gives the end of the
+// leftmost-first match, or `NO_POS`; with `ncap` 0, any match, and 0 for one.
+fn (p: Program).resume(
+    s: String,
+    at: usize,
+    seeds: []u32,
+    start_alive: bool,
+    last: usize,
+    ncap: usize,
+) usize {
+    let size: usize = p.insts.len()
+    var m: Machine = Machine{
+        ints: List<u32>.filled(7 * size + 1, 0),
+        nums: List<usize>.filled((2 * size + 2) * ncap + size + 1, NO_POS),
+        size: size,
+        ncap: ncap,
+        dense_len: [0, 0],
+        threads_len: [0, 0],
+        matched: last != NO_POS,
+    }
+    let best: usize = (2 * size + 1) * ncap
+    if ncap > 0 {
+        m.nums[best + 1] = last
+    }
+    let how: Search = Search{ anchored: !start_alive, to_end: false, longest: false, ncap: ncap }
+    if !p.run(s, at, NO_POS, how, !start_alive, seeds, mut m) {
+        return NO_POS
+    }
+    if ncap == 0 {
+        return 0
+    }
+    return m.nums[best + 1]
 }

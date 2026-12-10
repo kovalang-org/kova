@@ -96,6 +96,12 @@ KOVA_SYS size_t kova_sys_usable_size(void *p);
 // (`MADV_DONTNEED` and `MADV_FREE` drop nothing, `MADV_FREE_REUSABLE` only the footprint): a
 // fresh mapping over them, which a failure leaves as they were.
 KOVA_SYS void kova_sys_drop_pages(void *p, size_t n);
+// `n` bytes of fresh zeroed memory, committed a page at a time as it is first touched, never
+// filled up front; NULL when the system gives none. Freed by `munmap`. Linux: an anonymous
+// mapping without a reservation of swap, its pages never huge (a touch commits one page, not
+// 2 MiB); under strict overcommit (`vm.overcommit_memory` 2) it still counts whole against the
+// commit limit. macOS: an anonymous mapping.
+KOVA_SYS void *kova_sys_map_zeroed(size_t n);
 
 // ── Files ───────────────────────────────────────────────────────────────────────────────────
 // `KOVA_SYS_STAT_MTIME`: the `struct stat` field of the modification time, a `struct timespec`
