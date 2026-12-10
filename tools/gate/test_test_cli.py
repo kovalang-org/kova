@@ -69,6 +69,7 @@ class Routing(unittest.TestCase):
             'lib/std/x509/names.kova': {'std', 'crypto, x509 or tls', 'certificates'},
             'lib/std/http/client.kova': {'std', 'HTTP client'},
             'lib/std/http/serve.kova': {'std'},
+            'lib/std/regex/regex.kova': {'std', 'regex'},
             'lib/runtime/core.c': {'runtime'},
             'tests/probes/static-runtime/layout.h': {'native probe', 'probe tools and fixtures', 'probe C hosts'},
             'tests/probes/compile_c.py': {'tools', 'probe tools and fixtures', 'probe C hosts'},
@@ -828,7 +829,9 @@ class Shapes(unittest.TestCase):
                 ('lib/std/http/client.kova', {'=http_client', '=http_client_stream', '=http_client_redirects'}),
                 ('lib/std/http/redirects.kova', {'=http_client', '=http_client_stream', '=http_client_redirects'}),
                 ('lib/std/tls/handshake.kova', {'=tls13', '=tls12_flight', '=http_client_tls'}),
-                ('lib/std/x509/names.kova', {'=x509_verify', '=tls13_flight_certificate'})):
+                ('lib/std/x509/names.kova', {'=x509_verify', '=tls13_flight_certificate'}),
+                ('lib/std/regex/regex.kova', {'=regex_limit_length', '=regex_limit_depth', '=regex_limit_repeat',
+                                              '=regex_limit_size', '=regex_parse', '=regex_search'})):
             with self.subTest(path=path):
                 planned, _ = steps(Diff((path,)))
                 filters = set(next(arg for arg in planned['cases'].argv if arg.startswith('-Dfilter='))

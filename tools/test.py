@@ -210,6 +210,10 @@ ROUTES = (
           cases=('=http_client', '=http_client_stream', '=http_client_redirects')),
     Route('TLS', r'lib/std/tls/', cases=('=tls13', '=tls12_flight', '=http_client_tls')),
     Route('certificates', r'lib/std/x509/', cases=('=x509_verify', '=tls13_flight_certificate')),
+    # The parser, its limits and the searches, about 11 CPU-s together; main's whole corpus runs the differential and
+    # exhaustive cases.
+    Route('regex', r'lib/std/regex/', cases=('=regex_limit_length', '=regex_limit_depth', '=regex_limit_repeat',
+                                             '=regex_limit_size', '=regex_parse', '=regex_search')),
 )
 
 
