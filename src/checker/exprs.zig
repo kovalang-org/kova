@@ -1366,6 +1366,8 @@ fn exprOf(c: *Checker, e: *const ast.Expr, want: ?Type) error{OutOfMemory}!*C.Ex
             return c.new(.u8, .{ .int = b });
         },
         .index => |x| {
+            // Python's `os.environ[key]` and Node's `process.env[key]`, read.
+            if (try c.environIndexHabit(e)) return c.err_expr;
             try c.enterInPlace(x.object);
             const v = c.indexRead(e);
             c.leaveInPlace();

@@ -204,17 +204,22 @@ pub fn ttyFieldHabit(c: *Checker, s: u32, object: *const ast.Expr, name: ast.Nam
     return true;
 }
 
-/// Node's `process.stdout.columns` and `rows`, `e`, a field of a standard stream another
-/// language names, where `process` is no value: `size` of the terminal. Returns whether it
-/// reported it.
-pub fn streamSizeHabit(c: *Checker, e: *const ast.Expr) !bool {
+/// Node's `process.stdout.columns`, `rows` and `isTTY`, `e`, a field of a standard stream
+/// another language names, where `process` or `sys` is no value: `size` of the terminal,
+/// and `is_tty` of the stream's file. Returns whether it reported it.
+pub fn streamFieldHabit(c: *Checker, e: *const ast.Expr) !bool {
     const f = e.kind.field;
-    if (f.arrow != null or f.colons or !isOneOf(f.name.text, &.{ "columns", "rows" })) return false;
+    if (f.arrow != null or f.colons) return false;
     const stream = stripParens(f.object);
     if (stream.kind != .field) return false;
-    const root = stripParens(stream.kind.field.object);
-    if (root.kind != .name or c.findLocal(root.kind.name) != null or c.findConst(root.kind.name) != null) return false;
-    if (!isOneOf(root.kind.name, &.{ "process", "sys" }) or StandardStream.of(stream.kind.field.name.text) == null) return false;
+    const root = habits.foreignRoot(c, stream.kind.field.object) orelse return false;
+    if (!isOneOf(root, &.{ "process", "sys" })) return false;
+    const made = StandardStream.of(stream.kind.field.name.text) orelse return false;
+    if (isOneOf(f.name.text, names)) {
+        try c.reportEdit(e.start, "unknown-name", try c.print("there is no `{s}`: {s}", .{ c.source(e), what }), .{ .start = e.start, .end = e.end, .text = try c.print("{s}(io).is_tty(io)", .{made.made}), .import = "std::fs", .io = true });
+        return true;
+    }
+    if (!isOneOf(f.name.text, &.{ "columns", "rows" })) return false;
     try c.report(e.start, "unknown-name", try c.print("there is no `{s}`: {s}", .{ c.source(e), size_what }), try c.print("open the terminal, {s}, then `let size = try terminal.size(io)`, then read `size.{s}`", .{ open_line, f.name.text }));
     return true;
 }

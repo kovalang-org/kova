@@ -1591,7 +1591,9 @@ pub const Checker = struct {
 
     // checker/habits/tty.zig
     pub const ttyFieldHabit = @import("checker/habits/tty.zig").ttyFieldHabit;
-    pub const streamSizeHabit = @import("checker/habits/tty.zig").streamSizeHabit;
+    pub const streamFieldHabit = @import("checker/habits/tty.zig").streamFieldHabit;
+    pub const environFieldHabit = @import("checker/habits/process.zig").environFieldHabit;
+    pub const environIndexHabit = @import("checker/habits/process.zig").environIndexHabit;
 
     // checker/habits/time.zig
     pub const deadlineFix = @import("checker/habits/time.zig").deadlineFix;
@@ -2848,6 +2850,15 @@ pub const Checker = struct {
             try c.reportEdit(offset, "unknown-name", try c.print("there is no `{s}` here: a constant's name is in capitals, `{s}`", .{ name, spelled }), .{ .start = offset, .end = @intCast(offset + name.len), .text = spelled });
             return;
         };
+        // Before a `.`, as `os.Getenv(k)` or `sys.argv`: another language's module, or a
+        // value of a type no `u32` guesses.
+        const end = offset + name.len;
+        const file = c.src.text;
+        if (end + 1 < file.len and std.mem.eql(u8, file[offset..end], name) and ((file[end] == '.' and file[end + 1] != '.') or (file[end] == '-' and file[end + 1] == '>'))) {
+            if (try @import("checker/habits.zig").receiver(c, offset, name)) return;
+            try c.report(offset, "unknown-name", try c.print("there is no `{s}` here", .{name}), try c.print("declare it on an earlier line, as in `{s} {s} = …`", .{ keyword, name }));
+            return;
+        }
         try c.report(offset, "unknown-name", try c.print("there is no `{s}` here", .{name}), try c.print("declare it on an earlier line, as in `{s} {s}: u32 = 0`", .{ keyword, name }));
     }
 

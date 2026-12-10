@@ -1414,7 +1414,8 @@ fn fieldReadIn(c: *Checker, e: *const ast.Expr, through_pointer: *bool) !*C.Expr
         }
         return c.err_expr;
     }
-    if (try c.streamSizeHabit(e)) return c.err_expr;
+    if (try c.streamFieldHabit(e)) return c.err_expr;
+    if (try c.environFieldHabit(e)) return c.err_expr;
     if (try c.moduleDotName(e)) return c.err_expr;
     // `x.error` is the error of a `T!E`, a `?E`.
     const is_error = std.mem.eql(u8, f.name.text, "error");

@@ -8,14 +8,19 @@
 //! given the null device by its path (`process::Stdin.Empty`, `Stdout.Discard`); another
 //! language's verb on a running child, `kill()` (`child.signal(std::Signal.Kill, io)`),
 //! `try_wait()`, `id()`. This program's: `os.Environ()`, `os.environ` and `process.env`
-//! (`env::all`), `os.Getpid()` (`process::pid`), `os.Executable()` and `sys.executable`
-//! (`process::executable`).
+//! (`env::all`); one variable of it, `os.Getenv(k)`, `std::env::var(k)`, `os.environ[k]`,
+//! `os.environ.get(k)` and `process.env.K` (`env::get`); the command line, `os.Args`,
+//! `sys.argv`, `process.argv`, `std::env::args()` and `process::args()` (`main`'s
+//! `args`); `os.Getpid()` (`process::pid`), `os.Executable()` and `sys.executable`
+//! (`process::executable`). And `os`, `sys` and `process` before a `.` that no habit
+//! names: where their parts are.
 
 const std = @import("std");
 const ast = @import("../../ast.zig");
 const C = @import("../../checked.zig");
 const Type = C.Type;
 const Checker = @import("../../checker.zig").Checker;
+const Piece = @import("../../diag.zig").Piece;
 const habits = @import("../habits.zig");
 const Shape = habits.Shape;
 const isOneOf = @import("../helpers.zig").isOneOf;
@@ -43,6 +48,16 @@ pub const call_rows = [_]habits.Row{
     // Go's `os.Environ()`, Rust's `std::env::vars()`: the whole environment, `env::all(io)`.
     .{ .qualifiers = &.{"os"}, .names = &.{ "Environ", "environ" }, .handler = environCall },
     .{ .module = "std::env", .names = &.{ "vars", "vars_os", "environ", "Environ", "all_vars", "list" }, .handler = environCall },
+    // Go's `os.Getenv(k)` and `os.LookupEnv(k)`, Python's `os.getenv(k, default)` and
+    // `os.environ.get(k, default)`, C's `getenv(k)`, Rust's `std::env::var(k)`: one variable,
+    // `env::get(k, io)`.
+    .{ .qualifiers = &.{ "", "os" }, .names = &.{ "getenv", "Getenv", "LookupEnv", "secure_getenv" }, .handler = getenvCall },
+    .{ .qualifiers = &.{"os.environ"}, .names = &.{"get"}, .handler = getenvCall },
+    .{ .module = "std::env", .names = &.{ "var", "var_os", "getenv", "Getenv", "LookupEnv" }, .handler = getenvCall },
+    // Rust's `std::env::args()`, and Node's `process.argv` called on `std::process`: the
+    // command line, `main`'s `args`.
+    .{ .module = "std::env", .names = &.{ "args", "args_os", "Args", "argv" }, .handler = argsCall },
+    .{ .module = "std::process", .names = &.{ "args", "argv" }, .handler = argsCall },
     // Go's `os.Getpid()`, C's and Python's `getpid()`, Rust's `std::process::id()`; the
     // parent's, which has no function.
     .{ .qualifiers = &.{ "", "os", "unistd", "posix", "libc" }, .names = &.{ "getpid", "Getpid", "getppid", "Getppid" }, .handler = pidCall },
@@ -243,6 +258,126 @@ fn environCall(c: *Checker, s: Shape) habits.Error!bool {
     return true;
 }
 
+/// What `env::get` is, after an error's start.
+const get_what = "one variable of this program's environment is `env::get(name, io)`, a `?String`, null where it isn't set";
+
+/// Reports `e`, another language's read of the environment variable `name`, after an
+/// error's start, `missing`, and before `why`: `env::get(name, io)`, `?? default` after it
+/// where there is one. `io` is the capability as the code names it, where it does.
+fn reportGet(c: *Checker, e: *const ast.Expr, at: u32, code: []const u8, missing: []const u8, why: []const u8, name: []const u8, default: ?[]const u8, io: ?[]const u8) !void {
+    const get = try c.print("env::get({s}, {s})", .{ name, io orelse "io" });
+    const text = if (default) |d| try c.print("{s} ?? {s}", .{ get, d }) else get;
+    const literal = name.len >= 2 and name[0] == '"' and name[name.len - 1] == '"';
+    const which = if (literal) try c.print("`{s}`", .{name[1 .. name.len - 1]}) else "it";
+    try c.reportEdit(at, code, try c.print("{s}: {s}{s}", .{ missing, get_what, why }), .{ .start = e.start, .end = e.end, .text = text, .note = if (default == null) try c.print(", a `?String`, null where {s} isn't set", .{which}) else "", .import = "std::env", .io = io == null });
+}
+
+/// `os.Getenv(k)`, `os.getenv(k, d)`, `os.environ.get(k, d)`, `getenv(k)`,
+/// `std::env::var(k)`, `s`: `env::get(k, io)`, with `?? d` for a default; Go's `Getenv`
+/// gives `""` where it isn't set.
+fn getenvCall(c: *Checker, s: Shape) habits.Error!bool {
+    const a = try c.argsAlone(s.args);
+    const io = ioOf(c, a.texts, a.types);
+    var given: [2]?[]const u8 = .{ null, null };
+    var types: [2]Type = .{ .err, .err };
+    var n: usize = 0;
+    for (a.texts, a.types) |x, t| if (c.table.list.capability(t) == null and n < 2) {
+        given[n] = x;
+        types[n] = t;
+        n += 1;
+    };
+    const missing = try s.missing(c);
+    const name = given[0] orelse {
+        try c.report(s.missingAt(), "unknown-function", try c.print("{s}: {s}", .{ missing, get_what }), "write `env::get(name, io)`, with `import std::env` at the top of the file");
+        return true;
+    };
+    const go = std.mem.eql(u8, s.name, "Getenv");
+    const default: ?[]const u8 = if (given[1] != null and types[1] == .string) given[1] else if (go) "\"\"" else null;
+    try reportGet(c, s.e, s.missingAt(), "unknown-function", missing, if (go) "; Go's empty text there is `?? \"\"`" else "", name, default, io);
+    return true;
+}
+
+/// Whether `e` is Python's `os.environ` or Node's `process.env`, where the name before the
+/// `.` is no local, constant or function, nor a module of this program.
+fn isEnviron(c: *Checker, e: *const ast.Expr) bool {
+    const x = stripParens(e);
+    if (x.kind != .field) return false;
+    const f = x.kind.field;
+    if (f.arrow != null or f.colons) return false;
+    const q = habits.foreignRoot(c, f.object) orelse return false;
+    return (std.mem.eql(u8, q, "os") and std.mem.eql(u8, f.name.text, "environ")) or (std.mem.eql(u8, q, "process") and std.mem.eql(u8, f.name.text, "env"));
+}
+
+/// Python's `os.environ[key]` and Node's `process.env[key]`, `e`, read: `env::get(key, io)`.
+/// Returns whether it reported it.
+pub fn environIndexHabit(c: *Checker, e: *const ast.Expr) !bool {
+    const x = e.kind.index;
+    if (!isEnviron(c, x.object)) return false;
+    const a = try c.argsAlone(&.{x.index});
+    try reportGet(c, e, e.start, "unknown-name", try c.print("there is no `{s}`", .{c.source(stripParens(x.object))}), "", a.texts[0], null, null);
+    return true;
+}
+
+/// Node's `process.env.HOME`, `e`, read: `env::get("HOME", io)`. Returns whether it
+/// reported it.
+pub fn environFieldHabit(c: *Checker, e: *const ast.Expr) !bool {
+    const f = e.kind.field;
+    if (f.arrow != null or f.colons or !isEnviron(c, f.object)) return false;
+    try reportGet(c, e, e.start, "unknown-name", try c.print("there is no `{s}`", .{c.source(stripParens(f.object))}), "", try c.print("\"{s}\"", .{f.name.text}), null, null);
+    return true;
+}
+
+/// What `main`'s `args` is, after an error's start.
+const args_what = "the command line is `main`'s parameter `args: []String`, the program's name first";
+
+/// Reports Go's `os.Args`, Python's `sys.argv`, Rust's `std::env::args()` and, with `node`,
+/// Node's `process.argv`, `e`, written `written`: `args`, where `main` takes it or can.
+/// Node's has the runtime first, so it is said in words.
+fn argsHabit(c: *Checker, e: *const ast.Expr, at: u32, code: []const u8, written: []const u8, node: bool) !void {
+    const message = try c.print("there is no `{s}`: {s}{s}", .{ written, args_what, if (node) ", so Node's `process.argv[2]`, the first after the script's name, is `args[1]`" else "" });
+    const main = if (c.sig) |s| s.is_main else false;
+    const has = if (c.findLocal("args")) |i| c.table.list.isStrings(c.locals.items[i].type) else false;
+    if (!node) {
+        if (has) return c.reportEdit(at, code, message, .of(e, "args"));
+        // `main` taking no `args`: it takes it, before the rest.
+        if (main) if (c.header) |h| if (h.decl) |d| {
+            const taken = for (d.params) |p| {
+                if (std.mem.eql(u8, p.name.text, "args")) break true;
+            } else false;
+            if (!taken) {
+                const param: Piece = if (d.params.len > 0) .{ .start = d.params[0].name.start, .end = d.params[0].name.start, .text = "args: []String, " } else .{ .start = h.io.start, .end = h.io.start, .text = "args: []String" };
+                return c.reportEdit(at, code, message, .{ .start = e.start, .end = e.end, .text = "args", .also = try c.arena.dupe(Piece, &.{param}), .note = ", and take `args: []String` first on `main`" });
+            }
+        };
+    }
+    const fix = if (has)
+        "read `args`, one place lower than Node's, as `args[1]` for `process.argv[2]`"
+    else if (main)
+        "read `args`, declaring it first on `main`, as in `fn main(args: []String, io: std::Io)`"
+    else if (c.sig) |s|
+        try c.print("take `args: []String` as a parameter of `{s}`, and pass it `main`'s, declared first on `main`, as in `fn main(args: []String, io: std::Io)`", .{try c.named(s)})
+    else
+        "a test has no command line: give the function it tests a parameter `args: []String`, and pass it the arguments to test";
+    try c.report(at, code, message, fix);
+}
+
+/// Rust's `std::env::args()` and `process::args()`, `s`: `main`'s `args`.
+fn argsCall(c: *Checker, s: Shape) habits.Error!bool {
+    for (s.args) |x| try c.argAlone(x);
+    try argsHabit(c, s.e, s.missingAt(), "unknown-function", try s.what(c), false);
+    return true;
+}
+
+/// Where what another language's module `name`, before a `.`, holds is here, as a message
+/// and its fix; null for a name not among them.
+pub fn receiverWhere(name: []const u8) ?[2][]const u8 {
+    const env = "an environment variable is `env::get(name, io)`, of `std::env`; the command line is `main`'s parameter `args: []String`, the program's name first";
+    if (std.mem.eql(u8, name, "os")) return .{ "what Go's and Python's `os` holds is in modules of `std`, each named by what it does", env ++ "; files and directories are `std::fs`'s, and running a program `std::process`'s; `kova doc files-and-os` shows each" };
+    if (std.mem.eql(u8, name, "sys")) return .{ "what Python's `sys` holds is in `main`'s signature and modules of `std`", "the command line is `main`'s parameter `args: []String`, the program's name first; the exit status is what `main` returns; the standard streams are `stdout::print(text, io)`, `stderr::print(text, io)` and `fs::FileReader.stdin(io)`" };
+    if (std.mem.eql(u8, name, "process")) return .{ "`std::process` is a module, which runs other programs, its names written after `::`, and what Node's `process` holds is elsewhere", env ++ "; this program's process id is `process::pid(io)`; the exit status is what `main` returns" };
+    return null;
+}
+
 /// Why the parent's pid has no function.
 const parent_why = "a pid this program didn't start may be reused under it, so the parent's has no function";
 
@@ -284,6 +419,12 @@ pub fn selfFieldHabit(c: *Checker, e: *const ast.Expr) !bool {
     const message = try c.print("there is no `{s}.{s}`", .{ q, name });
     if ((std.mem.eql(u8, q, "os") and std.mem.eql(u8, name, "environ")) or (std.mem.eql(u8, q, "process") and std.mem.eql(u8, name, "env"))) {
         try c.reportEdit(e.start, "unknown-name", try c.print("{s}: {s}", .{ message, all_what }), .{ .start = e.start, .end = e.end, .text = "env::all(io)", .import = "std::env", .io = true });
+        return true;
+    }
+    const go = std.mem.eql(u8, q, "os") and std.mem.eql(u8, name, "Args");
+    const node = std.mem.eql(u8, q, "process") and std.mem.eql(u8, name, "argv");
+    if (go or node or (std.mem.eql(u8, q, "sys") and std.mem.eql(u8, name, "argv"))) {
+        try argsHabit(c, e, e.start, "unknown-name", c.source(e), node);
         return true;
     }
     if (std.mem.eql(u8, q, "process") and std.mem.eql(u8, name, "pid")) {
@@ -527,7 +668,7 @@ fn nullDevice(c: *Checker, a: habits.Args) habits.Error!bool {
             continue;
         };
         const arg = stripParens(x);
-        var gone: []const @import("../../diag.zig").Piece = &.{};
+        var gone: []const Piece = &.{};
         if (found.local) |i| {
             const local = &c.locals.items[i];
             const bound = local.bound.?;
@@ -538,7 +679,7 @@ fn nullDevice(c: *Checker, a: habits.Args) habits.Error!bool {
                 while (start > 0 and (text[start - 1] == ' ' or text[start - 1] == '\t')) start -= 1;
                 var end = local.decl_end;
                 if (end < text.len and text[end] == '\n') end += 1;
-                gone = try c.arena.dupe(@import("../../diag.zig").Piece, &.{.{ .start = start, .end = end, .text = "" }});
+                gone = try c.arena.dupe(Piece, &.{.{ .start = start, .end = end, .text = "" }});
             }
             local.reads += 1;
             local.moves += 1;

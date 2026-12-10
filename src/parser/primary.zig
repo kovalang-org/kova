@@ -685,12 +685,16 @@ pub fn parsePrimary(p: *Parser) Error!*Expr {
             }
             if (p.peek().tag == .colon_colon) {
                 _ = p.advance();
-                var fn_tok = try p.expect(.ident, "a name after `::`");
+                // A reserved word called after a module, as Rust's `env::var("HOME")`, names
+                // no function, so it is read as one, which the checker reports with the fix.
+                // After a type, as `u32::try(…)`, it stays an error here: `.` can't take it.
+                var fn_tok = if (lexer.isReserved(p.peek().tag) and p.peekNext().tag == .l_paren and Type.fromName(name.text) == null) p.advance() else try p.expect(.ident, "a name after `::`");
                 // A path of three parts, as Rust's `std::mem::swap(…)`: read as a call of
                 // the function of the module `std::mem`, which the checker reports with
                 // the fix.
                 var module = name;
-                if (p.peek().tag == .colon_colon and p.peekNext().tag == .ident and std.ascii.isLower(p.text(p.peekNext())[0])) {
+                const third_called = lexer.isReserved(p.peekNext().tag) and p.pos + 2 < p.tokens.len and p.tokens[p.pos + 2].tag == .l_paren;
+                if (p.peek().tag == .colon_colon and ((p.peekNext().tag == .ident and std.ascii.isLower(p.text(p.peekNext())[0])) or third_called)) {
                     _ = p.advance();
                     module = .{ .text = p.src.text[t.start..fn_tok.end], .start = t.start };
                     fn_tok = p.advance();

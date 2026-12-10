@@ -268,6 +268,53 @@ pub fn call(c: *Checker, shape: Shape) Error!bool {
     return false;
 }
 
+/// The names in lower case that a row of `call` catches before a `.`, each another
+/// language's module, as `os`, `fmt` and the `sys` of `sys.stdout`: a name written before
+/// `.` that names nothing here is one of them, not a value not yet declared.
+const foreign_modules = names: {
+    @setEvalBranchQuota(100_000);
+    var found: []const struct { []const u8 } = &.{};
+    for (call_rows) |row| for (row.qualifiers) |q| {
+        const first = q[0 .. std.mem.indexOfAny(u8, q, ".:") orelse q.len];
+        if (first.len == 0 or !std.ascii.isLower(first[0]) or std.mem.eql(u8, first, "std")) continue;
+        for (found) |f| {
+            if (std.mem.eql(u8, f[0], first)) break;
+        } else found = found ++ .{.{first}};
+    };
+    break :names std.StaticStringMap(void).initComptime(found);
+};
+
+/// Reports `name`, at `offset`, which names nothing here, read before a `.` as a value or a
+/// module is: another language's module, or a module of `std` this file doesn't import.
+/// Returns whether it did; a value not yet declared is left to the caller.
+pub fn receiver(c: *Checker, offset: u32, name: []const u8) Error!bool {
+    const missing = try c.print("there is no `{s}` here", .{name});
+    if (process.receiverWhere(name)) |w| {
+        try c.report(offset, "unknown-name", try c.print("{s}: {s}", .{ missing, w[0] }), w[1]);
+        return true;
+    }
+    if (c.file.lookup(name)) |m| if (!c.file.modules.stdOnly(m)) {
+        if (m >= c.file.modules.user or c.file.imported(m)) return false;
+        const path = c.file.modules.path(m);
+        try c.report(offset, "unknown-name", try c.print("{s}: `{s}` is a module, which this file doesn't import, and a module's names are written after `::`, not `.`", .{ missing, path }), try c.print("write `import {s}` at the top of the file and `{s}::` before the name; `kova doc {s}` lists its names", .{ path, c.file.modules.last(m), path }));
+        return true;
+    };
+    if (!foreign_modules.has(name) or Type.fromName(name) != null) return false;
+    try c.report(offset, "unknown-name", try c.print("{s}: `{s}` is another language's module, and no module of `std` has its name", .{ missing, name }), "find the module of `std` that does it with `kova doc --search WORD`, import it, as `import std::fs`, and write its names after `::`, as `fs::cwd(io)`");
+    return true;
+}
+
+/// The name `e` is, where it names no local, constant or function, nor a module of this
+/// program: another language's module, as `os`.
+pub fn foreignRoot(c: *Checker, e: *const ast.Expr) ?[]const u8 {
+    const x = stripParens(e);
+    if (x.kind != .name) return null;
+    const q = x.kind.name;
+    if (c.findLocal(q) != null or c.findConst(q) != null or c.findFn(q) != null) return null;
+    if (c.file.lookup(q)) |m| if (m >= c.file.modules.user) return null;
+    return q;
+}
+
 /// Whether `name` is a type's, declared or built in, as `String` or `u32`.
 fn namesType(c: *Checker, name: []const u8) bool {
     return c.namesType(name) or Type.fromName(name) != null or std.mem.eql(u8, name, "String") or std.mem.eql(u8, name, "std::String");
