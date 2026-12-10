@@ -819,7 +819,7 @@ fn checkedLocal(c: *Checker, l: ast.Local) !C.Stmt {
     c.locals.items[i].decl_end = lv.end;
     if (isCall(inner) or inner.kind == .@"try") c.locals.items[i].call = c.source(inner);
     if (!l.mutable) try c.letBorrow(i, l, errors_at);
-    if (!c.flow.dead and c.diags.items.items.len == errors_at) try @import("concurrency.zig").bindSenders(c, i, value);
+    if (!c.flow.dead and c.diags.items.items.len == errors_at) try @import("concurrency.zig").bindEnds(c, i, value);
     return .{ .local = .{ .local = i, .value = value } };
 }
 
@@ -1904,6 +1904,7 @@ fn assignOnce(c: *Checker, i: u32, a: ast.Assign) !bool {
     l.flow.set = target;
     l.flow.unset = null;
     l.flow.gone = false;
+    l.flow.gone_if = null;
     // It held nothing on this path until now, so a change on this path, as moving into it
     // what its view on another path lies in, met no view of it.
     l.flow.changed = &.{};

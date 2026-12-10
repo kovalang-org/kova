@@ -1,0 +1,155 @@
+import std
+
+// Closed on one path only: the receive hangs where `release` is false.
+pub fn one_path(release: bool, cpu: std::Cpu) {
+    let ch = std::Channel<u32>.new(0)
+    let extra: std::Sender<u32> = ch.sender.clone()
+    (own ch.sender).close()
+    if release {
+        (own extra).close()
+    }
+    for ch.receiver.receive(cpu) != null {
+        panic("unexpected value")
+    }
+}
+
+// A guard on another value doesn't exclude the path that kept the clone.
+pub fn other_guard(release: bool, done: bool, cpu: std::Cpu) {
+    let ch = std::Channel<u32>.new(0)
+    let extra: std::Sender<u32> = ch.sender.clone()
+    (own ch.sender).close()
+    if release {
+        (own extra).close()
+    }
+    if done {
+        return
+    }
+    for ch.receiver.receive(cpu) != null {
+        panic("unexpected value")
+    }
+}
+
+// The guard that leaves is the one that closed it: the path that kept it receives.
+pub fn guard_kept(release: bool, cpu: std::Cpu) {
+    let ch = std::Channel<u32>.new(0)
+    let extra: std::Sender<u32> = ch.sender.clone()
+    (own ch.sender).close()
+    if release {
+        (own extra).close()
+    }
+    if release {
+        return
+    }
+    for ch.receiver.receive(cpu) != null {
+        panic("unexpected value")
+    }
+}
+
+// A record of one channel's two ends still holds its sender.
+pub fn one_channel_record(cpu: std::Cpu) ?u32 {
+    let a = std::Channel<u32>.new(0)
+    let ch = std::Channel<u32>{ sender: own a.sender, receiver: own a.receiver }
+    let got: ?u32 = ch.receiver.receive(cpu)
+    (own ch.sender).close()
+    return got
+}
+
+// A stop alone may never come.
+pub fn until_stop(stop: std::Stop, io: std::Io) ?u32 {
+    let ch = std::Channel<u32>.new(0)
+    let io_stop = io.until(stop)
+    let got: ?u32 = ch.receiver.receive(io_stop)
+    (own ch.sender).close()
+    return got
+}
+
+// A drain whose body keeps the list of clones.
+pub fn body_keeps(cpu: std::Cpu) !std::ChannelError {
+    let ch = std::Channel<u32>.new(1)
+    var spares = List<std::Sender<u32>>.from([ch.sender.clone()])
+    try ch.sender.send(7, cpu)
+    (own ch.sender).close()
+    var sum: u32 = 0
+    for let n = ch.receiver.receive(cpu) {
+        sum += n
+    }
+    spares->clear()
+}
+
+// A drain whose body clears the list of clones on some passes only.
+pub fn body_clears_on_some_passes(cpu: std::Cpu) {
+    let ch = std::Channel<u32>.new(4)
+    var spares = List<std::Sender<u32>>.from([ch.sender.clone()])
+    (own ch.sender).close()
+    for let n = ch.receiver.receive(cpu) {
+        if n == 99 {
+            spares->clear()
+        }
+    }
+}
+
+// A `continue` reaches the next receive without the clear.
+pub fn body_continues_before_clear(cpu: std::Cpu) {
+    let ch = std::Channel<u32>.new(4)
+    var spares = List<std::Sender<u32>>.from([ch.sender.clone()])
+    (own ch.sender).close()
+    for let n = ch.receiver.receive(cpu) {
+        if n == 0 {
+            continue
+        }
+        spares->clear()
+    }
+}
+
+// A write to the list that isn't a clear may add a clone.
+pub fn body_adds_a_clone(cpu: std::Cpu) {
+    let ch = std::Channel<u32>.new(4)
+    var spares = List<std::Sender<u32>>.from([ch.sender.clone()])
+    (own ch.sender).close()
+    for ch.receiver.receive(cpu) != null {
+        spares->push(spares[0].clone())
+    }
+}
+
+// A clone the body puts in another list before the clear is still held.
+pub fn body_keeps_a_copy(cpu: std::Cpu) {
+    let ch = std::Channel<u32>.new(4)
+    var spares = List<std::Sender<u32>>.from([ch.sender.clone()])
+    var kept = List<std::Sender<u32>>.new()
+    (own ch.sender).close()
+    for ch.receiver.receive(cpu) != null {
+        if spares.len() > 0 {
+            kept->push(spares[0].clone())
+        }
+        spares->clear()
+    }
+}
+
+// So is one it assigns to a local made before the loop.
+pub fn body_assigns_a_copy(cpu: std::Cpu) {
+    let ch = std::Channel<u32>.new(4)
+    var spares = List<std::Sender<u32>>.from([ch.sender.clone()])
+    var last: ?std::Sender<u32> = null
+    (own ch.sender).close()
+    for ch.receiver.receive(cpu) != null {
+        if spares.len() > 0 {
+            last = spares[0].clone()
+        }
+        spares->clear()
+    }
+}
+
+// And one it sends on a channel of senders, which holds it until received.
+pub fn body_sends_a_copy(cpu: std::Cpu) !std::ChannelError {
+    let ch = std::Channel<u32>.new(4)
+    let parked = std::Channel<std::Sender<u32>>.new(4)
+    var spares = List<std::Sender<u32>>.from([ch.sender.clone()])
+    (own ch.sender).close()
+    for ch.receiver.receive(cpu) != null {
+        if spares.len() > 0 {
+            try parked.sender.send(spares[0].clone(), cpu)
+        }
+        spares->clear()
+    }
+    (own parked.sender).close()
+}

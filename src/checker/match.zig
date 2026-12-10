@@ -16,6 +16,8 @@ const Tested = @import("flow.zig").Tested;
 const Tests = @import("flow.zig").Tests;
 const TestRoot = @import("flow.zig").CheckerState.TestRoot;
 const Unset = @import("flow.zig").Unset;
+const guardJoin = @import("flow.zig").guardJoin;
+const guardOf = @import("flow.zig").guardOf;
 const assignsInExpr = @import("flow.zig").assignsInExpr;
 const signalNamed = @import("habits/time.zig").signalNamed;
 const exampleType = @import("helpers.zig").exampleType;
@@ -252,8 +254,9 @@ pub fn condition(c: *Checker, cond: *const ast.Expr, of: TestRoot.Head) !Cond {
         .@"if" => .@"if",
         .loop => .@"for",
     };
-    const checked = try c.testOf(cond, of);
+    var checked = try c.testOf(cond, of);
     const v = checked.value;
+    checked.tests.guard = guardOf(c, v);
     if (v.type == .err or v.type == .bool) return checked;
     if (v.type.isMask()) {
         try c.lanesNotBool(cond, v.type, switch (kind) {
@@ -359,8 +362,10 @@ pub fn choiceStmt(c: *Checker, e: *const ast.Expr) !?C.Stmt {
     const start = try c.save();
     const block_ends = try c.arena.alloc(State, choice.len());
     var br = try c.branches(After.of(e));
+    var first: ?Tests = null;
     for (blocks, block_ends, 0..) |*b, *end, k| {
         const tests = try beforeBlock(c, e, h, k);
+        if (k == 0) first = tests;
         const before = try c.save();
         const was_unreachable = startBlock(c, h, k);
         try c.blockStart(&br, tests);
@@ -387,7 +392,7 @@ pub fn choiceStmt(c: *Checker, e: *const ast.Expr) !?C.Stmt {
         c.unreachable_code = was_unreachable;
     }
     const falls = !choice.complete() and !c.flow.dead;
-    try choiceEnd(c, e, h, start, block_ends);
+    try choiceEnd(c, e, h, start, block_ends, first);
     try c.branchesEnd(&br, falls);
     return switch (h) {
         .@"if" => |conds| .{ .@"if" = .{ .conds = conds, .blocks = blocks } },
@@ -429,9 +434,11 @@ fn narrowArm(c: *Checker, e: *const ast.Expr, parts: MatchParts, k: usize) !void
     try c.flow.notes.append(c.arena, .{ .kind = .variant, .variant = arm, .path = path, .test_ = e, .by = .matched });
 }
 
-fn choiceEnd(c: *Checker, e: *const ast.Expr, h: Head, start: State, block_ends: []const State) !void {
+/// `first` is what the first condition of an `if` shows.
+fn choiceEnd(c: *Checker, e: *const ast.Expr, h: Head, start: State, block_ends: []const State, first: ?Tests) !void {
     const choice = ast.Choice.of(e).?;
     var after: ?State = null;
+    const fails = try c.save();
     for (block_ends, 0..) |end, k| {
         if (!h.live(k)) continue;
         const why: Unset = switch (choice) {
@@ -443,8 +450,12 @@ fn choiceEnd(c: *Checker, e: *const ast.Expr, h: Head, start: State, block_ends:
         };
         after = try c.arrive(after, start, end, why);
     }
-    if (!choice.complete()) after = try c.arrive(after, start, try c.save(), .{ .why = .no_else, .at = e.start, .conds = e.kind.@"if".branches.len });
-    if (after) |a| c.restore(try c.settle(start, a));
+    if (!choice.complete()) after = try c.arrive(after, start, fails, .{ .why = .no_else, .at = e.start, .conds = e.kind.@"if".branches.len });
+    const a = after orelse return;
+    const settled = try c.settle(start, a);
+    // A guard's one block against the path where it fails (see `flow.guardJoin`).
+    const one = h == .@"if" and h.@"if".len == 1;
+    c.restore(if (one and first != null) try guardJoin(c, first.?, block_ends[0], if (choice.complete()) block_ends[1] else fails, settled) else settled);
 }
 
 /// The checked `match` of a head without errors: the arms that can match, with the last

@@ -1695,6 +1695,10 @@ pub fn methodCall(c: *Checker, e: *const ast.Expr) !?Method {
         if (!append) {
             const sig = c.table.sigs[t.func];
             if (sig.src.in_std and std.mem.eql(u8, sig.name, "std::Receiver<T>.receive")) try c.heldSender(e);
+            if (call.arrow and object.kind == .name and isListFunction(c.table.types(), sig, "clear")) if (c.findLocal(object.kind.name)) |i| {
+                const l = &c.locals.items[i];
+                l.flow.cleared = l.writes + l.indirect_writes;
+            };
             if (!c.src.in_std and !c.diags.trial and object.kind == .name and call.arrow and call.args.len == 1 and checked.args.len == 2) {
                 const arg = checked.args[1];
                 const from_text = stripParens(call.args[0]).kind == .char or

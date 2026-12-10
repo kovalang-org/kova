@@ -1,0 +1,72 @@
+import std
+import std::testing
+
+fn assembled(cpu: std::Cpu) ?u32 {
+    let a = std::Channel<u32>.new(0)
+    let b = std::Channel<u32>.new(0)
+    let ch = std::Channel<u32>{ sender: own a.sender, receiver: own b.receiver }
+    (own b.sender).close()
+    let got: ?u32 = ch.receiver.receive(cpu)
+    (own ch.sender).close()
+    return got
+}
+
+test "a record's receiver is of the channel it came from" (sim: testing::World) {
+    let cpu = sim.io().cpu()
+    testing::expect_eq(assembled(cpu), null)
+}
+
+test "receive times out" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let ch = std::Channel<u32>.new(0)
+    let io_timed: std::Io = io.within(1ms)
+    testing::expect_eq(ch.receiver.receive(io_timed), null)
+    testing::expect(io_timed.timed_out())
+    (own ch.sender).close()
+}
+
+test "a time limit holds through a stop and on cpu" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let stop = std::Stop.new()
+    let ch = std::Channel<u32>.new(0)
+    testing::expect_eq(ch.receiver.receive(io.until(stop).within(1ms)), null)
+    let cpu: std::Cpu = io.within(1ms).cpu()
+    testing::expect_eq(ch.receiver.receive(cpu), null)
+    (own ch.sender).close()
+}
+
+test "the first value lets the drain release its sender" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let ch = std::Channel<u32>.new(1)
+    var spares = List<std::Sender<u32>>.from([ch.sender.clone()])
+    try ch.sender.send(7, io)
+    (own ch.sender).close()
+    var sum: u32 = 0
+    for let n = ch.receiver.receive(io) {
+        sum += n
+        spares->clear()
+    }
+    testing::expect_eq(sum, 7)
+}
+
+fn guarded(release: bool, cpu: std::Cpu) u32 {
+    let ch = std::Channel<u32>.new(0)
+    let extra: std::Sender<u32> = ch.sender.clone()
+    (own ch.sender).close()
+    if release {
+        (own extra).close()
+    }
+    if release {
+        for ch.receiver.receive(cpu) != null {
+            panic("unexpected value")
+        }
+        return 1
+    }
+    return 0
+}
+
+test "a receive in the block of the guard that closed the clone" (sim: testing::World) {
+    let cpu = sim.io().cpu()
+    testing::expect_eq(guarded(false, cpu), 0)
+    testing::expect_eq(guarded(true, cpu), 1)
+}

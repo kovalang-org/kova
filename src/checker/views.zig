@@ -3311,6 +3311,7 @@ pub fn endBorrowed(c: *Checker, l: Borrowing) void {
         const x = &c.locals.items[i];
         if (x.unfinished.wraps > l.keep and x.flow.gone and x.flow.moved == null and x.flow.unset == null) {
             x.flow.gone = false;
+            x.flow.gone_if = null;
             x.flow.given = l.end.at;
         }
     };

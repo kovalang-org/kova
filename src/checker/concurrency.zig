@@ -41,7 +41,11 @@ const isRun = @import("../checker.zig").Checker.isRun;
 const mutItem = @import("../checker.zig").Checker.mutItem;
 const placeIn = @import("../checker.zig").Checker.placeIn;
 const writable = @import("../checker.zig").Checker.writable;
+const Flow = @import("flow.zig").Flow;
+const slice_decl = @import("types.zig").slice_decl;
+const State = @import("flow.zig").State;
 const Path = @import("flow.zig").Path;
+const timeLimited = @import("flow.zig").timeLimited;
 const item_step = @import("flow.zig").item_step;
 const isCancelCall = @import("habits/time.zig").isCancelCall;
 const leave_fix = @import("habits/time.zig").leave_fix;
@@ -108,9 +112,9 @@ pub const LocalState = struct {
     /// The local of a `lock` that unlocks its mutex at every exit from the block, as a
     /// drop does: no name a program can write (see `lockStmt`).
     lock: ?C.LockKind = null,
-    /// Senders in this local's initializer (see `bindSenders`). The move checker says
+    /// Channel ends in this local's initializer (see `bindEnds`). The move checker says
     /// which ones are still held; a write makes the initializer cease to be evidence.
-    senders: []const SenderHold = &.{},
+    ends: []const EndHold = &.{},
 };
 
 /// The `lock` whose data a local is: its offset, and that of its `mut`, if it has
@@ -1648,21 +1652,24 @@ pub fn reportClosed(c: *Checker, at: u32, what: []const u8, m: Move, earlier_pas
     try c.report(at, "moved", try c.print("`{s}` was closed {s}{s}, so it can't be used here: `close()` ends it, as a drop does", .{ what, where, pass }), try c.print("close it once, after its last use: `(own {s}).close()` there; or keep another end of the channel, `{s}`, made before the close", .{ what, (try c.copyOf(what, null)).? }));
 }
 
-/// A sender from a known `Channel.sender` place, held in the initializer at `fields`.
-/// For an array or list, track that the collection owns an end, not its index.
-const SenderHold = struct {
+/// A channel end held at `fields` of a local's initializer, from a known channel: its
+/// `origin` is the place of the end the channel was made with, `x.sender` or `x.receiver`
+/// of a `std::Channel` that pairs its ends (see `pairedAt`). A collection owns its ends as
+/// a whole, not by index. `clone` when a `clone()` made it, not a move of that end.
+const EndHold = struct {
     origin: Path,
     fields: []const []const u8,
     collection: bool = false,
+    clone: bool = false,
 };
 
 /// The field a literal puts the value in, with its containing fields on the walk's
-/// stack. Only materialize a path for a sender we can trace.
-const SenderField = struct {
-    parent: ?*const SenderField,
+/// stack. Only materialize a path for an end we can trace.
+const EndField = struct {
+    parent: ?*const EndField,
     name: []const u8,
 
-    fn withTail(field: ?*const SenderField, arena: Allocator, tail: []const []const u8) Allocator.Error![]const []const u8 {
+    fn withTail(field: ?*const EndField, arena: Allocator, tail: []const []const u8) Allocator.Error![]const []const u8 {
         if (field == null) return tail;
         var count: usize = 0;
         var p = field;
@@ -1685,51 +1692,54 @@ fn unchanged(l: LocalDecl) bool {
 /// Records ends moved or cloned into a local, including into its struct fields and
 /// collections built with an array literal or `List.from`. No inference through calls
 /// other than these std operations, or through writes after initialization.
-pub fn bindSenders(c: *Checker, i: u32, value: *const C.Expr) !void {
-    var holds: std.ArrayList(SenderHold) = .empty;
-    try collectSenders(c, value, null, false, &holds);
-    c.locals.items[i].tasks.senders = holds.items;
+pub fn bindEnds(c: *Checker, i: u32, value: *const C.Expr) !void {
+    var holds: std.ArrayList(EndHold) = .empty;
+    try collectEnds(c, value, null, .{}, &holds);
+    c.locals.items[i].tasks.ends = holds.items;
 }
 
-fn collectSenders(c: *Checker, value: *const C.Expr, into: ?*const SenderField, collection: bool, out: *std.ArrayList(SenderHold)) Allocator.Error!void {
+/// How an end reaches the place being collected: into a collection, by a clone.
+const Reach = struct { collection: bool = false, clone: bool = false };
+
+fn collectEnds(c: *Checker, value: *const C.Expr, into: ?*const EndField, how: Reach, out: *std.ArrayList(EndHold)) Allocator.Error!void {
     switch (value.kind) {
         .struct_lit => |lit| {
             if (lit.view or lit.borrowed or c.isPlain(value.type)) return;
             const info = c.table.types()[value.type.namedIndex() orelse return];
             for (lit.fields, info.fields) |v, f| {
-                const field: SenderField = .{ .parent = into, .name = f.name };
-                try collectSenders(c, v, if (collection) into else &field, collection, out);
+                const field: EndField = .{ .parent = into, .name = f.name };
+                try collectEnds(c, v, if (how.collection) into else &field, how, out);
             }
         },
         .array_lit => |items| {
             if (c.isPlain(value.type)) return;
-            for (items) |v| try collectSenders(c, v, into, true, out);
+            for (items) |v| try collectEnds(c, v, into, .{ .collection = true, .clone = how.clone }, out);
         },
         .clone => |clone| {
             const s = value.type.namedIndex() orelse return;
-            if (channelKind(c, s) != .sender) return;
-            if (try checkedSenderPlace(c, clone.operand)) |p| try collectFromPlace(c, p, into, collection, out);
+            if (channelKind(c, s) != .sender and channelKind(c, s) != .receiver) return;
+            if (try checkedEndPlace(c, clone.operand)) |p| try collectFromPlace(c, p, into, .{ .collection = how.collection, .clone = true }, out);
         },
         .call => |call| {
             if (call.through != null or call.args.len != 1 or call.args[0].kind != .own_items) return;
             const sig = c.table.sigs[call.func];
             if (sig.src.in_std and @import("calls.zig").isListFrom(c.table.types(), sig))
-                try collectSenders(c, call.args[0].kind.own_items, into, true, out);
+                try collectEnds(c, call.args[0].kind.own_items, into, .{ .collection = true, .clone = how.clone }, out);
         },
-        .moved, .taken => if (try checkedSenderPlace(c, value)) |p| try collectFromPlace(c, p, into, collection, out),
+        .moved, .taken => if (try checkedEndPlace(c, value)) |p| try collectFromPlace(c, p, into, how, out),
         else => {},
     }
 }
 
 /// The checked place a clone reads or a move takes. Indexes and narrowed variants
 /// aren't followed: their paths alone don't identify an end.
-fn checkedSenderPlace(c: *Checker, v: *const C.Expr) Allocator.Error!?Path {
+fn checkedEndPlace(c: *Checker, v: *const C.Expr) Allocator.Error!?Path {
     switch (v.kind) {
         .local, .moved => |i| return .{ .local = i, .text = "" },
         .field => |f| {
             if (f.arm != null) return null;
             const s = f.object.type.namedIndex() orelse return null;
-            var p = try checkedSenderPlace(c, f.object) orelse return null;
+            var p = try checkedEndPlace(c, f.object) orelse return null;
             p.fields = try std.mem.concat(c.arena, []const u8, &.{ p.fields, &.{c.table.types()[s].fields[f.index].name} });
             return p;
         },
@@ -1749,37 +1759,183 @@ fn checkedSenderPlace(c: *Checker, v: *const C.Expr) Allocator.Error!?Path {
     }
 }
 
-fn collectFromPlace(c: *Checker, from: Path, into: ?*const SenderField, collection: bool, out: *std.ArrayList(SenderHold)) Allocator.Error!void {
+fn collectFromPlace(c: *Checker, from: Path, into: ?*const EndField, how: Reach, out: *std.ArrayList(EndHold)) Allocator.Error!void {
     const l = c.locals.items[from.local.?];
     if (!unchanged(l)) return;
-    if (from.fields.len > 0 and std.mem.eql(u8, from.fields[from.fields.len - 1], "sender")) {
+    if (from.fields.len > 0 and isOneOf(from.fields[from.fields.len - 1], &.{ "sender", "receiver" })) {
         var parent = from;
         parent.fields = parent.fields[0 .. parent.fields.len - 1];
-        if (channelNewAt(c, parent)) {
-            try addSenderHold(c, out, .{ .origin = from, .fields = try SenderField.withTail(into, c.arena, &.{}), .collection = collection });
+        if (pairedAt(c, parent)) {
+            try addEndHold(c, out, .{ .origin = from, .fields = try EndField.withTail(into, c.arena, &.{}), .collection = how.collection, .clone = how.clone });
         }
     }
-    for (l.tasks.senders) |held| {
+    for (l.tasks.ends) |held| {
         if (!startsWith(held.fields, from.fields)) continue;
-        const tail = if (collection) &.{} else held.fields[from.fields.len..];
-        const dest = try SenderField.withTail(into, c.arena, tail);
-        try addSenderHold(c, out, .{ .origin = held.origin, .fields = dest, .collection = collection or held.collection });
+        const tail = if (how.collection) &.{} else held.fields[from.fields.len..];
+        const dest = try EndField.withTail(into, c.arena, tail);
+        try addEndHold(c, out, .{ .origin = held.origin, .fields = dest, .collection = how.collection or held.collection, .clone = how.clone or held.clone });
     }
 }
 
-fn addSenderHold(c: *Checker, out: *std.ArrayList(SenderHold), held: SenderHold) Allocator.Error!void {
+fn addEndHold(c: *Checker, out: *std.ArrayList(EndHold), held: EndHold) Allocator.Error!void {
     if (held.collection) for (out.items) |h| {
         if (h.collection and h.origin.eql(held.origin) and h.fields.len == held.fields.len and startsWith(h.fields, held.fields)) return;
     };
     try out.append(c.arena, held);
 }
 
-fn senderStillHeld(l: LocalDecl, fields: []const []const u8) bool {
-    if (l.flow.gone or l.flow.moved != null) return false;
-    // At a join, a possible move may be enough: a later guard can admit only
-    // the paths where the move happened. Require an end we know is still held.
-    for (l.flow.parts) |m| if (startsWith(fields, m.names)) return false;
-    return true;
+/// The type of `end`, a channel's `sender` or `receiver`.
+fn channelEndType(c: *Checker, end: Path) Type {
+    var t = c.locals.items[end.local.?].type.base();
+    for (end.fields) |f| {
+        const s = t.namedIndex().?;
+        t = c.table.types()[s].fields[c.table.types()[s].field(f).?].type.base();
+    }
+    return t;
+}
+
+/// The `std::Channel` type of the place `p`, if it is one.
+fn channelAt(c: *Checker, p: Path) ?u32 {
+    var t = c.locals.items[p.local.?].type.base();
+    for (p.fields) |f| {
+        const s = t.namedIndex() orelse return null;
+        const k = c.table.types()[s].field(f) orelse return null;
+        t = c.table.types()[s].fields[k].type.base();
+    }
+    const s = t.namedIndex() orelse return null;
+    return if (channelKind(c, s) == .channel) s else null;
+}
+
+/// Whether the `std::Channel` at `p`, a place in a local's initializer, holds the two ends
+/// of one channel: `new` made it, or a call whose result is taken to be as `new` made it.
+/// A literal can pair ends of two channels; each end's `EndHold` says where it came from.
+fn pairedAt(c: *Checker, p: Path) bool {
+    if (channelAt(c, p) == null) return false;
+    var v: *const C.Expr = (c.locals.items[p.local.?].bound orelse return false).value;
+    for (p.fields) |name| {
+        if (v.kind != .struct_lit) break;
+        const s = v.type.namedIndex() orelse return false;
+        const field = c.table.types()[s].field(name) orelse return false;
+        v = v.kind.struct_lit.fields[field];
+    }
+    return v.kind == .call;
+}
+
+/// The channel the `std::Channel` at `rec` receives from, by the place it was made at:
+/// `rec` itself, unless a literal there holds a receiver whose origin is known.
+fn channelOf(c: *Checker, rec: Path) !Path {
+    const l = c.locals.items[rec.local.?];
+    if (l.bound == null or !unchanged(l) or pairedAt(c, rec)) return rec;
+    for (l.tasks.ends) |h| {
+        const o = h.origin.fields;
+        if (h.collection or h.fields.len != rec.fields.len + 1 or !startsWith(h.fields, rec.fields)) continue;
+        if (!std.mem.eql(u8, h.fields[rec.fields.len], "receiver") or !std.mem.eql(u8, o[o.len - 1], "receiver")) continue;
+        const fields = o[0 .. o.len - 1];
+        return .{ .local = h.origin.local, .fields = fields, .text = try placeText(c, h.origin.local.?, fields) };
+    }
+    return rec;
+}
+
+fn placeText(c: *Checker, i: u32, fields: []const []const u8) ![]const u8 {
+    const name = c.locals.items[i].name;
+    return if (fields.len == 0) name else c.print("{s}.{s}", .{ name, try std.mem.join(c.arena, ".", fields) });
+}
+
+/// Whether local `i`, with the flow in `flows` if it has one there, still holds the part
+/// `fields` reach on some path: a move on only some paths leaves it held on the others.
+fn stillHeld(c: *Checker, i: usize, fields: []const []const u8, flows: ?[]const Flow) bool {
+    const f = if (flows != null and i < flows.?.len) flows.?[i] else c.locals.items[i].flow;
+    return !f.movedOut(fields);
+}
+
+/// The state a drain's next receive starts from: `flows`, and the locals whose ends the
+/// check followed at its head, `tracked`. A write in the body doesn't drop them. `uses`:
+/// each local's counts of reads and writes at the head, so a use in the body shows.
+const Pass = struct {
+    flows: []const Flow,
+    tracked: []const bool,
+    uses: []const Uses,
+
+    /// Whether list `i` is empty on every path: a `->clear()` of it on each, and no write
+    /// since. Any other write may add an end, so it keeps the list held.
+    fn emptied(p: Pass, c: *Checker, i: usize) bool {
+        const l = c.locals.items[i];
+        const at = (if (i < p.flows.len) p.flows[i].cleared else null) orelse return false;
+        return at == l.writes + l.indirect_writes and !l.anon.capture and !placeIn(l);
+    }
+
+    /// Whether the body may have put a `sender` into local `i`, made before the head, where
+    /// the check doesn't follow it: by a write, if `i` can hold one; by a read, if `i` holds
+    /// a channel that carries one, which a `send` adds. Not where `i` is emptied or moved
+    /// out on every path.
+    fn gained(p: Pass, c: *Checker, i: usize, sender: Type) !bool {
+        const l = c.locals.items[i];
+        if (i >= p.uses.len or l.hidden) return false;
+        const now = Uses.of(l);
+        const written = now.writes != p.uses[i].writes;
+        if (!written and now.reads == p.uses[i].reads) return false;
+        if (p.emptied(c, i) or !stillHeld(c, i, &.{}, p.flows)) return false;
+        var seen = try std.DynamicBitSetUnmanaged.initEmpty(c.arena, c.table.types().len);
+        return mayHold(c, l.type, sender, !written, &seen);
+    }
+};
+
+const Uses = struct {
+    reads: u32,
+    writes: u32,
+
+    fn of(l: LocalDecl) Uses {
+        return .{ .reads = l.reads, .writes = l.writes + l.indirect_writes };
+    }
+};
+
+/// Whether a value of type `t` can hold one of type `h`: is one, or holds one in an
+/// optional, a field, a variant's field or a type argument; with `sent`, only as what a
+/// channel in it carries. An interface value, a borrow of the caller's, gets one only by
+/// a function of the interface that takes one. A slice is a view and holds nothing.
+fn mayHold(c: *Checker, t: Type, h: Type, sent: bool, seen: *std.DynamicBitSetUnmanaged) Allocator.Error!bool {
+    if (t == .err) return false;
+    const b = t.base();
+    if (b.isUnion()) return try mayHold(c, b.unionValue(), h, sent, seen) or try mayHold(c, b.unionError(), h, sent, seen);
+    if (!sent and b == h.base()) return true;
+    const i = b.namedIndex() orelse return false;
+    if (seen.isSet(i)) return false;
+    seen.set(i);
+    const types = c.table.types();
+    const info = types[i];
+    if (info.iface) |it| {
+        for (it.slots) |slot| for (c.table.sigs[slot.sig].params) |param| {
+            var taken = try std.DynamicBitSetUnmanaged.initEmpty(c.arena, types.len);
+            taken.set(i);
+            if (try mayHold(c, param.type, h, false, &taken)) return true;
+        };
+        return false;
+    }
+    if (std.mem.eql(u8, types[info.decl(i)].name, slice_decl)) return false;
+    if (sent and channelKind(c, i) != null) for (info.args) |a| {
+        var carried = try std.DynamicBitSetUnmanaged.initEmpty(c.arena, types.len);
+        if (try mayHold(c, a, h, false, &carried)) return true;
+    };
+    for (info.args) |a| if (try mayHold(c, a, h, sent, seen)) return true;
+    for (info.fields) |f| if (try mayHold(c, f.type, h, sent, seen)) return true;
+    for (info.variants orelse &.{}) |v| for (v.fields) |f| if (try mayHold(c, f.type, h, sent, seen)) return true;
+    return false;
+}
+
+/// Where the channel's own sender, `original`, is still held on some path: in place, or as
+/// the `sender` of a `std::Channel` it was moved into. Elsewhere it counts as a clone does.
+fn originalHolder(c: *Checker, original: Path) !?Path {
+    if (stillHeld(c, original.local.?, original.fields, null)) return original;
+    for (c.locals.items, 0..) |l, i| {
+        if (l.hidden or !unchanged(l)) continue;
+        for (l.tasks.ends) |held| {
+            if (held.clone or held.collection or !held.origin.eql(original) or !stillHeld(c, i, held.fields, null)) continue;
+            const f = held.fields;
+            if (f.len == 0 or !std.mem.eql(u8, f[f.len - 1], "sender") or channelAt(c, .{ .local = @intCast(i), .fields = f[0 .. f.len - 1], .text = "" }) == null) continue;
+            return .{ .local = @intCast(i), .fields = f, .text = try placeText(c, @intCast(i), f) };
+        }
+    }
+    return null;
 }
 
 const SenderBorrower = struct { borrow: TaskBorrow, group: u32 };
@@ -1801,43 +1957,51 @@ const HeldEnds = struct {
     closes: std.ArrayList(u8) = .empty,
     task_sender: ?[]const u8 = null,
 
-    fn add(ends: *HeldEnds, c: *Checker, where: Path, collection: bool, caller_owns: bool) !void {
+    /// How `where` holds a sender: as itself, `end`; in a collection made with it; or, as a
+    /// `value` the body of a drain used, in a way the check doesn't follow.
+    fn add(ends: *HeldEnds, c: *Checker, where: Path, how: enum { end, collection, value }, caller_owns: bool) !void {
         if (ends.names.items.len != 0) try ends.names.appendSlice(c.arena, ", ");
         try ends.names.print(c.arena, "`{s}`", .{where.text});
         if (caller_owns) return;
         if (ends.closes.items.len != 0) try ends.closes.appendSlice(c.arena, "; ");
-        if (collection) {
-            try ends.closes.print(c.arena, "let the collection in `{s}` go out of scope", .{where.text});
-        } else {
-            try ends.closes.print(c.arena, "`(own {s}).close()`", .{where.text});
+        switch (how) {
+            .end => try ends.closes.print(c.arena, "`(own {s}).close()`", .{where.text}),
+            .collection => try ends.closes.print(c.arena, "let the collection in `{s}` go out of scope", .{where.text}),
+            .value => try ends.closes.print(c.arena, "keep no sender in `{s}` past a pass of the loop", .{where.text}),
         }
         if (ends.task_sender == null) {
             var several = false;
             if (senderBorrower(c, where, &several)) |b| {
-                ends.task_sender = if (!collection and b.borrow.arg_site != null and b.borrow.path.eql(where) and std.mem.eql(u8, b.borrow.arg, where.text)) where.text else "";
+                ends.task_sender = if (how == .end and b.borrow.arg_site != null and b.borrow.path.eql(where) and std.mem.eql(u8, b.borrow.arg, where.text)) where.text else "";
             }
         }
     }
 };
 
-/// Reports all known holders when there is at least one end besides the original.
+/// Reports all known holders when there is at least one end besides `holder`, where the
+/// channel's own sender, `original`, is still held, if it is. With `pass`, the state at
+/// the end of a pass, which the receive of the next pass starts from.
 /// Words, not an edit: a close may have to move across a branch, a scope or a task borrow.
-fn reportOtherSenders(c: *Checker, at: u32, ch: []const u8, original: Path, original_live: bool) !bool {
-    const channel = c.locals.items[original.local.?];
-    if (!unchanged(channel)) return false;
+fn reportOtherSenders(c: *Checker, at: u32, ch: []const u8, original: Path, holder: ?Path, pass: ?Pass) !bool {
+    if (!followed(c, original.local.?, pass)) return false;
+    const caller_owns = if (holder) |h| c.locals.items[h.local.?].param else false;
     var ends: HeldEnds = .{};
+    const sender = channelEndType(c, original);
     for (c.locals.items, 0..) |l, i| {
-        if (l.hidden or !unchanged(l)) continue;
-        for (l.tasks.senders) |held| {
-            if (!held.origin.eql(original) or !senderStillHeld(l, held.fields)) continue;
-            if (ends.names.items.len == 0 and original_live) try ends.add(c, original, false, channel.param);
-            const text = if (held.fields.len == 0) l.name else try c.print("{s}.{s}", .{ l.name, try std.mem.join(c.arena, ".", held.fields) });
-            try ends.add(c, .{ .local = @intCast(i), .fields = held.fields, .text = text }, held.collection, false);
-        }
+        const before = ends.names.items.len;
+        if (followed(c, i, pass)) for (l.tasks.ends) |held| {
+            if (!held.origin.eql(original) or !stillHeld(c, i, held.fields, if (pass) |p| p.flows else null)) continue;
+            if (pass) |p| if (held.collection and held.fields.len == 0 and p.emptied(c, i)) continue;
+            if (holder) |h| if (h.local.? == i and h.fields.len == held.fields.len and startsWith(h.fields, held.fields)) continue;
+            if (ends.names.items.len == 0) if (holder) |h| try ends.add(c, h, .end, caller_owns);
+            try ends.add(c, .{ .local = @intCast(i), .fields = held.fields, .text = try placeText(c, @intCast(i), held.fields) }, if (held.collection) .collection else .end, false);
+        };
+        if (pass) |p| if (ends.names.items.len == before and try p.gained(c, i, sender))
+            try ends.add(c, .{ .local = @intCast(i), .text = l.name }, .value, false);
     }
     if (ends.names.items.len == 0) return false;
     const message = try c.print("this receive could never see `{s}` close: this function can still hold a sender of it in {s}", .{ ch, ends.names.items });
-    const caller = if (original_live and channel.param) "take the receiver alone once the caller has closed its sender; " else "";
+    const caller = if (caller_owns) "take the receiver alone once the caller has closed its sender; " else "";
     const tasks = if (ends.task_sender) |end| if (end.len > 0)
         try c.print("give each task that borrows a sender its own end, for example `own {s}.clone()`; ", .{end})
     else
@@ -1846,11 +2010,22 @@ fn reportOtherSenders(c: *Checker, at: u32, ch: []const u8, original: Path, orig
     return true;
 }
 
+/// Whether the check follows the ends local `i` holds: those from its initializer, while
+/// nothing wrote it; for a drain's `pass`, as at the drain's head.
+fn followed(c: *Checker, i: usize, pass: ?Pass) bool {
+    if (pass) |p| return i < p.tracked.len and p.tracked[i];
+    const l = c.locals.items[i];
+    return !l.hidden and unchanged(l);
+}
+
 /// Direct drains test a receive for null. A loop that can leave by a `break`
 /// or `return` need not wait for the channel to close.
 pub const ReceiveDrain = struct {
     head: *const ast.Expr,
     body: []const ast.Stmt,
+    /// Set by the check of `head` when the channel's own sender is closed, with the state
+    /// there: the clones are checked once the body is (see `drainEnd`).
+    end: ?struct { ch: []const u8, original: Path, entry: []const Flow, tracked: []const bool, uses: []const Uses } = null,
 
     pub fn of(f: ast.For) ?ReceiveDrain {
         if (f.has_break) return null;
@@ -1892,34 +2067,42 @@ fn drainWaitsForClose(c: *Checker, e: *const ast.Expr) bool {
 }
 
 /// Reports `object.receive(…)`, at `at`, where `object` is the `receiver` of a
-/// `std::Channel` whose original sender is still held on some path, or whose drain
-/// would also wait for another end this function holds.
+/// `std::Channel` whose own sender is still held on some path, or whose drain would also
+/// wait for another end this function holds. A receive through a capability with a time
+/// limit of its own ends without the channel closing, and is never reported.
 pub fn heldSender(c: *Checker, e: *const ast.Expr) !void {
     if (c.flow.dead) return;
     const at = e.start;
-    const o = stripParens(e.kind.method_call.object);
+    const call = e.kind.method_call;
+    if (call.args.len == 1 and timeLimited(c, call.args[0])) return;
+    const o = stripParens(call.object);
     if (o.kind != .field or !std.mem.eql(u8, o.kind.field.name.text, "receiver")) return;
     const p = try c.pathOf(o);
     const i = p.local orelse return;
-    // The value whose `receiver` it is: a `std::Channel`, known by its two fields.
-    var t = c.locals.items[i].type.base();
-    for (p.fields[0 .. p.fields.len - 1]) |f| {
-        const s = t.namedIndex() orelse return;
-        const k = c.table.types()[s].field(f) orelse return;
-        t = c.table.types()[s].fields[k].type.base();
+    const rec: Path = .{ .local = i, .fields = p.fields[0 .. p.fields.len - 1], .text = c.source(o.kind.field.object) };
+    const s = channelAt(c, rec) orelse return;
+    if (c.locals.items[i].flow.moved != null) return;
+    const channel = try channelOf(c, rec);
+    const ch = channel.text;
+    const original: Path = .{ .local = channel.local, .fields = try std.mem.concat(c.arena, []const u8, &.{ channel.fields, &.{"sender"} }), .text = try c.print("{s}.sender", .{ch}) };
+    const holder = try originalHolder(c, original);
+    if (drainWaitsForClose(c, e)) {
+        if (holder == null) {
+            const entry = try c.arena.alloc(Flow, c.locals.items.len);
+            const tracked = try c.arena.alloc(bool, c.locals.items.len);
+            const counts = try c.arena.alloc(Uses, c.locals.items.len);
+            for (entry, tracked, counts, c.locals.items, 0..) |*f, *t, *n, x, k| {
+                f.* = x.flow;
+                t.* = followed(c, k, null);
+                n.* = .of(x);
+            }
+            c.loop.flows.items[c.loop.flows.items.len - 1].receive_drain.?.end = .{ .ch = ch, .original = original, .entry = entry, .tracked = tracked, .uses = counts };
+            return;
+        }
+        if (try reportOtherSenders(c, at, ch, original, holder, null)) return;
     }
-    const s = t.namedIndex() orelse return;
-    if (channelKind(c, s) != .channel) return;
-    const l = c.locals.items[i];
-    if (l.flow.moved != null) return;
-    const sender = try std.mem.concat(c.arena, []const u8, &.{ p.fields[0 .. p.fields.len - 1], &.{"sender"} });
-    const ch = c.source(o.kind.field.object);
-    const where: Path = .{ .local = i, .fields = sender, .text = try c.print("{s}.sender", .{ch}) };
-    const original_live = for (l.flow.parts) |m| {
-        if (m.every and startsWith(sender, m.names)) break false;
-    } else true;
-    if (drainWaitsForClose(c, e) and try reportOtherSenders(c, at, ch, where, original_live)) return;
-    if (!original_live) return;
+    const where = holder orelse return;
+    const l = c.locals.items[where.local.?];
     // Borrowed by a task: give it a sender of its own. A repeated spawn can't
     // take the same sender on every pass.
     var several = false;
@@ -1952,24 +2135,28 @@ pub fn heldSender(c: *Checker, e: *const ast.Expr) !void {
         const rx = try c.tn(c.table.types()[s].fields[c.table.types()[s].field("receiver").?].type);
         return c.report(at, "receive-holds-sender", try c.print("this receive could never see `{s}` close: `{s}` is borrowed, so the caller holds its sender, `{s}`, until this call ends", .{ ch, l.name, where.text }), try c.print("take the receiver alone, a `{s}` parameter, and pass the channel's `receiver` once the caller has closed its sender", .{rx}));
     }
-    const moved_some = for (l.flow.parts) |m| {
-        if (startsWith(sender, m.names)) break true;
+    const moved_some = l.flow.moved != null or for (l.flow.parts) |m| {
+        if (startsWith(where.fields, m.names)) break true;
     } else false;
     const message = try c.print("this receive could never see `{s}` close: this function still holds its sender, `{s}`{s}", .{ ch, where.text, if (moved_some) ", on a path that reaches this line" else "" });
     try c.report(at, "receive-holds-sender", message, try c.print("close the sender before the receive, `(own {s}).close()`, once its clones are given to the tasks that send; or give the sender itself to one of them, in place of a clone", .{where.text}));
 }
 
-/// `new` pairs two ends of one channel. A `Channel` assembled by hand or
-/// returned by another function does not establish that relationship here.
-fn channelNewAt(c: *Checker, p: Path) bool {
-    var v: *const C.Expr = (c.locals.items[p.local.?].bound orelse return false).value;
-    for (p.fields) |name| {
-        if (v.kind != .struct_lit) return false;
-        const s = v.type.namedIndex() orelse return false;
-        const field = c.table.types()[s].field(name) orelse return false;
-        v = v.kind.struct_lit.fields[field];
-    }
-    return channelNew(c, v);
+/// Checks the drain whose receive `d.head` is, once its body is checked: `back` is the
+/// state as a pass ends, where the next receive starts. The receive that must see the
+/// channel close is the last, after a pass, so a release in the body counts where it is
+/// made on every path to the next receive: a move, or a `->clear()` with no write after
+/// it, where the body may put no sender in a place the check doesn't follow (see
+/// `Pass.gained`). The first receive may still hold a clone, as a receive that doesn't
+/// wait for the close may; in a loop whose body never ends a pass, the first receive is
+/// the only one, and the state it has counts.
+pub fn drainEnd(c: *Checker, d: ReceiveDrain, back: State) !void {
+    const end = d.end orelse return;
+    _ = try reportOtherSenders(c, d.head.start, end.ch, end.original, null, .{
+        .flows = if (back.dead) end.entry else back.flows,
+        .tracked = end.tracked,
+        .uses = if (back.dead) &.{} else end.uses,
+    });
 }
 
 fn channelNew(c: *Checker, v: *const C.Expr) bool {

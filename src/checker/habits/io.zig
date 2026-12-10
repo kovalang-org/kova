@@ -1144,9 +1144,11 @@ pub fn usedUpOf(c: *Checker, t: Type) ?*const UsedUp {
 
 /// Marks each local that may hold a buffered writer and that `t` shows holds its null
 /// or its error, where `t` holds (`holds`) or fails, as holding nothing to end: in
-/// `flows`, or with none, here.
+/// `flows`, or with none, here. A guard's test also shows what is moved where it holds
+/// (`flow.guardShows`).
 pub fn holdsNone(c: *Checker, t: Tests, holds: bool, flows: ?[]Flow) void {
     if (c.flow.dead) return;
+    @import("../flow.zig").guardShows(c, t, holds, flows);
     for (if (holds) t.none_true else t.none_false) |x| {
         const i = x.path.local orelse continue;
         if (x.path.fields.len > 0 or c.locals.items[i].unfinished.wraps == 0) continue;

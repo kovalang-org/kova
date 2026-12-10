@@ -218,6 +218,7 @@ fn loopEnd(c: *Checker, exit: ?State) !void {
     const loop = c.loop.flows.pop().?;
     try c.loopBorrows(loop);
     const back = try joinStates(c.arena, c.scratchAlloc(), loop.continues, try c.save());
+    if (loop.receive_drain) |d| try @import("concurrency.zig").drainEnd(c, d, back);
     // A buffered writer with no value at the loop's start, which a pass gives one and
     // leaves unfinished: the next pass would give it another.
     if (!back.dead) for (loop.ended) |i| {

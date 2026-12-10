@@ -137,14 +137,26 @@ pub const Flow = struct {
     /// offset of its target, for the error when a pass of a loop leaves it unfinished;
     /// or the place borrowed with `mut` that may have (see `Checker.endBorrowed`).
     given: ?u32 = null,
+    /// Not `gone`, but moved on every path where `guard` holds: moved in the block of an
+    /// `if` on it and not on the other path. A later test of the guard makes it `gone`
+    /// where the guard holds (see `guardShows`).
+    gone_if: ?Guard = null,
+    /// For a `List`: its count of writes (`writes + indirect_writes`) just after a `->clear()`
+    /// of it on every path. Equal to the count now: no write since, so it holds nothing.
+    cleared: ?u32 = null,
+
+    /// Whether the part `names` reach, or the whole with none, is moved on every path.
+    pub fn movedOut(f: Flow, names: []const []const u8) bool {
+        if (f.gone) return true;
+        for (f.parts) |q| if (q.every and startsWith(names, q.names)) return true;
+        return false;
+    }
 
     pub fn join(arena: Allocator, a: Flow, b: Flow) !Flow {
         var parts: std.ArrayList(PartMove) = .empty;
         for (a.parts) |p| {
             var x = p;
-            x.every = p.every and for (b.parts) |q| {
-                if (samePath(p.names, q.names)) break q.every;
-            } else false;
+            x.every = p.every and b.movedOut(p.names);
             try parts.append(arena, x);
         }
         for (b.parts) |p| {
@@ -152,7 +164,7 @@ pub const Flow = struct {
                 if (samePath(p.names, q.names)) break;
             } else {
                 var x = p;
-                x.every = false;
+                x.every = p.every and a.movedOut(p.names);
                 try parts.append(arena, x);
             }
         }
@@ -193,9 +205,64 @@ pub const Flow = struct {
             .set = a.set orelse b.set,
             .gone = a.gone and b.gone,
             .given = a.given orelse b.given,
+            .gone_if = if (a.gone) b.gone_if else if (b.gone) a.gone_if else if (Guard.eql(a.gone_if, b.gone_if)) a.gone_if else null,
+            .cleared = if (a.cleared != null and b.cleared != null and a.cleared.? == b.cleared.?) a.cleared else null,
         };
     }
 };
+
+/// A test of an immutable `bool` local, `local`, as an `if` writes it, `g` or `!g`: it holds
+/// where the local is `value`. The local never changes, so every test of it agrees.
+pub const Guard = struct {
+    local: u32,
+    value: bool,
+
+    pub fn eql(a: ?Guard, b: ?Guard) bool {
+        const x = a orelse return b == null;
+        const y = b orelse return false;
+        return x.local == y.local and x.value == y.value;
+    }
+
+    fn not(g: Guard) Guard {
+        return .{ .local = g.local, .value = !g.value };
+    }
+};
+
+/// The guard a checked condition `v` is, if it is one: an immutable `bool` local, or `!` of one.
+pub fn guardOf(c: *Checker, v: *const C.Expr) ?Guard {
+    return switch (v.kind) {
+        .local => |i| if (v.type == .bool and !c.locals.items[i].mutable) .{ .local = i, .value = true } else null,
+        .not => |x| if (guardOf(c, x)) |g| g.not() else null,
+        else => null,
+    };
+}
+
+/// Where test `t` holds (`holds`), or fails, and is a guard: each local moved on every path
+/// where that guard holds is moved on every path here. In `flows`, or with none, here.
+pub fn guardShows(c: *Checker, t: Tests, holds: bool, flows: ?[]Flow) void {
+    const g = t.guard orelse return;
+    const here: Guard = if (holds) g else g.not();
+    for (c.locals.items, 0..) |*l, i| {
+        const f = if (flows) |fs| (if (i < fs.len) &fs[i] else continue) else &l.flow;
+        if (Guard.eql(f.gone_if, here)) f.gone = true;
+    }
+}
+
+/// After an `if` with one condition, `t`, and its paths: `yes`, the end of its block,
+/// and `no`, the end of its `else` or the path where the condition fails. A local moved
+/// on every path of one and not of the other is moved where the guard says so, in `after`,
+/// the paths joined.
+pub fn guardJoin(c: *Checker, t: Tests, yes: State, no: State, after: State) !State {
+    const g = t.guard orelse return after;
+    if (yes.dead or no.dead or after.dead) return after;
+    const flows = try c.scratchAlloc().dupe(Flow, after.flows);
+    const n = @min(flows.len, yes.flows.len, no.flows.len);
+    for (flows[0..n], yes.flows[0..n], no.flows[0..n]) |*f, y, x| {
+        if (f.gone or y.gone == x.gone) continue;
+        f.gone_if = if (y.gone) g else g.not();
+    }
+    return .{ .dead = false, .flows = flows };
+}
 
 /// Why a `let` declared without a value, as `let size: u8`, has no value on a path, for
 /// the error at a read there. A branch it is assigned in gives each of its paths that
@@ -308,6 +375,8 @@ pub const Tests = struct {
     ended_false: []const Tested = &.{},
     /// Every value tested.
     all: []const Tested = &.{},
+    /// Set when the condition is a guard (see `guardShows`).
+    guard: ?Guard = null,
 };
 
 /// A condition, checked, and what it shows.
@@ -1534,6 +1603,26 @@ fn unlimitedIo(c: *Checker, e: *const ast.Expr) ?Unlimited {
         else => {},
     }
     return null;
+}
+
+/// Whether `e`, a capability as written, stops at a time of its own, so a wait through it
+/// ends: `x.within(d)`, a narrowing of one, as `x.within(d).until(stop)` or
+/// `x.within(d).cpu()`, or a `let` of one. A parameter may have none: its caller narrowed it
+/// or not.
+pub fn timeLimited(c: *Checker, e: *const ast.Expr) bool {
+    const inner = stripParens(e);
+    switch (inner.kind) {
+        .name => |n| {
+            const l = c.locals.items[c.findLocal(n) orelse return false];
+            if (l.mutable) return false;
+            return timeLimited(c, (l.bound orelse return false).decl.value orelse return false);
+        },
+        .method_call => |m| {
+            if (m.arrow or !c.flow.narrowed_capability.contains(inner)) return false;
+            return std.mem.eql(u8, m.name.text, "within") or timeLimited(c, m.object);
+        },
+        else => return false,
+    }
 }
 
 /// Records an immutable binding known to have no time limit. A `var` may change.
