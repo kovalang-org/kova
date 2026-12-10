@@ -74,13 +74,14 @@ pub fn cIncludes(arena: std.mem.Allocator, io: std.Io, env: *const std.process.E
 
 /// The SDK `xcrun --show-sdk-path` gives, found once per process. With neither
 /// `DEVELOPER_DIR` nor `SDKROOT` set and Apple's `/usr/bin/xcrun` the one on the `PATH`,
-/// that is the default SDK of the developer directory `xcode-select` chose, which its link
-/// `/var/db/xcode_select_link` names: Xcode's
-/// `Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk` or the Command Line Tools'
-/// `SDKs/MacOSX.sdk`, taken where it exists without starting `xcrun`, which costs about
-/// 5 ms. (An Xcode whose license isn't accepted yet may differ: where `xcrun` refuses, its
-/// SDK's headers still read here, and a build's C driver names the fix.) Otherwise `xcrun` is asked: null
-/// where it fails, as without Apple's Command Line Tools, or takes over 20 s, or gives no
+/// that is the default SDK of the developer directory `xcode-select` chose
+/// (`selectedSdk`), taken where it exists without starting `xcrun`, which costs about
+/// 5 ms; and without a developer directory there is none, and `xcrun` isn't started
+/// either: without Xcode or the Command Line Tools, Apple's would only ask the user to
+/// install them, in a dialog, on every command. (An Xcode whose license isn't accepted
+/// yet may differ: where `xcrun` refuses, its SDK's headers still read here, and a
+/// build's C driver names the fix.)
+/// Otherwise `xcrun` is asked: null where it fails, or takes over 20 s, or gives no
 /// absolute path. The header not found then names the fix (`c_build.readHeaders`).
 fn macosSdk(io: std.Io, env: *const std.process.Environ.Map) !?[]const u8 {
     const Sdk = struct {
@@ -93,24 +94,67 @@ fn macosSdk(io: std.Io, env: *const std.process.Environ.Map) !?[]const u8 {
     defer Sdk.lock.unlock(io);
     if (Sdk.asked) return Sdk.path;
     Sdk.asked = true;
-    Sdk.path = try selectedSdk(io, env, &Sdk.buf) orelse try xcrunSdk(io, env, &Sdk.buf);
+    Sdk.path = switch (try selectedSdk(io, env, &Sdk.buf)) {
+        .sdk => |path| path,
+        .none => null,
+        .ask => try xcrunSdk(io, env, &Sdk.buf),
+    };
     return Sdk.path;
 }
 
-/// The default SDK of the developer directory `xcode-select` chose, in `buf`: null where
-/// `xcrun` might give another, as with `DEVELOPER_DIR` or `SDKROOT` set or another `xcrun`
-/// first on the `PATH` (Nix's finds its own SDK), or none is found.
-fn selectedSdk(io: std.Io, env: *const std.process.Environ.Map, buf: []u8) !?[]const u8 {
-    if (env.get("DEVELOPER_DIR") != null or env.get("SDKROOT") != null) return null;
+/// What `xcrun --show-sdk-path` would give, where it can be known without starting it.
+const Selected = union(enum) {
+    /// The SDK, in the buffer given.
+    sdk: []const u8,
+    /// None: no `xcrun` on the `PATH`, or Apple's without a developer directory.
+    none,
+    /// Unknown: `xcrun` is asked.
+    ask,
+};
+
+/// What Apple's `xcrun` would give as the SDK (`selectedIn`), unless it might give another,
+/// as with `DEVELOPER_DIR` or `SDKROOT` set or another `xcrun` first on the `PATH` (Nix's
+/// finds its own SDK).
+fn selectedSdk(io: std.Io, env: *const std.process.Environ.Map, buf: []u8) !Selected {
+    if (env.get("DEVELOPER_DIR") != null or env.get("SDKROOT") != null) return .ask;
     var program: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const xcrun = @import("../c_tools.zig").findProgram(io, env, "xcrun", &program) orelse return null;
-    if (!std.mem.eql(u8, xcrun, "/usr/bin/xcrun")) return null;
-    var link: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const len = std.Io.Dir.readLinkAbsolute(io, "/var/db/xcode_select_link", &link) catch |err| switch (err) {
-        error.Canceled => return error.Canceled,
-        else => return null,
-    };
-    return developerSdk(io, link[0..len], buf);
+    const xcrun = @import("../c_tools.zig").findProgram(io, env, "xcrun", &program) orelse return .none;
+    if (!std.mem.eql(u8, xcrun, "/usr/bin/xcrun")) return .ask;
+    return selectedIn(io, "", buf);
+}
+
+/// The default SDK of the developer directory `xcode-select` chose, in `buf`, found as
+/// Apple's `xcrun` finds that directory, with every path it looks at under `root` (empty
+/// but in a test): the first of the links `/var/select/developer_dir` and the older
+/// `/var/db/xcode_select_link` (made by `xcode-select --switch` and the installers) that
+/// names a directory that exists, else the first of Xcode's, the Command Line Tools' and
+/// Xcode beta's directories that has `xcrun`'s library, `usr/lib/libxcrun.dylib`. A link
+/// to a directory that is gone, as after the Command Line Tools are removed, is passed over
+/// as `xcrun` passes it over. `.none` where there is no such directory: Apple's `xcrun`
+/// then fails, or asks the user in a dialog to install the Command Line Tools. `.ask` where
+/// the directory has no SDK where `developerSdk` looks, or a link names a relative path.
+fn selectedIn(io: std.Io, root: []const u8, buf: []u8) !Selected {
+    var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var named: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const developer = for ([_][]const u8{ "/var/select/developer_dir", "/var/db/xcode_select_link" }) |link| {
+        const at = std.fmt.bufPrint(&path, "{s}{s}", .{ root, link }) catch continue;
+        const len = std.Io.Dir.readLinkAbsolute(io, at, &named) catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            else => continue,
+        };
+        if (!std.fs.path.isAbsolute(named[0..len])) return .ask;
+        if (try exists(io, named[0..len])) break named[0..len];
+    } else for ([_][]const u8{
+        "/Applications/Xcode.app/Contents/Developer",
+        "/Library/Developer/CommandLineTools",
+        "/Applications/Xcode-beta.app/Contents/Developer",
+    }) |default| {
+        const at = std.fmt.bufPrint(&path, "{s}{s}", .{ root, default }) catch continue;
+        const library = std.fmt.bufPrint(buf, "{s}/usr/lib/libxcrun.dylib", .{at}) catch continue;
+        if (try exists(io, library)) break at;
+    } else return .none;
+    if (try developerSdk(io, developer, buf)) |sdk| return .{ .sdk = sdk };
+    return .ask;
 }
 
 /// The default SDK `xcrun` takes in the developer directory `developer`, in `buf`, where
@@ -119,13 +163,70 @@ fn developerSdk(io: std.Io, developer: []const u8, buf: []u8) !?[]const u8 {
     if (!std.fs.path.isAbsolute(developer)) return null;
     for ([_][]const u8{ "Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk", "SDKs/MacOSX.sdk" }) |sdk| {
         const path = std.fmt.bufPrint(buf, "{s}/{s}", .{ developer, sdk }) catch return null;
-        std.Io.Dir.accessAbsolute(io, path, .{}) catch |err| switch (err) {
-            error.Canceled => return error.Canceled,
-            else => continue,
-        };
-        return path;
+        if (try exists(io, path)) return path;
     }
     return null;
+}
+
+fn exists(io: std.Io, path: []const u8) !bool {
+    std.Io.Dir.accessAbsolute(io, path, .{}) catch |err| switch (err) {
+        error.Canceled => return error.Canceled,
+        else => return false,
+    };
+    return true;
+}
+
+test selectedIn {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+    var paths: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer paths.deinit();
+    const a = paths.allocator();
+    const xcode = "Applications/Xcode.app/Contents/Developer";
+    const beta = "Applications/Xcode-beta.app/Contents/Developer";
+    const tools = "Library/Developer/CommandLineTools";
+    const xcode_sdk = try std.fs.path.join(a, &.{ root, xcode, "Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk" });
+    const beta_sdk = try std.fs.path.join(a, &.{ root, beta, "Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk" });
+    const tools_sdk = try std.fs.path.join(a, &.{ root, tools, "SDKs/MacOSX.sdk" });
+    try tmp.dir.createDirPath(io, "var/select");
+    try tmp.dir.createDirPath(io, "var/db");
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+
+    // Neither Xcode nor the Command Line Tools: no developer directory, and `xcrun` isn't asked.
+    try std.testing.expect(try selectedIn(io, root, &buf) == .none);
+    // No link: a default counts where it has `xcrun`'s library, each installed in turn
+    // taking over: Xcode beta's, then the Command Line Tools', then Xcode's.
+    var before: Selected = .none;
+    for ([_][]const u8{ beta, tools, xcode }, [_][]const u8{ beta_sdk, tools_sdk, xcode_sdk }) |developer, sdk| {
+        try tmp.dir.createDirPath(io, sdk[root.len + 1 ..]);
+        try tmp.dir.createDirPath(io, try std.fs.path.join(a, &.{ developer, "usr/lib" }));
+        try std.testing.expectEqualDeep(before, try selectedIn(io, root, &buf));
+        try tmp.dir.writeFile(io, .{ .sub_path = try std.fs.path.join(a, &.{ developer, "usr/lib/libxcrun.dylib" }), .data = "" });
+        try std.testing.expectEqualStrings(sdk, (try selectedIn(io, root, &buf)).sdk);
+        before = .{ .sdk = sdk };
+    }
+    // A link chooses, `/var/select`'s before `/var/db`'s.
+    try tmp.dir.symLink(io, try std.fs.path.join(a, &.{ root, tools }), "var/db/xcode_select_link", .{ .is_directory = true });
+    try std.testing.expectEqualStrings(tools_sdk, (try selectedIn(io, root, &buf)).sdk);
+    try tmp.dir.symLink(io, try std.fs.path.join(a, &.{ root, beta }), "var/select/developer_dir", .{ .is_directory = true });
+    try std.testing.expectEqualStrings(beta_sdk, (try selectedIn(io, root, &buf)).sdk);
+    // A link to a directory that is gone is passed over: the next link, then the defaults.
+    try tmp.dir.deleteTree(io, "Applications/Xcode-beta.app");
+    try std.testing.expectEqualStrings(tools_sdk, (try selectedIn(io, root, &buf)).sdk);
+    try tmp.dir.deleteTree(io, "Library");
+    try std.testing.expectEqualStrings(xcode_sdk, (try selectedIn(io, root, &buf)).sdk);
+    try tmp.dir.deleteTree(io, "Applications");
+    try std.testing.expect(try selectedIn(io, root, &buf) == .none);
+    // A developer directory without the SDK where it is looked for: `xcrun` is asked.
+    try tmp.dir.createDirPath(io, tools);
+    try std.testing.expect(try selectedIn(io, root, &buf) == .ask);
+    // So is it for a link that names a relative path.
+    try tmp.dir.deleteFile(io, "var/select/developer_dir");
+    try tmp.dir.symLink(io, tools, "var/select/developer_dir", .{ .is_directory = true });
+    try std.testing.expect(try selectedIn(io, root, &buf) == .ask);
 }
 
 /// The SDK `xcrun --show-sdk-path` gives, in `buf`.
@@ -165,8 +266,13 @@ pub const sdk_tests = struct {
         try env.put("PATH", "/usr/bin");
         var selected: [std.Io.Dir.max_path_bytes]u8 = undefined;
         var asked: [std.Io.Dir.max_path_bytes]u8 = undefined;
-        // A Mac without Xcode or the Command Line Tools has neither.
-        const sdk = try selectedSdk(io, &env, &selected) orelse return error.SkipZigTest;
+        const sdk = switch (try selectedSdk(io, &env, &selected)) {
+            .sdk => |sdk| sdk,
+            // A Mac without Xcode or the Command Line Tools has neither.
+            .none => return error.SkipZigTest,
+            // With them, their SDK is found where `developerSdk` looks.
+            .ask => return error.TestUnexpectedResult,
+        };
         try std.testing.expectEqualStrings((try xcrunSdk(io, &env, &asked)).?, sdk);
 
         // Every developer directory installed, Xcode's, a beta's or the Command Line
@@ -190,7 +296,7 @@ pub const sdk_tests = struct {
             try std.testing.expectEqualStrings((try xcrunSdk(io, &env, &asked)).?, own);
         }
         // `DEVELOPER_DIR` set: `xcrun` is asked.
-        try std.testing.expect(try selectedSdk(io, &env, &selected) == null);
+        try std.testing.expect(try selectedSdk(io, &env, &selected) == .ask);
 
         // Another `xcrun` first on the `PATH` is asked too.
         _ = env.swapRemove("DEVELOPER_DIR");
@@ -202,6 +308,6 @@ pub const sdk_tests = struct {
         const path = try std.fmt.allocPrint(std.testing.allocator, "{s}:/usr/bin", .{root});
         defer std.testing.allocator.free(path);
         try env.put("PATH", path);
-        try std.testing.expect(try selectedSdk(io, &env, &selected) == null);
+        try std.testing.expect(try selectedSdk(io, &env, &selected) == .ask);
     }
 };
