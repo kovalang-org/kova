@@ -1,0 +1,332 @@
+// The table one-pass engine, after RE2's `onepass.cc`: a match's groups, for a pattern where at
+// each character at most one thread can go on. Such a pattern's threads collapse to one, so a
+// table of its nodes (the instructions a thread goes on from after a character) by class says,
+// for each character, the next node, the assertions on the way to it and the groups that start
+// or end before it, and a search is one read of the table a character, as a DFA's. It runs
+// anchored at both ends, with the rest of the text around it for `^`, `\b` and `\B`: on a match
+// a DFA has found, and alone for the match of a whole text. RE2 takes one-pass patterns of up to
+// 4 groups, as it packs a node's actions in 32 bits; this table takes every pattern's.
+
+// A one-pass table: `acts[node + c]`, for the node at `node` (a multiple of `stride`) and the
+// class `c`, is the next node in its low 32 bits, 0 where the match can't go on; in bits 32 to
+// 55 the capture slots to set before the character, an index into `lists`; and in its top 8 bits
+// the assertions (`EMPTY_` bits) on the way. Column `stride - 1` is 1 where the match may end
+// after the node, with the slots and assertions of its end above it. Node 0 is dead. `next` is
+// the next node alone, with `ACTS` where there are slots or assertions too, so the search's
+// loop reads `acts` only then. No table: groups come from NFA simulation.
+struct OnePass {
+    next: List<u32>,
+    acts: List<u64>,
+    stride: usize,
+    start: u32,
+    // Runs of capture slots, less 2 (the whole match's), each ended by 0xFF; the run at 0 is
+    // empty.
+    lists: List<u8>,
+}
+
+fn no_onepass() OnePass {
+    return OnePass{
+        next: List<u32>.new(),
+        acts: List<u64>.new(),
+        stride: 0,
+        start: 0,
+        lists: List<u8>.new(),
+    }
+}
+
+fn (o: OnePass).built() bool {
+    return o.next.len() > 0
+}
+
+// In `OnePass.next`: the entry of `acts` has slots or assertions.
+const ACTS: u32 = 0x80000000
+
+const LIST_END: u8 = 0xFF
+const NO_LIST: u64 = 0xFFFFFFFF
+
+// The work and memory of building one table.
+struct OnePassBuilder {
+    stride: usize,
+    // The node each instruction starts, as a multiple of `stride`, or 0.
+    node_of: List<u32>,
+    // The instruction each node starts.
+    entries: List<u32>,
+    table: List<u64>,
+    lists: List<u8>,
+    list_of: Map<u64, u32>,
+    // Following empty steps from one node: an instruction reached, `mark[pc] == stamp`, with the
+    // capture slots set and the assertions made on the way, `mark_slots[pc]`, `mark_conds[pc]`.
+    mark: List<u32>,
+    mark_slots: List<u64>,
+    mark_conds: List<u8>,
+    stamp: u32,
+    stack: List<u32>,
+    stack_slots: List<u64>,
+    stack_conds: List<u8>,
+    budget: Budget,
+    work: usize,
+}
+
+// The one-pass table of the program, or none where it isn't one-pass or the table would pass
+// `budget`.
+fn (p: Program).build_onepass(budget: Budget) OnePass {
+    let classes: usize = usize(p.alphabet.num_classes)
+    let size: usize = p.insts.len()
+    // node_of, mark, mark_slots, mark_conds.
+    if size * 17 > budget.bytes || budget.states < 2 {
+        return no_onepass()
+    }
+    var b: OnePassBuilder = OnePassBuilder{
+        stride: classes + 1,
+        node_of: List<u32>.filled(size, 0),
+        entries: List<u32>.new(),
+        table: List<u64>.filled(classes + 1, 0),
+        lists: List<u8>.new(),
+        list_of: Map<u64, u32>.new(),
+        mark: List<u32>.filled(size, 0),
+        mark_slots: List<u64>.filled(size, 0),
+        mark_conds: List<u8>.filled(size, 0),
+        stamp: 0,
+        stack: List<u32>.new(),
+        stack_slots: List<u64>.new(),
+        stack_conds: List<u8>.new(),
+        budget: budget,
+        work: 0,
+    }
+    b.lists->push(LIST_END)
+    b.list_of->put(0, 0)
+    let start: u32 = b->node(p.start)
+    if start == 0 {
+        return no_onepass()
+    }
+    var k: usize = 0
+    for k < b.entries.len() {
+        if !b->fill(p, k) {
+            return no_onepass()
+        }
+        k += 1
+    }
+    var next: List<u32> = List<u32>.filled(b.table.len(), 0)
+    for i, act in b.table {
+        next[i] = u32(act & 0x7FFFFFFF)
+        if (act >> 32) != 0 {
+            next[i] |= ACTS
+        }
+    }
+    return OnePass{
+        next: own next,
+        acts: own b.table,
+        stride: b.stride,
+        start: start,
+        lists: own b.lists,
+    }
+}
+
+// The node instruction `pc` starts, made where it is new; 0 past the budget.
+fn (b: mut OnePassBuilder)->node(pc: u32) u32 {
+    let known: u32 = b.node_of[usize(pc)]
+    if known != 0 {
+        return known
+    }
+    let nodes: usize = b.entries.len() + 2
+    let bytes: usize = nodes * b.stride * 12 + b.node_of.len() * 17
+    if nodes > b.budget.states || bytes > b.budget.bytes || nodes * b.stride >= 0x80000000 {
+        return 0
+    }
+    let at: u32 = u32((b.entries.len() + 1) * b.stride)
+    b.node_of[usize(pc)] = at
+    b.entries->push(pc)
+    for _ in 0..<b.stride {
+        b.table->push(0)
+    }
+    return at
+}
+
+// The run of `lists` that sets the slots of `slots`, a bit each from slot 2; `NO_LIST` where
+// `lists` would pass the 24 bits an action holds.
+fn (b: mut OnePassBuilder)->list(slots: u64) u64 {
+    let known: ?u32 = b.list_of.get(slots)
+    if known != null {
+        return u64(known)
+    }
+    if b.lists.len() + 65 >= (1 << 24) {
+        return NO_LIST
+    }
+    let at: u32 = u32(b.lists.len())
+    for i in 0..<64 {
+        if ((slots >> u64(i)) & 1) != 0 {
+            b.lists->push(u8(i))
+        }
+    }
+    b.lists->push(LIST_END)
+    b.list_of->put(slots, at)
+    return u64(at)
+}
+
+// Fills the row of node `k` by following every empty step from its instruction; false where two
+// threads would go on over one class, or reach one instruction having set different slots or
+// made different assertions, or past the budget.
+fn (b: mut OnePassBuilder)->fill(p: Program, k: usize) bool {
+    let row: usize = (k + 1) * b.stride
+    let end: usize = row + b.stride - 1
+    b.stamp += 1
+    b.stack->clear()
+    b.stack_slots->clear()
+    b.stack_conds->clear()
+    b.stack->push(b.entries[k])
+    b.stack_slots->push(0)
+    b.stack_conds->push(0)
+    for b.stack.len() > 0 {
+        var pc: u32 = b.stack->pop() ?? 0
+        var slots: u64 = b.stack_slots->pop() ?? 0
+        var conds: u8 = b.stack_conds->pop() ?? 0
+        for {
+            b.work += 1
+            if b.work > b.budget.work {
+                return false
+            }
+            if b.mark[usize(pc)] == b.stamp {
+                // Reached again: the same future, unless the slots set or the assertions made on
+                // the way differ.
+                if b.mark_slots[usize(pc)] != slots || b.mark_conds[usize(pc)] != conds {
+                    return false
+                }
+                break
+            }
+            b.mark[usize(pc)] = b.stamp
+            b.mark_slots[usize(pc)] = slots
+            b.mark_conds[usize(pc)] = conds
+            let inst: Inst = p.insts[usize(pc)]
+            match inst.op {
+                InstOp.Alt => {
+                    b.stack->push(inst.arg)
+                    b.stack_slots->push(slots)
+                    b.stack_conds->push(conds)
+                    pc = inst.out
+                }
+                InstOp.Capture => {
+                    if inst.arg >= 2 && inst.arg < 66 {
+                        slots |= u64(1) << u64(inst.arg - 2)
+                    }
+                    pc = inst.out
+                }
+                InstOp.Empty => {
+                    conds |= u8(inst.arg)
+                    pc = inst.out
+                }
+                InstOp.Nop => pc = inst.out
+                InstOp.Fail => break
+                InstOp.Match => {
+                    let list: u64 = b->list(slots)
+                    if list == NO_LIST {
+                        return false
+                    }
+                    let act: u64 = 1 | (list << 32) | (u64(conds) << 56)
+                    if b.table[end] != 0 && b.table[end] != act {
+                        return false
+                    }
+                    b.table[end] = act
+                    break
+                }
+                _ => {
+                    let next: u32 = b->node(inst.out)
+                    if next == 0 {
+                        return false
+                    }
+                    let list: u64 = b->list(slots)
+                    if list == NO_LIST {
+                        return false
+                    }
+                    let act: u64 = u64(next) | (list << 32) | (u64(conds) << 56)
+                    let classes: usize = b.stride - 1
+                    b.work += classes
+                    for c in 0..<classes {
+                        if !inst.takes(p.bits, c) {
+                            continue
+                        }
+                        let had: u64 = b.table[row + c]
+                        if had != 0 && had != act {
+                            return false
+                        }
+                        b.table[row + c] = act
+                    }
+                    break
+                }
+            }
+        }
+    }
+    return true
+}
+
+// Whether the pattern matches `s[start..<end]` whole, the text around it seen by its
+// assertions, and if so its groups, into `slots`: a start and an end for each in turn, counted
+// from `start`.
+fn (o: OnePass).run(p: Program, s: String, start: usize, end: usize, slots: mut [64]u32) bool {
+    let a: Alphabet = p.alphabet
+    let next: []u32 = o.next
+    let ascii: []u32 = a.ascii
+    var node: usize = usize(o.start)
+    var i: usize = start
+    for i < end {
+        let b: u8 = s[i]
+        var width: usize = 1
+        let class: usize
+        if b < 0x80 {
+            class = usize(ascii[usize(b)])
+        } else {
+            class = a.unit_class(s, i, mut width)
+        }
+        // Past a character no thread takes, the dead node's row leads to itself, so the loop
+        // needn't test for it: its end column says there is no match.
+        var to: u32 = next[node + class]
+        if to >= ACTS {
+            if !o.act(p, s, start, i, class, node + class, mut slots) {
+                return false
+            }
+            to &= ~ACTS
+        }
+        node = usize(to)
+        i += width
+    }
+    let at: usize = node + o.stride - 1
+    if next[at] == 0 {
+        return false
+    }
+    return o.act(p, s, start, end, usize(NO_CLASS), at, mut slots)
+}
+
+// Checks the assertions of `acts[at]` at `i`, where the character at `i` is of class `class`
+// (`NO_CLASS` at the end of the match: read from `s`), and sets its slots.
+fn (o: OnePass).act(
+    p: Program,
+    s: String,
+    start: usize,
+    i: usize,
+    class: usize,
+    at: usize,
+    slots: mut [64]u32,
+) bool {
+    let act: u64 = o.acts[at]
+    let conds: u8 = u8(act >> 56)
+    if conds != 0 {
+        let after: u8
+        if class == usize(NO_CLASS) {
+            after = p.flags_of(p.unit_at(s, i))
+        } else {
+            after = p.alphabet.flags[class]
+        }
+        if (conds & ~empty_context(p.flags_before(s, i), after)) != 0 {
+            return false
+        }
+    }
+    set_slots(o.lists, usize((act >> 32) & 0xFFFFFF), u32(i - start), mut slots)
+    return true
+}
+
+fn set_slots(lists: []u8, at: usize, pos: u32, slots: mut [64]u32) {
+    var k: usize = at
+    for lists[k] != LIST_END {
+        slots[usize(lists[k])] = pos
+        k += 1
+    }
+}

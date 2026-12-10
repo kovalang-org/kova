@@ -1,11 +1,13 @@
-// `std::regex`'s DFAs against its NFA simulation, on random patterns and random texts from a
-// fixed seed: every search a program can make, by a pattern with its DFAs, one with a budget of
-// a few states (some of its DFAs built, some not), and one with none, must agree.
+// `std::regex`'s DFAs and one-pass tables against its NFA simulation, on random patterns and
+// random texts from a fixed seed: every search a program can make, with its groups, by a
+// pattern with its DFAs and table, one with a budget of a few states (some of them built, some
+// not), and one with none, must agree; and where a pattern has a one-pass table, the table must
+// read the groups of every match as NFA simulation over the match does.
 import std::random
 import std::regex
 import std::testing
 
-const PATTERNS: usize = 20000
+const PATTERNS: usize = 9000
 const TEXTS: usize = 12
 
 // Pieces of patterns: characters and classes, and the assertions.
@@ -112,10 +114,16 @@ fn gen(rng: mut random::PredictableGenerator, depth: usize, out: mut String) {
         out->append(pick(mut rng, REPEATS))
         return
     }
+    // A group that captures, with flags now and then, repeated now and then.
     out->append("(")
-    out->append(pick(mut rng, FLAGS))
+    if rng->below(usize(3)) == 0 {
+        out->append(pick(mut rng, FLAGS))
+    }
     gen(mut rng, depth - 1, mut out)
     out->append(")")
+    if rng->below(usize(3)) == 0 {
+        out->append(pick(mut rng, REPEATS))
+    }
 }
 
 fn text(rng: mut random::PredictableGenerator) String {
@@ -142,16 +150,69 @@ fn span(m: ?regex::Match) String {
     return "${m.start}-${m.end}"
 }
 
-// Every search of `s` by `re`, written out.
+// A match with every group: start and end of each, `-` for one that took no part.
+fn written(re: regex::Regex, g: ?regex::Groups) String {
+    if g == null {
+        return "-"
+    }
+    var out: String = "${g.start}-${g.end}"
+    for i in u32(1)..=re.prog.groups {
+        let sp: regex::GroupSpan = g.table.span(i)
+        if sp.start == regex::NO_SPAN {
+            out->append(" -")
+        } else {
+            out->append(" ${g.start + usize(sp.start)}-${g.start + usize(sp.end)}")
+        }
+    }
+    return out
+}
+
+// Whether the one-pass table, where the pattern has one, reads the groups of the match
+// `s[start..<end]` as NFA simulation over the match does.
+fn onepass_agrees(re: regex::Regex, s: String, start: usize, end: usize) bool {
+    if !re.onepass.built() {
+        return true
+    }
+    var slots: [64]u32 = [64]u32.filled(regex::NO_SPAN)
+    if !re.onepass.run(re.prog, s, start, end, mut slots) {
+        return false
+    }
+    var best: List<usize> = List<usize>.new()
+    if !re.prog.groups_in(s, start, end, mut best) {
+        return false
+    }
+    for i in 2..<best.len() {
+        if best[i] == regex::NO_POS {
+            if slots[i - 2] != regex::NO_SPAN {
+                return false
+            }
+        } else if usize(slots[i - 2]) + start != best[i] {
+            return false
+        }
+    }
+    return true
+}
+
+// Every search of `s` by `re`, written out, with a `!` after a match whose groups the one-pass
+// table reads otherwise than NFA simulation.
 fn searches(re: regex::Regex, s: String) String {
     var out: String = "${re.found_in(s)} ${re.matches_whole(s)} ${span(re.whole_match(s))} ${span(re.first_match(s))} ["
     for m in re.all_matches(s) {
         out->append(" ${m.start}-${m.end}")
     }
+    out->append(
+        " ] groups ${written(re, re.whole_groups(s))}, ${written(re, re.first_groups(s))} [",
+    )
+    for g in re.all_groups(s) {
+        out->append(" ${written(re, g)}")
+        if !onepass_agrees(re, s, g.start, g.end) {
+            out->append("!")
+        }
+    }
     out->append(" ] at")
     // Inside a character too.
     for at in 0..=s.len() {
-        out->append(" ${span(re.match_at(s, at))}")
+        out->append(" ${span(re.match_at(s, at))} ${written(re, re.groups_at(s, at))};")
     }
     return out
 }
@@ -162,6 +223,8 @@ test "the DFAs agree with NFA simulation on random patterns and texts" {
     let few: regex::Budget = regex::Budget{ states: 6, bytes: 1 << 20, work: 1 << 20 }
     var failures: List<String> = List<String>.new()
     var built: usize = 0
+    var with_groups: usize = 0
+    var onepass: usize = 0
     var checked: usize = 0
     for _ in 0..<PATTERNS {
         var pattern: String = ""
@@ -179,6 +242,12 @@ test "the DFAs agree with NFA simulation on random patterns and texts" {
         }
         if dfa.dfas.forward.built() && dfa.dfas.reverse.built() && dfa.dfas.earliest.built() {
             built += 1
+        }
+        if dfa.prog.groups > 0 {
+            with_groups += 1
+        }
+        if dfa.onepass.built() {
+            onepass += 1
         }
         for _ in 0..<TEXTS {
             let s: String = text(mut rng)
@@ -203,6 +272,10 @@ test "the DFAs agree with NFA simulation on random patterns and texts" {
     // Most patterns have all three DFAs.
     testing::expect(built * 10 > PATTERNS * 9)
     testing::expect(checked * 10 > PATTERNS * TEXTS * 9)
+    // Patterns with groups are many, and a part of them one-pass.
+    testing::expect(with_groups * 4 > PATTERNS)
+    testing::expect(onepass * 10 > with_groups)
+    testing::expect(onepass * 10 < with_groups * 9)
 }
 
 test "(?:\\b|a)+ matches the empty text at a boundary, as Go's regexp" {

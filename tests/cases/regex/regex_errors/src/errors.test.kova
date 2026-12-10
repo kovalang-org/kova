@@ -90,6 +90,22 @@ test "a group name used twice is refused" {
     expect_error("(?P<n>a)|(?<n>b)", regex::SyntaxErrorKind.DuplicateName, 9, "(?<n>")
 }
 
+test "two long names a match can't tell apart are refused, so neither reads the other's group" {
+    // Found by search: the same first 4 bytes and the same 35-bit hash.
+    let clash: String = "(?P<user_z56pptvg0p>a)(?P<user_dgrgpodwpj>b)"
+    expect_error(clash, regex::SyntaxErrorKind.NameClash, 22, "(?P<user_dgrgpodwpj>")
+    testing::expect_eq(
+        message(clash),
+        "a group name a match can't tell from an earlier one at byte 22 of the pattern: `(?P<user_dgrgpodwpj>`; rename one of the two: a name over 8 bytes is told apart by its first 4 bytes and a hash of the whole, and these share both",
+    )
+    // A name of up to 8 bytes is its own key, and one a byte away from a clash parses.
+    let re: regex::Regexp = try regex::parse(
+        "(?P<user_z56pptvg0q>a)(?P<user_dgrgpodwpj>b)(?<a>c)(?<a_>d)",
+        regex::PERL,
+    )
+    testing::expect_eq(re.nodes[usize(re.root)].op, regex::Op.Concat)
+}
+
 test "broken UTF-8 is refused one maximal subpart at a time, as std::utf8 reads it" {
     expect_error("a\xFFb", regex::SyntaxErrorKind.InvalidUtf8, 1, "\\xFF")
     // A cut three-byte character is one unit.
@@ -153,4 +169,37 @@ test "a repeat with no minimum is refused, naming both readings; other stray bra
         let re: regex::Regexp = try regex::parse(text, regex::PERL)
         testing::expect_eq(re.nodes[usize(re.root)].op, regex::Op.Literal)
     }
+}
+
+test "a group name starts with a letter or `_`, so no name reads as a number" {
+    expect_error("(?P<1>x)", regex::SyntaxErrorKind.InvalidNamedCapture, 0, "(?P<1>")
+    expect_error("(?<2nd>x)", regex::SyntaxErrorKind.InvalidNamedCapture, 0, "(?<2nd>")
+    for text in ["(?P<_1>x)", "(?<a1>x)", "(?<_>x)"] {
+        let re: regex::Regexp = try regex::parse(text, regex::PERL)
+        testing::expect_eq(re.nodes[usize(re.root)].op, regex::Op.Capture)
+    }
+}
+
+test "a 33rd capturing group is refused where the pattern is made, naming `(?:…)`" {
+    var groups: String = ""
+    for _ in 0..<32 {
+        groups->append("(a)")
+    }
+    let fits: regex::Regex!regex::SyntaxError = regex::Regex.compile(groups)
+    testing::expect(fits.error == null)
+    // Groups that don't capture don't count.
+    let more: regex::Regex!regex::SyntaxError = regex::Regex.compile("${groups}(?:b)(?P<x>|c)?")
+    testing::expect(more.error != null)
+    let plain: regex::Regex!regex::SyntaxError = regex::Regex.compile("${groups}(?:b)")
+    testing::expect(plain.error == null)
+    let past: regex::Regex!regex::SyntaxError = regex::Regex.compile("${groups}x(b)")
+    if past.error == null {
+        panic("33 groups compiled")
+    }
+    testing::expect_eq(past.error.kind, regex::SyntaxErrorKind.TooManyGroups)
+    testing::expect_eq(past.error.at, 97)
+    testing::expect_eq(
+        "${past.error}",
+        "a capturing group past the 32 a pattern may have at byte 97 of the pattern: `(`; write the groups you don't read as `(?:…)`, which groups without capturing",
+    )
 }

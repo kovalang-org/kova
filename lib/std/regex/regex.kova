@@ -43,6 +43,11 @@
 // the searches it serves simulate the pattern's NFA instead, some 20 to 40 times slower. Few
 // patterns written by hand pass it; those that do are mostly long alternations of words, and
 // counted repeats after a start that can be anywhere, as `a.{20}b` searched for in a text.
+//
+// The `_groups` searches find the match as the others do, then read its groups in a second pass
+// over the match alone: by a table, one read a character, where at each character one path
+// through the pattern can go on (`(\d+)-(\d+)`, most patterns written by hand), else by NFA
+// simulation, several times slower (`(.*) (.*)`).
 import std
 import std::os
 import std::utf8
@@ -54,6 +59,8 @@ import std::utf8
 pub struct Regex {
     prog: Program,
     dfas: Dfas,
+    // The groups' table, where the pattern has groups and is one-pass.
+    onepass: OnePass,
 }
 
 // A match: the text it covers, a view of the searched text, and where it starts and ends in
@@ -87,7 +94,11 @@ pub fn Regex.compile(pattern: String) Regex!SyntaxError {
 fn make_regex(pattern: String, flags: u16, budget: Budget) Regex!SyntaxError {
     let prog: Program = try make_program(pattern, flags)
     let dfas: Dfas = prog.build_dfas(budget)
-    return Regex{ prog: own prog, dfas: own dfas }
+    var onepass: OnePass = no_onepass()
+    if prog.groups > 0 {
+        onepass = prog.build_onepass(budget)
+    }
+    return Regex{ prog: own prog, dfas: own dfas, onepass: own onepass }
 }
 
 // The program of `pattern` read with the syntax `flags`.
@@ -95,8 +106,13 @@ fn make_program(pattern: String, flags: u16) Program!SyntaxError {
     var tree: Regexp = try parse(pattern, flags)
     let root: u32 = tree.root
     let groups: u32 = tree.max_cap(root)
+    if groups > MAX_GROUPS {
+        let at: usize = tree.group_at(MAX_GROUPS + 1)
+        return syntax_error(pattern, at, at + 1, SyntaxErrorKind.TooManyGroups)
+    }
+    let keys: List<u64> = tree.name_keys(root)
     let simple: u32 = tree->simplify(root)
-    let prog: Program!SyntaxError = tree.program(simple, groups)
+    let prog: Program!SyntaxError = tree.program(simple, groups, own keys)
     if prog.error != null {
         // The program as a whole is past the budget: the fault is placed at the pattern's
         // end, where the parser places a size it works out.
@@ -216,6 +232,13 @@ pub fn (re: Regex).match_at(s: String, at: usize) ?Match in s {
 // is linear, but walking every match isn't always: `.*[^A-Z]|[A-Z]` over a run of `A`s takes
 // time quadratic in its length.
 pub iterator (re: Regex).all_matches(s: String) Match in s {
+    for m in re.spans(s) {
+        yield Match{ text: s[m.start..<m.end], start: m.start, end: m.end }
+    }
+}
+
+// Where each match `all_matches` gives lies.
+iterator (re: Regex).spans(s: String) Span {
     var pos: usize = 0
     // Where the last match ended, or past the text before the first.
     var prev_end: usize = s.len() + 1
@@ -244,7 +267,7 @@ pub iterator (re: Regex).all_matches(s: String) Match in s {
         }
         prev_end = end
         if accept {
-            yield Match{ text: s[start..<end], start: start, end: end }
+            yield Span{ start: start, end: end }
         }
     }
 }
@@ -274,22 +297,67 @@ pub iterator (re: Regex).split(s: String) String in s {
 }
 
 // `s` with every match `all_matches` finds replaced by `new`, which is text: `$1` or `${x}`
-// in it are themselves. A replacement built from a match's groups is a loop over the matches.
+// in it are themselves. A replacement built from a match's groups is `replace_all_with`'s.
 pub fn (re: Regex).replace_all(s: String, new: String) String {
     var out: String = ""
+    var kept: usize = 0
+    for m in re.replaced(s) {
+        out->append(s[kept..<m.start])
+        out->append(new)
+        kept = m.end
+    }
+    out->append(s[kept..])
+    return out
+}
+
+// `s` with every match `all_matches` finds replaced by what `write` appends to its `String`,
+// given the match's groups; the text between matches is kept:
+//
+//     let call = regex::Regex.new(r"move\((?P<to>\w+), (?P<from>\w+)\)")
+//     let fixed = call.replace_all_with(text, fn(m: regex::Groups, out: mut String) {
+//         out->append("move_from(${m.group("from")}, ${m.group("to")})")
+//     })
+//
+// `write` changes nothing outside itself, as every anonymous function, so a replacement that
+// also counts, or keeps any other state, is a loop over `all_groups`, as short:
+//
+//     var out: String = ""
+//     var kept: usize = 0
+//     var replaced: usize = 0
+//     for m in call.all_groups(text) {
+//         out->append(text[kept..<m.start])
+//         out->append("move_from(${m.group("from")}, ${m.group("to")})")
+//         kept = m.end
+//         replaced += 1
+//     }
+//     out->append(text[kept..])
+pub fn (re: Regex).replace_all_with(s: String, write: fn(Groups, mut String)) String {
+    var out: String = ""
+    var kept: usize = 0
+    for m in re.replaced(s) {
+        out->append(s[kept..<m.start])
+        write(re.groups_at_span(s, m.start, m.end), mut out)
+        kept = m.end
+    }
+    out->append(s[kept..])
+    return out
+}
+
+// The matches `replace_all` replaces: those `all_matches` gives, as Go's `ReplaceAll` finds
+// them.
+iterator (re: Regex).replaced(s: String) Span {
     var last_end: usize = 0
     var pos: usize = 0
     for pos <= s.len() {
         let m: ?Span = re.find_at(s, pos, false)
         if m == null {
-            break
+            return
         }
         let start: usize = m.start
         let end: usize = m.end
-        out->append(s[last_end..<start])
         // No replacement for an empty match right after another match.
         if end > last_end || start == 0 {
-            out->append(new)
+            yield Span{ start: start, end: end }
         }
         last_end = end
         // Go on past this match, by a character at least.
@@ -302,8 +370,78 @@ pub fn (re: Regex).replace_all(s: String, new: String) String {
             pos = end
         }
     }
-    out->append(s[last_end..])
-    return out
+}
+
+// The match of the whole of `s` with its groups, as `whole_match` finds it; null where there is
+// none.
+pub fn (re: Regex).whole_groups(s: String) ?Groups in s {
+    let p: Program = re.prog
+    if re.onepass.built() && s.len() < usize(NO_SPAN) {
+        // The table reads a whole text alone, and its groups with it.
+        var slots: [64]u32 = [64]u32.filled(NO_SPAN)
+        if !re.onepass.run(p, s, 0, s.len(), mut slots) {
+            return null
+        }
+        return p.groups_of(s, 0, s.len(), slots)
+    }
+    if !re.matches_whole(s) {
+        return null
+    }
+    return re.groups_at_span(s, 0, s.len())
+}
+
+// The leftmost match in `s` with its groups, as `first_match` finds it; null where there is
+// none.
+pub fn (re: Regex).first_groups(s: String) ?Groups in s {
+    let m: ?Span = re.find_at(s, 0, false)
+    if m == null {
+        return null
+    }
+    return re.groups_at_span(s, m.start, m.end)
+}
+
+// The match that starts at byte `at` of `s` with its groups, as `match_at` finds it; null where
+// none starts there. `at` past the end of `s` panics.
+pub fn (re: Regex).groups_at(s: String, at: usize) ?Groups in s {
+    if at > s.len() {
+        panic("groups_at(${at}) is past the end of a text of ${s.len()} bytes")
+    }
+    let m: ?Span = re.find_at(s, at, true)
+    if m == null {
+        return null
+    }
+    return re.groups_at_span(s, m.start, m.end)
+}
+
+// Every match in `s` with its groups, left to right, as `all_matches` gives them.
+pub iterator (re: Regex).all_groups(s: String) Groups in s {
+    for m in re.spans(s) {
+        yield re.groups_at_span(s, m.start, m.end)
+    }
+}
+
+// The match `s[start..<end]`, which a search found, with its groups: by the one-pass table
+// where the pattern has one, else by NFA simulation over the match alone.
+fn (re: Regex).groups_at_span(s: String, start: usize, end: usize) Groups in s {
+    var slots: [64]u32 = [64]u32.filled(NO_SPAN)
+    let p: Program = re.prog
+    if p.groups > 0 {
+        if end - start >= usize(NO_SPAN) {
+            panic("regex: a match of ${end - start} bytes with groups: a `Groups` holds a match of under 4 GiB")
+        }
+        if !re.onepass.built() || !re.onepass.run(p, s, start, end, mut slots) {
+            var best: List<usize> = List<usize>.new()
+            if !p.groups_in(s, start, end, mut best) {
+                panic("regex: no match where a search found one, at ${start}..<${end}")
+            }
+            for i in 2..<best.len() {
+                if best[i] != NO_POS {
+                    slots[i - 2] = u32(best[i] - start)
+                }
+            }
+        }
+    }
+    return p.groups_of(s, start, end, slots)
 }
 
 // A pattern that matches `text` itself: a backslash before each character the syntax gives a

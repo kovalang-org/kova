@@ -93,6 +93,35 @@ fn (p: Program).flags_of(u: Unit) u8 {
 // Searches `s` from `from` as `how` says. On a match, the slots of `best` (`how.ncap` of
 // them) hold where it and its groups start and end, `NO_POS` for those that took no part.
 fn (p: Program).search(s: String, from: usize, how: Search, best: mut List<usize>) bool {
+    let end: usize
+    if how.to_end {
+        end = s.len()
+    } else {
+        end = NO_POS
+    }
+    return p.search_to(s, from, end, how, mut best)
+}
+
+// The groups of the match `s[start..<end]`, which a DFA found, in `best` as `search` gives them:
+// the leftmost-first match that starts at `start` and ends at `end`.
+fn (p: Program).groups_in(s: String, start: usize, end: usize, best: mut List<usize>) bool {
+    let how: Search = Search{
+        anchored: true,
+        to_end: false,
+        longest: false,
+        ncap: usize(p.groups + 1) * 2,
+    }
+    return p.search_to(s, start, end, how, mut best)
+}
+
+// `search`, for a match that ends at `end`, or anywhere where it is `NO_POS`.
+fn (p: Program).search_to(
+    s: String,
+    from: usize,
+    end: usize,
+    how: Search,
+    best: mut List<usize>,
+) bool {
     best->clear()
     for _ in 0..<how.ncap {
         best->push(NO_POS)
@@ -105,7 +134,7 @@ fn (p: Program).search(s: String, from: usize, how: Search, best: mut List<usize
         return false
     }
     let anchored: bool = how.anchored || begin_only
-    if p.prefix_complete && !anchored && !how.to_end && how.ncap <= 2 {
+    if p.prefix_complete && !anchored && end == NO_POS && how.ncap <= 2 {
         // The whole match is the literal text: a byte search finds it.
         let at: usize = from + os::find(s[from..], p.prefix)
         if at == s.len() {
@@ -128,7 +157,7 @@ fn (p: Program).search(s: String, from: usize, how: Search, best: mut List<usize
         threads_len: [0, 0],
         matched: false,
     }
-    let found: bool = p.run(s, from, how, anchored, mut m)
+    let found: bool = p.run(s, from, end, how, anchored, mut m)
     if found {
         let at: usize = (2 * size + 1) * ncap
         for i in 0..<ncap {
@@ -138,8 +167,16 @@ fn (p: Program).search(s: String, from: usize, how: Search, best: mut List<usize
     return found
 }
 
-// The simulation's loop: Go's `machine.match`.
-fn (p: Program).run(s: String, from: usize, how: Search, anchored: bool, m: mut Machine) bool {
+// The simulation's loop: Go's `machine.match`, for a match that ends at `end` unless it is
+// `NO_POS`.
+fn (p: Program).run(
+    s: String,
+    from: usize,
+    end: usize,
+    how: Search,
+    anchored: bool,
+    m: mut Machine,
+) bool {
     let ncap: usize = how.ncap
     let scratch: usize = 2 * m.size * ncap
     var pos: usize = from
@@ -177,8 +214,8 @@ fn (p: Program).run(s: String, from: usize, how: Search, anchored: bool, m: mut 
             p.add(mut m, runq, p.start, pos, empty_context(before, after))
         }
         let next: Unit = p.unit_at(s, pos + cur.width)
-        p.step(s, mut m, how, runq, pos, cur, empty_context(after, p.flags_of(next)))
-        if cur.width == 0 {
+        p.step(mut m, how, end, runq, pos, cur, empty_context(after, p.flags_of(next)))
+        if cur.width == 0 || pos == end {
             break
         }
         if ncap == 0 && m.matched {
@@ -196,9 +233,9 @@ fn (p: Program).run(s: String, from: usize, how: Search, anchored: bool, m: mut 
 // Runs each thread of queue `runq` over the unit `cur` at `pos`, adding those that take it to
 // the other queue, with the assertions `next_ctx` after the unit; then empties `runq`.
 fn (p: Program).step(
-    s: String,
     m: mut Machine,
     how: Search,
+    end: usize,
     runq: usize,
     pos: usize,
     cur: Unit,
@@ -220,7 +257,7 @@ fn (p: Program).step(
         var take = false
         match inst.op {
             InstOp.Match => {
-                if how.to_end && pos != s.len() {
+                if end != NO_POS && pos != end {
                     continue
                 }
                 if ncap > 0 && (!how.longest || !m.matched || m.nums[best + 1] < pos) {

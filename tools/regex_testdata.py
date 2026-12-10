@@ -13,6 +13,13 @@ case's tests read:
   where `std::regex` chose otherwise than Go and Rust has the feature, `\\s` as Unicode's
   White_Space and verbose mode, by `regex_rust_kept/` beside this script (cargo, offline, its
   lock file pinning the crate).
+- tests/cases/regex/regex_exhaustive_N/: RE2's exhaustive tests, `re2-exhaustive.txt.bz2` of the
+  same `regexp/testdata` (64 MB expanded), in parts that each fit a case's CPU cap. RE2 writes
+  each pattern in four forms, as it is and anchored at its start, its end and both, and a part
+  keeps the pattern once, with an FNV-1a hash of the results its four forms record over the
+  block's texts in the modes a program can ask for (the whole text and the leftmost match,
+  leftmost-first, with their groups); `--exhaustive-lines PATTERN` prints what the file records
+  for a pattern a part says disagrees. The parts' test file is the first part's, copied.
 
 Each file's text is held in a raw literal over lines, `r\"\"\"`, so its bytes need no escapes. Three
 changes keep the files' meaning and make them fit one: a control character inside a quoted
@@ -23,9 +30,11 @@ has the reader unquote its fields; and trailing whitespace is dropped, which no 
     python3 tools/regex_testdata.py              # fetches Go's files, runs Go and cargo
     python3 tools/regex_testdata.py --go-src DIR # reads Go's regexp/testdata from DIR
     python3 tools/regex_testdata.py --check      # compares with the files in the tree
+    python3 tools/regex_testdata.py --exhaustive-lines '^(?:a+)$'
 """
 
 import argparse
+import bz2
 import hashlib
 import subprocess
 import sys
@@ -41,12 +50,15 @@ FILES = {
     'testdata/basic.dat': '4fafe8de5fc2462cedbb9af53314fb4bb1d5418142970ed0ace69210b18fe4a4',
     'testdata/nullsubexpr.dat': 'b3efa203749c79e51e4e9cb8cfd378bb8139bcdefc49d97f71e80218db2fc39b',
     'testdata/repetition.dat': 'd0cd1f1e7774d01138002ee80262f3cb5fe7ef44d1c7f5c538d3953b409a5eca',
+    'testdata/re2-exhaustive.txt.bz2': 'f1253bff45157cd2a71d7729e11a19ad8ae15efdc0af00fe0939289e6e1a4ec8',
     'find_test.go': '73bdf198896f25aaa2300898ace638ae52b8e5658808115068335e5575ac7615',
     'all_test.go': '3448ea6eadf660d367a73fb19df6ed981ff197f3253d17264aad514a24738165',
 }
 GO_DATA = ROOT / 'tests/cases/regex/regex_conformance/src/data.kova'
 GO_DIFF = ROOT / 'tests/cases/regex/regex_conformance/src/go_records.kova'
 RUST_KEPT = ROOT / 'tests/cases/regex/regex_conformance/src/rust_records.kova'
+EXHAUSTIVE = ROOT / 'tests/cases/regex'
+EXHAUSTIVE_PARTS = 4
 
 FOWLER_NOTICE = """\
 // Glenn Fowler's regex(3) tests, AT&T Research, as Go keeps them (edited there for RE2's and
@@ -134,6 +146,145 @@ def go_data(go):
     return '\n'.join(out)
 
 
+def go_unquote(q):
+    """The text of Go's double-quoted string `q`, for the escapes RE2's files hold."""
+    out, i = [], 1
+    while i < len(q) - 1:
+        c = q[i]
+        if c != '\\':
+            out.append(c)
+            i += 1
+            continue
+        e = q[i + 1]
+        i += 2
+        if e == 'x':
+            out.append(chr(int(q[i:i + 2], 16)))
+            i += 2
+        else:
+            out.append({'a': '\a', 'b': '\b', 'f': '\f', 'n': '\n', 'r': '\r', 't': '\t', 'v': '\v'}.get(e, e))
+    return ''.join(out)
+
+
+def fnv(text):
+    h = 0xCBF29CE484222325
+    for b in text.encode('utf-8', 'surrogateescape'):
+        h = ((h ^ b) * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
+    return h
+
+
+# The anchors RE2's tester puts around each pattern of a block; and around each of the four forms
+# it writes a pattern in, the anchors of a form.
+ANCHORS = [('', ''), ('^(?:', ')$'), ('^(?:', ')'), ('(?:', ')$')]
+
+
+def exhaustive_blocks(text):
+    """The blocks of re2-exhaustive.txt: for each, its texts (quoted lines), and each pattern with
+    the results of its texts, one line each."""
+    blocks, mode = [], None
+    for line in text.split('\n'):
+        if line == 'strings':
+            blocks.append({'texts': [], 'patterns': []})
+            mode = 's'
+        elif line == 'regexps':
+            mode = 'r'
+        elif line.startswith('"'):
+            if mode == 's':
+                blocks[-1]['texts'].append(line)
+            else:
+                blocks[-1]['patterns'].append([line, []])
+        elif mode == 'r' and line and line[0] in '-0123456789':
+            blocks[-1]['patterns'][-1][1].append(line)
+    return blocks
+
+
+def exhaustive_core(pattern, block_anchors):
+    """The pattern inside the block's anchors, or None."""
+    pre, suf = block_anchors
+    inner = pattern[1:-1]
+    if not (inner.startswith(pre) and inner.endswith(suf)) or len(inner) < len(pre) + len(suf):
+        return None
+    return inner[len(pre):len(inner) - len(suf)]
+
+
+def exhaustive_block(block):
+    """A block as a part keeps it: its anchors, its texts and each pattern's core with the hash of
+    its four forms' results over the texts, as the case's test writes them."""
+    pats = block['patterns']
+    assert len(pats) % 4 == 0
+    for anchors in ANCHORS:
+        cores = []
+        for k in range(0, len(pats), 4):
+            core = exhaustive_core(pats[k][0], anchors)
+            if core is None or [p[0] for p in pats[k:k + 4]] != [
+                    '"' + anchors[0] + a + core + b + anchors[1] + '"' for a, b in ANCHORS]:
+                break
+            cores.append(core)
+        else:
+            break
+    else:
+        sys.exit('re2-exhaustive.txt: a block whose patterns are not RE2\'s four forms')
+    texts = [go_unquote(t) for t in block['texts']]
+    lines = [f'b "{anchors[0]}" "{anchors[1]}"'] + ['s ' + control_escaped(t) for t in block['texts']]
+    for k, core in enumerate(cores):
+        have = []
+        for pattern, results in pats[4 * k:4 * k + 4]:
+            plain = go_unquote(pattern)
+            if '\\C' in plain:
+                have.append('refused\n')
+                continue
+            if '\\s' in plain or '\\S' in plain:
+                # std::regex's `\s` is Unicode's White_Space, RE2's five ASCII characters.
+                have.append('kept\n')
+                continue
+            assert len(results) == len(texts), pattern
+            for t, result in zip(texts, results):
+                if any(ord(c) >= 0x80 for c in t) and '\\B' in plain:
+                    have.append('skip\n')
+                else:
+                    have.append(';'.join(result.split(';')[:2]) + '\n')
+        lines.append(f'c "{core}" {fnv("".join(have)):016x}')
+    return lines, len(cores) * 4, sum(len(texts) + 20 for _ in cores)
+
+
+def exhaustive(go):
+    """The parts of re2-exhaustive.txt, each case's `data.kova` by its path, split by blocks so
+    each part's cost (texts searched, and patterns made) is about the same."""
+    text = bz2.decompress((go / 'testdata/re2-exhaustive.txt.bz2').read_bytes()).decode('utf-8')
+    blocks = [exhaustive_block(b) for b in exhaustive_blocks(text)]
+    total = sum(cost for _, _, cost in blocks)
+    parts, cost = [[]], 0
+    for block in blocks:
+        if cost >= total * len(parts) / EXHAUSTIVE_PARTS and len(parts) < EXHAUSTIVE_PARTS:
+            parts.append([])
+        parts[-1].append(block)
+        cost += block[2]
+    test = (EXHAUSTIVE / 'regex_exhaustive_1/src/exhaustive.test.kova').read_text()
+    out = {}
+    for n, part in enumerate(parts, 1):
+        case = EXHAUSTIVE / f'regex_exhaustive_{n}'
+        body = '\n'.join(line for lines, _, _ in part for line in lines)
+        out[case / 'src/data.kova'] = (
+            f'// Part {n} of {len(parts)} of re2-exhaustive.txt, Go\'s `regexp/testdata` at {GO_RELEASE}: written by\n'
+            '// tools/regex_testdata.py, never edited by hand. Copyright 2009 The Go Authors and The RE2\n'
+            '// Authors, BSD-3-Clause.\n\n'
+            f'const PATTERNS: usize = {sum(n for _, n, _ in part)}\n\n' + raw('EXHAUSTIVE', body))
+        out[case / 'src/exhaustive.test.kova'] = test
+        out[case / 'kova.toml'] = f'name = "regex_exhaustive_{n}"\nversion = "0.1.0"\n'
+        out[case / 'internals.txt'] = 'std::regex\n'
+    return out
+
+
+def exhaustive_lines(go, wanted):
+    """Prints what RE2 recorded for the pattern `wanted`, as a part's failure names it."""
+    text = bz2.decompress((go / 'testdata/re2-exhaustive.txt.bz2').read_bytes()).decode('utf-8')
+    for block in exhaustive_blocks(text):
+        for pattern, results in block['patterns']:
+            if wanted in (pattern, pattern[1:-1], go_unquote(pattern)):
+                print(pattern)
+                for t, r in zip(block['texts'], results):
+                    print(f'  {t}\t{r}')
+
+
 def go_diff(go, scratch):
     version = subprocess.run(['go', 'env', 'GOVERSION'], capture_output=True, text=True, check=True).stdout
     if version.split('-')[0].strip() != GO_RELEASE:
@@ -159,12 +310,18 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--go-src', type=Path, help="Go's src/regexp directory at the release")
     parser.add_argument('--check', action='store_true', help='compare, write nothing')
+    parser.add_argument('--exhaustive-lines', metavar='PATTERN',
+                        help="print what re2-exhaustive.txt records for PATTERN, write nothing")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix='regex-testdata-', dir='/var/tmp') as tmp:
         scratch = Path(tmp)
         go = args.go_src or scratch / 'go'
         fetch(go)
-        want = {GO_DATA: go_data(go), GO_DIFF: go_diff(go, scratch), RUST_KEPT: rust_kept(scratch)}
+        if args.exhaustive_lines is not None:
+            exhaustive_lines(go, args.exhaustive_lines)
+            return
+        want = {GO_DATA: go_data(go), GO_DIFF: go_diff(go, scratch), RUST_KEPT: rust_kept(scratch),
+                **exhaustive(go)}
     stale = []
     for path, text in want.items():
         if args.check:

@@ -1,0 +1,142 @@
+// A match's groups as a program reads them: by name, `optional` for a group that can be
+// missing, in every search that has a `_groups` form, and in `replace_all_with`.
+import std::regex
+import std::testing
+
+const LINE: String = r#"10.0.0.1 - - [10/Dec/2026:08:00:01 +0800] "GET /a HTTP/1.1" 200 5"#
+
+fn line_pattern() regex::Regex {
+    return regex::Regex.new(r"""
+        (?x)
+        (?P<host> [^\x20]+ ) \x20 [^\x20]+ \x20 [^\x20]+ \x20                 # host, ident, user
+        \[ [0-9]{2} / [A-Z][a-z]{2} / [0-9]{4} : (?P<hour> [01][0-9] | 2[0-3] ) : [0-5][0-9] : [0-5][0-9] \x20 [+-][0-9]{4} \]
+        \x20 " [A-Z]+ \x20 [^\x20"]+ \x20 HTTP/[0-9]\.[0-9] " \x20 (?P<status> [1-5] ) [0-9]{2} \x20 (?: [0-9]+ | - )
+        (?: \x20 " [^"]* " \x20 " (?P<agent> [^"]* ) " )?                      # referer and agent, together or neither
+        """)
+}
+
+test "a group is read by its name, a view of the text searched" {
+    let p: regex::Regex = line_pattern()
+    let hit: ?regex::Groups = p.whole_groups(LINE)
+    if hit == null {
+        panic("no match")
+    }
+    testing::expect_eq(hit.text, LINE)
+    testing::expect_eq(hit.start, 0)
+    testing::expect_eq(hit.end, LINE.len())
+    testing::expect_eq(hit.group("host"), "10.0.0.1")
+    testing::expect_eq(hit.group("hour"), "08")
+    testing::expect_eq(hit.group("status"), "2")
+    // The agent and the referer are there together or not at all.
+    testing::expect_eq(hit.optional("agent"), null)
+    let with_agent: String = "${LINE} \"-\" \"Mozilla/5.0 (bot)\""
+    let full: ?regex::Groups = p.whole_groups(with_agent)
+    if full == null {
+        panic("no match")
+    }
+    testing::expect_eq(full.optional("agent"), "Mozilla/5.0 (bot)")
+    // A whole match, as `matches_whole`: a line with more after it has none.
+    testing::expect_eq(p.whole_groups("${LINE} x"), null)
+}
+
+test "first_groups, groups_at and all_groups find what first_match, match_at and all_matches find" {
+    let pair: regex::Regex = regex::Regex.new(r"(?P<key>[a-z]+)=(?P<value>[0-9]*)")
+    let text: String = "a=1, bb=, c=33"
+    let first: ?regex::Groups = pair.first_groups(text)
+    if first == null {
+        panic("no match")
+    }
+    testing::expect_eq(first.group("key"), "a")
+    testing::expect_eq(first.group("value"), "1")
+    var all: List<String> = List<String>.new()
+    for m in pair.all_groups(text) {
+        all->push("${m.start}:${m.group("key")}=[${m.group("value")}]")
+    }
+    testing::expect_eq(all.join(" "), "0:a=[1] 5:bb=[] 10:c=[33]")
+    let at: ?regex::Groups = pair.groups_at(text, 5)
+    if at == null {
+        panic("no match")
+    }
+    testing::expect_eq(at.group("key"), "bb")
+    // A match must start at `at`; the pattern sees what is before it.
+    testing::expect_eq(pair.groups_at(text, 7), null)
+    let word: regex::Regex = regex::Regex.new(r"\b(?P<w>[a-z]+)")
+    testing::expect_eq(word.groups_at("ab cd", 4), null)
+    testing::expect_eq(pair.first_groups("none here"), null)
+}
+
+test "a repeated group holds its last repeat, and one that took no part reads null" {
+    let re: regex::Regex = regex::Regex.new(r"(?:(?P<word>[a-z]+)\x20?)+|(?P<number>[0-9]+)")
+    let words: ?regex::Groups = re.first_groups("one two three")
+    if words == null {
+        panic("no match")
+    }
+    testing::expect_eq(words.optional("word"), "three")
+    testing::expect_eq(words.optional("number"), null)
+    let number: ?regex::Groups = re.first_groups("42")
+    if number == null {
+        panic("no match")
+    }
+    testing::expect_eq(number.optional("word"), null)
+    testing::expect_eq(number.optional("number"), "42")
+}
+
+test "groups that aren't one-pass come from NFA simulation, alike" {
+    // `(.*) (.*)` can't tell which space splits the text until its end.
+    let re: regex::Regex = regex::Regex.new(r"(?P<a>.*) (?P<b>.*)")
+    let hit: ?regex::Groups = re.first_groups("x y z")
+    if hit == null {
+        panic("no match")
+    }
+    testing::expect_eq(hit.group("a"), "x y")
+    testing::expect_eq(hit.group("b"), "z")
+    // Leftmost-first: of `a` and `ab`, the first that matches.
+    let alt: regex::Regex = regex::Regex.new(r"(?P<x>a|ab)(?P<y>c|bcd)")
+    let m: ?regex::Groups = alt.first_groups("abcd")
+    if m == null {
+        panic("no match")
+    }
+    testing::expect_eq(m.text, "abcd")
+    testing::expect_eq(m.group("x"), "a")
+    testing::expect_eq(m.group("y"), "bcd")
+}
+
+test "an unnamed group counts toward the cap and isn't read; long names are read alike" {
+    let re: regex::Regex = regex::Regex.new(
+        r"(\d+)-(?P<user_agent_name>\w+)-(?P<user_agent_kind>\w+)",
+    )
+    let hit: ?regex::Groups = re.first_groups("12-curl-cli")
+    if hit == null {
+        panic("no match")
+    }
+    testing::expect_eq(hit.group("user_agent_name"), "curl")
+    testing::expect_eq(hit.group("user_agent_kind"), "cli")
+}
+
+test "replace_all_with writes each replacement from the match's groups" {
+    let call: regex::Regex = regex::Regex.new(r"move\((?P<to>\w+), (?P<from>\w+)\)")
+    let text: String = "move(a, b); move(c, d);"
+    let fixed: String = call.replace_all_with(text, fn(m: regex::Groups, out: mut String) {
+        out->append("move_from(${m.group("from")}, ${m.group("to")})")
+    })
+    testing::expect_eq(fixed, "move_from(b, a); move_from(d, c);")
+    // The loop for a count, as the documentation of `replace_all_with` writes it.
+    var out: String = ""
+    var kept: usize = 0
+    var replaced: usize = 0
+    for m in call.all_groups(text) {
+        out->append(text[kept..<m.start])
+        out->append("move_from(${m.group("from")}, ${m.group("to")})")
+        kept = m.end
+        replaced += 1
+    }
+    out->append(text[kept..])
+    testing::expect_eq(out, fixed)
+    testing::expect_eq(replaced, 2)
+    // An empty match right after another is skipped, as `replace_all` skips it.
+    let star: regex::Regex = regex::Regex.new("(?P<a>a*)")
+    let marked: String = star.replace_all_with("baaac", fn(m: regex::Groups, to: mut String) {
+        to->append("<${m.group("a")}>")
+    })
+    testing::expect_eq(marked, "<>b<aaa>c<>")
+}

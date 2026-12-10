@@ -13,14 +13,16 @@
 // Each pattern is a line `p "PATTERN"`, or `p! "PATTERN"` where Go refuses it; each text after
 // it a line of tab-separated fields, every string quoted as Go's strconv.QuoteToASCII does:
 //
-//	t "TEXT"  f=MATCH  l=MATCH  w=MATCH  a=SPANS  s=PIECES  r="REPLACED"  m=AT
+//	t "TEXT"  f=MATCH  l=MATCH  w=MATCH  a=ALL  s=PIECES  r="REPLACED"  R="EXPANDED"  m=AT
 //
 // MATCH is a match and its groups, `a-b` or `-` for a group that took no part, separated by
 // spaces, or `-` for no match: f leftmost-first, l leftmost-longest, w of the whole text
-// (`\A(?:…)\z`). SPANS is every match `a-b`, as FindAllStringIndex gives them. PIECES is
-// Split(-1), each piece quoted. REPLACED is ReplaceAllLiteralString with `<$1>`. AT, only for a
-// pattern with none of `^`, `\A`, `\b`, `\B`, which look behind a position, is `i:a-b` or `i:-`
-// for each position i between characters: the leftmost-first match of `\A(?:…)` from i.
+// (`\A(?:…)\z`). ALL is every match with its groups, as FindAllStringSubmatchIndex gives them,
+// each a MATCH, separated by `;`. PIECES is Split(-1), each piece quoted. REPLACED is
+// ReplaceAllLiteralString with `<$1>`, EXPANDED ReplaceAllString with `<$1>`: group 1 between
+// `<` and `>`. AT, only for a pattern with none of `^`, `\A`, `\b`, `\B`, which look behind a
+// position, is `i:MATCH` for each position i between characters, separated by `;`: the
+// leftmost-first match of `\A(?:…)` from i, with its groups.
 package main
 
 import (
@@ -114,11 +116,11 @@ func main() {
 			fields = append(fields, "f="+match(re.FindStringSubmatchIndex(t)))
 			fields = append(fields, "l="+match(long.FindStringSubmatchIndex(t)))
 			fields = append(fields, "w="+match(whole.FindStringSubmatchIndex(t)))
-			var spans []string
-			for _, m := range re.FindAllStringIndex(t, -1) {
-				spans = append(spans, fmt.Sprintf("%d-%d", m[0], m[1]))
+			var all []string
+			for _, m := range re.FindAllStringSubmatchIndex(t, -1) {
+				all = append(all, match(m))
 			}
-			fields = append(fields, "a="+strings.Join(spans, " "))
+			fields = append(fields, "a="+strings.Join(all, ";"))
 			var pieces []string
 			for _, p := range re.Split(t, -1) {
 				pieces = append(pieces, strconv.QuoteToASCII(p))
@@ -129,6 +131,7 @@ func main() {
 			}
 			fields = append(fields, "s="+strings.Join(pieces, " "))
 			fields = append(fields, "r="+strconv.QuoteToASCII(re.ReplaceAllLiteralString(t, "<$1>")))
+			fields = append(fields, "R="+strconv.QuoteToASCII(re.ReplaceAllString(t, "<$1>")))
 			if at != nil {
 				var ats []string
 				for i := 0; i <= len(t); i++ {
@@ -136,13 +139,14 @@ func main() {
 						continue
 					}
 					m := at.FindStringSubmatchIndex(t[i:])
-					if m == nil {
-						ats = append(ats, fmt.Sprintf("%d:-", i))
-					} else {
-						ats = append(ats, fmt.Sprintf("%d:%d-%d", i, m[0]+i, m[1]+i))
+					for k := range m {
+						if m[k] >= 0 {
+							m[k] += i
+						}
 					}
+					ats = append(ats, fmt.Sprintf("%d:%s", i, match(m)))
 				}
-				fields = append(fields, "m="+strings.Join(ats, " "))
+				fields = append(fields, "m="+strings.Join(ats, ";"))
 			}
 			fmt.Fprintln(w, strings.Join(fields, "\t"))
 		}

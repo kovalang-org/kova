@@ -1,0 +1,172 @@
+// RE2's exhaustive tests, `re2-exhaustive.txt`, as Go's `TestRE2Exhaustive` runs them, in the
+// two modes a program can ask for: the match of the whole text and the leftmost, each
+// leftmost-first, with every group, by `whole_groups` and `first_groups`. The file is 64 MB, so
+// it is split over several cases, each with a part of it (`data.kova`, written by
+// tools/regex_testdata.py), and keeps less than the file: RE2 writes each pattern four times,
+// as it is and anchored at its start, its end and both (`^(?:…)$`, `^(?:…)`, `(?:…)$`), so a
+// part keeps each pattern once; and in place of the results, a hash of them for each pattern's
+// four forms over every text. Where a hash differs, the failure shows what `std::regex` gives,
+// and `python3 tools/regex_testdata.py --exhaustive-lines PATTERN` prints what RE2 recorded.
+// This file is the same in every part; tools/regex_testdata.py checks that it is.
+import std
+import std::regex
+import std::testing
+
+test "this part of re2-exhaustive.txt passes" {
+    var failures: List<String> = List<String>.new()
+    var texts: List<String> = List<String>.new()
+    var prefix: String = ""
+    var suffix: String = ""
+    var patterns: usize = 0
+    for line in EXHAUSTIVE.lines() {
+        if line.starts_with("b ") {
+            // A block: its texts follow, then its patterns, each written inside the block's
+            // own anchors.
+            texts->clear()
+            let anchors: ?std::Cut = line[2..].cut("\" \"")
+            if anchors == null {
+                panic("bad block line: ${line}")
+            }
+            prefix = unquote("${anchors.before}\"")
+            suffix = unquote("\"${anchors.after}")
+            continue
+        }
+        if line.starts_with("s ") {
+            texts->push(unquote(line[2..]))
+            continue
+        }
+        // `c "PATTERN" HASH`
+        let core: String = unquote(line[2..<(line.len() - 17)])
+        let want: String = line[(line.len() - 16)..]
+        var have: String = ""
+        for form in [core.clone(), "^(?:${core})$", "^(?:${core})", "(?:${core})$"] {
+            patterns += 1
+            results("${prefix}${form}${suffix}", texts, mut have)
+        }
+        let hash: String = "${fnv(have):016x}"
+        if hash != want {
+            failures->push("${line}: have ${hash}:\n${have}")
+        }
+    }
+    if failures.len() > 0 {
+        panic("${failures.len()} patterns disagree, the first:\n${failures[0]}")
+    }
+    testing::expect_eq(patterns, PATTERNS)
+}
+
+// The results of `pattern` over each of `texts`, a line each, as the tool hashes them: the
+// whole and leftmost matches, `;` between; `skip` where Go skips the text; `refused` for a
+// pattern with `\C`, a single byte, which neither Go nor `std::regex` reads; `kept` for one with
+// `\s` or `\S`, which `std::regex` reads as Unicode's White_Space and RE2 as five ASCII
+// characters.
+fn results(pattern: String, texts: []String, out: mut String) {
+    if pattern.contains("\\s") || pattern.contains("\\S") {
+        out->append("kept\n")
+        return
+    }
+    let made: regex::Regex!regex::SyntaxError = regex::make_regex(
+        pattern,
+        regex::PERL,
+        regex::BUDGET,
+    )
+    if made.error != null {
+        if made.error.text == "\\C" {
+            out->append("refused\n")
+        } else {
+            out->append("error ${made.error}\n")
+        }
+        return
+    }
+    let re: regex::Regex = made
+    for text in texts {
+        if !ascii(text) && pattern.contains("\\B") {
+            // RE2's `\B` sees every byte position, inside a UTF-8 sequence too; Go and
+            // `std::regex` see only the positions between characters.
+            out->append("skip\n")
+            continue
+        }
+        out->append(written(re, re.whole_groups(text)))
+        out->append(";")
+        out->append(written(re, re.first_groups(text)))
+        out->append("\n")
+    }
+}
+
+// A match and every group, `a-b` or `-` for a group that took no part, as the file writes it;
+// `-` for no match.
+fn written(re: regex::Regex, g: ?regex::Groups) String {
+    if g == null {
+        return "-"
+    }
+    var out: String = "${g.start}-${g.end}"
+    for i in u32(1)..=re.prog.groups {
+        let sp: regex::GroupSpan = g.table.span(i)
+        if sp.start == regex::NO_SPAN {
+            out->append(" -")
+        } else {
+            out->append(" ${g.start + usize(sp.start)}-${g.start + usize(sp.end)}")
+        }
+    }
+    return out
+}
+
+fn ascii(s: String) bool {
+    for b in s.bytes() {
+        if b >= 0x80 {
+            return false
+        }
+    }
+    return true
+}
+
+// FNV-1a, 64 bits.
+fn fnv(s: String) u64 {
+    var h: u64 = 0xCBF29CE484222325
+    for b in s.bytes() {
+        h = (h ^ u64(b)) *% 0x100000001B3
+    }
+    return h
+}
+
+// The text of Go's double-quoted string `q`, for the escapes the file holds.
+fn unquote(q: String) String {
+    var out: String = ""
+    var i: usize = 1
+    for i < q.len() - 1 {
+        let b: u8 = q[i]
+        if b != '\\' {
+            out->push(b)
+            i += 1
+            continue
+        }
+        let c: u8 = q[i + 1]
+        i += 2
+        match c {
+            'a' => out->append("\x07")
+            'b' => out->append("\x08")
+            'f' => out->append("\x0C")
+            'n' => out->append("\n")
+            'r' => out->append("\r")
+            't' => out->append("\t")
+            'v' => out->append("\x0B")
+            'x' => {
+                out->push(u8(hex(q[i..<(i + 2)])))
+                i += 2
+            }
+            _ => out->push(c)
+        }
+    }
+    return out
+}
+
+fn hex(digits: String) u32 {
+    var n: u32 = 0
+    for d in digits.bytes() {
+        if d <= '9' {
+            n = n * 16 + u32(d - '0')
+        } else {
+            n = n * 16 + u32((d | 0x20) - 'a' + 10)
+        }
+    }
+    return n
+}

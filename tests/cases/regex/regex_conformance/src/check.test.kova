@@ -178,17 +178,97 @@ fn span(m: ?regex::Match) String {
     return "${m.start}-${m.end}"
 }
 
-// Every search of `s` by `re` a program can make, written out.
+// Every search of `s` by `re` a program can make, written out, with a `!` after a match whose
+// groups the one-pass table reads otherwise than NFA simulation.
 fn searches(re: regex::Regex, s: String) String {
     var out: String = "${re.found_in(s)} ${re.matches_whole(s)} ${span(re.whole_match(s))} ${span(re.first_match(s))} ["
     for m in re.all_matches(s) {
         out->append(" ${m.start}-${m.end}")
     }
+    out->append(
+        " ] groups ${written(re, re.whole_groups(s))}, ${written(re, re.first_groups(s))} [",
+    )
+    for g in re.all_groups(s) {
+        out->append(" ${written(re, g)}")
+        if !onepass_agrees(re, s, g.start, g.end) {
+            out->append("!")
+        }
+    }
     out->append(" ] at")
     for at in 0..=s.len() {
-        out->append(" ${span(re.match_at(s, at))}")
+        out->append(" ${span(re.match_at(s, at))} ${written(re, re.groups_at(s, at))};")
     }
     return out
+}
+
+// A match with every group, as `find` writes it: what `first_groups` and its kin give.
+fn written(re: regex::Regex, g: ?regex::Groups) String {
+    if g == null {
+        return "-"
+    }
+    var out: String = "${g.start}-${g.end}"
+    for i in u32(1)..=re.prog.groups {
+        let sp: regex::GroupSpan = g.table.span(i)
+        if sp.start == regex::NO_SPAN {
+            out->append(" -")
+        } else {
+            out->append(" ${g.start + usize(sp.start)}-${g.start + usize(sp.end)}")
+        }
+    }
+    return out
+}
+
+// The groups the one-pass table reads in the match `s[start..<end]`, as `find` writes them; `-`
+// where the pattern has no table or it can't read the match.
+fn onepass_find(re: regex::Regex, s: String, start: usize, end: usize) String {
+    var slots: [64]u32 = [64]u32.filled(regex::NO_SPAN)
+    if !re.onepass.built() || !re.onepass.run(re.prog, s, start, end, mut slots) {
+        return "-"
+    }
+    var out: String = "${start}-${end}"
+    for i in 0..<usize(re.prog.groups) {
+        if slots[2 * i] == regex::NO_SPAN {
+            out->append(" -")
+        } else {
+            out->append(" ${start + usize(slots[2 * i])}-${start + usize(slots[2 * i + 1])}")
+        }
+    }
+    return out
+}
+
+// Whether the one-pass table, where the pattern has one, reads the groups of the match
+// `s[start..<end]` as NFA simulation over the match does.
+fn onepass_agrees(re: regex::Regex, s: String, start: usize, end: usize) bool {
+    if !re.onepass.built() {
+        return true
+    }
+    var best: List<usize> = List<usize>.new()
+    if !re.prog.groups_in(s, start, end, mut best) {
+        return false
+    }
+    var want: String = "${start}-${end}"
+    var i: usize = 2
+    for i < best.len() {
+        if best[i] == regex::NO_POS {
+            want->append(" -")
+        } else {
+            want->append(" ${best[i]}-${best[i + 1]}")
+        }
+        i += 2
+    }
+    return onepass_find(re, s, start, end) == want
+}
+
+// `s` with each match replaced by its group 1 between `<` and `>`, by `replace_all_with`.
+fn expanded(re: regex::Regex, s: String) String {
+    return re.replace_all_with(s, fn(m: regex::Groups, out: mut String) {
+        let one: ?String = m.text_of(1)
+        out->append("<")
+        if one != null {
+            out->append(one)
+        }
+        out->append(">")
+    })
 }
 
 // Checks that the pattern's DFAs agree with its NFA simulation on every search of each of
@@ -270,6 +350,12 @@ fn check_records(records: String, budget: regex::Budget, failures: mut List<Stri
             match key {
                 "f=" => {
                     have = groups(re, text, FIRST)
+                    let public: String = written(re, re.first_groups(text))
+                    if public != want {
+                        failures->push(
+                            "${pattern} on ${quote(text)}: first_groups ${public}, want ${want}",
+                        )
+                    }
                     let first: ?regex::Match = re.first_match(text)
                     let simple: String
                     if first != null {
@@ -289,6 +375,12 @@ fn check_records(records: String, budget: regex::Budget, failures: mut List<Stri
                 "l=" => have = groups(re, text, LONGEST)
                 "w=" => {
                     have = groups(re, text, WHOLE)
+                    let public: String = written(re, re.whole_groups(text))
+                    if public != want {
+                        failures->push(
+                            "${pattern} on ${quote(text)}: whole_groups ${public}, want ${want}",
+                        )
+                    }
                     let whole: ?regex::Match = re.whole_match(text)
                     let simple: String
                     if whole != null {
@@ -303,11 +395,24 @@ fn check_records(records: String, budget: regex::Budget, failures: mut List<Stri
                     }
                 }
                 "a=" => {
+                    var all: List<String> = List<String>.new()
+                    for g in re.all_groups(text) {
+                        all->push(written(re, g))
+                    }
+                    have = all.join(";")
                     var spans: List<String> = List<String>.new()
+                    var simple: List<String> = List<String>.new()
                     for m in re.all_matches(text) {
                         spans->push("${m.start}-${m.end}")
                     }
-                    have = spans.join(" ")
+                    for g in re.all_groups(text) {
+                        simple->push("${g.start}-${g.end}")
+                    }
+                    if spans.join(" ") != simple.join(" ") {
+                        failures->push(
+                            "${pattern} on ${quote(text)}: all_matches ${spans.join(" ")}",
+                        )
+                    }
                 }
                 "s=" => {
                     var pieces: List<String> = List<String>.new()
@@ -317,22 +422,31 @@ fn check_records(records: String, budget: regex::Budget, failures: mut List<Stri
                     have = pieces.join(" ")
                 }
                 "r=" => have = quote(re.replace_all(text, "<$1>"))
+                "R=" => have = quote(expanded(re, text))
                 "m=" => {
                     var ats: List<String> = List<String>.new()
                     var at: usize = 0
                     for {
+                        let g: ?regex::Groups = re.groups_at(text, at)
+                        ats->push("${at}:${written(re, g)}")
                         let m: ?regex::Match = re.match_at(text, at)
-                        if m == null {
-                            ats->push("${at}:-")
+                        let simple: String
+                        if g == null {
+                            simple = "-"
                         } else {
-                            ats->push("${at}:${m.start}-${m.end}")
+                            simple = "${g.start}-${g.end}"
+                        }
+                        if span(m) != simple {
+                            failures->push(
+                                "${pattern} on ${quote(text)}: match_at(${at}) ${span(m)}",
+                            )
                         }
                         if at == text.len() {
                             break
                         }
                         at += unit_length(text, at)
                     }
-                    have = ats.join(" ")
+                    have = ats.join(";")
                 }
                 _ => {
                     failures->push("unknown field ${field}")

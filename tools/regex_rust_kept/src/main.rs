@@ -1,9 +1,9 @@
 //! Writes what Rust's `regex` answers for the syntax `std::regex` reads otherwise than Go and
 //! Rust has: `\s` and `\S` as Unicode's White_Space, and verbose mode, `(?x)`. The records are
 //! those of `regex_go_diff.go` with three fields, `f` (the leftmost-first match and its groups),
-//! `w` (the match of the whole text) and `a` (every match). The patterns keep to what both read
-//! alike: no `\d`, `\w` or `\b` (Unicode's in Rust), and in verbose mode no space or `#` inside
-//! a class (read otherwise by each).
+//! `w` (the match of the whole text) and `a` (every match with its groups). The patterns keep to
+//! what both read alike: no `\d`, `\w` or `\b` (Unicode's in Rust), and in verbose mode no space
+//! or `#` inside a class (read otherwise by each).
 use regex::Regex;
 
 const PATTERNS: &[&str] = &[
@@ -93,14 +93,18 @@ fn quote(s: &str) -> String {
 fn groups(re: &Regex, t: &str) -> String {
     match re.captures(t) {
         None => "-".to_string(),
-        Some(c) => (0..c.len())
-            .map(|i| match c.get(i) {
-                Some(m) => format!("{}-{}", m.start(), m.end()),
-                None => "-".to_string(),
-            })
-            .collect::<Vec<_>>()
-            .join(" "),
+        Some(c) => written(&c),
     }
+}
+
+fn written(c: &regex::Captures) -> String {
+    (0..c.len())
+        .map(|i| match c.get(i) {
+            Some(m) => format!("{}-{}", m.start(), m.end()),
+            None => "-".to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn main() {
@@ -109,8 +113,8 @@ fn main() {
         let whole = Regex::new(&format!(r"\A(?:{p})\z")).unwrap();
         println!("p {}", quote(p));
         for t in TEXTS {
-            let all: Vec<String> = re.find_iter(t).map(|m| format!("{}-{}", m.start(), m.end())).collect();
-            println!("t {}\tf={}\tw={}\ta={}", quote(t), groups(&re, t), groups(&whole, t), all.join(" "));
+            let all: Vec<String> = re.captures_iter(t).map(|c| written(&c)).collect();
+            println!("t {}\tf={}\tw={}\ta={}", quote(t), groups(&re, t), groups(&whole, t), all.join(";"));
         }
     }
 }
