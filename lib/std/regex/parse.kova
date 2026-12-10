@@ -15,9 +15,10 @@ const MAX_PATTERN_BYTES: usize = 1 << 20
 const MAX_HEIGHT: u32 = 1000
 // The largest repeat count, and the largest product of nested repeat counts.
 const MAX_REPEAT: i32 = 1000
-// The most instructions the program of a pattern may take, worked out from its tree: Go's
-// budget, 128 MiB of its 40-byte instructions, until this program's instruction is laid out.
-const MAX_PROGRAM_SIZE: i64 = (128 << 20) / 40
+// The most instructions the program of a pattern may take, worked out from its tree before
+// it is compiled, as Go's parser does: the program's budget in instructions. The compiler
+// checks the program it makes against the budget itself.
+const MAX_PROGRAM_SIZE: i64 = i64(MAX_PROGRAM_BYTES / INST_BYTES)
 // The most code points the pattern's literals and range bounds its classes may hold, in all:
 // 16 MiB of them.
 const MAX_CLASS_RUNES: usize = 1 << 22
@@ -1360,6 +1361,24 @@ fn (p: Parser).parse_repeat(src: String, start: usize) ?RepeatSpec {
     return RepeatSpec{ min: min, max: max, rest: s + 1 }
 }
 
+// Where `{,}` or `{,max}` at `start` ends, which other engines read as a repeat with no
+// minimum; null if the text there isn't one.
+fn (p: Parser).repeat_without_min(src: String, start: usize) ?usize {
+    var s: usize = p.skip_repeat_space(src, start + 1)
+    if s >= src.len() || src[s] != ',' {
+        return null
+    }
+    s = p.skip_repeat_space(src, s + 1)
+    for s < src.len() && src[s] >= '0' && src[s] <= '9' {
+        s += 1
+    }
+    s = p.skip_repeat_space(src, s)
+    if s >= src.len() || src[s] != '}' {
+        return null
+    }
+    return s + 1
+}
+
 fn (p: Parser).skip_repeat_space(src: String, at: usize) usize {
     var s: usize = at
     if (p.flags & VERBOSE) != 0 {
@@ -1687,6 +1706,12 @@ fn parse(src: String, flags: u16) Regexp!SyntaxError {
             '{' => {
                 let spec: ?RepeatSpec = p.parse_repeat(src, t)
                 if spec == null {
+                    // `{,5}` is a repeat of 0 to 5 to Python, Rust and PCRE2, and `{,}` one of
+                    // any count to Python: refused, where Go reads the text.
+                    let open_min: ?usize = p.repeat_without_min(src, t)
+                    if open_min != null {
+                        return syntax_error(src, t, open_min, SyntaxErrorKind.RepeatWithoutMin)
+                    }
                     // If the repeat cannot be parsed, { is a literal.
                     try p->literal(u32('{'))
                     t += 1

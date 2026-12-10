@@ -1,0 +1,153 @@
+// Glenn Fowler's POSIX tests, as Go's `TestFowler` runs them: the patterns in POSIX's syntax,
+// leftmost-longest, each test once per mode its flags name that `std::regex` has (`E`, the
+// extended syntax, and `L`, the literal text), with `i` for case-insensitive.
+import std
+import std::regex
+import std::testing
+
+test "basic.dat passes" {
+    testing::expect_eq(run_fowler(BASIC), 206)
+}
+
+test "nullsubexpr.dat passes" {
+    testing::expect_eq(run_fowler(NULLSUBEXPR), 50)
+}
+
+test "repetition.dat passes" {
+    testing::expect_eq(run_fowler(REPETITION), 91)
+}
+
+// Runs the tests of a Fowler file and gives how many ran.
+fn run_fowler(data: String) usize {
+    var failures: List<String> = List<String>.new()
+    var last: String = ""
+    var ran: usize = 0
+    for line in data.lines() {
+        if line == "" || line[0] == '#' {
+            continue
+        }
+        var field: List<String> = List<String>.new()
+        var nil = false
+        for f in line.split("\t") {
+            if f == "NULL" {
+                field->push("")
+            } else if f == "NIL" {
+                nil = true
+            } else if f != "" {
+                field->push(f.clone())
+            }
+        }
+        if nil || field.len() == 0 {
+            continue
+        }
+        var flag: String = field[0].clone()
+        match flag[0] {
+            '?', '&', '|', ';', '{', '}' => {
+                // Control operators: everything runs.
+                flag = flag[1..].clone()
+                if flag == "" {
+                    continue
+                }
+            }
+            ':' => {
+                let rest: ?String = after_comment(flag)
+                if rest == null {
+                    continue
+                }
+                flag = own rest
+            }
+            'C', 'N', 'T', '0'..='9' => continue
+            _ => {}
+        }
+        if field.len() < 4 {
+            failures->push("too few fields: ${line}")
+            continue
+        }
+        if flag.contains("$") {
+            field[1] = unquote("\"${field[1]}\"")
+            field[2] = unquote("\"${field[2]}\"")
+        }
+        if field[1] == "SAME" {
+            field[1] = last.clone()
+        }
+        last = field[1].clone()
+        let text: String = field[2]
+        let outcome: String = field[3]
+        for c in flag.bytes() {
+            var pattern: String = field[1].clone()
+            if c == 'L' {
+                pattern = regex::escape(pattern)
+            } else if c != 'E' {
+                continue
+            }
+            var syntax: u16 = regex::POSIX | regex::CLASS_NL
+            if flag.contains("i") {
+                syntax |= regex::FOLD_CASE
+            }
+            ran += 1
+            let made: regex::Program!regex::SyntaxError = regex::make_program(pattern, syntax)
+            let should_compile: bool = outcome[0] < 'A' || outcome[0] > 'Z' || outcome == "NOMATCH"
+            if made.error != null {
+                if should_compile {
+                    failures->push("${line}: `${pattern}` did not compile: ${made.error}")
+                }
+                continue
+            }
+            if !should_compile {
+                failures->push("${line}: `${pattern}` should not compile")
+                continue
+            }
+            let prog: regex::Program = made
+            let all: regex::Search = regex::Search{
+                anchored: false,
+                to_end: false,
+                longest: true,
+                ncap: all_slots(prog),
+            }
+            let matched: bool = found(prog, text, all)
+            let should_match: bool = outcome != "NOMATCH"
+            if matched != should_match {
+                failures->push("${line}: match is ${matched}")
+                continue
+            }
+            if !matched || outcome == "" {
+                continue
+            }
+            // The recorded pairs `(a,b)`, `?` for -1, against as many of the search's.
+            let want: String = (
+                outcome
+                .replace_all(")(", " ")
+                .replace_all(",", "-")
+                .replace_all("(", "")
+                .replace_all(")", "")
+                .replace_all("?", "-1")
+            )
+            let have: String = find(prog, text, all)
+            let n: usize = want.count(" ") + 1
+            var got: List<String> = List<String>.new()
+            for pair in have.split(" ") {
+                if got.len() < n {
+                    if pair == "-" {
+                        got->push("-1--1")
+                    } else {
+                        got->push(pair.clone())
+                    }
+                }
+            }
+            if got.join(" ") != want {
+                failures->push("${line}: have ${have}, want ${want}")
+            }
+        }
+    }
+    expect_none(failures)
+    return ran
+}
+
+// The flags of a flag field `:comment:flags`; null where it has no second `:`.
+fn after_comment(flag: String) ?String {
+    let parts: ?std::Cut = flag[1..].cut(":")
+    if parts == null {
+        return null
+    }
+    return parts.after.clone()
+}

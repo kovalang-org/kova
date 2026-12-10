@@ -1,0 +1,342 @@
+// The alphabet of a program: code points in classes. Two code points share a class when every
+// rune instruction that takes one takes the other, and the program's assertions can't tell
+// them apart: a line feed is a class of its own where the program has `^` or `$` in multi-line
+// mode, and word characters are apart from the rest where it has `\b` or `\B`. Every search
+// steps on classes, so case folding and range searches cost nothing as it runs.
+
+// A class's flags, and those of the text's edges, which assertions read.
+const UNIT_WORD: u8 = 1
+const UNIT_NL: u8 = 2
+// Before the text's start or after its end.
+const UNIT_EDGE: u8 = 4
+
+// No class: the end of the text.
+const NO_CLASS: u32 = 0xFFFFFFFF
+
+// The most intervals between range bounds the bitsets of the classes may visit in all, past
+// which a pattern is too large to run: making it would take too long.
+const MAX_ALPHABET_WORK: usize = 1 << 26
+
+struct Alphabet {
+    // The class of each ASCII code point.
+    ascii: List<u32>,
+    // Classes of the code points from 0x80 up: `hi_class[k]` from `hi_starts[k]` to the next
+    // start. `hi_starts[0]` is 0x80.
+    hi_starts: List<u32>,
+    hi_class: List<u32>,
+    // Each class's CLASS_ flags.
+    flags: List<u8>,
+    num_classes: u32,
+}
+
+// The class of the code point `r`.
+fn (a: Alphabet).class_of(r: u32) u32 {
+    if r < 0x80 {
+        return a.ascii[usize(r)]
+    }
+    let starts: []u32 = a.hi_starts
+    var lo: usize = 0
+    var hi: usize = starts.len()
+    // The last start at or below `r`: starts[0] is 0x80, at or below it.
+    for hi - lo > 1 {
+        let m: usize = lo + (hi - lo) / 2
+        if starts[m] <= r {
+            lo = m
+        } else {
+            hi = m
+        }
+    }
+    return a.hi_class[lo]
+}
+
+// The index of the interval of `starts` that holds `r`: the last start at or below it.
+fn interval_of(starts: []u32, r: u32) usize {
+    var lo: usize = 0
+    var hi: usize = starts.len()
+    for hi - lo > 1 {
+        let m: usize = lo + (hi - lo) / 2
+        if starts[m] <= r {
+            lo = m
+        } else {
+            hi = m
+        }
+    }
+    return lo
+}
+
+// A number for each set, from SplitMix64: two sets' numbers summed over the sets that hold an
+// interval tell intervals apart, as the sets they lie in do.
+fn mix(x_in: u64) u64 {
+    var x: u64 = x_in +% 0x9E3779B97F4A7C15
+    x = (x ^ (x >> 30)) *% 0xBF58476D1CE4E5B9
+    x = (x ^ (x >> 27)) *% 0x94D049BB133111EB
+    return x ^ (x >> 31)
+}
+
+// A class found by its interval's two signatures.
+struct Signature {
+    second: u64,
+    class: u32,
+}
+
+// The program's alphabet, with each `Rune` instruction of `insts` turned into the instruction
+// on classes it is; the bitsets of the classes `RuneSet` instructions take go to `bits`.
+// `TooLarge` where the classes' bitsets would pass the program's budget.
+fn build_alphabet(
+    insts: mut List<Inst>,
+    sets: []List<u32>,
+    bits: mut List<u64>,
+) Alphabet!SyntaxError {
+    var need_nl = false
+    var need_word = false
+    for inst in insts {
+        if inst.op == InstOp.Empty {
+            if (inst.arg & u32(EMPTY_BEGIN_LINE | EMPTY_END_LINE)) != 0 {
+                need_nl = true
+            }
+            if (inst.arg & u32(EMPTY_WORD_BOUNDARY | EMPTY_NO_WORD_BOUNDARY)) != 0 {
+                need_word = true
+            }
+        }
+    }
+    // The sets whose members are told apart: those instructions take, and those assertions
+    // read.
+    var extra: List<List<u32>> = List<List<u32>>.new()
+    if need_nl {
+        extra->push(List<u32>.from([0x0A, 0x0A]))
+    }
+    if need_word {
+        extra->push(List<u32>.from([0x30, 0x39, 0x41, 0x5A, 0x5F, 0x5F, 0x61, 0x7A]))
+    }
+
+    // The intervals between bounds: interval k runs from starts[k] to starts[k + 1] - 1.
+    var bounds: List<u32> = List<u32>.new()
+    bounds->push(0)
+    bounds->push(0x80)
+    add_bounds(mut bounds, sets)
+    add_bounds(mut bounds, extra)
+    bounds->sort()
+    var starts: List<u32> = List<u32>.new()
+    for b in bounds {
+        if starts.len() == 0 || starts[starts.len() - 1] != b {
+            starts->push(b)
+        }
+    }
+    let count: usize = starts.len()
+
+    // Each interval's signatures: the sums of the numbers of the sets that hold it, added as
+    // differences at each range's ends.
+    var first: List<u64> = List<u64>.filled(count + 1, 0)
+    var second: List<u64> = List<u64>.filled(count + 1, 0)
+    var id: u64 = 0
+    for set in sets {
+        mark(mut first, mut second, starts, set, id)
+        id += 1
+    }
+    for set in extra {
+        mark(mut first, mut second, starts, set, id)
+        id += 1
+    }
+    var sum1: u64 = 0
+    var sum2: u64 = 0
+    var interval_class: List<u32> = List<u32>.new()
+    var known: Map<u64, Signature> = Map<u64, Signature>.new()
+    var num_classes: u32 = 0
+    var flags: List<u8> = List<u8>.new()
+    for k in 0..<count {
+        sum1 +%= first[k]
+        sum2 +%= second[k]
+        // Equal first sums with unequal second ones: a collision of the first, probed past.
+        var key: u64 = sum1
+        var class: u32 = NO_CLASS
+        for {
+            let found: ?Signature = known.get(key)
+            if found == null {
+                break
+            }
+            if found.second == sum2 {
+                class = found.class
+                break
+            }
+            key +%= 0x9E3779B97F4A7C15
+        }
+        if class == NO_CLASS {
+            class = num_classes
+            num_classes += 1
+            known->put(key, Signature{ second: sum2, class: class })
+            flags->push(class_flags(starts[k]))
+        }
+        interval_class->push(class)
+    }
+
+    var ascii: List<u32> = List<u32>.filled(128, 0)
+    var hi_starts: List<u32> = List<u32>.new()
+    var hi_class: List<u32> = List<u32>.new()
+    for k in 0..<count {
+        let lo: u32 = starts[k]
+        let class: u32 = interval_class[k]
+        if lo < 0x80 {
+            let end: u32
+            if k + 1 < count && starts[k + 1] < 0x80 {
+                end = starts[k + 1]
+            } else {
+                end = 0x80
+            }
+            for r in lo..<end {
+                ascii[usize(r)] = class
+            }
+        } else if hi_class.len() == 0 || hi_class[hi_class.len() - 1] != class {
+            hi_starts->push(lo)
+            hi_class->push(class)
+        }
+    }
+
+    // Each set as the classes it takes.
+    let words: usize = (usize(num_classes) + 63) / 64
+    var work: usize = 0
+    var bytes: usize = insts.len() * INST_BYTES + (count + usize(num_classes)) * 8
+    var set_insts: List<Inst> = List<Inst>.new()
+    var members: List<u64> = List<u64>.filled(words, 0)
+    for set in sets {
+        for w in 0..<words {
+            members[w] = 0
+        }
+        var taken: u32 = 0
+        var i: usize = 0
+        for i < set.len() {
+            let from: usize = interval_of(starts, set[i])
+            let to: usize = interval_of(starts, set[i + 1])
+            work += to - from + 1
+            if work > MAX_ALPHABET_WORK {
+                return SyntaxError{ at: 0, kind: SyntaxErrorKind.TooLarge, text: "" }
+            }
+            for k in from..=to {
+                let class: u32 = interval_class[k]
+                let bit: u64 = u64(1) << u64(class & 63)
+                if (members[usize(class >> 6)] & bit) == 0 {
+                    members[usize(class >> 6)] |= bit
+                    taken += 1
+                }
+            }
+            i += 2
+        }
+        var one: u32 = 0
+        if taken == 0 {
+            set_insts->push(Inst{ op: InstOp.Fail, out: 0, arg: 0 })
+        } else if taken == num_classes {
+            set_insts->push(Inst{ op: InstOp.RuneAny, out: 0, arg: 0 })
+        } else if taken == 1 || taken == num_classes - 1 {
+            // The one class taken, or the one left out.
+            for c in 0..<num_classes {
+                let has: bool = (members[usize(c >> 6)] & (u64(1) << u64(c & 63))) != 0
+                if has == (taken == 1) {
+                    one = c
+                    break
+                }
+            }
+            if taken == 1 {
+                set_insts->push(Inst{ op: InstOp.RuneClass, out: 0, arg: one })
+            } else {
+                set_insts->push(Inst{ op: InstOp.RuneNotClass, out: 0, arg: one })
+            }
+        } else {
+            bytes += words * 8
+            if bytes > MAX_PROGRAM_BYTES {
+                return SyntaxError{ at: 0, kind: SyntaxErrorKind.TooLarge, text: "" }
+            }
+            set_insts->push(Inst{ op: InstOp.RuneSet, out: 0, arg: u32(bits.len()) })
+            let items: []u64 = members
+            bits->append(items)
+        }
+    }
+    for pc in 0..<insts.len() {
+        if insts[pc].op == InstOp.Rune {
+            let made: Inst = set_insts[usize(insts[pc].arg)]
+            insts[pc].op = made.op
+            insts[pc].arg = made.arg
+        }
+    }
+    return Alphabet{
+        ascii: own ascii,
+        hi_starts: own hi_starts,
+        hi_class: own hi_class,
+        flags: own flags,
+        num_classes: num_classes,
+    }
+}
+
+// Adds the start of each range of each set, and the code point after its end, to `bounds`.
+fn add_bounds(bounds: mut List<u32>, sets: []List<u32>) {
+    for set in sets {
+        var i: usize = 0
+        for i < set.len() {
+            bounds->push(set[i])
+            if set[i + 1] < MAX_RUNE {
+                bounds->push(set[i + 1] + 1)
+            }
+            i += 2
+        }
+    }
+}
+
+// Adds the numbers of set `id` to the differences of the signatures over its ranges.
+fn mark(first: mut List<u64>, second: mut List<u64>, starts: []u32, set: []u32, id: u64) {
+    let h1: u64 = mix(id * 2)
+    let h2: u64 = mix(id * 2 + 1)
+    var i: usize = 0
+    for i < set.len() {
+        let from: usize = interval_of(starts, set[i])
+        var to: usize = starts.len()
+        if set[i + 1] < MAX_RUNE {
+            to = interval_of(starts, set[i + 1] + 1)
+        }
+        first[from] +%= h1
+        first[to] -%= h1
+        second[from] +%= h2
+        second[to] -%= h2
+        i += 2
+    }
+}
+
+// The flags of the class whose code points include `r`: where assertions read a kind, its
+// class holds that kind alone.
+fn class_flags(r: u32) u8 {
+    if r == 0x0A {
+        return UNIT_NL
+    }
+    if is_word_char(r) {
+        return UNIT_WORD
+    }
+    return 0
+}
+
+// Whether `r` is a word character to `\b` and `\B`: ASCII's letters, digits and `_`.
+fn is_word_char(r: u32) bool {
+    return (
+        (r >= 0x61 && r <= 0x7A)
+        || (r >= 0x41 && r <= 0x5A)
+        || (r >= 0x30 && r <= 0x39)
+        || r == 0x5F
+    )
+}
+
+// The assertions that hold between a unit of the class flags `before` and one of `after`.
+fn empty_context(before: u8, after: u8) u8 {
+    var op: u8 = 0
+    if (before & UNIT_EDGE) != 0 {
+        op |= EMPTY_BEGIN_TEXT | EMPTY_BEGIN_LINE
+    } else if (before & UNIT_NL) != 0 {
+        op |= EMPTY_BEGIN_LINE
+    }
+    if (after & UNIT_EDGE) != 0 {
+        op |= EMPTY_END_TEXT | EMPTY_END_LINE
+    } else if (after & UNIT_NL) != 0 {
+        op |= EMPTY_END_LINE
+    }
+    if (before & UNIT_WORD) != (after & UNIT_WORD) {
+        op |= EMPTY_WORD_BOUNDARY
+    } else {
+        op |= EMPTY_NO_WORD_BOUNDARY
+    }
+    return op
+}

@@ -1,0 +1,499 @@
+// Copyright 2011 The Go Authors. All rights reserved.
+// Translated to Kova from Go's regexp/syntax (go1.26.10), compile.go and prog.go. Go's
+// licence, BSD-3-Clause, is in LICENSE-GO beside this file.
+// SPDX-License-Identifier: BSD-3-Clause AND Apache-2.0 WITH LLVM-exception
+
+import std
+import std::utf8
+
+// The compiler: a simplified tree to a program of instructions over code points, as Go's.
+// Where Go recurses on the tree, this walks it with a stack of its own, since a simplified
+// tree can be some 3000 levels deep. A rune instruction names a set of code points here; the
+// alphabet then turns each set into the classes it accepts.
+
+// What an instruction does.
+enum InstOp implements std::Equality {
+    // Tries `out`, then `arg`, in that order of priority.
+    Alt,
+    // Records the position in slot `arg`, then goes on to `out`.
+    Capture,
+    // Goes on to `out` where the assertions `arg` (EMPTY_ bits) hold.
+    Empty,
+    // A match.
+    Match,
+    // No match: instruction 0, where a patch list ends.
+    Fail,
+    // Goes on to `out`.
+    Nop,
+    // Takes a code point of the set `arg` (a position in `Compiler.sets`): only until the
+    // alphabet is built, which turns it into one of the four below, or into `Fail`.
+    Rune,
+    // Takes a code point of class `arg`.
+    RuneClass,
+    // Takes a code point of any class but `arg`.
+    RuneNotClass,
+    // Takes any code point.
+    RuneAny,
+    // Takes a code point of a class whose bit is set in the bitset at `Program.bits[arg..]`.
+    RuneSet,
+}
+
+// An instruction: 12 bytes.
+struct Inst {
+    op: InstOp,
+    out: u32,
+    arg: u32,
+}
+
+// The assertions an `Empty` instruction makes, and those a position satisfies.
+const EMPTY_BEGIN_LINE: u8 = 1
+const EMPTY_END_LINE: u8 = 2
+const EMPTY_BEGIN_TEXT: u8 = 4
+const EMPTY_END_TEXT: u8 = 8
+const EMPTY_WORD_BOUNDARY: u8 = 16
+const EMPTY_NO_WORD_BOUNDARY: u8 = 32
+
+// The size of an instruction, by which the program's budget counts them.
+const INST_BYTES: usize = 12
+// The most bytes a pattern's program may take: its instructions, the bitsets of its classes
+// and its alphabet. `MAX_PROGRAM_SIZE`, the parser's early estimate, is this in instructions.
+const MAX_PROGRAM_BYTES: usize = 32 << 20
+
+// A list of the `out` and `arg` fields still to be filled in, threaded through those fields:
+// `head >> 1` is an instruction, `head & 1` says which of its fields (0 `out`, 1 `arg`) holds
+// the next entry. 0 is the empty list, which no entry needs, as instruction 0 is `Fail`.
+// A fragment of program: where it starts (0 for one that never matches), the list of its
+// exits, and whether it can match the empty text.
+struct Frag {
+    i: u32,
+    head: u32,
+    tail: u32,
+    nullable: bool,
+}
+
+const NO_FRAG: Frag = Frag{ i: 0, head: 0, tail: 0, nullable: false }
+
+struct Compiler {
+    insts: List<Inst>,
+    // The code point ranges of each set a `Rune` instruction names, in pairs.
+    sets: List<List<u32>>,
+    // The set of one code point, or of one folded with its case variants (key with bit 31).
+    rune_sets: Map<u32, u32>,
+    // The set of a class node of the tree, which a simplified tree may share many times.
+    node_sets: Map<u32, u32>,
+    // Capture slots used: 2 per group and 2 for the whole match.
+    num_cap: u32,
+}
+
+fn Compiler.new() Compiler {
+    var c: Compiler = Compiler{
+        insts: List<Inst>.new(),
+        sets: List<List<u32>>.new(),
+        rune_sets: Map<u32, u32>.new(),
+        node_sets: Map<u32, u32>.new(),
+        num_cap: 2,
+    }
+    c->inst(InstOp.Fail)
+    return c
+}
+
+fn (c: mut Compiler)->inst(op: InstOp) Frag {
+    let i: u32 = u32(c.insts.len())
+    c.insts->push(Inst{ op: op, out: 0, arg: 0 })
+    return Frag{ i: i, head: 0, tail: 0, nullable: true }
+}
+
+// Fills every entry of the list from `head` with `val`.
+fn (c: mut Compiler)->patch(head_in: u32, val: u32) {
+    var head: u32 = head_in
+    for head != 0 {
+        let i: usize = usize(head >> 1)
+        if (head & 1) == 0 {
+            head = c.insts[i].out
+            c.insts[i].out = val
+        } else {
+            head = c.insts[i].arg
+            c.insts[i].arg = val
+        }
+    }
+}
+
+// The list `l1` followed by `l2`, as Go's `patchList.append`: its head and tail.
+fn (c: mut Compiler)->append_list(l1: Frag, l2: Frag) Frag {
+    if l1.head == 0 {
+        return Frag{ i: 0, head: l2.head, tail: l2.tail, nullable: false }
+    }
+    if l2.head == 0 {
+        return Frag{ i: 0, head: l1.head, tail: l1.tail, nullable: false }
+    }
+    let i: usize = usize(l1.tail >> 1)
+    if (l1.tail & 1) == 0 {
+        c.insts[i].out = l2.head
+    } else {
+        c.insts[i].arg = l2.head
+    }
+    return Frag{ i: 0, head: l1.head, tail: l2.tail, nullable: false }
+}
+
+fn (c: mut Compiler)->nop() Frag {
+    let f: Frag = c->inst(InstOp.Nop)
+    return Frag{ i: f.i, head: f.i << 1, tail: f.i << 1, nullable: true }
+}
+
+fn (c: mut Compiler)->cap(arg: u32) Frag {
+    let f: Frag = c->inst(InstOp.Capture)
+    c.insts[usize(f.i)].arg = arg
+    if c.num_cap < arg + 1 {
+        c.num_cap = arg + 1
+    }
+    return Frag{ i: f.i, head: f.i << 1, tail: f.i << 1, nullable: true }
+}
+
+fn (c: mut Compiler)->cat(f1: Frag, f2: Frag) Frag {
+    // The concatenation of a failure is a failure.
+    if f1.i == 0 || f2.i == 0 {
+        return NO_FRAG
+    }
+    c->patch(f1.head, f2.i)
+    return Frag{ i: f1.i, head: f2.head, tail: f2.tail, nullable: f1.nullable && f2.nullable }
+}
+
+fn (c: mut Compiler)->alt(f1: Frag, f2: Frag) Frag {
+    // The alternation of a failure is the other.
+    if f1.i == 0 {
+        return f2
+    }
+    if f2.i == 0 {
+        return f1
+    }
+    let f: Frag = c->inst(InstOp.Alt)
+    c.insts[usize(f.i)].out = f1.i
+    c.insts[usize(f.i)].arg = f2.i
+    let out: Frag = c->append_list(f1, f2)
+    return Frag{ i: f.i, head: out.head, tail: out.tail, nullable: f1.nullable || f2.nullable }
+}
+
+// `f1?`: an `Alt` whose preferred branch is `f1`, or the empty text if non-greedy.
+fn (c: mut Compiler)->quest(f1: Frag, nongreedy: bool) Frag {
+    let f: Frag = c->inst(InstOp.Alt)
+    let l: Frag
+    if nongreedy {
+        c.insts[usize(f.i)].arg = f1.i
+        l = Frag{ i: 0, head: f.i << 1, tail: f.i << 1, nullable: false }
+    } else {
+        c.insts[usize(f.i)].out = f1.i
+        l = Frag{ i: 0, head: (f.i << 1) | 1, tail: (f.i << 1) | 1, nullable: false }
+    }
+    let out: Frag = c->append_list(l, f1)
+    return Frag{ i: f.i, head: out.head, tail: out.tail, nullable: true }
+}
+
+// The main loop of a plus or star. For plus it is used after changing the entry to `f1.i`;
+// for star directly when `f1` can't match the empty text (else `f1*` is `(f1+)?`, to keep
+// the order of priority right).
+fn (c: mut Compiler)->loop_frag(f1: Frag, nongreedy: bool) Frag {
+    let f: Frag = c->inst(InstOp.Alt)
+    let l: Frag
+    if nongreedy {
+        c.insts[usize(f.i)].arg = f1.i
+        l = Frag{ i: f.i, head: f.i << 1, tail: f.i << 1, nullable: true }
+    } else {
+        c.insts[usize(f.i)].out = f1.i
+        l = Frag{ i: f.i, head: (f.i << 1) | 1, tail: (f.i << 1) | 1, nullable: true }
+    }
+    c->patch(f1.head, f.i)
+    return l
+}
+
+fn (c: mut Compiler)->star(f1: Frag, nongreedy: bool) Frag {
+    if f1.nullable {
+        // (f1+)?, for the order of priority: Go's issue 46123.
+        let p: Frag = c->plus(f1, nongreedy)
+        return c->quest(p, nongreedy)
+    }
+    return c->loop_frag(f1, nongreedy)
+}
+
+fn (c: mut Compiler)->plus(f1: Frag, nongreedy: bool) Frag {
+    let l: Frag = c->loop_frag(f1, nongreedy)
+    return Frag{ i: f1.i, head: l.head, tail: l.tail, nullable: f1.nullable }
+}
+
+fn (c: mut Compiler)->empty(op: u8) Frag {
+    let f: Frag = c->inst(InstOp.Empty)
+    c.insts[usize(f.i)].arg = u32(op)
+    return Frag{ i: f.i, head: f.i << 1, tail: f.i << 1, nullable: true }
+}
+
+// An instruction taking a code point of the set `set`.
+fn (c: mut Compiler)->rune(set: u32) Frag {
+    let f: Frag = c->inst(InstOp.Rune)
+    c.insts[usize(f.i)].arg = set
+    return Frag{ i: f.i, head: f.i << 1, tail: f.i << 1, nullable: false }
+}
+
+// The set of the one code point `r`, with its case variants where `fold`.
+fn (c: mut Compiler)->rune_set(r: u32, fold_in: bool) u32 {
+    // Folding matters only where it changes `r`.
+    let fold: bool = fold_in && simple_fold(r) != r
+    var key: u32 = r
+    if fold {
+        key |= 1 << 31
+    }
+    let known: ?u32 = c.rune_sets.get(key)
+    if known != null {
+        return known
+    }
+    var ranges: List<u32> = List<u32>.new()
+    ranges->push(r)
+    ranges->push(r)
+    if fold {
+        var f: u32 = simple_fold(r)
+        for f != r {
+            ranges->push(f)
+            ranges->push(f)
+            f = simple_fold(f)
+        }
+        clean_class(mut ranges)
+    }
+    let set: u32 = u32(c.sets.len())
+    c.sets->push(own ranges)
+    c.rune_sets->put(key, set)
+    return set
+}
+
+// The set of the class node `at`, which holds `ranges`.
+fn (c: mut Compiler)->class_set(at: u32, ranges: []u32) u32 {
+    let known: ?u32 = c.node_sets.get(at)
+    if known != null {
+        return known
+    }
+    let set: u32 = u32(c.sets.len())
+    c.sets->push(ranges.clone())
+    c.node_sets->put(at, set)
+    return set
+}
+
+// A node being compiled: its children compiled so far, and what they make together.
+struct Frame {
+    at: u32,
+    next: u32,
+    acc: Frag,
+}
+
+const ANY_RUNE_NOT_NL: [4]u32 = [0, 0x09, 0x0B, MAX_RUNE]
+const ANY_RUNE: [2]u32 = [0, MAX_RUNE]
+
+// The program of the simplified subtree at `root`: the start of its program, which ends in a
+// `Match`, or `TooLarge` once its instructions pass the budget.
+fn (c: mut Compiler)->compile(t: Regexp, root: u32) u32!SyntaxError {
+    var frames: List<Frame> = List<Frame>.new()
+    frames->push(Frame{ at: root, next: 0, acc: NO_FRAG })
+    var done: Frag = NO_FRAG
+    for frames.len() > 0 {
+        if c.insts.len() * INST_BYTES > MAX_PROGRAM_BYTES {
+            return SyntaxError{ at: 0, kind: SyntaxErrorKind.TooLarge, text: "" }
+        }
+        let top: usize = frames.len() - 1
+        let at: u32 = frames[top].at
+        let n: Node = t.nodes[usize(at)]
+        let next: u32 = frames[top].next
+        if next == 0 && n.op == Op.Capture {
+            frames[top].acc = c->cap(n.cap << 1)
+        }
+        if usize(next) < n.subs.len() {
+            frames[top].next = next + 1
+            frames->push(Frame{ at: n.subs[usize(next)], next: 0, acc: NO_FRAG })
+            continue
+        }
+        // Every child is compiled: what the node makes goes to its parent.
+        let f: Frag = c->finish(t, at, frames[top].acc)
+        frames->pop()
+        if frames.len() == 0 {
+            done = f
+        } else {
+            let parent: usize = frames.len() - 1
+            let acc: Frag = frames[parent].acc
+            frames[parent].acc = c->absorb(t, frames[parent].at, frames[parent].next, acc, f)
+        }
+    }
+    let m: Frag = c->inst(InstOp.Match)
+    c->patch(done.head, m.i)
+    return done.i
+}
+
+// What the node at `at` makes of `acc`, its children's work, once all are compiled; a node
+// with no children compiles here whole.
+fn (c: mut Compiler)->finish(t: Regexp, at: u32, acc: Frag) Frag {
+    let n: Node = t.nodes[usize(at)]
+    let nongreedy: bool = (n.flags & NON_GREEDY) != 0
+    match n.op {
+        Op.NoMatch => return NO_FRAG
+        Op.EmptyMatch => return c->nop()
+        Op.Literal => {
+            if n.runes.len() == 0 {
+                return c->nop()
+            }
+            let fold: bool = (n.flags & FOLD_CASE) != 0
+            var f: Frag = NO_FRAG
+            for j, r in n.runes {
+                let f1: Frag = c->rune(c->rune_set(r, fold))
+                if j == 0 {
+                    f = f1
+                } else {
+                    f = c->cat(f, f1)
+                }
+            }
+            return f
+        }
+        Op.CharClass => return c->rune(c->class_set(at, n.runes))
+        Op.AnyCharNotNl => return c->rune(c->class_set(at, ANY_RUNE_NOT_NL))
+        Op.AnyChar => return c->rune(c->class_set(at, ANY_RUNE))
+        Op.BeginLine => return c->empty(EMPTY_BEGIN_LINE)
+        Op.EndLine => return c->empty(EMPTY_END_LINE)
+        Op.BeginText => return c->empty(EMPTY_BEGIN_TEXT)
+        Op.EndText => return c->empty(EMPTY_END_TEXT)
+        Op.WordBoundary => return c->empty(EMPTY_WORD_BOUNDARY)
+        Op.NoWordBoundary => return c->empty(EMPTY_NO_WORD_BOUNDARY)
+        Op.Capture => {
+            let ket: Frag = c->cap((n.cap << 1) | 1)
+            return c->cat(acc, ket)
+        }
+        Op.Star => return c->star(acc, nongreedy)
+        Op.Plus => return c->plus(acc, nongreedy)
+        Op.Quest => return c->quest(acc, nongreedy)
+        Op.Concat => {
+            if n.subs.len() == 0 {
+                return c->nop()
+            }
+            return acc
+        }
+        // An alternation of nothing is a failure, as `acc` starts.
+        _ => return acc
+    }
+}
+
+// The work of the node at `at` once its child `next - 1` has compiled to `f`.
+fn (c: mut Compiler)->absorb(t: Regexp, at: u32, next: u32, acc: Frag, f: Frag) Frag {
+    match t.nodes[usize(at)].op {
+        Op.Capture => return c->cat(acc, f)
+        Op.Concat => {
+            if next == 1 {
+                return f
+            }
+            return c->cat(acc, f)
+        }
+        Op.Alternate => return c->alt(acc, f)
+        // Star, plus and quest have one child, whose program they take.
+        _ => return f
+    }
+}
+
+// The assertions every match must start with: `EMPTY_` bits, or 0xFF where no match is
+// possible.
+fn start_cond(insts: []Inst, start: u32) u8 {
+    var flag: u8 = 0
+    var pc: u32 = start
+    for {
+        let i: Inst = insts[usize(pc)]
+        match i.op {
+            InstOp.Empty => flag |= u8(i.arg)
+            InstOp.Fail => return 0xFF
+            InstOp.Capture, InstOp.Nop => {}
+            _ => return flag
+        }
+        pc = i.out
+    }
+}
+
+// A compiled pattern: its instructions over the classes of its alphabet, and what a search
+// reads before it runs them.
+struct Program {
+    insts: List<Inst>,
+    start: u32,
+    // Capture slots the program writes: 2 per group and 2 for the whole match.
+    num_cap: u32,
+    // Capturing groups in the pattern, some of which the program may have dropped, as `(a){0}`.
+    groups: u32,
+    // The bitsets of the classes `RuneSet` instructions take.
+    bits: List<u64>,
+    alphabet: Alphabet,
+    // The assertions every match starts with, `EMPTY_` bits; 0xFF where none can match.
+    start_cond: u8,
+    // The text every match starts with, and whether it is the whole match.
+    prefix: String,
+    prefix_complete: bool,
+}
+
+// The program of the simplified subtree at `root`, of a pattern with `groups` capturing groups.
+fn (t: Regexp).program(root: u32, groups: u32) Program!SyntaxError {
+    var c: Compiler = Compiler.new()
+    let start: u32 = try c->compile(t, root)
+    let prefix: Prefix = literal_prefix(c.insts, c.sets, start)
+    var bits: List<u64> = List<u64>.new()
+    let alphabet: Alphabet = try build_alphabet(mut c.insts, c.sets, mut bits)
+    let cond: u8 = start_cond(c.insts, start)
+    return Program{
+        insts: own c.insts,
+        start: start,
+        num_cap: c.num_cap,
+        groups: groups,
+        bits: own bits,
+        alphabet: own alphabet,
+        start_cond: cond,
+        prefix: own prefix.text,
+        prefix_complete: prefix.complete,
+    }
+}
+
+struct Prefix {
+    text: String,
+    complete: bool,
+}
+
+// The instruction at `pc`, past any `Nop` and `Capture`.
+fn skip_nop(insts: []Inst, pc_in: u32) u32 {
+    var pc: u32 = pc_in
+    for insts[usize(pc)].op == InstOp.Nop || insts[usize(pc)].op == InstOp.Capture {
+        pc = insts[usize(pc)].out
+    }
+    return pc
+}
+
+// The text every match starts with: the code points of the rune instructions that each take
+// one code point, from the start; complete where the match is that text. U+FFFD stops it, as
+// it matches a broken unit of the input too, which a byte search wouldn't find; so does a
+// surrogate, which no text holds, and whose UTF-8 would be written as U+FFFD's.
+fn literal_prefix(insts: []Inst, sets: []List<u32>, start: u32) Prefix {
+    var text: String = ""
+    var pc: u32 = skip_nop(insts, start)
+    for insts[usize(pc)].op == InstOp.Rune {
+        let set: []u32 = sets[usize(insts[usize(pc)].arg)]
+        if set.len() != 2 || set[0] != set[1] {
+            break
+        }
+        if set[0] == utf8::REPLACEMENT_CHARACTER || (set[0] >= 0xD800 && set[0] <= 0xDFFF) {
+            break
+        }
+        utf8::push(mut text, set[0])
+        pc = skip_nop(insts, insts[usize(pc)].out)
+    }
+    let complete: bool = text != "" && insts[usize(pc)].op == InstOp.Match
+    return Prefix{ text: own text, complete: complete }
+}
+
+// The number of capturing groups in the subtree at `root`: the largest group index.
+fn (t: Regexp).max_cap(root: u32) u32 {
+    var most: u32 = 0
+    var stack: List<u32> = List<u32>.new()
+    stack->push(root)
+    for let at = stack->pop() {
+        let n: Node = t.nodes[usize(at)]
+        if n.op == Op.Capture && n.cap > most {
+            most = n.cap
+        }
+        let subs: []u32 = n.subs
+        stack->append(subs)
+    }
+    return most
+}

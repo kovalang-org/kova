@@ -1,0 +1,152 @@
+// logscan: counts the requests of an access log by status class, and lists those whose path
+// matches a pattern given at run time, with the clients' addresses masked.
+//
+//     logscan <file> [<path-pattern>]
+import std
+import std::fs
+import std::regex
+import std::stdout
+
+// The patterns, made once and passed down.
+struct Patterns {
+    line: regex::Regex,
+    status: regex::Regex,
+    request: regex::Regex,
+    address: regex::Regex,
+    space: regex::Regex,
+    last_number: regex::Regex,
+}
+
+fn Patterns.new() Patterns {
+    let line: regex::Regex = regex::Regex.new(r"""
+        (?x)
+        [0-9.]+ \x20 - \x20 - \x20 \[ [^\]]+ \]       # client, identity, user, time
+        \x20 " [A-Z]+ \x20 [^\x20"]+ \x20 HTTP/1\.[01] "  # request
+        \x20 [1-5][0-9]{2} \x20 (?: [0-9]+ | - )         # status, bytes
+        """)
+    return Patterns{
+        line: own line,
+        status: regex::Regex.new(r#"" [1-5]"#),
+        request: regex::Regex.new(r#""[A-Z]+ [^ ]+"#),
+        address: regex::Regex.new(r"^[0-9.]+"),
+        space: regex::Regex.new(" "),
+        last_number: regex::Regex.new("[0-9]+$"),
+    }
+}
+
+enum AppError implements std::Error, std::Format {
+    Usage,
+    BadPattern {
+        cause: regex::SyntaxError,
+    },
+    Read {
+        path: String,
+        cause: std::IoError,
+    },
+    Write {
+        cause: std::IoError,
+    },
+}
+
+fn (e: AppError).format(out: mut String) {
+    match e {
+        AppError.Usage => out->append("usage: logscan <file> [<path-pattern>]")
+        AppError.BadPattern => out->append("logscan: the path pattern: ${e.cause}")
+        AppError.Read => out->append("logscan: can't read ${e.path}: ${e.cause}")
+        AppError.Write => out->append("logscan: can't write the report: ${e.cause}")
+    }
+}
+
+fn main(args: []String, io: std::Io) !AppError {
+    if args.len() == 2 && args[1] == "--broken" {
+        // A pattern written in the source with a fault panics where it is made.
+        regex::Regex.new(r"(?P<name\w+)")
+    }
+    if args.len() < 2 || args.len() > 3 {
+        return AppError.Usage
+    }
+    let text: String!std::IoError = read_file(args[1], io)
+    if text.error != null {
+        return AppError.Read{ path: args[1].clone(), cause: text.error }
+    }
+    let p: Patterns = Patterns.new()
+    let report: String
+    if args.len() == 3 {
+        let wanted: regex::Regex!regex::SyntaxError = regex::Regex.compile(args[2])
+        if wanted.error != null {
+            return AppError.BadPattern{ cause: own wanted.error }
+        }
+        report = matching(text, p, wanted)
+    } else {
+        report = counts(text, p)
+    }
+    let printed: !std::IoError = stdout::print(report, io)
+    if printed.error != null {
+        return AppError.Write{ cause: printed.error }
+    }
+}
+
+fn read_file(path: String, io: std::Io) String!std::IoError {
+    var from = try fs::FileReader.open(path, io)
+    return try from->read_all(1024 * 1024, io)
+}
+
+// The requests by status class, and the lines that aren't requests.
+fn counts(text: String, p: Patterns) String {
+    var classes: [6]u64 = [0, 0, 0, 0, 0, 0]
+    var malformed: u64 = 0
+    for line in text.lines() {
+        let class: ?u8 = status_class(line, p)
+        if class == null {
+            malformed += 1
+        } else {
+            classes[usize(class)] += 1
+        }
+    }
+    var out: String = ""
+    for class in 1..=5 {
+        out->append("${class}xx ${classes[class]}\n")
+    }
+    out->append("malformed ${malformed}\n")
+    return out
+}
+
+// The status class of a request line, 1 to 5; null for a line that isn't one.
+fn status_class(line: String, p: Patterns) ?u8 {
+    if !p.line.matches_whole(line) {
+        return null
+    }
+    let m: ?regex::Match = p.status.first_match(line)
+    if m == null {
+        return null
+    }
+    return line[m.end - 1] - '0'
+}
+
+// The requests whose path `wanted` finds, each with its method, path and masked client.
+fn matching(text: String, p: Patterns, wanted: regex::Regex) String {
+    var out: String = ""
+    for line in text.lines() {
+        if !p.line.matches_whole(line) {
+            continue
+        }
+        let request: ?regex::Match = p.request.first_match(line)
+        if request == null {
+            continue
+        }
+        var words: List<String> = List<String>.new()
+        for word in p.space.split(request.text[1..]) {
+            words->push(word.clone())
+        }
+        if !wanted.found_in(words[1]) {
+            continue
+        }
+        let client: ?regex::Match = p.address.first_match(line)
+        if client == null {
+            continue
+        }
+        let masked: String = p.last_number.replace_all(client.text, "x")
+        out->append("${masked} ${words[0]} ${words[1]}\n")
+    }
+    return out
+}

@@ -1,0 +1,330 @@
+// Copyright 2011 The Go Authors. All rights reserved.
+// Translated to Kova from Go's regexp (go1.26.10), exec.go, and stepping on classes. Go's
+// licence, BSD-3-Clause, is in LICENSE-GO beside this file.
+// SPDX-License-Identifier: BSD-3-Clause AND Apache-2.0 WITH LLVM-exception
+
+// NFA simulation (a Pike VM): every thread of the program advances one unit of the input at a
+// time, in order of priority, so a search is linear in the input. Leftmost-first, as Go's
+// `regexp`; leftmost-longest inside `std` alone, for the test data that records it.
+import std::os
+import std::utf8
+
+// No position: a capture slot not set.
+const NO_POS: usize = 0xFFFFFFFFFFFFFFFF
+
+// How a search runs.
+struct Search {
+    // The match starts at `from`, not anywhere after it.
+    anchored: bool,
+    // The match ends at the end of the text.
+    to_end: bool,
+    // Leftmost-longest, not leftmost-first.
+    longest: bool,
+    // Capture slots wanted: 0 to know only whether there is a match, 2 for where, more for
+    // the groups.
+    ncap: usize,
+}
+
+// The working memory of one search, in two lists, so a search makes two allocations. For each
+// of its two queues, the instructions reached in one step in order of priority: a sparse set
+// of them (Briggs and Torczon's, so clearing it is free) and the threads, those at a rune
+// instruction or a match, each with its capture slots. `size` is the program's length.
+//
+// `ints`, of 7 * size + 1: the sparse arrays, `q * size`; the dense arrays, `(2 + q) * size`;
+// the threads, `(4 + q) * size`; and `add`'s stack, `6 * size`, an instruction to explore or
+// `RESTORE | slot`, a capture slot to set back.
+// `nums`, of (2 * size + 2) * ncap + size + 1: the threads' slots, `q * size * ncap`; the
+// slots of the thread being followed, `2 * size * ncap`; those of the best match so far,
+// `(2 * size + 1) * ncap`; and the old values of the slots `add`'s stack sets back after them.
+struct Machine {
+    ints: List<u32>,
+    nums: List<usize>,
+    size: usize,
+    ncap: usize,
+    dense_len: [2]usize,
+    threads_len: [2]usize,
+    matched: bool,
+}
+
+const RESTORE: u32 = 0x80000000
+
+// A unit of the input: its class and its length in bytes, 0 at the end of the text. The class
+// is as wide as the length: a struct of a 4-byte and an 8-byte field is copied as one 8-byte
+// load of two 4-byte stores, which stalls, and took half the time of a search.
+struct Unit {
+    class: usize,
+    width: usize,
+}
+
+// The unit of `s` at `at`, or the end. A broken UTF-8 sequence is one unit per maximal
+// subpart, U+FFFD's class.
+fn (p: Program).unit_at(s: String, at: usize) Unit {
+    if at >= s.len() {
+        return Unit{ class: usize(NO_CLASS), width: 0 }
+    }
+    let b: u8 = s[at]
+    if b < 0x80 {
+        return Unit{ class: usize(p.alphabet.ascii[usize(b)]), width: 1 }
+    }
+    var width: usize = 0
+    let r: u32 = os::utf8_decode(s[at..], mut width)
+    return Unit{ class: usize(p.alphabet.class_of(r)), width: width }
+}
+
+// The class flags of the unit of `s` that ends at `at`, `UNIT_EDGE` at the start.
+fn (p: Program).flags_before(s: String, at: usize) u8 {
+    if at == 0 {
+        return UNIT_EDGE
+    }
+    let d: ?utf8::Decoded = utf8::get_before(s, at)
+    if d == null {
+        return UNIT_EDGE
+    }
+    return p.alphabet.flags[usize(p.alphabet.class_of(d.code_point))]
+}
+
+fn (p: Program).flags_of(u: Unit) u8 {
+    if u.width == 0 {
+        return UNIT_EDGE
+    }
+    return p.alphabet.flags[u.class]
+}
+
+// Searches `s` from `from` as `how` says. On a match, the slots of `best` (`how.ncap` of
+// them) hold where it and its groups start and end, `NO_POS` for those that took no part.
+fn (p: Program).search(s: String, from: usize, how: Search, best: mut List<usize>) bool {
+    best->clear()
+    for _ in 0..<how.ncap {
+        best->push(NO_POS)
+    }
+    if p.start_cond == 0xFF {
+        return false
+    }
+    let begin_only: bool = (p.start_cond & EMPTY_BEGIN_TEXT) != 0
+    if begin_only && from != 0 {
+        return false
+    }
+    let anchored: bool = how.anchored || begin_only
+    if p.prefix_complete && !anchored && !how.to_end && how.ncap <= 2 {
+        // The whole match is the literal text: a byte search finds it.
+        let at: usize = from + os::find(s[from..], p.prefix)
+        if at == s.len() {
+            return false
+        }
+        if how.ncap == 2 {
+            best[0] = at
+            best[1] = at + p.prefix.len()
+        }
+        return true
+    }
+    let size: usize = p.insts.len()
+    let ncap: usize = how.ncap
+    var m: Machine = Machine{
+        ints: List<u32>.filled(7 * size + 1, 0),
+        nums: List<usize>.filled((2 * size + 2) * ncap + size + 1, NO_POS),
+        size: size,
+        ncap: ncap,
+        dense_len: [0, 0],
+        threads_len: [0, 0],
+        matched: false,
+    }
+    let found: bool = p.run(s, from, how, anchored, mut m)
+    if found {
+        let at: usize = (2 * size + 1) * ncap
+        for i in 0..<ncap {
+            best[i] = m.nums[at + i]
+        }
+    }
+    return found
+}
+
+// The simulation's loop: Go's `machine.match`.
+fn (p: Program).run(s: String, from: usize, how: Search, anchored: bool, m: mut Machine) bool {
+    let ncap: usize = how.ncap
+    let scratch: usize = 2 * m.size * ncap
+    var pos: usize = from
+    var before: u8 = p.flags_before(s, pos)
+    var cur: Unit = p.unit_at(s, pos)
+    // The queue the step runs, 0 or 1; the other gets the threads that take its unit.
+    var runq: usize = 0
+    for {
+        if m.threads_len[runq] == 0 {
+            if (anchored && pos != from) || m.matched {
+                // Nothing left to try.
+                break
+            }
+            if p.prefix != "" && !anchored && pos < s.len() {
+                // A match must start with the prefix: find it with a byte search.
+                let skip: usize = os::find(s[pos..], p.prefix)
+                if pos + skip == s.len() {
+                    break
+                }
+                if skip > 0 {
+                    pos += skip
+                    before = p.flags_before(s, pos)
+                    cur = p.unit_at(s, pos)
+                }
+            }
+        }
+        let after: u8 = p.flags_of(cur)
+        if !m.matched && (!anchored || pos == from) {
+            for i in 0..<ncap {
+                m.nums[scratch + i] = NO_POS
+            }
+            if ncap > 0 {
+                m.nums[scratch] = pos
+            }
+            p.add(mut m, runq, p.start, pos, empty_context(before, after))
+        }
+        let next: Unit = p.unit_at(s, pos + cur.width)
+        p.step(s, mut m, how, runq, pos, cur, empty_context(after, p.flags_of(next)))
+        if cur.width == 0 {
+            break
+        }
+        if ncap == 0 && m.matched {
+            // Any match will do.
+            break
+        }
+        pos += cur.width
+        before = after
+        cur = next
+        runq = 1 - runq
+    }
+    return m.matched
+}
+
+// Runs each thread of queue `runq` over the unit `cur` at `pos`, adding those that take it to
+// the other queue, with the assertions `next_ctx` after the unit; then empties `runq`.
+fn (p: Program).step(
+    s: String,
+    m: mut Machine,
+    how: Search,
+    runq: usize,
+    pos: usize,
+    cur: Unit,
+    next_ctx: u8,
+) {
+    let ncap: usize = how.ncap
+    let size: usize = m.size
+    let scratch: usize = 2 * size * ncap
+    let best: usize = scratch + ncap
+    let nextq: usize = 1 - runq
+    for j in 0..<m.threads_len[runq] {
+        let pc: u32 = m.ints[(4 + runq) * size + j]
+        let caps: usize = (runq * size + j) * ncap
+        if how.longest && m.matched && ncap > 0 && m.nums[best] < m.nums[caps] {
+            // A match that starts later can't be the leftmost.
+            continue
+        }
+        let inst: Inst = p.insts[usize(pc)]
+        var take = false
+        match inst.op {
+            InstOp.Match => {
+                if how.to_end && pos != s.len() {
+                    continue
+                }
+                if ncap > 0 && (!how.longest || !m.matched || m.nums[best + 1] < pos) {
+                    for i in 0..<ncap {
+                        m.nums[best + i] = m.nums[caps + i]
+                    }
+                    m.nums[best + 1] = pos
+                }
+                m.matched = true
+                if !how.longest {
+                    // First match: the threads after this one have lower priority.
+                    break
+                }
+            }
+            InstOp.RuneClass => take = cur.class == usize(inst.arg)
+            InstOp.RuneNotClass => take = cur.width != 0 && cur.class != usize(inst.arg)
+            InstOp.RuneAny => take = cur.width != 0
+            InstOp.RuneSet => {
+                if cur.width != 0 {
+                    let word: u64 = p.bits[usize(inst.arg) + (cur.class >> 6)]
+                    take = (word & (u64(1) << u64(cur.class & 63))) != 0
+                }
+            }
+            _ => {}
+        }
+        if take {
+            for i in 0..<ncap {
+                m.nums[scratch + i] = m.nums[caps + i]
+            }
+            p.add(mut m, nextq, inst.out, pos + cur.width, next_ctx)
+        }
+    }
+    m.dense_len[runq] = 0
+    m.threads_len[runq] = 0
+}
+
+// Adds `pc` to queue `q`, with every instruction reached from it by the empty steps the
+// assertions `ctx` allow, in order of priority; the scratch slots hold those of the thread,
+// `pos` where it is. A stack of its own stands in for Go's recursion, which a long alternation
+// would take as deep as the program is long.
+fn (p: Program).add(m: mut Machine, q: usize, pc_in: u32, pos: usize, ctx: u8) {
+    let size: usize = m.size
+    let ncap: usize = m.ncap
+    let sparse: usize = q * size
+    let dense: usize = (2 + q) * size
+    let threads: usize = (4 + q) * size
+    let stack: usize = 6 * size
+    let scratch: usize = 2 * size * ncap
+    let olds: usize = scratch + 2 * ncap
+    var height: usize = 1
+    m.ints[stack] = pc_in
+    for height > 0 {
+        height -= 1
+        let top: u32 = m.ints[stack + height]
+        if (top & RESTORE) != 0 {
+            m.nums[scratch + usize(top & ~RESTORE)] = m.nums[olds + height]
+            continue
+        }
+        var pc: u32 = top
+        for pc != 0 {
+            let j: usize = usize(m.ints[sparse + usize(pc)])
+            if j < m.dense_len[q] && m.ints[dense + j] == pc {
+                // Reached already, by a thread of higher priority.
+                break
+            }
+            m.ints[sparse + usize(pc)] = u32(m.dense_len[q])
+            m.ints[dense + m.dense_len[q]] = pc
+            m.dense_len[q] += 1
+            let inst: Inst = p.insts[usize(pc)]
+            match inst.op {
+                InstOp.Alt => {
+                    m.ints[stack + height] = inst.arg
+                    height += 1
+                    pc = inst.out
+                }
+                InstOp.Empty => {
+                    if (u8(inst.arg) & ~ctx) != 0 {
+                        break
+                    }
+                    pc = inst.out
+                }
+                InstOp.Nop => pc = inst.out
+                InstOp.Capture => {
+                    let slot: usize = usize(inst.arg)
+                    if slot < ncap {
+                        m.ints[stack + height] = RESTORE | inst.arg
+                        m.nums[olds + height] = m.nums[scratch + slot]
+                        height += 1
+                        m.nums[scratch + slot] = pos
+                    }
+                    pc = inst.out
+                }
+                InstOp.Fail => break
+                _ => {
+                    // A thread: a rune instruction or a match.
+                    let t: usize = m.threads_len[q]
+                    m.ints[threads + t] = pc
+                    for i in 0..<ncap {
+                        m.nums[(q * size + t) * ncap + i] = m.nums[scratch + i]
+                    }
+                    m.threads_len[q] = t + 1
+                    break
+                }
+            }
+        }
+    }
+}

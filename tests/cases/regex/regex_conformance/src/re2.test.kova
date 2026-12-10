@@ -1,0 +1,103 @@
+// RE2's search tests, `re2-search.txt`, as Go's `TestRE2Search` runs them: each pattern over
+// each of its texts in four modes, the match of the whole text and the leftmost, each
+// leftmost-first and leftmost-longest, with every group's position.
+import std::regex
+import std::testing
+
+test "re2-search.txt passes in the four modes it records" {
+    let modes: [4]regex::Search = [
+        regex::Search{ anchored: true, to_end: true, longest: false, ncap: 0 },
+        regex::Search{ anchored: false, to_end: false, longest: false, ncap: 0 },
+        regex::Search{ anchored: true, to_end: true, longest: true, ncap: 0 },
+        regex::Search{ anchored: false, to_end: false, longest: true, ncap: 0 },
+    ]
+    var failures: List<String> = List<String>.new()
+    var strs: List<String> = List<String>.new()
+    var in_strings = false
+    var pattern: String = ""
+    var prog: ?regex::Program = null
+    var next: usize = 0
+    var cases: usize = 0
+    var skipped: usize = 0
+    for line in RE2_SEARCH.lines() {
+        if line == "" || line[0] == '#' || (line[0] >= 'A' && line[0] <= 'Z') {
+            continue
+        }
+        if line == "strings" {
+            strs->clear()
+            in_strings = true
+            continue
+        }
+        if line == "regexps" {
+            in_strings = false
+            continue
+        }
+        if line[0] == '"' {
+            let q: String = unquote(line)
+            if in_strings {
+                strs->push(own q)
+                continue
+            }
+            next = 0
+            pattern = q.clone()
+            let made: regex::Program!regex::SyntaxError = regex::make_program(q, regex::PERL)
+            if made.error != null {
+                prog = null
+                // Go reads no `\C`, a single byte, nor does `std::regex`.
+                if made.error.text != "\\C" {
+                    failures->push("compile ${line}: ${made.error}")
+                }
+                continue
+            }
+            prog = own made
+            continue
+        }
+        // A line of results, one per mode.
+        cases += 1
+        if prog == null {
+            next += 1
+            skipped += 1
+            continue
+        }
+        let text: String = strs[next]
+        next += 1
+        if !utf8_single_bytes(text) && pattern.contains("\\B") {
+            // RE2's `\B` sees every byte position, inside a UTF-8 sequence too; Go and
+            // `std::regex` see only the positions between characters.
+            skipped += 1
+            continue
+        }
+        var i: usize = 0
+        for want in line.split(";") {
+            let mode: regex::Search = regex::Search{
+                anchored: modes[i].anchored,
+                to_end: modes[i].to_end,
+                longest: modes[i].longest,
+                ncap: all_slots(prog),
+            }
+            let have: String = find(prog, text, mode)
+            if have != want {
+                failures->push(
+                    "${line} mode ${i}: ${pattern} on \"${text}\": have ${have}, want ${want}",
+                )
+            } else if found(prog, text, mode) != (want != "-") {
+                failures->push("${line} mode ${i}: ${pattern} on \"${text}\": found disagrees")
+            }
+            i += 1
+        }
+        testing::expect_eq(i, 4)
+    }
+    expect_none(failures)
+    testing::expect_eq(cases, 1888)
+    // 80 under the 20 patterns with `\C`, 4 of `\B` over non-ASCII text.
+    testing::expect_eq(skipped, 84)
+}
+
+fn utf8_single_bytes(s: String) bool {
+    for b in s.bytes() {
+        if b >= 0x80 {
+            return false
+        }
+    }
+    return true
+}

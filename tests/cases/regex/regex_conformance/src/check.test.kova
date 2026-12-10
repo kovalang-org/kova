@@ -1,0 +1,294 @@
+// What the tests of Go's `regexp/testdata` share: reading Go's quoted strings, searching in a
+// recorded mode, and writing a match as the data does. Go's exec_test.go (go1.26.10, Copyright
+// 2010 The Go Authors, BSD-3-Clause) reads the files the same way.
+import std::regex
+import std::utf8
+
+// A search of `s` by `prog` in one of the modes the data records, written as the data writes
+// it: `-` for no match, else each pair of slots, `a-b` or `-` for a group that took no part.
+fn find(prog: regex::Program, s: String, how: regex::Search) String {
+    var slots: List<usize> = List<usize>.new()
+    if !prog.search(s, 0, how, mut slots) {
+        return "-"
+    }
+    var out: String = ""
+    var i: usize = 0
+    for i < slots.len() {
+        if i > 0 {
+            out->append(" ")
+        }
+        if slots[i] == regex::NO_POS {
+            out->append("-")
+        } else {
+            out->append("${slots[i]}-${slots[i + 1]}")
+        }
+        i += 2
+    }
+    return out
+}
+
+// Whether `prog` finds a match in `s` in the mode `how`, asking only that.
+fn found(prog: regex::Program, s: String, how: regex::Search) bool {
+    var slots: List<usize> = List<usize>.new()
+    let yes_no: regex::Search = regex::Search{
+        anchored: how.anchored,
+        to_end: how.to_end,
+        longest: how.longest,
+        ncap: 0,
+    }
+    return prog.search(s, 0, yes_no, mut slots)
+}
+
+// The text of Go's double-quoted string `q`, for the escapes the data holds.
+fn unquote(q: String) String {
+    var out: String = ""
+    var i: usize = 1
+    for i < q.len() - 1 {
+        let b: u8 = q[i]
+        if b != '\\' {
+            out->push(b)
+            i += 1
+            continue
+        }
+        let c: u8 = q[i + 1]
+        i += 2
+        match c {
+            'a' => out->append("\x07")
+            'b' => out->append("\x08")
+            'f' => out->append("\x0C")
+            'n' => out->append("\n")
+            'r' => out->append("\r")
+            't' => out->append("\t")
+            'v' => out->append("\x0B")
+            'x' => {
+                out->push(u8(hex(q[i..<(i + 2)])))
+                i += 2
+            }
+            'u' => {
+                utf8::push(mut out, hex(q[i..<(i + 4)]))
+                i += 4
+            }
+            'U' => {
+                utf8::push(mut out, hex(q[i..<(i + 8)]))
+                i += 8
+            }
+            _ => out->push(c)
+        }
+    }
+    return out
+}
+
+fn hex(digits: String) u32 {
+    var n: u32 = 0
+    for d in digits.bytes() {
+        if d <= '9' {
+            n = n * 16 + u32(d - '0')
+        } else {
+            n = n * 16 + u32((d | 0x20) - 'a' + 10)
+        }
+    }
+    return n
+}
+
+// The slots a search of `prog` writes for its whole match and every group.
+fn all_slots(prog: regex::Program) usize {
+    return usize(prog.groups + 1) * 2
+}
+
+fn expect_none(failures: List<String>) {
+    var shown: List<String> = List<String>.new()
+    for f in failures {
+        if shown.len() < 40 {
+            shown->push(f.clone())
+        }
+    }
+    if failures.len() > 0 {
+        panic("${failures.len()} failures:\n${shown.join("\n")}")
+    }
+}
+
+// `s` quoted as Go's `strconv.QuoteToASCII` quotes it, for a valid UTF-8 `s`.
+fn quote(s: String) String {
+    var out: String = "\""
+    var i: usize = 0
+    for let d = utf8::get(s, i) {
+        let r: u32 = d.code_point
+        i += d.encoded_length
+        match r {
+            0x07 => out->append("\\a")
+            0x08 => out->append("\\b")
+            0x0C => out->append("\\f")
+            0x0A => out->append("\\n")
+            0x0D => out->append("\\r")
+            0x09 => out->append("\\t")
+            0x0B => out->append("\\v")
+            0x5C => out->append("\\\\")
+            0x22 => out->append("\\\"")
+            _ => {
+                if r >= 0x20 && r < 0x7F {
+                    out->push(u8(r))
+                } else if r < 0x80 {
+                    out->append("\\x${r:02x}")
+                } else if r < 0x10000 {
+                    out->append("\\u${r:04x}")
+                } else {
+                    out->append("\\U${r:08x}")
+                }
+            }
+        }
+    }
+    out->append("\"")
+    return out
+}
+
+// The search `how` of `s` by `re`, with every group, written as `find` writes it.
+fn groups(re: regex::Regex, s: String, how: regex::Search) String {
+    let all: regex::Search = regex::Search{
+        anchored: how.anchored,
+        to_end: how.to_end,
+        longest: how.longest,
+        ncap: all_slots(re.prog),
+    }
+    return find(re.prog, s, all)
+}
+
+const FIRST: regex::Search = regex::Search{
+    anchored: false,
+    to_end: false,
+    longest: false,
+    ncap: 0,
+}
+const LONGEST: regex::Search = regex::Search{
+    anchored: false,
+    to_end: false,
+    longest: true,
+    ncap: 0,
+}
+const WHOLE: regex::Search = regex::Search{ anchored: true, to_end: true, longest: false, ncap: 0 }
+
+// Checks the records of another engine, `p` and `t` lines as tools/regex_go_diff.go writes them,
+// against `std::regex`'s public functions and, for groups and leftmost-longest, its search;
+// gives the number of texts checked.
+fn check_records(records: String, failures: mut List<String>) usize {
+    var re: ?regex::Regex = null
+    var pattern: String = ""
+    var texts: usize = 0
+    for line in records.lines() {
+        if line.starts_with("p") {
+            let refused: bool = line.starts_with("p! ")
+            pattern = unquote(line[((line.index_of(" ") ?? 0) + 1)..])
+            let made: regex::Regex!regex::SyntaxError = regex::Regex.compile(pattern)
+            if made.error != null {
+                re = null
+                if !refused {
+                    failures->push("${line}: refused: ${made.error}")
+                }
+            } else {
+                re = own made
+                if refused {
+                    failures->push("${line}: compiles, and the other refuses it")
+                }
+            }
+            continue
+        }
+        if re == null {
+            continue
+        }
+        texts += 1
+        var text: String = ""
+        for field in line.split("\t") {
+            if field.starts_with("t ") {
+                text = unquote(field[2..])
+                continue
+            }
+            let key: String = field[..<2]
+            let want: String = field[2..]
+            let have: String
+            match key {
+                "f=" => {
+                    have = groups(re, text, FIRST)
+                    let first: ?regex::Match = re.first_match(text)
+                    let simple: String
+                    if first != null {
+                        simple = "${first.start}-${first.end}"
+                        if first.text != text[first.start..<first.end] {
+                            failures->push("${pattern} on ${quote(text)}: first_match's text")
+                        }
+                    } else {
+                        simple = "-"
+                    }
+                    if !have.starts_with(simple) || re.found_in(text) != (simple != "-") {
+                        failures->push(
+                            "${pattern} on ${quote(text)}: first_match ${simple}, found_in ${re.found_in(text)}, groups ${have}",
+                        )
+                    }
+                }
+                "l=" => have = groups(re, text, LONGEST)
+                "w=" => {
+                    have = groups(re, text, WHOLE)
+                    let whole: ?regex::Match = re.whole_match(text)
+                    let simple: String
+                    if whole != null {
+                        simple = "${whole.start}-${whole.end}"
+                    } else {
+                        simple = "-"
+                    }
+                    if !have.starts_with(simple) || re.matches_whole(text) != (simple != "-") {
+                        failures->push(
+                            "${pattern} on ${quote(text)}: whole_match ${simple}, matches_whole ${re.matches_whole(text)}, groups ${have}",
+                        )
+                    }
+                }
+                "a=" => {
+                    var spans: List<String> = List<String>.new()
+                    for m in re.all_matches(text) {
+                        spans->push("${m.start}-${m.end}")
+                    }
+                    have = spans.join(" ")
+                }
+                "s=" => {
+                    var pieces: List<String> = List<String>.new()
+                    for piece in re.split(text) {
+                        pieces->push(quote(piece))
+                    }
+                    have = pieces.join(" ")
+                }
+                "r=" => have = quote(re.replace_all(text, "<$1>"))
+                "m=" => {
+                    var ats: List<String> = List<String>.new()
+                    var at: usize = 0
+                    for {
+                        let m: ?regex::Match = re.match_at(text, at)
+                        if m == null {
+                            ats->push("${at}:-")
+                        } else {
+                            ats->push("${at}:${m.start}-${m.end}")
+                        }
+                        if at == text.len() {
+                            break
+                        }
+                        at += unit_length(text, at)
+                    }
+                    have = ats.join(" ")
+                }
+                _ => {
+                    failures->push("unknown field ${field}")
+                    continue
+                }
+            }
+            if have != want {
+                failures->push("${pattern} on ${quote(text)}: ${key} have ${have}, want ${want}")
+            }
+        }
+    }
+    return texts
+}
+
+// The length of the character of `s` at `at`, which is before its end.
+fn unit_length(s: String, at: usize) usize {
+    let d: ?utf8::Decoded = utf8::get(s, at)
+    if d == null {
+        panic("past the end")
+    }
+    return d.encoded_length
+}

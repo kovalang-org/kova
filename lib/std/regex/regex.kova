@@ -1,9 +1,280 @@
 // `std::regex`: regular expressions in RE2's syntax, as Go's `regexp` reads them, with
-// Unicode's White_Space for `\s` and verbose mode, `(?x)`. Its parser, simplifier and classes
-// are translated from Go's `regexp/syntax` (BSD-3-Clause, Copyright 2009 The Go Authors), and
-// its Unicode tables come from the Unicode Character Database (Unicode License v3); a program
-// that uses this module carries both notices.
+// Unicode's White_Space for `\s` and verbose mode, `(?x)`. A search takes time linear in its
+// input, for every pattern: there are no backreferences and no lookaround. Matching is
+// leftmost-first, as in Go, Rust, Python and Perl: of the matches that start leftmost, the one
+// the pattern prefers, `a|ab` taking `a`. Its parser, simplifier, classes and compiler are
+// translated from Go's `regexp/syntax` and its search from Go's `regexp` (BSD-3-Clause,
+// Copyright 2009 The Go Authors), and its Unicode tables come from the Unicode Character
+// Database (Unicode License v3); a program that uses this module carries both notices.
+//
+// The syntax:
+// - `.` is any character but `\n`, and `\n` too under `(?s)`. A broken UTF-8 sequence in the
+//   text searched is one character per maximal subpart, as `std::utf8` reads it: `.`, a
+//   negated class such as `[^a]`, and `\x{FFFD}` match it.
+// - Classes: `[abc]`, `[^a-z]`; `[[:alpha:]]` and POSIX's other ASCII classes, `[[:^alpha:]]`
+//   for the rest; Unicode's categories and scripts, `\pL`, `\p{Greek}`, and `\PL`,
+//   `\P{Greek}` or `\p{^Greek}` for the rest; `\d` and `\w`, an ASCII digit and word
+//   character; `\s`, Unicode's White_Space, the whitespace of `String.trim`; `\D`, `\W` and
+//   `\S` for the rest of each.
+// - `^` and `$` are the start and end of the text, or of a line under `(?m)`; `\A` and `\z`
+//   are always the text's; `\b` and `\B` are at and not at an ASCII word boundary.
+// - Repeats `x*`, `x+`, `x?`, `x{n}`, `x{n,}`, `x{n,m}`, each lazy with a `?` after it. `x{,n}`
+//   is refused: write `x{0,n}`, or `\{` for a brace in the text.
+// - `x|y`; groups `(x)`, `(?P<name>x)` or `(?<name>x)`, and `(?:x)`, which captures nothing.
+// - Flags: `(?i)` ignores case, by Unicode's case folding; `(?m)` multi-line; `(?s)` lets `.`
+//   match `\n`; `(?U)` swaps greedy and lazy repeats; `(?x)` verbose. `(?i:x)` sets a flag for
+//   a group, `(?-i)` turns one off.
+// - Verbose mode, `(?x)`: whitespace outside a class is ignored and `#` starts a comment to the
+//   end of the line, so a space is written `\x20` or `\ `. Inside a class `#` is itself and
+//   bare whitespace is an error: write `\x20` or `\ ` there too.
+// - Escapes: `\a` bell, `\f` form feed, `\t` tab, `\n` line feed, `\r` carriage return, `\v`
+//   vertical tab; `\0` or `\123`, octal; `\x7F`, two hex digits; `\x{10FFFF}`, any number;
+//   `\Q…\E`, the text between as it is; and a backslash before any ASCII punctuation
+//   character, that character. A pattern can't name a byte: `\xFF` is U+00FF.
+// - Refused, each with its fix: lookaround `(?=…)`, backreferences `\1`, possessive repeats
+//   `a++`, and `\u1234` (write `\x{1234}`).
 //
 // A pattern is refused, never a panic, past these limits: 1 MiB of text; groups and operators
-// nested 1000 deep; a repeat count, or a product of nested ones, past 1000; and a program or
-// classes too large to run.
+// nested 1000 deep; a repeat count, or a product of nested ones, past 1000; and a program of
+// more than 32 MiB, or classes too large to run.
+import std
+import std::os
+import std::utf8
+
+// A compiled pattern. It never changes once made, holds no cache, and is shared like any
+// value read, between functions and between tasks, with no lock. Making one costs far more
+// than a search: make a pattern once, where the program starts or a value that holds it is
+// made, and pass it down, never once per line or per call.
+pub struct Regex {
+    prog: Program,
+}
+
+// A match: the text it covers, a view of the searched text, and where it starts and ends in
+// it, in bytes.
+pub struct Match implements std::Equality {
+    // The text matched: `s[start..<end]` of the text `s` searched.
+    pub text: String,
+    // Where the match starts in the text searched, in bytes.
+    pub start: usize,
+    // Where it ends, the byte after its last.
+    pub end: usize,
+}
+
+// The compiled pattern `pattern`, written in the source: a bad one panics, naming the byte
+// and the problem, each time this runs, so the first test or run finds it. Text met at run
+// time is compiled with `compile`, which returns the error.
+pub fn Regex.new(pattern: String) Regex {
+    let re: Regex!SyntaxError = Regex.compile(pattern)
+    if re.error != null {
+        panic("Regex.new: ${re.error}")
+    }
+    return re
+}
+
+// The compiled pattern `pattern`, or why it can't be one: for a pattern met at run time.
+pub fn Regex.compile(pattern: String) Regex!SyntaxError {
+    let prog: Program = try make_program(pattern, PERL)
+    return Regex{ prog: own prog }
+}
+
+// The program of `pattern` read with the syntax `flags`.
+fn make_program(pattern: String, flags: u16) Program!SyntaxError {
+    var tree: Regexp = try parse(pattern, flags)
+    let root: u32 = tree.root
+    let groups: u32 = tree.max_cap(root)
+    let simple: u32 = tree->simplify(root)
+    let prog: Program!SyntaxError = tree.program(simple, groups)
+    if prog.error != null {
+        // The program as a whole is past the budget: the fault is placed at the pattern's
+        // end, where the parser places a size it works out.
+        return SyntaxError{ at: pattern.len(), kind: prog.error.kind, text: "" }
+    }
+    return prog
+}
+
+const FIND: Search = Search{ anchored: false, to_end: false, longest: false, ncap: 2 }
+
+// Whether the pattern matches the whole of `s`, as if it were written `\A(?:…)\z`.
+pub fn (re: Regex).matches_whole(s: String) bool {
+    var slots: List<usize> = List<usize>.new()
+    let how: Search = Search{ anchored: true, to_end: true, longest: false, ncap: 0 }
+    return re.prog.search(s, 0, how, mut slots)
+}
+
+// Whether the pattern matches some part of `s`.
+pub fn (re: Regex).found_in(s: String) bool {
+    var slots: List<usize> = List<usize>.new()
+    let how: Search = Search{ anchored: false, to_end: false, longest: false, ncap: 0 }
+    return re.prog.search(s, 0, how, mut slots)
+}
+
+// The match of the whole of `s`, as `matches_whole` finds it; null where there is none.
+pub fn (re: Regex).whole_match(s: String) ?Match in s {
+    var slots: List<usize> = List<usize>.new()
+    let how: Search = Search{ anchored: true, to_end: true, longest: false, ncap: 2 }
+    if !re.prog.search(s, 0, how, mut slots) {
+        return null
+    }
+    return Match{ text: s[slots[0]..<slots[1]], start: slots[0], end: slots[1] }
+}
+
+// The leftmost match in `s`; null where there is none.
+pub fn (re: Regex).first_match(s: String) ?Match in s {
+    var slots: List<usize> = List<usize>.new()
+    if !re.prog.search(s, 0, FIND, mut slots) {
+        return null
+    }
+    return Match{ text: s[slots[0]..<slots[1]], start: slots[0], end: slots[1] }
+}
+
+// The match that starts at byte `at` of `s`; null where none starts there. The pattern sees
+// all of `s`: `^` and `\A` still mean the start of `s`, and `\b` looks at the character before
+// `at`, so a tokenizer is a loop of these, each starting where the last match ended. `at` past
+// the end of `s` panics.
+pub fn (re: Regex).match_at(s: String, at: usize) ?Match in s {
+    if at > s.len() {
+        panic("match_at(${at}) is past the end of a text of ${s.len()} bytes")
+    }
+    var slots: List<usize> = List<usize>.new()
+    let how: Search = Search{ anchored: true, to_end: false, longest: false, ncap: 2 }
+    if !re.prog.search(s, at, how, mut slots) {
+        return null
+    }
+    return Match{ text: s[slots[0]..<slots[1]], start: slots[0], end: slots[1] }
+}
+
+// Every match in `s`, left to right, none overlapping: each search starts where the last match
+// ended. An empty match right after the previous match is skipped, so a pattern that can match
+// the empty text still ends: `a*` in `baaac` gives `""` at 0, `aaa`, and `""` at 5. Each search
+// is linear, but walking every match isn't always: `.*[^A-Z]|[A-Z]` over a run of `A`s takes
+// time quadratic in its length.
+pub iterator (re: Regex).all_matches(s: String) Match in s {
+    var slots: List<usize> = List<usize>.new()
+    var pos: usize = 0
+    // Where the last match ended, or past the text before the first.
+    var prev_end: usize = s.len() + 1
+    for pos <= s.len() {
+        if !re.prog.search(s, pos, FIND, mut slots) {
+            return
+        }
+        let start: usize = slots[0]
+        let end: usize = slots[1]
+        var accept = true
+        if end == pos {
+            // An empty match: skipped right after another match; the next search starts a
+            // character on.
+            if start == prev_end {
+                accept = false
+            }
+            let width: usize = re.prog.unit_at(s, pos).width
+            if width > 0 {
+                pos += width
+            } else {
+                pos = s.len() + 1
+            }
+        } else {
+            pos = end
+        }
+        prev_end = end
+        if accept {
+            yield Match{ text: s[start..<end], start: start, end: end }
+        }
+    }
+}
+
+// The pieces of `s` between the matches `all_matches` finds. An empty match at the start or
+// the end of `s` makes no empty piece there, so `split` of `abc` at `""` gives `a`, `b`, `c`;
+// a nonempty match there does, so `a,` at `,` gives `a` and `""`. An empty `s` gives one empty
+// piece, whatever the pattern, as `String.split` does; Go's `Split` gives none for the empty
+// pattern alone.
+pub iterator (re: Regex).split(s: String) String in s {
+    if s.len() == 0 {
+        yield s
+        return
+    }
+    var begin: usize = 0
+    var end: usize = 0
+    for m in re.all_matches(s) {
+        end = m.start
+        if m.end != 0 {
+            yield s[begin..<end]
+        }
+        begin = m.end
+    }
+    if end != s.len() {
+        yield s[begin..]
+    }
+}
+
+// `s` with every match `all_matches` finds replaced by `new`, which is text: `$1` or `${x}`
+// in it are themselves. A replacement built from a match's groups is a loop over the matches.
+pub fn (re: Regex).replace_all(s: String, new: String) String {
+    var out: String = ""
+    var slots: List<usize> = List<usize>.new()
+    var last_end: usize = 0
+    var pos: usize = 0
+    for pos <= s.len() {
+        if !re.prog.search(s, pos, FIND, mut slots) {
+            break
+        }
+        let start: usize = slots[0]
+        let end: usize = slots[1]
+        out->append(s[last_end..<start])
+        // No replacement for an empty match right after another match.
+        if end > last_end || start == 0 {
+            out->append(new)
+        }
+        last_end = end
+        // Go on past this match, by a character at least.
+        let width: usize = re.prog.unit_at(s, pos).width
+        if pos + width > end {
+            pos += width
+        } else if pos + 1 > end {
+            pos += 1
+        } else {
+            pos = end
+        }
+    }
+    out->append(s[last_end..])
+    return out
+}
+
+// A pattern that matches `text` itself: a backslash before each character the syntax gives a
+// meaning, verbose mode's `#` and whitespace included, so it holds in `(?x)` too. A broken
+// UTF-8 sequence becomes `\x{FFFD}`, which matches any broken sequence, as a pattern can't name
+// a byte.
+pub fn escape(text: String) String {
+    var out: String = ""
+    var i: usize = 0
+    for i < text.len() {
+        let b: u8 = text[i]
+        if b < 0x80 {
+            match b {
+                '\t' => out->append("\\t")
+                '\n' => out->append("\\n")
+                0x0B => out->append("\\v")
+                0x0C => out->append("\\f")
+                '\r' => out->append("\\r")
+                ' ' => out->append("\\ ")
+                '\\', '.', '+', '*', '?', '(', ')', '|', '[', ']', '{', '}', '^', '$', '#' => {
+                    out->append("\\")
+                    out->push(b)
+                }
+                _ => out->push(b)
+            }
+            i += 1
+            continue
+        }
+        var width: usize = 0
+        let r: u32 = os::utf8_decode(text[i..], mut width)
+        if r == utf8::REPLACEMENT_CHARACTER && text[i..<(i + width)] != "\u{FFFD}" {
+            out->append("\\x{FFFD}")
+        } else if is_white_space(r) {
+            out->append("\\x{${r:X}}")
+        } else {
+            out->append(text[i..<(i + width)])
+        }
+        i += width
+    }
+    return out
+}

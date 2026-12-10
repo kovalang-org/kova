@@ -1,0 +1,181 @@
+// `std::regex`'s searches as a program sees them: where a match lies, every match, the pieces
+// between, replacing, escaping, and broken UTF-8 in the text searched.
+import std::regex
+import std::testing
+
+test "whole and part are named apart" {
+    let re: regex::Regex = regex::Regex.new(r"\d+")
+    testing::expect(re.matches_whole("2024"))
+    testing::expect(!re.matches_whole("v2024"))
+    testing::expect(re.found_in("v2024"))
+    testing::expect_eq(re.whole_match("v2024"), null)
+    testing::expect_eq(
+        re.first_match("v2024 and 7"),
+        regex::Match{ text: "2024", start: 1, end: 5 },
+    )
+    // The whole of the text, as `\A(?:…)\z`: the alternative that reaches the end wins.
+    let alt: regex::Regex = regex::Regex.new("a|ab")
+    testing::expect_eq(alt.first_match("ab"), regex::Match{ text: "a", start: 0, end: 1 })
+    testing::expect_eq(alt.whole_match("ab"), regex::Match{ text: "ab", start: 0, end: 2 })
+}
+
+test "a match is a view of the text searched" {
+    let line: String = "key=value"
+    let m: ?regex::Match = regex::Regex.new("=").first_match(line)
+    if m == null {
+        panic("no match")
+    }
+    testing::expect_eq(line[..<m.start], "key")
+    testing::expect_eq(line[m.end..], "value")
+}
+
+test "match_at sees the text before where it starts" {
+    let word: regex::Regex = regex::Regex.new(r"\b[a-z]+")
+    testing::expect_eq(word.match_at("ab cd", 3), regex::Match{ text: "cd", start: 3, end: 5 })
+    // Inside a word there is no boundary.
+    testing::expect_eq(word.match_at("ab cd", 4), null)
+    // `^` is the start of the text, not of where the search starts.
+    let start: regex::Regex = regex::Regex.new("^a")
+    testing::expect_eq(start.match_at("aa", 1), null)
+    testing::expect_eq(start.match_at("aa", 0), regex::Match{ text: "a", start: 0, end: 1 })
+    // A match must start at `at`, not after it.
+    testing::expect_eq(regex::Regex.new("b").match_at("ab", 0), null)
+    testing::expect_eq(regex::Regex.new("b").match_at("ab", 2), null)
+}
+
+test "a tokenizer is a loop of match_at" {
+    let token: regex::Regex = regex::Regex.new(r"[0-9]+|[a-z]+|[-+*/()]|\x20+")
+    let src: String = "(x1 + 42)*y"
+    var tokens: List<String> = List<String>.new()
+    var at: usize = 0
+    for at < src.len() {
+        let m: ?regex::Match = token.match_at(src, at)
+        if m == null {
+            panic("no token at ${at}")
+        }
+        if m.text.trim() != "" {
+            tokens->push(m.text.clone())
+        }
+        at = m.end
+    }
+    testing::expect_eq(tokens.join("|"), "(|x|1|+|42|)|*|y")
+}
+
+test "every match, none overlapping, an empty one never right after another" {
+    let re: regex::Regex = regex::Regex.new("a*")
+    var spans: List<String> = List<String>.new()
+    for m in re.all_matches("baaac") {
+        spans->push("${m.start}-${m.end}")
+    }
+    testing::expect_eq(spans.join(" "), "0-0 1-4 5-5")
+    var none: usize = 0
+    for _ in regex::Regex.new("x").all_matches("abc") {
+        none += 1
+    }
+    testing::expect_eq(none, 0)
+}
+
+test "split gives the pieces between matches" {
+    testing::expect_eq(pieces(",", "a,b,,c,"), "[a][b][][c][]")
+    testing::expect_eq(pieces(r"\s*;\s*", "x ; y;z"), "[x][y][z]")
+    // An empty match makes no empty piece at either end.
+    testing::expect_eq(pieces("", "abc"), "[a][b][c]")
+    testing::expect_eq(pieces("x*", "axb"), "[a][b]")
+    // An empty text is one empty piece; a match of all of it makes two.
+    testing::expect_eq(pieces(",", ""), "[]")
+    testing::expect_eq(pieces("a+", "aaa"), "[][]")
+}
+
+fn pieces(pattern: String, s: String) String {
+    var out: String = ""
+    for piece in regex::Regex.new(pattern).split(s) {
+        out->append("[${piece}]")
+    }
+    return out
+}
+
+test "replace_all puts in the text as it is" {
+    let re: regex::Regex = regex::Regex.new(r"(\w+)@(\w+)")
+    testing::expect_eq(re.replace_all("ann@x, bo@y", "$2:$1"), "$2:$1, $2:$1")
+    testing::expect_eq(regex::Regex.new("a*").replace_all("baaac", "-"), "-b-c-")
+    testing::expect_eq(regex::Regex.new("x").replace_all("abc", "-"), "abc")
+    testing::expect_eq(regex::Regex.new("").replace_all("ab", "."), ".a.b.")
+}
+
+test "escape makes a pattern of text, in verbose mode too" {
+    let text: String = "1+1=2? (a|b) [x] {y} ^$ \\ # .*\t\n"
+    let quoted: String = regex::escape(text)
+    testing::expect_eq(
+        quoted,
+        "1\\+1=2\\?\\ \\(a\\|b\\)\\ \\[x\\]\\ \\{y\\}\\ \\^\\$\\ \\\\\\ \\#\\ \\.\\*\\t\\n",
+    )
+    testing::expect(regex::Regex.new(quoted).matches_whole(text))
+    testing::expect(regex::Regex.new("(?x)${quoted}").matches_whole(text))
+    // Unicode's whitespace beyond ASCII, which verbose mode skips, is written by its number.
+    let wide: String = regex::escape("a\u{A0}b\u{3000}é")
+    testing::expect_eq(wide, "a\\x{A0}b\\x{3000}é")
+    testing::expect(regex::Regex.new("(?x)${wide}").matches_whole("a\u{A0}b\u{3000}é"))
+    testing::expect_eq(regex::escape("plain"), "plain")
+}
+
+test "a character is a unit, and a broken UTF-8 sequence one unit per maximal subpart" {
+    let one: regex::Regex = regex::Regex.new("^.$")
+    testing::expect(one.matches_whole("日"))
+    testing::expect(one.matches_whole("\xE2\x82"))
+    testing::expect(!one.matches_whole("\xFF\xFF"))
+    testing::expect(regex::Regex.new("^..$").matches_whole("\xFF\xFF"))
+    // A broken unit is U+FFFD to a class.
+    testing::expect(regex::Regex.new(r"^a\x{FFFD}b$").matches_whole("a\xF0\x9Fb"))
+    testing::expect(regex::Regex.new("^[^a]$").matches_whole("\xC3"))
+    var spans: List<String> = List<String>.new()
+    for m in regex::Regex.new("").all_matches("a\xE2\x82b") {
+        spans->push("${m.start}")
+    }
+    testing::expect_eq(spans.join(" "), "0 1 3 4")
+}
+
+test "classes, case folding and assertions" {
+    testing::expect(regex::Regex.new(r"^\pL+$").matches_whole("Ωmega日本"))
+    testing::expect(regex::Regex.new(r"(?i)straße").found_in("STRAßE"))
+    testing::expect(regex::Regex.new(r"(?i)k").matches_whole("\u{212A}"))
+    testing::expect(regex::Regex.new(r"\s").found_in("a\u{2028}b"))
+    testing::expect(!regex::Regex.new(r"\d").found_in("٣"))
+    testing::expect(regex::Regex.new(r"(?m)^b$").found_in("a\nb\nc"))
+    testing::expect(!regex::Regex.new(r"^b$").found_in("a\nb\nc"))
+    // `\b` is ASCII's: é is not a word character, so it starts no word after a space.
+    testing::expect(regex::Regex.new(r"\bé").found_in("xé"))
+    testing::expect(!regex::Regex.new(r"\bé").found_in("x é"))
+    testing::expect(regex::Regex.new(r"\Bé").found_in("x é"))
+    testing::expect_eq(
+        regex::Regex.new("needle").first_match("haystack with a needle"),
+        regex::Match{ text: "needle", start: 16, end: 22 },
+    )
+    testing::expect_eq(
+        regex::Regex.new("ab+c").first_match("abbbbc abc"),
+        regex::Match{ text: "abbbbc", start: 0, end: 6 },
+    )
+}
+
+test "a pattern met at run time returns its error" {
+    let bad: regex::Regex!regex::SyntaxError = regex::Regex.compile("a(b")
+    if bad.error == null {
+        panic("compiled")
+    }
+    testing::expect_eq(bad.error.kind, regex::SyntaxErrorKind.MissingParen)
+    testing::expect_eq(bad.error.at, 1)
+    testing::expect_eq(
+        "${bad.error}",
+        "a group with no closing `)` at byte 1 of the pattern: `(`; close the group with `)`, or write `\\(` for a `(` itself",
+    )
+}
+
+test "a surrogate is in no text, and an empty text splits to one piece by any pattern" {
+    // A pattern may name a surrogate; no text holds one, U+FFFD's UTF-8 included.
+    let surrogate: regex::Regex = regex::Regex.new(r"\x{d800}")
+    testing::expect(!surrogate.found_in("\u{FFFD}"))
+    testing::expect_eq(surrogate.first_match("a\u{FFFD}"), null)
+    testing::expect_eq(surrogate.replace_all("\u{FFFD}", "-"), "\u{FFFD}")
+    // Go's `Split` gives no piece for the empty pattern alone.
+    testing::expect_eq(pieces("", ""), "[]")
+    testing::expect_eq(pieces("x*", ""), "[]")
+}
