@@ -41,7 +41,7 @@ podman run --rm --userns=keep-id --security-opt label=disable -v "$PWD:/kova" -w
   sh -c 'python3 bench/bench.py bench/out/headline --kova "$(tools/kova_at.py HEAD)/bin/kova" --headline'
 ```
 
-The container is a plain machine; its results land in `bench/out/headline` of the checkout. Kova's build stays in the container, so each `podman run` builds it again. A unit test checks the file's versions against the published receipt's, so republishing with other toolchains means updating both.
+The container is a plain machine; its results land in the checkout, in the directory the command names. Kova's build stays in the container, so each `podman run` builds it again. A unit test checks the file's versions against the published receipt's, so republishing with other toolchains means updating both.
 
 Timed runs come in two tiers. A [headline run](#headline-run) (`--headline`, about four minutes) measures exactly what the [project README](../README.md#runtime-performance) quotes and nothing else. A full run (`--full`, over an hour) measures every row, lane and build cost for [RESULTS.md](RESULTS.md) and for comparing revisions. The default and `--quiet` modes are development checks. The worktree-swarm build comparison has the same two tiers, with its own commands: see [its headline run](build_compare/README.md#headline-run).
 
