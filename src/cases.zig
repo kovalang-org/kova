@@ -10,7 +10,8 @@
 //! the CPU count by default (`-Djobs=N`). Each case's report is printed whole, in the order
 //! of the cases' names, so the output is the same with any `N`; `--jobs=1` runs the cases
 //! one at a time, in that order. The cases share the `obj/` and `std-c/` caches across runs
-//! (see `sharedCCache` in `cases/pool.zig`). Other cache entries are private to the case,
+//! (see `sharedCCache` in `cases/pool.zig`), whose `std` C the run compiles before its cases
+//! start (`warmSharedC`), so no case's time counts it. Other cache entries are private to the case,
 //! as are all entries when a case sets its own cache variables.
 //!
 //! `--times=FILE` creates an ordinary-lane JSONL receipt, one row per case in name order.
@@ -68,6 +69,7 @@ const case_work_flag = @import("cases/pool.zig").case_work_flag;
 const c_cache_base = @import("cases/pool.zig").c_cache_base;
 const c_cache_flag = @import("cases/pool.zig").c_cache_flag;
 const sharedCCache = @import("cases/pool.zig").sharedCCache;
+const warmSharedC = @import("cases/pool.zig").warmSharedC;
 const checkCgroupsOrReport = @import("cases/pool.zig").checkCgroupsOrReport;
 const runOne = @import("cases/pool.zig").runOne;
 const watchCase = @import("cases/pool.zig").watchCase;
@@ -305,6 +307,7 @@ pub fn main(init: std.process.Init) !u8 {
     const now_s = @divFloor(Io.Timestamp.now(io, .real).nanoseconds, std.time.ns_per_s);
     const shared = try sharedCCache(arena, io, c_cache_base, try std.fs.path.join(arena, &.{ scratch_root, "c-cache" }), @intCast(now_s));
     try flags.append(arena, try std.mem.concat(arena, u8, &.{ c_cache_flag, shared }));
+    try warmSharedC(arena, io, init.environ_map, &stderr_writer.interface, kova, dir, cases.items, mode.lane, scratch_root, shared);
     var written: WrittenTotal = .{};
     const total = pool.run(arena, flags.items, cases.items, try buildCounts(arena, io, dir, cases.items), if (report_path != null) .{
         .writer = receipt.?,

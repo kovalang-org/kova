@@ -10,6 +10,11 @@ pub const build_blocked = "native build blocked: ";
 pub const report_run_fault = "--internal-report-run-fault";
 pub const run_fault = "\nnative program crashed\n";
 
+// Set in a build's environment, it compiles and links the C of every module of `std` with C,
+// not only those the program calls: the case runner builds a program so before its cases
+// start, so the C objects they share are in its cache and no case's time counts them.
+pub const every_std_c = "KOVA_INTERNAL_EVERY_STD_C";
+
 const std = @import("std");
 const C = @import("../checked.zig");
 

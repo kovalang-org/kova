@@ -107,7 +107,7 @@ fn compileWith(a: Allocator, io: Io, env: *std.process.Environ.Map, out: *Io.Wri
     // A sanitized build compiles the runtime and `std`'s C with the sanitizer, as on Linux,
     // not from the install's archives.
     const darwin: ?Darwin = if (macos and runtime != .sanitized) (try Darwin.of(a, io, out, target, cross, release, runtime, library)) orelse return .failed else null;
-    const std_calls = std_c.called(all);
+    const std_calls: [std_c.modules.len]bool = if (env.get(native_protocol.every_std_c) != null) @splat(true) else std_c.called(all);
     const std_called = std.mem.indexOfScalar(bool, &std_calls, true) != null;
     const module = try withoutStdHeaders(a, all, &std_calls);
     const eligibility = try io_backend.select(a, module, switch (entry) {

@@ -93,6 +93,189 @@ fn shareCCache(arena: Allocator, io: Io, cache: []const u8, shared: []const u8) 
     }
 }
 
+/// A build that compiles `std`'s C with the flags some cases' builds give it: under a
+/// sanitizer, for a program or a library (`-fPIC`), or plain for a library. A plain program
+/// without C of its own links `std`'s C that `kova` was built with, and compiles none; one
+/// with C compiles what it calls, which is left to it.
+const Warm = struct {
+    sanitize: ?[]const u8,
+    library: bool,
+
+    const all = [_]Warm{
+        .{ .sanitize = "--sanitize", .library = false },
+        .{ .sanitize = "--sanitize=thread", .library = false },
+        .{ .sanitize = "--sanitize", .library = true },
+        .{ .sanitize = "--sanitize=thread", .library = true },
+        .{ .sanitize = null, .library = true },
+    };
+
+    fn index(sanitize: ?[]const u8, library: bool) usize {
+        for (all, 0..) |w, i| {
+            const same = if (w.sanitize) |s| sanitize != null and std.mem.eql(u8, s, sanitize.?) else sanitize == null;
+            if (same and w.library == library) return i;
+        }
+        unreachable;
+    }
+};
+
+/// Which of `Warm.all` the `lane`'s run of `cases` in `dir` builds: the sanitized lane's
+/// programs; the ordinary lane's lines of `tests.txt` and `runs.txt` that name a sanitizer,
+/// and its C hosts' libraries, each under a sanitizer `host.txt` names (`--sanitize` without
+/// one); the plain libraries of the release lane's builds. Another `$CC` a case sets is its own.
+fn warmsOf(arena: Allocator, io: Io, dir: Io.Dir, cases: []const []const u8, lane: Lane) ![Warm.all.len]bool {
+    var out: [Warm.all.len]bool = @splat(false);
+    if (lane == .@"sanitized-runtime") out[Warm.index("--sanitize", false)] = cases.len != 0;
+    if (lane != .ordinary and lane != .@"release-compile") return out;
+    for (cases) |name| {
+        var case_dir = try dir.openDir(io, name, .{});
+        defer case_dir.close(io);
+        if (try caseFile(io, case_dir, "host.c")) {
+            if (lane == .@"release-compile") {
+                out[Warm.index(null, true)] = true;
+                continue;
+            }
+            const runs = if (try caseFile(io, case_dir, "host.txt")) try case_dir.readFileAlloc(io, "host.txt", arena, .unlimited) else "--sanitize";
+            markSanitizers(runs, true, &out);
+        }
+        if (lane == .ordinary) for ([_][]const u8{ "tests.txt", "runs.txt" }) |file| {
+            if (try caseFile(io, case_dir, file)) markSanitizers(try case_dir.readFileAlloc(io, file, arena, .unlimited), false, &out);
+        };
+    }
+    return out;
+}
+
+/// Marks in `out` each sanitizer a line of `text` (`tests.txt`, `runs.txt`, `host.txt`) names.
+fn markSanitizers(text: []const u8, library: bool, out: *[Warm.all.len]bool) void {
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.startsWith(u8, std.mem.trimStart(u8, line, " "), "#")) continue;
+        var words = std.mem.tokenizeScalar(u8, line, ' ');
+        while (words.next()) |word| for ([_][]const u8{ "--sanitize", "--sanitize=thread" }) |s| {
+            if (std.mem.eql(u8, word, s)) out[Warm.index(s, library)] = true;
+        };
+    }
+}
+
+test warmsOf {
+    const io = std.testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][]const u8{ "host", "thread_host", "tests" }) |d| try tmp.dir.createDirPath(io, d);
+    try tmp.dir.writeFile(io, .{ .sub_path = "host/host.c", .data = "" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "thread_host/host.c", .data = "" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "thread_host/host.txt", .data = "# not --sanitize\n--sanitize=thread\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "tests/tests.txt", .data = "# --sanitize=thread\nA=1 --release --sanitize --name=x\n" });
+    const cases: []const []const u8 = &.{ "host", "thread_host", "tests" };
+    const ordinary = try warmsOf(arena, io, tmp.dir, cases, .ordinary);
+    try std.testing.expectEqual([_]bool{ true, false, true, true, false }, ordinary);
+    try std.testing.expectEqual([_]bool{ false, false, false, false, true }, try warmsOf(arena, io, tmp.dir, cases, .@"release-compile"));
+    try std.testing.expectEqual([_]bool{ true, false, false, false, false }, try warmsOf(arena, io, tmp.dir, cases[2..], .@"sanitized-runtime"));
+    try std.testing.expectEqual(@as([5]bool, @splat(false)), try warmsOf(arena, io, tmp.dir, cases, .@"checked-heap"));
+}
+
+/// Before the run's cases start, builds what `warmsOf` says they will, each with the C of
+/// every module of `std` (`native_protocol.every_std_c`), into `shared` (`sharedCCache`), so
+/// a case's time counts no C it shares, only its own: where the cache is cold, as on a new
+/// machine, the first case that needs `std::crypto`'s C under a sanitizer would compile it,
+/// most of a minute of CPU on a slow one. Each build reports its time on `err`, and is the
+/// run's, not a case's. A build done once for this `kova`, `$CC` and `$PATH` leaves a stamp in
+/// `shared`, so another run, as the next chunk of a lane, starts at once; runs at once wait on
+/// it, not each compiling the same. One that fails is said on `err`, leaves no stamp, and
+/// doesn't stop the run: its cases compile the C they need themselves, as before, and fail
+/// on their own where the machine can't; one build of every module's C can fail where no
+/// case's would (a module none of them calls, under a sanitizer on another OS), and would
+/// otherwise fail every case of the run.
+pub fn warmSharedC(arena: Allocator, io: Io, environ: *const std.process.Environ.Map, err: *Io.Writer, kova: []const u8, dir: Io.Dir, cases: []const []const u8, lane: Lane, scratch: []const u8, shared: []const u8) !void {
+    const wanted = try warmsOf(arena, io, dir, cases, lane);
+    if (std.mem.indexOfScalar(bool, &wanted, true) == null) return;
+    const root = try std.fs.path.join(arena, &.{ scratch, "warm" });
+    const cwd = Io.Dir.cwd();
+    try cwd.createDirPath(io, try std.fs.path.join(arena, &.{ root, "library/src" }));
+    try cwd.writeFile(io, .{ .sub_path = try std.fs.path.join(arena, &.{ root, "main.kova" }), .data = "fn main() {}\n" });
+    try cwd.writeFile(io, .{ .sub_path = try std.fs.path.join(arena, &.{ root, "library/kova.toml" }), .data = "name = \"warm\"\nversion = \"0.1.0\"\n" });
+    try cwd.writeFile(io, .{ .sub_path = try std.fs.path.join(arena, &.{ root, "library/src/warm.kova" }), .data = "// Does nothing.\nexport fn warm_nothing() {}\n" });
+    const cache = try std.fs.path.join(arena, &.{ root, "cache" });
+    try shareCCache(arena, io, cache, shared);
+    var env = try environ.clone(arena);
+    try env.put("XDG_CACHE_HOME", cache);
+    try env.put("TMPDIR", root);
+    try env.put("LC_ALL", "C");
+    try env.put(native_protocol.every_std_c, "1");
+    // What the stamps are of: the objects a build makes are of `kova`'s `std` and of the C
+    // compiler `$CC` and `$PATH` find.
+    const stat = try cwd.statFile(io, kova, .{});
+    var key: std.hash.Wyhash = .init(0);
+    key.update(std.mem.asBytes(&stat.inode));
+    key.update(std.mem.asBytes(&stat.size));
+    key.update(std.mem.asBytes(&stat.mtime.nanoseconds));
+    for ([_][]const u8{ "CC", "PATH" }) |name| {
+        key.update(environ.get(name) orelse "");
+        key.update("\x00");
+    }
+    for (Warm.all, wanted, 0..) |w, want, i| if (want) {
+        var one = key;
+        one.update(std.mem.asBytes(&i));
+        const stamp = try std.fmt.allocPrint(arena, "{s}/warm-{x:0>16}", .{ shared, one.final() });
+        const held = try cwd.createFile(io, stamp, .{ .read = true, .truncate = false, .lock = .exclusive });
+        defer held.close(io);
+        if ((try held.stat(io)).size != 0) continue;
+        const out_dir = try std.fmt.allocPrint(arena, "--out-dir={s}/out-{d}", .{ root, i });
+        const argv = try std.mem.concat(arena, []const u8, &.{
+            &.{ kova, "build", out_dir, "--release" },
+            if (w.sanitize) |s| &.{s} else &.{},
+            &.{try std.fs.path.join(arena, &.{ root, if (w.library) "library" else "main.kova" })},
+        });
+        const sample: timing.Sample = .start(io, .children);
+        const result = try temp.run(arena, io, .{ .argv = argv, .cwd = .{ .path = root }, .environ_map = &env });
+        const cost = sample.elapsed(io);
+        const shown = try std.fmt.allocPrint(arena, "build --release{s}{s} ({s})", .{ if (w.sanitize != null) " " else "", w.sanitize orelse "", if (w.library) "a library" else "a program" });
+        if (!result.term.success()) {
+            try err.print("shared C: `kova {s}` failed ({f}); its cases compile their own:\n{s}{s}", .{ shown, result.term, result.stdout, result.stderr });
+            continue;
+        }
+        try err.print("shared C: `kova {s}`: {d:.1}s wall, {d:.1}s CPU\n", .{ shown, Pool.seconds(cost.wall_us), Pool.seconds(cost.cpu_us orelse 0) });
+        try held.writeStreamingAll(io, "built\n");
+    };
+    try err.flush();
+}
+
+test "warmSharedC: a failing build leaves the C to the cases" {
+    const io = std.testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    try tmp.dir.createDirPath(io, "shared");
+    const shared = try std.fs.path.join(arena, &.{ root, "shared" });
+    // A `kova` whose every build fails, as one would where only the build of every module's
+    // C does (a module no case of the run calls), or where the machine can't build the flags.
+    try tmp.dir.writeFile(io, .{ .sub_path = "kova", .data = "#!/bin/sh\necho refused >&2\nexit 1\n", .flags = .{ .permissions = .executable_file } });
+    var env: std.process.Environ.Map = .init(arena);
+    try env.put("PATH", "/usr/bin:/bin");
+    var said: Io.Writer.Allocating = .init(arena);
+    // Two runs, each with its scratch, sharing the cache.
+    for ([_][]const u8{ "run1", "run2" }) |run| {
+        try tmp.dir.createDirPath(io, run);
+        try warmSharedC(arena, io, &env, &said.writer, try std.fs.path.join(arena, &.{ root, "kova" }), tmp.dir, &.{"case"}, .@"sanitized-runtime", try std.fs.path.join(arena, &.{ root, run }), shared);
+    }
+    // Said each time, and no stamp: the next run tries again.
+    try std.testing.expectEqual(2, std.mem.count(u8, said.written(), "refused"));
+    var stamps: usize = 0;
+    var dir = try tmp.dir.openDir(io, "shared", .{ .iterate = true });
+    defer dir.close(io);
+    var it = dir.iterate();
+    while (try it.next(io)) |e| if (std.mem.startsWith(u8, e.name, "warm-")) {
+        stamps += 1;
+        try std.testing.expectEqual(0, (try dir.statFile(io, e.name, .{})).size);
+    };
+    try std.testing.expectEqual(1, stamps);
+}
+
 pub fn checkCgroupsOrReport(init: std.process.Init, name: []const u8, out: *Io.Writer) !?[]const u8 {
     return checkCgroups(init, name, out) catch |err| {
         try out.print("cases: {s} ({t}){s}\n", .{ case_group.requirement, err, case_group.remedy });
