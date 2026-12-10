@@ -103,7 +103,7 @@ Conversions are called on the target type. A number has no methods: write `f64.t
 ## Structs
 
 - A literal gives every field (`missing-field`), in declaration order (`field-order`), as `name: value`. No shorthand `P{ x }` and no `..other` update (`struct-update`).
-- A field default is a constant (`constant-value`): a number, `bool`, string, duration, array, `null` for an optional, or an enum variant with constant fields. A literal that leaves defaulted fields out ends with `..` (`missing-defaults`); `..` with nothing to fill is `redundant-defaults`.
+- A field default is a constant (`constant-value`): a number, `bool`, string, duration, array, `null` for an optional, or a struct or enum variant literal with constant fields, as in `start: Point = Point{ x: 0, y: 0 },`. A literal that leaves defaulted fields out ends with `..` (`missing-defaults`); `..` with nothing to fill is `redundant-defaults`.
 - A field without `pub` is visible only in its module; a literal compiles only where every field is visible (`private-field`), so other modules call a function such as `T.new(...)`.
 - `let p` is deeply immutable: `p.x = 1` needs `var p`.
 - Functions are declared the way they are called: `fn T.new(...) T` (`T.new(...)`), `fn (p: T).f()` (`p.f()`), `fn (p: mut T)->f()` (`p->f()`), `fn (p: own T).f()` (`(own p).f()`). Write the type's name, not `Self` (`self-type`). Which functions must be declared on a type (`attach`): `kova doc modules#modules`.

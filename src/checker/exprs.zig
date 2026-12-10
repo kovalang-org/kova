@@ -474,9 +474,9 @@ fn constForm(c: *Checker, e: *const ast.Expr, want: Type, context: enum { decl, 
         },
         .field => |f| if (typeLimit(e) != null or try written_types.primitiveNamed(c, f.object) != null or
             (c.table.resolving == null and f.object.kind == .name and c.namesType(f.object.kind.name))) return true,
-        .struct_lit => |lit| if ((context == .decl and c.table.resolving == null) or
-            (context == .field and lit.variant != null))
-        {
+        // A struct or variant of constants, but not in an array length, which is worked
+        // out before any struct's fields are.
+        .struct_lit => |lit| if (c.table.resolving == null) {
             var ok = true;
             for (lit.fields) |f| ok = try constForm(c, f.value, .err, context) and ok;
             return ok;
@@ -579,6 +579,7 @@ fn fold(c: *Checker, v: *const C.Expr, types: FoldTypes) error{OutOfMemory}!?*C.
     if (t == .err) return null;
     switch (v.kind) {
         .struct_lit => |record| if (!c.isStdType(t, "std::Duration")) {
+            if (try heapField(c, c.table.types()[t.namedIndex().?].record(), record.loc, "struct", "remove the default and give the field in the literal")) return null;
             var folded = record;
             folded.fields = try foldItems(c, record.fields, types) orelse return null;
             return c.new(t, .{ .struct_lit = folded });
@@ -586,11 +587,7 @@ fn fold(c: *Checker, v: *const C.Expr, types: FoldTypes) error{OutOfMemory}!?*C.
         .null => return c.new(t, v.kind),
         .wrap => |inner| return c.new(t, .{ .wrap = try fold(c, inner, types) orelse return null }),
         .variant => |variant| {
-            const r = c.table.types()[t.namedIndex().?].variantRecord(variant.index);
-            for (r.fields) |f| if (f.indirect) {
-                try c.report(locOffset(c, variant.loc.?), "field-default", try c.print("this variant's `indirect` field `{s}` needs a heap allocation, which `..` never hides", .{f.name}), "choose a variant with no allocation, or remove the default and give the field in the literal");
-                return null;
-            };
+            if (try heapField(c, c.table.types()[t.namedIndex().?].variantRecord(variant.index), variant.loc, "variant", "choose a variant with no allocation, or remove the default and give the field in the literal")) return null;
             var folded = variant;
             folded.fields = try foldItems(c, variant.fields, types) orelse return null;
             return c.new(t, .{ .variant = folded });
@@ -612,6 +609,17 @@ fn fold(c: *Checker, v: *const C.Expr, types: FoldTypes) error{OutOfMemory}!?*C.
             break :blk try c.new(t, v.kind);
         },
     };
+}
+
+/// Reports the first `indirect` field of `r`, a struct or variant built at `at`: a
+/// constant never allocates. A constant's own type is refused before (see
+/// `notConstType`), so this is a field default's.
+fn heapField(c: *Checker, r: Record, at: ?C.Loc, what: []const u8, fix: []const u8) !bool {
+    for (r.fields) |f| if (f.indirect) {
+        try c.report(locOffset(c, at.?), "field-default", try c.print("this {s}'s `indirect` field `{s}` needs a heap allocation, which `..` never hides", .{ what, f.name }), fix);
+        return true;
+    };
+    return false;
 }
 
 fn foldItems(c: *Checker, values: []const *C.Expr, types: FoldTypes) !?[]*C.Expr {

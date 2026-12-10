@@ -212,7 +212,7 @@ fn (t: mut Tree)->bump(by: i64) {
 ## Struct field defaults
 
 - **A struct field may declare a constant default**: `head_time: std::Duration = 10s,`. The default sits on the field it describes, where a reader of the `struct` sees it.
-- **A default is any constant value of the field's type** ([`const`](modules.md)), a variant with constant fields or a present optional included. It can't call a function, allocate or do I/O. With `idle: ?std::Duration = 30s,` the timeout is on by default and a caller writes `idle: null` to turn it off, with no sentinel like Go's `ReadTimeout: 0`.
+- **A default is any constant value of the field's type** ([`const`](modules.md)), a struct or variant literal with constant fields or a present optional included. It can't call a function, allocate or do I/O. With `idle: ?std::Duration = 30s,` the timeout is on by default and a caller writes `idle: null` to turn it off, with no sentinel like Go's `ReadTimeout: 0`.
 - **A literal that omits defaulted fields ends with `..`**: `http::Limits{ .. }`, `http::Limits{ grace: 30s, .. }`. Nothing is filled in unseen: `..` marks in a diff that fields take their defaults, and a literal without it stays exhaustive when a defaulted field is added. A field with no default is required even with `..`, and `..` with nothing to fill doesn't compile.
 - **A private field's default serves only its module**: it never lets outside code build the struct with `T{ .. }`.
 - **Options structs declare defaults instead of constructors.** `std`'s, such as `http::Limits`, have no `.standard()` or `.zero()`: `Limits{ grace: 30s, .. }` is the one way.

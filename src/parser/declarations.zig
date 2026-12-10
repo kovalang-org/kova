@@ -291,8 +291,9 @@ pub fn parseConstraints(p: *Parser) Error![]ast.Path {
 /// layout: each variant ends with `,`, the last one optionally. A variant's fields are
 /// read as a struct's are. Braces with no fields in them are reported.
 fn parseVariants(p: *Parser, kw: Token) Error![]ast.Variant {
+    const paren_depth = p.paren_depth;
+    defer p.paren_depth = paren_depth;
     p.paren_depth += 1;
-    defer p.paren_depth -= 1;
     var variants: std.ArrayList(ast.Variant) = .empty;
     while (p.peek().tag != .r_brace) {
         if (p.peek().tag == .eof) return p.fail(kw.start, "this enum has no closing `}`", "add `}` after its last variant");
@@ -338,8 +339,9 @@ fn variantValue(p: *Parser, name: ast.Name) Error!void {
 fn tuplePayload(p: *Parser, name: ast.Name) Error![]ast.Field {
     const before = p.lastEnd();
     const open = p.advance();
+    const paren_depth = p.paren_depth;
+    defer p.paren_depth = paren_depth;
     p.paren_depth += 1;
-    defer p.paren_depth -= 1;
     // The names come first, so a type's own error, as `Box<T>`'s, names its field as the
     // fix does: the labels, and whether there is one type, up to the `)`.
     var labels: std.ArrayList([]const u8) = .empty;
@@ -400,8 +402,10 @@ fn tuplePayload(p: *Parser, name: ast.Name) Error![]ast.Field {
 /// The fields of a struct or of a variant, after its `{`, and the `}`. A newline inside
 /// the braces is layout: each field ends with `,`, the last one optionally.
 fn parseFields(p: *Parser, kw: Token, of: enum { @"struct", variant }) Error![]ast.Field {
+    // Restored, not decremented: a literal skipped after a syntax error resets the depth.
+    const paren_depth = p.paren_depth;
+    defer p.paren_depth = paren_depth;
     p.paren_depth += 1;
-    defer p.paren_depth -= 1;
     var fields: std.ArrayList(ast.Field) = .empty;
     // A mark above the field had an error.
     var marked = false;
