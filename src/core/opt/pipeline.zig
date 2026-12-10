@@ -47,28 +47,13 @@ pub const Config = struct {
         return c.passes.count() != 0;
     }
 
-    /// The release default; `beyond` adds the beyond-baseline switches
-    /// (src/design/optimiser.md, "Beyond the baseline").
-    pub fn release(beyond: bool) Config {
-        var c: Config = .{ .passes = .full, .simplify = .{ .@"open-frame-leaves" = beyond, .@"known-joins" = beyond }, .select_reductions = beyond, .defer_copy = true, .argument_leaves = true, .lane_loads = beyond, .recursive_large = beyond, .owner_result_home = beyond, .optional_result_home = beyond, .tagged_return_home = true, .drop_spliced = beyond };
-        if (!beyond) {
-            c.passes.remove(.@"forward-snapshots");
-            c.passes.remove(.@"path-leaves");
-            c.passes.remove(.@"hoist-invariants");
-            c.passes.remove(.@"optional-miss");
-        }
-        return c;
-    }
+    /// The release default: every pass, rule and switch.
+    pub const release: Config = .{ .passes = .full, .simplify = .{ .@"open-frame-leaves" = true, .@"known-joins" = true }, .select_reductions = true, .defer_copy = true, .argument_leaves = true, .lane_loads = true, .recursive_large = true, .owner_result_home = true, .optional_result_home = true, .tagged_return_home = true, .drop_spliced = true };
 
-    /// `KOVA_INTERNAL_OPT`: `off`, `baseline` (the release default without
-    /// the beyond-baseline switches), or names separated by commas: a pass,
-    /// a rule or switch, or `simplify.<part>` to run simplify with only the
+    /// `KOVA_INTERNAL_OPT`: `off`, or names separated by commas: a pass, a
+    /// rule or switch, or `simplify.<part>` to run simplify with only the
     /// parts named.
     pub fn parse(c: *Config, text: []const u8) error{UnknownPass}!void {
-        if (std.mem.eql(u8, text, "baseline")) {
-            c.* = .release(false);
-            return;
-        }
         c.passes = .empty;
         c.dev_operators = false;
         c.select_reductions = false;
@@ -304,29 +289,19 @@ test "KOVA_INTERNAL_OPT turns passes off or names them and simplify's parts" {
     try std.testing.expect(!c.defer_copy and !c.argument_leaves and !c.owner_result_home);
     try c.parse("select.reductions");
     try std.testing.expect(c.select_reductions and c.passes.contains(.select));
-    try c.parse("baseline");
-    try std.testing.expect(!c.select_reductions and Config.release(true).select_reductions);
-    try std.testing.expectEqualDeep(Config.release(false), c);
-    try std.testing.expect(c.defer_copy and c.argument_leaves and !c.owner_result_home);
-    try std.testing.expect(Config.release(true).owner_result_home);
-    try std.testing.expect(Config.release(true).optional_result_home and !c.optional_result_home);
-    try std.testing.expect(Config.release(true).passes.contains(.@"hoist-invariants") and !c.passes.contains(.@"hoist-invariants"));
-    try std.testing.expect(Config.release(true).passes.contains(.@"path-leaves") and !c.passes.contains(.@"path-leaves"));
-    try std.testing.expect(Config.release(true).lane_loads and Config.release(true).recursive_large and !c.recursive_large);
+    try std.testing.expectError(error.UnknownPass, c.parse("baseline"));
     try c.parse("forward-snapshots.path-leaves");
     try std.testing.expect(c.passes.contains(.@"path-leaves") and c.passes.contains(.@"forward-snapshots") and !c.lane_loads);
     try c.parse("forward-snapshots.lane-loads");
     try std.testing.expect(c.lane_loads and c.passes.contains(.@"path-leaves"));
     try c.parse("inline.recursive");
     try std.testing.expect(c.recursive_large and c.passes.contains(.@"inline") and !c.drop_spliced);
-    try std.testing.expect(Config.release(true).drop_spliced and !Config.release(false).drop_spliced);
     try c.parse("inline.drop-spliced");
     try std.testing.expect(c.drop_spliced and c.passes.contains(.@"inline"));
     try c.parse("forward-snapshots");
     try std.testing.expect(!c.passes.contains(.@"path-leaves"));
     try c.parse("optional-result-home");
     try std.testing.expect(c.optional_result_home and !c.owner_result_home);
-    try std.testing.expect(Config.release(true).simplify.@"open-frame-leaves");
     try std.testing.expect(!c.simplify.@"open-frame-leaves");
     try c.parse("simplify.open-frame-leaves");
     try std.testing.expect(c.simplify.reuse and c.simplify.@"open-frame-leaves" and !c.simplify.fold);

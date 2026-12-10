@@ -25,8 +25,7 @@ def setUpModule():
 def config(counter_runs=1):
     lanes = {lane: dict(rev=bp.BASE_REV, mode='ReleaseFast', zig='0.17.1', kova=f'/kova/{lane}/bin/kova')
              for lane in bp.LANES}
-    return dict(lanes=lanes, pairs=3, quiet=False, date='today', counter_runs=counter_runs,
-                switches_on=False, new_release_env={'KOVA_INTERNAL_OPT': 'baseline'})
+    return dict(lanes=lanes, pairs=3, quiet=False, date='today', counter_runs=counter_runs)
 
 
 def perf_output(argv, n):
@@ -196,7 +195,7 @@ class BaselinePairTest(unittest.TestCase):
                     self.assertIn(message, err.getvalue())
                     self.assertFalse((root / 'out').exists())
 
-    def test_other_base_revision_builds_its_own_sources_with_the_candidate_release_setting(self):
+    def test_other_base_revision_builds_its_own_sources(self):
         names = ['raytrace', 'nbody', 'spectralnorm', 'mandelbrot']
         archived = {}
 
@@ -206,8 +205,7 @@ class BaselinePairTest(unittest.TestCase):
                 if path.endswith('/kova'):
                     bp.build_cost.stage(bp.ROOT / path, dest / path, ('**/*.kova', 'kova.toml'))
 
-        conf = dict(config(), rows=[f'{name}-main' for name in names], builds=names,
-                    base_release_env=config()['new_release_env'])
+        conf = dict(config(), rows=[f'{name}-main' for name in names], builds=names)
         conf['lanes']['base']['rev'], conf['lanes']['new']['rev'] = 'start', 'candidate'
         with (TemporaryDirectory() as folder, redirect_stdout(io.StringIO()),
               patch.object(bp, 'archive', side_effect=archive), patch.object(bp, 'generator'),
@@ -217,15 +215,10 @@ class BaselinePairTest(unittest.TestCase):
             plan = bp.prepare(Path(folder), conf)
         self.assertEqual(plan['errors'], {})
         self.assertEqual(archived, {rev: {f'bench/{name}/kova' for name in names} for rev in ('start', 'candidate')})
-        envs = {(call.args[1], call.kwargs['release']): call.kwargs['env'].get(bp.OPT)
-                for call in compile_runtime.call_args_list}
-        self.assertEqual(envs, {('/kova/base/bin/kova', False): None, ('/kova/new/bin/kova', False): None,
-                                ('/kova/base/bin/kova', True): 'baseline', ('/kova/new/bin/kova', True): 'baseline'})
-        for name in names:
-            self.assertEqual([spec['release_env'] for spec in plan['builds'][name]['lanes'].values()],
-                             [conf['new_release_env']] * 2)
+        self.assertEqual({(call.args[1], call.kwargs['release']) for call in compile_runtime.call_args_list},
+                         {(f'/kova/{lane}/bin/kova', release) for lane in bp.LANES for release in (False, True)})
 
-    def test_cli_switches_on_builds_and_runs_only_release_runtime(self):
+    def test_cli_builds_and_runs_both_tiers_without_an_optimiser_override(self):
         def archive(dest, rev, paths):
             file, anchor, _ = bp.build_cost.KOVA_EDITS['sort']
             source = dest / 'bench/sort/kova' / file
@@ -255,37 +248,26 @@ class BaselinePairTest(unittest.TestCase):
             return dict(cpu_us=11, max_rss_kib=20)
 
         conf = config()
-        for switches_on in (False, True):
-            built, executed = {}, []
-            with (self.subTest(switches_on=switches_on), TemporaryDirectory() as folder, redirect_stdout(io.StringIO()),
-                  patch.dict(os.environ, KOVA_INTERNAL_OPT='off'), patch.object(bp, 'no_core_dumps'),
-                  patch.object(bp, 'capture', return_value=bp.BASE_REV), patch.object(bp, 'archive', side_effect=archive),
-                  patch.object(bp, 'generator'), patch.object(bp.inputs, 'tools', return_value={}),
-                  patch.object(bp.inputs, 'build_launcher', return_value={'exe': 'launcher'}),
-                  patch.object(bp, 'uptime', return_value=LOAD), patch.object(bp.build_cost, 'uptime', return_value=LOAD),
-                  patch.object(bp.build_cost, 'scope', side_effect=scope), patch.object(bp.sp, 'run', side_effect=run),
-                  patch.object(bp, 'install', side_effect=[conf['lanes'][lane] for lane in bp.LANES])):
-                out = Path(folder) / 'results'
-                argv = [bp.SCRIPT[-1], str(out), '--base', 'base', '--new', 'new', '--pairs', '1', '--counter-runs', '0',
-                        '--only', 'sort', *(['--switches-on'] if switches_on else [])]
-                with patch.object(bp.sys, 'argv', argv):
-                    self.assertEqual(bp.main(), 0)
-                receipt = bp.read(out / 'receipt.json')
-                self.assertEqual(receipt['config']['switches_on'], switches_on)
-                self.assertEqual(receipt['config']['new_release_env'], {} if switches_on else conf['new_release_env'])
-                text = (out / 'REPORT.md').read_text()
-                if switches_on:
-                    self.assertEqual(built, {('base', 'release'): None, ('new', 'release'): None})
-                    self.assertEqual(set(receipt['groups']), {'run/release/sort-main'})
-                    self.assertIn('not a parity verdict', text)
-                else:
-                    self.assertEqual(built, {('base', 'dev'): None, ('new', 'dev'): None,
-                                             ('base', 'release'): None, ('new', 'release'): 'baseline'})
-                    self.assertEqual(set(receipt['groups']), {f'{kind}/{tier}/{row}' for tier in bp.TIERS
-                                                              for kind, row in [('build', 'sort'), ('run', 'sort-main')]})
-                    self.assertIn('KOVA_INTERNAL_OPT=baseline', text)
-                self.assertEqual(executed, [out / 'runtime' / lane / tier / 'sort' for tier in bp.TIERS
-                                            for lane in bp.LANES if (lane, tier) in built])
+        built, executed = {}, []
+        with (TemporaryDirectory() as folder, redirect_stdout(io.StringIO()),
+              patch.dict(os.environ, KOVA_INTERNAL_OPT='off'), patch.object(bp, 'no_core_dumps'),
+              patch.object(bp, 'capture', return_value=bp.BASE_REV), patch.object(bp, 'archive', side_effect=archive),
+              patch.object(bp, 'generator'), patch.object(bp.inputs, 'tools', return_value={}),
+              patch.object(bp.inputs, 'build_launcher', return_value={'exe': 'launcher'}),
+              patch.object(bp, 'uptime', return_value=LOAD), patch.object(bp.build_cost, 'uptime', return_value=LOAD),
+              patch.object(bp.build_cost, 'scope', side_effect=scope), patch.object(bp.sp, 'run', side_effect=run),
+              patch.object(bp, 'install', side_effect=[conf['lanes'][lane] for lane in bp.LANES])):
+            out = Path(folder) / 'results'
+            argv = [bp.SCRIPT[-1], str(out), '--base', 'base', '--new', 'new', '--pairs', '1', '--counter-runs', '0',
+                    '--only', 'sort']
+            with patch.object(bp.sys, 'argv', argv):
+                self.assertEqual(bp.main(), 0)
+            receipt = bp.read(out / 'receipt.json')
+            self.assertEqual(built, {(lane, tier): None for lane in bp.LANES for tier in bp.TIERS})
+            self.assertEqual(set(receipt['groups']), {f'{kind}/{tier}/{row}' for tier in bp.TIERS
+                                                      for kind, row in [('build', 'sort'), ('run', 'sort-main')]})
+            self.assertIn('`KOVA_INTERNAL_OPT` is unset for every build', (out / 'REPORT.md').read_text())
+            self.assertEqual(executed, [out / 'runtime' / lane / tier / 'sort' for tier in bp.TIERS for lane in bp.LANES])
 
     def test_perf_keeps_user_only_fallback_and_zero_misses(self):
         with TemporaryDirectory() as folder:
@@ -324,7 +306,7 @@ class BaselinePairTest(unittest.TestCase):
             self.assertEqual(argv[:2], ['perf', 'stat'])
             self.assertIn('{' + ','.join(bp.EVENTS) + '}', argv)
             self.assertEqual(argv[-3:-1], ['build', '--release'])
-            self.assertEqual(env.get('KOVA_INTERNAL_OPT'), 'baseline' if argv[-4] == '/kova/new/bin/kova' else None)
+            self.assertNotIn('KOVA_INTERNAL_OPT', env)
             phase = (Path(argv[-1]) / 'main').read_text()
             cache = Path(env['XDG_CACHE_HOME'])
             self.assertEqual(cache.exists(), phase == 'edit')
@@ -343,8 +325,7 @@ class BaselinePairTest(unittest.TestCase):
             (source / 'main').write_text('cold')
             spec = dict(source=str(source), binary='app', edit=('main', 'cold', 'edit'))
             conf = config()
-            new = dict(spec, release_env=conf['new_release_env'])
-            plan = dict(builds={'app': {'lanes': {'base': spec, 'native': new}}}, runtime={}, errors={})
+            plan = dict(builds={'app': {'lanes': {'base': spec, 'native': spec}}}, runtime={}, errors={})
             bp.save(out / 'config.json', conf)
             bp.save(out / 'plan.json', plan)
             result = bp.measure(out, conf, plan, gid, False)

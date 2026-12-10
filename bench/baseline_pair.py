@@ -171,8 +171,6 @@ def prepare(out, conf):
     # Never inherit an optimiser override into a compiler build.
     base_env = dict(os.environ)
     base_env.pop(OPT, None)
-    release_envs = dict(base=conf.get('base_release_env', {}), new=conf['new_release_env'])
-    tiers = ('release',) if conf['switches_on'] else TIERS
 
     # Runtime: build the staged source in each lane and selected tier.
     found = {lane: list(paired_runs.packages(out / 'runtime' / lane, conf['rows'], trees[lane] / 'bench', write[lane]))
@@ -183,18 +181,16 @@ def prepare(out, conf):
             errors.update((key, f'sources differ beyond spelling: {", ".join(diff)}') for key in keys)
             continue
         for lane, source in zip(LANES, (base, new)):
-            for tier in tiers:
-                release = tier == 'release'
-                env = base_env | release_envs[lane] if release else base_env
+            for tier in TIERS:
                 try:
                     exe = compile_runtime(out / 'runtime' / lane / tier / name, lanes[lane]['kova'], source,
-                                          env=env, release=release)
+                                          env=base_env, release=tier == 'release')
                 except (OSError, ValueError, sp.SubprocessError) as e:
                     errors.update((key, f'{lane} {tier}: {e}') for key in keys)
                     exe = None
                 for key in keys:
                     exes.setdefault(key, {}).setdefault(tier, []).append(exe)
-        print(f'{name}: built {len(LANES) * len(tiers)} executables', flush=True)
+        print(f'{name}: built {len(LANES) * len(TIERS)} executables', flush=True)
     rows = [key for key in conf['rows'] if key in exes and key not in errors]
     actions, launcher = paired_runs.plan_actions(out, rows)
     for key in rows:
@@ -219,8 +215,6 @@ def prepare(out, conf):
             errors[name] = f'sources differ beyond spelling: {", ".join(diff)}'
         if name not in errors:
             # build_cost names the candidate lane `native` and the compared one `base`.
-            for lane in LANES:
-                specs[lane]['release_env'] = release_envs[lane]
             builds[name] = dict(lanes={'base': specs['base'], 'native': specs['new']}, errors={}, excluded={})
     return dict(runtime=actions, builds=builds, errors=errors, launcher=launcher, tools=inputs.tools())
 
@@ -475,12 +469,6 @@ def report(out, counter_failure=None):
     ends = [r['load_end'] for r in results.values()]
     loads = [load(x) for x in starts + ends]
     lanes = conf['lanes']
-    mode = ('Switches on: release runtime only; `KOVA_INTERNAL_OPT` unset for both compilers. '
-            'Thresholds below are for context, not a parity verdict.' if conf['switches_on'] else
-            f'Baseline parity: release builds of both compilers use `{OPT}={conf["new_release_env"][OPT]}`; '
-            f'`{OPT}` is unset for dev builds.' if conf.get('base_release_env') else
-            f'Baseline parity: candidate release builds use `{OPT}={conf["new_release_env"][OPT]}`; '
-            f'`{OPT}` is unset for the frozen base and candidate dev builds.')
     text = '\n\n'.join([
         '# Baseline pair',
         f'{conf["date"]}. Base `{lanes["base"]["rev"][:9]}` ({lanes["base"]["mode"]}, Zig {lanes["base"]["zig"]}) and '
@@ -490,7 +478,7 @@ def report(out, counter_failure=None):
         f'the order alternates per pair. CPU is user plus system; compile RSS is the largest process RSS, runtime RSS '
         f'the program\'s peak RSS. Δ is the median of per-pair new/base − 1. Verdict: ok ≤ +5%, over above; close: within 2 '
         f'points of +5% on either side. Bar: no row over +5% and no median increase across rows.',
-        mode,
+        f'Both compilers build as shipped: `{OPT}` is unset for every build.',
         f'Load average (1 min): {load(starts[0]) if starts else "—"} at start, {load(ends[-1]) if ends else "—"} at '
         f'end, {min(loads, default=0):.1f}–{max(loads, default=0):.1f} across chunks.',
         *memory_report(list(results.items()), conf.get('bench_mode', 'auto')),
@@ -579,12 +567,10 @@ def main():
     p.add_argument('--base', type=Path, required=True, metavar='PREFIX', help='baseline install of --base-rev')
     p.add_argument('--base-rev', default=BASE_REV, metavar='SHA',
                    help=f'baseline revision (default {BASE_REV[:9]}); another revision builds its own sources of every '
-                   'package and its release rows with the candidate\'s optimiser setting')
+                   'package')
     p.add_argument('--only', nargs='+', action='extend', metavar='ROW',
                    help='runtime rows or packages (scoreboard names, build_scale/10k, build_scale/100k) and build rows ('
                    + ', '.join(BUILD_ROWS) + '); a package name selects both')
-    p.add_argument('--switches-on', action='store_true',
-                   help='compare release runtime only with default candidate release optimisations')
     p.add_argument('--pairs', type=int, default=3)
     p.add_argument('--counter-runs', type=int, default=1, metavar='N',
                    help='separate perf runs per lane and row (default: 1; 0 to skip)')
@@ -607,16 +593,10 @@ def main():
         rows, builds = selection(args.only)
     except (OSError, ValueError) as e:
         p.exit(2, f'baseline_pair: {e}\n')
-    if args.switches_on:
-        if not rows:
-            p.error('--switches-on requires at least one runtime row')
-        builds = []
     out = args.output.resolve()
     out.mkdir(parents=True)
-    new_release_env = {} if args.switches_on else {OPT: 'baseline'}
     conf = dict(lanes=lanes, rows=rows, builds=builds, pairs=args.pairs, smoke=args.smoke,
-                counter_runs=args.counter_runs, quiet=args.quiet, switches_on=args.switches_on,
-                new_release_env=new_release_env, base_release_env={} if base_rev == BASE_REV else new_release_env,
+                counter_runs=args.counter_runs, quiet=args.quiet,
                 bench_mode=os.environ.get('KOVA_BENCH_MODE', 'auto'), date=time.strftime('%Y-%m-%d %H:%M %z'),
                 checkout=capture('git', '-C', ROOT, 'rev-parse', 'HEAD'), argv=sys.argv[1:])
     save(out / 'config.json', conf)
