@@ -635,8 +635,13 @@ fn writablePlace(c: *Checker, l: ast.Local, place: *const ast.Expr, how: How, de
     // The name's type is the place's own, past the narrowings of the place itself:
     // `?Person` of a narrowed `job.owner`, as `f(mut job.owner)` borrows it for a
     // `?Person`. A type written on the name is that one: the narrowed `Person` is refused.
+    // A `?mut V`'s optional is no storage: narrowed, the name is a second name of the `V`.
     var base = v;
-    while (base.kind == .payload) base = base.kind.payload;
+    while (base.kind == .payload and maybePlace(c, base.kind.payload) == null) base = base.kind.payload;
+    if (maybePlace(c, base)) |i| {
+        try maybeWhole(c, inner, i, false, how);
+        return null;
+    }
     const want = base.type;
     if (want == .err) return null;
     if (!try checkWritableType(c, l, declared, base, false, if (base != v) "; this `let` ends the narrowing" else "")) return null;
@@ -3198,6 +3203,10 @@ pub fn borrowedRef(c: *Checker, place: *const ast.Expr, v: *C.Expr, want: Type, 
         return null;
     }
     const local = base.kind.local;
+    if (steps.items.len - (trailing - keep) == 0 and maybePlace(c, base) != null) {
+        try maybeWhole(c, inner, local, trailing > 0, how);
+        return null;
+    }
     const path = try c.pathOf(inner);
     c.locals.items[local].writes += 1;
     try logBorrow(c, path, inner.start, how);
@@ -3210,6 +3219,35 @@ pub fn borrowedRef(c: *Checker, place: *const ast.Expr, v: *C.Expr, want: Type, 
         .upcast => .{ .upcast = .{ .operand = ref, .borrowed = true } },
     }) else ref;
     return .{ .value = value, .borrowing = .{ .path = path, .keep = keep, .end = .{ .at = inner.start, .borrowed = .{ .span = .{ inner.start, inner.end }, .arrow = how.arrow } }, .steps = borrowed_steps } };
+}
+
+/// The local `e` reads where it is a `?mut V`, a name of a place a call hands out that may
+/// be absent; null for any other value.
+pub fn maybePlace(c: *Checker, e: *const C.Expr) ?u32 {
+    if (e.kind != .local) return null;
+    const b = c.locals.items[e.kind.local].binding orelse return null;
+    return if (b.maybe) e.kind.local else null;
+}
+
+/// Reports `inner`, the name of local `i`, a `?mut V`, borrowed whole as how says, as a
+/// place of its optional (design/memory.md, Names for places): the optional is no storage
+/// of its own, only whether the place is there, so a change through such a borrow would
+/// change the name, never the place. The `V` is named where a test shows it is there
+/// (`held`: one did, and the borrow wants the optional).
+fn maybeWhole(c: *Checker, inner: *const ast.Expr, i: u32, held: bool, how: How) !void {
+    const l = c.locals.items[i];
+    const item = try c.tn(l.type.item());
+    const what = try c.print("`{s}` is a `?mut {s}`, a place that may be absent, not a place that holds a `?{s}`", .{ l.name, item, item });
+    if (how.let) |n| {
+        try c.report(inner.start, "maybe-place", try c.print("{s}, so a writable `let` names its place only where a test shows it isn't null", .{what}), try c.guardFix(inner, .{ try c.print("write `let {s} = mut ", .{n}), try c.print("`, which names the `mut {s}` it holds", .{item}) }));
+        return;
+    }
+    const message = try c.print("{s}, so it can't be borrowed as the `mut ?{s}` that `{s}` takes for {s}", .{ what, item, how.callee, how.param });
+    const fix = if (held)
+        try c.print("here `{s}` is its present place, a `mut {s}`: pass `mut {s}` to a `mut {s}` parameter", .{ l.name, item, l.name, item })
+    else
+        try c.guardFix(inner, .{ "pass `mut ", try c.print("` to a `mut {s}` parameter", .{item}) });
+    try c.report(inner.start, "maybe-place", message, fix);
 }
 
 /// The type of the place local `i` and the first `n` of `steps` reach.

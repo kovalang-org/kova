@@ -73,9 +73,22 @@ pub fn placeReturn(c: *Checker, r: ast.Return, e: *const ast.Expr, ret: Type, k:
     }
     if (views.copyOrigin(try views.withinOfValue(c, inner, v))) |field|
         return views.offAlignmentReturn(c, e, field);
+    // A `?mut V`'s optional is no storage, only whether the place is there: handed out as
+    // `mut ?V`, a `null` written through it would change nothing.
+    if (sig.place != .maybe and v.type == ret and maybeValue(c, inner, v)) {
+        const item = try c.tn(ret.item());
+        try c.report(e.start, "maybe-place", try c.print("`{s}` is a `?mut {s}`, a place that may be absent, not a place that holds a `?{s}`, so `{s}` can't hand it out as `{s} in {s}`", .{ c.source(e), item, item, try c.named(sig), try resultText(c, sig.*), c.locals.items[k].name }), try c.print("hand out the place or none: make the result `?mut {s} in {s}`", .{ item, c.locals.items[k].name }));
+        return c.err_expr;
+    }
     const why = try notInside(c, inner, k) orelse {
         if (sig.iterator and v.type != ret and coerced.type == ret) {
             try c.report(e.start, "place-return", try c.print("`{s}` yields a writable place of type `{s}`, and converting `{s}` to that type would yield a copy, not a place", .{ try c.named(sig), try c.tn(ret), c.source(e) }), try c.print("yield a field or an item of `{s}` whose type is already `{s}`", .{ c.locals.items[k].name, try c.tn(ret) }));
+            return c.err_expr;
+        }
+        // A `?V` made of a `V` is a new value: the place holds a `V`, and a `null` has nowhere to go.
+        if (sig.place != .maybe and v.type != ret and coerced.type == ret and ret.isOptional() and ret.item() == v.type) {
+            const item = try c.tn(v.type);
+            try c.report(e.start, "place-return", try c.print("`{s}` returns `{s} in {s}`, a place that holds a `?{s}`, and `{s}` is a place that holds a `{s}`, so converting it would return a copy, not a place", .{ try c.named(sig), try resultText(c, sig.*), c.locals.items[k].name, item, c.source(e), item }), try c.print("hand out the `{s}`: make the result `mut {s} in {s}`", .{ item, item, c.locals.items[k].name }));
             return c.err_expr;
         }
         if (sig.iterator and coerced.type == ret) {
@@ -104,6 +117,13 @@ pub fn placeReturn(c: *Checker, r: ast.Return, e: *const ast.Expr, ret: Type, k:
     else if (c.table.list.isSlice(ret)) try c.print("return a place inside `{s}`, a field or an item of it, as `return {s}.…`; or return a read-only view: drop the `mut` from the result type, `{s} in {s}`", .{ m, m, try c.tn(ret), m }) else try c.print("return a place inside `{s}`, a field or an item of it, as `return {s}.…`; or return a copy: drop the `mut` from the result type, `{s}`", .{ m, m, try c.tn(ret) });
     try c.report(e.start, "place-return", try c.print("`{s}` returns `{s} in {s}`, a place inside `{s}` that the caller changes, and `{s}` is {s}", .{ try c.named(sig), written, m, m, x, why }), fix);
     return c.err_expr;
+}
+
+/// Whether `v`, `e` checked, is a place that may be absent, `?mut V`: a name of one or a
+/// call that hands one out.
+fn maybeValue(c: *Checker, e: *const ast.Expr, v: *const C.Expr) bool {
+    if (views.maybePlace(c, v) != null) return true;
+    return isPlaceCall(c, e) and v.kind == .call and c.table.sigs[v.kind.call.func].place == .maybe;
 }
 
 /// The loop body runs here and may replace the yielded value. Unlike a `return`,
