@@ -1,0 +1,924 @@
+// The DFAs of a program, each built whole when the pattern is made and only read afterwards, so
+// a `Regex` needs no cache and no lock. Three of them, as RE2 has (its `dfa.cc` is the design
+// followed here, on classes of code points rather than bytes):
+// - forward, leftmost-first: where the match ends, its threads in order of priority;
+// - reverse, over the reversed program: where the match that ends there starts, the leftmost;
+// - earliest: whether there is a match at all, which stops at the first.
+// A DFA that would pass its budget isn't built, and the searches it serves run the NFA
+// simulation instead.
+//
+// A state is the list of instructions its threads go on from, in order of priority, with what
+// the assertions need to know of the character before it, whether a match ended just before
+// it, and whether the unanchored start is still being tried. Its threads go on through their
+// empty steps only once the character after is known, as the NFA simulation does, so the
+// assertions see the same context in both engines and the two agree on every pattern.
+// (RE2 runs the empty steps it can before the next character is read and reruns those an
+// assertion held back; that can reorder threads, so `(?:\b|a)+` on `aa_aaaa` would match
+// `aa` there, where Go's and this NFA simulation match the empty text at 0.)
+import std
+import std::os
+import std::utf8
+
+// The most a DFA may take, past which it isn't built.
+struct Budget {
+    // States, the dead one included.
+    states: usize,
+    // Bytes: its transitions, and what building it holds (the states' instruction lists and
+    // the arrays of one entry per instruction).
+    bytes: usize,
+    // Steps of building it: an instruction reached while following a state's empty steps, a
+    // thread tried on a class, an instruction of a state looked up.
+    work: usize,
+}
+
+const BUDGET: Budget = Budget{ states: 4096, bytes: 4 << 20, work: 1 << 23 }
+
+// How a DFA treats its threads.
+enum DfaKind implements std::Equality {
+    // Leftmost-first: threads in order of priority; a match cuts those after it.
+    First,
+    // Every match of a start that is fixed: a set of threads, none cut. The reverse DFA's.
+    All,
+    // Whether there is a match: a set of threads; a match ends the search.
+    Earliest,
+}
+
+// A DFA ready to search. `trans[s + c]` is the state after state `s` on class `c`, a state
+// named by its first entry; column `stride - 1` is 1 where a match ends at the text's end
+// after `s`. State 0 is dead, and the states below `special` are those entered when a match
+// has just ended (the earliest DFA's one: a match was found). No transitions: no DFA.
+struct Dfa {
+    trans: List<u32>,
+    stride: usize,
+    special: usize,
+    // The start states by the context before the start, `context_index`: unanchored, then
+    // anchored at the start.
+    starts: [8]u32,
+    states: usize,
+}
+
+// No DFA: the searches it would serve run the NFA simulation.
+fn no_dfa() Dfa {
+    return Dfa{
+        trans: List<u32>.new(),
+        stride: 0,
+        special: 0,
+        starts: [0, 0, 0, 0, 0, 0, 0, 0],
+        states: 0,
+    }
+}
+
+fn (d: Dfa).built() bool {
+    return d.trans.len() > 0
+}
+
+// The four contexts a search can start in: the start of the text, after a line feed, after a
+// word character, after anything else.
+fn context_index(unit: u8) usize {
+    if (unit & UNIT_EDGE) != 0 {
+        return 0
+    }
+    if (unit & UNIT_NL) != 0 {
+        return 1
+    }
+    if (unit & UNIT_WORD) != 0 {
+        return 2
+    }
+    return 3
+}
+
+const CONTEXTS: [4]u8 = [UNIT_EDGE, UNIT_NL, UNIT_WORD, 0]
+
+// The first word of a state's key: the class flags of the character before it that its
+// assertions can tell apart, and these.
+const STATE_MATCH: u32 = 0x100
+const STATE_START: u32 = 0x200
+const STATE_SINK: u32 = 0x400
+
+const FAILED: u32 = 0xFFFFFFFF
+
+// Beside the `EMPTY_` bits of an instruction's assertions: a match is reached from it whatever
+// the context.
+const MATCHES_FREELY: u8 = 0x80
+
+struct Builder {
+    kind: DfaKind,
+    start: u32,
+    classes: usize,
+    stride: usize,
+    budget: Budget,
+    work: usize,
+    // Per instruction: the assertions reached from it by empty steps, and `MATCHES_FREELY`.
+    need: List<u8>,
+    // The classes in order of their flags, so the classes of one context come together.
+    class_order: List<u32>,
+    // Every state's key, one after another: its flags, then its instructions; state `s`'s
+    // from `key_at[s]` to `key_at[s + 1]`.
+    keys: List<u32>,
+    key_at: List<usize>,
+    // An open-addressed table of the states by their keys: a state plus 1, or 0.
+    slots: List<u32>,
+    // The transitions of the states found so far, `stride` a state.
+    next: List<u32>,
+    // Following empty steps: the instructions reached, `visited[pc] == visit`.
+    visited: List<u32>,
+    visit: u32,
+    stack: List<u32>,
+    // The rune instructions the threads of the state are at, in order of priority.
+    leaves: List<u32>,
+    // The set semantics' match among the leaves.
+    matched: bool,
+    // The next state's instructions, and those taken, `seen[pc] == stamp`.
+    target: List<u32>,
+    seen: List<u32>,
+    stamp: u32,
+    // The bytes building holds besides the keys and transitions.
+    fixed_bytes: usize,
+}
+
+// The DFA of kind `kind` for the program `insts`, which starts at `start`, with the start
+// states `unanchored` and `anchored` asks for (one of them stands in for the other where only
+// one is asked for); no DFA where it passes `budget`. `extra_bytes` is memory its building
+// holds already.
+fn build_dfa(
+    insts: []Inst,
+    bits: []u64,
+    alphabet: Alphabet,
+    start: u32,
+    kind: DfaKind,
+    unanchored: bool,
+    anchored: bool,
+    budget: Budget,
+    extra_bytes: usize,
+) Dfa {
+    let classes: usize = usize(alphabet.num_classes)
+    let size: usize = insts.len()
+    // need, visited, seen, and the predecessors `assertions_reached` builds.
+    let fixed: usize = extra_bytes + size * 17 + classes * 4
+    if fixed > budget.bytes || budget.states < 2 {
+        return no_dfa()
+    }
+    var order: List<u32> = List<u32>.new()
+    for flags in [0, UNIT_WORD, UNIT_NL, UNIT_WORD | UNIT_NL] {
+        for c in 0..<classes {
+            if alphabet.flags[c] == flags {
+                order->push(u32(c))
+            }
+        }
+    }
+    var b: Builder = Builder{
+        kind: kind,
+        start: start,
+        classes: classes,
+        stride: classes + 1,
+        budget: budget,
+        work: 0,
+        need: assertions_reached(insts),
+        class_order: own order,
+        keys: List<u32>.new(),
+        key_at: List<usize>.new(),
+        slots: List<u32>.filled(64, 0),
+        next: List<u32>.new(),
+        visited: List<u32>.filled(size, 0),
+        visit: 0,
+        stack: List<u32>.new(),
+        leaves: List<u32>.new(),
+        matched: false,
+        target: List<u32>.new(),
+        seen: List<u32>.filled(size, 0),
+        stamp: 0,
+        fixed_bytes: fixed,
+    }
+    b.key_at->push(0)
+    // State 0: dead. The earliest DFA's state 1: a match was found.
+    b.target->clear()
+    if b->intern(0) == FAILED {
+        return no_dfa()
+    }
+    if kind == DfaKind.Earliest && b->intern(STATE_SINK) == FAILED {
+        return no_dfa()
+    }
+    var starts: [8]u32 = [0, 0, 0, 0, 0, 0, 0, 0]
+    for half in 0..<2 {
+        let wanted: bool
+        if half == 0 {
+            wanted = unanchored
+        } else {
+            wanted = anchored
+        }
+        if !wanted {
+            continue
+        }
+        for i in 0..<4 {
+            b.target->clear()
+            let need: u8 = b.need[usize(start)]
+            var flags: u32 = u32(before_flags(CONTEXTS[i], need))
+            if half == 0 {
+                flags |= STATE_START
+            } else {
+                b.target->push(start)
+            }
+            let s: u32 = b->intern(flags)
+            if s == FAILED {
+                return no_dfa()
+            }
+            starts[half * 4 + i] = s
+        }
+    }
+    for i in 0..<4 {
+        if !unanchored {
+            starts[i] = starts[4 + i]
+        } else if !anchored {
+            starts[4 + i] = starts[i]
+        }
+    }
+    var s: usize = 0
+    for s + 1 < b.key_at.len() {
+        if !b->expand(insts, bits, alphabet.flags, s) {
+            return no_dfa()
+        }
+        s += 1
+    }
+    return b.finish(starts)
+}
+
+// The DFA of the states found: dead first, then those entered when a match ended (the
+// earliest DFA's sink), then the rest, each named by its first entry.
+fn (b: Builder).finish(starts_in: [8]u32) Dfa {
+    let count: usize = b.key_at.len() - 1
+    let stride: usize = b.stride
+    var number: List<u32> = List<u32>.filled(count, 0)
+    var placed: u32 = 1
+    for s in 1..<count {
+        let flags: u32 = b.keys[b.key_at[s]]
+        if (flags & (STATE_MATCH | STATE_SINK)) != 0 {
+            number[s] = placed
+            placed += 1
+        }
+    }
+    let special: usize = usize(placed) * stride
+    for s in 1..<count {
+        let flags: u32 = b.keys[b.key_at[s]]
+        if (flags & (STATE_MATCH | STATE_SINK)) == 0 {
+            number[s] = placed
+            placed += 1
+        }
+    }
+    var trans: List<u32> = List<u32>.filled(count * stride, 0)
+    for s in 0..<count {
+        let from: usize = s * stride
+        let to: usize = usize(number[s]) * stride
+        for c in 0..<b.classes {
+            trans[to + c] = number[usize(b.next[from + c])] * u32(stride)
+        }
+        trans[to + b.classes] = b.next[from + b.classes]
+    }
+    var starts: [8]u32 = [0, 0, 0, 0, 0, 0, 0, 0]
+    for i in 0..<8 {
+        starts[i] = number[usize(starts_in[i])] * u32(stride)
+    }
+    return Dfa{ trans: own trans, stride: stride, special: special, starts: starts, states: count }
+}
+
+// Fills in the transitions of state `s`; false where the DFA passes its budget.
+fn (b: mut Builder)->expand(insts: []Inst, bits: []u64, unit_flags: []u8, s: usize) bool {
+    let at: usize = b.key_at[s]
+    let end: usize = b.key_at[s + 1]
+    let flags: u32 = b.keys[at]
+    let row: usize = s * b.stride
+    if (flags & STATE_SINK) != 0 {
+        for c in 0..<b.stride {
+            b.next[row + c] = 1
+        }
+        return true
+    }
+    let before: u8 = u8(flags & 0xFF)
+    let start_alive: bool = (flags & STATE_START) != 0
+    var need: u8 = 0
+    for k in (at + 1)..<end {
+        need |= b.need[usize(b.keys[k])]
+    }
+    if start_alive {
+        need |= b.need[usize(b.start)]
+    }
+    // The threads' leaves depend on the class only through the context it makes.
+    var context: u16 = 0x100
+    var matched = false
+    for i in 0..<b.classes {
+        let c: usize = usize(b.class_order[i])
+        let ctx: u8 = empty_context(before, unit_flags[c]) & need
+        if u16(ctx) != context {
+            matched = b->closure(insts, s, ctx)
+            context = u16(ctx)
+        }
+        let t: u32 = b->step(insts, bits, c, unit_flags[c], matched, start_alive)
+        // Checked at each class, not each state: a state's classes times its threads can
+        // pass the cap a thousand times over.
+        if t == FAILED || b.work > b.budget.work {
+            return false
+        }
+        b.next[row + c] = t
+    }
+    let at_end: bool = b->closure(insts, s, empty_context(before, UNIT_EDGE) & need)
+    if at_end {
+        b.next[row + b.classes] = 1
+    } else {
+        b.next[row + b.classes] = 0
+    }
+    return b.work <= b.budget.work
+}
+
+// Follows the empty steps of state `s`'s threads under the assertions `ctx`, collecting the
+// rune instructions they reach in `leaves`, in order of priority; whether one reaches a
+// match. Leftmost-first and earliest stop at the match: the threads after it are cut.
+fn (b: mut Builder)->closure(insts: []Inst, s: usize, ctx: u8) bool {
+    b.leaves->clear()
+    b.matched = false
+    b.visit += 1
+    let at: usize = b.key_at[s]
+    let end: usize = b.key_at[s + 1]
+    for k in (at + 1)..<end {
+        if b->follow(insts, b.keys[k], ctx) {
+            return true
+        }
+    }
+    if (b.keys[at] & STATE_START) != 0 && b->follow(insts, b.start, ctx) {
+        return true
+    }
+    return b.matched
+}
+
+// `closure`'s walk from `pc`, as the NFA simulation's `add`: true where it reaches a match
+// that ends the closure.
+fn (b: mut Builder)->follow(insts: []Inst, pc_in: u32, ctx: u8) bool {
+    b.stack->clear()
+    b.stack->push(pc_in)
+    for let top = b.stack->pop() {
+        var pc: u32 = top
+        for {
+            if b.visited[usize(pc)] == b.visit {
+                break
+            }
+            b.visited[usize(pc)] = b.visit
+            b.work += 1
+            let inst: Inst = insts[usize(pc)]
+            match inst.op {
+                InstOp.Alt => {
+                    b.stack->push(inst.arg)
+                    pc = inst.out
+                }
+                InstOp.Empty => {
+                    if (u8(inst.arg) & ~ctx) != 0 {
+                        break
+                    }
+                    pc = inst.out
+                }
+                InstOp.Nop, InstOp.Capture => pc = inst.out
+                InstOp.Fail => break
+                InstOp.Match => {
+                    if b.kind != DfaKind.All {
+                        return true
+                    }
+                    b.matched = true
+                    break
+                }
+                _ => {
+                    b.leaves->push(pc)
+                    break
+                }
+            }
+        }
+    }
+    return false
+}
+
+// The state after the leaves on class `c`, whose flags are `unit`; `matched` where a match
+// ends before it. `FAILED` past the budget.
+fn (b: mut Builder)->step(
+    insts: []Inst,
+    bits: []u64,
+    c: usize,
+    unit: u8,
+    matched: bool,
+    start_alive: bool,
+) u32 {
+    if matched && b.kind == DfaKind.Earliest {
+        return 1
+    }
+    b.stamp += 1
+    b.target->clear()
+    b.work += b.leaves.len()
+    var cut = false
+    for i in 0..<b.leaves.len() {
+        let inst: Inst = insts[usize(b.leaves[i])]
+        if !inst.takes(bits, c) {
+            continue
+        }
+        // Past the steps that go one way whatever the context, so threads that meet there
+        // are one.
+        var out: u32 = inst.out
+        for insts[usize(out)].op == InstOp.Nop || insts[usize(out)].op == InstOp.Capture {
+            out = insts[usize(out)].out
+            b.work += 1
+        }
+        if out == 0 || b.seen[usize(out)] == b.stamp {
+            continue
+        }
+        b.seen[usize(out)] = b.stamp
+        b.target->push(out)
+        if (b.need[usize(out)] & MATCHES_FREELY) != 0 {
+            // A thread that matches at the next step whatever comes: the earliest DFA has
+            // found a match, and to the leftmost-first one the threads after it are cut, as
+            // that step would.
+            if b.kind == DfaKind.Earliest {
+                return 1
+            }
+            if b.kind == DfaKind.First {
+                cut = true
+                break
+            }
+        }
+    }
+    var flags: u32 = 0
+    if matched {
+        flags |= STATE_MATCH
+    }
+    var need: u8 = 0
+    if start_alive && !matched && !cut {
+        flags |= STATE_START
+        need = b.need[usize(b.start)]
+    }
+    if b.kind != DfaKind.First {
+        b.target->sort()
+    }
+    for pc in b.target {
+        need |= b.need[usize(pc)]
+    }
+    flags |= u32(before_flags(unit, need))
+    return b->intern(flags)
+}
+
+// Whether the rune instruction `inst` takes a character of class `c`.
+fn (inst: Inst).takes(bits: []u64, c: usize) bool {
+    match inst.op {
+        InstOp.RuneClass => return c == usize(inst.arg)
+        InstOp.RuneNotClass => return c != usize(inst.arg)
+        InstOp.RuneAny => return true
+        InstOp.RuneSet => return (bits[usize(inst.arg) + (c >> 6)] & (u64(1) << u64(c & 63))) != 0
+        _ => return false
+    }
+}
+
+// The class flags of the character before a state that its assertions `need` can tell apart:
+// a word character for `\b` and `\B`, the start of the text for `\A`, of a line for `(?m)^`.
+fn before_flags(unit: u8, need: u8) u8 {
+    var f: u8 = 0
+    if (need & (EMPTY_WORD_BOUNDARY | EMPTY_NO_WORD_BOUNDARY)) != 0 {
+        f |= unit & UNIT_WORD
+    }
+    if (need & EMPTY_BEGIN_TEXT) != 0 {
+        f |= unit & UNIT_EDGE
+    }
+    if (
+        (need & EMPTY_BEGIN_LINE) != 0
+        && (unit & (UNIT_EDGE | UNIT_NL)) != 0
+        && (f & UNIT_EDGE) == 0
+    ) {
+        f |= UNIT_NL
+    }
+    return f
+}
+
+// The state of key `flags` and the instructions in `target`, found or added; `FAILED` where
+// adding it passes the budget.
+fn (b: mut Builder)->intern(flags: u32) u32 {
+    var h: u64 = u64(flags) *% 0x9E3779B97F4A7C15
+    for pc in b.target {
+        h = (h ^ u64(pc)) *% 0x100000001B3
+    }
+    h = mix(h)
+    b.work += b.target.len() + 1
+    let mask: usize = b.slots.len() - 1
+    var i: usize = usize(h) & mask
+    for {
+        let id: u32 = b.slots[i]
+        if id == 0 {
+            break
+        }
+        let at: usize = b.key_at[usize(id - 1)]
+        let len: usize = b.key_at[usize(id)] - at
+        if len == b.target.len() + 1 && b.keys[at] == flags {
+            var same = true
+            for k in 0..<b.target.len() {
+                if b.keys[at + 1 + k] != b.target[k] {
+                    same = false
+                    break
+                }
+            }
+            if same {
+                return id - 1
+            }
+        }
+        i = (i + 1) & mask
+    }
+    let s: usize = b.key_at.len() - 1
+    let bytes: usize = (
+        b.fixed_bytes
+        + (s + 1) * (b.stride * 4 + 8)
+        + (b.keys.len() + b.target.len() + 1) * 4
+        + b.slots.len() * 4
+    )
+    if s + 1 > b.budget.states || bytes > b.budget.bytes {
+        return FAILED
+    }
+    b.keys->push(flags)
+    for pc in b.target {
+        b.keys->push(pc)
+    }
+    b.key_at->push(b.keys.len())
+    for _ in 0..<b.stride {
+        b.next->push(0)
+    }
+    b.slots[i] = u32(s + 1)
+    if 2 * (s + 1) > b.slots.len() {
+        b->grow()
+    }
+    return u32(s)
+}
+
+// Doubles the table of states.
+fn (b: mut Builder)->grow() {
+    let size: usize = b.slots.len() * 2
+    b.slots = List<u32>.filled(size, 0)
+    let mask: usize = size - 1
+    for s in 0..<(b.key_at.len() - 1) {
+        let at: usize = b.key_at[s]
+        var h: u64 = u64(b.keys[at]) *% 0x9E3779B97F4A7C15
+        for k in (at + 1)..<b.key_at[s + 1] {
+            h = (h ^ u64(b.keys[k])) *% 0x100000001B3
+        }
+        var i: usize = usize(mix(h)) & mask
+        for b.slots[i] != 0 {
+            i = (i + 1) & mask
+        }
+        b.slots[i] = u32(s + 1)
+    }
+}
+
+// For each instruction, the assertions an `Empty` instruction makes that it reaches by empty
+// steps: what a state's threads there need to know of the characters around them; and
+// `MATCHES_FREELY` where it reaches a match by empty steps that make no assertion.
+fn assertions_reached(insts: []Inst) List<u8> {
+    let size: usize = insts.len()
+    // Each instruction's predecessors by an empty step, grouped by instruction.
+    var first: List<u32> = List<u32>.filled(size + 1, 0)
+    for inst in insts {
+        match inst.op {
+            InstOp.Alt => {
+                first[usize(inst.out)] += 1
+                first[usize(inst.arg)] += 1
+            }
+            InstOp.Nop, InstOp.Capture, InstOp.Empty => first[usize(inst.out)] += 1
+            _ => {}
+        }
+    }
+    var total: u32 = 0
+    for pc in 0..=size {
+        let n: u32 = first[pc]
+        first[pc] = total
+        total += n
+    }
+    var fill: List<u32> = first.clone()
+    var preds: List<u32> = List<u32>.filled(usize(total), 0)
+    for pc in 0..<size {
+        let inst: Inst = insts[pc]
+        match inst.op {
+            InstOp.Alt => {
+                preds[usize(fill[usize(inst.out)])] = u32(pc)
+                fill[usize(inst.out)] += 1
+                preds[usize(fill[usize(inst.arg)])] = u32(pc)
+                fill[usize(inst.arg)] += 1
+            }
+            InstOp.Nop, InstOp.Capture, InstOp.Empty => {
+                preds[usize(fill[usize(inst.out)])] = u32(pc)
+                fill[usize(inst.out)] += 1
+            }
+            _ => {}
+        }
+    }
+    var need: List<u8> = List<u8>.filled(size, 0)
+    var stack: List<u32> = List<u32>.new()
+    for e in 0..<size {
+        let want: u8
+        if insts[e].op == InstOp.Empty {
+            want = u8(insts[e].arg)
+        } else if insts[e].op == InstOp.Match {
+            want = MATCHES_FREELY
+        } else {
+            continue
+        }
+        stack->push(u32(e))
+        for let pc = stack->pop() {
+            if (need[usize(pc)] & want) == want {
+                continue
+            }
+            need[usize(pc)] |= want
+            for k in first[usize(pc)]..<first[usize(pc) + 1] {
+                let p: u32 = preds[usize(k)]
+                // An assertion stands between it and the match.
+                if want != MATCHES_FREELY || insts[usize(p)].op != InstOp.Empty {
+                    stack->push(p)
+                }
+            }
+        }
+    }
+    return need
+}
+
+// A program run backwards: it matches the reverse of what the program matches, with the
+// start and end of the text and of a line swapped. Instruction `x` of it stands for "the
+// program can go on from `x` to a match over what has been read": it goes back to each
+// instruction that leads to `x`, taking the character a rune instruction took, and matches
+// where `x` is the program's start.
+struct Reversed {
+    insts: List<Inst>,
+    start: u32,
+}
+
+fn reverse_program(insts: []Inst, start: u32) Reversed {
+    let size: usize = insts.len()
+    // The ways back from each instruction, grouped by instruction.
+    var first: List<u32> = List<u32>.filled(size + 1, 0)
+    var match_at: u32 = 0
+    for inst in insts {
+        match inst.op {
+            InstOp.Alt => {
+                first[usize(inst.out)] += 1
+                first[usize(inst.arg)] += 1
+            }
+            InstOp.Fail, InstOp.Match => {}
+            _ => first[usize(inst.out)] += 1
+        }
+    }
+    var total: u32 = 0
+    for pc in 0..=size {
+        let n: u32 = first[pc]
+        first[pc] = total
+        total += n
+    }
+    var fill: List<u32> = first.clone()
+    var preds: List<u32> = List<u32>.filled(usize(total), 0)
+    for pc in 0..<size {
+        let inst: Inst = insts[pc]
+        match inst.op {
+            InstOp.Alt => {
+                preds[usize(fill[usize(inst.out)])] = u32(pc)
+                fill[usize(inst.out)] += 1
+                preds[usize(fill[usize(inst.arg)])] = u32(pc)
+                fill[usize(inst.arg)] += 1
+            }
+            InstOp.Fail => {}
+            InstOp.Match => match_at = u32(pc)
+            _ => {
+                preds[usize(fill[usize(inst.out)])] = u32(pc)
+                fill[usize(inst.out)] += 1
+            }
+        }
+    }
+    var out: List<Inst> = List<Inst>.filled(size, Inst{ op: InstOp.Fail, out: 0, arg: 0 })
+    out->push(Inst{ op: InstOp.Match, out: 0, arg: 0 })
+    let matched: u32 = u32(size)
+    var ways: List<u32> = List<u32>.new()
+    for x in 1..<size {
+        ways->clear()
+        for k in first[x]..<first[x + 1] {
+            let p: u32 = preds[usize(k)]
+            let inst: Inst = insts[usize(p)]
+            match inst.op {
+                InstOp.Alt, InstOp.Nop, InstOp.Capture => ways->push(p)
+                InstOp.Empty => {
+                    ways->push(u32(out.len()))
+                    out->push(Inst{ op: InstOp.Empty, out: p, arg: u32(swap_ends(u8(inst.arg))) })
+                }
+                _ => {
+                    // A rune instruction: take its character, then go back from it.
+                    ways->push(u32(out.len()))
+                    out->push(Inst{ op: inst.op, out: p, arg: inst.arg })
+                }
+            }
+        }
+        if u32(x) == start {
+            ways->push(matched)
+        }
+        if ways.len() == 0 {
+            continue
+        }
+        // Instruction `x` tries each way, by a chain of `Alt`s.
+        var here: usize = x
+        for i in 0..<(ways.len() - 1) {
+            let rest: u32 = u32(out.len())
+            out[here] = Inst{ op: InstOp.Alt, out: ways[i], arg: rest }
+            out->push(Inst{ op: InstOp.Fail, out: 0, arg: 0 })
+            here = usize(rest)
+        }
+        out[here] = Inst{ op: InstOp.Nop, out: ways[ways.len() - 1], arg: 0 }
+    }
+    return Reversed{ insts: own out, start: match_at }
+}
+
+// The assertions `op` with the start and the end of the text and of a line swapped.
+fn swap_ends(op: u8) u8 {
+    var r: u8 = op & (EMPTY_WORD_BOUNDARY | EMPTY_NO_WORD_BOUNDARY)
+    if (op & EMPTY_BEGIN_LINE) != 0 {
+        r |= EMPTY_END_LINE
+    }
+    if (op & EMPTY_END_LINE) != 0 {
+        r |= EMPTY_BEGIN_LINE
+    }
+    if (op & EMPTY_BEGIN_TEXT) != 0 {
+        r |= EMPTY_END_TEXT
+    }
+    if (op & EMPTY_END_TEXT) != 0 {
+        r |= EMPTY_BEGIN_TEXT
+    }
+    return r
+}
+
+// The three DFAs of a program, each no DFA where it passes the budget.
+struct Dfas {
+    forward: Dfa,
+    reverse: Dfa,
+    earliest: Dfa,
+}
+
+fn (p: Program).build_dfas(budget: Budget) Dfas {
+    if p.start_cond == 0xFF {
+        return Dfas{ forward: no_dfa(), reverse: no_dfa(), earliest: no_dfa() }
+    }
+    // A pattern that starts with `\A` is tried at the start of the text alone.
+    let unanchored: bool = (p.start_cond & EMPTY_BEGIN_TEXT) == 0
+    let forward: Dfa = build_dfa(
+        p.insts,
+        p.bits,
+        p.alphabet,
+        p.start,
+        DfaKind.First,
+        unanchored,
+        true,
+        budget,
+        0,
+    )
+    let earliest: Dfa = build_dfa(
+        p.insts,
+        p.bits,
+        p.alphabet,
+        p.start,
+        DfaKind.Earliest,
+        unanchored,
+        !unanchored,
+        budget,
+        0,
+    )
+    // The reversed program takes about three times the program's instructions.
+    let reverse: Dfa
+    if p.insts.len() * INST_BYTES * 3 > budget.bytes {
+        reverse = no_dfa()
+    } else {
+        let back: Reversed = reverse_program(p.insts, p.start)
+        reverse = build_dfa(
+            back.insts,
+            p.bits,
+            p.alphabet,
+            back.start,
+            DfaKind.All,
+            false,
+            true,
+            budget,
+            back.insts.len() * INST_BYTES,
+        )
+    }
+    return Dfas{ forward: own forward, reverse: own reverse, earliest: own earliest }
+}
+
+// The searches.
+
+// The class of the character of `s` at `at` and its length, for one not ASCII.
+fn (a: Alphabet).unit_class(s: String, at: usize, width: mut usize) usize {
+    let r: u32 = os::utf8_decode(s[at..], mut width)
+    return usize(a.class_of(r))
+}
+
+// The end of the leftmost-first match from `from`, or `NO_POS`; `start` is the start state.
+fn (d: Dfa).find_end(a: Alphabet, s: String, from: usize, start: u32) usize {
+    let trans: []u32 = d.trans
+    let ascii: []u32 = a.ascii
+    let special: usize = d.special
+    var state: usize = usize(start)
+    var last: usize = NO_POS
+    var i: usize = from
+    let n: usize = s.len()
+    for i < n {
+        let b: u8 = s[i]
+        var width: usize = 1
+        let class: usize
+        if b < 0x80 {
+            class = usize(ascii[usize(b)])
+        } else {
+            class = a.unit_class(s, i, mut width)
+        }
+        state = usize(trans[state + class])
+        if state < special {
+            if state == 0 {
+                return last
+            }
+            last = i
+        }
+        i += width
+    }
+    if trans[state + d.stride - 1] != 0 {
+        last = n
+    }
+    return last
+}
+
+// The start of the leftmost match that ends at `end` and starts at `lo` or after, or `NO_POS`;
+// the reverse DFA's search, back from `end`, with what lies outside as context.
+fn (d: Dfa).find_start(p: Program, s: String, lo: usize, end: usize) usize {
+    let a: Alphabet = p.alphabet
+    let trans: []u32 = d.trans
+    let ascii: []u32 = a.ascii
+    let special: usize = d.special
+    let after: u8
+    if end < s.len() {
+        after = p.flags_of(p.unit_at(s, end))
+    } else {
+        after = UNIT_EDGE
+    }
+    var state: usize = usize(d.starts[4 + context_index(after)])
+    var last: usize = NO_POS
+    var i: usize = end
+    for i > lo {
+        let b: u8 = s[i - 1]
+        var width: usize = 1
+        let class: usize
+        if b < 0x80 {
+            class = usize(ascii[usize(b)])
+        } else {
+            let unit: ?utf8::Decoded = utf8::get_before(s, i)
+            if unit == null {
+                return last
+            }
+            width = unit.encoded_length
+            class = usize(a.class_of(unit.code_point))
+        }
+        state = usize(trans[state + class])
+        if state < special {
+            if state == 0 {
+                return last
+            }
+            last = i
+        }
+        i -= width
+    }
+    // Whether a match starts at `lo`, which the character before it decides.
+    if lo == 0 {
+        if trans[state + d.stride - 1] != 0 {
+            last = 0
+        }
+    } else {
+        let unit: ?utf8::Decoded = utf8::get_before(s, lo)
+        if unit != null {
+            let next: usize = usize(trans[state + usize(a.class_of(unit.code_point))])
+            if next != 0 && next < special {
+                last = lo
+            }
+        }
+    }
+    return last
+}
+
+// Whether a match starts at `from` or after: the earliest DFA's search.
+fn (d: Dfa).any_match(a: Alphabet, s: String, from: usize, start: u32) bool {
+    let trans: []u32 = d.trans
+    let ascii: []u32 = a.ascii
+    let special: usize = d.special
+    var state: usize = usize(start)
+    var i: usize = from
+    let n: usize = s.len()
+    for i < n {
+        let b: u8 = s[i]
+        var width: usize = 1
+        let class: usize
+        if b < 0x80 {
+            class = usize(ascii[usize(b)])
+        } else {
+            class = a.unit_class(s, i, mut width)
+        }
+        state = usize(trans[state + class])
+        if state < special {
+            return state != 0
+        }
+        i += width
+    }
+    return trans[state + d.stride - 1] != 0
+}

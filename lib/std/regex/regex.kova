@@ -37,6 +37,12 @@
 // A pattern is refused, never a panic, past these limits: 1 MiB of text; groups and operators
 // nested 1000 deep; a repeat count, or a product of nested ones, past 1000; and a program of
 // more than 32 MiB, or classes too large to run.
+//
+// Making a pattern builds its DFAs, which a search runs over the text a character at a time.
+// A DFA that would pass 4096 states, 4 MB or a cap on the time to build it isn't built, and
+// the searches it serves simulate the pattern's NFA instead, some 20 to 40 times slower. Few
+// patterns written by hand pass it; those that do are mostly long alternations of words, and
+// counted repeats after a start that can be anywhere, as `a.{20}b` searched for in a text.
 import std
 import std::os
 import std::utf8
@@ -47,6 +53,7 @@ import std::utf8
 // made, and pass it down, never once per line or per call.
 pub struct Regex {
     prog: Program,
+    dfas: Dfas,
 }
 
 // A match: the text it covers, a view of the searched text, and where it starts and ends in
@@ -73,8 +80,14 @@ pub fn Regex.new(pattern: String) Regex {
 
 // The compiled pattern `pattern`, or why it can't be one: for a pattern met at run time.
 pub fn Regex.compile(pattern: String) Regex!SyntaxError {
-    let prog: Program = try make_program(pattern, PERL)
-    return Regex{ prog: own prog }
+    return try make_regex(pattern, PERL, BUDGET)
+}
+
+// The compiled pattern `pattern`, read with the syntax `flags`, with DFAs within `budget`.
+fn make_regex(pattern: String, flags: u16, budget: Budget) Regex!SyntaxError {
+    let prog: Program = try make_program(pattern, flags)
+    let dfas: Dfas = prog.build_dfas(budget)
+    return Regex{ prog: own prog, dfas: own dfas }
 }
 
 // The program of `pattern` read with the syntax `flags`.
@@ -92,10 +105,59 @@ fn make_program(pattern: String, flags: u16) Program!SyntaxError {
     return prog
 }
 
-const FIND: Search = Search{ anchored: false, to_end: false, longest: false, ncap: 2 }
+// Where a match lies.
+struct Span {
+    start: usize,
+    end: usize,
+}
+
+// The leftmost-first match from `from`, one that starts at `from` where `anchored`: by the
+// forward DFA for its end and the reverse DFA for its start, or by NFA simulation where the
+// pattern has no DFA for it.
+fn (re: Regex).find_at(s: String, from: usize, anchored_in: bool) ?Span {
+    let p: Program = re.prog
+    if p.start_cond == 0xFF {
+        return null
+    }
+    let begin_only: bool = (p.start_cond & EMPTY_BEGIN_TEXT) != 0
+    if begin_only && from != 0 {
+        return null
+    }
+    let anchored: bool = anchored_in || begin_only
+    let forward: Dfa = re.dfas.forward
+    if !forward.built() || (!anchored && (p.prefix_complete || !re.dfas.reverse.built())) {
+        var slots: List<usize> = List<usize>.new()
+        let how: Search = Search{ anchored: anchored, to_end: false, longest: false, ncap: 2 }
+        if !p.search(s, from, how, mut slots) {
+            return null
+        }
+        return Span{ start: slots[0], end: slots[1] }
+    }
+    let half: usize
+    if anchored {
+        half = 4
+    } else {
+        half = 0
+    }
+    let start: u32 = forward.starts[half + context_index(p.flags_before(s, from))]
+    let end: usize = forward.find_end(p.alphabet, s, from, start)
+    if end == NO_POS {
+        return null
+    }
+    if anchored {
+        return Span{ start: from, end: end }
+    }
+    return Span{ start: re.dfas.reverse.find_start(p, s, from, end), end: end }
+}
 
 // Whether the pattern matches the whole of `s`, as if it were written `\A(?:…)\z`.
 pub fn (re: Regex).matches_whole(s: String) bool {
+    if re.dfas.reverse.built() {
+        if re.prog.start_cond == 0xFF {
+            return false
+        }
+        return re.dfas.reverse.find_start(re.prog, s, 0, s.len()) == 0
+    }
     var slots: List<usize> = List<usize>.new()
     let how: Search = Search{ anchored: true, to_end: true, longest: false, ncap: 0 }
     return re.prog.search(s, 0, how, mut slots)
@@ -103,28 +165,34 @@ pub fn (re: Regex).matches_whole(s: String) bool {
 
 // Whether the pattern matches some part of `s`.
 pub fn (re: Regex).found_in(s: String) bool {
+    let p: Program = re.prog
+    let earliest: Dfa = re.dfas.earliest
+    if earliest.built() && !p.prefix_complete {
+        if p.start_cond == 0xFF {
+            return false
+        }
+        return earliest.any_match(p.alphabet, s, 0, earliest.starts[0])
+    }
     var slots: List<usize> = List<usize>.new()
     let how: Search = Search{ anchored: false, to_end: false, longest: false, ncap: 0 }
-    return re.prog.search(s, 0, how, mut slots)
+    return p.search(s, 0, how, mut slots)
 }
 
 // The match of the whole of `s`, as `matches_whole` finds it; null where there is none.
 pub fn (re: Regex).whole_match(s: String) ?Match in s {
-    var slots: List<usize> = List<usize>.new()
-    let how: Search = Search{ anchored: true, to_end: true, longest: false, ncap: 2 }
-    if !re.prog.search(s, 0, how, mut slots) {
+    if !re.matches_whole(s) {
         return null
     }
-    return Match{ text: s[slots[0]..<slots[1]], start: slots[0], end: slots[1] }
+    return Match{ text: s[0..], start: 0, end: s.len() }
 }
 
 // The leftmost match in `s`; null where there is none.
 pub fn (re: Regex).first_match(s: String) ?Match in s {
-    var slots: List<usize> = List<usize>.new()
-    if !re.prog.search(s, 0, FIND, mut slots) {
+    let m: ?Span = re.find_at(s, 0, false)
+    if m == null {
         return null
     }
-    return Match{ text: s[slots[0]..<slots[1]], start: slots[0], end: slots[1] }
+    return Match{ text: s[m.start..<m.end], start: m.start, end: m.end }
 }
 
 // The match that starts at byte `at` of `s`; null where none starts there. The pattern sees
@@ -135,12 +203,11 @@ pub fn (re: Regex).match_at(s: String, at: usize) ?Match in s {
     if at > s.len() {
         panic("match_at(${at}) is past the end of a text of ${s.len()} bytes")
     }
-    var slots: List<usize> = List<usize>.new()
-    let how: Search = Search{ anchored: true, to_end: false, longest: false, ncap: 2 }
-    if !re.prog.search(s, at, how, mut slots) {
+    let m: ?Span = re.find_at(s, at, true)
+    if m == null {
         return null
     }
-    return Match{ text: s[slots[0]..<slots[1]], start: slots[0], end: slots[1] }
+    return Match{ text: s[m.start..<m.end], start: m.start, end: m.end }
 }
 
 // Every match in `s`, left to right, none overlapping: each search starts where the last match
@@ -149,16 +216,16 @@ pub fn (re: Regex).match_at(s: String, at: usize) ?Match in s {
 // is linear, but walking every match isn't always: `.*[^A-Z]|[A-Z]` over a run of `A`s takes
 // time quadratic in its length.
 pub iterator (re: Regex).all_matches(s: String) Match in s {
-    var slots: List<usize> = List<usize>.new()
     var pos: usize = 0
     // Where the last match ended, or past the text before the first.
     var prev_end: usize = s.len() + 1
     for pos <= s.len() {
-        if !re.prog.search(s, pos, FIND, mut slots) {
+        let m: ?Span = re.find_at(s, pos, false)
+        if m == null {
             return
         }
-        let start: usize = slots[0]
-        let end: usize = slots[1]
+        let start: usize = m.start
+        let end: usize = m.end
         var accept = true
         if end == pos {
             // An empty match: skipped right after another match; the next search starts a
@@ -210,15 +277,15 @@ pub iterator (re: Regex).split(s: String) String in s {
 // in it are themselves. A replacement built from a match's groups is a loop over the matches.
 pub fn (re: Regex).replace_all(s: String, new: String) String {
     var out: String = ""
-    var slots: List<usize> = List<usize>.new()
     var last_end: usize = 0
     var pos: usize = 0
     for pos <= s.len() {
-        if !re.prog.search(s, pos, FIND, mut slots) {
+        let m: ?Span = re.find_at(s, pos, false)
+        if m == null {
             break
         }
-        let start: usize = slots[0]
-        let end: usize = slots[1]
+        let start: usize = m.start
+        let end: usize = m.end
         out->append(s[last_end..<start])
         // No replacement for an empty match right after another match.
         if end > last_end || start == 0 {

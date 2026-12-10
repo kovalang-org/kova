@@ -1,0 +1,226 @@
+// `std::regex`'s DFAs against its NFA simulation, on random patterns and random texts from a
+// fixed seed: every search a program can make, by a pattern with its DFAs, one with a budget of
+// a few states (some of its DFAs built, some not), and one with none, must agree.
+import std::random
+import std::regex
+import std::testing
+
+const PATTERNS: usize = 20000
+const TEXTS: usize = 12
+
+// Pieces of patterns: characters and classes, and the assertions.
+const ATOMS: [_]String = [
+    "a",
+    "b",
+    "c",
+    "_",
+    r"\x20",
+    r"\n",
+    "é",
+    "世",
+    "s",
+    "k",
+    r"\x{FFFD}",
+    ".",
+    r"\d",
+    r"\w",
+    r"\s",
+    r"\W",
+    r"\S",
+    "[a-c]",
+    "[^ab]",
+    "[[:alpha:]]",
+    r"\pL",
+    r"[^\n]",
+    "[ék]",
+    "(?i:s)",
+    "(?i:k)",
+    "(?i:é)",
+]
+const ASSERTIONS: [_]String = ["^", "$", r"\A", r"\z", r"\b", r"\B"]
+const REPEATS: [_]String = ["*", "+", "?", "{0,2}", "{1,3}", "{2}", "*?", "+?", "??", "{1,2}?"]
+const FLAGS: [_]String = ["(?m)", "(?s)", "(?i)", "(?U)", "(?ms)"]
+
+// Pieces of texts: those of the patterns, folded forms, and broken UTF-8.
+const UNITS: [_]String = [
+    "a",
+    "b",
+    "c",
+    "_",
+    " ",
+    "\n",
+    "é",
+    "É",
+    "世",
+    "s",
+    "S",
+    "k",
+    "K",
+    "\u{17F}",
+    "\u{212A}",
+    "1",
+    "\u{FFFD}",
+    "\xFF",
+    "\xE2\x82",
+    "\xC3",
+    "ab",
+    "ba",
+]
+
+fn pick(rng: mut random::PredictableGenerator, items: []String) String in items {
+    return items[rng->below(items.len())]
+}
+
+// A random pattern of nesting at most `depth`, written to `out`.
+fn gen(rng: mut random::PredictableGenerator, depth: usize, out: mut String) {
+    let roll: usize = rng->below(usize(10))
+    if depth == 0 || roll < 3 {
+        if rng->below(usize(5)) == 0 {
+            out->append(pick(mut rng, ASSERTIONS))
+        } else {
+            out->append(pick(mut rng, ATOMS))
+        }
+        return
+    }
+    if roll < 6 {
+        // A concatenation.
+        let n: usize = 2 + rng->below(usize(3))
+        for _ in 0..<n {
+            gen(mut rng, depth - 1, mut out)
+        }
+        return
+    }
+    if roll < 8 {
+        // An alternation, an empty side now and then.
+        out->append("(?:")
+        let n: usize = 2 + rng->below(usize(2))
+        for i in 0..<n {
+            if i > 0 {
+                out->append("|")
+            }
+            if rng->below(usize(6)) != 0 {
+                gen(mut rng, depth - 1, mut out)
+            }
+        }
+        out->append(")")
+        return
+    }
+    if roll < 9 {
+        out->append("(?:")
+        gen(mut rng, depth - 1, mut out)
+        out->append(")")
+        out->append(pick(mut rng, REPEATS))
+        return
+    }
+    out->append("(")
+    out->append(pick(mut rng, FLAGS))
+    gen(mut rng, depth - 1, mut out)
+    out->append(")")
+}
+
+fn text(rng: mut random::PredictableGenerator) String {
+    var out: String = ""
+    let n: usize = rng->below(usize(9))
+    for _ in 0..<n {
+        out->append(pick(mut rng, UNITS))
+    }
+    return out
+}
+
+fn made(pattern: String, budget: regex::Budget) ?regex::Regex {
+    let re: regex::Regex!regex::SyntaxError = regex::make_regex(pattern, regex::PERL, budget)
+    if re.error != null {
+        return null
+    }
+    return re
+}
+
+fn span(m: ?regex::Match) String {
+    if m == null {
+        return "-"
+    }
+    return "${m.start}-${m.end}"
+}
+
+// Every search of `s` by `re`, written out.
+fn searches(re: regex::Regex, s: String) String {
+    var out: String = "${re.found_in(s)} ${re.matches_whole(s)} ${span(re.whole_match(s))} ${span(re.first_match(s))} ["
+    for m in re.all_matches(s) {
+        out->append(" ${m.start}-${m.end}")
+    }
+    out->append(" ] at")
+    // Inside a character too.
+    for at in 0..=s.len() {
+        out->append(" ${span(re.match_at(s, at))}")
+    }
+    return out
+}
+
+test "the DFAs agree with NFA simulation on random patterns and texts" {
+    var rng: random::PredictableGenerator = random::PredictableGenerator.new(20261210)
+    let none: regex::Budget = regex::Budget{ states: 0, bytes: 0, work: 0 }
+    let few: regex::Budget = regex::Budget{ states: 6, bytes: 1 << 20, work: 1 << 20 }
+    var failures: List<String> = List<String>.new()
+    var built: usize = 0
+    var checked: usize = 0
+    for _ in 0..<PATTERNS {
+        var pattern: String = ""
+        let depth: usize = 1 + rng->below(usize(4))
+        gen(mut rng, depth, mut pattern)
+        let dfa: ?regex::Regex = made(pattern, regex::BUDGET)
+        if dfa == null {
+            continue
+        }
+        let nfa: ?regex::Regex = made(pattern, none)
+        let some: ?regex::Regex = made(pattern, few)
+        if nfa == null || some == null {
+            failures->push("${pattern}: refused under a budget only")
+            continue
+        }
+        if dfa.dfas.forward.built() && dfa.dfas.reverse.built() && dfa.dfas.earliest.built() {
+            built += 1
+        }
+        for _ in 0..<TEXTS {
+            let s: String = text(mut rng)
+            let want: String = searches(nfa, s)
+            let have: String = searches(dfa, s)
+            let mixed: String = searches(some, s)
+            checked += 1
+            if have != want || mixed != want {
+                if failures.len() < 20 {
+                    failures->push(
+                        "${pattern} on \"${s}\":\n  nfa ${want}\n  dfa ${have}\n  few ${mixed}",
+                    )
+                } else {
+                    failures->push("")
+                }
+            }
+        }
+    }
+    if failures.len() > 0 {
+        panic("${failures.len()} disagreements:\n${failures.join("\n")}")
+    }
+    // Most patterns have all three DFAs.
+    testing::expect(built * 10 > PATTERNS * 9)
+    testing::expect(checked * 10 > PATTERNS * TEXTS * 9)
+}
+
+test "(?:\\b|a)+ matches the empty text at a boundary, as Go's regexp" {
+    let re: regex::Regex = regex::Regex.new(r"(?:\b|a)+")
+    testing::expect(re.dfas.forward.built())
+    testing::expect_eq(re.first_match("aa_aaaa"), regex::Match{ text: "", start: 0, end: 0 })
+}
+
+test "a pattern past the budget searches without the DFAs it would pass" {
+    // After a start that can be anywhere, each of the last 20 characters may begin a match.
+    let re: regex::Regex = regex::Regex.new("a.{20}b")
+    testing::expect(!re.dfas.forward.built())
+    testing::expect(!re.dfas.earliest.built())
+    // Anchored at the end, the reverse DFA fits.
+    testing::expect(re.dfas.reverse.built())
+    let hay: String = "xxaaaaaaaaaaaaaaaaaaaaaaaaaaaab"
+    testing::expect(re.found_in(hay))
+    testing::expect_eq(re.first_match(hay), regex::Match{ text: hay[9..], start: 9, end: 31 })
+    testing::expect(!re.matches_whole(hay))
+    testing::expect(re.matches_whole(hay[9..]))
+}
