@@ -803,9 +803,10 @@ pub fn namedTake(c: *Checker, e: *const ast.Expr) !?[]const u8 {
 }
 
 /// Whether `l` is a local the function may take with `own`: one it owns, or an `own`
-/// parameter; never a view, a binding or a loop's item.
+/// parameter; never a view, a binding, a loop's item, nor a place it only borrows `mut`,
+/// which `move` refuses: a `mut` parameter, or the data a `lock` keeps.
 fn takeable(l: LocalDecl) bool {
-    if (l.param or l.binding != null or l.loop.item != null or l.loop.counter != null or l.anon.capture) return false;
+    if (l.param or l.mut_param or l.binding != null or l.loop.item != null or l.loop.counter != null or l.anon.capture) return false;
     return l.views.within.len == 0 and l.views.lies.len == 0 and l.views.holds.len == 0;
 }
 
@@ -1614,7 +1615,7 @@ pub fn bindView(c: *Checker, i: u32, e: *const ast.Expr, v: *const C.Expr, ws: [
             // The local named whole, which the function owns and the `let` can hold as it
             // is: `s = o` names it, and `s = own o` takes it, which outlives its block.
             // Not the data a `lock` keeps, nor a list given where a slice is.
-            const whole = stripParens(e).kind == .name and c.findLocal(stripParens(e).kind.name) == q.local.? and takeable(owner) and owner.tasks.locked == null and owner.type == l.type;
+            const whole = stripParens(e).kind == .name and c.findLocal(stripParens(e).kind.name) == q.local.? and takeable(owner) and owner.type == l.type;
             const fix = if (whole) try c.print("move it in: `{s} = own {s}`; or {s}", .{ l.name, x, copy }) else copy;
             // A place named, as `s = o` or `s = m[0]`, is what the view lies in.
             const message = if (std.mem.eql(u8, x, owner.name))
@@ -1644,7 +1645,7 @@ pub fn bindView(c: *Checker, i: u32, e: *const ast.Expr, v: *const C.Expr, ws: [
         // A result the function owns, named whole (`s = r`), is taken instead.
         const inner = stripParens(e);
         const owner = if (inner.kind == .name and c.views.named.contains(inner)) c.findLocal(inner.kind.name) else null;
-        const owned = if (owner) |k| takeable(c.locals.items[k]) and c.locals.items[k].tasks.locked == null else false;
+        const owned = if (owner) |k| takeable(c.locals.items[k]) else false;
         const take = if (owned) try c.print("move it in: `{s} = own {s}`; or ", .{ l.name, x }) else "";
         try c.report(e.start, "not-built", try c.print("`{s}` is declared without a value, and a view that may hold an error, `{s}`, can't be assigned to one yet", .{ l.name, x }), try c.print("{s}bind it where it is declared, as in `let {s} = {s}`, or pass the error up with `try`", .{ take, l.name, x }));
         return;
