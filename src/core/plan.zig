@@ -1598,6 +1598,7 @@ fn discover(p: *Plan) !void {
                 .find_byte => .{ .params = &.{ .ptr, G.status }, .result = G.word },
                 .find, .find_last => .{ .params = &.{ .ptr, .ptr }, .result = G.word },
                 .hash_seed => .{ .params = &.{}, .result = G.word },
+                .hash_bytes => .{ .params = &.{.ptr}, .result = G.word },
                 .next_id => .{ .params = &.{}, .result = V.scalar(.u32).? },
                 .stopped => .{ .params = &.{.ptr}, .result = G.status },
                 .until => .{ .params = &.{ .ptr, .ptr, .ptr }, .result = .ptr },
@@ -1775,7 +1776,7 @@ fn osRecipe(f: C.Function) ?G.Runtime {
         .{ "stop_hold", .stop_hold },       .{ "sim_turn", .sim_turn },     .{ "task_thread", .task_thread },
         .{ "task_pool", .task_pool },       .{ "sim_start", .sim_start },   .{ "parallelism", .cpu_parallelism },
         .{ "mutex_new", .mutex_new },       .{ "mutex_free", .mutex_free }, .{ "rwmutex_new", .rwmutex_new },
-        .{ "rwmutex_free", .rwmutex_free },
+        .{ "rwmutex_free", .rwmutex_free }, .{ "hash_bytes", .hash_bytes },
     };
     for (recipes) |recipe| if (std.mem.eql(u8, f.name, recipe[0])) return recipe[1];
     return null;

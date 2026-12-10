@@ -570,9 +570,10 @@ pub const Thunk = struct { func: u32, type: Type };
 
 /// `std`'s hashes (`std/map.kova`), by index in `Module.functions`: of an integer or a `bool`,
 /// `int`; of a `String`, `string`; the mix of a field's hash into a struct's or an enum's,
-/// `mix`. `seed` is `std::os`'s `hash_seed`, which they read: reached, start-up reads the
-/// seed. The checker has them compiled where a body hashes.
-pub const Hashing = struct { int: u32, string: u32, mix: u32, seed: u32 };
+/// `mix`. `seed` and `bytes` are `std::os`'s `hash_seed` and `hash_bytes`, the two that read
+/// the seed: either reached, start-up reads the seed. The checker has them compiled where a
+/// body hashes.
+pub const Hashing = struct { int: u32, string: u32, mix: u32, seed: u32, bytes: u32 };
 
 /// The functions of type `impl` that interface `iface` calls through the table: `fns[k]`
 /// is slot `k` of the interface (see `TypeDecl.Interface`), by index in

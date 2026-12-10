@@ -39,7 +39,8 @@ fn resolve(context: ?*anyopaque, name: image.Name, storage: image.Storage) image
     const handle = if (std.mem.startsWith(u8, name.scope, names.std_c_prefix))
         try rt.stdHandle(name.scope[names.std_c_prefix.len..])
     else if (std.mem.eql(u8, name.scope, "runtime")) rt.handle else return error.Unsupported;
-    if (handle == rt.handle and std.mem.eql(u8, name.spelling, "kova_os_hash_seed")) rt.uses_hash = true;
+    if (handle == rt.handle and (std.mem.eql(u8, name.spelling, "kova_os_hash_seed") or
+        std.mem.eql(u8, name.spelling, "kova_os_hash_bytes"))) rt.uses_hash = true;
     const address = @intFromPtr(std.c.dlsym(handle, name.spelling) orelse return error.Unsupported);
     if (!try rt.inCode(address)) return error.Unsupported;
     return .{ .ordinary = address };

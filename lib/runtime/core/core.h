@@ -369,8 +369,10 @@ __attribute__((unused)) static kova_string kova_read_string(const void *p) {
 }
 
 // The seed for standard library hashing. Programs set it at startup, tests to their own seed;
-// libraries initialize it on the first call to `kova_os_hash_seed`.
+// libraries initialize it on the first call to `kova_os_hash_seed` or `kova_os_hash_bytes`.
 KOVA_STATE uint64_t kova_hash_seed;
+// Four keys drawn from the seed when it is set, for `kova_os_hash_bytes`.
+KOVA_STATE uint64_t kova_hash_keys[4];
 
 // Test binaries prefix `debug_print` lines with `KOVA_DEBUG_MARK` so the runner can show
 // them even when a test passes and its ordinary output is hidden.
@@ -603,19 +605,32 @@ KOVA_FN uint64_t kova_system_entropy(void) {
     return bits;
 }
 
+// Sets the seed and the keys drawn from it: SplitMix64's outputs after the seed.
+KOVA_FN void kova_hash_set(uint64_t seed) {
+    kova_hash_seed = seed;
+    uint64_t x = seed;
+    for (int i = 0; i < 4; i++) {
+        x += 0x9e3779b97f4a7c15u;
+        uint64_t z = x;
+        z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9u;
+        z = (z ^ (z >> 27)) * 0x94d049bb133111ebu;
+        kova_hash_keys[i] = z ^ (z >> 31);
+    }
+}
+
 // Start-up reads the hash seed after `kova_start` where the program can hash: the system's
 // random bits.
 KOVA_RT void kova_start_hash(void) {
     // Read into a local: with its address never taken, the C compiler knows no store
     // through a pointer changes `kova_hash_seed`, and keeps it in a register in a loop.
     const uint64_t seed = kova_system_entropy();
-    kova_hash_seed = seed;
+    kova_hash_set(seed);
 }
 
 // A test's start-up sets its own seed instead, the one its simulated world takes too: derived
 // from its name, or `--seed`'s, so every run of the test hashes alike and its pass can be reused.
 KOVA_RT void kova_start_test_hash(uint64_t seed) {
-    kova_hash_seed = seed;
+    kova_hash_set(seed);
 }
 
 // A library (`KOVA_LIBRARY`) has no start-up: C may call it first from
@@ -648,5 +663,65 @@ KOVA_RT uint64_t kova_os_hash_seed(void) {
     if (__builtin_expect(!__atomic_load_n(&kova_hash_ready, __ATOMIC_ACQUIRE), 0)) kova_hash_first();
 #endif
     return kova_hash_seed;
+}
+
+// The 128-bit product of `a` and `b`, its halves combined by exclusive or.
+KOVA_FN uint64_t kova_hash_fold(uint64_t a, uint64_t b) {
+    const unsigned __int128 r = (unsigned __int128)a * b;
+    return (uint64_t)r ^ (uint64_t)(r >> 64);
+}
+
+KOVA_FN uint64_t kova_hash_r8(const uint8_t *p) {
+    uint64_t v;
+    memcpy(&v, p, 8);
+    return v;
+}
+
+KOVA_FN uint64_t kova_hash_r4(const uint8_t *p) {
+    uint32_t v;
+    memcpy(&v, p, 4);
+    return v;
+}
+
+// `os::hash_bytes(bytes)`: the hash of a `String` and of an array of integers, 16 bytes a
+// step, in wyhash's style. Up to 16 bytes are read as two words that overlap where there are
+// fewer, and a longer run is folded 16 bytes at a time, its last 16 read whole, overlapping
+// the step before. Every multiply has a key on both sides, so bytes chosen to make one side
+// zero, and so every hash alike, are chosen against keys the program can't see; the length
+// goes into the last step, so runs that read the same words differ. It reads only the
+// `count` bytes at `items`.
+KOVA_RT uint64_t kova_os_hash_bytes(const uint8_t *items, size_t count) {
+#ifdef KOVA_LIBRARY
+    if (__builtin_expect(!__atomic_load_n(&kova_hash_ready, __ATOMIC_ACQUIRE), 0)) kova_hash_first();
+#endif
+    const uint64_t *k = kova_hash_keys;
+    uint64_t a, b, s = k[0];
+    if (count <= 16) {
+        if (count >= 8) {
+            a = kova_hash_r8(items);
+            b = kova_hash_r8(items + count - 8);
+        } else if (count >= 4) {
+            a = kova_hash_r4(items);
+            b = kova_hash_r4(items + count - 4);
+        } else if (count > 0) {
+            a = (uint64_t)items[0] << 16 | (uint64_t)items[count >> 1] << 8 | items[count - 1];
+            b = 0;
+        } else {
+            a = 0;
+            b = 0;
+        }
+    } else {
+        const uint8_t *p = items;
+        size_t left = count;
+        do {
+            s = kova_hash_fold(kova_hash_r8(p) ^ k[1], kova_hash_r8(p + 8) ^ s);
+            p += 16;
+            left -= 16;
+        } while (left > 16);
+        a = kova_hash_r8(p + left - 16);
+        b = kova_hash_r8(p + left - 8);
+    }
+    const unsigned __int128 r = (unsigned __int128)(a ^ k[1]) * (b ^ s);
+    return kova_hash_fold((uint64_t)r ^ k[2] ^ count, (uint64_t)(r >> 64) ^ k[3]);
 }
 

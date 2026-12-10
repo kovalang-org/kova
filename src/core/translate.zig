@@ -47,6 +47,8 @@ pub fn body(a: std.mem.Allocator, rows: *G.Graph.Rows, p: *const plan.Plan, entr
             .append_hex_byte => try a.dupe(G.Value, &.{ @fromBackingInt(0), @fromBackingInt(1) }),
             // The seed is a pure read: no site, so every read in a body is the same operation.
             .hash_seed => &.{},
+            // Keyed by the seed, which the runtime reads itself: a load, not a call.
+            .hash_bytes => try a.dupe(G.Value, &.{ try V.read(&g, .ptr, @fromBackingInt(0)), try V.read(&g, G.word, try V.itemAddress(&g, @fromBackingInt(0), 8)) }),
             .next_id, .stop_new, .mutex_new, .rwmutex_new => try a.dupe(G.Value, &.{inherited}),
             .mutex_free, .rwmutex_free, .stopped, .os_real, .stop_request, .stop_requested, .stop_drop, .stop_hold, .sim_turn, .task_thread, .task_pool, .cpu_parallelism => try a.dupe(G.Value, &.{ @fromBackingInt(0), inherited }),
             .until => try a.dupe(G.Value, &.{ @fromBackingInt(0), @fromBackingInt(1), @fromBackingInt(2), inherited }),

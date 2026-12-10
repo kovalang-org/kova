@@ -179,7 +179,7 @@ pub fn bodies(a: A, p: *const plan.Plan, sink: anytype) !void {
         }
     } else if (!p.library) {
         const shape = shapes[0];
-        const seeded = if (p.module.hashing) |h| p.index.contains(h.seed) else false;
+        const seeded = if (p.module.hashing) |h| p.index.contains(h.seed) or p.index.contains(h.bytes) else false;
         if (p.hosted_program) {
             // The hosted helper starts the runtime and owns the argv words; the
             // adapter is the image's first fragment, its entry.

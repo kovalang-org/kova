@@ -1463,12 +1463,12 @@ pub fn collect(arena: Allocator, units: []const Unit, files: []const FileScope, 
     for (sigs.items, 0..) |sig, k| if (sig.builtin() != null) try builtins.append(arena, @intCast(k));
     try @import("interfaces.zig").builtinConformance(diags, types, sigs.items, builtins.items);
     const hashing: ?C.Hashing = hashing: {
-        var fns: [4]u32 = undefined;
-        for ([_][]const u8{ "std::hash_u64", "std::hash_string", "std::hash_mix", "std::os::hash_seed" }, &fns) |key, *f| {
+        var fns: [5]u32 = undefined;
+        for ([_][]const u8{ "std::hash_u64", "std::hash_string", "std::hash_mix", "std::os::hash_seed", "std::os::hash_bytes" }, &fns) |key, *f| {
             f.* = by_name.get(key) orelse break :hashing null;
             if (!sigs.items[f.*].src.in_std) break :hashing null;
         }
-        break :hashing .{ .int = fns[0], .string = fns[1], .mix = fns[2], .seed = fns[3] };
+        break :hashing .{ .int = fns[0], .string = fns[1], .mix = fns[2], .seed = fns[3], .bytes = fns[4] };
     };
 
     // A constant takes no function's name.
