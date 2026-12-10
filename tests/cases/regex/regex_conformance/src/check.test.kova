@@ -166,10 +166,16 @@ const LONGEST: regex::Search = regex::Search{
 }
 const WHOLE: regex::Search = regex::Search{ anchored: true, to_end: true, longest: false, ncap: 0 }
 
-// No DFA: every search by NFA simulation.
-const NO_DFA: regex::Budget = regex::Budget{ states: 0, bytes: 0, work: 0 }
-// A few states: some DFAs built, others not.
-const FEW_STATES: regex::Budget = regex::Budget{ states: 6, bytes: 1 << 20, work: 1 << 20 }
+// No DFA and no backtracker: every search by NFA simulation.
+const NO_DFA: regex::Budget = regex::Budget{ states: 0, bytes: 0, work: 0, visited: 0 }
+// A few states: some DFAs built, others not; and the backtracker wherever it can run, on any
+// text.
+const FEW_STATES: regex::Budget = regex::Budget{
+    states: 6,
+    bytes: 1 << 20,
+    work: 1 << 20,
+    visited: 0xFFFFFFFFFFFFFFFF,
+}
 
 fn span(m: ?regex::Match) String {
     if m == null {
@@ -179,7 +185,7 @@ fn span(m: ?regex::Match) String {
 }
 
 // Every search of `s` by `re` a program can make, written out, with a `!` after a match whose
-// groups the one-pass table reads otherwise than NFA simulation.
+// groups the one-pass table or the backtracker reads otherwise than NFA simulation.
 fn searches(re: regex::Regex, s: String) String {
     var out: String = "${re.found_in(s)} ${re.matches_whole(s)} ${span(re.whole_match(s))} ${span(re.first_match(s))} ["
     for m in re.all_matches(s) {
@@ -236,8 +242,9 @@ fn onepass_find(re: regex::Regex, s: String, start: usize, end: usize) String {
     return out
 }
 
-// Whether the one-pass table, where the pattern has one, reads the groups of the match
-// `s[start..<end]` as NFA simulation over the match does.
+// Whether the one-pass table, where the pattern has one, and the backtracker then read the
+// groups of the match `s[start..<end]` as NFA simulation over the match does. (Where it has
+// none, the searches of `FEW_STATES` read every match's groups by the backtracker.)
 fn onepass_agrees(re: regex::Regex, s: String, start: usize, end: usize) bool {
     if !re.onepass.built() {
         return true
@@ -256,7 +263,20 @@ fn onepass_agrees(re: regex::Regex, s: String, start: usize, end: usize) bool {
         }
         i += 2
     }
-    return onepass_find(re, s, start, end) == want
+    // The backtracker wherever it can run, on any text.
+    let plan: regex::Backtrack = re.prog.plan_backtrack(0xFFFFFFFFFFFFFFFF)
+    var back: List<usize> = List<usize>.new()
+    let how: regex::Search = regex::Search{
+        anchored: true,
+        to_end: false,
+        longest: false,
+        ncap: best.len(),
+    }
+    return (
+        onepass_find(re, s, start, end) == want
+        && re.prog.backtrack(plan, s, start, end, how, mut back)
+        && back == best
+    )
 }
 
 // `s` with each match replaced by its group 1 between `<` and `>`, by `replace_all_with`.

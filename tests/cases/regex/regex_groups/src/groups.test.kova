@@ -81,7 +81,7 @@ test "a repeated group holds its last repeat, and one that took no part reads nu
     testing::expect_eq(number.optional("number"), "42")
 }
 
-test "groups that aren't one-pass come from NFA simulation, alike" {
+test "groups that aren't one-pass come from the backtracker, alike" {
     // `(.*) (.*)` can't tell which space splits the text until its end.
     let re: regex::Regex = regex::Regex.new(r"(?P<a>.*) (?P<b>.*)")
     let hit: ?regex::Groups = re.first_groups("x y z")
@@ -99,6 +99,61 @@ test "groups that aren't one-pass come from NFA simulation, alike" {
     testing::expect_eq(m.text, "abcd")
     testing::expect_eq(m.group("x"), "a")
     testing::expect_eq(m.group("y"), "bcd")
+}
+
+test "a match too long for the backtracker reads its groups by NFA simulation, alike" {
+    let re: regex::Regex = regex::Regex.new(r"(?P<a>.*) (?P<b>.*)")
+    var text: String = ""
+    for _ in 0..<40000 {
+        text->append("x y ")
+    }
+    // Past the bits the backtracker may take: a row of a bit a byte, and a bit more, for each
+    // instruction where two threads can meet.
+    testing::expect(re.backtrack.rows > 0)
+    testing::expect(text.len() >= regex::MAX_VISITED / re.backtrack.rows)
+    let hit: ?regex::Groups = re.first_groups(text)
+    if hit == null {
+        panic("no match")
+    }
+    testing::expect_eq(hit.group("a").len(), text.len() - 1)
+    testing::expect_eq(hit.group("b"), "")
+    // The backtracker, given the bits, reads them alike.
+    let budget: regex::Budget = regex::Budget{
+        states: regex::BUDGET.states,
+        bytes: regex::BUDGET.bytes,
+        work: regex::BUDGET.work,
+        visited: 0xFFFFFFFFFFFFFFFF,
+    }
+    let back: regex::Regex!regex::SyntaxError = regex::make_regex(
+        r"(?P<a>.*) (?P<b>.*)",
+        regex::PERL,
+        budget,
+    )
+    if back.error != null {
+        panic("refused")
+    }
+    let m: ?regex::Groups = back.first_groups(text)
+    if m == null {
+        panic("no match")
+    }
+    testing::expect_eq(m.group("a").len(), text.len() - 1)
+    testing::expect_eq(m.group("b"), "")
+}
+
+test "the backtracker tries each step once where paths meet, so takes time linear in the match" {
+    // Each `a?` takes its `a` or not, and the paths meet after it: one try of every way would
+    // take 2^30 paths before the 30 `a`s of `(a{30})` are left for it.
+    let re: regex::Regex = regex::Regex.new(r"(?:a?){30}(?P<rest>a{30})")
+    testing::expect(!re.onepass.built())
+    var text: String = ""
+    for _ in 0..<30 {
+        text->append("a")
+    }
+    let hit: ?regex::Groups = re.whole_groups(text)
+    if hit == null {
+        panic("no match")
+    }
+    testing::expect_eq(hit.group("rest"), text)
 }
 
 test "an unnamed group counts toward the cap and isn't read; long names are read alike" {

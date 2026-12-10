@@ -1,0 +1,403 @@
+// Copyright 2015 The Go Authors. All rights reserved.
+// Translated to Kova from Go's regexp (go1.26.10), backtrack.go, and stepping on classes. Go's
+// licence, BSD-3-Clause, is in LICENSE-GO beside this file.
+// SPDX-License-Identifier: BSD-3-Clause AND Apache-2.0 WITH LLVM-exception
+
+// The bounded backtracker: a search that follows one thread at a time, depth first in order of
+// priority, so the first match it reaches is the leftmost-first one, and that marks each pair of
+// an instruction and a position it has tried in a set, so it never tries one twice and takes
+// time linear in its input. The set has a bit per position for each instruction where two
+// threads can meet (`Backtrack`), so it serves a search only while those bits fit its budget;
+// past it, NFA simulation. Where both fit, it is the faster of the two, as it copies no thread's
+// groups from step to step and follows a loop of one character in place: it reads the groups of
+// a match a DFA found where the pattern isn't one-pass, and runs the searches of a pattern
+// without DFAs over short texts.
+import std::os
+
+// The most bits a search's set of tried pairs may take: Go's 256 Ki, 32 KB, read and cleared
+// in about a microsecond, a fraction of what a search that needs it takes.
+const MAX_VISITED: usize = 256 << 10
+
+// In a job: the instruction's work is half done, as `arg` in Go's `job`.
+const JOB_ARG: usize = 0x8000000000000000
+
+// An instruction with no row in the set of tried pairs.
+const NO_ROW: u32 = 0xFFFFFFFF
+
+// What the backtracker needs of a program, made with it: two things Go's hasn't.
+// - Its set of tried pairs needs a row of positions only for the instructions a thread can reach
+//   by two ways, where two threads can meet: one reached by one way alone is reached at a
+//   position only from its one way in, at one position, so at most once. Go's set has a row for
+//   every instruction; this one has a row for 1 in 6 at the median (of 180 patterns with groups
+//   that aren't one-pass, from rebar and source code), so it serves texts as many times longer,
+//   in as many times fewer bits to clear, and most steps test none.
+// - The rune instruction each instruction leads to by empty steps alone, its head: at a choice,
+//   a way whose head can't take the next character fails, so it isn't tried. In `(.*?) \{`, at
+//   each character but a space, the lazy loop goes straight on to `.`, without trying ` \{`
+//   first and coming back.
+struct Backtrack {
+    // The row of each instruction, or `NO_ROW`; none at all where the backtracker never runs.
+    row: List<u32>,
+    rows: usize,
+    // The head of each instruction, `NO_HEAD` where it leads to a choice or the end first.
+    head: List<u32>,
+    // The most bits the set may take in one search: 0 for no backtracker.
+    visited: usize,
+}
+
+// The rows of the program's instructions, where a search may have `visited` bits.
+fn (p: Program).plan_backtrack(visited: usize) Backtrack {
+    let size: usize = p.insts.len()
+    if visited == 0 || size > visited {
+        // Each row takes a bit at least.
+        return Backtrack{ row: List<u32>.new(), rows: 0, head: List<u32>.new(), visited: 0 }
+    }
+    // The ways into each instruction, up to 2: from the start, and from each instruction it is
+    // the next of.
+    var ways: List<u8> = List<u8>.filled(size, 0)
+    ways[usize(p.start)] = 1
+    for inst in p.insts {
+        match inst.op {
+            InstOp.Match, InstOp.Fail => {}
+            InstOp.Alt => {
+                add_way(mut ways, inst.out)
+                add_way(mut ways, inst.arg)
+            }
+            _ => add_way(mut ways, inst.out)
+        }
+    }
+    var row: List<u32> = List<u32>.filled(size, NO_ROW)
+    var rows: usize = 0
+    for pc in 0..<size {
+        if ways[pc] == 2 {
+            row[pc] = u32(rows)
+            rows += 1
+        }
+    }
+    return Backtrack{ row: own row, rows: rows, head: p.heads(), visited: visited }
+}
+
+// No head: instruction 0, `Fail`, which no head is.
+const NO_HEAD: u32 = 0
+// A head not yet worked out.
+const HEAD_UNKNOWN: u32 = 0xFFFFFFFF
+
+// The head of each instruction: itself for a rune instruction; for an empty step, its next's.
+fn (p: Program).heads() List<u32> {
+    let size: usize = p.insts.len()
+    var head: List<u32> = List<u32>.filled(size, HEAD_UNKNOWN)
+    var path: List<u32> = List<u32>.new()
+    for first in 0..<size {
+        var pc: u32 = u32(first)
+        path->clear()
+        for head[usize(pc)] == HEAD_UNKNOWN {
+            let inst: Inst = p.insts[usize(pc)]
+            match inst.op {
+                InstOp.Nop, InstOp.Capture, InstOp.Empty => {
+                    path->push(pc)
+                    // No head while it is worked out, so a loop of empty steps would end.
+                    head[usize(pc)] = NO_HEAD
+                    pc = inst.out
+                }
+                InstOp.RuneClass, InstOp.RuneNotClass, InstOp.RuneAny, InstOp.RuneSet => {
+                    head[usize(pc)] = pc
+                }
+                _ => head[usize(pc)] = NO_HEAD
+            }
+        }
+        let found: u32 = head[usize(pc)]
+        for at in path {
+            head[usize(at)] = found
+        }
+    }
+    return head
+}
+
+// The class of the character at `pos` and its length, into `size`; `NO_CLASS` at `limit`.
+fn (p: Program).class_at(s: String, pos: usize, limit: usize, size: mut usize) usize {
+    if pos >= limit {
+        return usize(NO_CLASS)
+    }
+    let b: u8 = s[pos]
+    if b < 0x80 {
+        size.* = 1
+        return usize(p.alphabet.ascii[usize(b)])
+    }
+    return p.alphabet.unit_class(s, pos, mut size)
+}
+
+// Marks the pair of the instruction of row `row` and the position `at` from the start of the
+// search tried, in `visited`; whether it wasn't already. An instruction with no row is never
+// reached twice at one position.
+fn try_pair(visited: mut List<u64>, row: u32, width: usize, at: usize) bool {
+    if row == NO_ROW {
+        return true
+    }
+    let n: usize = usize(row) *% width +% at
+    let bit: u64 = u64(1) << u64(n & 63)
+    let word: u64 = visited[n >> 6]
+    if (word & bit) != 0 {
+        return false
+    }
+    visited[n >> 6] = word | bit
+    return true
+}
+
+// Whether a way whose head is `head` may take the character of class `c`, `NO_CLASS` at the
+// end.
+fn may_take(insts: []Inst, bits: []u64, head: u32, c: usize) bool {
+    if head == NO_HEAD {
+        return true
+    }
+    if c == usize(NO_CLASS) {
+        return false
+    }
+    return insts[usize(head)].takes(bits, c)
+}
+
+fn add_way(ways: mut List<u8>, pc: u32) {
+    if ways[usize(pc)] < 2 {
+        ways[usize(pc)] += 1
+    }
+}
+
+// `search_to`, by the backtracker where its set of tried pairs fits its bits.
+fn (re: Regex).simulate(
+    s: String,
+    from: usize,
+    end: usize,
+    how: Search,
+    best: mut List<usize>,
+) bool {
+    let p: Program = re.prog
+    let limit: usize
+    if end == NO_POS {
+        limit = s.len()
+    } else {
+        limit = end
+    }
+    // The pattern that is a literal alone is found by a byte search, in `search_to`.
+    let literal: bool = p.prefix_complete && !how.anchored && end == NO_POS && how.ncap <= 2
+    let b: Backtrack = re.backtrack
+    let fits: bool = b.visited > 0 && (b.rows == 0 || limit - from < b.visited / b.rows)
+    if !fits || how.longest || literal {
+        return p.search_to(s, from, end, how, mut best)
+    }
+    return p.backtrack(b, s, from, end, how, mut best)
+}
+
+// `search_to` by the backtracker: the leftmost-first match, which ends at `end` unless that is
+// `NO_POS`, its slots into `best`. The caller has checked that the set of `plan` fits.
+//
+// Its working memory: the jobs still to run, two entries each, a position (or, for a `Capture`
+// to set back, the slot's old value) then an instruction, with `JOB_ARG` where its work is
+// half done; the pairs tried, a bit at `row[pc] * width + pos - from`; and the slots of the
+// thread being followed. A search tries each start in turn, as Go's `backtrack` and
+// `tryBacktrack`.
+fn (p: Program).backtrack(
+    plan: Backtrack,
+    s: String,
+    from: usize,
+    end: usize,
+    how: Search,
+    best: mut List<usize>,
+) bool {
+    best->clear()
+    for _ in 0..<how.ncap {
+        best->push(NO_POS)
+    }
+    if p.start_cond == 0xFF {
+        return false
+    }
+    let begin_only: bool = (p.start_cond & EMPTY_BEGIN_TEXT) != 0
+    if begin_only && from != 0 {
+        return false
+    }
+    let anchored: bool = how.anchored || begin_only
+    // No character from `limit` on is taken.
+    let limit: usize
+    if end == NO_POS {
+        limit = s.len()
+    } else {
+        limit = end
+    }
+    let insts: []Inst = p.insts
+    let bits: []u64 = p.bits
+    let row: []u32 = plan.row
+    let head: []u32 = plan.head
+    let rows: usize = plan.rows
+    let width: usize = limit - from + 1
+    var visited: List<u64> = List<u64>.filled((rows * width + 63) >> 6, 0)
+    var jobs: List<usize> = List<usize>.new()
+    jobs->reserve(256)
+    var caps: List<usize> = List<usize>.filled(how.ncap, NO_POS)
+    let ncap: usize = how.ncap
+    var start: usize = from
+    for {
+        if !anchored && p.prefix != "" {
+            // A match must start with the prefix: find it with a byte search.
+            let at: usize = start + os::find(s[start..], p.prefix)
+            if at >= limit {
+                return false
+            }
+            start = at
+        }
+        if ncap > 0 {
+            caps[0] = start
+        }
+        // The thread from the program's start at `start`, unless that pair was tried from an
+        // earlier start, and failed.
+        var height: usize = 0
+        if try_pair(mut visited, row[usize(p.start)], width, start - from) {
+            if jobs.len() < 2 {
+                jobs->push(0)
+                jobs->push(0)
+            }
+            jobs[0] = start
+            jobs[1] = usize(p.start)
+            height = 2
+        }
+        for height > 0 {
+            height -= 2
+            var pos: usize = jobs[height]
+            let job: usize = jobs[height + 1]
+            var pc: usize = job & ~JOB_ARG
+            var arg: bool = job != pc
+            // Follows one thread until it fails or matches; it goes on to each instruction
+            // only where the pair of it and the position is new.
+            for {
+                let inst: Inst = insts[pc]
+                match inst.op {
+                    InstOp.Alt => {
+                        if arg {
+                            // `out` is done with: now `arg`.
+                            arg = false
+                            pc = usize(inst.arg)
+                        } else {
+                            let to: u32 = head[usize(inst.out)]
+                            let other: u32 = head[usize(inst.arg)]
+                            // A loop of one rune instruction, `x*` (greedy: `out` is `x`) or
+                            // `x*?` (lazy: `arg` is), runs here a character a turn.
+                            let greedy: bool = (
+                                usize(to) == usize(inst.out)
+                                && usize(insts[usize(to)].out) == pc
+                                && row[usize(to)] == NO_ROW
+                            )
+                            let lazy: bool = (
+                                usize(other) == usize(inst.arg)
+                                && usize(insts[usize(other)].out) == pc
+                                && row[usize(other)] == NO_ROW
+                            )
+                            var dead = false
+                            for {
+                                var size: usize = 0
+                                let c: usize = p.class_at(s, pos, limit, mut size)
+                                let first_way: bool = may_take(insts, bits, to, c)
+                                let second_way: bool = may_take(insts, bits, other, c)
+                                if !first_way {
+                                    if !second_way {
+                                        dead = true
+                                        break
+                                    }
+                                    if !lazy || pos + size > limit {
+                                        pc = usize(inst.arg)
+                                        break
+                                    }
+                                } else {
+                                    if second_way {
+                                        // Comes back for `arg` once `out` fails, rather than
+                                        // pushing `arg` now: `out` may reach `arg` first, by a
+                                        // path of higher priority.
+                                        if height + 2 > jobs.len() {
+                                            jobs->push(0)
+                                            jobs->push(0)
+                                        }
+                                        jobs[height] = pos
+                                        jobs[height + 1] = pc | JOB_ARG
+                                        height += 2
+                                    }
+                                    if !greedy || pos + size > limit {
+                                        pc = usize(inst.out)
+                                        break
+                                    }
+                                }
+                                // The loop's rune takes the character, and comes back here.
+                                pos += size
+                                if !try_pair(mut visited, row[pc], width, pos - from) {
+                                    dead = true
+                                    break
+                                }
+                            }
+                            if dead {
+                                break
+                            }
+                        }
+                    }
+                    InstOp.Capture => {
+                        let slot: usize = usize(inst.arg)
+                        if arg {
+                            // `out` failed: the slot's old value back.
+                            caps[slot] = pos
+                            break
+                        }
+                        if slot < ncap {
+                            if height + 2 > jobs.len() {
+                                jobs->push(0)
+                                jobs->push(0)
+                            }
+                            jobs[height] = caps[slot]
+                            jobs[height + 1] = pc | JOB_ARG
+                            height += 2
+                            caps[slot] = pos
+                        }
+                        pc = usize(inst.out)
+                    }
+                    InstOp.Empty => {
+                        let after: u8 = p.flags_of(p.unit_at(s, pos))
+                        if (u8(inst.arg) & ~empty_context(p.flags_before(s, pos), after)) != 0 {
+                            break
+                        }
+                        pc = usize(inst.out)
+                    }
+                    InstOp.Nop => pc = usize(inst.out)
+                    InstOp.Match => {
+                        if end != NO_POS && pos != end {
+                            break
+                        }
+                        if ncap > 1 {
+                            caps[1] = pos
+                        }
+                        for i in 0..<ncap {
+                            best[i] = caps[i]
+                        }
+                        return true
+                    }
+                    InstOp.Fail => break
+                    _ => {
+                        // A rune instruction: it takes the character at `pos`, if one starts
+                        // there before the limit.
+                        var size: usize = 0
+                        let c: usize = p.class_at(s, pos, limit, mut size)
+                        if c == usize(NO_CLASS) || !inst.takes(bits, c) || pos + size > limit {
+                            break
+                        }
+                        pos += size
+                        pc = usize(inst.out)
+                    }
+                }
+                if !try_pair(mut visited, row[pc], width, pos - from) {
+                    break
+                }
+            }
+        }
+        // A later start: the pairs tried from this one failed from it and fail again from
+        // there, so the set isn't cleared, and the search stays linear.
+        if anchored || start >= limit {
+            return false
+        }
+        start += p.unit_at(s, start).width
+        if start > limit {
+            return false
+        }
+    }
+}

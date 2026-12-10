@@ -40,14 +40,18 @@
 //
 // Making a pattern builds its DFAs, which a search runs over the text a character at a time.
 // A DFA that would pass 4096 states, 4 MB or a cap on the time to build it isn't built, and
-// the searches it serves simulate the pattern's NFA instead, some 20 to 40 times slower. Few
+// the searches it serves run without it: on a short text by backtracking, as below, and on a
+// longer one by simulating the pattern's NFA, some 20 to 40 times slower than the DFA. Few
 // patterns written by hand pass it; those that do are mostly long alternations of words, and
 // counted repeats after a start that can be anywhere, as `a.{20}b` searched for in a text.
 //
 // The `_groups` searches find the match as the others do, then read its groups in a second pass
 // over the match alone: by a table, one read a character, where at each character one path
-// through the pattern can go on (`(\d+)-(\d+)`, most patterns written by hand), else by NFA
-// simulation, several times slower (`(.*) (.*)`).
+// through the pattern can go on (`(\d+)-(\d+)`, most patterns written by hand); else by
+// backtracking, trying one path at a time and never one step twice, which takes a bit of memory
+// for each byte of the match and each place in the pattern where two paths meet, and so serves
+// a match of up to 262,144 bytes over that count of places (65,536 for the median pattern, with
+// 4); past that, by NFA simulation, several times slower.
 import std
 import std::os
 import std::utf8
@@ -61,6 +65,8 @@ pub struct Regex {
     dfas: Dfas,
     // The groups' table, where the pattern has groups and is one-pass.
     onepass: OnePass,
+    // What the backtracker needs of the program.
+    backtrack: Backtrack,
 }
 
 // A match: the text it covers, a view of the searched text, and where it starts and ends in
@@ -98,7 +104,8 @@ fn make_regex(pattern: String, flags: u16, budget: Budget) Regex!SyntaxError {
     if prog.groups > 0 {
         onepass = prog.build_onepass(budget)
     }
-    return Regex{ prog: own prog, dfas: own dfas, onepass: own onepass }
+    let backtrack: Backtrack = prog.plan_backtrack(budget.visited)
+    return Regex{ prog: own prog, dfas: own dfas, onepass: own onepass, backtrack: own backtrack }
 }
 
 // The program of `pattern` read with the syntax `flags`.
@@ -144,7 +151,7 @@ fn (re: Regex).find_at(s: String, from: usize, anchored_in: bool) ?Span {
     if !forward.built() || (!anchored && (p.prefix_complete || !re.dfas.reverse.built())) {
         var slots: List<usize> = List<usize>.new()
         let how: Search = Search{ anchored: anchored, to_end: false, longest: false, ncap: 2 }
-        if !p.search(s, from, how, mut slots) {
+        if !re.simulate(s, from, NO_POS, how, mut slots) {
             return null
         }
         return Span{ start: slots[0], end: slots[1] }
@@ -176,7 +183,7 @@ pub fn (re: Regex).matches_whole(s: String) bool {
     }
     var slots: List<usize> = List<usize>.new()
     let how: Search = Search{ anchored: true, to_end: true, longest: false, ncap: 0 }
-    return re.prog.search(s, 0, how, mut slots)
+    return re.simulate(s, 0, s.len(), how, mut slots)
 }
 
 // Whether the pattern matches some part of `s`.
@@ -191,7 +198,7 @@ pub fn (re: Regex).found_in(s: String) bool {
     }
     var slots: List<usize> = List<usize>.new()
     let how: Search = Search{ anchored: false, to_end: false, longest: false, ncap: 0 }
-    return p.search(s, 0, how, mut slots)
+    return re.simulate(s, 0, NO_POS, how, mut slots)
 }
 
 // The match of the whole of `s`, as `matches_whole` finds it; null where there is none.
@@ -376,10 +383,15 @@ iterator (re: Regex).replaced(s: String) Span {
 // none.
 pub fn (re: Regex).whole_groups(s: String) ?Groups in s {
     let p: Program = re.prog
-    if re.onepass.built() && s.len() < usize(NO_SPAN) {
-        // The table reads a whole text alone, and its groups with it.
+    if s.len() < usize(NO_SPAN) && (re.onepass.built() || !re.dfas.reverse.built()) {
+        // The table, or a search without the reverse DFA, reads a whole text alone, and its
+        // groups with it.
         var slots: [64]u32 = [64]u32.filled(NO_SPAN)
-        if !re.onepass.run(p, s, 0, s.len(), mut slots) {
+        if re.onepass.built() {
+            if !re.onepass.run(p, s, 0, s.len(), mut slots) {
+                return null
+            }
+        } else if !re.search_groups(s, 0, s.len(), mut slots) {
             return null
         }
         return p.groups_of(s, 0, s.len(), slots)
@@ -421,7 +433,7 @@ pub iterator (re: Regex).all_groups(s: String) Groups in s {
 }
 
 // The match `s[start..<end]`, which a search found, with its groups: by the one-pass table
-// where the pattern has one, else by NFA simulation over the match alone.
+// where the pattern has one, else by the backtracker or NFA simulation over the match alone.
 fn (re: Regex).groups_at_span(s: String, start: usize, end: usize) Groups in s {
     var slots: [64]u32 = [64]u32.filled(NO_SPAN)
     let p: Program = re.prog
@@ -430,18 +442,34 @@ fn (re: Regex).groups_at_span(s: String, start: usize, end: usize) Groups in s {
             panic("regex: a match of ${end - start} bytes with groups: a `Groups` holds a match of under 4 GiB")
         }
         if !re.onepass.built() || !re.onepass.run(p, s, start, end, mut slots) {
-            var best: List<usize> = List<usize>.new()
-            if !p.groups_in(s, start, end, mut best) {
+            if !re.search_groups(s, start, end, mut slots) {
                 panic("regex: no match where a search found one, at ${start}..<${end}")
-            }
-            for i in 2..<best.len() {
-                if best[i] != NO_POS {
-                    slots[i - 2] = u32(best[i] - start)
-                }
             }
         }
     }
     return p.groups_of(s, start, end, slots)
+}
+
+// Whether the pattern matches `s[start..<end]` whole, the text around it seen by its
+// assertions, and if so its groups, into `slots` as the one-pass table gives them: by the
+// backtracker or NFA simulation.
+fn (re: Regex).search_groups(s: String, start: usize, end: usize, slots: mut [64]u32) bool {
+    var best: List<usize> = List<usize>.new()
+    let how: Search = Search{
+        anchored: true,
+        to_end: false,
+        longest: false,
+        ncap: usize(re.prog.groups + 1) * 2,
+    }
+    if !re.simulate(s, start, end, how, mut best) {
+        return false
+    }
+    for i in 2..<best.len() {
+        if best[i] != NO_POS {
+            slots[i - 2] = u32(best[i] - start)
+        }
+    }
+    return true
 }
 
 // A pattern that matches `text` itself: a backslash before each character the syntax gives a
