@@ -503,18 +503,35 @@ const Translate = struct {
                 // A parameter that owns nothing is read in its argument home
                 // (possibly converted above), not copied into a binding cell.
                 const layout = V.layout(types, ty).?;
+                const words = t.p.optimise.passes.contains(.simplify) and t.p.optimise.simplify.places;
+                // A read-only formal's bytes don't change during the call.
+                const view: ?u32 = if (!words or incoming != lane or !readOnly(types, ty)) null else switch (layout) {
+                    .object => layout.bytes().size,
+                    .address => |stored| if (V.layout(types, stored)) |l| l.bytes().size else null,
+                    else => null,
+                };
                 if (layout.isHome() and !ty.withMode(.value).needsDrop(types)) {
                     t.cells[@backingInt(binding)] = incoming;
-                    const slice = F.layout(types, ty) == .slice and t.p.optimise.passes.contains(.simplify) and
-                        t.p.optimise.simplify.places;
-                    if (incoming == lane and (slice or t.p.optimise.passes.contains(.@"hoist-invariants") or
+                    const slice = F.layout(types, ty) == .slice and words;
+                    if (incoming == lane and (slice or view != null or t.p.optimise.passes.contains(.@"hoist-invariants") or
                         (t.p.optimise.argument_leaves and layout.bytes().size > 64)))
-                        try t.g.input_homes.append(t.g.a, .{ .address = incoming, .bytes = layout.bytes().size, .slice = slice });
-                } else try t.installInput(binding, ty, incoming);
+                        try t.g.input_homes.append(t.g.a, .{ .address = incoming, .bytes = layout.bytes().size, .slice = slice, .view = view != null and !slice });
+                } else {
+                    try t.installInput(binding, ty, incoming);
+                    if (view) |bytes| try t.g.input_homes.append(t.g.a, .{ .address = incoming, .bytes = bytes, .view = true, .copied = true });
+                }
                 n += 1;
             }
             try t.actionsAt(.{ .site = .root, .role = .entry, .ordinal = @backingInt(binding) });
         }
+    }
+
+    fn readOnly(types: V.Types, ty: F.ValueTypeId) bool {
+        return switch (ty.unpack(types)) {
+            .view => |v| v.access == .read,
+            .place => |p| p.access == .read,
+            else => false,
+        };
     }
 
     fn storageType(ty: F.ValueTypeId) F.ValueTypeId {

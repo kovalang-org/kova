@@ -218,9 +218,15 @@ pub const Writer = struct {
 /// dominates its uses and stays in the output, not where it was.
 pub const Moved = struct { inst: u32, to: G.Block };
 
+/// A read of an input home's word at the end of block `at`, which takes the
+/// place of the input instruction `result` names (dropped there): `offset`
+/// bytes past `home`, the home's address or an address into it that
+/// dominates `at`.
+pub const PlacedRead = struct { result: G.Value, home: G.Value, offset: u32, at: G.Block };
+
 /// The output graph in `a`. `actions` has one entry per input instruction;
 /// `ops` holds the operations they replace instructions with.
-pub fn emit(a: A, old: *const G.Graph, terms: []const ?G.Term, lay: Layout, actions: []const Action, ops: []const G.Op, discharged_items: []const bool, moved: []const Moved) A.Error!G.Graph {
+pub fn emit(a: A, old: *const G.Graph, terms: []const ?G.Term, lay: Layout, actions: []const Action, ops: []const G.Op, discharged_items: []const bool, moved: []const Moved, reads: []const PlacedRead) A.Error!G.Graph {
     var w = try Writer.init(a, old, lay.rpo.len, null);
     w.discharged_items = discharged_items;
     for (lay.rpo) |b| if (!lay.merged[n(b)]) try w.addBlock(b, &.{});
@@ -245,6 +251,11 @@ pub fn emit(a: A, old: *const G.Graph, terms: []const ?G.Term, lay: Layout, acti
                 },
             };
             for (moved) |mv| if (mv.to == b and actions[mv.inst] != .drop) try w.write(old.insts.items[mv.inst].result, &old.insts.items[mv.inst].op);
+            for (reads) |r| if (r.at == b) {
+                const home = w.m.value(r.home);
+                const pointer = if (r.offset == 0) home else try w.g.emit(.ptr, .{ .ptr_add = .{ home, try w.g.emit(G.word, .{ .iconst = r.offset }) } });
+                w.bind(r.result, try w.g.emit(old.ty(r.result), .{ .load = .{ .pointer = pointer } }));
+            };
             const term = terms[n(b)].?;
             if (term == .jump and lay.merged[n(term.jump.to)]) {
                 const params = old.basic(term.jump.to).params;

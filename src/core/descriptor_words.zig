@@ -9,28 +9,33 @@ const none = Ix.unset;
 pub const Memory = struct {
     ix: *const Ix.Index,
     stores: []StoreSet,
-    inputs: []bool,
+    /// Per input value, the read-only input home at its address, else `unset`.
+    inputs: []u32,
     reaching: []u32,
     private_write: []bool,
 
     const StoreSet = struct { valid: bool = false, writer: [4]u32 = @splat(none) };
-    const HomeWord = struct { home: u32, offset: u32 };
+    pub const HomeWord = struct { home: u32, offset: u32 };
     pub const Origin = union(enum) { lane: G.Value, input: HomeWord };
 
     pub fn inspect(a: A, ix: *const Ix.Index) A.Error!Memory {
         const g = ix.g;
         const p: Memory = .{
             .ix = ix,
-            .inputs = try a.alloc(bool, g.input_homes.items.len),
+            .inputs = try a.alloc(u32, g.shape.inputs()),
             .stores = try a.alloc(StoreSet, g.slots.items.len),
             .reaching = try a.alloc(u32, g.insts.items.len),
             .private_write = try a.alloc(bool, g.insts.items.len),
         };
-        for (g.input_homes.items, p.inputs) |home, *read_only| {
-            read_only.* = home.slice and home.bytes >= 16 and p.onlyReads(home);
-        }
         for (g.slots.items, ix.slot_use, p.stores) |slot, use, *set| {
-            set.* = .{ .valid = use == .closed and !slot.bounded and !slot.exposed and (slot.size == 16 or slot.size == 32) };
+            // Descriptors, and the cells of their homes' addresses and of views of them.
+            set.* = .{ .valid = use == .closed and !slot.bounded and !slot.exposed and slot.size % 8 == 0 and slot.size != 0 and slot.size <= 32 };
+        }
+        @memset(p.inputs, none);
+        if (g.input_homes.items.len != 0) {
+            for (g.input_homes.items, try readOnlyInputs(a, ix), 0..) |home, read_only, h| {
+                if (read_only and n(home.address) < p.inputs.len) p.inputs[n(home.address)] = @intCast(h);
+            }
         }
         @memset(p.reaching, none);
         @memset(p.private_write, false);
@@ -88,14 +93,47 @@ pub const Memory = struct {
                 value = store.value;
                 continue;
             }
-            for (p.ix.g.input_homes.items, p.inputs, 0..) |home, read_only, h| {
-                if (!read_only) continue;
-                const offset = inputOffset(p.ix, op.load.pointer, home.address) orelse continue;
-                if (offset == 0 or offset == 8) return .{ .input = .{ .home = @intCast(h), .offset = offset } };
-            }
+            if (p.stableWord(op.load.pointer, 8)) |word| return .{ .input = word };
             value = p.localStore(value, i, op.load.pointer) orelse break;
         }
         return .{ .lane = value };
+    }
+
+    /// The read-only input home word that `pointer` addresses, `bytes` wide
+    /// and within the home: its address, a constant `ptr_add` from it, or
+    /// such an address kept in a closed cell (a view's binding, before
+    /// promotion), at most a few steps away.
+    pub fn stableWord(p: Memory, pointer: G.Value, bytes: u32) ?HomeWord {
+        const ix = p.ix;
+        var at = pointer;
+        var offset: u64 = 0;
+        for (0..8) |_| {
+            if (n(at) < p.inputs.len and p.inputs[n(at)] != none) {
+                const h = p.inputs[n(at)];
+                const home = ix.g.input_homes.items[h];
+                // A slice copy's words are its address and its count word, nothing between.
+                if (home.slice and offset != 0 and offset != 8) return null;
+                return if (offset + bytes <= home.bytes) .{ .home = h, .offset = @intCast(offset) } else null;
+            }
+            const i = instIndex(ix, at) orelse {
+                at = singleIncoming(ix, at) orelse return null;
+                continue;
+            };
+            switch (ix.g.insts.items[i].op) {
+                .ptr_add => |add| {
+                    offset += ix.constant(add[1]) orelse return null;
+                    at = add[0];
+                },
+                .load => {
+                    if (p.reaching[i] == none) return null;
+                    const store = ix.g.insts.items[p.reaching[i]].op.store;
+                    if (!p.stores[ix.slot_root[n(store.pointer)]].valid) return null;
+                    at = store.value;
+                },
+                else => return null,
+            }
+        }
+        return null;
     }
 
     /// An open descriptor can still feed a private copy: from the last
@@ -190,36 +228,210 @@ pub const Memory = struct {
         const id = p.ix.slot_root[n(ptr)];
         if (id != none) p.stores[id].valid = false;
     }
-
-    fn onlyReads(p: Memory, home: G.InputHome) bool {
-        const ix = p.ix;
-        var direct: u64 = 0;
-        var projected: u64 = 0;
-        var uses_projected: u64 = 0;
-        for (ix.g.insts.items) |row| switch (row.op) {
-            .load => |l| if (inputOffset(ix, l.pointer, home.address)) |offset| {
-                if (ix.g.ty(row.result.?).bytes() > home.bytes - offset) return false;
-                if (offset == 0) direct += 1 else projected += 1;
-            },
-            .ptr_add => |add| if (add[0] == home.address) {
-                if (ix.constant(add[1]) != 8) return false;
-                uses_projected += ix.uses[n(row.result.?)];
-                direct += 1;
-            },
-            else => {},
-        };
-        for (ix.g.item_bounds.items) |item| {
-            if (item.backing == .descriptor and item.backing.descriptor.base == home.address) direct += 1;
-        }
-        return direct == ix.uses[n(home.address)] and projected == uses_projected;
-    }
 };
 
-fn inputOffset(ix: *const Ix.Index, ptr: G.Value, base: G.Value) ?u32 {
-    if (ptr == base) return 0;
-    const op = ix.op(ptr) orelse return null;
-    return if (op.* == .ptr_add and op.ptr_add[0] == base and ix.constant(op.ptr_add[1]) == 8) 8 else null;
+/// Per input home, whether each of its words holds one value for the whole
+/// call and stays readable from entry to exit (the private ABI keeps an
+/// incoming home live, and a view's storage outlives the call). Two kinds:
+/// - a by-value slice transport copy that the body only reads. Its address
+///   is used only as the pointer of a load within its extent, as a receipt's
+///   descriptor base, or projected by 8 to its count word, which is used only
+///   as a load's pointer. Nothing else can name the caller's private copy, so
+///   no write or call changes it during the call.
+/// - a read-only view or place formal (`viewUses`): the language keeps what it
+///   views unchanged while the call lasts, and the body writes nothing
+///   through it.
+/// Needs no use counts, so the verifier can ask too.
+pub fn readOnlyInputs(a: A, ix: *const Ix.Index) A.Error![]bool {
+    const g = ix.g;
+    const ok = try a.alloc(bool, g.input_homes.items.len);
+    var slices = false;
+    var views = false;
+    for (g.input_homes.items, ok) |home, *yes| {
+        yes.* = (home.slice and home.bytes >= 16) or home.view;
+        slices = slices or (yes.* and home.slice);
+        views = views or (yes.* and home.view);
+    }
+    if (views) try if (ix.analysed) countedViewUses(a, ix, ok) else viewUses(a, ix, ok);
+    if (!slices) return ok;
+    if (ix.analysed) return countedUses(a, ix, ok);
+    // The home each value addresses, and the offset: the address itself or its count word.
+    const scan: InputScan = .{ .ok = ok, .home = try a.alloc(u32, g.types.items.len), .offset = try a.alloc(u8, g.types.items.len) };
+    @memset(scan.home, none);
+    for (g.input_homes.items, ok, 0..) |home, yes, h| if (yes and home.slice) {
+        scan.home[n(home.address)] = @intCast(h);
+        scan.offset[n(home.address)] = 0;
+    };
+    for (g.insts.items) |row| if (row.op == .ptr_add) {
+        const add = row.op.ptr_add;
+        const h = scan.home[n(add[0])];
+        if (h != none and scan.offset[n(add[0])] == 0 and ix.constant(add[1]) == 8) {
+            scan.home[n(row.result.?)] = h;
+            scan.offset[n(row.result.?)] = 8;
+        }
+    };
+    for (g.insts.items) |row| switch (row.op) {
+        .load => |l| {
+            const h = scan.home[n(l.pointer)];
+            if (h != none and g.ty(row.result.?).bytes() > g.input_homes.items[h].bytes - scan.offset[n(l.pointer)]) ok[h] = false;
+        },
+        .ptr_add => |add| if (scan.home[n(row.result.?)] == none or add[0] != g.input_homes.items[scan.home[n(row.result.?)]].address) {
+            _ = G.mapOp(row.op, scan, null) catch unreachable;
+        },
+        else => _ = G.mapOp(row.op, scan, null) catch unreachable,
+    };
+    for (g.blocks.items) |b| if (b.term) |term| {
+        _ = G.mapTerm(term, scan, null) catch unreachable;
+    };
+    for (g.item_bounds.items) |item| {
+        _ = scan.value(item.pointer);
+        if (item.backing == .descriptor) {
+            const base = item.backing.descriptor.base;
+            if (scan.home[n(base)] != none and scan.offset[n(base)] != 0) _ = scan.value(base);
+        }
+    }
+    return ok;
 }
+
+/// A view home stays as the caller's storage was at the call when the body
+/// writes nothing through its address or a pointer `ptr_add` derives from
+/// it: each is used only as a load's pointer, the base of another derived
+/// pointer, a stored value or a copy's source (read, or handed on), a
+/// private call's argument (the callee's formal is read-only too: the
+/// checker passes a read-only view nowhere else), a returned value, or a
+/// receipt's descriptor base. Any other use, a block argument included,
+/// leaves the home unstable.
+fn viewUses(a: A, ix: *const Ix.Index, ok: []bool) A.Error!void {
+    const g = ix.g;
+    const scan: InputScan = .{ .ok = ok, .home = try a.alloc(u32, g.types.items.len), .offset = &.{} };
+    @memset(scan.home, none);
+    for (g.input_homes.items, ok, 0..) |home, yes, h| if (yes and home.view) {
+        scan.home[n(home.address)] = @intCast(h);
+    };
+    // Reverse postorder defines a pointer before any use but a block argument's.
+    for (ix.rpo) |b| {
+        const basic = g.basic(b);
+        for (g.insts.items[basic.start..][0..basic.count]) |row| switch (row.op) {
+            .load => {},
+            .ptr_add => |add| {
+                scan.home[n(row.result.?)] = scan.home[n(add[0])];
+                _ = scan.value(add[1]);
+            },
+            .store => |st| _ = scan.value(st.pointer),
+            .mem_copy => |c| _ = scan.value(c.dest),
+            .call => {},
+            .call_indirect => |c| _ = scan.value(c.code),
+            else => _ = G.mapOp(row.op, scan, null) catch unreachable,
+        };
+        const term = basic.term orelse continue;
+        if (term != .ret) _ = G.mapTerm(term, scan, null) catch unreachable;
+    }
+    for (g.item_bounds.items) |item| _ = scan.value(item.pointer);
+}
+
+/// `viewUses` with use counts: the admitted uses of a view home's address
+/// and of the pointers derived from it are all their uses.
+fn countedViewUses(a: A, ix: *const Ix.Index, ok: []bool) A.Error!void {
+    const g = ix.g;
+    const home = try a.alloc(u32, g.types.items.len);
+    @memset(home, none);
+    const counts = try a.alloc([2]u64, ok.len); // admitted uses, all uses
+    @memset(counts, @splat(0));
+    for (g.input_homes.items, ok, counts, 0..) |input, yes, *c, h| if (yes and input.view) {
+        home[n(input.address)] = @intCast(h);
+        c[1] = ix.uses[n(input.address)];
+    };
+    for (ix.rpo) |b| {
+        const basic = g.basic(b);
+        for (g.insts.items[basic.start..][0..basic.count]) |row| switch (row.op) {
+            .ptr_add => |add| if (home[n(add[0])] != none) {
+                const h = home[n(add[0])];
+                home[n(row.result.?)] = h;
+                counts[h][0] += 1;
+                counts[h][1] += ix.uses[n(row.result.?)];
+            },
+            .load => |l| admit(home, counts, l.pointer),
+            .store => |st| admit(home, counts, st.value),
+            .mem_copy => |c| admit(home, counts, c.src),
+            inline .call, .call_indirect => |c| for (c.args) |arg| admit(home, counts, arg),
+            else => {},
+        };
+        const term = basic.term orelse continue;
+        if (term == .ret) if (term.ret) |v| admit(home, counts, v);
+    }
+    for (g.item_bounds.items) |item| if (item.backing == .descriptor) admit(home, counts, item.backing.descriptor.base);
+    for (g.input_homes.items, ok, counts) |input, *yes, c| {
+        if (yes.* and input.view) yes.* = c[0] == c[1];
+    }
+}
+
+fn admit(home: []const u32, counts: [][2]u64, v: G.Value) void {
+    if (home[n(v)] != none) counts[home[n(v)]][0] += 1;
+}
+
+/// With use counts: every use of a home's address is a load within its
+/// extent, its count word's projection or a receipt's base, and every use
+/// of that projection a load.
+fn countedUses(a: A, ix: *const Ix.Index, ok: []bool) A.Error![]bool {
+    const g = ix.g;
+    const homes = g.input_homes.items;
+    // Homes are inputs: the slice copy each input value addresses.
+    const slice_of = try a.alloc(u32, g.shape.inputs());
+    @memset(slice_of, none);
+    for (homes, ok, 0..) |home, yes, h| if (yes and home.slice and n(home.address) < slice_of.len) {
+        slice_of[n(home.address)] = @intCast(h);
+    };
+    const counts = try a.alloc([3]u32, homes.len); // admitted uses, projected loads, projection uses
+    @memset(counts, @splat(0));
+    for (g.insts.items) |row| switch (row.op) {
+        .load => |l| {
+            var pointer = l.pointer;
+            var offset: u32 = 0;
+            if (ix.op(pointer)) |op| {
+                if (op.* != .ptr_add or ix.constant(op.ptr_add[1]) != 8) continue;
+                pointer = op.ptr_add[0];
+                offset = 8;
+            }
+            const h = sliceOf(slice_of, pointer) orelse continue;
+            if (g.ty(row.result.?).bytes() > homes[h].bytes - offset) ok[h] = false;
+            counts[h][@intFromBool(offset != 0)] += 1;
+        },
+        .ptr_add => |add| if (sliceOf(slice_of, add[0])) |h| {
+            if (ix.constant(add[1]) != 8) ok[h] = false;
+            counts[h][0] += 1;
+            counts[h][2] += ix.uses[n(row.result.?)];
+        },
+        else => {},
+    };
+    for (g.item_bounds.items) |item| if (item.backing == .descriptor) {
+        if (sliceOf(slice_of, item.backing.descriptor.base)) |h| counts[h][0] += 1;
+    };
+    for (homes, ok, counts) |home, *yes, c| {
+        if (yes.* and home.slice) yes.* = c[0] == ix.uses[n(home.address)] and c[1] == c[2];
+    }
+    return ok;
+}
+
+fn sliceOf(slice_of: []const u32, v: G.Value) ?u32 {
+    return if (n(v) < slice_of.len and slice_of[n(v)] != none) slice_of[n(v)] else null;
+}
+
+/// Any use but the ones `readOnlyInputs` admits exposes the home.
+const InputScan = struct {
+    ok: []bool,
+    home: []u32,
+    offset: []u8,
+
+    pub fn value(s: InputScan, v: G.Value) G.Value {
+        const h = s.home[n(v)];
+        if (h != none) s.ok[h] = false;
+        return v;
+    }
+
+    pub fn block(_: InputScan, b: G.Block) G.Block {
+        return b;
+    }
+};
 
 // Inlining leaves single-predecessor continuation parameters. Rebuilding
 // will erase them; follow their one argument before comparing observations.

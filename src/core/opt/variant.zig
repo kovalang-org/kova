@@ -92,6 +92,9 @@ pub const Variant = struct {
     small: bool,
     slot_bytes: usize,
     arrays: []const ArrayFormal,
+    /// Receipt addresses whose items word is read before their check
+    /// succeeds, from a read-only input: a splice reads it again.
+    early_items: []const G.Value,
     activation_homes: []const G.Slot,
     end_homes: []const G.Slot,
 
@@ -184,6 +187,13 @@ pub const Store = struct {
             const base = ix.op(receipt.pointer).?.ptr_add[0];
             if (n(base) < g.shape.params.len) try arrays.append(g.a, .{ .formal = n(base), .count = receipt.backing.array, .stride = receipt.stride });
         }
+        var early_items: std.ArrayList(G.Value) = .empty;
+        for (g.item_bounds.items) |receipt| {
+            if (receipt.backing != .descriptor) continue;
+            const items = ix.op(receipt.pointer).?.ptr_add[0];
+            const success = g.basic(receipt.guard).term.?.check.success;
+            if (!ix.dominates(success, ix.def(items).?.block)) try early_items.append(g.a, receipt.pointer);
+        }
         var activation_homes: std.ArrayList(G.Slot) = .empty;
         var end_homes: std.ArrayList(G.Slot) = .empty;
         for (g.slots.items, uses.homes, 0..) |slot, home, i| {
@@ -202,6 +212,7 @@ pub const Store = struct {
             .small = small(g) or (result_home and smallConstructor(ix)),
             .slot_bytes = @intCast(slot_bytes),
             .arrays = arrays.items,
+            .early_items = early_items.items,
             .activation_homes = activation_homes.items,
             .end_homes = end_homes.items,
         };
@@ -357,6 +368,7 @@ const Freeze = struct {
         };
         v.order = try f.walk(in.order);
         v.arrays = try f.walk(in.arrays);
+        v.early_items = try f.walk(in.early_items);
         v.activation_homes = try f.walk(in.activation_homes);
         v.end_homes = try f.walk(in.end_homes);
         if (out) |o| {

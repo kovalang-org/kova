@@ -34,6 +34,8 @@ const Verifier = struct {
     projected: *std.AutoHashMapUnmanaged(G.Value, StorageAt),
     block: G.Block = .entry,
     order: u32 = 0,
+    /// Per input home, whether the body only reads it; found on first need.
+    read_only: ?[]const bool = null,
 
     fn dominates(v: Verifier, parent: G.Block, child: G.Block) bool {
         return v.ix.dominates(parent, child);
@@ -258,10 +260,31 @@ const Verifier = struct {
                 const items_ptr = (v.op(base, .load) orelse return false).pointer;
                 if (desc.count == desc.items or !v.addressAt(count_ptr, desc.base, desc.count) or
                     !v.addressAt(items_ptr, desc.base, desc.items)) return false;
-                if (!v.dominates(c.success, (v.def(base) orelse return false).block)) return false;
+                // A changing descriptor is read on success, after the index.
+                // A read-only input holds one value per word for the whole call.
+                if (!v.dominates(c.success, (v.def(base) orelse return false).block) and !try v.readOnlyInput(desc)) return false;
             },
         }
         return true;
+    }
+
+    /// The descriptor lies in a read-only input home: at its address, or
+    /// (not a slice copy's) at a constant offset into it, both words inside.
+    fn readOnlyInput(v: *Verifier, desc: @FieldType(@FieldType(G.ItemBounds, "backing"), "descriptor")) std.mem.Allocator.Error!bool {
+        var at = desc.base;
+        var delta: u64 = 0;
+        for (0..8) |_| {
+            for (v.g.input_homes.items, 0..) |home, h| if (home.address == at) {
+                if (home.slice and delta != 0) return false;
+                if (delta + @max(desc.count, desc.items) + G.word.bytes() > home.bytes) return false;
+                if (v.read_only == null) v.read_only = try @import("descriptor_words.zig").readOnlyInputs(v.g.a, v.ix);
+                return v.read_only.?[h];
+            };
+            const base, const offset = v.op(at, .ptr_add) orelse return false;
+            delta += v.ix.constant(offset) orelse return false;
+            at = base;
+        }
+        return false;
     }
 
     /// Storage of `ty` with `room` bytes holds exactly a `len`-item array of
@@ -898,6 +921,94 @@ test "descriptor item bounds use count and items from one descriptor, reading it
     g.item_bounds.items[0].backing.descriptor.base = base;
     g.insts.items[pointer_inst].op.ptr_add[0] = early_items;
     try std.testing.expectError(error.InvalidBounds, body(&g, &.{}, &.{}, 0, 0, 0));
+    // A read-only slice input holds one descriptor for the whole call.
+    try g.input_homes.append(g.a, .{ .address = base, .bytes = 16, .slice = true });
+    try body(&g, &.{}, &.{}, 0, 0, 0);
+    try expectReadOnly(&g, true);
+    // Not a slice transport copy, or too short to hold one.
+    g.input_homes.items[0].slice = false;
+    try std.testing.expectError(error.InvalidBounds, body(&g, &.{}, &.{}, 0, 0, 0));
+    g.input_homes.items[0] = .{ .address = base, .bytes = 8, .slice = true };
+    try std.testing.expectError(error.InvalidBounds, body(&g, &.{}, &.{}, 0, 0, 0));
+    g.input_homes.items[0].bytes = 16;
+    // Its address, or its count word's, stored where another body can reach it.
+    const store = &g.insts.items[pointer_inst + 1].op.store;
+    for ([_]G.Value{ base, count_addr }) |leak| {
+        store.value = leak;
+        try expectReadOnly(&g, false);
+        try std.testing.expectError(error.InvalidBounds, body(&g, &.{}, &.{}, 0, 0, 0));
+    }
+    store.value = index;
+    try body(&g, &.{}, &.{}, 0, 0, 0);
+    // The store through the item address doesn't write the home; one through the home does.
+    store.pointer = base;
+    try expectReadOnly(&g, false);
+    try std.testing.expectError(error.InvalidBounds, body(&g, &.{}, &.{}, 0, 0, 0));
+}
+
+test "a receipt reads a read-only view's descriptor early only inside the view and while nothing writes through it" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var g = try G.Graph.init(arena.allocator(), .{ .params = &.{ .ptr, .ptr, G.word }, .result = null });
+    const view: G.Value = @fromBackingInt(0);
+    const other: G.Value = @fromBackingInt(1);
+    const index: G.Value = @fromBackingInt(2);
+    // A `List` field 24 bytes into the viewed record: its items, then its count.
+    const field = try g.emit(.ptr, .{ .ptr_add = .{ view, try g.emit(G.word, .{ .iconst = 24 }) } });
+    const eight = try g.emit(G.word, .{ .iconst = 8 });
+    const count_addr = try g.emit(.ptr, .{ .ptr_add = .{ field, eight } });
+    const count = try g.emit(G.word, .{ .load = .{ .pointer = count_addr } });
+    const items = try g.emit(.ptr, .{ .load = .{ .pointer = field } });
+    const guard = try g.guard(.{ .index = .{ index, count } }, .{ .file = "test.kova", .line = 1, .col = 1 });
+    const offset = try g.emit(G.word, .{ .arithmetic = .{ .op = .mul, .operands = .{ index, eight } } });
+    const pointer_inst = g.insts.items.len;
+    const pointer = try g.emit(.ptr, .{ .ptr_add = .{ items, offset } });
+    const store_inst = g.insts.items.len;
+    try g.effect(.{ .store = .{ .pointer = other, .value = index } });
+    _ = try g.emit(G.word, .{ .load = .{ .pointer = pointer } });
+    g.end(.{ .ret = null });
+    try g.item_bounds.append(g.a, .{ .pointer = pointer, .guard = guard, .stride = 8, .backing = .{ .descriptor = .{ .base = field, .count = 8, .items = 0 } } });
+    // Items read before the check, from storage nothing keeps unchanged.
+    try std.testing.expectError(error.InvalidBounds, body(&g, &.{}, &.{}, 0, 0, 0));
+    try g.input_homes.append(g.a, .{ .address = view, .bytes = 40, .view = true });
+    try body(&g, &.{}, &.{}, 0, 0, 0);
+    try expectReadOnly(&g, true);
+    // Both words inside the view's bytes; a slice copy's words only at its address.
+    g.input_homes.items[0].bytes = 39;
+    try std.testing.expectError(error.InvalidBounds, body(&g, &.{}, &.{}, 0, 0, 0));
+    g.input_homes.items[0] = .{ .address = view, .bytes = 40, .slice = true };
+    try std.testing.expectError(error.InvalidBounds, body(&g, &.{}, &.{}, 0, 0, 0));
+    g.input_homes.items[0] = .{ .address = view, .bytes = 40 };
+    try std.testing.expectError(error.InvalidBounds, body(&g, &.{}, &.{}, 0, 0, 0));
+    g.input_homes.items[0].view = true;
+    // Handed on as a value is still read-only; a write through it, or a
+    // pointer derived from it, is not.
+    const store = &g.insts.items[store_inst].op.store;
+    for ([_]G.Value{ view, field, count_addr }) |leak| {
+        store.value = leak;
+        try expectReadOnly(&g, true);
+        try body(&g, &.{}, &.{}, 0, 0, 0);
+    }
+    store.value = index;
+    for ([_]G.Value{ view, field, count_addr }) |through| {
+        store.pointer = through;
+        try expectReadOnly(&g, false);
+        try std.testing.expectError(error.InvalidBounds, body(&g, &.{}, &.{}, 0, 0, 0));
+    }
+    store.pointer = other;
+    // A derived pointer as an offset, not a base, is a use the rule doesn't admit.
+    g.insts.items[pointer_inst].op.ptr_add[1] = field;
+    try expectReadOnly(&g, false);
+}
+
+/// The passes' answer, from use counts, is the verifier's, from a scan.
+fn expectReadOnly(g: *const G.Graph, expected: bool) !void {
+    const Words = @import("descriptor_words.zig");
+    var fault: Ix.Fault = .{};
+    var ix = try Ix.build(g.a, g, &fault);
+    try std.testing.expectEqual(expected, (try Words.readOnlyInputs(g.a, &ix))[0]);
+    try ix.analyse(g.a);
+    try std.testing.expectEqual(expected, (try Words.readOnlyInputs(g.a, &ix))[0]);
 }
 
 /// A loop whose header carries a counter and a running sum, and a join that

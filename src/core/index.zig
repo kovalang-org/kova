@@ -344,6 +344,18 @@ pub fn spend(left: *usize, count: usize) error{WorkLimit}!void {
 
 /// The natural loop of each header is the union of loops of its back edges.
 pub fn loopDepth(ix: *const Index, a: A, left: *usize) (A.Error || error{WorkLimit})![]u16 {
+    return (try loopNest(ix, a, left)).depth;
+}
+
+pub const Nest = struct {
+    depth: []u16,
+    /// Per block, the header of the innermost loop holding it, else `unset`.
+    inner: []u32,
+};
+
+/// Loop depth and the innermost loop of each block. Headers are walked in
+/// reverse postorder, so an inner loop's header comes after its outer one's.
+pub fn loopNest(ix: *const Index, a: A, left: *usize) (A.Error || error{WorkLimit})!Nest {
     const depth = try a.alloc(u16, ix.g.blocks.items.len);
     @memset(depth, 0);
     const stamp = try a.alloc(u32, depth.len);
@@ -367,7 +379,7 @@ pub fn loopDepth(ix: *const Index, a: A, left: *usize) (A.Error || error{WorkLim
             };
         }
     }
-    return depth;
+    return .{ .depth = depth, .inner = stamp };
 }
 
 /// Definitions whose shape the verifier re-reads, not just their values.

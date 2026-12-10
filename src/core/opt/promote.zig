@@ -7,6 +7,7 @@ const Ix = @import("../index.zig");
 const L = @import("../liveness.zig");
 const Rebuild = @import("rebuild.zig");
 const V = @import("../values.zig");
+const Memory = @import("../descriptor_words.zig").Memory;
 const A = std.mem.Allocator;
 const spend = Ix.spend;
 const none = Ix.unset;
@@ -19,6 +20,8 @@ pub const Counts = struct {
     mixed_slots: u32 = 0,
     pressure_cells: u32 = 0,
     bounded: u32 = 0,
+    /// Receipts moved from a copied descriptor to its input home.
+    receipts: u32 = 0,
 };
 
 pub fn run(a: A, g: *const G.Graph, ix: *Ix.Index, counts: *Counts) A.Error!?G.Graph {
@@ -59,7 +62,9 @@ const Access = struct {
     span: Span,
     ty: ?G.Ty = null,
     next: u32 = none,
-    kind: union(enum) { load, store, literal: u64, fill: u8, bulk, argument_copy },
+    /// `input`: a receipt's descriptor word, read from its read-only input
+    /// home instead (`Repoint`).
+    kind: union(enum) { load, store, literal: u64, fill: u8, bulk, argument_copy, input: Word },
 
     fn defines(x: Access, cell: Cell) bool {
         return x.span.covers(cell.span);
@@ -74,6 +79,7 @@ const Access = struct {
     }
 };
 const AccessKind = @FieldType(Access, "kind");
+const Word = struct { home: G.Value, delta: u32, offset: u32 };
 const Cell = struct {
     slot: u32,
     span: Span,
@@ -103,6 +109,7 @@ const Planner = struct {
     by_inst: []u32,
     accesses: std.ArrayList(Access) = .empty,
     cells: std.ArrayList(Cell) = .empty,
+    repoint: Repoint = .{},
 
     fn record(p: *Planner, block: G.Block, i: usize, pointer: G.Value, bytes: u32, ty: ?G.Ty, kind: @FieldType(Access, "kind"), pinned: bool) A.Error!void {
         const id = p.ix.slot_root[n(pointer)];
@@ -136,13 +143,15 @@ const Planner = struct {
 
     fn collect(p: *Planner) A.Error!void {
         const pinned = try Ix.shapeUses(p.ix, p.a);
+        p.repoint = try .plan(p.a, p.ix);
         for (p.ix.rpo) |b| {
             const block = p.g.basic(b);
             for (p.g.insts.items[block.start..][0..block.count], block.start..) |inst, i| switch (inst.op) {
                 .load => |l| {
                     const r = inst.result.?;
                     const ty = p.g.ty(r);
-                    try p.record(b, i, l.pointer, ty.bytes(), ty, .load, pinned[n(r)]);
+                    const kind: AccessKind = if (p.repoint.word(r)) |w| .{ .input = w } else .load;
+                    try p.record(b, i, l.pointer, ty.bytes(), ty, kind, pinned[n(r)] and kind != .input);
                 },
                 .store => |s| {
                     const ty = p.g.ty(s.value);
@@ -151,7 +160,9 @@ const Planner = struct {
                 .mem_copy => |c| {
                     try p.record(b, i, c.src, c.bytes, null, .bulk, false);
                     const kind: AccessKind = if (c.bytes <= 64) .bulk else for (p.g.input_homes.items) |home| {
-                        if (home.address == c.src and home.bytes == c.bytes) break .argument_copy;
+                        // A binding's entry copy of a view stays a copy: lane reads at
+                        // that point cost loc's scanner, whose `Rules` is one, 0.5% more instructions.
+                        if (home.address == c.src and home.bytes == c.bytes and !home.copied) break .argument_copy;
                     } else .bulk;
                     try p.record(b, i, c.dest, c.bytes, null, kind, false);
                 },
@@ -199,7 +210,7 @@ const Planner = struct {
             k = slot.first;
             while (!mixed and k != none) : (k = p.accesses.items[k].next) {
                 const x = p.accesses.items[k];
-                if (x.kind == .load or x.kind == .store) continue;
+                if (x.kind == .load or x.kind == .store or x.kind == .input) continue;
                 if (x.kind == .argument_copy) {
                     if (k != slot.first or x.span.offset != 0 or x.span.len != p.g.slots.items[id].size or
                         !p.onlyReadsAfter(x)) slot.blocked = true;
@@ -241,6 +252,124 @@ const Planner = struct {
     fn cellFor(p: *const Planner, x: Access) *Cell {
         for (p.slotCells(&p.slots[x.slot])) |*cell| if (cell.span.offset == x.span.offset) return cell;
         unreachable;
+    }
+};
+
+/// A receipt pins the loads of its descriptor's count and items, which keeps
+/// a copied descriptor in memory. When a closed slot's receipts all read the
+/// words of a read-only input home (a snapshot of a slice parameter, of a
+/// `String` or `List` a read-only view formal holds, or a spliced callee's
+/// argument home), those loads read the home itself and the receipts name
+/// it: the verifier accepts a stable home's words anywhere. A receipt whose
+/// words sit `delta` bytes into the home names that address, made once at
+/// the entry.
+const Repoint = struct {
+    /// Per value: the input word a receipt's load reads instead.
+    words: []?Word = &.{},
+    bases: std.ArrayList(Base) = .empty,
+    /// The addresses `delta` bytes into a home, once emitted.
+    starts: std.ArrayList(Start) = .empty,
+
+    const Base = struct { slot: G.Value, home: G.Value, delta: u32 };
+    const Start = struct { home: G.Value, delta: u32, value: G.Value = undefined };
+
+    fn word(r: Repoint, v: G.Value) ?Word {
+        return if (r.words.len == 0) null else r.words[n(v)];
+    }
+
+    fn plan(a: A, ix: *const Ix.Index) A.Error!Repoint {
+        const g = ix.g;
+        for (g.input_homes.items) |home| {
+            if (home.slice or home.view) break;
+        } else return .{};
+        for (g.item_bounds.items) |item| {
+            if (closedBase(ix, item) != null) break;
+        } else return .{};
+        const memory = try Memory.inspect(a, ix);
+        var r: Repoint = .{ .words = try a.alloc(?Word, g.types.items.len) };
+        @memset(r.words, null);
+        const veto = try a.alloc(bool, g.slots.items.len);
+        @memset(veto, false);
+        for (g.item_bounds.items) |item| {
+            const root = closedBase(ix, item) orelse continue;
+            const count, const items, const home, const delta = inputWords(ix, memory, item, root) orelse {
+                veto[root] = true;
+                continue;
+            };
+            const desc = item.backing.descriptor;
+            // One base value names one address.
+            for (r.bases.items) |base| if (base.slot == desc.base and (base.home != home or base.delta != delta)) {
+                veto[root] = true;
+            };
+            r.words[n(count)] = .{ .home = home, .delta = delta, .offset = desc.count };
+            r.words[n(items)] = .{ .home = home, .delta = delta, .offset = desc.items };
+            try r.bases.append(a, .{ .slot = desc.base, .home = home, .delta = delta });
+        }
+        // All of a slot's receipts move to the home, or none does.
+        for (g.item_bounds.items) |item| {
+            const root = closedBase(ix, item) orelse continue;
+            if (!veto[root]) continue;
+            const pair = countAndItems(ix, item) orelse continue;
+            for (pair) |v| r.words[n(v)] = null;
+        }
+        var keep: usize = 0;
+        for (r.bases.items) |base| if (!veto[ix.slot_root[n(base.slot)]]) {
+            r.bases.items[keep] = base;
+            keep += 1;
+            if (base.delta == 0) continue;
+            for (r.starts.items) |known| {
+                if (known.home == base.home and known.delta == base.delta) break;
+            } else try r.starts.append(a, .{ .home = base.home, .delta = base.delta });
+        };
+        r.bases.shrinkRetainingCapacity(keep);
+        return r;
+    }
+
+    /// The address `delta` bytes into `home`, in the output.
+    fn start(r: Repoint, w: *Rebuild.Writer, home: G.Value, delta: u32) G.Value {
+        if (delta == 0) return w.m.value(home);
+        for (r.starts.items) |s| {
+            if (s.home == home and s.delta == delta) return s.value;
+        }
+        unreachable;
+    }
+
+    fn closedBase(ix: *const Ix.Index, item: G.ItemBounds) ?u32 {
+        if (item.backing != .descriptor) return null;
+        const root = ix.slot_root[n(item.backing.descriptor.base)];
+        return if (root != none and ix.slot_use[root] == .closed) root else null;
+    }
+
+    fn countAndItems(ix: *const Ix.Index, item: G.ItemBounds) ?[2]G.Value {
+        const term = ix.g.basic(item.guard).term.?;
+        if (term != .check or term.check.pred != .index) return null;
+        const add = ix.op(item.pointer) orelse return null;
+        if (add.* != .ptr_add) return null;
+        return .{ term.check.pred.index[1], add.ptr_add[0] };
+    }
+
+    /// The count and items loads, both in `root`, and the home whose words
+    /// they hold, `delta` bytes past the receipt's offsets.
+    fn inputWords(ix: *const Ix.Index, memory: Memory, item: G.ItemBounds, root: u32) ?struct { G.Value, G.Value, G.Value, u32 } {
+        const pair = countAndItems(ix, item) orelse return null;
+        const desc = item.backing.descriptor;
+        var home: ?u32 = null;
+        var delta: ?u32 = null;
+        for (pair, [2]u32{ desc.count, desc.items }) |v, offset| {
+            const op = ix.op(v) orelse return null;
+            if (op.* != .load or ix.slot_root[n(op.load.pointer)] != root) return null;
+            const at = switch (memory.origin(v)) {
+                .input => |w| w,
+                .lane => return null,
+            };
+            if (at.offset < offset or (delta != null and delta.? != at.offset - offset)) return null;
+            if (home != null and home.? != at.home) return null;
+            home = at.home;
+            delta = at.offset - offset;
+        }
+        // A slice copy's address has no other use (`readOnlyInputs`).
+        if (ix.g.input_homes.items[home.?].slice and delta.? != 0) return null;
+        return .{ pair[0], pair[1], ix.g.input_homes.items[home.?].address, delta.? };
     }
 };
 
@@ -287,6 +416,9 @@ fn plan(a: A, g: *const G.Graph, ix: *Ix.Index, counts: *Counts, left: *usize) E
         if (cells.len == 0) edited = true;
     }
     if (!edited) return null;
+    for (p.repoint.bases.items) |base| {
+        if (!p.slots[ix.slot_root[n(base.slot)]].blocked) counts.receipts += 1;
+    }
     return try emit(&p, params, keep);
 }
 
@@ -335,7 +467,7 @@ fn place(p: *Planner, params: []Params, counts: *Counts) Error!void {
         while (k != none) : (k = p.accesses.items[k].next) {
             try spend(p.left, 1);
             const x = p.accesses.items[k];
-            if (!x.defines(cell.*)) continue;
+            if (!x.defines(cell.*) or x.kind == .input) continue;
             const m = try touch(p.a, marks, &touched, x.block);
             if (x.kind == .load) {
                 if (m.def or m.live) continue;
@@ -443,6 +575,7 @@ fn emit(p: *Planner, params: []const Params, keep: []const bool) A.Error!G.Graph
     for (p.cells.items) |*cell| if (cell.zero and !cell.kept) {
         cell.value = try w.g.emit(cell.ty, literalOp(cell.ty, 0));
     };
+    for (p.repoint.starts.items) |*s| s.value = try V.itemAddress(&w.g, w.m.value(s.home), s.delta);
 
     // The index's nested intervals give dominator preorder. Block IDs are
     // allocated in RPO, but emitting in tree order permits sparse undo:
@@ -484,6 +617,10 @@ fn emit(p: *Planner, params: []const Params, keep: []const bool) A.Error!G.Graph
         }
         try w.end(basic.term.?, args);
     }
+    // A receipt whose words now come from the input home names it as their base.
+    for (p.repoint.bases.items) |base| {
+        if (!p.slots[p.ix.slot_root[n(base.slot)]].blocked) w.bind(base.slot, p.repoint.start(&w, base.home, base.delta));
+    }
     return w.finish();
 }
 
@@ -518,6 +655,11 @@ fn rewrite(p: *const Planner, w: *Rebuild.Writer, undo: *UndoList, inst: G.Inst,
                 try define(p.a, undo, cell, v);
             }
             return keep;
+        },
+        .input => |word| {
+            const ptr = try V.itemAddress(&w.g, p.repoint.start(w, word.home, word.delta), word.offset);
+            w.bind(inst.result.?, try V.read(&w.g, x.ty.?, ptr));
+            return false;
         },
         .argument_copy => {
             // Read exactly the demanded lanes, at the old snapshot point;

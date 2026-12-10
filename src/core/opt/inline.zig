@@ -8,6 +8,7 @@ const Ix = @import("../index.zig");
 const R = @import("rebuild.zig");
 const Verify = @import("../verify.zig");
 const V = @import("variant.zig");
+const Values = @import("../values.zig");
 const A = std.mem.Allocator;
 
 pub const Target = G.Code;
@@ -464,6 +465,9 @@ fn splice(g: *G.Graph, parent: *R.Map, strings: A, cut: Cut) A.Error!void {
             }
             op = try G.mapOp(op, &map, g.a);
             switch (op) {
+                .ptr_add => |*add| if (v.early_items.len != 0) if (earlyItems(v, inst.result.?)) |desc| {
+                    add[0] = try g.emit(.ptr, .{ .load = .{ .pointer = try Values.itemAddress(g, map.value(desc.base), desc.items) } });
+                },
                 .slot_addr => |*s| s.* = @fromBackingInt(n(s.*) + slots),
                 .lifetime => |*l| l.slot = @fromBackingInt(n(l.slot) + slots),
                 inline .call, .call_indirect, .foreign_call => |*c| if (!explicit(c.site) and explicit(site)) {
@@ -503,6 +507,19 @@ fn splice(g: *G.Graph, parent: *R.Map, strings: A, cut: Cut) A.Error!void {
     for (v.end_homes) |s| {
         try g.effect(.{ .lifetime = .{ .slot = @fromBackingInt(slots + n(s)), .live = false } });
     }
+}
+
+/// A receipt on the callee's read-only input may read its items word
+/// before its check succeeds, as before a loop. The argument
+/// home that input maps to is no input of the caller, so the splice reads
+/// the word again at the item address, on the check's success, as lowering
+/// does: nothing between the callee's reads writes its input.
+fn earlyItems(v: *const V.Variant, pointer: G.Value) ?@FieldType(@FieldType(G.ItemBounds, "backing"), "descriptor") {
+    if (std.mem.indexOfScalar(G.Value, v.early_items, pointer) == null) return null;
+    for (v.g.item_bounds.items) |item| {
+        if (item.pointer == pointer) return item.backing.descriptor;
+    }
+    unreachable;
 }
 
 fn composed(parent: ?G.Site, site: ?G.Site) ?G.Site {

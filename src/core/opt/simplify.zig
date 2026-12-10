@@ -10,6 +10,7 @@ const Bounds = @import("../bounds.zig");
 const Verify = @import("../verify.zig");
 const Name = @import("../../native/image.zig").Name;
 const Places = @import("places.zig").Plan;
+const Words = @import("../descriptor_words.zig");
 const Rebuild = @import("rebuild.zig");
 const Action = Rebuild.Action;
 const A = std.mem.Allocator;
@@ -23,6 +24,7 @@ pub const Counts = struct {
     threaded: u32 = 0,
     forwarded: u32 = 0,
     joined: u32 = 0,
+    hoisted: u32 = 0,
 };
 
 /// Which rules run, for measuring them apart (`KOVA_INTERNAL_OPT`).
@@ -30,6 +32,7 @@ pub const Parts = struct {
     fold: bool = true,
     merge: bool = true,
     reuse: bool = true,
+    @"input-words": bool = true,
     @"open-frame-leaves": bool = false,
     branches: bool = true,
     bounds: bool = true,
@@ -56,6 +59,7 @@ pub fn runNamed(a: A, g: *const G.Graph, ix: *Ix.Index, parts: Parts, counts: *C
     try ix.analyse(a);
     var s: Simplify = try .init(a, g, ix, parts);
     s.name = name;
+    try s.inputWords();
     try s.values();
     try s.placeSeed();
     try s.terminators();
@@ -65,7 +69,7 @@ pub fn runNamed(a: A, g: *const G.Graph, ix: *Ix.Index, parts: Parts, counts: *C
     s.counts.joined = lay.merges;
     if (!changed) return null;
     inline for (@typeInfo(Counts).@"struct".field_names) |f| @field(counts, f) += @field(s.counts, f);
-    return try Rebuild.emit(a, g, s.terms, lay, s.acts, s.ops.items, s.places.dropped, s.seed_moves);
+    return try Rebuild.emit(a, g, s.terms, lay, s.acts, s.ops.items, s.places.dropped, s.seed_moves, s.placed_reads.items);
 }
 
 /// A value known to be in memory at `pointer`, whose access is rooted at `root`.
@@ -144,6 +148,8 @@ const Simplify = struct {
     seeds: std.ArrayList(u32) = .empty,
     /// The reads that move out of their loops.
     seed_moves: []const Rebuild.Moved = &.{},
+    /// Reads of input words placed before the loops that read them.
+    placed_reads: std.ArrayList(Rebuild.PlacedRead) = .empty,
 
     const PlaceLoad = struct { origin: Verify.Memory.Origin, value: G.Value };
     const PlaceItem = struct { address: Places.Address, value: G.Value };
@@ -253,6 +259,8 @@ const Simplify = struct {
                         try s.pure(b, i, r, op);
                     },
                     .read => {
+                        // A read of an input word the entry's read serves.
+                        if (s.acts[i] != .keep) continue;
                         const r = inst.result.?;
                         const ty = s.g.ty(r);
                         const at = s.root(op.load.pointer);
@@ -298,6 +306,158 @@ const Simplify = struct {
             }
             if (s.parts.reuse) s.available[n(b)] = try s.a.dupe(Available, avail.items);
         }
+    }
+
+    /// A read-only input home holds one value per word for the whole
+    /// call and stays readable from entry to exit (`readOnlyInputs`). The
+    /// reads of one of its words in a loop become one read at the end of the
+    /// preheader of the innermost loop holding them, so the value lives no
+    /// longer than that loop. A loop with a call keeps its reads: a value
+    /// live across a call needs a callee-saved register, and the allocator,
+    /// which spills a value whole, reloaded one at every use in an inner loop
+    /// (sort's partition, spliced after this ran: +5% instructions). After
+    /// splicing a loop may have none. A receipt's count and items may be such
+    /// reads: the verifier accepts a stable home's words wherever they are read.
+    fn inputWords(s: *Simplify) A.Error!void {
+        const g = s.g;
+        const ix = s.ix;
+        if (!s.parts.@"input-words" or std.mem.indexOfScalar(bool, ix.header, true) == null) return;
+        for (g.input_homes.items) |home| {
+            if (home.slice or home.view) break;
+        } else return;
+        const read_only = try Words.readOnlyInputs(s.a, ix);
+        if (std.mem.indexOfScalar(bool, read_only, true) == null) return;
+        var left: usize = 16 * g.blocks.items.len + 4096;
+        const nest = Ix.loopNest(ix, s.a, &left) catch |err| switch (err) {
+            error.WorkLimit => return,
+            error.OutOfMemory => |e| return e,
+        };
+        // Per loop header: where its reads go, decided on first need.
+        const Place = enum(u8) { unknown, none, found };
+        const places = try s.a.alloc(Place, g.blocks.items.len);
+        @memset(places, .unknown);
+        for (ix.rpo) |b| {
+            const basic = g.basic(b);
+            for (g.insts.items[basic.start..][0..basic.count]) |row| if (G.effects(row.op) == .call) {
+                // Each loop around the call keeps its reads.
+                var header = nest.inner[n(b)];
+                while (header != Ix.unset and places[header] != .none) {
+                    places[header] = .none;
+                    header = nest.inner[n(ix.idom[header])];
+                }
+                break;
+            };
+        }
+        // A view's words that receipts read as a count or items; its other
+        // words stay: hoisted, a record's float fields lost hoist-invariants'
+        // reading them as floats (`raytrace`: +39% instructions).
+        const descriptor = try s.a.alloc(bool, g.types.items.len);
+        @memset(descriptor, false);
+        for (g.item_bounds.items) |item| if (item.backing == .descriptor) {
+            const term = g.basic(item.guard).term.?;
+            if (term == .check and term.check.pred == .index) descriptor[n(term.check.pred.index[1])] = true;
+            if (ix.op(item.pointer)) |op| if (op.* == .ptr_add) {
+                descriptor[n(op.ptr_add[0])] = true;
+            };
+        };
+        const at = try s.a.alloc(G.Block, g.blocks.items.len);
+        const Group = struct { read: Rebuild.PlacedRead, ty: G.Ty, header: u32 };
+        var groups: std.ArrayList(Group) = .empty;
+        for (ix.rpo) |b| {
+            const header = nest.inner[n(b)];
+            if (header == Ix.unset) continue;
+            const basic = g.basic(b);
+            for (basic.start..basic.start + basic.count) |i| {
+                const read = s.inputWord(read_only, descriptor, i) orelse continue;
+                if (places[header] == .unknown) {
+                    places[header] = .none;
+                    if (s.preheader(@fromBackingInt(header), nest.inner)) |p| {
+                        places[header] = .found;
+                        at[header] = p;
+                    }
+                }
+                if (places[header] == .none) continue;
+                const ty = g.ty(read.result);
+                for (groups.items) |x| {
+                    if (x.header == header and x.read.home == read.home and x.read.offset == read.offset and std.meta.eql(x.ty, ty)) {
+                        s.replace(i, read.result, x.read.result);
+                        s.counts.hoisted += 1;
+                        break;
+                    }
+                } else {
+                    var placed = read;
+                    placed.at = at[header];
+                    try groups.append(s.a, .{ .read = placed, .ty = ty, .header = header });
+                    s.acts[i] = .drop;
+                    s.edits += 1;
+                    s.counts.hoisted += 1;
+                }
+            }
+        }
+        for (groups.items) |x| try s.placed_reads.append(s.a, x.read);
+    }
+
+    /// Where a read before loop `header` goes: the end of the block its one
+    /// entry edge leaves, or of the nearest dominator with one predecessor
+    /// and instructions (threading and forwarding bypass only joins and
+    /// empty blocks), still inside the loop around this one.
+    fn preheader(s: *const Simplify, header: G.Block, inner: []const u32) ?G.Block {
+        const ix = s.ix;
+        var entry: ?G.Block = null;
+        for (ix.preds(header)) |p| {
+            if (ix.dominates(header, p)) continue;
+            if (entry != null) return null;
+            entry = p;
+        }
+        var out = entry orelse return null;
+        const around = inner[n(out)];
+        while (out != .entry and (ix.preds(out).len != 1 or s.g.basic(out).count == 0)) out = ix.idom[n(out)];
+        return if (inner[n(out)] == around) out else null;
+    }
+
+    /// Instruction `i` as a read of a read-only input home's word, placed
+    /// with its own address if that is defined at the entry, else with the
+    /// address's base and constant offset if the base is and no receipt
+    /// names the address (a receipt's base keeps its value). The address
+    /// is a constant offset into the home, through addresses defined at the
+    /// entry (where `Repoint` puts a receipt's base inside a home).
+    fn inputWord(s: *const Simplify, read_only: []const bool, descriptor: []const bool, i: usize) ?Rebuild.PlacedRead {
+        const ix = s.ix;
+        const inst = s.g.insts.items[i];
+        if (inst.op != .load) return null;
+        var base = inst.op.load.pointer;
+        var offset: u32 = 0;
+        if (!atEntry(ix, base)) {
+            const op = ix.op(base) orelse return null;
+            if (op.* != .ptr_add or !atEntry(ix, op.ptr_add[0])) return null;
+            for (s.g.item_bounds.items) |item| {
+                if (item.backing == .descriptor and item.backing.descriptor.base == base) return null;
+            }
+            offset = std.math.cast(u32, ix.constant(op.ptr_add[1]) orelse return null) orelse return null;
+            base = op.ptr_add[0];
+        }
+        var at = base;
+        var total: u64 = offset;
+        var steps: u32 = @intFromBool(offset != 0);
+        while (ix.op(at)) |op| : (steps += 1) {
+            if (op.* != .ptr_add) return null;
+            total += ix.constant(op.ptr_add[1]) orelse return null;
+            at = op.ptr_add[0];
+        }
+        const bytes = s.g.ty(inst.result.?).bytes();
+        for (s.g.input_homes.items, read_only) |home, yes| {
+            if (!yes or home.address != at or total + bytes > home.bytes) continue;
+            // A slice copy's address is read only at itself and its count word.
+            if (home.slice and (steps > 1 or (total != 0 and total != 8))) return null;
+            if (home.view and !descriptor[n(inst.result.?)]) return null;
+            return .{ .result = inst.result.?, .home = base, .offset = offset, .at = .entry };
+        }
+        return null;
+    }
+
+    fn atEntry(ix: *const Ix.Index, v: G.Value) bool {
+        const def = ix.def(v) orelse return false;
+        return def.block == .entry and (def.order == 0 or ix.op(v).?.* == .ptr_add);
     }
 
     /// The hash seed is the same word for the whole run, so a read that a
@@ -411,7 +571,9 @@ const Simplify = struct {
         const origin = memory.origin(result);
         const other: ?G.Value = switch (origin) {
             .lane => |v| if (v == result) return false else if (std.meta.eql(s.g.ty(v), ty)) v else null,
-            .input => null,
+            // A view's other words stay where they are read: reused across
+            // calls, a record's fields lived longer and spilled (`map`, `set`).
+            .input => |w| if (s.g.input_homes.items[w.home].slice) null else return false,
         };
         if (other) |v| {
             Verify.reuseWord(s.name, memory, result, v);
@@ -1181,6 +1343,8 @@ const Simplify = struct {
         const reaching = if (s.places.memory) |words| words.reaching else &.{};
         const needed = try s.a.alloc(bool, private_write.len);
         @memset(needed, false);
+        // A placed read uses its base, which may be an address at the entry.
+        for (s.placed_reads.items) |read| _ = mark.value(read.home);
         // A use precedes its defining instruction in this walk. Even on a
         // back edge the jump reads an argument, not the target's parameter.
         var blocks = std.mem.reverseIterator(lay.rpo);
@@ -1191,7 +1355,8 @@ const Simplify = struct {
             while (i > basic.start) {
                 i -= 1;
                 const act = &s.acts[i];
-                if (act.* == .value) continue;
+                // A dropped read was placed before its loop by `inputWords`.
+                if (act.* == .value or act.* == .drop) continue;
                 const inst = &s.g.insts.items[i];
                 const op = if (act.* == .op) &s.ops.items[act.op] else &inst.op;
                 const dead = if (inst.result) |r|

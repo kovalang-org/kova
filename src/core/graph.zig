@@ -484,6 +484,14 @@ pub const InputHome = struct {
     /// A by-value slice transport copy, not the caller's slice variable.
     /// Its words stay stable if the callee only reads its address.
     slice: bool = false,
+    /// The bytes of a read-only view or place formal: the caller's storage,
+    /// or its transport copy, which the language keeps unchanged for the
+    /// whole call. Its words stay stable if the callee writes nothing
+    /// through its address and hands it on only to private calls.
+    view: bool = false,
+    /// The body copies it into a binding cell on entry and reads the cell
+    /// (a formal of a type that owns when held by value, as `String`).
+    copied: bool = false,
 };
 
 pub const Graph = struct {
