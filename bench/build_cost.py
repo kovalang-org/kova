@@ -89,7 +89,7 @@ def stage(src, dest, patterns):
 def prepare(out, conf, sources, manifest):
     rows = {}
     clang_error = None
-    if manifest and not conf['pair']:
+    if manifest and not inputs.in_tree(manifest) and not conf['pair']:
         try:
             clang = manifest['toolchains']['clang']
             for path, want in manifest['host_inputs'].items():
@@ -114,7 +114,9 @@ def prepare(out, conf, sources, manifest):
                 row['lanes'][lane] = kova
         if conf['pair']:
             continue
-        if graph:
+        if graph and inputs.in_tree(manifest):
+            row['excluded']['clang'] = inputs.NEEDS_ARCHIVE
+        elif graph:
             if clang_error:
                 row['errors']['clang'] = clang_error
             else:

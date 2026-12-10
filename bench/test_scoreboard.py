@@ -5,6 +5,7 @@ from copy import deepcopy
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import subprocess as sp
 import sys
@@ -166,19 +167,61 @@ class ScoreboardTest(unittest.TestCase):
             frozen.assert_not_called()
             seed_rust.assert_not_called()
 
-    def test_a_missing_frozen_archive_stops_the_run_naming_the_rows_without_it(self):
-        # Not published: the message says so and names the rows that run anyway, with no fetch command.
+    def test_rows_read_the_in_tree_copy_without_the_frozen_archive(self):
+        # Not published: only what needs it stops, saying so, with no fetch command.
+        quick = [k for k in inputs.select(None, False) if k not in inputs.STANDALONE_OUTPUTS]
         with TemporaryDirectory() as d:
             root = Path(d)
             with (mock.patch.multiple(inputs, ROOT=root, FROZEN=root / 'bench/frozen'),
-                  mock.patch.object(inputs, 'capture', return_value=str(root / '.git')),
-                  self.assertRaises(inputs.FrozenMissing) as stop):
-                inputs.open_frozen(root, ['sort-main'], False)
+                  mock.patch.object(inputs, 'capture', return_value=str(root / '.git'))):
+                for references in (False, True):
+                    (out := root / str(references)).mkdir()
+                    m = inputs.open_frozen(out, quick, references, ['llm_server'], ['sort-main'])
+                    self.assertTrue(inputs.in_tree(m))
+                    for key in quick:
+                        if 'input' in (a := inputs.action(out, m, key)):
+                            self.assertTrue(Path(a['argv'][0]).exists())
+                with self.assertRaises(inputs.FrozenMissing) as stop:
+                    inputs.frozen_archive()
         message = str(stop.exception)
         self.assertIn('not published', message)
-        self.assertIn('--only ' + ' '.join(inputs.STANDALONE_OUTPUTS), message)
+        self.assertIn('Kova via C and matched C lanes and core_llvm.py', message)
         self.assertIn('bench/README.md', message)
         self.assertNotIn('download', message)
+
+    def test_a_made_input_that_differs_from_the_frozen_one_stops(self):
+        generate = inputs.generate
+
+        def short(dest, files):
+            generate(dest, 3)
+
+        with TemporaryDirectory() as d, mock.patch.object(inputs, 'generate', side_effect=short):
+            with self.assertRaisesRegex(ValueError, 'synthetic-smoke: the input made from bench/loc/generate.py differs'):
+                inputs.open_frozen(Path(d), ['loc/5000'], False)
+
+    def test_rows_prepare_without_the_frozen_archive_but_its_c_lanes(self):
+        with (TemporaryDirectory() as d, redirect_stdout(io.StringIO()),
+              mock.patch.object(inputs, 'frozen_archive', return_value=None),
+              mock.patch.object(inputs, 'build_launcher'), mock.patch.object(inputs, 'compiler_info'),
+              mock.patch.object(inputs, 'tools', return_value={'cpu': 'example CPU'}), mock.patch.object(board, 'capture'),
+              mock.patch.object(board, 'native', return_value={}),
+              mock.patch.object(inputs, 'handwritten', return_value={}), mock.patch.object(inputs, 'port', return_value={}),
+              mock.patch.object(inputs, 'seed_rust') as seed_rust):
+            rows = ['sort-main', 'map-main', 'lru-main', 'trees-main', 'sieve-main']
+            conf = dict(only=rows, compile_only=[], runtime_only=False, build_only=False, kova='kova', cached=False,
+                        smoke=True, pair=None)
+            prep = board.prepare(Path(d), conf)
+            self.assertTrue(prep['frozen']['in_tree'])
+            self.assertEqual(set(prep['rows']), set(rows))
+            for name in (row.removesuffix('-main') for row in rows):
+                package = prep['packages'][name]
+                self.assertEqual((list(package['lanes']), package['errors']), (['native', 'c-handwritten', 'go', 'rust'], {}))
+                self.assertEqual(package['excluded'], dict.fromkeys(inputs.C_LANES, inputs.NEEDS_ARCHIVE))
+                self.assertEqual(prep['build_rows'][name]['excluded'], {'clang': inputs.NEEDS_ARCHIVE})
+            # The pinned hash seed reaches the Rust lanes, required where the capture hashes (map, lru).
+            calls = seed_rust.call_args_list
+            self.assertEqual({call.args[2] for call in calls}, {'0123456789abcdef' * 2})
+            self.assertEqual(sorted(call.kwargs['required'] for call in calls), [False, False, False, True, True])
 
     def test_standalone_text_oracles(self):
         for name, output, work in (
@@ -281,32 +324,44 @@ class ScoreboardTest(unittest.TestCase):
             inputs.require_frozen_source(m, 'lox', now)
 
     def test_checkout_sources_match_the_capture_or_an_allowed_change(self):
-        # An edit to a frozen workload's Kova source fails here, not at the next full scoreboard run.
-        try:
-            archive = inputs.frozen_archive()
-        except inputs.FrozenMissing:
-            self.skipTest('frozen C reference not present')
-        m = json.loads(sp.check_output(['tar', '-I', 'zstd', '-xOf', archive, 'final/manifest.json']))
-        graphs = [(src, m['actions'][inputs.action_key(keys[0])]['graph'])
-                  for src, _, keys in inputs.packages() if keys[0] not in inputs.STANDALONE_OUTPUTS]
-        for src, graph in [*graphs, (inputs.BENCH / 'llm_server/kova', 'llm_server')]:
-            with self.subTest(graph=graph):
-                inputs.require_frozen_source(m, graph, inputs.file_hashes(src, '*.kova'))
+        # An edit to a frozen workload's Kova source fails here, not at the next full scoreboard run: against the
+        # in-tree copy everywhere, against the archive for the rest where it is present.
+        oracle = json.loads((inputs.ORACLE / 'manifest.json').read_text())
+        archive = inputs.frozen_archive(required=False)
+        m = json.loads(sp.check_output(['tar', '-I', 'zstd', '-xOf', archive, 'final/manifest.json'])) if archive else None
+        for src, _, keys in [*inputs.packages(), (inputs.BENCH / 'llm_server/kova', None, ['llm_server'])]:
+            if keys[0] in inputs.STANDALONE_OUTPUTS:
+                continue
+            key = inputs.action_key(keys[0])
+            manifest = oracle if key in oracle['actions'] or key in oracle['graphs'] else m
+            if manifest is None:
+                continue
+            graph = manifest['actions'][key]['graph'] if key in manifest['actions'] else key
+            with self.subTest(graph=graph, in_tree=manifest is oracle):
+                inputs.require_frozen_source(manifest, graph, inputs.file_hashes(src, '*.kova'))
 
-    def test_lox_oracle_is_the_archives(self):
-        try:
-            archive = inputs.frozen_archive()
-        except inputs.FrozenMissing:
+    def test_in_tree_oracle_holds_its_files(self):
+        m = json.loads((inputs.ORACLE / 'manifest.json').read_text())
+        self.assertTrue(inputs.in_tree(m))
+        # Copied from the archive the checkout pins: a new capture fails here without it, until --write-oracle.
+        self.assertEqual(m['archive_sha256'], (inputs.FROZEN / 'final-c.tar.zst.sha256').read_text().split()[0])
+        self.assertEqual(sorted(m['actions']),
+                         sorted({*map(inputs.action_key, inputs.oracle_rows()), *inputs.LOX_DIAGNOSTICS}))
+        found = {'oracle/' + p.relative_to(inputs.ORACLE).as_posix(): p for p in inputs.ORACLE.rglob('*')
+                 if p.name != 'manifest.json' or p.parent != inputs.ORACLE}
+        self.assertEqual({name: inputs.digest(p) for name, p in found.items() if p.is_file() and not p.is_symlink()},
+                         m['files'])
+        made = tuple(p + '/' for p in m['made'])
+        self.assertEqual({name: os.readlink(p) for name, p in found.items() if p.is_symlink()},
+                         {name: target for name, target in m['links'].items() if not name.startswith(made)})
+
+    def test_in_tree_oracle_is_the_archives(self):
+        archive = inputs.frozen_archive(required=False)
+        if archive is None:
             self.skipTest('frozen C reference not present')
         m = json.loads(sp.check_output(['tar', '-I', 'zstd', '-xOf', archive, 'final/manifest.json']))
-        actions = json.loads((inputs.LOX_ORACLE / 'actions.json').read_text())
-        files = {p.relative_to(inputs.LOX_ORACLE).as_posix() for p in inputs.LOX_ORACLE.rglob('*') if p.is_file()}
-        self.assertEqual(files, {'actions.json', *(a['input'] for a in actions.values() if 'input' in a)})
-        for key, action in actions.items():
-            with self.subTest(key=key):
-                self.assertEqual(action, m['actions'][key])
-                if 'input' in action:
-                    self.assertEqual(inputs.digest(inputs.LOX_ORACLE / action['input']), m['files']['oracle/' + action['input']])
+        sha = (inputs.FROZEN / 'final-c.tar.zst.sha256').read_text().split()[0]
+        self.assertEqual(json.loads((inputs.ORACLE / 'manifest.json').read_text()), inputs.oracle_manifest(m, sha))
 
     def test_json_main_remains_comparable_after_result_spelling_change(self):
         files = {f'graphs/json-main/clang/tree/source/json/{name}.kova': 'captured'
@@ -374,12 +429,17 @@ class ScoreboardTest(unittest.TestCase):
         samples = [{'series': 0, 'round': 0, 'lane': 'native', 'cycles:u': 100, 'cpu_us': 90, 'max_rss_kib': 400}]
         old = dict(mode='shared', config={'reps': 1},
                    prepare=dict(rows={'r': dict(input_sha256='abc', argv=['old/path'])},
-                                frozen={'manifest': 'xyz'}, tools={'cpu': 'example CPU'}),
+                                frozen={'manifest': 'xyz', 'archive': 'abc'}, tools={'cpu': 'example CPU'}),
                    results={'r': dict(samples=samples, spread=[{}], errors={})})
         new = deepcopy(old)
         new['prepare']['rows']['r']['argv'] = ['new/path']
         new['results']['r']['samples'][0].update({'cycles:u': 105, 'cpu_us': 81, 'max_rss_kib': 500})
+        # The in-tree copy of the same capture reads the same fixture.
+        new['prepare']['frozen']['manifest'] = 'in-tree'
         self.assertEqual(board.diff(old, new, 'r', ['native']), [('r', 'native', '-10.00%', '+25.00%', '+5.00%')])
+        new['prepare']['frozen']['archive'] = 'other'
+        self.assertEqual(board.diff(old, new, 'r', ['native'])[0][2], 'different mode, fixture or CPU configuration')
+        new['prepare']['frozen']['archive'] = 'abc'
         new['mode'] = 'quiet'
         self.assertEqual(board.diff(old, new, 'r', ['native']),
                          [('r', '—', 'different mode, fixture or CPU configuration', '—', '—')])

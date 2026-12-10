@@ -263,7 +263,7 @@ LANE_PATHS = {
     'matrix': r'tools/soundness/(?:gen|run|driver|packs|packed|slices|kinds|views|moves|drops|same_call)\.py$',
     'core': r'tools/core_(?:(?:lint|check)\.py$|cases/)',
     'core-acceptance': r'tools/core_acceptance\.(?:py|json)$',
-    'core-lox': r'(?:tools/core_lox\.py$|bench/scoreboard_inputs\.py$|bench/frozen/lox-oracle/)',
+    'core-lox': r'(?:tools/core_lox\.py$|bench/scoreboard_inputs\.py$|bench/frozen/oracle/)',
     **dict.fromkeys(('facts', 'facts-probes', 'facts-matrix', 'facts-value'), r'tools/facts_check\.py$'),
     **dict.fromkeys(('linux-arm64', 'linux-arm64-16k', 'macos-arm64'),
                     r'(?:tools/(?:target_cases|remote_run)\.py$|tests/targets/)'),

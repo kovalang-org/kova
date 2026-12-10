@@ -374,8 +374,9 @@ def diff(previous, data, key, lanes):
         a = prep['rows'][key].copy()
         if 'input_sha256' in a:
             del a['argv']  # Same digest, different extraction directory.
-        manifest = (prep['frozen'] or {}).get('manifest') if a.get('kind') != 'checksum' else None
-        return receipt['mode'], a, manifest, prep['tools']['cpu'], prep['tools'].get('cpu_policy')
+        # The capture, by the archive's digest: the archive's manifest and its in-tree copy define the same rows.
+        capture = (prep['frozen'] or {}).get('archive') if a.get('kind') != 'checksum' else None
+        return receipt['mode'], a, capture, prep['tools']['cpu'], prep['tools'].get('cpu_policy')
 
     if comparable(previous) != comparable(data):
         return [(key, '—', 'different mode, fixture or CPU configuration', '—', '—')]

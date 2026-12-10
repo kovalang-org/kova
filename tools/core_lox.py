@@ -12,7 +12,7 @@ from core_check import ROOT, oracle, outcome, run_command
 sys.path.insert(0, str(ROOT / 'bench'))
 import scoreboard_inputs as score
 
-DIAGNOSTICS = ('lox-suite/assignment/grouping.lox', 'lox-suite/call/num.lox', 'lox-cli-numeric')
+DIAGNOSTICS = score.LOX_DIAGNOSTICS
 
 
 def stable_output(action, output):
@@ -30,7 +30,7 @@ def stable_output(action, output):
 
 def check(kova, out):
     out.mkdir()
-    actions = json.loads((score.LOX_ORACLE / 'actions.json').read_text())
+    actions = json.loads((score.ORACLE / 'manifest.json').read_text())['actions']
     package = ROOT / 'bench/lox/kova'
     env = dict(os.environ, LC_ALL='C', XDG_CACHE_HOME=str(out / 'cache'))
     artifacts = {}
@@ -58,7 +58,7 @@ def check(kova, out):
             artifacts[lane] = (work / 'lox', flag)
     for key in (*score.LOX_ROWS, *DIAGNOSTICS):
         action = actions[score.action_key(key)]
-        argv = [score.LOX_ORACLE / action['input']] if 'input' in action else action['argv']
+        argv = [score.ORACLE / action['input']] if 'input' in action else action['argv']
         stable = {}
         full = key.endswith('/full')
         for lane, (exe, flag) in artifacts.items():

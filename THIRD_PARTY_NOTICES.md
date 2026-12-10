@@ -49,7 +49,7 @@ A program built by `kova` contains Kova's own standard library and runtime, whic
 Not part of `kova` or of the programs it builds:
 
 - `bench/lox/`: Lox interpreters in the design of [Crafting Interpreters](https://craftinginterpreters.com): MIT, [bench/lox/LICENSE](bench/lox/LICENSE).
-- `bench/frozen/lox-oracle/`: Crafting Interpreters' benchmark scripts, their loop counts sized for the smoke and full inputs, and two of its test scripts: MIT, [bench/lox/LICENSE](bench/lox/LICENSE).
+- The `.lox` files under `bench/frozen/oracle/`: Crafting Interpreters' benchmark scripts, their loop counts sized for the smoke and full inputs, and two of its test scripts: MIT, [bench/lox/LICENSE](bench/lox/LICENSE).
 - `bench/mandelbrot/`, `bench/nbody/`, `bench/spectralnorm/`, `bench/trees/`: ports of [Computer Language Benchmarks Game](https://benchmarksgame-team.pages.debian.net/benchmarksgame/) programs: BSD-3-Clause, the `LICENSE` in each directory.
 - `bench/ape/`: [ape](https://github.com/AaronCQL/ape), a task-board tool: the original's Go source (`go/`) and ports of it, with its embedded text (`framework/`) and test data copied unchanged: MIT, the `LICENSE` in each directory.
 - `bench/raytrace/`: the final scene of [Ray Tracing in One Weekend](https://raytracing.github.io): CC0-1.0.

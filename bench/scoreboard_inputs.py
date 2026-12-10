@@ -11,13 +11,28 @@ import subprocess as sp
 
 from build_job import logged_failure
 from common import ROOT, capture
+from loc.generate import generate
 from lox.oracle import lox_signature
 
 BENCH = ROOT / 'bench'
 FROZEN = BENCH / 'frozen'
-# The Lox rows' and diagnostics' frozen actions (`actions.json`, by action key) and inputs (by their `input`),
-# copied from the archive: tools/core_lox.py checks the interpreter against them where the archive isn't downloaded.
-LOX_ORACLE = FROZEN / 'lox-oracle'
+# What the rows read from the archive, copied in-tree so that every lane but Kova via C and matched C runs without
+# it: `manifest.json`, the part of the archive's manifest the rows read (ORACLE_FIELDS, each graph's captured Kova
+# source as `kova`, and `made`), and their inputs and expected outputs under the archive's `oracle/`, at the same
+# paths. `scoreboard_inputs.py --write-oracle` rewrites it from the archive; a unit test compares the two where the
+# archive is present.
+ORACLE = FROZEN / 'oracle'
+ORACLE_FIELDS = ('format', 'canonical', 'source_git', 'hash_entropy', 'actions', 'graphs', 'files', 'links')
+# Input trees too large to copy, made where they are read and checked against the archive's digest of the tree
+# (`made` in the copy's manifest): the LOC rows' synthetic trees, generated, and Zig 0.17.1's lib/ (`zig_lib`: the
+# subdirectory), copied from the Zig that builds Kova.
+MADE = {'oracle/loc/synthetic-smoke': dict(generate=5000), 'oracle/loc/synthetic-full': dict(generate=200_000),
+        'oracle/loc/zig': dict(zig_lib='.'), 'oracle/loc/zig/std': dict(zig_lib='std')}
+# The checks tools/core_lox.py adds to the Lox rows.
+LOX_DIAGNOSTICS = ('lox-suite/assignment/grouping.lox', 'lox-suite/call/num.lox', 'lox-cli-numeric')
+C_LANES = ('clang', 'matched')
+NEEDS_ARCHIVE = ('the Kova via C and matched C lanes need the frozen C reference, a private capture '
+                 '(bench/README.md, "Frozen C reference")')
 FROZEN_MAINS = ('sort', 'map', 'lru', 'trees', 'json', 'sieve', 'set')
 # Standalone mains check the same output in every lane and have no frozen graph.
 STANDALONE_OUTPUTS = {
@@ -133,7 +148,8 @@ class FrozenMissing(SystemExit):
     """The frozen C reference is absent: the run stops with this message, no traceback."""
 
 
-def frozen_archive():
+def frozen_archive(required=True):
+    """The archive's path; without it None, or with `required` a stop that says what needs it."""
     archive = FROZEN / 'final-c.tar.zst'
     if archive.is_file():
         return archive
@@ -141,55 +157,171 @@ def frozen_archive():
     archive_in_main = shared.parent / archive.relative_to(ROOT)
     if archive_in_main.is_file():
         return archive_in_main
+    if not required:
+        return None
     raise FrozenMissing(
         f'{archive} missing: the frozen C reference is a private capture, not published (it records the capture '
-        'machine\'s paths and toolchain). The Kova via C and matched C lanes, and every row whose actions, inputs or '
-        'expected outputs it holds, run only where it is present. Without it, bench.py runs the standalone rows '
-        f'(--only {" ".join(STANDALONE_OUTPUTS)}); bench/README.md, "Frozen C reference", lists every row '
-        'that runs without it.')
+        'machine\'s paths and toolchain). Only the Kova via C and matched C lanes and core_llvm.py need it; every '
+        'other lane reads its in-tree copy (bench/README.md, "Frozen C reference").')
 
 
-def open_frozen(out, keys, references, build_graphs=(), build_keys=()):
-    archive = frozen_archive()
-    verify(archive, (FROZEN / 'final-c.tar.zst.sha256').read_text().split()[0])
-    tar = ['tar', '-I', 'zstd']
-    raw = sp.check_output([*tar, '-xOf', archive, 'final/manifest.json'])
-    (out / 'frozen-manifest.json').write_bytes(raw)
-    m = json.loads(raw)
-    if m['format'] != 3 or m['canonical'] != 'clang':
-        raise ValueError('unexpected frozen manifest')
-    actions = [m['actions'][action_key(k)] for k in keys]
+def oracle_rows():
+    """The rows the in-tree copy defines: all but the standalone mains, which read nothing frozen."""
+    return [k for k in select(None, True) if k not in STANDALONE_OUTPUTS]
+
+
+def in_tree(m):
+    """Whether a manifest is the in-tree copy, without the C capture."""
+    return 'archive_sha256' in m
+
+
+def captured_kova(m, graph):
+    """A graph's captured Kova application: its `.kova` files' SHA-256 by path in the package. The in-tree copy
+    holds it as `kova`; the archive's manifest, as files under the captured build's source directory."""
+    clang = m['graphs'][graph]['clang']
+    if 'kova' in clang:
+        return clang['kova']
+    # Check the application, not std: the compiler and std are under test.
+    captured = clang['capture']['argv'][-1].split('/source/', 1)[1]
+    prefix = f'graphs/{graph}/clang/tree/source/{captured}/'
+    return {p.removeprefix(prefix): sha for p, sha in m['files'].items() if p.startswith(prefix) and p.endswith('.kova')}
+
+
+def oracle_paths(actions):
+    """The archive paths of the actions' inputs and expected outputs, without one inside another."""
     paths = set()
     for a in actions:
         if 'input' in a:
             paths.add('oracle/' + a['input'])
         if a['kind'] == 'loc':
             paths.add('oracle/fixtures/' + a['expected'])
-    if references:
-        for graph in {a['graph'] for a in actions}:
-            paths.add(f'graphs/{graph}/clang/stored')
-            paths.add(c_source(graph, m).as_posix())
-        paths.add('oracle/hash-entropy.so')
-    for graph in {*build_graphs, *(m['actions'][action_key(k)]['graph'] for k in build_keys)}:
-        paths.add(f'graphs/{graph}/clang/tree')
-    # Tar consumes descendants when selecting a directory; do not ask for a child twice.
-    paths = {p for p in paths if not any(str(parent) in paths for parent in Path(p).parents)}
-    if paths:
-        sp.run([*tar, '-xf', archive, '-C', out, *('final/' + p for p in sorted(paths))], check=True)
+    return outermost(paths)
+
+
+def outermost(paths):
+    return {p for p in paths if not any(str(parent) in paths for parent in Path(p).parents)}
+
+
+def tree_digest(hashes, path):
+    """The digest of a directory input: of its files' SHA-256 by archive path."""
+    files = {name: sha for name, sha in hashes.items() if name.startswith(path + '/')}
+    return hashlib.sha256(json.dumps(files, sort_keys=True).encode()).hexdigest()
+
+
+def input_digest(m, path):
+    """A directory input's digest (tree_digest) from manifest `m`."""
+    return m['made'][path] if path in m.get('made', {}) else tree_digest(m['files'], path)
+
+
+def zig_lib():
+    text = sp.run(['zig', 'env'], check=True, capture_output=True, text=True).stdout
+    return Path(re.search(r'\.lib_dir = "([^"]+)"', text)[1])
+
+
+def make(path, dest):
+    """Make the MADE input at archive path `path` as `dest`."""
+    recipe = MADE[path]
+    if 'generate' in recipe:
+        generate(dest, recipe['generate'])
+    else:
+        shutil.copytree(zig_lib() / recipe['zig_lib'], dest, symlinks=True)
+
+
+def oracle_manifest(m, archive_sha256):
+    """The in-tree copy of the archive's manifest `m`: ORACLE_FIELDS for oracle_rows, LOX_DIAGNOSTICS and the
+    llm_server build row's source check, with MADE inputs by digest."""
+    actions = {key: m['actions'][key] for key in sorted({*map(action_key, oracle_rows()), *LOX_DIAGNOSTICS})}
+    graphs = sorted({*(a['graph'] for a in actions.values()), 'llm_server'})
+    paths = {p for p in oracle_paths(actions.values()) if p not in MADE}
+    within = tuple(p + '/' for p in paths)
+    made = {p: tree_digest(m['files'], p) for p in MADE}
+    links = (*within, *(p + '/' for p in made))
+    copied = {'actions': actions,
+              'graphs': {g: {'clang': dict(hash_return_address=m['graphs'][g]['clang']['hash_return_address'],
+                                           kova=captured_kova(m, g))} for g in graphs},
+              'files': {p: sha for p, sha in m['files'].items() if p in paths or p.startswith(within)},
+              'links': {p: target for p, target in m['links'].items() if p.startswith(links)}}
+    return dict(archive_sha256=archive_sha256, made=made, **{k: copied.get(k, m[k]) for k in ORACLE_FIELDS})
+
+
+def write_oracle():
+    """Rewrite the in-tree copy (ORACLE) from the archive."""
+    archive = frozen_archive()
+    sha = (FROZEN / 'final-c.tar.zst.sha256').read_text().split()[0]
+    verify(archive, sha)
+    m = oracle_manifest(json.loads(sp.check_output(['tar', '-I', 'zstd', '-xOf', archive, 'final/manifest.json'])), sha)
+    if ORACLE.exists():
+        shutil.rmtree(ORACLE)
+    ORACLE.mkdir()
+    copied = sorted(p for p in oracle_paths(m['actions'].values()) if p not in MADE)
+    sp.run(['tar', '-I', 'zstd', '-xf', archive, '-C', ORACLE, '--strip-components=2',
+            *('final/' + p for p in copied)], check=True)
+    (ORACLE / 'manifest.json').write_text(json.dumps(m, indent=1, sort_keys=True) + '\n')
+
+
+def open_frozen(out, keys, references, build_graphs=(), build_keys=()):
+    """Put what the rows `keys` read under out/final, checked against the manifest, and return the manifest: the
+    archive's where the C lanes need it (`references`: their runtime binaries; the build graphs and build rows'
+    graphs: their trees) and it is present, else the in-tree copy's."""
+    archive = frozen_archive(required=False) if references or build_graphs or build_keys else None
     final = out / 'final'
+    if archive is None:
+        raw = (ORACLE / 'manifest.json').read_bytes()
+        m = json.loads(raw)
+        paths = oracle_paths(m['actions'][action_key(k)] for k in keys)
+        for p in sorted(paths):
+            source, dest = ORACLE / p.removeprefix('oracle/'), final / p
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            if p in MADE:
+                make(p, dest)
+            elif source.is_dir():
+                shutil.copytree(source, dest, symlinks=True)
+            else:
+                shutil.copyfile(source, dest)
+    else:
+        verify(archive, (FROZEN / 'final-c.tar.zst.sha256').read_text().split()[0])
+        tar = ['tar', '-I', 'zstd']
+        raw = sp.check_output([*tar, '-xOf', archive, 'final/manifest.json'])
+        m = json.loads(raw)
+        actions = [m['actions'][action_key(k)] for k in keys]
+        paths = oracle_paths(actions)
+        if references:
+            for graph in {a['graph'] for a in actions}:
+                paths.add(f'graphs/{graph}/clang/stored')
+                paths.add(c_source(graph, m).as_posix())
+            paths.add('oracle/hash-entropy.so')
+        for graph in {*build_graphs, *(m['actions'][action_key(k)]['graph'] for k in build_keys)}:
+            paths.add(f'graphs/{graph}/clang/tree')
+        # Tar consumes descendants when selecting a directory; do not ask for a child twice.
+        paths = outermost(paths)
+        if paths:
+            sp.run([*tar, '-xf', archive, '-C', out, *('final/' + p for p in sorted(paths))], check=True)
+    (out / 'frozen-manifest.json').write_bytes(raw)
+    if m['format'] != 3 or m['canonical'] != 'clang':
+        raise ValueError('unexpected frozen manifest')
+    made = [p for p in paths if p in m.get('made', {})]
+    within_made = tuple(p + '/' for p in made)
     directories = tuple(p + '/' for p in paths if (final / p).is_dir())
     expected = {name: sha for name, sha in m['files'].items() if name in paths or name.startswith(directories)}
     expected_links = {name: target for name, target in m['links'].items()
                       if name in paths or name.startswith(directories)}
+    found = {}
     for p in final.rglob('*'):
         name = str(p.relative_to(final))
         if p.is_symlink():
             if expected_links.pop(name, None) != os.readlink(p):
                 raise ValueError(f'unexpected fixture symlink: {p}')
         elif p.is_file():
-            verify(p, expected.pop(name))
+            if name.startswith(within_made):
+                found[name] = digest(p)
+            else:
+                verify(p, expected.pop(name))
     if expected or expected_links:
         raise ValueError(f'missing frozen files: {list(expected or expected_links)[:3]}')
+    for p in made:
+        if tree_digest(found, p) != m['made'][p]:
+            how = 'bench/loc/generate.py' if 'generate' in MADE[p] else f"Zig 0.17.1's lib/ ({zig_lib()})"
+            raise ValueError(f'{p}: the input made from {how} differs from the frozen one')
     return m
 
 
@@ -244,12 +376,8 @@ SOURCE_CHANGES = {
 def require_frozen_source(m, graph, source):
     """Refuse a Kova application that differs from the frozen capture, unless SOURCE_CHANGES allows exactly that
     drift; return the report label for an allowed drift, else None."""
-    # Check the application, not std: the compiler and std are under test. The
-    # quiet mains in particular rely on their own assertions at runtime.
-    captured = m['graphs'][graph]['clang']['capture']['argv'][-1].split('/source/', 1)[1]
-    prefix = f'graphs/{graph}/clang/tree/source/{captured}/'
-    expected = {p.removeprefix(prefix): sha for p, sha in m['files'].items()
-                if p.startswith(prefix) and p.endswith('.kova')}
+    # The quiet mains in particular rely on their own assertions at runtime.
+    expected = captured_kova(m, graph)
     # Flat captures name files from the root module; packaged sources put that module in src/.
     if all('/' not in p for p in expected):
         source = {p.removeprefix('src/'): sha for p, sha in source.items()}
@@ -294,8 +422,8 @@ def compiler_info(kova):
 
 def provenance(out, m):
     return {'git': m['source_git'], 'manifest': digest(out / 'frozen-manifest.json'),
-            'archive': (FROZEN / 'final-c.tar.zst.sha256').read_text().split()[0],
-            'toolchains': m['toolchains'], 'seed': m['hash_entropy']['bytes']}
+            'archive': m.get('archive_sha256') or (FROZEN / 'final-c.tar.zst.sha256').read_text().split()[0],
+            'toolchains': m.get('toolchains'), 'seed': m['hash_entropy']['bytes'], 'in_tree': in_tree(m)}
 
 
 def tools():
@@ -407,6 +535,9 @@ def prepare_lanes(out, package, graph, m, lanes, errors, excluded, kova, wanted)
             if lane in lanes:
                 lanes[lane].update(seed=seed, entropy='getrandom8')
     for lane in wanted:
+        if lane in C_LANES and in_tree(m):
+            excluded[lane] = NEEDS_ARCHIVE
+            continue
         try:
             src = reference_source(package.name, lane)
             if lane not in ('clang', 'matched') and src is None:
@@ -419,7 +550,8 @@ def prepare_lanes(out, package, graph, m, lanes, errors, excluded, kova, wanted)
                 if site is not None:
                     b.update(seed=seed, site=site, interposer=str(out / 'final/oracle/hash-entropy.so'))
             elif lane == 'c-handwritten':
-                b = handwritten(package, src, m['host_inputs'] if graph else None)
+                # Pinned to the capture's system libraries, as the Kova via C lane it is compared with.
+                b = handwritten(package, src, m['host_inputs'] if graph and not in_tree(m) else None)
             elif lane == 'matched':
                 b = matched(out, package, graph, m, kova)
                 if hashed:
@@ -524,8 +656,7 @@ def action(out, m, key):
         path = out / 'final/oracle' / a['input']
         a['argv'] = [str(path)]
         if path.is_dir():
-            files = {k: v for k, v in m['files'].items() if k.startswith('oracle/' + a['input'] + '/')}
-            a['input_sha256'] = hashlib.sha256(json.dumps(files, sort_keys=True).encode()).hexdigest()
+            a['input_sha256'] = input_digest(m, 'oracle/' + a['input'])
         else:
             a['input_sha256'] = digest(path)
     if a['kind'] == 'loc':
@@ -578,3 +709,10 @@ def oracle(a, lane, output):
             except (DecimalException, IndexError, ValueError) as e:
                 raise ValueError(f'{lane}: malformed Lox output: {text[:240]!r}') from e
     raise ValueError(f'{lane}: output failed {a["kind"]} oracle: {text[:240]!r}')
+
+
+if __name__ == '__main__':
+    import sys
+    if sys.argv[1:] != ['--write-oracle']:
+        sys.exit(f'usage: {sys.argv[0]} --write-oracle  (rewrite {ORACLE.relative_to(ROOT)} from the frozen C reference)')
+    write_oracle()
