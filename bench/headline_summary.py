@@ -1,7 +1,7 @@
 """The headline run: the runtime figures the project README quotes, measured live, rendered for a reader with no
 context. `bench.py --headline` measures; `render()` turns its receipt into HEADLINE.md."""
 
-from math import ceil, floor
+from math import ceil, floor, log10
 import os
 from pathlib import Path
 from statistics import median
@@ -22,6 +22,9 @@ FIX = 'sync; echo 3 > /proc/sys/vm/drop_caches; echo 1 > /proc/sys/vm/compact_me
 # A system share this many points over the full run's highest round reads as inflated: the size of the gaps the
 # figures state. Against the highest round, because one full run's Kova share moves by up to 19 points on map-main.
 SYSTEM_SHARE_POINTS = .02
+# A workload whose programs all peak below this holds almost no data: its peak is each process's own baseline
+# (loader, C library, stack), so such workloads share one row of the memory table.
+SMALL_RSS_KIB = 4 * 1024
 
 
 def host_state():
@@ -88,7 +91,8 @@ def provenance(kova):
 
 
 def comparison(data, lane):
-    """Per row: medians, ratio, per-round ratio range; the figure over complete rows with its per-round range."""
+    """Per row: the lane's time against Kova's (median and per round); the median over complete rows with the range
+    of the same median computed from each round alone."""
     reps = data['config']['reps']
     rows, missing = [], []
     for key in data['prepare']['rows']:
@@ -98,8 +102,8 @@ def comparison(data, lane):
             missing.append(key)
             continue
         cpu = [median(s['cpu_us'] for s in samples) for samples in (kova, other)]
-        rounds = [a['cpu_us'] / b['cpu_us'] for a, b in zip(kova, other, strict=True)]
-        rows.append(dict(key=key, kova=cpu[0], other=cpu[1], ratio=cpu[0] / cpu[1], rounds=rounds))
+        rounds = [b['cpu_us'] / a['cpu_us'] for a, b in zip(kova, other, strict=True)]
+        rows.append(dict(key=key, ratio=cpu[1] / cpu[0], rounds=rounds))
     if not rows:
         return dict(rows=rows, missing=missing)
     per_round = [median(r['rounds'][i] for r in rows) for i in range(reps)]
@@ -108,12 +112,13 @@ def comparison(data, lane):
 
 
 def verdict(low, high):
-    return 'too close to call' if low <= 1 <= high else 'faster' if high < 1 else 'slower'
+    """Kova's side of a range of other / Kova ratios."""
+    return 'too close to call' if low <= 1 <= high else 'Kova faster' if low > 1 else 'Kova slower'
 
 
 def x(value):
-    # Two decimals: rounds of one row differ by 1-4%, so a third digit is noise.
-    return f'{value:.2f}×'
+    # Two decimals: rounds of one row differ by 1-4%, so a third digit is noise. From 10× on, whole numbers.
+    return f'{value:.2f}×' if value < 10 else f'{value:,.0f}×'
 
 
 def span(low, high):
@@ -121,35 +126,115 @@ def span(low, high):
     return f'{floor(round(low * 100, 6)) / 100:.2f}–{ceil(round(high * 100, 6)) / 100:.2f}×'
 
 
-def row_table(c, other):
-    lines = [f'| Workload | Kova CPU (ms) | {other} CPU (ms) | Kova / {other} | Rounds | Verdict |',
-             '| --- | --- | --- | --- | --- | --- |']
-    for r in c['rows']:
-        low, high = min(r['rounds']), max(r['rounds'])
-        lines.append(f"| `{r['key']}` | {r['kova'] / 1000:,.1f} | {r['other'] / 1000:,.1f} | {x(r['ratio'])} | "
-                     f"{span(low, high)} | {verdict(low, high)} |")
-    return '\n'.join(lines)
+def name(key):
+    return f'`{key.removesuffix("-main")}`'
+
+
+def sig(value, n=3):
+    """value to n significant figures, with thousands separators."""
+    digits = n - 1 - floor(log10(abs(value))) if value else 0
+    return f'{round(value, digits):,.{max(digits, 0)}f}'
+
+
+def medians(data, field):
+    """row -> lane -> the median of the field over the rounds, for each lane that completed the row."""
+    reps, out = data['config']['reps'], {}
+    for key in data['prepare']['rows']:
+        result = data['results'].get(key, dict(samples=[], errors={}))
+        for lane in LANES:
+            if samples := chosen(result, lane, reps):
+                out.setdefault(key, {})[lane] = median(s[field] for s in samples)
+    return out
+
+
+def row_cells(values, fmt, lanes=LANES, base='native'):
+    """A cell per lane: the value and, in brackets, its ratio to Kova's (lane `base`); the lowest value bold."""
+    kova = values.get(base)
+    shown = {lane: fmt(v) for lane, v in values.items()}
+    best = shown[min(values, key=values.get)] if values else None
+    return ['—' if lane not in values else
+            (f'**{shown[lane]}**' if shown[lane] == best else shown[lane])
+            + ('' if kova is None else '<br>(1×)' if lane == base else f'<br>({x(values[lane] / kova)})')
+            for lane in lanes]
+
+
+def median_cells(table):
+    """The median row: each lane's median ratio to Kova over the rows with both; the lowest bold."""
+    ratios = {lane: median(v[lane] / v['native'] for v in table.values() if lane in v and 'native' in v)
+              for lane in LANES if any(lane in v and 'native' in v for v in table.values())}
+    best = min(ratios.values(), default=None)
+    return ['—' if r is None else (f'**{text}**' if x(r) == x(best) else text)
+            for r, text in ((ratios.get(lane), '1×' if lane == 'native' else x(ratios.get(lane, 1))) for lane in LANES)]
+
+
+HEAD = '| Workload | ' + ' | '.join(NAMES[lane] for lane in LANES) + ' |\n| --- |' + ' --- |' * len(LANES)
+
+
+def cpu_table(data):
+    """CPU time per workload and lane, ratios to Kova, and the median row: the table the project README quotes."""
+    table = medians(data, 'cpu_us')
+    lines = [f'| {name(key)} | ' + ' | '.join(row_cells(v, lambda us: f'{us / 1000:,.0f} ms')) + ' |'
+             for key, v in table.items()]
+    return '\n'.join([HEAD, *lines, '| Median | ' + ' | '.join(median_cells(table)) + ' |'])
+
+
+def mib(kib):
+    return f'{sig(kib / 1024)} MiB'
+
+
+def memory_table(data):
+    """Peak memory (max RSS) per workload and lane, like cpu_table; the rows where every lane stays under
+    SMALL_RSS_KIB share one row of ranges. The median row counts each workload."""
+    table = medians(data, 'max_rss_kib')
+    small = [key for key, v in table.items() if len(v) == len(LANES) and max(v.values()) < SMALL_RSS_KIB]
+    small = small if len(small) > 1 else []
+    lines = [f'| {name(key)} | ' + ' | '.join(row_cells(v, mib)) + ' |' for key, v in table.items() if key not in small]
+    if small:
+        cells = []
+        for lane in LANES:
+            values = [table[key][lane] for key in small]
+            ratios = [table[key][lane] / table[key]['native'] for key in small]
+            cells.append(f'{sig(min(values) / 1024)}–{mib(max(values))}<br>('
+                         + ('1×' if lane == 'native' else span(min(ratios), max(ratios))) + ')')
+        lines.append(f'| {", ".join(name(key) for key in small)} | ' + ' | '.join(cells) + ' |')
+    return '\n'.join([HEAD, *lines, '| Median | ' + ' | '.join(median_cells(table)) + ' |']), small
+
+
+def between_rounds(data):
+    """Per row and lane, the range of other / Kova over the rounds with its verdict; then each lane's figure, with
+    the rows it missed."""
+    comps = {lane: comparison(data, lane) for lane in LANES[1:]}
+    lines = ['| Workload | ' + ' | '.join(f'{NAMES[lane]} / Kova' for lane in comps) + ' |',
+             '| --- |' + ' --- |' * len(comps)]
+    for key in data['prepare']['rows']:
+        rounds = [next((r['rounds'] for r in c['rows'] if r['key'] == key), None) for c in comps.values()]
+        lines.append(f'| {name(key)} | ' + ' | '.join('—' if r is None else f'{span(min(r), max(r))}<br>'
+                                                      f'{verdict(min(r), max(r))}' for r in rounds) + ' |')
+    notes = [figure(c, NAMES[lane]) for lane, c in comps.items()]
+    notes += [f'Not in the {NAMES[lane]} figure (a lane failed or was not comparable): {rows_text(c["missing"], None)}.'
+              for lane, c in comps.items() if c['missing']]
+    return ['## Between rounds',
+            'Each language\'s time relative to Kova\'s, computed from each round alone: the lowest and highest of the '
+            f'{data["config"]["reps"]} rounds, rounded outwards, and what they say. Where they span 1.0×, the '
+            'difference is too close to call. Each figure below is the median over the workloads, with the range of '
+            'the same median computed from each round alone.', '\n'.join(lines), '\n'.join(f'- {n}' for n in notes)]
 
 
 def figure(c, other):
-    """The figure's sentence; it says too close to call where the per-round range straddles 1.0×."""
+    """A lane's median against Kova with its per-round range; too close to call where that range straddles 1.0×."""
     if 'median' not in c:
-        return f'No figure: no workload has complete Kova and {other} measurements.'
+        return f'{other}: no figure, no workload has complete Kova and {other} measurements.'
     low, high = c['spread']
     n = len(c['rows'])
+    text = (f'{other}: the median workload takes {x(c["median"])} Kova\'s CPU time (rounds {span(low, high)}) across '
+            f'{n} workload{"s" * (n != 1)}')
     if verdict(low, high) == 'too close to call':
-        text = f'**Too close to call: the median workload takes {x(c["median"])} {other}\'s time**'
-    else:
-        text = f'**The median workload takes {x(c["median"])} {other}\'s time**'
-    text += f' (rounds {span(low, high)}) across {n} workload{"s" * (n != 1)}'
-    if other == 'C':
-        ratios = [r['ratio'] for r in c['rows']]
-        text += f'; the range is {span(min(ratios), max(ratios))}'
+        text += ', too close to call'
     if other == 'Go':
         counts = {v: sum(verdict(min(r['rounds']), max(r['rounds'])) == v for r in c['rows'])
-                  for v in ('faster', 'slower', 'too close to call')}
-        text = (f'**Faster than Go on {counts["faster"]} of {n} workloads**; slower on {counts["slower"]}, too close '
-                f'to call on {counts["too close to call"]}. ' + text)
+                  for v in ('Kova faster', 'Kova slower', 'too close to call')}
+        text += (f'; Kova is faster on {counts["Kova faster"]} of {n}, slower on {counts["Kova slower"]} and too '
+                 f'close to call on {counts["too close to call"]}')
     return text + '.'
 
 
@@ -219,7 +304,8 @@ def system_table(data):
 
 
 def render(data):
-    """HEADLINE.md for a headline receipt: the three figures with their rows, then how it was built and run."""
+    """HEADLINE.md for a headline receipt: CPU time and peak memory per workload and lane, how it was built and run,
+    the spread between rounds."""
     if data.get('schema') != 3 or not data['config'].get('headline'):
         raise ValueError('not a --headline receipt')
     conf, prep = data['config'], data['prepare']
@@ -231,18 +317,16 @@ def render(data):
     parts = ['# Kova runtime headline',
              f'**Date:** {data["date"][:10]} · **Benchmark checkout:** `{prep["git"]}` · **Compiler:** {compiler} · '
              f'**Host:** {cpu_model(tools)} ({kernel[0]} {kernel[1]}).',
-             f'CPU time (user plus system, not wall time) of the same programs in Kova and in hand-written C, Rust '
-             f'and Go, on the {len(every)} workloads written in all four languages: {rows_text(every, None)}. These '
-             'are all the workloads with a hand-written C port; the set follows from which ports exist, not from '
-             'any result, and all three figures use it. The full results (`bench/RESULTS.md`) also compare Kova '
-             'with Rust and Go on workloads that have no C port.',
+             f'CPU time (user plus system, not wall time) and peak memory of the same programs in Kova and in '
+             f'hand-written C, Rust and Go, on the {len(every)} workloads written in all four languages: '
+             f'{rows_text(every, None)}. These are all the workloads with a hand-written C port; the set follows from '
+             'which ports exist, not from any result, and every table uses it. The full results (`bench/RESULTS.md`) '
+             'also compare Kova with Rust and Go on workloads that have no C port.',
              'Every program was built '
              + ('and its output checked once in this session, without timing.' if smoke else
                 'and timed in this session, on one CPU. Each workload ran one untimed output check per program, then '
                 f'{conf["reps"]} rounds back to back; a round runs the four programs once, in an order that rotates '
-                'from round to round, and checks each output. A ratio is Kova\'s median CPU time divided by the '
-                'other language\'s; lower is faster. "Rounds" is the range of the ratio computed from each round '
-                'alone; where it spans 1.0×, the result is too close to call. Ranges are rounded outwards.')]
+                'from round to round, and checks each output.')]
     host = data.get('host') or {}
     chunks = [c for r in data['results'].values() for c in r.get('series', [])]
     fragmented = sum(bool((s := stalls(c)) and s['fragmented']) for c in chunks)
@@ -265,14 +349,19 @@ def render(data):
                 for lane in LANES) + ' |')
         parts += ['**Untimed check (`--smoke`): no figures.** Output checks per lane:', '\n'.join(lines)]
     else:
-        titles = {'c-handwritten': ('Against hand-written C', 'C', 'hand-written C compiled by Clang `-O2`'),
-                  'rust': ('Against Rust', 'Rust', 'Rust, `cargo build --release`'),
-                  'go': ('Against Go', 'Go', 'Go, `go build`')}
-        for lane, (title, other, what) in titles.items():
-            c = comparison(data, lane)
-            parts += [f'## {title}', f'Kova against {what}. ' + figure(c, other), row_table(c, other)]
-            if c['missing']:
-                parts.append(f'Not in this figure (a lane failed or was not comparable): {rows_text(c["missing"], None)}.')
+        memory, small = memory_table(data)
+        parts += ['## CPU time',
+                  f'Each program\'s CPU time, the median of the {conf["reps"]} rounds; in brackets, that time relative '
+                  'to Kova\'s. Lower is better; the lowest in each row is bold. The median row is the median of each '
+                  'language\'s ratios over the workloads.', cpu_table(data),
+                  'Differences under 2% are within the spread between rounds: see [Between rounds](#between-rounds).',
+                  '## Peak memory',
+                  f'Each program\'s peak resident memory (max RSS), the median of the {conf["reps"]} rounds; in '
+                  'brackets, relative to Kova\'s. Lower is better; the lowest in each row is bold. '
+                  + (f'Where every program of a workload stays under {SMALL_RSS_KIB // 1024} MiB, it holds almost no '
+                     'data and its peak is the process\'s own baseline (loader, C library, stack): those workloads '
+                     'share one row, with each language\'s lowest and highest value and ratio. ' if small else '')
+                  + 'The median row counts every workload.', memory]
     lines = []
     for lane, commands in builds(prep).items():
         lines += [f'- {NAMES[lane]}: {command}' + ('' if keys == every else f' ({rows_text(keys, every)})')
@@ -310,5 +399,6 @@ def render(data):
               + (', after bench mode compacted memory: ' if host.get('isolated') else ': ')
               + '; at the end: '.join('—' if n is None else f'{n:,}' for n in free)
               + f'. Fewer than {LOW_FREE_2M:,} reads as fragmented.']),
+              *([] if smoke else between_rounds(data)),
               *system]
     return '\n\n'.join(parts) + '\n'

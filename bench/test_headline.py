@@ -22,11 +22,13 @@ def setUpModule():
     unittest.enterModuleContext(mock.patch.object(board, 'SHARED_HOST', True))
 
 FLAGS = ['--no-default-config', '-march=x86-64', '-O2', '-ffp-contract=off', '-lm']
-# CPU µs per round: Kova is 10-12% slower than C on nbody and level on sort; level with Rust; faster than Go on
-# nbody and slower on sort.
+# CPU ms per round: Kova is 10-12% slower than C on nbody and level on sort; level with Rust; faster than Go on
+# nbody and slower on sort. Peak memory in KiB: every nbody program stays under 4 MiB.
 CPU = {'nbody-main': dict(native=[1100, 1120, 1110], **{'c-handwritten': [1000] * 3}, rust=[1120, 1100, 1110],
                           go=[2000] * 3),
        'sort-main': dict(native=[990, 1010, 1000], **{'c-handwritten': [1000] * 3}, rust=[1000] * 3, go=[900] * 3)}
+RSS = {'nbody-main': dict(native=2200, **{'c-handwritten': 2100}, rust=2300, go=3000),
+       'sort-main': dict(native=129000, **{'c-handwritten': 118000}, rust=119000, go=260000)}
 
 
 def snapshot(free, t=0):
@@ -45,8 +47,8 @@ def receipt():
 
     def result(key):
         samples = [dict(lane=lane, series=0, round=i, cpu_us=cpu, sys_us=cpu // 5 if lane == 'native' else 0,
-                        user_us=cpu - (cpu // 5 if lane == 'native' else 0))
-                   for lane, rounds in CPU[key].items() for i, cpu in enumerate(rounds)]
+                        user_us=cpu - (cpu // 5 if lane == 'native' else 0), max_rss_kib=RSS[key][lane])
+                   for lane, rounds in CPU[key].items() for i, cpu in enumerate(r * 1000 for r in rounds)]
         series = [dict(series=0, load_start='up 1 day, load average: 1.00', memory_start=snapshot(100),
                        load_end='12:00 up 1 day, load average: 2.00, 1.50, 1.00', memory_end=snapshot(90, 1))]
         return dict(samples=samples, checks={lane: {} for lane in headline.LANES}, errors={}, excluded={},
@@ -89,14 +91,26 @@ class HeadlineTest(unittest.TestCase):
         self.assertIn('on the 2 workloads written in all four languages: `nbody-main`, `sort-main`. These are all the '
                       'workloads with a hand-written C port; the set follows from which ports exist', text)
         self.assertIn('CPU time (user plus system, not wall time)', text)
-        # Two decimals; ranges rounded outwards (1.045–1.065 → 1.04–1.07).
-        self.assertIn("Kova against hand-written C compiled by Clang `-O2`. **The median workload takes 1.06× C's "
-                      "time** (rounds 1.04–1.07×) across 2 workloads; the range is 1.00–1.11×.", text)
-        self.assertIn('| `nbody-main` | 1.1 | 1.0 | 1.11× | 1.10–1.12× | slower |', text)
-        self.assertIn('| `sort-main` | 1.0 | 1.0 | 1.00× | 0.99–1.01× | too close to call |', text)
+        # Each cell: the median and its ratio to Kova's, Kova 1×; the lowest value of a row bold, ties included; the
+        # median row the median of each lane's ratios, the lowest bold.
+        self.assertIn('| Workload | Kova | C | Rust | Go |\n| --- | --- | --- | --- | --- |\n'
+                      '| `nbody` | 1,110 ms<br>(1×) | **1,000 ms**<br>(0.90×) | 1,110 ms<br>(1.00×) | 2,000 ms<br>(1.80×) |\n'
+                      '| `sort` | 1,000 ms<br>(1×) | 1,000 ms<br>(1.00×) | 1,000 ms<br>(1.00×) | **900 ms**<br>(0.90×) |\n'
+                      '| Median | 1× | **0.95×** | 1.00× | 1.35× |', text)
+        self.assertIn('Lower is better', text)
+        self.assertIn('Differences under 2% are within the spread between rounds', text)
+        # One workload under 4 MiB keeps its own row.
+        self.assertIn('| `nbody` | 2.15 MiB<br>(1×) | **2.05 MiB**<br>(0.95×) | 2.25 MiB<br>(1.05×) | 2.93 MiB<br>(1.36×) |\n'
+                      '| `sort` | 126 MiB<br>(1×) | **115 MiB**<br>(0.91×) | 116 MiB<br>(0.92×) | 254 MiB<br>(2.02×) |\n'
+                      '| Median | 1× | **0.93×** | 0.98× | 1.69× |', text)
+        # Between rounds: two decimals, ranges rounded outwards (0.893–0.909 → 0.89–0.91), the verdict Kova's.
+        self.assertIn('| `nbody` | 0.89–0.91×<br>Kova slower | 0.98–1.02×<br>too close to call | 1.78–1.82×<br>Kova faster |',
+                      text)
+        self.assertIn("- C: the median workload takes 0.95× Kova's CPU time (rounds 0.94–0.96×) across 2 workloads.", text)
         # Rounds straddling 1.0× make the figure too close to call, not a bare ratio.
-        self.assertIn("**Too close to call: the median workload takes 1.00× Rust's time** (rounds 0.98–1.02×)", text)
-        self.assertIn('**Faster than Go on 1 of 2 workloads**; slower on 1, too close to call on 0.', text)
+        self.assertIn("- Rust: the median workload takes 1.00× Kova's CPU time (rounds 0.98–1.02×) across 2 workloads, "
+                      "too close to call.", text)
+        self.assertIn('Kova is faster on 1 of 2, slower on 1 and too close to call on 0.', text)
         self.assertIn('- C: `clang --no-default-config -march=x86-64 -O2 -ffp-contract=off -lm` (`nbody-main`)', text)
         self.assertIn('- C: `clang -std=gnu11 -O2` (`sort-main`)', text)
         self.assertIn('- Rust: `cargo build --release` with `RUSTFLAGS=-Ctarget-cpu=x86-64` (`nbody-main`)', text)
@@ -116,8 +130,8 @@ class HeadlineTest(unittest.TestCase):
         self.assertIn('Bench mode had already compacted memory', text)
         self.assertNotIn(headline.FIX, text)
         # A system share 15 points over the full run's highest round is flagged; one point over is not.
-        self.assertIn('| `sort-main` | Kova | 0.8 | 0.2 | **20.0%** | 4.0%–5.0% |', text)
-        self.assertIn('| `nbody-main` | Kova | 0.9 | 0.2 | 20.0% | 15.0%–19.0% |', text)
+        self.assertIn('| `sort-main` | Kova | 800.0 | 200.0 | **20.0%** | 4.0%–5.0% |', text)
+        self.assertIn('| `nbody-main` | Kova | 888.0 | 222.0 | 20.0% | 15.0%–19.0% |', text)
         self.assertIn("**Warning:** System time above the full run's highest round on `sort-main` Kova.", text)
 
     def test_system_shares_from_another_cpu_are_not_compared(self):
@@ -125,7 +139,7 @@ class HeadlineTest(unittest.TestCase):
         data['prepare']['system_reference']['host'] = 'Other CPU'
         text = headline.render(data)
         self.assertIn('ran on another CPU (Other CPU), so its system shares are not compared.', text)
-        self.assertIn('| `sort-main` | Kova | 0.8 | 0.2 | 20.0% | — |', text)
+        self.assertIn('| `sort-main` | Kova | 800.0 | 200.0 | 20.0% | — |', text)
         self.assertNotIn('System time above', text)
         data['prepare'].pop('system_reference')
         self.assertIn('No full run was available to compare system shares with.', headline.render(data))
@@ -136,8 +150,21 @@ class HeadlineTest(unittest.TestCase):
         data = receipt()
         data['results']['sort-main']['errors']['go'] = 'exit 1'
         text = headline.render(data)
-        self.assertIn('**Faster than Go on 1 of 1 workloads**', text)
-        self.assertIn('Not in this figure (a lane failed or was not comparable): `sort-main`.', text)
+        self.assertIn('Kova is faster on 1 of 1, slower on 0', text)
+        self.assertIn('Not in the Go figure (a lane failed or was not comparable): `sort-main`.', text)
+        # Without Go, three lanes tie for the lowest: each is bold.
+        self.assertIn('| `sort` | **1,000 ms**<br>(1×) | **1,000 ms**<br>(1.00×) | **1,000 ms**<br>(1.00×) | — |', text)
+        self.assertIn('| Median | 1× | **0.95×** | 1.00× | 1.80× |', text)
+
+    def test_small_workloads_share_a_memory_row(self):
+        data = receipt()
+        for sample in data['results']['sort-main']['samples']:
+            sample['max_rss_kib'] //= 100
+        text = headline.render(data)
+        self.assertIn('those workloads share one row', text)
+        self.assertIn('| `nbody`, `sort` | 1.26–2.15 MiB<br>(1×) | 1.15–2.05 MiB<br>(0.91–0.96×) | '
+                      '1.16–2.25 MiB<br>(0.92–1.05×) | 2.54–2.93 MiB<br>(1.36–2.02×) |\n'
+                      '| Median | 1× | **0.93×** | 0.98× | 1.69× |', text)
 
     def test_smoke_lists_output_checks_without_figures(self):
         data = receipt()
@@ -151,7 +178,8 @@ class HeadlineTest(unittest.TestCase):
         self.assertIn('output checked once in this session, without timing.', text)
         self.assertIn('| `sort-main` | pass | pass | failed | pass |', text)
         self.assertNotIn('median workload', text)
-        self.assertNotIn('A ratio is', text)
+        self.assertNotIn('## CPU time', text)
+        self.assertNotIn('## Between rounds', text)
 
     def test_only_a_headline_receipt_renders(self):
         data = receipt()
@@ -181,7 +209,12 @@ class HeadlineTest(unittest.TestCase):
         if not path.exists():
             self.skipTest('no published headline receipt')
         page = (BENCH / 'results/HEADLINE.md').read_text()
-        self.assertEqual(headline.render(read_receipt(path)), page)
+        data = read_receipt(path)
+        self.assertEqual(headline.render(data), page)
+        # The project README quotes its two tables.
+        readme = (BENCH.parent / 'README.md').read_text()
+        self.assertIn(headline.cpu_table(data), readme)
+        self.assertIn(headline.memory_table(data)[0], readme)
 
     def test_system_reference_from_a_full_receipt(self):
         data = receipt()

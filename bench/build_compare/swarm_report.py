@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Render a lifecycle receipt (swarm.py) as Markdown tables, or with `--headline SIZE K` one cell's small table. The
-real program (ape) gets a section of its own after the generated program's."""
+"""Render a lifecycle receipt (swarm.py) as Markdown tables, with `--headline SIZE K` one cell's small table, or with
+`--readme` the project README's build tables. The real program (ape) gets a section of its own after the generated
+program's."""
 
 import argparse
 import gzip
@@ -16,6 +17,7 @@ from common import cell as spread, ratio, table  # noqa: E402
 from ape import NAME  # noqa: E402
 from swarm import DEFAULT_LANES, LANES, SAMPLE_PERIOD, quoted  # noqa: E402
 from results_summary import read_receipt  # noqa: E402
+from headline_summary import row_cells  # noqa: E402
 
 LANG_NAMES = {'go': 'Go', 'rust': 'Rust', 'kova': 'Kova'}
 NAMES = {'kova': 'Kova', 'go': 'Go', 'rust': 'Rust', 'go-trimpath': 'Go `-trimpath`',
@@ -301,6 +303,66 @@ def headline(data, size, k):
         f'[build comparison](bench/build_compare/REPORT.md).')
     note = ''.join(f'\n\nNot run in this cell: {a}.' for a in absent)
     return caption + '\n\n' + table(FIGURES, rows) + notes + note
+
+
+# The project README's build tables: their lanes in its order, and which memory their peak rows show. 'group' is each
+# phase's group peak, the page cache of the files the tasks read and write included; 'process' is what the processes
+# hold alone. Each choice: the development loop's and the release build's key, the 16-task row's label and the others'.
+# The README's sentence on what peak memory counts follows this choice.
+README_LANES = ('kova', 'rust', 'go')
+README_MEMORY = 'process'
+MEMORY = {'group': ('peak', 'rpeak', 'Peak memory, all tasks', 'Peak memory'),
+          'process': ('proc', 'rproc', 'Peak memory, all processes', 'Peak memory, processes')}
+
+
+def seconds(ns):
+    return f'{sig(ns / S)} s'
+
+
+def size_of(n):
+    return f'{sig(n / MIB / 1024)} GiB' if n >= 1024 * MIB else f'{sig(n / MIB)} MiB'
+
+
+def disk_total(rounds):
+    """Per round: allocated bytes of the K worktrees at their tasks' end and of what the tasks added outside them."""
+    return [sum(stats([c])['worktree']) + sum(stats([c])['machine']) for c in rounds if 'disk' in c]
+
+
+def readme(data, memory=README_MEMORY):
+    """The project README's three build tables at the quoted size: the widest K at once, one task, and one task's
+    release build. Each value is the median of the rounds with its ratio to Kova's in brackets, the lowest bold."""
+    size, wide = quoted(data['sizes']), max(data['widths'])
+    cells = group(data['cells'])
+    peak, release_peak, wide_label, label = MEMORY[memory]
+
+    def block(head, k, rows):
+        rounds = {lane: cells[(lane, size, k)] for lane in README_LANES}
+        s = {lane: stats(r) for lane, r in rounds.items()}
+        lines = [f'| {head} | ' + ' | '.join(NAMES[lane] for lane in README_LANES) + ' |',
+                 '| --- |' + ' --- |' * len(README_LANES)]
+        for label, values, fmt in rows:
+            got = {lane: values(s[lane], rounds[lane]) for lane in README_LANES}
+            if missing := [NAMES[lane] for lane, v in got.items() if not v]:
+                raise SystemExit(f'{", ".join(missing)}: no {label.lower()} at {size}, K={k}')
+            shown = row_cells({lane: median(v) for lane, v in got.items()}, fmt, README_LANES, 'kova')
+            lines.append(f'| {label} | ' + ' | '.join(shown) + ' |')
+        return '\n'.join(lines)
+
+    def key(name):
+        return lambda s, _: s[name]
+
+    machine = data['machine']
+    # What this host's compressing disk holds for the same files, where the receipt has it: `zstd:1` is named zstd.
+    compressed = ([(f'Disk ({machine["filesystem"]}, {machine["compression"].split(":")[0]})', key('total_here'),
+                    size_of)] if here(data) and machine.get('compression', 'none') != 'none' else [])
+    return [block(f'{wide} tasks at once', wide, [
+                ('Time to the last task', key('wall'), seconds), ('CPU time, all tasks', key('cpu'), seconds),
+                (wide_label, key(peak), size_of),
+                ('Disk, all tasks (uncompressed)', lambda _, r: disk_total(r), size_of), *compressed]),
+            block('1 task', 1, [('Time', key('wall'), seconds), ('CPU time', key('cpu'), seconds),
+                                (label, key(peak), size_of)]),
+            block('Release build, 1 task', 1, [('Time', key('rbuild'), seconds),
+                                               (label, key(release_peak), size_of)])]
 
 
 def edits(data, sizes, k=1):
@@ -992,10 +1054,15 @@ def main():
     parser.add_argument('--earlier', nargs=2, metavar=('RECEIPT', 'PAGE'),
                         help='with --headline alone: an earlier headline receipt and its page\'s link, for the cells '
                         'it has that this receipt hasn\'t')
+    parser.add_argument('--readme', action='store_true',
+                        help='the project README\'s build tables, from the receipt (by default the published one)')
     parser.add_argument('--store', type=Path, metavar='DEST',
                         help=f'write the receipt, machine-local paths replaced, to DEST (gzipped), such as '
                         f'{PUBLISHED.relative_to(PUBLISHED.parents[2])}')
     args = parser.parse_args()
+    if args.readme:
+        print('\n\n'.join(readme(read_receipt(args.receipt or PUBLISHED))))
+        return
     if args.receipt is None and args.headline:  # `--headline RECEIPT`
         args.receipt = Path(args.headline.pop(0))
     if args.receipt is None or args.headline is not None and len(args.headline) not in (0, 2):

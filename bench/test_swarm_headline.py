@@ -558,6 +558,29 @@ class StoreTest(unittest.TestCase):
                                 'rerender REPORT.md\'s lifecycle results: swarm_report.py ' + str(path))
                 self.assertNotIn(str(Path.home()), json.dumps(data))
                 self.assertEqual(data, strip(data, Path(tempfile.gettempdir()) / 'nonexistent'))
+        # The project README quotes the current receipt's build tables.
+        readme = (BENCH.parent / 'README.md').read_text()
+        for rendered in swarm_report.readme(read_receipt(published[1][0])):
+            self.assertTrue(rendered + '\n' in readme,
+                            'rerender the README\'s build tables: swarm_report.py --readme\n' + rendered)
+
+    def test_readme_tables(self):
+        """Kova, Rust, Go; the widest K with both disk rows, the compressed one only where the receipt read it; peak
+        memory the processes' or, by choice, the group's."""
+        wide, one, release = swarm_report.readme(fixture(here=True), 'group')
+        self.assertEqual(wide, '| 16 tasks at once | Kova | Rust | Go |\n| --- | --- | --- | --- |\n'
+                         '| Time to the last task | **64.0 s**<br>(1×) | 192 s<br>(3.00×) | 128 s<br>(2.00×) |\n'
+                         '| CPU time, all tasks | **512 s**<br>(1×) | 1,540 s<br>(3.00×) | 1,020 s<br>(2.00×) |\n'
+                         '| Peak memory, all tasks | **100 MiB**<br>(1×) | 300 MiB<br>(3.00×) | 200 MiB<br>(2.00×) |\n'
+                         '| Disk, all tasks (uncompressed) | **42.0 MiB**<br>(1×) | 64.0 MiB<br>(1.52×) | 68.0 MiB<br>(1.62×) |\n'
+                         '| Disk (btrfs, zstd) | **17.5 MiB**<br>(1×) | 47.5 MiB<br>(2.71×) | 35.5 MiB<br>(2.03×) |')
+        self.assertTrue(one.startswith('| 1 task | Kova | Rust | Go |'))
+        self.assertTrue(release.startswith('| Release build, 1 task | Kova | Rust | Go |\n| --- | --- | --- | --- |\n'
+                                           '| Time | **4.00 s**<br>(1×) | 12.0 s<br>(3.00×) | 8.00 s<br>(2.00×) |'))
+        wide, one, _ = swarm_report.readme(fixture(), 'process')
+        self.assertIn('| Peak memory, processes | **', one)
+        self.assertIn('| Peak memory, all processes | **50.0 MiB**<br>(1×) | 150 MiB<br>(3.00×) | 100 MiB<br>(2.00×) |', wide)
+        self.assertNotIn('btrfs', wide)
 
 
 class OthersTest(unittest.TestCase):
