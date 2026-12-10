@@ -399,7 +399,7 @@ const TestLine = struct {
     env: std.process.Environ.Map,
     heap: bool,
     /// A first word `check`: `kova check` with the flags after it, the front end alone, of
-    /// the path among them or else the case target.
+    /// the path among them or else the case target, in the copy: `--apply` writes the files.
     check: bool,
     /// A first word `build`: `kova build` with the flags after it (`buildLine`).
     build: bool,
@@ -501,7 +501,8 @@ pub fn runCase(r: *Runner, dir: Io.Dir, name: []const u8) !Outcome {
         },
     };
     // A development build may write the case's files, so it runs in a copy, the program's
-    // runs too.
+    // runs too; so do a `dev` line and a `check` line (`--apply`) in any case, all in one copy,
+    // so a line sees what the lines before it wrote.
     var dev_copy: ?Io.Dir = null;
     defer if (dev_copy) |d| d.close(io);
     const dev = std.mem.startsWith(u8, name, "dev_");
@@ -541,14 +542,14 @@ pub fn runCase(r: *Runner, dir: Io.Dir, name: []const u8) !Outcome {
                 actual = try std.mem.concat(arena, u8, &.{ actual, snapshotSection(expected, &cursor, header) });
                 continue;
             }
-            const line_dir = if (parsed.dev) try devCopy(r, case_dir, name, &dev_copy) else run_dir;
+            const line_dir = if (parsed.dev or parsed.check) try devCopy(r, case_dir, name, &dev_copy) else run_dir;
             const again = if (parsed.check) checked: {
                 const measured = r.startAction(.check, line);
                 defer Runner.Action.finish(measured);
                 const release: []const []const u8 = if (dev) &.{} else &.{"--release"};
                 break :checked try r.run(.{
                     .argv = try std.mem.concat(arena, []const u8, &.{ &.{ r.kova, "check" }, release, flags[1..], r.targetUnlessNamed(flags[1..]) }),
-                    .cwd = .{ .dir = run_dir },
+                    .cwd = .{ .dir = line_dir },
                     .environ_map = &parsed.env,
                 });
             } else if (parsed.build)

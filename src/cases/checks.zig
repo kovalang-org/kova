@@ -433,8 +433,9 @@ test kindMismatch {
     }
 }
 
-/// The copy of the case `name` a development build runs in, `<tmp>/dev-copy/<name>`, made at
-/// its first use in `copy`: a development build may write the case's files.
+/// The copy of the case `name` a development build and a `check` line of `tests.txt` run in,
+/// `<tmp>/dev-copy/<name>`, made at its first use in `copy`: a development build and
+/// `kova check --apply` may write the case's files.
 pub fn devCopy(r: *Runner, case_dir: Io.Dir, name: []const u8, copy: *?Io.Dir) !Io.Dir {
     if (copy.*) |d| return d;
     const copies = try std.fs.path.join(r.arena, &.{ r.tmp, "dev-copy" });
