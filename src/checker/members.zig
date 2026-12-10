@@ -2001,12 +2001,77 @@ fn addRest(c: *Checker, e: *const ast.Expr, lit: ast.StructLit) !void {
 
 /// The explicit fields in declaration order, and the marker only if a default is omitted.
 fn literalWithDefaults(c: *Checker, lit: ast.StructLit, r: Record, values: []const ?*C.Expr) ![]const u8 {
-    const written = if (lit.variant) |v| try c.print("{s}.{s}", .{ lit.type_name.text, v.text }) else lit.type_name.text;
+    const written = try literalName(c, lit);
     const texts = try c.arena.alloc(?[]const u8, r.fields.len);
     for (texts, r.fields, values) |*x, field, v| x.* = if (v == null and field.default != null) null else for (lit.fields) |f| {
         if (std.mem.eql(u8, field.name, f.name.text)) break c.source(f.value);
     } else "…";
     return writeFieldsRest(c, written, r.fields, texts);
+}
+
+/// The fix of `lit`, a literal of `r` written out of the order of its declaration, whose
+/// values, checked, are `values`, by field. Written in that order, it evaluates its values
+/// in another: an edit where that means what the order written does. Where a value moves
+/// or changes a local one written before it reads, as `re: own re` after
+/// `skip: re.group("skip")`, the values written first are bound to locals on the lines
+/// before, in the order written, and the literal gives the locals: an edit where they are
+/// plain data and the lines before run the literal once, before any other call of its
+/// statement (`math_habits.lineBefore`); else that in words, or the declaration in the
+/// order written. Where the rest of the statement names what those values move or change
+/// (`Order.namedBeside`), the lines before would change what it reads: the declaration
+/// alone. Else words that ask whether the values may be evaluated in the new order.
+fn fieldOrderFix(c: *Checker, e: *const ast.Expr, lit: ast.StructLit, r: Record, values: []const ?*C.Expr) !Checker.Fix {
+    const written = try c.arena.alloc(*const ast.Expr, lit.fields.len);
+    for (written, lit.fields) |*w, x| w.* = x.value;
+    const taken = try c.arena.alloc(?usize, r.fields.len);
+    for (taken, r.fields) |*t, field| t.* = for (lit.fields, 0..) |x, j| {
+        if (std.mem.eql(u8, x.name.text, field.name)) break j;
+    } else null;
+    const literal = try literalWithDefaults(c, lit, r, values);
+    const order = try exprs.Order.of(c, written, taken);
+    const clash = order.clash() orelse return exprs.orderedFix(c, e, literal, written, taken, "a literal evaluates its values in the order written");
+    const labels = try c.arena.alloc([]const u8, lit.fields.len);
+    for (labels, lit.fields) |*l, x| l.* = c.src.text[x.name.start..x.value.end];
+    const why = try order.clashWords(c, clash, labels);
+    // Each value bound, by field: the local as the literal gives it, and its `let`.
+    const names = try c.arena.alloc(?[]const u8, r.fields.len);
+    @memset(names, null);
+    var bound: std.ArrayList([]const u8) = .empty;
+    var binds: std.ArrayList([]const u8) = .empty;
+    var lets: std.ArrayList(u8) = .empty;
+    var plain = true;
+    const first = try order.bound(c);
+    for (first, 0..) |i, n| {
+        const k = std.mem.indexOfScalar(?usize, taken, i).?;
+        const t = values[k].?.type;
+        plain = plain and !c.moves(t);
+        const name = try c.freshAvoiding(r.fields[k].name, bound.items);
+        try bound.append(c.arena, name);
+        names[k] = if (c.moves(t)) try c.print("own {s}", .{name}) else name;
+        const value = c.source(written[i]);
+        const bind = try c.print("let {s} = {s}", .{ try typed_locals.typedName(c, name, t, value, e.start), value });
+        try binds.append(c.arena, bind);
+        try lets.print(c.arena, "{s}`{s}`", .{ if (n == 0) "" else if (n + 1 == first.len) " and " else ", ", bind });
+    }
+    const texts = try c.arena.alloc(?[]const u8, r.fields.len);
+    for (texts, taken, names) |*x, t, n| x.* = n orelse if (t) |i| c.source(written[i]) else null;
+    const new = try writeFieldsRest(c, try literalName(c, lit), r.fields, texts);
+    if (order.namedBeside(c, first, e)) return .{ .text = try c.print("declare the fields of `{s}` in the order written here: {s}, and the rest of the statement reads what they change, so a `let` on the line before would change what it reads", .{ try c.named(r), why }) };
+    if (plain) if (math_habits.lineBefore(c, e)) |at| {
+        var lines: std.ArrayList(u8) = .empty;
+        for (binds.items) |b| try lines.print(c.arena, "{s}{s}\n", .{ at.indent, b });
+        var edit: Checker.Edit = .of(e, new);
+        edit.typed = true;
+        edit.also = try c.arena.dupe(diag.Piece, &.{.{ .start = at.start, .end = at.start, .text = lines.items }});
+        edit.note = try c.print(", with {s} on the lines before, so the values run in the order written: {s}", .{ lets.items, why });
+        return c.fixOf(edit);
+    };
+    return .{ .text = try c.print("bind the values written first to locals, in the order written, {s}, then write `{s}`; or declare the fields of `{s}` in the order written here: {s}", .{ lets.items, new, try c.named(r), why }), .typed = true };
+}
+
+/// The type of `lit` as written, with its variant: `Shape.Rect`.
+fn literalName(c: *Checker, lit: ast.StructLit) ![]const u8 {
+    return if (lit.variant) |v| try c.print("{s}.{s}", .{ lit.type_name.text, v.text }) else lit.type_name.text;
 }
 
 /// Checks the fields of a literal of `r`, `what` in a message. Every field is given
@@ -2081,15 +2146,7 @@ fn literalFields(c: *Checker, e: *const ast.Expr, lit: ast.StructLit, ty: Type, 
     for (lit.fields, 0..) |f, idx| {
         const k = r.field(f.name.text).?;
         if (if (defaults == 0) k != idx else k < next) {
-            // Moving a value past a call may change what either gives.
-            const written = try c.arena.alloc(*const ast.Expr, lit.fields.len);
-            for (written, lit.fields) |*w, x| w.* = x.value;
-            const taken = try c.arena.alloc(?usize, r.fields.len);
-            for (taken, r.fields) |*t, field| t.* = for (lit.fields, 0..) |x, j| {
-                if (std.mem.eql(u8, x.name.text, field.name)) break j;
-            } else null;
-            const fix = try exprs.orderedFix(c, e, try literalWithDefaults(c, lit, r, values), written, taken, "a literal evaluates its values in the order written");
-            try c.reportFix(f.name.start, "field-order", try c.print("the fields of {s} are written in the order of the declaration, because they are evaluated in the order written", .{what}), fix);
+            try c.reportFix(f.name.start, "field-order", try c.print("the fields of {s} are written in the order of the declaration, because they are evaluated in the order written", .{what}), try fieldOrderFix(c, e, lit, r, values));
             return null;
         }
         next = k + 1;

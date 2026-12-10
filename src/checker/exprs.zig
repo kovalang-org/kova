@@ -2465,14 +2465,189 @@ pub fn positionalLiteral(c: *Checker, e: *const ast.Expr, name: []const u8, r: R
 
 /// The fix that writes `text` for `e`, where `values` were written in their order and
 /// `text` evaluates them in the order of `taken` (its place `k` gives `values[taken[k]]`,
-/// null for none): an edit where that order means what the written one did (`keepsOrder`),
-/// else words naming the values in their new order, with `why`, the rule of that order.
+/// null for none): an edit where that order means what the written one did (`Order.kept`);
+/// where it means something else, as `own re` moved before `re.group("x")` reads it, words
+/// that bind the values written first to locals (`Order.clash`); else words naming the
+/// values in their new order, with `why`, the rule of that order.
 pub fn orderedFix(c: *Checker, e: *const ast.Expr, text: []const u8, values: []const *const ast.Expr, taken: []const ?usize, why: []const u8) !Checker.Fix {
-    if (keepsOrder(values, taken)) return c.fixOf(.of(e, text));
+    const order = try Order.of(c, values, taken);
+    if (order.kept()) return c.fixOf(.of(e, text));
+    if (order.clash()) |clash| {
+        var first: std.ArrayList(*const ast.Expr) = .empty;
+        const labels = try c.arena.alloc([]const u8, values.len);
+        for (labels, values) |*l, v| l.* = c.source(v);
+        for (try order.bound(c)) |i| try first.append(c.arena, values[i]);
+        return .{ .text = try c.print("bind {s} to locals first, in the order written, and write `{s}` with each local in its place: {s}", .{ try listOf(c, first.items), text, try order.clashWords(c, clash, labels) }) };
+    }
     var moved: std.ArrayList(*const ast.Expr) = .empty;
-    for (taken) |t| if (t) |i| if (!fixedValue(values[i])) try moved.append(c.arena, values[i]);
+    for (taken) |t| if (t) |i| if (!order.free[i]) try moved.append(c.arena, values[i]);
     return .{ .text = try c.print("write `{s}` if {s} may be evaluated in that order: {s}", .{ text, try listOf(c, moved.items), why }) };
 }
+
+/// How values written in one order are evaluated in another: `taken[k]` is the value
+/// evaluated `k`th, null for none, of `values`, in the order written.
+pub const Order = struct {
+    values: []const *const ast.Expr,
+    taken: []const ?usize,
+    /// Per value: it gives the same wherever it is evaluated, being a constant, or a value
+    /// with no call that moves nothing (`own`, which `callFree` passes) and reads no local
+    /// another value moves or changes. Beside a call, which may print or loop, such a value
+    /// is free only if it can't panic, a local or a field of one: `xs[9]` or `a + b`
+    /// after `say(io)` would panic after the call has printed. Two panics swapped are not
+    /// counted: either way the statement fails, only its message differs.
+    free: []const bool,
+    /// Per value: the locals it names, and those it moves or changes.
+    uses: []const Uses,
+
+    pub fn of(c: *Checker, values: []const *const ast.Expr, taken: []const ?usize) !Order {
+        const uses = try c.arena.alloc(Uses, values.len);
+        for (uses, values) |*u, v| {
+            u.* = .{ .arena = c.arena };
+            try ast.walk(v, u);
+        }
+        const callFree = @import("helpers.zig").callFree;
+        const calls = for (values) |v| {
+            if (!callFree(v) and !fixedValue(v)) break true;
+        } else false;
+        const free = try c.arena.alloc(bool, values.len);
+        for (free, values, 0..) |*f, v, i| f.* = fixedValue(v) or (callFree(v) and (!calls or readsOnly(v)) and uses[i].writes.items.len == 0 and for (uses, 0..) |other, j| {
+            if (j != i and other.changes(uses[i].names.items) != null) break false;
+        } else true);
+        return .{ .values = values, .taken = taken, .free = free, .uses = uses };
+    }
+
+    /// Whether the new order means what the order written does: the values that aren't
+    /// free keep their order.
+    pub fn kept(o: Order) bool {
+        var last: usize = 0;
+        for (o.taken) |t| if (t) |i| if (!o.free[i]) {
+            if (i < last) return false;
+            last = i;
+        };
+        return true;
+    }
+
+    /// Two values the new order evaluates the other way round, where one moves or changes
+    /// a local the other names: `own re` before `re.group("x")`, or two `bump(mut n)`.
+    pub fn clash(o: Order) ?Clash {
+        for (o.taken, 0..) |t, k| if (t) |later| for (o.taken[k + 1 ..]) |u| if (u) |earlier| {
+            if (earlier > later or o.free[earlier] or o.free[later]) continue;
+            const w = o.uses[later].changes(o.uses[earlier].names.items) orelse o.uses[earlier].changes(o.uses[later].names.items) orelse continue;
+            return .{ .first = earlier, .then = later, .name = w.name };
+        };
+        return null;
+    }
+
+    /// The values a fix binds to locals before the statement, in the order written, so
+    /// that the rest, evaluated in the new order after them, run in the order written: the
+    /// fewest values written first that leave the rest in order.
+    pub fn bound(o: Order, c: *Checker) ![]const usize {
+        var cut: usize = 0;
+        var most: ?usize = null;
+        for (o.taken) |t| if (t) |i| if (!o.free[i]) {
+            if (most) |m| if (m > i) {
+                cut = @max(cut, i + 1);
+            };
+            most = @max(most orelse i, i);
+        };
+        var out: std.ArrayList(usize) = .empty;
+        for (0..cut) |i| if (!o.free[i]) try out.append(c.arena, i);
+        return out.items;
+    }
+
+    /// Whether the statement being checked names, outside `e`, a local that one of `first`,
+    /// the values `bound` gives, moves or changes: `n` of
+    /// `n + Pair{ second: bump(mut n), first: bump(mut n) }.first`, read before the bumps
+    /// as written, would be read after them were they on the lines before.
+    pub fn namedBeside(o: Order, c: *Checker, first: []const usize, e: *const ast.Expr) bool {
+        const Beside = struct {
+            skip: *const ast.Expr,
+            o: Order,
+            first: []const usize,
+            found: bool = false,
+
+            pub fn expr(b: *@This(), x: *const ast.Expr) void {
+                if (x == b.skip or b.found) return;
+                if (x.kind == .name) for (b.first) |i| if (b.o.uses[i].changed(x.kind.name) != null) {
+                    b.found = true;
+                };
+                x.children(b);
+            }
+        };
+        var b: Beside = .{ .skip = e, .o = o, .first = first };
+        const s = c.statement.current orelse return true;
+        switch (s) {
+            .@"for" => |f| ast.walk(f.header, &b),
+            else => ast.walk(s, &b),
+        }
+        return b.found;
+    }
+
+    /// `x` in words, with `labels[i]` the text of value `i`: "`re.group("skip")` reads
+    /// `re` before `own re` moves it".
+    pub fn clashWords(o: Order, c: *Checker, x: Clash, labels: []const []const u8) ![]const u8 {
+        const first = o.uses[x.first].changed(x.name);
+        const then = o.uses[x.then].changed(x.name);
+        const did = if (first) |w| w.verb() else "reads";
+        const does = if (then) |w| w.verb() else "reads";
+        return c.print("as written, `{s}` {s} `{s}` before `{s}` {s} it", .{ labels[x.first], did, x.name, labels[x.then], does });
+    }
+};
+
+/// Two values of an `Order` the new order swaps, where one moves or changes the local
+/// `name` the other names: `first` was written first.
+pub const Clash = struct { first: usize, then: usize, name: []const u8 };
+
+/// The locals a value names (`names`), and those it moves with `own` or changes with
+/// `mut` or `->` (`writes`), by the local each place lies in.
+pub const Uses = struct {
+    arena: std.mem.Allocator,
+    names: std.ArrayList([]const u8) = .empty,
+    writes: std.ArrayList(Write) = .empty,
+
+    pub const Write = struct {
+        name: []const u8,
+        moves: bool,
+
+        fn verb(w: Write) []const u8 {
+            return if (w.moves) "moves" else "changes";
+        }
+    };
+
+    pub fn expr(u: *Uses, e: *const ast.Expr) std.mem.Allocator.Error!void {
+        switch (e.kind) {
+            .name => |n| try u.names.append(u.arena, n),
+            .give => |p| if (localOf(p)) |n| try u.writes.append(u.arena, .{ .name = n, .moves = true }),
+            .borrow_mut => |p| if (localOf(p)) |n| try u.writes.append(u.arena, .{ .name = n, .moves = false }),
+            .method_call => |m| if (m.arrow) if (localOf(m.object)) |n| try u.writes.append(u.arena, .{ .name = n, .moves = false }),
+            else => {},
+        }
+        try e.children(u);
+    }
+
+    /// What it does to one of `names`, if it moves or changes one.
+    fn changes(u: Uses, names: []const []const u8) ?Write {
+        for (u.writes.items) |w| for (names) |n| if (std.mem.eql(u8, w.name, n)) return w;
+        return null;
+    }
+
+    fn changed(u: Uses, name: []const u8) ?Write {
+        return u.changes(&.{name});
+    }
+
+    /// The local a place lies in: `p` of `p.at[i]`.
+    fn localOf(e: *const ast.Expr) ?[]const u8 {
+        var x = stripParens(e);
+        while (true) switch (x.kind) {
+            .name => |n| return n,
+            .field => |f| x = stripParens(f.object),
+            .index => |i| x = stripParens(i.object),
+            .slice => |s| x = stripParens(s.object),
+            .give => |g| x = stripParens(g),
+            else => return null,
+        };
+    }
+};
 
 /// Reports `e`, a literal of values with no field names: Go's `Point{1, 2}` and
 /// `Shape.Rect{3, 4}`, or C's `{1, 2}` where `want` is a struct, with the literal they
@@ -2528,20 +2703,14 @@ fn listOf(c: *Checker, xs: []const *const ast.Expr) ![]const u8 {
     return list.items;
 }
 
-/// Whether the literal whose place `k` gives `values[taken[k]]` evaluates the values in an
-/// order that means what the order written would: a constant may move, and so may anything
-/// where no value calls; else a call and a place it may change, as `n` beside
-/// `bump(mut n)`, keep the written order.
-fn keepsOrder(values: []const *const ast.Expr, taken: []const ?usize) bool {
-    for (values) |a| {
-        if (!@import("helpers.zig").callFree(a) and !takesType(a)) break;
-    } else return true;
-    var last: usize = 0;
-    for (taken) |t| if (t) |i| if (!fixedValue(values[i])) {
-        if (i < last) return false;
-        last = i;
+/// Whether `a` is a local or a field of one, a read no check can fail.
+fn readsOnly(a: *const ast.Expr) bool {
+    var x = stripParens(a);
+    while (true) switch (x.kind) {
+        .name => return true,
+        .field => |f| x = stripParens(f.object),
+        else => return false,
     };
-    return true;
 }
 
 /// Whether `a` is a constant written as one, whose value no code before it changes.

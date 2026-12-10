@@ -190,21 +190,21 @@ pub const Modules = struct {
 
 /// Whether `name` is written in `text` as a name: not a field or a function after a
 /// value or a module, as `p.y`, `p->y()`, `m::y` and the `y:` of `Point{ x: 1, y: 2 }`
-/// are, nor a part of another name, nor an escape, as `\\n`, nor in a comment. A string's
-/// text counts, as `{y}` reads `y`.
+/// are, nor a part of another name, nor an escape, as `\\n`, nor in a comment, nor in a
+/// string's text: only its `${…}` counts, as `${y}` reads `y`, and `"skip"` names nothing.
 pub fn writtenIn(text: []const u8, name: []const u8) bool {
     var k: usize = 0;
-    // Where the string literal now open ends (the lexer's `stringEnd`): a `//` inside it
-    // starts no comment.
-    var string_end: usize = 0;
     while (k < text.len) {
         const ch = text[k];
-        if (k >= string_end and std.mem.startsWith(u8, text[k..], "//")) {
+        if (std.mem.startsWith(u8, text[k..], "//")) {
             k = std.mem.indexOfScalarPos(u8, text, k, '\n') orelse text.len;
-        } else if (k >= string_end and ch == '"') {
-            string_end = lexer.stringEnd(text, k) orelse std.mem.indexOfScalarPos(u8, text, k, '\n') orelse text.len;
-            k += 1;
-        } else if (k >= string_end and ch == '\'') {
+        } else if (ch == '"') {
+            // Where the string literal ends (the lexer's `stringEnd`): a `//` inside it
+            // starts no comment.
+            const end = lexer.stringEnd(text, k) orelse std.mem.indexOfScalarPos(u8, text, k, '\n') orelse text.len;
+            if (inHoles(text[k + 1 .. end], name)) return true;
+            k = end;
+        } else if (ch == '\'') {
             // A character, as `'"'`, which starts no string, read as the lexer reads it.
             k += 1;
             while (k < text.len and text[k] != '\'' and text[k] != '\n') k += if (text[k] == '\\' and k + 1 < text.len and text[k + 1] != '\n') 2 else 1;
@@ -214,6 +214,23 @@ pub fn writtenIn(text: []const u8, name: []const u8) bool {
             while (k < text.len and isNameByte(text[k])) k += 1;
             if (std.mem.eql(u8, text[start..k], name) and namedAt(text, start, k)) return true;
         } else k += 1;
+    }
+    return false;
+}
+
+/// Whether `name` is written in a `${…}` of `s`, a string literal's text (see `writtenIn`).
+/// A raw string's `${…}` is text, counted all the same, and its `\` escapes nothing,
+/// skipped all the same: a name too many is never a wrong one.
+fn inHoles(s: []const u8, name: []const u8) bool {
+    var i: usize = 0;
+    while (i < s.len) {
+        if (s[i] == '\\') {
+            i += 2;
+        } else if (std.mem.startsWith(u8, s[i..], "${")) {
+            const end = lexer.valueEnd(s, i + 2, null) orelse s.len;
+            if (writtenIn(s[i + 2 .. end], name)) return true;
+            i = end + 1;
+        } else i += 1;
     }
     return false;
 }
@@ -255,9 +272,14 @@ fn isNameByte(ch: u8) bool {
 }
 
 test writtenIn {
-    const text = "fn f(p: P) {\n    let d = p.y + yy\n    io.print(\"{z}\\n\")\n    let q = Q{ a: 1, b: g(fn(c: u32) { h(c) }) }\n    match q {\n        Q{ a: e, b: _ } => {}\n    }\n}\n";
+    const text = "fn f(p: P) {\n    let d = p.y + yy\n    io.print(\"skip ${z:>w$} ${\"${t}\"}\\n\")\n    let q = Q{ a: 1, b: g(fn(c: u32) { h(c) }) }\n    match q {\n        Q{ a: e, b: _ } => {}\n    }\n}\n";
     try std.testing.expect(writtenIn(text, "d"));
     try std.testing.expect(writtenIn(text, "z"));
+    try std.testing.expect(writtenIn(text, "w"));
+    try std.testing.expect(writtenIn(text, "t"));
+    try std.testing.expect(!writtenIn(text, "skip"));
+    try std.testing.expect(!writtenIn("\"\\${y}\"", "y"));
+    try std.testing.expect(writtenIn("\"\"\"\n  a ${y}\n\"\"\"", "y"));
     try std.testing.expect(writtenIn(text, "p"));
     try std.testing.expect(writtenIn(text, "c"));
     try std.testing.expect(writtenIn(text, "e"));
@@ -268,7 +290,7 @@ test writtenIn {
     try std.testing.expect(!writtenIn("m::walk(p->at(0))", "walk"));
     try std.testing.expect(!writtenIn("m::walk(p->at(0))", "at"));
     // A comment names nothing; a `//` in a string or a character starts none.
-    const commented = "// y and a\nlet u = \"http://{w}\" // x\nlet v = '\"' // t\nlet s = \"\\\"//\" + r\n";
+    const commented = "// y and a\nlet u = \"http://${w}\" // x\nlet v = '\"' // t\nlet s = \"\\\"//\" + r\n";
     try std.testing.expect(!writtenIn(commented, "y"));
     try std.testing.expect(!writtenIn(commented, "a"));
     try std.testing.expect(!writtenIn(commented, "x"));
