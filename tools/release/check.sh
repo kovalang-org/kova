@@ -5,14 +5,23 @@
 #   sh tools/release/check.sh ARCHIVE EXPECTED_VERSION [bare]
 #
 # EXPECTED_VERSION is the line `kova version` must print. `bare` first checks that no Zig and no C
-# compiler is on the PATH. Run from the repository root: the programs are tests/cases/programs/hello
-# and lru. Needs only a POSIX shell, tar and gzip.
+# compiler is there: on Linux, none on the PATH; on a Mac, where /usr/bin always has `cc`, `clang`
+# and `xcrun` (stubs that start Xcode's or the Command Line Tools' or ask to install them), no Zig on
+# the PATH and no developer directory (`xcode-select -p` finds none). check_bare_mac.py makes a Mac
+# so and fails a `kova` that starts any of them. Run from the repository root: the programs are
+# tests/cases/programs/hello and lru. Needs only a POSIX shell, tar and gzip.
 set -eu
 archive=$1 expected=$2
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
-if [ "${3-}" = bare ]; then
+if [ "${3-}" = bare ] && [ "$(uname -s)" = Darwin ]; then
+    if command -v zig >/dev/null 2>&1 || xcode-select -p >/dev/null 2>&1; then
+        echo "check: zig or a developer directory is there ($(command -v zig || xcode-select -p)); this check wants a Mac without them" >&2
+        exit 1
+    fi
+    echo "no zig on the PATH, no Xcode or Command Line Tools"
+elif [ "${3-}" = bare ]; then
     for tool in zig cc gcc clang; do
         if command -v "$tool" >/dev/null 2>&1; then
             echo "check: $tool is on the PATH ($(command -v "$tool")); this check wants a machine without it" >&2
