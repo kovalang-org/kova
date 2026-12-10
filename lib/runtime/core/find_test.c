@@ -305,15 +305,32 @@ static void two_way(void) {
     }
 }
 
-int main(void) {
-    alignments();
-    pages();
-    random_ranges();
+static void part_all(void) {
     part_alignments();
     part_pages();
     part_random();
     part_everywhere();
     part_linear();
+}
+
+int main(void) {
+    alignments();
+    pages();
+    random_ranges();
+#ifdef __x86_64__
+    // The substring search with each scan: SSE2's, then AVX2's where this processor has it.
+    const int avx2 = kova_find_avx2();
+    kova_find_avx2_state = 1;
+    part_all();
+    if (avx2) {
+        kova_find_avx2_state = 2;
+        part_all();
+    } else {
+        printf("find: no AVX2 here, its scan not run\n");
+    }
+#else
+    part_all();
+#endif
     two_way();
     if (failures != 0) {
         fprintf(stderr, "%lu failures\n", failures);

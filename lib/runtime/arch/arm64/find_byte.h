@@ -99,3 +99,19 @@ static inline __attribute__((unused)) size_t kova_find_byte(const uint8_t *items
 static inline __attribute__((unused)) uint64_t kova_find_pair(const uint8_t *at, size_t o1, size_t o2, uint8_t b1, uint8_t b2) {
     return kova_find_lanes(kova_find_eq(at + o1, b1) & kova_find_eq(at + o2, b2)) & 0x8888888888888888u;
 }
+
+// For the substring search (`core/find.h`): from `i`, in steps of 64, the first `i` where one
+// of the 64 starts from `i` has `b1` at `o1` and `b2` at `o2`, or the first past `end - 48`
+// where none does: four blocks of 16 starts, one test for all 64. Reads the bytes at `o1` and
+// `o2` of each start it passes, which the caller has.
+static __attribute__((noinline, unused)) size_t kova_find_scan(const uint8_t *items, size_t i, size_t end, size_t o1, size_t o2, uint8_t b1, uint8_t b2) {
+    const uint8_t *p = items + o1, *q = items + o2;
+    for (; i + 48 <= end; i += 64) {
+        const kova_u8x16 m = (kova_find_eq(p + i, b1) & kova_find_eq(q + i, b2)) |
+                             (kova_find_eq(p + i + 16, b1) & kova_find_eq(q + i + 16, b2)) |
+                             (kova_find_eq(p + i + 32, b1) & kova_find_eq(q + i + 32, b2)) |
+                             (kova_find_eq(p + i + 48, b1) & kova_find_eq(q + i + 48, b2));
+        if (kova_find_lanes(m) != 0) break;
+    }
+    return i;
+}

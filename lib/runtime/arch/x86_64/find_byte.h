@@ -83,4 +83,82 @@ static inline __attribute__((unused)) uint64_t kova_find_pair(const uint8_t *at,
     const __m128i y = _mm_cmpeq_epi8(_mm_loadu_si128((const __m128i *)(at + o2)), _mm_set1_epi8((char)b2));
     return (unsigned)_mm_movemask_epi8(_mm_and_si128(x, y));
 }
+
+// The 16 starts from `at` that have `w1`'s byte at `p` and `w2`'s at `q` (offsets from `at`):
+// all ones in the lane of each.
+static inline __attribute__((unused)) __m128i kova_find_pair16(const uint8_t *p, const uint8_t *q, __m128i w1, __m128i w2) {
+    return _mm_and_si128(_mm_cmpeq_epi8(_mm_loadu_si128((const __m128i *)p), w1),
+                         _mm_cmpeq_epi8(_mm_loadu_si128((const __m128i *)q), w2));
+}
+
+// `kova_find_scan` with SSE2: four blocks of 16 starts, one test for all 64.
+static __attribute__((noinline, unused)) size_t kova_find_scan_sse2(const uint8_t *items, size_t i, size_t end, size_t o1, size_t o2, uint8_t b1, uint8_t b2) {
+    const __m128i w1 = _mm_set1_epi8((char)b1), w2 = _mm_set1_epi8((char)b2);
+    const uint8_t *p = items + o1, *q = items + o2;
+    for (; i + 48 <= end; i += 64) {
+        const __m128i m0 = kova_find_pair16(p + i, q + i, w1, w2);
+        const __m128i m1 = kova_find_pair16(p + i + 16, q + i + 16, w1, w2);
+        const __m128i m2 = kova_find_pair16(p + i + 32, q + i + 32, w1, w2);
+        const __m128i m3 = kova_find_pair16(p + i + 48, q + i + 48, w1, w2);
+        if (_mm_movemask_epi8(_mm_or_si128(_mm_or_si128(m0, m1), _mm_or_si128(m2, m3))) != 0) break;
+    }
+    return i;
+}
+
+// `kova_find_scan` with AVX2, which most x86-64 processors since 2013 have: two blocks of 32
+// starts, half the instructions of SSE2's. Compiled for AVX2 whatever the target, run only
+// where `kova_find_avx2` finds it. Written with the C compiler's vector types and its
+// `pmovmskb` builtin, not `<immintrin.h>`, whose AVX-512 parts are each Clang's own release's.
+typedef uint8_t kova_u8x32 __attribute__((vector_size(32)));
+typedef char kova_i8x32 __attribute__((vector_size(32)));
+static __attribute__((noinline, unused, target("avx2"))) size_t kova_find_scan_avx2(const uint8_t *items, size_t i, size_t end, size_t o1, size_t o2, uint8_t b1, uint8_t b2) {
+    const kova_u8x32 w1 = (kova_u8x32){0} + b1, w2 = (kova_u8x32){0} + b2;
+    const uint8_t *p = items + o1, *q = items + o2;
+    for (; i + 48 <= end; i += 64) {
+        kova_u8x32 x0, y0, x1, y1;
+        memcpy(&x0, p + i, 32);
+        memcpy(&y0, q + i, 32);
+        memcpy(&x1, p + i + 32, 32);
+        memcpy(&y1, q + i + 32, 32);
+        const kova_i8x32 m = (kova_i8x32)(((x0 == w1) & (y0 == w2)) | ((x1 == w1) & (y1 == w2)));
+        if (__builtin_ia32_pmovmskb256(m) != 0) break;
+    }
+    return i;
+}
+
+// Whether the processor runs AVX2 and the OS saves its registers (CPUID, then XGETBV's XMM and
+// YMM bits), asked once a program: 0 before, then 1 for no, 2 for yes. A test sets it to run
+// the other scan.
+static int kova_find_avx2_state __attribute__((unused));
+static inline __attribute__((unused)) void kova_find_cpuid(unsigned leaf, unsigned r[4]) {
+    __asm__("cpuid" : "=a"(r[0]), "=b"(r[1]), "=c"(r[2]), "=d"(r[3]) : "a"(leaf), "c"(0));
+}
+static inline __attribute__((unused)) int kova_find_avx2(void) {
+    int state = __atomic_load_n(&kova_find_avx2_state, __ATOMIC_RELAXED);
+    if (state == 0) {
+        unsigned r[4], lo, hi;
+        state = 1;
+        kova_find_cpuid(0, r);
+        if (r[0] >= 7) {
+            kova_find_cpuid(1, r);
+            // OSXSAVE (bit 27) and AVX (28): XGETBV runs, and the processor has the YMM registers.
+            if ((r[2] >> 27 & 3) == 3) {
+                __asm__("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
+                kova_find_cpuid(7, r);
+                if ((lo & 6) == 6 && (r[1] >> 5 & 1)) state = 2;
+            }
+        }
+        __atomic_store_n(&kova_find_avx2_state, state, __ATOMIC_RELAXED);
+    }
+    return state == 2;
+}
+
+// For the substring search (`core/find.h`): from `i`, in steps of 64, the first `i` where one
+// of the 64 starts from `i` has `b1` at `o1` and `b2` at `o2`, or the first past `end - 48`
+// where none does. Reads the bytes at `o1` and `o2` of each start it passes, which the caller
+// has.
+static inline __attribute__((unused)) size_t kova_find_scan(const uint8_t *items, size_t i, size_t end, size_t o1, size_t o2, uint8_t b1, uint8_t b2) {
+    if (kova_find_avx2()) return kova_find_scan_avx2(items, i, end, o1, o2, b1, b2);
+    return kova_find_scan_sse2(items, i, end, o1, o2, b1, b2);
+}
 #endif

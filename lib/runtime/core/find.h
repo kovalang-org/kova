@@ -2,10 +2,11 @@
 // `String.contains`, `index_of`, `split`, `replace` and a regex that is one literal. It is the
 // "generic SIMD" search of Rust's `memchr::memmem` and of Wojciech Muła's SIMD-friendly
 // substring search: two of the part's bytes that are rare in text, at offsets `o1` and `o2`,
-// are compared with 16 starts' bytes at once (`kova_find_pair`, the processor's: SSE2 on
-// x86-64, NEON on arm64), and only a start where both match is compared with the whole part.
-// Every load is of bytes in the range; the last block of 16 starts ends at the last start and
-// overlaps the one before, whose starts it masks off.
+// are compared with 64 starts' bytes at once (`kova_find_scan`, the processor's: AVX2 where
+// the processor has it, else SSE2, on x86-64; NEON on arm64), then a block of 64 where both
+// match 16 starts at a time (`kova_find_pair`), and only a start where both match is compared
+// with the whole part. Every load is of bytes in the range; the last block of 16 starts ends
+// at the last start and overlaps the one before, whose starts it masks off.
 //
 // A part whose rare bytes are common in the text makes the search verify starts that don't
 // match, a constant cost each but for the bytes that match before the first that doesn't;
@@ -14,9 +15,8 @@
 // linear. Not the C library's `memmem`, which differs by target: the one a written static
 // program links (Zig's libc's Boyer-Moore-Horspool) is quadratic. Fewer than 16 starts, a
 // part of one byte (`kova_find_byte`), or a processor with no `kova_find_pair` take a loop
-// or the two-way search. Needs `kova_find_byte` and
-// `kova_find_pair` (`arch/<processor>/find_byte.h`) before it; `find_test.c` compiles the
-// two alone.
+// or the two-way search. Needs `kova_find_byte`, `kova_find_pair` and `kova_find_scan`
+// (`arch/<processor>/find_byte.h`) before it; `find_test.c` compiles the two alone.
 
 #include <stddef.h>
 #include <stdint.h>
@@ -163,22 +163,21 @@ static inline __attribute__((unused)) size_t kova_find(const uint8_t *items, siz
     for (size_t k = 0; k < n; k++)
         if (k != o1 && kova_find_rank[part[k]] < kova_find_rank[part[o2]]) o2 = k;
     const uint8_t b1 = part[o1], b2 = part[o2];
-    // Four blocks of 16 starts at a time while all four come before the last block, whose first
-    // start is `end`; then a block at a time, the last masked to the starts not yet compared.
+    // Blocks of 64 starts while all 64 come before the last block of 16, whose first start is
+    // `end`: the scan skips those with no candidate, the four blocks of 16 of one that has are
+    // verified; then a block of 16 at a time, the last masked to the starts not yet compared.
     const size_t end = last - 15;
     size_t i = 0, work = 0, found;
-    for (; i + 48 <= end; i += 64) {
-        const uint64_t m0 = kova_find_pair(items + i, o1, o2, b1, b2);
-        const uint64_t m1 = kova_find_pair(items + i + 16, o1, o2, b1, b2);
-        const uint64_t m2 = kova_find_pair(items + i + 32, o1, o2, b1, b2);
-        const uint64_t m3 = kova_find_pair(items + i + 48, o1, o2, b1, b2);
-        if ((m0 | m1 | m2 | m3) == 0) continue;
-        if ((found = kova_find_verify(items, i, m0, part, n, &work)) != SIZE_MAX ||
-            (found = kova_find_verify(items, i + 16, m1, part, n, &work)) != SIZE_MAX ||
-            (found = kova_find_verify(items, i + 32, m2, part, n, &work)) != SIZE_MAX ||
-            (found = kova_find_verify(items, i + 48, m3, part, n, &work)) != SIZE_MAX)
+    for (;;) {
+        i = kova_find_scan(items, i, end, o1, o2, b1, b2);
+        if (i + 48 > end) break;
+        if ((found = kova_find_verify(items, i, kova_find_pair(items + i, o1, o2, b1, b2), part, n, &work)) != SIZE_MAX ||
+            (found = kova_find_verify(items, i + 16, kova_find_pair(items + i + 16, o1, o2, b1, b2), part, n, &work)) != SIZE_MAX ||
+            (found = kova_find_verify(items, i + 32, kova_find_pair(items + i + 32, o1, o2, b1, b2), part, n, &work)) != SIZE_MAX ||
+            (found = kova_find_verify(items, i + 48, kova_find_pair(items + i + 48, o1, o2, b1, b2), part, n, &work)) != SIZE_MAX)
             return found;
         if (work > 256 + i / 4) return i + 64 + kova_find_two_way(items + i + 64, count - i - 64, part, n);
+        i += 64;
     }
     for (; i <= last; i += 16) {
         uint64_t keep = ~(uint64_t)0;
