@@ -465,7 +465,7 @@ pub fn leadFix(c: *Checker, e: *const ast.Expr, edit: Checker.Edit, ret: Type) !
 /// error tested (`bindTestAndEnd`). Null for any other `T`.
 fn endFix(c: *Checker, x: []const u8, ret: Type) !?[]const u8 {
     if (!ret.isUnion()) return null;
-    if (mayTry(c, ret)) return c.bindAndEnd(try c.print("try {s}", .{x}), ret, (try c.headerEdit(false, true)).text);
+    if (mayTry(c, ret)) return c.bindAndEnd(try c.print("try {s}", .{x}), ret, (try c.headerEdit(null, true)).text);
     return c.bindTestAndEnd(x, ret);
 }
 

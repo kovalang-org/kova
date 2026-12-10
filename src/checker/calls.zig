@@ -448,7 +448,7 @@ fn startArgs(c: *Checker, sig: *const Signature, callee: Callee, e: *const ast.E
             // particular, checking a `spawn` unwraps the `own` on its arguments.
             const last = if (args.len > 0) args[args.len - 1].end else e.end - 1;
             const written = try c.print("{s}{s}{s}{s}", .{ c.src.text[e.start..last], if (args.len > 0) ", " else "", cap.word(), c.src.text[last..e.end] });
-            try c.reportFix(e.start, "argument-count", try c.print("`{s}` takes `{s}` as its last argument, and is given none: a call that {s} shows `{s}` among its arguments", .{ name, cap.param(), if (cap == .io) "does I/O" else "runs tasks", cap.word() }), try c.callFix(.{ .start = e.start, .end = e.end, .text = written, .io = cap == .io }, sig.ret orelse .void));
+            try c.reportFix(e.start, "argument-count", try c.print("`{s}` takes `{s}` as its last argument, and is given none: a call that {s} shows `{s}` among its arguments", .{ name, cap.param(), if (cap == .io) "does I/O" else "runs tasks", cap.word() }), try c.callFix(.{ .start = e.start, .end = e.end, .text = written, .io = cap == .io, .cpu = cap == .cpu }, sig.ret orelse .void));
             return null;
         };
         var example: std.ArrayList(u8) = .empty;

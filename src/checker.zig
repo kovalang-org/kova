@@ -2067,6 +2067,9 @@ pub const Checker = struct {
         import_also: ?[]const u8 = null,
         /// `text` passes `io`, which the body declares where it has none.
         io: bool = false,
+        /// `text` passes `cpu`, which the body derives from its `io`, or declares, where it
+        /// has none.
+        cpu: bool = false,
         /// `text` passes a `std::IoError` up with `try`, to a result the function declares
         /// where it has none. Set by `callFix`, which decides the `try`.
         fails: bool = false,
@@ -2107,8 +2110,9 @@ pub const Checker = struct {
 
     /// Where a fix declares `io` on the body's function or test, and the span of its result,
     /// empty after its `)` for none; a function's header as declared, for a fix that writes
-    /// it, or a test's declaration.
-    pub const Header = struct { io: diag.Piece, ret: [2]u32, decl: ?ast.FnHeader = null, test_decl: ?ast.Test = null };
+    /// it, or a test's declaration; and the start of its first statement, where a fix writes
+    /// a line the body starts with.
+    pub const Header = struct { io: diag.Piece, ret: [2]u32, decl: ?ast.FnHeader = null, test_decl: ?ast.Test = null, first: ?u32 = null };
 
     /// A fix in words, and as an edit where it is one (see `Edit`).
     pub const Fix = struct {
@@ -2208,10 +2212,13 @@ pub const Checker = struct {
             if (k[1] < e.end or e.after.len > 0) try pieces.append(c.arena, .{ .start = k[1], .end = e.end, .text = e.after });
         } else try pieces.append(c.arena, .{ .start = e.start, .end = e.end, .text = e.text });
         try pieces.appendSlice(c.arena, e.also);
-        const header = try c.headerEdit(e.io, e.fails);
+        const header = try c.headerEdit(if (e.io) .io else if (e.cpu) .cpu else null, e.fails);
         // A header that can't take the `io` the code passes leaves it nowhere to be written.
         if (header.instead) |words| return .{ .text = words, .typed = e.typed };
-        try pieces.appendSlice(c.arena, header.pieces);
+        // First, so that a line the body starts with, `let cpu = io.cpu()`, goes before
+        // an edit that starts where its first statement does (`diag.applyEdit` keeps the
+        // order of pieces at one offset).
+        try pieces.insertSlice(c.arena, 0, header.pieces);
         // The imports the edit needs, in one piece, so that two don't meet at one place:
         // The modules the expression names, and `std` for a changed header.
         if (header.pieces.len > 0 and !c.file.imported(Modules.root) and !std.mem.eql(u8, e.import orelse "", "std")) {

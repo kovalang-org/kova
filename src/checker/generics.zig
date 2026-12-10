@@ -1586,8 +1586,13 @@ pub const Callee = struct {
     src: *const diag.Source,
 };
 
-/// A call of a function in the file `src`: `e`, with `args`, the value it is called on aside.
-pub const Call = struct { src: *const diag.Source, e: *const ast.Expr, args: []const *ast.Expr };
+/// A call of a function in the file `src`: `e`, with `args`, the value it is called on aside,
+/// in the body of `in`, within an anonymous function there where `anon`. `try_at` is where
+/// a `try` before it goes: before its `spawn`, where it is spawned.
+pub const Call = struct { src: *const diag.Source, e: *const ast.Expr, args: []const *ast.Expr, in: Caller, anon: bool, try_at: u32 };
+
+/// The declaration whose body holds a call.
+pub const Caller = union(enum) { func: *const ast.Fn, @"test": *const ast.Test };
 
 /// The calls `callsOf` finds, in the order the files and their code are walked.
 pub const CallsFound = struct {
@@ -1617,10 +1622,16 @@ pub fn callsOf(arena: Allocator, units: []const Unit, f: Callee) !CallsFound {
             } else continue;
         } else continue;
         walk.src = unit.src;
-        for (unit.file.decls) |d| switch (d) {
+        for (unit.file.decls) |*d| switch (d.*) {
             .@"struct", .@"enum", .interface, .alias, .@"const", .builtin => {},
-            .func => |g| if (!g.synthetic_twin) try ast.walk(g.body, &walk),
-            .@"test" => |t| try ast.walk(t.body, &walk),
+            .func => |*g| if (!g.synthetic_twin) {
+                walk.in = .{ .func = g };
+                try ast.walk(g.body, &walk);
+            },
+            .@"test" => |*t| {
+                walk.in = .{ .@"test" = t };
+                try ast.walk(t.body, &walk);
+            },
         };
     };
     return walk.calls;
@@ -1635,6 +1646,12 @@ const CallWalk = struct {
     /// in that module, `util` in one that imports `app::util`.
     prefix: []const u8 = "",
     calls: CallsFound = .{},
+    /// The declaration walked, and how many anonymous functions in it the walk is in.
+    in: Caller = undefined,
+    anon: u32 = 0,
+    /// The call the innermost `spawn` walked runs, and where that `spawn` starts.
+    spawned: ?*const ast.Expr = null,
+    spawn_at: u32 = 0,
 
     pub fn expr(w: *CallWalk, e: *const ast.Expr) error{OutOfMemory}!void {
         const plain = !w.f.on_value and w.f.owner == null;
@@ -1652,6 +1669,14 @@ const CallWalk = struct {
             },
             else => {},
         }
+        if (e.kind == .spawn) {
+            w.spawned = e.kind.spawn;
+            w.spawn_at = e.start;
+        }
+        if (e.kind == .anon) w.anon += 1;
+        defer if (e.kind == .anon) {
+            w.anon -= 1;
+        };
         try e.children(w);
     }
 
@@ -1660,7 +1685,7 @@ const CallWalk = struct {
     }
 
     fn add(w: *CallWalk, e: *const ast.Expr, args: []const *ast.Expr) !void {
-        if (args.len == w.f.arity) try w.calls.list.append(w.arena, .{ .src = w.src, .e = e, .args = args });
+        if (args.len == w.f.arity) try w.calls.list.append(w.arena, .{ .src = w.src, .e = e, .args = args, .in = w.in, .anon = w.anon > 0, .try_at = if (w.spawned == e) w.spawn_at else e.start });
     }
 
     /// Whether `written` names `bare`, a name the function's module declares, in the file walked.

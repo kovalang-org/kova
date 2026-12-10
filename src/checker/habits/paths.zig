@@ -599,7 +599,7 @@ fn walkAdvice(c: *Checker, e: *const ast.Expr, root: []const u8, x: ?[]const u8)
     const item = if (c.loop.form) |f| (if (f.call == e) f.item else "e") else "e";
     const walk = try c.freshNamed(if (std.mem.startsWith(u8, item, "walk")) "entries" else "walk");
     const pass = c.mayTryIo();
-    const header = try c.headerEdit(x == null, pass);
+    const header = try c.headerEdit(if (x == null) .io else null, pass);
     if (header.instead) |instead| return instead;
     const add_import = try fs.hint(c.arena);
     if (!pass) return c.print("open `{s}::Walk.open({s}, {s})` and step the walk with `next`, testing each result's `.error` before using its value{s}{s}", .{

@@ -40,6 +40,7 @@ const Capability = @import("../types.zig").Capability;
 const Types = @import("../types.zig").Types;
 const Signature = @import("../tables.zig").Signature;
 const callsOf = @import("../generics.zig").callsOf;
+const generics = @import("../generics.zig");
 const generator = @import("../types.zig").generator;
 const testHeader = @import("../declarations.zig").testHeader;
 const TypeRow = @import("types.zig").TypeRow;
@@ -1434,63 +1435,108 @@ fn streamMethodHabit(c: *Checker, m: habits.Method) habits.Error!bool {
 
 /// The end of a fix that passes `io`: nothing when the body has one, or how to declare it.
 pub fn ioFix(c: *Checker) ![]const u8 {
-    return (try headerEdit(c, true, false)).text;
+    return (try headerEdit(c, .io, false)).text;
 }
 
 /// What a fix needs of the header of the body's function or test, in words, the end of the
-/// fix, and as pieces of its edit (`Checker.header`): with `io`, the parameter `io`, where
-/// the body has none; with `fails`, a result that `try` passes a `std::IoError` up to,
-/// where it has none; and at each call of the function, the `io` passed and the error
-/// passed up (`passAtCalls`), `edit` false where a call is one the edit can't change. A
-/// header fixed from outside (`fixedBy`) is never edited, and `edit` is false: an `io` it
-/// lacks is said in words, and where the header can't take one, as `std`'s interface or C
-/// fixes it, the words are the whole fix, `instead`, as code that passes `io` can't be
-/// written there.
-pub fn headerEdit(c: *Checker, io: bool, fails: bool) !struct { text: []const u8, pieces: []const diag.Piece, edit: bool = true, instead: ?[]const u8 = null } {
-    const add_io = io and if (c.findLocal("io")) |i| c.table.list.capability(c.locals.items[i].type) != .io else true;
-    if (fixedBy(c)) |by| {
+/// fix, and as pieces of its edit (`Checker.header`): with `need`, the capability the code
+/// passes, where the body has none; with `fails`, a result that `try` passes a `std::IoError`
+/// up to, where it has none; and at each call of the function, the capability passed and the
+/// error passed up (`passAtCalls`), `edit` false where a call is one the edit can't change.
+/// A `cpu` comes from the `io` the body takes, or that `main` or a test is given for it, by
+/// `let cpu = io.cpu()` first (design/effects.md, Effects). A header fixed from outside
+/// (`fixedBy`) is never edited, and `edit` is false: a capability it lacks is said in words,
+/// and where the header can't take one, as `std`'s interface or C fixes it, the words are
+/// the whole fix, `instead`, as code that passes it can't be written there.
+pub fn headerEdit(c: *Checker, need: ?Capability, fails: bool) !struct { text: []const u8, pieces: []const diag.Piece, edit: bool = true, instead: ?[]const u8 = null } {
+    var add_io = need == .io and !holdsLocal(c, "io", .io);
+    var add_cpu = false;
+    var derive: ?[]const u8 = null;
+    if (need == .cpu and !holdsLocal(c, "cpu", .cpu)) {
+        // An anonymous function reads none, which its own error says.
+        const h = c.header orelse return .{ .text = "", .pieces = &.{}, .edit = false };
+        if (capabilityParam(c, .cpu)) |p| return .{ .text = try c.print("; the `std::Cpu` here is `{s}`: pass it", .{p}), .pieces = &.{}, .edit = false };
+        if (capabilityParam(c, .io)) |x| {
+            derive = try c.print("let cpu = {s}.cpu()", .{x});
+        } else if (c.sig == null or c.sig.?.is_main) {
+            // A test that takes a simulated world binds its `io` first.
+            if (h.test_decl) |t| if (t.params.len > 0) return .{ .text = try c.print("; bind `let io: std::Io = {s}.io()` and `let cpu = io.cpu()` first in the test", .{t.params[0].name.text}), .pieces = &.{}, .edit = false };
+            add_io = true;
+            derive = "let cpu = io.cpu()";
+        } else add_cpu = true;
+    }
+    const added: ?Capability = if (add_io) .io else if (add_cpu) .cpu else null;
+    if (fixedBy(c)) |by| fixed: {
         // `mayTry` never writes a `try` that needs a result declared here.
-        if (!add_io) return .{ .text = "", .pieces = &.{} };
+        const cap = added orelse if (derive != null) break :fixed else return .{ .text = "", .pieces = &.{} };
         const name = try c.named(c.sig.?);
-        if (!std.mem.eql(u8, by, "C") and !theirs(c, by)) return .{ .text = try c.print("; `{s}` has no `io`, and `{s}` gives it its signature: take `io: std::Io` as the last parameter of `{s}` in `{s}` and in each function that implements it, and pass it at each call", .{ name, by, c.sig.?.short, by }), .pieces = &.{}, .edit = false };
+        if (!std.mem.eql(u8, by, "C") and !theirs(c, by)) return .{ .text = try c.print("; `{s}` has no `{s}`, and `{s}` gives it its signature: take `{s}` as the last parameter of `{s}` in `{s}` and in each function that implements it, and pass it at each call", .{ name, cap.word(), by, cap.param(), c.sig.?.short, by }), .pieces = &.{}, .edit = false };
         const instead = if (std.mem.eql(u8, by, "C"))
-            try c.print("`{s}` has no `io`, and can't take one: C calls an `export fn` and passes none, so leave the I/O to its caller: return what to write, or keep it where the caller reads it", .{name})
+            try c.print("`{s}` has no `{s}`, and can't take one: C calls an `export fn` and passes none, so leave the {s} to its caller: return what to write, or keep it where the caller reads it", .{ name, cap.word(), if (cap == .io) "I/O" else "tasks" })
         else
-            try c.print("`{s}` has no `io`, and can't take one: `{s}` gives it its signature, so do the I/O in a function that takes `io`", .{ name, by });
+            try c.print("`{s}` has no `{s}`, and can't take one: `{s}` gives it its signature, so do the {s} in a function that takes `{s}`", .{ name, cap.word(), by, if (cap == .io) "I/O" else "tasks", cap.word() });
         return .{ .text = try c.print("; {s}", .{instead}), .pieces = &.{}, .edit = false, .instead = instead };
     }
-    if (add_io) if (c.sig) |s| for (s.params) |param| {
+    if (add_io and derive == null) if (c.sig) |s| for (s.params) |param| {
         if (c.table.list.capability(param.type) != .cpu) continue;
         return .{ .text = try c.print("; replace `{s}: std::Cpu` with `io: std::Io` and derive `let {s} = io.cpu()` in the body; pass `io` at each call", .{ param.name, param.name }), .pieces = &.{}, .edit = false };
     };
     const ret = if (fails and !passesIoError(c)) try failingRet(c) else null;
     var pieces: std.ArrayList(diag.Piece) = .empty;
     var held = false;
+    var in_turn: []const u8 = "";
     if (c.header) |h| {
-        if (add_io) try pieces.append(c.arena, h.io);
-        // Each call passes the `io` the function takes, and its error up with `try`;
-        // start-up calls `main`, the test runner a test.
-        if (add_io or ret != null) if (c.sig) |sig| if (!sig.is_main) {
-            const calls = try passAtCalls(c, sig, h.decl.?, if (add_io) "io" else null, ret != null);
+        if (derive) |d| {
+            const at = h.first orelse return .{ .text = "", .pieces = &.{}, .edit = false };
+            try pieces.append(c.arena, .{ .start = at, .end = at, .text = try c.print("{s}\n    ", .{d}) });
+        }
+        if (added) |cap| try pieces.append(c.arena, .{ .start = h.io.start, .end = h.io.end, .text = try std.mem.replaceOwned(u8, c.arena, h.io.text, "io: std::Io", cap.param()) });
+        // Each call passes the capability the function takes, and its error up with `try`,
+        // and each caller that lacks either gets it in turn; start-up calls `main`, the
+        // test runner a test.
+        if (added != null or ret != null) if (c.sig) |sig| if (!sig.is_main) {
+            const calls = try passAtCalls(c, sig, h.decl.?, if (added) |cap| cap.word() else null, ret != null);
             try pieces.appendSlice(c.arena, calls.pieces);
             held = calls.held();
+            in_turn = try calls.inTurn(c);
         };
         if (ret) |r| try pieces.append(c.arena, .{ .start = h.ret[0], .end = h.ret[1], .text = if (h.ret[0] == h.ret[1]) try c.print(" {s}", .{r}) else r });
     }
-    const sig = c.sig orelse return .{ .text = if (add_io) ", and take `(io: std::Io)` after the test's name" else "", .pieces = pieces.items };
+    const first = if (derive) |d| try c.print(", deriving `{s}` first", .{d}) else "";
+    const sig = c.sig orelse return .{ .text = if (add_io) try c.print(", and take `(io: std::Io)` after the test's name{s}", .{first}) else if (derive) |d| try c.print(", and derive `{s}` first in the test", .{d}) else "", .pieces = pieces.items };
     const main = sig.is_main;
     const where = try c.print("as the last parameter of `{s}`", .{try c.named(sig)});
     const text = if (main and add_io)
-        try c.print(", and declare `io` on `main`: `{s}`", .{try mainWith(c, ret)})
-    else if (add_io and ret != null)
-        try c.print(", take `io: std::Io` {s}, which each call passes, and declare `{s}` to return `{s}`", .{ where, try c.named(sig), ret.? })
-    else if (add_io)
-        try c.print(", and take `io: std::Io` {s}, which each call passes", .{where})
+        try c.print(", and declare `io` on `main`: `{s}`{s}", .{ try mainWith(c, ret), first })
+    else if (added != null and ret != null)
+        try c.print(", take `{s}` {s}, which each call passes, and declare `{s}` to return `{s}`", .{ added.?.param(), where, try c.named(sig), ret.? })
+    else if (added) |cap|
+        try c.print(", and take `{s}` {s}, which each call passes", .{ cap.param(), where })
+    else if (derive != null and ret != null)
+        try c.print(", derive `{s}` first in `{s}`, and declare `{s}` to return `{s}`", .{ derive.?, try c.named(sig), try c.named(sig), ret.? })
+    else if (derive) |d|
+        try c.print(", and derive `{s}` first in `{s}`", .{ d, try c.named(sig) })
     else if (ret) |r|
         try c.print(", and declare `{s}` to return `{s}`", .{ try c.named(sig), r })
     else
         "";
-    return .{ .text = text, .pieces = pieces.items, .edit = !held };
+    return .{ .text = try c.print("{s}{s}", .{ text, in_turn }), .pieces = pieces.items, .edit = !held };
+}
+
+/// Whether the body holds the capability `cap` as a local or parameter named `name`.
+fn holdsLocal(c: *Checker, name: []const u8, cap: Capability) bool {
+    const i = c.findLocal(name) orelse return false;
+    return c.table.list.capability(c.locals.items[i].type) == cap;
+}
+
+/// The name of the parameter of the body's function or test that holds `cap`, if any.
+fn capabilityParam(c: *Checker, cap: Capability) ?[]const u8 {
+    if (c.sig) |s| {
+        for (s.params) |p| if (c.table.list.capability(p.type) == cap) return p.name;
+    } else if (c.header) |h| if (h.test_decl) |t| for (t.params) |p| {
+        if (Capability.named(p.type_name.text) == cap) return p.name.text;
+    };
+    return null;
 }
 
 /// What fixes the header of the body's function from outside, so that no fix edits it: the
@@ -1548,14 +1594,14 @@ pub fn headerOfFn(text: []const u8, f: ast.Fn) Checker.Header {
     }
     while (text[k] != ')') k += 1;
     const ret: [2]u32 = if (f.ret) |r| .{ r.start, @intCast(r.start + r.text.len) } else .{ k + 1, k + 1 };
-    return .{ .io = io, .ret = ret, .decl = .of(f) };
+    return .{ .io = io, .ret = ret, .decl = .of(f), .first = if (f.body.len > 0) @import("../match.zig").stmtStart(f.body[0]) else null };
 }
 
 /// Where a fix declares `io` on `t`: after its name, a space between, as the formatter writes
 /// it. A test passes any error up.
 pub fn headerOfTest(t: ast.Test) Checker.Header {
     const at: u32 = @intCast(t.name_start + t.name.len + 2);
-    return .{ .io = .{ .start = at, .end = at, .text = " (io: std::Io)" }, .ret = .{ at, at }, .test_decl = t };
+    return .{ .io = .{ .start = at, .end = at, .text = " (io: std::Io)" }, .ret = .{ at, at }, .test_decl = t, .first = if (t.body.len > 0) @import("../match.zig").stmtStart(t.body[0]) else null };
 }
 
 /// What a body found it lacks (see `missingCapability`).
@@ -1634,11 +1680,10 @@ pub fn missingCapability(c: *Checker, at: u32, cap: Capability) !void {
     const calls = try passAtCalls(c, sig, decl, name, false);
     try pieces.appendSlice(c.arena, calls.pieces);
     const header = try c.print("{s}{f}", .{ if (sig.public) "pub " else "", decl });
-    const value = if (calls.as_value) try c.print("; where `{s}` is passed as a value, the function type takes `{s}` too, and its calls pass `{s}`", .{ sig.short, cap.typeName(), name }) else "";
     const fix = if (calls.lines.len == 0 and !calls.unsure)
-        try c.print("declare it on `{s}`: `{s}`{s}{s}", .{ fn_name, header, import, value })
+        try c.print("declare it on `{s}`: `{s}`{s}{s}", .{ fn_name, header, import, try calls.inTurn(c) })
     else
-        try c.print("declare it on `{s}`, `{s}`{s}, and pass it at each call{s}{s}", .{ fn_name, header, import, value, if (calls.unsure) "" else ":" });
+        try c.print("declare it on `{s}`, `{s}`{s}, and pass it at each call{s}{s}", .{ fn_name, header, import, try calls.inTurn(c), if (calls.unsure) "" else ":" });
     const detail = if (calls.unsure) null else if (calls.lines.len > 0) calls.lines else null;
     try c.diags.addDetail(c.src, at, "unknown-name", why, fix, detail);
     // One edit fixes it where it edits each use of the function.
@@ -1701,57 +1746,403 @@ const Renames = struct {
     }
 };
 
-/// The calls of `sig`, declared as `decl`, with `name`, a
-/// capability, where it is given, passed at each: before the argument `index`, else after the last; with
-/// `fails`, where the function is given a result that fails, after `try` too. `pieces` edit
-/// the calls, in whichever file of the package each is, and `lines` show each call as the
-/// edit writes it, as `    main.kova:12: greet(io)`.
+/// What a fix that gives the body's function the capability `name`, or with `fails` a result
+/// that passes a `std::IoError` up, edits beyond its header (`passAtCalls`). `pieces` edit
+/// each call and each caller changed in turn, in whichever file of the package each is, and
+/// `lines` show each call as the edit writes it, as `    main.kova:12: greet(io)`.
 const Passed = struct {
     pieces: []const diag.Piece,
     lines: []const u8,
-    /// The function is named as a value, whose type the parameter changes.
-    as_value: bool,
+    /// Each caller changed in turn, in words: `` `fn run(io: std::Io) !std::IoError` ``.
+    callers: []const []const u8,
+    /// A function of the chain named as a value, whose type the edit would change.
+    value: ?[]const u8,
     /// A call of a function declared on a value can't be told from another's of its name.
     unsure: bool,
     /// A file that may hold a call wasn't read (`CallsFound.partial`).
     partial: bool,
+    /// Why a caller can't be given what its call needs, in words, each the end of a fix:
+    /// an anonymous function, which reads no capability, or a function whose header is
+    /// fixed from outside (`fixedBy`), or whose result fails with another error.
+    stuck: []const []const u8,
 
-    /// Whether an edit of the calls may leave a use of the function unchanged.
+    /// Whether an edit of the calls may leave a use of the function unchanged, or a caller
+    /// without what its call passes.
     pub fn held(p: Passed) bool {
-        return p.unsure or p.as_value or p.partial;
+        return p.unsure or p.value != null or p.partial or p.stuck.len > 0;
+    }
+
+    /// The callers changed in turn, as the end of a fix: "; so does each caller that lacks
+    /// it, in turn: `fn run(io: std::Io)`", then what keeps the fix in words.
+    pub fn inTurn(p: Passed, c: *Checker) ![]const u8 {
+        var out: std.ArrayList(u8) = .empty;
+        if (p.callers.len > 0) try out.appendSlice(c.arena, "; so does each caller that lacks it, in turn: ");
+        for (p.callers, 0..) |x, k| try out.print(c.arena, "{s}{s}", .{ if (k == 0) "" else if (k + 1 == p.callers.len) " and " else ", ", x });
+        if (p.value) |v| try out.print(c.arena, "; `{s}` is passed as a value, whose function type changes as its header does", .{v});
+        for (p.stuck) |x| try out.print(c.arena, "; {s}", .{x});
+        return out.items;
     }
 };
 
+/// The calls of `sig`, declared as `decl`, given `name`, a capability, where it is given,
+/// after the last argument, and with `fails`, where the function is given a result that
+/// fails, after `try` too. A caller that lacks either gets it in turn, up the chain of calls,
+/// so that the edit leaves no use of a capability its body lacks (design/effects.md,
+/// Effects): a function the capability as its last parameter, which its own calls pass, or
+/// a result that passes a `std::IoError` up, which its calls `try`; `main` the `io` start-up
+/// gives it; a test the `(io: std::Io)` the test runner fills, or with a simulated world,
+/// `let io: std::Io = sim.io()` first (design/tooling.md, Tests). `cpu` is derived from an
+/// `io` there is, or that `main` or a test takes, by `let cpu = io.cpu()` first.
 fn passAtCalls(c: *Checker, sig: *const Signature, decl: ast.FnHeader, name: ?[]const u8, fails: bool) !Passed {
-    const owner = decl.owner;
-    // A function declared on a value is called on one, whose type a call doesn't show: its
-    // calls are told apart by name only where no other such function has it. One that
-    // `attach` reads as declared on a value, as `fn Counter.report(c: Counter)`, is called
-    // as it is declared: its fix comes first, and writes each call on the value.
-    var unsure = sig.on_value and decl.value == null;
-    if (sig.on_value) for (c.table.sigs) |*other| {
-        if (other != sig and other.on_value and std.mem.eql(u8, other.short, sig.short)) unsure = true;
-    };
-    const calls = try callsOf(c.arena, c.table.units, .{ .name = sig.short, .owner = owner, .on_value = sig.on_value, .public = sig.public, .arity = sig.params.len - @intFromBool(sig.on_value), .src = c.src });
-    var pieces: std.ArrayList(diag.Piece) = .empty;
-    var lines: std.ArrayList(u8) = .empty;
-    for (calls.list.items) |call| {
-        const text = call.src.text;
-        const e = call.e;
-        const file = if (call.src == c.src) null else call.src.name;
-        const piece: diag.Piece = if (name == null)
-            .{ .start = e.start, .end = e.start, .text = "" }
-        else if (call.args.len == 0)
-            .{ .start = e.end - 1, .end = e.end - 1, .text = name.?, .file = file }
-        else
-            .{ .start = call.args[call.args.len - 1].end, .end = call.args[call.args.len - 1].end, .text = try c.print(", {s}", .{name.?}), .file = file };
-        const try_word = if (fails) "try " else "";
-        if (name != null) try pieces.append(c.arena, piece);
-        if (fails) try pieces.append(c.arena, .{ .start = e.start, .end = e.start, .text = try_word, .file = file });
-        try lines.print(c.arena, "    {s}:{d}: {s}{s}{s}{s}\n", .{ call.src.name, call.src.lineCol(e.start).line, try_word, text[e.start..piece.start], piece.text, text[piece.end..e.end] });
-    }
-    return .{ .pieces = pieces.items, .lines = lines.items, .as_value = calls.values.items.len > 0, .unsure = unsure, .partial = calls.partial };
+    var up: Chain = .{ .c = c, .cap = if (name) |n| std.meta.stringToEnum(Capability, n).? else .io };
+    try up.callees.append(c.arena, .{ .sig = sig, .decl = decl, .cap = name != null, .fails = fails });
+    try up.turns.put(c.arena, @intFromPtr(sig), .{ .src = sig.src, .sig = sig, .callee = 0, .arg = name, .passes = true });
+    try up.queue.append(c.arena, 0);
+    var k: usize = 0;
+    while (k < up.queue.items.len) : (k += 1) try up.visit(up.queue.items[k]);
+    return up.passed();
 }
+
+/// The walk of `passAtCalls` up the chain of calls.
+const Chain = struct {
+    c: *Checker,
+    /// The capability passed, where one is.
+    cap: Capability,
+    /// The functions whose calls change: the body's, then each caller given the capability
+    /// or a result that fails, in turn.
+    callees: std.ArrayList(Callee) = .empty,
+    /// The callees whose calls are walked, again where one is given more.
+    queue: std.ArrayList(usize) = .empty,
+    /// Each function or test whose body holds a call that changes, by the address of its
+    /// signature or test.
+    turns: std.AutoArrayHashMapUnmanaged(usize, Turn) = .empty,
+    /// The lines a caller starts with, before any piece at its first statement.
+    first: std.ArrayList(diag.Piece) = .empty,
+    /// The pieces of the callers' headers.
+    headers: std.ArrayList(diag.Piece) = .empty,
+    /// The files other than the body's given `import std`.
+    std_given: std.AutoHashMapUnmanaged(usize, void) = .empty,
+    value: ?[]const u8 = null,
+    unsure: bool = false,
+    partial: bool = false,
+    stuck: std.ArrayList([]const u8) = .empty,
+
+    const Callee = struct { sig: *const Signature, decl: ast.FnHeader, cap: bool = false, fails: bool = false, calls: ?generics.CallsFound = null };
+
+    /// A function or test whose body holds a call that changes, and what the fix gives it.
+    const Turn = struct {
+        src: *const diag.Source,
+        /// Its signature and header as declared, for a function.
+        sig: ?*const Signature = null,
+        decl: ?ast.FnHeader = null,
+        /// Its place among `callees`, once its calls change.
+        callee: ?usize = null,
+        /// The name its calls pass the capability by, once it holds it, from the offset
+        /// `from` on, where a `let` of the body binds it.
+        arg: ?[]const u8 = null,
+        from: u32 = 0,
+        /// It passes a `std::IoError` up with `try`.
+        passes: bool = false,
+        /// What the fix writes: the capability, `io` for `main`, as its last parameter or the
+        /// test's; its result; the line it starts with.
+        param: bool = false,
+        ret: ?[]const u8 = null,
+        derive: ?[]const u8 = null,
+    };
+
+    /// Walks the calls of callee `i`, giving each caller what its call passes.
+    fn visit(up: *Chain, i: usize) !void {
+        const c = up.c;
+        if (up.callees.items[i].calls == null) {
+            const sig = up.callees.items[i].sig;
+            const decl = up.callees.items[i].decl;
+            // A function declared on a value is called on one, whose type a call doesn't
+            // show: its calls are told apart by name only where no other such function has
+            // it. One that `attach` reads as declared on a value, as `fn Counter.report(c:
+            // Counter)`, is called as it is declared: its fix comes first, and writes each
+            // call on the value.
+            if (sig.on_value and decl.value == null) up.unsure = true;
+            if (sig.on_value) for (c.table.sigs) |*other| {
+                if (other != sig and other.on_value and std.mem.eql(u8, other.short, sig.short)) up.unsure = true;
+            };
+            const calls = try callsOf(c.arena, c.table.units, .{ .name = sig.short, .owner = decl.owner, .on_value = sig.on_value, .public = sig.public, .arity = sig.params.len - @intFromBool(sig.on_value), .src = sig.src });
+            if (calls.values.items.len > 0 and up.value == null) up.value = sig.short;
+            if (calls.partial) up.partial = true;
+            up.callees.items[i].calls = calls;
+        }
+        const callee = up.callees.items[i];
+        for (callee.calls.?.list.items) |call| {
+            if (call.anon) {
+                try up.block(if (callee.cap)
+                    try c.print("an anonymous function calls `{s}`, and reads no capability: hand it `{s}` as a parameter, or write the loop in place", .{ callee.sig.short, up.cap.param() })
+                else
+                    try c.print("an anonymous function calls `{s}`, whose error it passes up or tests", .{callee.sig.short}));
+                continue;
+            }
+            if (callee.cap and try up.holds(call) == null) {
+                try up.cant(call, .cap);
+                continue;
+            }
+            if (callee.fails and !try up.passesUp(call)) try up.cant(call, .fails);
+        }
+    }
+
+    /// Says why the caller of `call` can't be given `what` its call needs.
+    fn cant(up: *Chain, call: generics.Call, what: enum { cap, fails }) !void {
+        const c = up.c;
+        const needs = if (what == .cap) try c.print("take `{s}`", .{up.cap.param()}) else "pass a `std::IoError` up";
+        switch (call.in) {
+            .@"test" => |x| {
+                const p = if (x.params.len > 0) x.params[0] else return up.block(try c.print("the test \"{s}\" can't {s}", .{ x.name, needs }));
+                try up.block(try c.print("the test \"{s}\" takes a simulated world: bind `let io: std::Io = {s}.io()`{s} first in it", .{ x.name, p.name.text, if (up.cap == .cpu) " and `let cpu = io.cpu()`" else "" }));
+            },
+            .func => |f| {
+                const s = up.sigOf(call.src, f) orelse return;
+                const why = if (s.exported)
+                    ": C calls an `export fn` and passes none"
+                else if (s.fixed_by) |by|
+                    try c.print(": `{s}` gives it its signature", .{by})
+                else if (what == .fails and f.ret != null)
+                    try c.print(": it returns `{s}`", .{f.ret.?.text})
+                else if (what == .cap and up.cap == .io and capabilityOf(c, s, .cpu))
+                    ": a function that takes `cpu` has no I/O authority"
+                else
+                    "";
+                try up.block(try c.print("`{s}` can't {s}{s}", .{ try c.named(s), needs, why }));
+            },
+        }
+    }
+
+    /// Keeps the fix in words, for the reason `why`, said once.
+    fn block(up: *Chain, why: []const u8) !void {
+        for (up.stuck.items) |x| if (std.mem.eql(u8, x, why)) return;
+        try up.stuck.append(up.c.arena, why);
+    }
+
+    /// Where `body` binds `name` by a `let` of its own, not in a block.
+    fn letOf(body: []const ast.Stmt, name: []const u8) ?u32 {
+        for (body) |stmt| if (stmt == .local and std.mem.eql(u8, stmt.local.name.text, name)) return @import("../match.zig").stmtStart(stmt);
+        return null;
+    }
+
+    fn capabilityOf(c: *Checker, s: *const Signature, cap: Capability) bool {
+        for (s.params) |p| if (c.table.list.capability(p.type) == cap) return true;
+        return false;
+    }
+
+    /// The signature of `f`, of the file `src`.
+    fn sigOf(up: *const Chain, src: *const diag.Source, f: *const ast.Fn) ?*const Signature {
+        for (up.c.table.sigs) |*s| if (s.src == src and s.name_start == f.name.start) return s;
+        return null;
+    }
+
+    /// The caller of `call`, the place it is first met.
+    fn turnOf(up: *Chain, call: generics.Call) !?*Turn {
+        const sig = switch (call.in) {
+            .func => |f| up.sigOf(call.src, f) orelse return null,
+            .@"test" => null,
+        };
+        const key = if (sig) |s| @intFromPtr(s) else @intFromPtr(call.in.@"test");
+        const got = try up.turns.getOrPut(up.c.arena, key);
+        if (!got.found_existing) got.value_ptr.* = .{ .src = call.src, .sig = sig, .decl = if (sig != null) .of(call.in.func.*) else null };
+        return got.value_ptr;
+    }
+
+    /// The name the caller of `call` passes the capability by, given it where it lacks it;
+    /// null where it can't be.
+    fn holds(up: *Chain, call: generics.Call) !?[]const u8 {
+        const t = try up.turnOf(call) orelse return null;
+        if (t.arg) |a| return if (call.e.start >= t.from) a else null;
+        const cap = up.cap;
+        const text = call.src.text;
+        switch (call.in) {
+            .func => |f| {
+                const s = t.sig.?;
+                var io: ?[]const u8 = null;
+                for (s.params) |p| switch (up.c.table.list.capability(p.type) orelse continue) {
+                    .io => if (cap == .io) {
+                        t.arg = p.name;
+                        return p.name;
+                    } else {
+                        io = p.name;
+                    },
+                    // A function takes one capability, and `cpu` has no I/O authority.
+                    .cpu => if (cap == .cpu) {
+                        t.arg = p.name;
+                        return p.name;
+                    } else return null,
+                    .capability => return null,
+                };
+                if (io) |x| return up.derive(t, call, f.body, try up.c.print("let cpu = {s}.cpu()", .{x}));
+                if (s.exported or s.fixed_by != null or !try up.importsStd(call.src)) return null;
+                const h = headerOfFn(text, f.*);
+                t.param = true;
+                if (s.is_main) {
+                    try up.headers.append(up.c.arena, up.piece(h.io, call.src));
+                    if (cap == .cpu) return up.derive(t, call, f.body, "let cpu = io.cpu()");
+                    t.arg = "io";
+                    return "io";
+                }
+                try up.headers.append(up.c.arena, up.piece(.{ .start = h.io.start, .end = h.io.end, .text = try std.mem.replaceOwned(u8, up.c.arena, h.io.text, "io: std::Io", cap.param()) }, call.src));
+                t.arg = cap.word();
+                try up.grow(t, f, .cap);
+                return t.arg;
+            },
+            .@"test" => |x| {
+                if (x.params.len == 0) {
+                    if (!try up.importsStd(call.src)) return null;
+                    t.param = true;
+                    try up.headers.append(up.c.arena, up.piece(headerOfTest(x.*).io, call.src));
+                    if (cap == .cpu) return up.derive(t, call, x.body, "let cpu = io.cpu()");
+                    t.arg = "io";
+                    return "io";
+                }
+                const p = x.params[0];
+                if (Capability.named(p.type_name.text) == .io) {
+                    if (cap == .io) {
+                        t.arg = p.name.text;
+                        return p.name.text;
+                    }
+                    return up.derive(t, call, x.body, try up.c.print("let cpu = {s}.cpu()", .{p.name.text}));
+                }
+                // A simulated world, whose `io` the body binds, or the fix does first; a
+                // `cpu` the body derives itself.
+                if (cap == .cpu) return if (letOf(x.body, "cpu") != null) up.derive(t, call, x.body, "") else null;
+                if (!try up.importsStd(call.src)) return null;
+                return up.derive(t, call, x.body, try up.c.print("let io: std::Io = {s}.io()", .{p.name.text}));
+            },
+        }
+    }
+
+    /// Writes `line` first in the body `body` of `t`, which binds the capability passed,
+    /// for `call`; where the body binds it already, by a `let` of that name, the calls after
+    /// it pass that.
+    fn derive(up: *Chain, t: *Turn, call: generics.Call, body: []const ast.Stmt, line: []const u8) !?[]const u8 {
+        if (letOf(body, up.cap.word())) |bound| {
+            t.arg = up.cap.word();
+            t.from = bound;
+            return if (call.e.start >= bound) t.arg else null;
+        }
+        const at = @import("../match.zig").stmtStart(body[0]);
+        try up.first.append(up.c.arena, up.piece(.{ .start = at, .end = at, .text = try up.c.print("{s}\n    ", .{line}) }, t.src));
+        t.derive = line;
+        t.arg = up.cap.word();
+        return t.arg;
+    }
+
+    /// Whether the caller of `call` passes a `std::IoError` up with `try`, given a result
+    /// that does where it doesn't; false where it can't be.
+    fn passesUp(up: *Chain, call: generics.Call) !bool {
+        const t = try up.turnOf(call) orelse return false;
+        if (t.passes) return true;
+        const f = switch (call.in) {
+            .func => |f| f,
+            // A test passes any error up.
+            .@"test" => {
+                t.passes = true;
+                return true;
+            },
+        };
+        const s = t.sig.?;
+        if (s.ret) |r| if (r.base().isUnion()) {
+            t.passes = r.isUnion() and r.unionError().namedIndex() == up.c.table.stdType("std::IoError");
+            return t.passes;
+        };
+        // A result written with a `!` whose error didn't resolve takes no second one.
+        const written_error = if (f.ret) |r| std.mem.indexOfScalar(u8, r.text, '!') != null else false;
+        if (s.exported or s.fixed_by != null or f.view != null or f.place != null or written_error or !try up.importsStd(call.src)) return false;
+        const ret = if (f.ret) |r| try up.c.print("{s}!std::IoError", .{r.text}) else "!std::IoError";
+        const h = headerOfFn(call.src.text, f.*);
+        try up.headers.append(up.c.arena, up.piece(.{ .start = h.ret[0], .end = h.ret[1], .text = if (h.ret[0] == h.ret[1]) try up.c.print(" {s}", .{ret}) else ret }, call.src));
+        t.ret = ret;
+        t.passes = true;
+        if (!s.is_main) try up.grow(t, f, .fails);
+        return true;
+    }
+
+    /// Has the calls of `t`'s function, `f`, pass what it is given now.
+    fn grow(up: *Chain, t: *Turn, f: *const ast.Fn, what: enum { cap, fails }) !void {
+        const i = t.callee orelse new: {
+            try up.callees.append(up.c.arena, .{ .sig = t.sig.?, .decl = .of(f.*) });
+            t.callee = up.callees.items.len - 1;
+            break :new t.callee.?;
+        };
+        switch (what) {
+            .cap => up.callees.items[i].cap = true,
+            .fails => up.callees.items[i].fails = true,
+        }
+        try up.queue.append(up.c.arena, i);
+    }
+
+    /// `p` of the file `src`, as a piece of the fix of a diagnostic of the body's file.
+    fn piece(up: *const Chain, p: diag.Piece, src: *const diag.Source) diag.Piece {
+        var q = p;
+        q.file = if (src == up.c.src) null else src.name;
+        return q;
+    }
+
+    /// Whether the file `src` may name `std::Io` and `std::IoError` as written, given
+    /// `import std` where it lacks it: the body's file gets it from the fix (`fixOf`),
+    /// another here, once. False where it imports `std` under another name.
+    fn importsStd(up: *Chain, src: *const diag.Source) !bool {
+        if (src == up.c.src) return true;
+        const u = for (up.c.table.units) |*u| {
+            if (u.src == src) break u;
+        } else return false;
+        for (u.file.imports) |i| if (std.mem.eql(u8, i.path, "std")) return std.mem.eql(u8, i.binds(), "std");
+        if ((try up.std_given.getOrPut(up.c.arena, @intFromPtr(src))).found_existing) return true;
+        const last = if (u.file.imports.len > 0) u.file.imports[u.file.imports.len - 1].start else null;
+        try up.headers.append(up.c.arena, up.piece(try src.importPiece(up.c.arena, last, "import std"), src));
+        return true;
+    }
+
+    fn passed(up: *Chain) !Passed {
+        const c = up.c;
+        var pieces: std.ArrayList(diag.Piece) = .empty;
+        try pieces.appendSlice(c.arena, up.first.items);
+        try pieces.appendSlice(c.arena, up.headers.items);
+        var lines: std.ArrayList(u8) = .empty;
+        for (up.callees.items) |callee| for (callee.calls.?.list.items) |call| {
+            if (call.anon) continue;
+            const text = call.src.text;
+            const e = call.e;
+            const file = if (call.src == c.src) null else call.src.name;
+            const name: ?[]const u8 = if (callee.cap) (if (try up.turnOf(call)) |t| t.arg orelse continue else continue) else null;
+            const piece_: diag.Piece = if (name == null)
+                .{ .start = e.start, .end = e.start, .text = "" }
+            else if (call.args.len == 0)
+                .{ .start = e.end - 1, .end = e.end - 1, .text = name.?, .file = file }
+            else
+                .{ .start = call.args[call.args.len - 1].end, .end = call.args[call.args.len - 1].end, .text = try c.print(", {s}", .{name.?}), .file = file };
+            const try_word = if (callee.fails) "try " else "";
+            if (name != null) try pieces.append(c.arena, piece_);
+            if (callee.fails) try pieces.append(c.arena, .{ .start = call.try_at, .end = call.try_at, .text = try_word, .file = file });
+            try lines.print(c.arena, "    {s}:{d}: {s}{s}{s}{s}\n", .{ call.src.name, call.src.lineCol(e.start).line, try_word, text[call.try_at..piece_.start], piece_.text, text[piece_.end..e.end] });
+        };
+        // The callers changed, in the order they were met.
+        var callers: std.ArrayList([]const u8) = .empty;
+        for (up.turns.keys()[1..], up.turns.values()[1..]) |key, t| {
+            if (!t.param and t.ret == null and t.derive == null) continue;
+            const starts = if (t.derive) |d| try c.print(", which starts with `{s}`", .{d}) else "";
+            const said = if (t.sig) |s| said: {
+                if (!t.param and t.ret == null) break :said try c.print("`{s}`", .{try c.named(s)});
+                var h = t.decl.?;
+                if (t.param) {
+                    const cap: Capability = if (s.is_main) .io else up.cap;
+                    const param: ast.Param = .{ .name = .{ .text = cap.word(), .start = 0 }, .mode = null, .type_name = .{ .text = cap.typeName(), .start = 0 } };
+                    h.params = try std.mem.concat(c.arena, ast.Param, &.{ h.params, &.{param} });
+                }
+                if (t.ret) |r| h.ret = r;
+                break :said try c.print("`{s}{f}`", .{ if (s.public) "pub " else "", h });
+            } else said: {
+                const x: *const ast.Test = @ptrFromInt(key);
+                break :said if (t.param) try c.print("`test \"{s}\" (io: std::Io)`", .{x.name}) else try c.print("the test \"{s}\"", .{x.name});
+            };
+            try callers.append(c.arena, try c.print("{s}{s}", .{ said, starts }));
+        }
+        return .{ .pieces = pieces.items, .lines = lines.items, .callers = callers.items, .value = up.value, .unsure = up.unsure, .partial = up.partial, .stuck = up.stuck.items };
+    }
+};
 
 /// `main`'s header with `io: std::Io` as its last parameter,
 /// and the result `ret` if given, for a fix that declares it.
