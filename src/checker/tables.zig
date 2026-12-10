@@ -385,6 +385,8 @@ pub const FileScope = struct {
     drain_ranges: []ast.DrainRange = &.{},
     /// Each `x ** y` the parser read (see `ast.File.powers`).
     powers: []ast.Power = &.{},
+    /// The counters the parser's loop fixes declare (see `ast.File.counters`).
+    counters: []ast.Counter = &.{},
     /// The package's `c.h`, which `import c` binds: null without the import, or when it was
     /// rejected (see `checker/c_names.zig`).
     c: ?*c_header.Header = null,

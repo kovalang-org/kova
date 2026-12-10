@@ -4,6 +4,7 @@ const std = @import("std");
 const declared_ops = @import("declared_operators.zig");
 const binaryRangeBound = @import("../format.zig").binaryRangeBound;
 const written_types = @import("written_types.zig");
+const literal_uses = @import("literal_uses.zig");
 const typed_locals = @import("typed_locals.zig");
 const iterators = @import("iterators.zig");
 const numeric = @import("numeric.zig");
@@ -688,6 +689,9 @@ fn checkedLocal(c: *Checker, l: ast.Local) !C.Stmt {
     };
 
     var value: *C.Expr = c.err_expr;
+    // The error of a literal nothing gives a type, by its index in the list, whose fix a
+    // use of the local may give one (see `literal_uses`).
+    var untyped: ?usize = null;
     const sink: Sink = .{ .into = try c.print("into `{s}`", .{name}), .local = name, .span = .{ l.start, lv.end }, .to = if (l.mutable and !slice_var) .@"var" else .let, .names = !l.mutable and !l.pull };
     const inner = stripParens(lv);
     if (inner.kind == .null and declared == null) {
@@ -756,6 +760,7 @@ fn checkedLocal(c: *Checker, l: ast.Local) !C.Stmt {
     } else if (inner.kind == .array_lit and inner.kind.array_lit.len > 0 and takesType(inner)) {
         const v = try c.text(lv);
         try c.report(lv.start, "untyped-literal", try c.print("the items of `{s}` need a type here", .{v}), try c.print("write the type, as in `{s} {s}: {s} = {s}`", .{ keyword, name, try arrayExample(c.arena, inner), v }));
+        untyped = c.diags.items.items.len - 1;
         _ = try c.expr(lv, .err);
     } else if (c.literalLike(lv)) {
         const ty = exampleType(lv);
@@ -766,7 +771,10 @@ fn checkedLocal(c: *Checker, l: ast.Local) !C.Stmt {
             try c.reportEdit(lv.start, "untyped-literal", try c.untypedC(from.?), .{ .start = l.start, .end = lv.end, .text = try c.print("{s} {s}: {s} = {s}", .{ keyword, name, ty, v }), .note = try c.print(" (C's type is `{s}`)", .{from.?.c_type}) });
         } else if (c.literalCall(lv)) {
             try c.untypedCall(lv, try c.print("{s} {s}", .{ keyword, name }));
-        } else try c.untyped(lv, try c.print("write the type, as in `{s} {s}: {s} = {s}`", .{ keyword, name, ty, v }));
+        } else {
+            try c.untyped(lv, try c.print("write the type, as in `{s} {s}: {s} = {s}`", .{ keyword, name, ty, v }));
+            untyped = c.diags.items.items.len - 1;
+        }
         // The rest of an `if` is still checked. Its literals meet the error type silently.
         _ = try c.expr(lv, .err);
     } else {
@@ -777,6 +785,7 @@ fn checkedLocal(c: *Checker, l: ast.Local) !C.Stmt {
     }
     const i = try c.declare(l.name, if (l.pull) try c.pullValue(l, lv, value.type) else declared orelse value.type, l.mutable, .local);
     c.locals.items[i].bound = .{ .decl = l, .value = value };
+    if (untyped) |d| try literal_uses.bind(c, i, .{ .diag = d, .literal = lv, .decl = try c.print("{s} {s}", .{ keyword, name }), .start = l.start });
     c.locals.items[i].copied_from = try c.copiedPlace(lv, value.type);
     if (c.copiedView(value.type) and c.viewIn(lv, value.type) != null) c.locals.items[i].views.copied = .{ .place = try c.viewPlace(lv, value) };
     // A `let` holds a view as it is, but a copy of one of plain data; a `var` has had

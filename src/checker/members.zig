@@ -1683,6 +1683,9 @@ fn arrayLitOf(c: *Checker, e: *const ast.Expr, want: ?Type, parts: Parts) !*C.Ex
             try c.report(e.start, "untyped-literal", "an empty array literal, `[]`, needs the type of its items from where it goes", "write the type where it goes, as in `let xs: [0]u32 = []`; an empty list is `List<u32>.new()`");
         } else {
             try c.report(e.start, "untyped-literal", try c.print("the items of `{s}` need a type here", .{try c.text(e)}), try c.print("give the literal its type: `{s}({s})`", .{ try arrayExample(c.arena, e), try c.text(e) }));
+            if (parts == .loop) if (parts.loop.untyped) |u| {
+                u.* = c.diags.items.items.len - 1;
+            };
         }
         return c.err_expr;
     }

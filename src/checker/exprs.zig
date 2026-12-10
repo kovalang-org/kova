@@ -4,6 +4,7 @@
 const std = @import("std");
 const written_types = @import("written_types.zig");
 const declared = @import("declared_operators.zig");
+const literal_uses = @import("literal_uses.zig");
 const ast = @import("../ast.zig");
 const parse_radix = @import("habits/parse_radix.zig");
 const math_habits = @import("habits/math.zig");
@@ -1407,7 +1408,10 @@ fn exprOf(c: *Checker, e: *const ast.Expr, want: ?Type) error{OutOfMemory}!*C.Ex
                     if (c.loop.flows.items.len > 0 and !c.flow.dead) try c.spawn.change_log.append(c.arena, .{ .path = p, .at = e.start, .how = null, .write = c.atDest(p) });
                 }
                 const l = c.locals.items[i];
-                if (l.type == .err) return c.err_expr;
+                if (l.type == .err) {
+                    if (want) |w| try literal_uses.use(c, i, w);
+                    return c.err_expr;
+                }
                 const v = try c.narrow(e, try c.new(l.type, .{ .local = i }));
                 if (v.type == .void) {
                     try c.report(e.start, "void-value", try c.print("`{s}` holds no value here: it is {f}, and its error is null", .{ name, diag.an(try c.tn(l.type)) }), try c.print("use it only to test its error, as in `if {s}.error != null {{ … }}`", .{name}));

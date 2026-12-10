@@ -960,6 +960,19 @@ pub fn check(arena: Allocator, input: []const Unit, std_modules: []const []const
         };
     };
 
+    // A loop's fix that declares a counter: of the type of its bound, as the checker has it.
+    for (units) |unit| for (unit.file.counters) |r| if (r.written) |w| {
+        const lc = unit.src.lineCol(r.at);
+        for (diags.items.items) |*d| if (d.line == lc.line and d.col == lc.col and std.mem.eql(u8, d.file, unit.src.name)) {
+            const fix = d.fix orelse continue;
+            if (std.mem.indexOf(u8, fix, r.init) == null) continue;
+            d.fix = try std.mem.replaceOwned(u8, arena, fix, r.init, w);
+            const edit = try arena.dupe(diag.Piece, if (r.fits) d.edit else &.{});
+            for (edit) |*piece| piece.text = try std.mem.replaceOwned(u8, arena, piece.text, r.init, w);
+            d.edit = edit;
+        };
+    };
+
     // `x ** y`: its error is the checker's, from the types.
     for (units) |unit| for (unit.file.powers) |r| if (r.written) |w| {
         const lc = unit.src.lineCol(r.at);
@@ -1917,6 +1930,7 @@ pub const Checker = struct {
         anon: @import("checker/functions.zig").LocalState = .{},
         held: @import("checker/held.zig").LocalState = .{},
         unfinished: @import("checker/habits/io.zig").LocalState = .{},
+        literal: @import("checker/literal_uses.zig").LocalState = .{},
 
         pub fn uses(l: LocalDecl) u32 {
             return l.reads + l.writes + l.moves;

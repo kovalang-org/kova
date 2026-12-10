@@ -707,11 +707,14 @@ fn hasNull(e: *const ast.Expr) bool {
 }
 
 /// The type a fix suggests for a literal expression: C's, as `i32` for an `int`, if it has a
-/// number of `c.h` in it; else `f64` if it has a float literal, or else `i32` if it has a
-/// minus sign.
+/// number of `c.h` in it; else `f64` if it has a float literal, or else the first of `i32`
+/// and `i64` if it has a minus sign, of `u32` and `u64` if not, that holds every integer
+/// literal in it (the wider where neither does).
 pub fn exampleType(e: *const ast.Expr) []const u8 {
     if (fromC(e)) |k| if (k.type) |t| return t;
-    return if (hasFloat(e)) "f64" else if (hasMinus(e)) "i32" else "u32";
+    if (hasFloat(e)) return "f64";
+    const narrow: Type, const wide: Type = if (hasMinus(e)) .{ .i32, .i64 } else .{ .u32, .u64 };
+    return @tagName(if (@import("operators.zig").literalsHold(e, narrow)) narrow else wide);
 }
 
 /// The type a fix gives a constant whose value is `e`, as its literals show it: `usize` for

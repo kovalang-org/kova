@@ -101,6 +101,7 @@ See [README](README.md) for the pipeline and entry points.
 - [`interfaces.zig`](checker/interfaces.zig) — Interfaces and constraints: signatures, conformance, `std::Equality`, `std::Order` and `std::Hash`, derived `==` and hash, fixes for an unmet constraint.
 - [`iterator_captures.zig`](checker/iterator_captures.zig) — Collect free locals and their uses from a checked iterator-loop body.
 - [`iterators.zig`](checker/iterators.zig) — Iterators (design/control-flow.md, Iterators): `iterator (c: C).name(params) Item in c { … yield v … }`, its declaration's rules, its `yield`s, and a call of it anywhere but after `in` of a `for`, which the loop's checks reach (`loops.zig`, `iterate`).
+- [`literal_uses.zig`](checker/literal_uses.zig) — The type a later use gives an untyped literal: `let x = 5`, `let xs = [1, 2]` and `for b in [0, 1]` have their `untyped-literal` error where nothing gives the literal a type, and the name is declared with none.
 - [`loops.zig`](checker/loops.zig) — Loops: `for`, ranges, items, walks of a loop to a fixed point, `break` and `continue`.
 - [`match.zig`](checker/match.zig) — Conditions and match: conditions, `if` chains, `match` and its patterns, coverage.
 - [`members.zig`](checker/members.zig) — Members: strings, slices and indexing, copies, attached functions, fields, array and struct literals.

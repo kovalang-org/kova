@@ -126,7 +126,10 @@ fn rangeHead(p: *Parser, start: *Expr, first: ast.Name, second: ?ast.Name, in_mu
                 const step = try p.parseValue();
                 _ = try p.closeParen(args);
                 p.paren_depth -= 1;
-                stride.* = .{ .at = method.start, .range = .{ .counter = first, .start = start, .end = end, .inclusive = op.tag == .dot_dot_equal, .op_start = op.start }, .step = step };
+                // Rust's `.step_by(k).rev()`: the same passes, backwards.
+                const reversed = (p.peek().tag == .dot or p.peek().tag == .arrow) and p.peekNext().tag == .ident and reverseName(p.text(p.peekNext())) and p.tokens[p.pos + 2].tag == .l_paren and p.tokens[p.pos + 3].tag == .r_paren;
+                if (reversed) p.pos += 4;
+                stride.* = .{ .at = method.start, .range = .{ .counter = first, .start = start, .end = end, .inclusive = op.tag == .dot_dot_equal, .reversed = reversed, .op_start = op.start }, .step = step, .chain = .{ separator.start, p.lastEnd() } };
             } else {
                 _ = try p.expect(.r_paren, "`)`: `.reversed()` takes no arguments");
                 if (!reverseName(p.text(method))) {

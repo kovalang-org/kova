@@ -1237,6 +1237,30 @@ pub fn integerFits(e: *const ast.Expr, t: Type) bool {
     return folded(e, .of(t), &over) != null;
 }
 
+/// Whether `t`, an integer type, holds every integer literal of `e`, the items of an array
+/// literal and a call's arguments included, and each step of arithmetic on literals alone:
+/// a type a fix may give `e`. What isn't a literal, as a name, isn't looked at.
+pub fn literalsHold(e: *const ast.Expr, t: Type) bool {
+    return switch (e.kind) {
+        .int => integerFits(e, t),
+        .paren => |inner| literalsHold(inner, t),
+        .unary, .binary => {
+            const parts: [2]?*const ast.Expr = if (e.kind == .unary) .{ e.kind.unary.operand, null } else .{ e.kind.binary.lhs, e.kind.binary.rhs };
+            for (parts) |p| if (p) |x| if (!literalsHold(x, t)) return false;
+            var over: ?Step = null;
+            _ = folded(e, .of(t), &over);
+            return over == null;
+        },
+        .array_lit => |items| for (items) |x| {
+            if (!literalsHold(x, t)) break false;
+        } else true,
+        inline .call, .path_call, .method_call => |call| for (call.args) |x| {
+            if (!literalsHold(x, t)) break false;
+        } else true,
+        else => true,
+    };
+}
+
 /// Reports the first step of `e`, integer arithmetic on literals alone given the type `t`
 /// (`needsContext`), that fails its check where the program works it out in `t`, as
 /// `200 + 100` in `let x: u8 = 200 + 100 - 100`, or divides by zero; returns whether it

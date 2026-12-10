@@ -37,6 +37,9 @@ pub const File = struct {
     /// Each `x ** y`, reported, and read as a bad value: the checker, which knows the types,
     /// writes the error anew.
     powers: []Power = &.{},
+    /// Each counter a fix of a loop declares from a literal with a type of its guess: the
+    /// checker, which knows the type of the bound, writes that.
+    counters: []Counter = &.{},
     /// The parser's errors for braced variant bindings in `if let` (see `Match.if_let`).
     if_lets: []const *Match.IfLet = &.{},
     /// The name of each top-level declaration that failed to parse, which the checker never
@@ -113,6 +116,25 @@ pub const Power = struct {
     exponent: *Expr,
     /// The error the checker wrote, which replaces the parser's.
     written: ?struct { message: []const u8, fix: []const u8, edit: []const diag.Piece } = null,
+};
+
+/// The counter the fix of a removed loop header or of a range's `.step_by()` declares, as
+/// `var i: usize = 0`, of the type `usize` (`isize` below zero) where it starts at a literal
+/// and no type is written. The error is at `at`; the loop is read as an empty one at `loop`,
+/// its `for`, where the checker writes the declaration of the type of `bound`, the value the
+/// counter is compared with, as a range's counter has (see `File.counters`).
+pub const Counter = struct {
+    at: u32,
+    loop: u32,
+    bound: *Expr,
+    start: *Expr,
+    /// The declaration as the parser's fix writes it.
+    init: []const u8,
+    /// The one the checker wrote, which replaces it.
+    written: ?[]const u8 = null,
+    /// Whether `start` fits that type: else the fix keeps its words alone, as no edit can
+    /// apply clean, and the start has its own error, as in a range.
+    fits: bool = true,
 };
 
 /// The start of the error of `x ** y`, the parser's and the checker's.

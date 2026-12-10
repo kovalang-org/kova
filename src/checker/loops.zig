@@ -4,6 +4,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const ast = @import("../ast.zig");
 const habits = @import("habits.zig");
+const literal_uses = @import("literal_uses.zig");
 const diag = @import("../diag.zig");
 const C = @import("../checked.zig");
 const Type = C.Type;
@@ -133,6 +134,9 @@ pub const Over = enum { list, mutex, iterated, literal };
 pub const LiteralLoop = struct {
     at: u32,
     array: *const ast.Expr,
+    /// Set to the `untyped-literal` error of an array of literals alone, by its index in the
+    /// list, for a use of the loop's name to give its fix the type (see `literal_uses`).
+    untyped: ?*?usize = null,
 
     /// A literal's part holds each place it lies in as soon as it's evaluated. Later
     /// parts and the body can't change those places, even if the body never reads the item.
@@ -413,6 +417,22 @@ pub fn leave(c: *Checker, at: u32, is_break: bool) !?C.Stmt {
     return if (is_break) .{ .@"break" = c.loc(at) } else .{ .@"continue" = c.loc(at) };
 }
 
+/// The loop at `at`, read as an empty one after the error of its header, whose fix declares
+/// its counter from a literal: the declaration of the type of the bound the counter is
+/// compared with, as a range's counter has (see `ast.Counter`). A literal that doesn't fit
+/// it has the error it has in a range.
+fn counterType(c: *Checker, at: u32) !void {
+    for (c.file.counters) |*r| if (r.loop == at) {
+        if (c.literalLike(r.bound)) return;
+        const t = (try c.expr(r.bound, null)).type;
+        if (!t.isInt()) return;
+        const colon = std.mem.indexOfScalar(u8, r.init, ':') orelse return;
+        r.written = try c.print("{s}: {s} = {s}", .{ r.init[0..colon], try c.tn(t), c.source(r.start) });
+        r.fits = @import("operators.zig").literalsHold(r.start, t);
+        if (!r.fits) _ = try c.expr(r.start, t);
+    };
+}
+
 /// Checks a `for`. A counter is visible in the loop only, and the body is a block of its
 /// own inside that. No `break` or `continue` can be in the header.
 ///
@@ -421,6 +441,7 @@ pub fn leave(c: *Checker, at: u32, is_break: bool) !?C.Stmt {
 /// and where the condition fails; for a range loop, the state before it, as it may run
 /// no passes, and the end of its last pass, which a `continue` reaches too.
 pub fn forStmt(c: *Checker, f: ast.For) !?C.Stmt {
+    if (f.header == .cond and f.header.cond.kind == .bad) try counterType(c, f.start);
     const scope = c.locals.items.len;
     defer c.closeScope(scope);
     const outer = c.block_start;
@@ -835,8 +856,9 @@ fn each(c: *Checker, f: ast.For, written: ast.For.Each, br: *Branches) !?C.Stmt 
     const frozen = c.loop.frozen.items.len;
     defer c.loop.frozen.shrinkRetainingCapacity(frozen);
     const direct_literal = x.mut == null and header.kind == .array_lit;
+    var untyped: ?usize = null;
     const first = if (direct_literal)
-        try @import("members.zig").loopArrayLiteral(c, header, .{ .at = f.start, .array = header })
+        try @import("members.zig").loopArrayLiteral(c, header, .{ .at = f.start, .array = header, .untyped = &untyped })
     else if (x.mut != null and !form_call)
         try c.placeExpr(x.items)
     else
@@ -915,7 +937,8 @@ fn each(c: *Checker, f: ast.For, written: ast.For.Each, br: *Branches) !?C.Stmt 
     // If there's no list item type or the names are in the wrong order, declare error-typed
     // locals instead of loop bindings so their uses don't get secondary errors.
     if (misnamed or found == null) for ([_]?ast.Name{ x.position, x.item }) |m| if (m) |n| if (!std.mem.eql(u8, n.text, "_")) {
-        _ = try c.declare(n, .err, true, .local);
+        const i = try c.declare(n, .err, true, .local);
+        if (untyped) |d| if (n.start == x.item.start) try literal_uses.bind(c, i, .{ .diag = d, .literal = header });
     };
     const item = if (misnamed or found == null) null else try loopName(c, x.item, item_type, text_, .item, if (chunk != null) null else other, lies);
     if (item) |k| c.locals.items[k].loop.literal_item = literal;

@@ -86,6 +86,7 @@ fn readRemoved(p: *Parser, kw: Token) Error!ast.For {
         const tail = reachesTail(body);
         const init = if (declared) try declaration(p, name, type_text, initial, tail or bodyWrites(p, body, name)) else try p.diags.print("{s} = {s}", .{ name, p.source(initial) });
         const cond = try operand(p, condition);
+        if (declared and type_text == null) try guessedCounter(p, kw.start, kw.start, initial, compared(condition, name), init);
         try conditionFix(p, kw.start, kw.start, head_end, body, init, cond, if (tail) s.text else null, "loop-header", removed, "");
     } else try p.report(kw.start, "loop-header", removed, advice);
     return ignored(p, kw, body);
@@ -144,6 +145,22 @@ fn int(e: *const ast.Expr) ?i128 {
 fn operand(p: *Parser, expr: *const ast.Expr) ![]const u8 {
     const e = expr.stripParens();
     return if (e.kind == .binary and e.kind.binary.op == .default) p.diags.print("({s})", .{p.source(e)}) else p.source(e);
+}
+
+/// What the counter `name` is compared with in `condition`, as `n` in `i < n` or `n > i`.
+fn compared(condition: *const ast.Expr, name: []const u8) ?*ast.Expr {
+    const x = condition.stripParens();
+    if (x.kind != .binary or !x.kind.binary.op.isComparison()) return null;
+    const b = x.kind.binary;
+    return if (isName(b.lhs, name)) b.rhs else if (isName(b.rhs, name)) b.lhs else null;
+}
+
+/// Records `init`, a declaration by `declaration` of a counter with no type written, of the
+/// fix reported at `at` for the loop at `loop`: where it starts at a literal, whose type it
+/// guesses, the checker writes the type of `bound` (see `ast.Counter`).
+fn guessedCounter(p: *Parser, at: u32, loop: u32, initial: *ast.Expr, bound: ?*ast.Expr, init: []const u8) !void {
+    if (initial.stripParens().kind != .int) return;
+    try p.found.counters.append(p.arena, .{ .at = at, .loop = loop, .bound = bound orelse return, .start = initial, .init = init });
 }
 
 fn declaration(p: *Parser, name: []const u8, written: ?[]const u8, initial: *const ast.Expr, changes: bool) ![]const u8 {
@@ -291,13 +308,49 @@ fn conditionFix(p: *Parser, offset: u32, from: u32, head_end: u32, body: ast.Blo
     try p.diags.addEdit(p.src, offset, code, message, fix, try p.arena.dupe(diag.Piece, &pieces));
 }
 
-pub const Stride = struct { at: u32, range: ast.For.Range, step: *const ast.Expr };
+/// A range's `.step_by(step)`, at `at`; `chain` spans from its `.` to the end of the last
+/// call, a `.reversed()` after it included (`range.reversed`).
+pub const Stride = struct { at: u32, range: ast.For.Range, step: *const ast.Expr, chain: [2]u32 };
 
 pub fn strideFix(p: *Parser, kw: Token, stride: Stride, head_end: u32, body: ast.Block) Error!void {
     const r = stride.range;
+    // A counter no pass reads, `_`, takes its passes in either order.
+    if (r.reversed and !std.mem.eql(u8, r.counter.text, "_")) return reversedStride(p, kw, stride, body);
     const tail = reachesTail(body);
     const init = try declaration(p, r.counter.text, null, r.start, tail or bodyWrites(p, body, r.counter.text));
     const cond = try p.diags.print("{s} {s} {s}", .{ r.counter.text, if (r.inclusive) "<=" else "<", try operand(p, r.end) });
+    try guessedCounter(p, stride.at, kw.start, r.start, r.end, init);
     const step = if (tail) try p.diags.print("{s} += {s}", .{ r.counter.text, p.source(stride.step) }) else null;
-    try conditionFix(p, stride.at, kw.start, head_end, body, init, cond, step, "range-value", "a range is not a value and has no `.step_by()`", "; for fixed-width parts of a run, use `.chunks(n)`");
+    try conditionFix(p, stride.at, kw.start, head_end, body, init, cond, step, "range-value", stride_message, stride_note);
+}
+
+const stride_message = "a range is not a value and has no `.step_by()`";
+const stride_note = "; for fixed-width parts of a run, use `.chunks(n)`";
+
+/// Rust's `(a..<b).step_by(k).rev()`: `(a..<b).reversed()`, whose passes off the step
+/// continue. No new name, and the counter keeps the range's type; an edit where `a` and `k`
+/// are literals and the body starts on a line of its own.
+fn reversedStride(p: *Parser, kw: Token, stride: Stride, body: ast.Block) Error!void {
+    const r = stride.range;
+    const name = r.counter.text;
+    const start = int(r.start);
+    const off = if (start == 0) name else try p.diags.print("({s} - {s})", .{ name, try term(p, r.start) });
+    const skip = try p.diags.print("if {s} % {s} != 0", .{ off, try term(p, stride.step) });
+    const fix = try p.diags.print("write `.reversed()` in place of `{s}`, and start the body with an `{s}` that does `continue`{s}", .{ p.src.text[stride.chain[0]..stride.chain[1]], skip, stride_note });
+    const src = p.src.text;
+    const indent_start = if (std.mem.lastIndexOfScalar(u8, src[0..kw.start], '\n')) |i| i + 1 else 0;
+    const indent = src[indent_start..kw.start];
+    const k = int(stride.step) orelse 0;
+    if (start == null or start.? < 0 or k < 1 or std.mem.trim(u8, indent, " \t").len != 0 or src[body.start] != '{' or src[body.start + 1] != '\n') return p.report(stride.at, "range-value", stride_message, fix);
+    const pieces = [_]diag.Piece{
+        .{ .start = stride.chain[0], .end = stride.chain[1], .text = ".reversed()" },
+        .{ .start = body.start + 1, .end = body.start + 1, .text = try p.diags.print("\n{s}    {s} {{\n{s}        continue\n{s}    }}", .{ indent, skip, indent, indent }) },
+    };
+    try p.diags.addEdit(p.src, stride.at, "range-value", stride_message, fix, try p.arena.dupe(diag.Piece, &pieces));
+}
+
+/// `e` as an operand of `-` or `%`: in parentheses where it is more than a name or a literal.
+fn term(p: *Parser, e: *const ast.Expr) ![]const u8 {
+    const x = e.stripParens();
+    return if (x.kind == .name or (x.kind == .int and !x.kind.int.negative)) p.source(x) else p.diags.print("({s})", .{p.source(x)});
 }

@@ -295,6 +295,7 @@ pub const Parser = struct {
         if_lets: std.ArrayList(*ast.Match.IfLet) = .empty,
         drain_ranges: std.ArrayList(ast.DrainRange) = .empty,
         powers: std.ArrayList(ast.Power) = .empty,
+        counters: std.ArrayList(ast.Counter) = .empty,
         erred: std.ArrayList(ast.Name) = .empty,
     };
 
@@ -782,7 +783,7 @@ pub const Parser = struct {
             } else i += 1;
         }
         try qualifiedNames(p.arena, p.src.text, p.tokens, &p.found.qualified);
-        return .{ .imports = p.imports.items, .decls = decls.items, .debug_prints = p.found.debug_prints.items, .uses_c = p.found.uses_c, .names_lanes = namesLanes(p.src.text, p.tokens), .qualified = p.found.qualified.items, .constant_shaped_types = p.found.constant_shaped_types.items, .cast_targets = p.found.cast_targets.items, .range_draws = p.found.range_draws.items, .anon_errors = p.found.anon_errors.items, .drain_ranges = p.found.drain_ranges.items, .powers = p.found.powers.items, .if_lets = p.found.if_lets.items, .erred = p.found.erred.items };
+        return .{ .imports = p.imports.items, .decls = decls.items, .debug_prints = p.found.debug_prints.items, .uses_c = p.found.uses_c, .names_lanes = namesLanes(p.src.text, p.tokens), .qualified = p.found.qualified.items, .constant_shaped_types = p.found.constant_shaped_types.items, .cast_targets = p.found.cast_targets.items, .range_draws = p.found.range_draws.items, .anon_errors = p.found.anon_errors.items, .drain_ranges = p.found.drain_ranges.items, .powers = p.found.powers.items, .counters = p.found.counters.items, .if_lets = p.found.if_lets.items, .erred = p.found.erred.items };
     }
 
     /// Records the name of the declaration whose keyword is token `at`, which failed to

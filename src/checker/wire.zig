@@ -1060,6 +1060,7 @@ pub fn fileOf(arena: Allocator, table: *const Table, i: u32, file: *const @impor
     out.range_draws = &.{};
     out.drain_ranges = &.{};
     out.powers = &.{};
+    out.counters = &.{};
     return out;
 }
 

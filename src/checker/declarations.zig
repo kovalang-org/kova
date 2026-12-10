@@ -215,6 +215,7 @@ pub fn checkImports(arena: Allocator, units: []const Unit, unit: Unit, modules: 
         .qualified = unit.file.qualified,
         .drain_ranges = unit.file.drain_ranges,
         .powers = unit.file.powers,
+        .counters = unit.file.counters,
         .c = c_bound,
         .c_import = c_import,
         .last_import = if (unit.file.imports.len > 0) unit.file.imports[unit.file.imports.len - 1].start else null,

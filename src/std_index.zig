@@ -77,7 +77,7 @@ pub fn make(arena: Allocator, texts: *const std_units.StdTexts) ![std_units.std_
 
 /// Whether a body of `file` reports nothing to the whole file but `qualified` and `uses_c`.
 fn plain(file: ast.File) bool {
-    if (file.debug_prints.len + file.constant_shaped_types.len + file.cast_targets.len + file.range_draws.len + file.anon_errors.len + file.drain_ranges.len + file.powers.len + file.if_lets.len > 0) return false;
+    if (file.debug_prints.len + file.constant_shaped_types.len + file.cast_targets.len + file.range_draws.len + file.anon_errors.len + file.drain_ranges.len + file.powers.len + file.counters.len + file.if_lets.len > 0) return false;
     for (file.qualified) |q| if (q.repair != .none) return false;
     for (file.decls) |d| if (d == .func and d.func.local != null) return false;
     return true;

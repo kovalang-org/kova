@@ -779,6 +779,7 @@ pub fn checkRepair(c: *Checker, text: []const u8, edit: Checker.Edit) !?RepairFa
     file.range_draws = p.found.range_draws.items;
     file.drain_ranges = p.found.drain_ranges.items;
     file.powers = p.found.powers.items;
+    file.counters = p.found.counters.items;
     const paths = [_]?[]const u8{ edit.import, edit.import_also };
     if (paths[0] != null or paths[1] != null) {
         const binds = try scratch.dupe(?[]const u8, file.binds);
