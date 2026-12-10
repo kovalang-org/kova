@@ -1,6 +1,7 @@
 //! Build, link and launch native executables.
 
 const std = @import("std");
+const bug_report = @import("../bug_report.zig");
 const arena_backing = @import("../arena_backing.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -165,7 +166,7 @@ fn compileWith(a: Allocator, io: Io, env: *std.process.Environ.Map, out: *Io.Wri
     native_cc.writeObject(code, prepared, target, &ns, sanitizer_mode, &object.writer) catch |err| switch (err) {
         error.Unsupported => @panic("core: admitted C object could not be written"),
         error.InvalidImage => {
-            try out.writeAll("error[native-link]: cannot write the native Kova object (InvalidImage); report this as a kova bug\n");
+            try out.writeAll("error[native-link]: cannot write the native Kova object (InvalidImage); " ++ bug_report.report ++ "\n");
             return .failed;
         },
         else => return err,
@@ -580,7 +581,7 @@ pub fn linkNativeExecutable(a: Allocator, io: Io, env: *const std.process.Enviro
     const runtime = static_closure.decode(a, data) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.NativeWire => {
-            try report.writeAll("error[native-link]: the runtime's bound objects don't read back; report this as a kova bug\n");
+            try report.writeAll("error[native-link]: the runtime's bound objects don't read back; " ++ bug_report.report ++ "\n");
             return .failed;
         },
     };
@@ -604,7 +605,7 @@ fn inputStamps(a: Allocator, io: Io, bin: []const u8, inputs: []const []const u8
 
 fn linkWith(a: Allocator, io: Io, report: *Io.Writer, machine: native_target.Machine, fragments: []const @import("../native/image.zig").Fragment, runtime: []const @import("../native/static_input.zig").Object, archives: []const @import("../native/static_input.zig").Archive, name: []const u8, symbols: bool) !NativeBuild {
     var program = static_link.program(machine, fragments, runtime, archives) catch {
-        try report.writeAll("error[native-link]: the native image has no C `main`; report this as a kova bug\n");
+        try report.writeAll("error[native-link]: the native image has no C `main`; " ++ bug_report.report ++ "\n");
         return .failed;
     };
     program.symbols = symbols;
@@ -629,22 +630,22 @@ const Image = struct {
     fn output(image: *Image, a: Allocator, io: Io, report: *Io.Writer, name: []const u8) !NativeBuild {
         _ = streamOutput(a, io, name, .executable_file, image) catch |err| switch (err) {
             error.InvalidObject, error.InvalidImage, error.UnsupportedObject, error.UnsupportedStorage, error.UnsupportedFixup => {
-                try report.print("error[native-link]: cannot link the native image ({s}); report this as a kova bug\n", .{@errorName(err)});
+                try report.print("error[native-link]: cannot link the native image ({s}); " ++ bug_report.report ++ "\n", .{@errorName(err)});
                 return .failed;
             },
             else => |e| return e,
         };
         if (image.issue) |problem| switch (problem) {
             .undefined_symbol => |sym| {
-                try report.print("error[native-link]: no definition for `{s}::{s}`; report this as a kova bug\n", .{ sym.scope, sym.spelling });
+                try report.print("error[native-link]: no definition for `{s}::{s}`; " ++ bug_report.report ++ "\n", .{ sym.scope, sym.spelling });
                 return .failed;
             },
             .duplicate_symbol => |sym| {
-                try report.print("error[native-link]: duplicate definition of `{s}::{s}`; report this as a kova bug\n", .{ sym.scope, sym.spelling });
+                try report.print("error[native-link]: duplicate definition of `{s}::{s}`; " ++ bug_report.report ++ "\n", .{ sym.scope, sym.spelling });
                 return .failed;
             },
             .unsupported_relocation => |relocation| {
-                try report.print("error[native-link]: an input needs the relocation `{s}`, which kova's linker doesn't write; report this as a kova bug\n", .{relocation});
+                try report.print("error[native-link]: an input needs the relocation `{s}`, which kova's linker doesn't write; " ++ bug_report.report ++ "\n", .{relocation});
                 return .failed;
             },
             .branch_range => |bytes| {

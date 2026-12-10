@@ -31,6 +31,7 @@
 //! `[c] sources`, and its names header written by `tools/std_c_names.py`; nothing here changes.
 
 const std = @import("std");
+const bug_report = @import("bug_report.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const C = @import("checked.zig");
@@ -240,7 +241,7 @@ fn callsC(body: C.Body) bool {
 /// the cache of objects in `std-c/obj/` or into it (`objects.zig`), then each module's
 /// joined (`join`, with `join_flags` too: another target's and its linker), kept there too, by the objects' names; where `std-c/obj/` can't be made, into
 /// `build`, the build's own directory. Null when a step fails, which is reported on `out` as
-/// a bug in kova.
+/// `bug_report.report` says.
 pub fn moduleObjects(arena: Allocator, io: Io, env: *const std.process.Environ.Map, out: *Io.Writer, calls: []const bool, c_build: cflags.Build, join_flags: []const []const u8, build: *objects.BuildDir) !?[]const []const u8 {
     // The check that reached the C read its `c.h` from the cache, or refused the build.
     const root = (try cacheRoot(arena, io, env)).?;
@@ -306,7 +307,7 @@ const Tree = struct {
             else => |e| return e,
         };
         for (sources.items, made) |s, m| if (m == .failed) {
-            try out.print("error: the C compiler `{s}` fails on `std`'s C, `std/{s}`, which is a bug in kova, or a header of the C library it doesn't find\n{s}", .{ try std.mem.join(arena, " ", cc), s.path, m.failed });
+            try out.print("error: the C compiler `{s}` fails on `std`'s C, `std/{s}`: either it doesn't find a header of the C library, or " ++ bug_report.report ++ "\n{s}", .{ try std.mem.join(arena, " ", cc), s.path, m.failed });
             return null;
         };
         var joined: std.ArrayList([]const u8) = .empty;
@@ -383,12 +384,12 @@ test "each of std's C files is of a module with a c.h" {
 }
 
 /// `objs` joined by `joiner` (`cc -r` and its flags, `cflags.join`) into `into`. False when it
-/// fails, which is reported on `out` as a bug in kova.
+/// fails, which is reported on `out` as `bug_report.report` says.
 fn join(arena: Allocator, io: Io, out: *Io.Writer, joiner: []const []const u8, objs: []const []const u8, into: []const u8) !bool {
     const step = try std.mem.concat(arena, []const u8, &.{ joiner, &.{ "-o", into }, objs });
     const r = try temp.run(arena, io, .{ .argv = step });
     if (r.term.success()) return true;
-    try out.print("error: `{s}` failed on `std`'s C, which is a bug in kova\n{s}{s}", .{ step[0], r.stdout, r.stderr });
+    try out.print("error: `{s}` failed on `std`'s C; " ++ bug_report.report ++ "\n{s}{s}", .{ step[0], r.stdout, r.stderr });
     return false;
 }
 

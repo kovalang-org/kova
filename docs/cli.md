@@ -66,6 +66,8 @@ Flags go before or after the path, as in `kova run app --release -- input.txt`. 
 
 The program inherits your working directory. Its output and exit status are its own once it starts; Kova prints its diagnostics on stderr. Before it starts, or for other commands, 0 means success, 1 means an error, a failed test or a narrowed selection with no tests, 2 means bad usage, and 125 means a native code generation decline. If a test failed and code generation also declined, `kova test` reports both and exits 1.
 
+A decline, a crash of `kova` itself, or an error that says it is a bug in kova: report it at https://github.com/kovalang-org/kova/issues with the source, the command and what `kova version` prints.
+
 Git dependencies are fetched when missing from the machine cache (`kova doc modules#dependencies`).
 
 ## Documentation lint

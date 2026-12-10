@@ -1,6 +1,7 @@
 //! Read C headers and build C objects and support code for system linking.
 
 const std = @import("std");
+const bug_report = @import("../bug_report.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const diag = @import("../diag.zig");
@@ -672,7 +673,7 @@ fn checkSides(arena: Allocator, io: Io, out: *Io.Writer, module: C.Module, argv:
                 .col = a.at.col,
                 .line_text = a.at.text,
                 .message = a.message,
-                .fix = try diags.print("the two read a header alike unless it tests the compiler, as `#ifdef __clang__`, `__GNUC__` or `__ARO_EMULATE__` (kova's reader, Aro), so give both the same C; if it doesn't, the two disagree by a bug in kova's reader: report it, with `{s}`", .{h.shown}),
+                .fix = try diags.print("the two read a header alike unless it tests the compiler, as `#ifdef __clang__`, `__GNUC__` or `__ARO_EMULATE__` (kova's reader, Aro), so give both the same C; if it doesn't, the two disagree, and " ++ bug_report.report ++ ", with `{s}`", .{h.shown}),
             });
         }
         if (diags.items.items.len == before) {
@@ -687,7 +688,7 @@ fn checkSides(arena: Allocator, io: Io, out: *Io.Writer, module: C.Module, argv:
             const fix = if (h.dep) |dep|
                 try diags.print("`{s}` is its author's C: {s}", .{ h.shown, try dep.anotherVersion(arena) })
             else
-                "correct the C at the lines above: kova's reader, Aro, reads it with no error where it tests the compiler, as `#ifdef __clang__`, `__GNUC__` or `__ARO_EMULATE__`, or holds what only the C compiler acts on, as `#pragma GCC poison`; if it does neither, kova's reader misses an error: report it, with `c.h`";
+                "correct the C at the lines above: kova's reader, Aro, reads it with no error where it tests the compiler, as `#ifdef __clang__`, `__GNUC__` or `__ARO_EMULATE__`, or holds what only the C compiler acts on, as `#pragma GCC poison`; if it does neither, kova's reader misses an error, and " ++ bug_report.report ++ ", with `c.h`";
             try diags.items.append(arena, .{
                 .name = "c-header",
                 .file = h.asked.file,
@@ -740,7 +741,7 @@ pub const Tool = enum {
 pub fn tool(arena: Allocator, io: Io, out: *Io.Writer, argv: []const []const u8) !bool {
     const r = try temp.run(arena, io, .{ .argv = argv });
     if (r.term.success()) return true;
-    try out.print("error: `{s}` failed on the library's object, which is a bug in kova\n{s}{s}", .{ argv[0], r.stdout, r.stderr });
+    try out.print("error: `{s}` failed on the library's object; " ++ bug_report.report ++ "\n{s}{s}", .{ argv[0], r.stdout, r.stderr });
     return false;
 }
 

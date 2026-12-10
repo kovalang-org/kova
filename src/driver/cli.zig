@@ -106,7 +106,8 @@ pub const usage =
     \\  --target=OS-ARCH               check or build for another platform; `kova help build`
     \\  --help, -h, help               show usage
     \\
-;
+    \\Report a bug in kova at
+++ " " ++ @import("../bug_report.zig").url ++ "\n";
 
 pub const Command = enum { check, @"test", run, build, doc, version, init, add };
 pub const DocMode = enum { overview, lookup, src, list, json, search, lint };

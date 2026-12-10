@@ -104,7 +104,8 @@ const early_main = launch.relays or native_hosted.native_target != null;
 pub const main = if (early_main) earlyMain else cliMain;
 
 pub const std_options: std.Options = .{
-    .enable_segfault_handler = (!early_main or @import("builtin").is_test) and std.debug.default_enable_segfault_handler,
+    // Every build, a release one too (`crashReported`); `earlyMain` attaches its own.
+    .enable_segfault_handler = !early_main or @import("builtin").is_test,
     // On Linux the runtime installs its own alternate stacks. Zig's unused
     // static TLS signal buffer would also subtract 256 KiB from every
     // pthread stack in the exec helper, unlike a written Kova executable.
@@ -156,13 +157,62 @@ fn earlyMain(init: std.process.Init.Minimal) !u8 {
     const args = try init.args.toSlice(a);
     try launch.capture(a, eq(u8, command, "run") or eq(u8, command, "test") or eq(u8, command, "--internal-llvm-tests"));
     if (eq(u8, command, "test")) @import("host/process.zig").quietCrashes();
-    if (std.debug.default_enable_segfault_handler) std.debug.attachSegfaultHandler();
+    // The compiler's process alone, not the helpers above: the runtime of the program a
+    // helper loads owns its signals.
+    std.debug.attachSegfaultHandler();
 
     var threaded: Io.Threaded = .init(gpa, .{ .argv0 = .init(init.args), .environ = init.environ });
     defer threaded.deinit();
     var env = try init.environ.createMap(gpa);
     defer env.deinit();
     return cli(threaded.io(), arena.allocator(), &env, args);
+}
+
+/// A crash of the compiler says first that it is a bug in kova and where to report it,
+/// then what Zig says of it: a panic, and a fault (SIGSEGV, SIGBUS, SIGILL, SIGFPE), the
+/// form most compiler bugs take in a release `kova`, built without safety checks.
+pub const panic = std.debug.FullPanic(panicReported);
+
+fn panicReported(message: []const u8, first_trace_addr: ?usize) noreturn {
+    @branchHint(.cold);
+    crashReported();
+    std.debug.defaultPanic(message, first_trace_addr orelse @returnAddress());
+}
+
+/// Zig's fault handler, attached where `std_options` and `earlyMain` say, calls this.
+pub const debug = struct {
+    pub fn handleSegfault(addr: ?usize, name: []const u8, context: ?std.debug.CpuContextPtr) noreturn {
+        crashReported();
+        std.debug.defaultHandleSegfault(addr, name, context);
+    }
+};
+
+var crash_reported: std.atomic.Value(bool) = .init(false);
+
+/// Writes `bug_report.crashLine` to stderr, once a process: a fault while a panic prints its
+/// trace calls this again.
+fn crashReported() void {
+    if (crash_reported.swap(true, .monotonic)) return;
+    @import("host/process.zig").writeStderrInSignal(@import("bug_report.zig").crashLine(@import("build_options").version));
+}
+
+test "a panic and a fault of the compiler say where to report it, before Zig's message" {
+    const line = comptime @import("bug_report.zig").crashLine(@import("build_options").version);
+    var out: [4096]u8 = undefined;
+    const process = @import("host/process.zig");
+    const panicked = try process.abortOutput(struct {
+        fn run() void {
+            panicReported("forced", null);
+        }
+    }.run, &out) orelse return error.TestUnexpectedResult;
+    try std.testing.expectStringStartsWith(panicked, line ++ "thread ");
+    try std.testing.expect(std.mem.indexOf(u8, panicked, " panic: forced\n") != null);
+    const faulted = try process.abortOutput(struct {
+        fn run() void {
+            debug.handleSegfault(0x10, "Segmentation fault", null);
+        }
+    }.run, &out) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings(line ++ "Segmentation fault at address 0x10\n", faulted);
 }
 
 fn cliMain(init: std.process.Init) !u8 {

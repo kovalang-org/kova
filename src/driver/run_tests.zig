@@ -1,6 +1,7 @@
 //! Run native tests and report verdicts, including expected panics.
 
 const std = @import("std");
+const bug_report = @import("../bug_report.zig");
 const arena_backing = @import("../arena_backing.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -365,7 +366,6 @@ pub fn runWithCore(arena: Allocator, io: Io, env: *std.process.Environ.Map, out:
             .failed => return 1,
             .declined => |why| {
                 try native_protocol.writeBlocked(report, .@"test", why);
-                try report.writeByte('\n');
                 return native_protocol.decline_status;
             },
         },
@@ -462,7 +462,7 @@ pub fn runWithCore(arena: Allocator, io: Io, env: *std.process.Environ.Map, out:
                 continue;
             },
             .unsent => |name| {
-                try out.print("error: kova sent test \"{s}\" no definition of `{s}` ({s}), which its code names, so the test didn't run; this is a bug in kova: report it with this message\n", .{ t.name, name.spelling, name.scope });
+                try out.print("error: kova sent test \"{s}\" no definition of `{s}` ({s}), which its code names, so the test didn't run; " ++ bug_report.report ++ " with this message\n", .{ t.name, name.spelling, name.scope });
                 return 1;
             },
         };
@@ -686,4 +686,17 @@ test {
     _ = @import("../host/hosted.zig");
     _ = test_reach;
     _ = test_cache;
+}
+
+// Here, not in `native/report.zig`: a `Reason` reaches the checker, which the case runner,
+// which also imports that file, doesn't build.
+test "a decline says where to report it, on a line the case runner doesn't read as the decline" {
+    const p = native_protocol;
+    var buffer: [512]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buffer);
+    const why = "the installed static runtime bundle is missing";
+    try p.writeBlocked(&w, .build, .{ .text = why });
+    try std.testing.expectEqualStrings(p.build_blocked ++ why ++ "\n" ++ p.decline_note, w.buffered());
+    try std.testing.expect(std.mem.indexOf(u8, p.decline_note, bug_report.url) != null);
+    try std.testing.expectEqualStrings(p.build_blocked ++ why, p.blocker(.{ .exited = p.decline_status }, w.buffered(), p.build_blocked).?);
 }

@@ -755,7 +755,7 @@ const slow_tests = struct {
                 else => "1:1: what was written is 2 declarations, not one function\n    fn (v: Item).serialize(s: mut serde::Serializer) !serde::SerializeError {\n",
             };
             var want: std.ArrayList([]const u8) = .empty;
-            for ([_][]const u8{ "depot", "shop" }) |m| try want.append(arena, try std.fmt.allocPrint(arena, "src/{s}/item.kova:3 written-bug: the compiler writes `Item.serialize` from `Item`'s marks, and what it wrote has an error: this is a bug in kova, not in this file\nfix: run `kova doc --src pkg:wired::{s}::Item.serialize` to inspect what the compiler wrote, and report it with this message; until it is fixed, declare `Item.serialize` by hand, and the compiler writes none\n  <written by kova: {s}::Item.serialize>:{s}", .{ m, m, m, what }));
+            for ([_][]const u8{ "depot", "shop" }) |m| try want.append(arena, try std.fmt.allocPrint(arena, "src/{s}/item.kova:3 written-bug: the compiler writes `Item.serialize` from `Item`'s marks, and the error is in what it wrote, not in this file\nfix: " ++ @import("../bug_report.zig").report ++ " with this message and what `kova doc --src pkg:wired::{s}::Item.serialize` shows the compiler wrote; until it is fixed, declare `Item.serialize` by hand, and the compiler writes none\n  <written by kova: {s}::Item.serialize>:{s}", .{ m, m, m, what }));
             try std.testing.expectEqual(want.items.len, shown.items.len);
             for (want.items, shown.items) |w, s| try std.testing.expectEqualStrings(w, s);
         }

@@ -23,7 +23,7 @@ const Type = @import("checked.zig").Type;
 
 pub const width = 100;
 
-/// The tree and the text don't match. Any of these is a bug in kova.
+/// The tree and the text don't match: a bug in the formatter.
 const Error = error{ Mismatch, OutOfMemory };
 
 // The unspaced range operator makes the nearest operand look like the whole bound.
@@ -230,7 +230,7 @@ pub const Outcome = union(enum) {
     unchanged,
     /// The formatted text, which passed every check, and its tree.
     changed: struct { src: *diag.Source, file: ast.File },
-    /// The formatter failed, or its text failed a check. This is a bug in kova.
+    /// The formatter failed, or its text failed a check: a bug in the formatter.
     bug,
 };
 

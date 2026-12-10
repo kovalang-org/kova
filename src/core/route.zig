@@ -550,7 +550,6 @@ fn link(a: A, io: Io, env: *const std.process.Environ.Map, stderr: *Io.Writer, m
             receipt.decline = reason.text; // a constant: the receipt outlives this scope
             const report = @import("../native/report.zig");
             try report.writeBlocked(stderr, if (r.action == .build) .build else .run, reason);
-            try stderr.writeByte('\n');
             return report.decline_status;
         },
     }

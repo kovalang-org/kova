@@ -22,12 +22,18 @@ pub const Reason = struct {
 
 pub const Command = enum { build, run, @"test" };
 
+/// The decline's line, which the case runner and the tools read (`blocker`), then where to
+/// report it on a line of its own.
 pub fn writeBlocked(w: *std.Io.Writer, command: Command, reason: Reason) std.Io.Writer.Error!void {
     if (reason.loc) |loc| try w.print("{s}:{d}:{d}: ", .{ loc.file, loc.line, loc.col });
     try w.print("native {s} blocked", .{@tagName(command)});
     if (reason.function) |name| try w.print(" in {s}", .{name});
-    try w.print(": {s}", .{reason.text});
+    try w.print(": {s}\n", .{reason.text});
+    try w.writeAll(decline_note);
 }
+
+const bug_report = @import("../bug_report.zig");
+pub const decline_note = "note: kova checked this code but can't build it; " ++ bug_report.report ++ bug_report.what_to_send ++ "\n";
 
 /// A signal that ends a process, as `std.process` reports it.
 pub const Signal = @FieldType(std.process.Child.Term, "signal");

@@ -197,6 +197,21 @@ pub const FileSizeLimit = struct {
     }
 };
 
+/// Writes `text` to standard error by `write` alone, which a signal handler may call, as a
+/// crash's report does (`main.crashReported`). A failed write is dropped: nothing is left to
+/// tell.
+pub fn writeStderrInSignal(text: []const u8) void {
+    var rest = text;
+    while (rest.len > 0) {
+        const written = posix.system.write(posix.STDERR_FILENO, rest.ptr, rest.len);
+        switch (posix.errno(written)) {
+            .SUCCESS => rest = rest[@intCast(written)..],
+            .INTR => {},
+            else => return,
+        }
+    }
+}
+
 /// For a test that a misuse panics: runs `work` in a child forked from this process and
 /// gives the start of what it wrote to standard error, up to `out.len` bytes, if it ended
 /// by `abort()`, as a panic does; null if it ended otherwise. Linux only.

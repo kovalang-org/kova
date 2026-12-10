@@ -407,7 +407,7 @@ test kindMismatch {
     const rejected = "a.kova:3:4: error[mismatch]: wrong\n    let x = 1\n    ^\n\n1 error\n";
     const formatted = "a.kova:1:1: error[format]: this file is not formatted\n\n1 error\n";
     const no_tests = "0 tests: 0 passed, 0 failed\n";
-    const link_failed = "error: `cc` failed on the library's object, which is a bug in kova\n";
+    const link_failed = "error: `cc` failed on the library's object; " ++ @import("../bug_report.zig").report ++ "\n";
 
     try std.testing.expectEqual(null, try kindMismatch(arena, "moves", ran));
     try std.testing.expectEqual(null, try kindMismatch(arena, "one", "1 test: 1 passed, 0 failed\n"));

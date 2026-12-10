@@ -467,3 +467,10 @@ test "all embedded docs/*.md parse cleanly, contain no em dashes, and do not cla
         }
     }
 }
+
+test "the guide's exit statuses say where to report a bug in kova" {
+    const cli = for (raw_files) |raw| {
+        if (std.mem.eql(u8, raw.file, "cli.md")) break raw.text;
+    } else return error.TestUnexpectedResult;
+    try std.testing.expect(std.mem.indexOf(u8, cli, @import("../bug_report.zig").url ++ " ") != null);
+}

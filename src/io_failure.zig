@@ -8,6 +8,7 @@
 //! its error comes back.
 
 const std = @import("std");
+const bug_report = @import("bug_report.zig");
 const Io = std.Io;
 
 /// What `kova` was doing when a call failed, and the path it names.
@@ -97,7 +98,7 @@ pub fn write(out: *Io.Writer, err: anyerror, command: ?[]const u8) Io.Writer.Err
     const doing = (n orelse {
         if (err == error.OutOfMemory) return out.writeAll("error: kova ran out of memory: free memory, as by running fewer builds at once, then run again\n");
         if (classOf(err) == null) return out.print("error: {t}\n", .{err});
-        return out.print("error: a read or write of a file failed ({t}), and kova doesn't say which file, a bug in kova: check that the package, `$TMPDIR` and kova's cache (`$XDG_CACHE_HOME/kova`, else `~/.cache/kova`) can be read and written, then run again\n", .{err});
+        return out.print("error: a read or write of a file failed ({t}): check that the package, `$TMPDIR` and kova's cache (`$XDG_CACHE_HOME/kova`, else `~/.cache/kova`) can be read and written, then run again; kova doesn't say which file, and " ++ bug_report.report ++ "\n", .{err});
     }).doing;
     const class = classOf(err) orelse .other;
     switch (doing) {
@@ -235,7 +236,7 @@ test "a failure noted is written with its path and fix; another error as it is" 
     w.end = 0;
     reset();
     try write(&w, error.AccessDenied, null);
-    try std.testing.expectEqualStrings("error: a read or write of a file failed (AccessDenied), and kova doesn't say which file, a bug in kova: check that the package, `$TMPDIR` and kova's cache (`$XDG_CACHE_HOME/kova`, else `~/.cache/kova`) can be read and written, then run again\n", w.buffered());
+    try std.testing.expectEqualStrings("error: a read or write of a file failed (AccessDenied): check that the package, `$TMPDIR` and kova's cache (`$XDG_CACHE_HOME/kova`, else `~/.cache/kova`) can be read and written, then run again; kova doesn't say which file, and " ++ bug_report.report ++ "\n", w.buffered());
 }
 
 test "a note is forgotten once a call succeeds, and running out of memory isn't noted" {

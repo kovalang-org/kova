@@ -10,6 +10,7 @@ See [README](README.md) for the pipeline and entry points.
 - [`apply.zig`](apply.zig) — Applies the diagnostic edits selected by `kova check --apply=code,...` (`driver/fixes.zig`).
 - [`arena_backing.zig`](arena_backing.zig) — The allocator behind the compiler's short-lived arenas and tables: the C heap, which keeps the memory one frees for the next.
 - [`ast.zig`](ast.zig) — The syntax tree of one file, as written.
+- [`bug_report.zig`](bug_report.zig) — Where a bug in kova is reported, and the words every message about one ends with.
 - [`c_cache.zig`](c_cache.zig) — Eviction of C build cache entries.
 - [`c_exports.zig`](c_exports.zig) — The public C declaration of a Kova library.
 - [`c_header.zig`](c_header.zig) — Read a package's `c.h` with Aro into the declaration table used by the checker and C side file.

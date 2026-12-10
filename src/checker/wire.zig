@@ -5,6 +5,7 @@
 //! at the mark or the field, with its fix.
 
 const std = @import("std");
+const bug_report = @import("../bug_report.zig");
 const Allocator = std.mem.Allocator;
 const ast = @import("../ast.zig");
 const diag = @import("../diag.zig");
@@ -1102,7 +1103,7 @@ pub fn provenance(arena: Allocator, table: *const Table, diags: *diag.List, star
         else
             try std.fmt.allocPrint(arena, "pkg:{s}.{s}", .{ type_short, sig.short });
         var one: diag.List = .{ .arena = arena };
-        try one.addDetail(sig.src, sig.name_start, "written-bug", try one.print("the compiler writes `{s}` from `{s}`'s marks, and what it wrote has an error: this is a bug in kova, not in this file", .{ name, ownName(info) }), try one.print("run `kova doc --src {s}` to inspect what the compiler wrote, and report it with this message; until it is fixed, declare `{s}` by hand, and the compiler writes none", .{ doc_target, name }), try one.print("  {s}:{d}:{d}: {s}\n    {s}\n", .{ d.file, d.line, d.col, d.message, d.line_text }));
+        try one.addDetail(sig.src, sig.name_start, "written-bug", try one.print("the compiler writes `{s}` from `{s}`'s marks, and the error is in what it wrote, not in this file", .{ name, ownName(info) }), try one.print(bug_report.report ++ " with this message and what `kova doc --src {s}` shows the compiler wrote; until it is fixed, declare `{s}` by hand, and the compiler writes none", .{ doc_target, name }), try one.print("  {s}:{d}:{d}: {s}\n    {s}\n", .{ d.file, d.line, d.col, d.message, d.line_text }));
         try kept.append(arena, one.items.items[0]);
     }
     diags.items.shrinkRetainingCapacity(start);

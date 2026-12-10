@@ -1,6 +1,7 @@
 //! Format, parse and check packages.
 
 const std = @import("std");
+const bug_report = @import("../bug_report.zig");
 const arena_backing = @import("../arena_backing.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -679,7 +680,7 @@ fn writeTypes(arena: Allocator, out: *Io.Writer, typed: *const checker.Typed, de
     }
     var diags: diag.List = .{ .arena = arena };
     try diags.items.appendSlice(arena, first.diags);
-    for (edits) |e| try diags.add(e.src, 0, "typed-locals-bug", "writing the types of this file's `let`s and `var`s gave a file that failed its own check, so it was left as it is", "this is a bug in kova; the file is checked as it is");
+    for (edits) |e| try diags.add(e.src, 0, "typed-locals-bug", "writing the types of this file's `let`s and `var`s gave a file that failed its own check, so it was left as it is", bug_report.report ++ "; the file is checked as it is");
     diag.sort(diags.items.items);
     var shown = first;
     shown.diags = diags.items.items;
@@ -974,7 +975,7 @@ fn formatUnit(arena: Allocator, io: Io, out: *Io.Writer, dir: Io.Dir, path: []co
             try formatted.found.append(arena, d);
             formatted.new = true;
         },
-        .bug => try diags.add(src, 0, "formatter-bug", "the formatter's text for this file failed its own check, so the file was left as it is", "this is a bug in kova; the file is checked as it is"),
+        .bug => try diags.add(src, 0, "formatter-bug", "the formatter's text for this file failed its own check, so the file was left as it is", bug_report.report ++ "; the file is checked as it is"),
         .changed => |new| switch (formatting) {
             .off => unreachable,
             .report => try reportUnformatted(arena, diags, src, new.src.text),

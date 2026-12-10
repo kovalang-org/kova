@@ -1,6 +1,7 @@
 //! Write native C libraries and their public headers.
 
 const std = @import("std");
+const bug_report = @import("../bug_report.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const c_exports = @import("../c_exports.zig");
@@ -101,7 +102,7 @@ pub fn buildLibrary(arena: Allocator, io: Io, env: *std.process.Environ.Map, out
             try out.print("{s}\n{s}", .{ e, linked.stderr });
             return 1;
         }
-        try out.print("error: `{s}` failed on the library's object, which is a bug in kova\n{s}{s}", .{ link.items[0], linked.stdout, linked.stderr });
+        try out.print("error: `{s}` failed on the library's object; " ++ bug_report.report ++ "\n{s}{s}", .{ link.items[0], linked.stdout, linked.stderr });
         return 1;
     }
     var h: Io.Writer.Allocating = .init(arena);
@@ -154,7 +155,7 @@ fn elfObject(arena: Allocator, io: Io, out: *Io.Writer, files: Files, bundled: B
         elf_keep.keepGlobals(arena, bytes, &keep) catch |err| switch (err) {
             error.OutOfMemory => |e| return e,
             error.InvalidObject, error.UnsupportedSection => {
-                try out.print("error: `{s} -r` wrote an object kova can't read ({s}), which is a bug in kova\n", .{ files.cc[0], @errorName(err) });
+                try out.print("error: `{s} -r` wrote an object kova can't read ({s}); " ++ bug_report.report ++ "\n", .{ files.cc[0], @errorName(err) });
                 return null;
             },
         };
