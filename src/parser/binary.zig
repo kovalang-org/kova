@@ -590,6 +590,12 @@ fn parseComparison(p: *Parser) Error!*Expr {
     const op_tok = p.peek();
     const op = BinOp.fromToken(.comparison, op_tok.tag) orelse return lhs;
     _ = p.advance();
+    // JavaScript's `===` and `!==`: `==` and `!=` here, which never convert either side.
+    if ((op == .eq or op == .ne) and p.peek().tag == .equal and p.peek().start == op_tok.end) {
+        const extra = p.advance();
+        const symbol = op.symbol();
+        try p.reportEdit(op_tok.start, "strict-equal", try p.diags.print("there is no `{s}=`: `{s}` compares two values of one type, and never converts either", .{ symbol, symbol }), .{ op_tok.start, extra.end }, symbol, "");
+    }
     // Go's `ch <- x`, read as `ch < -x`: reported, and checked no further.
     if (op_tok.tag == .less and p.peek().tag == .minus and p.peek().start == op_tok.end) {
         _ = p.advance();

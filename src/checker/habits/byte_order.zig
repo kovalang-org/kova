@@ -1,5 +1,6 @@
 //! Byte-order names and the other-language spellings that lead to them.
 const std = @import("std");
+const diag = @import("../../diag.zig");
 const binaryRangeBound = @import("../../format.zig").binaryRangeBound;
 const ast = @import("../../ast.zig");
 const C = @import("../../checked.zig");
@@ -354,6 +355,18 @@ fn memcpyHabit(c: *Checker, s: habits.Shape) habits.Error!bool {
     const src = memoryOperand(s.args[1]);
     const to = try c.argAloneType(dst);
     const from = try c.argAloneType(src);
+    // C's `memcpy(&bits, &x, sizeof bits)` between a float and the integer of its width:
+    // its bits, which byte order doesn't change. A count of bytes written as a number is the
+    // float's whole width.
+    const float = if (to.isFloat()) to else from;
+    const pair = to.isFloat() != from.isFloat() and float.bitsPair().? == (if (to.isFloat()) from else to);
+    const whole = if (std.fmt.parseInt(u16, c.source(s.args[2]), 10)) |n| pair and n * 8 == float.bitsPair().?.bits() else |_| true;
+    if (pair and whole) {
+        try c.argAlone(s.args[2]);
+        const call = try c.print("{s}.{s}({s})", .{ @tagName(float), if (to.isFloat()) "from_bits" else "to_bits", try c.text(src) });
+        try c.reportEdit(s.at, "float-bits", try c.print("copying memory between {f} and {f} reads a float's bits, and here {s}", .{ diag.an(@tagName(from)), diag.an(@tagName(to)), if (to.isFloat()) try c.print("`{s}.from_bits(n)` makes the float of them", .{@tagName(float)}) else try c.print("`{s}.to_bits(x)` gives them", .{@tagName(float)}) }), s.edit(try c.print("{s} = {s}", .{ try c.text(dst), call })));
+        return true;
+    }
     const read = word(to) != null and word(from) == null;
     const t = if (read) to else from;
     const w = word(t) orelse return false;

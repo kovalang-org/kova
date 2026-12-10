@@ -1421,6 +1421,7 @@ pub const Checker = struct {
     pub const argAloneType = @import("checker/exprs.zig").argAloneType;
     pub const argAloneValue = @import("checker/exprs.zig").argAloneValue;
     pub const boolOf = @import("checker/exprs.zig").boolOf;
+    pub const emptyTest = @import("checker/exprs.zig").emptyTest;
     pub const callValue = @import("checker/exprs.zig").callValue;
     pub const constOf = @import("checker/exprs.zig").constOf;
     pub const constRead = @import("checker/exprs.zig").constRead;

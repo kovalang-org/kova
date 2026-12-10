@@ -12,10 +12,10 @@ const Into = @import("../parser.zig").Parser.Into;
 const Parser = @import("../parser.zig").Parser;
 const endsStatement = @import("../parser.zig").Parser.endsStatement;
 
-/// Whether `name!` is one of Rust's macros that print: `println`, `print`, `eprintln` or
-/// `eprint`.
+/// Whether `name!` is one of Rust's macros that print, `println`, `print`, `eprintln` or
+/// `eprint`, or that formats text, `format`.
 pub fn isPrintMacro(name: []const u8) bool {
-    for ([_][]const u8{ "println", "print", "eprintln", "eprint" }) |m| if (std.mem.eql(u8, name, m)) return true;
+    for ([_][]const u8{ "println", "print", "eprintln", "eprint", "format" }) |m| if (std.mem.eql(u8, name, m)) return true;
     return false;
 }
 

@@ -11,6 +11,7 @@ const Checker = @import("../../checker.zig").Checker;
 const report = @import("../../checker.zig").report;
 const LocalDecl = @import("../../checker.zig").Checker.LocalDecl;
 const habits = @import("../habits.zig");
+const formats = @import("formats.zig");
 const Shape = habits.Shape;
 const Flow = @import("../flow.zig").Flow;
 const Tests = @import("../flow.zig").Tests;
@@ -862,84 +863,42 @@ fn rangeAdvice(c: *Checker, x: []const u8, args: []const *ast.Expr, types: []con
 /// or `stderr::print` itself, given one.
 fn printHabit(c: *Checker, e: *const ast.Expr, what: ?[]const u8, written_args: []const *ast.Expr, newline: bool, to_err: bool) !void {
     var flat: std.ArrayList(*ast.Expr) = .empty;
-    for (written_args) |a| if (a.kind == .tuple) try flat.appendSlice(c.arena, a.kind.tuple) else try flat.append(c.arena, a);
+    var zig = false;
+    for (written_args) |a| if (a.kind == .tuple) {
+        try flat.appendSlice(c.arena, a.kind.tuple);
+        zig = true;
+    } else try flat.append(c.arena, a);
     const all_args = flat.items;
-    var first_type: Type = .err;
-    var last_type: Type = .err;
-    for (all_args, 0..) |a, k| {
-        const t = try c.argAloneType(a);
-        if (k == 0) first_type = t;
-        last_type = t;
-    }
-    const given_io = all_args.len > 0 and c.table.list.capability(last_type) == .io;
+    const all_types = try c.arena.alloc(Type, all_args.len);
+    for (all_args, all_types) |a, *t| t.* = try c.argAloneType(a);
+    const given_io = all_args.len > 0 and c.table.list.capability(all_types[all_args.len - 1]) == .io;
     const args = if (given_io) all_args[0 .. all_args.len - 1] else all_args;
-    if (given_io and args.len == 0) first_type = .err;
+    const types = all_types[0..args.len];
     const nl = if (newline) "\\n" else "";
-    var written: std.ArrayList(u8) = .empty;
-    if (args.len == 1 and c.source(stripParens(args[0]))[0] == '"') {
-        const lit = c.source(stripParens(args[0]));
-        try written.print(c.arena, "{s}{s}\"", .{ lit[0 .. lit.len - 1], nl });
-    } else if (args.len == 1 and !newline and first_type == .string) {
-        try written.appendSlice(c.arena, c.source(args[0]));
-    } else {
-        try written.append(c.arena, '"');
-        if (args.len == 0) try written.appendSlice(c.arena, if (newline) "" else "…");
-        // A format string, as Rust's `"{}"` or C's and Go's `"%d"`, takes the values
-        // after it in its placeholders; the rest follow, a space before each.
-        var rest = args;
-        if (args.len > 1 and c.source(stripParens(args[0]))[0] == '"') {
-            const lit = c.source(stripParens(args[0]));
-            rest = args[1..];
-            const body = lit[1 .. lit.len - 1];
-            var k: usize = 0;
-            while (k < body.len) {
-                const ch = body[k];
-                if ((ch == '{' or ch == '}') and k + 1 < body.len and body[k + 1] == ch) {
-                    try written.append(c.arena, ch);
-                    k += 2;
-                } else if (ch == '%' and k + 1 < body.len and body[k + 1] == '%') {
-                    try written.append(c.arena, '%');
-                    k += 2;
-                } else if (ch == '\\' and k + 1 < body.len) {
-                    try written.appendSlice(c.arena, body[k .. k + 2]);
-                    k += 2;
-                } else if (rest.len > 0 and ch == '{' and std.mem.indexOfScalarPos(u8, body, k, '}') != null) {
-                    try written.print(c.arena, "${{{s}}}", .{c.source(stripParens(rest[0]))});
-                    rest = rest[1..];
-                    k = std.mem.indexOfScalarPos(u8, body, k, '}').? + 1;
-                } else if (rest.len > 0 and ch == '%' and k + 1 < body.len) {
-                    // Flags, a width and a precision, then the verb, a letter.
-                    var end = k + 1;
-                    while (end < body.len and std.mem.indexOfScalar(u8, "-+ #0123456789.*lhqjzt", body[end]) != null) end += 1;
-                    if (end < body.len and std.ascii.isAlphabetic(body[end])) {
-                        try written.print(c.arena, "${{{s}}}", .{c.source(stripParens(rest[0]))});
-                        rest = rest[1..];
-                        k = end + 1;
-                    } else {
-                        try written.append(c.arena, ch);
-                        k += 1;
-                    }
-                } else {
-                    try written.append(c.arena, ch);
-                    k += 1;
-                }
-            }
-        }
-        for (rest, 0..) |a, k| {
-            const x = c.source(stripParens(a));
-            const sep = if (k > 0 or rest.len < args.len) " " else "";
-            if (x[0] == '"') try written.print(c.arena, "{s}{s}", .{ sep, x[1 .. x.len - 1] }) else try written.print(c.arena, "{s}${{{s}}}", .{ sep, x });
-        }
-        try written.print(c.arena, "{s}\"", .{nl});
-    }
+    // The format string's placeholders: Rust's macros' `{}`, C's and Go's `printf`'s `%d`,
+    // Zig's `{d}` before `.{a, b}`; any other call's, either, each where a value is left.
+    const last = if (what) |w| w[if (std.mem.lastIndexOfAny(u8, w, ".:")) |k| k + 1 else 0..] else "";
+    const style: formats.Style = if (zig) .zig else if (std.mem.endsWith(u8, last, "!")) .braces else if (std.mem.endsWith(u8, last, "f")) .percent else .any;
+    const written = if (args.len == 1 and style == .any and formats.body(c, args[0]) != null)
+        try c.print("\"{s}{s}\"", .{ formats.body(c, args[0]).?, nl })
+    else if (args.len == 1 and !newline and types[0] == .string and formats.body(c, args[0]) == null)
+        c.source(args[0])
+    else if (args.len == 0)
+        try c.print("\"{s}{s}\"", .{ if (newline) "" else "…", nl })
+    else
+        try formats.text(c, args, types, style, nl);
     const call = if (to_err) "stderr::print" else "stdout::print";
     const code, const message = if (what) |w|
         .{ "print", try c.print("there is no `{s}`: the standard streams are written with `stdout::print(text, io)` and `stderr::print(text, io)`, which take the program's `io`, and a newline is `\\n` in the text", .{w}) }
     else
         .{ "tuple", try c.print("there is no `.{{…}}`: `{s}` takes the text alone, each value written in it, as `${{n}}`", .{call}) };
     const io = if (given_io) c.source(all_args[all_args.len - 1]) else "io";
+    const text = written orelse {
+        try c.report(e.start, code, message, try c.print("write `{s}(\"…\", {s})`, each value in the text as `${{x}}`, its options after a colon, as `${{x:>8.2}}` for a width of 8 and 2 places", .{ call, io }));
+        return;
+    };
     const module = if (to_err) "std::stderr" else "std::stdout";
-    try c.reportFix(e.start, code, message, try c.callFix(.{ .start = e.start, .end = e.end, .text = try c.print("{s}({s}, {s})", .{ call, written.items, io }), .import = module, .io = !given_io }, c.stdRet(module, "print")));
+    try c.reportFix(e.start, code, message, try c.callFix(.{ .start = e.start, .end = e.end, .text = try c.print("{s}({s}, {s})", .{ call, text, io }), .import = module, .io = !given_io }, c.stdRet(module, "print")));
 }
 
 /// Reports `what(args)`, at `at`, whose last word is `name`, when it is another

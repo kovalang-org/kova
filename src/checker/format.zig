@@ -26,6 +26,7 @@ const Method = @import("calls.zig").Method;
 const stripParens = @import("helpers.zig").stripParens;
 const Signature = @import("tables.zig").Signature;
 const Types = @import("types.zig").Types;
+const formats = @import("habits/formats.zig");
 
 /// How `use` writes the value `x`: `${x}`, `${x:?}`, `debug_print(x)` or
 /// `x.format(mut out)`, in backticks.
@@ -452,9 +453,20 @@ pub fn formatCall(c: *Checker, e: *const ast.Expr, receiver: *C.Expr) !?Method {
     const usage = try c.print("write `{s}.format(mut out)`, where `out` is a `String`", .{x});
     // Unlike a generic or interface value, a known `String` should be appended as bytes.
     if (t == .string) {
+        const arg = if (call.args.len == 1) stripParens(call.args[0]) else null;
+        // Python's `"{} items".format(n)`: a format string and its values.
+        if (formats.body(c, call.object) != null and !(arg != null and arg.?.kind == .borrow_mut)) {
+            const values = try c.arena.alloc(*ast.Expr, call.args.len + 1);
+            values[0] = call.object;
+            @memcpy(values[1..], call.args);
+            const types = try c.arena.alloc(Type, values.len);
+            types[0] = .string;
+            @memcpy(types[1..], (try c.argsAlone(call.args)).types);
+            try formats.reportText(c, e, call.name.start, "a `String` has no function `format` that fills in a format string", try formats.text(c, values, types, .python, ""));
+            return null;
+        }
         for (call.args) |a| try c.argAlone(a);
         const msg = "a `String` already holds text: append it directly; `.format` writes a value as text";
-        const arg = if (call.args.len == 1) stripParens(call.args[0]) else null;
         if (arg != null and arg.?.kind == .borrow_mut) {
             try c.reportEdit(call.name.start, "string-format", msg, .of(e, try c.print("{s}->append({s})", .{ c.source(arg.?.kind.borrow_mut), x })));
         } else {

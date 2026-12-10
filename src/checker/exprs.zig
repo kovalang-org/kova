@@ -2006,7 +2006,16 @@ pub fn structCall(c: *Checker, e: *const ast.Expr, ty: Type, callee: ast.Name, a
 /// An expression that makes a `bool` of `e`, of type `t`, for a fix: `n != 0` for a
 /// number, `x != null` for an optional, `p != …` for anything else.
 pub fn boolOf(c: *Checker, e: *const ast.Expr, t: Type) ![]const u8 {
+    if (try emptyTest(c, e, t, false)) |x| return x;
     return c.print("{s} != {s}", .{ try c.text(e), if (t.isNumber()) "0" else if (t.isOptional()) "null" else "…" });
+}
+
+/// The test whether `e`, a `String` or a list or slice of type `t`, is `empty`, or with
+/// `empty` false, isn't, as `s.len() == 0`: what Python's `not s` and `if s:`, and
+/// JavaScript's `!s`, test of text and lists. Null for another type.
+pub fn emptyTest(c: *Checker, e: *const ast.Expr, t: Type, empty: bool) !?[]const u8 {
+    if (t != .string and c.table.list.listOf(t) == null) return null;
+    return try c.print("{s}.len() {s} 0", .{ try c.receiverText(e), if (empty) "==" else "!=" });
 }
 
 /// The fix for an optional `e` where what it holds is needed: test it for null in an

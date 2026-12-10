@@ -116,7 +116,7 @@ Parentheses are required:
 - The formatter parenthesizes a binary range bound: `(a + 1)..<n`.
 
 - Every arithmetic and bitwise operator has an assignment form (`+=`, `+%=`, `<<=`, ...).
-- No `++`/`--` (`increment`), `**` (`power`), ternary (`ternary`), or `and`/`or`/`not` (`word-operator`).
+- No `++`/`--` (`increment`), `**` (`power`), ternary (`ternary`), `===`/`!==` (`strict-equal`), or `and`/`or`/`not` (`word-operator`).
 - Operands and arguments evaluate left to right; an assignment's right side runs before the left side's indices.
 
 ```kova error[mixed-default]

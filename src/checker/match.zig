@@ -270,6 +270,14 @@ pub fn condition(c: *Checker, cond: *const ast.Expr, of: TestRoot.Head) !Cond {
     }
     const t = try c.tn(v.type);
     const x = try c.boolOf(cond, v.type);
+    // Python's `if s:` and JavaScript's `if (s)` of text or a list: whether it isn't empty.
+    if (try c.emptyTest(cond, v.type, false)) |test_| {
+        try c.reportEdit(cond.start, "condition-type", switch (kind) {
+            .@"if" => try c.print("an `if` condition is a `bool`, not {f}: {f} is tested for empty by its length", .{ diag.an(t), diag.an(t) }),
+            .@"for" => try c.print("a `for` condition is a `bool`, not {f}: {f} is tested for empty by its length", .{ diag.an(t), diag.an(t) }),
+        }, .of(cond, test_));
+        return .{ .value = c.err_expr, .tests = checked.tests };
+    }
     try c.report(cond.start, "condition-type", switch (kind) {
         .@"if" => try c.print("an `if` condition is a `bool`, not {f}", .{diag.an(t)}),
         .@"for" => try c.print("a `for` condition is a `bool`, not {f}", .{diag.an(t)}),

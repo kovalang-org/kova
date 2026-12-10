@@ -52,6 +52,7 @@ const ofDep = @import("tables.zig").ofDep;
 const sameModule = @import("tables.zig").sameModule;
 const math_habits = @import("habits/math.zig");
 const containers = @import("habits/containers.zig");
+const formats = @import("habits/formats.zig");
 
 /// The fix of `.hash()` on a value of type parameter `t`, which nothing constrains by
 /// `std::Hash`: the constraint, or under a numeric constraint `std::Integer`, which extends it.
@@ -1785,6 +1786,13 @@ pub fn notOf(c: *Checker, operand: *const ast.Expr) error{OutOfMemory}!Cond {
         try c.reportEdit(operand.start, "operand-type", try c.print("`!` needs a `bool`, and `{s}` is {f}, one `bool` for each of its {d} lanes", .{ try c.text(operand), diag.an(@tagName(v.type)), v.type.laneCount() }), .{ .start = operand.start - 1, .end = operand.end, .text = try c.print("~{s}", .{x}), .lead = "flip its lanes with `~`: write ", .note = try c.print("; or, for one `bool`, `!{s}.any()`", .{x}) });
         return .{ .value = c.err_expr, .tests = tests };
     }
+    // Python's `not s` and JavaScript's `!s` of text or a list: whether it is empty.
+    if (try c.emptyTest(operand, v.type, true)) |empty| {
+        const before = std.mem.trimEnd(u8, c.src.text[0..operand.start], " \t");
+        const op_at: u32 = @intCast(if (std.mem.endsWith(u8, before, "not")) before.len - 3 else before.len - 1);
+        try c.reportEdit(operand.start, "operand-type", try c.print("`!` needs a `bool`, not {f}: {f} is tested for empty by its length", .{ diag.an(try c.tn(v.type)), diag.an(try c.tn(v.type)) }), .{ .start = op_at, .end = operand.end, .text = empty });
+        return .{ .value = c.err_expr, .tests = tests };
+    }
     if (v.type != .bool) {
         try c.report(operand.start, "operand-type", try c.print("`!` needs a `bool`, not {f}", .{diag.an(try c.tn(v.type))}), if (v.type.isNumber()) try c.print("to test a number, compare it, as in `{s} == 0`", .{try c.text(operand)}) else try c.print("compare it, as in `{s} != …`", .{try c.text(operand)}));
         return .{ .value = c.err_expr, .tests = tests };
@@ -2613,6 +2621,13 @@ pub fn binary(c: *Checker, e: *const ast.Expr, op: ast.BinOp, op_start: u32, l: 
         return (try logic(c, op, op_start, l, r)).value;
     }
     if (op == .default) return c.coalesce(e, want, null);
+    // Python's `"%d items" % n`: a format string and its value.
+    if (op == .rem and formats.body(c, l) != null) {
+        const values = [_]*const ast.Expr{ l, r };
+        const types = [_]Type{ .string, try c.argAloneType(r) };
+        try formats.reportText(c, e, op_start, "`%` doesn't fill in a format string", try formats.text(c, &values, &types, .percent, ""));
+        return c.err_expr;
+    }
     const mark = c.views.borrowed_log.items.len;
     const before_operands = c.diags.items.items.len;
     const prepared_at = c.call.prepared.items.len;

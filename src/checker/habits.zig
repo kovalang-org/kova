@@ -45,6 +45,7 @@ const containers = @import("habits/containers.zig");
 const crypto = @import("habits/crypto.zig");
 pub const encodings = @import("habits/encodings.zig");
 pub const flags = @import("habits/flags.zig");
+const formats = @import("habits/formats.zig");
 const io = @import("habits/io.zig");
 const locks = @import("habits/locks.zig");
 pub const math = @import("habits/math.zig");
@@ -188,7 +189,7 @@ pub const Row = struct {
 };
 
 /// The rows of `call`, by domain.
-const call_rows = byte_order.call_rows ++ reductions.call_rows ++ math.call_rows ++ simd.call_rows ++ process.call_rows ++ tty.call_rows ++ utf8.call_rows ++ strings.call_rows ++ paths.call_rows ++ paths.disk_call_rows ++ locks.call_rows ++ concurrency.call_rows ++ time.call_rows ++ encodings.call_rows ++ checksum.call_rows ++ crypto.call_rows ++ io.call_rows ++ flags.call_rows ++ net.call_rows ++ tls.call_rows ++ pointers.call_rows ++ containers.call_rows ++ parse_radix.call_rows ++ basics.call_rows;
+const call_rows = byte_order.call_rows ++ reductions.call_rows ++ math.call_rows ++ simd.call_rows ++ process.call_rows ++ tty.call_rows ++ utf8.call_rows ++ strings.call_rows ++ formats.call_rows ++ paths.call_rows ++ paths.disk_call_rows ++ locks.call_rows ++ concurrency.call_rows ++ time.call_rows ++ encodings.call_rows ++ checksum.call_rows ++ crypto.call_rows ++ io.call_rows ++ flags.call_rows ++ net.call_rows ++ tls.call_rows ++ pointers.call_rows ++ containers.call_rows ++ parse_radix.call_rows ++ basics.call_rows;
 
 /// The rows of `call_rows` that may catch a call's name, by name: `every` row that names
 /// none, and those that name it, `exact`ly or, of a `loose` row, in its loose form (see
@@ -373,7 +374,7 @@ pub const ValueRow = struct {
     found: bool = false,
 };
 
-const value_rows = math.value_rows ++ byte_order.value_rows ++ paths.value_rows ++ paths.disk_value_rows ++ encodings.value_rows ++ utf8.value_rows ++ strings.value_rows ++ io.value_rows ++ pointers.value_rows ++ concurrency.value_rows ++ containers.value_rows ++ basics.value_rows;
+const value_rows = math.value_rows ++ byte_order.value_rows ++ paths.value_rows ++ paths.disk_value_rows ++ encodings.value_rows ++ utf8.value_rows ++ strings.value_rows ++ formats.value_rows ++ io.value_rows ++ pointers.value_rows ++ concurrency.value_rows ++ containers.value_rows ++ basics.value_rows;
 
 /// The rows of `value` marked `found`, in their order.
 const found_value_rows = rows: {

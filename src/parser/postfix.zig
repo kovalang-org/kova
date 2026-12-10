@@ -74,8 +74,8 @@ pub fn parsePostfix(p: *Parser, object: *Expr) Error!*Expr {
                     e = try p.newExpr(e.start, items.end, .bad);
                     continue;
                 }
-                // Rust's `println!(…)`: read as a call of `println!`, which the checker
-                // reports with the call that prints.
+                // Rust's `println!(…)` and `format!(…)`: read as a call of `println!`,
+                // which the checker reports with the call that prints or the text it makes.
                 if (e.kind == .name and p.peek().tag == .l_paren and isPrintMacro(e.kind.name)) {
                     const args = try p.parseArgs(e.start);
                     e = try p.newExpr(e.start, p.tokens[p.pos - 1].end, .{ .call = .{ .callee = .{ .text = p.src.text[e.start..t.end], .start = e.start }, .args = args } });

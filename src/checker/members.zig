@@ -76,7 +76,16 @@ pub fn stringMethod(c: *Checker, e: *const ast.Expr, receiver: *C.Expr) !?Method
     }
     for ([_][]const u8{ "length", "size", "len_bytes", "byte_len" }) |habit| {
         if (!std.mem.eql(u8, name, habit)) continue;
-        try c.report(call.name.start, "unknown-function", try c.print("a `String` has no `{s}()`: its length in bytes is `len()`", .{name}), try c.print("write `{s}.len()`", .{x}));
+        try c.reportFix(call.name.start, "unknown-function", try c.print("a `String` has no `{s}()`: its length in bytes is `len()`", .{name}), try c.fixIf(call.args.len == 0, .of(e, try c.print("{s}.len()", .{x}))));
+        return null;
+    }
+    // Rust's `s.is_empty()`, and `s.empty()`, as an array's.
+    if (isOneOf(name, &.{ "is_empty", "empty" })) {
+        // `!s.is_empty()` is `s.len() != 0`.
+        const before = std.mem.trimEnd(u8, c.src.text[0..e.start], " \t");
+        const not = std.mem.endsWith(u8, before, "!");
+        const edit: Checker.Edit = if (not) .{ .start = @intCast(before.len - 1), .end = e.end, .text = try c.print("{s}.len() != 0", .{x}) } else .of(e, try c.print("{s}.len() == 0", .{x}));
+        try c.reportFix(call.name.start, "unknown-function", try c.print("a `String` has no `{s}()`: it is empty where its length, `len()`, is 0", .{name}), try c.fixIf(call.args.len == 0, edit));
         return null;
     }
     for ([_][]const u8{ "to_f64", "parse_float" }) |habit| {
@@ -1101,7 +1110,7 @@ pub fn structOf(c: *Checker, object: *const ast.Expr, t: Type, name: ast.Name) !
         const x = try c.text(object);
         for ([_][]const u8{ "len", "length", "size", "count" }) |habit| {
             if (!std.mem.eql(u8, name.text, habit)) continue;
-            try c.report(name.start, "not-a-field", try c.print("a `String` has no field `{s}`: its length in bytes is the function `len()`", .{name.text}), try c.print("write `{s}.len()`", .{x}));
+            try c.reportEdit(name.start, "not-a-field", try c.print("a `String` has no field `{s}`: its length in bytes is the function `len()`", .{name.text}), .{ .start = object.start, .end = name.start + @as(u32, @intCast(name.text.len)), .text = try c.print("{s}.len()", .{x}) });
             return null;
         }
         try c.report(name.start, "no-field", try c.print("`{s}` is a `String`, which has no fields", .{x}), try stringHas(c, x));

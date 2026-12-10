@@ -66,6 +66,8 @@ fn converted(c: *Checker, e: *const ast.Expr) ?struct { call: *const ast.Expr, t
 pub const call_rows = [_]habits.Row{
     // Rust's `f64::from_bits(n)` and `f64::to_bits(x)`; with `.`, they are the calls here.
     .{ .qualifiers = &.{ "f64", "f32" }, .names = &.{ "from_bits", "to_bits" }, .on_types = true, .handler = rustBits },
+    // Rust's `mem::transmute(x)` of a float or to one: its bits.
+    .{ .qualifiers = &.{ "", "mem" }, .names = &.{"transmute"}, .handler = transmuteBits },
     // Go's `math.Float64bits(x)` and `math.Float64frombits(n)`, and `f32`'s.
     .{ .module = "std::math", .names = &.{ "float64bits", "float64frombits", "float32bits", "float32frombits" }, .loose = true, .handler = goBits },
     // C's `fmod(x, y)` and `fmodf`; Go's `math.Mod(x, y)`, Python's `math.fmod(x, y)`.
@@ -294,10 +296,33 @@ fn goBits(c: *Checker, s: Shape) habits.Error!bool {
     return reportBits(c, s, "unknown-function", float, from, try c.print("{s}: Go's `{s}` is `{s}` here, a function of the number type", .{ try s.missing(c), go, try bitsCall(c, float, from, if (from) "n" else "x") }));
 }
 
-/// Rust's `x.to_bits()` on a float: `f64.to_bits(x)`.
+/// Rust's `mem::transmute(x)` of a float, or of an integer where a float is wanted: its
+/// bits read, `f64.to_bits(x)`, or the float made of them, `f64.from_bits(n)`.
+fn transmuteBits(c: *Checker, s: Shape) habits.Error!bool {
+    if (s.args.len != 1) return false;
+    const t = try c.argAloneType(s.args[0]);
+    if (!t.isNumber()) return false;
+    const want = s.want orelse .err;
+    const from = !t.isFloat();
+    // An integer becomes the float of its width only where a float is wanted; else the fix
+    // is words, as it may be meant as another integer.
+    const float = if (!from) t else if (want.isFloat()) want else t.bitsPair() orelse return false;
+    if (from and float.bitsPair().? != t) return false;
+    if (!from and want != .err and want != float.bitsPair().?) return false;
+    const message = try c.print("{s}: a value isn't reinterpreted as another type; {s}", .{ try s.missing(c), try bitsWay(c, float, from) });
+    const call = try bitsCall(c, float, from, c.source(s.args[0]));
+    if (from and !want.isFloat()) {
+        try c.report(s.name_at, "unknown-function", message, try c.print("for the float of its bits, write `{s}`; for another integer, convert it, as in `i64.wrap({s})`", .{ call, c.source(s.args[0]) }));
+        return true;
+    }
+    try c.reportEdit(s.name_at, "unknown-function", message, s.edit(call));
+    return true;
+}
+
+/// Rust's `x.to_bits()` on a float, and `x.bits()`: `f64.to_bits(x)`.
 fn toBits(c: *Checker, e: *const ast.Expr, t: Type) habits.Error!bool {
     const call = e.kind.method_call;
-    if (!t.isFloat() or !std.mem.eql(u8, call.name.text, "to_bits")) return false;
+    if (!t.isFloat() or !isOneOf(call.name.text, &.{ "to_bits", "bits" })) return false;
     for (call.args) |a| try c.argAlone(a);
     const x = try c.text(call.object);
     const message = try c.print("`{s}` is {f}, which has no functions attached to it: {s}", .{ x, diag.an(try c.tn(t)), try bitsWay(c, t, false) });
