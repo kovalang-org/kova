@@ -15,6 +15,7 @@ const isOneOf = @import("../helpers.zig").isOneOf;
 const needsContext = @import("../helpers.zig").needsContext;
 const stripParens = @import("../helpers.zig").stripParens;
 const TypeRow = @import("types.zig").TypeRow;
+const formats = @import("formats.zig");
 const TypeFix = @import("types.zig").TypeFix;
 
 pub const type_rows = [_]TypeRow{
@@ -43,6 +44,12 @@ pub const call_rows = [_]habits.Row{
     // A panic caught in a test, as Go's `recover` in a helper or Rust's `catch_unwind`:
     // `testing::expect_panic(f)`, `testing::should_panic(…)`.
     .{ .module = "std::testing", .handler = expectPanic },
+    // Failing the test that runs: Go's `t.Fatal(…)`, `t.Errorf(…)` and `t.FailNow()`, tape's
+    // and ava's `t.fail(…)`, JUnit's `fail(…)` and `Assert.fail(…)`, pytest's `pytest.fail(…)`,
+    // unittest's `self.fail(…)`, and `testing::fail(…)` or `testing::fatal(…)`.
+    .{ .qualifiers = &.{"t"}, .names = &(fails_test ++ .{ "error", "errorf" }), .loose = true, .handler = failTest },
+    .{ .qualifiers = &.{ "", "pytest", "Assert", "Assertions", "self" }, .names = &fails_test, .loose = true, .handler = failTest },
+    .{ .module = "std::testing", .names = &fails_test, .loose = true, .handler = failTest },
     // `Point(a)`: a struct made the way another language constructs one.
     .{ .qualifiers = &.{""}, .handler = construct },
     // `MAX_SIZE()`: a function named as C names a constant.
@@ -171,6 +178,52 @@ fn expectPanic(c: *Checker, s: Shape) habits.Error!bool {
     else
         try c.print("write a test whose header says so, `test \"…\" panics {s} {{`, with the start of the message, and the code that panics in its body", .{message});
     try c.report(s.missingAt(), "unknown-function", try c.print("{s}: a panic can't be caught, as it ends the process, so a test that expects one says so in its header and passes only if it ends in that panic", .{try s.missing(c)}), fix);
+    return true;
+}
+
+/// The names, loose (see `habits.Row`), that fail the test that runs, whatever qualifies
+/// them: JUnit's `fail(…)`, Go's `t.Fatal(…)`, `t.FailNow()`. Other names that start with
+/// `fail`, as `fail_next`, would make a call fail (`net.isFailureHabit`).
+const fails_test = [_][]const u8{ "fail", "failnow", "fatal", "fatalf" };
+
+/// Whether `name` fails the test that runs (see `fails_test`).
+pub fn failsTest(name: []const u8) bool {
+    for (fails_test) |w| if (habits.eqlLoose(name, w)) return true;
+    return false;
+}
+
+/// A call that fails the test that runs, as Go's `t.Fatalf(…)` or `testing::fail(…)`: a
+/// test fails by `panic(…)`, so the fix is that line, an edit where the call is a statement
+/// and its message translates, as one string literal, a `String` or Go's values and format
+/// string (`fatalf`, `errorf`: a format string, as `fmt.Sprintf`'s; Go's others: values,
+/// as `fmt.Sprintln`'s); Go's `t.Error`, which goes on, gets the same: a test fails where
+/// either runs, and only the failures after it go unreported, since a test ends at its
+/// first. Words in a test that `panics`, where the panic could be the one it expects and
+/// pass it. A bare `fail(…)` outside a test file is another habit, a program's own stop.
+fn failTest(c: *Checker, s: Shape) habits.Error!bool {
+    if (s.form == .bare and !c.file.is_test_file) return false;
+    const a = try c.argsAlone(s.args);
+    const go = std.mem.eql(u8, s.qualifier, "t");
+    const goes_on = go and std.ascii.startsWithIgnoreCase(s.name, "error");
+    const format = std.ascii.endsWithIgnoreCase(s.name, "f");
+    const panics = if (c.header) |h| if (h.test_decl) |t| t.panics else null else null;
+    const message = try c.print("{s}: a test fails by `panic(\"…\")`, which ends it there and names its line{s}; a failed `testing::expect_eq` ends it the same way and shows both values", .{ try s.missing(c), if (goes_on) ", as Go's `t.Fatal` does: nothing fails a test and goes on" else "" });
+    if (panics) |p| {
+        try c.report(s.missingAt(), "unknown-function", message, try c.print("this test passes on a panic whose message starts with {s}, so write `panic(\"…\")` with what went wrong, in words that don't start that way", .{p.written}));
+        return true;
+    }
+    const statement = if (c.statement.current) |cur| cur == .expr and stripParens(cur.expr) == s.e else false;
+    const literal: ?[]const u8 = if (!statement or s.args.len == 0)
+        null
+    else if (s.args.len == 1 and !format and formats.body(c, s.args[0]) != null)
+        c.source(stripParens(s.args[0]))
+    else if (go or format or (s.args.len == 1 and a.types[0] == .string))
+        try formats.text(c, s.args, a.types, if (format) .percent else .none, "")
+    else
+        null;
+    if (literal) |l| {
+        try c.reportEdit(s.missingAt(), "unknown-function", message, s.edit(try c.print("panic({s})", .{l})));
+    } else try c.report(s.missingAt(), "unknown-function", message, "write `panic(\"…\")` with what went wrong, as in `panic(\"the parse failed\")`; to compare a value with the one wanted, `testing::expect_eq(got, want)`, and to check an error, `testing::expect_err(result, want)`");
     return true;
 }
 

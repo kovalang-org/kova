@@ -8,6 +8,7 @@ const Checker = @import("../../checker.zig").Checker;
 const habits = @import("../habits.zig");
 const Shape = habits.Shape;
 const FileHabit = @import("io.zig").FileHabit;
+const failsTest = @import("basics.zig").failsTest;
 const isOneOf = @import("../helpers.zig").isOneOf;
 const lastName = @import("../tables.zig").lastName;
 const pastOwn = @import("../helpers.zig").pastOwn;
@@ -91,12 +92,13 @@ fn failNext(c: *Checker, s: Shape) habits.Error!bool {
 }
 
 /// Whether `name` would make the next calls fail on a simulated world, as
-/// `testing::fail_next(…)` or `io->inject_error(…)`.
+/// `testing::fail_next(…)` or `io->inject_error(…)`; `fail` and `fatal`, which fail the
+/// test that runs, aren't (`basics.failsTest`).
 pub fn isFailureHabit(name: []const u8) bool {
     var buf: [32]u8 = undefined;
     if (name.len > buf.len) return false;
     const lower = std.ascii.lowerString(&buf, name);
-    return std.mem.startsWith(u8, lower, "fail") or std.mem.indexOf(u8, lower, "inject") != null;
+    return (std.mem.startsWith(u8, lower, "fail") and !failsTest(name)) or std.mem.indexOf(u8, lower, "inject") != null;
 }
 
 /// Whether `name` would script a server on a simulated world, as `io->serve(url, …)`.
