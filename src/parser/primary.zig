@@ -594,8 +594,15 @@ pub fn parsePrimary(p: *Parser) Error!*Expr {
         .kw_match => return p.parseMatch(),
         .pipe, .pipe_pipe => return p.parsePipes(),
         .kw_fn => return p.parseAnon(),
-        // `.Add`, a variant without its enum, which the checker reports with the fix.
-        .dot => if (p.peekNext().tag == .ident) {
+        // Swift's `.Rect(w, h)`, a variant called: read as `Rect(w, h)` from the `.`, as
+        // a variant written without its enum and called, which the checker reports.
+        .dot => if (p.peekNext().tag == .ident and ast.isTypeShaped(p.text(p.peekNext())) and p.tokens[p.pos + 2].tag == .l_paren) {
+            _ = p.advance();
+            const made = try parsePrimary(p);
+            made.start = t.start;
+            return made;
+        } else if (p.peekNext().tag == .ident) {
+            // `.Add`, a variant without its enum, which the checker reports with the fix.
             _ = p.advance();
             const n = p.advance();
             return p.newExpr(t.start, n.end, .{ .dot_variant = .{ .text = p.text(n), .start = n.start } });

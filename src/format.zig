@@ -1571,8 +1571,10 @@ const Formatter = struct {
             .call => |c| {
                 const is_conversion = Type.fromName(c.callee.text) != null or std.mem.startsWith(u8, c.callee.text, "[");
                 var callee: std.ArrayList(Doc) = .empty;
-                // JavaScript's `new X(…)`, which the checker reports, as written.
-                if (e.start < c.callee.start) try callee.appendSlice(f.arena, &.{ try f.token(.ident), .{ .text = " " } });
+                // JavaScript's `new X(…)` and Swift's `.x(…)`, which the checker reports, as written.
+                if (e.start < c.callee.start) {
+                    if (f.next().tag == .dot) try callee.append(f.arena, try f.token(.dot)) else try callee.appendSlice(f.arena, &.{ try f.token(.ident), .{ .text = " " } });
+                }
                 try f.typeName(&callee, c.callee.text);
                 try f.typeArgs(&callee, c.type_args);
                 return f.save(.list, &.{ list(callee.items), try f.argList(c.args, !is_conversion, e.end) });

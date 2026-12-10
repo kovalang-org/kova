@@ -1562,6 +1562,25 @@ fn exprOf(c: *Checker, e: *const ast.Expr, want: ?Type) error{OutOfMemory}!*C.Ex
         },
         .binary => |b| return c.binary(e, b.op, b.op_start, b.lhs, b.rhs, want),
         .call => |call| {
+            // A variant called without its enum, as Rust's `Rect(1, 2)` after `use Shape::*`
+            // where its enum is expected, or Swift's `.Rect(1, 2)`, which the `.` makes no
+            // type's or function's call, of the one enum with the variant too.
+            const dotted = c.src.text[e.start] == '.';
+            if (ast.isTypeShaped(call.callee.text) and (dotted or !c.namesType(call.callee.text)) and findFn(c, call.callee.text) == null and c.findLocal(call.callee.text) == null) {
+                const hint = if (want) |w| if (w.isOptional()) w.item() else w else null;
+                const of = if (dotted) @import("match.zig").variantEnum(c, call.callee.text, hint) else if (hint) |h| if (h.namedIndex()) |s| if (c.table.types()[s].variant(call.callee.text) != null) s else null else null else null;
+                if (of) |s| {
+                    const r = c.table.types()[s].variantRecord(c.table.types()[s].variant(call.callee.text).?);
+                    try variantCalled(c, e, call.callee.start, c.src.text[e.start .. call.callee.start + call.callee.text.len], try c.named(r), r, call.args);
+                    return c.err_expr;
+                }
+                // Two enums or none have the variant.
+                if (dotted) {
+                    for (call.args) |a| try argAlone(c, a);
+                    try c.bareVariant(e, call.callee.text, hint);
+                    return c.err_expr;
+                }
+            }
             if (Type.fromName(call.callee.text) != null) return c.conversion(e, call.callee, call.args);
             if (isArrayType(call.callee.text)) return c.arrayConversion(call.callee, call.args);
             if (numeric.paramNamed(c, call.callee.text)) |t| return numeric.conversion(c, t, call.callee, call.args);
@@ -2196,7 +2215,7 @@ pub fn valueExample(c: *Checker, t: Type) error{OutOfMemory}![]const u8 {
 /// optional. C's and Zig's `undefined` as a variable's value, memory left unset, is a
 /// starting value written out; anywhere else, as an argument or in a comparison, it is
 /// read as the absent value the others are, which needs an optional type.
-fn nullWord(c: *Checker, e: *const ast.Expr, name: []const u8, want: ?Type) !void {
+pub fn nullWord(c: *Checker, e: *const ast.Expr, name: []const u8, want: ?Type) !void {
     const absent = try c.print("there is no `{s}`: the absent value of an optional is `null`", .{name});
     const unset = std.mem.eql(u8, name, "undefined") and startsVariable(c, e);
     const w = want orelse .err;
@@ -2297,6 +2316,17 @@ pub fn literalOf(c: *Checker, r: Record) ![]const u8 {
     const values = try c.arena.alloc([]const u8, r.fields.len);
     @memset(values, "…");
     return c.writeFields(try c.named(r), r.fields, values);
+}
+
+/// Reports `e`, the variant `r` called with `args` as a function, written `written` at
+/// `at`: its value is a literal of its fields, or its name alone, written `full`.
+pub fn variantCalled(c: *Checker, e: *const ast.Expr, at: u32, written: []const u8, full: []const u8, r: Record, args: []const *ast.Expr) !void {
+    if (r.fields.len > 0) {
+        const message = try c.print("`{s}` is a variant, not a function: its value is a literal that gives each field by name", .{written});
+        return c.reportFix(at, "variant-call", message, try positionalLiteral(c, e, full, r, args));
+    }
+    for (args) |a| try argAlone(c, a);
+    try c.reportEdit(at, "variant-call", try c.print("`{s}` is a variant, not a function, so it takes no parentheses", .{written}), .of(e, full));
 }
 
 /// The fix for `e`, `name(args)`: the struct or variant `r` called, as a constructor is

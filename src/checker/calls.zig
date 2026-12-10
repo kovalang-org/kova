@@ -1909,15 +1909,8 @@ fn methodCallAs(c: *Checker, e: *const ast.Expr, want: ?Type) !ResolvedMethod {
             return .{};
         }
         if (c.table.types()[s].variant(name)) |v| {
-            const r = c.table.types()[s].variantRecord(v);
-            if (r.fields.len > 0) {
-                const written = try c.print("{s}.{s}", .{ object.kind.name, name });
-                const message = try c.print("`{s}` is a variant, not a function: its value is a literal that gives each field by name", .{written});
-                try c.reportFix(call.name.start, "variant-call", message, try @import("exprs.zig").positionalLiteral(c, e, written, r, call.args));
-            } else {
-                for (call.args) |a| try c.argAlone(a);
-                try c.reportEdit(call.name.start, "variant-call", try c.print("`{s}.{s}` is a variant, not a function, so it takes no parentheses", .{ object.kind.name, name }), .of(e, try c.print("{s}.{s}", .{ object.kind.name, name })));
-            }
+            const written = try c.print("{s}.{s}", .{ object.kind.name, name });
+            try @import("exprs.zig").variantCalled(c, e, call.name.start, written, written, c.table.types()[s].variantRecord(v), call.args);
             return .{};
         }
         if (c.table.findAttached(s, name) == null and !c.ifaceFunction(ty, name)) if (try c.operatorCall(e, null, ty)) return .{};

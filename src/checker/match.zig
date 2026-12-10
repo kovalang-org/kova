@@ -23,6 +23,7 @@ const needsContext = @import("helpers.zig").needsContext;
 const Nearest = @import("helpers.zig").Nearest;
 const stripParens = @import("helpers.zig").stripParens;
 const callFree = @import("helpers.zig").callFree;
+const isOneOf = @import("helpers.zig").isOneOf;
 const handlePointer = @import("helpers.zig").handlePointer;
 const holdsPointer = @import("helpers.zig").holdsPointer;
 const literalValue = @import("loops.zig").literalValue;
@@ -299,6 +300,9 @@ const MatchParts = struct {
     /// On an optional, what each arm shows of it: null in a `null` arm, not null in an arm
     /// of its values; null for an arm that groups both.
     tests: []const ?Tests = &.{},
+    /// On an enum, the variant each arm narrows its subject to: that of its sole pattern,
+    /// whatever the other arms' patterns, else null.
+    narrows: []const ?u32 = &.{},
 };
 
 const MatchHead = struct {
@@ -417,15 +421,11 @@ fn wouldBind(c: *Checker, e: *const ast.Expr) !void {
 
 /// Notes that arm `k` of the match `e` narrows its subject to one variant, when it does.
 fn narrowArm(c: *Checker, e: *const ast.Expr, parts: MatchParts, k: usize) !void {
-    const h = parts.checked orelse return;
-    if (h.alternatives[k].len != 1) return;
-    const t = h.subject.type.namedIndex() orelse return;
-    if (!c.table.types()[t].isEnum()) return;
-    const pattern_ = h.alternatives[k][0];
-    if (pattern_ != .values) return;
+    if (k >= parts.narrows.len) return;
+    const index = parts.narrows[k] orelse return;
     const path = (try c.pathOf(e.kind.match.subject)).narrowable();
     const arm = try c.arena.create(C.VariantArm);
-    arm.* = .{ .index = @intCast(pattern_.values.min) };
+    arm.* = .{ .index = index };
     try c.flow.notes.append(c.arena, .{ .kind = .variant, .variant = arm, .path = path, .test_ = e, .by = .matched });
 }
 
@@ -791,6 +791,24 @@ fn nullArm(m: ast.Match) ?ast.Match.Arm {
     for (m.arms) |a| for (a.patterns) |p| if (isNullPattern(p)) return a;
     return null;
 }
+
+/// Whether `m` has two arms of one pattern each, one of them `null` or another word
+/// for it, as Rust's `None`, or Rust's `Some(v)` and then `_`, whose `_` is its `None`.
+fn nullPair(m: ast.Match) bool {
+    if (m.arms.len != 2) return false;
+    for (m.arms) |arm| if (arm.patterns.len != 1 or arm.patterns[0].kind != .value) return false;
+    const first = stripParens(m.arms[0].patterns[0].kind.value);
+    const second = stripParens(m.arms[1].patterns[0].kind.value);
+    if (first.kind == .call and std.mem.eql(u8, first.kind.call.callee.text, "Some") and second.kind == .name and std.mem.eql(u8, second.kind.name, "_")) return true;
+    for ([_]*const ast.Expr{ first, second }) |p| {
+        if (p.kind == .null) return true;
+        if (p.kind == .name and isOneOf(p.kind.name, &null_words)) return true;
+    }
+    return false;
+}
+
+/// Other languages' words for `null`, as patterns.
+const null_words = [_][]const u8{ "None", "nil", "nullptr" };
 
 fn isNullPattern(p: ast.Pattern) bool {
     return p.kind == .value and stripParens(p.kind.value).kind == .null;
@@ -1333,6 +1351,14 @@ fn matchArms(c: *Checker, e: *const ast.Expr) !MatchParts {
     // Whether a pattern has an error after which its values still count, so that the
     // check that every value is covered gives no error of its own.
     var reported = false;
+    // On an optional, whether the `match` is one arm for null and one for the rest, which
+    // is an `if`, and whether a pattern's fix has said so, which leaves no `null` to add.
+    const pair = optional != null and nullPair(m);
+    var to_if = false;
+    // On an enum, the variant each arm narrows its subject to: that of its sole pattern,
+    // whatever the other arms' patterns, or where the arm stands among them.
+    const narrows = try c.arena.alloc(?u32, if (domain == .variants) m.arms.len else 0);
+    @memset(narrows, null);
     for (m.arms, reachable, alternatives, 0..) |arm, *arm_live, *alts, k| {
         var takes_null = false;
         var takes_values = false;
@@ -1349,8 +1375,14 @@ fn matchArms(c: *Checker, e: *const ast.Expr) !MatchParts {
         // Check every alternative for coverage.
         for (arm.patterns, 0..) |pat, n| {
             const line = c.src.lineCol(pat.start).line;
-            const p = if (isNullPattern(pat)) try nullPattern(c, m, arm, n, optional != null, t) else try pattern(c, pat, t, m.subject, &strings);
+            const errors = c.diags.items.items.len;
+            const p = if (isNullPattern(pat)) try nullPattern(c, m, arm, n, optional != null, t) else try pattern(c, pat, t, if (optional) |o| .{ .type = o.type, .last = k + 1 == m.arms.len, .alone = pair } else null, m.subject, &strings);
             if (p == .null) takes_null = true else if (p != .bad) takes_values = true;
+            // Another language's pattern that matches what it means, as Rust's `None`.
+            const habit = p != .bad and c.erredSince(errors);
+            if (habit) reported = true;
+            if (habit and pair and p == .wildcard) to_if = true;
+            if (narrows.len > 0 and arm.patterns.len == 1 and p == .values and p.values.min == p.values.max) narrows[k] = @intCast(p.values.min);
             if (p == .values and pat.kind == .range and p.values.min == p.values.max) {
                 const one = try c.text(pat.kind.range.start.?);
                 try c.reportEdit(pat.start, "one-value-range", try c.print("`{s}` holds one value: a range in a pattern has more than one", .{c.src.text[pat.start..pat.end]}), .{ .start = pat.start, .end = pat.end, .text = one });
@@ -1389,7 +1421,8 @@ fn matchArms(c: *Checker, e: *const ast.Expr) !MatchParts {
                     state = if (p == .wildcard) .wildcard else .{ .values = values };
                 }
             }
-            if (p == .wildcard and wildcard == null) {
+            // Rust's `Some(v)` before its `None` is a `_` written out of place: it has had its error.
+            if (p == .wildcard and wildcard == null and !habit) {
                 wildcard = line;
                 wildcard_at = pat;
                 wildcard_arm = k;
@@ -1400,14 +1433,14 @@ fn matchArms(c: *Checker, e: *const ast.Expr) !MatchParts {
         if (optional != null) tests[k] = if (takes_null == takes_values) null else if (takes_null) .{ .none_true = tested, .some_true = result, .all = both } else .{ .some_true = tested, .none_true = result, .all = both };
     }
     for (m.arms, reachable) |arm, live| if (!live) try c.match.dead_arms.append(c.arena, arm.patterns[0].start);
-    const failed: MatchParts = .{ .checked = null, .reachable = reachable, .tests = tests };
+    const failed: MatchParts = .{ .checked = null, .reachable = reachable, .tests = tests, .narrows = narrows };
     if (!m.skipped and wildcard != null and wildcard_arm + 1 < m.arms.len) {
         try wildcardLast(c, m.arms[wildcard_arm..]);
         return failed;
     }
     if (bad or m.skipped) return failed;
     // `_` never takes null: a `match` on an optional names it.
-    const null_missing = optional != null and null_line == null;
+    const null_missing = optional != null and null_line == null and !to_if;
     if (wildcard == null) {
         const gaps = try covered.missing(c.arena, all);
         if (gaps.len > 0) {
@@ -1428,7 +1461,7 @@ fn matchArms(c: *Checker, e: *const ast.Expr) !MatchParts {
     }
     const bytes = try c.arena.alloc([]const u8, strings.items.len);
     for (strings.items, bytes) |s, *b| b.* = s.bytes;
-    return .{ .checked = .{ .subject = subject, .alternatives = alternatives, .strings = bytes, .optional = optional }, .reachable = reachable, .tests = tests };
+    return .{ .checked = .{ .subject = subject, .alternatives = alternatives, .strings = bytes, .optional = optional }, .reachable = reachable, .tests = tests, .narrows = narrows };
 }
 
 /// Whether a `match` works on a value of type `t`: an integer, a `String` or an enum.
@@ -1583,8 +1616,9 @@ fn onePattern(v: u32) Pattern {
 }
 
 /// Checks a pattern of a `match` on a value of type `t`, an enum, a number or a
-/// `String`. `subject` is the value matched, for a fix. Record strings in `strings`.
-fn pattern(c: *Checker, p: ast.Pattern, t: Type, subject: *const ast.Expr, strings: *std.ArrayList(MatchString)) !Pattern {
+/// `String`, which an optional holds when the `match` is on one, as `optional` says.
+/// `subject` is the value matched, for a fix. Record strings in `strings`.
+fn pattern(c: *Checker, p: ast.Pattern, t: Type, optional: ?OptionalArm, subject: *const ast.Expr, strings: *std.ArrayList(MatchString)) !Pattern {
     // C's `Color->Red`, `u32->MAX`: a pattern's field is read by no `fieldRead`.
     switch (p.kind) {
         .range => |r| for ([_]?*const ast.Expr{ r.start, r.end }) |bound| if (bound) |b| if (stripParens(b).kind == .field) try c.arrowField(stripParens(b)),
@@ -1598,11 +1632,67 @@ fn pattern(c: *Checker, p: ast.Pattern, t: Type, subject: *const ast.Expr, strin
         },
         .value => |v| {
             const e = stripParens(v);
-            if (e.kind == .name and std.mem.eql(u8, e.kind.name, "_")) return .wildcard;
-            if (t == .string) return stringPattern(c, e, subject, strings);
-            return if (t.isInt()) numberPattern(c, e, t, subject) else variantPattern(c, e, t.namedIndex().?, subject);
+            if (optional) |o| if (try optionalHabit(c, e, t, o, subject, strings)) |habit| return habit;
+            return valuePattern(c, e, t, subject, strings);
         },
     }
+}
+
+fn valuePattern(c: *Checker, e: *const ast.Expr, t: Type, subject: *const ast.Expr, strings: *std.ArrayList(MatchString)) !Pattern {
+    if (e.kind == .name and std.mem.eql(u8, e.kind.name, "_")) return .wildcard;
+    if (t == .string) return stringPattern(c, e, subject, strings);
+    return if (t.isInt()) numberPattern(c, e, t, subject) else variantPattern(c, e, t.namedIndex().?, subject);
+}
+
+/// A pattern's arm of a `match` on an optional: the optional's type, whether the arm is
+/// the last, and whether the `match` is this arm and one for null, which is an `if`.
+const OptionalArm = struct { type: Type, last: bool, alone: bool };
+
+/// Reports `e`, a pattern of a `match` on `subject`, an optional that holds a `t`, in
+/// `arm`, where it is another language's way to match one: Rust's `Some(v)` or `None`,
+/// or another word for `null`. It matches what it means, so the other arms are checked
+/// as ever: `Some(v)` is `_`, though Rust's is often before its `None`. Null for any
+/// other pattern.
+fn optionalHabit(c: *Checker, e: *const ast.Expr, t: Type, arm: OptionalArm, subject: *const ast.Expr, strings: *std.ArrayList(MatchString)) !?Pattern {
+    const own = if (t.namedIndex()) |s| c.table.types()[s] else null;
+    switch (e.kind) {
+        .name => |n| for (null_words) |word| {
+            if (!std.mem.eql(u8, n, word) or c.findConst(n) != null) continue;
+            if (own) |info| if (info.variant(n) != null) return null;
+            try @import("exprs.zig").nullWord(c, e, n, arm.type);
+            return .null;
+        },
+        .call => |call| if (std.mem.eql(u8, call.callee.text, "Some") and call.args.len == 1 and @import("exprs.zig").findFn(c, "Some") == null) {
+            if (own) |info| if (info.variant("Some") != null) return null;
+            const message = try c.print("there is no `Some`: a pattern of a `match` on {f} matches the value it holds as it is", .{diag.an(try c.tn(arm.type))});
+            const inner = stripParens(call.args[0]);
+            const every = inner.kind == .name and !ast.isTypeShaped(inner.kind.name) and c.findConst(inner.kind.name) == null;
+            if (!every) {
+                // `Some(7)` is `7`, once `7` is a pattern of a `t`.
+                const p = try valuePattern(c, inner, t, subject, strings);
+                if (p != .bad) try c.reportEdit(call.callee.start, "some", message, .of(e, c.source(inner)));
+                return p;
+            }
+            const n = inner.kind.name;
+            if (std.mem.eql(u8, n, "_") and arm.last and !arm.alone) {
+                try c.reportEdit(call.callee.start, "some", message, .of(e, "_"));
+                return .wildcard;
+            }
+            const local = (try c.pathOf(subject)).narrowable().local != null;
+            const name = if (local) c.source(stripParens(subject)) else try c.freshNamed("matched");
+            const first = if (local) "write " else try c.print("name the subject first, `let {s} = {s}`, then write ", .{ name, c.source(subject) });
+            const form = if (arm.alone)
+                try c.print("`if {s} == null {{ … }} else {{ … }}` in place of the `match`, with the other arm's body in the `if` and this arm's in the `else`", .{name})
+            else
+                try c.print("{s}`_`, which matches every value but `null`{s}", .{ if (local) "" else try c.print("`match {s}` and ", .{name}), if (arm.last) "" else ", in the last arm" });
+            const outer = if (c.findLocal(n) != null) try c.print("; the arm's `{s}` is the `{s}` declared before the match, not the value", .{ n, n }) else "";
+            const read = if (std.mem.eql(u8, n, "_")) "" else try c.print(", and read `{s}` for `{s}` {s}, where it is {f}{s}", .{ name, n, if (arm.alone) "there" else "in the arm", diag.an(try c.tn(t)), outer });
+            try c.report(call.callee.start, "some", message, try c.print("{s}{s}{s}", .{ first, form, read }));
+            return .wildcard;
+        },
+        else => {},
+    }
+    return null;
 }
 
 /// Checks a pattern of a `match` on `subject`, a `String`: a string literal with no
@@ -1896,9 +1986,11 @@ fn variantPattern(c: *Checker, e: *const ast.Expr, s: u32, subject: *const ast.E
                 return variantCall(c, e, call.name.start, try c.print("`{s}` is a variant, not a function: a pattern is just the variant name", .{try c.named(info.variantRecord(v))}), v, s, call.args, subject);
             }
         },
-        // The same with the variant alone, `Circle(r)`, as after Rust's `use Shape::*`.
+        // The same with the variant alone, `Circle(r)`, as after Rust's `use Shape::*`, or
+        // `.Circle(r)`, as Swift's.
         .call => |call| if (info.variant(call.callee.text)) |v| if (c.findLocal(call.callee.text) == null) {
-            return variantCall(c, e, call.callee.start, try c.print("`{s}` is a variant of `{s}`, not a function: a pattern is just the variant's full name", .{ call.callee.text, try c.named(info) }), v, s, call.args, subject);
+            const written = c.src.text[e.start .. call.callee.start + call.callee.text.len];
+            return variantCall(c, e, call.callee.start, try c.print("`{s}` is a variant of `{s}`, not a function: a pattern is just the variant's full name", .{ written, try c.named(info) }), v, s, call.args, subject);
         },
         // A destructuring `Shape.Circle{ r: x }`, which `removedHabits` has reported: it
         // matches as its variant, so the arm is still checked.
@@ -2024,13 +2116,17 @@ pub fn variantList(c: *Checker, info: TypeInfo) ![]const u8 {
     return c.print("the variant{s} of `{s}` {s} {s}", .{ if (variants.len == 1) "" else "s", try c.named(info), if (variants.len == 1) "is" else "are", list.items });
 }
 
-/// Reports a variant written without its enum, `.Add` or `Add` at `e`, with the fix that
-/// names the enum.
+/// Reports a variant written without its enum, `.Add` or `Add` at `e`, or called, as
+/// `.Add(x)`, with the fix that names the enum.
 pub fn bareVariant(c: *Checker, e: *const ast.Expr, name: []const u8, want: ?Type) !void {
-    const written = if (e.kind == .dot_variant) try c.print(".{s}", .{name}) else name;
+    const written = switch (e.kind) {
+        .dot_variant => try c.print(".{s}", .{name}),
+        .call => |call| c.src.text[e.start .. call.callee.start + call.callee.text.len],
+        else => name,
+    };
     const message = try c.print("a variant is written after the name of its enum, and `{s}` doesn't name one", .{written});
     const enums = try variantEnums(c, name, want);
-    if (enums.len == 1) return c.reportEdit(e.start, "bare-variant", message, .of(e, try c.print("{s}.{s}", .{ enums[0], name })));
+    if (enums.len == 1 and e.kind != .call) return c.reportEdit(e.start, "bare-variant", message, .of(e, try c.print("{s}.{s}", .{ enums[0], name })));
     const fix = try variantFix(c, name, want) orelse try c.print("no enum of this module has a variant `{s}`: add it to one, and write that enum's name before it", .{name});
     try c.report(e.start, "bare-variant", message, fix);
 }
@@ -2044,11 +2140,29 @@ fn variantEnums(c: *Checker, name: []const u8, want: ?Type) ![]const []const u8 
     };
     var found: std.ArrayList([]const u8) = .empty;
     for (c.table.types()[0..c.table.decls]) |t| {
-        if (t.variant(name) == null or (t.in_test_file and !c.file.is_test_file) or !seesType(c.src, t)) continue;
+        if (!seesVariant(c, t, name)) continue;
         // A generic enum is written with its type arguments, which its parameters stand for.
         try found.append(c.arena, if (t.generic != null) try c.print("{s}<{s}>", .{ try c.named(t), try typeArgsText(c.arena, c.table.types(), t.args, c.src) }) else try c.named(t));
     }
     return found.items;
+}
+
+/// The one enum `variantEnums` finds for the variant `name`, when it isn't generic: null
+/// when there are none or several.
+pub fn variantEnum(c: *Checker, name: []const u8, want: ?Type) ?u32 {
+    if (want) |w| if (w.namedIndex()) |s| if (c.table.types()[s].variant(name) != null and seesType(c.src, c.table.types()[s])) return s;
+    var one: ?u32 = null;
+    for (c.table.types()[0..c.table.decls], 0..) |t, i| {
+        if (!seesVariant(c, t, name)) continue;
+        if (one != null or t.generic != null) return null;
+        one = @intCast(i);
+    }
+    return one;
+}
+
+/// Whether `t` is an enum with the variant `name` that this body can name.
+fn seesVariant(c: *Checker, t: TypeInfo, name: []const u8) bool {
+    return t.variant(name) != null and !(t.in_test_file and !c.file.is_test_file) and seesType(c.src, t);
 }
 
 /// The fix for the variant `name` written without its enum, in words (see
