@@ -40,6 +40,7 @@ const ast = @import("ast.zig");
 const diag = @import("diag.zig");
 const c_header = @import("c_header.zig");
 const c_names = @import("checker/c_names.zig");
+const short_decl = @import("checker/short_decl.zig");
 const C = @import("checked.zig");
 const lexer = @import("lexer.zig");
 const instances = @import("instances.zig");
@@ -921,8 +922,8 @@ pub fn check(arena: Allocator, input: []const Unit, std_modules: []const []const
     // what it calls: whether a test reaches its type is known only once the instances are
     // made, from bodies checked. The errors in the body of any other function are marked,
     // but a missing import stays an error: it is the file's, reported at its first use; and
-    // so does Go's `for … := range`, syntax the parse reads only for the checker to pick its
-    // fix by the type, as a parse error does.
+    // so do Go's `for … := range` and `x := v`, syntax the parse reads only for the checker
+    // to pick its fix, as a parse error does.
     const kept = try arena.dupe(bool, reached);
     try roots.appendSlice(arena, table.implementing);
     try walk(arena, kept, &roots, fn_calls, null, functions.items);
@@ -931,7 +932,7 @@ pub fn check(arena: Allocator, input: []const Unit, std_modules: []const []const
         if (r) continue;
         // The function as its own file writes it, where its body's errors are.
         for (diags.items.items[span[0]..span[1]]) |*d| {
-            if (!std.mem.eql(u8, d.name, "missing-import") and !std.mem.eql(u8, d.name, "range-loop")) d.unreached = ownName(sig);
+            if (!isOneOf(d.name, &.{ "missing-import", "range-loop", short_decl.name })) d.unreached = ownName(sig);
         }
     }
 
@@ -1860,6 +1861,9 @@ pub const Checker = struct {
         discard: bool = false,
         /// Offset of the `var` of a local declared with one.
         var_start: ?u32 = null,
+        /// Declared with Go's `x := v`, reported once the body is checked, when whether it
+        /// changes says `let` or `var`.
+        short_decl: ?short_decl.Pending = null,
         /// The end of the declaration of a local.
         decl_end: u32 = 0,
         /// The text of the call that is the local's value, if it is one.
@@ -2065,8 +2069,9 @@ pub const Checker = struct {
         /// `%`, which would take its left side first, before `.` or `[`, and beside a bitwise
         /// operator, which takes no arithmetic beside it unparenthesised.
         product: bool = false,
-        /// A signature fragment, not an expression to parenthesize in its context.
-        header_fragment: bool = false,
+        /// A piece of a signature or of a statement, as the `let x =` of one, not an
+        /// expression to parenthesize in its context.
+        fragment: bool = false,
         /// Each `let` and `var` it writes was typed where it was built (see `Fix.typed`).
         typed: bool = false,
         /// Code of the file the fix keeps as it is, as `x` in `i64.parse(x)` for `atoi(x)`:
@@ -2180,7 +2185,7 @@ pub const Checker = struct {
             (before.len > 0 and std.mem.indexOfScalar(u8, "*/%", before[before.len - 1]) != null) or (after.len > 0 and (after[0] == '.' or after[0] == '[')) or bitwiseBeside(before, after)
         else
             afterOperator(before) or beforeOperator(after);
-        if (!e.header_fragment and wrap and writesOperator(e.text, kept, e.keep != null, e.after)) {
+        if (!e.fragment and wrap and writesOperator(e.text, kept, e.keep != null, e.after)) {
             if (e.keep != null) {
                 e.text = try c.print("({s}", .{e.text});
                 e.after = try c.print("{s})", .{e.after});
@@ -2435,6 +2440,8 @@ pub const Checker = struct {
                 try c.warnUnusedOwn(@intCast(i));
                 continue;
             }
+            // Go's `x := v`: an error, so in code that can't be reached too.
+            if (l.short_decl != null) try short_decl.report(c, l);
             if (l.discard or l.in_unreachable_code) continue;
             // A value held only for its drop, never held: an error, not a warning.
             if (try c.heldEnd(@intCast(i))) continue;
@@ -2502,7 +2509,7 @@ pub const Checker = struct {
                 continue;
             };
             if (l.reads > 0) {
-                if (l.var_start) |at| if (l.writes == 0 and l.type != .err) {
+                if (l.var_start) |at| if (l.writes == 0 and l.type != .err and l.short_decl == null) {
                     try c.warn(at, "unchanged-var", try c.print("`{s}` is declared with `var`, but never changes", .{name}), try c.print("declare it with `let`: `let{s}`", .{c.src.text[at + "var".len .. l.decl_end]}));
                 };
                 continue;

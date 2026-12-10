@@ -1136,6 +1136,30 @@ pub const Local = struct {
     /// The name `for let x = value` binds: a `let` written in the loop's head, the first
     /// statement of its body (see `For.pull`).
     pull: bool = false,
+    /// Go's short declaration, `x := v`, which the checker reports: read as `let x = v`, or
+    /// as `var x = v` where a later line of its block changes `x`. `start` is the name's.
+    go: ?*const Go = null,
+
+    /// What Go's short declaration writes beside the name and the value.
+    pub const Go = struct {
+        /// The offset of the `:=`.
+        at: u32,
+        /// The names after the first, as in `x, err := f()`: a call gives one value, which
+        /// the first name is read to bind.
+        more: []const Name = &.{},
+        /// Go's test after `x, err := f()`, `if err != nil { return err }`, which is read
+        /// with it as `let x = try f()`.
+        check: ?Check = null,
+
+        pub const Check = struct {
+            /// Offset of the `if`.
+            start: u32,
+            /// Go's zero value before the error, the `0` of `return 0, err`.
+            zero: ?*Expr = null,
+            /// Offset just past the `}`.
+            end: u32,
+        };
+    };
 };
 
 /// `target = value`, or `target op= value` with an arithmetic `op`.

@@ -54,6 +54,7 @@ Reserved words, which can't name a field or a local (`reserved-word`): `fn` `let
 | `const NAME: T = v` | Top level only (`local-const`), type always written, value fixed at compile time |
 
 - `let mut x` is `let-mut`: use `var`. Parameters can't be assigned (`assign-parameter`).
+- There is no `:=` (`short-decl`): `x := v` is `let x = v`, or `var x = v` when `x` changes, and `x = v` when `x` is declared already. A call gives one value: Go's `x, err := f()` with `if err != nil { return err }` after it is `let x = try f()`.
 - A `let` may be declared with its type and no value, then assigned once on every path that reaches a read (`unassigned` otherwise). The assignment gives it its value as `let x: T = v` does: a place without `own` is a read-only view of it.
 - `_` discards in a pattern or parameter. It binds no value, so using it as an expression is `unknown-name`, not a typed hole.
 - `let _ = f()` is `discard`: call `f()` on its own line. A `T!E` result can't be dropped (`dropped-error`).

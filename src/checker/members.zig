@@ -853,7 +853,7 @@ pub fn cloneBoundFix(c: *Checker, blocker: Types.CloneBlocker) !?Checker.Fix {
             .end = end,
             .text = try c.print("{s}{s}{s}", .{ file[from..end], if (constrained) " & " else ": ", try cloneBoundName(c, blocker) }),
             .import = if (blocker.bound == .std) "std" else null,
-            .header_fragment = true,
+            .fragment = true,
             .note = " on this function's header",
         });
     }

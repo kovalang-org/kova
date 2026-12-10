@@ -1212,7 +1212,42 @@ const Formatter = struct {
                 try out.append(f.arena, .{ .text = " " });
                 try out.append(f.arena, try f.block(h.body.stmts));
             },
-            .local => |l| {
+            .local => |l| if (l.go) |go| {
+                // Go's `x, err := f()`, which the checker reports, as written, and the test
+                // after it read with it, `if err != nil {`, `return 0, err`, `}`.
+                try f.take(&out, .ident, true);
+                for (go.more) |_| {
+                    try f.take(&out, .comma, true);
+                    try out.append(f.arena, .{ .text = " " });
+                    try f.take(&out, .ident, true);
+                }
+                try out.append(f.arena, .{ .text = " " });
+                try f.take(&out, .colon, true);
+                try f.take(&out, .equal, true);
+                try out.append(f.arena, .{ .text = " " });
+                try out.append(f.arena, try f.bracketedValue(l.value.?));
+                const check = go.check orelse return list(out.items);
+                try out.append(f.arena, .hardline);
+                for ([_]Tag{ .kw_if, .ident, .bang_equal, .ident }) |tag| {
+                    try f.take(&out, tag, true);
+                    try out.append(f.arena, .{ .text = " " });
+                }
+                var test_: std.ArrayList(Doc) = .empty;
+                try f.take(&test_, .l_brace, true);
+                var ret: std.ArrayList(Doc) = .empty;
+                try ret.append(f.arena, .hardline);
+                try f.take(&ret, .kw_return, true);
+                try ret.append(f.arena, .{ .text = " " });
+                if (check.zero) |zero| {
+                    try ret.append(f.arena, try f.bracketedValue(zero));
+                    try f.take(&ret, .comma, true);
+                    try ret.append(f.arena, .{ .text = " " });
+                }
+                try f.take(&ret, .ident, true);
+                try test_.appendSlice(f.arena, &.{ .{ .indent = ret.items }, .hardline });
+                try f.take(&test_, .r_brace, true);
+                try out.append(f.arena, .{ .from_line = test_.items });
+            } else {
                 try f.take(&out, if (l.mutable) .kw_var else .kw_let, true);
                 try out.append(f.arena, .{ .text = " " });
                 try f.take(&out, .ident, true);

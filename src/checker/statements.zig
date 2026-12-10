@@ -82,6 +82,10 @@ pub const CheckerState = struct {
     /// The `a ?? b` whose left side is being checked, and whether the place it goes gives
     /// it a type: a fix that writes `null` for `a` writes `b` in place of the `??`.
     defaulted: ?struct { e: *const ast.Expr, typed: bool } = null,
+    /// The `try` Go's `x, err := f()` and the test of `err` after it are read as
+    /// (`short_decl`), and the type of `f()` where that `try` can't pass its error up, which
+    /// the short declaration's error reports in place of `try`'s.
+    go_try: ?struct { e: *const ast.Expr, unfit: ?Type = null } = null,
     /// The value of a `return` is being checked.
     returning: bool = false,
     /// The value of the `return` whose buffered writers are being checked (see
@@ -108,6 +112,7 @@ pub const CheckerState = struct {
         .value = .unchanged, // `stmt` restores it
         .untyped_let = .unchanged, // `checkLocal` restores it
         .defaulted = .unchanged, // `coalesce` restores it
+        .go_try = .unchanged, // `short_decl.stmt` restores it
         .returning = .unchanged, // `stmt` restores it
         .returned = .unchanged, // `stmt` restores it
         .before = .unchanged, // `Checker.statements` restores it
@@ -188,6 +193,7 @@ pub fn stmt(c: *Checker, s: ast.Stmt) error{OutOfMemory}!?C.Stmt {
     }
     switch (s) {
         .local => |l| {
+            if (l.go) |go| return @import("short_decl.zig").stmt(c, l, go);
             // `let x = spawn f()`: `x` would end at the `}`, where the value arrives.
             if (l.value) |v| if (spawnOf(v) != null) {
                 try c.spawnLocal(l, v);
@@ -2370,6 +2376,10 @@ pub fn tryValue(c: *Checker, e: *const ast.Expr, operand: *const ast.Expr) !*C.E
         break :checked try c.exprAny(operand, null);
     };
     if (v.type == .err) return c.err_expr;
+    if (c.statement.go_try) |*go| if (go.e == e and !@import("short_decl.zig").fits(c, v)) {
+        go.unfit = v.type;
+        return c.err_expr;
+    };
     if (e.kind == .question) return questionValue(c, e, v, at);
     return tryOf(c, e, operand, v, at);
 }

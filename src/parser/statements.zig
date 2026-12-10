@@ -790,8 +790,10 @@ pub fn parseStmtBody(p: *Parser) Error!ast.Stmt {
             break :blk .{ .local = try p.parseLocal() };
         } else exprStmt(p),
         // Rust's `while let`, reported with the loop the fix gives; C's `while cond {`,
-        // read as the `for` it should be.
-        .ident => if (std.mem.eql(u8, p.text(t), "while") and p.peekNext().tag == .kw_let)
+        // read as the `for` it should be. Go's `x := v`, read as the `let` it means.
+        .ident => if (goShortAhead(p))
+            .{ .local = try parseGoShort(p) }
+        else if (std.mem.eql(u8, p.text(t), "while") and p.peekNext().tag == .kw_let)
             try p.parseWhileLet()
         else if (std.mem.eql(u8, p.text(t), "while") and p.zigCaptureAhead())
             .{ .@"for" = try p.parseZigWhile() }
@@ -1212,6 +1214,140 @@ pub fn parseLocal(p: *Parser) Error!ast.Local {
             try p.reportPiece(at, "let-mut", "`mut` is Rust's, and a `var` changes already: it is declared with `var` alone", fix, .{ kw.start, value.end }, decl);
     };
     return .{ .start = kw.start, .mutable = mutable, .name = name, .type_name = type_name, .place = place, .type_end = type_end, .value = value };
+}
+
+/// Whether Go's short declaration comes next, `x := v` or `a, b := f()`: names, then `:=`.
+fn goShortAhead(p: *Parser) bool {
+    var i = p.pos;
+    while (p.tokens[i].tag == .ident and p.tokens[i + 1].tag == .comma) i += 2;
+    if (p.tokens[i].tag != .ident) return false;
+    const colon = p.tokens[i + 1];
+    return colon.tag == .colon and p.tokens[i + 2].tag == .equal and colon.end == p.tokens[i + 2].start;
+}
+
+/// Go's `x := v`, from the name, read as `let x = v`, or as `var x = v` where a later line
+/// of its block changes `x`. `a, b := f()` binds the value to the first name, and
+/// `x, err := f()` with Go's test after it, `if err != nil { return err }`, is read with
+/// the test as `let x = try f()`. The checker reports it (`ast.Local.go`): the fix
+/// depends on whether the name is declared already, what the value is, and whether it
+/// changes.
+fn parseGoShort(p: *Parser) Error!ast.Local {
+    var names: std.ArrayList(ast.Name) = .empty;
+    while (true) {
+        const t = p.advance();
+        try names.append(p.arena, .{ .text = p.text(t), .start = t.start });
+        if (p.peek().tag != .comma) break;
+        _ = p.advance();
+    }
+    const colon = p.advance();
+    _ = p.advance();
+    const first = names.items[0];
+    const into = p.into;
+    defer p.into = into;
+    p.into = .{ .keyword = "let", .name = first.text, .value_start = p.peek().start };
+    const value = try p.parseValue();
+    const check = if (names.items.len == 2) try goCheck(p, names.items[1].text) else null;
+    const go = try p.arena.create(ast.Local.Go);
+    go.* = .{ .at = colon.start, .more = names.items[1..], .check = check };
+    return .{ .start = first.start, .mutable = changedLater(p, first.text), .name = first, .type_name = null, .value = value, .go = go };
+}
+
+/// Go's test of the error `err` of `x, err := f()` on the lines after it, `if err != nil {`,
+/// `return err` or `return 0, err`, `}`, taken when it is next, with no comment in it.
+fn goCheck(p: *Parser, err: []const u8) Error!?ast.Local.Go.Check {
+    var i = p.pos;
+    while (p.tokens[i].tag == .newline) i += 1;
+    const kw = p.tokens[i];
+    if (kw.tag != .kw_if or !p.isWord(p.tokens[i + 1], err) or p.tokens[i + 2].tag != .bang_equal or !p.isWord(p.tokens[i + 3], "nil") or p.tokens[i + 4].tag != .l_brace) return null;
+    i += 5;
+    while (p.tokens[i].tag == .newline) i += 1;
+    if (p.tokens[i].tag != .kw_return) return null;
+    const ret = i;
+    // The error, last on the line, after `return` or a `,` outside any brackets.
+    var depth: u32 = 0;
+    var comma: ?usize = null;
+    i += 1;
+    while (p.tokens[i].tag != .newline and p.tokens[i].tag != .eof) : (i += 1) {
+        switch (p.tokens[i].tag) {
+            .l_paren, .l_bracket, .l_brace => depth += 1,
+            .r_paren, .r_bracket => depth -|= 1,
+            .r_brace => {
+                if (depth == 0) break;
+                depth -= 1;
+            },
+            .comma => if (depth == 0) {
+                if (comma != null) return null;
+                comma = i;
+            },
+            else => {},
+        }
+    }
+    const last = i - 1;
+    if (!p.isWord(p.tokens[last], err) or last != if (comma) |k| k + 1 else ret + 1) return null;
+    while (p.tokens[i].tag == .newline) i += 1;
+    const close = p.tokens[i];
+    if (close.tag != .r_brace) return null;
+    switch (p.tokens[i + 1].tag) {
+        .newline, .eof, .r_brace => {},
+        else => return null,
+    }
+    if (std.mem.indexOf(u8, p.src.text[p.lastEnd()..close.end], "//") != null) return null;
+    var zero: ?*Expr = null;
+    if (comma) |k| {
+        const after = p.pos;
+        p.pos = ret + 1;
+        zero = try p.parseValue();
+        if (p.pos != k) {
+            p.pos = after;
+            return null;
+        }
+    }
+    p.pos = i + 1;
+    return .{ .start = kw.start, .zero = zero, .end = close.end };
+}
+
+/// Whether a later line of the block the parser is in changes `name`: assigns it or a part
+/// of it, calls a method on it with `->`, steps it with `++`, borrows it with `mut`, or
+/// declares it again with Go's `:=`, read as an assignment.
+fn changedLater(p: *Parser, name: []const u8) bool {
+    var depth: u32 = 0;
+    var i = p.pos;
+    while (true) : (i += 1) {
+        const t = p.tokens[i];
+        switch (t.tag) {
+            .l_brace => depth += 1,
+            .r_brace => {
+                if (depth == 0) return false;
+                depth -= 1;
+            },
+            .eof => return false,
+            .ident => if (p.isWord(t, name) and p.tokens[i - 1].tag != .dot and p.tokens[i - 1].tag != .arrow) {
+                if (p.isKeyword(p.tokens[i - 1], "mut")) return true;
+                // Past its fields and items, `x.f[k]`.
+                var k = i + 1;
+                while (true) {
+                    if (p.tokens[k].tag == .dot and p.tokens[k + 1].tag == .ident) {
+                        k += 2;
+                    } else if (p.tokens[k].tag == .l_bracket) {
+                        var open: u32 = 0;
+                        while (p.tokens[k].tag != .eof) : (k += 1) {
+                            if (p.tokens[k].tag == .l_bracket) open += 1;
+                            if (p.tokens[k].tag == .r_bracket) {
+                                open -= 1;
+                                if (open == 0) break;
+                            }
+                        }
+                        if (p.tokens[k].tag == .eof) return false;
+                        k += 1;
+                    } else break;
+                }
+                const after = p.tokens[k];
+                if (assignOp(after) != null or after.tag == .arrow or after.tag == .plus_plus or after.tag == .minus_minus) return true;
+                if (after.tag == .colon and p.tokens[k + 1].tag == .equal and after.end == p.tokens[k + 1].start) return true;
+            },
+            else => {},
+        }
+    }
 }
 
 fn localMutType(p: *Parser, mode: Token, type_body: u32, message: []const u8, maybe: bool) !void {

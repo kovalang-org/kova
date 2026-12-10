@@ -206,6 +206,16 @@ pub fn record(c: *Checker, l: ast.Local) !void {
     });
 }
 
+/// The type a fix that writes the `let` or `var` of `l`, just checked, puts after the name
+/// (see `Typed`), and the modules it names that the file doesn't import; null where the
+/// value shows it, or the file can't write it.
+pub fn writtenType(c: *Checker, l: ast.Local) !?struct { text: []const u8, imports: []const []const u8 } {
+    return switch (try missing(c, l, null)) {
+        .shown, .left => null,
+        .type => |m| .{ .text = m.text, .imports = m.imports },
+    };
+}
+
 /// The local `l` declares, just checked.
 fn localOf(c: *Checker, l: ast.Local) ?*Checker.LocalDecl {
     var k = c.locals.items.len;
