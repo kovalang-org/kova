@@ -13,8 +13,8 @@ const UNIT_EDGE: u8 = 4
 // No class: the end of the text.
 const NO_CLASS: u32 = 0xFFFFFFFF
 
-// The most intervals between range bounds the bitsets of the classes may visit in all, past
-// which a pattern is too large to run: making it would take too long.
+// The most ranges and classes taken the sets may visit in all, past which a pattern is too
+// large to run: making it would take too long.
 const MAX_ALPHABET_WORK: usize = 1 << 26
 
 struct Alphabet {
@@ -49,34 +49,61 @@ fn (a: Alphabet).class_of(r: u32) u32 {
     return a.hi_class[lo]
 }
 
-// The index of the interval of `starts` that holds `r`: the last start at or below it.
-fn interval_of(starts: []u32, r: u32) usize {
-    var lo: usize = 0
-    var hi: usize = starts.len()
+// The sets of code points the assertions tell apart: a line feed, and the word characters.
+const NL_RANGES: [2]u32 = [0x0A, 0x0A]
+const WORD_RANGES: [8]u32 = [0x30, 0x39, 0x41, 0x5A, 0x5F, 0x5F, 0x61, 0x7A]
+
+// The alphabet is made over units: each ASCII code point is a unit of its own, so finding its
+// unit takes no search, and the code points from 0x80 up are in units between the bounds of the
+// sets' ranges there. Unit `128 + k` runs from `hi[k]` to `hi[k + 1] - 1`; `hi[0]` is 0x80.
+const ASCII_UNITS: usize = 128
+
+// The first index from `from` on whose item of the sorted `xs` is at or above `r`, or
+// `xs.len()`: a gallop from `from`, so a walk up a sorted set costs its ranges and the items it
+// passes, not a search each.
+fn lower_bound_from(xs: []u32, r: u32, from: usize) usize {
+    if from >= xs.len() || xs[from] >= r {
+        return from
+    }
+    // xs[lo] < r, and xs[hi] >= r where hi < xs.len().
+    var lo: usize = from
+    var hi: usize = from + 1
+    var step: usize = 1
+    for hi < xs.len() && xs[hi] < r {
+        lo = hi
+        hi = lo + step
+        step *= 2
+    }
+    if hi > xs.len() {
+        hi = xs.len()
+    }
     for hi - lo > 1 {
         let m: usize = lo + (hi - lo) / 2
-        if starts[m] <= r {
+        if xs[m] < r {
             lo = m
         } else {
             hi = m
         }
     }
-    return lo
+    return hi
 }
 
-// A number for each set, from SplitMix64: two sets' numbers summed over the sets that hold an
-// interval tell intervals apart, as the sets they lie in do.
+// The unit of `r`, for a walk up a sorted set: `cursor` is the high unit the walk is at.
+fn unit_of(hi: []u32, r: u32, cursor: mut usize) usize {
+    if r < 0x80 {
+        return usize(r)
+    }
+    cursor.* = lower_bound_from(hi, r + 1, cursor) - 1
+    return ASCII_UNITS + cursor
+}
+
+// A number for each set, from SplitMix64: two sets' numbers summed over the sets that hold a
+// unit tell units apart, as the sets they lie in do.
 fn mix(x_in: u64) u64 {
     var x: u64 = x_in +% 0x9E3779B97F4A7C15
     x = (x ^ (x >> 30)) *% 0xBF58476D1CE4E5B9
     x = (x ^ (x >> 27)) *% 0x94D049BB133111EB
     return x ^ (x >> 31)
-}
-
-// A class found by its interval's two signatures.
-struct Signature {
-    second: u64,
-    class: u32,
 }
 
 // The program's alphabet, with each `Rune` instruction of `insts` turned into the instruction
@@ -99,140 +126,147 @@ fn build_alphabet(
             }
         }
     }
-    // The sets whose members are told apart: those instructions take, and those assertions
-    // read.
-    var extra: List<List<u32>> = List<List<u32>>.new()
-    if need_nl {
-        extra->push(List<u32>.from([0x0A, 0x0A]))
-    }
-    if need_word {
-        extra->push(List<u32>.from([0x30, 0x39, 0x41, 0x5A, 0x5F, 0x5F, 0x61, 0x7A]))
-    }
 
-    // The intervals between bounds: interval k runs from starts[k] to starts[k + 1] - 1.
-    var bounds: List<u32> = List<u32>.new()
-    bounds->push(0)
-    bounds->push(0x80)
-    add_bounds(mut bounds, sets)
-    add_bounds(mut bounds, extra)
-    bounds->sort()
-    var starts: List<u32> = List<u32>.new()
-    for b in bounds {
-        if starts.len() == 0 || starts[starts.len() - 1] != b {
-            starts->push(b)
+    // The high units' starts: 0x80, then each range's start and the code point after its end,
+    // from 0x80 up. Each set's come sorted, so a pattern with one set there needs no sort.
+    var hi: List<u32> = List<u32>.new()
+    hi->push(0x80)
+    for set in sets {
+        var i: usize = 0
+        for i < set.len() {
+            if set[i] > 0x80 {
+                hi->push(set[i])
+            }
+            if set[i + 1] >= 0x80 && set[i + 1] < MAX_RUNE {
+                hi->push(set[i + 1] + 1)
+            }
+            i += 2
         }
     }
-    let count: usize = starts.len()
+    sort_bounds(mut hi)
+    var kept: usize = 1
+    for k in 1..<hi.len() {
+        if hi[k] != hi[kept - 1] {
+            hi[kept] = hi[k]
+            kept += 1
+        }
+    }
+    hi->keep_first(kept)
+    let count: usize = ASCII_UNITS + kept
 
-    // Each interval's signatures: the sums of the numbers of the sets that hold it, added as
+    // Each unit's signatures: the sums of the numbers of the sets that hold it, added as
     // differences at each range's ends.
     var first: List<u64> = List<u64>.filled(count + 1, 0)
     var second: List<u64> = List<u64>.filled(count + 1, 0)
     var id: u64 = 0
     for set in sets {
-        mark(mut first, mut second, starts, set, id)
+        mark(mut first, mut second, hi, set, id)
         id += 1
     }
-    for set in extra {
-        mark(mut first, mut second, starts, set, id)
+    if need_nl {
+        mark(mut first, mut second, hi, NL_RANGES, id)
         id += 1
     }
+    if need_word {
+        mark(mut first, mut second, hi, WORD_RANGES, id)
+    }
+
+    // Each run of units with one signature is a class, found in an open-addressed table keyed
+    // by the first sum (already mixed). Slot `s` is `known[3 * s..3 * s + 3]`: the two sums and
+    // the class + 1, 0 where the slot is free. The table doubles as classes fill half of it, so
+    // it takes memory for the classes, not the units (one class of 250,000 code points has 2).
+    var known: List<u64> = List<u64>.filled(3 * 32, 0)
+    var mask: usize = 31
     var sum1: u64 = 0
     var sum2: u64 = 0
-    var interval_class: List<u32> = List<u32>.new()
-    var known: Map<u64, Signature> = Map<u64, Signature>.new()
-    var num_classes: u32 = 0
-    var flags: List<u8> = List<u8>.new()
-    for k in 0..<count {
-        sum1 +%= first[k]
-        sum2 +%= second[k]
-        // Equal first sums with unequal second ones: a collision of the first, probed past.
-        var key: u64 = sum1
-        var class: u32 = NO_CLASS
-        for {
-            let found: ?Signature = known.get(key)
-            if found == null {
-                break
-            }
-            if found.second == sum2 {
-                class = found.class
-                break
-            }
-            key +%= 0x9E3779B97F4A7C15
-        }
-        if class == NO_CLASS {
-            class = num_classes
-            num_classes += 1
-            known->put(key, Signature{ second: sum2, class: class })
-            flags->push(class_flags(starts[k]))
-        }
-        interval_class->push(class)
-    }
-
-    var ascii: List<u32> = List<u32>.filled(128, 0)
+    var ascii: List<u32> = List<u32>.filled(ASCII_UNITS, 0)
     var hi_starts: List<u32> = List<u32>.new()
     var hi_class: List<u32> = List<u32>.new()
-    for k in 0..<count {
-        let lo: u32 = starts[k]
-        let class: u32 = interval_class[k]
-        if lo < 0x80 {
-            let end: u32
-            if k + 1 < count && starts[k + 1] < 0x80 {
-                end = starts[k + 1]
+    // The first code point of each class, in order: a set takes a class where it holds that
+    // code point, as every code point of a class is in the same sets.
+    var firsts: List<u32> = List<u32>.new()
+    var flags: List<u8> = List<u8>.new()
+    var k: usize = 0
+    for k < count {
+        sum1 +%= first[k]
+        sum2 +%= second[k]
+        var slot: usize = usize(sum1 >> 7) & mask
+        for known[3 * slot + 2] != 0 && (known[3 * slot] != sum1 || known[3 * slot + 1] != sum2) {
+            slot = (slot + 1) & mask
+        }
+        var at: usize = 3 * slot
+        if known[at + 2] == 0 {
+            if 2 * firsts.len() + 2 > mask {
+                known = doubled(known, mask)
+                mask = 2 * mask + 1
+                at = class_slot(known, mask, sum1, sum2)
+            }
+            let r: u32
+            if k < ASCII_UNITS {
+                r = u32(k)
             } else {
-                end = 0x80
+                r = hi[k - ASCII_UNITS]
             }
-            for r in lo..<end {
-                ascii[usize(r)] = class
-            }
-        } else if hi_class.len() == 0 || hi_class[hi_class.len() - 1] != class {
-            hi_starts->push(lo)
+            known[at] = sum1
+            known[at + 1] = sum2
+            known[at + 2] = u64(firsts.len()) + 1
+            firsts->push(r)
+            flags->push(class_flags(r))
+        }
+        let class: u32 = u32(known[at + 2] - 1)
+        var end: usize = k + 1
+        for end < count && first[end] == 0 && second[end] == 0 {
+            end += 1
+        }
+        for k < end && k < ASCII_UNITS {
+            ascii[k] = class
+            k += 1
+        }
+        if k < end && (hi_class.len() == 0 || hi_class[hi_class.len() - 1] != class) {
+            hi_starts->push(hi[k - ASCII_UNITS])
             hi_class->push(class)
         }
+        k = end
     }
+    let num_classes: u32 = u32(firsts.len())
 
-    // Each set as the classes it takes.
+    // Each set as the classes it takes, found by their first code points.
     let words: usize = (usize(num_classes) + 63) / 64
     var work: usize = 0
     var bytes: usize = insts.len() * INST_BYTES + (count + usize(num_classes)) * 8
     var set_insts: List<Inst> = List<Inst>.new()
+    // All zeros between sets: each set clears the bits it set.
     var members: List<u64> = List<u64>.filled(words, 0)
-    // `members` is all zeros between sets: each set clears the words it set, so the work is
-    // its intervals, not the classes (a pattern can have 100,000).
+    var taken: List<u32> = List<u32>.new()
+    let firsts_seen: []u32 = firsts
     for set in sets {
-        var taken: u32 = 0
-        var last: u32 = 0
+        var at: usize = 0
         var i: usize = 0
         for i < set.len() {
-            let from: usize = interval_of(starts, set[i])
-            let to: usize = interval_of(starts, set[i + 1])
-            work += to - from + 1
-            if work > MAX_ALPHABET_WORK {
-                return SyntaxError{ at: 0, kind: SyntaxErrorKind.TooLarge, text: "" }
-            }
-            for k in from..=to {
-                let class: u32 = interval_class[k]
-                let bit: u64 = u64(1) << u64(class & 63)
-                if (members[usize(class >> 6)] & bit) == 0 {
-                    members[usize(class >> 6)] |= bit
-                    taken += 1
-                    last = class
-                }
+            at = lower_bound_from(firsts_seen, set[i], at)
+            for at < firsts_seen.len() && firsts_seen[at] <= set[i + 1] {
+                taken->push(u32(at))
+                at += 1
             }
             i += 2
         }
-        if taken == 0 {
+        let n: usize = taken.len()
+        work += set.len() / 2 + n
+        if work > MAX_ALPHABET_WORK {
+            return SyntaxError{ at: 0, kind: SyntaxErrorKind.TooLarge, text: "" }
+        }
+        if n == 0 {
             set_insts->push(Inst{ op: InstOp.Fail, out: 0, arg: 0 })
-        } else if taken == num_classes {
+        } else if n == usize(num_classes) {
             set_insts->push(Inst{ op: InstOp.RuneAny, out: 0, arg: 0 })
-        } else if taken == 1 {
-            set_insts->push(Inst{ op: InstOp.RuneClass, out: 0, arg: last })
-        } else if taken == num_classes - 1 {
-            // The one class left out; finding it costs what taking the others did.
-            var one: u32 = 0
-            for c in 0..<num_classes {
-                if (members[usize(c >> 6)] & (u64(1) << u64(c & 63))) == 0 {
-                    one = c
+        } else if n == 1 {
+            set_insts->push(Inst{ op: InstOp.RuneClass, out: 0, arg: taken[0] })
+        } else if n == usize(num_classes) - 1 {
+            // The one class left out: the first that isn't at its own place in `taken`.
+            var one: u32 = u32(n)
+            for j in 0..<n {
+                if taken[j] != u32(j) {
+                    one = u32(j)
                     break
                 }
             }
@@ -243,16 +277,16 @@ fn build_alphabet(
                 return SyntaxError{ at: 0, kind: SyntaxErrorKind.TooLarge, text: "" }
             }
             set_insts->push(Inst{ op: InstOp.RuneSet, out: 0, arg: u32(bits.len()) })
+            for c in taken {
+                members[usize(c >> 6)] |= u64(1) << u64(c & 63)
+            }
             let items: []u64 = members
             bits->append(items)
-        }
-        i = 0
-        for i < set.len() {
-            for k in interval_of(starts, set[i])..=interval_of(starts, set[i + 1]) {
-                members[usize(interval_class[k] >> 6)] = 0
+            for c in taken {
+                members[usize(c >> 6)] = 0
             }
-            i += 2
         }
+        taken->clear()
     }
     for pc in 0..<insts.len() {
         if insts[pc].op == InstOp.Rune {
@@ -270,34 +304,103 @@ fn build_alphabet(
     }
 }
 
-// Adds the start of each range of each set, and the code point after its end, to `bounds`.
-fn add_bounds(bounds: mut List<u32>, sets: []List<u32>) {
-    for set in sets {
-        var i: usize = 0
-        for i < set.len() {
-            bounds->push(set[i])
-            if set[i + 1] < MAX_RUNE {
-                bounds->push(set[i + 1] + 1)
-            }
-            i += 2
+// Where the class of the sums `sum1` and `sum2` is in the table `known` of `mask + 1` slots (see
+// `build_alphabet`, which probes the same way inline), or the free slot where it goes: an index
+// of `known`.
+fn class_slot(known: []u64, mask: usize, sum1: u64, sum2: u64) usize {
+    var slot: usize = usize(sum1 >> 7) & mask
+    for known[3 * slot + 2] != 0 && (known[3 * slot] != sum1 || known[3 * slot + 1] != sum2) {
+        slot = (slot + 1) & mask
+    }
+    return 3 * slot
+}
+
+// The table `known` of `mask + 1` slots with twice the slots.
+fn doubled(known: []u64, mask: usize) List<u64> {
+    let wide: usize = 2 * mask + 1
+    var out: List<u64> = List<u64>.filled(3 * (wide + 1), 0)
+    var at: usize = 0
+    for at < known.len() {
+        if known[at + 2] != 0 {
+            let to: usize = class_slot(out, wide, known[at], known[at + 1])
+            out[to] = known[at]
+            out[to + 1] = known[at + 1]
+            out[to + 2] = known[at + 2]
         }
+        at += 3
+    }
+    return out
+}
+
+// Sorts the high bounds where they aren't sorted: by insertion when few, else by radix, 8 bits
+// at a time (bounds are below 2^24).
+fn sort_bounds(b: mut List<u32>) {
+    let n: usize = b.len()
+    var sorted: bool = true
+    for i in 1..<n {
+        if b[i - 1] > b[i] {
+            sorted = false
+            break
+        }
+    }
+    if sorted {
+        return
+    }
+    if n <= 48 {
+        for i in 1..<n {
+            let x: u32 = b[i]
+            var j: usize = i
+            for j > 0 && b[j - 1] > x {
+                b[j] = b[j - 1]
+                j -= 1
+            }
+            b[j] = x
+        }
+        return
+    }
+    var tmp: List<u32> = List<u32>.filled(n, 0)
+    var count: List<usize> = List<usize>.filled(256, 0)
+    var shift: u32 = 0
+    for shift < 24 {
+        for k in 0..<256 {
+            count[k] = 0
+        }
+        for x in b {
+            count[usize((x >> shift) & 0xFF)] += 1
+        }
+        var sum: usize = 0
+        for k in 0..<256 {
+            let c: usize = count[k]
+            count[k] = sum
+            sum += c
+        }
+        for x in b {
+            let d: usize = usize((x >> shift) & 0xFF)
+            tmp[count[d]] = x
+            count[d] += 1
+        }
+        for i in 0..<n {
+            b[i] = tmp[i]
+        }
+        shift += 8
     }
 }
 
 // Adds the numbers of set `id` to the differences of the signatures over its ranges.
-fn mark(first: mut List<u64>, second: mut List<u64>, starts: []u32, set: []u32, id: u64) {
+fn mark(first: mut List<u64>, second: mut List<u64>, hi: []u32, set: []u32, id: u64) {
     let h1: u64 = mix(id * 2)
     let h2: u64 = mix(id * 2 + 1)
+    var cursor: usize = 0
     var i: usize = 0
     for i < set.len() {
-        let from: usize = interval_of(starts, set[i])
-        var to: usize = starts.len()
+        let from: usize = unit_of(hi, set[i], mut cursor)
+        var to: usize = ASCII_UNITS + hi.len()
         if set[i + 1] < MAX_RUNE {
-            to = interval_of(starts, set[i + 1] + 1)
+            to = unit_of(hi, set[i + 1] + 1, mut cursor)
         }
         first[from] +%= h1
-        first[to] -%= h1
         second[from] +%= h2
+        first[to] -%= h1
         second[to] -%= h2
         i += 2
     }

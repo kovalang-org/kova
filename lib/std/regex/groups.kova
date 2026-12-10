@@ -515,40 +515,48 @@ fn (t: Regexp).name_keys(root: u32) List<u64> {
 // The groups that can be missing from a match of the program `insts` from `start`, a bit each:
 // those whose start a path to the match can go around. Every path counts, whatever text and
 // assertions it would need, so a group is called missing where no text could leave it out
-// only in a pattern with a branch that can never match.
+// only in a pattern with a branch that can never match. One walk for all groups: each
+// instruction holds the groups some path to it went around, and is walked again only when
+// that grows.
 fn groups_absent(insts: []Inst, start: u32, groups: u32) u32 {
+    if groups == 0 {
+        return 0
+    }
+    let all: u32 = u32(0xFFFFFFFF) >> (32 - groups)
     var mask: u32 = 0
-    var seen: List<u32> = List<u32>.filled(insts.len(), 0)
+    var around: List<u32> = List<u32>.filled(insts.len(), 0)
     var stack: List<u32> = List<u32>.new()
-    for g in u32(1)..=groups {
-        stack->clear()
-        stack->push(start)
-        seen[usize(start)] = g
-        for let pc = stack->pop() {
-            let inst: Inst = insts[usize(pc)]
-            match inst.op {
-                InstOp.Match => {
-                    mask |= u32(1) << (g - 1)
-                    break
+    around[usize(start)] = all
+    stack->push(start)
+    for let pc = stack->pop() {
+        let inst: Inst = insts[usize(pc)]
+        var carry: u32 = around[usize(pc)]
+        match inst.op {
+            InstOp.Match => {
+                mask |= carry
+                if mask == all {
+                    return all
                 }
-                InstOp.Fail => continue
-                InstOp.Capture => {
-                    if inst.arg == 2 * g {
-                        continue
-                    }
-                }
-                InstOp.Alt => {
-                    if seen[usize(inst.arg)] != g {
-                        seen[usize(inst.arg)] = g
-                        stack->push(inst.arg)
-                    }
-                }
-                _ => {}
+                continue
             }
-            if seen[usize(inst.out)] != g {
-                seen[usize(inst.out)] = g
-                stack->push(inst.out)
+            InstOp.Fail => continue
+            InstOp.Capture => {
+                // Slot 2g starts group g.
+                if inst.arg >= 2 && (inst.arg & 1) == 0 {
+                    carry &= ~(u32(1) << (inst.arg / 2 - 1))
+                }
             }
+            InstOp.Alt => {
+                if (carry & ~around[usize(inst.arg)]) != 0 {
+                    around[usize(inst.arg)] |= carry
+                    stack->push(inst.arg)
+                }
+            }
+            _ => {}
+        }
+        if (carry & ~around[usize(inst.out)]) != 0 {
+            around[usize(inst.out)] |= carry
+            stack->push(inst.out)
         }
     }
     return mask
