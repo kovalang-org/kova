@@ -1451,7 +1451,7 @@ fn exprOf(c: *Checker, e: *const ast.Expr, want: ?Type) error{OutOfMemory}!*C.Ex
                 if (want) |w| if (w.namedIndex()) |s| {
                     if (c.table.types()[s].variant(name) != null) break;
                 };
-                try c.report(e.start, "null-word", try c.print("there is no `{s}`: the absent value of an optional is `null`", .{name}), "write `null`");
+                try nullWord(c, e, name, want);
                 // Read as `null`, so the rest is still checked.
                 if (want) |w| if (w.isOptional()) return c.new(w, .null);
                 return c.err_expr;
@@ -2131,7 +2131,7 @@ pub fn optionalCall(c: *Checker, object: *const ast.Expr, t: Type, name: ast.Nam
 
 /// A value of type `t`, for a fix: `0`, `false`, `null`, or a literal (see
 /// `literalExample`); `…` for a type parameter.
-pub fn valueExample(c: *Checker, t: Type) ![]const u8 {
+pub fn valueExample(c: *Checker, t: Type) error{OutOfMemory}![]const u8 {
     if (t.isInt()) return "0";
     if (t.isFloat()) return "0.0";
     if (t == .bool) return "false";
@@ -2142,10 +2142,65 @@ pub fn valueExample(c: *Checker, t: Type) ![]const u8 {
     return literalExample(c, t);
 }
 
+/// `name`, another language's word for an absent or unset value (`None`, `nil`, `nullptr`,
+/// `undefined`), where a value of `want` goes. `null` is the fix only where `want` is
+/// optional. C's and Zig's `undefined` as a variable's value, memory left unset, is a
+/// starting value written out; anywhere else, as an argument or in a comparison, it is
+/// read as the absent value the others are, which needs an optional type.
+fn nullWord(c: *Checker, e: *const ast.Expr, name: []const u8, want: ?Type) !void {
+    const absent = try c.print("there is no `{s}`: the absent value of an optional is `null`", .{name});
+    const unset = std.mem.eql(u8, name, "undefined") and startsVariable(c, e);
+    const w = want orelse .err;
+    if (w == .err) return c.report(e.start, "null-word", if (unset) "there is no `undefined`: a value is never left unset" else absent, if (unset) "write a starting value, as `0` or `[64]u8.filled(0)`" else "write `null`");
+    if (w.isOptional()) return c.reportEdit(e.start, "null-word", absent, .of(e, "null"));
+    const t = try c.tn(w);
+    const example = if (try valueOf(c, w)) |v| try c.print(", as in `{s}`", .{v}) else "";
+    if (unset) {
+        const message = try c.print("there is no `undefined`: a value is never left unset, and {f} can't be `null`", .{diag.an(t)});
+        if (try startValue(c, w)) |v| return c.reportEdit(e.start, "null-word", message, .of(e, v));
+        return c.report(e.start, "null-word", message, try c.print("give a starting value{s}", .{example}));
+    }
+    try c.report(e.start, "null-word", try c.print("{s}, and {f} isn't optional", .{ absent, diag.an(t) }), try c.print("give {f}{s}; or, for no value, make the type `?{s}` and write `null`", .{ diag.an(t), example, t }));
+}
+
+/// Whether `e` is the whole value a `let`, a `var` or an assignment gives a variable.
+fn startsVariable(c: *Checker, e: *const ast.Expr) bool {
+    return switch (c.statement.current orelse return false) {
+        .local => |l| l.value == e,
+        .assign => |a| a.op == null and a.value == e,
+        else => false,
+    };
+}
+
+/// `valueExample` of `t`, where it shows a value: none for a type parameter, or for a
+/// struct whose fields are hidden here and that has no function of its own to make one.
+fn valueOf(c: *Checker, t: Type) !?[]const u8 {
+    if (t.namedIndex()) |i| if (hidden(c, i) and c.table.list.arrayOf(t) == null and !c.table.list.isSlice(t)) return makerOf(c, t);
+    const v = try valueExample(c, t);
+    return if (std.mem.eql(u8, v, "…")) null else v;
+}
+
+/// The value a variable of `t` can start with whatever it is used for, as `0`, an empty
+/// list or `[64]u8.filled(0)`; null for a type with none, as a struct, whose values mean
+/// something.
+fn startValue(c: *Checker, t: Type) !?[]const u8 {
+    if (t.isOptional()) return "null";
+    if (t.isInt()) return "0";
+    if (t.isFloat()) return "0.0";
+    if (t == .bool) return "false";
+    if (t == .string) return "\"\"";
+    if (t.isVector() or t.isMask()) return try literalExample(c, t);
+    // An empty collection: `List<u8>.new()`.
+    const l = c.table.list;
+    if ((l.listOf(t) != null and l.sliceItem(t) == null) or l.mapOf(t) != null or l.setOf(t) != null) return try c.print("{s}.new()", .{try c.tn(t)});
+    const a = l.arrayOf(t) orelse return null;
+    return try c.print("{s}.filled({s})", .{ try c.tn(t), try startValue(c, a.item) orelse return null });
+}
+
 /// A literal of struct type `t` with `…` for each value, as in `Point{ x: …, y: … }`,
 /// or the first variant of an enum, as in `Op.Add` or `Shape.Circle{ r: … }`. Of a type
 /// of `std`, the call that makes one: `List<u8>.new()`, or `m->add(x)` for a handle.
-pub fn literalExample(c: *Checker, t: Type) ![]const u8 {
+pub fn literalExample(c: *Checker, t: Type) error{OutOfMemory}![]const u8 {
     if (t == .string) return "\"text\"";
     if (t.isVector()) return c.print("{s}.filled({s})", .{ @tagName(t), if (t.lane().isFloat()) "0.0" else "0" });
     if (t.isMask()) return c.print("{s}.lanes_below(0)", .{@tagName(t)});
@@ -2161,27 +2216,31 @@ pub fn literalExample(c: *Checker, t: Type) ![]const u8 {
     const info = c.table.types()[t.namedIndex().?];
     // A slice has no literal: it is a list borrowed, or a slice of one.
     if (c.table.list.isSlice(t)) return c.print("xs[a..<b]", .{});
-    if (c.table.list.arrayOf(t)) |a| return c.print("{s}.filled({s})", .{ try c.tn(t), if (a.item.isNumber()) "0" else if (a.item == .bool) "false" else if (a.item.isOptional()) "null" else "x" });
+    if (c.table.list.arrayOf(t)) |a| return c.print("{s}.filled({s})", .{ try c.tn(t), try valueExample(c, a.item) });
     // A type of `std` has no literal outside it: it is made by a function of its own.
-    if (hidden(c, t.namedIndex().?)) {
-        if (isHandle(c, t.namedIndex().?)) return "m->add(x)";
-        if (c.table.list.isIo(t)) return "io";
-        if (c.isStdType(t, "std::Duration")) return "5s";
-        if (c.isStdType(t, "std::Instant")) return "time::monotonic(io)";
-        if (c.isStdType(t, "std::Timestamp")) return "time::now(io)";
-        if (c.table.findAttached(t.namedIndex().?, "new")) |k| {
-            // Its arguments named as its parameters are: `testing::World.new(seed)`.
-            var args: std.ArrayList(u8) = .empty;
-            for (c.table.sigs[k].params, 0..) |p, i| try args.print(c.arena, "{s}{s}", .{ if (i == 0) "" else ", ", p.name });
-            return c.print("{s}.new({s})", .{ try c.named(info), args.items });
-        }
-    }
+    if (hidden(c, t.namedIndex().?)) if (try makerOf(c, t)) |m| return m;
     if (info.variants) |vs| {
         if (vs.len == 0) return c.named(info);
         if (vs[0].fields.len == 0) return c.named(info.variantRecord(0));
         return literalOf(c, info.variantRecord(0), null);
     }
     return literalOf(c, info.record(), null);
+}
+
+/// The call that makes a value of `t`, a type whose fields are hidden here: `List<u8>.new()`,
+/// or `m->add(x)` for a handle; null where `t` has none this knows.
+fn makerOf(c: *Checker, t: Type) !?[]const u8 {
+    const s = t.namedIndex().?;
+    if (isHandle(c, s)) return "m->add(x)";
+    if (c.table.list.isIo(t)) return "io";
+    if (c.isStdType(t, "std::Duration")) return "5s";
+    if (c.isStdType(t, "std::Instant")) return "time::monotonic(io)";
+    if (c.isStdType(t, "std::Timestamp")) return "time::now(io)";
+    const k = c.table.findAttached(s, "new") orelse return null;
+    // Its arguments named as its parameters are: `testing::World.new(seed)`.
+    var args: std.ArrayList(u8) = .empty;
+    for (c.table.sigs[k].params, 0..) |p, i| try args.print(c.arena, "{s}{s}", .{ if (i == 0) "" else ", ", p.name });
+    return try c.print("{s}.new({s})", .{ try c.named(c.table.types()[s]), args.items });
 }
 
 /// The literal of `r`, with `args` as its values when they are as many as its fields,
