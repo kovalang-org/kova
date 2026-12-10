@@ -67,7 +67,8 @@ pub fn compile(arena: Allocator, io: Io, env: *const std.process.Environ.Map, ou
 /// too, as a release build rejects it. Diagnostics that share an edit use one recheck,
 /// but each gets a report that checks the edit removed it. A blank line comes before the
 /// first fix's report, and after each that leaves errors. Without `out`, only tentative
-/// edits are checked. A tentative edit that adds a diagnostic is left as advice.
+/// edits are checked. A tentative edit that adds an error, other than the file's
+/// formatting, is left as advice.
 fn checkFixes(arena: Allocator, io: Io, env: *const std.process.Environ.Map, out: ?*Io.Writer, path: []const u8, release: bool, before: Diagnosed, internals: []const []const u8, std_texts: *const StdTexts, original: Found) !void {
     if (out == null) {
         for (before.diags) |d| {
@@ -168,6 +169,12 @@ fn checkFixes(arena: Allocator, io: Io, env: *const std.process.Environ.Map, out
         @memset(matched, false);
         matched[k] = true;
         var left: std.ArrayList(diag.Diagnostic) = .empty;
+        // What a tentative edit is judged by: the first error it leaves, not formatting or a
+        // warning. Those are judged only once the code is free of errors (a file that
+        // doesn't parse isn't formatted; a body or module with an error gets no warnings),
+        // which before the edit it never was, so the edit can't be told from lines it didn't
+        // touch. Each still has its own check and fix, and `--fixes` shows it as left.
+        var failed: ?diag.Diagnostic = null;
         for (after.diags) |x| {
             var line = x.line;
             var col = x.col;
@@ -186,14 +193,15 @@ fn checkFixes(arena: Allocator, io: Io, env: *const std.process.Environ.Map, out
                 }
             } else false;
             if (same) continue;
+            if (failed == null and !x.warning and !std.mem.eql(u8, x.name, "format")) failed = x;
             var shown = x;
             if (release) shown.warning = false;
             try left.append(a, shown);
         }
-        if (d.verify_edit != .none and left.items.len > 0) {
+        if (d.verify_edit != .none and failed != null) {
             const original_diag = &before.diags[k];
             original_diag.edit = &.{};
-            const why = left.items[0];
+            const why = failed.?;
             const cast_choice = d.verify_edit == .numeric_cast and std.mem.eql(u8, why.name, "cast-choice");
             const module_dot = std.mem.eql(u8, d.name, "module-dot");
             const bad_import = module_dot and std.mem.eql(u8, why.name, "unknown-module");
@@ -208,6 +216,8 @@ fn checkFixes(arena: Allocator, io: Io, env: *const std.process.Environ.Map, out
                 "choose a type the module defines and write it after the imported module's name and `::`"
             else
                 null;
+            // The lines a fix ends with `:` to introduce go with it.
+            original_diag.detail = if (why.fix != null and !bad_import) if (why.detail) |x| try arena.dupe(u8, x) else null else null;
             continue;
         }
         if (edited.cast_probe) |probe| if (!probe.checked) {
