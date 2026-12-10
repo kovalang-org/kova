@@ -598,23 +598,12 @@ pub const FileScope = struct {
 /// `${…}` it does.
 pub fn qualifiedBy(arena: Allocator, text: []const u8, name: []const u8) ![]const u32 {
     var out: std.ArrayList(u32) = .empty;
-    try qualifiedIn(arena, text, 0, name, &out);
+    const tokens = try lexer.codeTokens(arena, text);
+    for (tokens, 0..) |t, k| {
+        if (t.tag == .ident and std.mem.eql(u8, text[t.start..t.end], name) and tokens[k + 1].tag == .colon_colon and (k == 0 or tokens[k - 1].tag != .colon_colon))
+            try out.append(arena, t.start);
+    }
     return out.items;
-}
-
-fn qualifiedIn(arena: Allocator, text: []const u8, base: u32, name: []const u8, out: *std.ArrayList(u32)) !void {
-    const tokens = (try lexer.tokenize(arena, text)).tokens;
-    for (tokens, 0..) |t, k| switch (t.tag) {
-        .ident => if (std.mem.eql(u8, text[t.start..t.end], name) and tokens[k + 1].tag == .colon_colon and (k == 0 or tokens[k - 1].tag != .colon_colon))
-            try out.append(arena, base + t.start),
-        .string => {
-            const token = text[t.start..t.end];
-            if (lexer.stringLayout(token) == .invalid) continue;
-            for (try lexer.splitString(arena, token)) |s| if (s == .value)
-                try qualifiedIn(arena, token[s.value.start..s.value.end], base + t.start + s.value.start, name, out);
-        },
-        else => {},
-    };
 }
 
 /// Appends to `out` where `text` names a module bound to `bind`, as `math::` or `math.` for

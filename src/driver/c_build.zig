@@ -200,9 +200,9 @@ pub fn importsC(file: ast.File) bool {
     return false;
 }
 
-/// Adds to `names` each name after `c::` in the source `text`.
+/// Adds to `names` each name after `c::` in the source `text`, in a string's `${…}` too.
 pub fn cNames(arena: Allocator, text: []const u8, names: *std.ArrayList([]const u8)) !void {
-    const toks = (try lexer.tokenize(arena, text)).tokens;
+    const toks = try lexer.codeTokens(arena, text);
     for (toks, 0..) |t, i| {
         if (i + 2 >= toks.len or t.tag != .ident or toks[i + 1].tag != .colon_colon) continue;
         if (!std.mem.eql(u8, text[t.start..t.end], "c")) continue;

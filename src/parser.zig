@@ -117,7 +117,7 @@ fn namesLanes(text: []const u8, tokens: []const Token) bool {
 
 /// Records the names before `::` (`ast.File.qualified`) in a file or an interpolation's
 /// tokens. Inside brackets the parser skips newlines, so conservatively skip them here too.
-pub fn qualifiedNames(arena: Allocator, text: []const u8, tokens: []const Token, out: *std.ArrayList(ast.Qualified)) !void {
+fn qualifiedNames(arena: Allocator, text: []const u8, tokens: []const Token, out: *std.ArrayList(ast.Qualified)) !void {
     var prev: Tag = .eof;
     for (tokens, 0..) |t, i| {
         if (t.tag == .newline) continue;
@@ -287,6 +287,8 @@ pub const Parser = struct {
         debug_prints: std.ArrayList(u32) = .empty,
         /// Whether a `c::` name has been read, in a value or a type.
         uses_c: bool = false,
+        /// Whether a vector or a mask type is named (`ast.File.names_lanes`).
+        names_lanes: bool = false,
         qualified: std.ArrayList(ast.Qualified) = .empty,
         constant_shaped_types: std.ArrayList(u32) = .empty,
         cast_targets: std.ArrayList(ast.Name) = .empty,
@@ -570,6 +572,14 @@ pub const Parser = struct {
         }
     }
 
+    /// Records what `ast.File` takes from the tokens, not the tree, of `tokens`: the names
+    /// before `::` and whether a vector or a mask type is named. Called on the file's tokens
+    /// and on those of each `${…}`, lexed apart (`strings.zig`), so a name there counts.
+    pub fn scanNames(p: *Parser, tokens: []const Token) !void {
+        try qualifiedNames(p.arena, p.src.text, tokens, &p.found.qualified);
+        if (!p.found.names_lanes) p.found.names_lanes = namesLanes(p.src.text, tokens);
+    }
+
     fn parseFile(p: *Parser) !ast.File {
         // A fenced string takes the rest of the file. Diagnose its fence before any
         // missing `)`, `}` or other syntax it swallowed.
@@ -782,8 +792,8 @@ pub const Parser = struct {
                 _ = decls.orderedRemove(i);
             } else i += 1;
         }
-        try qualifiedNames(p.arena, p.src.text, p.tokens, &p.found.qualified);
-        return .{ .imports = p.imports.items, .decls = decls.items, .debug_prints = p.found.debug_prints.items, .uses_c = p.found.uses_c, .names_lanes = namesLanes(p.src.text, p.tokens), .qualified = p.found.qualified.items, .constant_shaped_types = p.found.constant_shaped_types.items, .cast_targets = p.found.cast_targets.items, .range_draws = p.found.range_draws.items, .anon_errors = p.found.anon_errors.items, .drain_ranges = p.found.drain_ranges.items, .powers = p.found.powers.items, .counters = p.found.counters.items, .if_lets = p.found.if_lets.items, .erred = p.found.erred.items };
+        try p.scanNames(p.tokens);
+        return .{ .imports = p.imports.items, .decls = decls.items, .debug_prints = p.found.debug_prints.items, .uses_c = p.found.uses_c, .names_lanes = p.found.names_lanes, .qualified = p.found.qualified.items, .constant_shaped_types = p.found.constant_shaped_types.items, .cast_targets = p.found.cast_targets.items, .range_draws = p.found.range_draws.items, .anon_errors = p.found.anon_errors.items, .drain_ranges = p.found.drain_ranges.items, .powers = p.found.powers.items, .counters = p.found.counters.items, .if_lets = p.found.if_lets.items, .erred = p.found.erred.items };
     }
 
     /// Records the name of the declaration whose keyword is token `at`, which failed to

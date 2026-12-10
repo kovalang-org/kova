@@ -918,6 +918,28 @@ pub fn splitString(arena: Allocator, token: []const u8) ![]const Segment {
     return out.items;
 }
 
+/// The tokens of `text` and, after each string's token, those of the code in its `${…}`s,
+/// strings there too, each at its offset in `text`. Each `${…}`'s run ends in an `eof`, as
+/// the file's does last, so a scan that reads a name's neighbours never reads across one.
+/// A scan for the names code writes reads these: a name in an interpolation is code, not the
+/// string's text.
+pub fn codeTokens(arena: Allocator, text: []const u8) ![]const Token {
+    var out: std.ArrayList(Token) = .empty;
+    try appendCode(arena, text, 0, &out);
+    return out.items;
+}
+
+fn appendCode(arena: Allocator, code: []const u8, base: u32, out: *std.ArrayList(Token)) !void {
+    for ((try tokenize(arena, code)).tokens) |t| {
+        try out.append(arena, .{ .tag = t.tag, .start = base + t.start, .end = base + t.end });
+        if (t.tag != .string) continue;
+        const token = code[t.start..t.end];
+        if (std.mem.indexOf(u8, token, "${") == null or stringLayout(token) == .invalid) continue;
+        for (try splitString(arena, token)) |s| if (s == .value)
+            try appendCode(arena, token[s.value.start .. s.value.colon orelse s.value.end], base + t.start + s.value.start, out);
+    }
+}
+
 /// Reads the escapes of `token[start..end]`, text of a string literal, with offsets into
 /// the token (see `decodeString`).
 pub fn decodeText(arena: Allocator, token: []const u8, start: usize, end: usize, indent: ?[]const u8) !StringLiteral {
@@ -1104,6 +1126,22 @@ test "splitString" {
     try t.expectEqualStrings(" ${c}", (try decodeText(a, "\"a ${b:>4} \\${c}${d}\"", 10, 16, null)).bytes);
     const open = try splitString(a, "\"x${f(\"");
     try t.expectEqual(Segment{ .unclosed = 2 }, open[1]);
+}
+
+test "codeTokens reads the code of each interpolation, nested ones too" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const text = "f(\"a ${c::X:>4} ${g(\"${c::Y}\")}\")";
+    var names: std.ArrayList([]const u8) = .empty;
+    const tokens = try codeTokens(arena.allocator(), text);
+    for (tokens[0 .. tokens.len - 1], tokens[1..]) |colons, name| if (colons.tag == .colon_colon) try names.append(arena.allocator(), text[name.start..name.end]);
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "X", "Y" }), names.items);
+    // The file's and each `${…}`'s: no run reads on into the next.
+    var ends: usize = 0;
+    for (tokens) |tok| ends += @intFromBool(tok.tag == .eof);
+    try std.testing.expectEqual(4, ends);
+    try std.testing.expectEqual(Tag.eof, tokens[tokens.len - 1].tag);
+    try std.testing.expectEqual(text.len, tokens[tokens.len - 1].start);
 }
 
 test "a value ends at its own }, past the literals and braces inside it" {

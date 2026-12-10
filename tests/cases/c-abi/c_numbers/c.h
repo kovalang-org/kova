@@ -21,3 +21,7 @@ enum level : unsigned char { LEVEL_LOW = 1, LEVEL_HIGH = 200 };
 #define JOIN(a, b) a ## b
 #define long_magnitude JOIN(ll, abs)
 #define held_magnitude (labs)
+// Names the Kova side writes only inside a string's `${…}`, one in a string nested there.
+#define SHOWN_COUNT 5
+#define SHOWN_NESTED 6
+#define shown_magnitude labs

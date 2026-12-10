@@ -8,7 +8,6 @@ const Token = lexer.Token;
 const Expr = ast.Expr;
 const Error = @import("../parser.zig").Error;
 const Parser = @import("../parser.zig").Parser;
-const qualifiedNames = @import("../parser.zig").qualifiedNames;
 const simpleName = @import("../parser.zig").Parser.simpleName;
 
 /// Reports the `\` at `at`, which starts no escape, quoting `len` bytes from it.
@@ -262,7 +261,7 @@ fn subExpr(p: *Parser, start: u32, src_text: []const u8) Error!?*Expr {
         p.skipped_statements += sub.skipped_statements;
         p.deep_reported = sub.deep_reported;
     }
-    try qualifiedNames(p.arena, p.src.text, tokens, &sub.found.qualified);
+    try sub.scanNames(tokens);
     const e = sub.parseExpr() catch |err| switch (err) {
         error.Syntax => return null,
         else => |x| return x,
