@@ -49,7 +49,7 @@ Each lane gets the same constants, steps and oracle for each seed. Every generat
 
 ## Headline run
 
-Worktree-swarm runs come in two tiers, as the [runtime benchmarks](../README.md#run) do. A headline run (`--headline`, about 35 minutes) measures exactly what the [project README](../../README.md#many-agents-one-machine) quotes and nothing else. A full run (no `--headline`: every program, width and lane, ape and the tuned lanes included, three rounds; it takes hours) measures every table of the lifecycle and is the one for comparing revisions; its tables would replace the headline run's in [REPORT.md](REPORT.md). From the repository root, with `SCRATCH` on a disk-backed filesystem:
+Worktree-swarm runs come in two tiers, as the [runtime benchmarks](../README.md#run) do. A headline run (`--headline`, about 35 minutes) measures exactly what the [project README](../../README.md#build-performance) quotes and nothing else. A full run (no `--headline`: every program, width and lane, ape and the tuned lanes included, three rounds; it takes hours) measures every table of the lifecycle and is the one for comparing revisions; its tables would replace the headline run's in [REPORT.md](REPORT.md). From the repository root, with `SCRATCH` on a disk-backed filesystem:
 
 ```sh
 s=$(mktemp -d -p "$SCRATCH")
@@ -61,7 +61,7 @@ python3 -B bench/build_compare/swarm_report.py --readme
 rm -r -- "$s"
 ```
 
-`--readme` prints the project README's three build tables from the stored receipt, to paste over the README's; a unit test checks that the README holds them. Their peak memory rows are the processes' peak memory, without the page cache; `README_MEMORY` in `swarm_report.py` switches them to each scope's group peak.
+`--readme` prints the build tables from the stored receipt (the project README quotes the widest-K table, checked by a unit test). Their peak memory rows are the processes' peak memory, without the page cache; `README_MEMORY` in `swarm_report.py` switches them to each scope's group peak.
 
 - Cells: three rounds of the test loop (after each edit, each lane's test command alone, no build) with 10 tests per unit (the 50k program then has 501 tests): the 50k program with 1 and 16 tasks at once in the default lanes (Kova, Go, Rust), and Kova alone with 1 task at once on `hello`, 1k and 10k, its fixed cost per task (the Kova floor of the full tables). Each round starts the lanes one further on. The K=4, tuned-lane and ape cells are the full run's; an earlier headline run of a wider preset measured them in the test loop, once, and its receipt and page stay published beside the current ones (`swarm-headline-2f58852fa.json.gz`, `SWARM-HEADLINE-2f58852fa.md`): `--earlier RECEIPT PAGE` names on the page the cells that run has and this one hasn't, with its date and compiler. Flags given with `--headline` override its preset (the largest size given is the one the page quotes; each smaller one runs Kova alone at the narrowest width); `--headline --smoke` checks one round of the same cells without timing, and with `--sizes hello 1k --widths 1 2` it checks the same shape on small cells in a few minutes.
 - Kova: the shared optimised build of the checkout (`tools/kova_at.py`, ReleaseFast), as the runtime benchmarks use; the page names its commit and build mode.

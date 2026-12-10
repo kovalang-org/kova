@@ -1,12 +1,12 @@
 # Contributing
 
-Kova takes issues, not pull requests, for now. A change lands only after a full test run we can't yet run on outside branches, so a pull request would wait with no way to land. Reports are what helps most.
+Kova currently only takes issues, not pull requests.
 
 ## A good report
 
 - The `kova` version: the release you downloaded, or the commit you built.
 - The smallest source that shows the problem, whole: every file it needs, with its `kova.toml` if it has one.
-- The command you ran, as you ran it.
+- The command you ran.
 - The full output, unedited, and the exit status.
 - What you expected instead.
 
@@ -18,4 +18,4 @@ Kova takes issues, not pull requests, for now. A change lands only after a full 
 
 ## Security
 
-Don't report a security problem as an issue: see [SECURITY.md](SECURITY.md).
+Do not report a security problem as an issue: see [SECURITY.md](SECURITY.md).

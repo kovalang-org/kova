@@ -211,10 +211,9 @@ class HeadlineTest(unittest.TestCase):
         page = (BENCH / 'results/HEADLINE.md').read_text()
         data = read_receipt(path)
         self.assertEqual(headline.render(data), page)
-        # The project README quotes its two tables.
+        # The project README quotes the median summary table.
         readme = (BENCH.parent / 'README.md').read_text()
-        self.assertIn(headline.cpu_table(data), readme)
-        self.assertIn(headline.memory_table(data)[0], readme)
+        self.assertIn(headline.readme_summary(data), readme)
 
     def test_system_reference_from_a_full_receipt(self):
         data = receipt()

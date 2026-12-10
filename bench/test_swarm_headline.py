@@ -558,18 +558,18 @@ class StoreTest(unittest.TestCase):
                                 'rerender REPORT.md\'s lifecycle results: swarm_report.py ' + str(path))
                 self.assertNotIn(str(Path.home()), json.dumps(data))
                 self.assertEqual(data, strip(data, Path(tempfile.gettempdir()) / 'nonexistent'))
-        # The project README quotes the current receipt's build tables.
+        # The project README quotes the current receipt's widest-K build table.
         readme = (BENCH.parent / 'README.md').read_text()
-        for rendered in swarm_report.readme(read_receipt(published[1][0])):
-            self.assertTrue(rendered + '\n' in readme,
-                            'rerender the README\'s build tables: swarm_report.py --readme\n' + rendered)
+        wide = swarm_report.readme(read_receipt(published[1][0]))[0]
+        self.assertTrue(wide + '\n' in readme,
+                        'rerender the README\'s build table: swarm_report.py --readme\n' + wide)
 
     def test_readme_tables(self):
         """Kova, Rust, Go; the widest K with both disk rows, the compressed one only where the receipt read it; peak
         memory the processes' or, by choice, the group's."""
         wide, one, release = swarm_report.readme(fixture(here=True), 'group')
         self.assertEqual(wide, '| 16 tasks at once | Kova | Rust | Go |\n| --- | --- | --- | --- |\n'
-                         '| Time to the last task | **64.0 s**<br>(1×) | 192 s<br>(3.00×) | 128 s<br>(2.00×) |\n'
+                         '| Wall time till last task | **64.0 s**<br>(1×) | 192 s<br>(3.00×) | 128 s<br>(2.00×) |\n'
                          '| CPU time, all tasks | **512 s**<br>(1×) | 1,540 s<br>(3.00×) | 1,020 s<br>(2.00×) |\n'
                          '| Peak memory, all tasks | **100 MiB**<br>(1×) | 300 MiB<br>(3.00×) | 200 MiB<br>(2.00×) |\n'
                          '| Disk, all tasks (uncompressed) | **42.0 MiB**<br>(1×) | 64.0 MiB<br>(1.52×) | 68.0 MiB<br>(1.62×) |\n'

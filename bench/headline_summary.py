@@ -171,11 +171,26 @@ HEAD = '| Workload | ' + ' | '.join(NAMES[lane] for lane in LANES) + ' |\n| --- 
 
 
 def cpu_table(data):
-    """CPU time per workload and lane, ratios to Kova, and the median row: the table the project README quotes."""
+    """CPU time per workload and lane, ratios to Kova, and the median row."""
     table = medians(data, 'cpu_us')
     lines = [f'| {name(key)} | ' + ' | '.join(row_cells(v, lambda us: f'{us / 1000:,.0f} ms')) + ' |'
              for key, v in table.items()]
     return '\n'.join([HEAD, *lines, '| Median | ' + ' | '.join(median_cells(table)) + ' |'])
+
+
+def readme_summary(data):
+    """Median CPU time and peak memory ratios to Kova across all workloads: the table the project README quotes."""
+    cpu = median_cells(medians(data, 'cpu_us'))
+    mem = median_cells(medians(data, 'max_rss_kib'))
+    n = len(data['prepare']['rows'])
+    head = (f'| Median of {n} workloads | '
+            + ' | '.join(NAMES[lane] for lane in LANES)
+            + ' |\n| --- |' + ' --- |' * len(LANES))
+    return '\n'.join([
+        head,
+        '| CPU time | ' + ' | '.join(cpu) + ' |',
+        '| Peak memory | ' + ' | '.join(mem) + ' |',
+    ])
 
 
 def mib(kib):

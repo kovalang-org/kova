@@ -356,7 +356,7 @@ def readme(data, memory=README_MEMORY):
     compressed = ([(f'Disk ({machine["filesystem"]}, {machine["compression"].split(":")[0]})', key('total_here'),
                     size_of)] if here(data) and machine.get('compression', 'none') != 'none' else [])
     return [block(f'{wide} tasks at once', wide, [
-                ('Time to the last task', key('wall'), seconds), ('CPU time, all tasks', key('cpu'), seconds),
+                ('Wall time till last task', key('wall'), seconds), ('CPU time, all tasks', key('cpu'), seconds),
                 (wide_label, key(peak), size_of),
                 ('Disk, all tasks (uncompressed)', lambda _, r: disk_total(r), size_of), *compressed]),
             block('1 task', 1, [('Time', key('wall'), seconds), ('CPU time', key('cpu'), seconds),
