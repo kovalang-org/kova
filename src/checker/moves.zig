@@ -611,8 +611,9 @@ fn moveOutSince(c: *Checker, e: *const ast.Expr, v: *C.Expr, sink: Sink, errors:
     if (sink.none) return;
     // A value of a type whose field erred may copy for free once the field is fixed: its take
     // is recorded, so the place reads as gone and an `own` parameter as used, but the take
-    // has no error of its own, whose fix would be a guess.
-    if (v.type != .err and classifyPlain(c.table.types(), v.type) == .unknown) {
+    // has no error of its own, whose fix would be a guess. A view is never moved, whatever
+    // its type turns out to be, so its error is no guess and stays.
+    if (v.type != .err and classifyPlain(c.table.types(), v.type) == .unknown and c.viewIn(pastOwn(e), v.type) == null) {
         const before = c.diags.items.items.len;
         defer c.diags.items.shrinkRetainingCapacity(before);
         if (ownMark(e)) |g| try judge(c, g);
