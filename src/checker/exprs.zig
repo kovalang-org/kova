@@ -322,7 +322,7 @@ pub fn constant(c: *Checker, d: ast.Const, t: Type) !*C.Expr {
     return c.err_expr;
 }
 
-pub const const_call_fix = "write a literal and pin it with a test that computes the value; or compute it in `main` and pass it where it is needed";
+pub const const_call_fix = "write a literal and pin it with a test that computes the value; or make it once, in `main` or in a constructor, and pass it to what needs it";
 
 /// Check what the operands hold even when an operator won't evaluate them.
 /// Folding can short-circuit arithmetic, but not the rules for what a constant names.

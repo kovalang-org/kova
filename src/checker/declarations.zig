@@ -2446,8 +2446,13 @@ fn clockInConst(diags: *diag.List, types: *const Types, src: *const diag.Source,
     return true;
 }
 
+/// Made once and passed down, never per use: the value may be costly to make, as a
+/// table or a pattern. The type is the one written on the constant, an alias kept; `t`
+/// where none is.
 fn constFunctionFix(diags: *diag.List, d: ast.Const, t: []const u8) ![]const u8 {
-    return diags.print("make the value in a function, as in `{s}fn {s}() {s} {{`, and call it where it is needed", .{ if (d.public) "pub " else "", try ast.toSnakeCase(diags.arena, d.name.text), t });
+    const name = try ast.toSnakeCase(diags.arena, d.name.text);
+    const written = if (d.type_name) |w| w.text else t;
+    return diags.print("make it once, as `let {s}: {s} = …` in `main` or in a constructor, and pass `{s}` to what needs it", .{ name, written, name });
 }
 
 /// Reports `t` at `at` unless it can hold a constant. The fields of the
@@ -2476,7 +2481,7 @@ pub fn notConstType(diags: *diag.List, types: *const Types, src: *const diag.Sou
     } else if (clock == .timestamp) {
         try report(diags, src, at, "constant-type", try diags.print("a constant can't hold `{s}`: a timestamp has no literal", .{written}), "make it in a function with `std::Timestamp.from_unix_seconds(n)` for its Unix seconds `n`, or read the clock with `time::now(io)`");
     } else {
-        try report(diags, src, at, "constant-type", try diags.print("a constant holds a number, a `bool`, a `String`, a `std::Duration`, a plain-data struct or enum, or an array of those, and `{s}` is not one", .{written}), if (d) |decl| try constFunctionFix(diags, decl, written) else "build the value in the function that needs it, or use a constant of a supported type");
+        try report(diags, src, at, "constant-type", try diags.print("a constant holds a number, a `bool`, a `String`, a `std::Duration`, a plain-data struct or enum, or an array of those, and `{s}` is not one", .{written}), if (d) |decl| try constFunctionFix(diags, decl, written) else "write the value it comes to; or make it once, in `main` or in a constructor, and pass it to what needs it");
     }
     return true;
 }
