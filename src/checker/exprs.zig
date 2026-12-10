@@ -1594,6 +1594,7 @@ fn exprOf(c: *Checker, e: *const ast.Expr, want: ?Type) error{OutOfMemory}!*C.Ex
         },
         // The value a field is read from is read in place (see `pointers.inPlace`).
         .field => |f| {
+            if (try spreadLength(c, e)) return c.err_expr;
             try c.enterInPlace(f.object);
             const v = c.fieldRead(e);
             c.leaveInPlace();
@@ -1672,12 +1673,20 @@ fn exprOf(c: *Checker, e: *const ast.Expr, want: ?Type) error{OutOfMemory}!*C.Ex
             c.call.tried = if (want) |w| .{ .call = stripParens(operand), .want = w } else null;
             return c.tryValue(e, operand);
         },
+        // Rust's `x?`, reported by the type of `x` (`statements.questionValue`).
+        .question => |q| return c.tryValue(e, q.operand),
         .spawn => {
             if (c.spawn.at != null and c.spawn.at.?.e == e) return c.spawnCall(e, null);
             return c.misplacedSpawn(e);
         },
         .dot_variant => |n| {
             try c.bareVariant(e, n.text, want);
+            return c.err_expr;
+        },
+        .spread => |operand| {
+            try c.argAlone(operand);
+            const x = c.source(operand);
+            try c.report(e.start, "pack", try c.print("there are no packs and no spread, as `...{s}`: a callback gets no arguments passed beside it, and a function takes many values of one type as one slice, `[]T`", .{x}), try c.print("where the function takes a slice, pass `{s}` as it is; for a callback's arguments, {s}", .{ x, ast.pack_fix }));
             return c.err_expr;
         },
         .repeat => |r| {
@@ -1696,6 +1705,26 @@ fn exprOf(c: *Checker, e: *const ast.Expr, want: ?Type) error{OutOfMemory}!*C.Ex
             return c.err_expr;
         },
     }
+}
+
+/// Reports `e`, JavaScript's `[...x].length`, when it is one: of a `String`, its count of
+/// code points, `utf8::count(x)`; of any other, its length. True when it did.
+fn spreadLength(c: *Checker, e: *const ast.Expr) !bool {
+    const f = e.kind.field;
+    const object = stripParens(f.object);
+    if (!std.mem.eql(u8, f.name.text, "length") or object.kind != .array_lit or object.kind.array_lit.len != 1) return false;
+    const item = object.kind.array_lit[0];
+    if (item.kind != .spread) return false;
+    const x = item.kind.spread;
+    const t = try c.argAloneType(x);
+    if (t == .err) return true;
+    const text = try c.defaultSide(x);
+    if (t == .string) {
+        var edit: Checker.Edit = .of(e, try c.print("utf8::count({s})", .{c.source(x)}));
+        edit.import = "std::utf8";
+        try c.reportEdit(e.start, "utf8-habit", try c.print("there is no `[...{s}].length`: a `String` holds UTF-8, and `utf8::count` counts its code points", .{c.source(x)}), edit);
+    } else try c.reportEdit(e.start, "pack", try c.print("there is no spread, as `[...{s}]`: a slice, an array or a list is used as it is", .{c.source(x)}), .of(e, try c.print("{s}.len()", .{text})));
+    return true;
 }
 
 /// Reports `e`, Rust's `[item; count]`, with the `filled` of the type `want` gives, else of
@@ -1852,7 +1881,7 @@ pub fn callValue(c: *Checker, e: *const ast.Expr, checked_: ?C.Call) !*C.Expr {
         if (checked.through == null and c.table.sigs[checked.func].src.in_std and std.mem.eql(u8, name, "stderr::print")) {
             const message = "`stderr::print` returns nothing, so its call has no value: it can't fail, as a program has nowhere to report that standard error is gone";
             const at = c.statement.try_at;
-            if (at != null and at.?.place == .line and stripParens(at.?.e.kind.@"try") == e) {
+            if (at != null and at.?.place == .line and at.?.e.kind == .@"try" and stripParens(at.?.e.kind.@"try") == e) {
                 try c.reportEdit(e.start, "no-value", message, .{ .start = at.?.e.start, .end = at.?.e.end, .text = c.source(e), .note = ", with no `try`" });
             } else try c.report(e.start, "no-value", message, "call it on a line of its own, with no `try`");
             return c.err_expr;

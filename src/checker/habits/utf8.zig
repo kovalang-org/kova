@@ -159,7 +159,7 @@ fn fromUtf8(c: *Checker, b: Binding, at: u32, msg: []const u8, bytes: []const u8
 }
 
 /// Chained Rust calls carry the use of the inner call: checked test, or panic on failure.
-pub fn chain(c: *Checker, e: *const ast.Expr) habits.Error!bool {
+pub fn chain(c: *Checker, e: *const ast.Expr, want: ?C.Type) habits.Error!bool {
     if (c.src.in_std) return false;
     const m = e.kind.method_call;
     const inner = strip(m.object);
@@ -178,6 +178,7 @@ pub fn chain(c: *Checker, e: *const ast.Expr) habits.Error!bool {
             return true;
         }
     }
+    if (try textCodec(c, e, want)) return true;
     if (!isOneOf(m.name.text, &.{ "is_ok", "is_err", "unwrap", "expect" })) return false;
     const s = fromShape(c, inner) orelse return false;
     const testing = isOneOf(m.name.text, &.{ "is_ok", "is_err" }) and m.args.len == 0;
@@ -193,6 +194,32 @@ pub fn chain(c: *Checker, e: *const ast.Expr) habits.Error!bool {
     } else if (testing) {
         try unary(c, b, e, e.start, msg, .is_valid, bytes, false);
     } else try fromUtf8(c, b, e.start, msg, bytes, true, if (plain(s.args[0])) t else .err);
+    return true;
+}
+
+/// JavaScript's `new TextDecoder().decode(b)` and `new TextEncoder().encode(s)`, `e`, read
+/// without the `new`: a `String` holds UTF-8, so the decoder is `utf8::replace_invalid`,
+/// which as it does puts U+FFFD for each broken sequence, and the encoder `s.bytes()`, or
+/// `s` itself where `want`, a `[]u8`, takes it.
+fn textCodec(c: *Checker, e: *const ast.Expr, want: ?C.Type) habits.Error!bool {
+    const m = e.kind.method_call;
+    const inner = strip(m.object);
+    if (inner.kind != .call or m.args.len != 1) return false;
+    const made = inner.kind.call.callee.text;
+    const decode = eq(u8, made, "TextDecoder") and eq(u8, m.name.text, "decode");
+    if (!decode and !(eq(u8, made, "TextEncoder") and eq(u8, m.name.text, "encode"))) return false;
+    if (c.findFn(made) != null or c.findLocal(made) != null or c.namesType(made)) return false;
+    for (inner.kind.call.args) |a| try c.argAlone(a);
+    const t = try c.argAloneType(m.args[0]);
+    if (t == .err) return true;
+    const x = try c.defaultSide(m.args[0]);
+    const msg = try c.print("there is no `{s}`: a `String` holds UTF-8, and `std::utf8` reads and checks it", .{made});
+    if (decode) {
+        try unary(c, try binding(c), e, e.start, msg, .replace_invalid, x, plain(m.args[0]) and t != .string and byteRun(c, t));
+    } else if (t == .string and plain(m.args[0])) {
+        const whole = want != null and want.? == try c.table.list.slice(.u8);
+        try c.reportEdit(e.start, "utf8-habit", msg, .of(e, if (whole) x else try c.print("{s}.bytes()", .{x})));
+    } else try c.report(e.start, "utf8-habit", msg, try c.print("write `{s}.bytes()` of a `String`", .{x}));
     return true;
 }
 

@@ -285,22 +285,21 @@ pub fn unwrapHabit(p: *Parser, offset: u32, head: []const u8, e: *const Expr) !v
     try p.reportGuard(offset, "unwrap", message, e, "        return …\n", if (endsStatement(p.peek().tag)) .value else .inner, lead);
 }
 
-/// After `e`, a `?`: Rust's and Swift's `x?` or `x?.field`. Each is reported and read as
-/// an expression with an error.
+/// After `e`, a `?`: Rust's and Swift's `x?` or `x?.field`. Read as `x?`, which the
+/// checker reports by the type of `x`: Rust's, on a `T!E`, is `try`; for any other, the
+/// words of the test for null are made here, where the statement around it is known.
 pub fn afterQuestion(p: *Parser, e: *Expr) Error!*Expr {
     const q = p.advance();
     const next = p.peek();
-    if (next.tag == .dot) {
+    const chained = next.tag == .dot or next.tag == .arrow;
+    const unwrap: ast.Unwrap = if (chained) words: {
         const field = p.peekAt(1);
         const name = if (field.tag == .ident) p.text(field) else "field";
         const fix = try p.diags.print("bind it with `let`, and leave in an `if` when it is null; after the `if`, read `y.{s}` (for a value to use when it is null, assign a `let` in each block of an `if` instead):", .{name});
         const detail = try p.diags.print("    let y = {s}\n    if y == null {{\n        return …\n    }}\n", .{p.source(e)});
-        try p.diags.addDetail(p.src, q.start, "unwrap", "there is no `?.`: an optional is tested for null before its fields are read", fix, detail);
-        return p.newExpr(e.start, q.end, .bad);
-    }
-    const message = "there is no `?` after a value: an `if` that tests for null returns `null`";
-    try p.reportGuard(q.start, "unwrap", message, e, "        return null\n", if (endsStatement(p.peek().tag)) .value else .inner, "");
-    return p.newExpr(e.start, q.end, .bad);
+        break :words .{ .message = try p.diags.print("there is no `?{s}`: an optional is tested for null before its fields are read", .{p.text(next)}), .fix = fix, .detail = detail };
+    } else try p.guardWords("there is no `?` after a value: an `if` that tests for null returns `null`", e, "        return null\n", if (endsStatement(next.tag)) .value else .inner, "");
+    return p.newExpr(e.start, q.end, .{ .question = .{ .operand = e, .at = q.start, .chained = chained, .unwrap = unwrap } });
 }
 
 /// Whether the `?` next is C's `c ? a : b` rather than Rust's `x?`: a `:` follows on its

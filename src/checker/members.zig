@@ -7,6 +7,7 @@ const std = @import("std");
 const written_types = @import("written_types.zig");
 const typed_locals = @import("typed_locals.zig");
 const ast = @import("../ast.zig");
+const rangeBoundText = @import("../format.zig").rangeBoundText;
 const diag = @import("../diag.zig");
 const C = @import("../checked.zig");
 const Type = C.Type;
@@ -224,10 +225,23 @@ pub fn sliceOf(c: *Checker, e: *const ast.Expr, whole: *C.Expr, mark: usize) !*C
     if (try readPieceFix(c, e)) return c.err_expr;
     // An array is sliced as the slice of all its items.
     const object = try arraySlice(c, whole);
-    const bounds = try sliceBounds(c, e, object.type, mark) orelse return c.err_expr;
+    const bounds = try sliceBounds(c, e, object.type, mark, false) orelse return c.err_expr;
+    // Go's `b[:]`, which has its error, is read as the `b` its fix writes.
+    if (x.colon != null and x.start == null and x.end == null) return whole;
     try c.views.within.put(c.arena, e, try @import("views.zig").withinOfValue(c, x.object, whole));
     if (object.type != .string) return c.new(try c.table.list.slice(c.table.list.listOf(object.type).?.item), .{ .list_slice = .{ .object = object, .start = bounds[0], .end = bounds[1], .inclusive = x.inclusive, .loc = c.loc(x.open) } });
     return c.new(.string, .{ .str_slice = .{ .object = object, .start = bounds[0], .end = bounds[1], .inclusive = x.inclusive, .loc = c.loc(x.open) } });
+}
+
+/// `e`, Go's and Python's `b[i:j]`, as this language writes it: `b[i..<j]`, `b[i..]`,
+/// `b[..<j]`, or for `b[:]`, `b`, or left of `=` (`place`), `b[..]`, every item.
+pub fn colonSliceText(c: *Checker, e: *const ast.Expr, place: bool) ![]const u8 {
+    const x = e.kind.slice;
+    const object = c.source(x.object);
+    if (x.start == null and x.end == null) return if (place) c.print("{s}[..]", .{object}) else object;
+    const start = if (x.start) |s| try rangeBoundText(c.arena, c.src.text, s) else "";
+    const end = if (x.end) |s| try rangeBoundText(c.arena, c.src.text, s) else "";
+    return c.print("{s}[{s}{s}{s}]", .{ object, start, if (x.end == null) ".." else "..<", end });
 }
 
 /// The old `buf[0..<n]` after `let n = try input->read(mut buf, io)`. Only edit a
@@ -267,10 +281,13 @@ fn readPieceFix(c: *Checker, e: *const ast.Expr) !bool {
 /// Checks that a value of type `t`, the object of the slice `e` (an array's as the slice of
 /// all its items), can be sliced, and checks the bounds of `e`: each a `usize`, or null where
 /// it is left out. A bound can't change the object, which the slice is taken of once the
-/// bounds are evaluated; `mark` is the length of `borrowed_log` before the object was checked.
-/// Null after an error, which is reported.
-pub fn sliceBounds(c: *Checker, e: *const ast.Expr, t: Type, mark: usize) !?[2]?*C.Expr {
+/// bounds are evaluated; `mark` is the length of `borrowed_log` before the object was checked,
+/// and `place`, that `e` is left of `=`. Null after an error, which is reported.
+pub fn sliceBounds(c: *Checker, e: *const ast.Expr, t: Type, mark: usize, place: bool) !?[2]?*C.Expr {
     const x = e.kind.slice;
+    // Go's and Python's `b[i:j]`, read as `b[i..<j]`: every slice, read or assigned, has
+    // its bounds checked here.
+    if (x.colon) |at| try c.reportEdit(at, "slice-colon", "there is no `:` in a slice: a range in brackets is written `a..<b`, with `a..` to the end and `..<b` from the start", .{ .start = e.start, .end = e.end, .text = try colonSliceText(c, e, place) });
     const text_ = try c.text(x.object);
     var ok = t != .err;
     if (ok and t.isOptional()) {

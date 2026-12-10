@@ -534,6 +534,12 @@ pub fn parsePrimary(p: *Parser) Error!*Expr {
             }
             return p.fail(t.start, "expected an expression, found `?`", null);
         },
+        // Python's `struct.pack(…)` and `struct.unpack(…)`: read as calls of a module
+        // `struct`, which the checker reports with the byte-order conversion.
+        .kw_struct => if (p.peekNext().tag == .dot and p.peekAt(2).tag == .ident and p.peekAt(3).tag == .l_paren) {
+            _ = p.advance();
+            return p.newExpr(t.start, t.end, .{ .name = "struct" });
+        } else return p.fail(t.start, try p.diags.print("expected an expression, found {s}", .{try p.describe(t)}), null),
         .int => {
             _ = p.advance();
             const lit = p.text(t);
@@ -619,6 +625,15 @@ pub fn parsePrimary(p: *Parser) Error!*Expr {
             if (p.peekNext().tag == .bang and (std.mem.eql(u8, p.text(t), "todo") or std.mem.eql(u8, p.text(t), "unimplemented"))) {
                 return noPanicWord(p, try p.diags.print("`{s}!()`", .{p.text(t)}));
             }
+            // JavaScript's `new X(…)`: read as `X(…)` from the `new`, which a habit of
+            // `X` names with its fix, as `new DataView(b).getUint32(at, true)`; any other
+            // has the error of `X(…)`, whose fix makes no `new`.
+            if (std.mem.eql(u8, p.text(t), "new") and p.peekNext().tag == .ident and ast.isTypeShaped(p.text(p.peekNext())) and p.tokens[p.pos + 2].tag == .l_paren) {
+                _ = p.advance();
+                const made = try parsePrimary(p);
+                made.start = t.start;
+                return made;
+            }
             var name: ast.Name = .{ .text = p.text(t), .start = t.start };
             if (try dottedLiteralOrVariant(p)) |expr| return expr;
             _ = p.advance();
@@ -653,18 +668,14 @@ pub fn parsePrimary(p: *Parser) Error!*Expr {
                 // `Stdio::inherit()`, a child's (`checker/habits/process.zig`), and
                 // `WalkDir::new(root)`, a directory walk (`checker/habits/paths.zig`).
                 // `String::from_utf8(bytes)` gets the UTF-8 check and string conversion together.
-                const any_verb = isOneOf(name.text, &.{ "TcpStream", "TcpListener", "Path", "PathBuf", "Command", "Stdio" }) or (isOneOf(name.text, &.{ "Instant", "SystemTime" }) and std.mem.eql(u8, p.text(p.peekNext()), "now")) or (std.mem.eql(u8, name.text, "DateTime") and std.mem.startsWith(u8, p.text(p.peekNext()), "parse_from_"));
-                if ((any_verb or isOneOf(name.text, &.{ "File", "WalkDir", "String" })) and p.peekNext().tag == .ident and p.pos + 2 < p.tokens.len and p.tokens[p.pos + 2].tag == .l_paren) {
-                    const verb = p.text(p.peekNext());
-                    if (any_verb or (std.mem.eql(u8, name.text, "File") and isOneOf(verb, &.{ "open", "create" })) or
-                        (std.mem.eql(u8, name.text, "WalkDir") and std.mem.eql(u8, verb, "new")) or
-                        (std.mem.eql(u8, name.text, "String") and isOneOf(verb, &.{ "from_utf8", "new" })))
-                    {
-                        _ = p.advance();
-                        const fn_tok = p.advance();
-                        const args = try p.parseArgs(t.start);
-                        return p.newExpr(t.start, p.tokens[p.pos - 1].end, .{ .path_call = .{ .module = name, .name = .{ .text = verb, .start = fn_tok.start }, .args = args } });
-                    }
+                // Any other `T::name(…)`, as `Sha256::new()` or a program's own `Point::new(1, 2)`,
+                // likewise: a habit that names it has its fix alone, and any other call gets
+                // the error that `.` follows a type (`calls.pathModule`).
+                if (!p.in_pattern and p.peekNext().tag == .ident and p.pos + 2 < p.tokens.len and p.tokens[p.pos + 2].tag == .l_paren) {
+                    _ = p.advance();
+                    const fn_tok = p.advance();
+                    const args = try p.parseArgs(t.start);
+                    return p.newExpr(t.start, p.tokens[p.pos - 1].end, .{ .path_call = .{ .module = name, .name = .{ .text = p.text(fn_tok), .start = fn_tok.start }, .args = args } });
                 }
                 const sep = p.advance();
                 const n = try p.expect(.ident, "a name after `::`");

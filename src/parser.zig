@@ -880,6 +880,7 @@ pub const Parser = struct {
     pub const parseExpr = @import("parser/binary.zig").parseExpr;
     pub const parseValue = @import("parser/binary.zig").parseValue;
     pub const reportGuard = @import("parser/binary.zig").reportGuard;
+    pub const guardWords = @import("parser/binary.zig").guardWords;
 
     // parser/concurrency.zig
     pub const goWaitGroup = @import("parser/concurrency.zig").goWaitGroup;

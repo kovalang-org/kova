@@ -35,6 +35,7 @@ An expected failure is a value, `T!E`. Absence is `?T`. A bug is a `panic`. No e
 - `try f()` gives the value, or returns the error from the enclosing function. It binds to the call: `try count() + 1`, `xs->push(try parse(s))`.
 - `try` takes a call (`try-operand`), needs a function returning `T!E` (`try-outside`) with the same error type (`try-wrap`). A `try` of a `!E` call stands on its own line (`try-void`).
 - `try` never converts. To wrap, test `r.error` and return the variant that says what failed.
+- Rust's `f()?` is `question-try`: write `try f()`, or `(try f()).x` before a field. On an optional, `x?` is `unwrap`: test it for null.
 - One form per job, enforced:
   - `return f()` with the same error type is `return-try`: write `return try f()`.
   - Returning a result local, or a call with another error type, is `return-result`.

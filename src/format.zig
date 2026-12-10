@@ -1499,7 +1499,8 @@ const Formatter = struct {
             .bool => |b| return f.token(if (b) .kw_true else .kw_false),
             .string, .interp => return f.token(.string),
             .char => return f.token(.char),
-            .name => |n| {
+            // Python's `struct.pack(…)`, which the checker reports, as written.
+            .name => |n| if (std.mem.eql(u8, n, "struct")) return f.token(.kw_struct) else {
                 // A generic type with its type arguments, as `Pair<u32, u8>` in `Pair<u32, u8>.new()`.
                 var out: std.ArrayList(Doc) = .empty;
                 try f.typeName(&out, n);
@@ -1527,9 +1528,10 @@ const Formatter = struct {
                 const in_header = f.bracketed();
                 defer f.in_header = in_header;
                 try f.take(&out, .l_bracket, true);
-                if (x.start) |s| try out.append(f.arena, try f.bound(s, .enclosed));
-                try f.take(&out, if (x.end == null) .dot_dot else if (x.inclusive) .dot_dot_equal else .dot_dot_less, true);
-                if (x.end) |s| try out.append(f.arena, try f.bound(s, .enclosed));
+                if (x.start) |s| try out.append(f.arena, if (x.colon != null) try f.valueLayout(s) else try f.bound(s, .enclosed));
+                // Go's `b[i:j]`, which the checker reports, as written.
+                try f.take(&out, if (x.colon != null) .colon else if (x.end == null) .dot_dot else if (x.inclusive) .dot_dot_equal else .dot_dot_less, true);
+                if (x.end) |s| try out.append(f.arena, if (x.colon != null) try f.valueLayout(s) else try f.bound(s, .enclosed));
                 try f.take(&out, .r_bracket, true);
                 return list(out.items);
             },
@@ -1551,6 +1553,8 @@ const Formatter = struct {
             .call => |c| {
                 const is_conversion = Type.fromName(c.callee.text) != null or std.mem.startsWith(u8, c.callee.text, "[");
                 var callee: std.ArrayList(Doc) = .empty;
+                // JavaScript's `new X(…)`, which the checker reports, as written.
+                if (e.start < c.callee.start) try callee.appendSlice(f.arena, &.{ try f.token(.ident), .{ .text = " " } });
                 try f.typeName(&callee, c.callee.text);
                 try f.typeArgs(&callee, c.type_args);
                 return f.save(.list, &.{ list(callee.items), try f.argList(c.args, !is_conversion, e.end) });
@@ -1605,10 +1609,14 @@ const Formatter = struct {
             .repeat => |r| return f.save(.list, &.{ try f.token(.l_bracket), try f.expr(r.item), try f.token(.semicolon), .{ .text = " " }, try f.expr(r.count), try f.token(.r_bracket) }),
             .tuple => |items| return f.save(.list, &.{ try f.token(.dot), try f.bracketListOf(.l_brace, .r_brace, items.len, true, ArgItems{ .values = items }, .group) }),
             .dot_variant => return f.save(.list, &.{ try f.token(.dot), try f.token(.ident) }),
+            // `...x`, which the checker reports, as written.
+            .spread => |x| return f.save(.list, &.{ try f.token(.ellipsis), try f.expr(x) }),
             .@"if" => |i| return f.ifExpr(i),
             .match => |m| return f.matchExpr(m),
             .null => return f.token(.kw_null),
             .@"try" => |x| return f.tryExpr(x, .bare),
+            // Rust's `x?`, which the checker reports by the type of `x`.
+            .question => |q| return f.save(.list, &.{ try f.expr(q.operand), try f.token(.question) }),
             .spawn => |x| return f.save(.list, &.{ try f.token(.keyword), .{ .text = " " }, try f.expr(x) }),
             .anon => |a| return f.anon(a),
             .bad => return error.Mismatch,
@@ -2107,7 +2115,7 @@ fn isEquality(e: *const Expr) bool {
 /// an optional offset, as the `mut` of `lock mut m` or the `->` of C's `p->x`, it compares whether there is one, and of
 /// a list, how many. `break` and `continue` are statements whose payload is their offset. A
 /// field of one of these names that is no offset, as a slice's `start`, is compared.
-const positions = [_][]const u8{ "start", "end", "type_end", "op_start", "sep_start", "name_start", "spec_start", "open", "at", "around", "mut", "rest", "rest_comma", "debug_prints", "break", "continue", "exported", "arrow", "mark_at", "omit_at", "after" };
+const positions = [_][]const u8{ "start", "end", "type_end", "op_start", "sep_start", "name_start", "spec_start", "open", "at", "around", "mut", "rest", "rest_comma", "debug_prints", "break", "continue", "exported", "arrow", "mark_at", "omit_at", "after", "colon" };
 
 fn isPosition(comptime T: type, comptime name: []const u8) bool {
     if (T != u32 and T != ?u32 and T != []const u32) return false;
@@ -2132,6 +2140,9 @@ fn sameFile(a: ast.File, b: ast.File) bool {
 fn sameNode(comptime T: type, a: T, b: T) bool {
     if (T == *Expr or T == *const Expr) return sameExpr(a, b);
     if (T == ast.Local) return sameLocal(a, b);
+    // The words of an error, which quote the text: formatting respaces them as it does the
+    // expression they quote, which the tree holds besides.
+    if (T == ast.Unwrap) return true;
     return sameParts(T, a, b);
 }
 
@@ -2376,6 +2387,14 @@ test "the guard treats a trailing comma as layout, and sees the new syntax" {
     const arrow = try parse(a, "fn f(p: P) u32 {\n    return p->x\n}\n");
     try std.testing.expect(sameFile(arrow, try parse(a, "fn f(p: P) u32 {\n    return (p)->x\n}\n")));
     try std.testing.expect(!sameFile(arrow, try parse(a, "fn f(p: P) u32 {\n    return p.x\n}\n")));
+    // Go's `b[i:j]` and Rust's `x?`, kept for the checker's errors: where the `:` stands
+    // moves, and the words of `?`'s error quote the text as written.
+    const colon = try parse(a, "fn f(b: []u8) []u8 in b {\n    return b[1:3]\n}\n");
+    try std.testing.expect(sameFile(colon, try parse(a, "fn f(b: []u8) []u8 in b {\n    return b[1 : 3]\n}\n")));
+    try std.testing.expect(!sameFile(colon, try parse(a, "fn f(b: []u8) []u8 in b {\n    return b[1..<3]\n}\n")));
+    const question = try parse(a, "fn f(c: u8) ?u8 {\n    let p = m(c)?\n    return p\n}\n");
+    try std.testing.expect(sameFile(question, try parse(a, "fn f(c: u8) ?u8 {\n    let p = m( c )?\n    return p\n}\n")));
+    try std.testing.expect(!sameFile(question, try parse(a, "fn f(c: u8) ?u8 {\n    let p = m(c)\n    return p\n}\n")));
 }
 
 test "an expression on one line" {

@@ -1873,7 +1873,7 @@ fn methodCallAs(c: *Checker, e: *const ast.Expr, want: ?Type) !ResolvedMethod {
         if (c.locals.items[i].unfinished.wraps > c.narrowings(.{ .local = i, .text = object.kind.name })) c.writerEnded(object);
     };
     if (on_type and c.table.isRejected(object.kind.name, name)) return .{};
-    if (try habits.encodings.bufferString(c, e) or try habits.utf8.chain(c, e)) return .{};
+    if (try habits.encodings.bufferString(c, e) or try habits.utf8.chain(c, e, want)) return .{};
     if (try @import("habits/net.zig").httpHeaderChain(c, e)) return .{};
     if (try habits.byte_order.dataView(c, e, want)) return .{};
     // `T.name(…)` of a type that has the function names one: no habit's.
@@ -2859,6 +2859,18 @@ fn ptrCopy(c: *Checker, e: *const ast.Expr) !?C.Stmt {
     return .{ .ptr_copy = .{ .to = p, .from = q, .count = n } };
 }
 
+/// Reports `e`, `T::name(args)` of a type `T`, whose arguments are checked: `.` follows a
+/// type, the one edit where `T` has the function.
+pub fn typePath(c: *Checker, e: *const ast.Expr) !void {
+    const call = e.kind.path_call;
+    for (call.args) |a| try c.argAlone(a);
+    const module = call.module.text;
+    const name = call.name.text;
+    const message = try c.print("`::` follows a module, and `{s}` is a type: `.` follows a type", .{module});
+    if (typeHasFunction(c, module, name)) return c.reportEdit(call.name.start - 2, "type-path", message, .of(e, try c.print("{s}.{s}", .{ module, c.src.text[call.name.start..e.end] })));
+    try c.report(call.name.start - 2, "type-path", message, try c.print("write `{s}.{s}(…)`", .{ module, name }));
+}
+
 /// The module of `e`, a `module::name(args)` call, when it is one with functions:
 /// `std::ptr`, or a module of `std`'s source. A module the file doesn't import is
 /// reported, and still given, so the call is checked. Null after an error.
@@ -2904,6 +2916,11 @@ pub fn pathModule(c: *Checker, e: *const ast.Expr) !?u32 {
         var shape = habits.Shape.path(e, found);
         shape.want = want;
         if (try habits.call(c, shape)) return null;
+    }
+    // Rust's `T::name(…)` that no habit names: a module is lowercase, and `.` follows a type.
+    if (found == null and ast.isTypeShaped(module)) {
+        try typePath(c, e);
+        return null;
     }
     // A path of three parts, as Rust's `std::mem::swap(a, b)`: a function of a module is
     // called by the module's last name. One the module doesn't have gets the error a

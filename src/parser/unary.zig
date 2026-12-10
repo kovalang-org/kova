@@ -93,14 +93,11 @@ pub fn parseUnary(p: *Parser) Error!*Expr {
         const operand = try p.parseUnary();
         return p.newExpr(t.start, operand.end, .{ .@"try" = operand });
     }
-    // `...args`, a pack's habit or JavaScript's spread, read for its error. Which one
-    // it is, the parser can't tell, so the error says both.
+    // `...args`, a pack's habit or JavaScript's spread, which the checker reports.
     if (t.tag == .ellipsis) {
         _ = p.advance();
         const operand = try p.parseUnary();
-        const x = p.source(operand);
-        try p.report(t.start, "pack", try p.diags.print("there are no packs and no spread, as `...{s}`: a callback gets no arguments passed beside it, and a function takes many values of one type as one slice, `[]T`", .{x}), try p.diags.print("where the function takes a slice, pass `{s}` as it is; for a callback's arguments, {s}", .{ x, ast.pack_fix }));
-        return p.newExpr(t.start, operand.end, .bad);
+        return p.newExpr(t.start, operand.end, .{ .spread = operand });
     }
     // C's and Rust's `&x` and `&mut x`, outside a call's arguments.
     if (t.tag == .amp) {

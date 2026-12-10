@@ -268,6 +268,11 @@ pub fn stmt(c: *Checker, s: ast.Stmt) error{OutOfMemory}!?C.Stmt {
                 if (try c.bindAndEnd(c.source(e), v.type, "")) |fix| if (try c.droppedUsedUp(e, v.type, fix)) return null;
                 return .{ .eval = v };
             },
+            // Rust's `f()?`, which has its error whatever it gives.
+            .question => {
+                _ = try c.expr(e, null);
+                return null;
+            },
             // A call on a line of its own drops its result, if it has one, but a value
             // or an error.
             .call => |call| if (Type.fromName(call.callee.text) == null and !c.namesType(call.callee.text)) {
@@ -1696,7 +1701,7 @@ fn runBounds(c: *Checker, r: *const ast.Expr, t: Type, mark: usize) !?[2]?*C.Exp
         return null;
     }
     const sliced = if (c.table.list.arrayOf(t)) |ar| try c.table.list.slice(ar.item) else t;
-    return c.sliceBounds(r, sliced, mark);
+    return c.sliceBounds(r, sliced, mark, true);
 }
 
 /// Checks `e`, the value a run of a place of type `t` is given: any slice of its items, a
@@ -2234,8 +2239,8 @@ fn tryAt(c: *Checker, s: ast.Stmt) ?TryAt {
         // `try t->at(k).n += 1`, whose `try` is the place's (see `checkAssign`).
         .assign => |a| if (a.target.kind == .@"try") return .{ .e = a.target, .place = .line, .writes = true } else if (a.op == null) if (leadTry(c, a.value)) |t| return .{ .e = t.e, .rest = t.rest, .place = .assign, .name = c.source(a.target) },
         .ret => |r| if (r.value) |v| if (leadTry(c, v)) |t| return .{ .e = t.e, .rest = t.rest, .place = .ret },
-        .expr => |e| if (e.kind == .@"try") return .{ .e = e, .place = .line },
-        .hold => |h| if (h.value.kind == .@"try") return .{ .e = h.value, .place = .hold },
+        .expr => |e| if (isTried(e)) return .{ .e = e, .place = .line },
+        .hold => |h| if (isTried(h.value)) return .{ .e = h.value, .place = .hold },
         else => {},
     }
     return null;
@@ -2244,12 +2249,18 @@ fn tryAt(c: *Checker, s: ast.Stmt) ?TryAt {
 /// Where a test written out can reuse the statement's binding, assignment or return,
 /// keep the comparison or default after its leading `try` as part of the fix.
 fn leadTry(c: *Checker, v: *const ast.Expr) ?struct { e: *const ast.Expr, rest: []const u8 } {
-    if (stripParens(v).kind == .@"try") return .{ .e = stripParens(v), .rest = "" };
+    if (isTried(stripParens(v))) return .{ .e = stripParens(v), .rest = "" };
     if (v.kind != .binary) return null;
     const b = v.kind.binary;
-    if (b.lhs.kind != .@"try" or b.lhs.kind.@"try".kind == .spawn) return null;
+    if (!isTried(b.lhs) or (b.lhs.kind == .@"try" and b.lhs.kind.@"try".kind == .spawn)) return null;
     if (!b.op.isComparison() and b.op != .default) return null;
     return .{ .e = b.lhs, .rest = c.src.text[b.lhs.end..v.end] };
+}
+
+/// Whether `e` is `try x`, or Rust's `x?`, checked as the `try` it means where `x` is a
+/// `T!E` (see `questionValue`).
+fn isTried(e: *const ast.Expr) bool {
+    return e.kind == .@"try" or e.kind == .question;
 }
 
 /// Why `try` can't pass up an error of another type: it ends the message of each error
@@ -2305,8 +2316,44 @@ pub fn tryValue(c: *Checker, e: *const ast.Expr, operand: *const ast.Expr) !*C.E
         defer c.statement.try_at = context;
         break :checked try c.exprAny(operand, null);
     };
+    if (v.type == .err) return c.err_expr;
+    if (e.kind == .question) return questionValue(c, e, v, at);
+    return tryOf(c, e, operand, v, at);
+}
+
+/// Reports `e`, Rust's `x?`, with `v`, `x` checked, where the statement around it is `at`.
+/// On a `T!E` it is the `try` it means: the fix writes it, or where `try` can't stand
+/// there, the error `try` would have is given, which says why. On anything else, the
+/// test for null the parser worded. The value is what `try x` gives, or an error.
+fn questionValue(c: *Checker, e: *const ast.Expr, v: *C.Expr, at: TryAt) !*C.Expr {
+    const q = e.kind.question;
+    if (!v.type.isUnion()) {
+        if (!v.type.isOptional()) {
+            const x = try c.text(q.operand);
+            try c.reportEdit(q.at, "unwrap", try c.print("there is no `?` after a value, and `{s}` is {f}, never null or an error", .{ x, diag.an(try c.tn(v.type)) }), .{ .start = e.start, .end = e.end, .text = x, .note = " alone" });
+        } else try c.diags.addDetail(c.src, q.at, "unwrap", q.unwrap.message, q.unwrap.fix, q.unwrap.detail);
+        return c.err_expr;
+    }
+    const errors = c.diags.items.items.len;
+    const value = try tryOf(c, e, q.operand, v, at);
+    if (c.diags.items.items.len > errors) {
+        // `try` can't stand here: its error says why, and what to write.
+        for (c.diags.items.items[errors..]) |*d| d.message = try c.print("there is no `?` after a value, and `try`, which passes an error up, can't here: {s}", .{d.message});
+        return value;
+    }
+    const x = try c.text(q.operand);
+    try c.reportEdit(q.at, "question-try", try c.print("there is no `?` after a value: `{s}` is {f}, and `try` before a call passes its error up", .{ x, diag.an(try c.tn(v.type)) }), .{
+        .start = e.start,
+        .end = e.end,
+        .text = if (q.chained) try c.print("(try {s})", .{x}) else try c.print("try {s}", .{x}),
+    });
+    return value;
+}
+
+/// `try operand`, or Rust's `operand?` (`e`) on a `T!E`, with `v`, the operand checked, of
+/// no error type, where the statement around it is `at`.
+fn tryOf(c: *Checker, e: *const ast.Expr, operand: *const ast.Expr, v: *C.Expr, at: TryAt) !*C.Expr {
     const t = v.type;
-    if (t == .err) return c.err_expr;
     if (!isCall(stripParens(operand)) or v.kind != .call) {
         try tryOperand(c, e, operand, t);
         return c.err_expr;

@@ -239,6 +239,7 @@ fn looseForm(name: []const u8, buf: []u8) ?[]const u8 {
 /// Reports `shape`, a call that names no function, when it is a habit. Returns whether it
 /// did; its arguments are checked then.
 pub fn call(c: *Checker, shape: Shape) Error!bool {
+    const n = c.diags.items.items.len;
     var s = shape;
     if (s.module == null and s.qualifier.len > 0) s.module = c.file.lookup(s.qualifier);
     // A module only `std` calls is nothing a program's `os.Setenv(k, v)` names: another
@@ -253,19 +254,22 @@ pub fn call(c: *Checker, shape: Shape) Error!bool {
     var buf: [call_index.longest]u8 = undefined;
     if (looseForm(s.name, &buf)) |l| if (call_index.loose.get(l)) |r| rows.setUnion(r);
     var it = rows.iterator(.{});
+    // A row that skips a type, caught for `T::name(…)`: unless a row for types reports it,
+    // it gets the error of a type followed by `::`.
+    var type_path = false;
     while (it.next()) |i| {
         const row = call_rows[i];
         if (!row.catches(c, s, has)) continue;
         if (typed and !row.on_types) {
-            if (s.form != .path) continue;
-            // `File::open(path)` where `File` is a type.
-            for (s.args) |a| try c.argAlone(a);
-            try c.report(s.name_at - 2, "type-path", try c.print("`::` follows a module, and `{s}` is a type: `.` follows a type", .{s.qualifier}), try c.print("write `{s}.{s}(…)`", .{ s.qualifier, s.name }));
-            return true;
+            type_path = type_path or s.form == .path;
+            continue;
         }
-        if (try row.handler(c, s)) return true;
+        if (try row.handler(c, s)) return handled(c, n);
     }
-    return false;
+    if (!type_path) return false;
+    // `File::open(path)` where `File` is a type.
+    try @import("calls.zig").typePath(c, s.e);
+    return handled(c, n);
 }
 
 /// The names in lower case that a row of `call` catches before a `.`, each another
@@ -351,9 +355,10 @@ const method_rows = math.method_rows ++ paths.method_rows ++ locks.method_rows +
 pub fn method(c: *Checker, m: Method) Error!bool {
     const info = c.table.types()[m.s];
     const field = if (info.field(m.name.text)) |k| !c.hidden(m.s) or info.fields[k].public else false;
+    const n = c.diags.items.items.len;
     for (method_rows) |row| {
         if (field and row.unless_field) continue;
-        if (try row.handler(c, m)) return true;
+        if (try row.handler(c, m)) return handled(c, n);
     }
     return false;
 }
@@ -384,8 +389,27 @@ const found_value_rows = rows: {
 /// marked `found` are tried; a correct call pays for no other.
 pub fn value(c: *Checker, e: *const ast.Expr, t: Type, found: bool) Error!bool {
     const rows: []const ValueRow = if (found) &found_value_rows else value_rows;
-    for (rows) |row| if (try row.handler(c, e, t)) return true;
+    const n = c.diags.items.items.len;
+    for (rows) |row| if (try row.handler(c, e, t)) return handled(c, n);
     return false;
+}
+
+/// True, for a habit reported since there were `n` diagnostics: its fix writes the call
+/// in this language, a slice in it as `Checker.text` writes Go's `b[i:]`, so that slice's
+/// own error (`slice-colon`), from an argument a handler checked, is left out, where an
+/// error of the habit's stays.
+fn handled(c: *Checker, n: usize) bool {
+    const items = c.diags.items.items;
+    for (items[n..]) |d| {
+        if (!d.warning and !std.mem.eql(u8, d.name, "slice-colon")) break;
+    } else return true;
+    var k = n;
+    for (items[n..]) |d| if (!std.mem.eql(u8, d.name, "slice-colon")) {
+        items[k] = d;
+        k += 1;
+    };
+    c.diags.items.shrinkRetainingCapacity(k);
+    return true;
 }
 
 /// A call `e` of `sig`, a function of `std`, given `args`, not counting what it is called on,
@@ -409,8 +433,9 @@ const args_rows = math.args_rows ++ strings.args_rows ++ paths.args_rows ++ time
 /// Returns whether it did; its arguments are checked then.
 pub fn args(c: *Checker, a: Args) Error!bool {
     if (!a.sig.src.in_std) return false;
+    const n = c.diags.items.items.len;
     for (args_rows) |row| for (row.functions) |f| if (std.mem.eql(u8, f, a.sig.name)) {
-        if (try row.handler(c, a)) return true;
+        if (try row.handler(c, a)) return handled(c, n);
     };
     return false;
 }

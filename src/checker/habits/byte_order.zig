@@ -117,11 +117,33 @@ pub fn report(c: *Checker, e: *const ast.Expr, at: u32, name: []const u8, op: Op
     if (op.from() and (want == null or want.? == t)) if (c.table.list.arrayOf(got)) |a| {
         if (a.len == n and a.item == .u8) return c.reportEdit(at, "byte-order-habit", message, .of(e, replacement));
     };
+    // Go's `b[at:]`: the read takes the type's bytes from `at`, an offset that has no effect,
+    // so it may be written twice.
+    if (op.from()) if (try exactRun(c, arg, n)) |run| {
+        const read = try c.print("{s}.{s}({s})", .{ @tagName(t), @tagName(op), run });
+        if (want == null or want.? == t) return c.reportEdit(at, "byte-order-habit", message, .of(e, read));
+        return c.report(at, "byte-order-habit", message, try c.print("write `{s}`", .{read}));
+    };
     const fix = if (op.from())
         try c.print("write `{s}` with exactly {d} bytes, for example `data[at..<" ++ binaryRangeBound("at + {d}") ++ "]`", .{ replacement, n, n })
     else
         try c.print("write `{s}` with a `{s}`; append the array or assign it to a run of {d} bytes", .{ replacement, @tagName(t), n });
     return c.report(at, "byte-order-habit", message, fix);
+}
+
+/// Of `arg`, a slice open at its end from a name or a number, as `b[at..]` or Go's `b[at:]`,
+/// the run of `n` bytes from there, `b[at..<(at + 4)]`; else null.
+fn exactRun(c: *Checker, arg: *const ast.Expr, n: u64) habits.Error!?[]const u8 {
+    const x = strip(arg);
+    if (x.kind != .slice or x.kind.slice.end != null or x.kind.slice.inclusive) return null;
+    const start = strip(x.kind.slice.start orelse return null);
+    const object = try c.defaultSide(x.kind.slice.object);
+    switch (start.kind) {
+        .int => |i| if (!i.negative and i.magnitude <= std.math.maxInt(u64) - n) return try c.print("{s}[{d}..<{d}]", .{ object, i.magnitude, i.magnitude + n }),
+        .name => |name| return try c.print("{s}[{s}..<" ++ binaryRangeBound("{s} + {d}") ++ "]", .{ object, name, name, n }),
+        else => {},
+    }
+    return null;
 }
 
 fn swap(c: *Checker, e: *const ast.Expr, at: u32, name: []const u8, t: Type, arg: *const ast.Expr, got: Type, identity: bool) habits.Error!void {
@@ -167,6 +189,7 @@ pub const call_rows: []const habits.Row = &.{
     .{ .qualifiers = &.{ "binary.LittleEndian", "binary.BigEndian", "binary.NativeEndian" }, .names = &.{ "Uint16", "Uint32", "Uint64", "PutUint16", "PutUint32", "PutUint64", "AppendUint16", "AppendUint32", "AppendUint64" }, .handler = goBinary },
     .{ .qualifiers = &.{"std.mem"}, .names = &.{ "readInt", "writeInt" }, .handler = zigMem },
     .{ .qualifiers = &.{"int"}, .names = &.{"from_bytes"}, .on_types = true, .handler = pythonInt },
+    .{ .qualifiers = &.{"struct"}, .names = &.{ "pack", "unpack", "unpack_from" }, .handler = pythonStruct },
     .{ .qualifiers = &.{""}, .names = &.{ "bswap_16", "bswap_32", "bswap_64", "__builtin_bswap16", "__builtin_bswap32", "__builtin_bswap64", "htonl", "ntohl", "htons", "ntohs", "htole16", "htole32", "htole64", "le16toh", "le32toh", "le64toh", "htobe16", "htobe32", "htobe64", "be16toh", "be32toh", "be64toh" }, .handler = cSwap },
     .{ .qualifiers = &.{""}, .names = &.{"memcpy"}, .handler = memcpyHabit },
     .{ .qualifiers = &.{ "u24", "i24" }, .handler = threeBytes },
@@ -256,6 +279,62 @@ fn pythonInt(c: *Checker, s: habits.Shape) habits.Error!bool {
         return true;
     };
     try c.report(s.at, "byte-order-habit", "a byte-order read needs the field's width and signedness", try c.print("choose a fixed-width type, as in `u32.{s}({s})` for four bytes", .{ @tagName(op), try c.text(arg) }));
+    return true;
+}
+
+/// The number type of a format letter of Python's `struct`, as `I` for `u32`.
+fn structLetter(ch: u8) ?Type {
+    return switch (ch) {
+        'B' => .u8,
+        'b' => .i8,
+        'H' => .u16,
+        'h' => .i16,
+        'I', 'L' => .u32,
+        'i', 'l' => .i32,
+        'Q' => .u64,
+        'q' => .i64,
+        'f' => .f32,
+        'd' => .f64,
+        else => null,
+    };
+}
+
+/// Python's `struct.pack("<I", n)` and `struct.unpack("<I", b)`: of one field, the
+/// conversion on its type, whose order the format's first character names.
+fn pythonStruct(c: *Checker, s: habits.Shape) habits.Error!bool {
+    if (s.args.len < 2) return false;
+    const format = strip(s.args[0]).kind;
+    if (format != .string) return false;
+    const f = format.string;
+    const big: ?bool = if (f.len == 0) null else switch (f[0]) {
+        '<' => false,
+        '>', '!' => true,
+        else => null,
+    };
+    const letters = if (big != null or (f.len > 0 and (f[0] == '=' or f[0] == '@'))) f[1..] else f;
+    const read = !std.mem.eql(u8, s.name, "pack");
+    const t = if (letters.len == 1) structLetter(letters[0]) else null;
+    const what = try s.what(c);
+    if (t == null or s.args.len != 2) {
+        for (s.args) |a| try c.argAlone(a);
+        try c.report(s.at, "byte-order-habit", try c.print("`{s}` is not a byte-order conversion here: each field's type names its width and the order", .{what}), try c.print("convert each field on its own type, as `u32.{s}(…)` for a 4-byte field", .{if (read) "from_little_endian" else "to_little_endian"}));
+        return true;
+    }
+    const arg = s.args[1];
+    const got = try c.argAloneType(arg);
+    if (got == .err) return true;
+    const big_endian = big orelse {
+        try c.report(s.at, "byte-order-habit", try c.print("`{s}` is not a byte-order conversion here: the field's order is named, not the machine's", .{what}), try c.print("choose `{0s}.{1s}_little_endian({2s})` or `{0s}.{1s}_big_endian({2s})` for the field's order", .{ @tagName(t.?), if (read) "from" else "to", try c.text(arg) }));
+        return true;
+    };
+    const op: Op = .make(read, big_endian);
+    if (!read or word(t.?) == null) {
+        try report(c, s.e, s.at, what, op, t.?, arg, got, s.want);
+        return true;
+    }
+    // `unpack` gives a tuple, which the call's value is read from, as `[0]`: the read
+    // gives the number itself.
+    try c.report(s.at, "byte-order-habit", try c.print("`{s}` is not a byte-order conversion here: the fixed-width type names the direction and the order, and gives the number, not a tuple", .{what}), try c.print("write `{s}.{s}({s})` with exactly {d} bytes, in place of `{s}` and the `[0]` after it", .{ @tagName(t.?), @tagName(op), try c.text(arg), word(t.?).?.bits() / 8, c.source(s.e) }));
     return true;
 }
 

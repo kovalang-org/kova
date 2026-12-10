@@ -458,6 +458,12 @@ pub fn defaultSide(p: *Parser, e: *const Expr) ![]const u8 {
 /// a `let` or `var` binds its name; one assigned is bound, then assigned. `lead` comes
 /// before the fix.
 pub fn reportGuard(p: *Parser, offset: u32, code: []const u8, message: []const u8, value: *const Expr, lines: []const u8, at: GuardAt, lead: []const u8) !void {
+    const g = try guardWords(p, message, value, lines, at, lead);
+    try p.diags.addDetail(p.src, offset, code, g.message, g.fix, g.detail);
+}
+
+/// The words `reportGuard` reports, for a report the checker makes (`ast.Unwrap`).
+pub fn guardWords(p: *Parser, message: []const u8, value: *const Expr, lines: []const u8, at: GuardAt, lead: []const u8) !ast.Unwrap {
     const x = try p.diags.quote(p.source(value));
     const into: ?Into = if (at == .value) (if (p.into) |i| (if (i.value_start == value.start) i else null) else null) else null;
     var fix: []const u8 = "bind it with `let` first, and test the name in an `if` on lines of their own, as in:";
@@ -476,7 +482,7 @@ pub fn reportGuard(p: *Parser, offset: u32, code: []const u8, message: []const u
             detail = try p.diags.print("    let y = {s}\n    if y == null {{\n{s}    }}\n    {s} {s} y\n", .{ x, lines, i.name, i.symbol });
         }
     }
-    try p.diags.addDetail(p.src, offset, code, message, try p.diags.print("{s}{s}", .{ lead, fix }), detail);
+    return .{ .message = message, .fix = try p.diags.print("{s}{s}", .{ lead, fix }), .detail = detail };
 }
 
 /// The lines of `body`, what followed an `else` after a value, as a fix writes them in

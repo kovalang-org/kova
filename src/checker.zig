@@ -2651,6 +2651,8 @@ pub const Checker = struct {
         switch (inner.kind) {
             .@"if" => |i| return c.print("if {s} {{ … }}{s}", .{ try c.text(i.branches[0].cond), if (i.len() > 1) " else { … }" else "" }),
             .match => |m| return c.print("match {s} {{ … }}", .{try c.text(m.subject)}),
+            // Go's `b[i:]`, which has its own error, as a fix that quotes it writes it.
+            .slice => |x| return if (x.colon != null) @import("checker/members.zig").colonSliceText(c, inner, false) else c.src.text[inner.start..inner.end],
             else => return c.src.text[inner.start..inner.end],
         }
     }

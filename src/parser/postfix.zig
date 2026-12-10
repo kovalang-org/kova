@@ -464,7 +464,18 @@ fn parseIndex(p: *Parser, object: *Expr) Error!*Expr {
     p.in_header = false;
     // Read below the level of a range, which in brackets is a slice.
     var index: ?*Expr = null;
-    if (!isRange(p.peek().tag)) index = try p.parseDefault();
+    if (!isRange(p.peek().tag) and p.peek().tag != .colon) index = try p.parseDefault();
+    // Go's and Python's `b[i:j]`, `b[i:]` and `b[:j]`: read as the slice it means, which
+    // the checker reports, so a habit around it, as Go's `binary.BigEndian.Uint32(b[i:])`,
+    // gets its own fix alone.
+    if (p.peek().tag == .colon) {
+        const colon = p.advance();
+        var end: ?*Expr = null;
+        if (p.peek().tag != .r_bracket) end = try p.parseDefault();
+        const close = try p.expect(.r_bracket, "`]` after the slice");
+        p.paren_depth -= 1;
+        return p.newExpr(object.start, close.end, .{ .slice = .{ .object = object, .start = index, .end = end, .inclusive = false, .open = open.start, .colon = colon.start } });
+    }
     if (isRange(p.peek().tag)) {
         const op = p.advance();
         var end: ?*Expr = null;

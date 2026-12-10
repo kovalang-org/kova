@@ -1638,8 +1638,10 @@ pub const Expr = struct {
         index: struct { object: *Expr, index: *Expr, open: u32 },
         /// `object[start..<end]` or `object[start..=end]`, a slice, with either bound left
         /// out as in `object[..<end]` and `object[start..]`. `open` is the offset of the `[`.
-        /// A bound the parser has reported missing is read as left out.
-        slice: struct { object: *Expr, start: ?*Expr, end: ?*Expr, inclusive: bool, open: u32 },
+        /// A bound the parser has reported missing is read as left out. `colon`, the offset
+        /// of the `:` of Go's and Python's `object[start:end]`, read as `object[start..<end]`,
+        /// which the checker reports (`members.colonSlice`).
+        slice: struct { object: *Expr, start: ?*Expr, end: ?*Expr, inclusive: bool, open: u32, colon: ?u32 = null },
         struct_lit: StructLit,
         /// `[a, b, c]`, an array literal: its items, in order.
         array_lit: []*Expr,
@@ -1649,6 +1651,10 @@ pub const Expr = struct {
         /// `.{a, b}`, Zig's anonymous list, which the checker reports; the habit of a print
         /// takes its items as the values of the format, as in `std.debug.print("{d}\n", .{n})`.
         tuple: []*Expr,
+        /// `...x`, a pack's habit or JavaScript's spread, which the checker reports: which
+        /// one it is, nothing tells, so the error says both; JavaScript's `[...s].length` of
+        /// a `String` gets its count of code points (`exprs.spreadLength`).
+        spread: *Expr,
         /// `.Name`, a variant without its enum, which the checker reports.
         dot_variant: Name,
         /// `module::name(args)`, or with `value`, `module::name` without parentheses: the
@@ -1664,6 +1670,12 @@ pub const Expr = struct {
         /// `try operand`, which passes up the error of `operand`, a call, and gives its
         /// value. The expression starts at the `try`.
         @"try": *Expr,
+        /// `operand?`, Rust's way to pass an error up and Swift's to unwrap, which the
+        /// checker reports by the type of `operand` (`statements.questionValue`): on a
+        /// `T!E`, as the `try` it means; on anything else, with `unwrap`, the test for null
+        /// the parser words from the statement around it. `at` is the offset of the `?`;
+        /// `chained`, that a `.` or `->` follows it, as in `x?.len()`.
+        question: struct { operand: *Expr, at: u32, chained: bool, unwrap: Unwrap },
         /// `spawn call`: `call` runs on a task of the innermost `taskgroup` block, its
         /// result written to a place at the block's `}`. The expression starts at the
         /// `spawn`; the checker says where it may stand and what it may take.
@@ -1674,6 +1686,9 @@ pub const Expr = struct {
         bad,
     };
 };
+
+/// The words of the test for null that the parser writes for `x?` (see `Expr.Kind.question`).
+pub const Unwrap = struct { message: []const u8, fix: []const u8, detail: []const u8 };
 
 /// Visits each expression `node` holds that no other expression of it holds, with
 /// `v.expr(x)`, in the order written: an expression's children, or a block's statements'
