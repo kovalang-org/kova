@@ -54,7 +54,8 @@ Reserved words, which can't name a field or a local (`reserved-word`): `fn` `let
 | `const NAME: T = v` | Top level only (`local-const`), type always written, value fixed at compile time |
 
 - `let mut x` is `let-mut`: use `var`. Parameters can't be assigned (`assign-parameter`).
-- There is no `:=` (`short-decl`): `x := v` is `let x = v`, or `var x = v` when `x` changes, and `x = v` when `x` is declared already. A call gives one value: Go's `x, err := f()` with `if err != nil { return err }` after it is `let x = try f()`.
+- There is no `:=` (`short-decl`): `x := v` is `let x = v`, or `var x = v` when `x` changes, and `x = v` when `x` is declared already. A call gives one value: Go's `x, err := f()` with `if err != nil { return err }` after it is `let x = try f()`. An `if` has no statement before its condition: Go's `if x := v; x > 0 {` is the `let` on the line before the `if`, and `if err := f(); err != nil { return err }` is `try f()`.
+- An assignment changes one place (`multi-assign`): Go's `a, b = b, a` is `mem::swap(mut a, mut b)`, or `xs->swap(i, j)` for two items of one list. A `return` gives one value (`multi-return`): Go's `return v, nil` of a `T!E` is `return v`, `return 0, err` is `return err`, and several values are a struct.
 - A `let` may be declared with its type and no value, then assigned once on every path that reaches a read (`unassigned` otherwise). The assignment gives it its value as `let x: T = v` does: a place without `own` is a read-only view of it.
 - `_` discards in a pattern or parameter. It binds no value, so using it as an expression is `unknown-name`, not a typed hole.
 - `let _ = f()` is `discard`: call `f()` on its own line. A `T!E` result can't be dropped (`dropped-error`).

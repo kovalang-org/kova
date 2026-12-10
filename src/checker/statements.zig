@@ -1079,6 +1079,10 @@ fn defaultExample(c: *Checker, t: Type) ![]const u8 {
 }
 
 pub fn checkAssign(c: *Checker, a: ast.Assign) !?C.Stmt {
+    if (a.go_more) |more| {
+        try @import("go_forms.zig").assign(c, a, more.*);
+        return null;
+    }
     // A place a call hands out, changed where it stands: its address is the hidden local's,
     // worked out after the value (see `places.standPlace`).
     const outer = c.places.standing;
@@ -2081,6 +2085,10 @@ pub fn borrowedNarrowed(c: *Checker, e: *const ast.Expr, object: ?*const ast.Exp
 }
 
 pub fn checkReturn(c: *Checker, r: ast.Return) !?C.Stmt {
+    if (r.go_more.len > 0) {
+        try @import("go_forms.zig").ret(c, r);
+        return null;
+    }
     const sig = c.sig orelse {
         if (r.value) |v| {
             try c.reportEdit(v.start, "return-value", "a test returns nothing, so its `return` takes no value", .{ .start = r.start, .end = v.end, .text = "return", .note = " alone, which ends the test as a pass" });

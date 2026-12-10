@@ -1154,6 +1154,20 @@ pub const Local = struct {
         /// Go's test after `x, err := f()`, `if err != nil { return err }`, which is read
         /// with it as `let x = try f()`.
         check: ?Check = null,
+        /// Written in the header of an `if`, Go's `if x := v; x > 0 {`: read as declared on
+        /// the line before the `if`, where the fix moves it, and put before it in the block.
+        /// Go's `if err := f(); err != nil { return err }`, and `if _, err := f(); …`, is
+        /// read as `_, err := f()` with its test, the local from the `if`.
+        header: ?Header = null,
+
+        pub const Header = struct {
+            /// Offset of the `if`, or of the `else` of an `else if`.
+            at: u32,
+            /// Offset of the condition, after the `;`.
+            after: u32,
+            /// The header of the first `if` of the chain, not of an `else if`.
+            first: bool,
+        };
 
         pub const Check = struct {
             /// Offset of the `if`.
@@ -1172,6 +1186,10 @@ pub const Assign = struct {
     op: ?BinOp,
     op_start: u32,
     value: *Expr,
+    /// Go's `a, b = b, a`, which the checker reports: the targets and values after the first.
+    go_more: ?*const GoMore = null,
+
+    pub const GoMore = struct { targets: []const *Expr, values: []const *Expr };
 };
 
 /// `yield v`, from the `yield`.
@@ -1183,6 +1201,9 @@ pub const Yield = struct {
 pub const Return = struct {
     start: u32,
     value: ?*Expr,
+    /// Go's values after the first, as the `err` of `return 0, err`, which the checker
+    /// reports with what the function's result type takes.
+    go_more: []const *Expr = &.{},
 };
 
 /// `{ statements }`. In a block that gives a value, the last statement is an expression
@@ -1239,7 +1260,13 @@ pub const If = struct {
     branches: []Branch,
     else_block: ?Block,
 
-    pub const Branch = struct { cond: *Expr, block: Block };
+    pub const Branch = struct {
+        cond: *Expr,
+        block: Block,
+        /// Go's `x := v` before the condition, `if x := v; x > 0 {`, which the block that
+        /// holds the `if` holds before it (`Local.Go.header`): only the formatter reads it here.
+        go: ?*const Local = null,
+    };
 
     /// The number of blocks, the `else` included.
     pub fn len(i: If) usize {

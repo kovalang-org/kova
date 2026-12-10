@@ -27,6 +27,8 @@ pub const type_rows = [_]TypeRow{
 pub const call_rows = [_]habits.Row{
     // Python's and Go's `len(s)`, and C's `strlen(s)`.
     .{ .qualifiers = &.{""}, .names = &.{ "len", "strlen" }, .handler = length },
+    // Go's `xs = append(xs, x)`.
+    .{ .qualifiers = &.{""}, .names = &.{"append"}, .handler = append },
     // C's `atoi(s)`, JavaScript's `parseInt(s)` and the like.
     .{ .qualifiers = &.{""}, .names = &.{ "atoi", "atol", "atoll", "strtol", "strtoll", "strtoul", "strtoull", "stoi", "stol", "stoll", "stoul", "parseInt", "parse_int", "Atoi", "ParseInt" }, .handler = parseInt },
     // Rust's `drop(x)` and `std::mem::drop(x)`.
@@ -60,6 +62,31 @@ fn length(c: *Checker, s: Shape) habits.Error!bool {
         else => false,
     };
     try c.reportEdit(s.at, "unknown-function", try c.print("there is no function `{s}`: a length is a function called on the value", .{s.name}), s.around(if (wrap) "(" else "", s.args[0], if (wrap) ").len()" else ".len()"));
+    return true;
+}
+
+/// Go's `xs = append(xs, x)`: a `List` grows in place, with `->push(x)`. The statement
+/// that assigns the call to the list it grows is the edit's.
+fn append(c: *Checker, s: Shape) habits.Error!bool {
+    if (s.args.len < 2) return false;
+    for (s.args) |a| try c.argAlone(a);
+    const list = c.source(s.args[0]);
+    const message = "there is no function `append`: a `List` grows in place, with `->push(x)` for an item, and `->append(items)` for a slice of them";
+    const pushes = if (s.args.len == 2) try c.print("{s}->push({s})", .{ list, c.source(s.args[1]) }) else try c.print("{s}->push(x)` for each item, or `{s}->append([…])", .{ list, list });
+    if (c.statement.current) |cur| if (cur == .assign and s.args.len == 2) {
+        const a = cur.assign;
+        if (a.op == null and a.value == s.e and std.mem.eql(u8, c.source(a.target), list)) {
+            try c.reportEdit(s.at, "unknown-function", message, .{ .start = a.target.start, .end = a.value.end, .text = pushes, .fragment = true, .note = " in place of the assignment" });
+            return true;
+        }
+        // `ys = append(xs, x)`: `ys` is a copy of `xs` and `x`, and `xs` stays as it is.
+        if (a.op == null and a.value == s.e) {
+            const target = c.source(a.target);
+            try c.report(s.at, "unknown-function", message, try c.print("write `{s} = {s}.clone()`, then `{s}->push({s})`, on lines of their own, which leave `{s}` as it is", .{ target, list, target, c.source(s.args[1]), list }));
+            return true;
+        }
+    };
+    try c.report(s.at, "unknown-function", message, try c.print("write, on a line of its own, `{s}`, where `{s}` is a `var` of a `List`", .{ pushes, list }));
     return true;
 }
 

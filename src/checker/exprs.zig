@@ -1474,6 +1474,11 @@ fn exprOf(c: *Checker, e: *const ast.Expr, want: ?Type) error{OutOfMemory}!*C.Ex
                 return c.err_expr;
             };
             if (try streamName(c, e, name)) return c.err_expr;
+            // Go's `fallthrough` at the end of a `case`.
+            if (std.mem.eql(u8, name, "fallthrough")) {
+                try c.report(e.start, "fallthrough", "there is no `fallthrough`: an arm of a `match` ends at its end, and never runs into the next", "remove it, and give the values that share a body one arm, their patterns joined by `,`, as in `1, 2 => …`");
+                return c.err_expr;
+            }
             try c.unknownName(e.start, name, "let");
             return c.err_expr;
         },

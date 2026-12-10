@@ -41,6 +41,7 @@ const diag = @import("diag.zig");
 const c_header = @import("c_header.zig");
 const c_names = @import("checker/c_names.zig");
 const short_decl = @import("checker/short_decl.zig");
+const go_forms = @import("checker/go_forms.zig");
 const C = @import("checked.zig");
 const lexer = @import("lexer.zig");
 const instances = @import("instances.zig");
@@ -922,8 +923,8 @@ pub fn check(arena: Allocator, input: []const Unit, std_modules: []const []const
     // what it calls: whether a test reaches its type is known only once the instances are
     // made, from bodies checked. The errors in the body of any other function are marked,
     // but a missing import stays an error: it is the file's, reported at its first use; and
-    // so do Go's `for … := range` and `x := v`, syntax the parse reads only for the checker
-    // to pick its fix, as a parse error does.
+    // so do Go's `for … := range`, `x := v`, `return 0, err` and `a, b = b, a`, syntax
+    // the parse reads only for the checker to pick its fix, as a parse error does.
     const kept = try arena.dupe(bool, reached);
     try roots.appendSlice(arena, table.implementing);
     try walk(arena, kept, &roots, fn_calls, null, functions.items);
@@ -932,7 +933,7 @@ pub fn check(arena: Allocator, input: []const Unit, std_modules: []const []const
         if (r) continue;
         // The function as its own file writes it, where its body's errors are.
         for (diags.items.items[span[0]..span[1]]) |*d| {
-            if (!isOneOf(d.name, &.{ "missing-import", "range-loop", short_decl.name })) d.unreached = ownName(sig);
+            if (!isOneOf(d.name, &.{ "missing-import", "range-loop", short_decl.name, go_forms.multi_return, go_forms.multi_assign })) d.unreached = ownName(sig);
         }
     }
 
@@ -3046,8 +3047,12 @@ pub const Checker = struct {
         } else if (ty != .err or ast.capabilityWord(name.text) == null) try checkName(c.diags, c.src, name, @tagName(what));
         // A name that is a type has had its error, whatever else it clashes with.
         if (Type.fromName(name.text) != null) {} else if (c.findLocal(name.text)) |i| {
+            const go = if (c.locals.items[i].short_decl) |*p| if (p.header) p else null else null;
             const body = if (c.sig == null) "test" else "function";
-            try c.report(name.start, "shadowing", try c.print("`{s}` is already declared on line {d}", .{ name.text, c.locals.items[i].line }), try c.print("choose another name: a name means one thing throughout {s} {s}", .{ diag.article(body), body }));
+            // Go's `if x := v; …`, whose `x` is for the `if` only: its error renames it.
+            if (go) |p| {
+                if (p.again == null) p.again = .{ .line = c.src.lineCol(name.start).line, .rename = try c.freshNamed(name.text) };
+            } else try c.report(name.start, "shadowing", try c.print("`{s}` is already declared on line {d}", .{ name.text, c.locals.items[i].line }), try c.print("choose another name: a name means one thing throughout {s} {s}", .{ diag.article(body), body }));
         } else if (c.findFn(name.text)) |i| {
             // A function of a test file is not visible in an ordinary file, so it isn't shadowed there.
             const f = c.table.sigs[i];

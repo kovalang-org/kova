@@ -17,12 +17,22 @@ pub const name = "short-decl";
 pub const Pending = struct {
     /// The offset of the `:=`.
     at: u32,
-    /// The end of what the edit writes over, from the name: the value's, or that of Go's
-    /// test of the error.
+    /// What the edit writes over: from the name to the value's end, or that of Go's test
+    /// of the error; in the header of an `if`, its `if`, which the edit moves to the next
+    /// line (`also`).
+    start: ?u32 = null,
     end: u32,
     /// What the edit writes after the keyword and the name, ` = v` or ` = try f()`.
     rest: []const u8,
     note: []const u8 = "",
+    also: []const diag.Piece = &.{},
+    /// Written in the header of an `if`.
+    header: bool = false,
+    /// In the header of an `if` the edit can't move it from, the words that say where.
+    words: ?[]const u8 = null,
+    /// In the header of an `if`, a later declaration of the name in the block, which Go's
+    /// scope of the `if` allows: its `shadowing` is this error's, which renames this one.
+    again: ?struct { line: u32, rename: []const u8 } = null,
     /// The modules the type in `rest` names that the file doesn't import.
     imports: []const []const u8 = &.{},
     /// The name of the error Go's test after it tests, `err` of `if err != nil`.
@@ -41,11 +51,14 @@ pub fn stmt(c: *Checker, l: ast.Local, go: *const ast.Local.Go) !?C.Stmt {
         read.value = tried;
     }
     // The edit writes the declaration's start, `let x =`, and leaves the value where it is;
-    // with Go's test, the whole of it.
+    // with Go's test, the whole of it; in the header of an `if`, the whole of it, on the
+    // line before the `if`.
     const shown = if (go.check != null) try c.print("try {s}", .{c.source(value)}) else c.source(value);
+    const moved = if (go.check == null) go.header else null;
     const end = if (go.check) |k| k.end else go.at + 2;
-    const rest = if (go.check != null) try c.print(" = {s}", .{shown}) else " =";
+    const rest = if (go.check != null or moved != null) try c.print(" = {s}", .{shown}) else " =";
     const note = if (go.check != null) "" else try c.print(" in place of `{s} :=`", .{l.name.text});
+    const before = if (moved) |h| try beforeIf(c, h) else null;
     // The `try` Go's test is read as stands only where it can pass the error up: else
     // the error says what does (`fits`).
     const outer = c.statement.go_try;
@@ -63,9 +76,32 @@ pub fn stmt(c: *Checker, l: ast.Local, go: *const ast.Local.Go) !?C.Stmt {
         // A name means one thing in a function, so the `:=` changes the one declared.
         const target = try c.arena.create(ast.Expr);
         target.* = .{ .start = l.name.start, .end = l.name.start + @as(u32, @intCast(l.name.text.len)), .kind = .{ .name = l.name.text } };
+        const body = if (c.sig == null) "a test" else "a function";
+        // Go's `if x := v; …` declares a second `x`, for the `if` only, and leaves the
+        // first as it was after it: the fix is another name, in words, which the uses in
+        // the `if` take. The value is checked alone, as no `x` is changed. The `x` of an
+        // `if` before it ended at its `}`, and is changed, as Go's are one after the other.
+        const earlier_header = if (c.locals.items[i].short_decl) |p| p.header else false;
+        if (moved != null and !earlier_header) {
+            _ = try c.exprAny(value, if (needsContext(value)) .err else null);
+            const fresh = try c.freshNamed(l.name.text);
+            const where = before.?.words orelse std.mem.trimStart(u8, before.?.note, " ");
+            try c.report(go.at, name, try c.print("there is no `:=`, and `{s}` is declared already, on line {d}: Go's `{s}` in the header of an `if` is a second one, for the `if` only, and a name means one thing throughout {s}", .{ l.name.text, c.locals.items[i].line, l.name.text, body }), try c.print("declare it under another name, as `let {s} = {s}`, {s}; and write `{s}` for `{s}` in the `if`", .{ fresh, shown, where, fresh, l.name.text }));
+            return null;
+        }
         const checked = try c.stmt(.{ .assign = .{ .target = target, .op = null, .op_start = go.at, .value = read.value.? } });
         if (unfit(c)) |t| return words(c, l, go, t, true, checked);
-        try c.reportEdit(go.at, name, try c.print("there is no `:=`, and `{s}` is declared already, on line {d}: a name means one thing throughout {s}, so this changes it", .{ l.name.text, c.locals.items[i].line, if (c.sig == null) "a test" else "a function" }), .{ .start = l.start, .end = end, .text = try c.print("{s}{s}", .{ l.name.text, rest }), .lead = "to change it, write ", .fragment = true, .note = try c.print("{s}; for a second value beside it, declare it under another name", .{note}) });
+        const message = try c.print("there is no `:=`, and `{s}` is declared already, on line {d}: a name means one thing throughout {s}, so this changes it", .{ l.name.text, c.locals.items[i].line, body });
+        const second = "; for a second value beside it, declare it under another name";
+        if (moved != null) {
+            const b = before.?;
+            const assign = try c.print("{s}{s}", .{ l.name.text, rest });
+            if (b.words) |w| {
+                try c.report(go.at, name, message, try c.print("to change it, write `{s}` {s}{s}", .{ assign, w, second }));
+            } else try c.reportEdit(go.at, name, message, .{ .start = b.start, .end = b.end, .text = assign, .also = b.also, .lead = "to change it, write ", .fragment = true, .note = try c.print("{s}{s}", .{ b.note, second }) });
+            return checked;
+        }
+        try c.reportEdit(go.at, name, message, .{ .start = l.start, .end = end, .text = try c.print("{s}{s}", .{ l.name.text, rest }), .lead = "to change it, write ", .fragment = true, .note = try c.print("{s}{s}", .{ note, second }) });
         return checked;
     }
     const checked = try c.stmt(.{ .local = read });
@@ -76,9 +112,13 @@ pub fn stmt(c: *Checker, l: ast.Local, go: *const ast.Local.Go) !?C.Stmt {
         const typed = if (go.check == null) try @import("typed_locals.zig").writtenType(c, read) else null;
         c.locals.items[i].short_decl = .{
             .at = go.at,
-            .end = end,
+            .start = if (before) |b| b.start else null,
+            .end = if (before) |b| b.end else end,
             .rest = if (typed) |t| try c.print(": {s}{s}", .{ t.text, rest }) else rest,
-            .note = note,
+            .note = if (before) |b| b.note else note,
+            .also = if (before) |b| b.also else &.{},
+            .header = moved != null,
+            .words = if (before) |b| b.words else null,
             .err = if (go.check != null) go.more[0].text else null,
             .imports = if (typed) |t| t.imports else &.{},
         };
@@ -90,8 +130,37 @@ pub fn stmt(c: *Checker, l: ast.Local, go: *const ast.Local.Go) !?C.Stmt {
 pub fn report(c: *Checker, l: Checker.LocalDecl) !void {
     const p = l.short_decl.?;
     const changes = l.writes > 0;
-    const message = if (p.err) |err| try pairMessage(c, err) else if (changes) try c.print("there is no `:=`: a local that changes, as `{s}` does, is declared with `var`", .{l.name}) else "there is no `:=`: a local is declared with `let`, or with `var` if it changes";
-    try c.reportEdit(p.at, name, message, .{ .start = l.start, .end = p.end, .text = try c.print("{s} {s}{s}", .{ if (changes) "var" else "let", l.name, p.rest }), .note = p.note, .import = if (p.imports.len > 0) p.imports[0] else null, .import_also = if (p.imports.len > 1) p.imports[1] else null, .fragment = true });
+    // In an `if`'s header, the local moves to a line of its own.
+    const where = if (p.header) " on a line of its own" else "";
+    const message = if (p.err) |err| try pairMessage(c, err) else if (changes) try c.print("there is no `:=`{s}: a local that changes, as `{s}` does, is declared{s} with `var`", .{ if (p.header) ", and no statement before the condition of an `if`" else "", l.name, where }) else try c.print("there is no `:=`{s}: a local is declared{s} with `let`, or with `var` if it changes", .{ if (p.header) ", and no statement before the condition of an `if`" else "", where });
+    const keyword = if (changes) "var" else "let";
+    // A later declaration of the name: this one is renamed, in words, as its uses are.
+    if (p.again) |a| {
+        const w = p.words orelse std.mem.trimStart(u8, p.note, " ");
+        return c.report(p.at, name, message, try c.print("declare it under another name, as line {d} declares `{s}` again: write `{s} {s}{s}` {s}; and write `{s}` for `{s}` in the `if`", .{ a.line, l.name, keyword, a.rename, p.rest, w, a.rename, l.name }));
+    }
+    const decl = try c.print("{s} {s}{s}", .{ keyword, l.name, p.rest });
+    if (p.words) |w| return c.report(p.at, name, message, try c.print("write `{s}` {s}", .{ decl, w }));
+    try c.reportEdit(p.at, name, message, .{ .start = p.start orelse l.start, .end = p.end, .text = decl, .note = p.note, .also = p.also, .import = if (p.imports.len > 0) p.imports[0] else null, .import_also = if (p.imports.len > 1) p.imports[1] else null, .fragment = true });
+}
+
+/// Where the edit of a local written in the header `h` of an `if` writes it: on the line
+/// before the `if`, over the `if`, which moves to the next line with the condition; in
+/// words where the `if` doesn't start its line, or the header is an `else if`'s, whose
+/// local goes inside the `else`.
+fn beforeIf(c: *Checker, h: ast.Local.Go.Header) !struct { start: u32, end: u32, note: []const u8, also: []const diag.Piece, words: ?[]const u8 } {
+    const file = c.src.text;
+    const line = c.src.lineSpan(h.at)[0];
+    const indent = file[line..h.at];
+    if (!h.first or std.mem.trim(u8, indent, " \t").len != 0) {
+        const words_ = if (h.first)
+            "on a line of its own before the `if`, and remove it and the `;` from the condition"
+        else
+            "inside the `else`, on a line of its own: write `} else {`, the declaration and the `if` without it, and close the `else` after the `if`'s `}`";
+        return .{ .start = h.at, .end = h.at, .note = "", .also = &.{}, .words = words_ };
+    }
+    const also = try c.arena.dupe(diag.Piece, &.{.{ .start = h.at + 2, .end = h.after, .text = try c.print("\n{s}if ", .{indent}) }});
+    return .{ .start = h.at, .end = h.at + 2, .note = " on a line of its own before the `if`, and remove it and the `;` from the condition", .also = also, .words = null };
 }
 
 fn pairMessage(c: *Checker, err: []const u8) ![]const u8 {
@@ -157,6 +226,8 @@ fn pairWords(c: *Checker, l: ast.Local, go: *const ast.Local.Go, t: C.Type, decl
         }
         try c.report(go.at, name, try c.print("there is no `:=`, and `{s}` gives one value, {f}, its result or its error: there is no `{s}` beside it", .{ call, diag.an(try c.tn(t)), err }), try c.print("to pass the error up, write `{s}`; to handle it, write `{s}{s} = {s}`, then `if {s}.error != null {{ … }}`, in which `{s}.error` is the error, and after which `{s}` is the `{s}`", .{ tried, keyword, first, call, first, first, first, try c.tn(t.unionValue()) }));
     } else if (t != .err and t.isOptional() and go.more.len == 1) {
+        // Go's `if v, ok := m[k]; ok {`: the test is for a value.
+        if (go.header != null) return c.report(go.at, name, try c.print("there is no `:=`, and `{s}` gives one value, {f}, null where there is none: there is no `{s}` beside it", .{ call, diag.an(try c.tn(t)), go.more[0].text }), try c.print("write `{s}{s} = {s}` on a line of its own before the `if`, and test `if {s} != null {{`, inside which `{s}` is the `{s}`", .{ keyword, first, call, first, first, try c.tn(t.item()) }));
         try c.report(go.at, name, try c.print("there is no `:=`, and `{s}` gives one value, {f}, null where there is none: there is no `{s}` beside it", .{ call, diag.an(try c.tn(t)), go.more[0].text }), try c.print("write `{s}{s} = {s}`, then `if {s} == null {{ … }}`, after which `{s}` is the `{s}`", .{ keyword, first, call, first, first, try c.tn(t.item()) }));
     } else if (t != .err) {
         // A struct: named for its type, its fields read from it.

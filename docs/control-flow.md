@@ -38,7 +38,7 @@ section_aliases:
 
 ## Match
 
-`match` evaluates its subject once and runs one arm. No fallthrough.
+`match` evaluates its subject once and runs one arm. No fallthrough (`fallthrough`): values that share a body share an arm, `1, 2 => …`.
 
 - **Subjects**: an enum, an integer, a `String`, or `?T` of one of those. `bool` and floats are `match-type` (use `if`).
 - **Patterns** bind and destructure nothing: an integer or character literal, a string literal without `${}`, a constant of the subject's type, a range of literals or constants (`0..=9`, `1..=i64.MAX`), a qualified variant (`Op.Add`; bare `Add` is `bare-variant`), `null`, or `_`. A plain name must be a constant (`pattern-name`). A range holds two or more values (`one-value-range`, `empty-range`). No string ranges.

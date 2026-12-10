@@ -95,6 +95,7 @@ See [README](README.md) for the pipeline and entry points.
 - [`format.zig`](checker/format.zig) — Formatting: interpolation, `format`, `debug_print`, format specs.
 - [`functions.zig`](checker/functions.zig) — Function values: a function as a value, anonymous functions, callbacks.
 - [`generics.zig`](checker/generics.zig) — Generics and what is compiled: `instantiate`, endless calls, attached functions, call sites, type cycles.
+- [`go_forms.zig`](checker/go_forms.zig) — Go's statements of several values, which the parser reads for the checker to report.
 - [`habits.zig`](checker/habits.zig) — Habits: another language's spelling, as `os.Exit(1)`, `http.get(url)` or `xs.size()`, caught where the checker finds nothing by that name and answered with what this language writes.
 - [`held.zig`](checker/held.zig) — Holds: `hold try fs::Lock.open(path, io) { … }`, a value held only for its drop, with no name, through a block.
 - [`helpers.zig`](checker/helpers.zig) — Shared helpers: functions three subjects or more use: facts about expressions as written, names and text.

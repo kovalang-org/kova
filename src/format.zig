@@ -1137,6 +1137,62 @@ const Formatter = struct {
         }
     };
 
+    /// Go's `x, err := f()`, which the checker reports, as written, and the test after it
+    /// read with it, `if err != nil {`, `return 0, err`, `}`. In the header of an `if`,
+    /// `if x := v;` up to the condition, or Go's `if err := f(); err != nil { … }` whole.
+    fn goShort(f: *Formatter, out: *std.ArrayList(Doc), l: ast.Local) Error!void {
+        const go = l.go.?;
+        // `if err := f(); err != nil {`: read as `_, err := f()`, the `_` at the `if`.
+        const folded = go.header != null and go.check != null;
+        if (folded) {
+            try f.take(out, .kw_if, true);
+            try out.append(f.arena, .{ .text = " " });
+        }
+        // The `_` of `if _, err := f();` is written, that of `if err := f();` isn't.
+        const written = !folded or l.name.start != go.header.?.at;
+        for (0..go.more.len + @intFromBool(written)) |k| {
+            if (k > 0) {
+                try f.take(out, .comma, true);
+                try out.append(f.arena, .{ .text = " " });
+            }
+            try f.take(out, .ident, true);
+        }
+        try out.append(f.arena, .{ .text = " " });
+        try f.take(out, .colon, true);
+        try f.take(out, .equal, true);
+        try out.append(f.arena, .{ .text = " " });
+        try out.append(f.arena, try f.bracketedValue(l.value.?));
+        if (go.header != null) {
+            try f.take(out, .semicolon, true);
+            try out.append(f.arena, .{ .text = " " });
+        }
+        const check = go.check orelse return;
+        if (!folded) {
+            try out.append(f.arena, .hardline);
+            try f.take(out, .kw_if, true);
+            try out.append(f.arena, .{ .text = " " });
+        }
+        for ([_]Tag{ .ident, .bang_equal, .ident }) |tag| {
+            try f.take(out, tag, true);
+            try out.append(f.arena, .{ .text = " " });
+        }
+        var test_: std.ArrayList(Doc) = .empty;
+        try f.take(&test_, .l_brace, true);
+        var ret: std.ArrayList(Doc) = .empty;
+        try ret.append(f.arena, .hardline);
+        try f.take(&ret, .kw_return, true);
+        try ret.append(f.arena, .{ .text = " " });
+        if (check.zero) |zero| {
+            try ret.append(f.arena, try f.bracketedValue(zero));
+            try f.take(&ret, .comma, true);
+            try ret.append(f.arena, .{ .text = " " });
+        }
+        try f.take(&ret, .ident, true);
+        try test_.appendSlice(f.arena, &.{ .{ .indent = ret.items }, .hardline });
+        try f.take(&test_, .r_brace, true);
+        try out.append(f.arena, .{ .from_line = test_.items });
+    }
+
     /// `{`, the statements one indent deeper, `}`, indented from the line the `{` is on.
     fn block(f: *Formatter, stmts: []const ast.Stmt) Error!Doc {
         const in_header = f.bracketed();
@@ -1146,6 +1202,8 @@ const Formatter = struct {
         var body: std.ArrayList(Doc) = .empty;
         var gap: Gap = .none;
         for (stmts) |s| {
+            // Go's `if x := v; cond {`: its `if` writes the local (`ast.If.Branch.go`).
+            if (s == .local) if (s.local.go) |go| if (go.header != null and go.check == null) continue;
             gap = try f.ownLineComments(&body, f.next().start, gap);
             try f.lineBefore(&body, f.next().start, gap);
             try body.append(f.arena, try f.stmt(s));
@@ -1212,41 +1270,8 @@ const Formatter = struct {
                 try out.append(f.arena, .{ .text = " " });
                 try out.append(f.arena, try f.block(h.body.stmts));
             },
-            .local => |l| if (l.go) |go| {
-                // Go's `x, err := f()`, which the checker reports, as written, and the test
-                // after it read with it, `if err != nil {`, `return 0, err`, `}`.
-                try f.take(&out, .ident, true);
-                for (go.more) |_| {
-                    try f.take(&out, .comma, true);
-                    try out.append(f.arena, .{ .text = " " });
-                    try f.take(&out, .ident, true);
-                }
-                try out.append(f.arena, .{ .text = " " });
-                try f.take(&out, .colon, true);
-                try f.take(&out, .equal, true);
-                try out.append(f.arena, .{ .text = " " });
-                try out.append(f.arena, try f.bracketedValue(l.value.?));
-                const check = go.check orelse return list(out.items);
-                try out.append(f.arena, .hardline);
-                for ([_]Tag{ .kw_if, .ident, .bang_equal, .ident }) |tag| {
-                    try f.take(&out, tag, true);
-                    try out.append(f.arena, .{ .text = " " });
-                }
-                var test_: std.ArrayList(Doc) = .empty;
-                try f.take(&test_, .l_brace, true);
-                var ret: std.ArrayList(Doc) = .empty;
-                try ret.append(f.arena, .hardline);
-                try f.take(&ret, .kw_return, true);
-                try ret.append(f.arena, .{ .text = " " });
-                if (check.zero) |zero| {
-                    try ret.append(f.arena, try f.bracketedValue(zero));
-                    try f.take(&ret, .comma, true);
-                    try ret.append(f.arena, .{ .text = " " });
-                }
-                try f.take(&ret, .ident, true);
-                try test_.appendSlice(f.arena, &.{ .{ .indent = ret.items }, .hardline });
-                try f.take(&test_, .r_brace, true);
-                try out.append(f.arena, .{ .from_line = test_.items });
+            .local => |l| if (l.go != null) {
+                try f.goShort(&out, l);
             } else {
                 try f.take(&out, if (l.mutable) .kw_var else .kw_let, true);
                 try out.append(f.arena, .{ .text = " " });
@@ -1269,10 +1294,22 @@ const Formatter = struct {
             },
             .assign => |a| {
                 try out.append(f.arena, try f.expr(a.target));
+                // Go's `a, b = b, a`, which the checker reports.
+                const more: ast.Assign.GoMore = if (a.go_more) |m| m.* else .{ .targets = &.{}, .values = &.{} };
+                for (more.targets) |t| {
+                    try f.take(&out, .comma, true);
+                    try out.append(f.arena, .{ .text = " " });
+                    try out.append(f.arena, try f.expr(t));
+                }
                 try out.append(f.arena, .{ .text = " " });
                 try f.take(&out, if (a.op) |op| op.syntax().assignment.? else .equal, true);
                 try out.append(f.arena, .{ .text = " " });
                 try out.append(f.arena, try f.bracketedValue(a.value));
+                for (more.values) |v| {
+                    try f.take(&out, .comma, true);
+                    try out.append(f.arena, .{ .text = " " });
+                    try out.append(f.arena, try f.bracketedValue(v));
+                }
             },
             .yield => |y| {
                 try f.take(&out, .keyword, true);
@@ -1282,6 +1319,12 @@ const Formatter = struct {
             .ret => |r| {
                 try f.take(&out, .kw_return, true);
                 if (r.value) |v| {
+                    try out.append(f.arena, .{ .text = " " });
+                    try out.append(f.arena, try f.bracketedValue(v));
+                }
+                // Go's `return 0, err`, which the checker reports.
+                for (r.go_more) |v| {
+                    try f.take(&out, .comma, true);
                     try out.append(f.arena, .{ .text = " " });
                     try out.append(f.arena, try f.bracketedValue(v));
                 }
@@ -1796,6 +1839,7 @@ const Formatter = struct {
             }
             try f.take(&out, .kw_if, true);
             try out.append(f.arena, .{ .text = " " });
+            if (b.go) |l| try f.goShort(&out, l.*);
             try out.append(f.arena, try f.header(b.cond));
             try out.append(f.arena, .{ .text = " " });
             try out.append(f.arena, try f.block(b.block.stmts));

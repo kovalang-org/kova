@@ -62,7 +62,9 @@ pub fn parseBlock(p: *Parser, kw: Token, what: []const u8, open_what: []const u8
         }
         p.paren_depth = 0;
         p.deep_reported = false;
-        const stmt = p.parseStmtBody() catch |err| switch (err) {
+        // Go's `if x := v; cond {`: its locals go before it.
+        const go_if = t.tag == .kw_if and goIfAt(p, p.pos);
+        const stmt = (if (go_if) goIf(p, &body) else p.parseStmtBody()) catch |err| switch (err) {
             error.Syntax => {
                 p.skipStatement();
                 continue;
@@ -479,14 +481,76 @@ pub fn parseIf(p: *Parser) Error!*Expr {
     p.in_header = true;
     const kw = p.advance();
     if (p.peek().tag == .kw_let) return parseIfLet(p, kw);
+    return ifBranches(p, kw, null);
+}
+
+/// Go's `if x := v; cond {`, a statement of a block, whose locals, in its header and in
+/// each `else if`'s, `body` gets before it, as declared on the lines before the `if`
+/// (`ast.Local.Go.header`). Go's `if err := f(); err != nil { return err }` is read whole
+/// as `_, err := f()` with its test, the one statement it gives.
+fn goIf(p: *Parser, body: *std.ArrayList(ast.Stmt)) Error!ast.Stmt {
+    const paren_depth = p.paren_depth;
+    defer p.paren_depth = paren_depth;
+    p.paren_depth = 0;
+    const in_header = p.in_header;
+    defer p.in_header = in_header;
+    p.in_header = true;
+    const kw = p.advance();
+    var first: ?*ast.Local = null;
+    if (goShortAhead(p)) {
+        const l = try p.arena.create(ast.Local);
+        l.* = try parseGoShort(p, .{ .at = kw.start, .after = 0, .first = true });
+        if (l.go.?.check != null) return .{ .local = l.* };
+        try body.append(p.arena, .{ .local = l.* });
+        first = l;
+    }
+    const e = try ifBranches(p, kw, .{ .inits = body, .first = first });
+    return .{ .expr = try p.noElse(e, .statement) };
+}
+
+/// Whether the `if` at token `from` has Go's `x := v;` in its header or in an `else if`'s.
+fn goIfAt(p: *Parser, from: usize) bool {
+    if (goShortAt(p, from + 1)) return true;
+    var depth: u32 = 0;
+    var i = from + 1;
+    while (true) : (i += 1) switch (p.tokens[i].tag) {
+        .l_brace => depth += 1,
+        .r_brace => {
+            if (depth == 0) return false;
+            depth -= 1;
+            if (depth > 0) continue;
+            if (p.tokens[i + 1].tag != .kw_else) return false;
+            if (p.tokens[i + 2].tag == .kw_if and goShortAt(p, i + 3)) return true;
+        },
+        .eof => return false,
+        else => {},
+    };
+}
+
+/// The locals Go's `if x := v; cond {` declares in its headers (`goIf`).
+const GoInits = struct { inits: *std.ArrayList(ast.Stmt), first: ?*const ast.Local };
+
+/// The branches of an `if`, after its `if`, `kw`.
+fn ifBranches(p: *Parser, kw: Token, go: ?GoInits) Error!*Expr {
     var branches: std.ArrayList(ast.If.Branch) = .empty;
     var else_block: ?ast.Block = null;
     // Where the header of the branch being read starts: the `if`, or the `else` of an `else if`.
     var head_start = kw.start;
     while (true) {
+        var init: ?*const ast.Local = null;
+        if (go) |g| {
+            if (branches.items.len == 0) {
+                init = g.first;
+            } else if (goShortAhead(p)) {
+                const l = try p.arena.create(ast.Local);
+                l.* = try parseGoShort(p, .{ .at = head_start, .after = 0, .first = false });
+                try g.inits.append(p.arena, .{ .local = l.* });
+                init = l;
+            }
+        }
         const cond = try p.parseValue();
         const block = try p.parseBody(kw, "`if`", "`{` after the condition", head_start, "an `if`");
-        try branches.append(p.arena, .{ .cond = cond, .block = block });
+        try branches.append(p.arena, .{ .cond = cond, .block = block, .go = init });
         if (!try takeElse(p)) break;
         head_start = p.tokens[p.pos - 1].start;
         if (p.peek().tag == .kw_if) {
@@ -751,6 +815,13 @@ pub fn parseStmtBody(p: *Parser) Error!ast.Stmt {
             if (with_mut) _ = p.advance();
             p.return_value = p.peek().start;
             const value = try p.parseValue();
+            // Go's `return 0, err`: the values after the first, which the checker reports.
+            // Inside brackets (`f(o ?? return 0, 1)`), a `,` is the list's.
+            var more: std.ArrayList(*Expr) = .empty;
+            while (!with_mut and p.paren_depth == 0 and p.peek().tag == .comma) {
+                _ = p.advance();
+                try more.append(p.arena, try p.parseValue());
+            }
             if (with_mut) {
                 const message = "a writable view is marked `mut` in the result type, not in the `return`";
                 const remove = try p.diags.print("write `return {s}`", .{p.source(value)});
@@ -760,7 +831,7 @@ pub fn parseStmtBody(p: *Parser) Error!ast.Stmt {
                     try p.report(next.start, "return-mut", message, try p.diags.print("declare the result as `mut T in p`, where `p` is the `mut` parameter the returned place belongs to; if you meant to keep the current result type, {s}", .{remove}));
                 }
             }
-            break :blk .{ .ret = .{ .start = t.start, .value = value } };
+            break :blk .{ .ret = .{ .start = t.start, .value = value, .go_more = more.items } };
         },
         .kw_panic => .{ .panic = try p.parsePanic() },
         // `try hold X {`, read as the `hold try X {` it should be.
@@ -792,7 +863,7 @@ pub fn parseStmtBody(p: *Parser) Error!ast.Stmt {
         // Rust's `while let`, reported with the loop the fix gives; C's `while cond {`,
         // read as the `for` it should be. Go's `x := v`, read as the `let` it means.
         .ident => if (goShortAhead(p))
-            .{ .local = try parseGoShort(p) }
+            .{ .local = try parseGoShort(p, null) }
         else if (std.mem.eql(u8, p.text(t), "while") and p.peekNext().tag == .kw_let)
             try p.parseWhileLet()
         else if (std.mem.eql(u8, p.text(t), "while") and p.zigCaptureAhead())
@@ -979,6 +1050,7 @@ pub fn debugPrintValue(p: *Parser, t: Token) Error!*Expr {
 /// An expression on a line of its own, or an assignment.
 fn exprStmt(p: *Parser) Error!ast.Stmt {
     const e = try p.parseExpr();
+    if (p.peek().tag == .comma and goAssignAhead(p)) return .{ .assign = try goAssign(p, e) };
     const op_tok = p.peek();
     const op = assignOp(op_tok) orelse return .{ .expr = try p.noElse(e, .statement) };
     _ = p.advance();
@@ -986,6 +1058,43 @@ fn exprStmt(p: *Parser) Error!ast.Stmt {
     defer p.into = into;
     p.into = .{ .keyword = null, .name = p.source(e), .symbol = p.text(op_tok), .value_start = p.peek().start };
     return .{ .assign = .{ .target = e, .op = op.op, .op_start = op_tok.start, .value = try p.parseValue() } };
+}
+
+/// Whether Go's `a, b = b, a` comes next, from the `,` after the first target: an `=`
+/// outside any brackets before the end of the line.
+fn goAssignAhead(p: *Parser) bool {
+    var depth: u32 = 0;
+    var i = p.pos;
+    while (true) : (i += 1) switch (p.tokens[i].tag) {
+        .l_paren, .l_bracket, .l_brace => depth += 1,
+        .r_paren, .r_bracket, .r_brace => {
+            if (depth == 0) return false;
+            depth -= 1;
+        },
+        .equal => if (depth == 0) return true,
+        .newline, .eof => return false,
+        else => {},
+    };
+}
+
+/// Go's `a, b = b, a`, after its first target, `first`, read for the checker to report
+/// (`ast.Assign.go_more`).
+fn goAssign(p: *Parser, first: *Expr) Error!ast.Assign {
+    var targets: std.ArrayList(*Expr) = .empty;
+    while (p.peek().tag == .comma) {
+        _ = p.advance();
+        try targets.append(p.arena, try p.parseExpr());
+    }
+    const eq = try p.expect(.equal, "`=` after the places assigned");
+    const value = try p.parseValue();
+    var values: std.ArrayList(*Expr) = .empty;
+    while (p.peek().tag == .comma) {
+        _ = p.advance();
+        try values.append(p.arena, try p.parseValue());
+    }
+    const more = try p.arena.create(ast.Assign.GoMore);
+    more.* = .{ .targets = targets.items, .values = values.items };
+    return .{ .target = first, .op = null, .op_start = eq.start, .value = value, .go_more = more };
 }
 
 /// Whether `t` is the `@` of Zig's `@panic`.
@@ -1218,7 +1327,12 @@ pub fn parseLocal(p: *Parser) Error!ast.Local {
 
 /// Whether Go's short declaration comes next, `x := v` or `a, b := f()`: names, then `:=`.
 fn goShortAhead(p: *Parser) bool {
-    var i = p.pos;
+    return goShortAt(p, p.pos);
+}
+
+/// Whether Go's short declaration starts at token `from`.
+fn goShortAt(p: *Parser, from: usize) bool {
+    var i = from;
     while (p.tokens[i].tag == .ident and p.tokens[i + 1].tag == .comma) i += 2;
     if (p.tokens[i].tag != .ident) return false;
     const colon = p.tokens[i + 1];
@@ -1230,8 +1344,9 @@ fn goShortAhead(p: *Parser) bool {
 /// `x, err := f()` with Go's test after it, `if err != nil { return err }`, is read with
 /// the test as `let x = try f()`. The checker reports it (`ast.Local.go`): the fix
 /// depends on whether the name is declared already, what the value is, and whether it
-/// changes.
-fn parseGoShort(p: *Parser) Error!ast.Local {
+/// changes. In the `header` of an `if`, it is read with the `;` after it, and
+/// `if err := f(); err != nil { return err }` whole, as `_, err := f()` with its test.
+fn parseGoShort(p: *Parser, header: ?ast.Local.Go.Header) Error!ast.Local {
     var names: std.ArrayList(ast.Name) = .empty;
     while (true) {
         const t = p.advance();
@@ -1241,25 +1356,42 @@ fn parseGoShort(p: *Parser) Error!ast.Local {
     }
     const colon = p.advance();
     _ = p.advance();
-    const first = names.items[0];
     const into = p.into;
     defer p.into = into;
-    p.into = .{ .keyword = "let", .name = first.text, .value_start = p.peek().start };
+    p.into = .{ .keyword = "let", .name = names.items[0].text, .value_start = p.peek().start };
     const value = try p.parseValue();
-    const check = if (names.items.len == 2) try goCheck(p, names.items[1].text) else null;
+    var head = header;
+    var check: ?ast.Local.Go.Check = null;
+    if (head) |*h| {
+        _ = try p.expect(.semicolon, "`;` and the condition after Go's `x := v`");
+        h.after = p.peek().start;
+        // `if err := f(); err != nil {` and `if _, err := f(); …`, whose `_` is at the `if`.
+        const discards = names.items.len == 2 and std.mem.eql(u8, names.items[0].text, "_");
+        if (h.first and (names.items.len == 1 or discards)) {
+            check = try goCheck(p, names.items[names.items.len - 1].text, true);
+            if (check != null and !discards) try names.insert(p.arena, 0, .{ .text = "_", .start = h.at });
+        }
+    } else if (names.items.len == 2) check = try goCheck(p, names.items[1].text, false);
+    const first = names.items[0];
     const go = try p.arena.create(ast.Local.Go);
-    go.* = .{ .at = colon.start, .more = names.items[1..], .check = check };
-    return .{ .start = first.start, .mutable = changedLater(p, first.text), .name = first, .type_name = null, .value = value, .go = go };
+    go.* = .{ .at = colon.start, .more = names.items[1..], .check = check, .header = head };
+    const start = if (head != null and check != null) head.?.at else first.start;
+    return .{ .start = start, .mutable = changedLater(p, first.text), .name = first, .type_name = null, .value = value, .go = go };
 }
 
 /// Go's test of the error `err` of `x, err := f()` on the lines after it, `if err != nil {`,
-/// `return err` or `return 0, err`, `}`, taken when it is next, with no comment in it.
-fn goCheck(p: *Parser, err: []const u8) Error!?ast.Local.Go.Check {
+/// `return err` or `return 0, err`, `}`, taken when it is next, with no comment in it. In
+/// the `header` of an `if`, from the `err` after the `;`.
+fn goCheck(p: *Parser, err: []const u8, header: bool) Error!?ast.Local.Go.Check {
     var i = p.pos;
     while (p.tokens[i].tag == .newline) i += 1;
-    const kw = p.tokens[i];
-    if (kw.tag != .kw_if or !p.isWord(p.tokens[i + 1], err) or p.tokens[i + 2].tag != .bang_equal or !p.isWord(p.tokens[i + 3], "nil") or p.tokens[i + 4].tag != .l_brace) return null;
-    i += 5;
+    const kw = if (header) p.tokens[i - 1] else p.tokens[i];
+    if (!header) {
+        if (kw.tag != .kw_if) return null;
+        i += 1;
+    }
+    if (!p.isWord(p.tokens[i], err) or p.tokens[i + 1].tag != .bang_equal or !p.isWord(p.tokens[i + 2], "nil") or p.tokens[i + 3].tag != .l_brace) return null;
+    i += 4;
     while (p.tokens[i].tag == .newline) i += 1;
     if (p.tokens[i].tag != .kw_return) return null;
     const ret = i;
