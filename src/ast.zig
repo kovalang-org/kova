@@ -1704,6 +1704,16 @@ pub const Expr = struct {
         /// which the checker reports (`members.colonSlice`).
         slice: struct { object: *Expr, start: ?*Expr, end: ?*Expr, inclusive: bool, open: u32, colon: ?u32 = null },
         struct_lit: StructLit,
+        /// Go's `Point{1, 2}` and `Shape.Rect{3, 4}`, or C's `{1, 2}` where a struct is
+        /// expected (with no `type_name`): a literal whose values have no field names, which
+        /// the checker reports with the literal they make. An item may be a `named_arg`, as in
+        /// C's `{ .x = 1 }` or TypeScript's `{ x: 1 }`.
+        positional: struct { type_name: ?Name, variant: ?Name = null, items: []*Expr },
+        /// `name = value`, Python's keyword argument in a call's arguments, or C's `.name =
+        /// value` or TypeScript's `name: value` in braces (`positional`), which the checker
+        /// reports: by the field it names where a struct or a variant is made, else by the
+        /// parameter. The expression starts at the name (or its `.`).
+        named_arg: struct { name: Name, value: *Expr },
         /// `[a, b, c]`, an array literal: its items, in order.
         array_lit: []*Expr,
         /// `[item; count]`, Rust's array of `count` copies of `item`, which the checker

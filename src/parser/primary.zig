@@ -61,15 +61,23 @@ pub fn startsValue(tag: Tag) bool {
     };
 }
 
-const LiteralAhead = enum { no, yes, empty_in_header };
+const LiteralAhead = enum { no, yes, empty_in_header, positional };
 
 /// Whether the `{` after a capitalised name starts a struct literal: when a field name
 /// and `:` follow it, `..`, or `}` outside the header of an `if` or a
 /// `for`. A field name followed by `,` or `}` is a literal too, written with shorthand,
 /// which the literal reports. A pattern can also have these forms, for the pattern
 /// diagnostic to reject. In a value header, `Name{}` followed by more of the expression
-/// is an empty literal that needs parentheses.
+/// is an empty literal that needs parentheses. Anything else after the `{` outside a header
+/// and a pattern, where no block follows a name, is Go's literal of values with no field
+/// names, `Point{1, 2}` (`parsePositional`).
 fn literalAhead(p: *Parser, brace: usize) LiteralAhead {
+    const ahead = namedLiteralForm(p, brace);
+    if (ahead != .no or p.in_header or p.in_pattern) return ahead;
+    return .positional;
+}
+
+fn namedLiteralForm(p: *Parser, brace: usize) LiteralAhead {
     var i = brace + 1;
     while (p.tokens[i].tag == .newline) i += 1;
     const first = p.tokens[i];
@@ -133,6 +141,7 @@ fn dottedLiteralOrVariant(p: *Parser) Error!?*Expr {
     switch (literal) {
         .no => return try p.newExpr(name.start, p.lastEnd(), .{ .name = name.text }),
         .empty_in_header => try emptyInHeader(p, name.start, name.text),
+        .positional => return try parsePositional(p, name, null),
         .yes => {},
     }
     return try parseStructLit(p, name, null);
@@ -156,6 +165,7 @@ pub fn literalAfter(p: *Parser, object: *const Expr, variant: ast.Name) Error!?*
     const type_name: ast.Name = .{ .text = object.kind.name, .start = object.start };
     switch (literalAhead(p, p.pos)) {
         .no => return null,
+        .positional => return try parsePositional(p, type_name, variant),
         .yes => {},
         .empty_in_header => try emptyInHeader(p, object.start, try p.diags.print("{s}.{s}", .{ type_name.text, variant.text })),
     }
@@ -273,6 +283,65 @@ fn parseStructLitInner(p: *Parser, name: ast.Name, variant: ?ast.Name) Error!*Ex
     try p.report(name.start, "syntax", if (variant == null) "a struct literal gives each field as `name: value`; there is no shorthand" else "a variant's literal gives each field as `name: value`; there is no shorthand", fix.items);
     e.kind = .bad;
     return e;
+}
+
+/// Go's `Point{1, 2}` or `Shape.Rect{3, 4}`, from the `{`, or C's `{1, 2}` where a value
+/// is expected, with no `name`: values with no field names, which the checker reports with
+/// the literal they make (see `ast.Expr.Kind.positional`). An item `x = 1` or `.x = 1`
+/// names its field.
+fn parsePositional(p: *Parser, name: ?ast.Name, variant: ?ast.Name) Error!*Expr {
+    return parsePositionalInner(p, name, variant) catch |err| switch (err) {
+        // The statement is skipped from past the `}`, so its braces balance.
+        error.Syntax => {
+            p.skipPastClose();
+            return error.Syntax;
+        },
+        else => |e| return e,
+    };
+}
+
+fn parsePositionalInner(p: *Parser, name: ?ast.Name, variant: ?ast.Name) Error!*Expr {
+    const open = p.advance();
+    p.paren_depth += 1;
+    const in_header = p.in_header;
+    defer p.in_header = in_header;
+    p.in_header = false;
+    var items: std.ArrayList(*Expr) = .empty;
+    while (p.peek().tag != .r_brace) {
+        // TypeScript's `{ x: 1 }` names its field as a literal does.
+        const field = p.peek().tag == .ident and p.peekNext().tag == .colon;
+        try items.append(p.arena, if (field or namedArgAhead(p)) try namedArg(p) else try p.parseValue());
+        if (p.peek().tag != .comma) break;
+        _ = p.advance();
+    }
+    const close = p.peek();
+    if (close.tag != .r_brace) {
+        if (p.src.lineCol(close.start).line != p.src.lineCol(open.start).line) return p.fail(open.start, "this `{` is not closed", "add the `}` after the literal's last value");
+        // Python's and JavaScript's `{"a": 1}`.
+        if (close.tag == .colon and name == null) return p.fail(close.start, "there is no map literal: a `{` where a value goes starts no literal of its own", "make the map with `Map<K, V>.new()`, then add each entry with `m->put(key, value)`");
+        return p.fail(close.start, try p.diags.print("expected `,` or `}}` after a value, found {s}", .{try p.describe(close)}), "separate the values with `,`");
+    }
+    _ = p.advance();
+    p.paren_depth -= 1;
+    const start = if (name) |n| n.start else open.start;
+    return p.newExpr(start, close.end, .{ .positional = .{ .type_name = name, .variant = variant, .items = items.items } });
+}
+
+/// Whether `name = value` or `.name = value` comes next: a keyword argument, or a
+/// field named in C's braces (see `ast.Expr.Kind.named_arg`).
+pub fn namedArgAhead(p: *Parser) bool {
+    const at: usize = @intFromBool(p.peek().tag == .dot);
+    return p.peekAt(at).tag == .ident and p.peekAt(at + 1).tag == .equal;
+}
+
+/// `name = value` or `.name = value`, after `namedArgAhead`; or `name: value` in braces.
+pub fn namedArg(p: *Parser) Error!*Expr {
+    const first = p.peek();
+    if (first.tag == .dot) _ = p.advance();
+    const n = p.advance();
+    _ = p.advance();
+    const value = try p.parseValue();
+    return p.newExpr(first.start, value.end, .{ .named_arg = .{ .name = .{ .text = p.text(n), .start = n.start }, .value = value } });
 }
 
 /// `.{a, b}`, Zig's anonymous list, which the checker reports (see `ast.Expr.Kind.tuple`);
@@ -765,6 +834,7 @@ pub fn parsePrimary(p: *Parser) Error!*Expr {
                     if (p.peek().tag == .l_brace) switch (literalAhead(p, p.pos)) {
                         // `std::List<T>{ 1, 2 }`: the fix writes `List` bare.
                         .no => if (!p.in_header and std.mem.startsWith(u8, type_name.text, "std::List<")) return listBraces(p, type_name),
+                        .positional => return if (std.mem.startsWith(u8, type_name.text, "std::List<")) listBraces(p, type_name) else parsePositional(p, type_name, null),
                         .yes => return parseStructLit(p, type_name, null),
                         .empty_in_header => {
                             try emptyInHeader(p, t.start, type_name.text);
@@ -794,6 +864,7 @@ pub fn parsePrimary(p: *Parser) Error!*Expr {
             if (p.peek().tag == .l_brace and (shaped or constant)) switch (literalAhead(p, p.pos)) {
                 // C++'s and C#'s `List<T>{ 1, 2 }`.
                 .no => if (!p.in_header and std.mem.startsWith(u8, name.text, "List<")) return listBraces(p, name),
+                .positional => if (std.mem.startsWith(u8, name.text, "List<")) return listBraces(p, name) else if (shaped) return parsePositional(p, name, null),
                 .yes => {
                     // The declaration already diagnoses the spelling. Keep the literal
                     // and record this reference for the declaration's rename.
@@ -929,6 +1000,19 @@ pub fn parsePrimary(p: *Parser) Error!*Expr {
             return p.parseUnary();
         },
         else => {
+            // C's `{1, 2}` for a struct, where a value goes: after `=`, `return`, `(`, `,`
+            // or a field's `:`. Elsewhere a `{` is a block's.
+            // A `{` before a statement, as Rust's block value `let x = { let a = f() … }`,
+            // is a block's.
+            if (t.tag == .l_brace and p.pos > 0) switch (p.tokens[p.pos - 1].tag) {
+                .equal, .kw_return, .l_paren, .comma, .colon => {
+                    var i = p.pos + 1;
+                    while (p.tokens[i].tag == .newline) i += 1;
+                    const next = p.tokens[i].tag;
+                    if (startsValue(next) or next == .dot or next == .r_brace or next == .l_bracket) return parsePositional(p, null, null);
+                },
+                else => {},
+            };
             const starts_line = p.pos > 0 and p.tokens[p.pos - 1].tag == .newline;
             if (!starts_line) if (ast.BinOp.fromToken(null, t.tag)) |op| if (op.isComparison()) {
                 return p.fail(t.start, try p.diags.print("`{s}` is an operator, not a function value", .{op.symbol()}), try p.diags.print("write it between its operands, `a {s} b`; to pass a comparison, use a named or anonymous function that does so", .{op.symbol()}));

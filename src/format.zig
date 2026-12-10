@@ -1674,6 +1674,30 @@ const Formatter = struct {
             .question => |q| return f.save(.list, &.{ try f.expr(q.operand), try f.token(.question) }),
             .spawn => |x| return f.save(.list, &.{ try f.token(.keyword), .{ .text = " " }, try f.expr(x) }),
             .anon => |a| return f.anon(a),
+            // Go's `Point{1, 2}` and C's `{1, 2}`, which the checker reports, as written.
+            .positional => |p| {
+                var written: std.ArrayList(Doc) = .empty;
+                if (p.type_name) |n| try f.typeName(&written, n.text);
+                if (p.variant != null) {
+                    try f.take(&written, .dot, true);
+                    try f.take(&written, .ident, true);
+                }
+                try written.append(f.arena, try f.bracketListOf(.l_brace, .r_brace, p.items.len, true, ArgItems{ .values = p.items }, .group));
+                return f.save(.list, written.items);
+            },
+            // Python's `x = 1`, C's `.x = 1` and TypeScript's `x: 1` in braces, which the
+            // checker reports, as written.
+            .named_arg => |a| {
+                var written: std.ArrayList(Doc) = .empty;
+                if (f.next().tag == .dot) try written.append(f.arena, try f.token(.dot));
+                try written.append(f.arena, try f.token(.ident));
+                if (f.next().tag == .colon)
+                    try written.append(f.arena, try f.token(.colon))
+                else
+                    try written.appendSlice(f.arena, &.{ .{ .text = " " }, try f.token(.equal) });
+                try written.appendSlice(f.arena, &.{ .{ .text = " " }, try f.expr(a.value) });
+                return f.save(.list, written.items);
+            },
             .bad => return error.Mismatch,
         }
     }

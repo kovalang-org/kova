@@ -566,6 +566,9 @@ pub fn parseArgs(p: *Parser, start: u32) Error![]*Expr {
             try args.append(p.arena, try p.newExpr(t.start, arg.end, .{ .give = arg }));
         } else if (p.habitAnonAhead()) |form| {
             try args.append(p.arena, try p.parseHabitAnon(form));
+        } else if (t.tag == .ident and @import("primary.zig").namedArgAhead(p)) {
+            // Python's `f(x = 1)`, which the checker reports by the parameter or field.
+            try args.append(p.arena, try @import("primary.zig").namedArg(p));
         } else if (t.tag == .keyword and std.mem.eql(u8, p.text(t), "mut")) {
             // `mut place`: whether the place is one and the parameter takes it so is the
             // checker's to say.

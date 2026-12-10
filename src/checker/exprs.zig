@@ -1731,6 +1731,24 @@ fn exprOf(c: *Checker, e: *const ast.Expr, want: ?Type) error{OutOfMemory}!*C.Ex
             try c.report(e.start, "tuple", "there is no `.{…}`: the language has no tuples or anonymous literals", "write an array literal, `[a, b]`, or a struct literal, which names its type, as in `Point{ x: 1, y: 2 }`; a value printed goes in the text, as in `\"n=${n}\\n\"`");
             return c.err_expr;
         },
+        .positional => {
+            try positionalBraces(c, e, want);
+            return c.err_expr;
+        },
+        // Python's `x = 1` where no call places it by its name: in a call of a function
+        // that `calls.keywordArgs` doesn't see, as a conversion's.
+        .named_arg => |a| {
+            try argAlone(c, a.value);
+            // `expect(a = b)` with `a` a local is C's assignment, or a comparison mistyped.
+            if (c.findLocal(a.name.text) != null) {
+                const after: u32 = a.name.start + @as(u32, @intCast(a.name.text.len));
+                const eq = after + @as(u32, @intCast(std.mem.indexOfScalar(u8, c.src.text[after..a.value.start], '=').?));
+                try c.report(eq, "assignment-value", "an assignment is a statement, never a value", try c.print("write `{s}` on a line of its own; to compare, write `==`", .{c.source(e)}));
+                return c.err_expr;
+            }
+            try c.report(e.start, "named-argument", try c.print("there are no keyword arguments, as `{s} = …`: a call passes each argument in the place of its parameter", .{a.name.text}), try c.print("write `{s}` alone, in the place of the parameter `{s}`", .{ c.source(a.value), a.name.text }));
+            return c.err_expr;
+        },
         // A call's argument is checked with its parameter (see `anonArg`).
         .anon => {
             try c.anonPlace(e);
@@ -1964,7 +1982,11 @@ pub fn structCall(c: *Checker, e: *const ast.Expr, ty: Type, callee: ast.Name, a
             try c.print("`{s}` is a type of `std`, which is not called: it is made by a function of its own", .{try c.named(info)})
         else
             try c.print("`{s}` is a struct, which is not called, and a field of it has no `pub`, so a literal of it compiles only in its own module, `{s}`", .{ try c.named(info), moduleName(info.src) });
-        if (c.table.findAttached(s, "new")) |i| if (c.reaches(i) and !c.table.sigs[i].on_value and c.table.sigs[i].params.len == args.len) {
+        // Its `new` takes the arguments as written, where none is named, as `x = 1`.
+        const named = for (args) |a| {
+            if (a.kind == .named_arg) break true;
+        } else false;
+        if (c.table.findAttached(s, "new")) |i| if (!named and c.reaches(i) and !c.table.sigs[i].on_value and c.table.sigs[i].params.len == args.len) {
             const written = if (args.len == 0) "" else c.src.text[args[0].start..args[args.len - 1].end];
             try c.reportFix(callee.start, "struct-call", message, try c.callFix(.of(e, try c.print("{s}.new({s})", .{ callee.text, written })), c.table.sigs[i].ret orelse .void));
             return c.err_expr;
@@ -2331,28 +2353,38 @@ pub fn variantCalled(c: *Checker, e: *const ast.Expr, at: u32, written: []const 
 
 /// The fix for `e`, `name(args)`: the struct or variant `r` called, as a constructor is
 /// in C++, Rust, TypeScript and Python, where its value is a literal that gives each field
-/// by name. `name` is the spelling written, a module or type alias included, as the
-/// declaration may not be in scope. Checks `args`. An argument goes to a field only where
-/// its type fits no other field, so the literal is an edit only when the types place every
-/// argument; else words, with `…` for the fields left: which field an argument meant is the
-/// writer's guess at an order, and a wrong guess between two fields of one type would
-/// compile. No argument is placed by elimination, as `2` into `n` once `1.5` has taken
-/// `x` of `F{ n: i32, x: f64 }`: that the other fields are taken says what the writer's
-/// order would have to be, not what it was. A variant written as a tuple, `Move(i32, i32)`,
-/// has its fields in the order of its types, so there the call's order is the field's.
+/// by name; or `name{args}`, Go's literal of values with no field names. `name` is the
+/// spelling written, a module or type alias included, as the declaration may not be in
+/// scope. Checks `args`. An argument written Python's way, `x = 1`, goes to the field it
+/// names. Any other goes to a field only where its type fits no other field, so the literal
+/// is an edit only when the names and the types place every argument; else words, with `…`
+/// for the fields left: which field an argument meant is the writer's guess at an order, and
+/// a wrong guess between two fields of one type would compile. No argument is placed by
+/// elimination, as `2` into `n` once `1.5` has taken `x` of `F{ n: i32, x: f64 }`: that the
+/// other fields are taken says what the writer's order would have to be, not what it was. A
+/// variant written as a tuple, `Move(i32, i32)`, has its fields in the order of its types,
+/// so there the call's order is the field's. Once every argument is placed, a field none
+/// gives that has a default is left to `..`.
 pub fn positionalLiteral(c: *Checker, e: *const ast.Expr, name: []const u8, r: Record, args: []const *ast.Expr) !Checker.Fix {
     const n = r.fields.len;
-    if (r.variant) |v| if (r.of.variants.?[v].tuple and args.len == n) {
-        const values = try c.arena.alloc([]const u8, n);
-        for (values, args) |*x, a| {
+    // The values, past the name of each written `x = 1`.
+    const values = try c.arena.alloc(*const ast.Expr, args.len);
+    var named = false;
+    for (values, args) |*v, a| {
+        v.* = if (a.kind == .named_arg) a.kind.named_arg.value else a;
+        named = named or a.kind == .named_arg;
+    }
+    if (r.variant) |v| if (r.of.variants.?[v].tuple and args.len == n and !named) {
+        const texts = try c.arena.alloc([]const u8, n);
+        for (texts, args) |*x, a| {
             try argAlone(c, a);
             x.* = c.source(a);
         }
-        return c.fixOf(.of(e, try c.writeFields(name, r.fields, values)));
+        return c.fixOf(.of(e, try c.writeFields(name, r.fields, texts)));
     };
     // `fits[i * n + k]`: argument `i` fits field `k`.
     const fits = try c.arena.alloc(bool, args.len * n);
-    for (args, 0..) |a, i| {
+    for (values, 0..) |a, i| {
         const v = try argAloneValue(c, a);
         for (r.fields, 0..) |f, k| fits[i * n + k] = try fitsField(c, a, v, f.type);
     }
@@ -2360,38 +2392,119 @@ pub fn positionalLiteral(c: *Checker, e: *const ast.Expr, name: []const u8, r: R
     const taken = try c.arena.alloc(?usize, n);
     @memset(taken, null);
     const placed = try c.arena.alloc(bool, args.len);
-    @memset(placed, args.len != n);
-    // An argument whose type fits one field takes it, unless another fits only that one too.
-    const only = try c.arena.alloc(?usize, args.len);
-    for (only, placed, 0..) |*o, p, i| o.* = if (p) null else onlyField(fits[i * n ..][0..n]);
-    for (only, 0..) |o, i| if (o) |k| if (std.mem.count(?usize, only, &.{k}) == 1) {
+    @memset(placed, false);
+    // A name places its value in the field it names, which no other argument then fits; a
+    // name of no field, or one given twice, places nothing.
+    var unplaced: ?struct { name: []const u8, twice: bool } = null;
+    for (args, 0..) |a, i| if (a.kind == .named_arg) {
+        const written = a.kind.named_arg.name.text;
+        const k = r.field(written) orelse {
+            if (unplaced == null) unplaced = .{ .name = written, .twice = false };
+            continue;
+        };
+        if (taken[k] != null) {
+            if (unplaced == null) unplaced = .{ .name = written, .twice = true };
+            continue;
+        }
         taken[k] = i;
         placed[i] = true;
+        for (0..args.len) |j| fits[j * n + k] = false;
     };
-    // The rest, one constant written alike that fits just the fields left, as `0` in
-    // `Point(0, 0)`, gives the same literal in any order.
-    if (sameRest(c, args, placed, fits, taken)) {
-        var i: usize = 0;
-        for (taken) |*t| if (t.* == null) {
-            while (placed[i]) i += 1;
-            t.* = i;
+    // The rest by their types, where there is an argument for each field.
+    if (args.len == n and unplaced == null) {
+        // An argument whose type fits one field takes it, unless another fits only that one too.
+        const only = try c.arena.alloc(?usize, args.len);
+        for (only, placed, 0..) |*o, p, i| o.* = if (p) null else onlyField(fits[i * n ..][0..n]);
+        for (only, 0..) |o, i| if (o) |k| if (std.mem.count(?usize, only, &.{k}) == 1) {
+            taken[k] = i;
             placed[i] = true;
         };
+        // The rest, one constant written alike that fits just the fields left, as `0` in
+        // `Point(0, 0)`, gives the same literal in any order.
+        if (sameRest(c, values, placed, fits, taken)) {
+            var i: usize = 0;
+            for (taken) |*t| if (t.* == null) {
+                while (placed[i]) i += 1;
+                t.* = i;
+                placed[i] = true;
+            };
+        }
     }
-    const values = try c.arena.alloc([]const u8, n);
-    for (values, taken) |*v, t| v.* = if (t) |i| c.source(args[i]) else "…";
-    const literal = try c.writeFields(name, r.fields, values);
-    if (args.len != n) return .{ .text = try c.print("write `{s}`", .{literal}) };
-    if (std.mem.indexOfScalar(bool, placed, false) == null) {
-        if (keepsOrder(args, taken)) return c.fixOf(.of(e, literal));
-        // The literal evaluates its values in the order of the fields, not of the arguments.
-        var moved: std.ArrayList(*const ast.Expr) = .empty;
-        for (taken) |t| if (!fixedValue(args[t.?])) try moved.append(c.arena, args[t.?]);
-        return .{ .text = try c.print("write `{s}` if {s} may be evaluated in that order: a literal evaluates its values in the order of its fields", .{ literal, try listOf(c, moved.items) }) };
+    const all = std.mem.indexOfScalar(bool, placed, false) == null;
+    const texts = try c.arena.alloc(?[]const u8, n);
+    var complete = true;
+    for (texts, taken, r.fields) |*x, t, f| {
+        x.* = if (t) |i| c.source(values[i]) else if (all and f.default != null) null else "…";
+        complete = complete and (t != null or x.* == null);
     }
+    const literal = try @import("members.zig").writeFieldsRest(c, name, r.fields, texts);
+    if (all and complete) return orderedFix(c, e, literal, values, taken, "a literal evaluates its values in the order of its fields");
+    if (all or (args.len != n and !named)) return .{ .text = try c.print("write `{s}`", .{literal}) };
     var left: std.ArrayList(*const ast.Expr) = .empty;
-    for (args, placed) |a, p| if (!p) try left.append(c.arena, a);
-    return .{ .text = try c.print("write `{s}`, with {s}{s} after the field it is for: the order of the arguments doesn't say which", .{ literal, try listOf(c, left.items), if (left.items.len == 1) "" else " each" }) };
+    for (values, placed) |a, p| if (!p) try left.append(c.arena, a);
+    const why = if (unplaced) |u|
+        (if (u.twice) try c.print("`{s}` is given twice", .{u.name}) else try c.print("`{s}` has no field `{s}`", .{ try c.named(r), u.name }))
+    else
+        "the order of the arguments doesn't say which";
+    return .{ .text = try c.print("write `{s}`, with {s}{s} after the field it is for: {s}", .{ literal, try listOf(c, left.items), if (left.items.len == 1) "" else " each", why }) };
+}
+
+/// The fix that writes `text` for `e`, where `values` were written in their order and
+/// `text` evaluates them in the order of `taken` (its place `k` gives `values[taken[k]]`,
+/// null for none): an edit where that order means what the written one did (`keepsOrder`),
+/// else words naming the values in their new order, with `why`, the rule of that order.
+pub fn orderedFix(c: *Checker, e: *const ast.Expr, text: []const u8, values: []const *const ast.Expr, taken: []const ?usize, why: []const u8) !Checker.Fix {
+    if (keepsOrder(values, taken)) return c.fixOf(.of(e, text));
+    var moved: std.ArrayList(*const ast.Expr) = .empty;
+    for (taken) |t| if (t) |i| if (!fixedValue(values[i])) try moved.append(c.arena, values[i]);
+    return .{ .text = try c.print("write `{s}` if {s} may be evaluated in that order: {s}", .{ text, try listOf(c, moved.items), why }) };
+}
+
+/// Reports `e`, a literal of values with no field names: Go's `Point{1, 2}` and
+/// `Shape.Rect{3, 4}`, or C's `{1, 2}` where `want` is a struct, with the literal they
+/// make (`positionalLiteral`). Checks its values.
+fn positionalBraces(c: *Checker, e: *const ast.Expr, want: ?Type) !void {
+    const lit = e.kind.positional;
+    const items = lit.items;
+    // C's `.x = 1` names its field, but not as a literal does.
+    const named = for (items) |a| {
+        if (a.kind != .named_arg) break false;
+    } else items.len > 0;
+    const message = if (lit.type_name == null)
+        "there is no `{…}` without a type: a struct literal names its type, and gives each field as `name: value`"
+    else
+        try c.print("a {s} literal gives each field as `name: value`, {s}", .{ if (lit.variant == null) "struct" else "variant's", if (named) "not `name = value`" else "never by position" });
+    // C's `int a[3] = {1, 2, 3}` and C++'s `std::vector<int> v = {1, 2}`: the items, in order.
+    const unnamed = for (items) |a| {
+        if (a.kind == .named_arg) break false;
+    } else true;
+    if (lit.type_name == null and unnamed) if (want) |w| if (c.table.list.arrayOf(w) != null or (c.table.list.listOf(w) != null and !c.table.list.isSlice(w))) {
+        for (items) |a| try argAlone(c, a);
+        const array = try c.print("[{s}]", .{if (items.len == 0) "" else c.src.text[items[0].start..items[items.len - 1].end]});
+        const brackets = "there is no `{…}` without a type: an array literal is written in brackets";
+        if (c.table.list.arrayOf(w) != null) return c.reportEdit(e.start, "positional-literal", brackets, .of(e, array));
+        return c.report(e.start, "positional-literal", brackets, try c.print("write `List.from({s})`, which moves the items of an array into a new list", .{array}));
+    };
+    const made: ?struct { name: []const u8, r: Record } = made: {
+        const t = if (lit.type_name) |n| try c.resolveType(n) else if (want) |w| (if (w.isOptional()) w.item() else w) else break :made null;
+        const s = t.namedIndex() orelse break :made null;
+        const info = c.table.types()[s];
+        if (info.c_record != null or info.param or c.hidden(s) or c.table.list.iface(t) != null) break :made null;
+        if (lit.variant) |v| {
+            const x = if (info.isEnum()) info.variant(v.text) else null;
+            break :made .{ .name = try c.print("{s}.{s}", .{ lit.type_name.?.text, v.text }), .r = info.variantRecord(x orelse break :made null) };
+        }
+        if (info.isEnum()) break :made null;
+        break :made .{ .name = if (lit.type_name) |n| n.text else try c.named(info), .r = info.record() };
+    };
+    if (made) |m| return c.reportFix(e.start, "positional-literal", message, try positionalLiteral(c, e, m.name, m.r, items));
+    // A name in braces is no keyword argument: its value is checked alone.
+    for (items) |a| try argAlone(c, if (a.kind == .named_arg) a.kind.named_arg.value else a);
+    const fix = if (lit.type_name) |n|
+        try c.print("give each field by its name, as in `{s}{{ x: 1, y: 2 }}`", .{n.text})
+    else
+        "write the struct's literal, as in `Point{ x: 1, y: 2 }`, or an array literal, `[a, b]`";
+    try c.report(e.start, "positional-literal", message, fix);
 }
 
 /// `xs` as code, each quoted, joined with `, ` and a last ` and `.
@@ -2401,18 +2514,18 @@ fn listOf(c: *Checker, xs: []const *const ast.Expr) ![]const u8 {
     return list.items;
 }
 
-/// Whether the literal whose field `k` gives `args[taken[k]]` evaluates the arguments in an order
-/// that means what the call's would: a constant may move, and so may anything where no
-/// argument calls; else a call and a place it may change, as `n` beside `bump(mut n)`, keep
-/// the call's order.
-fn keepsOrder(args: []const *ast.Expr, taken: []const ?usize) bool {
-    for (args) |a| {
+/// Whether the literal whose place `k` gives `values[taken[k]]` evaluates the values in an
+/// order that means what the order written would: a constant may move, and so may anything
+/// where no value calls; else a call and a place it may change, as `n` beside
+/// `bump(mut n)`, keep the written order.
+fn keepsOrder(values: []const *const ast.Expr, taken: []const ?usize) bool {
+    for (values) |a| {
         if (!@import("helpers.zig").callFree(a) and !takesType(a)) break;
     } else return true;
     var last: usize = 0;
-    for (taken) |t| if (!fixedValue(args[t.?])) {
-        if (t.? < last) return false;
-        last = t.?;
+    for (taken) |t| if (t) |i| if (!fixedValue(values[i])) {
+        if (i < last) return false;
+        last = i;
     };
     return true;
 }
@@ -2436,7 +2549,7 @@ fn onlyField(fits: []const bool) ?usize {
 /// Whether the arguments `positionalLiteral` left unplaced are one constant, written alike,
 /// that fits the fields left open and no other: which of them each copy takes doesn't
 /// change the literal, and none is placed by the fields the others have taken.
-fn sameRest(c: *Checker, args: []const *ast.Expr, placed: []const bool, fits: []const bool, taken: []const ?usize) bool {
+fn sameRest(c: *Checker, args: []const *const ast.Expr, placed: []const bool, fits: []const bool, taken: []const ?usize) bool {
     var first: ?[]const u8 = null;
     for (args, placed, 0..) |a, p, i| if (!p) {
         const x = stripParens(a);

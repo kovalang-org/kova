@@ -5,6 +5,7 @@ const containers = @import("habits/containers.zig");
 const Habit = containers.Habit;
 const std = @import("std");
 const written_types = @import("written_types.zig");
+const exprs = @import("exprs.zig");
 const typed_locals = @import("typed_locals.zig");
 const ast = @import("../ast.zig");
 const rangeBoundText = @import("../format.zig").rangeBoundText;
@@ -1236,6 +1237,25 @@ pub fn writeFields(c: *Checker, name: []const u8, fields: []const TypeInfo.Field
     return out.items;
 }
 
+/// `writeFields`, with `..` for each field whose value is null, its default: `Name{ a: x, .. }`.
+pub fn writeFieldsRest(c: *Checker, name: []const u8, fields: []const TypeInfo.Field, values: []const ?[]const u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try out.print(c.arena, "{s}{{", .{name});
+    var any = false;
+    var rest = false;
+    for (fields, values) |f, value| {
+        const v = value orelse {
+            rest = true;
+            continue;
+        };
+        try out.print(c.arena, "{s}{s}: {s}", .{ if (any) ", " else " ", f.name, v });
+        any = true;
+    }
+    if (rest) try out.appendSlice(c.arena, if (any) ", .." else " ..");
+    try out.appendSlice(c.arena, if (any or rest) " }" else "}");
+    return out.items;
+}
+
 /// A constant of a number type, `e`, with its value: `T.MIN` and `T.MAX` of an integer
 /// type `T`, and `INF`, `NAN`, `MAX` and `EPSILON` of `f64` and `f32` (design/expressions.md, Literals, operators and expressions), and a type parameter's under a numeric constraint (`numeric.constant`).
 /// `u32.max`, the old spelling, Rust's `u32::MAX` and `f64::INFINITY` are reported,
@@ -1973,24 +1993,11 @@ fn addRest(c: *Checker, e: *const ast.Expr, lit: ast.StructLit) !void {
 /// The explicit fields in declaration order, and the marker only if a default is omitted.
 fn literalWithDefaults(c: *Checker, lit: ast.StructLit, r: Record, values: []const ?*C.Expr) ![]const u8 {
     const written = if (lit.variant) |v| try c.print("{s}.{s}", .{ lit.type_name.text, v.text }) else lit.type_name.text;
-    var out: std.ArrayList(u8) = .empty;
-    try out.print(c.arena, "{s}{{", .{written});
-    var any = false;
-    var rest = false;
-    for (r.fields, values) |field, v| {
-        if (v == null and field.default != null) {
-            rest = true;
-            continue;
-        }
-        const text = for (lit.fields) |f| {
-            if (std.mem.eql(u8, field.name, f.name.text)) break c.source(f.value);
-        } else "…";
-        try out.print(c.arena, "{s}{s}: {s}", .{ if (any) ", " else " ", field.name, text });
-        any = true;
-    }
-    if (rest) try out.appendSlice(c.arena, if (any) ", .." else " ..");
-    try out.appendSlice(c.arena, if (any or rest) " }" else "}");
-    return out.items;
+    const texts = try c.arena.alloc(?[]const u8, r.fields.len);
+    for (texts, r.fields, values) |*x, field, v| x.* = if (v == null and field.default != null) null else for (lit.fields) |f| {
+        if (std.mem.eql(u8, field.name, f.name.text)) break c.source(f.value);
+    } else "…";
+    return writeFieldsRest(c, written, r.fields, texts);
 }
 
 /// Checks the fields of a literal of `r`, `what` in a message. Every field is given
@@ -2065,7 +2072,15 @@ fn literalFields(c: *Checker, e: *const ast.Expr, lit: ast.StructLit, ty: Type, 
     for (lit.fields, 0..) |f, idx| {
         const k = r.field(f.name.text).?;
         if (if (defaults == 0) k != idx else k < next) {
-            try c.reportEdit(f.name.start, "field-order", try c.print("the fields of {s} are written in the order of the declaration, because they are evaluated in the order written", .{what}), .of(e, try literalWithDefaults(c, lit, r, values)));
+            // Moving a value past a call may change what either gives.
+            const written = try c.arena.alloc(*const ast.Expr, lit.fields.len);
+            for (written, lit.fields) |*w, x| w.* = x.value;
+            const taken = try c.arena.alloc(?usize, r.fields.len);
+            for (taken, r.fields) |*t, field| t.* = for (lit.fields, 0..) |x, j| {
+                if (std.mem.eql(u8, x.name.text, field.name)) break j;
+            } else null;
+            const fix = try exprs.orderedFix(c, e, try literalWithDefaults(c, lit, r, values), written, taken, "a literal evaluates its values in the order written");
+            try c.reportFix(f.name.start, "field-order", try c.print("the fields of {s} are written in the order of the declaration, because they are evaluated in the order written", .{what}), fix);
             return null;
         }
         next = k + 1;

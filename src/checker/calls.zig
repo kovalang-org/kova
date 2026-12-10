@@ -411,6 +411,7 @@ fn startArgs(c: *Checker, sig: *const Signature, callee: Callee, e: *const ast.E
     defer for (borrowed.items) |l| c.endBorrowed(l);
     const skip: usize = @intFromBool(receiver != null);
     const params = sig.params[skip..];
+    if (try keywordArgs(c, e, name, params, args)) return null;
     if (try habits.args(c, .{ .e = e, .sig = sig.*, .args = args, .receiver = receiver })) return null;
     if (args.len != params.len) {
         if (try written_args.readerWritten(c, e, sig, params, args, bound)) return null;
@@ -501,6 +502,62 @@ fn startArgs(c: *Checker, sig: *const Signature, callee: Callee, e: *const ast.E
     // From here the argument checker owns the receiver's borrow too.
     borrowed = .empty;
     return checkArguments(c, &state, want, if (scan) .scan else .whole);
+}
+
+/// Reports `e`, a call of `name` given Python's keyword arguments, as `f(x = 1)`, when it
+/// is one, and checks `args`. A value written `x = 1` goes to the parameter `x`, any other
+/// to the one in its place; with each parameter given once, the fix writes the values in the
+/// order of `params` (`exprs.orderedFix`), else names what is left. True when it did.
+fn keywordArgs(c: *Checker, e: *const ast.Expr, name: []const u8, params: []const Signature.Param, args: []const *ast.Expr) !bool {
+    const first = for (args) |a| {
+        if (a.kind == .named_arg) break a.kind.named_arg;
+    } else return false;
+    // A local that names no parameter is C's assignment in a call, as `expect(a = b)`,
+    // which the argument's own check reports.
+    for (args) |a| if (a.kind == .named_arg and c.findLocal(a.kind.named_arg.name.text) != null) {
+        for (params) |p| {
+            if (std.mem.eql(u8, p.name, a.kind.named_arg.name.text)) break;
+        } else return false;
+    };
+    const values = try c.arena.alloc(*const ast.Expr, args.len);
+    for (values, args) |*v, a| v.* = if (a.kind == .named_arg) a.kind.named_arg.value else a;
+    for (values) |v| try c.argAlone(v);
+    // `taken[k]`: the argument parameter `k` gets.
+    const taken = try c.arena.alloc(?usize, params.len);
+    @memset(taken, null);
+    // The first name that places nothing: of no parameter, or given twice.
+    var unplaced: ?struct { name: []const u8, twice: bool } = null;
+    var left: std.ArrayList(u8) = .empty;
+    var lefts: usize = 0;
+    for (args, values, 0..) |a, v, i| {
+        const k = if (a.kind == .named_arg) for (params, 0..) |p, k| {
+            if (std.mem.eql(u8, p.name, a.kind.named_arg.name.text)) break k;
+        } else params.len else i;
+        if (k >= params.len or taken[k] != null) {
+            if (a.kind == .named_arg and unplaced == null) unplaced = .{ .name = a.kind.named_arg.name.text, .twice = k < params.len };
+            try left.print(c.arena, "{s}`{s}`", .{ if (lefts == 0) "" else ", ", c.source(v) });
+            lefts += 1;
+            continue;
+        }
+        taken[k] = i;
+    }
+    const sure = lefts == 0 and args.len == params.len;
+    var list: std.ArrayList(u8) = .empty;
+    for (params, taken, 0..) |p, t, k| try list.print(c.arena, "{s}{s}", .{ if (k == 0) "" else ", ", if (t) |i| c.source(values[i]) else if (std.mem.eql(u8, p.name, "_")) "…" else p.name });
+    const last = args[args.len - 1];
+    const call = try c.print("{s}{s}{s}", .{ c.src.text[e.start..args[0].start], list.items, c.src.text[last.end..e.end] });
+    const message = try c.print("`{s}` takes its arguments by position: there are no keyword arguments, as `{s} = …`", .{ name, first.name.text });
+    if (sure) {
+        try c.reportFix(e.start, "named-argument", message, try @import("exprs.zig").orderedFix(c, e, call, values, taken, "a call evaluates its arguments in the order written"));
+        return true;
+    }
+    const why = if (unplaced) |u|
+        (if (u.twice) try c.print("`{s}` is given twice", .{u.name}) else try c.print("`{s}` has no parameter `{s}`", .{ name, u.name }))
+    else
+        "a call passes each argument in the place of its parameter";
+    const with = if (lefts == 0) "" else try c.print(", with {s} in the place of the parameter {s}", .{ left.items, if (lefts == 1) "it is for" else "each is for" });
+    try c.report(e.start, "named-argument", message, try c.print("write `{s}`{s}: {s}", .{ call, with, why }));
+    return true;
 }
 
 const Arguments = struct {
