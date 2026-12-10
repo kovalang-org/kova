@@ -366,7 +366,8 @@ pub fn freshWordHome(g: *G.Graph, types: Types, ty: F.ValueTypeId, reuse: Adopt)
 const Adopt = enum { binding, snapshot };
 
 fn adoptable(g: *G.Graph, types: Types, ty: F.ValueTypeId, reuse: Adopt, home: G.Value) !Home {
-    if (!plainObject(types, if (reuse == .snapshot) ty.withMode(.value) else ty)) return .{ .address = home };
+    if (!plainObject(types, if (reuse == .snapshot) ty.withMode(.value) else ty) and
+        (reuse == .snapshot or !wideRecordOptional(types, ty))) return .{ .address = home };
     g.sourceCell(home);
     try g.localLife(home, true);
     return .{ .address = home, .reuse = if (reuse == .snapshot) .snapshot else .binding };
@@ -393,6 +394,22 @@ pub fn readCBool(g: *G.Graph, pointer: G.Value) !G.Value {
 
 pub fn snapshot(g: *G.Graph, types: Types, meta: F.Value, source: G.Value) !Value {
     return snapshotFrom(g, types, meta, source, false);
+}
+
+/// A read of a binding's own storage through fields alone (a parameter's
+/// place included): no pointer or raw item on the way, so only a write the
+/// body makes can change it, as for a whole read of the binding.
+pub fn bindingFieldRead(body: *const F.Body, id: F.OccId) bool {
+    var place = (body.value(id) orelse return false).place orelse return false;
+    for (0..16) |_| switch (body.place(place)) {
+        .binding, .selection => return true,
+        .projected => |p| {
+            if (p.step != .field or p.base != .place) return false;
+            place = p.base.place;
+        },
+        .synthetic => return false,
+    };
+    return false;
 }
 
 /// Only a checked whole binding or item read offers its source to snapshot
@@ -549,7 +566,7 @@ pub fn readOfferedHome(g: *G.Graph, types: Types, formal: F.ValueTypeId, offered
 
 // Keep small normalized objects as lanes; large homes must not expand to
 // one core instruction sequence per lane.
-const inline_bytes = 64;
+pub const inline_bytes = 64;
 
 pub fn copyBytes(g: *G.Graph, dest: G.Value, src: G.Value, extent: Extent) !void {
     // Keep fixed word transfers whole in dev instead of building two
@@ -845,7 +862,9 @@ pub fn interfaceArgumentCovered(types: Types, dest: F.ValueTypeId, src: F.ValueT
 pub fn borrowedArgumentType(types: Types, body: *const F.Body, row: F.Boundary, dest: F.ValueTypeId) ?F.ValueTypeId {
     if (row.adjustment != .borrow or row.write_back or row.items != null) return null;
     // A pending owner or an authorized copy is evaluated in its own layout.
-    if (dest.mode == .read_place_leaf) return if (backingOperandCovered(types, body, row, dest)) dest else null;
+    // A nullable view formal borrows a checked place's payload the same way.
+    if (dest.mode == .read_place_leaf or (dest.mode == .read_view and layout(types, dest).? == .nullable_address))
+        return if (backingOperandCovered(types, body, row, dest)) dest else null;
     if (layout(types, dest).? != .address) return null;
     const input = body.value(row.input).?;
     if (input.type.source != dest.source or !placeRead(types, body, row.input, .argument)) return null;
@@ -941,24 +960,34 @@ pub fn wideOwnedRecord(types: Types, ty: F.ValueTypeId) bool {
     return realized == .object and realized.object.size > inline_bytes;
 }
 
-/// A tagged by-value optional large enough to need a whole byte copy.
-/// Neither an owning payload nor a view is a plain-data result.
-pub fn widePlainOptional(types: Types, ty: F.ValueTypeId) bool {
-    if (!ty.source.isOptional() or (ty.mode != .value and ty.mode != .copy)) return false;
+/// A tagged optional of an inline record that owns nothing, large enough to
+/// need a whole byte copy: plain data, or a copy of a record of views (a
+/// `?Groups` borrowed from a text), which owns nothing either.
+pub fn wideRecordOptional(types: Types, ty: F.ValueTypeId) bool {
+    if (!ty.source.isOptional() or ty.needsDrop(types)) return false;
+    if (ty.mode != .value and ty.mode != .copy and ty.mode != .read_view) return false;
     const opt = F.layout(types, ty).optional;
-    return opt.niche == .none and plainObject(types, opt.payload) and layout(types, ty).?.bytes().size > inline_bytes;
+    const payload = F.layout(types, opt.payload);
+    return opt.niche == .none and (payload == .object or payload == .copy_view) and layout(types, ty).?.bytes().size > inline_bytes;
 }
 
 /// A checked inline place whose tag or payload can be read without first
 /// copying its enclosing optional. A pending owner keeps its own storage.
 pub fn wideOptionalPlace(types: Types, body: *const F.Body, id: F.OccId) ?F.ValueTypeId {
-    return if (widePlainOptional(types, body.value(id).?.type)) plainOptionalPlace(types, body, id) else null;
+    return if (wideRecordOptional(types, body.value(id).?.type)) optionalPlace(types, body, id, true) else null;
 }
 
 pub fn plainOptionalPlace(types: Types, body: *const F.Body, id: F.OccId) ?F.ValueTypeId {
+    return optionalPlace(types, body, id, false);
+}
+
+/// `views`: a view optional qualifies by what it owns, not by what its
+/// value would.
+fn optionalPlace(types: Types, body: *const F.Body, id: F.OccId, views: bool) ?F.ValueTypeId {
     const ty = body.value(id).?.type;
+    const owner = if (views) ty else ty.withMode(.value);
     if (F.layout(types, ty) != .optional or !sameRepr(types, ty, ty.withMode(.value)) or
-        ty.withMode(.value).needsDrop(types) or !placeRead(types, body, id, .scalar)) return null;
+        owner.needsDrop(types) or !placeRead(types, body, id, .scalar)) return null;
     return ty.withMode(.read_place);
 }
 
@@ -970,8 +999,8 @@ fn plainView(types: Types, ty: F.ValueTypeId) bool {
 /// A declaration can choose its storage once, after evaluating the RHS.
 /// An assignment cannot: it must keep the existing destination identity.
 pub fn bindingHome(types: Types, dest: F.ValueTypeId, value: Value) ?G.Value {
-    if (value.repr != .object or value.repr.object.reuse == .none or
-        dest.source != value.type.source or !plainObject(types, dest) or !sameRepr(types, dest, value.type)) return null;
+    if (value.repr != .object or value.repr.object.reuse == .none or dest.source != value.type.source or
+        !(plainObject(types, dest) or wideRecordOptional(types, dest)) or !sameRepr(types, dest, value.type)) return null;
     return value.repr.object.address;
 }
 
@@ -1229,23 +1258,36 @@ fn copyExtent(types: Types, ty: F.ValueTypeId) ?Extent {
 
 /// An optional object from a nullable place or view: absent for null, else the
 /// payload read through the pointer, then the presence tag.
+/// A wide tagged optional of plain data zeroes only its tag and the bytes
+/// after it on the present edge, where the payload's whole copy writes the
+/// rest, and all of it on the absent edge.
 fn optionalOfNullable(g: *G.Graph, types: Types, dest: F.ValueTypeId, home: G.Value, l: Layout, v: Value) std.mem.Allocator.Error!void {
-    try zeroBytes(g, home, l.bytes());
+    const opt = F.layout(types, dest).optional;
+    const payload = layout(types, opt.payload).?.bytes();
+    const split = opt.niche == .none and plainObject(types, opt.payload) and payload.size > inline_bytes;
+    if (!split) try zeroBytes(g, home, l.bytes());
     const pointer = v.repr.backing;
     const nil = try g.emit(.ptr, .pnull);
     const some = try g.emit(.bool_, .{ .compare = .{ .op = .ne, .operands = .{ pointer, nil } } });
     const yes = try g.block();
+    const no = if (split) try g.block() else null;
     const done = try g.block();
-    g.end(.{ .branch = .{ .cond = some, .yes = yes, .no = done } });
+    g.end(.{ .branch = .{ .cond = some, .yes = yes, .no = no orelse done } });
     g.begin(yes);
     const inner = F.layout(types, v.type).optional.payload;
-    const opt = F.layout(types, dest).optional;
     try install(g, types, opt.payload, home, fromFacts(.{ .type = inner }, .{ .backing = pointer }));
     if (opt.niche == .none) {
-        const tag = try itemAddress(g, home, layout(types, opt.payload).?.bytes().size);
-        try write(g, tag, try g.emit(.bool_, .{ .iconst = 1 }));
+        const tag = try g.emit(.bool_, .{ .iconst = 1 });
+        if (split) {
+            try writeZeroPaddedLane(g, home, payload.size, l.bytes().size, l.bytes().alignment, tag, .bool_);
+        } else try write(g, try itemAddress(g, home, payload.size), tag);
     }
     g.end(.{ .jump = .{ .to = done } });
+    if (no) |b| {
+        g.begin(b);
+        try zeroBytes(g, home, l.bytes());
+        g.end(.{ .jump = .{ .to = done } });
+    }
     g.begin(done);
 }
 
@@ -1419,9 +1461,14 @@ pub fn resultAddress(g: *G.Graph, types: Types, wrapper: F.ValueTypeId, base: G.
 pub fn optionalSome(g: *G.Graph, types: Types, ty: F.ValueTypeId, v: Value) !Value {
     const l = layout(types, ty).?;
     if (l == .nullable_address) return fromFacts(.{ .type = ty }, .{ .backing = v.repr.backing });
+    return optionalSomeAt(g, types, ty, try reserveTyped(g, l, ty), v);
+}
+
+/// A present optional in `home`, whose payload `v` may already be in place
+/// there (a call's result written into it).
+pub fn optionalSomeAt(g: *G.Graph, types: Types, ty: F.ValueTypeId, home: G.Value, v: Value) !Value {
     const opt = F.layout(types, ty).optional;
-    const home = try reserveTyped(g, l, ty);
-    try install(g, types, opt.payload, home, v);
+    if (v.repr != .object or v.repr.object.address != home) try install(g, types, opt.payload, home, v);
     if (opt.niche == .none) {
         const tag = try itemAddress(g, home, layout(types, opt.payload).?.bytes().size);
         try write(g, tag, try g.emit(.bool_, .{ .iconst = 1 }));

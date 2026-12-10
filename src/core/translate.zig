@@ -503,7 +503,9 @@ const Translate = struct {
                     .read_home => try V.readOfferedHome(&t.g, types, ty, prototype[i], lane),
                 } else lane;
                 // A parameter that owns nothing is read in its argument home
-                // (possibly converted above), not copied into a binding cell.
+                // (possibly converted above), not copied into a binding cell:
+                // plain data, or a wide read-only view (`m: Groups`), whose
+                // home the callee neither changes nor drops.
                 const layout = V.layout(types, ty).?;
                 const words = t.p.optimise.passes.contains(.simplify) and t.p.optimise.simplify.places;
                 // A read-only formal's bytes don't change during the call.
@@ -512,7 +514,7 @@ const Translate = struct {
                     .address => |stored| if (V.layout(types, stored)) |l| l.bytes().size else null,
                     else => null,
                 };
-                if (layout.isHome() and !ty.withMode(.value).needsDrop(types)) {
+                if (layout.isHome() and (!ty.withMode(.value).needsDrop(types) or wideView(types, ty, layout))) {
                     t.cells[@backingInt(binding)] = incoming;
                     const slice = F.layout(types, ty) == .slice and words;
                     if (incoming == lane and (slice or view != null or t.p.optimise.passes.contains(.@"hoist-invariants") or
@@ -526,6 +528,12 @@ const Translate = struct {
             }
             try t.actionsAt(.{ .site = .root, .role = .entry, .ordinal = @backingInt(binding) });
         }
+    }
+
+    /// A read-only view too wide to copy whole at entry. A narrower one (a
+    /// `String`) is copied into its cell, which promotion keeps in registers.
+    fn wideView(types: V.Types, ty: F.ValueTypeId, layout: V.Layout) bool {
+        return readOnly(types, ty) and !ty.needsDrop(types) and layout.bytes().size > V.inline_bytes;
     }
 
     fn readOnly(types: V.Types, ty: F.ValueTypeId) bool {
@@ -1006,7 +1014,7 @@ const Translate = struct {
     fn canAdoptCallResult(t: *const Translate, ty: F.ValueTypeId) bool {
         const types = t.p.module.types;
         return (t.p.optimise.owner_result_home and V.wideOwnedRecord(types, ty)) or
-            (t.p.optimise.optional_result_home and V.widePlainOptional(types, ty));
+            (t.p.optimise.optional_result_home and V.wideRecordOptional(types, ty));
     }
 
     fn canChooseCell(t: *const Translate, place: F.PlaceId, ty: F.ValueTypeId) bool {
@@ -1730,7 +1738,10 @@ const Translate = struct {
         const dest = t.closure_result orelse t.entry().result;
         const ret = if (operand) |x| value: {
             t.checkOutputOperand(id);
-            const target: ?ReturnTarget = if (t.p.optimise.tagged_return_home and dest.source.isUnion() and dest.mode == .value) target: {
+            const types = t.declaredTypes();
+            const tagged = (t.p.optimise.tagged_return_home and dest.source.isUnion() and dest.mode == .value) or
+                (t.p.optimise.optional_result_home and V.wideRecordOptional(types, dest));
+            const target: ?ReturnTarget = if (tagged) target: {
                 const home = t.privateResultOutput() orelse break :target null;
                 break :target if (t.hasReturnWork(id, .returned)) null else .{ .home = home, .type = dest };
             } else null;
@@ -1793,6 +1804,21 @@ const Translate = struct {
         }
         try V.finishResult(&t.g, types, dest.type, dest.home, leaf, failed);
         return .{ .object = .{ .address = dest.home } };
+    }
+
+    /// A returned present optional of a direct call's result is built in the
+    /// result home: the callee writes the payload there, then the tag.
+    fn someResultReturn(t: *Translate, id: F.OccId, fact: F.Value, operand: *const C.Expr, dest: ReturnTarget) Error!?@FieldType(V.Value, "repr") {
+        if (!std.meta.eql(fact.type, dest.type) or !t.forwardsExpression(id)) return null;
+        const types = t.declaredTypes();
+        const payload = F.layout(types, dest.type).optional.payload;
+        var cursor = t.cursor;
+        const leaf_id = cursor.take(.expression);
+        if (!std.meta.eql(cursor.value(leaf_id).type, payload) or !t.forwardsExpression(leaf_id)) return null;
+        const value = try t.exprWithOutput(operand, payload, null, null, &.{ .forward_call = .{ .home = dest.home, .type = payload } });
+        // Any other payload is wrapped where it is and returned as before.
+        if (value.repr != .object or value.repr.object.address != dest.home) return (try V.optionalSome(&t.g, types, dest.type, value)).repr;
+        return (try V.optionalSomeAt(&t.g, types, dest.type, dest.home, value)).repr;
     }
 
     fn endReturn(t: *Translate, v: ?V.Value) !void {
@@ -3107,11 +3133,25 @@ const Translate = struct {
                 const stored = member.stored(types, object.type);
                 if (member.foreign and layout.? == .lane and layout.?.lane == .bool_)
                     break :blk .{ .lane = try V.readCBool(&t.g, addr) };
+                // A whole field of a binding is a snapshot as the binding's own read is.
+                if (ExprOutput.armHome(output) == null and !member.indirect and !member.foreign and V.bindingFieldRead(t.cursor.body, id))
+                    break :blk (try V.readBinding(&t.g, types, fact, stored, addr)).repr;
                 break :blk (try V.readStoredInto(&t.g, types, fact, stored, addr, ExprOutput.armHome(output))).repr;
             },
             .null => .absent,
             .wrap => |operand| blk: {
                 const payload = F.layout(types, fact.type).optional.payload;
+                if (output) |dest_| if (dest_.* == .return_result) {
+                    if (try t.someResultReturn(id, fact, operand, dest_.return_result)) |built| break :blk built;
+                };
+                // A wide one is built in place: a fresh payload is made in its home.
+                if (t.p.optimise.optional_result_home and V.wideRecordOptional(types, fact.type)) {
+                    const home = try V.freshHome(&t.g, types, fact.type, .binding);
+                    const value = try t.exprWithOutput(operand, if (requested != null) payload else null, cause, null, &.{ .arm = .{ .home = home.address, .forward = null } });
+                    var some = try V.optionalSomeAt(&t.g, types, fact.type, home.address, value);
+                    some.repr.object.reuse = home.reuse;
+                    break :blk some.repr;
+                }
                 const value = try t.exprWithCause(operand, if (requested != null) payload else null, cause, null);
                 break :blk (try V.optionalSome(&t.g, types, fact.type, value)).repr;
             },

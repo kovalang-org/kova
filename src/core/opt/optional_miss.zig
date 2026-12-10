@@ -32,7 +32,7 @@ pub fn run(a: A, ix: *Ix.Index, count: *u32) A.Error!?G.Graph {
         if (dest.* != .slot_addr) continue;
         const slot = n(dest.slot_addr);
         const home = g.slots.items[slot];
-        if (home.exposed or home.size != fill.bytes or !V.widePlainOptional(types, home.stored)) continue;
+        if (home.exposed or home.size != fill.bytes or !V.wideRecordOptional(types, home.stored)) continue;
         const tag = V.layout(types, F.layout(types, home.stored).optional.payload).?.bytes().size;
         try ix.analyse(a);
         if (ix.slot_use[slot] != .closed) continue;
