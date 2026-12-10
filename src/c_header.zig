@@ -16,7 +16,8 @@
 //! A `#define` is evaluated only when the program names it, as cgo asks the C compiler: after
 //! `c.h` is preprocessed, a line per such macro, `static const __typeof__(NAME) __kova_m_<i> =
 //! NAME;`, is preprocessed after it, and the parser folds the value. An error on a line of it
-//! means the macro isn't an expression.
+//! means the macro isn't an expression. A macro whose expansion there is one name is the
+//! function or variable of that name, however many macros and `##` it takes to reach it.
 
 const std = @import("std");
 const arena_backing = @import("arena_backing.zig");
@@ -468,8 +469,6 @@ pub fn readTraced(arena: Allocator, io: Io, env: *const std.process.Environ.Map,
 
     // Every macro the files define; the probe for those named.
     var probed: std.ArrayList([]const u8) = .empty;
-    // Each object-like macro that is one name, as `#define deflate z_deflate`: what it names.
-    var renames: std.StringHashMapUnmanaged([]const u8) = .empty;
     var probe: Io.Writer.Allocating = .init(gpa);
     for (pp.defines.keys(), pp.defines.values()) |name, *macro| {
         if (macro.isBuiltin()) continue;
@@ -481,10 +480,7 @@ pub fn readTraced(arena: Allocator, io: Io, env: *const std.process.Environ.Map,
             const params = try arena.alloc([]const u8, macro.params.len);
             for (params, macro.params) |*p, q| p.* = try arena.dupe(u8, q);
             m.params = params;
-        } else {
-            if (macro.tokens.len == 1 and macro.tokens[0].id == .identifier) try renames.put(gpa, name, pp.tokSlice(macro.tokens[0]));
-            m.path = try fieldPath(arena, &pp, macro.tokens);
-        }
+        } else m.path = try fieldPath(arena, &pp, macro.tokens);
         if (!macro.is_func and named(names, name)) {
             if (try expressionless(macro.tokens)) |why| {
                 m.why = why;
@@ -497,6 +493,8 @@ pub fn readTraced(arena: Allocator, io: Io, env: *const std.process.Environ.Map,
     }
     const probe_src = try comp.addSourceFromBuffer(probe_path, probe.written());
     try pp.addIncludeStart(probe_src.id);
+    // The probe's tokens follow the header's.
+    const probe_start: u32 = @intCast(pp.tokens.len);
     const eof = pp.preprocess(probe_src) catch |err| switch (err) {
         error.FatalError => return r.finish(&diagnostics, null),
         else => |e| return e,
@@ -510,7 +508,7 @@ pub fn readTraced(arena: Allocator, io: Io, env: *const std.process.Environ.Map,
     };
     r.tree = &tree;
     try r.decls();
-    try r.renamed(names, &renames);
+    try r.renamed(names, probed.items, probe_start);
     try r.macroValues(probed.items);
     return r.finish(&diagnostics, probed.items);
 }
@@ -806,24 +804,29 @@ const Reader = struct {
     }
 
     /// Each object-like macro among `names`, which C expands before it reads a declaration
-    /// of the name: one that renames a function, through `renames`, as `#define deflate
-    /// z_deflate`, is that function, its symbol included; any other hides a function of its
-    /// name, which a call in C doesn't reach. One that renames a variable, as macOS's
-    /// `#define stderr __stderrp`, is that variable, as glibc's `stderr` is one of its own name.
-    fn renamed(r: *Reader, names: []const []const u8, renames: *const std.StringHashMapUnmanaged([]const u8)) !void {
+    /// of the name: one whose expansion, its probe's, is a function's name, as `#define
+    /// deflate z_deflate` or pcre2's `#define pcre2_config PCRE2_SUFFIX(pcre2_config_)`, is
+    /// that function, its symbol included; any other hides a function of its name, which a
+    /// call in C doesn't reach. One that expands to a variable's name, as macOS's `#define
+    /// stderr __stderrp`, is that variable, as glibc's `stderr` is one of its own name.
+    fn renamed(r: *Reader, names: []const []const u8, probed: []const []const u8, probe_start: u32) !void {
+        const tree = r.tree;
+        const ids = tree.tokens.items(.id);
+        var expanded: std.StringHashMapUnmanaged([]const u8) = .empty;
+        // Each probe's name, after its `__typeof__(…)`, then `=` and the expansion.
+        for (probe_start..ids.len) |i| {
+            if (ids[i] != .identifier) continue;
+            const k = probeIndex(tree, @intCast(i)) orelse continue;
+            if (expandedName(tree, @intCast(i))) |to| try expanded.put(r.arena, probed[k], to);
+        }
         for (names) |n| {
             const name = r.table.macros.getKey(n) orelse continue;
             if (r.table.macros.get(name).?.function_like) continue;
-            var target = name;
-            for (0..16) |_| {
-                const next = renames.get(target) orelse break;
-                if (std.mem.eql(u8, next, target)) break;
-                target = next;
-            }
-            if (r.table.functions.get(target)) |f| {
+            const target = expanded.get(name);
+            if (if (target) |t| r.table.functions.get(t) else null) |f| {
                 try r.table.functions.put(r.arena, name, f);
             } else _ = r.table.functions.swapRemove(name);
-            if (r.table.globals.get(target)) |g| try r.table.globals.put(r.arena, name, g);
+            if (if (target) |t| r.table.globals.get(t) else null) |g| try r.table.globals.put(r.arena, name, g);
         }
     }
 
@@ -929,8 +932,7 @@ const Reader = struct {
         const tree = r.tree;
         for (tree.root_decls.items) |i| switch (i.get(tree)) {
             .variable => |v| {
-                const rest = std.mem.cutPrefix(u8, tree.tokSlice(v.name_tok), probe_prefix) orelse continue;
-                const k = std.fmt.parseInt(usize, rest, 10) catch continue;
+                const k = probeIndex(tree, v.name_tok) orelse continue;
                 const name = probed[k];
                 const m = r.table.macros.getPtr(name).?;
                 if (m.why != null) continue;
@@ -951,7 +953,7 @@ const Reader = struct {
                     if (n.get(tree) == .string_literal_expr and n.qt(tree).childType(comp).sizeof(comp) == 1) {
                         const bytes = tree.value_map.get(n).?.toBytes(comp);
                         try r.define(name, .{ .string = try r.arena.dupe(u8, bytes[0 .. bytes.len - 1]) }, qt);
-                    } else m.why = "a pointer";
+                    } else m.why = if (qt.isPointer(comp) and qt.childType(comp).is(comp, .func)) "a function pointer" else "a pointer";
                     continue;
                 }
                 const val = valueOf(tree, init) orelse {
@@ -1112,6 +1114,30 @@ const Reader = struct {
     }
 };
 
+/// Of the probe's name `name_tok`, the index of its macro; null for any other token.
+fn probeIndex(tree: *const aro.Tree, name_tok: aro.Tree.TokenIndex) ?usize {
+    const rest = std.mem.cutPrefix(u8, tree.tokSlice(name_tok), probe_prefix) orelse return null;
+    return std.fmt.parseInt(usize, rest, 10) catch null;
+}
+
+/// The one name the macro expands to, in parentheses or not, after the `=` of its probe,
+/// whose name is `name_tok`: `actual_8` for `#define alias JOIN(actual_, 8)`; else null.
+fn expandedName(tree: *const aro.Tree, name_tok: aro.Tree.TokenIndex) ?[]const u8 {
+    const ids = tree.tokens.items(.id);
+    const start = name_tok + 2;
+    if (start >= ids.len or ids[name_tok + 1] != .equal) return null;
+    // An expansion holds no `;` (`expressionless`): the first ends the probe.
+    const end = std.mem.indexOfScalarPos(@TypeOf(ids[0]), ids, start, .semicolon) orelse return null;
+    var from = start;
+    var to = end;
+    while (to - from >= 3 and ids[from] == .l_paren and ids[to - 1] == .r_paren) {
+        from += 1;
+        to -= 1;
+    }
+    if (to - from != 1 or (ids[from] != .identifier and ids[from] != .extended_identifier)) return null;
+    return tree.tokSlice(@intCast(from));
+}
+
 fn whereOf(arena: Allocator, comp: *const aro.Compilation, loc: aro.Source.Location) !Where {
     const x = loc.expand(comp);
     return .{ .file = try arena.dupe(u8, x.path), .line = x.line_no, .col = x.col, .text = try arena.dupe(u8, x.line) };
@@ -1194,17 +1220,21 @@ test "Darwin's max_align_t and asm labels are Apple Clang's" {
         \\#define MA_ALIGN _Alignof(max_align_t)
         \\int my_open(const char *) __asm__("_my_open$DARWIN_EXTSN");
         \\int my_plain(void);
+        \\#define PASTE(a, b) a ## b
+        \\#define my_opened (PASTE(my_, open))
         \\
     ;
     for ([_]struct { Target, i64, []const u8 }{
         .{ .x86_64_linux, 32, "_my_open$DARWIN_EXTSN" },
         .{ Target.parse("macos-arm64").?, 8, "my_open$DARWIN_EXTSN" },
     }) |c| {
-        const t = try read(arena, io, &env, c[0], "/nonexistent/kova-darwin/c.h", text, &.{ "MA_SIZE", "MA_ALIGN" });
+        const t = try read(arena, io, &env, c[0], "/nonexistent/kova-darwin/c.h", text, &.{ "MA_SIZE", "MA_ALIGN", "my_opened" });
         try std.testing.expectEqual(0, t.errors.len);
         try std.testing.expectEqual(Value{ .int = c[1] }, t.constants.get("MA_SIZE").?.value);
         try std.testing.expectEqual(Value{ .int = if (c[1] == 8) 8 else 16 }, t.constants.get("MA_ALIGN").?.value);
         try std.testing.expectEqualStrings(c[2], t.functions.get("my_open").?.symbol);
+        // A macro that expands to the function's name links its label too.
+        try std.testing.expectEqualStrings(c[2], t.functions.get("my_opened").?.symbol);
         try std.testing.expectEqualStrings("my_plain", t.functions.get("my_plain").?.symbol);
     }
 }

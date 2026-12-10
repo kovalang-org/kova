@@ -23,3 +23,9 @@ static inline int logged(const char *fmt, ...) { return 0; }
 extern const int limit;
 extern char *names[2];
 extern int (*hook)(int);
+// A function by no name of its own: what `hook` points to.
+#define through (*hook)
+// A function pointer, called with no arguments, and a function only another version of
+// the library declares.
+#define current_hook ((int (*)(void))hook)
+#define renamed_away gone_in_this_version

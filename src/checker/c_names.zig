@@ -202,7 +202,7 @@ pub fn value(c: *Checker, e: *const ast.Expr, want: ?Type) !*C.Expr {
         return c.conversion(e, .{ .text = try c.tn(ty), .start = call.module.start }, call.args);
     }
     for (call.args) |a| try c.argAlone(a);
-    try notFound(c.diags, c.src, call.name, t, c);
+    try notFound(c.diags, c.src, call.name, t, c, if (call.value) null else call.args.len);
     return c.err_expr;
 }
 
@@ -548,6 +548,19 @@ pub fn assigned(c: *Checker, target: *const ast.Expr, op: ?ast.BinOp, given: *co
     return true;
 }
 
+/// The fix for a call of macro `name`: a function of `c.h` that calls it, passing on
+/// `params`, the call's.
+fn wrapperFix(diags: *diag.List, name: []const u8, params: []const []const u8, mark_note: []const u8) ![]const u8 {
+    var typed: std.ArrayList(u8) = .empty;
+    var args: std.ArrayList(u8) = .empty;
+    for (params, 0..) |p, k| {
+        try typed.print(diags.arena, "{s}T {s}", .{ if (k == 0) "" else ", ", p });
+        try args.print(diags.arena, "{s}{s}", .{ if (k == 0) "" else ", ", p });
+    }
+    const call = try diags.print("call_{s}", .{name});
+    return diags.print("add to `c.h` `static inline T {s}({s}) {{ return {s}({s}); }}`, with its C types for `T`, and write `c::{s}(…)`{s}", .{ call, if (params.len == 0) "void" else typed.items, name, args.items, call, mark_note });
+}
+
 /// The message of `c-global` for C variable `name`.
 fn globalMessage(diags: *diag.List, name: []const u8) ![]const u8 {
     return diags.print("`c::{s}` is a C variable, and after `c::` stands a function, a type or a constant: a variable in one C library is a macro in another, so it is read and written through functions of `c.h`", .{name});
@@ -555,8 +568,9 @@ fn globalMessage(diags: *diag.List, name: []const u8) ![]const u8 {
 
 /// Reports `name`, written at `at`, which `t` holds as nothing it can be used as here, or
 /// doesn't hold: the nearest names when it holds none. A header with errors has had them,
-/// which may be why. `body` is null for a name written as a type.
-fn notFound(diags: *diag.List, src: *const diag.Source, at: ast.Name, t: *const c_header.Table, body: ?*const Checker) !void {
+/// which may be why. `body` is null for a name written as a type; `called`, of a name
+/// written as a call, the number of its arguments.
+fn notFound(diags: *diag.List, src: *const diag.Source, at: ast.Name, t: *const c_header.Table, body: ?*const Checker, called: ?usize) !void {
     const name = at.text;
     const mark_note = if (body) |c| c.cCallFixNote() else "";
     // A variable first: glibc's `stderr` is a macro of itself too.
@@ -565,14 +579,7 @@ fn notFound(diags: *diag.List, src: *const diag.Source, at: ast.Name, t: *const 
     }
     if (t.macros.get(name)) |m| {
         if (m.function_like) {
-            var params: std.ArrayList(u8) = .empty;
-            var args: std.ArrayList(u8) = .empty;
-            for (m.params, 0..) |p, k| {
-                try params.print(diags.arena, "{s}T {s}", .{ if (k == 0) "" else ", ", p });
-                try args.print(diags.arena, "{s}{s}", .{ if (k == 0) "" else ", ", p });
-            }
-            const call = try diags.print("call_{s}", .{name});
-            return report(diags, src, at.start, "c-macro", try diags.print("`c::{s}` is a function-like macro of `c.h`, which only C can expand", .{name}), try diags.print("add to `c.h` `static inline T {s}({s}) {{ return {s}({s}); }}`, with its C types for `T`, and write `c::{s}(…)`{s}", .{ call, if (params.items.len == 0) "void" else params.items, name, args.items, call, mark_note }));
+            return report(diags, src, at.start, "c-macro", try diags.print("`c::{s}` is a function-like macro of `c.h`, which only C can expand", .{name}), try wrapperFix(diags, name, m.params, mark_note));
         }
         // A field's name, `#define st_mtime st_mtim.tv_sec`: written after a value's `.`.
         if (m.path.len > 0) {
@@ -588,7 +595,9 @@ fn notFound(diags: *diag.List, src: *const diag.Source, at: ast.Name, t: *const 
                 };
             }
             const of = if (n > 0) try diags.print(" of a {s}", .{holders.items}) else "";
-            return report(diags, src, at.start, "c-macro", try diags.print("`c::{s}` is a macro of `c.h`, `{s}`, which names a field: it stands after the `.` of a C struct's value, as C writes it, and after `c::` stands a function, a type or a constant", .{ name, text }), try diags.print("write it after the value's `.`, as `v.{s}`{s}", .{ name, of }));
+            // Not one name no struct has a field of, called: that is a function `c.h`
+            // doesn't declare, below.
+            if (m.path.len > 1 or n > 0 or called == null) return report(diags, src, at.start, "c-macro", try diags.print("`c::{s}` is a macro of `c.h`, `{s}`, which names a field: it stands after the `.` of a C struct's value, as C writes it, and after `c::` stands a function, a type or a constant", .{ name, text }), try diags.print("write it after the value's `.`, as `v.{s}`{s}", .{ name, of }));
         }
         const why = m.why orelse "not an expression";
         // A flag, as `#define _GNU_SOURCE`: no value to give, only whether it is defined.
@@ -599,12 +608,21 @@ fn notFound(diags: *diag.List, src: *const diag.Source, at: ast.Name, t: *const 
         }
         const said = if (std.mem.eql(u8, why, "a pointer"))
             "its value is a pointer"
+        else if (std.mem.eql(u8, why, "a function pointer"))
+            "its value is a function pointer"
         else if (std.mem.eql(u8, why, "not a constant"))
             "its value is worked out as the program runs"
         else if (std.mem.eql(u8, why, "not an expression"))
             "it is not an expression"
         else
             "its value is neither";
+        // Called with arguments, or with none and a function or a function pointer: C
+        // calls it, passing them on (a function has no type a value has).
+        if (called) |n| if (n > 0 or m.c_type == null or std.mem.eql(u8, why, "a function pointer")) {
+            const params = try diags.arena.alloc([]const u8, n);
+            for (params, 0..) |*p, k| p.* = if (k < 26) try diags.print("{c}", .{@as(u8, 'a') + @as(u8, @intCast(k))}) else try diags.print("x{d}", .{k});
+            return report(diags, src, at.start, "c-macro", try diags.print("`c::{s}` is a macro of `c.h` that names no function `c.h` declares: only C can expand it, and call what it stands for", .{name}), try wrapperFix(diags, name, params, mark_note));
+        };
         // Worked out as the program runs, as `errno`: maybe a place C can assign.
         return report(diags, src, at.start, "c-macro", try diags.print("`c::{s}` is a macro of `c.h` that isn't a number or a string: {s}", .{ name, said }), try accessFix(diags, name, m.c_type, std.mem.eql(u8, why, "not a constant"), null, mark_note));
     }
@@ -676,7 +694,7 @@ pub fn written(diags: *diag.List, src: *const diag.Source, file: *const FileScop
             try diags.addEdit(src, name.start, "c-habit", try diags.print("`{s}` is no name of `c.h`: C's `{s}` is `{s}` here, the integer or float of its width and sign", .{ name.text, bare.text, here }), try diags.print("write `{s}`, or the name of a typedef the library declares for it", .{here}), try diags.arena.dupe(diag.Piece, &.{.{ .start = name.start, .end = @intCast(name.start + name.text.len), .text = here }}));
             return .err;
         }
-        try notFound(diags, src, bare, t, null);
+        try notFound(diags, src, bare, t, null, null);
         return .err;
     }) orelse return .err;
     if (t.typedefs.contains(bare.text)) try types.useCName(h, bare.text, true);

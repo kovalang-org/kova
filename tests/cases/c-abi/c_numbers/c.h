@@ -16,3 +16,8 @@ enum direction { in = 1, out = 2 };
 enum level : unsigned char { LEVEL_LOW = 1, LEVEL_HIGH = 200 };
 // A bit pattern C writes as an `unsigned int`, which an `i32` holds only wrapped.
 #define HIGH_BIT 0x80000000u
+// Macros that rename a function through other macros, `##` and parentheses, as pcre2's
+// `pcre2_compile` is `pcre2_compile_8`: `c::long_magnitude` is `llabs`.
+#define JOIN(a, b) a ## b
+#define long_magnitude JOIN(ll, abs)
+#define held_magnitude (labs)
