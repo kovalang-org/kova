@@ -1,0 +1,66 @@
+# A headline benchmark run (bench/bench.py --headline) on a GitHub-hosted runner, a machine the project doesn't
+# control, so that anyone can see the README's runtime ratios reproduced elsewhere: in the image of
+# bench/Containerfile, the toolchains of the published receipt, with Kova built as released (tools/kova_at.py).
+# The run's HEADLINE.md, REPORT.md and receipt.json are its artifact `headline`, and HEADLINE.md its summary. A
+# shared VM is noisy, so its page gives each ratio with its range over the rounds; it never replaces bench/results/,
+# which a shared host measures. It measures the ref it runs on: `gh workflow run bench.yml --ref BRANCH` that
+# branch's tip, `--ref vX.Y.Z` that tag, and a run on a tag also attaches the page and receipt to the tag's release.
+# release.yml starts one on each tag it publishes: a dispatch, not a call, so that the release run's verdict is the
+# release's alone and its runs are listed here. (A release made with the workflow's own token starts no `release`
+# event, and a dispatch is the one event that token can start.)
+name: bench
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bench-${{ github.ref }}  # one at a time on a runner per ref; a second waits
+
+jobs:
+  headline:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45  # about 20: 2 for the image, the rest Kova's build and the headline run
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: The published toolchains (bench/Containerfile)
+        run: docker build -t kova-bench -f bench/Containerfile bench
+      # As bench/README.md "The published toolchains", with Docker; Kova's release build is part of the step.
+      - name: Headline run
+        run: |
+          docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/kova" -w /kova kova-bench \
+            sh -c 'python3 bench/bench.py bench/out/headline --kova "$(tools/kova_at.py HEAD)/bin/kova" --headline'
+          cat bench/out/headline/HEADLINE.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}  # a failed run's logs too
+        with:
+          name: headline
+          path: |
+            bench/out/headline/*.md
+            bench/out/headline/*.json
+            bench/out/headline/**/*.log
+          retention-days: 90
+
+  attach:
+    needs: headline
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write  # this job alone, and it runs none of the checkout's code
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: headline
+          path: headline
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp headline/HEADLINE.md HEADLINE-hosted-runner.md
+          cp headline/receipt.json headline-hosted-runner.json
+          gh release upload "$GITHUB_REF_NAME" HEADLINE-hosted-runner.md headline-hosted-runner.json \
+            --clobber -R "$GITHUB_REPOSITORY"
