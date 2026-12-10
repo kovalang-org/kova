@@ -2778,7 +2778,7 @@ const Translate = struct {
         // the shared arm storage; its inactive bytes have no member to write.
         const bytes = layout.bytes();
         const split = output != null or (t.p.release and t.p.optimise.passes.contains(.@"place-record") and t.g.sanitize == .none and arm == null and F.layout(types, fact.type) == .object);
-        const fields_decl = if (split) members: {
+        const fields_decl = if (split or arm != null) members: {
             const decl = types[ty.source.namedIndex().?];
             break :members if (arm) |a| decl.variants.?[a].fields else decl.fields;
         } else null;
@@ -2789,25 +2789,29 @@ const Translate = struct {
         for (inputs, 0..) |v, i| {
             const member = if (fields_decl) |decl| m: {
                 const m = members.next(types, decl[i]);
-                try V.zeroPadding(&t.g, home.address, cleared, m.offset, bytes.alignment);
+                if (split) try V.zeroPadding(&t.g, home.address, cleared, m.offset, bytes.alignment);
                 cleared = members.end;
-                // The final result has no later reload to combine these
-                // bytes. Put a narrow unsigned field and its trailing gap
-                // into one exact store when the alignment permits it.
-                if (output != null and !m.indirect) {
+                // A copy reads an arm's storage in words, while a record's
+                // copy reads each field. Put a variant's narrow unsigned
+                // member and the gap after it into one store when the
+                // alignment permits it, so a word is one store, not two.
+                if (arm != null and !m.indirect) {
                     const field_type: F.ValueTypeId = .{ .source = m.source };
                     if (V.entryLane(types, field_type)) |lane| if (lane == .bool_ or (lane == .int and !lane.int.signed)) {
                         const next = if (i + 1 < decl.len) next: {
                             var after = members;
                             break :next after.next(types, decl[i + 1]).offset;
                         } else end;
-                        try V.writeZeroPaddedLane(&t.g, home.address, m.offset, next, bytes.alignment, try V.laneOf(&t.g, types, field_type, v), lane);
+                        const value = try V.laneOf(&t.g, types, field_type, v);
+                        if (split) {
+                            try V.writeZeroPaddedLane(&t.g, home.address, m.offset, next, bytes.alignment, value, lane);
+                        } else _ = try V.writeWidenedLane(&t.g, home.address, m.offset, next, bytes.alignment, value, lane);
                         cleared = next;
                         continue;
                     };
                 }
                 break :m m;
-            } else if (arm) |a| V.variantField(types, fact.type, a, @intCast(i)) else V.field(types, fact.type, @intCast(i));
+            } else V.field(types, fact.type, @intCast(i));
             try member.init(&t.g, types, home.address, v, if (member.indirect) try t.allocationSite(at) else null, if (split) .clear else .preserve);
         }
         if (split) try V.zeroPadding(&t.g, home.address, cleared, end, bytes.alignment);

@@ -165,6 +165,8 @@ pub const Layouts = struct {
     error_traces: bool = false,
     /// By named index: null until computed, then the layout or its absence.
     known: []??Layout,
+    /// By named index, twice (its object, its copy view): a record's copy lanes.
+    record_lanes: []?RecordLanes,
     /// Direct-mapped and bounded; a collision only causes recomputation.
     recent: [128]Recent = @splat(.{}),
 
@@ -175,7 +177,9 @@ pub const Layouts = struct {
     pub fn init(a: std.mem.Allocator, types: Types) !Layouts {
         const known = try a.alloc(??Layout, types.len);
         @memset(known, null);
-        return .{ .types = types, .known = known };
+        const record_lanes = try a.alloc(?RecordLanes, 2 * types.len);
+        @memset(record_lanes, null);
+        return .{ .types = types, .known = known, .record_lanes = record_lanes };
     }
 
     fn forTypes(types: Types) ?*Layouts {
@@ -608,17 +612,10 @@ fn copyObject(g: *G.Graph, types: Types, dest: G.Value, src: G.Value, shape: Sha
     if (extent.size > inline_bytes) return copyBytes(g, dest, src, extent);
     const tag: G.Ty = switch (shape) {
         .optional => |opt| {
+            // A record's own field holds its absence.
+            if (opt.niche == .zero_field) return copyRecord(g, types, dest, src, opt.payload, extent, padding);
             if (opt.niche != .none) return copyBytes(g, dest, src, extent);
-            const inner = F.layout(types, opt.payload);
-            const payload = realize(types, inner).?;
-            const bytes = payload.bytes();
-            switch (payload) {
-                .unit => {},
-                .lane => |lane| try copyLaneAt(g, dest, src, 0, lane),
-                .address, .nullable_address => try copyLaneAt(g, dest, src, 0, .ptr),
-                .object => try copyObject(g, types, dest, src, inner, bytes, padding),
-                .array, .callback => try copyBytes(g, dest, src, bytes),
-            }
+            const bytes = try copyMember(g, types, dest, src, 0, opt.payload, padding);
             try copyLaneAt(g, dest, src, bytes.size, .bool_);
             if (padding == .clear) try zeroPadding(g, dest, bytes.size + 1, extent.size, extent.alignment);
             return;
@@ -631,7 +628,7 @@ fn copyObject(g: *G.Graph, types: Types, dest: G.Value, src: G.Value, shape: Sha
             return copyLaneAt(g, dest, src, G.word.bytes(), G.word);
         },
         .result => resultTagLane(types),
-        .object, .copy_view => |named| if (types[named.namedIndex().?].variants != null) enum_tag else return copyBytes(g, dest, src, extent),
+        .object, .copy_view => |named| if (types[named.namedIndex().?].variants != null) enum_tag else return copyRecord(g, types, dest, src, .{ .source = named, .mode = if (shape == .copy_view) .read_view else .value }, extent, padding),
         else => return copyBytes(g, dest, src, extent),
     };
     // Results and variants share their payload storage between arms. Copy
@@ -642,6 +639,124 @@ fn copyObject(g: *G.Graph, types: Types, dest: G.Value, src: G.Value, shape: Sha
         const value = try read(g, tag, try itemAddress(g, src, offset));
         try writeZeroPaddedLane(g, dest, offset, extent.size, extent.alignment, value, tag);
     } else try copyLaneAt(g, dest, src, offset, tag);
+}
+
+/// A record's fields are written one at a time, at their own widths, and
+/// its padding by a separate zero store or not at all. A copy that read a
+/// word with padding in it (`{u32, usize}`'s first word, or three bools)
+/// would wait for those stores to reach the cache instead of taking its
+/// bytes from the store buffer, more than 10 cycles, and promotion can't
+/// make one cell of mixed widths. So a release copy splits such a word at
+/// the bounds of its fields and skips the padding, which is no part of the
+/// value (`.clear` zeroes it). A word the fields fill stays whole, as
+/// snapshots and containers' item copies read it; so do a sum's payload,
+/// an array, a C layout (an `export struct` too: C may compare or write
+/// its bytes, padding included) and development copies.
+fn copyRecord(g: *G.Graph, types: Types, dest: G.Value, src: G.Value, ty: F.ValueTypeId, extent: Extent, padding: Padding) std.mem.Allocator.Error!void {
+    const decl = types[ty.source.namedIndex().?];
+    if (g.compact_copies or !fieldWise(decl)) return copyBytes(g, dest, src, extent);
+    const bounds = RecordLanes.of(types, ty, decl);
+    const word = laneBytes(extent);
+    var at: u32 = 0;
+    while (at < extent.size) {
+        var next = at + 1;
+        while (next < extent.size and !bounds.bounds.isSet(next)) next += 1;
+        // A word its fields fill stays whole, as other copies (snapshots,
+        // containers' items) read it.
+        const whole = at % word == 0 and for (at..at + word) |b| {
+            if (!bounds.covered.isSet(b)) break false;
+        } else true;
+        const width = if (whole) word else for ([_]u32{ 8, 4, 2, 1 }) |w| {
+            if (w <= extent.alignment and at % w == 0 and at + w <= next) break w;
+        } else unreachable;
+        const lane: G.Ty = .{ .int = .{ .bits = @intCast(width * 8), .signed = false } };
+        if (bounds.covered.isSet(at)) {
+            try copyLaneAt(g, dest, src, at, lane);
+        } else if (padding == .clear) try write(g, try itemAddress(g, dest, at), try g.emit(lane, .{ .iconst = 0 }));
+        at += width;
+    }
+}
+
+/// A record's lane bounds: where a member starts or ends, and which bytes
+/// a member covers.
+const RecordLanes = struct {
+    bounds: Bits = .empty,
+    covered: Bits = .empty,
+
+    const Bits = std.bit_set.IntegerBitSet(inline_bytes + 1);
+
+    fn of(types: Types, ty: F.ValueTypeId, decl: @import("../checked.zig").TypeDecl) RecordLanes {
+        const memo = Layouts.forTypes(types);
+        // Its members are views exactly when it is a copy view (`Member.stored`),
+        // whatever mode names that layout.
+        const key = 2 * ty.source.namedIndex().? + @intFromBool(F.layout(types, ty) == .copy_view);
+        if (memo) |m| if (m.record_lanes[key]) |known| return known;
+        var l: RecordLanes = .{};
+        l.fields(types, decl.fields, ty, 0);
+        if (memo) |m| m.record_lanes[key] = l;
+        return l;
+    }
+
+    fn fields(l: *RecordLanes, types: Types, members: []const Field, object: F.ValueTypeId, base: u32) void {
+        var cursor: MemberCursor = .{};
+        for (members) |f| {
+            const m = cursor.next(types, f);
+            if (m.indirect) l.span(base + m.offset, 8) else l.member(types, m.stored(types, object), base + m.offset);
+        }
+    }
+
+    fn member(l: *RecordLanes, types: Types, ty: F.ValueTypeId, base: u32) void {
+        const shape = F.layout(types, ty);
+        const bytes = (layout(types, ty) orelse return).bytes();
+        switch (shape) {
+            .object, .copy_view => |named| {
+                const decl = types[named.namedIndex().?];
+                if (fieldWise(decl)) return l.fields(types, decl.fields, ty, base);
+            },
+            .optional => |opt| switch (opt.niche) {
+                .none => {
+                    const payload = (layout(types, opt.payload) orelse return).bytes();
+                    l.member(types, opt.payload, base);
+                    return l.span(base + payload.size, 1);
+                },
+                .zero_field => return l.member(types, opt.payload, base),
+                else => {},
+            },
+            else => {},
+        }
+        // Lanes of `copyBytes`: a scalar is one, a word of a wider member one each.
+        const width = laneBytes(bytes);
+        var at: u32 = 0;
+        while (at < bytes.size) : (at += width) l.span(base + at, width);
+    }
+
+    fn span(l: *RecordLanes, at: u32, len: u32) void {
+        l.bounds.set(at);
+        l.bounds.set(at + len);
+        l.covered.setRangeValue(.{ .start = at, .end = at + len }, true);
+    }
+};
+
+/// A Kova record, whose fields `copyRecord` reads one by one.
+fn fieldWise(decl: @import("../checked.zig").TypeDecl) bool {
+    if (decl.variants != null or decl.array != null or decl.c_record != null or decl.exported) return false;
+    for (decl.fields) |f| if (f.c_at != null) return false;
+    return true;
+}
+
+/// Copy a value of `ty` at `offset` in its own lanes; its extent.
+fn copyMember(g: *G.Graph, types: Types, dest: G.Value, src: G.Value, offset: u32, ty: F.ValueTypeId, padding: Padding) std.mem.Allocator.Error!Extent {
+    const shape = F.layout(types, ty);
+    const l = realize(types, shape).?;
+    const bytes = l.bytes();
+    switch (l) {
+        .unit => {},
+        .lane => |lane| try copyLaneAt(g, dest, src, offset, lane),
+        .address, .nullable_address => try copyLaneAt(g, dest, src, offset, .ptr),
+        .object => try copyObject(g, types, try itemAddress(g, dest, offset), try itemAddress(g, src, offset), shape, bytes, padding),
+        .array, .callback => try copyBytes(g, try itemAddress(g, dest, offset), try itemAddress(g, src, offset), bytes),
+    }
+    return bytes;
 }
 
 pub fn zeroBytes(g: *G.Graph, dest: G.Value, extent: Extent) !void {
@@ -678,6 +793,13 @@ pub fn zeroPadding(g: *G.Graph, base: G.Value, start: u32, end: u32, alignment: 
 /// store only into bytes already owed to this construction, never over a
 /// neighboring field or skipped tag padding.
 pub fn writeZeroPaddedLane(g: *G.Graph, base: G.Value, offset: u32, end: u32, alignment: u32, value: G.Value, ty: G.Ty) !void {
+    const stored = try writeWidenedLane(g, base, offset, end, alignment, value, ty);
+    try zeroPadding(g, base, offset + stored, end, alignment);
+}
+
+/// Store an unsigned lane widened over the zero bytes after it, up to
+/// `end`; the bytes it stored.
+pub fn writeWidenedLane(g: *G.Graph, base: G.Value, offset: u32, end: u32, alignment: u32, value: G.Value, ty: G.Ty) !u32 {
     std.debug.assert(ty == .bool_ or (ty == .int and !ty.int.signed));
     var stored = ty;
     for ([_]u32{ 8, 4, 2 }) |width| {
@@ -689,7 +811,7 @@ pub fn writeZeroPaddedLane(g: *G.Graph, base: G.Value, offset: u32, end: u32, al
     }
     const lane = if (std.meta.eql(stored, ty)) value else try g.emit(stored, .{ .convert = value });
     try write(g, try itemAddress(g, base, offset), lane);
-    try zeroPadding(g, base, offset + stored.bytes(), end, alignment);
+    return stored.bytes();
 }
 
 /// Whole words at most: an alignment past a word divides the size into words too.
