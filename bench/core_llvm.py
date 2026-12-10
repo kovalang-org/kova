@@ -116,6 +116,7 @@ def main():
     selected = [key for key in ROWS if args.only is None or key in args.only]
     if args.reps == 1 and (len(selected) != 1 or args.hold_tests):
         parser.error('--reps 1 requires one --only row and no --hold-tests')
+    inputs.frozen_archive()  # every row compares with it: refuse before building
     timing = ['measure' if args.reps == 1 else 'measure-quiet']
     if args.hold_tests:
         timing.append('--hold-tests')

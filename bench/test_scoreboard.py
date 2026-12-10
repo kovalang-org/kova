@@ -32,7 +32,8 @@ class CoreLLVMTest(unittest.TestCase):
         with TemporaryDirectory() as d:
             out = Path(d).resolve() / 'run'
             argv = ['core_llvm.py', str(out), '--only', 'sort-main', '--reps', '1']
-            with mock.patch.object(sys, 'argv', argv), mock.patch.object(board.sp, 'run') as run:
+            with (mock.patch.object(sys, 'argv', argv), mock.patch.object(board.sp, 'run') as run,
+                  mock.patch.object(inputs, 'frozen_archive')):
                 core_llvm.main()
             prepare, timing = [call.args[0] for call in run.call_args_list]
             self.assertEqual(prepare[:3], [board.HEAVY, 'build', '--'])
@@ -44,12 +45,20 @@ class CoreLLVMTest(unittest.TestCase):
         with TemporaryDirectory() as d:
             for opts in ([], ['--hold-tests']):
                 with self.subTest(opts=opts), mock.patch.object(sys, 'argv', ['core_llvm.py', d, *opts]), \
-                        mock.patch.object(board.sp, 'run') as run:
+                        mock.patch.object(board.sp, 'run') as run, mock.patch.object(inputs, 'frozen_archive'):
                     core_llvm.main()
                     prepare, timing = [call.args[0] for call in run.call_args_list]
                     self.assertEqual(tuple(prepare[-7:]), core_llvm.ROWS)
                     self.assertEqual(timing[:3 + len(opts)], [board.HEAVY, 'measure-quiet', *opts, '--'])
                     self.assertEqual(timing[-1], '7')
+
+    def test_refuses_before_building_without_the_frozen_archive(self):
+        with (TemporaryDirectory() as d, mock.patch.object(sys, 'argv', ['core_llvm.py', d]),
+              mock.patch.object(board.sp, 'run') as run,
+              mock.patch.object(inputs, 'frozen_archive', side_effect=inputs.FrozenMissing('missing'))):
+            with self.assertRaises(inputs.FrozenMissing):
+                core_llvm.main()
+        run.assert_not_called()
 
     def test_preparation_records_the_source_checkout_not_the_callers_checkout(self):
         with TemporaryDirectory() as d, mock.patch.multiple(
@@ -157,6 +166,20 @@ class ScoreboardTest(unittest.TestCase):
             frozen.assert_not_called()
             seed_rust.assert_not_called()
 
+    def test_a_missing_frozen_archive_stops_the_run_naming_the_rows_without_it(self):
+        # Not published: the message says so and names the rows that run anyway, with no fetch command.
+        with TemporaryDirectory() as d:
+            root = Path(d)
+            with (mock.patch.multiple(inputs, ROOT=root, FROZEN=root / 'bench/frozen'),
+                  mock.patch.object(inputs, 'capture', return_value=str(root / '.git')),
+                  self.assertRaises(inputs.FrozenMissing) as stop):
+                inputs.open_frozen(root, ['sort-main'], False)
+        message = str(stop.exception)
+        self.assertIn('not published', message)
+        self.assertIn('--only ' + ' '.join(inputs.STANDALONE_OUTPUTS), message)
+        self.assertIn('bench/README.md', message)
+        self.assertNotIn('download', message)
+
     def test_standalone_text_oracles(self):
         for name, output, work in (
             ('raytrace-main', b'200 112 5089453943324736248\n', 89_600),
@@ -261,8 +284,8 @@ class ScoreboardTest(unittest.TestCase):
         # An edit to a frozen workload's Kova source fails here, not at the next full scoreboard run.
         try:
             archive = inputs.frozen_archive()
-        except FileNotFoundError:
-            self.skipTest('frozen C reference not downloaded')
+        except inputs.FrozenMissing:
+            self.skipTest('frozen C reference not present')
         m = json.loads(sp.check_output(['tar', '-I', 'zstd', '-xOf', archive, 'final/manifest.json']))
         graphs = [(src, m['actions'][inputs.action_key(keys[0])]['graph'])
                   for src, _, keys in inputs.packages() if keys[0] not in inputs.STANDALONE_OUTPUTS]
@@ -273,8 +296,8 @@ class ScoreboardTest(unittest.TestCase):
     def test_lox_oracle_is_the_archives(self):
         try:
             archive = inputs.frozen_archive()
-        except FileNotFoundError:
-            self.skipTest('frozen C reference not downloaded')
+        except inputs.FrozenMissing:
+            self.skipTest('frozen C reference not present')
         m = json.loads(sp.check_output(['tar', '-I', 'zstd', '-xOf', archive, 'final/manifest.json']))
         actions = json.loads((inputs.LOX_ORACLE / 'actions.json').read_text())
         files = {p.relative_to(inputs.LOX_ORACLE).as_posix() for p in inputs.LOX_ORACLE.rglob('*') if p.is_file()}

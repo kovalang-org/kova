@@ -59,7 +59,7 @@ min_cpu  = "v3"       # default: the baseline
 ## Costs accepted
 
 - A runtime check on every checked operation the compiler cannot prove safe. Checks stay on by default; with `checks = false`, what ships is not what the tests ran, and failed checks other than overflow are undefined behaviour.
-- One backend, no portability fallback: another target needs a port of the native backend. The [frozen release C](../bench/README.md#frozen-c-reference) is a measurement reference, not a build input.
+- One backend, no portability fallback: another target needs a port of the native backend. The [frozen release C](../bench/README.md#frozen-c-reference) is a measurement reference, captured once and not published; it is not a build input.
 - Release speed is a target, not a condition for keeping one backend: at most 2× frozen C at `-O2`, aiming at 1.5×. A workload over 2× gets a follow-up.
 - A C front end that must keep up with system headers; a system toolchain for [program C and C hosts](c-abi.md#building-and-linking), and Clang for [sanitizer builds](#sanitizers-and-the-checking-heap).
 - A built-in ELF linker to maintain; a full link does work that grows with program size.

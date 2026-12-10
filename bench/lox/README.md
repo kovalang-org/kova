@@ -20,6 +20,6 @@ Compare `zoo_batch` in CPU time per completed addition (6,000 per smoke batch, 6
 
 ## Checks
 
-From the repository root, run `python3 bench/bench.py "$out" --kova "$kova" --smoke --only lox`. Add `--full` in a separate output directory to check both sizes without timing. For the companion equality check, run `python3 bench/lox/oracle.py EXE...` with the lane executables listed under `packages.lox.lanes` in `$out/prepare.json`.
+Where the [frozen C reference](../README.md#frozen-c-reference) is present (it holds the Lox rows' inputs and expected outputs), run `python3 bench/bench.py "$out" --kova "$kova" --smoke --only lox` from the repository root. Add `--full` in a separate output directory to check both sizes without timing. For the companion equality check, run `python3 bench/lox/oracle.py EXE...` with the lane executables listed under `packages.lox.lanes` in `$out/prepare.json`.
 
-The Kova via C and matched C lanes use the Kova interpreter as captured in the [frozen C reference](../README.md#frozen-c-reference), which also interns text and performs one initializer search per class call. The Go and Rust ports build from live source; the archived scripts and output expectations are unchanged.
+The Kova via C and matched C lanes use the Kova interpreter as captured in the frozen C reference (not published, so their figures reproduce only where it is present), which also interns text and performs one initializer search per class call. The Go and Rust ports build from live source; the archived scripts and output expectations are unchanged.

@@ -129,6 +129,10 @@ def require_static(exe):
     return elf
 
 
+class FrozenMissing(SystemExit):
+    """The frozen C reference is absent: the run stops with this message, no traceback."""
+
+
 def frozen_archive():
     archive = FROZEN / 'final-c.tar.zst'
     if archive.is_file():
@@ -137,9 +141,12 @@ def frozen_archive():
     archive_in_main = shared.parent / archive.relative_to(ROOT)
     if archive_in_main.is_file():
         return archive_in_main
-    raise FileNotFoundError(
-        f'{archive} missing; fetch it with: '
-        'gh release download frozen-c-reference -p final-c.tar.zst -D bench/frozen')
+    raise FrozenMissing(
+        f'{archive} missing: the frozen C reference is a private capture, not published (it records the capture '
+        'machine\'s paths and toolchain). The Kova via C and matched C lanes, and every row whose actions, inputs or '
+        'expected outputs it holds, run only where it is present. Without it, bench.py runs the standalone rows '
+        f'(--only {" ".join(STANDALONE_OUTPUTS)}); bench/README.md, "Frozen C reference", lists every row '
+        'that runs without it.')
 
 
 def open_frozen(out, keys, references, build_graphs=(), build_keys=()):

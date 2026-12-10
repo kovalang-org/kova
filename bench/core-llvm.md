@@ -51,7 +51,7 @@ Making the target known removes ~95–97% of the excess user cycles over matched
 
 ## Reproduce
 
-Build a compiler with the core SSA oracle and its installed runtime. Fetch the [frozen C reference](README.md#frozen-c-reference), then run:
+Every row compares with the [frozen C reference](README.md#frozen-c-reference), a private capture that is not published, so this comparison runs, and these figures reproduce, only where it is present; elsewhere `core_llvm.py` stops before building. Build a compiler with the core SSA oracle and its installed runtime, then run:
 
 ```sh
 python3 bench/core_llvm.py /path/to/new/output --kova zig-out/bin/kova

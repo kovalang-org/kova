@@ -6,7 +6,7 @@
 
 Medians of 5 runtime and 5 build rounds. Ratios are Kova divided by the indicated lane; lower is better. A dash means the lane has no program for that row or tier.
 
-Lanes: **Kova** is the compiler at the commit above; its runtime rows run programs built with `kova build --release`. **Kova via C** is the same Kova programs compiled to C by Kova's earlier back end and then by Clang `-O2`, captured once ([frozen C reference](README.md#frozen-c-reference)): runtime rows run the captured executables, and build rows replay the captured Clang steps. **Hand-written C** (Clang `-O2`), **Go** and **Rust** are ports of the same programs to those languages.
+Lanes: **Kova** is the compiler at the commit above; its runtime rows run programs built with `kova build --release`. **Kova via C** is the same Kova programs compiled to C by Kova's earlier back end and then by Clang `-O2`, captured once ([frozen C reference](README.md#frozen-c-reference), not published, so its figures reproduce only where it is present): runtime rows run the captured executables, and build rows replay the captured Clang steps. **Hand-written C** (Clang `-O2`), **Go** and **Rust** are ports of the same programs to those languages.
 
 † marks a workload whose Kova source was edited after its Kova via C capture: there the Kova via C figures come from the earlier source, and both pass the same output check. The edits are listed under [Edits since the C capture](#edits-since-the-c-capture).
 
