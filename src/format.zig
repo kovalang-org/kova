@@ -252,8 +252,10 @@ pub fn formatChecked(arena: Allocator, src: *const diag.Source, file: ast.File, 
     new_src.text = text.text;
     new_src.line_starts = text.line_starts;
     var diags: diag.List = .{ .arena = arena };
+    // The new text is lexed once, for the parse, the comments and the second formatting.
+    const new_lexed = try lexer.tokenize(arena, new_src.text);
     // `std`'s own source may write what only it may, as `Ptr<T>`.
-    const new_file = try if (src.in_std) parser.parseStd(arena, new_src, &diags) else parser.parse(arena, new_src, &diags);
+    const new_file = try if (src.in_std) parser.parseStdTokens(arena, new_src, new_lexed.tokens, &diags) else parser.parseIn(arena, new_src, new_lexed.tokens, &diags, .empty);
     if (diags.items.items.len > 0) {
         // The parentheses the formatter puts around a value that breaks across lines can
         // take a file nested to the parser's limit past it (`parser.max_depth`): such a
@@ -262,8 +264,8 @@ pub fn formatChecked(arena: Allocator, src: *const diag.Source, file: ast.File, 
         return .unchanged;
     }
     if (!sameFile(file, new_file)) return .bug;
-    if (!try sameComments(scratch, src.text, new_text)) return .bug;
-    const again = format(scratch, new_text, new_file) catch |err| switch (err) {
+    if (!sameComments(src.text, tokens.comments, new_src.text, new_lexed.comments)) return .bug;
+    const again = formatLexed(scratch, new_src.text, new_file, new_lexed) catch |err| switch (err) {
         error.Mismatch => return .bug,
         else => |e| return e,
     };
@@ -2205,9 +2207,7 @@ pub fn sameExpr(a_: *const Expr, b_: *const Expr) bool {
 }
 
 /// Whether two texts have the same comments in the same order, ignoring trailing spaces.
-fn sameComments(arena: Allocator, a: []const u8, b: []const u8) !bool {
-    const ca = (try lexer.tokenize(arena, a)).comments;
-    const cb = (try lexer.tokenize(arena, b)).comments;
+fn sameComments(a: []const u8, ca: []const lexer.Comment, b: []const u8, cb: []const lexer.Comment) bool {
     if (ca.len != cb.len) return false;
     for (ca, cb) |x, y| {
         const tx = std.mem.trimEnd(u8, a[x.start..x.end], " \t\r");
@@ -2331,8 +2331,12 @@ test "the guard rejects a change of meaning" {
     try std.testing.expect(sameFile(null_first, try parse(a, "test \"t\" {\n    let x = a != null && b == c\n}\n")));
     try std.testing.expect(!sameFile(null_first, try parse(a, "test \"t\" {\n    let x = a != null && c == b\n}\n")));
     try std.testing.expect(!sameFile(null_first, try parse(a, "test \"t\" {\n    let x = a == null && b == c\n}\n")));
-    try std.testing.expect(try sameComments(a, "// a  \n// b\n", "// a\n  // b"));
-    try std.testing.expect(!try sameComments(a, "// a\n// b\n", "// b\n// a\n"));
+    const x = "// a  \n// b\n";
+    const y = "// a\n  // b";
+    const z = "// b\n// a\n";
+    const cx = (try lexer.tokenize(a, x)).comments;
+    try std.testing.expect(sameComments(x, cx, y, (try lexer.tokenize(a, y)).comments));
+    try std.testing.expect(!sameComments(x, cx, z, (try lexer.tokenize(a, z)).comments));
 }
 
 test "the guard treats a trailing comma as layout, and sees the new syntax" {
