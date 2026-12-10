@@ -96,7 +96,7 @@ pub const usage =
     \\Start with `kova doc`. To find an API by name, use `kova doc --list | grep NAME`.
     \\
     \\  --release                      optimize, reject warnings and skip automatic edits
-    \\  --apply=code,...               apply edits for named diagnostics (`check`)
+    \\  --apply=code,...               apply edits for named diagnostics; exit 1 if any error is left (`check`)
     \\  --name=NAME                    select tests with this exact name (`test`)
     \\  --list                         list selected tests without building (`test`)
     \\  --no-cache                     run selected tests without the pass cache (`test`)

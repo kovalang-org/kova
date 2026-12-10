@@ -1680,6 +1680,7 @@ pub const Checker = struct {
     pub const fnExample = @import("checker/moves.zig").fnExample;
     pub const implementFix = @import("checker/moves.zig").implementFix;
     pub const keepCopyFix = @import("checker/moves.zig").keepCopyFix;
+    pub const causedBy = @import("checker/moves.zig").causedBy;
     pub const borrowedAs = @import("checker/moves.zig").borrowedAs;
     pub const misfit = @import("checker/moves.zig").misfit;
     pub const move = @import("checker/moves.zig").move;

@@ -2405,6 +2405,8 @@ fn laterUseOf(c: *Checker, e: *const ast.Expr, g: Given, p: Path, mark: usize, b
         return false;
     };
     const m = found.move;
+    const reported = c.diags.items.items.len;
+    defer c.causedBy(reported, m);
     try c.ownership.reported_moves.append(c.arena, moveKey(i, m.at));
     const it = if (std.mem.eql(u8, whole, found.text)) "it" else if (found.of) |of| try c.print("{s}, {s} {s}", .{ whole, of, found.text }) else whole;
     const verb = switch (g.hold) {

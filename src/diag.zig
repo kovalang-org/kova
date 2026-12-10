@@ -296,6 +296,10 @@ pub const Diagnostic = struct {
     /// `x` in `i64.parse(x)` for `atoi(x)`. An edit inside it was made in a context this one
     /// changes, so `kova check --apply` takes it in a later pass, as one that overlaps.
     kept: ?[2]u32 = null,
+    /// The offset in its file of the code that makes this error, where that is another
+    /// place, as the move a `moved` error follows. `kova check --fixes` counts the error as
+    /// left by an edit that rewrites that code, as one there before it was.
+    cause: ?u32 = null,
     /// This edit needs an isolated recheck before it can be offered.
     verify_edit: enum { none, compile, numeric_cast } = .none,
     /// Lines shown after the fix, already indented, such as the change the formatter would make.

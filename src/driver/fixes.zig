@@ -63,8 +63,10 @@ pub fn compile(arena: Allocator, io: Io, env: *const std.process.Environ.Map, ou
 /// edit leaves: `fix of main.kova:7:5 [print]: clean`, or the count of errors it leaves, then
 /// each, as a check prints them, but placed in the files as edited. An error left is one
 /// `before` didn't report at the same place, by its name and its place before the edit, so
-/// the one the edit was to fix is among them when it is still there; a new warning counts
-/// too, as a release build rejects it. Diagnostics that share an edit use one recheck,
+/// the one the edit was to fix is among them when it is still there, or one whose cause
+/// (`diag.Diagnostic.cause`) is code the edit wrote or rewrote, as the use of a value the
+/// edit still moves, wherever `before` had it; a new warning counts too, as a release build
+/// rejects it. Diagnostics that share an edit use one recheck,
 /// but each gets a report that checks the edit removed it. A blank line comes before the
 /// first fix's report, and after each that leaves errors. Without `out`, only tentative
 /// edits are checked. A tentative edit that adds an error, other than the file's
@@ -178,6 +180,8 @@ fn checkFixes(arena: Allocator, io: Io, env: *const std.process.Environ.Map, out
         for (after.diags) |x| {
             var line = x.line;
             var col = x.col;
+            // Made by code the edit wrote or rewrote: the edit's, wherever `before` had one.
+            var made = false;
             const pieces = try diag.piecesIn(a, d.edit, d.file, x.file);
             if (pieces.len > 0) {
                 const was_in = fileIn(before.files, x.file).?;
@@ -185,8 +189,14 @@ fn checkFixes(arena: Allocator, io: Io, env: *const std.process.Environ.Map, out
                 const was = was_in.lineCol(try diag.editedFrom(a, now_in.line_starts[x.line - 1] + x.col - 1, pieces));
                 line = was.line;
                 col = was.col;
+                if (x.cause) |cause| {
+                    const from = try diag.editedFrom(a, cause, pieces);
+                    for (pieces) |p| {
+                        if (p.start <= from and from <= p.end) made = true;
+                    }
+                }
             }
-            const same = for (before.diags, matched) |y, *m| {
+            const same = !made and for (before.diags, matched) |y, *m| {
                 if (!m.* and y.line == line and y.col == col and std.mem.eql(u8, y.file, x.file) and std.mem.eql(u8, y.name, x.name)) {
                     m.* = true;
                     break true;
@@ -260,8 +270,9 @@ fn ownFiles(files: []const *const diag.Source, d: diag.Diagnostic) bool {
 /// `kova check --apply=<codes>` (`apply.zig`) on the package in `path`, or on `std`'s own
 /// source where `of_std`: each check is a release build's, which finds every error, and
 /// writes the files it finds unformatted, but with `release`, which writes only the edits,
-/// as for a file left unformatted on purpose. `internals`: as `diagnose`'s. 0 where no
-/// diagnostic of `codes` is left and no edit left a file with a parse error.
+/// as for a file left unformatted on purpose. `internals`: as `diagnose`'s. 0 where the
+/// last check found no error, of `codes` or any other, as `kova check` judges one with or
+/// without `release`, and no edit left a file with a parse error.
 pub fn applyFixes(io: Io, env: *const std.process.Environ.Map, out: *Io.Writer, target: Target, build_target: @import("../target.zig").Target, codes: []const []const u8, release: bool, of_std: bool, std_texts: *const StdTexts, internals: []const []const u8) !u8 {
     var dir = try openPackage(io, target.dir);
     defer dir.close(io);
@@ -277,25 +288,51 @@ pub fn applyFixes(io: Io, env: *const std.process.Environ.Map, out: *Io.Writer, 
         std_texts: *const StdTexts,
         internals: []const []const u8,
 
-        pub fn check(p: *@This(), a: Allocator) !?apply.Checked {
-            // What a check says besides its diagnostics, as the files it formats, is shown
-            // only where it checked nothing.
-            var said: Io.Writer.Allocating = .init(a);
-            var found: Found = .{
+        /// A check of the files as they are, a release build's where `as_release`, which finds
+        /// every error; what it says besides its diagnostics goes to `said`.
+        fn diagnosed(p: *@This(), a: Allocator, said: *Io.Writer, found: *Found, formatting: Formatting, as_release: bool) !?Diagnosed {
+            if (p.of_std) return diagnoseStd(a, p.io, p.env, p.build_target, said, p.target.dir, formatting, as_release, &.{});
+            return diagnose(a, p.io, p.env, said, p.target.dir, formatting, as_release, found, &.{}, false, p.internals, p.std_texts);
+        }
+
+        fn newFound(p: *@This()) Found {
+            return .{
                 .standalone = if (p.target.kind == .standalone) p.target.kind.standalone else null,
                 .programs = p.target.programs,
                 .layout_scope = p.target.layout_scope,
                 .target = p.build_target,
             };
+        }
+
+        pub fn check(p: *@This(), a: Allocator) !?apply.Checked {
+            // What a check says besides its diagnostics, as the files it formats, is shown
+            // only where it checked nothing.
+            var said: Io.Writer.Allocating = .init(a);
+            var found = p.newFound();
             defer found.dep_pins.deinit(p.io);
-            const d = (if (p.of_std)
-                try diagnoseStd(a, p.io, p.env, p.build_target, &said.writer, p.target.dir, p.formatting, true, &.{})
-            else
-                try diagnose(a, p.io, p.env, &said.writer, p.target.dir, p.formatting, true, &found, &.{}, false, p.internals, p.std_texts)) orelse {
+            const d = (try p.diagnosed(a, &said.writer, &found, p.formatting, true)) orelse {
                 try p.out.writeAll(said.written());
                 return null;
             };
             if (!p.of_std) try checkFixes(a, p.io, p.env, null, p.target.dir, true, d, p.internals, p.std_texts, found);
+            // An error is what fails `kova check` in this mode: with `--release`, every
+            // diagnostic. A development check finds fewer than this one (it writes the types
+            // of `let`s, allows `debug_print`, and makes an error in code no test or `main`
+            // reaches a warning), so here an error is one a development check of the same
+            // files, writing nothing, reports too.
+            if (p.formatting == .report) {
+                for (d.diags) |*x| x.warning = false;
+            } else if (for (d.diags) |x| {
+                if (!x.warning) break true;
+            } else false) {
+                var discard: Io.Writer.Discarding = .init(&.{});
+                var dev_found = p.newFound();
+                defer dev_found.dep_pins.deinit(p.io);
+                const dev = (try p.diagnosed(a, &discard.writer, &dev_found, .off, false)) orelse return null;
+                for (d.diags) |*x| x.warning = x.warning or for (dev.diags) |y| {
+                    if (!y.warning and y.line == x.line and y.col == x.col and std.mem.eql(u8, y.file, x.file) and std.mem.eql(u8, y.name, x.name)) break false;
+                } else true;
+            }
             var own: std.ArrayList(*const diag.Source) = .empty;
             var unparsed: std.ArrayList([]const u8) = .empty;
             for (d.files) |f| if (!isDep(f)) {
@@ -313,7 +350,7 @@ pub fn applyFixes(io: Io, env: *const std.process.Environ.Map, out: *Io.Writer, 
     };
     var package_check: Package = .{ .io = io, .env = env, .out = out, .target = target, .build_target = build_target, .dir = dir, .formatting = if (release) .report else .write, .of_std = of_std, .std_texts = std_texts, .internals = internals };
     const outcome = (try apply.run(arena_backing.allocator, out, codes, &package_check)) orelse return 1;
-    return if (outcome.left > 0 or outcome.broken > 0) 1 else 0;
+    return if (outcome.failed()) 1 else 0;
 }
 
 test {
@@ -358,5 +395,35 @@ const slow_tests = struct {
             std.mem.swap(diag.Diagnostic, &before.diags[0], &before.diags[1]);
         }
         try std.testing.expectEqualStrings(text, try tmp.dir.readFileAlloc(io, file, a, .unlimited));
+    }
+
+    test "an error the first check had counts as left where the edit keeps its cause" {
+        const io = std.testing.io;
+        var state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer state.deinit();
+        const a = state.allocator();
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+        const file = "fixes.kova";
+        const text = "fn keep(s: own String) String {\n    return s\n}\n\npub fn twice() usize {\n    let s: String = \"s\".clone()\n    let n: usize = keep(s).len()\n    return n + s.len()\n}\n";
+        try tmp.dir.writeFile(io, .{ .sub_path = file, .data = text });
+        const env: std.process.Environ.Map = .init(a);
+        var out: Io.Writer.Allocating = .init(a);
+        var found: Found = .{ .standalone = "fixes" };
+        const before = (try diagnose(a, io, &env, &out.writer, path, .report, true, &found, &.{}, false, &.{}, &carried_texts)).?;
+        try std.testing.expectEqual(2, before.diags.len);
+        try std.testing.expectEqualStrings("own-missing", before.diags[0].name);
+        try std.testing.expectEqualStrings("moved", before.diags[1].name);
+        // The copy its fix writes clears both; `own s`, which still moves `s`, leaves the
+        // `moved` error at the place the first check had it.
+        for ([_][]const u8{ "s.clone()", "own s" }, [_][]const u8{ "clean\n", "1 error, placed in the edited file\n" }) |with, want| {
+            const at: u32 = @intCast(std.mem.indexOf(u8, text, "keep(s)").? + "keep(".len);
+            before.diags[0].edit = &.{.{ .start = at, .end = at + 1, .text = with }};
+            var reports: Io.Writer.Allocating = .init(a);
+            try checkFixes(a, io, &env, &reports.writer, path, true, before, &.{}, &carried_texts, found);
+            const line = try std.fmt.allocPrint(a, "fix of fixes.kova:7:25 [own-missing]: {s}", .{want});
+            try std.testing.expect(std.mem.indexOf(u8, reports.written(), line) != null);
+        }
     }
 };

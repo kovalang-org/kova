@@ -738,6 +738,8 @@ fn takeResultWhole(c: *Checker, i: u32, e: *const ast.Expr) !void {
     if (l.flow.moved != null or l.flow.parts.len == 0) return;
     const p = l.flow.parts[0];
     const m = p.move;
+    const reported = c.diags.items.items.len;
+    defer causedBy(c, reported, m);
     for (c.ownership.reported_moves.items) |r| if (r == moveKey(i, m.at)) return;
     try c.ownership.reported_moves.append(c.arena, moveKey(i, m.at));
     const x = c.source(e);
@@ -1670,6 +1672,8 @@ fn explainMove(types: []const TypeInfo, t: Type) bool {
 /// Reports a use, at `at`, of local `i`, which move `m` left with no value, in this
 /// pass of a loop or in an earlier one. Each move is reported once.
 pub fn reportMoved(c: *Checker, i: u32, at: u32, m: Move, earlier_pass: bool) !void {
+    const reported = c.diags.items.items.len;
+    defer causedBy(c, reported, m);
     for (c.ownership.reported_moves.items) |r| if (r == moveKey(i, m.at)) return;
     try c.ownership.reported_moves.append(c.arena, moveKey(i, m.at));
     const l = c.locals.items[i];
@@ -1714,6 +1718,15 @@ pub fn reportMoved(c: *Checker, i: u32, at: u32, m: Move, earlier_pass: bool) !v
     try c.report(at, "moved", message, fix);
 }
 
+/// Names move `m` the cause (`diag.Diagnostic.cause`) of each diagnostic reported since the
+/// list held `from`: an error of a use after it is the move's.
+pub fn causedBy(c: *Checker, from: usize, m: Move) void {
+    const all = c.diags.items.items;
+    if (from < all.len) for (all[from..]) |*d| {
+        if (d.cause == null) d.cause = m.at;
+    };
+}
+
 /// The fields read, as written at `at`, of a value of type `t` there, as `req.path` of
 /// `req.path.bytes()`, with the type of the last and its name; null where no field
 /// follows the name.
@@ -1745,6 +1758,8 @@ fn fieldPathAt(c: *Checker, at: u32, t: Type) !?struct { text: []const u8, last:
 /// Returns whether the diagnostic explains that this use is a capture.
 pub fn reportPart(c: *Checker, i: u32, at: u32, p: PartMove, names: []const []const u8, assign: bool, earlier_pass: bool, capture: ?CaptureRead, parts: []const PartMove) !bool {
     const m = p.move;
+    const reported = c.diags.items.items.len;
+    defer causedBy(c, reported, m);
     const l = c.locals.items[i];
     // As in `reportMoved`: a part that moves only because a field erred may be a copy.
     if (classifyPlain(c.table.types(), p.type) == .unknown) return false;

@@ -751,7 +751,7 @@ const slow_tests = struct {
         const arena = arena_state.allocator();
         var tmp = std.testing.tmpDir(.{ .iterate = true });
         defer tmp.cleanup();
-        try tmp.dir.writeFile(io, .{ .sub_path = "main.test.kova", .data = "fn note() {\n    println(\"note\")\n}\n\ntest \"t\" {\n    note()\n}\n" });
+        try tmp.dir.writeFile(io, .{ .sub_path = "main.test.kova", .data = "fn note() {\n    println(\"note\")\n}\n\ntest \"t\" (io: std::Io) {\n    note()\n}\n" });
         try tmp.dir.setFilePermissions(io, "main.test.kova", .fromMode(0o640), .{});
         var env: std.process.Environ.Map = .init(arena);
         var out: Io.Writer.Allocating = .init(arena);

@@ -17,7 +17,8 @@
 //! then `unparsed main.kova` for a file the parser found an error in (a declaration it drops
 //! may hold more), or `broken main.kova` where the first check found none there (an edit
 //! broke it: a bug of that fix), then `passes 2, applied 3, left 1`, the count of edits
-//! applied.
+//! applied, ending in `, 2 other errors` where the last check found errors of other codes:
+//! a file with any error left still fails its check (`Outcome.failed`).
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -29,7 +30,8 @@ pub const cap = 50;
 
 /// What a check gives the passes.
 pub const Checked = struct {
-    /// Sorted, as printed.
+    /// Sorted, as printed; `warning` where it doesn't fail the check, as `kova check` judges
+    /// one in its mode.
     diags: []const diag.Diagnostic,
     /// The files the edits may change, as checked.
     files: []const *const diag.Source,
@@ -44,6 +46,15 @@ pub const Outcome = struct {
     left: usize,
     /// The files that parsed before the edits and don't after.
     broken: usize = 0,
+    /// The errors the last check found, of codes named or not; `other`: of codes not named.
+    errors: usize = 0,
+    other: usize = 0,
+
+    /// Whether the files fail their check after the edits. A diagnostic of a code named that
+    /// is left fails it only where it is an error.
+    pub fn failed(o: Outcome) bool {
+        return o.errors > 0 or o.broken > 0;
+    }
 };
 
 /// A diagnostic with an edit: its code, message and place (an offset in its file), and the edit.
@@ -127,8 +138,16 @@ pub fn run(gpa: Allocator, out: *Writer, codes: []const []const u8, checker: any
                 try out.print("{s} {s}\n", .{ if (was) "unparsed" else "broken", f });
                 if (!was) broken += 1;
             }
-            try out.print("passes {d}, applied {d}, left {d}\n", .{ pass + 1, total, left });
-            return .{ .passes = pass + 1, .applied = total, .left = left, .broken = broken };
+            var errors: usize = 0;
+            var other: usize = 0;
+            for (checked.diags) |d| if (!d.warning) {
+                errors += 1;
+                if (!named(codes, d.name)) other += 1;
+            };
+            try out.print("passes {d}, applied {d}, left {d}", .{ pass + 1, total, left });
+            if (other > 0) try out.print(", {d} other error{s}", .{ other, if (other == 1) "" else "s" });
+            try out.writeAll("\n");
+            return .{ .passes = pass + 1, .applied = total, .left = left, .broken = broken, .errors = errors, .other = other };
         }
         var written: std.ArrayList(Written) = .empty;
         for (checked.files) |src| {
@@ -320,15 +339,15 @@ test "two edits that overlap land over two passes" {
     try std.testing.expectEqualStrings("a b", fake.texts.get("y.kova").?);
 }
 
-test "only the codes named are applied, and one with no edit is named" {
+test "only the codes named are applied, one with no edit is named, and others are counted" {
     var state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer state.deinit();
     const fake = try testRun(&state, &.{ .{ .name = "one", .word = "x", .with = "y" }, .{ .name = "two", .word = "z", .with = "w" }, .{ .name = "bare", .word = "z", .with = "" } }, &.{.{ "f.kova", "xz" }}, &.{ "one", "bare" },
         \\applied 1 f.kova
         \\left f.kova:1:2 [bare] no edit: m
-        \\passes 2, applied 1, left 1
+        \\passes 2, applied 1, left 1, 1 other error
         \\
-    , .{ .passes = 2, .applied = 1, .left = 1 });
+    , .{ .passes = 2, .applied = 1, .left = 1, .errors = 2, .other = 1 });
     try std.testing.expectEqualStrings("yz", fake.texts.get("f.kova").?);
 }
 
@@ -341,7 +360,7 @@ test "a fix that leaves its error is applied once and named" {
         \\left f.kova:1:1 [same] still there after its edit: m
         \\passes 2, applied 1, left 1
         \\
-    , .{ .passes = 2, .applied = 1, .left = 1 });
+    , .{ .passes = 2, .applied = 1, .left = 1, .errors = 1 });
     try std.testing.expectEqual(2, fake.checks);
     try std.testing.expectEqualStrings("q r", fake.texts.get("f.kova").?);
 }
@@ -355,7 +374,7 @@ test "fixes that make each other's errors stop at the cap and are named" {
         \\left f.kova:1:1 [to_b] still there after 50 passes: m
         \\passes 51, applied 50, left 1
         \\
-    , .{ .passes = cap + 1, .applied = cap, .left = 1 });
+    , .{ .passes = cap + 1, .applied = cap, .left = 1, .errors = 1 });
 }
 
 test "an edit that changes two files is applied in both, and one that changes a file it may not is left" {
@@ -369,7 +388,7 @@ test "an edit that changes two files is applied in both, and one that changes a 
         \\left x.kova:1:3 [both] not a file the edits may change: m
         \\passes 2, applied 1, left 1
         \\
-    , .{ .passes = 2, .applied = 1, .left = 1 });
+    , .{ .passes = 2, .applied = 1, .left = 1, .errors = 1 });
     try std.testing.expectEqualStrings("b d", fake.texts.get("x.kova").?);
     try std.testing.expectEqualStrings("b b", fake.texts.get("y.kova").?);
 }
