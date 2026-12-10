@@ -1,4 +1,4 @@
-// Observe the launch boundary at kova_start's first signal(), before the
+// Observe the launch boundary at kova_start's read of SIGPIPE's action, before the
 // runtime intentionally changes SIGPIPE and SIGCHLD for the program's own I/O.
 #define _GNU_SOURCE
 #include <dirent.h>
@@ -68,16 +68,16 @@ static void check_fds(void) {
     }
 }
 
-__sighandler_t signal(int sig, __sighandler_t handler) {
-    static __sighandler_t (*next)(int, __sighandler_t);
-    if (!next) next = dlsym(RTLD_NEXT, "signal");
+int sigaction(int sig, const struct sigaction *restrict act, struct sigaction *restrict old) {
+    static int (*next)(int, const struct sigaction *restrict, struct sigaction *restrict);
+    if (!next) next = dlsym(RTLD_NEXT, "sigaction");
     const char *mask = getenv("PROBE_SIGNALS");
-    if (sig == SIGPIPE && handler == SIG_IGN && mask && is_user_program()) {
+    if (sig == SIGPIPE && act == NULL && mask && is_user_program()) {
         const int signals[] = {SIGPIPE, SIGIO, SIGCHLD};
         const char *const names[] = {"SIGPIPE", "SIGIO", "SIGCHLD"};
         for (unsigned i = 0; i < sizeof signals / sizeof *signals; i++) {
             struct sigaction action;
-            check(sigaction(signals[i], NULL, &action) == 0, names[i]);
+            check(next(signals[i], NULL, &action) == 0, names[i]);
             check(action.sa_handler == ((atoi(mask) & (1 << i)) ? SIG_IGN : SIG_DFL), names[i]);
         }
         if (getenv("PROBE_BLOCKED")) {
@@ -96,5 +96,5 @@ __sighandler_t signal(int sig, __sighandler_t handler) {
         // the Python driver also runs with a deliberate nonzero child status.
         if (getenv("PROBE_EXIT")) _exit(37);
     }
-    return next(sig, handler);
+    return next(sig, act, old);
 }

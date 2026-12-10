@@ -537,12 +537,19 @@ __attribute__((unused)) static void kova_on_fault(int sig, siginfo_t *info, void
     sigaction(sig, &kova_fault_old[sig == SIGBUS], NULL);
 }
 
-// Whether `SIGPIPE` was ignored before start-up ignored it, as under `nohup`'s kin: a child
-// `std::process` starts gets it ignored too, else as the default (`process.h`).
-KOVA_STATE bool kova_sigpipe_ignored;
+// `SIGPIPE`'s handler, which does nothing: a write to a pipe its reader closed fails with
+// `EPIPE` as it would with the signal ignored, and the stream write loop ends the program only
+// for stdout. Caught rather than ignored, as Go's runtime does, because `exec` gives a caught
+// signal back its default but keeps an ignored one: every child this program starts, by
+// `std::process` or by C's `fork` and `exec`, `posix_spawn`, `system` or `popen`, gets the
+// default, so `yes | head` run from here ends as from a shell.
+static void kova_on_pipe(int sig) {
+    (void)sig;
+}
 
 // What start-up does before `main`, or a test, runs. A write to a pipe its reader closed
-// gives `EPIPE` instead; the stream write loop ends the program only for stdout. `SIGCHLD`
+// gives `EPIPE` instead (`kova_on_pipe`), unless whoever started the program ignored `SIGPIPE`,
+// as `nohup`'s kin do: then it stays ignored, for the children too. `SIGCHLD`
 // ignored by whoever started it, which would have the system take every child's end
 // unread, is given back its default, so `std::process` reads how a child ended (Go's
 // runtime catches it alike). A stack overflow is a panic, on the alternate stack.
@@ -556,7 +563,14 @@ KOVA_RT void kova_start(void) {
 #endif
     // Ordinary programs leave dumpability alone.
     if (kova_testing) kova_sys_test_undumpable();
-    kova_sigpipe_ignored = signal(SIGPIPE, SIG_IGN) == SIG_IGN;
+    struct sigaction pipe_action;
+    if (sigaction(SIGPIPE, NULL, &pipe_action) == 0 && pipe_action.sa_handler != SIG_IGN) {
+        memset(&pipe_action, 0, sizeof pipe_action);
+        pipe_action.sa_handler = kova_on_pipe;
+        pipe_action.sa_flags = SA_RESTART | SA_ONSTACK;
+        sigemptyset(&pipe_action.sa_mask);
+        sigaction(SIGPIPE, &pipe_action, NULL);
+    }
     struct sigaction child;
     if (sigaction(SIGCHLD, NULL, &child) == 0 && child.sa_handler == SIG_IGN) signal(SIGCHLD, SIG_DFL);
     struct rlimit limit;

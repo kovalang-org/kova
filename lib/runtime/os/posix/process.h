@@ -420,9 +420,9 @@ static uint8_t kova_process_spawn(pid_t *pid, const char *path, char **argv, str
     if (cwd != NULL) kova_sys_spawn_chdir(&actions, cwd);
     posix_spawnattr_t attr;
     posix_spawnattr_init(&attr);
-    // No signal blocked, whatever this thread blocks; `SIGPIPE`, which start-up ignores, as
-    // the default, unless it was ignored before start-up, as a signal ignored when this
-    // program started stays ignored for its children. A library leaves it as its host has it.
+    // No signal blocked, whatever this thread blocks. `SIGPIPE` needs nothing: `exec` gives the
+    // child its default, as start-up catches it, or keeps it ignored where it was ignored when
+    // this program started (`kova_on_pipe`). A library leaves it as its host has it.
     sigset_t none;
     sigemptyset(&none);
     posix_spawnattr_setsigmask(&attr, &none);
@@ -432,15 +432,6 @@ static uint8_t kova_process_spawn(pid_t *pid, const char *path, char **argv, str
     // opened without close-on-exec, or before setting it, as another thread starts a child,
     // stays out of it.
     flags |= POSIX_SPAWN_CLOEXEC_DEFAULT;
-#endif
-#ifndef KOVA_LIBRARY
-    if (!kova_sigpipe_ignored) {
-        sigset_t pipe_default;
-        sigemptyset(&pipe_default);
-        sigaddset(&pipe_default, SIGPIPE);
-        posix_spawnattr_setsigdefault(&attr, &pipe_default);
-        flags |= POSIX_SPAWN_SETSIGDEF;
-    }
 #endif
     if (own_group) {
         posix_spawnattr_setpgroup(&attr, 0);

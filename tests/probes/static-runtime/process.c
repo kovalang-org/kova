@@ -9,10 +9,13 @@ int main(int argc, char **argv) {
     // The shell may have left SIGCHLD ignored. Kova must restore it before
     // waiting for the child; libc has already set up our argv and environ.
     if (signal(SIGCHLD, SIG_IGN) == SIG_ERR) return 4;
-    rt_start();
     struct sigaction a;
+    if (sigaction(SIGPIPE, NULL, &a) != 0) return 4;
+    const bool pipe_default = a.sa_handler == SIG_DFL;
+    rt_start();
     stack_t alt;
-    if (sigaction(SIGPIPE, NULL, &a) != 0 || a.sa_handler != SIG_IGN ||
+    // SIGPIPE caught by a handler of the runtime's, neither ignored nor the default.
+    if (sigaction(SIGPIPE, NULL, &a) != 0 || a.sa_handler == SIG_IGN || a.sa_handler == SIG_DFL ||
         sigaction(SIGCHLD, NULL, &a) != 0 || a.sa_handler != SIG_DFL ||
         sigaction(SIGSEGV, NULL, &a) != 0 || (a.sa_flags & SA_ONSTACK) == 0 ||
         sigaltstack(NULL, &alt) != 0 || (alt.ss_flags & SS_DISABLE) != 0) return 5;
@@ -24,6 +27,8 @@ int main(int argc, char **argv) {
     if (argc == 2 && strcmp(argv[1], "child") == 0) {
         char cwd[2];
         if (getcwd(cwd, sizeof cwd) == NULL || strcmp(cwd, "/") != 0) return 1;
+        // The parent catches SIGPIPE, so exec gave this child the default.
+        if (!pipe_default) return 1;
         puts("spawned");
         fputs("child stderr\n", stderr);
         return 19;

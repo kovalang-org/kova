@@ -419,7 +419,7 @@ const signals = [_]Signal{
     .{ .variant = "Kill", .c = "SIGKILL", .linux = 9, .macos = 9, .refused = no_hold_kill },
     .{ .variant = "Abort", .c = "SIGABRT", .linux = 6, .macos = 6 },
     .{ .variant = "Alarm", .c = "SIGALRM", .linux = 14, .macos = 14 },
-    .{ .variant = "BrokenPipe", .c = "SIGPIPE", .linux = 13, .macos = 13, .refused = "start-up owns it and ignores it, so a write that nothing reads fails as the write's own error" },
+    .{ .variant = "BrokenPipe", .c = "SIGPIPE", .linux = 13, .macos = 13, .refused = "start-up owns it, so a write that nothing reads fails as the write's own error" },
     .{ .variant = "User1", .c = "SIGUSR1", .linux = 10, .macos = 30 },
     .{ .variant = "User2", .c = "SIGUSR2", .linux = 12, .macos = 31 },
     .{ .variant = "Pause", .c = "SIGSTOP", .linux = 19, .macos = 17, .refused = no_hold_pause },

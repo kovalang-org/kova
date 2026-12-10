@@ -11,7 +11,8 @@
 #include <sys/socket.h>
 
 #ifndef MSG_NOSIGNAL
-// Start-up ignores `SIGPIPE`, so a write to a peer that has gone fails with `EPIPE` anyway.
+// Start-up catches `SIGPIPE` with a handler that does nothing, so a write to a peer that has
+// gone fails with `EPIPE` anyway.
 #define MSG_NOSIGNAL 0
 #endif
 
