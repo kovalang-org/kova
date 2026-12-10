@@ -22,8 +22,9 @@ import subprocess
 import sys
 
 SEMVER = re.compile(r'([0-9]+)\.([0-9]+)\.([0-9]+)(-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?')
-NOTES = ('Unpack the archive of your platform and run `kova` from the directory it makes; the README\'s "Try it" '
-         'shows the line for each. SHA256SUMS lists each archive\'s SHA-256.')
+NOTES = ('Install or update with `curl -fsSL https://raw.githubusercontent.com/kovalang-org/kova/main/install.sh | sh`, '
+         'or unpack the archive of your platform and run `kova` from the directory it makes (keep `kova-runtime/` '
+         'beside it). SHA256SUMS lists each archive\'s SHA-256.')
 
 
 def parse(version):
