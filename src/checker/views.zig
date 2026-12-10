@@ -2754,8 +2754,9 @@ pub fn narrowestFit(levels: []const Type, param: Type, params: []const Signature
 }
 
 /// The call `e` of the function `sig` as it should be written: with `->` before its name
-/// when it is declared on a `mut` value, and `mut` before each argument for a `mut`
-/// parameter and before no other.
+/// when it is declared on a `mut` value, `mut` before each argument for a `mut`
+/// parameter and before no other, and `own` before a place an `own` parameter takes
+/// unless it holds plain data (see `ownedPlace`).
 pub fn fixedCall(c: *Checker, e: *const ast.Expr, sig: Signature) ![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     var params = sig.params;
@@ -2776,7 +2777,7 @@ pub fn fixedCall(c: *Checker, e: *const ast.Expr, sig: Signature) ![]const u8 {
                 try out.print(c.arena, "{s}.{s}", .{ object.kind.name, call.name.text });
             } else {
                 // A value the function takes with `own` is marked, `(own p).keep()`.
-                const own = params[0].own and ownMark(call.object) == null and !c.isPlain(params[0].type) and (try c.pathOf(call.object)).local != null;
+                const own = try ownedPlace(c, params[0], call.object);
                 const object_text = if (own) try c.print("(own {s})", .{c.source(call.object)}) else c.source(call.object);
                 try out.print(c.arena, "{s}{s}{s}", .{ object_text, if (sig.arrow()) "->" else ".", call.name.text });
                 params = params[1..];
@@ -2792,11 +2793,24 @@ pub fn fixedCall(c: *Checker, e: *const ast.Expr, sig: Signature) ![]const u8 {
         const with_mut = k < params.len and params[k].mut;
         // A place an `own` parameter takes is marked: `take(own s)` (design/memory.md, Names
         // for places).
-        const with_own = k < params.len and params[k].own and ownMark(inner) == null and !c.isPlain(params[k].type) and (try c.pathOf(inner)).local != null;
+        const with_own = k < params.len and try ownedPlace(c, params[k], inner);
         try out.print(c.arena, "{s}{s}{s}", .{ if (k > 0) ", " else "", if (with_mut) "mut " else if (with_own) "own " else "", c.source(if (with_mut) pastOwn(inner) else inner) });
     }
     try out.append(c.arena, ')');
     return out.items;
+}
+
+/// Whether `arg`, passed for `param` with no mark, is a place of a local that the fix
+/// marks `own`: `param` is `own`, and the place's value isn't plain data, which is copied
+/// with no word. The place's own type decides, as a parameter of a generic function, `T`,
+/// doesn't say whether a `u32` or a `List<u8>` stands for it; a place of no known type
+/// leaves it to `param`.
+fn ownedPlace(c: *Checker, param: Signature.Param, arg: *const ast.Expr) !bool {
+    if (!param.own or ownMark(arg) != null) return false;
+    const path = try c.pathOf(arg);
+    if (path.local == null) return false;
+    const t = pathType(c, path) orelse .err;
+    return !c.isPlain(if (t == .err) param.type else t);
 }
 
 /// The fix for `arg`, a place of local `i` passed without `mut` where it is borrowed with
