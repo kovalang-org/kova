@@ -915,6 +915,7 @@ const Native = struct {
             .scalar_float = p.release,
             .schedule_float = p.release and !p.system_link and p.sanitizer == .none,
             .block_layout = p.release,
+            .read_seed = !p.library,
         }, &n.rows);
         defer n.rows.recycle(&selected);
         const mode: @import("allocate.zig").Mode = if (p.release) .full else .fast;

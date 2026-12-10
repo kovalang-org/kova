@@ -31,18 +31,20 @@ pub fn resolver(rt: *Runtime) image.Resolver {
     return .{ .context = rt, .lookup = resolve };
 }
 
-/// Generated code imports functions only: an import binds to code of the
-/// runtime or a module of `std`'s C, never to its data or thread-local storage.
+/// Generated code imports functions, and one word of data, the hash seed it reads: an import
+/// binds to code of the runtime or a module of `std`'s C, never to other data or thread-local
+/// storage. An image that hashes has the seed set before its entry runs.
 fn resolve(context: ?*anyopaque, name: image.Name, storage: image.Storage) image.Error!image.Binding {
     const rt: *Runtime = @ptrCast(@alignCast(context.?));
     if (storage != .ordinary) return error.Unsupported;
     const handle = if (std.mem.startsWith(u8, name.scope, names.std_c_prefix))
         try rt.stdHandle(name.scope[names.std_c_prefix.len..])
     else if (std.mem.eql(u8, name.scope, "runtime")) rt.handle else return error.Unsupported;
-    if (handle == rt.handle and (std.mem.eql(u8, name.spelling, "kova_os_hash_seed") or
+    const seed = handle == rt.handle and std.mem.eql(u8, name.spelling, names.hash_seed.spelling);
+    if (seed or handle == rt.handle and (std.mem.eql(u8, name.spelling, "kova_os_hash_seed") or
         std.mem.eql(u8, name.spelling, "kova_os_hash_bytes"))) rt.uses_hash = true;
     const address = @intFromPtr(std.c.dlsym(handle, name.spelling) orelse return error.Unsupported);
-    if (!try rt.inCode(address)) return error.Unsupported;
+    if (!seed and !try rt.inCode(address)) return error.Unsupported;
     return .{ .ordinary = address };
 }
 

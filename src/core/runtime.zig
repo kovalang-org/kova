@@ -136,6 +136,10 @@ pub fn shape(rt: G.Runtime) G.Shape {
     return .{ .params = params, .result = result, .foreign = true };
 }
 
+/// The word of the runtime's that holds the hash seed, which a body reads where it lies
+/// (`mir.Options.read_seed`) instead of calling `hash_seed`'s function.
+pub const seed = @import("../native/symbols.zig").hash_seed;
+
 pub fn name(rt: G.Runtime, hosted: bool) image.Name {
     if (os.binding(rt)) |entry| return entry.symbol;
     return switch (rt) {

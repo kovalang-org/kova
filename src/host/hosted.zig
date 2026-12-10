@@ -169,7 +169,7 @@ test "reject a fixup that crosses its section boundary" {
     }, .{}));
 }
 
-test "the hosted resolver binds runtime functions and no data or thread-local storage" {
+test "the hosted resolver binds runtime functions, the hash seed, and no other data or thread-local storage" {
     if (native_target == null) return error.SkipZigTest;
     var rt = try Runtime.openPath(test_runtime, .dev);
     defer rt.close();
@@ -190,6 +190,11 @@ test "the hosted resolver binds runtime functions and no data or thread-local st
     // The C library's code and the runtime's are known now; their data is still no function.
     for ([_][:0]const u8{ "kova_testing", "kova_caller", "environ" }) |symbol|
         try std.testing.expectError(error.Unsupported, resolver.lookup(resolver.context, names.runtime(symbol), .ordinary));
+    // The one word of data code reads, which marks the image as one that hashes.
+    try std.testing.expect(!rt.uses_hash);
+    const seed = try resolver.lookup(resolver.context, names.runtime("kova_hash_seed"), .ordinary);
+    try std.testing.expectEqual(@intFromPtr(std.c.dlsym(rt.handle, "kova_hash_seed").?), seed.ordinary);
+    try std.testing.expect(rt.uses_hash);
     // A table with no room starts over with the next object's segments, all of them.
     @memset(&rt.code, .{ 0, 0 });
     rt.code_len = rt.code.len - 1;

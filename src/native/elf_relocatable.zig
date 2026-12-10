@@ -145,7 +145,7 @@ pub fn write(a: Allocator, fragments: []const image.Fragment, names: Names, w: *
     }
     for (fragments, indexes) |f, ids| for (f.symbols, ids) |s, *id| {
         if (s.linkage != .imported) continue;
-        // Generated code imports functions only, never thread-local storage.
+        // Generated code imports functions and the hash seed's word, never thread-local storage.
         if (s.storage != .ordinary) return error.InvalidImage;
         const n = s.linkage.imported;
         if (bindings.get(n)) |bound| {

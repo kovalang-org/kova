@@ -221,9 +221,10 @@ pub const Layout = struct {
                     switch (bound.resolve(.{ .fragment = ref.fragment, .symbol = rel.symbol })) {
                         .section => |dest| {
                             const into = bound.objects[dest.fragment].object;
-                            // Generated code imports functions only: never data or
-                            // thread-local storage of the runtime or libc.
+                            // Generated code imports functions only, and the hash seed's word:
+                            // never other data or thread-local storage of the runtime or libc.
                             if (m.object.sections.len == 0 and into.sections.len != 0 and f.symbols[rel.symbol].linkage == .imported and
+                                !(image.NameContext{}).eql(f.symbols[rel.symbol].linkage.imported, @import("symbols.zig").hash_seed) and
                                 into.fragment.sections[into.fragment.symbols[dest.symbol].range().?.section].permissions != .code) return error.InvalidImage;
                             try l.markTarget(a, &queue, into, dest, rel, s.permissions);
                         },

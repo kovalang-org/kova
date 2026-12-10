@@ -1213,6 +1213,7 @@ pub const Plan = struct {
             entry_name,                 runtime("kova_panic"),
             runtime("kova_index_fail"), runtime("kova_native_slice_fail"),
         };
+        if (!p.library and eq.eql(@import("runtime.zig").seed, n)) return true;
         for (fixed) |name| if (eq.eql(name, n)) return true;
         const runtime_names = if (p.hosted()) &hosted_runtime_names else &written_runtime_names;
         if (std.sort.binarySearch(image.Name, runtime_names, n, bindingOrder) != null) return true;

@@ -382,9 +382,10 @@ __attribute__((unused)) static kova_string kova_read_string(const void *p) {
     return (kova_string){b, n, n + 1};
 }
 
-// The seed for standard library hashing. Programs set it at startup, tests to their own seed;
-// libraries initialize it on the first call to `kova_os_hash_seed` or `kova_os_hash_bytes`.
-KOVA_STATE uint64_t kova_hash_seed;
+// The seed for standard library hashing. Programs set it at startup, tests to their own seed,
+// before any body runs, and their code reads this word itself; libraries initialize it on the
+// first call to `kova_os_hash_seed` or `kova_os_hash_bytes`, which their code makes instead.
+KOVA_RT uint64_t kova_hash_seed;
 // Four keys drawn from the seed when it is set, for `kova_os_hash_bytes`.
 KOVA_STATE uint64_t kova_hash_keys[4];
 

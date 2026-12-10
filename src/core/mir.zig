@@ -285,6 +285,8 @@ pub const Op = union(enum) {
     /// the call's `quads` are the next of the body's (`Quads.args`).
     foreign_call: struct { callee: G.Import, record: ?Parts = null, quads: u8 = 0 },
     runtime_call: G.Runtime,
+    /// The runtime's hash seed, a word read where it lies (`Options.read_seed`).
+    hash_seed,
     data_addr: []const u8,
     static_addr: *const G.Static,
     sym_addr: G.Callback,
@@ -504,6 +506,10 @@ pub const Options = struct {
     /// Rotate loops and pass through blocks that only jump on (`block_order.zig`);
     /// otherwise blocks go in the graph's order.
     block_layout: bool = false,
+    /// Read the hash seed where the runtime keeps it, a load, not a call: everywhere start-up
+    /// sets it before any body runs. A library, which C may call first, keeps the call, which
+    /// sets it on the first read.
+    read_seed: bool = false,
 };
 
 pub const Rows = struct {
@@ -1358,6 +1364,8 @@ fn noteAccess(m: *Func, g: *const G.Graph, inst: usize) !void {
 
 fn selectInst(m: *Func, g: *const G.Graph, defs: []const ?*const G.Op, i: *const G.Inst, frame: *FrameValues, options: Options) !void {
     const dst = if (i.result) |v| inReg(v) else null;
+    if (options.read_seed) if (i.op == .runtime_call and i.op.runtime_call.callee == .hash_seed)
+        return m.add(.hash_seed, &.{}, dst, 0);
     switch (i.op) {
         .call, .call_indirect, .foreign_call, .runtime_call, .mem_fill => frame.clear(),
         else => {},

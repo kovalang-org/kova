@@ -277,6 +277,7 @@ pub fn fragment(out: std.mem.Allocator, m: *const M.Func, name: image.Name, bind
             .data_addr => |data| try e.text(X.gpr(dst), data),
             .static_addr => |data| try e.static(X.gpr(dst), data.*),
             .runtime_call => |rt| try e.call(@import("runtime.zig").name(rt, bindings.hosted), e.pic),
+            .hash_seed => try e.hashSeed(X.gpr(dst)),
             .foreign_call => |c| {
                 const callee = bindings.imports[@backingInt(c.callee)];
                 if (e.pic) {
@@ -630,6 +631,18 @@ const Emit = struct {
         const n = w.symbols.items.len;
         try w.symbols.append(w.e.a, .{ .linkage = .{ .imported = name } });
         try w.symbolAddress(reg, n);
+    }
+    /// The runtime's hash seed, a load of its word: the runtime is linked into a written
+    /// program, and an image in memory reaches its shared object by rel32, as its calls do.
+    fn hashSeed(w: *Emit, reg: Reg) !void {
+        try w.symbols.append(w.e.a, .{ .linkage = .{ .imported = @import("runtime.zig").seed } });
+        try w.fixups.append(w.e.a, .{
+            .section = 0,
+            .offset = try w.e.ripAddress(reg, true),
+            .symbol = w.symbols.items.len - 1,
+            .kind = Kind.rel32.tag(),
+            .addend = -4,
+        });
     }
     /// Position-independent code reads another module's function address from the GOT.
     fn foreignAddress(w: *Emit, reg: Reg, name: image.Name) !void {

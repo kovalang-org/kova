@@ -437,6 +437,7 @@ pub fn fragment(out: std.mem.Allocator, m: *const M.Func, name: image.Name, bind
                     const callee = @import("runtime.zig").name(rt, bindings.hosted);
                     try e.call(callee);
                 },
+                .hash_seed => try e.hashSeed(dst),
                 // Every chunk is read before any is written: the ranges may overlap.
                 .copy => |bytes| for (0..2) |pass| for (0..bytes / 16) |k| {
                     const load = pass == 0;
@@ -614,6 +615,8 @@ const Emit = struct {
     jumps: std.ArrayList(struct { at: usize, to: G.Block }) = .empty,
     data: std.ArrayList(u8) = .empty,
     data_alignment: u32 = 1,
+    /// The data's word holding the hash seed's address, once a read needs it (`hashSeed`).
+    seed_slot: ?usize = null,
     symbols: std.ArrayList(image.Symbol) = .empty,
     fixups: std.ArrayList(image.Fixup) = .empty,
 
@@ -1103,6 +1106,26 @@ const Emit = struct {
         const n = w.symbols.items.len;
         try w.symbols.append(w.e.a, .{ .linkage = .{ .imported = name } });
         try w.symbolAddress(reg, n);
+    }
+
+    /// The runtime's hash seed, loaded through a word of the data that holds its address:
+    /// an image in memory is at no fixed distance from the runtime's shared object, which
+    /// only a doubleword's fixup reaches (`relocate.trampoline`), and a written image binds
+    /// the word as any other.
+    fn hashSeed(w: *Emit, reg: Reg) !void {
+        const slot = w.seed_slot orelse slot: {
+            w.data_alignment = @max(w.data_alignment, 8);
+            const offset = std.mem.alignForward(usize, w.data.items.len, 8);
+            try w.data.appendNTimes(w.e.a, 0, offset + 8 - w.data.items.len);
+            try w.symbols.append(w.e.a, .{ .linkage = .{ .imported = @import("runtime.zig").seed } });
+            try w.fixups.append(w.e.a, .{ .section = 1, .offset = offset, .symbol = w.symbols.items.len - 1, .kind = Kind.abs64.tag() });
+            w.seed_slot = try w.dataSymbol(offset, 8);
+            break :slot w.seed_slot.?;
+        };
+        try w.fixups.append(w.e.a, .{ .section = 0, .offset = try w.e.adrp(reg), .symbol = slot, .kind = Kind.adr_prel_pg_hi21.tag() });
+        try w.fixups.append(w.e.a, .{ .section = 0, .offset = w.e.at(), .symbol = slot, .kind = Kind.ldst64_abs_lo12_nc.tag() });
+        try w.e.memoryScaled(.load, .b8, reg, reg, 0);
+        try w.e.memoryScaled(.load, .b8, reg, reg, 0);
     }
 
     /// `adrp` + `add`: a PC-relative address within ±4 GiB.
