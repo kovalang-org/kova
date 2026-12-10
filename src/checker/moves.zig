@@ -120,9 +120,19 @@ pub fn ownsJudged(c: *Checker, stmts: []const ast.Stmt, errors: usize) !void {
     try ast.walk(stmts, &v);
 }
 
-/// Whether move `m` is a channel end's `close()`.
-fn closedEnd(m: Move) bool {
-    return std.mem.eql(u8, m.into, "into `std::Sender<T>.close`") or std.mem.eql(u8, m.into, "into `std::Receiver<T>.close`");
+/// Whether a take `into` a call is a channel end's `close()`.
+fn closedInto(into: []const u8) bool {
+    return std.mem.eql(u8, into, "into `std::Sender<T>.close`") or std.mem.eql(u8, into, "into `std::Receiver<T>.close`");
+}
+
+/// The name of the call that ends a value of type `ty` taken `into` it: a channel end's
+/// `close`, or `ended`, a function of the mark `#used_up` on `ty`, as `finish`; null for
+/// any other take. A fix there never offers a copy: the copy would be ended, and the
+/// value itself left open.
+fn enderName(c: *Checker, into: []const u8, ended: ?Ender, ty: Type) ?[]const u8 {
+    if (closedInto(into)) return "close";
+    if (ended) |e| if (c.usedUpOf(ty) != null) return e.name;
+    return null;
 }
 
 /// Where a moved value went, for the error at a later use.
@@ -651,8 +661,9 @@ pub fn checkMark(c: *Checker, e: *const ast.Expr, v: *C.Expr, sink: Sink, errors
 }
 
 /// Reports `x`, a place whose value of type `t` is taken to `sink` with no `own` before
-/// it. The fix writes the word, `own x`, or `(own x).f()` on the value a call is made on;
-/// where the place is read after, the `moved` error there gives this one the copy
+/// it. The fix writes the word, `own x`, or `(own x).f()` on the value a call is made on,
+/// and names a copy that keeps `x`, but where the call ends the value (`enderName`); where
+/// the place is read after, the `moved` error there gives this one the copy
 /// (`usedAfterTake`).
 fn unmarkedTake(c: *Checker, x: *const ast.Expr, t: Type, sink: Sink) !void {
     // Recovery may have taken a value that turns out to copy once its field is fixed.
@@ -660,6 +671,8 @@ fn unmarkedTake(c: *Checker, x: *const ast.Expr, t: Type, sink: Sink) !void {
     const text = c.source(x);
     const keep = if (sink.string_from)
         try c.print("; to keep `{s}`, {s}", .{ text, try @import("operators.zig").stringOverAlternatives(c, text) })
+    else if (enderName(c, sink.into, sink.ended, t) != null)
+        ""
     else if (try copyOf(c, text, t)) |y|
         try c.print("; to keep `{s}`, give a copy: `{s}`", .{ text, y })
     else
@@ -1386,9 +1399,11 @@ pub fn around(c: *Checker, span: [2]u32, start: u32, end: u32, middle: []const u
 
 /// The fix that moves a copy of the value at `start..end`, of type `ty`, to `sink`:
 /// "move a copy: `keep(s.clone())`" (see `withCopy`), or a slice's (see `sliceCopy`). Null when `ty` has no `clone`,
-/// as a file or a value that holds one: each fix that offers a copy comes from here,
-/// so none offers one that is `no-clone`.
+/// as a file or a value that holds one, or where `sink` ends the value (`enderName`):
+/// each fix that offers a copy comes from here, so none offers one that is `no-clone`,
+/// or one that a `close` would end, leaving the value itself open.
 fn copyFix(c: *Checker, start: u32, end: u32, sink: Sink, ty: Type) !?[]const u8 {
+    if (enderName(c, sink.into, sink.ended, ty) != null) return null;
     if (sink.string_from) return try @import("operators.zig").stringOverAlternatives(c, c.src.text[start..end]);
     if (try sliceCopy(c, start, end, sink, ty)) |copy| return copy;
     return try c.print("move a copy: `{s}`", .{try withCopy(c, start, end, sink.span, ty) orelse return null});
@@ -1491,23 +1506,28 @@ fn givenAway(c: *Checker, name: []const u8, after: []const ast.Stmt) bool {
 }
 
 /// The fix for moving `e`, of type `ty`, to `sink`, out of a place that only borrows it,
-/// where no other fix is left: `copyFix`, or where `ty` has no copy, "pass `f` where
-/// it is used instead: an `fs::FileReader` has no copy".
+/// where no other fix is left: `copyFix`; where the sink ends the value, "call `close`
+/// on `tx` where it is owned instead"; or where `ty` has no copy, "pass `f` where it is
+/// used instead: an `fs::FileReader` has no copy".
 fn copyOrBorrow(c: *Checker, e: *const ast.Expr, sink: Sink, ty: Type) ![]const u8 {
     if (try copyFix(c, e.start, e.end, sink, ty)) |copy| return copy;
+    const x = c.source(e);
+    if (enderName(c, sink.into, sink.ended, ty)) |name| return c.print("call `{s}` on `{s}` where it is owned instead: on a copy, `{s}` would leave `{s}` open", .{ name, x, name, x });
     return c.print("pass `{s}` where it is used instead: {s}", .{ c.source(e), (try noCopy(c, ty)).? });
 }
 
 /// The fix for a use, after move `m` of `moved`, of type `ty`, of `moved` or of `used`,
 /// which held it: "to keep `s`, move a copy: `keep(s.clone())`", with `keep` what the
-/// copy keeps; or where `ty` has no copy, "an `fs::FileReader` has no copy: pass `f` on
-/// line 4 instead, or move it after its last use", a borrow where the move is into a
-/// function the program declares. Each is written in backticks. The take's own error, a
-/// missing `own`, gets a fix that keeps the value too (`usedAfterTake`).
+/// copy keeps; where the move ends the value, as `close`, "`close` ends `tx`: call it
+/// after its last use"; or where `ty` has no copy, "an `fs::FileReader` has no copy:
+/// pass `f` on line 4 instead, or move it after its last use", a borrow where the move
+/// is into a function the program declares. Each is written in backticks. The take's own
+/// error, a missing `own`, gets a fix that keeps the value too (`usedAfterTake`).
 pub fn keepCopyFix(c: *Checker, keep: []const u8, moved: []const u8, used: ?[]const u8, m: Move, ty: Type) ![]const u8 {
     try usedAfterTake(c, m, ty);
-    if (try copyFix(c, m.at, m.end, .{ .into = m.into, .span = m.span, .string_from = m.string_from }, ty)) |copy| return c.print("to keep {s}, {s}", .{ keep, copy });
+    if (try copyFix(c, m.at, m.end, .{ .into = m.into, .span = m.span, .ended = m.ended, .string_from = m.string_from }, ty)) |copy| return c.print("to keep {s}, {s}", .{ keep, copy });
     const last = if (used) |u| try c.print("the last use of {s}", .{u}) else "its last use";
+    if (enderName(c, m.into, m.ended, ty)) |name| return c.print("`{s}` ends {s}: call it after {s}", .{ name, moved, last });
     if (!m.could_borrow) return c.print("{s}: move {s} after {s}", .{ (try noCopy(c, ty)).?, moved, last });
     return c.print("{s}: pass {s} on line {d} instead, or move it after {s}", .{ (try noCopy(c, ty)).?, moved, c.lineOf(m.at), last });
 }
@@ -1526,8 +1546,7 @@ fn usedAfterTake(c: *Checker, m: Move, ty: Type) !void {
     const x = c.src.text[m.at..m.end];
     // `own x`, or `(own x)` on the value a call is made on.
     const written = d.edit[0].text;
-    const ender: ?[]const u8 = if (closedEnd(m)) "close" else if (m.ended != null and c.usedUpOf(ty) != null) m.ended.?.name else null;
-    const fix: Checker.Fix = if (ender) |name|
+    const fix: Checker.Fix = if (enderName(c, m.into, m.ended, ty)) |name|
         .{ .text = try c.print("`{s}` is used after this, and `{s}` ends it: end it after its last use, with `{s}` there", .{ x, name, written }) }
     else if (m.string_from)
         .{ .text = try @import("operators.zig").stringOverAlternatives(c, x) }
@@ -1590,7 +1609,7 @@ pub fn reportMoved(c: *Checker, i: u32, at: u32, m: Move, earlier_pass: bool) !v
     try c.ownership.reported_moves.append(c.arena, moveKey(i, m.at));
     const l = c.locals.items[i];
     try usedAfterTake(c, m, l.type);
-    if (closedEnd(m)) return c.reportClosed(at, l.name, m, earlier_pass);
+    if (closedInto(m.into)) return c.reportClosed(at, l.name, m, earlier_pass);
     if (m.ended) |by| if (c.usedUpOf(l.type)) |u| return c.reportEnded(at, l, m, u, by, earlier_pass);
     // Recovery tracks a move even if the type only moves because a field erred.
     // Don't tell the writer to repair a move that may turn out to be a copy.
@@ -1677,7 +1696,7 @@ pub fn reportPart(c: *Checker, i: u32, at: u32, p: PartMove, names: []const []co
         try c.reportFix(at, "moved", message, fix);
         return true;
     }
-    if (closedEnd(m)) {
+    if (closedInto(m.into)) {
         try usedAfterTake(c, m, p.type);
         try c.reportClosed(at, c.src.text[m.at..m.end], m, earlier_pass);
         return false;
