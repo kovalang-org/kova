@@ -366,6 +366,7 @@ pub fn choiceStmt(c: *Checker, e: *const ast.Expr) !?C.Stmt {
         c.block_start = scope;
         if (h == .match and k < h.match.tests.len) if (h.match.tests[k]) |t| try c.enter(t, true);
         if (h == .match) try narrowArm(c, e, h.match, k);
+        if (h == .match) try refusedBindings(c, e.kind.match.arms[k]);
         var out: std.ArrayList(C.Stmt) = .empty;
         const in_match_arm = c.match.in_arm;
         c.match.in_arm = in_match_arm or h == .match;
@@ -388,6 +389,30 @@ pub fn choiceStmt(c: *Checker, e: *const ast.Expr) !?C.Stmt {
         .@"if" => |conds| .{ .@"if" = .{ .conds = conds, .blocks = blocks } },
         .match => |m| .{ .match = try matchOf(c, m.checked orelse return null, blocks) },
     };
+}
+
+/// Declares the names the arm's patterns would bind in another language, as `w` and `h`
+/// of Rust's `Shape.Rect(w, h)` or Rust's catch-all `n`: no pattern binds a name, so the
+/// pattern has had its error, and each is a local with an error type, whose uses in the
+/// arm add none. Any other name in the arm is checked as ever. A name declared before,
+/// or a constant, keeps its meaning.
+fn refusedBindings(c: *Checker, arm: ast.Match.Arm) !void {
+    for (arm.patterns) |p| if (p.kind == .value) try wouldBind(c, p.kind.value);
+}
+
+fn wouldBind(c: *Checker, e: *const ast.Expr) !void {
+    const x = stripParens(e);
+    switch (x.kind) {
+        // A path, as `c::EAGAIN`, names what a module declares.
+        .name => |n| if (!std.mem.eql(u8, n, "_") and std.mem.indexOf(u8, n, "::") == null and !ast.isTypeShaped(n) and c.findLocal(n) == null and c.findConst(n) == null) {
+            try c.appendLocal(.{ .name = n, .type = .err, .start = x.start, .line = c.lineOf(x.start), .mutable = true, .param = false, .discard = true, .block_start = c.block_start });
+        },
+        .call => |call| for (call.args) |a| try wouldBind(c, a),
+        .method_call => |call| for (call.args) |a| try wouldBind(c, a),
+        .struct_lit => |lit| for (lit.fields) |f| try wouldBind(c, f.value),
+        .tuple, .array_lit => |xs| for (xs) |a| try wouldBind(c, a),
+        else => {},
+    }
 }
 
 /// Notes that arm `k` of the match `e` narrows its subject to one variant, when it does.
@@ -993,9 +1018,18 @@ const ArmReferences = struct {
     }
 };
 
-fn removedHabits(c: *Checker, e: *const ast.Expr, m: ast.Match, t: Type, old_mut: ?u32) !bool {
+/// What `removedHabits` found: none, or a form it reported, after which the arms are
+/// checked, or not.
+const Removed = enum { none, check_arms, skip_arms };
+
+/// Reports `match mut` and destructuring patterns. The arms of a destructuring match are
+/// still checked, with its patterns as their variants, unless a pattern compares a field:
+/// that arm is rewritten with the arms beside it, as an `if` in one arm of its variant.
+fn removedHabits(c: *Checker, e: *const ast.Expr, m: ast.Match, t: Type, old_mut: ?u32) !Removed {
     var destructuring = false;
     var needs_payload = false;
+    // The first field a pattern compares with a value, as `unit: "kg"`.
+    var tested: ?ast.FieldInit = null;
     var at = old_mut orelse e.start;
     for (m.arms) |arm| for (arm.patterns) |pat| {
         if (pat.kind != .value) continue;
@@ -1006,9 +1040,12 @@ fn removedHabits(c: *Checker, e: *const ast.Expr, m: ast.Match, t: Type, old_mut
         for (p.kind.struct_lit.fields) |f| {
             const v = stripParens(f.value);
             if (v.kind != .name or !std.mem.eql(u8, v.kind.name, "_")) needs_payload = true;
+            // A constant compares too, as Rust's does.
+            const compares = v.kind != .name or ast.isTypeShaped(v.kind.name) or c.findConst(v.kind.name) != null;
+            if (compares and tested == null) tested = f;
         }
     };
-    if (old_mut == null and !destructuring) return false;
+    if (old_mut == null and !destructuring) return .none;
     const source = c.source(stripParens(m.subject));
     const path = (try c.pathOf(m.subject)).narrowable();
     const name_first = path.local == null and (needs_payload or old_mut != null);
@@ -1054,6 +1091,12 @@ fn removedHabits(c: *Checker, e: *const ast.Expr, m: ast.Match, t: Type, old_mut
     const instruction = if (name_first)
         (if (old_mut != null) "bind a writable `let slot: mut T = mut …` first, then write `match slot` and use `slot.field` in its variant arm" else "name the subject in a `let` first, then match that name and use its fields in the variant arm")
     else if (old_mut != null) "write `match` without `mut` and use the writable subject's fields in the variant arm" else "remove the pattern's braces and read the fields through the subject inside its single-variant arm";
+    // Dropping the comparison with the braces would widen the arm to the whole variant.
+    if (tested) |f| {
+        try c.report(at, code, message, try c.print("{s}; a comparison of a field moves into the arm as an `if`, as `if {s}.{s} == {s} {{`, and the arms of one variant become one", .{ instruction, new_name, f.name.text, c.source(stripParens(f.value)) }));
+        return .skip_arms;
+    }
+    const removed: Removed = if (old_mut != null) .skip_arms else .check_arms;
     if (changed) {
         try c.report(at, code, message, try c.print("{s}; the arm changes `{s}`, so read each field it needs after that into a `let` before the change", .{ instruction, new_name }));
     } else if (sure and edits.items.len > 0) {
@@ -1062,7 +1105,7 @@ fn removedHabits(c: *Checker, e: *const ast.Expr, m: ast.Match, t: Type, old_mut
         fix.text = instruction;
         try c.reportFix(at, code, message, fix);
     } else try c.report(at, code, message, instruction);
-    return true;
+    return removed;
 }
 
 /// Complete the parser's advice for recovery nodes whose source and bindings permit an edit.
@@ -1198,7 +1241,7 @@ fn matchArms(c: *Checker, e: *const ast.Expr) !MatchParts {
         }
         return .{ .checked = null, .habit = true };
     }
-    if (try removedHabits(c, e, m, subject.type, old_mut)) return .{ .checked = null, .habit = true };
+    if (try removedHabits(c, e, m, subject.type, old_mut) == .skip_arms) return .{ .checked = null, .habit = true };
     var t = subject.type;
     if (t == .err) {
         try openRanges(c, m);
@@ -1297,7 +1340,12 @@ fn matchArms(c: *Checker, e: *const ast.Expr) !MatchParts {
         alts.* = states;
         arm_live.* = false;
         // A guard has had the parser's error, and plays no part in what the arm matches.
-        if (arm.guard) |g| _ = try c.expr(g, .bool);
+        if (arm.guard) |g| {
+            const scope = c.locals.items.len;
+            try refusedBindings(c, arm);
+            _ = try c.expr(g, .bool);
+            c.closeScope(scope);
+        }
         // Check every alternative for coverage.
         for (arm.patterns, 0..) |pat, n| {
             const line = c.src.lineCol(pat.start).line;
@@ -1845,20 +1893,67 @@ fn variantPattern(c: *Checker, e: *const ast.Expr, s: u32, subject: *const ast.E
                 if (t == .err) return .bad;
                 if (t != Type.ofNamed(s)) return notAPattern(c, e.start, c.source(e), Type.ofNamed(s));
                 const v = info.variant(call.name.text).?;
-                const r = info.variantRecord(v);
-                const full = try c.named(r);
-                const message = try c.print("`{s}` is a variant, not a function: a pattern is just the variant name", .{full});
-                if (call.args.len == 0) {
-                    try c.reportEdit(call.name.start, "variant-call", message, .of(e, full));
-                } else {
-                    try c.report(call.name.start, "variant-call", message, try c.print("write `{s}`, then read any fields through the match subject inside the arm", .{full}));
-                }
-                return onePattern(v);
+                return variantCall(c, e, call.name.start, try c.print("`{s}` is a variant, not a function: a pattern is just the variant name", .{try c.named(info.variantRecord(v))}), v, s, call.args, subject);
             }
+        },
+        // The same with the variant alone, `Circle(r)`, as after Rust's `use Shape::*`.
+        .call => |call| if (info.variant(call.callee.text)) |v| if (c.findLocal(call.callee.text) == null) {
+            return variantCall(c, e, call.callee.start, try c.print("`{s}` is a variant of `{s}`, not a function: a pattern is just the variant's full name", .{ call.callee.text, try c.named(info) }), v, s, call.args, subject);
+        },
+        // A destructuring `Shape.Circle{ r: x }`, which `removedHabits` has reported: it
+        // matches as its variant, so the arm is still checked.
+        .struct_lit => |lit| if (lit.variant) |variant| if (c.findLocal(lit.type_name.text) == null and c.namesType(lit.type_name.text)) {
+            const t = try c.resolveType(lit.type_name);
+            if (t == Type.ofNamed(s)) if (info.variant(variant.text)) |v| return onePattern(v);
         },
         else => {},
     }
     return notAPattern(c, e.start, c.source(e), Type.ofNamed(s));
+}
+
+/// Reports the pattern `e`, a call of the variant `v` of the enum `s` with `args`, as
+/// Rust's tuple variant is matched, and gives what it matches. Its fields are read
+/// through the narrowed subject. The edit only drops what binds nothing: which field
+/// each name meant is the writer's guess, and a wrong guess between two fields of one
+/// type would still compile. A value it compares, as `0` in `Shape.Circle(0)`, matches
+/// part of the variant, so the arm matches no values its neighbours are checked against.
+fn variantCall(c: *Checker, e: *const ast.Expr, at: u32, message: []const u8, v: u32, s: u32, args: []const *ast.Expr, subject: *const ast.Expr) !Pattern {
+    const r = c.table.types()[s].variantRecord(v);
+    const full = try c.named(r);
+    var binds = false;
+    const compared: ?*const ast.Expr = for (args) |a| {
+        const x = stripParens(a);
+        if (x.kind != .name or ast.isTypeShaped(x.kind.name) or c.findConst(x.kind.name) != null) break x;
+        if (!std.mem.eql(u8, x.kind.name, "_")) binds = true;
+    } else null;
+    if (compared) |x| {
+        try c.report(at, "variant-call", message, try c.print("write `{s}`, and move the comparison with `{s}` into the arm as an `if` on the field it means, read through the subject; the arms of one variant become one", .{ full, c.source(x) }));
+        return .bad;
+    }
+    if (!binds) {
+        try c.reportEdit(at, "variant-call", message, .of(e, full));
+        return onePattern(v);
+    }
+    if (r.fields.len == 0) {
+        try c.report(at, "variant-call", message, try c.print("write `{s}`, which has no fields to read", .{full}));
+        return onePattern(v);
+    }
+    const local = (try c.pathOf(subject)).narrowable().local != null;
+    const name = if (local) c.source(stripParens(subject)) else try c.freshNamed("matched");
+    var reads: std.ArrayList(u8) = .empty;
+    for (r.fields, 0..) |f, i| try reads.print(c.arena, "{s}`{s}.{s}`", .{ if (i == 0) "" else if (i + 1 == r.fields.len) " and " else ", ", name, f.name });
+    // A name declared before the match keeps its meaning in the arm, so an arm left
+    // using it would compile and read that value, not the field.
+    for (args) |a| {
+        const n = stripParens(a).kind.name;
+        if (c.findLocal(n) != null) try reads.print(c.arena, "; the arm's `{s}` is the `{s}` declared before the match, not a field", .{ n, n });
+    }
+    const fix = if (local)
+        try c.print("write `{s}`, and read its fields through `{s}` in the arm: {s}", .{ full, name, reads.items })
+    else
+        try c.print("name the subject first, `let {s} = {s}`, then write `match {s}` and `{s}`, and read its fields through `{s}` in the arm: {s}", .{ name, c.source(subject), name, full, name, reads.items });
+    try c.report(at, "variant-call", message, fix);
+    return onePattern(v);
 }
 
 /// The variant of the enum `s` that a pattern `e` names as `Type.Variant`, where `Type`
