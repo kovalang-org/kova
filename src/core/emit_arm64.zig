@@ -27,6 +27,7 @@ const E = @import("../native/arm64/env.zig");
 const Kind = @import("../native/arm64/relocate.zig").Kind;
 const runtime = @import("../native/symbols.zig").runtime;
 const Bindings = @import("bindings.zig").Set;
+const Constant = @import("constant.zig");
 const Reg = a64.Reg;
 
 /// What a body uses that this back end doesn't build, in the writer's words.
@@ -46,7 +47,7 @@ fn writes(set: M.RegSet) u32 {
     return @truncate(set);
 }
 
-pub fn fragment(out: std.mem.Allocator, m: *const M.Func, name: image.Name, bindings: Bindings, mode: A.Mode, gap: *Gap) Error!image.Fragment {
+pub fn fragment(out: std.mem.Allocator, m: *const M.Func, name: image.Name, bindings: Bindings, constants: *Constant.Pool, mode: A.Mode, gap: *Gap) Error!image.Fragment {
     const a = m.a;
     // Calls' stack arguments at the bottom of the frame, the frame record above them.
     const outgoing = std.mem.alignForward(u32, m.outgoing, 16);
@@ -105,7 +106,7 @@ pub fn fragment(out: std.mem.Allocator, m: *const M.Func, name: image.Name, bind
     // one as the inverted branch over a `b`, which reaches ±128 MiB.
     var long = false;
     encode: while (true) : (long = true) {
-        var e: Emit = .{ .e = .{ .a = a }, .m = m, .gap = gap, .slot_offsets = slot_offsets, .spill_top = top - layout.spill_base, .edits_list = layout.edits, .pc = .{ .on = m.trace == .linked }, .long = long };
+        var e: Emit = .{ .e = .{ .a = a }, .m = m, .constants = constants, .gap = gap, .slot_offsets = slot_offsets, .spill_top = top - layout.spill_base, .edits_list = layout.edits, .pc = .{ .on = m.trace == .linked }, .long = long };
         try e.symbols.append(a, undefined);
         if (realigned) {
             // `sp` rounded down from the frame's size below the caller's is at most the
@@ -599,6 +600,7 @@ fn rawInt(value: i128) u64 {
 const Emit = struct {
     e: a64.Encoder,
     m: *const M.Func,
+    constants: *Constant.Pool,
     gap: *Gap,
     /// By slot: its offset from `x29`.
     slot_offsets: []const u64,
@@ -1092,20 +1094,9 @@ const Emit = struct {
         try w.symbolAddress(reg, n);
     }
 
+    /// A constant's storage is the image's, laid out once whatever reads it.
     fn static(w: *Emit, reg: Reg, s: G.Static) !void {
-        w.data_alignment = @max(w.data_alignment, s.alignment);
-        const offset = std.mem.alignForward(usize, w.data.items.len, s.alignment);
-        try w.data.appendNTimes(w.e.a, 0, offset - w.data.items.len);
-        try w.data.appendSlice(w.e.a, s.bytes);
-        const symbol = w.symbols.items.len;
-        try w.symbols.append(w.e.a, .{ .linkage = .{ .local = .{ .section = 1, .offset = offset, .size = s.bytes.len } } });
-        for (s.texts) |slot| {
-            try w.fixups.append(w.e.a, .{ .section = 1, .offset = offset + slot.offset, .symbol = w.symbols.items.len, .kind = Kind.abs64.tag() });
-            try w.symbols.append(w.e.a, .{ .linkage = .{ .local = .{ .section = 1, .offset = w.data.items.len, .size = slot.bytes.len + 1 } } });
-            try w.data.appendSlice(w.e.a, slot.bytes);
-            try w.data.append(w.e.a, 0);
-        }
-        try w.symbolAddress(reg, symbol);
+        try w.codeAddress(reg, try w.constants.name(s));
     }
 
     fn codeAddress(w: *Emit, reg: Reg, name: image.Name) !void {
@@ -1147,7 +1138,8 @@ test "a loop body linked with a bare entry exits with its result" {
     const name: image.Name = .{ .scope = "test", .spelling = "main" };
     const bindings: Bindings = .{ .private = &.{}, .imports = &.{}, .callbacks = &.{}, .outlines = &.{}, .closures = &.{}, .shapes = &.{}, .import_shapes = &.{}, .pic = false, .hosted = false };
     var gap: Gap = .{ .what = "" };
-    const leaf = try fragment(a, &m, name, bindings, .fast, &gap);
+    var constants: Constant.Pool = .{ .a = a, .pointer = Kind.abs64.tag() };
+    const leaf = try fragment(a, &m, name, bindings, &constants, .fast, &gap);
     // `_start`: `bl main`, then `exit_group` with its result; no C library or runtime.
     const start: image.Fragment = .{
         .sections = &.{.{ .permissions = .code, .alignment = .@"4", .bytes = std.mem.sliceAsBytes(&[_]u32{ 0x94000000, 0xd2800bc8, 0xd4000001 }) }},
@@ -1198,7 +1190,8 @@ test "a conditional branch past 1 MiB goes over a `b`" {
     const m = try M.select(&g, .{ .rules = &E.rules });
     const bindings: Bindings = .{ .private = &.{}, .imports = &.{}, .callbacks = &.{}, .outlines = &.{}, .closures = &.{}, .shapes = &.{}, .import_shapes = &.{}, .pic = false, .hosted = false };
     var gap: Gap = .{ .what = "" };
-    const f = try fragment(a, &m, .{ .scope = "test", .spelling = "f" }, bindings, .fast, &gap);
+    var constants: Constant.Pool = .{ .a = a, .pointer = Kind.abs64.tag() };
+    const f = try fragment(a, &m, .{ .scope = "test", .spelling = "f" }, bindings, &constants, .fast, &gap);
     const bytes = f.sections[0].bytes;
     const words = try a.alloc(u32, bytes.len / 4);
     for (words, 0..) |*w, k| w.* = std.mem.readInt(u32, bytes[4 * k ..][0..4], .little);
@@ -1224,7 +1217,8 @@ test "a frame record past `stp`'s reach and a 12-bit offset goes through x16, ne
     m.outgoing = 4624;
     const bindings: Bindings = .{ .private = &.{}, .imports = &.{}, .callbacks = &.{}, .outlines = &.{}, .closures = &.{}, .shapes = &.{}, .import_shapes = &.{}, .pic = false, .hosted = false };
     var gap: Gap = .{ .what = "" };
-    const f = try fragment(a, &m, .{ .scope = "test", .spelling = "f" }, bindings, .fast, &gap);
+    var constants: Constant.Pool = .{ .a = a, .pointer = Kind.abs64.tag() };
+    const f = try fragment(a, &m, .{ .scope = "test", .spelling = "f" }, bindings, &constants, .fast, &gap);
     const code = f.sections[0].bytes;
     // The record's address in x16 by two immediates, stored there, then x29 from it; the
     // epilogue loads it back from x29 as `sp`.

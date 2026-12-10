@@ -33,6 +33,7 @@ Direct runs of threaded probes need `kova-threads` beside `kova` (`zig build ins
 | Epoll I/O, workers and resolver | `epoll` |
 | Stand-in ELF, runtime archive closure and execution | `static-runtime` |
 | Written ELF function symbols | `static-symbols` |
+| Constants' read-only storage, one copy per program | `static-constants` |
 | Views, addressable places and function results | `nullable,nested-,view-` |
 | Closures, interfaces and function values | `generic-code` |
 | C ABI and OS linking | `c-,overaligned,paired-c-abi,system-cc` |

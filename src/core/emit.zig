@@ -20,8 +20,9 @@ const loop_alignment = code_alignment;
 const max_larger_loop_padding = 7;
 
 const Bindings = @import("bindings.zig").Set;
+const Constant = @import("constant.zig");
 
-pub fn fragment(out: std.mem.Allocator, m: *const M.Func, name: image.Name, bindings: Bindings, mode: A.Mode) !image.Fragment {
+pub fn fragment(out: std.mem.Allocator, m: *const M.Func, name: image.Name, bindings: Bindings, constants: *Constant.Pool, mode: A.Mode) !image.Fragment {
     const a = m.a;
     const slot_offsets = try a.alloc(i32, m.slots.len);
     const protected = for (m.slots) |s| {
@@ -68,7 +69,7 @@ pub fn fragment(out: std.mem.Allocator, m: *const M.Func, name: image.Name, bind
     // A position is below rbp, at the area's top; a slab slot above r15, at the slab's base.
     for (m.slots, layout.positions, slot_offsets) |s, at, *off| off.* = if (m.inSlab(s)) try Frame.offset(at) else -(try Frame.offset(at));
     const desc: Frame.Desc = .{ .size = @intCast(size), .cfa = 16, .saves = try saves(a, p.written) };
-    var e: Emit = .{ .e = .{ .a = a }, .m = m, .slot_offsets = slot_offsets, .spill_base = @intCast(layout.spill_base), .pic = bindings.pic, .pc = .{ .on = m.trace == .linked } };
+    var e: Emit = .{ .e = .{ .a = a }, .m = m, .constants = constants, .slot_offsets = slot_offsets, .spill_base = @intCast(layout.spill_base), .pic = bindings.pic, .pc = .{ .on = m.trace == .linked } };
     // Loop depths weigh the report's blocks; fast mode computes none of its own.
     const depth: []const u8 = if (report.active == null) &.{} else if (p.depth.len != 0) p.depth else try L.depths(a, m);
     if (report.active != null) e.report_body = .{ .mode = @tagName(p.outcome) };
@@ -454,6 +455,7 @@ fn saves(a: std.mem.Allocator, written: M.RegSet) ![]const Frame.Desc.Save {
 const Emit = struct {
     e: enc.Encoder,
     m: *const M.Func,
+    constants: *Constant.Pool,
     slot_offsets: []const i32,
     spill_base: i32,
     pic: bool,
@@ -620,15 +622,9 @@ const Emit = struct {
         try w.symbols.append(w.e.a, .{ .linkage = .{ .local = .{ .section = 1, .offset = offset, .size = bytes.len } } });
         return .{ .symbol = symbol, .offset = offset };
     }
+    /// A constant's storage is the image's, laid out once whatever reads it.
     fn static(w: *Emit, reg: Reg, s: G.Static) !void {
-        const data = try w.alignedData(s.bytes, s.alignment);
-        for (s.texts) |slot| {
-            try w.fixups.append(w.e.a, .{ .section = 1, .offset = data.offset + slot.offset, .symbol = w.symbols.items.len, .kind = Kind.abs64.tag() });
-            try w.symbols.append(w.e.a, .{ .linkage = .{ .local = .{ .section = 1, .offset = w.data.items.len, .size = slot.bytes.len + 1 } } });
-            try w.data.appendSlice(w.e.a, slot.bytes);
-            try w.data.append(w.e.a, 0);
-        }
-        try w.symbolAddress(reg, data.symbol);
+        try w.codeAddress(reg, try w.constants.name(s));
     }
     fn codeAddress(w: *Emit, reg: Reg, name: image.Name) !void {
         const n = w.symbols.items.len;
@@ -869,7 +865,8 @@ test "a rotated loop branches back to its aligned top, not the padding" {
         .pic = false,
         .hosted = false,
     };
-    const f = try fragment(a, &m, name, bindings, .full);
+    var constants: Constant.Pool = .{ .a = a, .pointer = Kind.abs64.tag() };
+    const f = try fragment(a, &m, name, bindings, &constants, .full);
     const code = f.sections[0].bytes;
     // Rotated: the entry jumps to the test at the bottom, whose conditional
     // branch (`0f 8x rel32`) is the only backward one, to the body's top.

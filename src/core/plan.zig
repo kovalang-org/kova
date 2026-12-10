@@ -232,6 +232,9 @@ pub const Plan = struct {
     /// whole String: an `own []u8` operand that views a literal or a fresh
     /// temporary text needs no snapshot (`Translate.borrowsText`).
     text_sites: std.AutoHashMapUnmanaged(BodySite, void) = .empty,
+    /// Each constant array's storage as a type holds it, laid out at its first read,
+    /// or null when it has no static layout: every read of it names the same bytes.
+    constants: std.AutoHashMapUnmanaged(ConstantRead, ?G.Static) = .empty,
     passes: std.ArrayList(Pass) = .empty,
     closures: std.ArrayList(Closure) = .empty,
     closure_index: std.AutoHashMapUnmanaged(LexicalSite, G.Closure) = .empty,
@@ -1161,12 +1164,32 @@ pub const Plan = struct {
         return try std.fmt.allocPrintSentinel(p.a, "{s}.{s}{s}", .{ owner, f.name, f.traceSuffix() }, 0);
     }
 
+    /// A read of a constant is keyed by its folded items, which all its reads share.
+    pub const ConstantRead = struct { items: [*]const *C.Expr, type: F.ValueTypeId };
+
+    fn layOutConstant(p: *Plan, ty: F.ValueTypeId, items: []const *C.Expr, x: *const C.Expr) Error!?G.Static {
+        const slot = try p.constants.getOrPut(p.a, .{ .items = items.ptr, .type = ty });
+        if (!slot.found_existing) {
+            const types = p.module.types;
+            const stored = V.layout(types, ty);
+            slot.value_ptr.* = if (stored) |l| try @import("constant.zig").object(p.a, types, if (l == .address) l.address else ty, x) else null;
+        }
+        return slot.value_ptr.*;
+    }
+
+    /// The storage of a constant read the plan admitted, of folded `items`.
+    pub fn constant(p: *const Plan, ty: F.ValueTypeId, items: []const *C.Expr) G.Static {
+        return p.constants.get(.{ .items = items.ptr, .type = ty }).?.?;
+    }
+
     pub fn binding(p: *const Plan, n: image.Name, copies: []const image.Name) bool {
         if (std.mem.eql(u8, n.scope, @import("opt/specialise.zig").scope)) {
             for (copies) |name| if (std.mem.eql(u8, name.spelling, n.spelling)) return true;
             return false;
         }
         if (p.internal_names.contains(n)) return true;
+        // The image lays out each read-only object a body names.
+        if (std.mem.eql(u8, n.scope, @import("constant.zig").Pool.scope)) return true;
         if (std.mem.eql(u8, n.scope, ValueWalk.scope)) return p.walks(std.meta.stringToEnum(ValueWalk.Kind, n.spelling) orelse return false);
         const eq: image.NameContext = .{};
         if (p.testImage()) {
@@ -2247,11 +2270,7 @@ const Scan = struct {
                     try s.gap(id, "upcast witness base");
             },
             .array_lit => if (x.constant_array) {
-                const types = s.plan.module.types;
-                const ty = fact.?.type;
-                const stored = V.layout(types, ty);
-                if (stored == null or try @import("constant.zig").object(s.plan.a, types, if (stored.? == .address) stored.?.address else ty, x) == null)
-                    try s.gap(id, "constant array storage");
+                if (try s.plan.layOutConstant(fact.?.type, payload.array_lit, x) == null) try s.gap(id, "constant array storage");
                 // Translation lays out the folded items; it doesn't evaluate them.
                 return;
             } else if (fact.?.type.needsDrop(s.plan.module.types)) {

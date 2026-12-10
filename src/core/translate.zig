@@ -7,7 +7,6 @@ const G = @import("graph.zig");
 const abi = @import("abi.zig");
 const V = @import("values.zig");
 const D = @import("descriptor.zig");
-const Constant = @import("constant.zig");
 const Intrinsic = @import("intrinsic.zig");
 const Text = @import("text.zig");
 const W = @import("witness.zig");
@@ -2791,11 +2790,9 @@ const Translate = struct {
     /// A constant's items are static: a view of them, or of a row in them,
     /// addresses read-only storage with the program's extent, never a frame.
     /// Its folded items are not evaluated again.
-    fn constantArray(t: *Translate, ty: F.ValueTypeId, x: *const C.Expr) Error!@FieldType(V.Value, "repr") {
-        const types = t.p.module.types;
-        const shape = V.layout(types, ty).?;
-        const data = (try Constant.object(t.g.a, types, if (shape == .address) shape.address else ty, x)).?;
-        const address = try t.g.emit(.ptr, .{ .static_addr = data });
+    fn constantArray(t: *Translate, ty: F.ValueTypeId, items: []const *C.Expr) Error!@FieldType(V.Value, "repr") {
+        const shape = V.layout(t.p.module.types, ty).?;
+        const address = try t.g.emit(.ptr, .{ .static_addr = t.p.constant(ty, items) });
         return if (shape == .address) .{ .backing = address } else .{ .object = .{ .address = address } };
     }
 
@@ -3019,7 +3016,7 @@ const Translate = struct {
                 try t.fillArray(home.address, array, D.layout(types, fact.type).?.item, seed, filled.loc);
                 break :blk .{ .object = home };
             },
-            .array_lit => |items| if (x.constant_array) try t.constantArray(fact.type, x) else try t.arrayLiteral(fact.type, items, false),
+            .array_lit => |items| if (x.constant_array) try t.constantArray(fact.type, items) else try t.arrayLiteral(fact.type, items, false),
             .borrowed_items => |items| try t.arrayLiteral(fact.type, items, true),
             .list_index => |xidx| blk: {
                 const object = try t.exprTo(xidx.object, t.projectionBase(id, dest, layout.?, .item));

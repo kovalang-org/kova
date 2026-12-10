@@ -11,6 +11,7 @@ const Display = @import("display.zig");
 const Walk = @import("walk.zig");
 const F = @import("../facts.zig");
 const Mir = @import("mir.zig");
+const Constant = @import("constant.zig");
 const Scratch = @import("../scratch_arena.zig");
 const emit = @import("emit.zig");
 const emit_arm64 = @import("emit_arm64.zig");
@@ -50,13 +51,14 @@ pub fn fragments(a: A, p: *const plan.Plan, machine: target.Machine) !Built {
         .musl => !p.hosted(),
         .system => true,
     }));
-    var sink: Native = .{ .a = a, .planned = .{ .a = a }, .pointer_fixup = machine.pointerFixup(), .target = machine.target };
+    var sink: Native = .{ .a = a, .planned = .{ .a = a }, .pointer_fixup = machine.pointerFixup(), .target = machine.target, .constants = .{ .a = a, .pointer = machine.pointerFixup() } };
     defer sink.rows.deinit();
     bodies(a, p, &sink) catch |err| switch (err) {
         error.FrameLimit => return .{ .frame_limit = sink.frame_limit.? },
         error.Unsupported => return .{ .unsupported = .{ .name = sink.unsupported.?, .what = sink.gap.what } },
         else => |e| return e,
     };
+    try sink.constants.fragments(&sink.out);
     return .{ .fragments = sink.out.items };
 }
 
@@ -827,6 +829,8 @@ const Native = struct {
     unsupported: ?image.Name = null,
     gap: emit_arm64.Gap = .{ .what = "" },
     planned: Planned,
+    /// The read-only objects the emitted bodies name, each laid out once after them.
+    constants: Constant.Pool,
     rows: Mir.Rows = .{},
     /// Bodies the image holds, each with its reserved place in `out`.
     held: std.ArrayList(Held) = .empty,
@@ -915,8 +919,8 @@ const Native = struct {
         defer n.rows.recycle(&selected);
         const mode: @import("allocate.zig").Mode = if (p.release) .full else .fast;
         const emitted = (switch (n.target.arch) {
-            .x86_64 => emit.fragment(n.a, &selected, name, bindings, mode),
-            .arm64 => emit_arm64.fragment(n.a, &selected, name, bindings, mode, &n.gap),
+            .x86_64 => emit.fragment(n.a, &selected, name, bindings, &n.constants, mode),
+            .arm64 => emit_arm64.fragment(n.a, &selected, name, bindings, &n.constants, mode, &n.gap),
         }) catch |err| {
             if (err == error.FrameLimit) n.frame_limit = name;
             if (err == error.Unsupported) n.unsupported = name;

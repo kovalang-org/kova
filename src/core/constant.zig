@@ -1,6 +1,8 @@
 //! A constant folded to literals, laid out once as read-only storage with the
 //! program's extent. A view of it, or of a row in it, outlives any frame.
+//! The image owns that storage (`Pool`); a body names it, never holds a copy.
 const std = @import("std");
+const image = @import("../native/image.zig");
 const C = @import("../checked.zig");
 const F = @import("../facts.zig");
 const G = @import("graph.zig");
@@ -94,4 +96,84 @@ const Builder = struct {
         }
         return true;
     }
+};
+
+/// The image's read-only objects, one fragment each, named by every body that reads
+/// one: a constant read in many bodies, inlined or specialised into others, is laid
+/// out once. Keyed by contents, so equal objects are one, which no read can tell apart.
+pub const Pool = struct {
+    a: std.mem.Allocator,
+    /// The machine's fixup of an address in a pointer-sized slot.
+    pointer: image.Kind,
+    objects: std.ArrayHashMapUnmanaged(G.Static, image.Name, Contents, true) = .empty,
+    /// The digests the objects' names spell.
+    spelled: std.AutoHashMapUnmanaged(u64, void) = .empty,
+
+    pub const scope = "core constant";
+
+    /// The name of the object holding `s`'s contents, which may live only as long as
+    /// the caller's body: a new object keeps a copy. The name spells a digest of the
+    /// contents, not the order bodies named objects in, so a body's fragment is the same
+    /// bytes whatever other bodies the image holds (a test's pass is keyed by the
+    /// fragments it reaches); two contents of one digest take the next free one.
+    pub fn name(p: *Pool, s: G.Static) Error!image.Name {
+        const slot = try p.objects.getOrPut(p.a, s);
+        if (!slot.found_existing) {
+            const texts = try p.a.alloc(G.Static.Text, s.texts.len);
+            for (texts, s.texts) |*to, from| to.* = .{ .offset = from.offset, .bytes = try p.a.dupe(u8, from.bytes) };
+            slot.key_ptr.* = .{ .bytes = try p.a.dupe(u8, s.bytes), .alignment = s.alignment, .texts = texts };
+            var digest = Contents.digest(s);
+            while (p.spelled.contains(digest)) digest +%= 1;
+            try p.spelled.put(p.a, digest, {});
+            slot.value_ptr.* = .{ .scope = scope, .spelling = try std.fmt.allocPrintSentinel(p.a, "{x:0>16}", .{digest}, 0) };
+        }
+        return slot.value_ptr.*;
+    }
+
+    /// Each object's fragment, in the order bodies first named them: its bytes, then
+    /// each text NUL-terminated, its slot holding the text's address.
+    pub fn fragments(p: *const Pool, out: *std.ArrayList(image.Fragment)) Error!void {
+        for (p.objects.keys(), p.objects.values()) |s, n| {
+            var size = s.bytes.len;
+            for (s.texts) |t| size += t.bytes.len + 1;
+            const bytes = try p.a.alloc(u8, size);
+            @memcpy(bytes[0..s.bytes.len], s.bytes);
+            const symbols = try p.a.alloc(image.Symbol, 1 + s.texts.len);
+            const fixups = try p.a.alloc(image.Fixup, s.texts.len);
+            symbols[0] = .{ .linkage = .{ .global = .{ .name = n, .range = .{ .section = 0, .size = s.bytes.len } } } };
+            var at = s.bytes.len;
+            for (s.texts, symbols[1..], fixups, 1..) |t, *symbol, *fixup, i| {
+                @memcpy(bytes[at..][0..t.bytes.len], t.bytes);
+                bytes[at + t.bytes.len] = 0;
+                symbol.* = .{ .linkage = .{ .local = .{ .section = 0, .offset = at, .size = t.bytes.len + 1 } } };
+                fixup.* = .{ .section = 0, .offset = t.offset, .symbol = i, .kind = p.pointer };
+                at += t.bytes.len + 1;
+            }
+            try out.append(p.a, .{
+                .sections = try p.a.dupe(image.Section, &.{.{ .permissions = .read_only, .alignment = .fromByteUnits(s.alignment), .bytes = bytes }}),
+                .symbols = symbols,
+                .fixups = fixups,
+            });
+        }
+    }
+
+    const Contents = struct {
+        pub fn hash(_: Contents, s: G.Static) u32 {
+            return @truncate(digest(s));
+        }
+        fn digest(s: G.Static) u64 {
+            var h = std.hash.Wyhash.init(s.alignment);
+            h.update(s.bytes);
+            for (s.texts) |t| {
+                h.update(std.mem.asBytes(&t.offset));
+                h.update(t.bytes);
+            }
+            return h.final();
+        }
+        pub fn eql(_: Contents, x: G.Static, y: G.Static, _: usize) bool {
+            if (x.alignment != y.alignment or x.texts.len != y.texts.len or !std.mem.eql(u8, x.bytes, y.bytes)) return false;
+            for (x.texts, y.texts) |t, u| if (t.offset != u.offset or !std.mem.eql(u8, t.bytes, u.bytes)) return false;
+            return true;
+        }
+    };
 };
