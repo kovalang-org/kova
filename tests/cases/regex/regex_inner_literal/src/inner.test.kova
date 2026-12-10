@@ -1,0 +1,321 @@
+// The inner literal: a pattern whose first piece starts with no literal, followed by one that
+// does, searches for that literal first, finds the start by the reverse DFA of the piece before
+// it and the end by the forward DFA. Its searches must find what they find without it and what
+// NFA simulation finds, where a match starts before an earlier occurrence of the literal, with
+// `\b`, `^` and `(?m)` beside it, non-ASCII text and several occurrences in one match; it is
+// kept only where the piece before can't lead to an earlier match; and a text of many
+// occurrences and no match takes time linear in its length.
+import std
+import std::random
+import std::regex
+import std::testing
+import std::time
+
+fn made(pattern: String, budget: regex::Budget, inner: bool) regex::Regex {
+    let re: regex::Regex!regex::SyntaxError = regex::make_regex_inner(
+        pattern,
+        regex::PERL,
+        budget,
+        inner,
+    )
+    if re.error != null {
+        panic("${pattern}: ${re.error}")
+    }
+    return re
+}
+
+const NONE: regex::Budget = regex::Budget{ states: 0, bytes: 0, work: 0, visited: 0 }
+
+fn span(m: ?regex::Match) String {
+    if m == null {
+        return "-"
+    }
+    return "${m.start}-${m.end}"
+}
+
+// Every search of `s` that runs the forward DFA, and the groups of each match, written out.
+fn searches(re: regex::Regex, s: String) String {
+    var out: String = "${re.found_in(s)} ${span(re.first_match(s))} ["
+    for g in re.all_groups(s) {
+        out->append(" ${g.start}-${g.end}")
+        for i in u32(1)..=re.prog.groups {
+            let sp: regex::GroupSpan = g.table.span(i)
+            if sp.start == regex::NO_SPAN {
+                out->append(",-")
+            } else {
+                out->append(",${g.start + usize(sp.start)}-${g.start + usize(sp.end)}")
+            }
+        }
+    }
+    out->append(" ] split")
+    for piece in re.split(s) {
+        out->append(" ${piece.len()}")
+    }
+    return out
+}
+
+// What the inner literal's search agrees with: without it, and by NFA simulation alone.
+fn agrees(pattern: String, s: String, failures: mut List<String>) {
+    let on: regex::Regex = made(pattern, regex::BUDGET, true)
+    let off: regex::Regex = made(pattern, regex::BUDGET, false)
+    let nfa: regex::Regex = made(pattern, NONE, false)
+    let want: String = searches(nfa, s)
+    let have_on: String = searches(on, s)
+    let have_off: String = searches(off, s)
+    if have_on != want || have_off != want {
+        failures->push("${pattern} on ${s}:\n  nfa ${want}\n  on  ${have_on}\n  off ${have_off}")
+    }
+}
+
+// Pieces before the literal, the literals, and pieces after it.
+const BEFORE: [_]String = [
+    r"\w+",
+    r"\s+",
+    r"\s*",
+    r"[a-c]{0,3}",
+    r"[\s\S]{0,4}",
+    r"[\s\S]*",
+    "(?s).*",
+    ".*",
+    r"\b",
+    "^",
+    "(?m)^",
+    "[^#]*",
+    "é+",
+    r"\S+",
+    r"[a-z]+\s",
+    "(x|é)",
+    r"\d*",
+    "[ab]+",
+    "a?",
+    r"\pL{1,2}",
+    "(?:a|#b)",
+    r"(\s*)",
+    "[^a]",
+    r"\B",
+    "(?m)$",
+    "(?:a...|b)",
+    "(?:a.|b)",
+    "(?:.{2}|é)",
+    "(?:#..|a)",
+    r"(?:[\s\S]{3}|x)",
+    r"\w{2}",
+    "a..",
+]
+const LITERALS: [_]String = ["ab", "#", "é", "世", "a#", "##", "#a", r"\#é", "aa", "-"]
+const AFTER: [_]String = [
+    r"\b",
+    "$",
+    "(?m)$",
+    r"\w*",
+    r"[\s\S]{0,3}",
+    r"\d",
+    "",
+    "c",
+    "(x|#)?",
+    ".*",
+    r"\z",
+    "a+?",
+    "(é)",
+    r"\s+[a-z]",
+]
+const FLAGS: [_]String = ["", "", "", "(?m)", "(?s)", "(?i)", "(?U)"]
+
+// Pieces of texts: those of the patterns, folded forms and broken UTF-8.
+const UNITS: [_]String = [
+    "a",
+    "b",
+    "c",
+    "#",
+    "é",
+    "É",
+    "世",
+    " ",
+    "\n",
+    "x",
+    "1",
+    "ab",
+    "a#",
+    "##",
+    "-",
+    "_",
+    "\xff",
+    "\xe4\xb8",
+    "\t",
+    "A",
+]
+
+fn pick(rng: mut random::PredictableGenerator, items: []String) String in items {
+    return items[rng->below(items.len())]
+}
+
+fn gen_pattern(rng: mut random::PredictableGenerator, literal: String) String {
+    var out: String = pick(mut rng, FLAGS).clone()
+    let n: usize = 1 + rng->below(usize(3))
+    for _ in 0..<n {
+        out->append(pick(mut rng, BEFORE))
+    }
+    out->append(literal)
+    if rng->below(usize(4)) == 0 {
+        out->append(pick(mut rng, BEFORE))
+        out->append(pick(mut rng, LITERALS))
+    }
+    out->append(pick(mut rng, AFTER))
+    return out
+}
+
+// A text of the units, a third of them the literal's text.
+fn text(rng: mut random::PredictableGenerator, literal: String) String {
+    var out: String = ""
+    let n: usize = rng->below(usize(14))
+    for _ in 0..<n {
+        if rng->below(usize(3)) == 0 {
+            out->append(literal.replace_all("\\", ""))
+        } else {
+            out->append(pick(mut rng, UNITS))
+        }
+    }
+    return out
+}
+
+test "searches find the same with the inner literal and without, on generated patterns" {
+    var rng: random::PredictableGenerator = random::PredictableGenerator.new(2935)
+    var failures: List<String> = List<String>.new()
+    var kept: usize = 0
+    for _ in 0..<600 {
+        let literal: String = pick(mut rng, LITERALS)
+        let p: String = gen_pattern(mut rng, literal)
+        if made(p, regex::BUDGET, true).prog.inner != "" {
+            kept += 1
+        }
+        for _ in 0..<24 {
+            agrees(p, text(mut rng, literal), mut failures)
+        }
+        if failures.len() > 4 {
+            break
+        }
+    }
+    if failures.len() > 0 {
+        panic("${failures.len()} disagreements:\n${failures.join("\n")}")
+    }
+    // Enough of them search for their literal that the test means something.
+    testing::expect(kept > 120)
+}
+
+test "a match may start before an earlier occurrence of the literal, and cross several" {
+    let p: String = r"[a-z]+\s+[\s\S]{0,10}#\d"
+    let re: regex::Regex = made(p, regex::BUDGET, true)
+    testing::expect_eq(re.prog.inner, "#")
+    // The occurrence at 4 leads back to 0, whose match goes on to the one at 8.
+    testing::expect_eq(span(re.first_match("ab x#y  #1")), "0-10")
+    testing::expect_eq(span(re.first_match("ab #c #d #1 #2")), "0-14")
+    testing::expect_eq(span(re.first_match("x# abc #1")), "3-9")
+    var failures: List<String> = List<String>.new()
+    for s in ["ab x#y  #1", "ab #c #d #1 #2", "x# abc #1", "a #1 b #2", "a\t#\n#1#", "é a ##1"] {
+        agrees(p, s, mut failures)
+    }
+    testing::expect_eq(failures.len(), 0)
+}
+
+test "the literal is kept only where the pieces before it can't lead to an earlier match" {
+    // `a...` can take an earlier `X#` and start before the `b` an earlier occurrence leads to.
+    let early: regex::Regex = made(r"(?:a...|b)X#", regex::BUDGET, true)
+    testing::expect_eq(span(early.first_match("abX#X#")), "0-6")
+    testing::expect_eq(early.prog.inner, "")
+    // `\w+` takes `#a` neither; `[\s\S]{0,5}` after `\s` can, and is no harm: the occurrence
+    // inside it leads back to the same start.
+    testing::expect_eq(made(r"\w+#a", regex::BUDGET, true).prog.inner, "#a")
+    testing::expect_eq(made(r"\w+\s[\s\S]{0,5}#a", regex::BUDGET, true).prog.inner, "#a")
+    // `[^ ]+` takes `#`, and `\s` isn't a class it must match: no literal.
+    testing::expect_eq(made(r"[^ ]+\s?#a", regex::BUDGET, true).prog.inner, "")
+    // A class that must match and that the literal can't take, after one that takes the
+    // literal: kept, as `\s+` in rebar's `context`.
+    let context: String = r"[A-Za-z]{10}\s+[\s\S]{0,100}Result[\s\S]{0,100}\s+[A-Za-z]{10}"
+    testing::expect_eq(made(context, regex::BUDGET, true).prog.inner, "Result")
+    let ruff: String = r"(\s*)((?:# [Nn][Oo][Qq][Aa])(?::\s?(([A-Z]+[0-9]+(?:[,\s]+)?)+))?)"
+    testing::expect_eq(made(ruff, regex::BUDGET, true).prog.inner, "# ")
+    // A prefix of its own, a start at the text's start alone, a letter alone: none.
+    testing::expect_eq(made(r"ab\s+#a", regex::BUDGET, true).prog.inner, "")
+    testing::expect_eq(made(r"^\s+#a", regex::BUDGET, true).prog.inner, "")
+    testing::expect_eq(made(r"\s+e\d", regex::BUDGET, true).prog.inner, "")
+    // A start that skips by a prefilter keeps it: the literal is searched for only where the
+    // prefilter is off, or the processor has none.
+    let set: String = r"(?:ab|cd|ef)\w*\s+#x"
+    let pre: regex::Regex = made(set, regex::BUDGET, true)
+    testing::expect(pre.prefilter.info == 0 || pre.prog.inner == "")
+    let plain: regex::Regex!regex::SyntaxError = regex::make_regex_with(
+        set,
+        regex::PERL,
+        regex::BUDGET,
+        false,
+    )
+    if plain.error != null {
+        panic("${plain.error}")
+    }
+    testing::expect_eq(plain.prog.inner, "#x")
+    var failures: List<String> = List<String>.new()
+    for s in [
+        "abcdefghij blah blah blah Result blib blab klmnopqrst",
+        "abcdefghij Result Result klmnopqrst x",
+        "ResultResultResult abcdefghij  \n Result\tklmnopqrst",
+    ] {
+        agrees(context, s, mut failures)
+    }
+    for s in ["x = 1  # noqa: E501, W2\n", "#noqa # NoQA:E1 # nOqA", "\t# noqa\n  # NOQA: A1B2"] {
+        agrees(ruff, s, mut failures)
+    }
+    testing::expect_eq(failures.len(), 0)
+}
+
+test "a DFA that fills, or none at all, leaves the search to the rest" {
+    let few: regex::Budget = regex::Budget{ states: 3, bytes: 4 << 20, work: 1 << 23, visited: 0 }
+    var failures: List<String> = List<String>.new()
+    for p in [r"[a-z]+\s+[\s\S]{0,10}#\d", r"\s*#[^!]*!", r"\w+\b-\w"] {
+        let on: regex::Regex = made(p, few, true)
+        let nfa: regex::Regex = made(p, NONE, false)
+        for s in ["ab #c #d #1 #2", "  #ab! #", "ab-cd -e", "", "#!"] {
+            if searches(on, s) != searches(nfa, s) {
+                failures->push("${p} on ${s}")
+            }
+        }
+    }
+    testing::expect_eq(failures.len(), 0)
+}
+
+// The least time, in nanoseconds, of a few searches of `s` for every match.
+fn least(re: regex::Regex, s: String, io: std::Io) i64 {
+    var best: i64 = 0
+    for k in 0..<5 {
+        let start: std::Instant = time::monotonic(io)
+        testing::expect_eq(re.first_match(s), null)
+        let took: i64 = (time::monotonic(io) - start) / 1ns
+        if k == 0 || took < best {
+            best = took
+        }
+    }
+    return best
+}
+
+test "many occurrences and no match take time linear in the text" (io: std::Io) {
+    // Each `#` leads back to the `a` at the start, and forward to the end: a scan from every
+    // occurrence would be quadratic. So would a scan forward to the end from each `#` of the
+    // second.
+    for p in [r"[ab][\s\S]*#\d", r"\s*#[^!]*!"] {
+        let re: regex::Regex = made(p, regex::BUDGET, true)
+        testing::expect_eq(re.prog.inner, "#")
+        var short: String = "a"
+        for _ in 0..<10000 {
+            short->append("#")
+        }
+        var long: String = "a"
+        for _ in 0..<80000 {
+            long->append("#")
+        }
+        least(re, short, io)
+        let ratio: i64 = least(re, long, io) / (least(re, short, io) + 1)
+        // Linear is 8 times; quadratic, 64.
+        if ratio > 24 {
+            panic("${p}: a text 8 times as long took ${ratio} times as long")
+        }
+    }
+}

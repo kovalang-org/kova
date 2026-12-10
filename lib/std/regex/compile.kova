@@ -83,6 +83,10 @@ struct Compiler {
     node_sets: Map<u32, u32>,
     // Capture slots used: 2 per group and 2 for the whole match.
     num_cap: u32,
+    // The node whose `Nop` marks where an inner literal's piece begins (`mark_inner`), or
+    // `NO_NODE`, and that `Nop`, once compiled.
+    mark_node: u32,
+    mark_pc: u32,
 }
 
 fn Compiler.new() Compiler {
@@ -92,6 +96,8 @@ fn Compiler.new() Compiler {
         rune_sets: Map<u32, u32>.new(),
         node_sets: Map<u32, u32>.new(),
         num_cap: 2,
+        mark_node: NO_NODE,
+        mark_pc: 0,
     }
     c->inst(InstOp.Fail)
     return c
@@ -329,7 +335,13 @@ fn (c: mut Compiler)->finish(t: Regexp, at: u32, acc: Frag) Frag {
     let nongreedy: bool = (n.flags & NON_GREEDY) != 0
     match n.op {
         Op.NoMatch => return NO_FRAG
-        Op.EmptyMatch => return c->nop()
+        Op.EmptyMatch => {
+            let f: Frag = c->nop()
+            if at == c.mark_node {
+                c.mark_pc = f.i
+            }
+            return f
+        }
         Op.Literal => {
             if n.runes.len() == 0 {
                 return c->nop()
@@ -428,18 +440,39 @@ struct Program {
     prefix_complete: bool,
     // Literals one of which every match starts with (`literal_set`); none where that isn't known.
     literals: List<Literal>,
+    // A literal text found inside every match, searched for first, and the `Nop` before the
+    // piece of the pattern it starts (`mark_inner`); "" and 0 where there is none.
+    inner: String,
+    inner_at: u32,
 }
 
 // The program of the simplified subtree at `root`, of a pattern whose groups' names' keys are
-// `keys`.
-fn (t: Regexp).program(root: u32, groups: u32, keys: []u64) Program!SyntaxError {
+// `keys`, with the inner literal `inner_mark` placed where it is kept.
+fn (t: Regexp).program(
+    root: u32,
+    groups: u32,
+    keys: []u64,
+    inner_mark: InnerMark,
+) Program!SyntaxError {
     var c: Compiler = Compiler.new()
+    c.mark_node = inner_mark.node
     let start: u32 = try c->compile(t, root)
     let prefix: Prefix = literal_prefix(c.insts, c.sets, start)
     let literals: List<Literal> = literal_set(c.insts, c.sets, start)
     var bits: List<u64> = List<u64>.new()
     let alphabet: Alphabet = try build_alphabet(mut c.insts, c.sets, mut bits)
     let cond: u8 = start_cond(c.insts, start)
+    // A pattern with a prefix of its own skips to it, and one tried at the start of the text
+    // alone searches nothing first.
+    let inner: String
+    let inner_at: u32
+    if c.mark_pc != 0 && prefix.text == "" && cond != 0xFF && (cond & EMPTY_BEGIN_TEXT) == 0 {
+        inner = inner_mark.literal.clone()
+        inner_at = c.mark_pc
+    } else {
+        inner = ""
+        inner_at = 0
+    }
     let absent: u32 = groups_absent(c.insts, start, groups)
     return Program{
         insts: own c.insts,
@@ -453,6 +486,8 @@ fn (t: Regexp).program(root: u32, groups: u32, keys: []u64) Program!SyntaxError 
         prefix: own prefix.text,
         prefix_complete: prefix.complete,
         literals: own literals,
+        inner: own inner,
+        inner_at: inner_at,
     }
 }
 

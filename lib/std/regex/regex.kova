@@ -47,7 +47,9 @@
 // 40 times slower. So a full pattern is as fast as the text lets it stay on the states built,
 // which depends on what it searched before. Few patterns written by hand fill one; those that do
 // are mostly long alternations of words, and counted repeats after a start that can be anywhere,
-// as `a.{20}b`, over text that leads them through many states.
+// as `a.{20}b`, over text that leads them through many states. A pattern that starts with no
+// literal text but has one after its first piece, as `\w+\s+Result`, searches for that text
+// first and runs its DFAs from each place it is found, where that can't change the match.
 //
 // The `_groups` searches find the match as the others do, then read its groups in a second pass
 // over the match alone: by a table, one read a character, where at each character one path
@@ -118,12 +120,30 @@ fn make_regex_with(pattern: String, flags: u16, budget: Budget, prefilter: bool)
     return (own prog).regex_of(budget, prefilter)
 }
 
+// `make_regex`, searching for an inner literal first only where `inner`: for tests, whose
+// searches must find the same either way.
+fn make_regex_inner(pattern: String, flags: u16, budget: Budget, inner: bool) Regex!SyntaxError {
+    var prog: Program = try make_program(pattern, flags)
+    if !inner {
+        prog.inner = ""
+        prog.inner_at = 0
+    }
+    return (own prog).regex_of(budget, true)
+}
+
 // The pattern of the program `prog`, its tables to be built within `budget`, with a prefilter
-// where `prefilter` and the program has one.
-fn (prog: own Program).regex_of(budget: Budget, prefilter: bool) Regex {
+// where `prefilter` and the program has one. A pattern whose start has a prefilter searches by
+// it rather than by its inner literal: both skip to where a match can be, and the start's
+// prefilter finds the match by one scan forward.
+fn (prog_in: own Program).regex_of(budget: Budget, prefilter: bool) Regex {
+    var prog: Program = own prog_in
+    let pre: Prefilter = prog.prefilter(prefilter)
+    if pre.info != 0 {
+        prog.inner = ""
+        prog.inner_at = 0
+    }
     let dfas: Dfas = prog.dfas(budget)
     let built: Built = new_built(prog.groups == 0)
-    let pre: Prefilter = prog.prefilter(prefilter)
     let builders: Builders = prog.new_builders(dfas, built, pre.info)
     let backtrack: Backtrack = prog.plan_backtrack(budget.visited)
     return Regex{
@@ -158,7 +178,8 @@ fn make_program(pattern: String, flags: u16) Program!SyntaxError {
     }
     let keys: List<u64> = tree.name_keys(root)
     let simple: u32 = tree->simplify(root)
-    let prog: Program!SyntaxError = tree.program(simple, groups, keys)
+    let inner: InnerMark = tree->mark_inner(simple)
+    let prog: Program!SyntaxError = tree.program(simple, groups, keys, inner)
     if prog.error != null {
         // The program as a whole is past the budget: the fault is placed at the pattern's
         // end, where the parser places a size it works out.
@@ -204,6 +225,15 @@ fn (re: Regex).find_from(s: String, from: usize, anchored_in: bool, skips: mut [
         return null
     }
     let anchored: bool = anchored_in || begin_only
+    if !anchored && re.dfas.inner.built() && re.dfas.forward.built() {
+        let m: Span = re.find_inner(s, from)
+        if m.start == NO_POS {
+            return null
+        }
+        if m.start != INNER_RETRY {
+            return m
+        }
+    }
     if re.dfas.forward.built() && (anchored || re.dfas.reverse.built()) {
         let half: usize
         if anchored {
@@ -262,6 +292,12 @@ pub fn (re: Regex).matches_whole(s: String) bool {
 pub fn (re: Regex).found_in(s: String) bool {
     if re.prog.prefix_complete {
         return os::find(s, re.prog.prefix) < s.len()
+    }
+    if re.dfas.inner.built() && re.dfas.forward.built() {
+        let m: Span = re.find_inner(s, 0)
+        if m.start != INNER_RETRY {
+            return m.start != NO_POS
+        }
     }
     if re.dfas.earliest.built() {
         let found: u8 = re.any_match(s, 0)

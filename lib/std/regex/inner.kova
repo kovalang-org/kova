@@ -1,0 +1,473 @@
+// An inner literal: a text every match holds after a first piece of the pattern, searched for
+// before any DFA runs, for a pattern that starts with no literal of its own. In
+// `[A-Za-z]{10}\s+[\s\S]{0,100}Result[\s\S]{0,100}\s+[A-Za-z]{10}` it is `Result`: the runtime's
+// substring search finds it, a reverse DFA of the piece before it (`[A-Za-z]{10}\s+[\s\S]{0,100}`),
+// run back from it, finds where the leftmost match through it can start, and the forward DFA,
+// anchored there, finds the end. Those two DFAs start at a fixed place, so they stay small where
+// the forward DFA of the whole pattern, tried from every place, fills its budget.
+//
+// Two things make it safe:
+// - Which match is found. The piece before the literal may match across an earlier occurrence
+//   of it, so a later occurrence may lead to a match that starts before the one an earlier
+//   occurrence leads to; the literal is kept only where that can't happen (`no_earlier_match`).
+// - How long it takes. A search from each occurrence back to the start of the text and on to
+//   its end would be quadratic, as `[\s\S]*X\d` over a run of `X`s; the scans of one search
+//   may read at most a few times the text they have reached, past which it is searched again
+//   as if there were no inner literal (`find_inner`). Rust's regex had the same flaw and
+//   bounds its scans the same way since 1.9.
+import std::os
+import std::ptr
+import std::utf8
+
+const NO_NODE: u32 = 0xFFFFFFFF
+
+// The `EmptyMatch` node put into the top-level concatenation before the piece the literal
+// starts (its `Nop` in the program is where the reverse DFA starts), and that literal; `NO_NODE`
+// and "" where the pattern has none.
+struct InnerMark {
+    node: u32,
+    literal: String,
+}
+
+// The inner literal of the simplified tree at `root`, marked: that of the first piece of the
+// top-level concatenation (seen through groups) after the first that starts with a literal worth
+// a search, where the pieces before it can't lead to an earlier match. None where the first
+// piece starts with a literal (the DFAs' start skips to that) or with `^`.
+fn (t: mut Regexp)->mark_inner(root: u32) InnerMark {
+    var at: u32 = root
+    for t.nodes[usize(at)].op == Op.Capture {
+        at = t.nodes[usize(at)].subs[0]
+    }
+    let none: InnerMark = InnerMark{ node: NO_NODE, literal: "" }
+    if t.nodes[usize(at)].op != Op.Concat {
+        return none
+    }
+    let subs: List<u32> = t.nodes[usize(at)].subs.clone()
+    if (
+        subs.len() < 2
+        || t.nodes[usize(subs[0])].op == Op.BeginText
+        || t.leading_literal(subs[0]) != ""
+    ) {
+        return none
+    }
+    for i in 1..<subs.len() {
+        let literal: String = t.leading_literal(subs[i])
+        if !worth_searching(literal) {
+            continue
+        }
+        if !t.no_earlier_match(subs[0..<i], literal) {
+            return none
+        }
+        let node: u32 = t->add(Op.EmptyMatch, 0, [])
+        var marked: List<u32> = subs[0..<i].clone()
+        marked->push(node)
+        marked->append(subs[i..])
+        t.nodes[usize(at)].subs = own marked
+        return InnerMark{ node: node, literal: own literal }
+    }
+    return none
+}
+
+// The text every match of the subtree at `at` starts with, as far as one literal node gives
+// it: its code points up to the first that case folding changes (where it folds), or U+FFFD
+// (which matches broken UTF-8 too), or a surrogate.
+fn (t: Regexp).leading_literal(at_in: u32) String {
+    var at: u32 = at_in
+    for {
+        let n: Node = t.nodes[usize(at)]
+        if (n.op == Op.Capture || n.op == Op.Concat) && n.subs.len() > 0 {
+            at = n.subs[0]
+            continue
+        }
+        var text: String = ""
+        if n.op != Op.Literal {
+            return text
+        }
+        let fold: bool = (n.flags & FOLD_CASE) != 0
+        for r in n.runes {
+            if (
+                (fold && simple_fold(r) != r)
+                || r == utf8::REPLACEMENT_CHARACTER
+                || (r >= 0xD800 && r <= 0xDFFF)
+            ) {
+                break
+            }
+            utf8::push(mut text, r)
+        }
+        return text
+    }
+}
+
+// Whether a substring search for `literal` skips more than it stops: two bytes or more, or one
+// that is not a letter, a digit or a space, the bytes most common in text.
+fn worth_searching(literal: String) bool {
+    if literal.len() != 1 {
+        return literal.len() > 1
+    }
+    let b: u8 = literal[0]
+    let letter: bool = (b | 0x20) >= 'a' && (b | 0x20) <= 'z'
+    return !letter && !(b >= '0' && b <= '9') && b != ' '
+}
+
+// Whether the pieces `before` of a concatenation, followed by a piece that starts with
+// `literal`, never lead the search from an occurrence of the literal to a match that starts
+// after one through a later occurrence. That happens only where the pieces before match a text
+// that holds an earlier occurrence: say they match `w` before an occurrence at `j`, and an
+// occurrence starts at `k` inside `w`. Split the pieces as `A B`, where `B` is the last pieces
+// that each match any text up to some length (`[\s\S]{0,100}`, `(?s).*`). Then:
+// - where `k` is inside `B`'s part, `B` also matches its part up to `k`, so the pieces match
+//   up to `k` from the same start, and the search from `k` finds a start as early;
+// - where `A` can't take the literal's first character, `k` can't be inside `A`'s part;
+// - where `A` ends with a class that must match (`\s+`), which neither the literal nor any other
+//   piece of `A` can take, an occurrence inside `A`'s part ends before that class's run, and a
+//   start the search from `k` finds would have such a run before `k`, inside a text the rest
+//   of `A` matched: none can.
+// (Rust's regex keeps its inner literal under the last two tests on the whole; the first
+// widens them to the pieces before a bounded `[\s\S]{0,n}`, as rebar's `context` pattern has.)
+fn (t: Regexp).no_earlier_match(before: []u32, literal: String) bool {
+    var parts: List<u32> = List<u32>.new()
+    for at in before {
+        t.flatten(at, mut parts)
+    }
+    var a: usize = parts.len()
+    for a > 0 && t.absorbs(parts[a - 1]) {
+        a -= 1
+    }
+    if a == 0 {
+        return true
+    }
+    var width: usize = 0
+    let first: u32 = os::utf8_decode(literal, mut width)
+    var chars: List<List<u32>> = List<List<u32>>.new()
+    var takes_first = false
+    // The last piece of `A` that takes a character.
+    var sep: usize = a
+    for k in 0..<a {
+        chars->push(t.chars_of(parts[k]))
+        if chars[k].len() > 0 {
+            sep = k
+        }
+        if in_char_class(first, chars[k]) {
+            takes_first = true
+        }
+    }
+    if !takes_first {
+        return true
+    }
+    if sep == a || !t.required_class(parts[sep]) {
+        return false
+    }
+    let x: []u32 = chars[sep]
+    var i: usize = 0
+    for i < literal.len() {
+        let r: u32 = os::utf8_decode(literal[i..], mut width)
+        if in_char_class(r, x) {
+            return false
+        }
+        i += width
+    }
+    for k in 0..<a {
+        if k != sep && overlaps(x, chars[k]) {
+            return false
+        }
+    }
+    return true
+}
+
+// The pieces of the subtree at `at`, through concatenations and groups, into `out`.
+fn (t: Regexp).flatten(at: u32, out: mut List<u32>) {
+    let n: Node = t.nodes[usize(at)]
+    if n.op == Op.Concat || (n.op == Op.Capture && n.subs.len() == 1) {
+        for sub in n.subs {
+            t.flatten(sub, mut out)
+        }
+        return
+    }
+    out->push(at)
+}
+
+// Whether the subtree at `at` matches every text of up to some length, with no assertion:
+// `x*`, `x?`, and the nested `(x(x(x)?)?)?` that `x{0,3}` simplifies to, for an `x` that takes
+// any character.
+fn (t: Regexp).absorbs(at_in: u32) bool {
+    var at: u32 = at_in
+    for {
+        let n: Node = t.nodes[usize(at)]
+        match n.op {
+            Op.EmptyMatch => return true
+            Op.Capture => at = n.subs[0]
+            Op.Star => return t.takes_any(n.subs[0]) || t.absorbs(n.subs[0])
+            Op.Quest => {
+                let sub: Node = t.nodes[usize(n.subs[0])]
+                if sub.op == Op.Concat && sub.subs.len() == 2 && t.takes_any(sub.subs[0]) {
+                    at = sub.subs[1]
+                } else {
+                    return t.takes_any(n.subs[0]) || t.absorbs(n.subs[0])
+                }
+            }
+            Op.Concat => {
+                for sub in n.subs {
+                    if !t.absorbs(sub) {
+                        return false
+                    }
+                }
+                return true
+            }
+            _ => return false
+        }
+    }
+}
+
+// Whether the subtree at `at` is one character of any code point, broken UTF-8 included.
+fn (t: Regexp).takes_any(at: u32) bool {
+    let n: Node = t.nodes[usize(at)]
+    if n.op == Op.AnyChar {
+        return true
+    }
+    return n.op == Op.CharClass && n.runes.len() == 2 && n.runes[0] == 0 && n.runes[1] == MAX_RUNE
+}
+
+// Whether the subtree at `at` is one character of a class, or a run of one or more of them.
+fn (t: Regexp).required_class(at: u32) bool {
+    let one: u32
+    if t.nodes[usize(at)].op == Op.Plus {
+        one = t.nodes[usize(at)].subs[0]
+    } else {
+        one = at
+    }
+    let n: Node = t.nodes[usize(one)]
+    match n.op {
+        Op.CharClass, Op.AnyChar, Op.AnyCharNotNl => return true
+        Op.Literal => return n.runes.len() == 1
+        _ => return false
+    }
+}
+
+// The code points the subtree at `at` can take, as a clean class; U+FFFD among them where it
+// can take broken UTF-8.
+fn (t: Regexp).chars_of(at: u32) List<u32> {
+    var r: List<u32> = List<u32>.new()
+    var stack: List<u32> = List<u32>.new()
+    stack->push(at)
+    for let top = stack->pop() {
+        let n: Node = t.nodes[usize(top)]
+        match n.op {
+            Op.Literal => {
+                for x in n.runes {
+                    append_literal(mut r, x, (n.flags & FOLD_CASE) != 0)
+                }
+            }
+            Op.CharClass => append_class(mut r, n.runes)
+            Op.AnyCharNotNl => append_class(mut r, ANY_RUNE_NOT_NL)
+            Op.AnyChar => append_class(mut r, ANY_RUNE)
+            _ => {
+                let subs: []u32 = n.subs
+                stack->append(subs)
+            }
+        }
+    }
+    clean_class(mut r)
+    return r
+}
+
+// Whether the clean classes `x` and `y` share a code point.
+fn overlaps(x: []u32, y: []u32) bool {
+    var i: usize = 0
+    var j: usize = 0
+    for i < x.len() && j < y.len() {
+        if x[i + 1] < y[j] {
+            i += 2
+        } else if y[j + 1] < x[i] {
+            j += 2
+        } else {
+            return true
+        }
+    }
+    return false
+}
+
+// What one search of the inner literal gives: a match, none, or that the caller searches as if
+// there were no inner literal (`INNER_RETRY` in `start`).
+const INNER_RETRY: usize = 0xFFFFFFFFFFFFFFFD
+
+// How much the scans of one search may read: this many times the text from where it started to
+// the furthest byte a scan or the literal's search reached, and `INNER_SLACK` bytes more.
+const INNER_TIMES: usize = 8
+const INNER_SLACK: usize = 1024
+
+// The leftmost-first match that starts at `from` or after, by the inner literal: each
+// occurrence of it in turn, the start of the leftmost match through it by the reverse DFA run
+// back from it to `from`, then the end of the leftmost-first match from that start by the
+// forward DFA. The first that matches is the match `find_from` finds (`no_earlier_match`).
+// Gives a span whose start is `NO_POS` where there is no match, `INNER_RETRY` where a DFA can't
+// run (full, or no memory) or the scans pass their budget.
+fn (re: Regex).find_inner(s: String, from: usize) Span {
+    let literal: String = re.prog.inner
+    var pos: usize = from
+    var read: usize = 0
+    var reach: usize = from
+    for {
+        let at: usize = pos + os::find(s[pos..], literal)
+        if at >= s.len() {
+            return Span{ start: NO_POS, end: NO_POS }
+        }
+        if at + literal.len() > reach {
+            reach = at + literal.len()
+        }
+        var stop: usize = at
+        let start: usize = re.inner_start(s, from, at, mut stop)
+        if start == GAVE_UP {
+            return Span{ start: INNER_RETRY, end: 0 }
+        }
+        read += at - stop
+        if start != NO_POS {
+            var ended: usize = start
+            let end: usize = re.inner_end(s, start, mut ended)
+            if end == GAVE_UP {
+                return Span{ start: INNER_RETRY, end: 0 }
+            }
+            if end != NO_POS {
+                return Span{ start: start, end: end }
+            }
+            read += ended - start
+            if ended > reach {
+                reach = ended
+            }
+        }
+        if read > INNER_TIMES * (reach - from) + INNER_SLACK {
+            return Span{ start: INNER_RETRY, end: 0 }
+        }
+        pos = at + 1
+    }
+}
+
+// These two scans read their DFA a character at a time, out of the hot loops `find_end` and
+// `find_start` run, which a search without an inner literal keeps to itself; and each tells
+// where it stopped reading, which the bound on a search's scans counts. Where the reverse DFA
+// is full, the search is made again without the literal; where the forward DFA is, which
+// serves every search, the scan goes on by NFA simulation, counted as reading to the end.
+
+// The start of the leftmost match of the pieces before the inner literal that ends at `end`, an
+// occurrence of it, and starts at `lo` or after, or `NO_POS`; `GAVE_UP` where the DFA is full.
+// `stop` is set to the lowest place read.
+fn (re: Regex).inner_start(s: String, lo: usize, end: usize, stop: mut usize) usize {
+    let p: Program = re.prog
+    let a: Alphabet = p.alphabet
+    let at: usize = re.dfas.inner.at
+    let entry: u32 = re.start_of(
+        DfaKind.Inner,
+        at,
+        4 + context_index(p.flags_of(p.unit_at(s, end))),
+    )
+    if entry == UNKNOWN {
+        return GAVE_UP
+    }
+    let table: Ptr<u32> = re.table_at(at)
+    var state: usize = usize(entry & ROW_MASK)
+    var last: usize = NO_POS
+    var i: usize = end
+    for i > lo {
+        let b: u8 = s[i - 1]
+        var width: usize = 1
+        let class: usize
+        if b < 0x80 {
+            class = usize(a.ascii[usize(b)])
+        } else {
+            class = a.class_before(s, i, mut width)
+        }
+        let next: u32 = re.inner_entry(DfaKind.Inner, table, state, class)
+        if next == UNKNOWN {
+            return GAVE_UP
+        }
+        if next == DEAD {
+            stop.* = i - width
+            return last
+        }
+        if (next & MATCH_TAG) != 0 {
+            last = i
+        }
+        state = usize(next & ROW_MASK)
+        i -= width
+    }
+    stop.* = lo
+    // Whether a match starts at `lo`, which the character before it decides.
+    let next: u32
+    if lo == 0 {
+        next = re.inner_entry(DfaKind.Inner, table, state, re.dfas.stride - 2)
+        if next == END_YES {
+            return 0
+        }
+    } else {
+        var width: usize = 1
+        next = re.inner_entry(DfaKind.Inner, table, state, a.class_before(s, lo, mut width))
+        if next != DEAD && next != UNKNOWN && (next & MATCH_TAG) != 0 {
+            return lo
+        }
+    }
+    if next == UNKNOWN {
+        return GAVE_UP
+    }
+    return last
+}
+
+// The end of the leftmost-first match that starts at `from`, by the forward DFA anchored there,
+// or `NO_POS`; `GAVE_UP` where the DFA can't start. `stop` is set to the place after the last
+// read.
+fn (re: Regex).inner_end(s: String, from: usize, stop: mut usize) usize {
+    let p: Program = re.prog
+    let a: Alphabet = p.alphabet
+    let at: usize = re.dfas.forward.at
+    let entry: u32 = re.start_of(DfaKind.First, at, 4 + context_index(p.flags_before(s, from)))
+    if entry == UNKNOWN {
+        return GAVE_UP
+    }
+    let table: Ptr<u32> = re.table_at(at)
+    var state: usize = usize(entry & ROW_MASK)
+    var last: usize = NO_POS
+    var i: usize = from
+    let n: usize = s.len()
+    for i < n {
+        let b: u8 = s[i]
+        var width: usize = 1
+        let class: usize
+        if b < 0x80 {
+            class = usize(a.ascii[usize(b)])
+        } else {
+            class = a.unit_class(s, i, mut width)
+        }
+        let next: u32 = re.inner_entry(DfaKind.First, table, state, class)
+        if next == UNKNOWN {
+            // Full: the rest by NFA simulation from this state, which may read to the end.
+            stop.* = n
+            return re.resume(DfaKind.First, s, i, state, last, 2)
+        }
+        if next == DEAD {
+            stop.* = i + width
+            return last
+        }
+        if (next & MATCH_TAG) != 0 {
+            last = i
+        }
+        state = usize(next & ROW_MASK)
+        i += width
+    }
+    stop.* = n
+    let ends: u32 = re.inner_entry(DfaKind.First, table, state, re.dfas.stride - 2)
+    if ends == UNKNOWN {
+        return re.resume(DfaKind.First, s, n, state, last, 2)
+    }
+    if ends == END_YES {
+        return n
+    }
+    return last
+}
+
+// The entry for class `c` of the state at `state` of the DFA `which`, filled where it is
+// unknown; `UNKNOWN` where the DFA is full.
+fn (re: Regex).inner_entry(which: DfaKind, table: Ptr<u32>, state: usize, c: usize) u32 {
+    let v: u32 = ptr::item(table, state + c)
+    if v != UNKNOWN {
+        return v
+    }
+    return re.fill(which, table, state, c)
+}

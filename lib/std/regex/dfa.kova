@@ -3,9 +3,11 @@
 // on classes of code points rather than bytes):
 // - forward, leftmost-first: where the match ends, its threads in order of priority;
 // - reverse, over the reversed program: where the match that ends there starts, the leftmost;
-// - earliest: whether there is a match at all, which stops at the first.
+// - earliest: whether there is a match at all, which stops at the first;
+// and for a pattern with an inner literal (`inner.kova`) a fourth, a reverse DFA of the piece
+// before it, run back from an occurrence of it.
 //
-// The three tables lie in one run of memory sized to their budgets (`os::map_zeroed`), mapped
+// The tables lie in one run of memory sized to their budgets (`os::map_zeroed`), mapped
 // by the first search that needs a state and never moved or cleared, so a search reads it with
 // no lock. Each entry goes once from 0, unknown, to its value, and the memory held nothing
 // before, so a search on any processor reads 0 or the value, never anything else. Nor does a
@@ -54,6 +56,9 @@ enum DfaKind implements std::Equality {
     All,
     // Whether there is a match: a set of threads; a match ends the search.
     Earliest,
+    // The reverse DFA of the pattern's piece before its inner literal, run back from an
+    // occurrence of it: a reverse DFA (`All`) whose program starts at the literal's `Nop`.
+    Inner,
 }
 
 // An entry of a table. A state is named by the offset of its row, `stride` entries: one per
@@ -95,14 +100,15 @@ fn (d: Dfa).built() bool {
     return d.rows > 0
 }
 
-// The three DFAs of a program.
+// The DFAs of a program: three, and a fourth for a pattern with an inner literal.
 struct Dfas {
     forward: Dfa,
     reverse: Dfa,
     earliest: Dfa,
+    inner: Dfa,
     // The entries of a row: one per class, the end's, the state's word.
     stride: usize,
-    // The entries of the three tables, which the first search that needs one maps.
+    // The entries of the tables, which the first search that needs one maps.
     entries: usize,
     budget: Budget,
 }
@@ -166,6 +172,7 @@ struct Builders implements std::Cleanup {
     forward: Builder,
     reverse: Builder,
     earliest: Builder,
+    inner: Builder,
 }
 
 fn (l: mut Builders)->cleanup() {
@@ -235,10 +242,18 @@ fn (l: mut Builders)->fill(which: DfaKind, p: Program, dfas: Dfas, at: usize, c:
         }
         DfaKind.All => {
             let table: Ptr<u32> = l.table(dfas.reverse)
-            l.reverse->reverse_of(p)
+            l.reverse->reverse_of(p, 0)
             let back: List<Inst> = mem::replace(mut l.reverse.back, List<Inst>.new())
             let v: u32 = l.reverse->fill(back, p, table, at, c)
             l.reverse.back = own back
+            return v
+        }
+        DfaKind.Inner => {
+            let table: Ptr<u32> = l.table(dfas.inner)
+            l.inner->reverse_of(p, p.inner_at)
+            let back: List<Inst> = mem::replace(mut l.inner.back, List<Inst>.new())
+            let v: u32 = l.inner->fill(back, p, table, at, c)
+            l.inner.back = own back
             return v
         }
     }
@@ -261,10 +276,18 @@ fn (l: mut Builders)->fill_start(which: DfaKind, p: Program, dfas: Dfas, i: usiz
         }
         DfaKind.All => {
             let table: Ptr<u32> = l.table(dfas.reverse)
-            l.reverse->reverse_of(p)
+            l.reverse->reverse_of(p, 0)
             let back: List<Inst> = mem::replace(mut l.reverse.back, List<Inst>.new())
             let v: u32 = l.reverse->fill_start(back, p, table, i)
             l.reverse.back = own back
+            return v
+        }
+        DfaKind.Inner => {
+            let table: Ptr<u32> = l.table(dfas.inner)
+            l.inner->reverse_of(p, p.inner_at)
+            let back: List<Inst> = mem::replace(mut l.inner.back, List<Inst>.new())
+            let v: u32 = l.inner->fill_start(back, p, table, i)
+            l.inner.back = own back
             return v
         }
     }
@@ -277,6 +300,7 @@ fn (l: Builders).threads(which: DfaKind, at: usize, out: mut List<u32>) bool {
         DfaKind.First => return l.forward.threads(at, mut out)
         DfaKind.Earliest => return l.earliest.threads(at, mut out)
         DfaKind.All => return l.reverse.threads(at, mut out)
+        DfaKind.Inner => return l.inner.threads(at, mut out)
     }
 }
 
@@ -415,13 +439,17 @@ fn (kind: DfaKind).new_builder(
     }
 }
 
-// The reverse DFA's program, made where it isn't yet.
-fn (b: mut Builder)->reverse_of(p: Program) {
+// The reverse DFA's program, made where it isn't yet; it starts at the program's match, or at
+// `from` where that isn't 0: the reverse DFA of the piece of the pattern before it.
+fn (b: mut Builder)->reverse_of(p: Program, from: u32) {
     if b.started || b.full {
         return
     }
     let back: Reversed = reverse_program(p.insts, p.start)
     b.start = back.start
+    if from != 0 {
+        b.start = from
+    }
     b.back_bytes = back.insts.len() * INST_BYTES
     b.back = own back.insts
 }
@@ -1271,12 +1299,15 @@ fn (p: Program).dfas(budget: Budget) Dfas {
     let forward: Dfa = placed(on, 0, rows, stride, reserved)
     let earliest: Dfa = placed(on, forward.rows * stride, rows, stride, reserved)
     let reverse: Dfa = placed(back, (forward.rows + earliest.rows) * stride, rows, stride, reserved)
+    let before: usize = forward.rows + earliest.rows + reverse.rows
+    let inner: Dfa = placed(back && p.inner != "", before * stride, rows, stride, reserved)
     return Dfas{
         forward: forward,
         reverse: reverse,
         earliest: earliest,
+        inner: inner,
         stride: stride,
-        entries: (forward.rows + earliest.rows + reverse.rows) * stride,
+        entries: (before + inner.rows) * stride,
         budget: budget,
     }
 }
@@ -1318,6 +1349,7 @@ fn (p: Program).new_builders(dfas: Dfas, built: Built, prefilter: u32) Builders 
             budget,
             prefilter,
         ),
+        inner: DfaKind.All.new_builder(0, false, true, dfas.inner, budget, 0),
     }
 }
 
@@ -1346,6 +1378,7 @@ fn (re: Regex).dfa_stats(which: DfaKind) DfaStats {
             DfaKind.First => out = re.builders.forward.stats()
             DfaKind.Earliest => out = re.builders.earliest.stats()
             DfaKind.All => out = re.builders.reverse.stats()
+            DfaKind.Inner => out = re.builders.inner.stats()
         }
     }
     return out
@@ -1784,7 +1817,7 @@ fn (re: Regex).skip_bytes(which: DfaKind) List<u8> {
     return out
 }
 
-// Whether any of the DFAs is full: for tests.
+// Whether any of the DFAs the pattern has is full: for tests.
 fn (re: Regex).dfas_full() bool {
     let full: bool
     lock re.builders {
@@ -1792,6 +1825,7 @@ fn (re: Regex).dfas_full() bool {
             re.builders.forward.stats().full
             || re.builders.earliest.stats().full
             || re.builders.reverse.stats().full
+            || (re.dfas.inner.built() && re.builders.inner.stats().full)
         )
     }
     return full
