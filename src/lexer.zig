@@ -256,7 +256,10 @@ fn lex(arena: Allocator, text: []const u8, from: usize, skips: []const [2]u32) !
         const c = text[i];
         const next: u8 = if (i + 1 < text.len) text[i + 1] else 0;
         var tag: Tag = undefined;
-        if (foreignString(text, i)) |foreign| {
+        if (rawString(text, i)) |raw| {
+            i = raw.end;
+            tag = if (raw.close != null) .string else if (raw.quotes == 1) .unterminated_string else .unterminated_fenced_string;
+        } else if (foreignString(text, i)) |foreign| {
             i = foreign.end;
             tag = .foreign_string;
         } else if (isIdentStart(c)) {
@@ -578,9 +581,13 @@ fn opensValue(text: []const u8, at: usize) bool {
     return at + 1 < text.len and text[at] == '$' and text[at + 1] == '{';
 }
 
-/// The index after a closed string starting at `open`. Only fenced text can cross a
-/// newline. Bound a nested literal before the parser diagnoses any newline in `${…}`.
+/// The index after a closed string whose first quote is at `open`, a raw string's prefix
+/// `r#…` before it included. Only fenced text can cross a newline. Bound a nested literal
+/// before the parser diagnoses any newline in `${…}`.
 pub fn stringEnd(text: []const u8, open: usize) ?usize {
+    var r = open;
+    while (r > 0 and text[r - 1] == '#') r -= 1;
+    if (r > 0) if (rawString(text, r - 1)) |raw| return if (raw.close != null) raw.end else null;
     const fence = quoteWidth(text, open);
     const scanned = scanString(text, open + fence, fence, true);
     return if (scanned.closed) scanned.end else null;
@@ -611,23 +618,100 @@ fn scanString(text: []const u8, body: usize, fence: usize, interpolation: bool) 
     return .{ .end = i, .closed = false };
 }
 
+/// A raw string: `r"…"`, or `r"""` ending its line, the text, and `"""` on a line of its
+/// own; `#`s after the `r` and the same number after the closing quotes fence text that
+/// holds them. Nothing inside is an escape or a `${…}`.
+pub const Raw = struct {
+    /// The `#`s after the `r`.
+    hashes: usize,
+    /// 1 for a one-line string, 3 for one over lines.
+    quotes: usize,
+    /// Where the text starts, after the opening fence.
+    body: usize,
+    /// Where the closing fence starts; null where none does, on the line for a one-line string.
+    close: ?usize,
+    /// The index after the closing fence, or where reading stopped.
+    end: usize,
+};
+
+/// The prefix of every raw string, and the mark repeated to fence its text.
+pub const raw_prefix = "r";
+pub const raw_hash = "#";
+
+/// The raw string that opens at `text[open]`, an `r` that ends no name, or null.
+pub fn rawString(text: []const u8, open: usize) ?Raw {
+    if (text[open] != raw_prefix[0] or (open > 0 and isIdentChar(text[open - 1]))) return null;
+    var quote = open + 1;
+    while (quote < text.len and text[quote] == raw_hash[0]) quote += 1;
+    if (quote == text.len or text[quote] != '"') return null;
+    const hashes = quote - open - 1;
+    const quotes: usize = if (std.mem.startsWith(u8, text[quote..], "\"\"\"")) 3 else 1;
+    const body = quote + quotes;
+    var i = body;
+    while (i < text.len) : (i += 1) {
+        if (quotes == 1 and text[i] == '\n') break;
+        if (closesRaw(text[i..], quotes, hashes)) return .{ .hashes = hashes, .quotes = quotes, .body = body, .close = i, .end = i + quotes + hashes };
+    }
+    return .{ .hashes = hashes, .quotes = quotes, .body = body, .close = null, .end = i };
+}
+
+fn closesRaw(text: []const u8, quotes: usize, hashes: usize) bool {
+    if (text.len < quotes + hashes) return false;
+    for (text[0..quotes]) |c| if (c != '"') return false;
+    for (text[quotes .. quotes + hashes]) |c| if (c != raw_hash[0]) return false;
+    return true;
+}
+
+/// Whether a `string` token is a raw string.
+pub fn isRaw(token: []const u8) bool {
+    return token[0] == raw_prefix[0];
+}
+
+/// The fewest `#`s a raw string of `quotes` quotes needs to hold `text`, everything
+/// between its fences: one more than the longest run of `#`s after a run of `quotes` quotes
+/// in it, none where it has no such run.
+pub fn rawHashes(text: []const u8, quotes: usize) usize {
+    var need: usize = 0;
+    var i: usize = 0;
+    while (i + quotes <= text.len) : (i += 1) {
+        if (!closesRaw(text[i..], quotes, 0)) continue;
+        var run: usize = 0;
+        while (i + quotes + run < text.len and text[i + quotes + run] == raw_hash[0]) run += 1;
+        need = @max(need, run + 1);
+    }
+    return need;
+}
+
+/// `token`, a raw string, with the fewest `#`s its text needs, in `arena`; `token` itself
+/// where it has them.
+pub fn fewestHashes(arena: Allocator, token: []const u8) ![]const u8 {
+    const raw = rawString(token, 0).?;
+    const text = token[raw.body..raw.close.?];
+    const need = rawHashes(text, raw.quotes);
+    if (need >= raw.hashes) return token;
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(arena, raw_prefix);
+    try out.appendNTimes(arena, raw_hash[0], need);
+    try out.appendSlice(arena, token[1 + raw.hashes .. token.len - raw.hashes]);
+    try out.appendNTimes(arena, raw_hash[0], need);
+    return out.items;
+}
+
+/// The closing fence of the string token `token`, which may be unclosed: `"`, `""""` or `"#`.
+pub fn closingFence(arena: Allocator, token: []const u8) ![]const u8 {
+    const raw = rawString(token, 0) orelse return token[0..quoteWidth(token, 0)];
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendNTimes(arena, '"', raw.quotes);
+    try out.appendNTimes(arena, raw_hash[0], raw.hashes);
+    return out.items;
+}
+
 /// Bounds of another language's string for parser recovery only, never a Kova string.
 pub fn foreignString(text: []const u8, open: usize) ?ForeignString {
     const c = text[open];
-    if (c != 'r' and c != 'f' and c != '`') return null;
+    if (c != 'f' and c != '`') return null;
     if (c != '`' and open > 0 and isIdentChar(text[open - 1])) return null;
-    var quote = open + 1;
-    if (c == 'r') {
-        while (quote < text.len and text[quote] == '#') quote += 1;
-        if (quote == text.len or text[quote] != '"') return null;
-        const hashes = text[open + 1 .. quote];
-        for (text[quote + 1 ..], quote + 1..) |b, i| {
-            if (b == '"' and std.mem.startsWith(u8, text[i + 1 ..], hashes)) {
-                return .{ .kind = .rust, .start = quote + 1, .close = i, .end = i + 1 + hashes.len };
-            }
-        }
-        return .{ .kind = .rust, .start = quote + 1, .close = null, .end = text.len };
-    }
+    const quote = open + 1;
     if (c == 'f') {
         if (quote == text.len or text[quote] != '"') return null;
         const fence = quoteWidth(text, quote);
@@ -639,7 +723,7 @@ pub fn foreignString(text: []const u8, open: usize) ?ForeignString {
 }
 
 pub const ForeignString = struct {
-    kind: enum { rust, python, backquote },
+    kind: enum { python, backquote },
     start: usize,
     close: ?usize,
     end: usize,
@@ -693,7 +777,13 @@ pub fn valueEnd(text: []const u8, from: usize, scan: ?*ValueScan) ?usize {
             }
             i = end;
         },
-        'r', 'f', '`' => if (foreignString(text, i)) |foreign| {
+        'r', 'f', '`' => if (rawString(text, i)) |raw| {
+            if (raw.close == null) return null;
+            if (scan) |s| {
+                if (s.multiline_literal == null and raw.quotes == 3) s.multiline_literal = @intCast(i);
+            }
+            i = raw.end;
+        } else if (foreignString(text, i)) |foreign| {
             if (foreign.close == null) return null;
             i = foreign.end;
         } else {
@@ -789,15 +879,24 @@ pub const StringLayout = struct {
 };
 
 pub const LayoutError = struct {
-    kind: enum { opening, closing, indent, quotes },
+    /// `raw_inline`: `r"""…"""` on one line, which a raw string writes `r"…"`.
+    kind: enum { opening, closing, indent, quotes, raw_inline },
     /// Location of the error and, where available, the range of the edit.
     at: usize,
     end: usize = 0,
     indent: []const u8,
 };
 
+pub const LayoutOrError = union(enum) { layout: StringLayout, invalid: LayoutError };
+
 /// Validate the fences and the exact byte prefix of each line before decoding any text.
-pub fn stringLayout(token: []const u8) union(enum) { layout: StringLayout, invalid: LayoutError } {
+pub fn stringLayout(token: []const u8) LayoutOrError {
+    if (rawString(token, 0)) |raw| {
+        const close = raw.close.?;
+        if (raw.quotes == 1) return .{ .layout = .{ .start = raw.body, .end = close } };
+        if (std.mem.indexOfScalarPos(u8, token, raw.body, '\n') == null) return .{ .invalid = .{ .kind = .raw_inline, .at = 0, .end = token.len, .indent = "" } };
+        return linesLayout(token, raw.body, close);
+    }
     const fence = quoteWidth(token, 0);
     const close = token.len - fence;
     const inline_layout: StringLayout = .{ .start = fence, .end = close };
@@ -809,7 +908,14 @@ pub fn stringLayout(token: []const u8) union(enum) { layout: StringLayout, inval
     while (slash > fence and token[slash - 1] == '\\') slash -= 1;
     run += (run - slash) % 2;
     if (close - run >= fence) return .{ .invalid = .{ .kind = .quotes, .at = run, .end = close, .indent = "" } };
-    const opening_lf = std.mem.indexOfScalarPos(u8, token, fence, '\n') orelse return .{ .layout = inline_layout };
+    if (std.mem.indexOfScalarPos(u8, token, fence, '\n') == null) return .{ .layout = inline_layout };
+    return linesLayout(token, fence, close);
+}
+
+/// The layout of a fenced string over lines, whose text runs from `fence`, after the opening
+/// fence, to `close`, where the closing fence starts.
+fn linesLayout(token: []const u8, fence: usize, close: usize) LayoutOrError {
+    const opening_lf = std.mem.indexOfScalarPos(u8, token, fence, '\n').?;
     const last = std.mem.lastIndexOfScalar(u8, token, '\n').?;
     const closing_line = token[last + 1 .. close];
     const indent = closing_line[0 .. closing_line.len - std.mem.trimStart(u8, closing_line, " \t").len];
@@ -860,11 +966,12 @@ pub fn stringLabel(arena: Allocator, token: []const u8, layout: StringLayout) ![
     return out.items;
 }
 
-/// Takes a closed string token, fences included. Both forms use the same escape decoder.
+/// Takes a closed string token, fences included. Both quoted forms use the same escape
+/// decoder; a raw string's text is its bytes, the indentation taken off.
 pub fn decodeString(arena: Allocator, token: []const u8) !StringLiteral {
     return switch (stringLayout(token)) {
         .invalid => |x| .{ .bad_layout = x },
-        .layout => |x| decodeText(arena, token, x.start, x.end, x.indent),
+        .layout => |x| if (isRaw(token)) .{ .bytes = try stringLabel(arena, token, x) } else decodeText(arena, token, x.start, x.end, x.indent),
     };
 }
 
@@ -934,10 +1041,49 @@ fn appendCode(arena: Allocator, code: []const u8, base: u32, out: *std.ArrayList
         try out.append(arena, .{ .tag = t.tag, .start = base + t.start, .end = base + t.end });
         if (t.tag != .string) continue;
         const token = code[t.start..t.end];
-        if (std.mem.indexOf(u8, token, "${") == null or stringLayout(token) == .invalid) continue;
+        if (isRaw(token) or std.mem.indexOf(u8, token, "${") == null or stringLayout(token) == .invalid) continue;
         for (try splitString(arena, token)) |s| if (s == .value)
             try appendCode(arena, token[s.value.start .. s.value.colon orelse s.value.end], base + t.start + s.value.start, out);
     }
+}
+
+/// What the `\`s of a quoted string's text, outside its `${…}`s, are (`escapesOf`).
+pub const Escapes = struct {
+    /// Each `\` that starts no escape: its offset in the token, and the length read as one.
+    bad: []const [2]u32,
+    /// Whether any `\` starts an escape.
+    valid: bool,
+    /// Whether the string has a `${…}`.
+    interpolation: bool,
+};
+
+/// The escapes of `token`, a quoted string token with a valid layout.
+pub fn escapesOf(arena: Allocator, token: []const u8) !Escapes {
+    const indent = stringLayout(token).layout.indent;
+    var bad: std.ArrayList([2]u32) = .empty;
+    var starts: usize = 0;
+    var interpolation = false;
+    for (try splitString(arena, token)) |seg| switch (seg) {
+        .text => |x| {
+            var k: usize = x.start;
+            while (k < x.end) {
+                if (token[k] == '\\') {
+                    starts += 1;
+                    k += escapeWidth(token[0..x.end], k);
+                } else k += 1;
+            }
+            var i: usize = x.start;
+            while (i < x.end) switch (try decodeText(arena, token, i, x.end, indent)) {
+                .bad_escape => |b| {
+                    try bad.append(arena, .{ b.at, b.len });
+                    i = b.at + b.len;
+                },
+                else => break,
+            };
+        },
+        .value, .unclosed => interpolation = true,
+    };
+    return .{ .bad = bad.items, .valid = starts > bad.items.len, .interpolation = interpolation };
 }
 
 /// Reads the escapes of `token[start..end]`, text of a string literal, with offsets into

@@ -3,7 +3,8 @@
 const std = @import("std");
 const ast = @import("../ast.zig");
 const diag = @import("../diag.zig");
-const Token = @import("../lexer.zig").Token;
+const lexer = @import("../lexer.zig");
+const Token = lexer.Token;
 const parser = @import("../parser.zig");
 const Parser = parser.Parser;
 const Error = parser.Error;
@@ -326,7 +327,7 @@ fn mentions(p: *Parser, i: usize, word: []const u8) bool {
     const t = p.tokens[i];
     return switch (t.tag) {
         .ident => std.mem.eql(u8, p.text(t), word),
-        .string => std.mem.indexOf(u8, p.text(t), "${") != null and wordAt(p.text(t), word, 0) != null,
+        .string => !lexer.isRaw(p.text(t)) and std.mem.indexOf(u8, p.text(t), "${") != null and wordAt(p.text(t), word, 0) != null,
         else => false,
     };
 }

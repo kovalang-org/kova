@@ -213,6 +213,10 @@ const JsonSyntax = struct {
     reserved_words: []const []const u8 = &lexer.reserved_words,
     /// Largest first, as the lexer tries them.
     span_units: []const []const u8 = &span_unit_names,
+    /// A raw string: `prefix`, as many `hash`es as the text needs, then `"` or, over lines, `"""`;
+    /// it closes at the same quotes followed by the same number of `hash`es, and nothing
+    /// inside is an escape or a `${…}`.
+    raw_string: struct { prefix: []const u8, hash: []const u8 } = .{ .prefix = lexer.raw_prefix, .hash = lexer.raw_hash },
 
     const span_unit_names = names: {
         var names: [lexer.span_units.len][]const u8 = undefined;
@@ -1761,7 +1765,7 @@ test "std has 100% doc coverage and all backticked qualified links resolve" {
     }
 }
 
-test "--json carries the lexer's reserved words and span units, in its order" {
+test "--json carries the lexer's reserved words, span units in its order, and raw string marks" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
@@ -1774,6 +1778,9 @@ test "--json carries the lexer's reserved words and span units, in its order" {
     const units = syntax.get("span_units").?.array.items;
     try std.testing.expectEqual(lexer.span_units.len, units.len);
     for (lexer.span_units, units) |u, v| try std.testing.expectEqualStrings(u.name, v.string);
+    const raw = syntax.get("raw_string").?.object;
+    try std.testing.expectEqualStrings(lexer.raw_prefix, raw.get("prefix").?.string);
+    try std.testing.expectEqualStrings(lexer.raw_hash, raw.get("hash").?.string);
 }
 
 test {

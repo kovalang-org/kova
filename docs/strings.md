@@ -2,7 +2,7 @@
 id: strings
 title: Strings and Formatting
 section: language
-summary: Growing strings, views and bytes, multiline literals, interpolation and format options, std::Format, searching, std::ascii and std::utf8
+summary: Growing strings, views and bytes, multiline and raw literals, interpolation and format options, std::Format, searching, std::ascii and std::utf8
 aliases: [string, str, text, char, bytes, utf8, unicode, ascii, format, printf, interpolation, f-string, multiline, raw string, heredoc, split, cut, trim, lines, words, join, replace, lower, upper]
 section_aliases:
   strings-and-bytes: ["strings#bytes"]
@@ -85,6 +85,28 @@ test "multiline text and JSON escapes" {
         {"line":"first\\nsecond", "label":"\${literal}"}
         """
     testing::expect_eq(json, "{\"line\":\"first\\nsecond\", \"label\":\"\${literal}\"}")
+}
+```
+
+## Raw strings
+
+`r"…"` is a string in which nothing is an escape and `${` is text, for text another interpreter reads with escapes of its own, as a regular expression: `r"^(\w+)=(\d+)$"` is the text `"^(\\w+)=(\\d+)$"` writes. `r"\n"` is two characters.
+
+- Text holding a `"` takes `#`s after the `r` and as many after the closing quote: `r#"say "hi""#`. The formatter keeps the fewest the text needs.
+- Over lines: `r"""` ends its line, the text follows, and `"""` stands alone, with indentation and line breaks taken as in `"""` (`string-layout`). Text holding `"""` takes `#`s: `r#"""` … `"""#`. There is no one-line `r"""…"""`.
+- Raw or quoted is the writer's choice; the formatter never turns one into the other. A `\` that is no escape, as in `"\d"` (`bad-escape`), gets the raw form as its fix where nothing else in the string is an escape, else the doubled `"\\d"`.
+
+```kova
+import std::testing
+
+test "raw text keeps its backslashes" {
+    testing::expect_eq(r"\d+\.\d+", "\\d+\\.\\d+")
+    testing::expect_eq(r#""(\w+)""#, "\"(\\w+)\"")
+    let pattern: String = r"""
+        (?x) \A
+        (?P<key> \w+ ) = (?P<value> \d+ )
+        """
+    testing::expect_eq(pattern, "(?x) \\A\n(?P<key> \\w+ ) = (?P<value> \\d+ )")
 }
 ```
 

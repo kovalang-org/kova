@@ -79,6 +79,7 @@ pub fn missing_value(n: u8) u8 {
 | Duration | `250ms`, `2min`, `-5s` | Whole number and unit `ns` `us` `ms` `s` `min` `h`; a `std::Duration` with no import |
 | Character | `'a'`, `'\n'`, `'\x41'` | One byte, a `u8` |
 | String | `"..."`, `"""` fence | Escapes `\n \r \t \0 \\ \" \' \xNN \u{1F600} \${`; `${expr}` interpolates |
+| Raw string | `r"..."`, `r#"..."#`, `r"""` fence | No escapes and no `${expr}`: `r"\d+"` is `"\\d+"` |
 | Other | `true`, `false`, `null`, `[a, b, c]` | `null` needs an optional type from context (`untyped-null`) |
 
 - An integer literal has no default type (`untyped-literal`): it takes one from an annotation, a parameter, the other operand, or a conversion `u32(5)`. `for i in 0..<16` counts in `usize`. A float literal defaults to `f64`.

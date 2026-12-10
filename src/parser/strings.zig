@@ -14,7 +14,12 @@ const simpleName = @import("../parser.zig").Parser.simpleName;
 pub fn badEscape(p: *Parser, at: u32, len: u32) !void {
     const list = "the escapes are `\\n`, `\\r`, `\\t`, `\\0`, `\\\\`, `\\\"`, `\\'`, `\\xNN` for one byte and `\\u{1F600}` for a code point; a backslash itself is `\\\\`";
     // `\$` alone: only `${` needs the backslash.
-    const fix = if (len == 2 and p.src.text[at + 1] == '$') "a `$` is written as it is: only the characters `${` are escaped, as `\\${`; " ++ list else list;
+    const fix = if (len != 2) list else switch (p.src.text[at + 1]) {
+        '$' => "a `$` is written as it is: only the characters `${` are escaped, as `\\${`; " ++ list,
+        // A backspace in C, Go, JavaScript and Python; a word boundary in a pattern.
+        'b' => "for a pattern's word boundary write the string raw, `r\"\\b\"`, where nothing in it is an escape, or the backslash doubled, `\"\\\\b\"`; for a backspace, `\\x08`",
+        else => list,
+    };
     try p.report(at, "bad-escape", try p.diags.print("`{s}` is not an escape", .{p.src.text[at .. at + len]}), fix);
 }
 
@@ -23,17 +28,21 @@ pub fn foreignString(p: *Parser, t: Token) !void {
     const written = p.text(t);
     const foreign = lexer.foreignString(written, 0).?;
     const advice = switch (foreign.kind) {
-        .rust => .{ "`r\"…\"` and `r#\"…\"#` are Rust raw strings; Kova uses a quote fence", "write `\"\"\"…\"\"\"`; double literal backslashes and write `\\${` for literal `${`" },
         .python => .{ "`f\"…\"` and `f\"\"\"…\"\"\"` are Python f-strings; Kova strings need no prefix to interpolate", "drop `f`, write `${x}` for `{x}`, and single braces for `{{` and `}}` in the text" },
-        .backquote => .{ "backquotes are Go or JavaScript syntax, not Kova strings", "write `\"Hi ${name}\"` for interpolation, or use `\"\"\"…\"\"\"` for text with quotes or newlines; write `\\${` for literal `${`" },
+        .backquote => .{ "backquotes are Go or JavaScript syntax, not Kova strings", "write `\"Hi ${name}\"` for interpolation, or `r\"…\"` for text in which nothing is an escape, `r#\"…\"#` where it holds a `\"`; write `\\${` for literal `${`" },
     };
     if (foreign.close) |close| {
         const body = written[foreign.start..close];
         const replacement: ?[]const u8 = switch (foreign.kind) {
-            .rust => if (std.mem.indexOfScalar(u8, body, '\r') == null) try p.quoteRawText(body) else null,
             .python => try pythonStringEdit(p, written[1..foreign.start], body),
             .backquote => blk: {
-                if (std.mem.indexOf(u8, body, "${") == null and std.mem.indexOfScalar(u8, body, '\r') == null) break :blk try p.quoteRawText(body);
+                if (std.mem.indexOf(u8, body, "${") == null and std.mem.indexOfScalar(u8, body, '\r') == null) {
+                    // Go's raw string: the same text, raw where it needs no `\n`, plain where
+                    // it needs nothing.
+                    if (std.mem.indexOfScalar(u8, body, '\n') != null) break :blk try p.quoteRawText(body);
+                    if (std.mem.indexOfAny(u8, body, "\\\"") == null) break :blk try p.diags.print("\"{s}\"", .{body});
+                    break :blk try rawLine(p, body) orelse try p.quoteRawText(body);
+                }
                 // Preserve a simple JavaScript template, without guessing at JavaScript escapes,
                 // expressions or a Go raw string that happens to contain `${` and quotes.
                 if (std.mem.indexOfAny(u8, body, "\"\\\r\n") != null) break :blk null;
@@ -103,6 +112,13 @@ pub fn quoteRawText(p: *Parser, body: []const u8) ![]const u8 {
 
 pub fn badStringLayout(p: *Parser, t: Token, x: lexer.LayoutError) !void {
     const at = t.start + @as(u32, @intCast(x.at));
+    if (x.kind == .raw_inline) {
+        const raw = lexer.rawString(p.text(t), 0).?;
+        const message = "`r\"\"\"` opens a raw string over lines, whose text starts on the next line";
+        const fix = "write `r\"…\"`, or `r#\"…\"#` for text with a `\"`";
+        const code = try p.rawLine(p.text(t)[raw.body..raw.close.?]) orelse return p.report(at, "string-layout", message, fix);
+        return p.reportEdit(at, "string-layout", message, .{ t.start, t.end }, code, "");
+    }
     if (x.kind == .quotes) {
         const written = p.text(t);
         const message = "too many consecutive quotes at the closing fence";
@@ -120,7 +136,7 @@ pub fn badStringLayout(p: *Parser, t: Token, x: lexer.LayoutError) !void {
     const message, const fix, const code, const end = switch (x.kind) {
         .opening => .{ "a multi-line string's opening fence must end its line", "put a newline immediately after the opening fence, then indent the text like the closing fence", try p.diags.print("\n{s}", .{x.indent}), at },
         .closing => .{ "only indentation can precede a multi-line string's closing fence on its line", "move the closing fence to a new line with the same indentation as the text", try p.diags.print("\n{s}", .{x.indent}), at },
-        .quotes => unreachable,
+        .quotes, .raw_inline => unreachable,
         .indent => .{ "this line does not start with the closing fence's indentation", "indent this line at least as far as the closing fence, using the same spaces and tabs in the same order", x.indent, t.start + @as(u32, @intCast(x.end)) },
     };
     try p.reportPiece(at, "string-layout", message, fix, .{ at, end }, code);
@@ -142,7 +158,116 @@ pub fn badStringEscape(p: *Parser, t: Token, offset: u32, len: u32) !void {
         try p.report(at, "string-habit", message, "write `${x}` instead of `\\(x)`; for a literal backslash write `\\\\`");
         return;
     }
+    if (try escapeEdit(p, t)) |edit| {
+        try p.diags.addEdit(p.src, at, "bad-escape", try p.diags.print("`{s}` is not an escape", .{p.src.text[at .. at + len]}), edit.fix, edit.pieces);
+        return;
+    }
     try p.badEscape(at, len);
+}
+
+const EscapeEdit = struct { fix: []const u8, pieces: []const diag.Piece };
+
+/// The fix for string `t` whose every `\` that starts no escape is one the writer meant as
+/// a backslash (`backslashMeant`), or null: the string raw where it has no escape and no
+/// `${…}` (`r"\d+"`), else those backslashes doubled, which keeps the escapes it has.
+fn escapeEdit(p: *Parser, t: Token) !?EscapeEdit {
+    const written = p.text(t);
+    const escapes = try lexer.escapesOf(p.arena, written);
+    for (escapes.bad) |b| if (!backslashMeant(written, b)) return null;
+    const one_line = std.mem.indexOfScalar(u8, written, '\n') == null;
+    if (!escapes.valid and !escapes.interpolation) {
+        const fence = lexer.quoteWidth(written, 0);
+        if (one_line) {
+            if (try rawLine(p, written[fence .. written.len - fence])) |code|
+                return .{ .fix = try p.diags.print("write `{s}`: nothing is an escape in `r\"…\"`", .{code}), .pieces = try p.arena.dupe(diag.Piece, &.{.{ .start = t.start, .end = t.end, .text = code }}) };
+        } else {
+            const hashes = try p.arena.alloc(u8, lexer.rawHashes(written[fence .. written.len - fence], 3));
+            @memset(hashes, '#');
+            const open = try p.diags.print("r{s}\"\"\"", .{hashes});
+            const close = try p.diags.print("\"\"\"{s}", .{hashes});
+            return .{
+                .fix = try p.diags.print("write the fences `{s}` and `{s}`: nothing is an escape in a raw string, and its lines are taken as in `\"\"\"`", .{ open, close }),
+                .pieces = try p.arena.dupe(diag.Piece, &.{
+                    .{ .start = t.start, .end = t.start + @as(u32, @intCast(fence)), .text = open },
+                    .{ .start = t.end - @as(u32, @intCast(fence)), .end = t.end, .text = close },
+                }),
+            };
+        }
+    }
+    const doubled = "a backslash itself is `\\\\`";
+    if (one_line) {
+        var out: std.ArrayList(u8) = .empty;
+        var from: usize = 0;
+        for (escapes.bad) |b| {
+            try out.appendSlice(p.arena, written[from..b[0]]);
+            try out.append(p.arena, '\\');
+            from = b[0];
+        }
+        try out.appendSlice(p.arena, written[from..]);
+        return .{ .fix = try p.diags.print("write `{s}`: {s}", .{ out.items, doubled }), .pieces = try p.arena.dupe(diag.Piece, &.{.{ .start = t.start, .end = t.end, .text = out.items }}) };
+    }
+    const pieces = try p.arena.alloc(diag.Piece, escapes.bad.len);
+    for (escapes.bad, pieces) |b, *piece| piece.* = .{ .start = t.start + b[0], .end = t.start + b[0], .text = "\\" };
+    return .{ .fix = try p.diags.print("double each backslash that starts no escape: {s}", .{doubled}), .pieces = pieces };
+}
+
+/// Whether `b`, a `\` that starts no escape, is no escape in C, Go, Rust, Zig, JavaScript or
+/// Python either, so the writer meant a backslash: `\d`, `\.`, `\[`. Not `\e`, `\u00e9`,
+/// `\033` or `\b`, which stand for a byte there, nor Swift's `\(name)`.
+fn backslashMeant(written: []const u8, b: [2]u32) bool {
+    if (b[1] != 2) return false;
+    const c = written[b[0] + 1];
+    if (c < '!' or c > '~' or std.mem.indexOfScalar(u8, "abefvuUNx0123456789$", c) != null) return false;
+    if (c == '(') if (std.mem.indexOfScalarPos(u8, written, b[0] + 2, ')')) |close| return !simpleName(written[b[0] + 2 .. close]);
+    return true;
+}
+
+/// `text`, of one line, as a raw string with the fewest `#`s, or null where it starts with
+/// `""`, which would open a raw string over lines.
+pub fn rawLine(p: *Parser, text: []const u8) !?[]const u8 {
+    if (std.mem.startsWith(u8, text, "\"\"")) return null;
+    const hashes = try p.arena.alloc(u8, lexer.rawHashes(text, 1));
+    @memset(hashes, '#');
+    return try p.diags.print("r{s}\"{s}\"{s}", .{ hashes, text, hashes });
+}
+
+/// Reports the syntax error at `offset` as Python's `r"say \"hi\""` where a raw string
+/// before it on its line ends at a `"` after a `\`, with text right after it, and Python's
+/// rule, a `\` keeps the next `"` in the text, closes it later on the line. True where
+/// that raw string explains the error, reported now or before.
+pub fn pythonRaw(p: *Parser, offset: u32) !bool {
+    const text = p.src.text;
+    const line = if (std.mem.lastIndexOfScalar(u8, text[0..offset], '\n')) |nl| nl + 1 else 0;
+    var lo: usize = 0;
+    var hi: usize = p.tokens.len;
+    while (lo < hi) {
+        const mid = (lo + hi) / 2;
+        if (p.tokens[mid].start < line) lo = mid + 1 else hi = mid;
+    }
+    for (p.tokens[lo..]) |t| {
+        if (t.start >= offset) break;
+        if (t.tag != .string) continue;
+        const raw = lexer.rawString(text, t.start) orelse continue;
+        const close = raw.close orelse continue;
+        if (raw.hashes != 0 or raw.quotes != 1 or close + 1 >= text.len) continue;
+        if (std.mem.indexOfScalar(u8, " \t\r\n,)]};:", text[close + 1]) != null) continue;
+        var slash = close;
+        while (slash > raw.body and text[slash - 1] == '\\') slash -= 1;
+        if ((close - slash) % 2 == 0) continue;
+        var i = raw.body;
+        const python_close = while (i < text.len and text[i] != '\n') {
+            if (text[i] == '"') break i;
+            i += if (text[i] == '\\' and i + 1 < text.len and text[i + 1] != '\n') 2 else 1;
+        } else continue;
+        if (p.python_raw == t.start) return true;
+        p.python_raw = t.start;
+        const message = "in `r\"…\"` a `\\` is itself, so the `\"` after it ends the string, where Python's `r\"…\"` goes on";
+        if (try rawLine(p, text[raw.body..python_close])) |code| {
+            try p.diags.addEdit(p.src, t.start, "string-habit", message, try p.diags.print("write `{s}`: `#`s fence a text that holds a `\"`", .{code}), try p.arena.dupe(diag.Piece, &.{.{ .start = t.start, .end = @intCast(python_close + 1), .text = code }}));
+        } else try p.diags.add(p.src, t.start, "string-habit", message, "`#`s fence a text that holds a `\"`, as `r#\"say \"hi\"\"#`");
+        return true;
+    }
+    return false;
 }
 
 /// Reports the `\` at `at` in a character literal, which starts no escape of one,

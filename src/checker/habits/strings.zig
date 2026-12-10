@@ -268,7 +268,7 @@ fn joinOperand(c: *Checker, e: *const ast.Expr) habits.Error!?[]const u8 {
     const x = stripParens(e);
     const source = c.source(x);
     if (std.mem.indexOfAny(u8, source, "\r\n") != null) return null;
-    if (x.kind == .string and @import("../../lexer.zig").quoteWidth(source, 0) == 1) {
+    if (x.kind == .string and source[0] == '"' and @import("../../lexer.zig").quoteWidth(source, 0) == 1) {
         const body = source[1 .. source.len - 1];
         // A `$` at an operand boundary must not make a new `${…}` with the next one.
         if (!std.mem.endsWith(u8, body, "$")) return body;

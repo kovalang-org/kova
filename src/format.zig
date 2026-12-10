@@ -393,8 +393,10 @@ const Formatter = struct {
     fn tokenDoc(f: *Formatter, t: Token) Error!Doc {
         f.ti += 1;
         f.last_end = t.end;
-        const written = f.text[t.start..t.end];
+        var written = f.text[t.start..t.end];
         if (t.tag == .string) {
+            // A raw string keeps its kind and its text; only `#`s its text doesn't need go.
+            if (lexer.isRaw(written)) written = try lexer.fewestHashes(f.arena, written);
             if (std.mem.indexOfScalar(u8, written, '\n')) |first_break| {
                 const prefix = switch (lexer.stringLayout(written)) {
                     .layout => |x| x.indent orelse return error.Mismatch,

@@ -8,6 +8,7 @@ const calls = @import("calls.zig");
 const written_types = @import("written_types.zig");
 const ast = @import("../ast.zig");
 const diag = @import("../diag.zig");
+const lexer = @import("../lexer.zig");
 const Allocator = std.mem.Allocator;
 const C = @import("../checked.zig");
 const Type = C.Type;
@@ -2293,7 +2294,7 @@ fn prefixCompare(c: *Checker, e: *const ast.Expr, op: ast.BinOp, l: *const ast.E
 pub fn joinPart(c: *Checker, e: *const ast.Expr) ![]const u8 {
     const inner = stripParens(e);
     const x = c.source(inner);
-    if (inner.kind == .string or inner.kind == .interp) return x[1 .. x.len - 1];
+    if ((inner.kind == .string or inner.kind == .interp) and x[0] == '"' and lexer.quoteWidth(x, 0) == 1) return x[1 .. x.len - 1];
     return c.print("${{{s}}}", .{x});
 }
 

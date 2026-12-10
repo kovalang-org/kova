@@ -253,6 +253,9 @@ pub const Parser = struct {
     /// brackets. There `Name{}` is a name and an empty block, so an empty literal needs
     /// parentheses.
     in_header: bool = false,
+    /// The raw string reported as Python's `r"…\"…"` (`pythonRaw`), whose line's other
+    /// syntax errors it explains.
+    python_raw: ?u32 = null,
     /// The last chain of bitwise operators reported as mixed, as `a | b & c`, which an
     /// operator after it, as `| x`, extends: its error's fix names the whole chain.
     chain: ?Chain = null,
@@ -357,6 +360,7 @@ pub const Parser = struct {
     }
 
     pub fn report(p: *Parser, offset: u32, name: []const u8, message: []const u8, fix: ?[]const u8) !void {
+        if (std.mem.eql(u8, name, "syntax") and try p.pythonRaw(offset)) return;
         try p.diags.add(p.src, offset, name, message, fix);
     }
 
@@ -404,7 +408,12 @@ pub const Parser = struct {
     /// likely more of its text, read as code, so no error after it in the file is shown
     /// (`diag.Diagnostic.hides_rest`).
     pub fn openString(p: *Parser, t: Token) Error {
-        try p.report(t.start, "syntax", "this string has no closing `\"`: an ordinary string ends on the line it starts on, and the errors after it in this file show once it is closed", "close it on this line; for text of several lines, use a `\"\"\"` fence or write `\\n` as in `\"one\\ntwo\"`");
+        const written = p.text(t);
+        if (try p.pythonRaw(t.start)) return error.Syntax;
+        if (lexer.isRaw(written)) {
+            const fence = try lexer.closingFence(p.arena, written);
+            try p.report(t.start, "syntax", try p.diags.print("this raw string has no closing `{s}`: a raw string on one line ends on the line it starts on, and the errors after it in this file show once it is closed", .{fence}), try p.diags.print("close it on this line with `{s}`; for text of several lines, open it with `r\"\"\"` at the end of a line", .{fence}));
+        } else try p.report(t.start, "syntax", "this string has no closing `\"`: an ordinary string ends on the line it starts on, and the errors after it in this file show once it is closed", "close it on this line; for text of several lines, use a `\"\"\"` fence or write `\\n` as in `\"one\\ntwo\"`");
         p.diags.items.items[p.diags.items.items.len - 1].hides_rest = true;
         return error.Syntax;
     }
@@ -590,7 +599,7 @@ pub const Parser = struct {
             const last = p.tokens[p.tokens.len - 2];
             if (last.tag == .unterminated_fenced_string) {
                 const written = p.text(last);
-                const fence = written[0..lexer.quoteWidth(written, 0)];
+                const fence = try lexer.closingFence(p.arena, written);
                 try p.report(last.start, "syntax", try p.diags.print("this string has no closing `{s}`", .{fence}), try p.diags.print("close it with `{s}`; for text over several lines, put the closing fence on its own line", .{fence}));
                 return .{ .imports = &.{}, .decls = &.{} };
             }
@@ -1058,6 +1067,8 @@ pub const Parser = struct {
     pub const foreignString = @import("parser/strings.zig").foreignString;
     pub const interpolation = @import("parser/strings.zig").interpolation;
     pub const quoteRawText = @import("parser/strings.zig").quoteRawText;
+    pub const rawLine = @import("parser/strings.zig").rawLine;
+    pub const pythonRaw = @import("parser/strings.zig").pythonRaw;
     pub const stringLiteral = @import("parser/strings.zig").stringLiteral;
     pub const unterminatedChar = @import("parser/strings.zig").unterminatedChar;
 
