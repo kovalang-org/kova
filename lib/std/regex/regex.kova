@@ -75,6 +75,8 @@ pub struct Regex implements std::Cleanup, std::Clone {
     builders: std::Mutex<Builders>,
     // What the backtracker needs of the program.
     backtrack: Backtrack,
+    // What the DFAs' unanchored start skips to.
+    prefilter: Prefilter,
 }
 
 // A match: the text it covers, a view of the searched text, and where it starts and ends in
@@ -106,15 +108,23 @@ pub fn Regex.compile(pattern: String) Regex!SyntaxError {
 
 // The compiled pattern `pattern`, read with the syntax `flags`, with DFAs within `budget`.
 fn make_regex(pattern: String, flags: u16, budget: Budget) Regex!SyntaxError {
-    let prog: Program = try make_program(pattern, flags)
-    return (own prog).regex_of(budget)
+    return try make_regex_with(pattern, flags, budget, true)
 }
 
-// The pattern of the program `prog`, its tables to be built within `budget`.
-fn (prog: own Program).regex_of(budget: Budget) Regex {
+// `make_regex`, with a prefilter only where `prefilter`: for tests, whose searches must find
+// the same with it and without.
+fn make_regex_with(pattern: String, flags: u16, budget: Budget, prefilter: bool) Regex!SyntaxError {
+    let prog: Program = try make_program(pattern, flags)
+    return (own prog).regex_of(budget, prefilter)
+}
+
+// The pattern of the program `prog`, its tables to be built within `budget`, with a prefilter
+// where `prefilter` and the program has one.
+fn (prog: own Program).regex_of(budget: Budget, prefilter: bool) Regex {
     let dfas: Dfas = prog.dfas(budget)
     let built: Built = new_built(prog.groups == 0)
-    let builders: Builders = prog.new_builders(dfas, built)
+    let pre: Prefilter = prog.prefilter(prefilter)
+    let builders: Builders = prog.new_builders(dfas, built, pre.info)
     let backtrack: Backtrack = prog.plan_backtrack(budget.visited)
     return Regex{
         prog: own prog,
@@ -122,17 +132,19 @@ fn (prog: own Program).regex_of(budget: Budget) Regex {
         built: built,
         builders: std::Mutex<Builders>.new(own builders),
         backtrack: own backtrack,
+        prefilter: pre,
     }
 }
 
 // A copy of the pattern, which matches what it matches; the tables its searches build start
 // empty.
 pub fn (re: Regex).clone() Regex {
-    return re.prog.clone().regex_of(re.dfas.budget)
+    return re.prog.clone().regex_of(re.dfas.budget, re.prefilter.info != 0)
 }
 
 fn (re: mut Regex)->cleanup() {
     re.built.free()
+    re.prefilter.free()
 }
 
 // The program of `pattern` read with the syntax `flags`.
@@ -166,14 +178,15 @@ struct Span {
 // for its end and the reverse DFA for its start, or by NFA simulation where the pattern has no
 // DFA for it.
 fn (re: Regex).find_at(s: String, from: usize, anchored: bool) ?Span {
-    var near: [3]usize = [0, 0, 0]
-    return re.find_from(s, from, anchored, mut near)
+    var skips: [7]usize = new_skips()
+    return re.find_from(s, from, anchored, mut skips)
 }
 
 // `find_at` for one of the searches of `s` an iterator makes, from positions that only grow:
-// `near` holds, from one to the next, where the forward DFA's skip found its bytes, so a byte
-// that comes late in the text is searched for once, not once a match.
-fn (re: Regex).find_from(s: String, from: usize, anchored_in: bool, near: mut [3]usize) ?Span {
+// `skips` holds, from one to the next, where the forward DFA's skips found their bytes or
+// candidates (`new_skips`), so one that comes late in the text is searched for once, not once a
+// match.
+fn (re: Regex).find_from(s: String, from: usize, anchored_in: bool, skips: mut [7]usize) ?Span {
     let p: Program = re.prog
     if p.prefix_complete && !anchored_in {
         // The whole match is the literal text: a byte search finds it.
@@ -202,7 +215,7 @@ fn (re: Regex).find_from(s: String, from: usize, anchored_in: bool, near: mut [3
             s,
             from,
             half + context_index(p.flags_before(s, from)),
-            mut near,
+            mut skips,
         )
         if end == NO_POS {
             return null
@@ -307,11 +320,11 @@ pub iterator (re: Regex).all_matches(s: String) Match in s {
 // Where each match `all_matches` gives lies.
 iterator (re: Regex).spans(s: String) Span {
     var pos: usize = 0
-    var near: [3]usize = [0, 0, 0]
+    var skips: [7]usize = new_skips()
     // Where the last match ended, or past the text before the first.
     var prev_end: usize = s.len() + 1
     for pos <= s.len() {
-        let m: ?Span = re.find_from(s, pos, false, mut near)
+        let m: ?Span = re.find_from(s, pos, false, mut skips)
         if m == null {
             return
         }
@@ -416,9 +429,9 @@ pub fn (re: Regex).replace_all_with(s: String, write: fn(Groups, mut String)) St
 iterator (re: Regex).replaced(s: String) Span {
     var last_end: usize = 0
     var pos: usize = 0
-    var near: [3]usize = [0, 0, 0]
+    var skips: [7]usize = new_skips()
     for pos <= s.len() {
-        let m: ?Span = re.find_from(s, pos, false, mut near)
+        let m: ?Span = re.find_from(s, pos, false, mut skips)
         if m == null {
             return
         }

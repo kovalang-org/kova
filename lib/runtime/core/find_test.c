@@ -320,10 +320,10 @@ int main(void) {
 #ifdef __x86_64__
     // The substring search with each scan: SSE2's, then AVX2's where this processor has it.
     const int avx2 = kova_find_avx2();
-    kova_find_avx2_state = 1;
+    kova_find_cpu_state = KOVA_CPU_KNOWN;
     part_all();
     if (avx2) {
-        kova_find_avx2_state = 2;
+        kova_find_cpu_state = KOVA_CPU_KNOWN | KOVA_CPU_AVX2;
         part_all();
     } else {
         printf("find: no AVX2 here, its scan not run\n");

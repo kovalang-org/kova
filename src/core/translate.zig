@@ -44,6 +44,13 @@ pub fn body(a: std.mem.Allocator, rows: *G.Graph.Rows, p: *const plan.Plan, entr
                 else
                     try a.dupe(G.Value, &(args ++ .{ try V.read(&g, .ptr, other), try V.read(&g, G.word, try V.itemAddress(&g, other, 8)), inherited }));
             },
+            // The text as pointer and count lanes, as the searches pass it; the rest as they are.
+            .regex_skip => skip: {
+                const text: G.Value = @fromBackingInt(0);
+                const lanes = .{ try V.read(&g, .ptr, text), try V.read(&g, G.word, try V.itemAddress(&g, text, 8)) };
+                const rest = [_]G.Value{ @fromBackingInt(1), @fromBackingInt(2), @fromBackingInt(3), inherited };
+                break :skip try a.dupe(G.Value, &(lanes ++ rest));
+            },
             .append_hex_byte => try a.dupe(G.Value, &.{ @fromBackingInt(0), @fromBackingInt(1) }),
             // The seed is a pure read: no site, so every read in a body is the same operation.
             .hash_seed => &.{},

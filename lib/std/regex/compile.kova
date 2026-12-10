@@ -426,6 +426,8 @@ struct Program {
     // The text every match starts with, and whether it is the whole match.
     prefix: String,
     prefix_complete: bool,
+    // Literals one of which every match starts with (`literal_set`); none where that isn't known.
+    literals: List<Literal>,
 }
 
 // The program of the simplified subtree at `root`, of a pattern whose groups' names' keys are
@@ -434,6 +436,7 @@ fn (t: Regexp).program(root: u32, groups: u32, keys: []u64) Program!SyntaxError 
     var c: Compiler = Compiler.new()
     let start: u32 = try c->compile(t, root)
     let prefix: Prefix = literal_prefix(c.insts, c.sets, start)
+    let literals: List<Literal> = literal_set(c.insts, c.sets, start)
     var bits: List<u64> = List<u64>.new()
     let alphabet: Alphabet = try build_alphabet(mut c.insts, c.sets, mut bits)
     let cond: u8 = start_cond(c.insts, start)
@@ -449,6 +452,7 @@ fn (t: Regexp).program(root: u32, groups: u32, keys: []u64) Program!SyntaxError 
         start_cond: cond,
         prefix: own prefix.text,
         prefix_complete: prefix.complete,
+        literals: own literals,
     }
 }
 
@@ -486,6 +490,218 @@ fn literal_prefix(insts: []Inst, sets: []List<u32>, start: u32) Prefix {
     }
     let complete: bool = text != "" && insts[usize(pc)].op == InstOp.Match
     return Prefix{ text: own text, complete: complete }
+}
+
+// A literal of 1 to 4 bytes, byte `k` in bits `8k` up of `bytes`.
+struct Literal implements std::Equality {
+    bytes: u32,
+    len: u32,
+}
+
+// The literal `l` with the UTF-8 of `r` after it, cut to 4 bytes.
+fn (l: Literal).then(r: u32) Literal {
+    var out: Literal = l
+    let units: [4]u32
+    let n: usize
+    if r >= 0x10000 {
+        units = [
+            0xF0 | (r >> 18),
+            0x80 | ((r >> 12) & 0x3F),
+            0x80 | ((r >> 6) & 0x3F),
+            0x80 | (r & 0x3F),
+        ]
+        n = 4
+    } else if r >= 0x800 {
+        units = [0xE0 | (r >> 12), 0x80 | ((r >> 6) & 0x3F), 0x80 | (r & 0x3F), 0]
+        n = 3
+    } else if r >= 0x80 {
+        units = [0xC0 | (r >> 6), 0x80 | (r & 0x3F), 0, 0]
+        n = 2
+    } else {
+        units = [r, 0, 0, 0]
+        n = 1
+    }
+    for k in 0..<n {
+        if out.len == 4 {
+            break
+        }
+        out.bytes |= units[k] << (8 * out.len)
+        out.len += 1
+    }
+    return out
+}
+
+// A way through the program while its literals are read: the bytes it took, and the
+// instruction it goes on from.
+struct LiteralPath {
+    lit: Literal,
+    pc: u32,
+}
+
+// The most literals a set holds, and the most code points a rune instruction may take for the
+// set to go on past it (each a literal of its own).
+const MAX_LITERALS: usize = 64
+const MAX_LITERAL_RUNES: u32 = 8
+
+// Literals one of which every match starts with, of 1 to 4 bytes each, read from the program a
+// code point at a time, all ways at once: a rune instruction of at most 8 code points (a
+// literal's, a case-folded letter's own fold set, `[Nn]`) makes a way per code point; a way
+// ends at 4 bytes, at a match, and at a wider rune instruction, its bytes so far a literal;
+// assertions are passed over, as a match must still start with one of the literals. Where the
+// ways would make more than 64 literals, each is cut where it was a code point before. None
+// where a match can be empty or start with a wide set (`.`, `\w`, `[a-z]`) or U+FFFD, which
+// matches a broken unit of the text too. A literal that another one starts is dropped.
+fn literal_set(insts: []Inst, sets: []List<u32>, start: u32) List<Literal> {
+    var done: List<Literal> = List<Literal>.new()
+    var ways: List<LiteralPath> = List<LiteralPath>.new()
+    ways->push(LiteralPath{ lit: Literal{ bytes: 0, len: 0 }, pc: start })
+    var walk: LiteralWalk = LiteralWalk{
+        seen: List<u32>.filled(insts.len(), 0),
+        stamp: 0,
+        stack: List<u32>.new(),
+        leaves: List<u32>.new(),
+    }
+    // The ways of the next step, by their bytes and instruction, to make each once.
+    var made: Set<u64> = Set<u64>.new()
+    for ways.len() > 0 {
+        // What this step ends, and the ways it goes on by; more than 64 between them and
+        // `done` (some literals are the same) and the step is cut.
+        var ended: List<Literal> = List<Literal>.new()
+        var next: List<LiteralPath> = List<LiteralPath>.new()
+        made->clear()
+        var over: bool = false
+        for w in ways {
+            var stop: bool = walk->leaves_of(insts, w.pc)
+            if !stop {
+                for pc in walk.leaves {
+                    if !expands(sets[usize(insts[usize(pc)].arg)]) {
+                        stop = true
+                        break
+                    }
+                }
+            }
+            if stop {
+                if w.lit.len == 0 {
+                    return List<Literal>.new()
+                }
+                ended->push(w.lit)
+                continue
+            }
+            for pc in walk.leaves {
+                let set: []u32 = sets[usize(insts[usize(pc)].arg)]
+                for k in 0..<(set.len() / 2) {
+                    for r in set[2 * k]..=set[2 * k + 1] {
+                        let lit: Literal = w.lit.then(r)
+                        if lit.len == 4 {
+                            ended->push(lit)
+                            continue
+                        }
+                        let out: u32 = insts[usize(pc)].out
+                        let key: u64 = (u64(lit.bytes) << 32) | (u64(lit.len) << 30) | u64(out)
+                        if !made.contains(key) {
+                            made->add(key)
+                            next->push(LiteralPath{ lit: lit, pc: out })
+                        }
+                    }
+                }
+                if done.len() + ended.len() + next.len() > MAX_LITERALS {
+                    over = true
+                    break
+                }
+            }
+            if over {
+                break
+            }
+        }
+        if over {
+            // Each way of this step ends where it is.
+            for w in ways {
+                if w.lit.len == 0 {
+                    return List<Literal>.new()
+                }
+                done->push(w.lit)
+            }
+            return shortest(done)
+        }
+        done->append(own ended)
+        ways = own next
+    }
+    return shortest(done)
+}
+
+// What reading the literals keeps from one way to the next.
+struct LiteralWalk {
+    // Instructions reached by this walk, `seen[pc] == stamp`.
+    seen: List<u32>,
+    stamp: u32,
+    stack: List<u32>,
+    // The rune instructions reached.
+    leaves: List<u32>,
+}
+
+// The rune instructions reached from `pc` by empty steps, in `leaves`; true where a match is.
+fn (w: mut LiteralWalk)->leaves_of(insts: []Inst, pc: u32) bool {
+    w.stamp += 1
+    w.leaves->clear()
+    w.stack->clear()
+    w.stack->push(pc)
+    for let at = w.stack->pop() {
+        if w.seen[usize(at)] == w.stamp {
+            continue
+        }
+        w.seen[usize(at)] = w.stamp
+        let i: Inst = insts[usize(at)]
+        match i.op {
+            InstOp.Match => return true
+            InstOp.Alt => {
+                w.stack->push(i.arg)
+                w.stack->push(i.out)
+            }
+            InstOp.Rune => w.leaves->push(at)
+            InstOp.Fail => {}
+            _ => w.stack->push(i.out)
+        }
+    }
+    return false
+}
+
+// Whether a way goes on past a rune instruction of the code points `set`: at most 8 of them,
+// none U+FFFD or a surrogate (`literal_prefix`).
+fn expands(set: []u32) bool {
+    var count: u32 = 0
+    for k in 0..<(set.len() / 2) {
+        let lo: u32 = set[2 * k]
+        let hi: u32 = set[2 * k + 1]
+        if hi - lo >= MAX_LITERAL_RUNES - count {
+            return false
+        }
+        count += hi - lo + 1
+        if lo <= utf8::REPLACEMENT_CHARACTER && hi >= utf8::REPLACEMENT_CHARACTER {
+            return false
+        }
+        if lo <= 0xDFFF && hi >= 0xD800 {
+            return false
+        }
+    }
+    return true
+}
+
+// `lits` once each, without those another one starts, which every match that has them has.
+fn shortest(lits: []Literal) List<Literal> {
+    var out: List<Literal> = List<Literal>.new()
+    for l in lits {
+        var covered: bool = out.contains(l)
+        for o in lits {
+            if o.len < l.len && (l.bytes & ((u32(1) << (8 * o.len)) - 1)) == o.bytes {
+                covered = true
+                break
+            }
+        }
+        if !covered {
+            out->push(l)
+        }
+    }
+    return out
 }
 
 // The number of capturing groups in the subtree at `root`: the largest group index.

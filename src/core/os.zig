@@ -142,6 +142,7 @@ pub fn binding(tag: G.Runtime) ?Binding {
         .string_push => entry("kova_os_string_push", &.{ .ptr, G.status }, null),
         .string_reserve => entry("kova_os_string_reserve", &.{ .ptr, G.word }, null),
         .sync => entry("kova_os_sync", &.{V.signed32}, G.status),
+        .teddy_build => entry("kova_os_teddy_build", &.{ .ptr, .ptr }, .bool_),
         .tty_close => entry("kova_os_tty_close", &.{ .ptr, V.signed32 }, null),
         .tty_open => entry("kova_os_tty_open", &.{ .ptr, .ptr }, G.status),
         .tty_put_back => entry("kova_os_tty_put_back", &.{ .ptr, V.signed32, .ptr }, null),

@@ -126,31 +126,40 @@ static __attribute__((noinline, unused, target("avx2"))) size_t kova_find_scan_a
     return i;
 }
 
-// Whether the processor runs AVX2 and the OS saves its registers (CPUID, then XGETBV's XMM and
-// YMM bits), asked once a program: 0 before, then 1 for no, 2 for yes. A test sets it to run
-// the other scan.
-static int kova_find_avx2_state __attribute__((unused));
+// What the processor runs beyond SSE2, asked once a program (CPUID, then XGETBV's XMM and YMM
+// bits for AVX2, which the OS must save): 0 before, then `KOVA_CPU_KNOWN` with a bit for each
+// of SSSE3 and AVX2. A test sets it to run the other scans.
+#define KOVA_CPU_KNOWN 1
+#define KOVA_CPU_AVX2 2
+#define KOVA_CPU_SSSE3 4
+static int kova_find_cpu_state __attribute__((unused));
 static inline __attribute__((unused)) void kova_find_cpuid(unsigned leaf, unsigned r[4]) {
     __asm__("cpuid" : "=a"(r[0]), "=b"(r[1]), "=c"(r[2]), "=d"(r[3]) : "a"(leaf), "c"(0));
 }
-static inline __attribute__((unused)) int kova_find_avx2(void) {
-    int state = __atomic_load_n(&kova_find_avx2_state, __ATOMIC_RELAXED);
+static inline __attribute__((unused)) int kova_find_cpu(void) {
+    int state = __atomic_load_n(&kova_find_cpu_state, __ATOMIC_RELAXED);
     if (state == 0) {
         unsigned r[4], lo, hi;
-        state = 1;
+        state = KOVA_CPU_KNOWN;
         kova_find_cpuid(0, r);
-        if (r[0] >= 7) {
+        if (r[0] >= 1) {
             kova_find_cpuid(1, r);
+            if (r[2] >> 9 & 1) state |= KOVA_CPU_SSSE3;
             // OSXSAVE (bit 27) and AVX (28): XGETBV runs, and the processor has the YMM registers.
-            if ((r[2] >> 27 & 3) == 3) {
+            const int avx = (r[2] >> 27 & 3) == 3;
+            kova_find_cpuid(0, r);
+            if (avx && r[0] >= 7) {
                 __asm__("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
                 kova_find_cpuid(7, r);
-                if ((lo & 6) == 6 && (r[1] >> 5 & 1)) state = 2;
+                if ((lo & 6) == 6 && (r[1] >> 5 & 1)) state |= KOVA_CPU_AVX2;
             }
         }
-        __atomic_store_n(&kova_find_avx2_state, state, __ATOMIC_RELAXED);
+        __atomic_store_n(&kova_find_cpu_state, state, __ATOMIC_RELAXED);
     }
-    return state == 2;
+    return state;
+}
+static inline __attribute__((unused)) int kova_find_avx2(void) {
+    return (kova_find_cpu() & KOVA_CPU_AVX2) != 0;
 }
 
 // For the substring search (`core/find.h`): from `i`, in steps of 64, the first `i` where one

@@ -51,6 +51,12 @@
 #endif
 #include "core/find.h"
 #if defined(__x86_64__)
+#include "arch/x86_64/teddy.h"
+#elif defined(__aarch64__)
+#include "arch/arm64/teddy.h"
+#endif
+#include "core/teddy.h"
+#if defined(__x86_64__)
 #include "arch/x86_64/fault.h"
 #elif defined(__aarch64__)
 #include "arch/arm64/fault.h"

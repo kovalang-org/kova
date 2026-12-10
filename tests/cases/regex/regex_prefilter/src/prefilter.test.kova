@@ -1,0 +1,279 @@
+// `std::regex`'s prefilter (a substring search or Teddy from the DFAs' unanchored start) against
+// the same pattern without one, on random alternations of words, case-folded with `(?i)` now
+// and then, with non-ASCII letters and those whose case folds to another script's (`k` and the
+// Kelvin sign, `s` and `ſ`), each followed now and then by more pattern: in texts with a word
+// written in one of its case variants, or a near miss of it (a letter wrong or missing), at
+// every place of a 32-byte block and beyond, and in random texts of mixed and broken UTF-8.
+// Every search that skips must find what the pattern finds without a prefilter, and, for a part
+// of the texts, what NFA simulation finds.
+import std::random
+import std::regex
+import std::testing
+
+const PATTERNS: usize = 300
+const ALIGNMENTS: usize = 40
+const RANDOM_TEXTS: usize = 8
+
+// Each letter of a word with the ways a text may write it: under `(?i)` all match.
+const LETTERS: [_][3]String = [
+    ["a", "A", "a"],
+    ["b", "B", "b"],
+    ["e", "E", "e"],
+    ["h", "H", "h"],
+    ["r", "R", "r"],
+    ["k", "K", "\u{212A}"],
+    ["s", "S", "\u{17F}"],
+    ["é", "É", "é"],
+    ["ш", "Ш", "ш"],
+    ["е", "Е", "е"],
+    ["世", "世", "世"],
+    ["_", "_", "_"],
+]
+// What may follow the alternation.
+const AFTER: [_]String = ["", "", r"\w*", "[0-9]?", r"\b", "x+", "(?:ab|c)", r"\s", "$"]
+// What texts are made of besides the words.
+const FILL: [_]String = ["x", "y", " ", "é", "世", "Ш", "\xFF", "1", "\n", "\xE2\x82", "s"]
+
+// A word: indexes into `LETTERS`.
+fn word(rng: mut random::PredictableGenerator) List<usize> {
+    var out: List<usize> = List<usize>.new()
+    let n: usize = 1 + rng->below(usize(5))
+    for _ in 0..<n {
+        out->push(rng->below(LETTERS.len()))
+    }
+    return out
+}
+
+// The word as a text writes it: each letter one of its ways, by chance.
+fn written(rng: mut random::PredictableGenerator, w: []usize) String {
+    var out: String = ""
+    for l in w {
+        out->append(LETTERS[l][rng->below(usize(3))])
+    }
+    return out
+}
+
+// The word almost: a letter wrong, or the last missing.
+fn near_miss(rng: mut random::PredictableGenerator, w: []usize) String {
+    var out: String = ""
+    let wrong: usize = rng->below(w.len())
+    for i, l in w {
+        if i == wrong {
+            if w.len() > 1 && i == w.len() - 1 && rng->below(usize(2)) == 0 {
+                break
+            }
+            out->append("y")
+        } else {
+            out->append(LETTERS[l][0])
+        }
+    }
+    return out
+}
+
+fn filler(rng: mut random::PredictableGenerator, n: usize) String {
+    var out: String = ""
+    for _ in 0..<n {
+        out->append(FILL[rng->below(FILL.len())])
+    }
+    return out
+}
+
+fn span(m: ?regex::Match) String {
+    if m == null {
+        return "-"
+    }
+    return "${m.start}-${m.end}"
+}
+
+// The searches that start the forward and earliest DFAs unanchored, written out.
+fn unanchored(re: regex::Regex, s: String) String {
+    var out: String = "${re.found_in(s)} ${span(re.first_match(s))} ["
+    for m in re.all_matches(s) {
+        out->append(" ${m.start}-${m.end}")
+    }
+    out->append(" ]")
+    return out
+}
+
+fn made(pattern: String, budget: regex::Budget, prefilter: bool) regex::Regex {
+    let re: regex::Regex!regex::SyntaxError = regex::make_regex_with(
+        pattern,
+        regex::PERL,
+        budget,
+        prefilter,
+    )
+    if re.error != null {
+        panic("${pattern}: ${re.error}")
+    }
+    return re
+}
+
+test "searches find the same with a prefilter and without, at every alignment" {
+    var rng: random::PredictableGenerator = random::PredictableGenerator.new(20261211)
+    let none: regex::Budget = regex::Budget{ states: 0, bytes: 0, work: 0, visited: 0 }
+    var failures: List<String> = List<String>.new()
+    var teddy: usize = 0
+    var find: usize = 0
+    var texts: usize = 0
+    for _ in 0..<PATTERNS {
+        var words: List<List<usize>> = List<List<usize>>.new()
+        let n: usize = 1 + rng->below(usize(8))
+        var pattern: String = ""
+        if rng->below(usize(2)) == 0 {
+            pattern->append("(?i)")
+        }
+        pattern->append("(?:")
+        for i in 0..<n {
+            let w: List<usize> = word(mut rng)
+            if i > 0 {
+                pattern->append("|")
+            }
+            for l in w {
+                pattern->append(LETTERS[l][0])
+            }
+            words->push(own w)
+        }
+        pattern->append(")")
+        pattern->append(AFTER[rng->below(AFTER.len())])
+        let on: regex::Regex = made(pattern, regex::BUDGET, true)
+        let off: regex::Regex = made(pattern, regex::BUDGET, false)
+        let nfa: regex::Regex = made(pattern, none, false)
+        let kind: u32 = on.prefilter.info
+        if kind == regex::SKIP_TEDDY {
+            teddy += 1
+        } else if kind == regex::SKIP_FIND {
+            find += 1
+        }
+        var cases: List<String> = List<String>.new()
+        // A word or a near miss of it at each place of a run of ASCII, then a second one.
+        for at in 0..<ALIGNMENTS {
+            let w: []usize = words[rng->below(words.len())]
+            var hit: String = "x".repeat(at)
+            if rng->below(usize(3)) == 0 {
+                hit->append(near_miss(mut rng, w))
+            } else {
+                hit->append(written(mut rng, w))
+            }
+            hit->append("x".repeat(ALIGNMENTS - at))
+            hit->append(written(mut rng, words[rng->below(words.len())]))
+            hit->append("yy")
+            cases->push(own hit)
+        }
+        // Mixed text, words and near misses among it.
+        for _ in 0..<RANDOM_TEXTS {
+            var t: String = ""
+            let parts: usize = 2 + rng->below(usize(8))
+            for _ in 0..<parts {
+                let w: []usize = words[rng->below(words.len())]
+                match rng->below(usize(3)) {
+                    0 => t->append(written(mut rng, w))
+                    1 => t->append(near_miss(mut rng, w))
+                    _ => t->append(filler(mut rng, rng->below(usize(30))))
+                }
+            }
+            cases->push(own t)
+        }
+        for i, s in cases {
+            texts += 1
+            let have: String = unanchored(on, s)
+            let want: String = unanchored(off, s)
+            let truth: String
+            if i % 4 == 0 {
+                truth = unanchored(nfa, s)
+            } else {
+                truth = want.clone()
+            }
+            if have != want || truth != want {
+                if failures.len() < 20 {
+                    failures->push(
+                        "${pattern} on \"${s}\":\n  prefilter ${have}\n  none      ${want}\n  nfa       ${truth}",
+                    )
+                } else {
+                    failures->push("")
+                }
+            }
+        }
+    }
+    if failures.len() > 0 {
+        panic("${failures.len()} disagreements:\n${failures.join("\n")}")
+    }
+    // Most patterns have a prefilter, Teddy's for many; some can't (a word of one ASCII
+    // letter among no more than 3, or a set past 64 literals).
+    testing::expect(teddy * 2 > PATTERNS)
+    testing::expect(find > 0)
+    testing::expect(texts == PATTERNS * (ALIGNMENTS + RANDOM_TEXTS))
+}
+
+// Every match of `re` in `text` from one search state, as `all_matches` makes them.
+fn walk(re: regex::Regex, text: String, skips: mut [7]usize) usize {
+    var count: usize = 0
+    var pos: usize = 0
+    for {
+        let m: ?regex::Span = re.find_from(text, pos, false, mut skips)
+        if m == null {
+            return count
+        }
+        count += 1
+        pos = m.end
+    }
+}
+
+// A text with a candidate at nearly every place: a guard turns the prefilter off for the rest
+// of the search, then the start's own bytes, and the search still finds every match.
+test "skips that pass too few bytes are turned off, and the search still finds every match" {
+    // Matches everywhere: the prefilter goes off; the start has no bytes of its own.
+    let re: regex::Regex = made("(?i)ab|ba", regex::BUDGET, true)
+    testing::expect_eq(re.prefilter.info, regex::SKIP_TEDDY)
+    var skips: [7]usize = regex::new_skips()
+    testing::expect_eq(walk(re, "ab".repeat(1000), mut skips), 1000)
+    testing::expect_eq(skips[regex::SKIP_OFF], 2)
+    // Candidates everywhere that the DFA turns down: then the start's own bytes go off too.
+    let abc: regex::Regex = made("abc[0-9]|abd", regex::BUDGET, true)
+    testing::expect_eq(abc.prefilter.info, regex::SKIP_TEDDY)
+    testing::expect_eq(abc.skip_bytes(regex::DfaKind.First).len(), 1)
+    var dense: [7]usize = regex::new_skips()
+    testing::expect_eq(walk(abc, "${"abcx".repeat(200)}abc1".repeat(3), mut dense), 3)
+    testing::expect_eq(dense[regex::SKIP_OFF], 2)
+    // A candidate every 12 bytes turns the prefilter off, but not the bytes, which pass more.
+    var mid: [7]usize = regex::new_skips()
+    testing::expect_eq(walk(abc, "${"abcxyyyyyyyy".repeat(200)}abd", mut mid), 1)
+    testing::expect_eq(mid[regex::SKIP_OFF], 1)
+    // Sparse candidates keep it on.
+    var far: [7]usize = regex::new_skips()
+    testing::expect_eq(walk(abc, "${"x".repeat(100)}abc1".repeat(100), mut far), 100)
+    testing::expect_eq(far[regex::SKIP_OFF], 0)
+}
+
+test "the literals every match starts with, read from the program" {
+    let cases: [_][2]String = [
+        ["Sherlock", "Sher"],
+        ["(?i)k", "K k \xE2\x84\xAA"],
+        ["(?i)sh", "SH Sh sH sh \xC5\xBFH \xC5\xBFh"],
+        ["ab|cd", "ab cd"],
+        ["a+b", "ab aaaa aaab aab"],
+        ["(?:ab)?c", "c abc"],
+        [r"\bfoo", "foo"],
+        ["ab|a", "a"],
+        ["[ab]x*", "a b"],
+        ["Шер", "\xD0\xA8\xD0\xB5"],
+        ["世界", "\xE4\xB8\x96\xE7"],
+        ["x*", ""],
+        ["a|", ""],
+        ["[a-z]", ""],
+        [r"\x{FFFD}a", ""],
+        ["a\\x{FFFD}", "a"],
+    ]
+    for c in cases {
+        let re: regex::Regex = made(c[0], regex::BUDGET, true)
+        var have: String = ""
+        for i, l in re.prog.literals {
+            if i > 0 {
+                have->append(" ")
+            }
+            for k in 0..<l.len {
+                have->push(u8((l.bytes >> (8 * k)) & 0xFF))
+            }
+        }
+        testing::expect_eq("${c[0]}: ${have}", "${c[0]}: ${c[1]}")
+    }
+}

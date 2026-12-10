@@ -369,6 +369,54 @@ _Static_assert(offsetof(struct kova_native_mut_bytes, count) == 8 && sizeof(stru
     offsetof(struct kova_native_strings, count) == 8 && sizeof(struct kova_native_strings) == 16,
     "native slice descriptor ABI");
 
+// `os::teddy_build(literals, table)`: the Teddy search for `literals` (each its length, 1 to 4,
+// then its bytes) made in the 80 words at `table`; false where it can't be (`teddy.h`).
+KOVA_RT bool kova_os_teddy_build(const struct kova_native_bytes *literals, uint64_t *table, const char *at) {
+    (void)at;
+    return kova_teddy_build(literals->items, literals->count, (uint8_t *)table, 80 * sizeof *table) != 0;
+}
+
+// `os::regex_skip(bytes, info, at, skips)`: std::regex's skip from a DFA state whose word is
+// `info` (`os.kova` says what each part means): the first place at or after `at` where the
+// state is left, or where a match can start, else `count`; `at` where there is no skip or the
+// guard has turned skips off. All of it here, one call with few operands, as the same work
+// written in std took registers the DFA's loops need.
+enum { KOVA_SKIP_MADE = 3, KOVA_SKIP_PASSED = 4, KOVA_SKIP_OFF = 5, KOVA_SKIP_BLOCK = 6, KOVA_PREFILTER_TEXT = 80 };
+KOVA_RT size_t kova_os_regex_skip(const uint8_t *items, size_t count, uint32_t info, size_t at, size_t *k, const char *site) {
+    const size_t own = info >> 24 & 3;
+    uint32_t kind = info & 0x18000000u;
+    if (at > count) kova_panic("regex: a skip's place is past the text", site);
+    if (k[KOVA_SKIP_OFF] > 0) {
+        // The prefilter is off: the state's own bytes, if they aren't too.
+        if (kind == 0 || k[KOVA_SKIP_OFF] > 1) return at;
+        kind = 0;
+    }
+    size_t best = count;
+    if (kind == 0) {
+        if (own == 0) return at;
+        for (size_t j = 0; j < own; j++) {
+            if (k[j] <= at) k[j] = at + kova_find_byte(items + at, count - at, (uint8_t)(info >> (8 * j) & 0x7F));
+            if (k[j] < best) best = k[j];
+        }
+    } else {
+        const uint64_t *block;
+        memcpy(&block, &k[KOVA_SKIP_BLOCK], sizeof block);
+        if (k[0] <= at)
+            k[0] = kind == 0x08000000u ? at + kova_find(items + at, count - at, (const uint8_t *)(block + KOVA_PREFILTER_TEXT + 1), block[KOVA_PREFILTER_TEXT])
+                                       : kova_teddy_find((const struct kova_teddy *)(const void *)block, items, count, at);
+        best = k[0];
+    }
+    // The guard: after 40 skips that passed under 4 bytes each on average, 16 for a prefilter's,
+    // off: the prefilter for the state's own bytes, counted afresh; those for nothing.
+    k[KOVA_SKIP_MADE] += 1;
+    k[KOVA_SKIP_PASSED] += best - at;
+    if (k[KOVA_SKIP_MADE] >= 40 && k[KOVA_SKIP_PASSED] < (kind != 0 ? 16 : 4) * k[KOVA_SKIP_MADE]) {
+        memset(k, 0, KOVA_SKIP_BLOCK * sizeof *k);
+        k[KOVA_SKIP_OFF] = kind != 0 && own > 0 ? 1 : 2;
+    }
+    return best;
+}
+
 // A string literal, whose bytes `s`, of length `n`, C ends with a NUL.
 #define KOVA_STRING(s, n) ((kova_string){(const uint8_t *)(s), (n), 0})
 

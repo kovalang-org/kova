@@ -13,6 +13,20 @@ fn made(pattern: String, budget: regex::Budget) regex::Regex {
     return re
 }
 
+// The pattern `pattern` with no prefilter: its DFAs skip by their own bytes alone.
+fn plain(pattern: String) regex::Regex {
+    let re: regex::Regex!regex::SyntaxError = regex::make_regex_with(
+        pattern,
+        regex::PERL,
+        regex::BUDGET,
+        false,
+    )
+    if re.error != null {
+        panic("${pattern}: ${re.error}")
+    }
+    return re
+}
+
 fn span(m: ?regex::Match) String {
     if m == null {
         return "-"
@@ -33,7 +47,7 @@ fn searches(re: regex::Regex, s: String) String {
     return out
 }
 
-// How many bytes both DFAs skip to, 0 where they don't skip.
+// How many bytes both DFAs skip to by their own skip, 0 where they don't.
 fn skips(re: regex::Regex) usize {
     let f: List<u8> = re.skip_bytes(regex::DfaKind.First)
     let e: List<u8> = re.skip_bytes(regex::DfaKind.Earliest)
@@ -41,6 +55,25 @@ fn skips(re: regex::Regex) usize {
         return 0
     }
     return f.len()
+}
+
+// How both DFAs skip from their unanchored start: `bytes`, `find`, `teddy`, or `none`.
+fn skip_kind(re: regex::Regex) String {
+    let f: u32 = re.start_word(regex::DfaKind.First)
+    if f != re.start_word(regex::DfaKind.Earliest) {
+        return "differ"
+    }
+    if f == 0 {
+        return "none"
+    }
+    let kind: u32 = f & regex::SKIP_KIND
+    if kind == regex::SKIP_FIND {
+        return "find"
+    }
+    if kind == regex::SKIP_TEDDY {
+        return "teddy"
+    }
+    return "bytes"
 }
 
 fn all(re: regex::Regex, s: String) String {
@@ -100,18 +133,20 @@ const PATTERNS: [_]String = [
     "abs|kab",
 ]
 
-test "every search agrees with NFA simulation, skipping or not" {
+test "every search agrees with NFA simulation, skipping or not, with a prefilter or not" {
     let none: regex::Budget = regex::Budget{ states: 0, bytes: 0, work: 0, visited: 0 }
     var failures: List<String> = List<String>.new()
     for p in PATTERNS {
         let dfa: regex::Regex = made(p, regex::BUDGET)
+        let own_skip: regex::Regex = plain(p)
         let nfa: regex::Regex = made(p, none)
         testing::expect(dfa.dfas.forward.built() && dfa.dfas.earliest.built())
         for s in TEXTS {
             let want: String = searches(nfa, s)
             let have: String = searches(dfa, s)
-            if have != want {
-                failures->push("${p} on ${s}:\n  nfa ${want}\n  dfa ${have}")
+            let bytes: String = searches(own_skip, s)
+            if have != want || bytes != want {
+                failures->push("${p} on ${s}:\n  nfa ${want}\n  dfa ${have}\n  own ${bytes}")
             }
         }
     }
@@ -121,7 +156,7 @@ test "every search agrees with NFA simulation, skipping or not" {
 }
 
 test "a literal prefix is skipped to by its first byte" {
-    let re: regex::Regex = made("ab+c?", regex::BUDGET)
+    let re: regex::Regex = plain("ab+c?")
     testing::expect_eq(skips(re), 1)
     testing::expect_eq(re.skip_bytes(regex::DfaKind.First)[0], 'a')
     // At the start, at the end, overlapping, after non-ASCII and broken UTF-8.
@@ -135,28 +170,28 @@ test "a literal prefix is skipped to by its first byte" {
 }
 
 test "a prefix followed by \\b or (?m)$ is skipped to, and the assertion still holds" {
-    let word: regex::Regex = made(r"ab\b", regex::BUDGET)
+    let word: regex::Regex = plain(r"ab\b")
     testing::expect_eq(skips(word), 1)
     testing::expect_eq(all(word, "abc ab éab_ab"), "4-6 12-14 ")
-    let line: regex::Regex = made("(?m)ab$", regex::BUDGET)
+    let line: regex::Regex = plain("(?m)ab$")
     testing::expect_eq(skips(line), 1)
     testing::expect_eq(all(line, "abx\nab\nab"), "4-6 7-9 ")
 }
 
 test "a pattern that starts with ^ or \\b doesn't skip: its start depends on what is before it" {
-    let line: regex::Regex = made("(?m)^abc", regex::BUDGET)
+    let line: regex::Regex = plain("(?m)^abc")
     testing::expect_eq(skips(line), 0)
     testing::expect_eq(all(line, "abc xabc\nabc"), "0-3 9-12 ")
-    let word: regex::Regex = made(r"\babc", regex::BUDGET)
+    let word: regex::Regex = plain(r"\babc")
     testing::expect_eq(skips(word), 0)
     testing::expect_eq(all(word, "xabc éabc_abc abc"), "7-10 15-18 ")
 }
 
 test "a start left on at most 3 ASCII bytes is skipped by a byte search" {
-    let folded: regex::Regex = made("(?i)abc", regex::BUDGET)
+    let folded: regex::Regex = plain("(?i)abc")
     testing::expect_eq(skips(folded), 2)
     testing::expect_eq(all(folded, "xAbC é abc aBx"), "1-4 8-11 ")
-    let either: regex::Regex = made("abc|xyz|klm", regex::BUDGET)
+    let either: regex::Regex = plain("abc|xyz|klm")
     testing::expect_eq(skips(either), 3)
     testing::expect_eq(all(either, "klxyzabkabc"), "2-5 8-11 ")
     // One byte appears far later than the others: each byte's search runs once over the text,
@@ -164,20 +199,47 @@ test "a start left on at most 3 ASCII bytes is skipped by a byte search" {
     testing::expect_eq(all(either, "abcabcabcxyz"), "0-3 3-6 6-9 9-12 ")
     testing::expect(!either.found_in("世界 ab xy kl"))
     // Empty matches at line ends: the searches `all_matches` makes after them skip on.
-    let ends: regex::Regex = made("(?m)ab|$", regex::BUDGET)
+    let ends: regex::Regex = plain("(?m)ab|$")
     testing::expect_eq(skips(ends), 2)
     testing::expect_eq(all(ends, "xab\nab\nx"), "1-3 4-6 8-8 ")
     // Four first bytes, or a non-ASCII one (a prefix's too), run the DFA a character at a time.
-    testing::expect_eq(skips(made("éab", regex::BUDGET)), 0)
-    testing::expect_eq(skips(made("ab|cd|ef|gh", regex::BUDGET)), 0)
+    testing::expect_eq(skips(plain("éab")), 0)
+    testing::expect_eq(skips(plain("ab|cd|ef|gh")), 0)
     // A letter whose case folds to a non-ASCII one, K to the Kelvin sign and s to ſ, too.
-    let kelvin: regex::Regex = made("(?i)k", regex::BUDGET)
+    let kelvin: regex::Regex = plain("(?i)k")
     testing::expect_eq(skips(kelvin), 0)
     testing::expect_eq(all(kelvin, "x\u{212A}k"), "1-4 4-5 ")
-    let long_s: regex::Regex = made("(?i)s", regex::BUDGET)
+    let long_s: regex::Regex = plain("(?i)s")
     testing::expect_eq(skips(long_s), 0)
     testing::expect_eq(all(long_s, "x\u{17F}S"), "1-3 3-4 ")
-    let wide: regex::Regex = made("é|a", regex::BUDGET)
+    let wide: regex::Regex = plain("é|a")
     testing::expect_eq(skips(wide), 0)
     testing::expect_eq(all(wide, "xéya"), "1-3 4-5 ")
+}
+
+test "where every match starts with one of a few literals, the start skips by a prefilter" {
+    // One literal, longer than a byte: the substring search for the prefix.
+    testing::expect_eq(skip_kind(made("ab+c?", regex::BUDGET)), "find")
+    testing::expect_eq(skip_kind(made("éab", regex::BUDGET)), "find")
+    testing::expect_eq(skip_kind(made(r"ab\b", regex::BUDGET)), "find")
+    // More: Teddy, case variants, the Kelvin sign and ſ among them.
+    testing::expect_eq(skip_kind(made("(?i)abc", regex::BUDGET)), "teddy")
+    testing::expect_eq(skip_kind(made("abc|xyz|klm", regex::BUDGET)), "teddy")
+    testing::expect_eq(skip_kind(made("ab|cd|ef|gh", regex::BUDGET)), "teddy")
+    testing::expect_eq(skip_kind(made("(?i)k", regex::BUDGET)), "teddy")
+    testing::expect_eq(skip_kind(made("(?i)s", regex::BUDGET)), "teddy")
+    testing::expect_eq(skip_kind(made("é|a", regex::BUDGET)), "teddy")
+    // At most 3 single bytes, or first bytes rare in text, which a byte search passes faster
+    // than Teddy: the start's own skip.
+    testing::expect_eq(skip_kind(made("[ab]x*", regex::BUDGET)), "bytes")
+    testing::expect_eq(skip_kind(made("# [Nn][Oo][Qq][Aa]", regex::BUDGET)), "bytes")
+    testing::expect_eq(skip_kind(made("ASIA|AKIA|AROA|AIDA", regex::BUDGET)), "bytes")
+    testing::expect_eq(skip_kind(made("[Ss]herlock", regex::BUDGET)), "teddy")
+    // Literals of whitespace alone, as indentation before a `#`, stop nearly everywhere.
+    testing::expect_eq(skip_kind(made(r"[\t\n\v\f\r ]*# [Nn]oqa", regex::BUDGET)), "none")
+    // A match that can be empty or start anywhere, or a start the character before changes.
+    testing::expect_eq(skip_kind(made("(?m)ab|$", regex::BUDGET)), "bytes")
+    testing::expect_eq(skip_kind(made("[a-z]x", regex::BUDGET)), "none")
+    testing::expect_eq(skip_kind(made(r"\babc", regex::BUDGET)), "none")
+    testing::expect_eq(skip_kind(made("(?m)^abc", regex::BUDGET)), "none")
 }

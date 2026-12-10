@@ -64,8 +64,8 @@ enum DfaKind implements std::Equality {
 const UNKNOWN: u32 = 0
 // The state is entered just after a match ended.
 const MATCH_TAG: u32 = 0x80000000
-// The state has a word, the last of its row, that a search reads on entering it: the bytes it
-// can skip to (a state left on few bytes), or 0 where that isn't known yet.
+// The state has a word, the last of its row, that a search reads on entering it: where it can
+// skip to (`skip_to`), or 0 where that isn't known yet.
 const INFO_TAG: u32 = 0x40000000
 const ROW_MASK: u32 = 0x3FFFFFFF
 const DEAD: u32 = 0xFFFFFFFF
@@ -335,8 +335,10 @@ struct Builder {
     closed_state: usize,
     closed_ctx: u8,
     closed_matched: bool,
-    // Whether the unanchored start's skip was worked out.
+    // Whether the unanchored start's skip was worked out, and the word of the pattern's
+    // prefilter, which it takes where it can (`Prefilter`), 0 for none.
     skip_done: bool,
+    prefilter: u32,
     // Per instruction: the assertions reached from it by empty steps, and `MATCHES_FREELY`.
     need: List<u8>,
     // Every state's key, one after another: its flags, then its instructions; state `s`'s
@@ -373,6 +375,7 @@ fn (kind: DfaKind).new_builder(
     anchored: bool,
     d: Dfa,
     budget: Budget,
+    prefilter: u32,
 ) Builder {
     return Builder{
         kind: kind,
@@ -394,6 +397,7 @@ fn (kind: DfaKind).new_builder(
         closed_ctx: 0,
         closed_matched: false,
         skip_done: false,
+        prefilter: prefilter,
         need: List<u8>.new(),
         keys: List<u32>.new(),
         key_at: List<usize>.new(),
@@ -530,9 +534,22 @@ fn (b: mut Builder)->fill_start(insts: []Inst, p: Program, table: Ptr<u32>, i: u
         b->give_up()
         return UNKNOWN
     }
-    if flags == STATE_START && !b.skip_done && b.kind != DfaKind.All {
+    let before: u8 = (
+        EMPTY_WORD_BOUNDARY | EMPTY_NO_WORD_BOUNDARY | EMPTY_BEGIN_LINE | EMPTY_BEGIN_TEXT
+    )
+    // Where the character before tells start states apart, the next state after a skip isn't
+    // this one: no skip.
+    if flags == STATE_START && !b.skip_done && b.kind != DfaKind.All && (need & before) == 0 {
         b.skip_done = true
-        let info: u32 = b->skip_info(insts, p.bits, p.alphabet, usize(s))
+        // The prefilter, with the start's own bytes for where it is off (`skip_to`); those
+        // alone where they are rare in text, which the byte search passes faster than Teddy.
+        let bytes: u32 = b->skip_info(insts, p.bits, p.alphabet, usize(s))
+        let info: u32
+        if (b.prefilter & SKIP_KIND) == SKIP_TEDDY && rare_bytes(bytes) {
+            info = bytes
+        } else {
+            info = b.prefilter | bytes
+        }
         if b.work > b.budget.work {
             b->give_up()
             return UNKNOWN
@@ -549,20 +566,14 @@ fn (b: mut Builder)->fill_start(insts: []Inst, p: Program, table: Ptr<u32>, i: u
     return v
 }
 
-// The word of the unanchored start `s`, where no thread is alive: where every character but
-// at most 3 ASCII bytes (a literal prefix's first, the first letter of `(?i)abc` in both cases,
-// those of `ab|cd`) leads back to it, whatever came before, those bytes, so a search jumps
-// from it to the next of them by the runtime's byte search, as Go's and RE2's searches skip to
-// a prefix; else 0. Bits 0 to 23 hold the bytes, 8 bits each; 24 to 25 their count.
+// The word of the unanchored start `s`, where no thread is alive and the character before
+// doesn't matter: where every character but at most 3 ASCII
+// bytes (a literal prefix's first, the first letter of `(?i)a` in both cases, those of `a|b`)
+// leads back to it, those bytes, so a search jumps from it to the next of them by the
+// runtime's byte search, as Go's and RE2's searches skip to a prefix; else 0. Bits 0 to 23
+// hold the bytes, 8 bits each; 24 to 25 their count.
 fn (b: mut Builder)->skip_info(insts: []Inst, bits: []u64, a: Alphabet, s: usize) u32 {
     let need: u8 = b.need[usize(b.start)]
-    let before: u8 = (
-        EMPTY_WORD_BOUNDARY | EMPTY_NO_WORD_BOUNDARY | EMPTY_BEGIN_LINE | EMPTY_BEGIN_TEXT
-    )
-    if (need & before) != 0 {
-        // The character before tells states apart: the next state isn't this one.
-        return 0
-    }
     // Whether each class leaves the state: a thread takes it, or a match ends before it.
     var leaves: List<bool> = List<bool>.filled(b.classes, false)
     var context: u16 = 0x100
@@ -605,6 +616,42 @@ fn (b: mut Builder)->skip_info(insts: []Inst, bits: []u64, a: Alphabet, s: usize
     return info | (count << 24)
 }
 
+// The kinds of a state's word, in its bits 27 and 28: bytes (`skip_info`), or the pattern's
+// prefilter, by the runtime's substring search or by Teddy (`Prefilter`).
+const SKIP_KIND: u32 = 0x18000000
+const SKIP_FIND: u32 = 0x08000000
+const SKIP_TEDDY: u32 = 0x10000000
+
+// Whether the word `info` skips to 1 to 3 bytes none of which is common in text
+// (`COMMON_BYTES`).
+fn rare_bytes(info: u32) bool {
+    let count: usize = skip_count(info)
+    for j in 0..<count {
+        if COMMON_BYTES.bytes().contains(skip_byte(info, j)) {
+            return false
+        }
+    }
+    return count > 0
+}
+
+// A space and the 13 letters most common in text, as the runtime's substring search ranks
+// bytes.
+const COMMON_BYTES: String = " acdehilnorstu"
+
+// Whether the literal `l` is 1 or 2 bytes of whitespace, as a run of indentation is: a
+// prefilter with such a literal stops at nearly every place.
+fn (l: Literal).blank() bool {
+    if l.len > 2 {
+        return false
+    }
+    for k in 0..<l.len {
+        if !" \t\n\r\x0B\x0C".bytes().contains(u8((l.bytes >> (8 * k)) & 0xFF)) {
+            return false
+        }
+    }
+    return true
+}
+
 // The bytes `info` skips to, and their count.
 fn skip_count(info: u32) usize {
     return usize((info >> 24) & 3)
@@ -614,26 +661,119 @@ fn skip_byte(info: u32, j: usize) u8 {
     return u8((info >> u32(8 * j)) & 0x7F)
 }
 
-// The first place at or after `at` where the state of word `info` is left, or the text's
-// length; `at` itself where it has no skip. `near` holds where each byte was found last, 0
-// before the first search of `s`, for searches from places that only grow: each byte's search
-// covers the text once however often the state is left and come back to, within one search
-// and across those of an iterator.
-fn skip_to(info: u32, s: String, at: usize, near: mut [3]usize) usize {
-    let count: usize = skip_count(info)
-    if count == 0 {
-        return at
+// What a search's skips keep of its text from one to the next, across the searches an
+// iterator makes from places that only grow too (`os::regex_skip`, which reads and writes it):
+// where each byte of a word, or the prefilter's next candidate, was found last (`SKIP_NEAR` to
+// 2), 0 before the first search of the text, so each is searched for once over the text however
+// often the state is left and come back to; the guard's skips made and bytes they passed, and
+// `SKIP_OFF`: 0 while all are on, 1 once the prefilter is off (the start's own bytes still
+// skip), 2 once nothing is left to skip by; and the prefilter's block. The guard: a skip is a
+// call, which pays only where it passes more bytes than the DFA reads in the time the call
+// takes, about 4 for a byte search, 16 for a prefilter's (whose candidates are compared with a
+// bucket of literals each); after 40 skips that passed fewer than that each on average (a
+// candidate at nearly every place) the prefilter is off and the start skips by its own bytes,
+// as with no prefilter, and after 40 more such byte skips those are off too and the DFA reads
+// every byte; so a skip costs a text at most a small constant factor (aho-corasick's guard,
+// which asks for twice a literal's length).
+const SKIP_NEAR: usize = 0
+const SKIP_MADE: usize = 3
+const SKIP_PASSED: usize = 4
+const SKIP_OFF: usize = 5
+
+fn new_skips() [7]usize {
+    return [0, 0, 0, 0, 0, 0, 0]
+}
+
+// The first place at or after `at` where the state of word `info` is left, or for a
+// prefilter's word the first candidate, a place where a match can start; else the text's
+// length; `at` itself where it has no skip or the skips are off. All of it the runtime's, one
+// call with few operands, as the same work written here took registers the DFA's loops need.
+fn (re: Regex).skip_to(info: u32, s: String, at: usize, k: mut [7]usize) usize {
+    let words: Ptr<usize> = ptr::cast(ptr::of(mut k))
+    let block: Ptr<Ptr<u64>> = ptr::cast(ptr::add(words, 6))
+    ptr::write(block, re.prefilter.block)
+    return os::regex_skip(s, info, at, words)
+}
+
+// What the unanchored start of the forward and earliest DFAs skips to in place of its own
+// bytes (`skip_info`), from the literals every match starts with (`literal_set`): where there
+// is one, longer than a byte, the next match of the pattern's literal prefix (which starts with
+// it) by the runtime's substring search; where there are more, the next place one of them
+// starts, by Teddy (`os::teddy_build`), a search of 32 places at a time. None where there are
+// none, where they are at most 3 single bytes (the start's own skip finds those), where one is
+// a byte or two of whitespace (`Literal.blank`), or where the processor has no Teddy. A
+// candidate is not a match: the DFA reads on from it in its start state, which no character
+// before changes (`fill_start`).
+struct Prefilter {
+    // The start's word: `SKIP_FIND`, `SKIP_TEDDY`, or 0 for none.
+    info: u32,
+    // `SKIP_TEDDY`'s search in its first 80 words, as the runtime builds it; or `SKIP_FIND`'s
+    // text after them, its length then its bytes. Its `Regex` frees it.
+    block: Ptr<u64>,
+}
+
+// The words before `SKIP_FIND`'s text in a prefilter's block, Teddy's.
+const TEDDY_WORDS: usize = 80
+
+// The prefilter of `p`; none where not `on`.
+fn (p: Program).prefilter(on: bool) Prefilter {
+    var pre: Prefilter = Prefilter{ info: 0, block: ptr::nowhere() }
+    let lits: []Literal = p.literals
+    if !on || lits.len() == 0 {
+        return pre
     }
-    var best: usize = s.len()
-    for j in 0..<count {
-        if near[j] <= at {
-            near[j] = at + os::find_byte(s[at..], skip_byte(info, j))
+    var bytes: List<u8> = List<u8>.new()
+    var long: bool = false
+    for l in lits {
+        if l.blank() {
+            return pre
         }
-        if near[j] < best {
-            best = near[j]
+        bytes->push(u8(l.len))
+        for k in 0..<l.len {
+            bytes->push(u8((l.bytes >> (8 * k)) & 0xFF))
+        }
+        if l.len > 1 {
+            long = true
         }
     }
-    return best
+    if !long && lits.len() <= 3 {
+        return pre
+    }
+    if lits.len() == 1 {
+        let text: []u8
+        if p.prefix.len() > usize(lits[0].len) {
+            text = p.prefix
+        } else {
+            text = bytes[1..]
+        }
+        pre.block = ptr::resize(pre.block, TEDDY_WORDS + 1 + (text.len() + 7) / 8)
+        ptr::write(ptr::add(pre.block, TEDDY_WORDS), u64(text.len()))
+        var word: u64 = 0
+        for j, b in text {
+            word |= u64(b) << u64(8 * (j % 8))
+            if j % 8 == 7 || j + 1 == text.len() {
+                ptr::write(ptr::add(pre.block, TEDDY_WORDS + 1 + j / 8), word)
+                word = 0
+            }
+        }
+        pre.info = SKIP_FIND
+        return pre
+    }
+    pre.block = ptr::resize(pre.block, TEDDY_WORDS)
+    if os::teddy_build(bytes, pre.block) {
+        pre.info = SKIP_TEDDY
+    } else {
+        ptr::free(pre.block)
+        pre.block = ptr::nowhere()
+    }
+    return pre
+}
+
+// Frees what `prefilter` made.
+fn (pre: Prefilter).free() {
+    if pre.info != 0 {
+        ptr::free(pre.block)
+    }
 }
 
 // The threads of the state at `at`, its instructions in order of priority, into `out`;
@@ -1149,7 +1289,7 @@ fn placed(on: bool, at: usize, rows: usize, stride: usize, reserved: usize) Dfa 
 }
 
 // What builds the DFAs of `p`, placed as `dfas` says, nothing built yet.
-fn (p: Program).new_builders(dfas: Dfas, built: Built) Builders {
+fn (p: Program).new_builders(dfas: Dfas, built: Built, prefilter: u32) Builders {
     // A pattern that starts with `\A` is tried at the start of the text alone.
     let unanchored: bool = (p.start_cond & EMPTY_BEGIN_TEXT) == 0
     let budget: Budget = dfas.budget
@@ -1161,14 +1301,22 @@ fn (p: Program).new_builders(dfas: Dfas, built: Built) Builders {
         onepass: null,
         onepass_bytes: 0,
         onepass_tried: p.groups == 0,
-        forward: DfaKind.First.new_builder(p.start, unanchored, true, dfas.forward, budget),
-        reverse: DfaKind.All.new_builder(0, false, true, dfas.reverse, budget),
+        forward: DfaKind.First.new_builder(
+            p.start,
+            unanchored,
+            true,
+            dfas.forward,
+            budget,
+            prefilter,
+        ),
+        reverse: DfaKind.All.new_builder(0, false, true, dfas.reverse, budget, 0),
         earliest: DfaKind.Earliest.new_builder(
             p.start,
             unanchored,
             !unanchored,
             dfas.earliest,
             budget,
+            prefilter,
         ),
     }
 }
@@ -1290,8 +1438,8 @@ fn finished(answer: usize) Step {
 
 // The end of the leftmost-first match from `from`, or `NO_POS`; `GAVE_UP` where the forward
 // DFA can't start. `start` is the start state's number, as `Builder.fill_start` takes it,
-// `near` the skip's memory of `s` (`skip_to`).
-fn (re: Regex).find_end(s: String, from: usize, start: usize, near: mut [3]usize) usize {
+// `skips` what its skips keep of `s` (`new_skips`).
+fn (re: Regex).find_end(s: String, from: usize, start: usize, skips: mut [7]usize) usize {
     let at: usize = re.dfas.forward.at
     let entry: u32 = re.start_of(DfaKind.First, at, start)
     if entry == UNKNOWN {
@@ -1304,7 +1452,7 @@ fn (re: Regex).find_end(s: String, from: usize, start: usize, near: mut [3]usize
     var last: usize = NO_POS
     var i: usize = from
     if (entry & INFO_TAG) != 0 {
-        i = skip_to(ptr::item(table, state + re.dfas.stride - 1), s, i, mut near)
+        i = re.skip_to(ptr::item(table, state + re.dfas.stride - 1), s, i, mut skips)
     }
     let n: usize = s.len()
     for i < n {
@@ -1338,10 +1486,14 @@ fn (re: Regex).find_end(s: String, from: usize, start: usize, near: mut [3]usize
                 last = i
             }
             state = usize(next & ROW_MASK)
-            i = skip_to(ptr::item(table, state + re.dfas.stride - 1), s, i + width, mut near)
+            if skips[SKIP_OFF] > 1 {
+                i += width
+                continue
+            }
+            i = re.skip_to(ptr::item(table, state + re.dfas.stride - 1), s, i + width, mut skips)
             continue
         }
-        let step: Step = re.forward_step(table, s, i, width, state, class, next, last, mut near)
+        let step: Step = re.forward_step(table, s, i, width, state, class, next, last, mut skips)
         if step.done {
             return step.last
         }
@@ -1363,7 +1515,7 @@ fn (re: Regex).forward_step(
     class: usize,
     entry: u32,
     last: usize,
-    near: mut [3]usize,
+    skips: mut [7]usize,
 ) Step {
     var next: u32 = entry
     if next == UNKNOWN {
@@ -1384,7 +1536,7 @@ fn (re: Regex).forward_step(
     let row: usize = usize(next & ROW_MASK)
     var at: usize = i + width
     if (next & INFO_TAG) != 0 {
-        at = skip_to(ptr::item(table, row + re.dfas.stride - 1), s, at, mut near)
+        at = re.skip_to(ptr::item(table, row + re.dfas.stride - 1), s, at, mut skips)
     }
     return Step{ state: row, at: at, last: ended, done: false }
 }
@@ -1506,11 +1658,11 @@ fn (re: Regex).any_match(s: String, from: usize) u8 {
     let table: Ptr<u32> = re.table_at(at)
     let a: Alphabet = re.prog.alphabet
     let ascii: []u32 = a.ascii
-    var near: [3]usize = [0, 0, 0]
+    var skips: [7]usize = new_skips()
     var state: usize = usize(entry & ROW_MASK)
     var i: usize = from
     if (entry & INFO_TAG) != 0 {
-        i = skip_to(ptr::item(table, state + re.dfas.stride - 1), s, i, mut near)
+        i = re.skip_to(ptr::item(table, state + re.dfas.stride - 1), s, i, mut skips)
     }
     let n: usize = s.len()
     for i < n {
@@ -1537,10 +1689,14 @@ fn (re: Regex).any_match(s: String, from: usize) u8 {
         if next != UNKNOWN {
             // A state with a word: on to where it is left.
             state = usize(next & ROW_MASK)
-            i = skip_to(ptr::item(table, state + re.dfas.stride - 1), s, i + width, mut near)
+            if skips[SKIP_OFF] > 1 {
+                i += width
+                continue
+            }
+            i = re.skip_to(ptr::item(table, state + re.dfas.stride - 1), s, i + width, mut skips)
             continue
         }
-        let step: Step = re.earliest_step(table, s, i, width, state, class, next, mut near)
+        let step: Step = re.earliest_step(table, s, i, width, state, class, next, mut skips)
         if step.done {
             return u8(step.last)
         }
@@ -1577,7 +1733,7 @@ fn (re: Regex).earliest_step(
     state: usize,
     class: usize,
     entry: u32,
-    near: mut [3]usize,
+    skips: mut [7]usize,
 ) Step {
     var next: u32 = entry
     if next == UNKNOWN {
@@ -1595,27 +1751,33 @@ fn (re: Regex).earliest_step(
     let row: usize = usize(next & ROW_MASK)
     var at: usize = i + width
     if (next & INFO_TAG) != 0 {
-        at = skip_to(ptr::item(table, row + re.dfas.stride - 1), s, at, mut near)
+        at = re.skip_to(ptr::item(table, row + re.dfas.stride - 1), s, at, mut skips)
     }
     return Step{ state: row, at: at, last: 0, done: false }
 }
 
-// The bytes the DFA `which` (forward or earliest) skips to from its unanchored start, the start
-// built where it isn't yet: for tests.
-fn (re: Regex).skip_bytes(which: DfaKind) List<u8> {
-    var out: List<u8> = List<u8>.new()
+// The word of the unanchored start of the DFA `which` (forward or earliest), the start built
+// where it isn't yet, 0 where it has none: for tests.
+fn (re: Regex).start_word(which: DfaKind) u32 {
     var d: Dfa = re.dfas.forward
     if which == DfaKind.Earliest {
         d = re.dfas.earliest
     }
     if !d.built() {
-        return out
+        return 0
     }
     let entry: u32 = re.start_of(which, d.at, 3)
     if entry == UNKNOWN || (entry & INFO_TAG) == 0 {
-        return out
+        return 0
     }
-    let info: u32 = ptr::item(re.table_at(d.at), usize(entry & ROW_MASK) + d.stride - 1)
+    return ptr::item(re.table_at(d.at), usize(entry & ROW_MASK) + d.stride - 1)
+}
+
+// The bytes the DFA `which` (forward or earliest) skips to from its unanchored start by its
+// own skip, where it has no prefilter or that is off: for tests.
+fn (re: Regex).skip_bytes(which: DfaKind) List<u8> {
+    var out: List<u8> = List<u8>.new()
+    let info: u32 = re.start_word(which)
     for j in 0..<skip_count(info) {
         out->push(skip_byte(info, j))
     }

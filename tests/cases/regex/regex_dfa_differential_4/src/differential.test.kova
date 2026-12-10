@@ -1,11 +1,12 @@
 // `std::regex`'s DFAs and one-pass tables against its NFA simulation, on random patterns and
-// random texts from a fixed seed: every search a program can make, with its groups, by a
-// pattern with its DFAs and table, one with a budget of a few states (some of them built, some
-// not) that runs the backtracker wherever it can, and one with none and no backtracker, must
-// agree; and where a pattern has a one-pass table, the table and the backtracker must read the
-// groups of every match as NFA simulation over the match does. The patterns are split
-// over several cases, each drawing from its own seed (`seed.kova`) to stay under a case's CPU
-// time when the runtime is sanitized. This file is the same in every part.
+// random texts from a fixed seed: every search a program can make, with its groups, by a pattern
+// with its DFAs and table, one with a budget of a few states (some of them built, some not) that
+// runs the backtracker wherever it can, and one with none and no backtracker, must agree, and the
+// searches that skip from the DFAs' unanchored start must find the same with the pattern's
+// prefilter and without; and where a pattern has a one-pass table, the table and the backtracker
+// must read the groups of every match as NFA simulation over the match does. The patterns are
+// split over several cases, each drawing from its own seed (`seed.kova`) to stay under a case's
+// CPU time when the runtime is sanitized. This file is the same in every part.
 import std::random
 import std::regex
 import std::testing
@@ -234,6 +235,16 @@ fn searches(re: regex::Regex, s: String) String {
     return out
 }
 
+// The searches that start the forward and earliest DFAs unanchored, written out.
+fn unanchored(re: regex::Regex, s: String) String {
+    var out: String = "${re.found_in(s)} ${span(re.first_match(s))} ["
+    for m in re.all_matches(s) {
+        out->append(" ${m.start}-${m.end}")
+    }
+    out->append(" ]")
+    return out
+}
+
 test "the DFAs agree with NFA simulation on random patterns and texts" {
     var rng: random::PredictableGenerator = random::PredictableGenerator.new(SEED)
     let none: regex::Budget = regex::Budget{ states: 0, bytes: 0, work: 0, visited: 0 }
@@ -247,6 +258,7 @@ test "the DFAs agree with NFA simulation on random patterns and texts" {
     var built: usize = 0
     var with_groups: usize = 0
     var onepass: usize = 0
+    var prefiltered: usize = 0
     var checked: usize = 0
     for _ in 0..<PATTERNS {
         var pattern: String = ""
@@ -258,7 +270,13 @@ test "the DFAs agree with NFA simulation on random patterns and texts" {
         }
         let nfa: ?regex::Regex = made(pattern, none)
         let some: ?regex::Regex = made(pattern, few)
-        if nfa == null || some == null {
+        let plain: regex::Regex!regex::SyntaxError = regex::make_regex_with(
+            pattern,
+            regex::PERL,
+            regex::BUDGET,
+            false,
+        )
+        if nfa == null || some == null || plain.error != null {
             failures->push("${pattern}: refused under a budget only")
             continue
         }
@@ -271,16 +289,21 @@ test "the DFAs agree with NFA simulation on random patterns and texts" {
         if dfa.onepass_built() {
             onepass += 1
         }
+        if dfa.prefilter.info != 0 {
+            prefiltered += 1
+        }
         for _ in 0..<TEXTS {
             let s: String = text(mut rng)
             let want: String = searches(nfa, s)
             let have: String = searches(dfa, s)
             let mixed: String = searches(some, s)
+            let skipped: String = unanchored(dfa, s)
+            let unfiltered: String = unanchored(plain, s)
             checked += 1
-            if have != want || mixed != want {
+            if have != want || mixed != want || unfiltered != skipped {
                 if failures.len() < 20 {
                     failures->push(
-                        "${pattern} on \"${s}\":\n  nfa ${want}\n  dfa ${have}\n  few ${mixed}",
+                        "${pattern} on \"${s}\":\n  nfa ${want}\n  dfa ${have}\n  few ${mixed}\n  prefilter ${skipped}, none ${unfiltered}",
                     )
                 } else {
                     failures->push("")
@@ -298,4 +321,6 @@ test "the DFAs agree with NFA simulation on random patterns and texts" {
     testing::expect(with_groups * 4 > PATTERNS)
     testing::expect(onepass * 10 > with_groups)
     testing::expect(onepass * 10 < with_groups * 9)
+    // Some patterns have a prefilter.
+    testing::expect(prefiltered * 10 > PATTERNS)
 }
