@@ -83,19 +83,89 @@ pub fn writeHunks(w: *Writer, all: []const Line, context: usize, indent: []const
             if (s + 1 != i) try w.print("{s}...\n", .{indent});
         }
         last_shown = i;
-        const mark: u8 = switch (l.kind) {
-            .same => ' ',
-            .removed => '-',
-            .added => '+',
-        };
-        try w.writeAll(indent);
-        if (l.number) |n| {
-            try w.print("{d: >[1]}", .{ n, digits });
-        } else {
-            try w.splatByteAll(' ', digits);
-        }
-        try w.print(" {c} |", .{mark});
-        if (l.text.len > 0) try w.print(" {s}", .{l.text});
-        try w.writeAll("\n");
+        try writeLine(w, l, digits, indent);
     }
+}
+
+/// Writes the first change alone, as `writeHunks` writes lines: the first line its first run
+/// of changes removes and the first it adds, then `and N more changed lines` for the rest. A
+/// run of changes counts its longer side, so a line rewritten in place is one changed line.
+/// A change a terminal doesn't show, a `\r` or spaces at the line's end, is named.
+pub fn writeFirstChange(w: *Writer, all: []const Line, indent: []const u8) !void {
+    var removed: ?Line = null;
+    var added: ?Line = null;
+    var changed: usize = 0;
+    var run: [2]usize = .{ 0, 0 };
+    for (all) |l| switch (l.kind) {
+        .same => {
+            changed += @max(run[0], run[1]);
+            run = .{ 0, 0 };
+        },
+        .removed => {
+            run[0] += 1;
+            if (changed == 0) removed = removed orelse l;
+        },
+        .added => {
+            run[1] += 1;
+            if (changed == 0) added = added orelse l;
+        },
+    };
+    changed += @max(run[0], run[1]);
+    if (changed == 0) return;
+    const digits = std.fmt.count("{d}", .{if (removed) |r| r.number.? else 1});
+    if (removed) |r| try writeLine(w, r, digits, indent);
+    if (added) |a| try writeLine(w, a, digits, indent);
+    if (removed != null and added != null) {
+        const old = removed.?.text;
+        const new = added.?.text;
+        if (old.len > new.len and std.mem.eql(u8, std.mem.trimEnd(u8, old, " \t\r"), new)) {
+            const what = if (std.mem.eql(u8, old[new.len..], "\r")) "`\\r\\n` becomes `\\n`" else "trailing spaces are dropped";
+            try w.print("{s}(only the line's end differs: {s})\n", .{ indent, what });
+        }
+    }
+    if (changed > 1) try w.print("{s}and {d} more changed line{s}\n", .{ indent, changed - 1, if (changed == 2) "" else "s" });
+}
+
+/// One line as `writeHunks` writes it, its number right-aligned in `digits` columns.
+fn writeLine(w: *Writer, l: Line, digits: usize, indent: []const u8) !void {
+    const mark: u8 = switch (l.kind) {
+        .same => ' ',
+        .removed => '-',
+        .added => '+',
+    };
+    try w.writeAll(indent);
+    if (l.number) |n| {
+        try w.print("{d: >[1]}", .{ n, digits });
+    } else {
+        try w.splatByteAll(' ', digits);
+    }
+    try w.print(" {c} |", .{mark});
+    if (l.text.len > 0) try w.print(" {s}", .{l.text});
+    try w.writeAll("\n");
+}
+
+test writeFirstChange {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var out: std.Io.Writer.Allocating = .init(arena);
+    const before = "a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk\n";
+    const after = "a\nb\nc\nd\ne\nf\ng\nh\ni\nJ\nJ2\nk\nl\n";
+    try writeFirstChange(&out.writer, try diff(arena, before, after), "  ");
+    try std.testing.expectEqualStrings("  10 - | j\n     + | J\n  and 2 more changed lines\n", out.written());
+    out.clearRetainingCapacity();
+    try writeFirstChange(&out.writer, try diff(arena, "a\nb\nc\nd\n", "A\nB\nc\nD\n"), "  ");
+    try std.testing.expectEqualStrings("  1 - | a\n    + | A\n  and 2 more changed lines\n", out.written());
+    out.clearRetainingCapacity();
+    try writeFirstChange(&out.writer, try diff(arena, "a\r\nb\r\n", "a\nb\n"), "  ");
+    try std.testing.expectEqualStrings("  1 - | a\r\n    + | a\n  (only the line's end differs: `\\r\\n` becomes `\\n`)\n  and 1 more changed line\n", out.written());
+    out.clearRetainingCapacity();
+    try writeFirstChange(&out.writer, try diff(arena, "a \t\n", "a\n"), "  ");
+    try std.testing.expectEqualStrings("  1 - | a \t\n    + | a\n  (only the line's end differs: trailing spaces are dropped)\n", out.written());
+    out.clearRetainingCapacity();
+    try writeFirstChange(&out.writer, try diff(arena, "a\n", "a\nb\n"), "  ");
+    try std.testing.expectEqualStrings("    + | b\n", out.written());
+    out.clearRetainingCapacity();
+    try writeFirstChange(&out.writer, try diff(arena, "a\n", "a\n"), "  ");
+    try std.testing.expectEqualStrings("", out.written());
 }

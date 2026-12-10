@@ -436,9 +436,14 @@ fn testLine(r: *Runner, case_env: *const std.process.Environ.Map, name: []const 
 const Outcome = enum { passed, failed, written, not_run };
 const doc_header = "\ndoc:\n";
 
-/// Doc output is checked only in the ordinary pass, not read as test or program output.
+/// Doc output and a formatter case's rewrites (`checkRewrite`) are checked only in the
+/// ordinary pass, not read as test or program output.
 fn withoutDocSnapshot(snapshot: []const u8) []const u8 {
-    return snapshot[0 .. std.mem.indexOf(u8, snapshot, doc_header) orelse snapshot.len];
+    var end = snapshot.len;
+    for ([_][]const u8{ doc_header, @import("checks.zig").format_header }) |header| {
+        if (std.mem.indexOf(u8, snapshot, header)) |i| end = @min(end, i);
+    }
+    return snapshot[0..end];
 }
 
 /// The snapshot a case's run is compared with: the first of its overrides that applies to the
@@ -680,10 +685,12 @@ pub fn runCase(r: *Runner, dir: Io.Dir, name: []const u8) !Outcome {
     // Release diagnostics, without the reports of their fixes. Development tests may
     // rewrite their copy before testing, so their output is not a release oracle.
     const release_output = if (dev) null else result.stdout[0 .. std.mem.indexOf(u8, result.stdout, "\n\nfix of ") orelse result.stdout.len];
-    if (try checkRewrite(r, case_dir, case_tmp, &case_env, release_output, dev or std.mem.startsWith(u8, name, "fmt_"))) |problem| {
+    var changes: Io.Writer.Allocating = .init(arena);
+    if (try checkRewrite(r, case_dir, case_tmp, &case_env, release_output, dev or std.mem.startsWith(u8, name, "fmt_"), &changes)) |problem| {
         try out.print("FAIL {s}: {s}\n\n", .{ name, problem });
         return .failed;
     }
+    actual = try std.mem.concat(arena, u8, &.{ actual, changes.written() });
     if (r.update) {
         try case_dir.writeFile(io, .{ .sub_path = expected_file, .data = try std.mem.concat(arena, u8, &.{ reason, actual }) });
         return .written;

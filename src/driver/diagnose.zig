@@ -1084,7 +1084,8 @@ pub fn diagnoseStd(arena: Allocator, io: Io, env: *const std.process.Environ.Map
 }
 
 /// Reports a file that isn't in its formatted form, at the first line that differs, and
-/// shows the change.
+/// shows that line's change alone with the count of the others: the fix is to run the
+/// formatter, so a whole diff is text no one applies by hand.
 fn reportUnformatted(arena: Allocator, diags: *diag.List, src: *const diag.Source, formatted: []const u8) !void {
     const lines = try diff.diff(arena, src.text, formatted);
     var line: u32 = @intCast(src.line_starts.len);
@@ -1097,7 +1098,7 @@ fn reportUnformatted(arena: Allocator, diags: *diag.List, src: *const diag.Sourc
         old_line += 1;
     }
     var detail: Io.Writer.Allocating = .init(arena);
-    try diff.writeHunks(&detail.writer, lines, 2, "    ");
+    try diff.writeFirstChange(&detail.writer, lines, "    ");
     if (detail.written().len == 0) try detail.writer.writeAll("    (only the line endings differ: each line ends in `\\n`, and the file in one)\n");
     try diags.addDetail(src, src.line_starts[line - 1], "format", "this file is not formatted", "run `kova check` or `kova test` without `--release`, which rewrites it like this:", detail.written());
 }

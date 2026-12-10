@@ -5,6 +5,11 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Runner = @import("actions.zig").Runner;
 const status = @import("report.zig").status;
+const diff = @import("../diff.zig");
+
+/// The header of a section of a formatter case's snapshot that shows how the formatter rewrote
+/// one file (`checkRewrite`), followed by the file's name.
+pub const format_header = "\nformat: ";
 
 /// Supplemental modes don't repeat a diagnostic-only snapshot. The ordinary
 /// pass still checks it, including docs, fix rechecks and formatting.
@@ -515,7 +520,9 @@ fn copyDir(arena: Allocator, io: Io, from: Io.Dir, to: Io.Dir, rel: []const u8, 
 /// Check that the first pass rewrites exactly the files flagged by `kova test --release`,
 /// or nothing in a development case (no release output). The second pass rewrites nothing.
 /// Development and formatter cases exercise real writes; other cases use in-memory writes.
-pub fn checkRewrite(r: *Runner, case_dir: Io.Dir, tmp: []const u8, env: *const std.process.Environ.Map, release_output: ?[]const u8, real_writes: bool) !?[]const u8 {
+/// With real writes, `changes` gets a section for each file the first pass rewrote, by name:
+/// `format: <name>` and the rewrite's diff, which `error[format]` shows only the start of.
+pub fn checkRewrite(r: *Runner, case_dir: Io.Dir, tmp: []const u8, env: *const std.process.Environ.Map, release_output: ?[]const u8, real_writes: bool, changes: *Io.Writer.Allocating) !?[]const u8 {
     const measured = r.startAction(.format, null);
     defer Runner.Action.finish(measured);
     const arena = r.arena;
@@ -557,6 +564,21 @@ pub fn checkRewrite(r: *Runner, case_dir: Io.Dir, tmp: []const u8, env: *const s
         if ((first.stdout.len > 0 and !std.mem.endsWith(u8, first.stdout, "\n")) or
             std.mem.countScalar(u8, first.stdout, '\n') != listed_paths) return "format probe listed unexpected rewrite paths";
         return null;
+    }
+
+    const order = try arena.alloc(usize, copy.names.len);
+    for (order, 0..) |*o, k| o.* = k;
+    std.mem.sort(usize, order, copy.names, struct {
+        fn less(names: []const []const u8, a: usize, b: usize) bool {
+            return std.mem.lessThan(u8, names[a], names[b]);
+        }
+    }.less);
+    for (order) |k| {
+        if (std.mem.eql(u8, copy.texts[k], formatted[k])) continue;
+        try changes.writer.print("{s}{s}\n", .{ format_header, copy.names[k] });
+        const start = changes.written().len;
+        try diff.writeHunks(&changes.writer, try diff.diff(arena, copy.texts[k], formatted[k]), 2, "    ");
+        if (changes.written().len == start) try changes.writer.writeAll("    (only the line endings differ)\n");
     }
 
     const second = try r.run(.{ .argv = &.{ r.kova, "check", r.target }, .cwd = .{ .dir = dir }, .environ_map = env });
