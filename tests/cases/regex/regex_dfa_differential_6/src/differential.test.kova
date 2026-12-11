@@ -4,7 +4,9 @@
 // runs the backtracker wherever it can, and one with none and no backtracker, must agree, and the
 // searches that skip from the DFAs' unanchored start must find the same with the pattern's
 // prefilter and without; and where a pattern has a one-pass table, the table and the backtracker
-// must read the groups of every match as NFA simulation over the match does. The patterns are
+// must read the groups of every match as NFA simulation over the match does; and `count` must
+// give as many matches as `all_matches`, by every pattern and by one with a budget for the
+// forward DFA alone, whose `count` runs it where `all_matches` can't. The patterns are
 // split over several cases, each drawing from its own seed (`seed.kova`) to stay under a case's
 // CPU time when the runtime is sanitized. This file is the same in every part.
 import std::random
@@ -211,6 +213,15 @@ fn onepass_agrees(re: regex::Regex, s: String, start: usize, end: usize) bool {
     return true
 }
 
+// Whether `count` gives as many matches as `all_matches`.
+fn count_agrees(re: regex::Regex, s: String) bool {
+    var n: usize = 0
+    for _ in re.all_matches(s) {
+        n += 1
+    }
+    return re.count(s) == n
+}
+
 // Every search of `s` by `re`, written out, with a `!` after a match whose groups the one-pass
 // table or the backtracker reads otherwise than NFA simulation.
 fn searches(re: regex::Regex, s: String) String {
@@ -259,6 +270,7 @@ test "the DFAs agree with NFA simulation on random patterns and texts" {
     var with_groups: usize = 0
     var onepass: usize = 0
     var prefiltered: usize = 0
+    var forward_only: usize = 0
     var checked: usize = 0
     for _ in 0..<PATTERNS {
         var pattern: String = ""
@@ -286,6 +298,21 @@ test "the DFAs agree with NFA simulation on random patterns and texts" {
         if dfa.prog.groups > 0 {
             with_groups += 1
         }
+        // Bytes for the forward DFA and not the reverse one, which takes three times the
+        // program's instructions.
+        let ahead: regex::Budget = regex::Budget{
+            states: regex::BUDGET.states,
+            bytes: dfa.prog.insts.len() * regex::INST_BYTES * 3 - 1,
+            work: regex::BUDGET.work,
+            visited: regex::BUDGET.visited,
+        }
+        var forward: ?regex::Regex = made(pattern, ahead)
+        if forward != null && (!forward.dfas.forward.built() || forward.dfas.reverse.built()) {
+            forward = null
+        }
+        if forward != null {
+            forward_only += 1
+        }
         if dfa.onepass_built() {
             onepass += 1
         }
@@ -300,10 +327,17 @@ test "the DFAs agree with NFA simulation on random patterns and texts" {
             let skipped: String = unanchored(dfa, s)
             let unfiltered: String = unanchored(plain, s)
             checked += 1
-            if have != want || mixed != want || unfiltered != skipped {
+            let counted: bool = (
+                count_agrees(nfa, s)
+                && count_agrees(dfa, s)
+                && count_agrees(some, s)
+                && count_agrees(plain, s)
+                && (forward == null || count_agrees(forward, s))
+            )
+            if have != want || mixed != want || unfiltered != skipped || !counted {
                 if failures.len() < 20 {
                     failures->push(
-                        "${pattern} on \"${s}\":\n  nfa ${want}\n  dfa ${have}\n  few ${mixed}\n  prefilter ${skipped}, none ${unfiltered}",
+                        "${pattern} on \"${s}\":\n  nfa ${want}\n  dfa ${have}\n  few ${mixed}\n  prefilter ${skipped}, none ${unfiltered}\n  count agrees ${counted}",
                     )
                 } else {
                     failures->push("")
@@ -323,4 +357,6 @@ test "the DFAs agree with NFA simulation on random patterns and texts" {
     testing::expect(onepass * 10 < with_groups * 9)
     // Some patterns have a prefilter.
     testing::expect(prefiltered * 10 > PATTERNS)
+    // Most have a budget for the forward DFA alone.
+    testing::expect(forward_only * 2 > PATTERNS)
 }
