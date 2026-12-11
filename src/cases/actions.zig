@@ -772,7 +772,7 @@ pub fn runCompileCase(r: *Runner, dir: Io.Dir, name: []const u8) !Outcome {
 /// run), to sweep the full set of cases fast after a checker or `std` change. It must end as the
 /// default test of the snapshot the ordinary pass compares with (`snapshotOf`: a target's C
 /// headers can change the errors) began: where that shows errors, with the same count (`3 errors`)
-/// and exit 1, else with exit 0; nothing on stderr. Errors only a build finds, the C
+/// and exit 1, else with exit 0; nothing on stderr. Errors only a build finds, as the C
 /// compiler's and the linker's (`buildOnly`), may be missing whole. `dev_` cases check a
 /// development build, in a copy that must not need rewriting. Not here: a case whose tests see `std`'s internals
 /// (`internals.txt`), which `kova check` doesn't take.
@@ -848,14 +848,16 @@ test errorCount {
 }
 
 /// Whether every error `section` shows is one only a build finds: the C compiler's on a
-/// header or source, the linker's, or C and Kova disagreeing on what was linked.
+/// header or source, the linker's, C and Kova disagreeing on what was linked, or a C name
+/// the link shares with kova's runtime, which a build reads from the compiled objects and
+/// the runtime it links.
 fn buildOnly(section: []const u8) bool {
     var rest = section;
     var any = false;
     while (std.mem.indexOf(u8, rest, "error[")) |i| {
         rest = rest[i + "error[".len ..];
         const code = rest[0 .. std.mem.indexOfScalar(u8, rest, ']') orelse return false];
-        for ([_][]const u8{ "c-header", "c-source", "c-lib", "c-link", "c-left-out", "c-disagree" }) |c| {
+        for ([_][]const u8{ "c-header", "c-source", "c-lib", "c-link", "c-left-out", "c-disagree", "c-name" }) |c| {
             if (std.mem.eql(u8, code, c)) break;
         } else return false;
         any = true;
@@ -867,6 +869,8 @@ test buildOnly {
     try std.testing.expect(buildOnly("a.kova:1:1: error[c-link]: x\nb.kova:2:1: error[c-lib]: y\n\n2 errors\n"));
     try std.testing.expect(!buildOnly("a.kova:1:1: error[c-link]: x\nb.kova:2:1: error[unknown-type]: y\n"));
     try std.testing.expect(!buildOnly("1 test: 1 passed, 0 failed\n"));
+    try std.testing.expect(buildOnly("c.h:4:6: error[c-name]: x\nkova.toml:5:12: error[c-name]: y\n\n2 errors\n"));
+    try std.testing.expect(!buildOnly("c.h:4:6: error[c-name]: x\na.kova:2:1: error[unknown-type]: y\n"));
 }
 
 /// What the snapshot gives the default `kova test`, in its first section (up to the first

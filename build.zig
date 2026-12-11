@@ -120,7 +120,9 @@ pub fn build(b: *std.Build) !void {
     kova.root_module.addOptions("test_options", no_slow);
     for ([_]struct { *std.Build.Step, *std.Build.Step.Compile }{
         .{ test_step, b.addTest(.{ .root_module = kova.root_module, .filters = unit_filters }) },
-        .{ slow_step, b.addTest(.{ .root_module = slow_module, .filters = &.{"slow_tests."} }) },
+        // `-Dunit-filter` names `test-slow`'s tests in place of every `slow_tests.` one, so
+        // `-Dunit-filter=slow_tests.test.NAME` runs one slow test alone.
+        .{ slow_step, b.addTest(.{ .root_module = slow_module, .filters = if (unit_filters.len != 0) unit_filters else &.{"slow_tests."} }) },
     }) |t| {
         const run_unit_tests = b.addRunArtifact(t[1]);
         // The public-name snapshot test reads the source tree and API.txt, not embedded copies.

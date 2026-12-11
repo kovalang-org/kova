@@ -668,6 +668,9 @@ const slow_tests = struct {
         var env: std.process.Environ.Map = .init(arena);
         try env.put("XDG_CACHE_HOME", try std.fmt.allocPrint(arena, "{s}/cache", .{dir}));
         try env.put("CC", "cc -Wl,--wrap=free");
+        // `kova` here is the test binary, with no install beside it to take the runtime's
+        // object from: the build compiles the runtime from its source with `$CC`.
+        try env.put(native_protocol.runtime_source, "1");
         var out: Io.Writer.Allocating = .init(arena);
         const code = run(arena, io, &env, &out.writer, &out.writer, &.{ "kova", "test", dir }) catch |err| switch (err) {
             error.FileNotFound => return error.SkipZigTest,
