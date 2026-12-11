@@ -7,16 +7,16 @@ KOVA_SYS void kova_sys_address_wait(uint32_t *word, uint32_t expected) {
     os_sync_wait_on_address(word, expected, sizeof *word, OS_SYNC_WAIT_ON_ADDRESS_NONE);
 }
 
-// The wait takes a time from now: what is left until `until`, read on the monotonic clock. Its
-// clock stops while the system sleeps and `kova_mono`'s doesn't, so a sleep during the wait
-// makes it end that much past `until`.
+// The wait takes a time from now: what is left until `until`, read on `kova_mono`'s clock. Its
+// clock (`mach_absolute_time`) stops while the system sleeps and `kova_mono`'s doesn't, so a
+// sleep during the wait makes it end that much past `until`.
 KOVA_SYS void kova_sys_address_wait_until(uint32_t *word, uint32_t expected, uint64_t until) {
     if (until == UINT64_MAX) {
         kova_sys_address_wait(word, expected);
         return;
     }
     struct timespec now;
-    clock_gettime(CLOCK_MONOTONIC, &now);
+    clock_gettime(KOVA_SYS_MONOTONIC, &now);
     const uint64_t at = (uint64_t)now.tv_sec * 1000000000u + (uint64_t)now.tv_nsec;
     if (at >= until) return;
     os_sync_wait_on_address_with_timeout(word, expected, sizeof *word, OS_SYNC_WAIT_ON_ADDRESS_NONE,

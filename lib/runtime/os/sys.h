@@ -38,7 +38,7 @@ struct kova_stop;
 // memory at the address: it may come after the word is freed, and at worst wakes a later wait
 // there spuriously.
 KOVA_SYS void kova_sys_address_wait(uint32_t *word, uint32_t expected);
-// The same, ending too once the monotonic clock (`kova_mono`) reads `until`, nanoseconds;
+// The same, ending too once the monotonic clock (`kova_mono`, below) reads `until`, nanoseconds;
 // `UINT64_MAX` for no time.
 KOVA_SYS void kova_sys_address_wait_until(uint32_t *word, uint32_t expected, uint64_t until);
 // Wakes up to `n` of the threads asleep on `word`.
@@ -67,6 +67,14 @@ KOVA_SYS int kova_sys_process_event(pid_t pid);
 // the system can, so a process that took the pid since is never reached, else to `pid`, which
 // stays the child's until the runtime reaps it. 0, or -1 with `errno` set.
 KOVA_SYS int kova_sys_process_signal(int event, pid_t pid, int number);
+
+// ── Clocks ──────────────────────────────────────────────────────────────────────────────────
+// `KOVA_SYS_MONOTONIC`: the `clock_gettime` clock of the runtime's monotonic time (`kova_mono`,
+// `core/stop.h`), which every deadline and wait of the real OS reads; it ticks finer than a
+// microsecond. Linux: `CLOCK_MONOTONIC`. macOS: `CLOCK_MONOTONIC_RAW`
+// (`mach_continuous_time`), which counts while the system sleeps, as macOS's `CLOCK_MONOTONIC`
+// does, but ticks with the processor's counter, where `CLOCK_MONOTONIC` ticks in whole
+// microseconds (`CLOCK_UPTIME_RAW` ticks as finely but stops while the system sleeps).
 
 // ── Threads ─────────────────────────────────────────────────────────────────────────────────
 // The kernel's number of the calling thread, which `kova_sys_affinity_count` takes.

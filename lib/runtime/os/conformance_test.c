@@ -235,6 +235,15 @@ static void test_clocks(void) {
     const uint64_t b = kova_mono();
     CHECK(b - a >= 10 * MS && b - a < 5000 * MS);
     CHECK(kova_os_clock(NULL, here) >= b);
+    // It ticks finer than a microsecond: two readings in a row differ, at least once, by under a
+    // millisecond that isn't whole microseconds, as no clock of whole microseconds or coarser
+    // can, however slowly they are taken.
+    bool fine = false;
+    for (int i = 0; i < 1000000 && !fine; i++) {
+        const uint64_t x = kova_mono(), y = kova_mono();
+        fine = y - x < MS && (y - x) % 1000 != 0;
+    }
+    CHECK(fine);
     int64_t seconds = 0;
     const uint32_t nanos = kova_os_wall(NULL, &seconds, here);
     CHECK(nanos < 1000000000u);

@@ -991,7 +991,7 @@ def file_and_clock(kova, out, env, report):
         ('dev_core_file_read', 'test', (), 1),
         ('dev_core_file_read', 'run', ('file.txt',), 0),
         ('dev_core_walk', 'test', (), 3),
-        ('dev_core_clock_bindings', 'test', (), 2),
+        ('dev_core_clock_bindings', 'test', (), 3),
         ('dev_core_sim_test_root', 'test', ('--seed=7',), 3),
         ('dev_core_run_copy', 'test', (), 2),
     )

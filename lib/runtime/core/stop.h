@@ -69,10 +69,10 @@ struct kova_stop {
 #define KOVA_CANCELLED 10
 #define KOVA_TIMED_OUT 11
 
-// The real OS's monotonic clock, in nanoseconds.
+// The real OS's monotonic clock (`KOVA_SYS_MONOTONIC`), in nanoseconds.
 __attribute__((unused)) static uint64_t kova_mono(void) {
     struct timespec now;
-    clock_gettime(CLOCK_MONOTONIC, &now);
+    clock_gettime(KOVA_SYS_MONOTONIC, &now);
     return (uint64_t)now.tv_sec * 1000000000u + (uint64_t)now.tv_nsec;
 }
 
