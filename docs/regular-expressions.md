@@ -18,7 +18,7 @@ section_aliases:
 - [A tokenizer](#a-tokenizer): A loop of `match_at` or `groups_at`, each starting where the last match ended.
 - [Costs](#costs): Making a pattern costs far more than a search; a few patterns are searched much more slowly.
 
-`std::regex` reads RE2's syntax, as Go's `regexp` does, and a search takes time linear in its text for every pattern: there are no backreferences and no lookaround. Matching is leftmost-first, as in Go, Rust, Python and Perl. Offsets are bytes. `kova doc std::regex` lists the syntax, with `\s` as Unicode's White_Space and verbose mode, `(?x)`.
+`std::regex` reads RE2's syntax, as Go's `regexp` does, and a search takes time linear in its text for every pattern: there are no backreferences and no lookaround. Matching is leftmost-first, as in Go, Rust, Python and Perl. Offsets are bytes. `kova doc std::regex` lists the syntax, with `\s` as Unicode's White_Space and verbose mode, `(?x)`. `\w` and `\b` read Unicode's word characters, letters, marks and digits of every script, as Rust's and Perl's do: Go's are ASCII's, which `(?-u)` gives, for protocol text. `\d` is ASCII's `0`–`9`, the digits `T.parse` reads: Python's `\d` is a digit of any script, which is `\p{Nd}` here. `(?i)` folds one character to one, so `(?i)straße` doesn't match `STRASSE`; `unicode::eq_ignore_case` compares the two equal.
 
 ## Making a pattern
 

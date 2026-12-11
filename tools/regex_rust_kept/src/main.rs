@@ -1,9 +1,12 @@
 //! Writes what Rust's `regex` answers for the syntax `std::regex` reads otherwise than Go and
-//! Rust has: `\s` and `\S` as Unicode's White_Space, and verbose mode, `(?x)`. The records are
-//! those of `regex_go_diff.go` with three fields, `f` (the leftmost-first match and its groups),
-//! `w` (the match of the whole text) and `a` (every match with its groups). The patterns keep to
-//! what both read alike: no `\d`, `\w` or `\b` (Unicode's in Rust), and in verbose mode no space
-//! or `#` inside a class (read otherwise by each).
+//! Rust has: `\s` and `\S` as Unicode's White_Space, verbose mode, `(?x)`, `\w`, `\W`, `\b` and
+//! `\B` by Unicode's word characters, and `(?-u)`, which makes them, `\s` and `(?i)` ASCII's. The
+//! records are those of `regex_go_diff.go` with three fields, `f` (the leftmost-first match and its
+//! groups), `w` (the match of the whole text) and `a` (every match with its groups). The patterns
+//! keep to what both read alike: no `\d` outside `(?-u)` (Unicode's in Rust, ASCII's in
+//! `std::regex`), in verbose mode no space or `#` inside a class (read otherwise by each), and
+//! under `(?-u)` nothing that matches a byte alone in Rust (`.`, a negated class). The texts keep
+//! to characters Unicode assigned by 16.0.0, which both crates' tables agree on.
 use regex::Regex;
 
 const PATTERNS: &[&str] = &[
@@ -43,6 +46,31 @@ const PATTERNS: &[&str] = &[
     "(?x) a # comment with \\s and ( and [\n (b)",
     "(?xi) A B",
     "(?x) ^ a $",
+    r"\w+",
+    r"\W+",
+    r"\b",
+    r"\B",
+    r"\b\w+\b",
+    r"\w\b",
+    r"\b\w",
+    r"\B\w+",
+    r"(\w+)\s+(\w+)",
+    r"[\w-]+",
+    r"[^\w\s]+",
+    r"(?i)\w+",
+    r"(?i)k+",
+    r"(?-u:\w)+",
+    r"(?-u:\b)\w+",
+    r"(?-u:\b)",
+    r"(?-u:\B)",
+    r"\b(?-u:\w+)\b",
+    r"(?-u:\d)+",
+    r"(?-u:\s)+",
+    r"(?i-u)k+",
+    r"(?i-u)s",
+    r"(?i-u)é",
+    r"(?i-u:ab)c",
+    r"(?-u)\w(?u:\w)",
 ];
 
 const TEXTS: &[&str] = &[
@@ -69,6 +97,16 @@ const TEXTS: &[&str] = &[
     "AB",
     "ab 42",
     "x  \u{2003} x",
+    "héllo wörld",
+    "日本語 テキスト",
+    "e\u{301}x e",
+    "a\u{200d}b a\u{200c}c",
+    "\u{663}\u{664} 45",
+    "naïve_café",
+    "Kk\u{212a} Ss\u{17f}",
+    "x_y-z",
+    "ΣΑΣ σας",
+    "AB ab Éé",
 ];
 
 fn quote(s: &str) -> String {

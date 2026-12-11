@@ -13,8 +13,8 @@ case's tests read:
   copied.
 - tests/cases/regex/regex_conformance/src/rust_records.kova: what Rust's `regex` answers for the syntax
   where `std::regex` chose otherwise than Go and Rust has the feature, `\\s` as Unicode's
-  White_Space and verbose mode, by `regex_rust_kept/` beside this script (cargo, offline, its
-  lock file pinning the crate).
+  White_Space, verbose mode, `\\w` and `\\b` by Unicode's word characters and `(?-u)`, by
+  `regex_rust_kept/` beside this script (cargo, offline, its lock file pinning the crate).
 - tests/cases/regex/regex_exhaustive_N/: RE2's exhaustive tests, `re2-exhaustive.txt.bz2` of the
   same `regexp/testdata` (64 MB expanded), in parts that each fit a case's CPU cap when the
   runtime is sanitized. RE2 writes each pattern in four forms, as it is and anchored at its start,
@@ -179,6 +179,11 @@ def fnv(text):
     return h
 
 
+# The escapes std::regex reads by Unicode's word characters and RE2 by ASCII's: a pattern with one
+# isn't compared on a text with a character past ASCII. (RE2's `\B` also sees every byte position,
+# inside a UTF-8 sequence too, where Go and std::regex see only those between characters.)
+WORD_ESCAPES = ('\\b', '\\B', '\\w', '\\W')
+
 # The anchors RE2's tester puts around each pattern of a block; and around each of the four forms
 # it writes a pattern in, the anchors of a form.
 ANCHORS = [('', ''), ('^(?:', ')$'), ('^(?:', ')'), ('(?:', ')$')]
@@ -245,7 +250,7 @@ def exhaustive_block(block):
                 continue
             assert len(results) == len(texts), pattern
             for t, result in zip(texts, results):
-                if any(ord(c) >= 0x80 for c in t) and '\\B' in plain:
+                if any(ord(c) >= 0x80 for c in t) and any(e in plain for e in WORD_ESCAPES):
                     have.append('skip\n')
                 else:
                     have.append(';'.join(result.split(';')[:2]) + '\n')

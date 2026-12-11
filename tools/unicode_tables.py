@@ -220,8 +220,7 @@ def records(ucd, category):
         'SPACE': property_set(ucd / 'PropList.txt', 'White_Space'),
         'UPPER': property_set(derived, 'Uppercase'),
         'LOWER': property_set(derived, 'Lowercase'),
-        'WORD': property_set(derived, 'Alphabetic') | property_set(ucd / 'PropList.txt', 'Join_Control')
-        | {c for c in range(MAX_RUNE + 1) if category[c][0] == 'M' or category[c] in ('Nd', 'Pc')},
+        'WORD': word_points(ucd, category),
         'CASED': property_set(derived, 'Cased'),
         'CASE_IGNORABLE': property_set(derived, 'Case_Ignorable'),
     }
@@ -322,6 +321,14 @@ def case_runs(mapping, expansions):
     return out
 
 
+def word_points(ucd, category):
+    """UTS #18's word character (`unicode::is_word`; `\\w` and `\\b` of std::regex): Alphabetic,
+    Join_Control, a mark, Nd or Pc. Simple case folding maps it to itself, so a table of it needs no fold."""
+    return (property_set(ucd / 'DerivedCoreProperties.txt', 'Alphabetic')
+            | property_set(ucd / 'PropList.txt', 'Join_Control')
+            | {c for c in range(MAX_RUNE + 1) if category[c][0] == 'M' or category[c] in ('Nd', 'Pc')})
+
+
 def load(ucd):
     rows = unicode_data(ucd)
     category = category_of(rows)
@@ -363,6 +370,7 @@ def load(ucd):
         'aliases': aliases,
         'simple_fold': simple_fold,
         'print': to_ranges(printable),
+        'word': to_ranges(word_points(ucd, category)),
         'graphemes': grapheme_table(ucd, category),
     }
 
@@ -599,6 +607,7 @@ def render_regex(t):
     place(('any',), [(0, MAX_RUNE)])
     place(('ascii',), [(0, 0x7F)])
     place(('ascii_fold',), [(0x17F, 0x17F), (0x212A, 0x212A)])
+    place(('word',), t['word'])
 
     # The names the parser looks up, canonical: categories, then scripts, then the categories'
     # long names and aliases, the order Go looks them up in.
@@ -630,7 +639,9 @@ def render_regex(t):
     out.append('// The printable characters: letters, marks, numbers, punctuation, symbols and U+0020.\n')
     out.append(f'const PRINT: Table = Table{{ start: {s}, end: {e} }}\n\n')
     for key, doc in (('any', 'Every code point.'), ('ascii', 'ASCII.'),
-                     ('ascii_fold', 'What ASCII adds under case folding: U+017F (ſ) and the Kelvin sign.')):
+                     ('ascii_fold', 'What ASCII adds under case folding: U+017F (ſ) and the Kelvin sign.'),
+                     ('word', 'A word character, `\\w`: Alphabetic, Join_Control, a mark, Nd or Pc. Case folding\n'
+                      '// adds nothing to it.')):
         s, e = spans[(key,)]
         out.append(f'// {doc}\nconst {key.upper()}: Table = Table{{ start: {s}, end: {e} }}\n\n')
     keys = sorted(named)

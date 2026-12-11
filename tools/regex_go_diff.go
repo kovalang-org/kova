@@ -9,6 +9,10 @@
 // accented and CJK letters, digits, spaces and line feeds. Left out is what std::regex reads
 // otherwise than Go on purpose: `\s` and `\S` (Unicode's White_Space there), `{,n}` (refused
 // there), verbose mode, a group name used twice, a Unicode name holding `_`, broken UTF-8.
+// `\w`, `\W`, `\b` and `\B` are Unicode's there, Go's ASCII's: a pattern that holds one is
+// checked on texts all ASCII, where the two agree, and again as `(?-u:PATTERN)`, which reads them
+// as Go does, on every text. A pattern with `(?i` is checked as `(?-u:PATTERN)` too, on texts all
+// ASCII, where folding ASCII letters alone agrees with Go's folding.
 //
 // Each pattern is a line `p "PATTERN"`, or `p! "PATTERN"` where Go refuses it; each text after
 // it a line of tab-separated fields, every string quoted as Go's strconv.QuoteToASCII does:
@@ -96,60 +100,113 @@ func main() {
 		if dupNames(re) {
 			continue
 		}
-		fmt.Fprintf(w, "p %s\n", strconv.QuoteToASCII(it.pattern))
 		texts := it.texts
 		if len(texts) == 0 {
 			texts = defaultTexts
 		}
-		long := regexp.MustCompile(it.pattern)
-		long.Longest()
-		whole := regexp.MustCompile(`\A(?:` + it.pattern + `)\z`)
-		var at *regexp.Regexp
-		if !looksBehind(it.pattern) {
-			at = regexp.MustCompile(`\A(?:` + it.pattern + `)`)
+		word, fold := wordy(it.pattern), folds(it.pattern)
+		if word {
+			record(w, it.pattern, it.pattern, asciiOnly(texts))
+		} else {
+			record(w, it.pattern, it.pattern, texts)
 		}
-		for _, t := range texts {
-			if !utf8.ValidString(t) {
-				continue
+		if strings.Contains(it.pattern, `\Q`) {
+			// `\Q` quotes to the end, so the group around it would be text.
+			continue
+		}
+		if fold {
+			record(w, "(?-u:"+it.pattern+")", it.pattern, asciiOnly(texts))
+		} else if word {
+			record(w, "(?-u:"+it.pattern+")", it.pattern, texts)
+		}
+	}
+}
+
+// wordy reports a pattern with `\w`, `\W`, `\b` or `\B`, which std::regex reads by Unicode's
+// word characters and Go by ASCII's.
+func wordy(p string) bool {
+	for _, e := range []string{`\w`, `\W`, `\b`, `\B`} {
+		if strings.Contains(p, e) {
+			return true
+		}
+	}
+	return false
+}
+
+// folds reports a pattern that may set `(?i)`.
+func folds(p string) bool {
+	return regexp.MustCompile(`\(\?[a-zA-Z-]*i`).MatchString(p)
+}
+
+// asciiOnly gives the texts of `texts` that are all ASCII.
+func asciiOnly(texts []string) []string {
+	var out []string
+	for _, t := range texts {
+		ascii := true
+		for i := 0; i < len(t); i++ {
+			if t[i] >= 0x80 {
+				ascii = false
 			}
-			fields := []string{"t " + strconv.QuoteToASCII(t)}
-			fields = append(fields, "f="+match(re.FindStringSubmatchIndex(t)))
-			fields = append(fields, "l="+match(long.FindStringSubmatchIndex(t)))
-			fields = append(fields, "w="+match(whole.FindStringSubmatchIndex(t)))
-			var all []string
-			for _, m := range re.FindAllStringSubmatchIndex(t, -1) {
-				all = append(all, match(m))
-			}
-			fields = append(fields, "a="+strings.Join(all, ";"))
-			var pieces []string
-			for _, p := range re.Split(t, -1) {
-				pieces = append(pieces, strconv.QuoteToASCII(p))
-			}
-			if it.pattern == "" && t == "" {
-				// Go gives no piece here and one for every other pattern; std::regex gives one.
-				pieces = []string{`""`}
-			}
-			fields = append(fields, "s="+strings.Join(pieces, " "))
-			fields = append(fields, "r="+strconv.QuoteToASCII(re.ReplaceAllLiteralString(t, "<$1>")))
-			fields = append(fields, "R="+strconv.QuoteToASCII(re.ReplaceAllString(t, "<$1>")))
-			if at != nil {
-				var ats []string
-				for i := 0; i <= len(t); i++ {
-					if i < len(t) && !utf8.RuneStart(t[i]) {
-						continue
-					}
-					m := at.FindStringSubmatchIndex(t[i:])
-					for k := range m {
-						if m[k] >= 0 {
-							m[k] += i
-						}
-					}
-					ats = append(ats, fmt.Sprintf("%d:%s", i, match(m)))
+		}
+		if ascii {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+// record writes the pattern `shown`, then Go's answers for `pattern` over each of `texts`.
+func record(w *bufio.Writer, shown string, pattern string, texts []string) {
+	re := regexp.MustCompile(pattern)
+	fmt.Fprintf(w, "p %s\n", strconv.QuoteToASCII(shown))
+	long := regexp.MustCompile(pattern)
+	long.Longest()
+	whole := regexp.MustCompile(`\A(?:` + pattern + `)\z`)
+	var at *regexp.Regexp
+	if !looksBehind(pattern) {
+		at = regexp.MustCompile(`\A(?:` + pattern + `)`)
+	}
+	for _, t := range texts {
+		if !utf8.ValidString(t) {
+			continue
+		}
+		fields := []string{"t " + strconv.QuoteToASCII(t)}
+		fields = append(fields, "f="+match(re.FindStringSubmatchIndex(t)))
+		fields = append(fields, "l="+match(long.FindStringSubmatchIndex(t)))
+		fields = append(fields, "w="+match(whole.FindStringSubmatchIndex(t)))
+		var all []string
+		for _, m := range re.FindAllStringSubmatchIndex(t, -1) {
+			all = append(all, match(m))
+		}
+		fields = append(fields, "a="+strings.Join(all, ";"))
+		var pieces []string
+		for _, p := range re.Split(t, -1) {
+			pieces = append(pieces, strconv.QuoteToASCII(p))
+		}
+		if pattern == "" && t == "" {
+			// Go gives no piece here and one for every other pattern; std::regex gives one.
+			pieces = []string{`""`}
+		}
+		fields = append(fields, "s="+strings.Join(pieces, " "))
+		fields = append(fields, "r="+strconv.QuoteToASCII(re.ReplaceAllLiteralString(t, "<$1>")))
+		fields = append(fields, "R="+strconv.QuoteToASCII(re.ReplaceAllString(t, "<$1>")))
+		if at != nil {
+			var ats []string
+			for i := 0; i <= len(t); i++ {
+				if i < len(t) && !utf8.RuneStart(t[i]) {
+					continue
 				}
-				fields = append(fields, "m="+strings.Join(ats, ";"))
+				m := at.FindStringSubmatchIndex(t[i:])
+				for k := range m {
+					if m[k] >= 0 {
+						m[k] += i
+					}
+				}
+				ats = append(ats, fmt.Sprintf("%d:%s", i, match(m)))
 			}
-			fmt.Fprintln(w, strings.Join(fields, "\t"))
+			fields = append(fields, "m="+strings.Join(ats, ";"))
 		}
+		fmt.Fprintln(w, strings.Join(fields, "\t"))
 	}
 }
 

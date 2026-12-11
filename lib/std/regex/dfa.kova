@@ -83,9 +83,10 @@ const SINK: u32 = 0xFFFFFFFE
 const END_NO: u32 = 1
 const END_YES: u32 = 2
 // The first entries of a table: the start states by `context_index`, unanchored then
-// anchored, and whether the DFA is full.
-const FULL_AT: usize = 8
-const HEAD: usize = 9
+// anchored (from `ANCHORED`), and whether the DFA is full.
+const ANCHORED: usize = 5
+const FULL_AT: usize = 10
+const HEAD: usize = 11
 // What a search gives where the DFA can't start (full, or the system has no memory for it):
 // the caller runs another engine.
 const GAVE_UP: usize = 0xFFFFFFFFFFFFFFFE
@@ -297,9 +298,10 @@ fn (l: mut Builders)->fill_start(which: DfaKind, p: Program, dfas: Dfas, i: usiz
     }
 }
 
-// The threads of the state at `at` of the DFA `which`, in order of priority, into `out`; whether
-// the unanchored start is still tried there.
-fn (l: Builders).threads(which: DfaKind, at: usize, out: mut List<u32>) bool {
+// The threads of the state at `at` of the DFA `which`, in order of priority, into `out`; the
+// first word of its key: whether the unanchored start is still tried there (`STATE_START`), and
+// the flags of the character before it that its assertions read.
+fn (l: Builders).threads(which: DfaKind, at: usize, out: mut List<u32>) u32 {
     match which {
         DfaKind.First => return l.forward.threads(at, mut out)
         DfaKind.Earliest => return l.earliest.threads(at, mut out)
@@ -308,8 +310,8 @@ fn (l: Builders).threads(which: DfaKind, at: usize, out: mut List<u32>) bool {
     }
 }
 
-// The four contexts a search can start in: the start of the text, after a line feed, after a
-// word character, after anything else.
+// The five contexts a search can start in: the start of the text, after a line feed, after a
+// word character by ASCII (and so by Unicode), after one by Unicode alone, after anything else.
 fn context_index(unit: u8) usize {
     if (unit & UNIT_EDGE) != 0 {
         return 0
@@ -317,13 +319,16 @@ fn context_index(unit: u8) usize {
     if (unit & UNIT_NL) != 0 {
         return 1
     }
-    if (unit & UNIT_WORD) != 0 {
+    if (unit & UNIT_ASCII_WORD) != 0 {
         return 2
     }
-    return 3
+    if (unit & UNIT_WORD) != 0 {
+        return 3
+    }
+    return 4
 }
 
-const CONTEXTS: [4]u8 = [UNIT_EDGE, UNIT_NL, UNIT_WORD, 0]
+const CONTEXTS: [5]u8 = [UNIT_EDGE, UNIT_NL, UNIT_WORD | UNIT_ASCII_WORD, UNIT_WORD, 0]
 
 // The first word of a state's key: the class flags of the character before it that its
 // assertions can tell apart, and these.
@@ -335,7 +340,7 @@ const FAILED: u32 = 0xFFFFFFFF
 
 // Beside the `EMPTY_` bits of an instruction's assertions: a match is reached from it whatever
 // the context.
-const MATCHES_FREELY: u8 = 0x80
+const MATCHES_FREELY: u16 = 0x100
 
 const NO_STATE: usize = 0xFFFFFFFFFFFFFFFF
 
@@ -372,8 +377,9 @@ struct Builder {
     // The word of the pattern's prefilter, which the unanchored start takes where it can
     // (`Prefilter`), 0 for none.
     prefilter: u32,
-    // Per instruction: the assertions reached from it by empty steps, and `MATCHES_FREELY`.
-    need: List<u8>,
+    // Per instruction: the assertions reached from it by empty steps, and `MATCHES_FREELY`
+    // (`asserts` reads the assertions alone).
+    need: List<u16>,
     // Every state's key, one after another: its flags, then its instructions; state `s`'s
     // from `key_at[s]` to `key_at[s + 1]`.
     keys: List<u32>,
@@ -433,7 +439,7 @@ fn (kind: DfaKind).new_builder(
         class_ascii: List<u8>.new(),
         class_hi: List<bool>.new(),
         prefilter: prefilter,
-        need: List<u8>.new(),
+        need: List<u16>.new(),
         keys: List<u32>.new(),
         key_at: List<usize>.new(),
         info: List<u32>.new(),
@@ -544,7 +550,7 @@ fn (b: mut Builder)->fill(insts: []Inst, p: Program, table: Ptr<u32>, at: usize,
     return v
 }
 
-// The start state `i`: unanchored for 0 to 3, anchored for 4 to 7, each by `context_index`;
+// The start state `i`: unanchored below `ANCHORED`, anchored from it, each by `context_index`;
 // `UNKNOWN` past the budget.
 fn (b: mut Builder)->fill_start(insts: []Inst, p: Program, table: Ptr<u32>, i: usize) u32 {
     b->begin(insts, table)
@@ -555,15 +561,15 @@ fn (b: mut Builder)->fill_start(insts: []Inst, p: Program, table: Ptr<u32>, i: u
     if have != UNKNOWN {
         return have
     }
-    var half: usize = i / 4
+    var half: usize = i / ANCHORED
     if half == 0 && !b.unanchored {
         half = 1
     } else if half == 1 && !b.anchored {
         half = 0
     }
     b.target->clear()
-    let need: u8 = b.need[usize(b.start)]
-    var flags: u32 = u32(before_flags(CONTEXTS[i % 4], need))
+    let need: u8 = b.asserts(b.start)
+    var flags: u32 = u32(before_flags(CONTEXTS[i % ANCHORED], need))
     if half == 0 {
         flags |= STATE_START
     } else {
@@ -589,15 +595,13 @@ fn (b: mut Builder)->interned(insts: []Inst, bits: []u64, a: Alphabet, flags: u3
     }
     let bytes: u32 = b->skip_info(insts, bits, a, usize(s))
     var info: u32 = bytes
-    let before: u8 = (
-        EMPTY_WORD_BOUNDARY | EMPTY_NO_WORD_BOUNDARY | EMPTY_BEGIN_LINE | EMPTY_BEGIN_TEXT
-    )
+    let before: u8 = EMPTY_WORD | EMPTY_BEGIN_LINE | EMPTY_BEGIN_TEXT
     if (
         flags == STATE_START
         && b.key_at[usize(s) + 1] == b.key_at[usize(s)] + 1
         && b.prefilter != 0
         && b.kind != DfaKind.All
-        && (b.need[usize(b.start)] & before) == 0
+        && (b.asserts(b.start) & before) == 0
     ) {
         // The unanchored start, no thread alive and no character before that changes it: the
         // prefilter, with the state's own bytes for where it is off; those alone where they are
@@ -629,10 +633,10 @@ fn (b: mut Builder)->interned(insts: []Inst, bits: []u64, a: Alphabet, flags: u3
 // In a state entered just after a match, each character skipped ends a match too, and a
 // search that skips doesn't write those ends down: the place it stops at ends one as well,
 // and that end comes last. A state that skips has no `\b` or `\B` among its assertions (its
-// key holds whether the character before is a word character, so word characters and the
-// rest would lead to different states, and some of each are ASCII), and the rest only hold
-// more often at the stop: `$` and `\z` before a line feed or the end, `^` and `\A` as before
-// any character the state stays on. So the character at the stop, the end of the text, or NFA
+// key holds whether the character before is a word character, by Unicode or by ASCII, so word
+// characters and the rest would lead to different states, and some of each are ASCII), and the
+// rest only hold more often at the stop: `$` and `\z` before a line feed or the end, `^` and
+// `\A` as before any character the state stays on. So the character at the stop, the end of the text, or NFA
 // simulation from the stop past the budget all find the match the threads found before each
 // character skipped, going forward or back.
 fn (b: mut Builder)->skip_info(insts: []Inst, bits: []u64, a: Alphabet, s: usize) u32 {
@@ -656,10 +660,10 @@ fn (b: mut Builder)->skip_info(insts: []Inst, bits: []u64, a: Alphabet, s: usize
     let start_alive: bool = (flags & STATE_START) != 0
     var need: u8 = 0
     for k in (at + 1)..<end {
-        need |= b.need[usize(b.keys[k])]
+        need |= b.asserts(b.keys[k])
     }
     if start_alive {
-        need |= b.need[usize(b.start)]
+        need |= b.asserts(b.start)
     }
     // The classes in groups of one context each, a closure for each group.
     var done: List<bool> = List<bool>.filled(b.classes, false)
@@ -902,13 +906,13 @@ fn (pre: Prefilter).free() {
 
 // The threads of the state at `at`, its instructions in order of priority, into `out`;
 // whether the unanchored start is still tried there.
-fn (b: Builder).threads(at: usize, out: mut List<u32>) bool {
+fn (b: Builder).threads(at: usize, out: mut List<u32>) u32 {
     let s: usize = at / b.stride - b.reserved
     let from: usize = b.key_at[s]
     for k in (from + 1)..<b.key_at[s + 1] {
         out->push(b.keys[k])
     }
-    return (b.keys[from] & STATE_START) != 0
+    return b.keys[from]
 }
 
 // The entry for class `c` of state `s`, or for `c == classes` whether a match ends at the
@@ -924,10 +928,10 @@ fn (b: mut Builder)->transition(insts: []Inst, bits: []u64, a: Alphabet, s: usiz
     let start_alive: bool = (flags & STATE_START) != 0
     var need: u8 = 0
     for k in (at + 1)..<end {
-        need |= b.need[usize(b.keys[k])]
+        need |= b.asserts(b.keys[k])
     }
     if start_alive {
-        need |= b.need[usize(b.start)]
+        need |= b.asserts(b.start)
     }
     if c == b.classes {
         let at_end: bool = b->closure(insts, s, empty_context(before, UNIT_EDGE) & need)
@@ -1095,13 +1099,13 @@ fn (b: mut Builder)->next_key(
     var need: u8 = 0
     if start_alive && !matched && !cut {
         flags |= STATE_START
-        need = b.need[usize(b.start)]
+        need = b.asserts(b.start)
     }
     if b.kind != DfaKind.First {
         b.target->sort()
     }
     for pc in b.target {
-        need |= b.need[usize(pc)]
+        need |= b.asserts(pc)
     }
     return flags | u32(before_flags(unit, need))
 }
@@ -1118,11 +1122,15 @@ fn (inst: Inst).takes(bits: []u64, c: usize) bool {
 }
 
 // The class flags of the character before a state that its assertions `need` can tell apart:
-// a word character for `\b` and `\B`, the start of the text for `\A`, of a line for `(?m)^`.
+// a word character for `\b` and `\B`, by Unicode and by ASCII, the start of the text for `\A`,
+// of a line for `(?m)^`.
 fn before_flags(unit: u8, need: u8) u8 {
     var f: u8 = 0
     if (need & (EMPTY_WORD_BOUNDARY | EMPTY_NO_WORD_BOUNDARY)) != 0 {
         f |= unit & UNIT_WORD
+    }
+    if (need & (EMPTY_ASCII_WORD_BOUNDARY | EMPTY_ASCII_NO_WORD_BOUNDARY)) != 0 {
+        f |= unit & UNIT_ASCII_WORD
     }
     if (need & EMPTY_BEGIN_TEXT) != 0 {
         f |= unit & UNIT_EDGE
@@ -1211,10 +1219,15 @@ fn (b: mut Builder)->grow() {
     }
 }
 
+// The assertions (`EMPTY_` bits) reached from instruction `pc` by empty steps.
+fn (b: Builder).asserts(pc: u32) u8 {
+    return u8(b.need[usize(pc)] & 0xFF)
+}
+
 // For each instruction, the assertions an `Empty` instruction makes that it reaches by empty
 // steps: what a state's threads there need to know of the characters around them; and
 // `MATCHES_FREELY` where it reaches a match by empty steps that make no assertion.
-fn assertions_reached(insts: []Inst) List<u8> {
+fn assertions_reached(insts: []Inst) List<u16> {
     let size: usize = insts.len()
     // Each instruction's predecessors by an empty step, grouped by instruction.
     var first: List<u32> = List<u32>.filled(size + 1, 0)
@@ -1252,12 +1265,12 @@ fn assertions_reached(insts: []Inst) List<u8> {
             _ => {}
         }
     }
-    var need: List<u8> = List<u8>.filled(size, 0)
+    var need: List<u16> = List<u16>.filled(size, 0)
     var stack: List<u32> = List<u32>.new()
     for e in 0..<size {
-        let want: u8
+        let want: u16
         if insts[e].op == InstOp.Empty {
-            want = u8(insts[e].arg)
+            want = u16(insts[e].arg)
         } else if insts[e].op == InstOp.Match {
             want = MATCHES_FREELY
         } else {
@@ -1374,7 +1387,7 @@ fn reverse_program(insts: []Inst, start: u32) Reversed {
 
 // The assertions `op` with the start and the end of the text and of a line swapped.
 fn swap_ends(op: u8) u8 {
-    var r: u8 = op & (EMPTY_WORD_BOUNDARY | EMPTY_NO_WORD_BOUNDARY)
+    var r: u8 = op & EMPTY_WORD
     if (op & EMPTY_BEGIN_LINE) != 0 {
         r |= EMPTY_END_LINE
     }
@@ -1558,11 +1571,14 @@ fn (re: Regex).resume(
     ncap: usize,
 ) usize {
     var seeds: List<u32> = List<u32>.new()
-    let alive: bool
+    let key: u32
     lock re.builders {
-        alive = re.builders.threads(which, state, mut seeds)
+        key = re.builders.threads(which, state, mut seeds)
     }
-    return re.prog.resume(s, at, seeds, alive, last, ncap)
+    // The character before `at` as the DFA read it, not read again: a search from inside a
+    // character reads its bytes as broken units, which a read back from `at` could join.
+    let before: u8 = u8(key & 0xFF)
+    return re.prog.resume(s, at, before, seeds, (key & STATE_START) != 0, last, ncap)
 }
 
 // Where a search goes on after an entry its loop doesn't follow: in the state at `state` at
@@ -1755,7 +1771,7 @@ fn (re: Regex).find_start(s: String, lo: usize, end: usize, skips: mut [7]usize)
         after = UNIT_EDGE
     }
     let at: usize = re.dfas.reverse.at
-    let entry: u32 = re.start_of(DfaKind.All, at, 4 + context_index(after))
+    let entry: u32 = re.start_of(DfaKind.All, at, ANCHORED + context_index(after))
     if entry == UNKNOWN {
         return GAVE_UP
     }
@@ -1994,7 +2010,7 @@ fn (re: Regex).start_word(which: DfaKind) u32 {
     if !d.built() {
         return 0
     }
-    let entry: u32 = re.start_of(which, d.at, 3)
+    let entry: u32 = re.start_of(which, d.at, context_index(0))
     if entry == UNKNOWN || entry == DEAD {
         return 0
     }
