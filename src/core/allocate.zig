@@ -330,7 +330,7 @@ fn local(m: *const M.Func, pool: Mask, comptime mode: Mode, full: if (mode == .f
             // nothing else: a folded address or immediate leaves the separate
             // materialization unused, and a whole record read for one field leaves the
             // other fields' loads.
-            .imm, .address, .lea, .lea_disp, .compare, .mul, .mul_imm, .load, .alu, .alu_imm, .shift_imm, .canonical => {
+            .imm, .address, .lea, .lea_disp, .compare, .mul, .mul_imm, .load, .alu, .alu_imm, .alu_shifted, .shift_imm, .canonical => {
                 // Its inputs are not read, but their ranges still count it.
                 // Keep any reloads from activating those ranges at this point.
                 if (mode == .full) while (act < act_end and full.acts[act].at == n) : (act += 1) {

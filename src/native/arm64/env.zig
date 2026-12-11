@@ -93,6 +93,7 @@ pub const rules: M.Rules = .{
     .compare = .u12_or_negated,
     .address = .{ .disp = .scaled_u12_or_s9, .index = .access_size },
     .zero_register = true,
+    .shifted_operands = true,
     .fill_inline = 256,
     .convention = .aapcs64,
 };

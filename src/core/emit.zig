@@ -140,10 +140,10 @@ pub fn fragment(out: std.mem.Allocator, m: *const M.Func, name: image.Name, bind
                 try e.e.frame(true, X.gpr(dst), off);
                 try e.e.lea(X.gpr(dst), X.gpr(dst), 16 + @as(i32, @intCast(offset)));
             } else try e.e.lea(X.gpr(dst), .rbp, 16 + @as(i32, @intCast(offset))),
-            .stack_arg => |offset| if (X.isXmm(src[0]))
-                try e.e.floatMem(false, .double, X.xmm(src[0]), .rsp, @intCast(offset))
+            .stack_arg => |arg| if (X.isXmm(src[0]))
+                try e.e.floatMem(false, .double, X.xmm(src[0]), .rsp, @intCast(arg.offset))
             else
-                try e.e.memory(false, X.gpr(src[0]), .rsp, @intCast(offset)),
+                try e.e.memory(false, X.gpr(src[0]), .rsp, @intCast(arg.offset)),
             .stack_copy => |copy| {
                 // Exactly the record's bytes are read; the eightbyte's rest is padding.
                 var off: u32 = 0;
@@ -204,6 +204,7 @@ pub fn fragment(out: std.mem.Allocator, m: *const M.Func, name: image.Name, bind
             },
             .lea => |shift| try e.e.leaAddress(X.gpr(dst), .{ .base = X.gpr(src[0]), .index = X.gpr(src[1]), .shift = shift }),
             .lea_disp => |disp| if (disp == 0) try e.e.mov(X.gpr(dst), X.gpr(src[0])) else try e.e.lea(X.gpr(dst), X.gpr(src[0]), disp),
+            .alu_shifted => unreachable, // `Rules.shifted_operands` is arm64's
             .load, .store => |mem| {
                 const load = i.op == .load;
                 const operands = M.memoryOperands(i.op, src);
@@ -302,7 +303,9 @@ pub fn fragment(out: std.mem.Allocator, m: *const M.Func, name: image.Name, bind
                 try e.called();
                 if (c.record) |r| try e.storeRecord(r, X.gpr(src[0]));
             },
-            .scalar_select => |cond| {
+            // No zero register: both arms are operands.
+            .scalar_select => |s| {
+                const cond = s.cond;
                 try e.e.mov(X.gpr(dst), X.gpr(src[0]));
                 if (cond == null) try e.e.alu(.test_, X.gpr(src[2]), X.gpr(src[2]));
                 try e.e.cmov(if (cond) |c| X.cond(c) else .not_equal, X.gpr(dst), X.gpr(src[1]));

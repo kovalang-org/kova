@@ -914,6 +914,7 @@ const Native = struct {
             .select_flags = p.release,
             .scalar_float = p.release,
             .schedule_float = p.release and !p.system_link and p.sanitizer == .none,
+            .shifted_operands = p.release,
             .block_layout = p.release,
             .read_seed = !p.library,
         }, &n.rows);

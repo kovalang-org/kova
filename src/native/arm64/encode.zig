@@ -131,8 +131,16 @@ pub const Encoder = struct {
 
     /// `and`/`orr`/`eor`/`ands` of a register.
     pub fn logic(e: *Encoder, op: Logic, width: Width, rd: Reg, rn: Reg, rm: Reg) !void {
+        try e.logicShifted(op, width, rd, rn, rm, .lsl, 0, false);
+    }
+
+    /// `and`/`orr`/`eor`/`ands` of a shifted register, or where `invert` of its inverse
+    /// (`bic`/`orn`/`eon`/`bics`): `rd = rn op ~(rm shift amount)`; 31 is `zr` in `rn`.
+    pub fn logicShifted(e: *Encoder, op: Logic, width: Width, rd: Reg, rn: Reg, rm: Reg, shift: Shift, amount: u6, invert: bool) !void {
         e.dest(rd);
-        try e.word(0x0a000000 | sf(width) | @as(u32, @backingInt(op)) << 29 | rm.n() << 16 | rn.n() << 5 | rd.n());
+        require(width == .x or amount < 32, "a 32-bit shift amount past 31");
+        try e.word(0x0a000000 | sf(width) | @as(u32, @backingInt(op)) << 29 | @as(u32, @backingInt(shift)) << 22 | @as(u32, @intFromBool(invert)) << 21 |
+            rm.n() << 16 | @as(u32, amount) << 10 | rn.n() << 5 | rd.n());
     }
 
     /// `and`/`orr`/`eor`/`ands` of a bitmask immediate (`bitmask`), which must encode: of 64
@@ -603,6 +611,17 @@ pub const table = [_]struct { []const u8, u32 }{
     .{ "lsl w5, w6, #13", 0x531348c5 },
     .{ "orr w4, w5, w6", 0x2a0600a4 },
     .{ "eor x7, x8, x9", 0xca090107 },
+    .{ "eor x2, x1, x1, lsr #30", 0xca417822 },
+    .{ "eor w2, w0, w0, lsl #13", 0x4a003402 },
+    .{ "orr x1, x20, x3, lsl #3", 0xaa030e81 },
+    .{ "and x4, x5, x6, asr #63", 0x8a86fca4 },
+    .{ "bic x1, x0, x1", 0x8a210001 },
+    .{ "orn w4, w5, w6, lsl #7", 0x2a261ca4 },
+    .{ "eon x7, x8, x9, lsr #4", 0xca691107 },
+    .{ "add w3, w4, w5, lsl #31", 0x0b057c83 },
+    .{ "neg x20, x0", 0xcb0003f4 },
+    .{ "neg w1, w2, lsl #2", 0x4b020be1 },
+    .{ "csel x4, x0, xzr, ne", 0x9a9f1004 },
     .{ "tst x10, x10", 0xea0a015f },
     .{ "mov x21, #0x101010101010101", 0xb200c3f5 },
     .{ "mov x6, #0xff00ff00ff00ff", 0xb2009fe6 },
@@ -717,6 +736,17 @@ fn encodeRow(e: *Encoder, text: []const u8) !void {
     if (eq(u8, text, "lsl w5, w6, #13")) return e.shiftLeft32(.x5, .x6, 13);
     if (eq(u8, text, "orr w4, w5, w6")) return e.logic(.bit_or, .w, .x4, .x5, .x6);
     if (eq(u8, text, "eor x7, x8, x9")) return e.logic(.bit_xor, .x, .x7, .x8, .x9);
+    if (eq(u8, text, "eor x2, x1, x1, lsr #30")) return e.logicShifted(.bit_xor, .x, .x2, .x1, .x1, .lsr, 30, false);
+    if (eq(u8, text, "eor w2, w0, w0, lsl #13")) return e.logicShifted(.bit_xor, .w, .x2, .x0, .x0, .lsl, 13, false);
+    if (eq(u8, text, "orr x1, x20, x3, lsl #3")) return e.logicShifted(.bit_or, .x, .x1, .x20, .x3, .lsl, 3, false);
+    if (eq(u8, text, "and x4, x5, x6, asr #63")) return e.logicShifted(.bit_and, .x, .x4, .x5, .x6, .asr, 63, false);
+    if (eq(u8, text, "bic x1, x0, x1")) return e.logicShifted(.bit_and, .x, .x1, .x0, .x1, .lsl, 0, true);
+    if (eq(u8, text, "orn w4, w5, w6, lsl #7")) return e.logicShifted(.bit_or, .w, .x4, .x5, .x6, .lsl, 7, true);
+    if (eq(u8, text, "eon x7, x8, x9, lsr #4")) return e.logicShifted(.bit_xor, .x, .x7, .x8, .x9, .lsr, 4, true);
+    if (eq(u8, text, "add w3, w4, w5, lsl #31")) return e.arith(.add, .w, .x3, .x4, .x5, .lsl, 31);
+    if (eq(u8, text, "neg x20, x0")) return e.arith(.sub, .x, .x20, R.zr, .x0, .lsl, 0);
+    if (eq(u8, text, "neg w1, w2, lsl #2")) return e.arith(.sub, .w, .x1, R.zr, .x2, .lsl, 2);
+    if (eq(u8, text, "csel x4, x0, xzr, ne")) return e.select(.x4, .x0, R.zr, .ne);
     if (eq(u8, text, "tst x10, x10")) return e.logic(.ands, .x, R.zr, .x10, .x10);
     if (eq(u8, text, "mov x21, #0x101010101010101")) return e.imm(.x21, 0x0101_0101_0101_0101);
     if (eq(u8, text, "mov x6, #0xff00ff00ff00ff")) return e.imm(.x6, 0x00ff_00ff_00ff_00ff);

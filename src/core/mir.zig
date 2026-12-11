@@ -150,9 +150,15 @@ pub const Rules = struct {
     /// A compare with an immediate, the bound of a limit check included.
     compare: Imm,
     address: Address,
-    /// A register that reads as zero in a store's value (arm64 `xzr`), so a store of zero
-    /// takes no register.
+    /// A register that reads as zero in a store's value, a select's arm and a subtraction's
+    /// first operand (arm64 `xzr`), so a zero there takes no register.
     zero_register: bool = false,
+    /// An ALU operation whose second operand is shifted by a constant or inverted (arm64's
+    /// shifted-register `add`, `sub`, `and`, `orr`, `eor`, and `bic`, `orn`, `eon`):
+    /// `alu_shifted`. A conversion that keeps a value's bits is then no instruction either:
+    /// its uses read its input, as a three-address target has no result that reuses an
+    /// input's register to make the copy free.
+    shifted_operands: bool = false,
     /// The longest fill of zeros written in place (`zero`), with no call to `memset`: 0 for
     /// none.
     fill_inline: u32 = 0,
@@ -223,6 +229,11 @@ pub const Shift = enum(u8) { left, right, arithmetic_right };
 pub const FloatWidth = enum(u8) { single, double };
 pub const FloatOp = enum(u8) { add, sub, mul, div };
 pub const Compare = struct { cond: Cond, imm: ?i32 = null };
+pub const Shifted = struct { op: Alu, shift: Shift = .left, count: u8 = 0, invert: bool = false };
+/// A select's operands: its `no` arm, then its `yes` arm, but an arm `zero` names, which
+/// reads zero (`Rules.zero_register`), then, unless `cond` reads the preceding compare's
+/// flags, a materialized bool to test.
+pub const Select = struct { cond: ?Cond = null, zero: ?enum(u1) { no, yes } = null };
 pub const FloatCompare = struct {
     width: FloatWidth,
     op: G.Comparison,
@@ -237,7 +248,8 @@ pub const Op = union(enum) {
     stack_parameter: u32,
     /// The address of a C record parameter's bytes on the incoming stack.
     stack_record: u32,
-    stack_arg: u32,
+    /// The argument's own bytes at `offset` in the outgoing area.
+    stack_arg: struct { offset: u32, bytes: u8 },
     /// A C record's bytes, from the operand's address to the outgoing area.
     stack_copy: struct { offset: u32, bytes: u32 },
     /// `bytes` from the second operand's address to the first's, all read
@@ -263,6 +275,9 @@ pub const Op = union(enum) {
     canonical: G.Ty,
     alu: Alu,
     alu_imm: struct { op: Alu, value: i64 },
+    /// `op` of the first operand and the second shifted by `count`, and where `invert`
+    /// inverted (`Rules.shifted_operands`); with one operand, of zero and it (`neg`).
+    alu_shifted: Shifted,
     mul,
     mul_imm: i32,
     float_const: u64,
@@ -297,9 +312,7 @@ pub const Op = union(enum) {
     entry_addr: G.Entry,
     /// A C call's as a direct one's (`foreign_call`).
     call_indirect: struct { record: ?Parts = null, quads: u8 = 0 },
-    /// A condition code reads the preceding compare's flags. Otherwise the
-    /// third operand is a materialized bool to test.
-    scalar_select: ?Cond,
+    scalar_select: Select,
     jump: G.Block,
     branch: struct {
         yes: G.Block,
@@ -351,6 +364,12 @@ pub const Func = struct {
     rules: *const Rules = undefined,
     /// Only selection grows the row arrays.
     row_allocator: std.mem.Allocator = undefined,
+    /// By value, set by selection and read only by it: the block of a shift or inversion
+    /// deferred for its one use, which an ALU operation there reads in place (`Fold`).
+    folds: []?G.Block = &.{},
+    /// By core value, set by selection and read only by it: the value a conversion that
+    /// keeps the bits stands for (`convertCopy`), itself where none.
+    copies: []G.Value = &.{},
     insts: std.ArrayList(Inst) = .empty,
     operands: std.ArrayList(Operand) = .empty,
     compare_literals: std.ArrayList(u64) = .empty,
@@ -445,6 +464,14 @@ pub const Func = struct {
         return m.sanitize == .address and s.exposed;
     }
 
+    /// The value `v` stands for, through conversions that keep the bits (`convertCopy`).
+    inline fn original(m: *const Func, v: G.Value) G.Value {
+        if (m.copies.len == 0) return v;
+        var at_ = v;
+        while (@backingInt(at_) < m.copies.len and m.copies[@backingInt(at_)] != at_) at_ = m.copies[@backingInt(at_)];
+        return at_;
+    }
+
     pub fn uses(m: *const Func, i: Inst) []const Operand {
         return m.operands.items[i.src.start..][0..i.src.len];
     }
@@ -503,6 +530,9 @@ pub const Options = struct {
     select_flags: bool = false,
     scalar_float: bool = false,
     schedule_float: bool = false,
+    /// Read a shift by a constant or an inversion in place in its one ALU use, where the
+    /// target can (`Rules.shifted_operands`).
+    shifted_operands: bool = false,
     /// Rotate loops and pass through blocks that only jump on (`block_order.zig`);
     /// otherwise blocks go in the graph's order.
     block_layout: bool = false,
@@ -657,6 +687,10 @@ pub fn selectWithRows(g: *const G.Graph, options: Options, rows: ?*Rows) !Func {
                     .arithmetic => {
                         if (options.schedule_float and insts.len - k >= 3 and schedulable(g, i)) {
                             k += try selectFloatRun(&m, g, defs, insts[k..], &frame, options) - 1;
+                        } else if (options.shifted_operands and m.rules.shifted_operands and
+                            operandFold(&m, defs, i.result.?) != null and try deferFold(&m, g, i.result.?, &use_counts))
+                        {
+                            try deferred.append(a, .{ .before = @intCast(m.insts.items.len), .block = m.block, .value = i.result.? });
                         } else try selectInst(&m, g, defs, i, &frame, options);
                     },
                     else => try selectInst(&m, g, defs, i, &frame, options),
@@ -742,10 +776,46 @@ pub fn selectWithRows(g: *const G.Graph, options: Options, rows: ?*Rows) !Func {
         m.blocks[n] = @intCast(m.insts.items.len);
         try selectTerm(&m, g, &g.blocks.items[n].term.?, true, &use_counts, forward);
     }
+    if (m.copies.len != 0) for (m.operands.items) |*u| {
+        u.value = m.original(u.value);
+    };
     if (m.env.wide_constant) |wide| if (!g.shape.foreign) try hoistConstants(&m, defs, deferred.items, wide);
     try materialize(&m, defs, deferred.items);
     if (has_bitcast) try combineFloatMemory(&m);
     return m;
+}
+
+/// Whether a register holding `from` canonically (`Func`: sign- or zero-extended) holds
+/// the same bits as `to`: `canonical` would only copy it.
+fn sameBits(from: G.Ty, to: G.Ty) bool {
+    if (to != .int) return false;
+    const to_bits = to.bytes() * 8;
+    const from_bits, const from_signed = switch (from) {
+        .bool_ => .{ 8, false },
+        .int => |int| .{ from.bytes() * 8, int.signed },
+        else => return false,
+    };
+    if (to_bits >= 64) return true;
+    if (from_signed) return to.int.signed and from_bits <= to_bits;
+    return from_bits < to_bits or (from_bits == to_bits and !to.int.signed);
+}
+
+/// `from` as a value of type `to`, the result `dst`. On a three-address target
+/// (`Rules.shifted_operands`) a conversion that keeps the bits selects nothing: its uses
+/// read `from`, as x86-64's copy is free when the result reuses its input's register.
+inline fn convertCopy(m: *Func, defs: []const ?*const G.Op, to: G.Ty, from: G.Value, dst: Operand) !void {
+    // Core values only: a selector temporary's row is its definition.
+    if (m.rules.shifted_operands and dst.fixed == null and @backingInt(dst.value) < defs.len and
+        @backingInt(from) < defs.len and sameBits(m.types.items[@backingInt(from)], to)) return standFor(m, defs.len, dst.value, from);
+    try m.add(.{ .canonical = to }, &.{inReg(from)}, dst, 0);
+}
+
+fn standFor(m: *Func, core_values: usize, v: G.Value, from: G.Value) !void {
+    if (m.copies.len == 0) {
+        m.copies = try m.a.alloc(G.Value, core_values);
+        for (m.copies, 0..) |*c, n| c.* = @fromBackingInt(@intCast(n));
+    }
+    m.copies[@backingInt(v)] = from;
 }
 
 /// Match a same-block scalar access whose integer lane lives only between
@@ -839,11 +909,22 @@ fn hoistConstants(m: *Func, defs: []const ?*const G.Op, deferred: []Deferred, wi
     if (same.count() != 0) for (m.operands.items) |*u| {
         if (same.get(u.value)) |v| u.value = v;
     };
-    if (moved) std.sort.insertion(Deferred, deferred, {}, struct {
-        fn lessThan(_: void, x: Deferred, y: Deferred) bool {
-            return x.before < y.before;
+    if (!moved) return;
+    // In order of position again: those now at `first` (every other is after it), then the
+    // rest, each in its order, as a stable sort by position would leave them.
+    const rest = try m.a.alloc(Deferred, deferred.len);
+    var at_first: usize = 0;
+    var later: usize = 0;
+    for (deferred) |d| {
+        if (d.before == first) {
+            deferred[at_first] = d;
+            at_first += 1;
+        } else {
+            rest[later] = d;
+            later += 1;
         }
-    }.lessThan);
+    }
+    @memcpy(deferred[at_first..], rest[0..later]);
 }
 
 // Selection knows which operands survived folding (including side exits and
@@ -853,15 +934,20 @@ fn materialize(m: *Func, defs: []const ?*const G.Op, deferred: []const Deferred)
     if (deferred.len == 0) return;
     const live = try m.a.alloc(bool, defs.len);
     @memset(live, false);
-    var addresses: std.ArrayList(G.Pair) = .empty;
-    for (m.operands.items) |u| try mark(m.a, defs, live, &addresses, u.value);
-    while (addresses.pop()) |p| {
-        try mark(m.a, defs, live, &addresses, p[0]);
-        switch (leaOffset(m, defs, p[1])) {
-            .disp => {},
-            .index => |idx| try mark(m.a, defs, live, &addresses, idx.value),
-        }
-    }
+    // Deferred definitions with inputs: addresses, and shifts and inversions (`Fold`).
+    var pending: std.ArrayList(G.Value) = .empty;
+    for (m.operands.items) |u| try mark(m, defs, live, &pending, u.value);
+    while (pending.pop()) |v| switch (defs[@backingInt(v)].?.*) {
+        .ptr_add => |p| {
+            try mark(m, defs, live, &pending, p[0]);
+            switch (leaOffset(m, defs, p[1])) {
+                .disp => {},
+                .index => |idx| try mark(m, defs, live, &pending, idx.value),
+            }
+        },
+        .arithmetic => |x| try mark(m, defs, live, &pending, x.operands[0]),
+        else => unreachable,
+    };
 
     var count: usize = 0;
     for (deferred) |d| count += @intFromBool(live[@backingInt(d.value)]);
@@ -892,13 +978,13 @@ fn indexBlocks(m: *Func) void {
     };
 }
 
-fn mark(a: std.mem.Allocator, defs: []const ?*const G.Op, live: []bool, addresses: *std.ArrayList(G.Pair), v: G.Value) !void {
-    const n = @backingInt(v);
+fn mark(m: *const Func, defs: []const ?*const G.Op, live: []bool, pending: *std.ArrayList(G.Value), v: G.Value) !void {
+    const n = @backingInt(m.original(v));
     // Selector temporaries already have their definitions in MIR.
     if (n >= defs.len or live[n]) return;
     live[n] = true;
     if (defs[n]) |op| {
-        if (op.* == .ptr_add) try addresses.append(a, op.ptr_add);
+        if (op.* == .ptr_add or (n < m.folds.len and m.folds[n] != null)) try pending.append(m.a, @fromBackingInt(n));
     }
 }
 
@@ -910,11 +996,88 @@ fn writeDef(m: *Func, inst: *Inst, defs: []const ?*const G.Op, v: G.Value) !void
         .pnull => m.writeRow(inst, .{ .imm = 0 }, &.{}, dst, 0),
         .slot_addr => |slot| m.writeRow(inst, .{ .address = slot }, &.{}, dst, 0),
         .ptr_add => |p| switch (leaOffset(m, defs, p[1])) {
-            .disp => |off| m.writeRow(inst, .{ .lea_disp = off }, &.{inReg(p[0])}, dst, 0),
-            .index => |idx| m.writeRow(inst, .{ .lea = idx.shift }, &registers(.{ p[0], idx.value }), dst, 0),
+            .disp => |off| m.writeRow(inst, .{ .lea_disp = off }, &.{inReg(m.original(p[0]))}, dst, 0),
+            .index => |idx| m.writeRow(inst, .{ .lea = idx.shift }, &registers(.{ m.original(p[0]), m.original(idx.value) }), dst, 0),
+        },
+        // A fold its use didn't read in place: as `selectInst` writes it.
+        .arithmetic => {
+            const f = operandFold(m, defs, v).?;
+            const op: Op = if (f.invert)
+                .{ .alu_imm = .{ .op = .bit_xor, .value = canonicalValue(defs, defs[@backingInt(v)].?.arithmetic.operands[1], m.types.items[@backingInt(v)]).? } }
+            else
+                .{ .shift_imm = .{ .op = f.shift, .count = f.count } };
+            return m.writeRow(inst, op, &.{inReg(m.original(f.value))}, dst, 0);
         },
         else => unreachable,
     };
+}
+
+/// A shift by a constant below its type's width, or an inversion (a `^` of all ones),
+/// which an ALU instruction can apply to its second operand (`Rules.shifted_operands`):
+/// the value shifted or inverted, and how.
+const Fold = struct { value: G.Value, shift: Shift = .left, count: u8 = 0, invert: bool = false };
+
+fn operandFold(m: *const Func, defs: []const ?*const G.Op, v: G.Value) ?Fold {
+    if (@backingInt(v) >= defs.len) return null;
+    const x = switch ((defs[@backingInt(v)] orelse return null).*) {
+        .arithmetic => |x| x,
+        else => return null,
+    };
+    const ty = m.types.items[@backingInt(v)];
+    if (ty != .int) return null;
+    const literal = defs[@backingInt(x.operands[1])] orelse return null;
+    if (literal.* != .iconst) return null;
+    const bits = ty.int.bits;
+    if (bits == 0 or bits > 64) return null;
+    const ones = @as(u64, std.math.maxInt(u64)) >> @intCast(64 - @as(u32, bits));
+    const k = literal.iconst & ones;
+    return switch (x.op) {
+        .shl, .shr => if (k < bits) .{ .value = x.operands[0], .shift = alu(x.op, ty.int.signed).shift, .count = @intCast(k) } else null,
+        .bit_xor => if (k == ones) .{ .value = x.operands[0], .invert = true } else null,
+        else => null,
+    };
+}
+
+/// Whether to defer `v`, a `Fold`, for an ALU use to read in place: it has one use, so
+/// reading it there leaves no instruction behind. Records its block.
+fn deferFold(m: *Func, g: *const G.Graph, v: G.Value, use_counts: *?[]const u8) !bool {
+    if (use_counts.* == null) use_counts.* = try UseCounts.scan(g);
+    if (use_counts.*.?[@backingInt(v)] != 1) return false;
+    if (m.folds.len == 0) {
+        m.folds = try m.a.alloc(?G.Block, g.types.items.len);
+        @memset(m.folds, null);
+    }
+    m.folds[@backingInt(v)] = m.block;
+    return true;
+}
+
+/// `kind` of `operands` in a shifted-register form (`Rules.shifted_operands`): reading a
+/// `Fold` deferred in this block in place, or a zero first operand of a subtraction as the
+/// zero register (`neg`). Whether it selected one.
+fn selectShifted(m: *Func, defs: []const ?*const G.Op, kind: Alu, operands: G.Pair, dst: Operand) !bool {
+    var pair = operands;
+    var fold: ?Fold = null;
+    // The second operand first; the first only where the operation commutes.
+    for ([_]usize{ 1, 0 }) |k| {
+        if (k == 0 and kind == .sub) break;
+        const v = pair[k];
+        if (@backingInt(v) >= m.folds.len or m.folds[@backingInt(v)] != m.block) continue;
+        const f = operandFold(m, defs, v).?;
+        if (f.invert and (kind == .add or kind == .sub)) continue;
+        // A constant other operand is better an immediate, but zero to subtract from.
+        const other = pair[1 - k];
+        if (defs[@backingInt(other)]) |def| if ((def.* == .iconst or def.* == .pnull) and
+            !(kind == .sub and m.rules.zero_register and isZero(defs, other))) continue;
+        if (k == 0) std.mem.swap(G.Value, &pair[0], &pair[1]);
+        fold = f;
+        break;
+    }
+    const zero_first = kind == .sub and m.rules.zero_register and isZero(defs, pair[0]);
+    if (fold == null and !zero_first) return false;
+    const f = fold orelse Fold{ .value = pair[1] };
+    const op: Op = .{ .alu_shifted = .{ .op = kind, .shift = f.shift, .count = f.count, .invert = f.invert } };
+    try if (zero_first) m.add(op, &.{inReg(f.value)}, dst, 0) else m.add(op, &.{ inReg(pair[0]), inReg(f.value) }, dst, 0);
+    return true;
 }
 
 /// `value` if the target's instruction takes it as an immediate under `rule`.
@@ -1124,7 +1287,7 @@ fn selectMemory(m: *Func, g: *const G.Graph, defs: []const ?*const G.Op, ty: G.T
         if (value) |v| {
             if (addr.slot != null) frame.store(addr, v) else frame.clear();
         } else if (addr.slot != null) {
-            if (frame.lookup(addr)) |v| return m.add(.{ .canonical = ty }, &.{inReg(v)}, dst, 0);
+            if (frame.lookup(addr)) |v| return convertCopy(m, defs, ty, v, dst.?);
             frame.remember(addr, dst.?.value);
         }
     }
@@ -1148,10 +1311,10 @@ fn selectMemory(m: *Func, g: *const G.Graph, defs: []const ?*const G.Op, ty: G.T
     try m.add(if (value != null) .{ .store = addr } else .{ .load = addr }, uses[0..n], dst, 0);
 }
 
-fn selectPowerOfTwo(m: *Func, ty: G.Ty, dividend: G.Value, dst: Operand, divisor: u64, remainder: bool) !void {
+fn selectPowerOfTwo(m: *Func, defs: []const ?*const G.Op, ty: G.Ty, dividend: G.Value, dst: Operand, divisor: u64, remainder: bool) !void {
     const src = inReg(dividend);
     if (!remainder) {
-        if (divisor == 1) return m.add(.{ .canonical = ty }, &.{src}, dst, 0);
+        if (divisor == 1) return convertCopy(m, defs, ty, dividend, dst);
         return m.add(.{ .shift_imm = .{ .op = .right, .count = @ctz(divisor) } }, &.{src}, dst, 0);
     }
     const mask = divisor - 1;
@@ -1345,8 +1508,29 @@ noinline fn selectWithFlags(m: *Func, g: *const G.Graph, defs: []const ?*const G
     } else {
         try selectIntCompare(m, defs, ty, cmp, null);
     }
-    try m.add(.{ .scalar_select = cond }, &registers(arms), inReg(sel.result.?), 0);
+    try addSelect(m, defs, cond, arms, null, inReg(sel.result.?));
     return end + 2;
+}
+
+/// A select of `arms`, `no` then `yes`, on `cond`, or else on the bool `test_`. A zero arm
+/// reads the zero register where the target has one.
+fn addSelect(m: *Func, defs: []const ?*const G.Op, cond: ?Cond, arms: G.Pair, test_: ?G.Value, dst: Operand) !void {
+    var uses: [3]Operand = undefined;
+    var n: usize = 0;
+    var s: Select = .{ .cond = cond };
+    for (arms, 0..) |arm, k| {
+        if (s.zero == null and m.rules.zero_register and isZero(defs, arm)) {
+            s.zero = @fromBackingInt(@as(u1, @intCast(k)));
+            continue;
+        }
+        uses[n] = inReg(arm);
+        n += 1;
+    }
+    if (test_) |t| {
+        uses[n] = inReg(t);
+        n += 1;
+    }
+    try m.add(.{ .scalar_select = s }, uses[0..n], dst, 0);
 }
 
 /// The line of a raw-pointer access whose code starts at instruction `inst`: the last
@@ -1427,7 +1611,7 @@ fn selectInst(m: *Func, g: *const G.Graph, defs: []const ?*const G.Op, i: *const
                 .div => |d| {
                     const divisor = if (d.signed) 0 else integerLiteral(g, defs, op.operands[1]) orelse 0;
                     if (divisor != 0 and std.math.isPowerOfTwo(divisor))
-                        try selectPowerOfTwo(m, ty, op.operands[0], dst.?, divisor, d.remainder)
+                        try selectPowerOfTwo(m, defs, ty, op.operands[0], dst.?, divisor, d.remainder)
                     else
                         try m.add(.{ .div = d }, &m.pair(.div, op.operands), m.def(.div, i.result.?), m.clobbersOf(.div));
                 },
@@ -1445,6 +1629,7 @@ fn selectInst(m: *Func, g: *const G.Graph, defs: []const ?*const G.Op, i: *const
                 else
                     try m.add(.{ .shift = shift }, &m.pair(.shift, op.operands), m.def(.shift, i.result.?), m.clobbersOf(.shift)),
                 .alu => |kind| {
+                    if (m.rules.shifted_operands and try selectShifted(m, defs, kind, op.operands, dst.?)) return;
                     const rule = if (kind == .add or kind == .sub) m.rules.arith else m.rules.logical;
                     // A bitmask is a whole register's pattern; the other rules take a small displacement.
                     const imm: ?i64 = if (rule == .bitmask) wide: {
@@ -1473,10 +1658,9 @@ fn selectInst(m: *Func, g: *const G.Graph, defs: []const ?*const G.Op, i: *const
                 const wide = !to.int.signed and to.int.bits == 64;
                 const form: Form = if (wide) .float_to_int_wide else .float_to_int;
                 try m.add(.{ .float_to_int = .{ .width = floatWidth(from), .wide = wide } }, &.{m.use(form, 0, c.value)}, m.def(form, i.result.?), m.clobbersOf(form));
-            } else try m.add(.{ .canonical = to }, &.{inReg(c.value)}, dst, 0);
+            } else try convertCopy(m, defs, to, c.value, dst.?);
         },
-        .bitcast => |v| try m.add(.{ .canonical = g.ty(i.result.?) }, &.{inReg(v)}, dst, 0),
-        .convert => |v| try m.add(.{ .canonical = g.ty(i.result.?) }, &.{inReg(v)}, dst, 0),
+        .bitcast, .convert => |v| try convertCopy(m, defs, g.ty(i.result.?), v, dst.?),
         .compare => |cmp| {
             const ty = g.ty(cmp.operands[0]);
             if (ty.isFloat()) {
@@ -1515,7 +1699,7 @@ fn selectInst(m: *Func, g: *const G.Graph, defs: []const ?*const G.Op, i: *const
                 try m.add(.{ .canonical = bits }, &.{inReg(v.no)}, inReg(no), 0);
                 try m.add(.{ .canonical = bits }, &.{inReg(v.yes)}, inReg(yes), 0);
             }
-            try m.add(.{ .scalar_select = null }, &.{ inReg(no), inReg(yes), inReg(v.cond) }, result, 0);
+            try addSelect(m, defs, null, .{ no, yes }, v.cond, result);
             if (ty.isFloat()) try m.add(.{ .canonical = ty }, &.{result}, dst, 0);
         },
         .data_addr => |data| try m.add(.{ .data_addr = data }, &.{}, dst, 0),
@@ -1781,7 +1965,7 @@ fn callArg(m: *Func, uses: []Operand, count: *usize, loc: Arg, value: G.Value) !
         },
         .stack => |offset| {
             m.outgoing = @max(m.outgoing, offset + 8);
-            try m.add(.{ .stack_arg = offset }, &.{inReg(value)}, null, 0);
+            try m.add(.{ .stack_arg = .{ .offset = offset, .bytes = @intCast(m.types.items[@backingInt(value)].bytes()) } }, &.{inReg(value)}, null, 0);
         },
     }
 }

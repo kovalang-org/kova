@@ -226,6 +226,22 @@ pub fn fragment(out: std.mem.Allocator, m: *const M.Func, name: image.Name, bind
                         extended_already = extended(value, ty.?) == value;
                     },
                 },
+                // A narrow result is extended after unless the 32-bit form wrote it (`w32`), or
+                // a bitwise operation of canonical inputs did: of an operand shifted in its
+                // type's kind, and inverted only for `bic`, as `~` of a zero-extended value isn't.
+                .alu_shifted => |s| {
+                    const rn = if (src.len == 2) phys(src[0]) else Reg.zr;
+                    const rm = phys(src[src.len - 1]);
+                    const shift = shiftOf(s.shift);
+                    switch (s.op) {
+                        .add => try e.e.arith(.add, lane, dst, rn, rm, shift, @intCast(s.count)),
+                        .sub => try e.e.arith(.sub, lane, dst, rn, rm, shift, @intCast(s.count)),
+                        .bit_and => try e.e.logicShifted(.bit_and, lane, dst, rn, rm, shift, @intCast(s.count), s.invert),
+                        .bit_or => try e.e.logicShifted(.bit_or, lane, dst, rn, rm, shift, @intCast(s.count), s.invert),
+                        .bit_xor => try e.e.logicShifted(.bit_xor, lane, dst, rn, rm, shift, @intCast(s.count), s.invert),
+                    }
+                    extended_already = w32 or (s.op != .add and s.op != .sub and (s.count == 0 or rightInKind(s.shift, ty.?)) and (!s.invert or s.op == .bit_and));
+                },
                 .mul => {
                     try e.e.multiplyAdd(lane, false, dst, phys(src[0]), phys(src[1]), Reg.zr);
                     extended_already = w32;
@@ -258,12 +274,18 @@ pub fn fragment(out: std.mem.Allocator, m: *const M.Func, name: image.Name, bind
                     try e.compare(cmp, src);
                     if (i.dst != null) try e.e.set(dst, try e.cond(cmp.cond));
                 },
-                .scalar_select => |c| {
-                    const on = if (c) |x| try e.cond(x) else on: {
-                        try e.e.logic(.ands, .x, Reg.zr, phys(src[2]), phys(src[2]));
+                .scalar_select => |s| {
+                    var arms: [2]Reg = .{ Reg.zr, Reg.zr };
+                    var next: usize = 0;
+                    for (&arms, 0..) |*arm, k| if (s.zero == null or @backingInt(s.zero.?) != k) {
+                        arm.* = phys(src[next]);
+                        next += 1;
+                    };
+                    const on = if (s.cond) |x| try e.cond(x) else on: {
+                        try e.e.logic(.ands, .x, Reg.zr, phys(src[next]), phys(src[next]));
                         break :on .ne;
                     };
-                    try e.e.select(dst, phys(src[1]), phys(src[0]), on);
+                    try e.e.select(dst, arms[1], arms[0], on);
                 },
                 .set_site => |site| e.pc.note(site.*, try e.location(dst, site.*)),
                 .note_site => |site| e.pc.note(site.*, try e.siteText(site.*)),
@@ -412,13 +434,10 @@ pub fn fragment(out: std.mem.Allocator, m: *const M.Func, name: image.Name, bind
                 } else try e.addImm(dst, .x29, @as(i64, desc.cfa) + offset),
                 // Exactly the argument's bytes: Apple's arm64 packs stack arguments by size,
                 // so a wider store would reach the next one's.
-                .stack_arg => |offset| {
-                    const bytes = m.types.items[@backingInt(m.uses(i)[0].value)].bytes();
-                    if (E.isVec(src[0]))
-                        try e.e.vectorMemory(false, if (bytes == 4) .s else .d, E.vec(src[0]), Reg.sp, offset)
-                    else
-                        try e.e.memory(.store, scalarSize(bytes) orelse return e.gapOf("a stack argument of this width"), phys(src[0]), Reg.sp, offset);
-                },
+                .stack_arg => |arg| if (E.isVec(src[0]))
+                    try e.e.vectorMemory(false, if (arg.bytes == 4) .s else .d, E.vec(src[0]), Reg.sp, arg.offset)
+                else
+                    try e.e.memory(.store, scalarSize(arg.bytes) orelse return e.gapOf("a stack argument of this width"), phys(src[0]), Reg.sp, arg.offset),
                 .stack_copy => |copy| {
                     // Whole words: the record's home and its outgoing slot are rounded to them.
                     var k: u32 = 0;
