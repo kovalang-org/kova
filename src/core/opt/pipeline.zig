@@ -37,6 +37,9 @@ pub const Config = struct {
     owner_result_home: bool = false,
     optional_result_home: bool = false,
     tagged_return_home: bool = false,
+    /// A wide record that owns nothing is built where it is kept: a
+    /// return's result home, a field of an enclosing literal, a yield's item.
+    record_result_home: bool = false,
     /// The image holds a body whose whole variant is kept and emits it only
     /// if an emitted fragment still names it.
     drop_spliced: bool = false,
@@ -48,7 +51,7 @@ pub const Config = struct {
     }
 
     /// The release default: every pass, rule and switch.
-    pub const release: Config = .{ .passes = .full, .simplify = .{ .@"open-frame-leaves" = true, .@"known-joins" = true }, .select_reductions = true, .defer_copy = true, .argument_leaves = true, .lane_loads = true, .recursive_large = true, .owner_result_home = true, .optional_result_home = true, .tagged_return_home = true, .drop_spliced = true };
+    pub const release: Config = .{ .passes = .full, .simplify = .{ .@"open-frame-leaves" = true, .@"known-joins" = true }, .select_reductions = true, .defer_copy = true, .argument_leaves = true, .lane_loads = true, .recursive_large = true, .owner_result_home = true, .optional_result_home = true, .tagged_return_home = true, .record_result_home = true, .drop_spliced = true };
 
     /// `KOVA_INTERNAL_OPT`: `off`, or names separated by commas: a pass, a
     /// rule or switch, or `simplify.<part>` to run simplify with only the
@@ -64,6 +67,7 @@ pub const Config = struct {
         c.owner_result_home = false;
         c.optional_result_home = false;
         c.tagged_return_home = false;
+        c.record_result_home = false;
         c.drop_spliced = false;
         c.simplify = .{};
         if (std.mem.eql(u8, text, "off")) return;
@@ -100,6 +104,8 @@ pub const Config = struct {
                 c.optional_result_home = true;
             } else if (std.mem.eql(u8, word, "tagged-return-home")) {
                 c.tagged_return_home = true;
+            } else if (std.mem.eql(u8, word, "record-result-home")) {
+                c.record_result_home = true;
             } else if (std.meta.stringToEnum(Pass, word)) |pass| {
                 c.passes.insert(pass);
             } else if (std.mem.startsWith(u8, word, "simplify.")) {
@@ -302,6 +308,8 @@ test "KOVA_INTERNAL_OPT turns passes off or names them and simplify's parts" {
     try std.testing.expect(!c.passes.contains(.@"path-leaves"));
     try c.parse("optional-result-home");
     try std.testing.expect(c.optional_result_home and !c.owner_result_home);
+    try c.parse("record-result-home");
+    try std.testing.expect(c.record_result_home and !c.optional_result_home);
     try std.testing.expect(!c.simplify.@"open-frame-leaves");
     try c.parse("simplify.open-frame-leaves");
     try std.testing.expect(c.simplify.reuse and c.simplify.@"open-frame-leaves" and !c.simplify.fold);

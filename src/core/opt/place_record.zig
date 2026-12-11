@@ -10,7 +10,7 @@ const V = @import("../values.zig");
 const A = std.mem.Allocator;
 const none = Ix.unset;
 const Bits = u256;
-const max_bytes = @bitSizeOf(Bits);
+pub const max_bytes = @bitSizeOf(Bits);
 const max_writes = 64;
 const max_depth = 8;
 

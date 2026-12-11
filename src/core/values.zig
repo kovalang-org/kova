@@ -452,6 +452,11 @@ pub fn readStoredInto(g: *G.Graph, types: Types, fact: F.Value, stored: F.ValueT
             try copyObject(g, types, out, source, shape, layout(types, stored).?.bytes(), .clear);
             return fromFacts(fact, .{ .object = .{ .address = out } });
         }
+        // Stored as it is read: the bytes are the value.
+        if (wideRecord(types, fact.type) and sameRepr(types, fact.type, stored)) {
+            try copyBytes(g, out, source, layout(types, stored).?.bytes());
+            return fromFacts(fact, .{ .object = .{ .address = out } });
+        }
     }
     return readStored(g, types, fact, stored, source);
 }
@@ -1036,7 +1041,9 @@ fn placeRead(types: Types, body: *const F.Body, id: F.OccId, route: Route) bool 
             .field, .variant_field, .item, .payload => blk: {
                 // A narrowed payload lives in its optional's (or result's)
                 // storage; read the base at its place and keep the address.
-                if (route != .run and p.step == .payload) break :blk route != .scalar and payloadBase(types, body, id, route);
+                // A wide optional's payload is read at its place for a scalar too.
+                if (route != .run and p.step == .payload) break :blk (route != .scalar or
+                    wideRecordOptional(types, body.value(@fromBackingInt(@backingInt(id) + 1)).?.type)) and payloadBase(types, body, id, route);
                 const child: F.OccId = @fromBackingInt(@backingInt(id) + 1);
                 const base = body.value(child) orelse break :blk false;
                 if ((layout(types, base.type) orelse break :blk false) == .address) break :blk true;
@@ -1082,15 +1089,29 @@ pub fn wideOwnedRecord(types: Types, ty: F.ValueTypeId) bool {
     return realized == .object and realized.object.size > inline_bytes;
 }
 
+/// A record that owns nothing, large enough to need a whole byte copy, with
+/// its members inline: plain data, or a copy of a record of views (a
+/// `Groups` borrowed from a text). It can be built where it is kept.
+pub fn wideRecord(types: Types, ty: F.ValueTypeId) bool {
+    const shape = F.layout(types, ty);
+    if (shape != .object and shape != .copy_view) return false;
+    if (layout(types, ty).?.bytes().size <= inline_bytes) return false;
+    const decl = types[ty.source.namedIndex() orelse return false];
+    if (decl.variants != null) return false;
+    for (decl.fields) |f| if (f.indirect or f.c_at != null) return false;
+    return !ty.needsDrop(types);
+}
+
 /// A tagged optional of an inline record that owns nothing, large enough to
 /// need a whole byte copy: plain data, or a copy of a record of views (a
 /// `?Groups` borrowed from a text), which owns nothing either.
 pub fn wideRecordOptional(types: Types, ty: F.ValueTypeId) bool {
-    if (!ty.source.isOptional() or ty.needsDrop(types)) return false;
+    if (!ty.source.isOptional()) return false;
     if (ty.mode != .value and ty.mode != .copy and ty.mode != .read_view) return false;
     const opt = F.layout(types, ty).optional;
     const payload = F.layout(types, opt.payload);
-    return opt.niche == .none and (payload == .object or payload == .copy_view) and layout(types, ty).?.bytes().size > inline_bytes;
+    if (opt.niche != .none or (payload != .object and payload != .copy_view)) return false;
+    return layout(types, ty).?.bytes().size > inline_bytes and !ty.needsDrop(types);
 }
 
 /// A checked inline place whose tag or payload can be read without first

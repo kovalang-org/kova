@@ -237,7 +237,12 @@ pub fn outline(a: std.mem.Allocator, rows: *G.Graph.Rows, p: *const plan.Plan, p
     }
     if (pass.facts.item) |item| {
         // A yielded place is the producer's storage, not the pass's cell.
-        try t.installInput(item, item_type, @fromBackingInt(1));
+        // So is a yielded record that owns nothing: the producer's fresh
+        // home is unchanged while the pass runs, and the item is read-only.
+        if (t.recordHome(item_type))
+            t.cells[@backingInt(item)] = @fromBackingInt(1)
+        else
+            try t.installInput(item, item_type, @fromBackingInt(1));
         try t.actions(pass.facts.scope, .install);
     } else if (t.cursor.body.temporaryHome(pass.facts.call) != null) {
         // An unnamed owning item is the call's temporary for this pass; the
@@ -1059,10 +1064,15 @@ const Translate = struct {
         mode: enum { evaluate, saved } = .evaluate,
     };
 
+    /// A wide record that owns nothing is built where it is kept.
+    fn recordHome(t: *const Translate, ty: F.ValueTypeId) bool {
+        return t.p.optimise.record_result_home and V.wideRecord(t.p.module.types, ty);
+    }
+
     fn canAdoptCallResult(t: *const Translate, ty: F.ValueTypeId) bool {
         const types = t.p.module.types;
         return (t.p.optimise.owner_result_home and V.wideOwnedRecord(types, ty)) or
-            (t.p.optimise.optional_result_home and V.wideRecordOptional(types, ty));
+            (t.p.optimise.optional_result_home and V.wideRecordOptional(types, ty)) or t.recordHome(ty);
     }
 
     fn canChooseCell(t: *const Translate, place: F.PlaceId, ty: F.ValueTypeId) bool {
@@ -1774,11 +1784,23 @@ const Translate = struct {
 
     const ExprOutput = union(enum) {
         return_result: ReturnTarget,
-        arm: struct { home: G.Value, forward: ?ReturnTarget },
+        /// `type`, where given, is what the home holds exactly: a direct
+        /// call of that result type writes it there as its own result home.
+        arm: struct { home: G.Value, forward: ?ReturnTarget, type: ?F.ValueTypeId = null },
         forward_call: ReturnTarget,
 
         fn armHome(out: ?*const ExprOutput) ?G.Value {
             return if (out) |dest| if (dest.* == .arm) dest.arm.home else null else null;
+        }
+
+        /// The fresh home a direct call's result can be written in.
+        fn callHome(out: ?*const ExprOutput) ?ReturnTarget {
+            const dest = out orelse return null;
+            return switch (dest.*) {
+                .forward_call => |target| target,
+                .arm => |arm| if (arm.type) |ty| .{ .home = arm.home, .type = ty } else null,
+                .return_result => null,
+            };
         }
     };
 
@@ -1789,11 +1811,14 @@ const Translate = struct {
             const types = t.declaredTypes();
             const tagged = (t.p.optimise.tagged_return_home and dest.source.isUnion() and dest.mode == .value) or
                 (t.p.optimise.optional_result_home and V.wideRecordOptional(types, dest));
-            const target: ?ReturnTarget = if (tagged) target: {
+            const record = t.recordHome(dest);
+            const target: ?ReturnTarget = if (tagged or record) target: {
                 const home = t.privateResultOutput() orelse break :target null;
                 break :target if (t.hasReturnWork(id, .returned)) null else .{ .home = home, .type = dest };
             } else null;
-            const value = try t.exprWithOutput(x, dest, null, null, if (target) |out| &.{ .return_result = out } else null);
+            // A record is built in the result home as a fresh arm is.
+            const output: ?ExprOutput = if (target) |out| if (record) .{ .arm = .{ .home = out.home, .forward = null, .type = dest } } else .{ .return_result = out } else null;
+            const value = try t.exprWithOutput(x, dest, null, null, if (output) |*out| out else null);
             if (target) |out| if (value.repr == .object and value.repr.object.address == out.home) {
                 try t.actions(id, .returned);
                 t.g.end(.{ .ret = null });
@@ -1922,8 +1947,15 @@ const Translate = struct {
 
     fn yieldValue(t: *Translate, id: F.OccId, y: C.Yield) Error!void {
         const producer = t.producer.?;
-        const v = try t.outputOperand(id, producer.item, y.value);
-        const arg = (try V.transfer(&t.g, t.p.module.types, producer.item, v)).?;
+        const arg = if (t.recordHome(producer.item)) arg: {
+            // A wide record is built in the item's home, which no pass writes.
+            t.checkOutputOperand(id);
+            const types = t.p.module.types;
+            const home = try V.reserveTyped(&t.g, V.layout(types, producer.item).?, producer.item);
+            const v = try t.exprWithOutput(y.value, producer.item, null, null, &.{ .arm = .{ .home = home, .forward = null, .type = producer.item } });
+            if (v.repr != .object or v.repr.object.address != home) try V.install(&t.g, types, producer.item, home, v);
+            break :arg home;
+        } else (try V.transfer(&t.g, t.p.module.types, producer.item, try t.outputOperand(id, producer.item, y.value))).?;
         const args = try t.g.a.dupe(G.Value, &.{ producer.context, arg });
         const shape: G.Shape = .{ .params = try t.g.a.dupe(G.Ty, &.{ .ptr, t.g.ty(arg) }), .result = G.status };
         try t.actions(id, .yielded);
@@ -2810,22 +2842,42 @@ const Translate = struct {
             for (members, 0..) |member, i| if (std.mem.eql(u8, member.name, "cause")) break :field i;
             break :field null;
         } else null;
-        for (fields, inputs, 0..) |child, *v, i| {
-            const via = if (cause_field == i) cause else null;
-            if (via) |target| target.wrapped = true;
-            const value = try t.exprWithCause(child, null, via, null);
-            v.* = if (i + 1 < fields.len) try V.copyAtTurn(&t.g, types, value) else value;
-        }
         const result = V.layout(types, fact.type).?;
         // A borrowed literal constructs a fresh backing object. The checked
         // operand holds keep its referenced fields alive, not this storage.
         const ty = if (result == .address) result.address else fact.type;
         const layout = V.layout(types, ty).?;
-        const home: V.Home = if (output) |out| .{ .address = out } else try V.freshHome(&t.g, types, ty, .binding);
+        // A wide field that owns nothing is evaluated in its place in the
+        // home, reserved first: no operand can reach a fresh home, and
+        // what is written there is the field's value at its turn.
+        const placing = arm == null and result != .address and t.placesField(fact.type);
+        const early: ?V.Home = if (output) |out| .{ .address = out } else if (placing) try V.freshHome(&t.g, types, ty, .binding) else null;
+        const placed = try t.g.a.alloc(bool, if (placing) fields.len else 0);
+        @memset(placed, false);
+        var places: V.MemberCursor = .{};
+        for (fields, inputs, 0..) |child, *v, i| {
+            const via = if (cause_field == i) cause else null;
+            if (via) |target| target.wrapped = true;
+            const field_home: ?ExprOutput = if (placing) field: {
+                const m = places.next(types, types[ty.source.namedIndex().?].fields[i]);
+                const field_type: F.ValueTypeId = .{ .source = m.source };
+                if (!placedField(types, field_type, m.indirect)) break :field null;
+                break :field .{ .arm = .{ .home = try V.itemAddress(&t.g, early.?.address, m.offset), .forward = null, .type = field_type } };
+            } else null;
+            const value = try t.exprWithOutput(child, null, via, null, if (field_home) |*out| out else null);
+            if (field_home) |out| if (value.repr == .object and value.repr.object.address == out.arm.home) {
+                placed[i] = true;
+            };
+            v.* = if (i + 1 < fields.len) try V.copyAtTurn(&t.g, types, value) else value;
+        }
+        const home: V.Home = early orelse try V.freshHome(&t.g, types, ty, .binding);
         // A release record writes each byte only once. A sum still clears
         // the shared arm storage; its inactive bytes have no member to write.
         const bytes = layout.bytes();
-        const split = output != null or (t.p.release and t.p.optimise.passes.contains(.@"place-record") and t.g.sanitize == .none and arm == null and F.layout(types, fact.type) == .object);
+        const split = early != null or (t.p.release and t.p.optimise.passes.contains(.@"place-record") and t.g.sanitize == .none and arm == null and F.layout(types, fact.type) == .object);
+        // A copy view's members are views: each is written as one, as a
+        // copy of the whole view would write it.
+        const view_members = split and F.layout(types, fact.type) == .copy_view;
         const fields_decl = if (split or arm != null) members: {
             const decl = types[ty.source.namedIndex().?];
             break :members if (arm) |a| decl.variants.?[a].fields else decl.fields;
@@ -2860,6 +2912,11 @@ const Translate = struct {
                 }
                 break :m m;
             } else V.field(types, fact.type, @intCast(i));
+            if (placing and placed[i]) continue;
+            if (view_members and !member.indirect) {
+                try V.installWithPadding(&t.g, types, member.stored(types, fact.type), try V.itemAddress(&t.g, home.address, member.offset), v, .clear);
+                continue;
+            }
             try member.init(&t.g, types, home.address, v, if (member.indirect) try t.allocationSite(at) else null, if (split) .clear else .preserve);
         }
         if (split) try V.zeroPadding(&t.g, home.address, cleared, end, bytes.alignment);
@@ -2868,6 +2925,34 @@ const Translate = struct {
             if (split) try V.writeZeroPaddedLane(&t.g, home.address, end, bytes.size, bytes.alignment, tag, V.enum_tag) else try t.write(try V.sumTag(&t.g, types, fact.type, home.address), tag);
         }
         return if (result == .address) .{ .backing = home.address } else .{ .object = home };
+    }
+
+    /// The arm a record literal is built in. One that `place-record` places
+    /// at its copy, whose zero fields it writes together, is left to it
+    /// where the arm is a record's own home.
+    fn literalHome(t: *const Translate, ty: F.ValueTypeId, output: ?*const ExprOutput) ?G.Value {
+        const home = ExprOutput.armHome(output) orelse return null;
+        const types = t.p.module.types;
+        if (output.?.arm.type != null and t.p.optimise.passes.contains(.@"place-record") and
+            V.layout(types, ty).?.bytes().size <= @import("opt/place_record.zig").max_bytes) return null;
+        return if (F.layout(types, ty) == .object or t.recordHome(ty)) home else null;
+    }
+
+    /// Whether a literal of this record has a field `aggregate` builds in place.
+    fn placesField(t: *const Translate, ty: F.ValueTypeId) bool {
+        const types = t.p.module.types;
+        if (!t.p.optimise.record_result_home) return false;
+        const shape = F.layout(types, ty);
+        if (shape != .object and shape != .copy_view) return false;
+        const decl = types[ty.source.namedIndex().?];
+        if (decl.variants != null) return false;
+        for (decl.fields) |f| if (placedField(types, .{ .source = f.type }, f.indirect)) return true;
+        return false;
+    }
+
+    /// A field of plain data that needs a whole byte copy.
+    fn placedField(types: V.Types, ty: F.ValueTypeId, boxed: bool) bool {
+        return !boxed and F.layout(types, ty) == .object and V.wideRecord(types, ty);
     }
 
     fn arrayLiteral(t: *Translate, ty: F.ValueTypeId, items: []const *C.Expr, borrowed: bool) Error!@FieldType(V.Value, "repr") {
@@ -2951,6 +3036,14 @@ const Translate = struct {
                 const binding = switch (t.cursor.body.place(place)) {
                     .binding, .selection => |b| b,
                     else => t.cursor.fail(id, "local value does not denote a binding", .{}),
+                };
+                // A whole read into a fresh home is the snapshot itself.
+                if (ExprOutput.armHome(output)) |home| if (t.recordHome(fact.type)) {
+                    const i = @backingInt(binding);
+                    if (V.sameRepr(types, fact.type, t.stored[i])) {
+                        try V.copyBytes(&t.g, home, t.cells[i], V.layout(types, fact.type).?.bytes());
+                        break :blk .{ .object = .{ .address = home } };
+                    }
                 };
                 break :blk (try t.localValue(fact, binding)).repr;
             },
@@ -3103,7 +3196,7 @@ const Translate = struct {
                 break :blk try Intrinsic.vectorSelect(&t.g, types, fact.type, mask, yes, no);
             },
             .call => |c| blk: {
-                const out = if (output) |target| if (target.* == .forward_call) t.forwardCallOutput(id, fact, c, target.forward_call) else null else null;
+                const out = if (ExprOutput.callHome(output)) |target| t.forwardCallOutput(id, fact, c, target) else null;
                 break :blk (try t.callInto(c, out)).repr;
             },
             .array_filled => |filled| blk: {
@@ -3173,7 +3266,7 @@ const Translate = struct {
                     .forwarded => |result| return result,
                 }
             },
-            .struct_lit => |record| try t.aggregate(fact, null, record.fields, x.origin, cause, if (F.layout(types, fact.type) == .object) ExprOutput.armHome(output) else null),
+            .struct_lit => |record| try t.aggregate(fact, null, record.fields, x.origin, cause, t.literalHome(fact.type, output)),
             .field => |f| blk: {
                 const object = try t.exprTo(f.object, t.projectionBase(id, dest, layout.?, .field));
                 const member = if (f.arm) |arm| V.variantField(t.p.module.types, object.type, arm.index, f.index) else V.field(t.p.module.types, object.type, f.index);
@@ -3213,7 +3306,9 @@ const Translate = struct {
                 // place-less base is projected in the home it is evaluated into.
                 const base_id: F.OccId = @fromBackingInt(t.cursor.next);
                 const base = t.cursor.value(base_id);
-                const inline_place = if (ExprOutput.armHome(output) != null) V.plainOptionalPlace(types, t.cursor.body, base_id) else if (t.p.optimise.optional_result_home) V.wideOptionalPlace(types, t.cursor.body, base_id) else null;
+                const inline_place = if (ExprOutput.armHome(output) != null)
+                    V.plainOptionalPlace(types, t.cursor.body, base_id) orelse if (t.recordHome(fact.type)) V.wideOptionalPlace(types, t.cursor.body, base_id) else null
+                else if (t.p.optimise.optional_result_home) V.wideOptionalPlace(types, t.cursor.body, base_id) else null;
                 const place = if (dest != null and base.place != null) base.type.withMode(F.ValueTypeId.readOriginMode(base.type.source)) else null;
                 break :blk (try V.projectInto(&t.g, types, try t.exprWithCause(operand, place, cause, inline_place), fact, false, ExprOutput.armHome(output))).repr;
             },

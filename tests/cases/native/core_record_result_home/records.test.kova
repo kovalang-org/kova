@@ -1,0 +1,134 @@
+import std::testing
+
+// A record that owns nothing and needs a whole copy is built where it is kept: a return's result
+// home, a literal's field, a yield's item. `Table`, over 256 bytes, is built there by its literals
+// too. Each test checks the values a copy at each step would have given.
+
+struct Quad {
+    w: u64,
+    x: u64,
+    y: u64,
+    z: u64,
+}
+
+struct Table {
+    first: u64,
+    q0: Quad,
+    q1: Quad,
+    q2: Quad,
+    q3: Quad,
+    q4: Quad,
+    q5: Quad,
+    q6: Quad,
+    q7: Quad,
+    last: u64,
+}
+
+struct Later {
+    table: Table,
+    n: usize,
+}
+
+struct Owner {
+    n: usize,
+    table: Table,
+}
+
+struct View {
+    text: String,
+    table: Table,
+}
+
+fn table(x: u64) Table {
+    let y: u64 = x + 1
+    let q = Quad{ w: y, x: y, y: y, z: y }
+    return Table{ first: x, q0: q, q1: q, q2: q, q3: q, q4: q, q5: q, q6: q, q7: q, last: x + 2 }
+}
+
+fn (o: Owner).table_of() Table {
+    return o.table
+}
+
+fn (o: Owner).moved(n: usize) Owner {
+    return Owner{ n: n, table: o.table }
+}
+
+fn (o: Owner).view(s: String) View in s {
+    return View{ text: s[1..], table: o.table }
+}
+
+fn (o: Owner).maybe(s: String) ?View in s {
+    if o.n == 0 {
+        return null
+    }
+    return o.view(s)
+}
+
+iterator (o: Owner).views(s: String) View in s {
+    for i in 0..<o.n {
+        var t: Table = o.table
+        t.first = u64(i)
+        yield View{ text: s[i..], table: t }
+    }
+    let last: ?View = o.maybe(s)
+    if last != null {
+        yield last
+    }
+}
+
+fn (t: mut Table)->bump() usize {
+    t.first += 100
+    t.last += 100
+    return 5
+}
+
+test "a literal's field takes a call's result in place" {
+    let o = Owner{ n: 1, table: table(7) }
+    testing::expect(o.n == 1 && o.table.first == 7 && o.table.q7.z == 8 && o.table.last == 9)
+    let p: Owner = o.moved(3)
+    testing::expect(p.n == 3 && p.table.first == 7 && p.table.last == 9)
+    let t: Table = p.table_of()
+    testing::expect(t.first == 7 && t.q0.w == 8)
+}
+
+test "a field read from a local keeps its value at its turn" {
+    var t: Table = table(1)
+    let o = Later{ table: t, n: t->bump() }
+    testing::expect(o.n == 5 && o.table.first == 1 && o.table.last == 3)
+    testing::expect(t.first == 101 && t.last == 103)
+}
+
+test "views returned and narrowed read the record built in place" {
+    let o = Owner{ n: 2, table: table(20) }
+    let v: View = o.view("hello")
+    testing::expect_eq(v.text, "ello")
+    testing::expect(v.table.first == 20 && v.table.last == 22)
+    let m: ?View = o.maybe("world")
+    if m != null {
+        testing::expect_eq(m.text, "orld")
+        testing::expect(m.table.first == 20 && m.table.q5.y == 21)
+    } else {
+        testing::expect(false)
+    }
+    let none = Owner{ n: 0, table: table(1) }
+    testing::expect(none.maybe("x") == null)
+}
+
+test "yielded items are read where the iterator keeps them" {
+    let o = Owner{ n: 3, table: table(40) }
+    var firsts: List<u64> = List<u64>.new()
+    var texts: List<String> = List<String>.new()
+    for v in o.views("abcd") {
+        firsts->push(v.table.first)
+        texts->push(v.text.clone())
+        for w in o.views("xy") {
+            testing::expect(w.table.last == 42)
+        }
+        testing::expect(v.table.last == 42)
+    }
+    testing::expect(firsts.len() == 4)
+    testing::expect(firsts[0] == 0 && firsts[1] == 1 && firsts[2] == 2 && firsts[3] == 40)
+    testing::expect_eq(texts[0], "abcd")
+    testing::expect_eq(texts[2], "cd")
+    testing::expect_eq(texts[3], "bcd")
+}

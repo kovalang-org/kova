@@ -244,6 +244,7 @@ pub fn image(a: A, io: Io, env: *std.process.Environ.Map, stderr: *Io.Writer, r:
     if (!r.release or sanitizer != .none) {
         optimise.owner_result_home = false;
         optimise.optional_result_home = false;
+        optimise.record_result_home = false;
         optimise.argument_leaves = false;
     }
     optimise.report = env.get("KOVA_INTERNAL_OPT_REPORT") != null;

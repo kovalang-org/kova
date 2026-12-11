@@ -1,0 +1,163 @@
+import std
+import std::testing
+
+// A record built where it is kept must still read every operand as it was at its turn: the
+// destination of an assignment is one of the operands, a later operand changes an earlier one's
+// source, a failed operand leaves the destination as it was, and the body of a loop keeps the item
+// it was given while the iterator moves on. `Half` (96 bytes) fields of `Big` are built in place.
+
+pub enum Fail implements std::Error {
+    Bad,
+}
+
+struct Quad {
+    w: u64,
+    x: u64,
+    y: u64,
+    z: u64,
+}
+
+struct Half {
+    a: Quad,
+    b: Quad,
+    c: Quad,
+}
+
+struct Big {
+    h0: Half,
+    h1: Half,
+    h2: Half,
+    n: u64,
+}
+
+struct Owner {
+    n: u64,
+    big: Big,
+}
+
+fn half(x: u64) Half {
+    let q = Quad{ w: x, x: x + 1, y: x + 2, z: x + 3 }
+    return Half{ a: q, b: q, c: q }
+}
+
+fn big(x: u64) Big {
+    return Big{ h0: half(x), h1: half(x + 10), h2: half(x + 20), n: x }
+}
+
+fn (t: Big).rot() Big {
+    return Big{ h0: t.h2, h1: t.h0, h2: t.h1, n: t.n + 1 }
+}
+
+fn (o: Owner).other() Big {
+    return Big{ h0: o.big.h1, h1: o.big.h0, h2: o.big.h2, n: o.n }
+}
+
+fn (o: mut Owner)->relit() {
+    o.big = Big{ h0: o.big.h2, h1: o.big.h0, h2: o.big.h1, n: o.big.n + 3 }
+}
+
+fn (b: mut Big)->touch() Half {
+    b.h0 = half(900)
+    b.n = 77
+    return half(5)
+}
+
+fn (b: mut Big)->mix() Big {
+    return Big{ h0: b.h1, h1: b->touch(), h2: b.h0, n: b.n }
+}
+
+fn fallible(ok: bool, x: u64) Half!Fail {
+    if !ok {
+        return Fail.Bad
+    }
+    return half(x)
+}
+
+fn (out: mut Big)->fill(ok: bool) !Fail {
+    out.* = Big{ h0: half(1), h1: try fallible(ok, 2), h2: half(3), n: 4 }
+}
+
+fn build(ok: bool) Big!Fail {
+    return Big{ h0: half(1), h1: try fallible(ok, 2), h2: half(3), n: 4 }
+}
+
+iterator (o: Owner).locals() Big {
+    var b: Big = o.big
+    yield b
+    b.n = 9
+    b.h1 = half(700)
+    yield b
+    yield b
+}
+
+iterator (o: Owner).nested(depth: u64) Big {
+    if depth > 0 {
+        for x in o.nested(depth - 1) {
+            yield x
+            yield Big{ h0: x.h1, h1: x.h0, h2: half(depth), n: x.n + depth }
+        }
+    }
+    yield big(depth * 100)
+}
+
+test "the destination is an operand" {
+    var x: Big = big(1)
+    x = x.rot()
+    testing::expect(x.h0.a.w == 21 && x.h1.a.w == 1 && x.h2.a.w == 11 && x.n == 2)
+    x = Big{ h0: x.h1, h1: x.h0, h2: x.h2, n: x.h0.b.z }
+    testing::expect(x.h0.a.w == 1 && x.h1.a.w == 21 && x.h2.a.w == 11 && x.n == 24)
+    var o = Owner{ n: 3, big: big(1) }
+    o.big = o.other()
+    testing::expect(o.big.h0.a.w == 11 && o.big.h1.a.w == 1 && o.big.n == 3)
+    o->relit()
+    testing::expect(o.big.h0.a.w == 21 && o.big.h1.a.w == 11 && o.big.h2.a.w == 1 && o.big.n == 6)
+    var xs = List<Big>.new()
+    xs->push(big(1))
+    let i: usize = 0
+    xs[i] = xs[i].rot()
+    testing::expect(xs[0].h0.a.w == 21 && xs[0].h1.a.w == 1 && xs[0].n == 2)
+}
+
+test "a later operand changes an earlier one's source" {
+    var x: Big = big(1)
+    let y: Big = x->mix()
+    testing::expect(y.h0.a.w == 11 && y.h1.a.w == 5 && y.h2.a.w == 900 && y.n == 77)
+    testing::expect(x.h0.a.w == 900 && x.h1.a.w == 11)
+}
+
+test "a failed operand leaves the destination as it was" {
+    var x: Big = big(1)
+    testing::expect(x->fill(false).error != null)
+    testing::expect(x.h0.a.w == 1 && x.h1.a.w == 11 && x.n == 1)
+    testing::expect(x->fill(true).error == null)
+    testing::expect(x.h1.a.w == 2 && x.n == 4)
+    testing::expect(build(false).error != null)
+    let r: Big!Fail = build(true)
+    if r.error == null {
+        testing::expect(r.h1.a.w == 2 && r.h2.a.w == 3)
+    } else {
+        testing::expect(false)
+    }
+}
+
+test "the body keeps the item it was given" {
+    let o = Owner{ n: 1, big: big(1) }
+    var saved = List<Big>.new()
+    for v in o.locals() {
+        saved->push(v)
+    }
+    testing::expect(saved.len() == 3 && saved[0].n == 1 && saved[0].h1.a.w == 11)
+    testing::expect(saved[1].n == 9 && saved[1].h1.a.w == 700 && saved[2].n == 9)
+    var ns = List<u64>.new()
+    for x in o.nested(2) {
+        for y in o.nested(1) {
+            ns->push(x.n * 1000 + y.h0.a.w)
+        }
+        ns->push(x.h0.a.w)
+    }
+    var total: u64 = 0
+    for n in ns {
+        total = total * 31 % 1000003 + n
+    }
+    testing::expect(ns.len() == 28 && total == 430959)
+}
