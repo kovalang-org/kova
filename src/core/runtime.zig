@@ -16,8 +16,8 @@ pub const TraceRun = extern struct { frame: [3]usize, count: usize };
 /// second operand as a value, not a borrow.
 pub fn frameBorrowPrefix(rt: G.Runtime) usize {
     return switch (rt) {
-        .text_put, .text_chars, .text_lit_string => 2,
-        .text_bool, .text_i64, .text_u64, .text_lit_int, .text_radix, .text_exp_int, .text_f64, .text_float, .text_exp, .text_fixed, .text_pad, .text_pad_zeros, .text_plus, .text_pretty, .text_pointer => 1,
+        .text_put, .text_columns, .text_lit_string => 2,
+        .text_bool, .text_i64, .text_u64, .text_lit_int, .text_radix, .text_exp_int, .text_f64, .text_float, .text_exp, .text_fixed, .text_pad, .text_pad_columns, .text_pad_zeros, .text_plus, .text_pretty, .text_pointer => 1,
         else => 0,
     };
 }
@@ -104,11 +104,11 @@ pub fn shape(rt: G.Runtime) G.Shape {
         .text_fixed => .{ &.{ .ptr, .f64, V.signed32 }, null },
         .text_exp => .{ &.{ .ptr, .f64, .bool_, V.signed32, .bool_ }, null },
         .text_exp_int => .{ &.{ .ptr, G.word, .bool_, V.signed32, .bool_ }, null },
-        .text_chars => .{ &.{ .ptr, .ptr, G.word }, null },
+        .text_columns => .{ &.{ .ptr, .ptr, G.word }, null },
         .text_places => .{ &.{ G.word, .ptr }, V.signed32 },
         .text_lit_int => .{ &.{ .ptr, G.word, V.enum_tag, .bool_ }, null },
         .text_swap_hex => .{ &.{V.signed32}, V.signed32 },
-        .text_pad => .{ &.{ .ptr, G.word, G.word, V.signed32, .ptr, G.word }, null },
+        .text_pad, .text_pad_columns => .{ &.{ .ptr, G.word, G.word, V.signed32, .ptr, G.word }, null },
         .text_pad_zeros => .{ &.{ .ptr, G.word, G.word, G.word }, null },
         .text_plus, .text_pretty => .{ &.{ .ptr, G.word }, null },
         .parse_f64 => .{ &.{ .ptr, .ptr }, .f64 },
@@ -228,11 +228,12 @@ pub fn name(rt: G.Runtime, hosted: bool) image.Name {
         .text_fixed => runtime("kova_native_fmt_fixed"),
         .text_exp => runtime("kova_native_fmt_exp"),
         .text_exp_int => runtime("kova_native_fmt_word_exp"),
-        .text_chars => runtime("kova_native_fmt_chars_ref"),
+        .text_columns => runtime("kova_native_fmt_columns_ref"),
         .text_places => runtime("kova_native_places"),
         .text_lit_int => runtime("kova_native_lit_int"),
         .text_swap_hex => runtime("kova_native_swap_lit_hex"),
         .text_pad => runtime("kova_native_pad"),
+        .text_pad_columns => runtime("kova_native_pad_columns"),
         .text_pad_zeros => runtime("kova_native_pad_zeros"),
         .text_plus => runtime("kova_native_plus"),
         .text_pretty => runtime("kova_native_pretty"),

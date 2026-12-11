@@ -199,6 +199,7 @@ TEXT_HELPER(void, pretty, (kova_string *o, size_t start), (o, start))
 TEXT_HELPER(void, plus, (kova_string *o, size_t start), (o, start))
 TEXT_HELPER(void, pad_zeros, (kova_string *o, size_t start, size_t width, size_t prefix), (o, start, width, prefix))
 TEXT_HELPER(void, pad, (kova_string *o, size_t start, size_t width, int how, const char *fill, size_t n), (o, start, width, how, fill, n))
+TEXT_HELPER(void, pad_columns, (kova_string *o, size_t start, size_t width, int how, const char *fill, size_t n), (o, start, width, how, fill, n))
 #undef TEXT_HELPER
 
 KOVA_RT void kova_native_lit_string_ref(kova_string *o, const kova_string *s) {
@@ -215,8 +216,8 @@ KOVA_RT void kova_native_fmt_pointer(kova_string *o, const void *p) {
     kova_fmt_radix(o, (uintptr_t)p, 16, 2);
 }
 
-KOVA_RT void kova_native_fmt_chars_ref(kova_string *o, const kova_string *s, size_t n) {
-    kova_fmt_chars(o, *s, n);
+KOVA_RT void kova_native_fmt_columns_ref(kova_string *o, const kova_string *s, size_t n) {
+    kova_fmt_columns(o, *s, n);
 }
 
 KOVA_RT void kova_native_fmt_word_exp(kova_string *o, uint64_t word, bool signed_, int places, bool upper) {

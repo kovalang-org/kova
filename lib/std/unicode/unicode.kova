@@ -13,6 +13,11 @@
 //   `upper("straße")` is `"STRASSE"`, a final `Σ` lowers to `ς`. Compare or key text a person
 //   wrote with `fold` or `eq_ignore_case`, which hold `"Straße"` and `"STRASSE"` equal.
 //   `std::regex`'s `(?i)` folds one code point to one, so `(?i)straße` doesn't match `STRASSE`.
+// - Characters as a reader sees them: `for g in graphemes(s)` gives each user-perceived character
+//   (an extended grapheme cluster), `width(s)` the columns `s` takes in a terminal, and
+//   `truncate(s, columns)` the longest start of `s` of whole characters that fits. Interpolation
+//   counts the same columns: `"${name:<12}|"` puts `|` at column 13 whatever `name` holds, `山田`
+//   and `👩‍💻` included, and `"${note:.24}"` is `truncate(note, 24)`.
 //
 // Text a protocol defines (an HTTP header's name, hex, a DNS name, a keyword) compares by
 // `std::ascii`, which changes `A` to `Z` alone: `X-Uſer-Name` (with a long s) folds to
@@ -24,19 +29,28 @@
 //
 //     fn capitalise(word: String) String {
 //         let lowered: String = unicode::lower(word)
-//         let first: ?utf8::Decoded = utf8::get(word, 0)
-//         if first == null {
-//             return lowered
+//         for first in unicode::graphemes(word) {
+//             let head: String = unicode::lower(first)
+//             if lowered.starts_with(head) {
+//                 return "${unicode::upper(first)}${lowered[head.len()..]}"
+//             }
+//             return "${unicode::upper(first)}${unicode::lower(word[first.len()..])}"
 //         }
-//         let head: String = word[..<first.encoded_length]
-//         let rest: String = word[first.encoded_length..]
-//         let low_head: String = unicode::lower(head)
-//         if lowered.starts_with(low_head) {
-//             return "${unicode::upper(head)}${lowered[low_head.len()..]}"
+//         return lowered
+//     }
+//
+// To fit a table's cells to columns, cutting a long one to whole characters:
+//
+//     fn cell(text: String, columns: usize) String {
+//         if unicode::width(text) <= columns {
+//             return "${text:<columns$}"
 //         }
-//         return "${unicode::upper(head)}${unicode::lower(rest)}"
+//         // A wide character that doesn't fit leaves a column over: pad the cut too.
+//         let cut: String = "${unicode::truncate(text, columns - 1)}…"
+//         return "${cut:<columns$}"
 //     }
 import std
+import std::os
 import std::utf8
 
 // The Unicode version of `std`'s tables: this module's and `std::regex`'s.
@@ -284,6 +298,41 @@ pub fn eq_ignore_case(a: String, b: String) bool {
             return false
         }
     }
+}
+
+// Each user-perceived character of `s`, an extended grapheme cluster (Unicode's, with the Indic
+// conjunct rule), as a view of `s`: `"e\u{301}🇯🇵👍🏽"` gives `"e\u{301}"` (e and a combining
+// acute), `"🇯🇵"` and `"👍🏽"`; `"👩‍💻"` is one. A CR and LF are one, and a broken unit of
+// UTF-8 is one of its own. Joined back they are `s`.
+pub iterator graphemes(s: String) String in s {
+    var i: usize = 0
+    for i < s.len() {
+        let end: usize = os::grapheme_end(s, i)
+        yield s[i..<end]
+        i = end
+    }
+}
+
+// The columns `s` takes in a terminal, summed over its user-perceived characters: 2 for one that
+// holds a wide code point (East Asian Wide or Fullwidth, an emoji shown as one, a code point
+// followed by U+FE0F, a flag), 0 for one made only of controls, format characters, combining
+// marks and variation selectors, else 1. `width("山田")` is 4, `width("👩‍💻")` and
+// `width("🇯🇵")` 2, `width("e\u{301}")` 1, a broken unit of UTF-8 1. Ambiguous characters are 1;
+// `\t` and `\n` are 0, and escape sequences aren't read (ESC is 0, what follows it text): for
+// text on one line. Interpolation's widths count the same: `${s:<w$}` pads `s` to `w` of these.
+pub fn width(s: String) usize {
+    var end: usize = 0
+    return os::column_prefix(s, usize.MAX, mut end)
+}
+
+// The longest start of `s` made of whole user-perceived characters that is at most `columns`
+// wide, a view of `s`: `truncate("東京都", 5)` is `"東京"`, `truncate("e\u{301}tude", 1)` is
+// `"e\u{301}"`; a cut never splits a flag, an accent from its letter, or a broken unit. `${s:.n}`
+// is `truncate(s, n)`. To mark a cut: `"${unicode::truncate(s, n - 1)}…"` when `width(s) > n`.
+pub fn truncate(s: String, columns: usize) String in s {
+    var end: usize = 0
+    os::column_prefix(s, columns, mut end)
+    return s[..<end]
 }
 
 // One unit of text, as `std::utf8` reads it: a code point, or a maximal broken part.

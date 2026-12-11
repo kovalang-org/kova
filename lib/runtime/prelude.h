@@ -81,6 +81,8 @@
 #include "os/darwin/entropy.h"
 #endif
 #include "core/sim.h"
+#include "core/unicode_tables.h"
+#include "core/graphemes.h"
 #include "core/fmt.h"
 #include "core/floats.h"
 #include "core/simd.h"

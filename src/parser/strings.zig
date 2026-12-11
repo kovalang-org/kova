@@ -494,7 +494,7 @@ fn parseSpec(p: *Parser, x: []const u8, src_text: []const u8, start: u32) Error!
         spec.width = std.fmt.parseInt(u32, number, 10) catch 1000;
         spec.zero = zeros;
         if (spec.width == 0) {
-            try p.report(number_at, "format-spec", "a width of 0 pads nothing", try p.diags.print("remove it, or write the least number of characters after its side, as in `${{{s}:>6}}`", .{x}));
+            try p.report(number_at, "format-spec", "a width of 0 pads nothing", try p.diags.print("remove it, or write the least width after its side, as in `${{{s}:>6}}`", .{x}));
             return null;
         }
         if (spec.width >= 1000) {

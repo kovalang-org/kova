@@ -365,7 +365,7 @@ fn specOk(c: *Checker, e: *const ast.Expr, t: Type, spec: ast.Spec, at: u32) !bo
                 try c.print("convert it, as in `${{f64({s}):{s}}}`; an integer has no places after the point", .{ x, places })
             else
                 try c.print("remove `{s}`", .{places});
-            try c.report(at, "format-spec", try c.print("`{s}` sets the places after the point of a float, or the first characters of a `String`, and {s}", .{ places, what }), try optionalFormatFix(c, e, t, fix));
+            try c.report(at, "format-spec", try c.print("`{s}` sets the places after the point of a float, or the columns of a `String` to keep, and {s}", .{ places, what }), try optionalFormatFix(c, e, t, fix));
             return false;
         }
         if (number and (spec.places orelse 0) > 100) {

@@ -123,17 +123,17 @@ Options follow a colon: `[[fill]align][sign][#][0][width][.places][type]`, or `n
 | Option | Meaning |
 |---|---|
 | `<` `^` `>`, with a fill char before | Align left, centre, right: `${s:*^10}`. A width needs a side: `${x:6}` is rejected |
-| width, `w$` | Minimum width in code points, a literal or a `usize` name with `$`: `${s:<w$}` |
+| width, `w$` | Minimum width in terminal columns, as `unicode::width` counts them (`山` and most emoji take 2, a combining accent 0), a literal or a `usize` name with `$`: `${s:<w$}`. The fill is written once per missing column |
 | `0` | Zero-pad a number after its sign and prefix: `${n:06}` (not `${n:>06}`) |
 | `+` | Write `+` before a non-negative number |
-| `.places`, `.p$` | A float's decimals, rounded half to even (`${2.5:.0}` is `2`); with `e`, digits after the point; a `String`'s first characters |
+| `.places`, `.p$` | A float's decimals, rounded half to even (`${2.5:.0}` is `2`); with `e`, digits after the point; of a `String`, the longest start of whole characters that takes at most that many columns, `unicode::truncate`'s |
 | `x` `X` `o` `b` | Hex, octal, binary of an unsigned integer; convert a signed one with `u32(n)` or `u32.wrap(n)` |
 | `#` | Prefix `0x`, `0o`, `0b`, counted in the width: `${n:#06x}` of 255 is `0x00ff` |
 | `e` `E` | Exponent form: `${v:e}` of 1500.0 is `1.5e3` |
 | `no_dot_zero` | A whole float without `.0` (`3`); combines with sign, fill and width, not places |
 | `?`, `#?`, `x?`, `X?`, `#x?` | The literal form (quotes a `String`); `#` spreads it over lines; `x`/`X` writes its integers in hex |
 
-For a width measured in UTF-8 units, use the width and alignment options above instead of adding spaces in a loop (`pad-loop`). Keep byte-counted padding if a protocol requires a width in bytes.
+To line text up, use the width and alignment options above instead of adding spaces in a loop (`pad-loop`): `${name:<16}` lines up `山田太郎` and `Zoë`, where `name.len()` counts bytes and `utf8::count` code points. Keep byte-counted padding if a protocol requires a width in bytes.
 
 An option that doesn't apply to the type is `format-spec`, as `${n:.2}` of a `u32`: write `${f64(n):.2}`.
 
@@ -215,7 +215,8 @@ test "header value" {
 - `unicode::lower(s)`, `unicode::upper(s)` and `unicode::fold(s)` build a new string by Unicode's full mappings, with no locale: `upper("straße")` is `"STRASSE"`, a final `Σ` lowers to `ς`. `unicode::eq_ignore_case(a, b)` is `fold(a) == fold(b)` without a copy. Broken UTF-8 is copied unchanged.
 - `unicode::is_letter(cp)`, `is_digit`, `is_space`, `is_upper`, `is_lower`, `is_word` and `unicode::category(cp)` take a `u32` code point; `unicode::VERSION` is the Unicode version of `std`'s tables.
 - `utf8::is_valid(bytes)`, `utf8::index_of_invalid(bytes) ?usize`, `utf8::replace_invalid(bytes) String`.
-- `utf8::count(bytes)`: code points, each broken sequence counting as one. Widths in `${}` count the same way.
+- `for g in unicode::graphemes(s)`: each user-perceived character (extended grapheme cluster) as a view of `s`, an accent with its letter, a flag or `👩‍💻` as one. `unicode::width(s)` is the columns `s` takes in a terminal, as `${}` widths count them; `unicode::truncate(s, columns)` the longest start of `s` of whole characters that fits, as `${s:.n}`.
+- `utf8::count(bytes)`: code points, each broken sequence counting as one.
 - `for cp in utf8::code_points(bytes)`: each code point as a `u32`, U+FFFD for a broken sequence. In `for i, cp in …`, `i` counts code points from 0, not bytes: in `"é!"` the `!` is at 1, its byte offset 2. A byte offset is a `utf8::get` loop, as below.
 - `utf8::get(bytes, i) ?utf8::Decoded` decodes at byte offset `i` (null at or past the end); `utf8::get_before(bytes, i)` the last code point of `bytes[..<i]` (null at 0 or past the end). `Decoded` has `code_point` and `encoded_length`.
 - `utf8::push(mut out, cp)` appends a code point's UTF-8 to a `String`; an invalid one writes U+FFFD.
@@ -245,6 +246,27 @@ test "names by Unicode's case, headers by ASCII's" {
     testing::expect_eq(unicode::lower("ΟΔΟΣ"), "οδος")
     testing::expect(ascii::eq_ignore_case("content-type", "Content-Type"))
     testing::expect(!ascii::eq_ignore_case("straße", "STRASSE"))
+}
+```
+
+```kova
+import std::testing
+import std::unicode
+
+// A table cell `columns` wide, a longer text cut to whole characters with `…`.
+fn cell(text: String, columns: usize) String {
+    if unicode::width(text) <= columns {
+        return "${text:<columns$}"
+    }
+    // A wide character that doesn't fit leaves a column over: pad the cut too.
+    let cut: String = "${unicode::truncate(text, columns - 1)}…"
+    return "${cut:<columns$}"
+}
+
+test "cells line up by columns" {
+    testing::expect_eq("${cell("山田太郎", 6)}|", "山田… |")
+    testing::expect_eq("${cell("Zoë", 6)}|", "Zoë   |")
+    testing::expect_eq(unicode::width("👩‍💻"), 2)
 }
 ```
 

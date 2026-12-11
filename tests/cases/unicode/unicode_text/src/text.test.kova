@@ -1,0 +1,159 @@
+// `std::unicode`'s grapheme clusters, `width` and `truncate`, and interpolation's widths and
+// `.n` of a string, which count the same columns: against GraphemeBreakTest.txt and texts of every
+// kind of character, read by tools/unicode_testdata.py apart from the generator of the runtime's
+// tables.
+import std
+import std::hex
+import std::testing
+import std::unicode
+
+test "GraphemeBreakTest and the samples: clusters, width and truncate" {
+    var failures: List<String> = List<String>.new()
+    var count: usize = 0
+    for line in TEXTS.lines() {
+        let f: List<String> = fields(line)
+        let s: String = bytes_of(f[0])
+        var ends = ""
+        var joined = ""
+        for g in unicode::graphemes(s) {
+            joined->append(g)
+            if ends != "" {
+                ends->append(",")
+            }
+            ends->append("${joined.len()}")
+        }
+        if ends == "" {
+            ends->append("-")
+        }
+        if ends != f[1] || joined != s {
+            failures->push("graphemes ${f[0]}: ${ends}, want ${f[1]}")
+        }
+        if "${unicode::width(s)}" != f[2] {
+            failures->push("width ${f[0]}: ${unicode::width(s)}, want ${f[2]}")
+        }
+        for n, cut in f[3].split(",") {
+            if "${unicode::truncate(s, n).len()}" != cut {
+                failures->push(
+                    "truncate ${f[0]} ${n}: ${unicode::truncate(s, n).len()} bytes, want ${cut}",
+                )
+            }
+        }
+        count += 1
+    }
+    expect_none(failures)
+    testing::expect(count > 3500)
+}
+
+test "interpolation pads and cuts by the same columns" {
+    var failures: List<String> = List<String>.new()
+    for line in TEXTS.lines() {
+        let f: List<String> = fields(line)
+        let s: String = bytes_of(f[0])
+        let w: usize = unicode::width(s)
+        let wider: usize = w + 3
+        expect_text(mut failures, "<", f[0], "${s:<wider$}|", "${s}   |")
+        expect_text(mut failures, ">", f[0], "${s:>wider$}|", "   ${s}|")
+        expect_text(mut failures, "^", f[0], "${s:*^wider$}|", "*${s}**|")
+        expect_text(mut failures, "exact", f[0], "${s:<w$}|", "${s}|")
+        if w > 0 {
+            let narrower: usize = w - 1
+            expect_text(mut failures, "narrower", f[0], "${s:>narrower$}|", "${s}|")
+        }
+        for n in 0..=(w + 1) {
+            expect_text(mut failures, ".n", f[0], "${s:.n$}", unicode::truncate(s, n))
+        }
+    }
+    expect_none(failures)
+}
+
+test "the documentation's examples" {
+    var all = ""
+    for g in unicode::graphemes("e\u{301}🇯🇵👍🏽") {
+        all->append("[${g}]")
+    }
+    testing::expect_eq(all, "[e\u{301}][🇯🇵][👍🏽]")
+    testing::expect_eq(unicode::width("山田"), 4)
+    testing::expect_eq(unicode::width("👩‍💻"), 2)
+    testing::expect_eq(unicode::width("🇯🇵"), 2)
+    testing::expect_eq(unicode::width("e\u{301}"), 1)
+    testing::expect_eq(unicode::width("\xFF"), 1)
+    testing::expect_eq(unicode::truncate("東京都", 5), "東京")
+    testing::expect_eq(unicode::truncate("e\u{301}tude", 1), "e\u{301}")
+    testing::expect_eq(cell("山田太郎", 6), "山田… ")
+    testing::expect_eq(cell("Zoë", 6), "Zoë   ")
+    let name_w: usize = 8
+    testing::expect_eq("${"山田太郎":<name_w$}|", "山田太郎|")
+    testing::expect_eq("${"Zoë":<name_w$}|", "Zoë     |")
+    testing::expect_eq(
+        "${"Zoë":<16}|${"山田太郎":<16}|",
+        "Zoë             |山田太郎        |",
+    )
+    testing::expect_eq("${"note on 東京":.10}", "note on 東")
+}
+
+test "numbers, a format of its own and a wide fill" {
+    let n: u32 = 42
+    let x: f64 = -1.5
+    testing::expect_eq("${n:>6}|${x:<6}|${true:^7}|${n:06}", "    42|-1.5  | true  |000042")
+    testing::expect_eq("${Place{ name: "東京" }:<8}|", "<東京>  |")
+    let label: ?String = "山"
+    testing::expect_eq("${label:>4}|", "  山|")
+    testing::expect_eq("${"ab":山<4}|", "ab山山|")
+    testing::expect_eq("${"\t":<2}|${"\u{AD}":<1}|${"\u{200B}":>1}|", "\t  |\u{AD} | \u{200B}|")
+}
+
+struct Place implements std::Format {
+    name: String,
+}
+
+fn (p: Place).format(out: mut String) {
+    out->append("<${p.name}>")
+}
+
+// The design's table cell: `text` padded to `columns`, or cut to whole characters with `…`.
+fn cell(text: String, columns: usize) String {
+    if unicode::width(text) <= columns {
+        return "${text:<columns$}"
+    }
+    // A wide character that doesn't fit leaves a column over: pad the cut too.
+    let cut: String = "${unicode::truncate(text, columns - 1)}…"
+    return "${cut:<columns$}"
+}
+
+fn expect_text(failures: mut List<String>, what: String, input: String, got: String, want: String) {
+    if got != want {
+        failures->push("${what} ${input}: ${hex::encode(got)}, want ${hex::encode(want)}")
+    }
+}
+
+// The bytes of hex `h`, `-` for none.
+fn bytes_of(h: String) String {
+    if h == "-" {
+        return ""
+    }
+    let b: List<u8>!std::DecodeError = hex::decode(h)
+    if b.error != null {
+        panic("bad hex ${h}")
+    }
+    return String.from(own b)
+}
+
+fn fields(line: String) List<String> {
+    var out: List<String> = List<String>.new()
+    for w in line.split(" ") {
+        out->push(w.clone())
+    }
+    return out
+}
+
+fn expect_none(failures: List<String>) {
+    var shown: List<String> = List<String>.new()
+    for f in failures {
+        if shown.len() < 40 {
+            shown->push(f.clone())
+        }
+    }
+    if failures.len() > 0 {
+        panic("${failures.len()} failures:\n${shown.join("\n")}")
+    }
+}

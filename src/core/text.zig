@@ -44,7 +44,7 @@ pub const Style = struct {
 
 pub const Recipe = union(enum) {
     bytes,
-    chars,
+    columns,
     literal_string,
     integer,
     literal_integer,
@@ -59,6 +59,16 @@ pub const Recipe = union(enum) {
     aggregate_literal,
     optional: F.ValueTypeId,
     custom: u32,
+
+    /// Whether what it writes is ASCII, a number or a `bool`, so a width counts its bytes;
+    /// any other text's width counts terminal columns, which reads the runtime's Unicode
+    /// tables.
+    pub fn ascii(r: Recipe) bool {
+        return switch (r) {
+            .integer, .literal_integer, .radix, .pointer, .boolean, .shortest, .no_dot_zero, .fixed, .exponent, .integer_exponent => true,
+            .bytes, .columns, .literal_string, .aggregate_literal, .optional, .custom => false,
+        };
+    }
 };
 
 /// Whether an interpolated piece is read at its turn (`V.atTurn`): a later
@@ -100,7 +110,7 @@ pub fn recipe(types: Types, ty: F.ValueTypeId, style: Style, dynamic_places: boo
     if (shape == .lane and shape.lane == .vector) return if (form == .plain and !places) .aggregate_literal else null;
     if (shape == .raw_pointer and form == .pointer and !places) return .pointer;
     if (form != .plain) return null;
-    if (shape == .string) return if (places) .chars else if (style.literal) .literal_string else .bytes;
+    if (shape == .string) return if (places) .columns else if (style.literal) .literal_string else .bytes;
     if (places) return null;
     if (shape == .optional) return .{ .optional = shape.optional.payload };
     if (shape == .address or shape == .result or shape == .unit or shape == .raw_pointer) return .aggregate_literal;
@@ -131,7 +141,8 @@ pub const Scope = struct {
         return scope;
     }
 
-    pub fn end(scope: Scope, g: *G.Graph, out: G.Value, style: Style, width: ?G.Value) Error!void {
+    /// `ascii`: what was written is ASCII (`Recipe.ascii`).
+    pub fn end(scope: Scope, g: *G.Graph, out: G.Value, style: Style, width: ?G.Value, ascii: bool) Error!void {
         if (scope.saved_hex) |saved| _ = try result(g, V.signed32, .text_swap_hex, &.{saved});
         const start = scope.start orelse return;
         if (style.literal and style.alt) try call(g, .text_pretty, &.{ out, start }) else if (style.plus) try call(g, .text_plus, &.{ out, start });
@@ -147,7 +158,7 @@ pub const Scope = struct {
             .center => 2,
             .none => unreachable,
         };
-        try call(g, .text_pad, &.{ out, start, n, try integer(g, V.signed32, side), try g.emit(.ptr, .{ .data_addr = bytes }), try integer(g, G.word, len) });
+        try call(g, if (ascii) .text_pad else .text_pad_columns, &.{ out, start, n, try integer(g, V.signed32, side), try g.emit(.ptr, .{ .data_addr = bytes }), try integer(g, G.word, len) });
     }
 };
 
@@ -187,7 +198,7 @@ pub fn format(g: *G.Graph, types: Types, out: G.Value, value: V.Value, how: Reci
             const run = try D.layout(types, value.type).?.project(g, V.address(value));
             try call(g, .text_put, &.{ out, run.items, run.count });
         },
-        .chars => try call(g, .text_chars, &.{ out, V.address(value), places.dynamic orelse try integer(g, G.word, places.static.?) }),
+        .columns => try call(g, .text_columns, &.{ out, V.address(value), places.dynamic orelse try integer(g, G.word, places.static.?) }),
         .literal_string => try call(g, .text_lit_string, &.{ out, V.address(value) }),
         .integer, .literal_integer, .integer_exponent => {
             const lane = value.repr.lane;

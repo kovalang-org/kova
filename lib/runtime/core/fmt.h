@@ -19,13 +19,12 @@ KOVA_FN void kova_pad_room(kova_string *o, size_t n, size_t len) {
     kova_string_reserve(o, n * len, "a value being formatted");
 }
 
-// A width: pads what was written from `start` on to `width` characters, each a UTF-8 code
-// point, with `fill`, a code point of `len` bytes, after it (`how` 0), before it (1), or on
-// both sides, the extra one after (2), as Rust's `<`, `>` and `^`.
-KOVA_FN void kova_pad(kova_string *o, size_t start, size_t width, int how, const char *fill, size_t len) {
-    const size_t chars = kova_chars_from(o, start);
-    if (chars >= width) return;
-    const size_t n = width - chars, before = how == 0 ? 0 : how == 1 ? n : n / 2;
+// A width: pads what was written from `start` on, which counts `have`, to `width` with
+// `fill`, a code point of `len` bytes written once for each one missing, after it (`how` 0),
+// before it (1), or on both sides, the extra one after (2), as Rust's `<`, `>` and `^`.
+KOVA_FN void kova_pad_from(kova_string *o, size_t start, size_t have, size_t width, int how, const char *fill, size_t len) {
+    if (have >= width) return;
+    const size_t n = width - have, before = how == 0 ? 0 : how == 1 ? n : n / 2;
     kova_pad_room(o, n, len);
     uint8_t *b = (uint8_t *)o->ptr;
     memmove(b + start + before * len, b + start, o->len - start);
@@ -33,6 +32,20 @@ KOVA_FN void kova_pad(kova_string *o, size_t start, size_t width, int how, const
     o->len += before * len;
     for (size_t i = before; i < n; i++, o->len += len) memcpy(b + o->len, fill, len);
     b[o->len] = 0;
+}
+
+// The width of a number, `bool` or other ASCII text: its characters, each a column.
+KOVA_FN void kova_pad(kova_string *o, size_t start, size_t width, int how, const char *fill, size_t len) {
+    kova_pad_from(o, start, kova_chars_from(o, start), width, how, fill, len);
+}
+
+// The width of any other text, a string's or a `format`'s: the terminal columns it takes
+// (`graphemes.h`), counted no further than `width`.
+KOVA_FN void kova_pad_columns(kova_string *o, size_t start, size_t width, int how, const char *fill, size_t len) {
+    kova_written_from(o, start);
+    size_t end;
+    const size_t n = o->len - start, have = kova_columns((const uint8_t *)o->ptr + start, n, width, &end);
+    if (end == n) kova_pad_from(o, start, have, width, how, fill, len);
 }
 
 // `0` before a width: pads the number written from `start` on to `width` characters with
@@ -73,11 +86,12 @@ KOVA_FN int kova_places(size_t n, const char *at) {
     return (int)n;
 }
 
-// `${s:.3}`: the first `n` characters of `s`, each a UTF-8 code point, as Rust's `{:.3}`.
-KOVA_FN void kova_fmt_chars(kova_string *o, kova_string s, size_t n) {
-    size_t i = 0;
-    for (; i < s.len && n > 0; n--) i += kova_utf8_decode(s.ptr + i, s.len - i).length;
-    kova_text_put(o, s.ptr, i);
+// `${s:.3}`: the longest prefix of `s` of whole clusters that takes at most `n` columns, as
+// `unicode::truncate` (`graphemes.h`).
+KOVA_FN void kova_fmt_columns(kova_string *o, kova_string s, size_t n) {
+    size_t end;
+    kova_columns(s.ptr, s.len, n, &end);
+    kova_text_put(o, s.ptr, end);
 }
 
 // An integer, `-` first when `neg`, then the digits of `mag` in base 10.

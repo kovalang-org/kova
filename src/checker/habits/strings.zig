@@ -344,7 +344,11 @@ pub fn method(c: *Checker, e: *const ast.Expr, name: []const u8, name_at: u32, x
     if (asciiName(name)) |ours| if (!std.mem.startsWith(u8, ours, "is_")) {
         const a = try c.argsAlone(args);
         const texts = try std.mem.concat(c.arena, []const u8, &.{ &.{x}, a.texts });
-        try asciiFix(c, e, name_at, try c.print("{s}: {s}", .{ missing, asciiWhat(ours) }), ours, texts);
+        if (caseName(name, ours)) |case| {
+            try caseFix(c, e, name_at, missing, case, texts);
+        } else {
+            try asciiFix(c, e, name_at, try c.print("{s}: {s}", .{ missing, asciiWhat(ours) }), ours, texts);
+        }
         return true;
     };
     // Java's and JavaScript's `s.charAt(i)`, `s.at(i)`: a character by its index, which a
@@ -491,7 +495,41 @@ const ascii_names = [_]struct { []const u8, []const u8 }{
     .{ "equalfold", "eq_ignore_case" },    .{ "equalsignorecase", "eq_ignore_case" }, .{ "equalignorecase", "eq_ignore_case" },
     .{ "eqignorecase", "eq_ignore_case" }, .{ "isasciihexdigit", "is_hex_digit" },    .{ "isxdigit", "is_hex_digit" },
     .{ "ishex", "is_hex_digit" },          .{ "isascii", "is_valid" },                .{ "valid", "is_valid" },
+    .{ "casefold", "fold" },               .{ "foldcase", "fold" },
 };
+
+/// The function of `std::unicode` for a case habit, `name` another language's for `ours`
+/// (`ascii_names`), or null where the name says ASCII, as Rust's `to_ascii_lowercase`: a name
+/// that doesn't means Unicode's case in Rust, Python, JavaScript, Java and Go.
+fn caseName(name: []const u8, ours: []const u8) ?[]const u8 {
+    if (!isOneOf(ours, &.{ "lower", "upper", "eq_ignore_case", "fold" })) return null;
+    if (habits.eqlLoose(name, "toasciilowercase") or habits.eqlLoose(name, "toasciiuppercase") or habits.eqlLoose(name, "eqignoreasciicase")) return null;
+    return ours;
+}
+
+/// Reports `e`, a case habit for `unicode::ours`, at `at`, with the fix that calls it with
+/// `texts`, and the rule for when `std::ascii`'s is right instead; with another count of
+/// arguments, in words.
+fn caseFix(c: *Checker, e: *const ast.Expr, at: u32, missing: []const u8, ours: []const u8, texts: []const []const u8) habits.Error!void {
+    const does: []const u8, const ascii: []const u8, const params: []const u8 = if (std.mem.eql(u8, ours, "lower"))
+        .{ "text a person wrote is made lower case by `unicode::lower`", "ascii::lower", "s" }
+    else if (std.mem.eql(u8, ours, "upper"))
+        .{ "text a person wrote is made upper case by `unicode::upper`", "ascii::upper", "s" }
+    else if (std.mem.eql(u8, ours, "fold"))
+        .{ "text a person wrote is folded for matching without case by `unicode::fold`", "ascii::lower", "s" }
+    else
+        .{ "whether two texts a person wrote are equal ignoring case is `unicode::eq_ignore_case`", "ascii::eq_ignore_case", "a, b" };
+    const message = try c.print("{s}: {s}; protocol text (a header name, hex, a DNS name) uses `{s}`, which knows the case of ASCII's letters alone", .{ missing, does, ascii });
+    const path = "std::unicode";
+    const bind = try c.file.fixModule(c.arena, c.file.modules.find(path).?);
+    const wants: usize = if (std.mem.eql(u8, ours, "eq_ignore_case")) 2 else 1;
+    if (texts.len != wants) {
+        try c.report(at, "unknown-function", message, try c.print("write `{s}::{s}({s})`, or `{s}({s})` for protocol text{s}", .{ bind.name, ours, params, ascii, params, try bind.hint(c.arena) }));
+        return;
+    }
+    const args = try std.mem.join(c.arena, ", ", texts);
+    try c.reportEdit(at, "unknown-function", message, .{ .start = e.start, .end = e.end, .text = try c.print("{s}::{s}({s})", .{ bind.name, ours, args }), .import = path, .note = try c.print(", or `{s}({s})` for protocol text", .{ ascii, args }) });
+}
 
 /// The function of `std::ascii` another language names `name`, or null.
 fn asciiName(name: []const u8) ?[]const u8 {
@@ -535,7 +573,15 @@ fn asciiFix(c: *Checker, e: *const ast.Expr, at: u32, message: []const u8, ours:
 /// error of a function another module has.
 fn asciiCall(c: *Checker, s: habits.Shape) habits.Error!bool {
     const ours = asciiName(s.name) orelse return false;
-    if (std.mem.eql(u8, s.name, ours) or c.stdFn("std::ascii", ours) == null) return false;
+    if (std.mem.eql(u8, s.name, ours)) return false;
+    // `ascii::to_lower(s)` asks for ASCII's case; `strings.ToLower(s)` and `toLowerCase(s)` for
+    // Unicode's.
+    const in_ascii = s.module != null and std.mem.eql(u8, c.file.modules.path(s.module.?), "std::ascii");
+    if (!in_ascii) if (caseName(s.name, ours)) |case| {
+        try caseFix(c, s.e, s.missingAt(), try s.missing(c), case, (try c.argsAlone(s.args)).texts);
+        return true;
+    };
+    if (c.stdFn("std::ascii", ours) == null) return false;
     const valid = std.mem.eql(u8, ours, "is_valid");
     if (std.mem.eql(u8, s.name, "valid") and (s.module == null or !std.mem.eql(u8, c.file.modules.path(s.module.?), "std::ascii"))) return false;
     const a = try c.argsAlone(s.args);
@@ -749,8 +795,8 @@ pub fn padLoop(c: *Checker, f: ast.For, r: ast.For.Range, checked: C.Range) habi
     const buf = c.source(push);
     // The append of `s` to the same buffer, next to the loop: the loop before it pads the left side.
     const side: u8 = if (c.statement.after.len > 0 and appends(c, c.statement.after[0], buf, s)) '>' else if (c.statement.before) |b| if (appends(c, b, buf, s)) '<' else return else return;
-    const message = try c.print("this loop pads `{s}` by byte length; interpolation widths count UTF-8 units, not bytes", .{s});
-    try c.warn(f.start, "pad-loop", message, try c.print("for bytes, replace just the loop with an append of `\"${{\"\":>spaces$}}\"`, with `spaces` the loop's pass count; for a width in UTF-8 units, use `\"${{text:{c}width$}}\"` instead of padding and appending separately", .{side}));
+    const message = try c.print("this loop pads `{s}` by byte length; interpolation widths count terminal columns, not bytes", .{s});
+    try c.warn(f.start, "pad-loop", message, try c.print("for bytes, replace just the loop with an append of `\"${{\"\":>spaces$}}\"`, with `spaces` the loop's pass count; for a width in columns, use `\"${{text:{c}width$}}\"` instead of padding and appending separately", .{side}));
 }
 
 /// `buf` of a call that adds one space.

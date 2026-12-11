@@ -3688,7 +3688,8 @@ const Translate = struct {
                 const decoration = try Text.Scope.begin(&t.g, buffer, style, value.width);
                 const at = if (p.loc) |*loc| loc else null;
                 try t.formatValue(buffer, value.typed, value.semantic_home, style, value.places, at);
-                try decoration.end(&t.g, buffer, style, value.width);
+                const ascii = Text.recipe(t.p.module.types, value.typed.type, style, value.places != null).?.ascii();
+                try decoration.end(&t.g, buffer, style, value.width, ascii);
             },
         };
         if (text.out != null) return .unit;
@@ -3708,7 +3709,7 @@ const Translate = struct {
         const types = t.p.module.types;
         const recipe = Text.recipe(types, value.type, spec, places != null).?;
         if (recipe == .aggregate_literal or recipe == .optional) return t.p.display().render(&t.g, buffer, value, spec.literal, if (at) |loc| site(loc.*) else null);
-        if (recipe != .custom) return Text.format(&t.g, types, buffer, value, recipe, .{ .static = spec.places, .dynamic = places, .site = if (places != null and recipe != .chars) try t.allocationSite(at) else null });
+        if (recipe != .custom) return Text.format(&t.g, types, buffer, value, recipe, .{ .static = spec.places, .dynamic = places, .site = if (places != null and recipe != .columns) try t.allocationSite(at) else null });
         const function = recipe.custom;
         const facts = requiredFacts(t.p.module.functions[function].body.facts);
         const formal = facts.binding(facts.formal(0)).type;

@@ -2,8 +2,11 @@
 """Writes every Unicode table of `std`, all from the Unicode Character Database of one version,
 `VERSION`: lib/std/unicode/tables.kova, what `std::unicode` reads a code point's properties and
 case mappings from, and lib/std/regex/tables.kova, the categories, scripts, case-folding orbits
-and printable characters `std::regex`'s classes are made of. Each module keeps its own, so a
-build that imports one reads none of the other's. The files are never edited by hand
+and printable characters `std::regex`'s classes are made of; and lib/runtime/core/unicode_tables.h,
+each code point's record for grapheme clusters and terminal columns, which the C runtime reads for
+interpolation's widths and `std::unicode` reads through it for `graphemes`, `width` and
+`truncate`, so the two count alike. Each module keeps its own, so a build that imports one reads
+none of the other's. The files are never edited by hand
 (`.gitattributes` marks them generated): change this script and rerun it.
 
     python3 tools/unicode_tables.py              # fetches the UCD files and checks their SHA-256
@@ -25,6 +28,12 @@ For `std::unicode`:
 - `lower` and `upper` are UnicodeData.txt's simple mappings, replaced by SpecialCasing.txt's
   unconditional ones; `fold` is CaseFolding.txt's statuses C and F. Each is a list of runs: code
   points in a run map by one offset, every one of them or every second.
+
+For grapheme clusters and widths (the runtime's): Grapheme_Cluster_Break
+(auxiliary/GraphemeBreakProperty.txt), Indic_Conjunct_Break (DerivedCoreProperties.txt),
+Extended_Pictographic (emoji/emoji-data.txt), and a code point's columns: 2 for East Asian Wide or
+Fullwidth (EastAsianWidth.txt) or Emoji_Presentation, 0 for Cc, Cf, Mn, Me or Variation_Selector,
+else 1; in a table of three levels as a code point's record above.
 
 For `std::regex`, as Go's `unicode` package defines them:
 - A category is the code points UnicodeData.txt gives it; `Cn` is every code point it doesn't
@@ -50,6 +59,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 UNICODE_OUT = ROOT / 'lib/std/unicode/tables.kova'
 REGEX_OUT = ROOT / 'lib/std/regex/tables.kova'
+RUNTIME_OUT = ROOT / 'lib/runtime/core/unicode_tables.h'
 VERSION = '18.0.0'
 # Each version's files by name and SHA-256. `VERSION`'s are what the tables are made of; 15.0.0's
 # (Go 1.26's, which std::regex's differential runs) are read only by `--changed-since`, 16.0.0's
@@ -64,6 +74,10 @@ PINS = {
         'PropList.txt': 'f438f532e8737bb8a2702126cdf9c4af5e357c58c7acf9d9eb2fc7c1a1d955d6',
         'DerivedCoreProperties.txt': '09c928886a178fcafd93c29e4bd59073a058e5a100b716d425cb563ab50f68c9',
         'PropertyValueAliases.txt': '06c4c8eaf7b0bf34abe73b113da1215bd784ac254d4c223600b90267caa4bbbd',
+        'EastAsianWidth.txt': 'a0cf29eacd00cfcaec4381c6b7c281685f18dbb4e7ff82b4076ccb342ca839aa',
+        'auxiliary/GraphemeBreakProperty.txt': '0839dcb79e4ac639ecd538b1abf7c9d22e3f9dd265b7e182d33627aa4d75b45a',
+        'auxiliary/GraphemeBreakTest.txt': 'b0cf047ee94485bbdc846de2b902f5f8a815f6b674f9d04223cddadd91c9df31',
+        'emoji/emoji-data.txt': '80d00f8e616a0ef27fd6b8de3b758c06383b5d917e2977709578e68baf733bf1',
     },
     '15.0.0': {
         'UnicodeData.txt': '806e9aed65037197f1ec85e12be6e8cd870fc5608b4de0fffd990f689f376a73',
@@ -97,17 +111,23 @@ def fetch(version, directory=None):
     for name, digest in PINS[version].items():
         path = directory / name
         if not path.exists():
+            path.parent.mkdir(parents=True, exist_ok=True)
             with urllib.request.urlopen(f'https://www.unicode.org/Public/{version}/ucd/{name}') as response:
                 path.write_bytes(response.read())
         got = hashlib.sha256(path.read_bytes()).hexdigest()
         if got != digest:
             sys.exit(f'{path}: SHA-256 {got}, want {digest} (Unicode {version})')
         first = path.read_text(encoding='utf-8').split('\n', 1)[0]
+        stem = Path(name).stem
         if name == 'ReadMe.txt':
             if f'final data files for version {version} ' not in path.read_text(encoding='utf-8').replace('\n', ' '):
                 sys.exit(f'{path}: not the final release of Unicode {version}')
-        elif first.startswith('# ') and first != f'# {name[:-4]}-{version}.txt':
-            sys.exit(f'{path}: header {first!r}, want the final {name[:-4]}-{version}.txt')
+        elif name.startswith('emoji/'):
+            # Emoji files name the version on a line of their own.
+            if f'\n# Version: {version}\n' not in path.read_text(encoding='utf-8'):
+                sys.exit(f'{path}: not the emoji data of Unicode {version}')
+        elif first.startswith('# ') and first != f'# {stem}-{version}.txt':
+            sys.exit(f'{path}: header {first!r}, want the final {stem}-{version}.txt')
     return directory
 
 
@@ -215,10 +235,11 @@ def records(ucd, category):
     return out
 
 
-def three_levels(values):
+def three_levels(values, first=CATEGORIES.index('Cn')):
     """`values`, one per code point, as a table of three levels, the smallest of the splits tried:
-    (high shift, low shift, the levels' items, each level's item width in bytes, the values)."""
-    distinct = {CATEGORIES.index('Cn'): 0}  # value 0 is what a code point past U+10FFFF reads
+    (high shift, low shift, the levels' items, each level's item width in bytes, the values).
+    `first` is the value numbered 0."""
+    distinct = {first: 0}  # value 0 is what a code point past U+10FFFF reads
     ids = [distinct.setdefault(v, len(distinct)) for v in values]
     assert len(distinct) <= 256
     best = None
@@ -342,6 +363,7 @@ def load(ucd):
         'aliases': aliases,
         'simple_fold': simple_fold,
         'print': to_ranges(printable),
+        'graphemes': grapheme_table(ucd, category),
     }
 
 
@@ -457,6 +479,104 @@ def render_unicode(t):
     return ''.join(out)
 
 
+# Grapheme_Cluster_Break's values, in the order of the C runtime's `KOVA_GB_` names, and
+# Indic_Conjunct_Break's.
+GRAPHEME_BREAKS = ['Other', 'CR', 'LF', 'Control', 'Extend', 'ZWJ', 'Regional_Indicator', 'Prepend',
+                   'SpacingMark', 'L', 'V', 'T', 'LV', 'LVT']
+CONJUNCT_BREAKS = ['None', 'Consonant', 'Extend', 'Linker']
+# A cluster record's fields, by their bits: the break class, the conjunct break, whether it is
+# Extended_Pictographic, its columns.
+GB_CLASS, GB_INCB, GB_PICTOGRAPHIC, GB_COLUMNS = 0xF, 0x30, 0x40, 0x180
+GB_INCB_SHIFT, GB_COLUMNS_SHIFT = 4, 7
+
+
+def grapheme_table(ucd, category):
+    """Each code point's record for grapheme clusters and widths, as a table of three levels.
+    Columns: 0 for a control (Cc), a format character (Cf), a nonspacing or enclosing mark (Mn,
+    Me) or a variation selector; 2 for East Asian Wide or Fullwidth, or Emoji_Presentation; else 1."""
+    def values(path, prop=None):
+        out = {}
+        for fields in lines(path):
+            if prop is None or fields[1] == prop:
+                for c in code_points(fields[0]):
+                    out[c] = fields[-1] if prop is None or len(fields) > 2 else True
+        return out
+
+    breaks = values(ucd / 'auxiliary/GraphemeBreakProperty.txt')
+    conjunct = values(ucd / 'DerivedCoreProperties.txt', 'InCB')
+    pictographic = values(ucd / 'emoji/emoji-data.txt', 'Extended_Pictographic')
+    presentation = values(ucd / 'emoji/emoji-data.txt', 'Emoji_Presentation')
+    east_asian = values(ucd / 'EastAsianWidth.txt')
+    selectors = property_set(ucd / 'PropList.txt', 'Variation_Selector')
+    out = []
+    for c in range(MAX_RUNE + 1):
+        if east_asian.get(c) in ('W', 'F') or c in presentation:
+            columns = 2
+        elif category[c] in ('Cc', 'Cf', 'Mn', 'Me') or c in selectors:
+            columns = 0
+        else:
+            columns = 1
+        out.append(GRAPHEME_BREAKS.index(breaks.get(c, 'Other'))
+                   | CONJUNCT_BREAKS.index(conjunct.get(c, 'None')) << GB_INCB_SHIFT
+                   | (GB_PICTOGRAPHIC if c in pictographic else 0) | columns << GB_COLUMNS_SHIFT)
+    # Width's rule counts a pair of regional indicators 2; each is Emoji_Presentation, so the
+    # record says it and the runtime has no rule of its own for it.
+    assert all(c in presentation for c in range(0x1F1E6, 0x1F200))
+    # The runtime reads GB9c's `Linker Extend*` within a cluster: every InCB=Extend joins the one
+    # before it (GB9).
+    assert all(breaks.get(c) in ('Extend', 'ZWJ') for c, v in conjunct.items() if v == 'Extend')
+    return three_levels(out, first=1 << GB_COLUMNS_SHIFT)
+
+
+def c_array(kind, name, values):
+    body = []
+    for i in range(0, len(values), 24):
+        body.append('    ' + ', '.join(str(v) for v in values[i:i + 24]) + ',')
+    return (f'static const {kind} {name}[{len(values)}] __attribute__((unused)) = {{\n'
+            + '\n'.join(body) + '\n};\n')
+
+
+def render_runtime(t):
+    """The C runtime's header of grapheme cluster records (`graphemes.h` reads them)."""
+    high, low_shift, top, mid, low, top_width, mid_width, values = t['graphemes']
+    per = high - low_shift
+    # The C reader indexes with no check, for any code point to U+10FFFF: each level's numbers
+    # stay inside the next level.
+    assert len(top) == (MAX_RUNE >> high) + 1 and max(top) < len(mid) >> per
+    assert max(mid) < len(low) >> low_shift and max(low) < len(values)
+    kind = {1: 'uint8_t', 2: 'uint16_t'}
+    out = [f'// Unicode {VERSION} records of each code point for grapheme clusters (UAX #29) and the columns\n'
+           '// text takes, which `graphemes.h` reads: interpolation\'s widths and `std::unicode`\'s\n'
+           '// `graphemes`, `width` and `truncate`. Generated from the Unicode Character Database by\n'
+           '// the one generator of std\'s Unicode tables, at one version for all, with `std::unicode`\'s\n'
+           '// own tables. Don\'t edit: change the generator and rerun it.\n//\n'
+           + LICENCE + '\n',
+           '// Grapheme_Cluster_Break, a record\'s bits `KOVA_GB_CLASS`.\n',
+           'enum {\n']
+    for i, name in enumerate(GRAPHEME_BREAKS):
+        spelled = {'Regional_Indicator': 'RI', 'SpacingMark': 'SPACING_MARK'}.get(name, name.upper())
+        out.append(f'    KOVA_GB_{spelled} = {i},\n')
+    out.append('};\n\n// Indic_Conjunct_Break, a record\'s bits `KOVA_GB_INCB`.\nenum {\n')
+    for i, name in enumerate(CONJUNCT_BREAKS):
+        out.append(f'    KOVA_INCB_{name.upper()} = 0x{i << GB_INCB_SHIFT:X},\n')
+    out.append('};\n\n')
+    out.append('// A record: its break class, conjunct break, whether it is Extended_Pictographic, and its\n'
+               '// columns (0, 1 or 2) from bit `KOVA_GB_COLUMNS_SHIFT`.\n')
+    out.append(f'#define KOVA_GB_CLASS 0x{GB_CLASS:X}u\n#define KOVA_GB_INCB 0x{GB_INCB:X}u\n'
+               f'#define KOVA_GB_PICTOGRAPHIC 0x{GB_PICTOGRAPHIC:X}u\n#define KOVA_GB_COLUMNS_SHIFT {GB_COLUMNS_SHIFT}\n\n')
+    out.append(c_array(kind[top_width], 'kova_gb_top', top))
+    out.append(c_array(kind[mid_width], 'kova_gb_mid', mid))
+    out.append(c_array('uint8_t', 'kova_gb_low', low))
+    out.append(c_array('uint16_t', 'kova_gb_records', values))
+    out.append(f'\n// The record of `cp`, at most U+10FFFF: its bits from {high} up choose a block of `kova_gb_mid`, the\n'
+               f'// next {per} a block of `kova_gb_low`, the last {low_shift} its number in `kova_gb_records`.\n')
+    out.append('KOVA_FN unsigned kova_grapheme_record(uint32_t cp) {\n')
+    out.append(f'    const unsigned at = ((unsigned)kova_gb_top[cp >> {high}] << {per}) | ((cp >> {low_shift}) & 0x{(1 << per) - 1:X});\n')
+    out.append(f'    return kova_gb_records[kova_gb_low[((unsigned)kova_gb_mid[at] << {low_shift}) | (cp & 0x{(1 << low_shift) - 1:X})]];\n')
+    out.append('}\n')
+    return ''.join(out)
+
+
 def render_regex(t):
     ranges = []
     spans = {}
@@ -545,6 +665,7 @@ def render(t):
         UNICODE_OUT: head(f'// Unicode {VERSION} tables of `std::unicode`: each code point\'s category and properties,\n'
                           '// and the full case mappings.\n') + render_unicode(t),
         REGEX_OUT: render_regex(t),
+        RUNTIME_OUT: render_runtime(t),
     }
 
 

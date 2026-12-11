@@ -1627,12 +1627,13 @@ pub const Spec = struct {
     /// `0` before the width, which then has no side: a number is padded with zeros after
     /// its sign and prefix.
     zero: bool = false,
-    /// The least number of characters, each a UTF-8 code point; 0 for no width.
+    /// The least width: of a number, its characters; of other text, the terminal columns it
+    /// takes (`unicode::width`'s); 0 for no width.
     width: u32 = 0,
     /// `w$`: the width is the value of the name `w`, a `usize`.
     width_name: ?*Expr = null,
-    /// `.2`: a float with that many digits after the `.`, or the first characters of a
-    /// string.
+    /// `.2`: a float with that many digits after the `.`, or the longest start of a string of
+    /// whole characters that takes at most that many columns (`unicode::truncate`).
     places: ?u32 = null,
     /// `.p$`: the places are the value of the name `p`, a `usize`.
     places_name: ?*Expr = null,

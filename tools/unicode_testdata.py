@@ -299,9 +299,184 @@ def python_categories(same):
     return [f'{cp:x} {LONG[unicodedata.category(chr(cp))]}' for cp in same[::389]]
 
 
+class Text:
+    """Extended grapheme clusters, read rule by rule from UAX #29 rev 49 (Unicode 18.0.0), each
+    boundary decided by looking back over the text as the rules are written, and the width rule
+    (std::unicode's `width`): a cluster is 2 if it holds an East Asian Wide or Fullwidth or an
+    Emoji_Presentation code point, one followed by U+FE0F, or two regional indicators; 0 if every
+    code point is Cc, Cf, Mn, Me or a variation selector; else 1. A broken unit of UTF-8 is a
+    cluster of its own, 1 wide."""
+
+    def __init__(self, ucd):
+        self.ucd = ucd
+        self.gcb = self.values('auxiliary/GraphemeBreakProperty.txt')
+        self.incb = {cp: f[2] for f in ucd.records('DerivedCoreProperties.txt') if f[1] == 'InCB'
+                     for cp in self.points(f[0])}
+        self.pictographic = ucd.having('emoji/emoji-data.txt', 'Extended_Pictographic')
+        self.presentation = ucd.having('emoji/emoji-data.txt', 'Emoji_Presentation')
+        self.wide = {cp for cp, v in self.values('EastAsianWidth.txt').items() if v in ('W', 'F')}
+        self.selectors = ucd.having('PropList.txt', 'Variation_Selector')
+
+    @staticmethod
+    def points(field):
+        a, _, b = field.partition('..')
+        return range(int(a, 16), int(b or a, 16) + 1)
+
+    def values(self, name):
+        return {cp: f[1] for f in self.ucd.records(name) for cp in self.points(f[0])}
+
+    def cls(self, cp):
+        return 'Control' if cp is None else self.gcb.get(cp, 'Other')
+
+    def joined(self, cps, i):
+        """Whether there is no boundary between `cps[i - 1]` and `cps[i]` (None: a broken unit)."""
+        a, b = self.cls(cps[i - 1]), self.cls(cps[i])
+        if a == 'CR' and b == 'LF':
+            return True                                                        # GB3
+        if a in ('Control', 'CR', 'LF') or b in ('Control', 'CR', 'LF'):
+            return False                                                       # GB4, GB5
+        if a == 'L' and b in ('L', 'V', 'LV', 'LVT'):
+            return True                                                        # GB6
+        if a in ('LV', 'V') and b in ('V', 'T'):
+            return True                                                        # GB7
+        if a in ('LVT', 'T') and b == 'T':
+            return True                                                        # GB8
+        if b in ('Extend', 'ZWJ', 'SpacingMark') or a == 'Prepend':
+            return True                                                        # GB9, GB9a, GB9b
+        if self.incb.get(cps[i]) == 'Consonant':                               # GB9c
+            j = i - 1
+            while j >= 0 and self.incb.get(cps[j]) == 'Extend':
+                j -= 1
+            if j >= 0 and self.incb.get(cps[j]) == 'Linker':
+                return True
+        if cps[i] in self.pictographic and a == 'ZWJ':                         # GB11
+            j = i - 2
+            while j >= 0 and self.cls(cps[j]) == 'Extend':
+                j -= 1
+            if j >= 0 and cps[j] in self.pictographic:
+                return True
+        if a == b == 'Regional_Indicator':                                     # GB12, GB13
+            j = i - 1
+            while j >= 0 and self.cls(cps[j]) == 'Regional_Indicator':
+                j -= 1
+            return (i - 1 - j) % 2 == 1
+        return False                                                           # GB999
+
+    def clusters(self, b):
+        """The clusters of the bytes `b`, as their ends."""
+        us = list(units(b))
+        ends, at = [], 0
+        for k, (_, raw) in enumerate(us):
+            if k > 0 and not self.joined([u[0] for u in us], k):
+                ends.append(at)
+            at += len(raw)
+        return ends + [at] if us else []
+
+    def columns(self, cluster):
+        cps = [cp for cp, _ in units(cluster)]
+        if None in cps:
+            return 1
+        if any(c in self.wide or c in self.presentation for c in cps) or 0xFE0F in cps[1:] \
+                or sum(0x1F1E6 <= c <= 0x1F1FF for c in cps) >= 2:
+            return 2
+        zero = all(self.ucd.gc(c) in ('Cc', 'Cf', 'Mn', 'Me') or c in self.selectors for c in cps)
+        return 0 if zero else 1
+
+    def widths(self, b):
+        start, out = 0, []
+        for end in self.clusters(b):
+            out.append(self.columns(b[start:end]))
+            start = end
+        return out
+
+    def cuts(self, b):
+        """The length of `truncate(b, n)` for each `n` from 0 to its width and one more."""
+        ends, widths = self.clusters(b), self.widths(b)
+        out = []
+        for n in range(sum(widths) + 2):
+            used, cut = 0, 0
+            for end, w in zip(ends, widths):
+                if used + w > n:
+                    break
+                used, cut = used + w, end
+            out.append(cut)
+        return out
+
+
+def break_tests(ucd):
+    """GraphemeBreakTest.txt's texts and the ends of their clusters."""
+    out = []
+    for f in ucd.records('auxiliary/GraphemeBreakTest.txt'):
+        text, ends, at = b'', [], 0
+        for token in f[0].split()[1:]:
+            if token in ('÷', '×'):
+                if token == '÷':
+                    ends.append(at)
+                continue
+            raw = chr(int(token, 16)).encode()
+            text += raw
+            at += len(raw)
+        out.append((text, ends))
+    return out
+
+
+# Texts for width and truncate: what each kind of character takes.
+SAMPLES = ['', 'abc', 'Zoë', 'e\u0301tude', '山田太郎', '東京都', 'ｶﾀｶﾅ', 'ＡＢＣ', '한국어', '\u1100\u1161\u11a8',
+           '\u1100\u1161', '\u1161\u11a8', '👩\u200d💻', '👨\u200d👩\u200d👧\u200d👦', '🇯🇵🇫🇷', '🇯🇵🇫', '🇯',
+           '❤\ufe0f', '❤\ufe0e', '❤', '😀\ufe0e', '#\ufe0f\u20e3', '#\u20e3', '1\ufe0f\u20e3', '👍🏽', '🏽',
+           'a\u0300\u0301\u0302', '\u0301', '\u0915\u094d\u0937\u093f', '\u0915\u094d\u200d\u0937',
+           '\u0915\u093c\u094d\u0924', 'नमस्ते', 'ก\u0e33', '\t\n\r\n', 'a\x1b[31mb', '\x00\x7f\u0085',
+           'soft\u00adhyphen', 'zero\u200bwidth', '\u200d', '\ufe0f', '\u2028', '\u3000', '…', '½',
+           '\u0600\u0661', 'a\u200cb', '\U000e0001\U000e0067', '🏴\U000e0067\U000e0062\U000e0065\U000e006e\U000e0067\U000e007f',
+           '\U0001fa70', '\U00030000', '\U0003fffd', '\U000f0000', 'abcdefgh', 'abcdefgh\u0301', 'abcdefg\u0301h',
+           'abcdefghijklmnop\u0301q', 'abcdefgh\x7fijklmno', 'abcdefghijklmno\t', 'abcdefghijklmnopqrstuvwxyz 0123456789',
+           'abcdefghijklmnopqrst\U0001f469\u200d\U0001f4bb']
+BROKEN_TEXTS = [b'\xff', b'\x80', b'a\xe5\xb1', b'\xe5\xb1\xb1\xe5', b'e\xcc', b'\xf0\x9f\x98a', b'\xed\xa0\x80',
+                b'\xc0\x80\xc3', '👩\u200d'.encode() + b'\xff' + '💻'.encode(), b'a' + '\u0301'.encode() + b'\x80']
+TEXT_POOL = (list('ab Z1\t\n\r\x1b') + ['山', '田', 'ｶ', 'Ａ', '한', '\u1100', '\u1161', '\u11a8', '\u0301', '\u0308',
+             '\u200d', '\ufe0f', '\ufe0e', '\u20e3', '\U0001f1ef', '\U0001f1f5', '\U0001f469', '\U0001f4bb', '\u2764',
+             '\U0001f44d', '\U0001f3fd', '\u0915', '\u094d', '\u0937', '\u093f', '\u00ad', '\u200b', '\u0e01',
+             '\u0e33', '\u0600', '…', 'é', '\U000e0067', '\U0001f3f4', '\u3000', '\u0085', '\u2028', '\u1cf5'])
+
+
+def sample_texts():
+    rng = random.Random(2993)
+    out = [t.encode() for t in SAMPLES] + BROKEN_TEXTS
+    for _ in range(1500):
+        b = bytearray()
+        for _ in range(rng.randint(1, 10)):
+            b += rng.choice(BROKEN) if rng.random() < 0.05 else rng.choice(TEXT_POOL).encode()
+        out.append(bytes(b))
+    for _ in range(1000):
+        out.append(''.join(chr(rng.choice([rng.randint(0, 0x2FFFF), rng.randint(0x1F000, 0x1FAFF), rng.randint(0, 0x3000)]))
+                           for _ in range(rng.randint(1, 6))).encode('utf-8', 'surrogatepass'))
+    for _ in range(300):
+        out.append(bytes(rng.randint(0, 255) for _ in range(rng.randint(1, 8))))
+    return out
+
+
+def text_rows(text):
+    """GraphemeBreakTest's texts, whose clusters the reference must give, then the samples: the
+    text in hex, its clusters' ends, its width, and `truncate`'s length for each width from 0."""
+    rows = []
+    tests = break_tests(text.ucd)
+    for b, ends in tests:
+        if text.clusters(b) != ends:
+            sys.exit(f'the reference splits {b!r} at {text.clusters(b)}, GraphemeBreakTest at {ends}')
+    for b, ends in tests + [(t, text.clusters(t)) for t in sample_texts()]:
+        rows.append(f'{b.hex() or "-"} {",".join(map(str, ends)) or "-"} {sum(text.widths(b))} '
+                    f'{",".join(map(str, text.cuts(b)))}')
+    return len(tests), rows
+
+
 HEAD = ('// Written by tools/unicode_testdata.py from the Unicode Character Database {v} and Python\'s\n'
         '// `unicodedata` ({p}): never edit it by hand. The data is Unicode\'s, under the Unicode\n'
         '// License v3 (Copyright © 1991-2026 Unicode, Inc.), lib/std/unicode/LICENSE-UNICODE.\n\n')
+
+
+HEAD_UCD = ('// Written by tools/unicode_testdata.py from the Unicode Character Database {v}: never edit it\n'
+            '// by hand. The data is Unicode\'s, under the Unicode License v3 (Copyright © 1991-2026\n'
+            '// Unicode, Inc.), lib/std/unicode/LICENSE-UNICODE.\n\n')
 
 
 def files():
@@ -314,6 +489,7 @@ def files():
     check_python_texts(case, same)
     rows, pairs = case_data(case)
     head = HEAD.format(v=VERSION, p=PYTHON_UNICODE)
+    tests, texts_ = text_rows(Text(new))
     return {
         CASES / 'unicode_properties/src/data.kova': head
         + '// A run of code points alike: first, last, category, and `ldsulw` for a letter, a decimal\n'
@@ -333,6 +509,12 @@ def files():
         + f'// What Python\'s `str.lower`, `upper` and `casefold` give a code point, as `CODE_POINTS` does,\n'
         f'// of those {PYTHON_UNICODE} and {VERSION} map alike.\n'
         + raw('PYTHON_CASE', python_case(same)),
+        CASES / 'unicode_text/src/data.kova': HEAD_UCD.format(v=VERSION)
+        + f'// A text in hex (`-` empty), the ends of its extended grapheme clusters (`-` none), its width,\n'
+        f'// and the length of `truncate` of it to each width from 0 to one past its own. The first\n'
+        f'// {tests} are GraphemeBreakTest-{VERSION}.txt\'s, their clusters as it gives them; the rest\n'
+        '// samples, their clusters as UAX #29\'s rules give them, read one by one.\n'
+        + raw('TEXTS', texts_),
     }
 
 

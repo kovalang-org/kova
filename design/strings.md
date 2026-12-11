@@ -86,7 +86,7 @@ Building, a new owned `String` each:
 - **Interpolation, `"${key}: ${value}"`, for one string; `out->append(…)` on a `String` that grows, in a loop.** An interpolation given directly to `String.append` writes straight into `out`, with no string in between. Its `${…}` can't read or borrow `out` (`same-value`), not even for `out.len()`: compute that value into a local before the call, making an owned copy if it borrows `out`. All holes are worked out before any text is written, so a failed `try` in a hole leaves `out` untouched. A string grown by interpolating itself in a loop, `out = "${out}${line}\n"`, warns (`self-interpolation`), with `out->append("${line}\n")` as the fix: each pass copies all of it. `out += x` and `out = out + x` get the same fix. Text built in a `List<u8>` and then made a `String` warns (`text-builder`): build a `String`.
 - **`xs.join(sep)` on any `[]T`**: each item's text, as `${x}` writes it, with `sep` between, `ids.join(", ")`. It reads in order, the items then what goes between, and is on `[]T` because any item has a text.
 - **`s.replace_all(old, new)`**: every match of `old`, left to right, none overlapping. The name says every match: a bare `replace` replaces all of them in Rust, Go and Python and the first in JavaScript. One match is `cut` and interpolation, `"${at.before}${new}${at.after}"`, which handles a missing one.
-- **`s.repeat(n)`**: `s` `n` times, a rule line or an indent. Padding to a width is interpolation's, `${x:<w$}`.
+- **`s.repeat(n)`**: `s` `n` times, a rule line or an indent. Padding to a width is interpolation's, `${x:<w$}`, which counts terminal columns, so `" ".repeat(w - s.len())` misaligns any text with a character of two bytes or more.
 - **`out->append(text)`** adds a string to a `String`, or puts its bytes on a `List<u8>`.
 
 `std::ascii`:
@@ -97,7 +97,7 @@ Building, a new owned `String` each:
 
 ### UTF-8 bytes and code points
 
-**`std::utf8` reads any `[]u8`, a string, list, array or slice, and a broken sequence reads as one U+FFFD per Unicode maximal subpart.** In `"\xe2\x82"` the cut character is one unit of two bytes; in `"\xc0\x80"` neither byte can start a valid sequence, so each is its own unit. Valid text follows Unicode Table 3-7: no overlong form, surrogate, or value past U+10FFFF. Why one rule: every function below, and widths in interpolation, count and replace the same units.
+**`std::utf8` reads any `[]u8`, a string, list, array or slice, and a broken sequence reads as one U+FFFD per Unicode maximal subpart.** In `"\xe2\x82"` the cut character is one unit of two bytes; in `"\xc0\x80"` neither byte can start a valid sequence, so each is its own unit. Valid text follows Unicode Table 3-7: no overlong form, surrogate, or value past U+10FFFF. Why one rule: every function below counts and replaces the same units, and `std::unicode` and interpolation's widths take each as a character of its own, one column wide.
 
 - **`utf8::is_valid(bytes)`** tells valid text (a literal U+FFFD included) from broken input; **`utf8::index_of_invalid(bytes) ?usize`** gives the offset of the first broken unit.
 - **`utf8::count(bytes)`** counts units, not bytes: a decoded code point or one maximal subpart each.
@@ -146,7 +146,7 @@ fn parse(text: String, fields: mut Map<String, String>) String!TaskError in text
   - **A width needs its side**, `${x:<6}` or `${x:>6}`, or `0` for zeros, `${n:06}`. Why: a side taken from the type, numbers right and anything else left, isn't on the line, and `${x:6}` would pad a `?u32` on the left when null and on the right when set.
   - **`x`, `X`, `o` and `b` take an unsigned integer only**; a signed one is converted, `u32(n)` or `u32.wrap(n)` for its bits. Why: C and Rust write a negative number's bits and Go, Zig and Python its sign, `-ff`, so the line can't show which; `0x${n:x}` wrote `0x-ff`.
   - Each option is for its kind of value only (`${n:.2}` of a `u32` doesn't compile, where Rust ignores it); a width or places from a name takes its `$`, `${s:<w$}`, a `usize`; Rust's arguments by position, `1$` and `.*`, don't exist; `?` takes no option but `#`, `x` and `X`.
-  - **A width counts UTF-8 units, not bytes**: `${word:<5}` of `"été"` pads two spaces ([UTF-8 bytes and code points](#utf-8-bytes-and-code-points)).
+  - **A width counts terminal columns, `unicode::width`'s, not bytes or code points**: `${word:<5}` of `"été"` pads two spaces, of `"山田"` one; the fill is written once for each column missing. **`.n` of a string keeps the longest start of whole characters that takes at most `n` columns**, `unicode::truncate`'s: `${"東京都":.5}` is `東京`. Numbers are ASCII, so their widths are their characters. Why columns, where Rust, Go and Python count code points or bytes: interpolation pads only to line text up, and a column is the one count that does ([Interpolation counts columns](unicode.md#interpolation-counts-columns)).
   - **`.2` rounds to the nearest, a tie to even, from the value the float holds exactly**, as C's `printf`, Python and Rust do: `${2.675:.2}` is `2.67`.
   - **`no_dot_zero` drops a whole float's `.0`**, `3` for `3.0`, with the same shortest digits and exponent cutoff: for JSON and CSV writers, without an integer conversion. Why not `g`: it means general formatting, which differs by language.
   - **`#?` writes the literal form over lines, as Rust's `{:#?}`**, the one-line literal form laid out again.
@@ -277,7 +277,7 @@ The first bad byte wins over a short end. Each decoder's alphabet and groups: [T
 
 - **A way to change the interpolation marker in `"""`, as Kotlin's and C#'s `$$"""`.** When `\${` piles up in the cases; adding it breaks nothing.
 - **A mark that leaves a field out of the literal form**, for a secret or a large buffer. Few types need it, and adding it breaks nothing.
-- **`std::unicode`'s graphemes, display width and normalisation** ([Unicode text](unicode.md)).
+- **Normalisation** in `std::unicode` ([Unicode text](unicode.md#not-yet)).
 
 ## Open questions
 
