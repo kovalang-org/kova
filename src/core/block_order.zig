@@ -4,11 +4,12 @@
 //! other blocks come first, its latch last among them, then the header, then
 //! the header's exit. Each iteration then ends in one conditional branch back
 //! to the loop's top, not a test at the top and an unconditional jump back to
-//! it; entering the loop jumps to the test once. And a block that only jumps
-//! on is passed through rather than laid out. Nothing is copied: the test
-//! keeps its instructions and source line, and every check and effect stays
-//! as the graph has it, so only the emitted jumps change (src/design/machine.md,
-//! "Code layout").
+//! it; entering the loop jumps to the test once. An innermost loop is laid
+//! out along its likely path, so that path takes no branch but the one back
+//! to its top (`Paths`). And a block that only jumps on is passed through
+//! rather than laid out. Nothing is copied: the test keeps its instructions
+//! and source line, and every check and effect stays as the graph has it, so
+//! only the emitted jumps change (src/design/machine.md, "Code layout").
 const std = @import("std");
 const G = @import("graph.zig");
 
@@ -161,8 +162,12 @@ fn order(a: std.mem.Allocator, g: *const G.Graph, starts: []const bool, forward:
     }.less);
     const stamp = try a.alloc(u32, n);
     @memset(stamp, none);
+    const is_header = try a.alloc(bool, n);
+    @memset(is_header, false);
+    for (back.items) |edge| is_header[edge[1]] = true;
     const buffer = try a.alloc(u32, count);
     var work: std.ArrayList(u32) = .empty;
+    var paths: ?Paths = null;
     var i: usize = 0;
     while (i < back.items.len) {
         const header = back.items[i][1];
@@ -171,7 +176,6 @@ fn order(a: std.mem.Allocator, g: *const G.Graph, starts: []const bool, forward:
         const latches = back.items[first..i];
         if (header == 0) continue;
         const term = blocks[last[header]].term.?;
-        if (term != .branch) continue;
 
         // The natural loop: what reaches a latch without passing the header.
         stamp[header] = header;
@@ -193,10 +197,26 @@ fn order(a: std.mem.Allocator, g: *const G.Graph, starts: []const bool, forward:
         } else true;
         if (!reducible) continue;
 
-        const yes = @backingInt(forward[@backingInt(term.branch.yes)]);
-        const no = @backingInt(forward[@backingInt(term.branch.no)]);
-        if ((stamp[yes] == header) == (stamp[no] == header)) continue;
-        const exit = if (stamp[yes] == header) no else yes;
+        // Rotated when the header's branch leaves the loop by one side.
+        var exit: u32 = none;
+        if (term == .branch) {
+            const yes = @backingInt(forward[@backingInt(term.branch.yes)]);
+            const no = @backingInt(forward[@backingInt(term.branch.no)]);
+            if ((stamp[yes] == header) != (stamp[no] == header)) exit = if (stamp[yes] == header) no else yes;
+        }
+        const span = out[lo .. hi + 1];
+        const innermost = for (span) |b| {
+            if (b != header and stamp[b] == header and is_header[b]) break false;
+        } else true;
+        if (innermost) {
+            if (paths == null) paths = try .init(a, n);
+            const ctx: Loop = .{ .blocks = blocks, .insts = g.insts.items, .forward = forward, .last = last, .pred_start = pred_start, .stamp = stamp, .header = header };
+            if (try paths.?.arrange(a, ctx, span, pos, exit)) {
+                for (span, lo..) |b, p| pos[b] = @intCast(p);
+                continue;
+            }
+        }
+        if (exit == none) continue;
 
         // The latch that falls into the header: the last in the layout,
         // one that jumps rather than branches if there is one.
@@ -216,7 +236,6 @@ fn order(a: std.mem.Allocator, g: *const G.Graph, starts: []const bool, forward:
 
         // Within the loop's span: its other blocks, the latch, the header,
         // the exit, then what else lay in the span, each in its order.
-        const span = out[lo .. hi + 1];
         var k: usize = 0;
         for (span) |b| if (stamp[b] == header and b != header and b != latch) {
             buffer[k] = b;
@@ -239,6 +258,151 @@ fn order(a: std.mem.Allocator, g: *const G.Graph, starts: []const bool, forward:
     }
     return out;
 }
+
+/// One natural loop: its members are the blocks stamped with its header.
+const Loop = struct {
+    blocks: []const G.Basic,
+    insts: []const G.Inst,
+    forward: []const G.Block,
+    last: []const u32,
+    pred_start: []const u32,
+    stamp: []const u32,
+    header: u32,
+
+    fn in(l: Loop, b: u32) bool {
+        return l.stamp[b] == l.header;
+    }
+
+    fn to(l: Loop, b: G.Block) u32 {
+        return @backingInt(l.forward[@backingInt(b)]);
+    }
+};
+
+/// The likely path through an innermost loop, by the loop's shape alone,
+/// as register assignment weighs its blocks (`liveness.zig`, `blockWeights`):
+/// a branch's side that stays in the loop over one that leaves it, a side
+/// that doesn't call over one that does (Ball and Larus's call heuristic:
+/// the path a loop takes on every trip seldom calls), else the `yes` side,
+/// the arm written first.
+const Paths = struct {
+    /// By block id, each stamped with the header of the loop it was set
+    /// for: placed in the new order; looked at as a side, which `calls`
+    /// then holds the answer of (`sideCalls`).
+    placed: []u32,
+    side: []u32,
+    calls: []bool,
+    hot: std.ArrayList(u32) = .empty,
+    rest: std.ArrayList(u32) = .empty,
+
+    fn init(a: std.mem.Allocator, n: usize) !Paths {
+        const p: Paths = .{ .placed = try a.alloc(u32, n), .side = try a.alloc(u32, n), .calls = try a.alloc(bool, n) };
+        @memset(p.placed, none);
+        @memset(p.side, none);
+        return p;
+    }
+
+    /// Whether `x`, a side of a two-way branch inside the loop, calls: a call
+    /// in it or in what follows it through blocks of one predecessor, up to
+    /// the next such branch. Looked at only where a branch needs it.
+    fn sideCalls(p: *Paths, l: Loop, x: u32) bool {
+        if (p.side[x] == l.header) return p.calls[x];
+        var b = x;
+        const found = while (!hasCall(l, b)) {
+            const next = switch (l.blocks[l.last[b]].term.?) {
+                .jump => |j| l.to(j.to),
+                .branch => |br| next: {
+                    const yes = l.to(br.yes);
+                    const no = l.to(br.no);
+                    if (l.in(yes) == l.in(no)) break :next none;
+                    break :next if (l.in(yes)) yes else no;
+                },
+                else => none,
+            };
+            if (next == none or next == l.header or !l.in(next) or next == x or l.pred_start[next + 1] - l.pred_start[next] != 1) break false;
+            b = next;
+        } else true;
+        p.side[x] = l.header;
+        p.calls[x] = found;
+        return found;
+    }
+
+    /// Whether the machine block `b` starts holds a call. Each block is
+    /// looked at once: only `sideCalls` asks, along paths of one predecessor.
+    fn hasCall(l: Loop, b: u32) bool {
+        var at = b;
+        while (true) {
+            const x = l.blocks[at];
+            for (l.insts[x.start .. x.start + x.count]) |inst| {
+                if (G.effects(inst.op) == .call) return true;
+            }
+            if (x.term.? != .check) return false;
+            at = @backingInt(x.term.?.check.success);
+        }
+    }
+
+    /// The successor the path through `b` likely takes next, or `none`.
+    fn likely(p: *Paths, l: Loop, b: u32) u32 {
+        return switch (l.blocks[l.last[b]].term.?) {
+            .jump => |j| l.to(j.to),
+            .branch => |br| {
+                const yes = l.to(br.yes);
+                const no = l.to(br.no);
+                if (l.in(yes) != l.in(no)) return if (l.in(yes)) yes else no;
+                if (!l.in(yes)) return none;
+                if (yes != no and p.sideCalls(l, yes) and !p.sideCalls(l, no)) return no;
+                return yes;
+            },
+            else => none,
+        };
+    }
+
+    /// Appends the path from `from` through blocks of the loop not placed
+    /// yet, short of the header; returns where it was going next.
+    fn follow(p: *Paths, a: std.mem.Allocator, l: Loop, from: u32, out: *std.ArrayList(u32)) !u32 {
+        var b = from;
+        while (true) {
+            p.placed[b] = l.header;
+            try out.append(a, b);
+            const next = p.likely(l, b);
+            if (next == none or next == l.header or !l.in(next) or p.placed[next] == l.header) return next;
+            b = next;
+        }
+    }
+
+    /// Lays the loop's span out along its likely path. A rotated loop
+    /// (`exit` not `none`): the rest of its blocks, each run along its own
+    /// likely path, then the path from the top to the latch, the header, the
+    /// exit, then what else lay in the span. False, with `span` unchanged,
+    /// when the path from the top doesn't end in a jump or likely branch back
+    /// to the header. A loop not rotated keeps its header first: the path
+    /// from it, the rest, then what else lay in the span.
+    fn arrange(p: *Paths, a: std.mem.Allocator, l: Loop, span: []u32, pos: []const u32, exit: u32) !bool {
+        const header = l.header;
+        const term = l.blocks[l.last[header]].term.?;
+        const top = if (exit == none) header else if (l.to(term.branch.yes) == exit) l.to(term.branch.no) else l.to(term.branch.yes);
+        if (exit != none and top == header) return false;
+        p.hot.clearRetainingCapacity();
+        p.rest.clearRetainingCapacity();
+        p.placed[header] = header;
+        if (try p.follow(a, l, top, &p.hot) != header and exit != none) return false;
+        for (span) |b| if (l.in(b) and p.placed[b] != header) {
+            _ = try p.follow(a, l, b, &p.rest);
+        };
+        var laid = &p.hot;
+        if (exit != none) {
+            try p.rest.appendSlice(a, p.hot.items);
+            try p.rest.append(a, header);
+            laid = &p.rest;
+        } else try p.hot.appendSlice(a, p.rest.items);
+        const lo = pos[span[0]];
+        const exit_in = exit != none and pos[exit] >= lo and pos[exit] < lo + span.len;
+        if (exit_in) try laid.append(a, exit);
+        for (span) |b| if (!l.in(b) and !(exit_in and b == exit)) try laid.append(a, b);
+        std.debug.assert(laid.items.len == span.len);
+        @memcpy(span, laid.items);
+        return true;
+    }
+};
 
 fn addEdge(a: std.mem.Allocator, succ: *std.ArrayList(u32), starts: []const bool, to: G.Block) !void {
     if (starts[@backingInt(to)]) try succ.append(a, @backingInt(to));
@@ -326,6 +490,101 @@ test "nested loops rotate outer first, and a break leaves the inner one" {
         }
     }.of;
     try std.testing.expectEqualSlices(u32, &.{ 0, id(enter), id(body), id(step), id(inner), id(next), id(outer), id(done) }, l.order);
+}
+
+test "an innermost loop's likely path falls through to its latch" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var g = try G.Graph.init(a, .{ .params = &.{ G.word, G.word }, .result = null });
+    // head(i): i < n ? body : done; body: i < k ? ascii : slow (slow calls);
+    // ascii, slow -> join(c); join: c < k ? fast : rare; fast, rare -> head
+    const head = try g.blockWith(&.{G.word});
+    const done = try g.block();
+    const body = try g.block();
+    const slow = try g.block();
+    const ascii = try g.block();
+    const join = try g.blockWith(&.{G.word});
+    const rare = try g.block();
+    const fast = try g.block();
+    const n: G.Value = @fromBackingInt(0);
+    const k: G.Value = @fromBackingInt(1);
+    const zero = try g.emit(G.word, .{ .iconst = 0 });
+    try g.jumpWith(head, &.{zero});
+    g.begin(head);
+    const i = g.param(head, 0);
+    const more = try g.emit(.bool_, .{ .compare = .{ .op = .lt, .operands = .{ i, n } } });
+    g.end(.{ .branch = .{ .cond = more, .yes = body, .no = done } });
+    g.begin(done);
+    g.end(.{ .ret = null });
+    g.begin(body);
+    const small = try g.emit(.bool_, .{ .compare = .{ .op = .lt, .operands = .{ i, k } } });
+    g.end(.{ .branch = .{ .cond = small, .yes = ascii, .no = slow } });
+    g.begin(slow);
+    const decoded = try g.emit(G.word, .{ .call = .{ .callee = @fromBackingInt(0), .args = &.{i}, .site = null } });
+    try g.jumpWith(join, &.{decoded});
+    g.begin(ascii);
+    try g.jumpWith(join, &.{i});
+    g.begin(join);
+    const c = g.param(join, 0);
+    const common = try g.emit(.bool_, .{ .compare = .{ .op = .lt, .operands = .{ c, k } } });
+    g.end(.{ .branch = .{ .cond = common, .yes = fast, .no = rare } });
+    g.begin(rare);
+    const two = try g.emit(G.word, .{ .iconst = 2 });
+    try g.jumpWith(head, &.{try g.emit(G.word, .{ .arithmetic = .{ .op = .add, .operands = .{ i, two } } })});
+    g.begin(fast);
+    const one = try g.emit(G.word, .{ .iconst = 1 });
+    try g.jumpWith(head, &.{try g.emit(G.word, .{ .arithmetic = .{ .op = .add, .operands = .{ i, one } } })});
+    var starts: [9]bool = @splat(true);
+    const l = try layout(a, &g, &starts);
+    const id = struct {
+        fn of(b: G.Block) u32 {
+            return @backingInt(b);
+        }
+    }.of;
+    // The side that calls and the rare latch first, then body, ascii, join,
+    // fast, each falling into the next, the header, its exit.
+    try std.testing.expectEqualSlices(u32, &.{ 0, id(slow), id(rare), id(body), id(ascii), id(join), id(fast), id(head), id(done) }, l.order);
+}
+
+test "a loop tested inside keeps its header first, then its likely path" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var g = try G.Graph.init(a, .{ .params = &.{G.word}, .result = null });
+    // head(i): i < n ? slow : work (slow calls); slow -> head(i + 2);
+    // work: i == n ? done : head(i + 1)
+    const head = try g.blockWith(&.{G.word});
+    const slow = try g.block();
+    const work = try g.block();
+    const done = try g.block();
+    const step = try g.block();
+    const n: G.Value = @fromBackingInt(0);
+    const zero = try g.emit(G.word, .{ .iconst = 0 });
+    try g.jumpWith(head, &.{zero});
+    g.begin(head);
+    const i = g.param(head, 0);
+    const small = try g.emit(.bool_, .{ .compare = .{ .op = .lt, .operands = .{ i, n } } });
+    g.end(.{ .branch = .{ .cond = small, .yes = slow, .no = work } });
+    g.begin(slow);
+    const two = try g.emit(G.word, .{ .call = .{ .callee = @fromBackingInt(0), .args = &.{i}, .site = null } });
+    try g.jumpWith(head, &.{try g.emit(G.word, .{ .arithmetic = .{ .op = .add, .operands = .{ i, two } } })});
+    g.begin(work);
+    const end = try g.emit(.bool_, .{ .compare = .{ .op = .eq, .operands = .{ i, n } } });
+    g.end(.{ .branch = .{ .cond = end, .yes = done, .no = step } });
+    g.begin(done);
+    g.end(.{ .ret = null });
+    g.begin(step);
+    const one = try g.emit(G.word, .{ .iconst = 1 });
+    try g.jumpWith(head, &.{try g.emit(G.word, .{ .arithmetic = .{ .op = .add, .operands = .{ i, one } } })});
+    var starts: [6]bool = @splat(true);
+    const l = try layout(a, &g, &starts);
+    const id = struct {
+        fn of(b: G.Block) u32 {
+            return @backingInt(b);
+        }
+    }.of;
+    try std.testing.expectEqualSlices(u32, &.{ 0, id(head), id(work), id(step), id(slow), id(done) }, l.order);
 }
 
 test "an empty endless loop stays laid out" {
