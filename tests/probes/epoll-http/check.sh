@@ -10,6 +10,9 @@ export XDG_CACHE_HOME="${XDG_CACHE_HOME:-$out/cache}"
 export ASAN_OPTIONS=detect_leaks=1:detect_stack_use_after_return=1:halt_on_error=1
 export UBSAN_OPTIONS=halt_on_error=1
 export TSAN_OPTIONS=halt_on_error=1:atexit_sleep_ms=0:io_sync=0:exitcode=66
+# $CC's defines, forced header and ThreadSanitizer reach the runtime only if the build compiles
+# it from source, not the install's object.
+export KOVA_INTERNAL_RUNTIME_SOURCE=1
 cc="clang -Wall -Wextra -Werror -DKOVA_INTERNAL_IO_EPOLL=1 -D_GNU_SOURCE -include $fixture/vendor/accept_fault.h -Wl,--wrap=epoll_wait,--wrap=mprotect,--wrap=munmap,--wrap=close"
 modes=(release asan tsan)
 if [[ -n ${2:-} ]]; then modes=("$2"); fi

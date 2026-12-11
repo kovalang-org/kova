@@ -33,7 +33,8 @@ if grep -Eq ' kova_io_(hold|held|task_site)' release.syms; then
 fi
 timeout -k 2s 75s "$kova" build --out-dir=. --release "$fixture"
 cp -R "$probe/blocked" .
-CC='clang -DKOVA_INTERNAL_IO_WORKERS=1' timeout -k 2s 75s "$kova" build --out-dir=. ./blocked
+# The worker count reaches a runtime compiled from source, not the install's object.
+KOVA_INTERNAL_RUNTIME_SOURCE=1 CC='clang -DKOVA_INTERNAL_IO_WORKERS=1' timeout -k 2s 75s "$kova" build --out-dir=. ./blocked
 
 export ASAN_OPTIONS=detect_leaks=1:halt_on_error=1
 export UBSAN_OPTIONS=halt_on_error=1

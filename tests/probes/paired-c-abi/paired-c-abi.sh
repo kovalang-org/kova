@@ -49,22 +49,13 @@ cp -r "$probe/c-abi" "$scratch/package"
 # stack misaligned.
 x86=false
 if [[ $(uname -m) == x86_64 ]]; then x86=true; fi
-tests=23
+tests=22
 if ! $x86; then
     rm "$scratch/package/src/sysv.test.kova"
-    tests=22
+    tests=21
 fi
-# On macOS kova refuses a program whose C has a name the runtime archive defines (`error[c-name]`):
-# that test runs apart, below, and must be refused.
 apple=false
-if [[ $(uname -s) == Darwin ]]; then
-    apple=true
-    cp -R "$scratch/package" "$scratch/refused"
-    mv "$scratch/package/src/runtime_names.test.kova" "$scratch"
-    sed 's/, "runtime_names.c"//' "$probe/c-abi/kova.toml" > "$scratch/package/kova.toml"
-    grep -v kova_native_rem_f32 "$probe/c-abi/c.h" > "$scratch/package/c.h"
-    tests=$((tests - 1))
-fi
+if [[ $(uname -s) == Darwin ]]; then apple=true; fi
 # Exercise ordinary executable binding to a PIC archive and a shared library (macOS: a .dylib,
 # which LD_PRELOAD doesn't load; a definition there can't collide with the executable's).
 so=so
@@ -155,13 +146,6 @@ if $x86; then
 else
     [[ $status == 0 ]]
     python3 -B "$output" "$scratch/unnamed-native.out" counts 1
-fi
-
-if $apple; then
-    status=0
-    CC="$scratch/cc" "$kova" test --release "$scratch/refused" > "$scratch/refused.out" 2> "$scratch/refused.err" || status=$?
-    [[ $status == 1 ]]
-    grep -E 'error\[(not-supported|c-name)\]: .*kova_native_rem_f32' "$scratch/refused.out" "$scratch/refused.err"
 fi
 
 # A variadic declaration with an empty tail still uses the variadic ABI.

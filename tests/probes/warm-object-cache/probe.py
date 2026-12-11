@@ -8,7 +8,10 @@ import subprocess
 import sys
 
 # On macOS a build links the install's archives of the runtime and of `std`'s C, so the
-# cache holds the package's objects alone; on Linux it compiles both per build and keeps them.
+# cache holds the package's objects alone; a sanitized build there compiles the runtime and doesn't
+# keep it. On Linux a build compiles `std`'s C and keeps it, and links the install's runtime
+# object but where it compiles the runtime too and keeps it (`runtime`): under a sanitizer, or
+# for another Linux.
 MACOS = sys.platform == 'darwin'
 SHARED_LIBRARY = 'libcache_probe.dylib' if MACOS else 'libcache_probe.so'
 
@@ -60,7 +63,7 @@ def expect_symbols(paths, expected, route):
     assert not missing, f'{route}: cold build did not cache {", ".join(sorted(missing))}'
 
 
-def check(kova, work, target, route, cc, args, *, written=False, runs=True, mixed=True, library=False):
+def check(kova, work, target, route, cc, args, *, written=False, runs=True, mixed=True, library=False, runtime=False):
     out = work / route
     out.mkdir()
     cache = out / 'cache' / 'kova'
@@ -84,7 +87,7 @@ def check(kova, work, target, route, cc, args, *, written=False, runs=True, mixe
     cold_executable = executable()
     if mixed:
         expect_symbols([p for p in cold if p.parent == cache / 'obj' and p.suffix == '.o'],
-                       {'cache_probe_input', 'cache_probe_value', *(() if MACOS else ('kova_native_status',))}, route)
+                       {'cache_probe_input', 'cache_probe_value', *(('kova_native_status',) if runtime and not MACOS else ())}, route)
         expect_symbols([p for p in cold if p.name.startswith('std-') and p.suffix == '.o'],
                        set() if MACOS else {'kova_math_sin'}, route)
     else:
@@ -123,16 +126,17 @@ def main(kova, work, variant):
             if not MACOS and shutil.which('ld.lld'):
                 other = 'linux-arm64' if os.uname().machine == 'x86_64' else 'linux-x86_64'
                 check(kova, work, mixed, 'cross', 'clang', ['build', '--release', f'--target={other}'],
-                      written=True, runs=False)
+                      written=True, runs=False, runtime=True)
         else:
-            check(kova, work, mixed, 'sanitized', 'clang', ['run', '--release', '--sanitize'])
+            check(kova, work, mixed, 'sanitized', 'clang', ['run', '--release', '--sanitize'], runtime=True)
             # The versioned spelling must also reuse the runtime from another temporary directory.
             clang = Path(shutil.which('clang')).resolve()
             if clang.name.startswith('clang-') and clang.name[6:].isdigit():
-                check(kova, work, mixed, 'sanitized-versioned', str(clang), ['run', '--release', '--sanitize'])
-            check(kova, work, mixed, 'thread-sanitized', 'clang', ['run', '--release', '--sanitize=thread'])
-            check(kova, work, mixed, 'written-sanitized', 'clang', ['build', '--release', '--sanitize'], written=True)
-            check(kova, work, mixed, 'tests-sanitized', 'clang', ['test', '--release', '--sanitize'])
+                check(kova, work, mixed, 'sanitized-versioned', str(clang), ['run', '--release', '--sanitize'], runtime=True)
+            check(kova, work, mixed, 'thread-sanitized', 'clang', ['run', '--release', '--sanitize=thread'], runtime=True)
+            check(kova, work, mixed, 'written-sanitized', 'clang', ['build', '--release', '--sanitize'], written=True,
+                  runtime=True)
+            check(kova, work, mixed, 'tests-sanitized', 'clang', ['test', '--release', '--sanitize'], runtime=True)
         return
     if variant != 'library-and-pure':
         raise ValueError(f'unknown warm-object-cache variant: {variant}')
@@ -141,7 +145,7 @@ def main(kova, work, variant):
     check(kova, work, library, 'written-library', 'cc', ['build', '--release'], library=True)
     if not MACOS:  # kova makes sanitized code for Linux alone
         check(kova, work, library, 'written-library-sanitized', 'clang', ['build', '--release', '--sanitize'],
-              library=True)
+              library=True, runtime=True)
     pure = work / 'pure.kova'
     pure.write_text('''import std::math
 

@@ -15,6 +15,13 @@ pub const run_fault = "\nnative program crashed\n";
 // start, so the C objects they share are in its cache and no case's time counts them.
 pub const every_std_c = "KOVA_INTERNAL_EVERY_STD_C";
 
+// Set in a build's environment, a system link for the host's Linux compiles the runtime from its
+// source with the build's C compiler, `$CC`'s flags included, as a sanitized build does, instead
+// of taking the install's object: the native probes whose fixtures reach into the runtime (a
+// define such as `KOVA_INTERNAL_IO_WORKERS`, a header forced in, ThreadSanitizer through `$CC`)
+// set it. No user's `$CC` reaches the runtime without it.
+pub const runtime_source = "KOVA_INTERNAL_RUNTIME_SOURCE";
+
 const std = @import("std");
 const C = @import("../checked.zig");
 

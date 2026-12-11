@@ -161,8 +161,10 @@ fn compileWith(a: Allocator, io: Io, env: *std.process.Environ.Map, out: *Io.Wri
     var object: Io.Writer.Allocating = .init(code);
     // The runtime, under its own names: the install's, macOS's archive or a glibc host's
     // object; else, under a sanitizer, for another Linux or on a host of another C library (a
-    // `kova` built for musl, which carries no glibc object), compiled here from its source.
-    const runtime_obj = if (darwin) |d| d.runtime else if (!cross and runtime != .sanitized and host.libc == .gnu) (try gnuRuntime(a, io, out, target, c_build)) orelse return .failed else compiled: {
+    // `kova` built for musl, which carries no glibc object) or asked for by a probe
+    // (`native_protocol.runtime_source`), compiled here from its source.
+    const shipped_gnu = !cross and runtime != .sanitized and host.libc == .gnu and env.get(native_protocol.runtime_source) == null;
+    const runtime_obj = if (darwin) |d| d.runtime else if (shipped_gnu) (try gnuRuntime(a, io, out, target, c_build)) orelse return .failed else compiled: {
         var runtime_source: Io.Writer.Allocating = .init(a);
         try native_cc.runtimeSource(&runtime_source.writer, sanitizer_mode);
         break :compiled (try ccSupportObject(a, io, out, &cache, try c_build.runtime(a), "native-runtime.c", runtime_source.written())) orelse return .failed;

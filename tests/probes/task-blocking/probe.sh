@@ -160,8 +160,10 @@ fn main(io: std::Io) u8 {
 }
 KOVA
 # Pin the ordinary, checking-heap and ASan runs to one dispatcher.
-# TSan selects Clang itself and uses the runtime's default worker count.
+# TSan selects Clang itself and uses the runtime's default worker count. The count reaches
+# the runtime only if the build compiles it from source, not the install's object.
 export CC='clang -DKOVA_INTERNAL_IO_WORKERS=1 -Qunused-arguments'
+export KOVA_INTERNAL_RUNTIME_SOURCE=1
 env -u KOVA_PROBE_HOP "${kova%/*}/kova-threads" run "$scratch"
 if [[ $(uname -s) == Darwin ]]; then
     # macOS's runtime has the thread backend alone, whose blocking calls run where

@@ -29,7 +29,6 @@ int takes(const void *, const char *, const void *);
 void dispose(void *);
 
 __attribute__((visibility("hidden"))) int hidden_symbol(void);
-float kova_native_rem_f32(float, float);
 
 int va_banks(int, ...);
 double va_mix(int, ...);
