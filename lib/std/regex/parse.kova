@@ -11,10 +11,9 @@ import std::utf8
 // The longest pattern read, in bytes.
 const MAX_PATTERN_BYTES: usize = 1 << 20
 // The tallest tree, counting each operator a level: Go's figure, which the simplifier and the
-// printer, which recurse, stay well inside on a task's stack.
+// printer, which recurse, stay well inside on a task's stack. A repeat count has no limit of its
+// own: the program's budget below bounds it.
 const MAX_HEIGHT: u32 = 1000
-// The largest repeat count, and the largest product of nested repeat counts.
-const MAX_REPEAT: i32 = 1000
 // The most instructions the program of a pattern may take, worked out from its tree before
 // it is compiled, as Go's parser does: the program's budget in instructions. The compiler
 // checks the program it makes against the budget itself.
@@ -196,6 +195,11 @@ fn (p: mut Parser)->calc_size(re: u32, force: bool) i64 {
     }
     if size < 1 {
         size = 1
+    }
+    // Past the budget is past it: kept just past, a size can't overflow in a parent, however
+    // large the counts of the repeats above.
+    if size > MAX_PROGRAM_SIZE {
+        size = MAX_PROGRAM_SIZE + 1
     }
     p.size->put(re, size)
     return size
@@ -390,40 +394,7 @@ fn (p: mut Parser)->repeat(
     rep.subs->push(sub)
     p.stack[n - 1] = re
     try p->check_limits(re)
-    if op == Op.Repeat && (min >= 2 || max >= 2) && !p.repeat_is_valid(re, MAX_REPEAT) {
-        return syntax_error(src, before, after, SyntaxErrorKind.RepeatSize)
-    }
     return after
-}
-
-// Whether the repetition `re` with the repetitions inside it makes at most `n` copies of the
-// innermost thing. It walks the tree again for each repetition, so to keep the parser from
-// going quadratic it is called only where `min` or `max` is 2 or more: such nesting stops
-// within 10 levels, so each subtree is walked at most 10 times.
-fn (p: Parser).repeat_is_valid(re: u32, n_in: i32) bool {
-    var n: i32 = n_in
-    let node: Node = p.node(re)
-    if node.op == Op.Repeat {
-        var m: i32 = node.max
-        if m == 0 {
-            return true
-        }
-        if m < 0 {
-            m = node.min
-        }
-        if m > n {
-            return false
-        }
-        if m > 0 {
-            n /= m
-        }
-    }
-    for sub in node.subs {
-        if !p.repeat_is_valid(sub, n) {
-            return false
-        }
-    }
-    return true
 }
 
 // The nodes on top of the stack above the topmost `|` or `(`, taken off it.
@@ -1722,13 +1693,12 @@ fn parse(src: String, flags: u16) Regexp!SyntaxError {
                     try p->literal(u32('{'))
                     t += 1
                 } else {
-                    if (
-                        spec.min < 0
-                        || spec.min > MAX_REPEAT
-                        || spec.max > MAX_REPEAT
-                        || (spec.max >= 0 && spec.min > spec.max)
-                    ) {
-                        // Numbers were too big, or max is present and min > max.
+                    if spec.min < 0 {
+                        // A number too big to read: past the program's budget, as any count
+                        // past some 2.8 million is.
+                        return syntax_error(src, t, spec.rest, SyntaxErrorKind.TooLarge)
+                    }
+                    if spec.max >= 0 && spec.min > spec.max {
                         return syntax_error(src, t, spec.rest, SyntaxErrorKind.RepeatSize)
                     }
                     let after: usize = try p->repeat(

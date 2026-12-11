@@ -1,43 +1,70 @@
-// A repeat count is at most 1000, and so is the product of the counts of repeats nested in
-// one another.
+// A repeat count has no limit of its own: the program's size bounds it, and the simplified tree
+// keeps a bounded repeat's optional copies as one node, which the compiler unrolls, so a short
+// pattern with a large count takes no more tree than it has text, nor stack to walk it.
 import std::regex
 import std::testing
 
-fn refused(pattern: String) regex::SyntaxError {
-    let re: regex::Regexp!regex::SyntaxError = regex::parse(pattern, regex::PERL)
+fn refused(pattern: String, kind: regex::SyntaxErrorKind) regex::SyntaxError {
+    let re: regex::Regex!regex::SyntaxError = regex::Regex.compile(pattern)
     if re.error == null {
-        panic("\"${pattern}\" parsed")
+        panic("\"${pattern}\" compiled")
     }
-    testing::expect_eq(re.error.kind, regex::SyntaxErrorKind.RepeatSize)
+    testing::expect_eq(re.error.kind, kind)
     return re.error
 }
 
-test "counts of 1000 parse" {
-    for pattern in ["a{1000}", "a{0,1000}", "a{1000,}", "(a{10}){100}", "((a{2}){20}){25}"] {
-        let re: regex::Regexp!regex::SyntaxError = regex::parse(pattern, regex::PERL)
-        if re.error != null {
-            panic("\"${pattern}\": ${re.error}")
-        }
-    }
-}
-
-test "a count past 1000 is refused at the repeat" {
-    let e: regex::SyntaxError = refused("ab{1001}")
-    testing::expect_eq(e.at, 2)
-    testing::expect_eq(e.text, "{1001}")
-    testing::expect_eq(refused("a{0,1001}").text, "{0,1001}")
-    testing::expect_eq(refused("a{1001,}").text, "{1001,}")
-    testing::expect_eq(refused("a{2,1}").text, "{2,1}")
-    testing::expect_eq(refused("a{99999999999}").text, "{99999999999}")
-    testing::expect_eq(
-        "${e}",
-        "a repeat count past 1000, or a minimum past the maximum at byte 2 of the pattern: `{1001}`; write a count from 0 to 1000, the smaller first, `{2,5}`, with the counts of repeats inside a repeat multiplying to 1000 at most",
+test "counts past 1000 compile and match" {
+    let a: regex::Regex = try regex::Regex.compile("a{1001}")
+    testing::expect(a.matches_whole("a".repeat(1001)))
+    testing::expect(!a.matches_whole("a".repeat(1000)))
+    let range: regex::Regex = try regex::Regex.compile("b(?:xy){2,5000}c")
+    testing::expect(!range.found_in("bxyc"))
+    testing::expect(range.matches_whole("b${"xy".repeat(5000)}c"))
+    testing::expect(!range.matches_whole("b${"xy".repeat(5001)}c"))
+    let lazy: regex::Regex = try regex::Regex.compile("x(?:ab){0,3000}?")
+    testing::expect_eq(lazy.first_match("xabab"), regex::Match{ text: "x", start: 0, end: 1 })
+    let nested: regex::Regex = try regex::Regex.compile(
+        "((((((((((x{2}){2}){2}){2}){2}){2}){2}){2}){2}){2})",
     )
+    testing::expect(nested.matches_whole("x".repeat(1024)))
+    testing::expect(!nested.matches_whole("x".repeat(1023)))
 }
 
-test "nested counts multiplying past 1000 are refused at the outer repeat" {
-    let e: regex::SyntaxError = refused("(a{10}){101}")
-    testing::expect_eq(e.at, 7)
-    testing::expect_eq(e.text, "{101}")
-    testing::expect_eq(refused("((a{2}){20}){26}").text, "{26}")
+test "a bounded repeat of 1024, as in a token pattern, finds the token" {
+    let token: regex::Regex = try regex::Regex.compile(
+        r"\b(ya29\.[0-9A-Za-z_-]{20,1024})(?:[^0-9A-Za-z_-]|$)",
+    )
+    let key: String = "ya29.${"A1b2-C3d4_".repeat(30)}"
+    let text: String = "token = \"${key}\"\n"
+    let m: ?regex::Match = token.first_match(text)
+    testing::expect_eq(m, regex::Match{ text: "${key}\"", start: 9, end: 9 + key.len() + 1 })
+    testing::expect(!token.found_in("ya29.${"x".repeat(19)} "))
+    testing::expect(!token.found_in("ya29.${"x".repeat(1025)} "))
+}
+
+test "the largest short patterns are refused as too large, or compile" {
+    // A program of 32 MiB at most: 2,796,202 instructions, two for each optional `a`.
+    let e: regex::SyntaxError = refused("a{0,1400000}", regex::SyntaxErrorKind.TooLarge)
+    testing::expect_eq(e.at, 1)
+    refused("((a{0,999}){0,999}){0,999}", regex::SyntaxErrorKind.TooLarge)
+    refused("(?:(?:){999999}){999999}", regex::SyntaxErrorKind.TooLarge)
+    refused("a{2800000,}", regex::SyntaxErrorKind.TooLarge)
+    let big: regex::Regex = try regex::Regex.compile("a{0,1390000}")
+    testing::expect(big.matches_whole("a".repeat(1000)))
+    // A copy that matches the empty text, 400,000 deep, before an inner literal: the walk that
+    // decides whether to search for `xyz` first reads the repeat as one node.
+    let deep: regex::Regex = try regex::Regex.compile("(?:a*b?){0,400000}xyz")
+    testing::expect_eq(deep.first_match("--abxyz"), regex::Match{ text: "abxyz", start: 2, end: 7 })
+}
+
+test "a count too big to read is too large, and a minimum past the maximum is refused" {
+    let e: regex::SyntaxError = refused("ab{99999999999}", regex::SyntaxErrorKind.TooLarge)
+    testing::expect_eq(e.at, 2)
+    testing::expect_eq(e.text, "{99999999999}")
+    let r: regex::SyntaxError = refused("ab{5,2}", regex::SyntaxErrorKind.RepeatSize)
+    testing::expect_eq(r.text, "{5,2}")
+    testing::expect_eq(
+        "${r}",
+        "a repeat whose minimum is past its maximum at byte 2 of the pattern: `{5,2}`; write the smaller count first, `{2,5}`",
+    )
 }

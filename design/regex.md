@@ -126,13 +126,13 @@ RE2's, as Go parses it: `.`; classes `[abc]`, `[^a-z]`, `[[:alpha:]]`, `\pL`, `\
 
 ## Limits
 
-`Regex.compile` reads text from outside, and a program stops on memory exhaustion or a stack overflow, so every bound on a pattern is a `SyntaxError` (and a panic from `new`), never a crash. The parser is a stack machine that doesn't recurse on a pattern's nesting; what does recurse on the tree (factoring an alternation's common prefixes, the simplifier, the printer) is bounded by the nesting limit, and the worst pattern of 1 MiB takes under 5 MiB of stack in a development build and 2 MiB in a release build, inside Linux's default 8 MiB.
+`Regex.compile` reads text from outside, and a program stops on memory exhaustion or a stack overflow, so every bound on a pattern is a `SyntaxError` (and a panic from `new`), never a crash. The parser is a stack machine that doesn't recurse on a pattern's nesting; what does recurse on the tree (factoring an alternation's common prefixes, the simplifier, the printer, the inner literal's tests) is bounded by the nesting limit, and the worst pattern of 1 MiB takes under 5 MiB of stack in a development build and 2 MiB in a release build, inside Linux's default 8 MiB. A counted repeat costs memory only in the program: the simplifier keeps a bounded repeat's optional copies as one node, `x{2,5}` as `x x x{0,3}`, which the compiler unrolls into the nested `(x(x(x)?)?)?` as it makes the program (Rust's regex compiles counts the same way), so the simplified tree is about as deep and as large as the parsed one. Go's simplifier writes the nest out, two nodes a copy: with that simplifier and Go's count limit lifted, the 15 bytes `(?:a*b?){0,400000}xyz` ran out of stack here in the inner literal's test, which recursed down the nest, and 1,300 `a{0,1000}` (12 KB) took 0.4 s and 400 MB to make. Making a program at the size limit now takes under 80 MB (`a{0,1390000}` 50 MB, `(?:a*b?){0,400000}xyz` 48 MB, 1,300 `a{0,1000}` 49 MB, `a{2796200}` 73 MB, 0.03 to 0.12 s, max RSS, release); the first search adds the tables of NFA simulation and of the one-pass engine, some 70 to 100 bytes an instruction: 240 MB in all for `a{0,1390000}`, 320 MB for `^(a){0,690000}$` read with its groups.
 
 | Bound | Value | Kind |
 |---|---|---|
 | Pattern length | 1 MiB | `TooLong` |
 | Nesting of groups and operators | 1,000 levels (Go's) | `TooDeep` |
-| A repeat count, and the product of nested ones | 1,000 (Go's) | `RepeatSize` |
+| A repeat count | none of its own: the program size below bounds it, so `a{0,1390000}` compiles and `a{0,1400000}` is too large; a count of ten digits or more is too large to read. Go and RE2 cap a count, and the product of nested ones, at 1,000, which refuses real patterns (a secret scanner's `[0-9A-Za-z_-]{20,1024}`); Rust's regex, as here, has only size limits | `TooLarge` |
 | Program size | 32 MiB: its instructions, 12 bytes each, so 2,796,202 at most, the bitsets of the classes its instructions take, and its alphabet; worked out from the tree as Go's parser does (a repeat multiplies), then checked as the program is made | `TooLarge` |
 | Code points in the pattern's literals and range bounds in its classes, in all | 4,194,304 (16 MiB) | `TooLarge` |
 | Capturing groups | 32 | `TooManyGroups` |
@@ -193,6 +193,7 @@ The dry run: 24 writers given only the API wrote a log scanner (its per-line fun
 | Perl syntax: backreferences, lookaround | Ties `std` to a backtracker and gives up the linear bound; the syntax is the lasting choice, the engine isn't |
 | DFAs built whole when the pattern is made (the first version) | 25 ms to make rebar's date pattern and 100 ms to give up on one past the budget, a thousand times Go's compile; a pattern past the budget ran by NFA simulation on every text |
 | A program over bytes, as RE2 and Rust | Go's front end and compiler are over code points and carry over as they are; neither choice changes the syntax or the API |
+| Go's simplified tree, a repeat's copies written out, with its nodes charged to a budget | A node of the tree takes some 150 bytes against an instruction's 12, so a budget would refuse patterns whose program fits, or allow ten times the program's memory; and every walk of the tree would need a stack of its own |
 
 ### Not yet
 

@@ -3,7 +3,7 @@
 // LICENSE-GO beside this file.
 // SPDX-License-Identifier: BSD-3-Clause AND Apache-2.0 WITH LLVM-exception
 
-// Simplification: a tree with no counted repetition.
+// Simplification: a tree whose only counted repetition is `x{0,k}`, as deep as the pattern.
 
 // Adds a node of `op` with `flags` and the one subexpression `sub`, and gives its position.
 fn (t: mut Regexp)->add(op: Op, flags: u16, subs: []u32) u32 {
@@ -14,10 +14,11 @@ fn (t: mut Regexp)->add(op: Op, flags: u16, subs: []u32) u32 {
     return u32(t.nodes.len() - 1)
 }
 
-// A tree equivalent to the subtree at `at` but with no counted repetition, and simpler
-// otherwise where it can be: `(?:a+)+` becomes `a+`. It runs as the original, but printed it
-// doesn't parse back to the same tree, since a group may be copied or dropped: `(x){1,2}`
-// becomes `(x)(x)?`, both groups capturing as group 1. The result is added to the tree's
+// A tree equivalent to the subtree at `at` with no counted repetition but `x{0,k}` (`k` 2 or
+// more, which the compiler makes as `(x(x(x)?)?)?`), and simpler otherwise where it can be:
+// `(?:a+)+` becomes `a+`. It runs as the original, but printed it doesn't parse back to the
+// same tree, since a group may be copied or dropped: `(x){1,2}` becomes `(x)(x)?`, both groups
+// capturing as group 1. The result is added to the tree's
 // nodes and may share them with the original, or be it. The functions this one recurses
 // through keep their frames small: the work of each operator is in a function of its own.
 fn (t: mut Regexp)->simplify(at: u32) u32 {
@@ -75,7 +76,7 @@ fn (t: mut Regexp)->copy_with_subs(at: u32, subs: own List<u32>) u32 {
     return u32(t.nodes.len() - 1)
 }
 
-// The repetition at `at`, of the simplified `sub`, with no counted repetition.
+// The repetition at `at`, of the simplified `sub`, with no counted repetition but `x{0,k}`.
 fn (t: mut Regexp)->simplify_repeat(at: u32, sub: u32) u32 {
     let min: i32 = t.nodes[usize(at)].min
     let max: i32 = t.nodes[usize(at)].max
@@ -103,19 +104,25 @@ fn (t: mut Regexp)->simplify_repeat(at: u32, sub: u32) u32 {
         return sub
     }
     // General case: x{n,m} means n copies of x and m copies of x?. The machine does less work
-    // if the final m copies nest, so x{2,5} = xx(x(x(x)?)?)?
+    // if the final m copies nest, so x{2,5} = xx(x(x(x)?)?)?, written x x x{0,3}: the nest
+    // stays one node, which the compiler unrolls, so the tree is no deeper than the pattern
+    // and its optional copies take one node whatever their count.
 
     // Build the leading prefix: xx.
     var prefix: List<u32> = List<u32>.new()
     for _ in 0..<min {
         prefix->push(sub)
     }
-    // Build and attach the suffix: (x(x(x)?)?)?
+    // Build and attach the suffix: x{0,3}, or x? for one.
     if max > min {
-        var suffix: u32 = t->simplify1(Op.Quest, flags, sub, null)
-        for _ in (min + 1)..<max {
-            let nre2: u32 = t->add(Op.Concat, 0, [sub, suffix])
-            suffix = t->simplify1(Op.Quest, flags, nre2, null)
+        let suffix: u32
+        if max - min == 1 || t.nodes[usize(sub)].op == Op.EmptyMatch {
+            suffix = t->simplify1(Op.Quest, flags, sub, null)
+        } else if min == 0 && sub == t.nodes[usize(at)].subs[0] {
+            return at
+        } else {
+            suffix = t->add(Op.Repeat, flags, [sub])
+            t.nodes[usize(suffix)].max = max - min
         }
         if min == 0 {
             return suffix

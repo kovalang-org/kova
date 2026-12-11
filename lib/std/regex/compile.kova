@@ -7,9 +7,10 @@ import std
 import std::utf8
 
 // The compiler: a simplified tree to a program of instructions over code points, as Go's.
-// Where Go recurses on the tree, this walks it with a stack of its own, since a simplified
-// tree can be some 3000 levels deep. A rune instruction names a set of code points here; the
-// alphabet then turns each set into the classes it accepts.
+// Where Go recurses on the tree, this walks it with a stack of its own. A counted repeat the
+// simplifier keeps, `x{0,k}`, is unrolled here into `k` copies of `x`'s program. A rune
+// instruction names a set of code points here; the alphabet then turns each set into the
+// classes it accepts.
 
 // What an instruction does.
 enum InstOp implements std::Equality {
@@ -280,11 +281,13 @@ fn (c: mut Compiler)->class_set(at: u32, ranges: []u32) u32 {
     return set
 }
 
-// A node being compiled: its children compiled so far, and what they make together.
+// A node being compiled: its children compiled so far, and what they make together; for
+// `x{0,k}`, the copies of `x` compiled so far, and the last one's exits in `rest`.
 struct Frame {
     at: u32,
     next: u32,
     acc: Frag,
+    rest: Frag,
 }
 
 const ANY_RUNE_NOT_NL: [4]u32 = [0, 0x09, 0x0B, MAX_RUNE]
@@ -294,7 +297,7 @@ const ANY_RUNE: [2]u32 = [0, MAX_RUNE]
 // `Match`, or `TooLarge` once its instructions pass the budget.
 fn (c: mut Compiler)->compile(t: Regexp, root: u32) u32!SyntaxError {
     var frames: List<Frame> = List<Frame>.new()
-    frames->push(Frame{ at: root, next: 0, acc: NO_FRAG })
+    frames->push(Frame{ at: root, next: 0, acc: NO_FRAG, rest: NO_FRAG })
     var done: Frag = NO_FRAG
     for frames.len() > 0 {
         if c.insts.len() * INST_BYTES > MAX_PROGRAM_BYTES {
@@ -307,20 +310,35 @@ fn (c: mut Compiler)->compile(t: Regexp, root: u32) u32!SyntaxError {
         if next == 0 && n.op == Op.Capture {
             frames[top].acc = c->cap(n.cap << 1)
         }
-        if usize(next) < n.subs.len() {
+        // A repeat's children are its copies, all of the one subexpression.
+        var children: usize = n.subs.len()
+        if n.op == Op.Repeat {
+            children = usize(n.max)
+        }
+        if usize(next) < children {
+            var child: u32 = n.subs[0]
+            if n.op != Op.Repeat {
+                child = n.subs[usize(next)]
+            }
             frames[top].next = next + 1
-            frames->push(Frame{ at: n.subs[usize(next)], next: 0, acc: NO_FRAG })
+            frames->push(Frame{ at: child, next: 0, acc: NO_FRAG, rest: NO_FRAG })
             continue
         }
         // Every child is compiled: what the node makes goes to its parent.
-        let f: Frag = c->finish(t, at, frames[top].acc)
+        let f: Frag = c->finish(t, at, frames[top].acc, frames[top].rest)
         frames->pop()
         if frames.len() == 0 {
             done = f
         } else {
             let parent: usize = frames.len() - 1
-            let acc: Frag = frames[parent].acc
-            frames[parent].acc = c->absorb(t, frames[parent].at, frames[parent].next, acc, f)
+            let pn: Node = t.nodes[usize(frames[parent].at)]
+            if pn.op == Op.Repeat {
+                let nongreedy: bool = (pn.flags & NON_GREEDY) != 0
+                frames[parent] = c->repeat_copy(frames[parent], f, nongreedy)
+            } else {
+                let acc: Frag = frames[parent].acc
+                frames[parent].acc = c->absorb(t, frames[parent].at, frames[parent].next, acc, f)
+            }
         }
     }
     let m: Frag = c->inst(InstOp.Match)
@@ -328,9 +346,9 @@ fn (c: mut Compiler)->compile(t: Regexp, root: u32) u32!SyntaxError {
     return done.i
 }
 
-// What the node at `at` makes of `acc`, its children's work, once all are compiled; a node
-// with no children compiles here whole.
-fn (c: mut Compiler)->finish(t: Regexp, at: u32, acc: Frag) Frag {
+// What the node at `at` makes of `acc` and `rest`, its children's work, once all are
+// compiled; a node with no children compiles here whole.
+fn (c: mut Compiler)->finish(t: Regexp, at: u32, acc: Frag, rest: Frag) Frag {
     let n: Node = t.nodes[usize(at)]
     let nongreedy: bool = (n.flags & NON_GREEDY) != 0
     match n.op {
@@ -374,6 +392,11 @@ fn (c: mut Compiler)->finish(t: Regexp, at: u32, acc: Frag) Frag {
         Op.Star => return c->star(acc, nongreedy)
         Op.Plus => return c->plus(acc, nongreedy)
         Op.Quest => return c->quest(acc, nongreedy)
+        // The choices' exits, then the last copy's.
+        Op.Repeat => {
+            let out: Frag = c->append_list(acc, rest)
+            return Frag{ i: acc.i, head: out.head, tail: out.tail, nullable: true }
+        }
         Op.Concat => {
             if n.subs.len() == 0 {
                 return c->nop()
@@ -383,6 +406,34 @@ fn (c: mut Compiler)->finish(t: Regexp, at: u32, acc: Frag) Frag {
         // An alternation of nothing is a failure, as `acc` starts.
         _ => return acc
     }
+}
+
+// The repeat `x{0,k}` of `frame_in` once its copy `frame.next` of `x` has compiled to
+// `f`: the nest `(x(x(x)?)?)?` is built front to back, a choice (`Alt`) before each copy, whose
+// preferred branch takes the copy (the other, if non-greedy) and whose other leaves. The
+// previous copy's exits lead to this choice; `acc` starts at the first choice and its list is
+// the choices' branches that leave; `rest` is the last copy, whose exits leave too.
+fn (c: mut Compiler)->repeat_copy(frame_in: Frame, f: Frag, nongreedy: bool) Frame {
+    var frame: Frame = frame_in
+    let alt: Frag = c->inst(InstOp.Alt)
+    let leave: u32
+    if nongreedy {
+        c.insts[usize(alt.i)].arg = f.i
+        leave = alt.i << 1
+    } else {
+        c.insts[usize(alt.i)].out = f.i
+        leave = (alt.i << 1) | 1
+    }
+    let exit: Frag = Frag{ i: 0, head: leave, tail: leave, nullable: false }
+    if frame.next == 1 {
+        frame.acc = Frag{ i: alt.i, head: leave, tail: leave, nullable: true }
+    } else {
+        c->patch(frame.rest.head, alt.i)
+        let out: Frag = c->append_list(frame.acc, exit)
+        frame.acc = Frag{ i: frame.acc.i, head: out.head, tail: out.tail, nullable: true }
+    }
+    frame.rest = f
+    return frame
 }
 
 // The work of the node at `at` once its child `next - 1` has compiled to `f`.
