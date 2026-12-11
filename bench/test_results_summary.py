@@ -24,7 +24,7 @@ class ResultsSummaryTest(unittest.TestCase):
         for result in data['results'].values():
             result['samples'] = [s for s in result['samples'] if s['lane'] != 'matched']
         expected, text = render(full).split('\n\n'), render(data).split('\n\n')
-        self.assertIn("Medians of 5 runtime (2 for Lox's full inputs, 1 for `loc/200000`) and 5 build rounds.", text[3])
+        self.assertIn("Medians of 3 runtime (2 for Lox's full inputs, 1 for `loc/200000`) and 1 build round.", text[3])
         self.assertEqual(text, expected)
 
     def test_holdout_shows_handwritten_c_ratio_without_raytrace(self):
