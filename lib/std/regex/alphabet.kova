@@ -1066,11 +1066,26 @@ fn class_flags(r: u32, word: bool) u8 {
 // which are word characters by ASCII and by Unicode.
 const ASCII_FLAGS: String = "\0\0\0\0\0\0\0\0\0\0\x02\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x09\x09\x09\x09\x09\x09\x09\x09\x09\x09\0\0\0\0\0\0\0\x09\x09\x09\x09\x09\x09\x09\x09\x09\x09\x09\x09\x09\x09\x09\x09\x09\x09\x09\x09\x09\x09\x09\x09\x09\x09\0\0\0\0\x09\0\x09\x09\x09\x09\x09\x09\x09\x09\x09\x09\x09\x09\x09\x09\x09\x09\x09\x09\x09\x09\x09\x09\x09\x09\x09\x09\0\0\0\0\0"
 
+// Whether `r`, not ASCII, is one of Unicode's word characters: below 0x10000 from the classes of
+// an alphabet that sets the word characters apart (`WORD_BLOCK_AT`, `WORD_BLOCKS`: class 1 is
+// theirs), read in place, past it from the table. It reads no program's alphabet, so a search
+// whose steps may check an assertion needn't keep one at hand for it: passing it there took a
+// register from the one-pass loop, whose every step then read the program from memory.
+fn is_word_high(r: u32) bool {
+    if r < 0x10000 {
+        let k: usize = 2 * usize(r >> 6)
+        let block: usize = usize(WORD_BLOCK_AT[k]) | (usize(WORD_BLOCK_AT[k + 1]) << 8)
+        // A class is 0 or 1: its low byte says it.
+        return WORD_BLOCKS[2 * (block + usize(r & 63))] != 0
+    }
+    return in_table(r, WORD)
+}
+
 // The word flags (`UNIT_WORD`, `UNIT_ASCII_WORD`) of the character of `s` that ends at `i`, its
-// last byte not ASCII, from its class: a broken unit is no word character. A search from `lo`
-// reads the characters from there on, so one that ends past `lo` starts at `lo` or after, as the
-// search stepped it: a search from inside a character reads its bytes as broken units.
-fn (a: Alphabet).word_flags_before(s: String, lo: usize, i: usize) u8 {
+// last byte not ASCII: a broken unit is no word character. A search from `lo` reads the
+// characters from there on, so one that ends past `lo` starts at `lo` or after, as the search
+// stepped it: a search from inside a character reads its bytes as broken units.
+fn word_flags_before(s: String, lo: usize, i: usize) u8 {
     let from: usize
     if i > lo {
         from = lo
@@ -1078,19 +1093,19 @@ fn (a: Alphabet).word_flags_before(s: String, lo: usize, i: usize) u8 {
         from = 0
     }
     let d: ?utf8::Decoded = utf8::get_before(s[from..], i - from)
-    if d == null {
+    if d == null || !is_word_high(d.code_point) {
         return 0
     }
-    return a.flags[usize(a.class_of(d.code_point))] & UNIT_WORD
+    return UNIT_WORD
 }
 
 // `word_flags_before` of the character of `s` that starts at `i`.
-fn (a: Alphabet).word_flags_at(s: String, i: usize) u8 {
+fn word_flags_at(s: String, i: usize) u8 {
     let d: ?utf8::Decoded = utf8::get(s, i)
-    if d == null {
+    if d == null || !is_word_high(d.code_point) {
         return 0
     }
-    return a.flags[usize(a.class_of(d.code_point))] & UNIT_WORD
+    return UNIT_WORD
 }
 
 // The assertions that hold between a unit of the class flags `before` and one of `after`.
@@ -1119,12 +1134,12 @@ fn empty_context(before: u8, after: u8) u8 {
     return op
 }
 
-// Whether the assertions `conds` (`EMPTY_` bits) of a program of the alphabet `a` hold at `i` in
-// `s`, for a search from `lo` (`word_flags_before`). The text's start and end are positions,
-// tested first, as `\A` and `\z` are the commonest; a line's edges are read from the bytes
-// beside `i` alone, as a line feed is ASCII and no byte of a longer character is; a word
-// boundary from the characters beside it, decoded where they aren't ASCII.
-fn (a: Alphabet).holds_at(conds: u8, s: String, lo: usize, i: usize) bool {
+// Whether the assertions `conds` (`EMPTY_` bits) hold at `i` in `s`, for a search from `lo`
+// (`word_flags_before`). The text's start and end are positions, tested first, as `\A` and `\z`
+// are the commonest; a line's edges are read from the bytes beside `i` alone, as a line feed is
+// ASCII and no byte of a longer character is; a word boundary from the characters beside it,
+// decoded where they aren't ASCII.
+fn holds_at(conds: u8, s: String, lo: usize, i: usize) bool {
     if (conds & EMPTY_BEGIN_TEXT) != 0 && i != 0 {
         return false
     }
@@ -1156,19 +1171,19 @@ fn (a: Alphabet).holds_at(conds: u8, s: String, lo: usize, i: usize) bool {
         have |= EMPTY_END_LINE
     }
     if (rest & EMPTY_WORD) != 0 {
-        // ASCII's flags from the byte, the text's edges' (0) too; a longer character's from
-        // its class, as the program's alphabet holds its word characters apart.
+        // ASCII's flags from the byte, the text's edges' (0) too; a longer character's decoded
+        // (`is_word_high`).
         let wb: u8
         if before < 0x80 {
             wb = ASCII_FLAGS[usize(before)]
         } else {
-            wb = a.word_flags_before(s, lo, i)
+            wb = word_flags_before(s, lo, i)
         }
         let wa: u8
         if after < 0x80 {
             wa = ASCII_FLAGS[usize(after)]
         } else {
-            wa = a.word_flags_at(s, i)
+            wa = word_flags_at(s, i)
         }
         if ((wb ^ wa) & UNIT_WORD) != 0 {
             have |= EMPTY_WORD_BOUNDARY
