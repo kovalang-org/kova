@@ -88,7 +88,9 @@ pub fn slotCost(s: G.Storage) u64 {
 pub const Variant = struct {
     g: G.Graph,
     order: []const G.Block,
-    uses_site: bool,
+    /// The block dominating every use of the inherited site, if it has one:
+    /// a splice makes the call's site text there, often only on a rare path.
+    site_block: ?G.Block,
     small: bool,
     slot_bytes: usize,
     arrays: []const ArrayFormal,
@@ -159,7 +161,7 @@ pub const Store = struct {
         for (g.slots.items) |slot| slot_bytes += slotCost(slot);
         if (slot_bytes > 4096) return null;
         var returns = false;
-        var uses: Uses = .{ .site = @fromBackingInt(@intCast(g.shape.params.len)) };
+        var uses: Uses = .{ .ix = ix, .site = @fromBackingInt(@intCast(g.shape.params.len)) };
         if (g.slots.items.len != 0) {
             uses.homes = try g.a.alloc(Uses.Home, g.slots.items.len);
             @memset(uses.homes, .unseen);
@@ -176,6 +178,7 @@ pub const Store = struct {
                 // from two sides. Don't import irreducible control flow.
                 if (ix.rank[n(to)] <= ix.rank[n(b)] and !ix.dominates(to, b)) return null;
             }
+            uses.at = b;
             for (g.insts.items[basic.start..][0..basic.count]) |inst| uses.visit(ix, inst);
             _ = G.mapTerm(term, &uses, null) catch unreachable;
         }
@@ -208,7 +211,7 @@ pub const Store = struct {
         const variant: Variant = .{
             .g = g.*,
             .order = ix.rpo,
-            .uses_site = uses.used,
+            .site_block = uses.site_block,
             .small = small(g) or (result_home and smallConstructor(ix)),
             .slot_bytes = @intCast(slot_bytes),
             .arrays = arrays.items,
@@ -236,8 +239,12 @@ pub const Store = struct {
 /// Find homes borrowed by the runtime but otherwise private. Ordinary closed
 /// slots keep their marker-free form so later passes can still promote them.
 const Uses = struct {
+    ix: *const Ix.Index,
     site: G.Value,
-    used: bool = false,
+    /// The block being visited, and the nearest common dominator of the
+    /// blocks that use `site` so far.
+    at: G.Block = .entry,
+    site_block: ?G.Block = null,
     homes: []Home = &.{},
     roots: []?G.Slot = &.{},
 
@@ -296,7 +303,8 @@ const Uses = struct {
     }
 
     fn use(u: *Uses, v: G.Value) void {
-        u.used = u.used or v == u.site;
+        if (v != u.site) return;
+        u.site_block = if (u.site_block) |b| Ix.common(u.ix.idom, u.ix.rank, b, u.at) else u.at;
     }
 
     pub fn value(u: *Uses, v: G.Value) G.Value {

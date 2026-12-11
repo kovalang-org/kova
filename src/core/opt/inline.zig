@@ -71,7 +71,7 @@ const Budget = struct {
     fn claim(b: *Budget, v: *const V.Variant, site: ?G.Site, counts: *Counts) bool {
         const blocks = v.g.blocks.items.len + 1; // the suffix too
         const insts = v.g.insts.items.len + v.activation_homes.len + v.end_homes.len +
-            @intFromBool(v.uses_site and explicit(site));
+            @intFromBool(v.site_block != null and explicit(site));
         if (blocks > b.blocks or insts > b.insts or v.slot_bytes > b.slots) return false;
         b.blocks -= blocks;
         b.insts -= insts;
@@ -416,12 +416,17 @@ fn splice(g: *G.Graph, parent: *R.Map, strings: A, cut: Cut) A.Error!void {
     const m = try R.Map.init(g.a, callee);
     var map = m;
     for (cut.call.args, 0..) |arg, i| map.values[i] = parent.value(arg);
-    if (v.uses_site) map.values[callee.shape.params.len] = if (explicit(site)) at: {
+    // The call's site text is made at the head of the block dominating its
+    // uses, so a callee that passes it only on a rare path (a runtime call
+    // that grows) doesn't make it on the common one.
+    var site_text: ?[]const u8 = null;
+    if (v.site_block != null) if (explicit(site)) {
         const loc = site.?;
         // Later rebuilds borrow text from body scratch, not this pass's arena.
-        const text = if (loc.line == 0) loc.file else try std.fmt.allocPrint(strings, "{s}:{d}:{d}", .{ loc.file, loc.line, loc.col });
-        break :at try g.emit(.ptr, .{ .data_addr = text });
-    } else @fromBackingInt(@intCast(g.shape.params.len));
+        site_text = if (loc.line == 0) loc.file else try std.fmt.allocPrint(strings, "{s}:{d}:{d}", .{ loc.file, loc.line, loc.col });
+    } else {
+        map.values[callee.shape.params.len] = @fromBackingInt(@intCast(g.shape.params.len));
+    };
     for (v.order, 0..) |b, i| {
         const into: G.Block = @fromBackingInt(n(cut.entry) + @as(u32, @intCast(i)));
         map.blocks[n(b)] = into;
@@ -448,6 +453,9 @@ fn splice(g: *G.Graph, parent: *R.Map, strings: A, cut: Cut) A.Error!void {
     g.end(.{ .jump = .{ .to = cut.entry } });
     for (v.order) |b| {
         g.begin(heads[n(b)]);
+        if (site_text) |text| if (b == v.site_block.?) {
+            map.values[callee.shape.params.len] = try g.emit(.ptr, .{ .data_addr = text });
+        };
         const basic = callee.basic(b);
         map.blocks = tails;
         for (callee.insts.items[basic.start..][0..basic.count], basic.start..) |inst, pos| {

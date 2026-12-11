@@ -15,14 +15,23 @@ pub const Binding = struct {
     symbol: Name,
     foreign: G.Shape,
     written_test: bool = false,
+    /// The std declaration's lanes where its body passes them on differently.
+    declared: ?[]const G.Ty = null,
 
+    /// The lanes of the std declaration it serves.
     pub fn private(b: Binding) G.Shape {
-        return .{ .params = b.foreign.params[0 .. b.foreign.params.len - 1], .result = b.foreign.result };
+        return .{ .params = b.declared orelse b.foreign.params[0 .. b.foreign.params.len - 1], .result = b.foreign.result };
     }
 };
 
 fn entry(comptime spelling: [:0]const u8, comptime params: []const G.Ty, comptime result: ?G.Ty) Binding {
     return .{ .symbol = runtime(spelling), .foreign = .{ .params = params ++ &[_]G.Ty{.ptr}, .result = result, .foreign = true } };
+}
+
+fn declaredAs(b: Binding, params: []const G.Ty) Binding {
+    var result = b;
+    result.declared = params;
+    return result;
 }
 
 fn writtenTest(b: Binding) Binding {
@@ -137,7 +146,8 @@ pub fn binding(tag: G.Runtime) ?Binding {
         .sleep => entry("kova_os_sleep", &.{ .ptr, .ptr, G.word }, G.status),
         .stat => entry("kova_native_os_stat", &.{ .ptr, .bool_, .ptr, .ptr, .ptr, .ptr, .ptr }, G.status),
         .symlink => entry("kova_native_os_symlink", &.{ .ptr, .ptr }, G.status),
-        .string_append => entry("kova_os_string_append", &.{ .ptr, .ptr }, null),
+        // Its body passes the text, which it gets by address, as its bytes and count.
+        .string_append => declaredAs(entry("kova_os_string_append", &.{ .ptr, .ptr, G.word }, null), &.{ .ptr, .ptr }),
         .string_keep_first => entry("kova_os_string_keep_first", &.{ .ptr, G.word }, null),
         .string_push => entry("kova_os_string_push", &.{ .ptr, G.status }, null),
         .string_reserve => entry("kova_os_string_reserve", &.{ .ptr, G.word }, null),

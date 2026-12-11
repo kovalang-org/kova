@@ -57,8 +57,10 @@ KOVA_FN void kova_string_append(kova_string *s, const uint8_t *bytes, size_t n, 
     p[s->len] = 0;
 }
 
-KOVA_RT void kova_os_string_append(kova_string *s, const kova_string *text, const char *at) {
-    kova_string_append(s, text->ptr, text->len, at);
+// The text as its bytes and count, so a caller's literal or view needs no
+// descriptor in memory for the call.
+KOVA_RT void kova_os_string_append(kova_string *s, const uint8_t *bytes, size_t n, const char *at) {
+    kova_string_append(s, bytes, n, at);
 }
 
 KOVA_RT void kova_os_string_push(kova_string *s, uint8_t b, const char *at) {

@@ -127,7 +127,10 @@ pub fn body(a: std.mem.Allocator, rows: *G.Graph.Rows, p: *const plan.Plan, entr
 /// `String.append` and `push` write in place when the bytes and the NUL after
 /// them fit the room an owned string already has, and call the runtime only to
 /// grow or to copy a literal or a view (capacity 0) to the heap. Inlined, a
-/// literal's length is a constant and its copy a few loads and stores.
+/// literal's length is a constant and its copy a few loads and stores. The
+/// runtime takes the text as its bytes and count, the lanes already read, so
+/// a caller's literal or view needs no descriptor in memory: promotion keeps
+/// it in values on both paths.
 fn stringGrow(g: *G.Graph, recipe: G.Runtime, site: G.Value) Error!void {
     const s: G.Value = @fromBackingInt(0);
     const arg: G.Value = @fromBackingInt(1);
@@ -155,7 +158,8 @@ fn stringGrow(g: *G.Graph, recipe: G.Runtime, site: G.Value) Error!void {
     try V.write(g, nul, try g.emit(G.status, .{ .iconst = 0 }));
     g.end(.{ .jump = .{ .to = done, .args = &.{} } });
     g.begin(slow);
-    try g.effect(.{ .runtime_call = .{ .callee = recipe, .args = try g.a.dupe(G.Value, &.{ s, arg, site }) } });
+    const args: []const G.Value = if (recipe == .string_push) &.{ s, arg, site } else &.{ s, from, n, site };
+    try g.effect(.{ .runtime_call = .{ .callee = recipe, .args = try g.a.dupe(G.Value, args) } });
     g.end(.{ .jump = .{ .to = done, .args = &.{} } });
     g.begin(done);
     g.end(.{ .ret = null });

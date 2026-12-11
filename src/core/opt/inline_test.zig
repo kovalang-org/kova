@@ -71,7 +71,7 @@ test "splicing a known indirect call closes its result home; checks refer to the
     try std.testing.expectEqual(0, promoted.slots.items.len);
 }
 
-test "nested inherited sites compose, copied effects stay in order, and the variant is independent of scratch" {
+test "nested inherited sites compose where they are used, copied effects stay in order, and the variant is independent of scratch" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -125,6 +125,8 @@ test "nested inherited sites compose, copied effects stay in order, and the vari
         try std.testing.expectEqual(here.line, call.site.?.line);
         try std.testing.expectEqualStrings("caller.kova:7:3", ix.op(call.args[0]).?.data_addr);
         try std.testing.expectEqual(.store, std.meta.activeTag(out.insts.items[i - 1].op));
+        // Made in the arm that passes it, not before the leaf's branch.
+        try std.testing.expectEqual(ix.def(out.insts.items[i - 1].op.store.pointer).?.block, ix.def(call.args[0]).?.block);
         return;
     }
     return error.MissingCall;
