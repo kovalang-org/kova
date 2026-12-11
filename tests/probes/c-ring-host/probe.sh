@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # needs: clang diff ar
-# linux-only: builds its C library under the sanitizer too, which kova makes for Linux alone
+# linux-only: builds its C library under the checking heap too, which kova builds for Linux alone
 set -e
 kova=$1
 here=$(dirname -- "$(realpath -- "$0")")
@@ -20,15 +20,10 @@ for tier in dev release; do
             mode=(--sanitize)
             sanitize=(-fsanitize=address,undefined -fno-sanitize-recover=all)
         else
-            # The install has no runtime for a library under the checking heap: refused.
-            status=0
-            "$kova" build --out-dir=. ${flags[@]+"${flags[@]}"} --internal-checked-heap "$work" >refused.out 2>&1 || status=$?
-            [[ $status == 1 ]]
-            grep -q 'error\[not-supported\]: kova builds no C library' refused.out
-            mode=()
+            mode=(--internal-checked-heap)
             sanitize=()
         fi
-        "$kova" build --out-dir=. ${flags[@]+"${flags[@]}"} ${mode[@]+"${mode[@]}"} "$work"
+        "$kova" build --out-dir=. ${flags[@]+"${flags[@]}"} "${mode[@]}" "$work"
         clang ${sanitize[@]+"${sanitize[@]}"} -Wall -Wextra -Werror -I. "$work/host.c" ./libring.a -pthread -lm -o host
         ./host >host.out 2>host.err
     ); done

@@ -105,8 +105,10 @@ fn compileWith(a: Allocator, io: Io, env: *std.process.Environ.Map, out: *Io.Wri
     const cross = !target.eql(host.target);
     std.debug.assert(!cross or (entry != .library and runtime != .sanitized));
     const macos = target.os == .macos;
-    // The install carries no runtime for a library under the checking heap.
-    if (library and runtime == .checked_heap) {
+    // The install carries no runtime for a library under the checking heap: a Mac refuses one,
+    // Linux compiles it below.
+    const checked_library = library and runtime == .checked_heap;
+    if (macos and checked_library) {
         try out.print("error[not-supported]: kova builds no C library for {f} under the checking heap: build it without `{s}`\n", .{ target, native_protocol.checked_heap });
         return .failed;
     }
@@ -161,9 +163,10 @@ fn compileWith(a: Allocator, io: Io, env: *std.process.Environ.Map, out: *Io.Wri
     var object: Io.Writer.Allocating = .init(code);
     // The runtime, under its own names: the install's, macOS's archive or a glibc host's
     // object; else, under a sanitizer, for another Linux or on a host of another C library (a
-    // `kova` built for musl, which carries no glibc object) or asked for by a probe
-    // (`native_protocol.runtime_source`), compiled here from its source.
-    const shipped_gnu = !cross and runtime != .sanitized and host.libc == .gnu and env.get(native_protocol.runtime_source) == null;
+    // `kova` built for musl, which carries no glibc object), for a library under the checking
+    // heap or asked for by a probe (`native_protocol.runtime_source`), compiled here from its
+    // source.
+    const shipped_gnu = !cross and runtime != .sanitized and !checked_library and host.libc == .gnu and env.get(native_protocol.runtime_source) == null;
     const runtime_obj = if (darwin) |d| d.runtime else if (shipped_gnu) (try gnuRuntime(a, io, out, target, c_build)) orelse return .failed else compiled: {
         var runtime_source: Io.Writer.Allocating = .init(a);
         try native_cc.runtimeSource(&runtime_source.writer, sanitizer_mode);
