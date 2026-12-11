@@ -118,7 +118,8 @@ KOVA_SYS void *kova_sys_map_zeroed(size_t n);
 // path whose last name, after any links at its end the open follows (none with `O_EXCL`), is
 // followed by a slash is `EISDIR` once the directory above that name can be searched, and no
 // file is made, where macOS gives `ENOTDIR` for a file of that name and `ENOENT` for none, and
-// before macOS 26 follows a link to nothing and makes the file it names. Linux: the call.
+// before macOS 26 follows a link to nothing and makes the file it names. Linux: the call, as
+// `openat(AT_FDCWD, …)`.
 // `KOVA_SYS_MKDIR(path, mode)`, `KOVA_SYS_SYMLINK(target, path)`, `KOVA_SYS_UNLINK(path)` and
 // `KOVA_SYS_RENAME(from, to)`: the C library's call, with Linux's answer on every OS. Linux: the
 // call. macOS's differs where a slash follows a path's last name, which then names a directory

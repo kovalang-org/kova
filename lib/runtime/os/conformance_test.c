@@ -12,6 +12,8 @@
 #include <stdio.h>
 
 static const char *const here = "the conformance suite";
+// Whether the last `kova_native_os_open` found a regular file to read.
+static bool regular;
 static int checks, failures;
 
 #define CHECK(ok) check((ok), #ok, __LINE__)
@@ -337,20 +339,35 @@ static void test_files(void) {
     char a[600], b[600], c[600];
     const kova_string file = in_dir(a, sizeof a, "file");
     // Create, refused where it exists (`how` 3).
-    int32_t fd = kova_native_os_open(&file, 3, 0666, here);
+    int32_t fd = kova_native_os_open(&file, 3, 0666, &regular, here);
     CHECK(fd >= 3);
     if (fd < 3) return;
     CHECK(cloexec(fd));
     CHECK(kova_native_os_file_write_ref(NULL, &fd, BYTES("hello", 5), here) == 0);
     kova_os_close(NULL, fd, here);
-    CHECK(kova_native_os_open(&file, 3, 0666, here) == -7);
-    fd = kova_native_os_open(&file, 0, 0666, here);
-    CHECK(fd >= 3);
+    CHECK(kova_native_os_open(&file, 3, 0666, &regular, here) == -7 && !regular);
+    fd = kova_native_os_open(&file, 0, 0666, &regular, here);
+    CHECK(fd >= 3 && regular);
+    // A regular file, which its open found, is read with no wait.
+    uint8_t first[2];
+    CHECK(kova_native_os_read(NULL, NULL, &fd, true, &(struct kova_native_mut_bytes){first, 2}, here) == 2);
+    CHECK(first[0] == 'h' && first[1] == 'e');
+    CHECK(lseek(fd, 0, SEEK_SET) == 0);
     kova_string got = {0};
     CHECK(kova_os_read_all(NULL, &fd, 1 << 20, &got, here) == 0);
     CHECK(same(got, "hello"));
     kova_drop_string(&got);
     kova_os_close(NULL, fd, here);
+    // An empty one isn't, as a kernel's file that makes its bytes as it is read shows none and
+    // may wait.
+    const kova_string empty = in_dir(b, sizeof b, "empty");
+    fd = kova_native_os_open(&empty, 3, 0666, &regular, here);
+    CHECK(fd >= 3);
+    if (fd >= 3) kova_os_close(NULL, fd, here);
+    fd = kova_native_os_open(&empty, 0, 0666, &regular, here);
+    CHECK(fd >= 3 && !regular);
+    if (fd >= 3) kova_os_close(NULL, fd, here);
+    CHECK(kova_native_os_remove(&empty, here) == 0);
     // Its kind, size, permissions under the umask and modification time.
     uint64_t size = 0;
     uint32_t mode = 0;
@@ -365,28 +382,28 @@ static void test_files(void) {
     // Failures, by Kova's codes: nothing there (5), a directory (8), not a directory (9).
     CHECK(stat_kind(in_dir(b, sizeof b, "missing"), &size, &mode, &seconds) == 105);
     CHECK(stat_kind(in_dir(b, sizeof b, "file/below"), &size, &mode, &seconds) == 105);
-    CHECK(kova_native_os_open(REF(in_dir(b, sizeof b, "missing")), 0, 0666, here) == -5);
-    CHECK(kova_native_os_open(REF(text(dir)), 0, 0666, here) == -8);
-    CHECK(kova_native_os_open(REF(in_dir(b, sizeof b, "file/below")), 0, 0666, here) == -9);
+    CHECK(kova_native_os_open(REF(in_dir(b, sizeof b, "missing")), 0, 0666, &regular, here) == -5);
+    CHECK(kova_native_os_open(REF(text(dir)), 0, 0666, &regular, here) == -8);
+    CHECK(kova_native_os_open(REF(in_dir(b, sizeof b, "file/below")), 0, 0666, &regular, here) == -9);
     // A name to create followed by a slash is a directory's (8), whether a file has the name or
     // none has, and through a link whose target ends so; a file above the name is not (9).
-    CHECK(kova_native_os_open(REF(in_dir(b, sizeof b, "file/")), 5, 0666, here) == -8);
-    CHECK(kova_native_os_open(REF(in_dir(b, sizeof b, "file/")), 3, 0666, here) == -8);
-    CHECK(kova_native_os_open(REF(in_dir(b, sizeof b, "missing/")), 1, 0666, here) == -8);
-    CHECK(kova_native_os_open(REF(in_dir(b, sizeof b, "file/below/")), 5, 0666, here) == -9);
+    CHECK(kova_native_os_open(REF(in_dir(b, sizeof b, "file/")), 5, 0666, &regular, here) == -8);
+    CHECK(kova_native_os_open(REF(in_dir(b, sizeof b, "file/")), 3, 0666, &regular, here) == -8);
+    CHECK(kova_native_os_open(REF(in_dir(b, sizeof b, "missing/")), 1, 0666, &regular, here) == -8);
+    CHECK(kova_native_os_open(REF(in_dir(b, sizeof b, "file/below/")), 5, 0666, &regular, here) == -9);
     in_dir(b, sizeof b, "slashed");
     CHECK(symlink("file/", b) == 0);
-    CHECK(kova_native_os_open(REF(text(b)), 2, 0666, here) == -8);
-    CHECK(kova_native_os_open(REF(text(b)), 3, 0666, here) == -7);  // a new file only: the link isn't followed
+    CHECK(kova_native_os_open(REF(text(b)), 2, 0666, &regular, here) == -8);
+    CHECK(kova_native_os_open(REF(text(b)), 3, 0666, &regular, here) == -7);  // a new file only: the link isn't followed
     CHECK(kova_native_os_remove(REF(text(b)), here) == 0);
     // So is a link to nothing followed by a slash, or whose target ends so, and nothing is made
     // where it leads (macOS before 26 makes it).
     in_dir(b, sizeof b, "dangling");
     CHECK(symlink("made", b) == 0);
-    CHECK(kova_native_os_open(REF(in_dir(c, sizeof c, "dangling/")), 1, 0666, here) == -8);
+    CHECK(kova_native_os_open(REF(in_dir(c, sizeof c, "dangling/")), 1, 0666, &regular, here) == -8);
     CHECK(kova_native_os_remove(REF(text(b)), here) == 0);
     CHECK(symlink("made/", b) == 0);
-    CHECK(kova_native_os_open(REF(text(b)), 1, 0666, here) == -8);
+    CHECK(kova_native_os_open(REF(text(b)), 1, 0666, &regular, here) == -8);
     CHECK(kova_native_os_remove(REF(text(b)), here) == 0);
     CHECK(stat_kind(in_dir(c, sizeof c, "made"), &size, &mode, &seconds) == 105);
     // A link to nothing with no slash makes its target, relative to the link's directory or
@@ -404,7 +421,7 @@ static void test_files(void) {
     CHECK(symlink("made", c) == 0);
     for (size_t i = 0; i < sizeof through / sizeof through[0]; i++) {
         CHECK(symlink(through[i].target, b) == 0);
-        fd = kova_native_os_open(REF(text(b)), through[i].how, 0666, here);
+        fd = kova_native_os_open(REF(text(b)), through[i].how, 0666, &regular, here);
         CHECK(through[i].want == 0 ? fd >= 3 : fd == through[i].want);
         if (fd >= 3) kova_os_close(NULL, fd, here);
         CHECK(stat_kind(target, &size, &mode, &seconds) == (through[i].want == 0 ? 1 : 105));
@@ -418,7 +435,7 @@ static void test_files(void) {
     CHECK(kova_native_os_mkdir(&sub, 0777, here) == 0);
     CHECK(kova_native_os_mkdir(&sub, 0777, here) == 0);
     CHECK(kova_native_os_mkdir(&file, 0777, here) == 7);
-    fd = kova_native_os_open(REF(in_dir(c, sizeof c, "sub/inner")), 1, 0666, here);
+    fd = kova_native_os_open(REF(in_dir(c, sizeof c, "sub/inner")), 1, 0666, &regular, here);
     CHECK(fd >= 3);
     kova_os_close(NULL, fd, here);
     CHECK(kova_native_os_remove(&sub, here) == 16);
@@ -459,13 +476,13 @@ static void test_files(void) {
     CHECK(kova_native_os_rename(&file, &moved, here) == 0);
     CHECK(stat_kind(file, &size, &mode, &seconds) == 105);
     CHECK(kova_native_os_chmod(&moved, 0, here) == 0);
-    if (geteuid() != 0) CHECK(kova_native_os_open(&moved, 0, 0666, here) == -6);
+    if (geteuid() != 0) CHECK(kova_native_os_open(&moved, 0, 0666, &regular, here) == -6);
     // A descriptor's file, opened anew through `kova_sys_fd_dir`: at its start and read-only,
     // and given a name of its own.
     const char *fds = kova_sys_fd_dir();
     if (fds != NULL) {
         CHECK(fds[0] == '/');
-        fd = kova_native_os_open(REF(in_dir(b, sizeof b, "named")), 3, 0666, here);
+        fd = kova_native_os_open(REF(in_dir(b, sizeof b, "named")), 3, 0666, &regular, here);
         CHECK(fd >= 3);
         CHECK(kova_native_os_file_write_ref(NULL, &fd, BYTES("abc", 3), here) == 0);
         char self[64];

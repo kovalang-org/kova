@@ -150,19 +150,20 @@ static ssize_t kova_real_read(int fd, uint8_t *items, size_t count, enum kova_st
     }
 }
 
-// `os::read(world, stop, fd, mut buf)`: the next bytes of the file, at most `count`, put at
-// `items`, and how many, 0 at its end, or the failure, negative (`kova_os_failure`). On the
-// real OS, for `NULL`, one `read`, retried when a signal interrupts it; through a capability
+// `os::read(world, stop, fd, regular, mut buf)`: the next bytes of the file, at most `count`,
+// put at `items`, and how many, 0 at its end, or the failure, negative (`kova_os_failure`). On
+// the real OS, for `NULL`, one `read`, retried when a signal interrupts it; through a capability
 // with a stop, first a wait for the fd to have bytes, as standard input from a terminal or a
 // pipe may not, beside the stop, which ends the wait with its reason, negative. A pipe read
 // whose stop `kova_sys_pipe_stoppable` takes waits again if another reader takes the bytes
 // (Linux: or fails if a nonblocking transfer isn't available). Disk files are always ready to
-// read. Else the simulated world's file `fd` of the process whose task runs, a pipe's waited
+// read: one that `regular` says its open found (holding bytes) is read with no wait and no
+// question about what it is. Else the simulated world's file `fd` of the process whose task runs, a pipe's waited
 // for through the stop too, a switch point as every call through it (`kova_sim_desc_get`).
-static int64_t kova_stream_read(void *world, void *stop, int32_t fd, uint8_t *items, size_t count, const char *at) {
+static int64_t kova_stream_read(void *world, void *stop, int32_t fd, bool regular, uint8_t *items, size_t count, const char *at) {
     if (world == NULL) {
         enum kova_stream_wait mode = KOVA_STREAM_DIRECT;
-        uint8_t stopped = stop == NULL ? 0 : kova_stream_mode(fd, false, kova_sys_pipe_stoppable(stop), stop, &mode, at);
+        uint8_t stopped = stop == NULL || regular ? 0 : kova_stream_mode(fd, false, kova_sys_pipe_stoppable(stop), stop, &mode, at);
         if (stopped != 0) return -(int64_t)stopped;
         const ssize_t n = kova_real_read(fd, items, count, mode, true, stop, &stopped, at);
         if (stopped != 0) return -(int64_t)stopped;
@@ -172,12 +173,12 @@ static int64_t kova_stream_read(void *world, void *stop, int32_t fd, uint8_t *it
     return kova_sim_desc_get(w, stop, kova_sim_desc(kova_sim_proc_now(w), fd), items, count, at);
 }
 
-KOVA_RT int64_t kova_native_os_read(void *world, void *stop, int32_t *file, const struct kova_native_mut_bytes *bytes, const char *at) {
-    return kova_stream_read(world, stop, *file, bytes->items, bytes->count, at);
+KOVA_RT int64_t kova_native_os_read(void *world, void *stop, int32_t *file, bool regular, const struct kova_native_mut_bytes *bytes, const char *at) {
+    return kova_stream_read(world, stop, *file, regular, bytes->items, bytes->count, at);
 }
 
 KOVA_RT int64_t kova_native_os_tty_read(void *world, void *stop, int32_t *file, const struct kova_native_mut_bytes *bytes, const char *at) {
-    return kova_stream_read(world, stop, *file, bytes->items, bytes->count, at);
+    return kova_stream_read(world, stop, *file, false, bytes->items, bytes->count, at);
 }
 
 // Positional I/O never consumes or sets the descriptor's position. Nonempty reads of

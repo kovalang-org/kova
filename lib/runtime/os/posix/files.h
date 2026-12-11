@@ -100,18 +100,23 @@ KOVA_FN int kova_fd_above_stdio(int fd) {
     return kova_fd_move_above_stdio(fd, false);
 }
 
-// `os::open(path, how, mode)`: the file at `path` opened to read (`how` 0), or to write,
-// created if missing with the permission bits `mode` less the umask, and emptied (1),
+// `os::open(path, how, mode, mut regular)`: the file at `path` opened to read (`how` 0), or to
+// write, created if missing with the permission bits `mode` less the umask, and emptied (1),
 // appended to (2), or refused when it exists (3); or for random access (4, 5).
 // Its file descriptor, or the failure,
 // negative. A directory opened to read fails here, not at the first read. A path that holds
 // a NUL names no file C can open: another failure. A file never gets a standard stream's
 // number, 0, 1 or 2, though one was closed as the program started: a drop leaves those open.
+// `*regular` says whether a file opened to read is a regular file that holds bytes, from the one
+// `fstat` that finds a directory, so its reads need no wait (`os::read`); false for any other
+// open. A kernel's regular file that makes its bytes as it is read shows none, and a read of
+// one may wait (Linux's `/proc/kmsg`, a tracing `trace_pipe`): it waits through the stop.
 struct kova_open_job {
     const char *path;
     uint8_t how;
     mode_t mode;
     int32_t result;
+    bool regular;
 };
 
 static void kova_open_run(void *data) {
@@ -141,21 +146,26 @@ static void kova_open_run(void *data) {
             job->result = -(int32_t)failure;
             return;
         }
-    } else if (how == 0 && kova_disk_fstat(fd, &st) == 0 && S_ISDIR(st.st_mode)) {
-        kova_disk_close(fd);
-        job->result = -8;
-        return;
+    } else if (how == 0 && kova_disk_fstat(fd, &st) == 0) {
+        if (S_ISDIR(st.st_mode)) {
+            kova_disk_close(fd);
+            job->result = -8;
+            return;
+        }
+        job->regular = S_ISREG(st.st_mode) && st.st_size > 0;
     }
     fd = kova_fd_move_above_stdio(fd, true);
     job->result = fd < 0 ? -(int32_t)kova_os_failure(errno) : fd;
 }
 
-KOVA_RT int32_t kova_native_os_open(const kova_string *path, uint8_t how, uint32_t mode, const char *at) {
+KOVA_RT int32_t kova_native_os_open(const kova_string *path, uint8_t how, uint32_t mode, bool *regular, const char *at) {
+    *regular = false;
     char *p = kova_c_path(*path, at);
     if (p == NULL) return -4;
     struct kova_open_job job = {.path = p, .how = how, .mode = (mode_t)mode};
     (void)kova_disk_job(kova_open_run, &job, NULL, at);
     free(p);
+    *regular = job.result >= 0 && job.regular;
     return job.result;
 }
 
@@ -313,7 +323,7 @@ struct kova_readdir_job {
 static void kova_readdir_run(void *data) {
     struct kova_readdir_job *job = data;
     int fd;
-    do fd = kova_disk_open(job->path, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
+    do fd = kova_disk_openat(AT_FDCWD, job->path, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
     while (fd < 0 && errno == EINTR);
     if (fd < 0) {
         const int e = errno;
@@ -783,7 +793,7 @@ KOVA_RT int32_t kova_native_os_draft_open(const kova_string *path, bool private_
             *slash = 0;
             in = p;
         }
-        do dfd = kova_disk_open(in, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
+        do dfd = kova_disk_openat(AT_FDCWD, in, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
         while (dfd < 0 && errno == EINTR);
         dfd = kova_fd_move_above_stdio(dfd, true);
         if (dfd < 0) {

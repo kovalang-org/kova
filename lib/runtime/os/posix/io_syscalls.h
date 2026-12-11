@@ -42,7 +42,9 @@ static uint8_t kova_io_borrow_until(void (*run)(void *), void *data, const struc
     KOVA_LIBC_OP(kind, R, name, (A a, B b, C c, D d, E e), (A a; B b; C c; D d; E e;), \
                  (.a = a, .b = b, .c = c, .d = d, .e = e), (a, b, c, d, e), (p->a, p->b, p->c, p->d, p->e))
 
-KOVA_LIBC_3(disk, int, open, const char *, int, mode_t)
+// No `open`: an open from the working directory is `openat(AT_FDCWD, …)`, as musl's `open`
+// follows an `O_CLOEXEC` open with `fcntl(F_SETFD, FD_CLOEXEC)` (for kernels before 2.6.23), a
+// second call every open would pay, and its `openat` doesn't.
 KOVA_LIBC_4(disk, int, openat, int, const char *, int, mode_t)
 KOVA_LIBC_1(disk, int, close, int)
 KOVA_LIBC_2(disk, int, stat, const char *, struct stat *)
