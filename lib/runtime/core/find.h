@@ -126,6 +126,13 @@ static inline __attribute__((unused)) size_t kova_find_two_way(const uint8_t *it
 }
 
 #ifdef KOVA_FIND_PAIR_SHIFT
+// Nothing where the processor's header doesn't define it (only `arch/arm64/find_byte.h`
+// does): on x86-64 both compilers branch on the hint alone, and Clang there, given the same
+// statement, stops unrolling the loop, 5 to 8% slower a call.
+#ifndef KOVA_FIND_KEEP_BRANCH
+#define KOVA_FIND_KEEP_BRANCH() ((void)0)
+#endif
+
 // The first of the starts `mask` marks among the 16 from `i` (`kova_find_pair`'s) where the
 // `n` bytes at `part` match, or `SIZE_MAX` when there is none; adds the bytes that matched at the
 // others to `*work`.
@@ -159,14 +166,21 @@ static inline __attribute__((unused)) size_t kova_find(const uint8_t *items, siz
     // in a part, and a caller searches for one part again and again, so each update is marked
     // unlikely: a branch the processor predicts. As a select (`cmov`, `csel`) each byte would
     // wait for the loads of the one before, most of the cost of a call whose match is 64 bytes
-    // on. Clang for Apple's processors heeds the hint; for generic arm64 (Linux's runtime) Clang
-    // and GCC still select.
+    // on. Clang for Apple's processors and both compilers for x86-64 heed the hint; for generic
+    // arm64 (Linux's runtime) Clang and GCC still select, so there `KOVA_FIND_KEEP_BRANCH`
+    // keeps each update a branch.
     size_t o1 = 0, o2 = 1;
     for (size_t k = 1; k < n; k++)
-        if (__builtin_expect(kova_find_rank[part[k]] < kova_find_rank[part[o1]], 0)) o1 = k;
+        if (__builtin_expect(kova_find_rank[part[k]] < kova_find_rank[part[o1]], 0)) {
+            o1 = k;
+            KOVA_FIND_KEEP_BRANCH();
+        }
     if (o1 == 1) o2 = 0;
     for (size_t k = 0; k < n; k++)
-        if (__builtin_expect(k != o1 && kova_find_rank[part[k]] < kova_find_rank[part[o2]], 0)) o2 = k;
+        if (__builtin_expect(k != o1 && kova_find_rank[part[k]] < kova_find_rank[part[o2]], 0)) {
+            o2 = k;
+            KOVA_FIND_KEEP_BRANCH();
+        }
     const uint8_t b1 = part[o1], b2 = part[o2];
     // Blocks of 64 starts while all 64 come before the last block of 16, whose first start is
     // `end`: the scan skips those with no candidate, the four blocks of 16 of one that has are

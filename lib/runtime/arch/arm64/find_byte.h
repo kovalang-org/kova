@@ -129,6 +129,14 @@ static inline __attribute__((unused)) uint64_t kova_find_pair(const uint8_t *at,
     return kova_find_lanes(kova_find_eq(at + o1, b1) & kova_find_eq(at + o2, b2)) & 0x8888888888888888u;
 }
 
+// In each update of the substring search's choice of `o1` and `o2` (`core/find.h`): an empty
+// `asm volatile` statement, which a compiler may not execute on a path that doesn't reach it,
+// so the update stays a branch, never a select. Clang and GCC for generic arm64 make it a `csel`
+// despite the unlikely hint, each byte then waiting for the loads of the one before (72 ns a
+// call against 22.5 to 30 on an M4 Pro's Linux VM); Clang for Apple's processors branches on
+// the hint, and its code is the same with or without the statement.
+#define KOVA_FIND_KEEP_BRANCH() __asm__ volatile("")
+
 // For the substring search (`core/find.h`): from `i`, in steps of 64, the first `i` where one
 // of the 64 starts from `i` has `b1` at `o1` and `b2` at `o2`, or the first past `end - 48`
 // where none does: four blocks of 16 starts, one test for all 64. Reads the bytes at `o1` and
