@@ -1,21 +1,29 @@
 #!/usr/bin/env python3
-"""Smoke-test the scoreboard's live lanes on another target, and compare its ratios with x86-64's.
+"""Time the scoreboard's live lanes on another target, and compare its ratios with x86-64's.
 
-  bench/targets.py remote --host linux-arm64|macos OUT [--only ROW...] [--reps N] [--x86-dev PAIR_RECEIPT]
-  bench/targets.py measure [--inputs DIR] [--kova KOVA] [--only ROW...] [--reps N]
-  bench/targets.py report OUT [--x86-dev PAIR_RECEIPT]
+  bench/targets.py remote [--host macos|linux-arm64 ...] [--at REF] OUT [--full] [--only ROW...]
+                          [--runtime-only|--build-only] [--reps N] [--max-load L] [--x86 RECEIPT] [--x86-dev PAIR_RECEIPT]
+  bench/targets.py measure [--full] [--kova KOVA] [--only ROW...] [--runtime-only|--build-only] [--reps N]
+                           [--max-load L]
+  bench/targets.py report OUT [--x86 RECEIPT] [--x86-dev PAIR_RECEIPT]
 
-`remote` runs here: it extracts the frozen inputs the selected rows read, pushes them with HEAD through
-tools/remote_run.py (an unreferenced commit, in a temporary object store), runs `measure` on the host, and writes
-OUT/receipt.json and OUT/REPORT.md. `measure` runs on the host: it builds kova (ReleaseFast) unless given one,
-times the runtime rows' live lanes (Kova dev and release, hand-written C by the host's clang -O2, Go, Rust) and the
-build rows' cold and edit builds, and prints the receipt on standard output. `report` re-renders OUT/REPORT.md.
+`remote` runs here: for each host in turn (default macOS, then arm64 Linux: one Mac runs both, so one at a time) it
+runs `measure` there on one commit (--at, default HEAD, resolved once) through tools/remote_run.py and writes OUT/<target>/receipt.json and REPORT.md.
+`measure` runs on the host: it builds kova (ReleaseFast) unless given one, makes the rows' inputs from the in-tree
+copy of the frozen reference, builds the lanes, then times the runtime rows' live lanes (Kova release, and dev in
+the smoke tier; hand-written C by the host's clang -O2; Go; Rust) and the build rows' cold and edit builds, and
+prints the receipt on standard output. `report` re-renders OUT/<target>/REPORT.md.
 
-Timing is a smoke test: a few readings per lane under whatever load the host has, with the load recorded. No
-bench mode, CPU pinning, resctrl, perf counters or pinned hash seeds; the Kova via C and matched C lanes need the
-x86-64 capture. Ratios are compared with the x86-64 receipt (bench/results/latest.json.gz): Kova release, C, Go and
-Rust from it; Kova dev runtime from a baseline pair receipt of the same revision (--x86-dev), whose numbers the
-receipt keeps.
+Each lane gets an untimed run before its rounds: on macOS a freshly built program's first run is cold. The default
+tier is a smoke test: a few readings per lane under whatever load the host has. --full is the timed tier, with
+bench.py --full's rounds: three, Lox's full inputs two and loc/200000 one (--reps sets every row's), and a row whose
+rounds spread more than 3% in a lane timed again; every input with a port; timing starts only once the host's
+1-minute load is at most --max-load (on arm64 Linux the Mac's too), and a reading above it plus one (the run
+itself) is marked; an executable ~/.config/kova/bench-quiet on the host (for arm64 Linux, on the Mac) runs with `stop`
+before the gate and `start` after timing, however it ends. No bench mode, CPU pinning, perf counters or pinned hash seeds; the Kova via C and matched C
+lanes need the x86-64 capture. Ratios are compared with the x86-64 receipt (--x86, default
+bench/results/latest.json.gz): Kova release, C, Go and Rust from it; Kova dev runtime from a baseline pair receipt of
+the same revision (--x86-dev). The receipt keeps the x86-64 medians it used.
 """
 
 import argparse
@@ -25,38 +33,52 @@ import json
 import os
 from pathlib import Path
 import platform
+import shlex
 import shutil
 import signal
 from statistics import median
 import subprocess as sp
 import sys
 import tempfile
+import threading
 import time
 
 import build_cost
-from common import ROOT, chosen, table, values
+from common import ROOT, spread, table, values
 from kova_output import build_output_flags, executable_path
 import results_summary
+from results_summary import loaded, round_range, target_host, target_samples
 import scoreboard_inputs as inputs
 
 BAR = 1.15  # Kova / reference here may be at most 15% above x86-64's ratio
 REMOTE = ROOT / 'tools/remote_run.py'
-TARGETS = {'linux-arm64': 'linux-arm64', 'macos': 'macos-arm64'}
-INPUTS = 'target-inputs'  # where `remote` puts the frozen inputs in the commit it pushes
+TARGETS = {'macos': 'macos-arm64', 'linux-arm64': 'linux-arm64'}  # host: results directory, in run order
 ENV = {'LC_ALL': 'C', 'TZ': 'UTC', 'GOMAXPROCS': '1'}
 RUN_TIMEOUT = 300
 LAUNCHER = None  # built by build_launcher
-# Rows with a hand-written C, Go or Rust port; set and text_walks have none, so no ratio.
-ROWS = [*(f'{name}-main' for name in inputs.CHECKSUM_MAINS if name != 'set'),
-        *(row for row in inputs.LOX_ROWS if row.endswith('/smoke')), 'loc/5000']
+MAX_LOAD = 2  # --full times once the 1-minute load is at most this
+GATE_WAIT = 600  # s to wait for it: the build of kova before timing raises the load to ~14; it takes ~5 min to decay
+# A host's own executable, run with `stop` before the load gate and `start` after timing (on arm64 Linux, the Mac's,
+# around the run): it may pause background work that would load the host while it is timed.
+QUIET_HOOK = '.config/kova/bench-quiet'  # under the home directory
+HOOK_WAIT = 300  # s
+SSH = ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=15']
+# Rows with a hand-written C, Go or Rust port; set and text_walks have none, so no ratio. The smoke tier leaves out
+# Lox's full inputs and the larger LOC trees, as x86-64's default run does.
+FULL_ROWS = [k for k in inputs.select(None, True) if k != 'set-main' and not k.startswith('text_walks/')]
+ROWS = [k for k in inputs.select(None, False) if k in FULL_ROWS]
 BUILDS = [*inputs.CHECKSUM_MAINS, 'lox', 'loc', 'text_walks', *build_cost.SIZES, 'llm_server', 'http_tls']
 RUNTIME_LANES = ('dev', 'release', 'c', 'go', 'rust')
 REFERENCES = {'c': 'C', 'go': 'Go', 'rust': 'Rust'}
 # Where a user-level Go or Rust install lives when a non-login shell's PATH lacks it.
 EXTRA_PATH = ('~/.cargo/bin', '~/go/bin', '/opt/homebrew/bin', '/usr/local/go/bin')
 NOT_MEASURED = ('bench mode (CPU isolation, frequency cap, cache and bandwidth partitioning)', 'CPU pinning',
-                'perf counters', 'pinned hash seeds', 'Kova via C and matched C lanes (x86-64 capture)',
-                'Lox full inputs and the larger LOC trees (left out of the default x86-64 run too)')
+                'perf counters', 'pinned hash seeds', 'Kova via C and matched C lanes (x86-64 capture)')
+SMOKE_LEFT_OUT = 'Lox full inputs and the larger LOC trees (left out of the default x86-64 run too)'
+
+
+class NotTimed(Exception):
+    """The host stayed busier than --max-load allows."""
 
 
 def say(message):
@@ -73,9 +95,11 @@ def run(argv, cwd, env):
                      stderr=err, start_new_session=True)
         try:
             p.wait(RUN_TIMEOUT)
-        except sp.TimeoutExpired:
+        except BaseException as e:  # the timeout, or a signal ending the run: the program ends too
             os.killpg(p.pid, signal.SIGKILL)
             p.wait()
+            if not isinstance(e, sp.TimeoutExpired):
+                raise
         out.seek(0)
         err.seek(0)
         result = dict(status=p.returncode, stdout=out.read(), stderr=err.read().decode(errors='replace'))
@@ -156,13 +180,13 @@ def build_c(name, src, dest):
     return exe
 
 
-def build_lanes(kova, name, keys, work):
+def build_lanes(kova, name, wanted, work):
     """Each runtime lane's executable or the reason it has none."""
     lanes, errors = {}, {}
     src = inputs.BENCH / name
     package = work / 'packages' / name
     package.mkdir(parents=True)
-    for lane in RUNTIME_LANES:
+    for lane in wanted:
         try:
             if lane in ('dev', 'release'):
                 lanes[lane] = build_kova(kova, src / 'kova', package / lane, lane == 'release')
@@ -184,27 +208,91 @@ def build_lanes(kova, name, keys, work):
     return lanes, errors
 
 
-def measure_row(action, lanes, reps):
-    samples, errors = [], {}
+def row_action(key, work):
+    """A runtime row's action, its inputs made under `work` from the in-tree copy of the frozen reference."""
+    if key in inputs.STANDALONE_OUTPUTS:
+        return inputs.action(work, None, key)
+    dest = work / 'inputs' / key.replace('/', '-')
+    dest.mkdir(parents=True)
+    return inputs.action(dest, inputs.open_frozen(dest, [key], False), key)
+
+
+def measure_row(action, lanes, reps, repeat):
+    """A series: one untimed run per lane, which checks its output and warms it (on macOS a fresh binary's first
+    run is cold), then `reps` rounds, the lanes in an order that rotates each round. With `repeat`, a second series
+    when a lane's rounds spread more than bench.py --full allows; the reports read the last series."""
+    samples, errors, spreads = [], {}, []
     env = dict(ENV, PATH=os.environ['PATH'], **action.get('env', {}))
-    for round_ in range(reps):
-        order = list(lanes)
-        order = order[round_ % len(order):] + order[:round_ % len(order)]
-        for lane in order:
-            if lane in errors:
-                continue
-            r = run([str(lanes[lane]), *action['argv']], lanes[lane].parent, env)
+
+    def one(lane):
+        r = run([str(lanes[lane]), *action['argv']], lanes[lane].parent, env)
+        try:
+            if r['status'] or r['stderr']:
+                raise ValueError(f'exit {r["status"]}, stderr {r["stderr"][:200]!r}')
+            work = inputs.oracle(action, 'c-handwritten' if lane == 'c' else lane, r['stdout'])
+        except ValueError as e:  # NotComparable included
+            errors[lane] = str(e)
+            return None
+        return dict({k: v for k, v in r.items() if k not in ('status', 'stdout', 'stderr')}, lane=lane, work=work,
+                    load=load(), time=round(time.time(), 1), variable_work=action.get('benchmark') == 'zoo_batch')
+
+    inputs.warm_fixture(action)
+    for series in range(2 if repeat else 1):
+        for lane in lanes:
+            if lane not in errors:
+                one(lane)
+        for round_ in range(reps):
+            order = list(lanes)
+            order = order[round_ % len(order):] + order[:round_ % len(order)]
+            for lane in order:
+                if lane not in errors and (s := one(lane)):
+                    samples.append(dict(s, series=series, round=round_))
+        spreads.append({lane: spread(values(ss, 'cpu_us')) for lane in lanes
+                        if (ss := [s for s in samples if s['lane'] == lane and s['series'] == series])})
+        if not any(v > inputs.REPEAT_OVER for v in spreads[-1].values()):
+            break
+    return dict(samples=samples, errors=errors, reps=reps, spread=spreads)
+
+
+def gate(limit, read, where):
+    """Wait up to GATE_WAIT for the 1-minute load `read` gives to fall to `limit`; NotTimed if it doesn't."""
+    start = time.monotonic()
+    while (now := read())[0] > limit:
+        if time.monotonic() - start >= GATE_WAIT:
+            raise NotTimed(f'the 1-minute load on {where} stayed above {limit:g} for {GATE_WAIT // 60} minutes: {now}')
+        if time.monotonic() - start < 1:
+            say(f'waiting for the 1-minute load on {where} ({now[0]:g}) to fall to {limit:g}')
+        time.sleep(15)
+    return dict(load=now, waited_s=round(time.monotonic() - start))
+
+
+def quiet_hook(action, argv, where):
+    """Run the bench-quiet hook (argv, which ends with `action`); its exit status, both logged. It runs in a session
+    of its own with its output in a file, and is waited for through signals, so that a `start` ending a run cut short
+    finishes even if this process or its connection doesn't."""
+    say(f'bench-quiet {action} on {where}')
+    pending = None
+    with tempfile.TemporaryFile() as log:
+        p = sp.Popen(argv, stdin=sp.DEVNULL, stdout=log, stderr=sp.STDOUT, start_new_session=True)
+        deadline = time.monotonic() + HOOK_WAIT
+        while True:
             try:
-                if r['status'] or r['stderr']:
-                    raise ValueError(f'exit {r["status"]}, stderr {r["stderr"][:200]!r}')
-                work = inputs.oracle(action, 'c-handwritten' if lane == 'c' else lane, r['stdout'])
-            except ValueError as e:  # NotComparable included
-                errors[lane] = str(e)
-                continue
-            samples.append(dict({k: v for k, v in r.items() if k not in ('status', 'stdout', 'stderr')},
-                                lane=lane, round=round_, work=work, load=load(),
-                                variable_work=action.get('benchmark') == 'zoo_batch'))
-    return samples, errors
+                code = p.wait(max(0, deadline - time.monotonic()))
+                break
+            except sp.TimeoutExpired:
+                code = None  # left running: killing a half-done start would be worse
+                break
+            except (KeyboardInterrupt, SystemExit) as e:
+                pending = e
+        log.seek(0)
+        output = log.read().decode(errors='replace').strip()
+    status = f'still running after {HOOK_WAIT} s' if code is None else f'exit {code}'
+    say(f'bench-quiet {action} on {where}: {status}' + ''.join(f'\n  {line}' for line in output.splitlines()))
+    if code != 0 and action == 'start':
+        say(f'bench-quiet start FAILED on {where} ({status}): what `stop` paused may still be stopped')
+    if pending:
+        raise pending
+    return 1 if code is None else code
 
 
 def clang_plan(name, tier, cache, work):
@@ -269,48 +357,76 @@ def install_kova(prefix):
     return prefix / 'bin/kova'
 
 
+def selected(args):
+    """The runtime rows and build rows the tier and --only, --runtime-only and --build-only select."""
+    rows = [row for row in (FULL_ROWS if args.full else ROWS) if not args.only or row in args.only
+            or row.split('/')[0] in args.only or row.removesuffix('-main') in args.only]
+    builds = [name for name in BUILDS if not args.only or name in args.only]
+    return ([] if args.build_only else rows), ([] if args.runtime_only else builds)
+
+
 def measure(args):
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        # An exception, so that `bench-quiet start` runs when a run is ended (remote_run ends it so).
+        signal.signal(sig, lambda sig, _: sys.exit(128 + sig))
     extra = [str(Path(p).expanduser()) for p in EXTRA_PATH if Path(p).expanduser().is_dir()]
     os.environ['PATH'] = os.pathsep.join([os.environ['PATH'], *extra])
     if platform.machine().lower() not in ('x86_64', 'amd64'):
         inputs.PORT_ENV = {}  # x86-64 baseline ISA flags; elsewhere each toolchain's default is the baseline
-    actions = json.loads((Path(args.inputs) / 'actions.json').read_text()) if args.inputs else {}
-    rows = [row for row in ROWS if not args.only or row in args.only or row.split('/')[0] in args.only
-            or row.removesuffix('-main') in args.only]
-    builds = [name for name in BUILDS if not args.only or name in args.only] if not args.runtime_only else []
+    rows, builds = selected(args)
+    reps = args.reps or 3
     work = Path(tempfile.mkdtemp(prefix='kova-targets-'))
     try:
         build_launcher(work)
         kova = Path(args.kova).resolve() if args.kova else install_kova(work / 'kova')
-        receipt = dict(schema=1, date=datetime.now().astimezone().isoformat(timespec='seconds'),
+        receipt = dict(schema=2, tier='full' if args.full else 'smoke',
+                       date=datetime.now().astimezone().isoformat(timespec='seconds'),
                        git=sp.run(['git', 'rev-parse', 'HEAD'], cwd=ROOT, capture_output=True, text=True).stdout.strip()
-                       or None, host=host_info(), reps=args.reps, kova=dict(sha256=inputs.digest(kova)),
-                       load_start=load(), uptime_start=sp.check_output(['uptime'], text=True).strip(),
+                       or None, host=host_info(), reps=reps, kova=dict(sha256=inputs.digest(kova)),
                        c_flags={n: c_flags(n) for n in inputs.HANDWRITTEN},
-                       runtime={}, build={})
-        say(f'load {receipt["load_start"]}')
-        packages = {}
-        for row in rows:
-            name = row.split('/')[0].removesuffix('-main')
-            packages.setdefault(name, []).append(row)
-        for name, keys in packages.items():
-            lanes, errors = build_lanes(kova, name, keys, work)
-            for key in keys:
-                if key in inputs.STANDALONE_OUTPUTS:
-                    action = inputs.action(work, None, key)
-                elif key in actions:
-                    action = dict(actions[key], argv=[str(Path(args.inputs).resolve() / a) for a in actions[key]['argv']])
-                else:
-                    receipt['runtime'][key] = dict(errors={'input': 'no frozen input (run through `remote`)'})
-                    continue
-                samples, failed = measure_row(action, lanes, args.reps)
-                receipt['runtime'][key] = dict(samples=samples, errors={**errors, **failed})
-                say(f'{key}: ' + ', '.join(f'{lane} {median(s["cpu_us"] for s in samples if s["lane"] == lane) / 1000:.1f} ms'
-                                           for lane in lanes if lane not in failed))
-        for name in builds:
-            receipt['build'][name] = measure_build(kova, name, work)
-        receipt['load_end'] = load()
-        receipt['uptime_end'] = sp.check_output(['uptime'], text=True).strip()
+                       not_measured=[*NOT_MEASURED, *([] if args.full else [SMOKE_LEFT_OUT])], runtime={}, build={})
+        # Prepare everything before timing: the inputs, then each package's lanes (the smoke tier adds Kova dev).
+        lanes_wanted = [lane for lane in RUNTIME_LANES if lane != 'dev' or not args.full]
+        actions, packages = {}, {}
+        for key in rows:
+            try:
+                actions[key] = row_action(key, work)
+            except (OSError, ValueError, sp.SubprocessError) as e:
+                receipt['runtime'][key] = dict(errors={'input': str(e)})
+                say(f'{key}: no input: {brief(str(e))}')
+        for key in actions:
+            name = key.split('/')[0].removesuffix('-main')
+            if name not in packages:
+                packages[name] = build_lanes(kova, name, lanes_wanted, work)
+        hook = Path.home() / QUIET_HOOK
+        quiet = args.full and hook.is_file() and os.access(hook, os.X_OK)
+        try:
+            if quiet:
+                receipt['quiet'] = {}
+                receipt['quiet']['stop'] = quiet_hook('stop', [str(hook), 'stop'], 'this host')
+            if args.full:
+                receipt['max_load'] = args.max_load
+                receipt['gate'] = gate(args.max_load, load, 'this host')
+            receipt.update(load_start=load(), uptime_start=sp.check_output(['uptime'], text=True).strip())
+            say(f'timing at load {receipt["load_start"]}')
+            for key, action in actions.items():
+                lanes, errors = packages[key.split('/')[0].removesuffix('-main')]
+                long = args.full and not args.reps and inputs.long_row(key)
+                result = measure_row(action, lanes, long[1] if long else reps, args.full)
+                failed = result['errors']
+                result['errors'] = {**errors, **failed}
+                receipt['runtime'][key] = result
+                last = target_samples(result)
+                say(f'{key}' + ' (repeat)' * (len(result['spread']) > 1) + ': '
+                    + ', '.join(f'{lane} {cpu(key, dict(cpu_us=median(values(ss, "cpu_us"))))}'
+                                for lane, ss in last.items()))
+            for name in builds:
+                receipt['build'][name] = measure_build(kova, name, work)
+            receipt['load_end'] = load()
+            receipt['uptime_end'] = sp.check_output(['uptime'], text=True).strip()
+        finally:
+            if quiet:
+                receipt['quiet']['start'] = quiet_hook('start', [str(hook), 'start'], 'this host')
     finally:
         shutil.rmtree(work, ignore_errors=True)
     json.dump(receipt, sys.stdout, indent=1)
@@ -320,90 +436,139 @@ def measure(args):
 
 # This host's side.
 
-def pack(rows, stage):
-    """The frozen inputs and actions of the rows that read them, under stage/INPUTS."""
-    keys = [k for k in rows if k not in inputs.STANDALONE_OUTPUTS]
-    dest = stage / INPUTS
-    dest.mkdir(parents=True)
-    if not keys:
-        (dest / 'actions.json').write_text('{}\n')
-        return
-    m = inputs.open_frozen(dest, keys, False)
-    (dest / 'frozen-manifest.json').unlink()
-    actions = {}
-    for key in keys:
-        a = inputs.action(dest, m, key)
-        a['argv'] = [os.path.relpath(p, dest) if p.startswith(str(dest)) else p for p in a['argv']]
-        actions[key] = a
-    (dest / 'actions.json').write_text(json.dumps(actions, indent=1) + '\n')
-
-
-def git(*args, env=None):
-    return sp.run(['git', *args], cwd=ROOT, env=env, check=True, capture_output=True, text=True).stdout.strip()
+def git(*args):
+    return sp.run(['git', *args], cwd=ROOT, check=True, capture_output=True, text=True).stdout.strip()
 
 
 def remote(args):
+    """Each host in turn; a host that fails or is refused doesn't stop the next."""
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        # An exception, so that the run's children end with this process (subprocess.run kills its child on one).
+        signal.signal(sig, lambda sig, _: sys.exit(128 + sig))
     out = Path(args.output).resolve()
-    out.mkdir(parents=True, exist_ok=True)
     dest = os.environ.get('KOVA_REMOTE_HOST')
     if not dest:
         raise SystemExit('targets: set KOVA_REMOTE_HOST to the Mac\'s ssh destination')
-    rows = [row for row in ROWS if not args.only or row in args.only or row.split('/')[0] in args.only
-            or row.removesuffix('-main') in args.only]
-    with tempfile.TemporaryDirectory(prefix='kova-targets-') as scratch:
-        scratch = Path(scratch)
-        stage = scratch / 'stage'
-        pack(rows, stage)
-        # A commit of HEAD plus the inputs, in an object store of its own: the repository keeps none of it.
-        env = dict(os.environ, GIT_OBJECT_DIRECTORY=str(scratch / 'objects'), GIT_INDEX_FILE=str(scratch / 'index'),
-                   GIT_ALTERNATE_OBJECT_DIRECTORIES=git('rev-parse', '--path-format=absolute', '--git-path', 'objects'))
-        (scratch / 'objects').mkdir()
-        git('read-tree', 'HEAD', env=env)
-        sp.run(['git', '--git-dir', git('rev-parse', '--absolute-git-dir'), '--work-tree', str(stage), 'add', '-f', INPUTS],
-               cwd=stage, env=env, check=True)
-        commit = git('commit-tree', git('write-tree', env=env), '-p', 'HEAD', '-m', 'benchmark inputs', env=env)
-        mac_before = mac_uptime(dest)
-        command = ['python3', 'bench/targets.py', 'measure', '--inputs', INPUTS, '--reps', str(args.reps),
-                   *(['--only', *args.only] if args.only else []), *(['--runtime-only'] if args.runtime_only else [])]
-        with (scratch / 'receipt.json').open('w') as receipt_out:
-            code = sp.run([sys.executable, str(REMOTE), '--host', args.host, '--at', commit, '--no-build', '--', *command],
-                          env=env, stdout=receipt_out).returncode
-        if code:
-            raise SystemExit(f'targets: the run on {args.host} exited {code}; no receipt')
-        receipt = json.loads((scratch / 'receipt.json').read_text())
-    receipt['git'] = git('rev-parse', 'HEAD')
-    receipt['mac_load'] = dict(start=mac_before, end=mac_uptime(dest))
-    if args.host != 'macos':
+    if selected(args) == ([], []):
+        say('nothing selected has a port: no run on other targets')
+        return 0
+    x86 = x86_reference(args.x86, args.x86_dev)
+    # Resolved once: every host runs the same commit, wherever HEAD moves meanwhile.
+    try:
+        args.at = git('rev-parse', '--verify', args.at + '^{commit}')
+    except sp.CalledProcessError:
+        raise SystemExit(f'targets: no commit {args.at}') from None
+    failed = []
+    for host in args.host:
+        start = time.monotonic()
+        try:
+            remote_one(args, host, dest, out / TARGETS[host], x86, start)
+        except (NotTimed, RuntimeError) as e:
+            say(f'{host}: not timed: {e}' if isinstance(e, NotTimed) else f'{host}: {e}')
+            failed.append(host)
+        say(f'{host}: {(time.monotonic() - start) / 60:.1f} min')
+    return 1 if failed else 0
+
+
+def remote_one(args, host, dest, out, x86, start):
+    """`measure` on one host through tools/remote_run.py; RuntimeError when it gives no receipt, or when the
+    bench-quiet hook's start failed (the receipt written first)."""
+    # On macOS, `measure` runs the Mac's hook and gates on its load itself. The virtual machine sees neither, so for
+    # arm64 Linux they run from here: the Mac's load counts on both hosts.
+    vm = args.full and host != 'macos'
+    hook = vm and ssh(dest, f'test -f "$HOME/{QUIET_HOOK}" && test -x "$HOME/{QUIET_HOOK}" && echo yes') == 'yes'
+    quiet, watch = {}, None
+    try:
+        if hook:
+            quiet['stop'] = quiet_hook('stop', mac_hook(dest, 'stop'), 'the Mac')
+        if vm:
+            gate(args.max_load, lambda: mac_load(dest), 'the Mac')
+        mac_before = mac_load(dest)
+        watch = MacLoad(dest) if vm else None
+        command = ['python3', 'bench/targets.py', 'measure', *(['--full'] if args.full else []),
+                   *(['--reps', str(args.reps)] if args.reps else []), *(['--only', *args.only] if args.only else []),
+                   *(['--runtime-only'] if args.runtime_only else []), *(['--build-only'] if args.build_only else []),
+                   '--max-load', str(args.max_load)]
+        with tempfile.TemporaryFile('w+') as receipt_out:
+            code = sp.run([sys.executable, str(REMOTE), '--host', host, '--at', args.at, '--no-build', '--', *command],
+                          cwd=ROOT, stdout=receipt_out).returncode
+            if code:
+                raise RuntimeError(f'the run exited {code}; no receipt')
+            receipt_out.seek(0)
+            receipt = json.load(receipt_out)
+    finally:
+        series = watch.stop() if watch else None
+        if hook:
+            quiet['start'] = quiet_hook('start', mac_hook(dest, 'start'), 'the Mac')
+    receipt['git'] = args.at
+    receipt['wall_s'] = round(time.monotonic() - start)
+    receipt['mac_load'] = dict(start=mac_before, end=mac_load(dest), **({'series': series} if watch else {}))
+    if quiet:
+        receipt['mac_quiet'] = quiet
+    if host != 'macos':
         receipt['host']['vm_on'] = mac_cpu(dest)
-    receipt['x86'] = x86_reference(args.x86_dev)
+    receipt['x86'] = x86
+    out.mkdir(parents=True, exist_ok=True)
     write(out, receipt)
-    return 0
+    if failed := [where for where, q in (('the host', receipt.get('quiet', {})), ('the Mac', quiet)) if q.get('start')]:
+        raise RuntimeError(f'bench-quiet start failed on {" and ".join(failed)}; the receipt is written')
+
+
+def mac_hook(dest, action):
+    """The Mac's bench-quiet hook with `action`, over ssh, in a login shell as `measure` runs there."""
+    return [*SSH, dest, 'exec "${SHELL:-/bin/sh}" -l -c ' + shlex.quote(f'exec "$HOME/{QUIET_HOOK}" {action}')]
+
+
+def ssh(dest, command):
+    return sp.run([*SSH, dest, command], capture_output=True, text=True).stdout.strip()
 
 
 def mac_cpu(dest):
-    p = sp.run(['ssh', '-o', 'BatchMode=yes', dest, 'sysctl -n machdep.cpu.brand_string'], capture_output=True, text=True)
-    return p.stdout.strip() or None
+    return ssh(dest, 'sysctl -n machdep.cpu.brand_string') or None
 
 
-def mac_uptime(dest):
-    p = sp.run(['ssh', '-o', 'BatchMode=yes', dest, 'uptime'], capture_output=True, text=True)
-    return p.stdout.strip() or None
+def mac_load(dest):
+    """The Mac's load averages (1, 5, 15 min); RuntimeError if it can't be read."""
+    text = ssh(dest, 'sysctl -n vm.loadavg')  # '{ 1.07 1.25 1.96 }'
+    try:
+        return [float(x) for x in text.strip('{} ').split()[:3]]
+    except ValueError:
+        raise RuntimeError(f'cannot read the Mac\'s load: {text!r}') from None
 
 
-def x86_reference(pair_path):
+class MacLoad:
+    """The Mac's load averages every 15 s, [unix time, 1, 5, 15 min], over one connection while a run on its
+    virtual machine goes on: the guest sees only its own load."""
+
+    def __init__(self, dest):
+        self.series = []
+        self.p = sp.Popen(['ssh', '-o', 'BatchMode=yes', dest,
+                           'while :; do echo "$(date +%s) $(sysctl -n vm.loadavg)"; sleep 15; done'],
+                          stdin=sp.DEVNULL, stdout=sp.PIPE, stderr=sp.DEVNULL, text=True)
+        self.thread = threading.Thread(target=self.read, daemon=True)
+        self.thread.start()
+
+    def read(self):
+        for line in self.p.stdout:
+            fields = line.replace('{', ' ').replace('}', ' ').split()
+            if len(fields) >= 4:
+                self.series.append([int(fields[0]), *map(float, fields[1:4])])
+
+    def stop(self):
+        self.p.terminate()
+        self.p.wait()
+        self.thread.join(5)
+        return self.series
+
+
+def x86_reference(path, pair_path):
     """Medians from the x86-64 receipts: runtime CPU/RSS per row and lane, build CPU/RSS per row, tier and cache."""
-    latest = results_summary.read_receipt(results_summary.LATEST)
+    latest = results_summary.read_receipt(Path(path))
     reps = latest['config']['reps']
-    ref = dict(source=dict(receipt='bench/results/latest.json.gz', date=latest['date'], git=latest['prepare']['git'],
-                           host=latest['prepare']['tools']['cpu'].split('Model name:')[1].split('\n')[0].strip()),
-               runtime={}, build={})
-    names = {'native': 'release', 'c-handwritten': 'c', 'go': 'go', 'rust': 'rust'}
-    for key, result in latest['results'].items():
-        lanes = ref['runtime'][key] = {}
-        for lane, name in names.items():
-            if samples := chosen(result, lane, reps):
-                lanes[name] = dict(cpu_us=median(values(samples, 'cpu_us')),
-                                   max_rss_kib=median(values(samples, 'max_rss_kib')))
+    ref = dict(source=dict(date=latest['date'], git=latest['prepare']['git'],
+                           host=latest['prepare']['tools']['cpu'].split('Model name:')[1].split('\n')[0].strip(),
+                           rounds=f'{reps} rounds{inputs.rounds_note(latest["results"], reps)}'),
+               runtime=results_summary.x86_runtime(latest), build={})
     if pair_path:
         pair = json.loads(Path(pair_path).read_text())
         new = pair['config']['lanes']['new']
@@ -433,11 +598,8 @@ def x86_reference(pair_path):
 # The report.
 
 def runtime_medians(result):
-    by_lane = {}
-    for s in result.get('samples', []):
-        by_lane.setdefault(s['lane'], []).append(s)
     return {lane: dict(cpu_us=median(values(ss, 'cpu_us')), max_rss_kib=median(values(ss, 'max_rss_kib')), n=len(ss))
-            for lane, ss in by_lane.items()}
+            for lane, ss in target_samples(result).items()}
 
 
 def quotient(a, b, metric='cpu_us'):
@@ -490,25 +652,39 @@ def verdicts(receipt):
 def render(receipt):
     host, x86 = receipt['host'], receipt['x86']
     source = x86['source']
-    lines = [f'# {host["target"]}: runtime and build smoke test', '',
-             f'**Date:** {receipt["date"]} · **Commit:** `{receipt["git"]}` · **Host:** '
-             + (f'a virtual machine (Lima, Apple Virtualization) on {host["vm_on"]}, ' if host.get('vm_on') else '')
-             + f'{host["cpu"]}, {host["cpus"]} CPUs, '
-             f'{host["memory_gib"]} GiB, {host["os"]} ({host["kernel"]}), {host["page_size"] // 1024} KiB pages.', '',
+    full = receipt.get('tier') == 'full'
+    mac = receipt.get('mac_load') if host['target'].startswith('linux') else None
+    if full:
+        limit = receipt['max_load']
+        how = (f'A timed run: medians of {receipt["reps"]} rounds per runtime lane'
+               f'{inputs.rounds_note(receipt["runtime"], receipt["reps"])}, each row timed again when its rounds spread '
+               f'more than {inputs.REPEAT_OVER:.0%} in a lane (the reports read the last series). Timing started once '
+               f'the 1-minute load was at most {limit:g}'
+               + (', here and on the Mac hosting the virtual machine' if mac else '')
+               + (f' ({receipt["gate"]["waited_s"]} s wait)' if receipt['gate']['waited_s'] else '')
+               + f'; ‡ marks a row with a reading taken above {limit + 1:g}, the limit plus the run itself.')
+    else:
+        how = (f'A smoke test, not a scoreboard run: median of {receipt["reps"]} readings per runtime lane, under '
+               'whatever else the host was running.')
+    lines = [f'# {host["target"]}: runtime and build {"timed run" if full else "smoke test"}', '',
+             f'**Date:** {receipt["date"]} · **Commit:** `{receipt["git"]}` · **Host:** {target_host(host)}.'
+             + (f' Wall time of the run, building included: {receipt["wall_s"] / 60:.0f} min.' if 'wall_s' in receipt
+                else ''), '',
              'Tools: ' + '; '.join([*(host[t].split(' (')[0] for t in ('clang', 'go', 'rustc', 'zig') if t in host),
                                     *(f'{t}: not installed' for t in ('go', 'rustc') if t not in host)]) + '.', '',
-             f'Load average (1, 5, 15 min): {receipt["load_start"]} at start, {receipt["load_end"]} at end.'
-             + (f' The Mac hosting it: `{receipt["mac_load"]["start"]}` at start, `{receipt["mac_load"]["end"]}` at end.'
-                if receipt['host']['target'].startswith('linux') and receipt.get('mac_load') else ''), '',
-             f'A smoke test, not a scoreboard run: median of {receipt["reps"]} readings per runtime lane, lanes rotated per '
-             'round, one cold and one edit reading per build, under whatever else the host was running. CPU is user plus '
-             'system time and RSS the peak resident set, both from `wait4`. Not measured here: '
-             + '; '.join(NOT_MEASURED) + '.', '',
+             f'Load average (1, 5, 15 min): {receipt["load_start"]} at the start of timing, {receipt["load_end"]} at '
+             'the end' + (f'; the Mac hosting it: {mac["start"]} at the start of the run, {mac["end"]} at the end'
+                          + (f', highest 1-minute {max(x[1] for x in mac["series"]):g} during it' if mac.get('series')
+                             else '') if mac else '') + '.', '',
+             how + ' Each lane gets one untimed run first, which checks its output (on macOS a freshly built program\'s '
+             'first run is cold); the lanes run in an order that rotates each round; builds take one cold and one edit '
+             'reading each. CPU is user plus system time and RSS the peak resident set, both from `wait4`. Not measured '
+             'here: ' + '; '.join(receipt.get('not_measured', NOT_MEASURED)) + '.', '',
              'Kova is built ReleaseFast from the commit. Hand-written C is the host\'s clang -O2 with the x86-64 flags less '
              '`-march=x86-64`; Go and Rust use their default target (the target\'s baseline). Ratios are Kova divided by '
-             'the reference; lower is better.', '',
-             f'x86-64 ratios: `{source["receipt"]}` ({source["date"][:10]}, `{source["git"][:12]}`, {source["host"]}, bench '
-             'mode, 5 rounds) for Kova release, C, Go and Rust'
+             'the reference; lower is better, with the range over the rounds in brackets.', '',
+             f'x86-64 ratios: the `bench.py --full` receipt of {source["date"][:10]} (`{source["git"][:12]}`, {source["host"]}, bench '
+             f'mode, {source.get("rounds", "5 rounds")}) for Kova release, C, Go and Rust'
              + (f'; Kova dev runtime from the interleaved baseline pair of the same revision ({source["dev"]["date"]}, '
                 f'{source["dev"]["pairs"]} pairs, bench mode), the new lane\'s median.' if 'dev' in source else
                 '; no x86-64 Kova dev runtime.'), '',
@@ -523,8 +699,10 @@ def render(receipt):
     rows = []
     for key, tier, ref, a, b, verdict in found:
         here = runtime_medians(receipt['runtime'][key])
-        rows.append((f'`{key}`', tier, REFERENCES[ref], cpu(key, here.get(tier)), cpu(key, here.get(ref)),
-                     fmt(a), fmt(b), verdict))
+        last = target_samples(receipt['runtime'][key])
+        span = round_range(last[tier], last[ref]) if tier in last and ref in last else ''
+        rows.append((f'`{key}`' + ' ‡' * loaded(receipt, key), tier, REFERENCES[ref], cpu(key, here.get(tier)),
+                     cpu(key, here.get(ref)), fmt(a) + span, fmt(b), verdict))
     lines += [table('Row,Tier,Reference,Kova CPU,Reference CPU,Kova / reference,x86-64,Bar', rows), '',
               'CPU is per run, except Lox zoo batch: per operation, as its work varies with speed.', '']
     rows = []
@@ -574,11 +752,15 @@ def write(out, receipt):
 
 
 def report(args):
-    out = Path(args.output)
-    receipt = json.loads((out / 'receipt.json').read_text())
-    if args.x86_dev:
-        receipt['x86'] = x86_reference(args.x86_dev)
-    write(out, receipt)
+    """Re-render each target's REPORT.md under OUT, against --x86 when given."""
+    found = [d for d in (Path(args.output) / name for name in TARGETS.values()) if (d / 'receipt.json').is_file()]
+    if not found:
+        raise SystemExit(f'targets: no {" or ".join(TARGETS.values())} receipt under {args.output}')
+    x86 = x86_reference(args.x86, args.x86_dev) if args.x86 != results_summary.LATEST or args.x86_dev else None
+    for out in found:
+        receipt = json.loads((out / 'receipt.json').read_text())
+        receipt['x86'] = x86 or receipt['x86']
+        write(out, receipt)
     return 0
 
 
@@ -587,21 +769,35 @@ def main():
     sub = p.add_subparsers(dest='command', required=True)
     for name in ('remote', 'measure'):
         s = sub.add_parser(name)
+        s.add_argument('--full', action='store_true', help='the timed tier: every input with a port, bench.py '
+                       '--full\'s rounds, a load gate')
         s.add_argument('--only', nargs='+', metavar='ROW', help='runtime rows, packages or build rows')
-        s.add_argument('--reps', type=int, default=3, choices=range(1, 4), help='runtime readings per lane (1–3)')
-        s.add_argument('--runtime-only', action='store_true')
+        s.add_argument('--reps', type=int, choices=range(1, 10), metavar='N',
+                       help='runtime rounds per lane, 1–9 (default 3; with --full, sets every row\'s)')
+        s.add_argument('--max-load', type=float, default=MAX_LOAD,
+                       help=f'with --full, the highest 1-minute load to start timing at (default {MAX_LOAD})')
+        columns = s.add_mutually_exclusive_group()
+        columns.add_argument('--runtime-only', action='store_true')
+        columns.add_argument('--build-only', action='store_true')
     remote_ = sub.choices['remote']
-    remote_.add_argument('--host', choices=TARGETS, default='linux-arm64')
-    remote_.add_argument('output', help='results directory, such as bench/results/linux-arm64')
+    remote_.add_argument('--host', nargs='+', choices=TARGETS, default=list(TARGETS),
+                         help='hosts in the order given (default: macos linux-arm64)')
+    remote_.add_argument('--at', default='HEAD', metavar='REF', help='the commit every host runs (default HEAD)')
+    remote_.add_argument('output', help='results directory, such as bench/results: each host writes its own under it')
     measure_ = sub.choices['measure']
-    measure_.add_argument('--inputs', help='the frozen inputs `remote` packed')
     measure_.add_argument('--kova', help='an installed kova, else one is built')
     report_ = sub.add_parser('report')
-    report_.add_argument('output')
+    report_.add_argument('output', help='the directory `remote` wrote, such as bench/results')
     for s in (remote_, report_):
+        s.add_argument('--x86', type=Path, default=results_summary.LATEST, metavar='RECEIPT',
+                       help='the x86-64 bench.py --full receipt to compare with (default bench/results/latest.json.gz)')
         s.add_argument('--x86-dev', metavar='PAIR_RECEIPT', help='baseline_pair.py receipt of the x86-64 revision')
     args = p.parse_args()
-    return {'remote': remote, 'measure': measure, 'report': report}[args.command](args)
+    try:
+        return {'remote': remote, 'measure': measure, 'report': report}[args.command](args)
+    except NotTimed as e:
+        say(f'not timed: {e}')
+        return 75
 
 
 if __name__ == '__main__':

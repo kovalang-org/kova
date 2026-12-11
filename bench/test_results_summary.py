@@ -3,12 +3,12 @@
 import unittest
 
 from build_cost import selected_samples
-from results_summary import BENCH, LATEST, read_receipt, render
+from results_summary import BENCH, LATEST, published, read_receipt, render
 
 
 class ResultsSummaryTest(unittest.TestCase):
     def test_published_summary_matches_receipt(self):
-        self.assertEqual(render(read_receipt(LATEST)), (BENCH / 'RESULTS.md').read_text())
+        self.assertEqual(published(), (BENCH / 'RESULTS.md').read_text())
 
     def test_full_receipt_with_one_round_long_rows_and_no_matched_c(self):
         # The published receipt with two long rows reread as --full's rounds, and matched C, which --full leaves out,

@@ -310,7 +310,7 @@ class HeadlineRunTest(unittest.TestCase):
                               conf['full'], board.mode(conf)), ([], True, False, 3, True, False, 'headline'))
             run.assert_called_once_with([board.HEAVY, 'test', '--', *board.SCRIPT, '_prepare', out])
             timing.assert_called_once_with(
-                [board.HEAVY, 'measure-quiet', '--hold-tests', '--', *board.SCRIPT, '_timing', out])
+                [board.HEAVY, 'measure-quiet', '--hold-tests', '--', *board.SCRIPT, '_timing', out], None)
         self.assertEqual(board.runtime_references('sort', ['sort-main'], conf, {}, 'm', None),
                          (['c-handwritten', 'rust', 'go'], dict(keys={}, cached={}, live={}, drift={})))
         with TemporaryDirectory() as d:

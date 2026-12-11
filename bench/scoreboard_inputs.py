@@ -109,6 +109,10 @@ def long_row(key):
     return ('`loc/200000`', 1) if key == 'loc/200000' else None
 
 
+# A full run times a row again when its rounds spread more than this in a lane (bench.py --full, targets.py --full).
+REPEAT_OVER = .03
+
+
 def rounds_note(results, reps):
     """' (2 for Lox's full inputs, 1 for `loc/200000`)': the rows that record other rounds than the run's."""
     other = {}

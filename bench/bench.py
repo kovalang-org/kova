@@ -33,7 +33,8 @@ HEADLINE = ('cpu_us', 'max_rss_kib', 'wall_ns')
 ENV = {'PATH': os.environ['PATH'], 'LC_ALL': 'C', 'TZ': 'UTC',
        'GOMAXPROCS': '1'}
 SCRIPT = [sys.executable, '-B', str(Path(__file__).resolve())]
-NOISY, NOISY_FULL = .05, .03  # spread flagged; --full repeats a row over its limit
+TARGETS = Path(__file__).resolve().with_name('targets.py')
+NOISY, NOISY_FULL = .05, inputs.REPEAT_OVER  # spread flagged; --full repeats a row over its limit
 DRIFT = .10  # Kova via C live / cached CPU beyond this is flagged
 CPU_SYSFS = Path('/sys/devices/system/cpu')
 RUN_TIMEOUT = 300  # s per program run; the longest full input takes about 35 s
@@ -567,12 +568,14 @@ def queued(token):
     return [HEAVY, token, '--'] if SHARED_HOST else []
 
 
-def wait_for(argv):
-    """Run argv as a child and return its exit status. A SIGINT, SIGTERM or SIGHUP sent to this process is passed on,
-    as it would reach a command that replaced this process. heavy.sh ends its session on any of them, so a
-    terminal's, which reaches both, does no harm twice."""
-    child = sp.Popen(argv)
-    handlers = {sig: signal.signal(sig, lambda sig, _: child.send_signal(sig))
+def wait_for(argv, beside=None):
+    """Run argv as a child, or wait for a child already started (a Popen), and return its exit status. A SIGINT,
+    SIGTERM or SIGHUP sent to this process is passed on to it and to `beside`, a child running alongside, as it would
+    reach a command that replaced this process. heavy.sh and targets.py end on any of them, so a terminal's, which
+    reaches both, does no harm twice."""
+    child = argv if isinstance(argv, sp.Popen) else sp.Popen(argv)
+    children = [c for c in (child, beside) if c]
+    handlers = {sig: signal.signal(sig, lambda sig, _: [c.send_signal(sig) for c in children if c.poll() is None])
                 for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
     try:
         code = child.wait()
@@ -580,6 +583,52 @@ def wait_for(argv):
         for sig, handler in handlers.items():
             signal.signal(sig, handler)
     return 128 - code if code < 0 else code
+
+
+def kova_commit(kova):
+    """The commit an installed kova was built from (`kova-runtime/commit` beside it, which `zig build` writes); None
+    when it has none or was built with uncommitted changes."""
+    try:
+        words = (Path(kova).resolve().parent / 'kova-runtime/commit').read_text().split()
+    except OSError:
+        return None
+    return words[0] if len(words) == 1 and len(words[0]) == 40 else None
+
+
+def start_arm64(out, args):
+    """targets.py's timed tier on the Mac KOVA_REMOTE_HOST names, macOS then arm64 Linux, as a child beside this run:
+    its results go to OUT/macos-arm64 and OUT/linux-arm64, its output to OUT/arm64.log. Both build Kova from the
+    commit --kova was built from, else this checkout's HEAD. None without the variable."""
+    if not (host := os.environ.get('KOVA_REMOTE_HOST')):
+        print('arm64: not run: KOVA_REMOTE_HOST is not set (bench/README.md "Other targets")', flush=True)
+        return None
+    at = kova_commit(args.kova)
+    if at is None or sp.run(['git', '-C', ROOT, 'cat-file', '-e', at + '^{commit}'], stderr=sp.DEVNULL).returncode:
+        at = capture('git', '-C', ROOT, 'rev-parse', 'HEAD')
+        print(f'arm64: {args.kova} names no clean commit of this checkout; the Mac builds HEAD, {at[:12]}', flush=True)
+    print(f'arm64: timing macOS, then arm64 Linux, on {host} at {at[:12]} beside this run; output in '
+          f'{out / "arm64.log"}', flush=True)
+    argv = [*SCRIPT[:2], str(TARGETS), 'remote', '--full', '--at', at, str(out),
+            *(['--only', *args.only] if args.only else []),
+            *(['--runtime-only'] if args.runtime_only else []), *(['--build-only'] if args.build_only else []),
+            *(['--reps', str(args.reps)] if args.reps else [])]
+    with (out / 'arm64.log').open('w') as log:
+        return sp.Popen(argv, stdout=log, stderr=sp.STDOUT, stdin=sp.DEVNULL)
+
+
+def finish_arm64(out, child, code):
+    """Wait for the arm64 run, compare its reports with this run's receipt, and return the worse exit status."""
+    if child is None:
+        print('arm64: not run (KOVA_REMOTE_HOST is not set)', flush=True)
+        return code
+    start = time.monotonic()
+    arm64 = wait_for(child)
+    print(f'arm64: {"done" if arm64 == 0 else f"exit {arm64}"}, {(time.monotonic() - start) / 60:.1f} min after x86-64; '
+          f'output in {out / "arm64.log"}', flush=True)
+    if code == 0 and (out / 'receipt.json').is_file():
+        # Their reports were rendered against the published x86-64 receipt; this run's replaces it.
+        sp.run([*SCRIPT[:2], str(TARGETS), 'report', str(out), '--x86', str(out / 'receipt.json')])
+    return code or arm64
 
 
 def run_step(out, conf, prep, step, args):
@@ -718,7 +767,8 @@ def main():
     p.add_argument('output', nargs='?', type=Path, help='new results directory')
     p.add_argument('--kova', type=executable, help='installed candidate compiler')
     p.add_argument('--render-results', action='store_true',
-                   help='rewrite bench/RESULTS.md from bench/results/latest.json.gz without running benchmarks')
+                   help='rewrite bench/RESULTS.md from bench/results/latest.json.gz and the other targets\' timed '
+                   'receipts under bench/results/ without running benchmarks')
     p.add_argument('--render-headline', type=Path, metavar='RECEIPT',
                    help='print HEADLINE.md for a --headline receipt without running benchmarks')
     p.add_argument('--full', action='store_true', help='every row, every lane but matched C, timed live in one '
@@ -747,7 +797,7 @@ def main():
         if sys.argv[1:] != ['--render-results']:
             p.error('--render-results takes no other arguments')
         try:
-            summary = results_summary.render(results_summary.read_receipt(results_summary.LATEST))
+            summary = results_summary.published()
             (ROOT / 'bench/RESULTS.md').write_text(summary)
         except (OSError, ValueError) as e:
             p.error(str(e))
@@ -812,9 +862,15 @@ def main():
         conf.update(headline=True, runtime_only=True, quiet=not args.smoke, cached=False,
                     reps=args.reps or headline_summary.REPS)
     save(out / 'config.json', conf)
+    # A full run times arm64 on the Mac beside it, from the start: that side takes longer.
+    arm64 = start_arm64(out, args) if args.full and not args.smoke else None
     print(f'Preparing {len(keys)} runtime/build action(s) and {len(extra)} compile-only row(s)'
           + (' in a test scope' if SHARED_HOST else ''), flush=True)
-    if sp.run([*queued('test'), *SCRIPT, '_prepare', out]).returncode:
+    preparation = [*queued('test'), *SCRIPT, '_prepare', out]
+    if wait_for(preparation, arm64) if arm64 else sp.run(preparation).returncode:
+        if arm64:
+            arm64.terminate()
+            arm64.wait()
         p.exit(1, 'bench: preparation failed; no timing attempted\n')
     # Keep the validated comparison receipt across preparation and the queue wait.
     if previous is not None:
@@ -833,8 +889,9 @@ def main():
         return run_timing(out, conf, previous)
     quiet_args = ['measure-quiet', *(['--hold-tests'] if args.hold_tests else [])]
     print(f'Timing in one {" ".join(quiet_args)} admission', flush=True)
-    # A child, so that other work (another machine's run) can go on beside the session.
-    return wait_for([HEAVY, *quiet_args, '--', *SCRIPT, '_timing', out])
+    # A child, so that the arm64 run can go on beside the session.
+    code = wait_for([HEAVY, *quiet_args, '--', *SCRIPT, '_timing', out], arm64)
+    return finish_arm64(out, arm64, code) if args.full else code
 
 
 if __name__ == '__main__':

@@ -1,17 +1,22 @@
-"""Render the public summary from the checked-in full measurement receipt."""
+"""Render the public summary from the checked-in full measurement receipt and the other targets' timed receipts."""
 
 import gzip
 import json
+import math
 import re
 from statistics import median
 
 import build_cost
 from common import ROOT, chosen, ratio, table, values
 from references import cpu_model
-from scoreboard_inputs import STANDALONE_OUTPUTS, rounds_note
+from scoreboard_inputs import REPEAT_OVER, STANDALONE_OUTPUTS, rounds_note
 
 BENCH = ROOT / 'bench'
 LATEST = BENCH / 'results/latest.json.gz'
+# bench/targets.py's results directories under results/, in the order RESULTS.md shows them, and their titles.
+TARGETS = {'macos-arm64': 'macOS (arm64)', 'linux-arm64': 'Linux (arm64)'}
+# A target's runtime lanes: Kova release and the ports, by their names in the x86-64 receipt.
+TARGET_LANES = {'release': 'native', 'c': 'c-handwritten', 'go': 'go', 'rust': 'rust'}
 # require_frozen_source's label for a Kova source accepted with edits since the frozen capture.
 EDITED = re.compile(r'source changed since capture: [^()]+ \((.+)\)')
 
@@ -36,7 +41,116 @@ def edit_reason(label):
     return match[1]
 
 
-def render(data):
+def published():
+    """RESULTS.md: the latest x86-64 receipt, and a section per other target whose stored receipt is timed."""
+    found = {}
+    for name in TARGETS:
+        path = BENCH / 'results' / name / 'receipt.json'
+        if path.is_file() and (receipt := read_receipt(path)).get('tier') == 'full':
+            found[name] = receipt
+    return render(read_receipt(LATEST), found)
+
+
+def x86_runtime(data):
+    """Medians per runtime row and target lane (TARGET_LANES) of a full x86-64 receipt."""
+    out = {}
+    for key, result in data['results'].items():
+        lanes = out[key] = {}
+        for name, lane in TARGET_LANES.items():
+            if samples := chosen(result, lane, data['config']['reps']):
+                lanes[name] = dict(cpu_us=median(values(samples, 'cpu_us')),
+                                   max_rss_kib=median(values(samples, 'max_rss_kib')))
+    return out
+
+
+def target_samples(result):
+    """A target row's samples per lane, of its last series: a timed run times a row again when it spread."""
+    samples = result.get('samples', [])
+    last = max((s.get('series', 0) for s in samples), default=0)
+    by_lane = {}
+    for s in samples:
+        if s.get('series', 0) == last:
+            by_lane.setdefault(s['lane'], []).append(s)
+    return by_lane
+
+
+def round_range(kova, reference):
+    """' (lowest–highest)': Kova / reference CPU over the rounds both lanes have, rounded outwards; '' under two."""
+    a, b = ({s['round']: v for s, v in zip(ss, values(ss, 'cpu_us'))} for ss in (kova, reference))
+    found = [a[r] / b[r] for r in a if b.get(r)]
+    if len(found) < 2:
+        return ''
+    return f' ({math.floor(round(min(found) * 100, 6)) / 100:.2f}–{math.ceil(round(max(found) * 100, 6)) / 100:.2f})'
+
+
+def loaded(receipt, key):
+    """Whether a timed target row has a reading taken above its run's load limit plus the run itself (1-minute
+    load), on the host or, for a virtual machine, on the Mac hosting it (sampled beside the run)."""
+    limit = receipt.get('max_load')
+    samples = receipt['runtime'][key].get('samples', [])
+    if limit is None or not samples:
+        return False
+    if any(s['load'][0] > limit + 1 for s in samples):
+        return True
+    start, end = min(s['time'] for s in samples), max(s['time'] for s in samples)
+    return any(start - 30 <= t <= end + 30 and load > limit + 1
+               for t, load, *_ in receipt.get('mac_load', {}).get('series', []))
+
+
+def target_host(host):
+    return ((f'a virtual machine (Lima, Apple Virtualization) on {host["vm_on"]}: ' if host.get('vm_on') else '')
+            + f'{host["cpu"]}, {host["cpus"]} CPUs, {host["memory_gib"]} GiB, {host["os"]} ({host["kernel"]}), '
+            f'{host["page_size"] // 1024} KiB pages')
+
+
+def target_section(name, receipt, x86, x86_commit=None):
+    """A timed target's runtime CPU ratios beside x86-64's (`x86`, of `x86_commit`), for RESULTS.md."""
+    rows, marked = [], False
+    for key, result in receipt['runtime'].items():
+        here, there = target_samples(result), x86.get(key, {})
+        kova = here.get('release')
+        if not kova:
+            continue
+        cells = []
+        for lane in ('c', 'go', 'rust'):
+            if lane not in here:
+                cells += ['—', ratio(there.get('release', {}).get('cpu_us'), there.get(lane, {}).get('cpu_us'))]
+                continue
+            text = ratio(median(values(kova, 'cpu_us')), median(values(here[lane], 'cpu_us'))) + round_range(kova, here[lane])
+            cells += [text, ratio(there.get('release', {}).get('cpu_us'), there.get(lane, {}).get('cpu_us'))]
+        mark = loaded(receipt, key)
+        marked |= mark
+        per_op = kova[0].get('variable_work')
+        cpu = median(values(kova, 'cpu_us'))
+        rows.append((f'`{key}`' + (' ‡' if mark else ''),
+                     f'{cpu:.4g} µs/op' if per_op else f'{amount(cpu, 1000)} ms', *cells))
+    host, limit, gate = receipt['host'], receipt['max_load'], receipt['gate']
+    highest = max((s['load'][0] for r in receipt['runtime'].values() for s in r.get('samples', [])), default=None)
+    mac = [load for _, load, *_ in receipt.get('mac_load', {}).get('series', [])]
+    return '\n\n'.join([
+        f'## Runtime CPU time on {TARGETS[name]}',
+        f'**Date:** {receipt["date"][:10]} · **Commit:** `{receipt["git"]}`'
+        + (' (not the x86-64 receipt\'s)' if x86_commit and receipt['git'] != x86_commit else '')
+        + f' · **Host:** {target_host(host)}.',
+        f'[Report with build cost and memory](results/{name}/REPORT.md) · [How to run](README.md#other-targets)',
+        f'Medians of {receipt["reps"]} runtime round{"s" * (receipt["reps"] != 1)}{rounds_note(receipt["runtime"], receipt["reps"])}, after one '
+        f'untimed run per lane, with the lanes in an order that rotates each round; a row whose rounds spread more '
+        f'than {REPEAT_OVER:.0%} in a lane is timed again. Kova is built ReleaseFast from the commit, its programs '
+        'with `kova build --release`; hand-written C is the host\'s Clang `-O2` with the x86-64 flags less '
+        '`-march=x86-64`, and Go and Rust build for their default target. Each ratio is Kova divided by the lane, '
+        'lower is better, with its range over the rounds in brackets; beside it, the same ratio on x86-64 from the '
+        'receipt above (hand-written C, not Kova via C). Nothing isolates the timed programs: no bench mode or CPU '
+        'pinning.',
+        f'Timing starts once the 1-minute load average is at most {limit:g} ({gate["load"][0]:g} at the start)'
+        + (f'; its highest during timing was {highest:g}' if highest is not None else '')
+        + (f', and on the Mac hosting the virtual machine {max(mac):g}' if mac else '')
+        + (f'. ‡ marks a row with a reading taken above {limit + 1:g}, the limit plus the run itself.' if marked
+           else '.'),
+        table('Workload / input,Kova CPU,Kova / C,x86-64,Kova / Go,x86-64,Kova / Rust,x86-64', rows),
+    ])
+
+
+def render(data, targets=None):
     if data.get('schema') != 3 or data.get('mode') != 'full':
         raise ValueError('the latest receipt must be a timed --full run')
     prep, conf = data['prepare'], data['config']
@@ -129,6 +243,8 @@ def render(data):
         table('Workload / input,Kova (MiB),Kova via C (MiB),Δ vs Kova via C (MiB),RSS / Kova via C,RSS / Go,RSS / Rust',
               memory),
     ]
+    x86 = x86_runtime(data) if targets else {}
+    sections += [target_section(name, receipt, x86, prep['git']) for name, receipt in (targets or {}).items()]
     if edits:
         sections += ['## Edits since the C capture',
                      'The Kova source of each workload below differs from the source its Kova via C lane was built '

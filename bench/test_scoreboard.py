@@ -90,16 +90,58 @@ class ScoreboardTest(unittest.TestCase):
             with self.subTest(opts=opts), TemporaryDirectory() as d:
                 out = Path(d) / 'run'
                 argv = ['bench.py', str(out), '--kova', sys.executable, '--full', '--runtime-only', '--only', 'map', *opts]
-                with mock.patch.object(sys, 'argv', argv), redirect_stdout(io.StringIO()), \
+                with mock.patch.object(sys, 'argv', argv), redirect_stdout(io.StringIO()) as printed, \
+                        mock.patch.dict(os.environ), \
                         mock.patch.object(board.sp, 'run', return_value=mock.Mock(returncode=0)) as prepare, \
                         mock.patch.object(board, 'wait_for', return_value=0) as timing:
+                    os.environ.pop('KOVA_REMOTE_HOST', None)
                     board.main()
                 prepare.assert_called_once_with([board.HEAVY, 'test', '--', *board.SCRIPT, '_prepare', out])
                 timing.assert_called_once_with(
-                    [board.HEAVY, 'measure-quiet', *opts, '--', *board.SCRIPT, '_timing', out])
+                    [board.HEAVY, 'measure-quiet', *opts, '--', *board.SCRIPT, '_timing', out], None)
+                self.assertIn('arm64: not run', printed.getvalue())
                 conf = board.read(out / 'config.json')
                 self.assertEqual('hold_tests' in conf, bool(opts))
                 self.assertEqual(conf.get('hold_tests', False), bool(opts))
+
+    def test_full_times_arm64_beside_x86(self):
+        # With the Mac named, a full run starts targets.py's timed tier before preparing, passes it the signals while
+        # preparation and timing run, then waits for it and compares its reports with this run's receipt.
+        with TemporaryDirectory() as d:
+            out = Path(d) / 'run'
+            argv = ['bench.py', str(out), '--kova', sys.executable, '--full', '--runtime-only', '--only', 'sort-main']
+            arm64 = mock.Mock()
+            codes = iter([0, 0, 3])
+
+            def wait(*args):
+                (out / 'receipt.json').write_text('{}')  # the timing session's
+                return next(codes)
+
+            with mock.patch.object(sys, 'argv', argv), redirect_stdout(io.StringIO()), \
+                    mock.patch.dict(os.environ, KOVA_REMOTE_HOST='mac'), \
+                    mock.patch.object(board.sp, 'Popen', return_value=arm64) as start, \
+                    mock.patch.object(board.sp, 'run') as report, \
+                    mock.patch.object(board, 'capture', return_value='c' * 40), \
+                    mock.patch.object(board, 'wait_for', side_effect=wait) as waited:
+                code = board.main()
+            self.assertEqual(code, 3)
+            # No commit stamped beside --kova here: the Mac builds HEAD.
+            self.assertEqual(start.call_args.args[0][2:], [str(board.TARGETS), 'remote', '--full', '--at', 'c' * 40,
+                                                          str(out), '--only', 'sort-main', '--runtime-only'])
+            self.assertEqual([c.args for c in waited.call_args_list],
+                             [([board.HEAVY, 'test', '--', *board.SCRIPT, '_prepare', out], arm64),
+                              ([board.HEAVY, 'measure-quiet', '--', *board.SCRIPT, '_timing', out], arm64), (arm64,)])
+            self.assertEqual(report.call_args.args[0][2:],
+                             [str(board.TARGETS), 'report', str(out), '--x86', str(out / 'receipt.json')])
+
+    def test_kova_commit_is_a_clean_build_stamp(self):
+        with TemporaryDirectory() as d:
+            kova = Path(d) / 'kova'
+            self.assertIsNone(board.kova_commit(kova))
+            (Path(d) / 'kova-runtime').mkdir()
+            for text, want in [('a' * 40 + '\n', 'a' * 40), ('a' * 40 + '\nmodified\n', None), ('', None)]:
+                (Path(d) / 'kova-runtime/commit').write_text(text)
+                self.assertEqual(board.kova_commit(kova), want)
 
     def test_inventory(self):
         rows = inputs.select(None, True)
