@@ -45,7 +45,7 @@ pub fn body(a: std.mem.Allocator, rows: *G.Graph.Rows, p: *const plan.Plan, entr
                     try a.dupe(G.Value, &(args ++ .{ try V.read(&g, .ptr, other), try V.read(&g, G.word, try V.itemAddress(&g, other, 8)), inherited }));
             },
             // The text as pointer and count lanes, as the searches pass it; the rest as they are.
-            .regex_skip => skip: {
+            .regex_skip, .regex_skip_back => skip: {
                 const text: G.Value = @fromBackingInt(0);
                 const lanes = .{ try V.read(&g, .ptr, text), try V.read(&g, G.word, try V.itemAddress(&g, text, 8)) };
                 const rest = [_]G.Value{ @fromBackingInt(1), @fromBackingInt(2), @fromBackingInt(3), inherited };

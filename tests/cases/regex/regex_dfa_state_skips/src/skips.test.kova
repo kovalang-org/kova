@@ -1,0 +1,322 @@
+// The DFAs' states that every character but at most 3 ASCII bytes leads back to: a search in
+// one jumps to the next of those bytes (the last, going back) by a byte search. Each search
+// must find what it finds stepping every character, and what NFA simulation finds, with `\b`,
+// `^` and `$` under `(?m)`, non-ASCII text and broken UTF-8 in the stretches skipped, in the
+// forward, reverse and earliest DFAs, and past the budget, where a search goes on by NFA
+// simulation from a state it skipped in.
+import std::random
+import std::regex
+import std::testing
+
+const PATTERNS: usize = 800
+const TEXTS: usize = 8
+
+// Pieces of patterns: classes most characters stay in, and the bytes that leave them.
+const ATOMS: [_]String = [
+    "a",
+    "b",
+    "=",
+    "\"",
+    "é",
+    "世",
+    r"\n",
+    ".",
+    "[^a]",
+    r"[^\n]",
+    "[^\"]",
+    r"[^=\n]",
+    "(?s:.)",
+    "[^é]",
+    r"\w",
+    r"\s",
+]
+const ASSERTIONS: [_]String = ["^", "$", r"\A", r"\z", r"\b", r"\B"]
+const REPEATS: [_]String = ["*", "*", "+", "*?", "?"]
+const FLAGS: [_]String = ["(?m)", "(?s)", "(?i)", "(?U)", "(?ms)"]
+
+// Pieces of texts, each repeated to make long stretches: ASCII, non-ASCII, broken UTF-8 (a
+// stray continuation, a lead byte alone, a sequence cut short), and the bytes that leave.
+const UNITS: [_]String = [
+    "x",
+    "x",
+    "é",
+    "世",
+    "\xFF",
+    "\x80",
+    "\xC3",
+    "\xE2\x82",
+    "\xF0\x9F\x98",
+    "\u{FFFD}",
+    " ",
+    "_",
+    "a",
+    "b",
+    "=",
+    "\"",
+    "\n",
+    "ab",
+]
+
+fn pick(rng: mut random::PredictableGenerator, items: []String) String in items {
+    return items[rng->below(items.len())]
+}
+
+// A random pattern of nesting at most `depth`, written to `out`.
+fn gen(rng: mut random::PredictableGenerator, depth: usize, out: mut String) {
+    let roll: usize = rng->below(usize(10))
+    if depth == 0 || roll < 4 {
+        if rng->below(usize(5)) == 0 {
+            out->append(pick(mut rng, ASSERTIONS))
+            return
+        }
+        out->append(pick(mut rng, ATOMS))
+        if rng->below(usize(2)) == 0 {
+            out->append(pick(mut rng, REPEATS))
+        }
+        return
+    }
+    if roll < 7 {
+        let n: usize = 2 + rng->below(usize(3))
+        for _ in 0..<n {
+            gen(mut rng, depth - 1, mut out)
+        }
+        return
+    }
+    if roll < 8 {
+        out->append("(?:")
+        gen(mut rng, depth - 1, mut out)
+        out->append("|")
+        gen(mut rng, depth - 1, mut out)
+        out->append(")")
+        return
+    }
+    out->append("(")
+    if rng->below(usize(2)) == 0 {
+        out->append(pick(mut rng, FLAGS))
+    }
+    gen(mut rng, depth - 1, mut out)
+    out->append(")")
+    if rng->below(usize(3)) == 0 {
+        out->append(pick(mut rng, REPEATS))
+    }
+}
+
+fn text(rng: mut random::PredictableGenerator) String {
+    var out: String = ""
+    let n: usize = 1 + rng->below(usize(7))
+    for _ in 0..<n {
+        let unit: String = pick(mut rng, UNITS)
+        let times: usize = 1 + rng->below(usize(12))
+        for _ in 0..<times {
+            out->append(unit)
+        }
+    }
+    return out
+}
+
+fn made(pattern: String, budget: regex::Budget) ?regex::Regex {
+    let re: regex::Regex!regex::SyntaxError = regex::make_regex(pattern, regex::PERL, budget)
+    if re.error != null {
+        return null
+    }
+    return re
+}
+
+fn span(m: ?regex::Match) String {
+    if m == null {
+        return "-"
+    }
+    return "${m.start}-${m.end}"
+}
+
+// Every search of `s` by `re` that the DFAs answer, written out.
+fn searches(re: regex::Regex, s: String) String {
+    var out: String = "${re.found_in(s)} ${re.matches_whole(s)} ${span(re.first_match(s))} ["
+    for m in re.all_matches(s) {
+        out->append(" ${m.start}-${m.end}")
+    }
+    out->append(" ] at")
+    for at in 0..=s.len() {
+        out->append(" ${span(re.match_at(s, at))}")
+    }
+    return out
+}
+
+const NONE: regex::Budget = regex::Budget{ states: 0, bytes: 0, work: 0, visited: 0 }
+const FEW: regex::Budget = regex::Budget{ states: 6, bytes: 1 << 20, work: 1 << 20, visited: 0 }
+
+test "random patterns of long stretches find the same with skips, without, and by NFA simulation" {
+    var rng: random::PredictableGenerator = random::PredictableGenerator.new(20261211)
+    var failures: List<String> = List<String>.new()
+    var skipping: usize = 0
+    for _ in 0..<PATTERNS {
+        var pattern: String = ""
+        gen(mut rng, 1 + rng->below(usize(3)), mut pattern)
+        let on: ?regex::Regex = made(pattern, regex::BUDGET)
+        if on == null {
+            continue
+        }
+        let off: ?regex::Regex = made(pattern, regex::BUDGET)
+        let nfa: ?regex::Regex = made(pattern, NONE)
+        let few: ?regex::Regex = made(pattern, FEW)
+        if off == null || nfa == null || few == null {
+            failures->push("${pattern}: refused under a budget only")
+            continue
+        }
+        off.without_skips()
+        for _ in 0..<TEXTS {
+            let s: String = text(mut rng)
+            let want: String = searches(nfa, s)
+            let have: String = searches(on, s)
+            let stepped: String = searches(off, s)
+            let mixed: String = searches(few, s)
+            if have != want || stepped != want || mixed != want {
+                if failures.len() < 10 {
+                    failures->push(
+                        "${pattern} on \"${s}\":\n  nfa ${want}\n  on  ${have}\n  off ${stepped}\n  few ${mixed}",
+                    )
+                } else {
+                    failures->push("")
+                }
+            }
+        }
+        let states: usize = (
+            on.skipping_states(regex::DfaKind.First)
+            + on.skipping_states(regex::DfaKind.All)
+            + on.skipping_states(regex::DfaKind.Earliest)
+        )
+        if states > 0 {
+            skipping += 1
+        }
+        testing::expect_eq(off.skipping_states(regex::DfaKind.First), 0)
+    }
+    if failures.len() > 0 {
+        panic("${failures.len()} disagreements:\n${failures.join("\n")}")
+    }
+    // A third of the patterns or so have a state that skips.
+    testing::expect(skipping * 4 > PATTERNS)
+}
+
+fn repeated(unit: String, n: usize) String {
+    var out: String = ""
+    for _ in 0..<n {
+        out->append(unit)
+    }
+    return out
+}
+
+fn all(re: regex::Regex, s: String) String {
+    var out: String = ""
+    for m in re.all_matches(s) {
+        out->append("${m.start}-${m.end} ")
+    }
+    return out
+}
+
+test ".*.*=.* skips the text forward and back in a few byte searches" {
+    let re: regex::Regex = regex::Regex.new(".*.*=.*")
+    let off: regex::Regex = regex::Regex.new(".*.*=.*")
+    off.without_skips()
+    let x: String = repeated("x", 10000)
+    testing::expect(re.first_match(x) == null)
+    let s: String = "${x}=${repeated("é", 50)}\n${x}=\xE2\x82"
+    testing::expect_eq(all(re, s), all(off, s))
+    testing::expect_eq(all(re, s), "0-10101 10102-20105 ")
+    testing::expect(re.matches_whole("${x}=${x}"))
+    testing::expect(!re.matches_whole("${x}=\n${x}"))
+    // The forward DFA waits for `=` or a line feed, then for a line feed; the reverse one
+    // likewise.
+    testing::expect(re.skipping_states(regex::DfaKind.First) >= 2)
+    testing::expect(re.skipping_states(regex::DfaKind.All) >= 1)
+}
+
+test "a match through a stretch skipped ends where it would stepping, before non-ASCII or broken UTF-8 too" {
+    // Each character skipped in `a[^b]*`'s state after the `a` ends a match; the search notes
+    // only the end at the stop, which ends one too.
+    let tails: [_]String = ["é", "世", "\xFF", "\xE2\x82", "\xF0\x9F\x98", "\u{FFFD}", "x"]
+    for pattern in [_]String(["a[^b]*", "(?s)a.*", r"a[^b\n]*\b", r"(?m)a[^b]*$", "[^b]*b"]) {
+        let re: regex::Regex = regex::Regex.new(pattern)
+        let off: regex::Regex = regex::Regex.new(pattern)
+        off.without_skips()
+        let nfa: ?regex::Regex = made(pattern, NONE)
+        let few: ?regex::Regex = made(pattern, FEW)
+        if nfa == null || few == null {
+            panic("${pattern} is refused")
+        }
+        for tail in tails {
+            for s in [_]String([
+                "xa${repeated("x", 40)}${tail}b",
+                "a${repeated("é", 20)}${tail}",
+                "${repeated(tail, 20)}b${repeated(tail, 3)}\nab",
+            ]) {
+                let want: String = searches(nfa, s)
+                testing::expect_eq(searches(re, s), want)
+                testing::expect_eq(searches(off, s), want)
+                testing::expect_eq(searches(few, s), want)
+            }
+        }
+    }
+}
+
+// The searches of `pattern` on `s` with skips agree with stepping and NFA simulation, and give
+// `want`: its first match then every match.
+fn agrees(pattern: String, s: String, want: String) {
+    let re: regex::Regex = regex::Regex.new(pattern)
+    let off: regex::Regex = regex::Regex.new(pattern)
+    off.without_skips()
+    let nfa: ?regex::Regex = made(pattern, NONE)
+    let few: ?regex::Regex = made(pattern, FEW)
+    if nfa == null || few == null {
+        panic("${pattern} is refused")
+    }
+    let by_nfa: String = searches(nfa, s)
+    testing::expect_eq(searches(re, s), by_nfa)
+    testing::expect_eq(searches(off, s), by_nfa)
+    testing::expect_eq(searches(few, s), by_nfa)
+    testing::expect_eq("${span(re.first_match(s))} ${all(re, s)}", want)
+    testing::expect(
+        re.skipping_states(regex::DfaKind.First) + re.skipping_states(regex::DfaKind.All) > 0,
+    )
+}
+
+test "a state after a match that skips ends the match at its stop: the end, a line feed, a byte to no thread" {
+    let y: String = repeated("y", 40)
+    let e: String = repeated("é", 20)
+    // `.*` stays on every character but the line feed, a match ending before each.
+    agrees("x.*", "ab${y}x${y}", "42-83 42-83 ")
+    agrees("x.*", "x${y}\nzz${e}", "0-41 0-41 ")
+    agrees("(?s)x.*", "x${y}\n${e}", "0-82 0-82 ")
+    // `;` leads to a state that matches and then to none.
+    agrees("x[^;]*", "x${e};x${y};", "0-41 0-41 42-83 ")
+    agrees("x[^;]*", "x${y};;;x", "0-41 0-41 44-45 ")
+    // Greedy, lazy, and a match that goes on past the stop.
+    agrees("x[^;]*;?", "x${y};${y}", "0-42 0-42 ")
+    agrees("x[^;]*?;", "x${y};${y};", "0-42 0-42 ")
+    agrees("(?:x[^;]*)(?:;q)?", "x${y};q${e};x", "0-43 0-43 84-85 ")
+    // `$` holds at the line feed the state is left at, not at the characters skipped.
+    agrees(r"(?m)x[^;=]*$", "x${y}\n${y}=x${e}", "0-41 0-41 83-124 ")
+    agrees(r"x[^;=]*$", "x${y}\n${y}=x${e}", "83-124 83-124 ")
+    // Going back: a start found at the start of the text, and just after a character of two
+    // bytes that ended the match before.
+    agrees("[^x;]*xé?", "abcxé${y}xé", "0-6 0-6 6-49 ")
+    agrees("[^;]*y", "${e}${y};${e}y", "0-80 0-80 81-122 ")
+}
+
+// How many skips a search of `s` by `re` from 0 makes.
+fn skips_made(re: regex::Regex, s: String) usize {
+    var k: [7]usize = regex::new_skips()
+    let m: ?regex::Span = re.find_from(s, 0, false, mut k)
+    if m == null {
+        return 0
+    }
+    return k[regex::SKIP_MADE]
+}
+
+test "a state skips once it stays a character, so a field left at once costs no skip" {
+    let re: regex::Regex = regex::Regex.new("^([^;]*);([^;]*);([^;]*);")
+    testing::expect_eq(skips_made(re, ";;;"), 0)
+    testing::expect_eq(skips_made(re, "a;;;"), 0)
+    // The first field's state is entered on its first `a`, the others' on the `;` before.
+    testing::expect_eq(skips_made(re, "aa;bb;cc;"), 3)
+    testing::expect_eq(skips_made(re, "${repeated("x", 100)};b;;"), 2)
+}

@@ -1,8 +1,9 @@
 // The runtime's byte search, under `os::find_byte` and `os::find` of one byte (`core.h`), so
-// under `String.lines`, `split`, `find` and the line readers. The `memchr` a written static
-// program links is a byte at a time (Zig's `libzigc.a`, which comes before musl's); this one
-// compares 16 bytes at a time with SSE2, which every x86-64 has, and is the one search in
-// every build, glibc's included. Also the 16 starts at a time of the substring search
+// under `String.lines`, `split`, `find` and the line readers, and the compare of 16 bytes with
+// three under `os::regex_skip` and `os::regex_skip_back` (`core/find.h`). The `memchr` a
+// written static program links is a byte at a time (Zig's `libzigc.a`, which comes before
+// musl's); this one compares 16 bytes at a time with SSE2, which every x86-64 has, and is the
+// one search in every build, glibc's included. Also the 16 starts at a time of the substring search
 // (`kova_find_pair`, under `core/find.h`). Self-contained: `core/find_test.c` compiles it
 // alone.
 //
@@ -71,6 +72,34 @@ static inline __attribute__((unused)) size_t kova_find_byte(const uint8_t *items
     return count;
 #endif
 }
+
+#ifndef KOVA_FIND_BYTE_LIBC
+// For the search of any of three bytes (`kova_find_any`, `kova_find_last_any`, under
+// `core/find.h`): the bytes, each in every lane; the compare of an aligned block with them,
+// all ones in a lane that is one of them; and its mask, `KOVA_FIND_LANE_BITS` a byte.
+#define KOVA_FIND_LANE_BITS 1
+typedef struct {
+    __m128i b0, b1, b2;
+} kova_find_set;
+static inline __attribute__((unused)) kova_find_set kova_find_set_of(uint8_t b0, uint8_t b1, uint8_t b2) {
+    return (kova_find_set){_mm_set1_epi8((char)b0), _mm_set1_epi8((char)b1), _mm_set1_epi8((char)b2)};
+}
+typedef __m128i kova_find_eqs;
+// The compare of the block at `at` with the first `n` bytes, `n` a constant where inlined.
+static inline __attribute__((unused, always_inline)) kova_find_eqs kova_find_set_eq(const uint8_t *at, kova_find_set w, int n) {
+    const __m128i x = _mm_load_si128((const __m128i *)at);
+    __m128i eq = _mm_cmpeq_epi8(x, w.b0);
+    if (n > 1) eq = _mm_or_si128(eq, _mm_cmpeq_epi8(x, w.b1));
+    if (n > 2) eq = _mm_or_si128(eq, _mm_cmpeq_epi8(x, w.b2));
+    return eq;
+}
+static inline __attribute__((unused, always_inline)) kova_find_eqs kova_find_eqs_or(kova_find_eqs a, kova_find_eqs b) {
+    return _mm_or_si128(a, b);
+}
+static inline __attribute__((unused, always_inline)) uint64_t kova_find_eqs_mask(kova_find_eqs eq) {
+    return (unsigned)_mm_movemask_epi8(eq);
+}
+#endif
 
 #ifdef __SSE2__
 // For the substring search (`core/find.h`): bit `j << KOVA_FIND_PAIR_SHIFT` of the result is

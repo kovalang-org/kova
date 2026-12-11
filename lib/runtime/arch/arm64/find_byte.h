@@ -1,4 +1,5 @@
-// The runtime's byte search, under `os::find_byte` and `os::find` of one byte (`core.h`), as
+// The runtime's byte search, under `os::find_byte` and `os::find` of one byte (`core.h`), and
+// the compare of 16 bytes with three under `os::regex_skip` and `os::regex_skip_back`, as
 // x86-64's (`arch/x86_64/find_byte.h`), with NEON, which every arm64 has, 16 bytes at a time:
 // the `memchr` a written static program links is a byte at a time (Zig's `libzigc.a`, which
 // comes before musl's). Also the 16 starts at a time of the substring search
@@ -89,6 +90,34 @@ static inline __attribute__((unused)) size_t kova_find_byte(const uint8_t *items
     return count;
 #endif
 }
+
+#ifndef KOVA_FIND_BYTE_LIBC
+// For the search of any of three bytes (`kova_find_any`, `kova_find_last_any`, under
+// `core/find.h`): the bytes, each in every lane; the compare of an aligned block with them,
+// all ones in a lane that is one of them; and its mask, `KOVA_FIND_LANE_BITS` a byte.
+#define KOVA_FIND_LANE_BITS 4
+typedef struct {
+    kova_u8x16 b0, b1, b2;
+} kova_find_set;
+static inline __attribute__((unused)) kova_find_set kova_find_set_of(uint8_t b0, uint8_t b1, uint8_t b2) {
+    return (kova_find_set){(kova_u8x16){0} + b0, (kova_u8x16){0} + b1, (kova_u8x16){0} + b2};
+}
+typedef kova_u8x16 kova_find_eqs;
+// The compare of the block at `at` with the first `n` bytes, `n` a constant where inlined.
+static inline __attribute__((unused, always_inline)) kova_find_eqs kova_find_set_eq(const uint8_t *at, kova_find_set w, int n) {
+    const kova_u8x16 x = kova_find_load(at);
+    kova_u8x16 eq = (kova_u8x16)(x == w.b0);
+    if (n > 1) eq |= (kova_u8x16)(x == w.b1);
+    if (n > 2) eq |= (kova_u8x16)(x == w.b2);
+    return eq;
+}
+static inline __attribute__((unused, always_inline)) kova_find_eqs kova_find_eqs_or(kova_find_eqs a, kova_find_eqs b) {
+    return a | b;
+}
+static inline __attribute__((unused, always_inline)) uint64_t kova_find_eqs_mask(kova_find_eqs eq) {
+    return kova_find_lanes(eq);
+}
+#endif
 
 // For the substring search (`core/find.h`): bit `j << KOVA_FIND_PAIR_SHIFT` of the result is
 // set when `at[o1 + j]` is `b1` and `at[o2 + j]` is `b2`, for each `j` in 0..16; the other

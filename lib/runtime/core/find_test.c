@@ -1,7 +1,8 @@
-// `kova_find_byte` (`arch/<processor>/find_byte.h`) and `kova_find` (`find.h`) against byte
-// loops: every alignment and length 0..64 with the byte or part at each place and just outside
-// the range, ranges that end or start at a page with no access beside it, random ranges, and a
-// part whose rare bytes are everywhere. `system_cc.zig`'s test compiles and runs it.
+// `kova_find_byte` (`arch/<processor>/find_byte.h`), `kova_find_any`, `kova_find_last_any` and
+// `kova_find` (`find.h`) against byte loops: every alignment and length 0..64 with the byte or
+// part at each place and just outside the range, ranges that end or start at a page with no
+// access beside it, random ranges, and a part whose rare bytes are everywhere. `system_cc.zig`'s
+// test compiles and runs it.
 #define _GNU_SOURCE
 #include "find_byte.h"
 #include "find.h"
@@ -17,6 +18,9 @@
 #ifndef KOVA_FIND_PAIR_SHIFT
 #error "the vector substring search is not compiled"
 #endif
+#if !defined(KOVA_FIND_LANE_BITS) && !defined(KOVA_FIND_BYTE_TEST_LIBC)
+#error "the vector search for any of three bytes is not compiled"
+#endif
 
 static size_t reference(const uint8_t *items, size_t count, uint8_t b) {
     for (size_t i = 0; i < count; i++)
@@ -26,12 +30,47 @@ static size_t reference(const uint8_t *items, size_t count, uint8_t b) {
 
 static unsigned long failures;
 
+static void check_any(const uint8_t *items, size_t count, uint8_t b, const char *what);
+
+// `kova_find_byte`, then the searches for any of three bytes, `b` among them.
 static void check(const uint8_t *items, size_t count, uint8_t b, const char *what) {
+    check_any(items, count, b, what);
     const size_t want = reference(items, count, b), got = kova_find_byte(items, count, b);
     if (got == want) return;
     if (failures++ < 20)
         fprintf(stderr, "%s: offset %zu count %zu byte %u: got %zu, want %zu\n", what,
                 (size_t)((uintptr_t)items & 63), count, b, got, want);
+}
+
+static size_t any_reference(const uint8_t *items, size_t count, uint32_t set) {
+    for (size_t i = 0; i < count; i++)
+        if (kova_find_in_set(items[i], set)) return i;
+    return count;
+}
+
+static size_t last_any_reference(const uint8_t *items, size_t count, uint32_t set) {
+    for (size_t i = count; i > 0; i--)
+        if (kova_find_in_set(items[i - 1], set)) return i - 1;
+    return count;
+}
+
+static void check_set(const uint8_t *items, size_t count, uint32_t set, const char *what) {
+    size_t want = any_reference(items, count, set), got = kova_find_any(items, count, set);
+    if (got != want && failures++ < 20)
+        fprintf(stderr, "%s, any: offset %zu count %zu set %06x: got %zu, want %zu\n", what,
+                (size_t)((uintptr_t)items & 63), count, set, got, want);
+    want = last_any_reference(items, count, set), got = kova_find_last_any(items, count, set);
+    if (got != want && failures++ < 20)
+        fprintf(stderr, "%s, last any: offset %zu count %zu set %06x: got %zu, want %zu\n", what,
+                (size_t)((uintptr_t)items & 63), count, set, got, want);
+}
+
+// `kova_find_any` and `kova_find_last_any` for `b` with two other bytes, the same byte three
+// times, and `b` twice with another.
+static void check_any(const uint8_t *items, size_t count, uint8_t b, const char *what) {
+    check_set(items, count, b | 0x7a7900u, what);
+    check_set(items, count, b * 0x010101u, what);
+    check_set(items, count, (uint32_t)b << 16 | (uint32_t)b << 8 | 0x7a, what);
 }
 
 // Each alignment of a 64-byte line and each length 0..64; the byte nowhere, at each place, at
@@ -112,6 +151,9 @@ static void random_ranges(void) {
         const size_t count = (size_t)(seed >> 20) % (round % 8 == 0 ? 4096 : 300);
         const size_t start = (size_t)(seed >> 40) % (size - count);
         check(buf + start, count, (uint8_t)(0x7e + (seed >> 8) % 6), "random");
+        // Any of three of the bytes the buffer holds, so the first and the last found are far
+        // apart.
+        check_set(buf + start, count, (uint32_t)(0x7e7e7e + (seed & 0x030303)), "random");
     }
 }
 

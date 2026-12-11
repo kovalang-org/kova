@@ -382,8 +382,23 @@ KOVA_RT bool kova_os_teddy_build(const struct kova_native_bytes *literals, uint6
 // guard has turned skips off. All of it here, one call with few operands, as the same work
 // written in std took registers the DFA's loops need.
 enum { KOVA_SKIP_MADE = 3, KOVA_SKIP_PASSED = 4, KOVA_SKIP_OFF = 5, KOVA_SKIP_BLOCK = 6, KOVA_PREFILTER_TEXT = 80 };
+// The word's own bytes skip (`std::regex`'s `skip_info`): its bytes, or the text's end where
+// there are none.
+#define KOVA_SKIP_BYTES 0x4000000u
+
+// The guard, for both directions: after 40 skips that passed under 4 bytes each on average, 16
+// for a prefilter's, off: the prefilter for the state's own bytes, counted afresh; those for
+// nothing.
+static inline void kova_regex_skip_guard(size_t *k, size_t passed, uint32_t kind, uint32_t info) {
+    k[KOVA_SKIP_MADE] += 1;
+    k[KOVA_SKIP_PASSED] += passed;
+    if (k[KOVA_SKIP_MADE] >= 40 && k[KOVA_SKIP_PASSED] < (kind != 0 ? 16 : 4) * k[KOVA_SKIP_MADE]) {
+        memset(k, 0, KOVA_SKIP_BLOCK * sizeof *k);
+        k[KOVA_SKIP_OFF] = kind != 0 && (info & KOVA_SKIP_BYTES) != 0 ? 1 : 2;
+    }
+}
+
 KOVA_RT size_t kova_os_regex_skip(const uint8_t *items, size_t count, uint32_t info, size_t at, size_t *k, const char *site) {
-    const size_t own = info >> 24 & 3;
     uint32_t kind = info & 0x18000000u;
     if (at > count) kova_panic("regex: a skip's place is past the text", site);
     if (k[KOVA_SKIP_OFF] > 0) {
@@ -391,13 +406,12 @@ KOVA_RT size_t kova_os_regex_skip(const uint8_t *items, size_t count, uint32_t i
         if (kind == 0 || k[KOVA_SKIP_OFF] > 1) return at;
         kind = 0;
     }
-    size_t best = count;
+    size_t best;
     if (kind == 0) {
-        if (own == 0) return at;
-        for (size_t j = 0; j < own; j++) {
-            if (k[j] <= at) k[j] = at + kova_find_byte(items + at, count - at, (uint8_t)(info >> (8 * j) & 0x7F));
-            if (k[j] < best) best = k[j];
-        }
+        // Every state that skips has its own bytes: the three at once, so a search passes
+        // only the bytes the DFA would have read, whichever state it is in.
+        if ((info & KOVA_SKIP_BYTES) == 0) return at;
+        best = (info >> 24 & 3) == 0 ? count : at + kova_find_any(items + at, count - at, info & 0xFFFFFFu);
     } else {
         const uint64_t *block;
         memcpy(&block, &k[KOVA_SKIP_BLOCK], sizeof block);
@@ -406,14 +420,22 @@ KOVA_RT size_t kova_os_regex_skip(const uint8_t *items, size_t count, uint32_t i
                                        : kova_teddy_find((const struct kova_teddy *)(const void *)block, items, count, at);
         best = k[0];
     }
-    // The guard: after 40 skips that passed under 4 bytes each on average, 16 for a prefilter's,
-    // off: the prefilter for the state's own bytes, counted afresh; those for nothing.
-    k[KOVA_SKIP_MADE] += 1;
-    k[KOVA_SKIP_PASSED] += best - at;
-    if (k[KOVA_SKIP_MADE] >= 40 && k[KOVA_SKIP_PASSED] < (kind != 0 ? 16 : 4) * k[KOVA_SKIP_MADE]) {
-        memset(k, 0, KOVA_SKIP_BLOCK * sizeof *k);
-        k[KOVA_SKIP_OFF] = kind != 0 && own > 0 ? 1 : 2;
+    kova_regex_skip_guard(k, best - at, kind, info);
+    return best;
+}
+
+// `os::regex_skip_back(bytes, info, at, skips)`: the reverse DFA's skip back from `at`: just
+// after the last of the word's bytes before `at`, else 0; `at` where there is no skip or the
+// guard has turned skips off, the same guard as `kova_os_regex_skip`'s.
+KOVA_RT size_t kova_os_regex_skip_back(const uint8_t *items, size_t count, uint32_t info, size_t at, size_t *k, const char *site) {
+    if (at > count) kova_panic("regex: a skip's place is past the text", site);
+    if (k[KOVA_SKIP_OFF] > 1 || (info & KOVA_SKIP_BYTES) == 0) return at;
+    size_t best = 0;
+    if ((info >> 24 & 3) != 0) {
+        const size_t j = kova_find_last_any(items, at, info & 0xFFFFFFu);
+        if (j < at) best = j + 1;
     }
+    kova_regex_skip_guard(k, at - best, 0, info);
     return best;
 }
 
