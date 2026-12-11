@@ -1521,6 +1521,12 @@ fn selectInst(m: *Func, g: *const G.Graph, defs: []const ?*const G.Op, i: *const
         .data_addr => |data| try m.add(.{ .data_addr = data }, &.{}, dst, 0),
         .static_addr => |*data| try m.add(.{ .static_addr = data }, &.{}, dst, 0),
         .runtime_call => |c| {
+            // A count the optimiser folded to a constant, as a literal's length once
+            // `String.append` is inlined: the copy needs no call.
+            if (c.callee == .memmove and g.sanitize == .none) if (integerLiteral(g, defs, c.args[2])) |bytes| if (bytes <= inline_copy_bytes) {
+                if (bytes != 0) try copyInline(m, c.args[0], c.args[1], @intCast(bytes));
+                return;
+            };
             if (g.sanitize != .none and (c.callee == .memmove or c.callee == .memset)) {
                 if (c.callee == .memmove) try m.add(.{ .sanitizer_access = .{ .write = false, .size = null } }, &.{ m.cArg(0, c.args[1]), m.cArg(1, c.args[2]) }, null, m.env.call_clobbers);
                 try m.add(.{ .sanitizer_access = .{ .write = true, .size = null } }, &.{ m.cArg(0, c.args[0]), m.cArg(1, c.args[2]) }, null, m.env.call_clobbers);
@@ -1754,7 +1760,7 @@ fn copyInline(m: *Func, dest: G.Value, src: G.Value, bytes: u32) !void {
         n += 1;
         offset += width;
     }
-    try m.add(.{ .copy = prefix }, &.{ inReg(dest), inReg(src) }, null, clobbers);
+    if (prefix != 0) try m.add(.{ .copy = prefix }, &.{ inReg(dest), inReg(src) }, null, clobbers);
     for (tail[0..n]) |t| try m.add(.{ .store = t.lane }, &.{ inReg(t.value), inReg(dest) }, null, 0);
 }
 

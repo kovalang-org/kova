@@ -174,18 +174,18 @@ test "the runtime's words for a failure code are std::IoError's" {
         if (!std.mem.startsWith(u8, line, "[")) continue;
         const close = std.mem.indexOfScalar(u8, line, ']').?;
         const words = line[std.mem.indexOfScalar(u8, line, '"').? + 1 .. std.mem.lastIndexOfScalar(u8, line, '"').?];
-        // `IoError.of`'s variant for the code, then the words its `format` appends.
+        // `IoError.of`'s variant for the code, then the words its `format` gives it.
         const of = std.mem.indexOf(u8, kova, try std.fmt.bufPrint(&buf, "\n        {s} => return IoError.", .{line[1..close]})) orelse return error.TestUnexpectedResult;
         const name_start = std.mem.indexOfPos(u8, kova, of, "IoError.").?;
         const name = kova[name_start..std.mem.indexOfScalarPos(u8, kova, name_start, '\n').?];
         const format = std.mem.indexOf(u8, kova, try std.fmt.bufPrint(&buf, "{s} =>", .{name})).?;
-        const append = std.mem.indexOfPos(u8, kova, format, "out->append(").?;
-        try std.testing.expect(std.mem.startsWith(u8, std.mem.trimStart(u8, kova[append + "out->append(".len ..], " \n"), try std.fmt.bufPrint(&buf, "\"{s}\"", .{words})));
+        const text = std.mem.indexOfPos(u8, kova, format, "text = ").?;
+        try std.testing.expect(std.mem.startsWith(u8, kova[text + "text = ".len ..], try std.fmt.bufPrint(&buf, "\"{s}\"", .{words})));
         count += 1;
     }
     // A row for every code `IoError.of` names, `_`'s `Other` aside.
     const of_body = kova[std.mem.indexOf(u8, kova, "fn IoError.of(").?..];
     try std.testing.expectEqual(std.mem.count(u8, of_body[0..std.mem.indexOf(u8, of_body, "\n}").?], " => return IoError.") - 1, count);
-    try std.testing.expect(std.mem.indexOf(u8, kova, "IoError.Other => out->append(\"the system call failed\")") != null);
+    try std.testing.expect(std.mem.indexOf(u8, kova, "IoError.Other => text = \"the system call failed\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, table, "\"the system call failed\"") != null);
 }

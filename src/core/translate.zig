@@ -31,6 +31,10 @@ pub fn body(a: std.mem.Allocator, rows: *G.Graph.Rows, p: *const plan.Plan, entr
         var g = try G.Graph.init(a, proto);
         g.sanitize = p.sanitizer;
         const inherited: G.Value = @fromBackingInt(@intCast(proto.params.len));
+        if (recipe == .string_append or recipe == .string_push) {
+            try stringGrow(&g, recipe, inherited);
+            return g;
+        }
         const data: G.Value = @fromBackingInt(2);
         const args = switch (recipe) {
             .find_byte, .find, .find_last => find: {
@@ -118,6 +122,43 @@ pub fn body(a: std.mem.Allocator, rows: *G.Graph.Rows, p: *const plan.Plan, entr
         }
     } else t.noFallthrough(.root, .scope_end);
     return t.finishBody();
+}
+
+/// `String.append` and `push` write in place when the bytes and the NUL after
+/// them fit the room an owned string already has, and call the runtime only to
+/// grow or to copy a literal or a view (capacity 0) to the heap. Inlined, a
+/// literal's length is a constant and its copy a few loads and stores.
+fn stringGrow(g: *G.Graph, recipe: G.Runtime, site: G.Value) Error!void {
+    const s: G.Value = @fromBackingInt(0);
+    const arg: G.Value = @fromBackingInt(1);
+    const len = try V.read(g, G.word, try V.itemAddress(g, s, 8));
+    const cap = try V.read(g, G.word, try V.itemAddress(g, s, 16));
+    const n = if (recipe == .string_push) try g.emit(G.word, .{ .iconst = 1 }) else try V.read(g, G.word, try V.itemAddress(g, arg, 8));
+    // Read beside the length, where a literal's stores reach both reads.
+    const from = if (recipe == .string_push) arg else try V.read(g, .ptr, arg);
+    // Neither length can reach half the address space, so the sum doesn't wrap;
+    // `end < cap` is false for capacity 0.
+    const end = try g.emit(G.word, .{ .arithmetic = .{ .op = .add, .operands = .{ len, n } } });
+    const fits = try g.emit(.bool_, .{ .compare = .{ .op = .lt, .operands = .{ end, cap } } });
+    const fast = try g.block();
+    const slow = try g.block();
+    const done = try g.block();
+    g.end(.{ .branch = .{ .cond = fits, .yes = fast, .no = slow } });
+    g.begin(fast);
+    const bytes = try V.read(g, .ptr, s);
+    const at = try g.emit(.ptr, .{ .ptr_add = .{ bytes, len } });
+    if (recipe == .string_push) try V.write(g, at, arg) else {
+        try g.effect(.{ .runtime_call = .{ .callee = .memmove, .args = try g.a.dupe(G.Value, &.{ at, from, n }) } });
+    }
+    try V.write(g, try V.itemAddress(g, s, 8), end);
+    const nul = try g.emit(.ptr, .{ .ptr_add = .{ bytes, end } });
+    try V.write(g, nul, try g.emit(G.status, .{ .iconst = 0 }));
+    g.end(.{ .jump = .{ .to = done, .args = &.{} } });
+    g.begin(slow);
+    try g.effect(.{ .runtime_call = .{ .callee = recipe, .args = try g.a.dupe(G.Value, &.{ s, arg, site }) } });
+    g.end(.{ .jump = .{ .to = done, .args = &.{} } });
+    g.begin(done);
+    g.end(.{ .ret = null });
 }
 
 /// The context holds addresses of binding cells, not arbitrary values: a
