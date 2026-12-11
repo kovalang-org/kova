@@ -18,6 +18,9 @@ const report = @import("../native/x86_64/spill_report.zig");
 const code_alignment: std.mem.Alignment = .@"16";
 const loop_alignment = code_alignment;
 const max_larger_loop_padding = 7;
+/// The instruction fetch line: a loop's straight run that fits one is kept
+/// inside one, and its body starts on one.
+const fetch_line: std.mem.Alignment = .@"64";
 
 const Bindings = @import("bindings.zig").Set;
 const Constant = @import("constant.zig");
@@ -88,8 +91,6 @@ pub fn fragment(out: std.mem.Allocator, m: *const M.Func, name: image.Name, bind
         try e.saveInputs(true, sse_save_base, m.sse_inputs);
     }
     const addresses = try a.alloc(usize, m.insts.items.len);
-    var inner_loops = p.inner_loops;
-    var next_loop = if (inner_loops.len != 0) inner_loops[0].first else L.none;
     var report_start = e.e.code.items.len;
     var report_block = m.insts.items[0].block;
     for (m.insts.items, p.points, addresses, 0..) |i, point, *address, instruction_index| {
@@ -98,16 +99,6 @@ pub fn fragment(out: std.mem.Allocator, m: *const M.Func, name: image.Name, bind
             try e.report_body.?.block(a, @backingInt(report_block), report_start, e.e.code.items.len, L.weight(depth[@backingInt(report_block)]));
             report_start = e.e.code.items.len;
             report_block = i.block;
-        }
-        if (instruction_index == next_loop) {
-            const head = inner_loops[0];
-            inner_loops = inner_loops[1..];
-            next_loop = if (inner_loops.len != 0) inner_loops[0].first else L.none;
-            const at = e.e.code.items.len;
-            const pad = loop_alignment.forward(at) - at;
-            if (head.full_skip or pad <= max_larger_loop_padding) try e.e.nops(pad);
-            // A branch lands after the padding, before the first allocation edit.
-            if (e.report_body != null) report_start = e.e.code.items.len;
         }
         address.* = e.e.code.items.len;
         if (i.dst != null and point.def == null) {
@@ -411,14 +402,15 @@ pub fn fragment(out: std.mem.Allocator, m: *const M.Func, name: image.Name, bind
         e.e.write_mask = enc.unrestricted;
         if (i.op != .jump) try e.edits(layout.edits, point.after);
     }
+    if (e.report_body) |*body| try body.block(a, @backingInt(report_block), report_start, e.e.code.items.len, L.weight(depth[@backingInt(report_block)]));
+    const body_alignment = try e.padLoops(p.inner_loops, addresses);
     for (e.jumps.items) |j| enc.Encoder.patchRelative(e.e.code.items, j.at, addresses[m.blocks[@backingInt(j.to)].?]) catch @panic("core: branch displacement");
     if (e.report_body) |*body| {
-        try body.block(a, @backingInt(report_block), report_start, e.e.code.items.len, L.weight(depth[@backingInt(report_block)]));
         for (0..layout.spill_count) |slot| try body.spill(a, e.spillOffset(@intCast(slot)), 8);
         try body.write(name, e.e.code.items);
     }
     e.symbols.items[0] = .{ .linkage = .{ .global = .{ .name = name, .range = .{ .section = 0, .size = e.e.code.items.len } } } };
-    const code: image.Section = .{ .permissions = .code, .alignment = code_alignment, .bytes = try out.dupe(u8, e.e.code.items) };
+    const code: image.Section = .{ .permissions = .code, .alignment = body_alignment, .bytes = try out.dupe(u8, e.e.code.items) };
     const table: ?[]const u8 = if (m.trace != .none) try PcTable.row(out, .{
         .a = a,
         .code_size = e.e.code.items.len,
@@ -561,6 +553,91 @@ const Emit = struct {
     fn spillOffset(w: *const Emit, slot: u32) i32 {
         return -w.spill_base - (@as(i32, @intCast(slot)) + 1) * 8;
     }
+    /// Pads the loops' tops once the body is encoded, so that each straight
+    /// run's length is known: a top is aligned to 16 bytes within its skip,
+    /// and a run that fits a fetch line but would cross one starts the next.
+    /// Moves every code offset taken so far past the padding before it, and
+    /// returns the body's alignment: a fetch line if it holds such a run, so
+    /// that the lines it counts are the machine's.
+    fn padLoops(w: *Emit, loops: []const L.LoopAlign, addresses: []usize) !std.mem.Alignment {
+        const Pad = struct { first: u32, at: usize, bytes: usize };
+        const line = fetch_line.toByteUnits();
+        var pads: std.ArrayList(Pad) = .empty;
+        var fits = false;
+        var shift: usize = 0;
+        for (loops) |l| {
+            const at = addresses[l.first];
+            const top = at + shift;
+            var pad: usize = 0;
+            if (l.skip != .none) {
+                const skip = loop_alignment.forward(top) - top;
+                if (l.skip == .full or skip <= max_larger_loop_padding) pad = skip;
+            }
+            if (l.run_end != L.none) {
+                const end = if (l.run_end < addresses.len) addresses[l.run_end] else w.e.code.items.len;
+                if (end - at <= line) {
+                    fits = true;
+                    if ((top + pad) % line + (end - at) > line) pad = fetch_line.forward(top) - top;
+                }
+            }
+            if (pad == 0) continue;
+            try pads.append(w.e.a, .{ .first = l.first, .at = at, .bytes = pad });
+            shift += pad;
+        }
+        if (shift == 0) return if (fits) fetch_line else code_alignment;
+
+        const code = &w.e.code;
+        var from = code.items.len;
+        try code.resize(w.e.a, from + shift);
+        var to = code.items.len;
+        var k = pads.items.len;
+        while (k != 0) {
+            k -= 1;
+            const pad = pads.items[k];
+            const tail = from - pad.at;
+            std.mem.copyBackwards(u8, code.items[to - tail .. to], code.items[pad.at..from]);
+            to -= tail;
+            enc.Encoder.nops(code.items[to - pad.bytes .. to]);
+            to -= pad.bytes;
+            from = pad.at;
+        }
+
+        // An instruction at a top moves past its padding; one that encodes
+        // nothing before it stays.
+        var next: usize = 0;
+        shift = 0;
+        for (addresses, 0..) |*address, i| {
+            while (next < pads.items.len and pads.items[next].first <= i) : (next += 1) shift += pads.items[next].bytes;
+            address.* += shift;
+        }
+        // An offset at a top is past the padding when it starts something
+        // there, before it when it ends something there.
+        const moved = struct {
+            fn moved(ps: []const Pad, off: usize, starts: bool) usize {
+                var by: usize = 0;
+                for (ps) |pad| {
+                    if (pad.at > off or (pad.at == off and !starts)) break;
+                    by += pad.bytes;
+                }
+                return off + by;
+            }
+        }.moved;
+        for (w.jumps.items) |*j| j.at = moved(pads.items, j.at, true);
+        for (w.fixups.items) |*f| if (f.section == 0) {
+            f.offset = moved(pads.items, f.offset, true);
+        };
+        for (w.pc.list.items) |*ret| ret[0] = @intCast(moved(pads.items, ret[0], false));
+        for (w.pc.accesses.items) |*access| access[0] = @intCast(moved(pads.items, access[0], true));
+        if (w.report_body) |*body| {
+            for (body.blocks.items) |*b| {
+                b.start = moved(pads.items, b.start, true);
+                b.end = moved(pads.items, b.end, false);
+            }
+            for (body.edits.items) |*e| e.offset = moved(pads.items, e.offset, true);
+        }
+        return if (fits) fetch_line else code_alignment;
+    }
+
     fn jump(w: *Emit, to: G.Block, cond: ?enc.Cond) !void {
         try w.jumps.append(w.e.a, .{ .at = if (cond) |c| try w.e.jcc(c) else try w.e.relative(&.{0xe9}), .to = to });
     }

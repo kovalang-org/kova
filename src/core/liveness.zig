@@ -9,8 +9,12 @@ const R = @import("regs.zig");
 
 pub const none = std.math.maxInt(u32);
 
-/// Where to align a compact loop, in emission order, and its padding budget.
-pub const LoopAlign = struct { first: u32, full_skip: bool };
+/// Where to align an innermost loop, in emission order. `skip`: the padding
+/// budget of its 16-byte alignment, if it has one. `run_end`: where the
+/// straight run an iteration likely takes from `first` back to it ends, if it
+/// is short enough to keep inside one cache line, else `none`.
+pub const LoopAlign = struct { first: u32, skip: Skip, run_end: u32 = none };
+pub const Skip = enum { none, short, full };
 const tight_loop_rows = 16;
 const max_aligned_loop_rows = 32;
 
@@ -178,13 +182,15 @@ pub const Cfg = struct {
                 try work.append(a, latch);
             }
             var rows = c.end[header] - c.first[header];
-            var leaf = layout and header != 0 and rows <= max_aligned_loop_rows;
+            var innermost = layout and header != 0;
+            var leaf = innermost and rows <= max_aligned_loop_rows;
             var members: [max_aligned_loop_rows]u32 = undefined;
             var nm: usize = 0;
             while (work.pop()) |k| {
+                innermost = innermost and state[k] == 0;
                 if (leaf) {
                     rows += c.end[k] - c.first[k];
-                    leaf = state[k] == 0 and rows <= max_aligned_loop_rows;
+                    leaf = innermost and rows <= max_aligned_loop_rows;
                     if (leaf) {
                         members[nm] = k;
                         nm += 1;
@@ -197,18 +203,29 @@ pub const Cfg = struct {
                     try work.append(a, p);
                 }
             }
-            if (!leaf) continue;
-            const tight = rows <= tight_loop_rows;
-            const falls_through = c.hasFallthrough(header);
-            const target = if (!falls_through or (tight and stamp[header - 1] != header))
-                header
-            else
-                c.branchOnlyBody(header, stamp) orelse continue;
-            // A branch-only body can use the full skip when it always comes
-            // back to the guard: it pays no executed padding and cannot exit
-            // after the first probe down an early return or break path.
-            const full_skip = tight or (target != header and c.onlyGuardExit(header, stamp, members[0..nm]));
-            try inner_loops.append(a, .{ .first = c.first[target], .full_skip = full_skip });
+            if (!innermost) continue;
+            var entry: LoopAlign = .{ .first = none, .skip = .none };
+            if (leaf) leaf: {
+                const tight = rows <= tight_loop_rows;
+                const falls_through = c.hasFallthrough(header);
+                const target = if (!falls_through or (tight and stamp[header - 1] != header))
+                    header
+                else
+                    c.branchOnlyBody(header, stamp) orelse break :leaf;
+                // A branch-only body can use the full skip when it always comes
+                // back to the guard: it pays no executed padding and cannot exit
+                // after the first probe down an early return or break path.
+                const full_skip = tight or (target != header and c.onlyGuardExit(header, stamp, members[0..nm]));
+                entry = .{ .first = c.first[target], .skip = if (full_skip) .full else .short };
+            }
+            // A loop of any size may run a short straight path each iteration.
+            // Where it has one, that path's top is the one aligned: the
+            // 16-byte rule's target is that top or nothing.
+            if (c.straightRun(header, stamp)) |run| if (c.end[run[1]] - c.first[run[0]] <= max_aligned_loop_rows) {
+                if (entry.first != c.first[run[0]]) entry = .{ .first = c.first[run[0]], .skip = .none };
+                entry.run_end = c.end[run[1]];
+            };
+            if (entry.first != none) try inner_loops.append(a, entry);
         }
         std.mem.sort(LoopAlign, inner_loops.items, {}, struct {
             fn less(_: void, x: LoopAlign, y: LoopAlign) bool {
@@ -216,6 +233,24 @@ pub const Cfg = struct {
             }
         }.less);
         return .{ .post = post, .depth = depth, .inner_loops = inner_loops.items, .preds = .{ .start = pred_start, .list = preds } };
+    }
+
+    /// The straight run an iteration of an innermost loop likely takes as
+    /// release layout lays it out (`block_order.zig`): its top and its last
+    /// block, each block between falling into the next and the last one
+    /// branching back to the top. A rotated loop's run ends in its header, a
+    /// loop tested inside starts with it.
+    fn straightRun(c: *const Cfg, header: u32, stamp: []const u32) ?[2]u32 {
+        var top = header;
+        for (c.targets(header)) |to| if (to < header and stamp[to] == header) {
+            top = to;
+        };
+        var k = top;
+        while (true) : (k += 1) {
+            if (k != top and (stamp[k] != header or !c.hasFallthrough(k))) return null;
+            if (std.mem.indexOfScalar(u32, c.targets(k), top) != null) return if (k >= header or top == header) .{ top, k } else null;
+            if (k + 1 == c.len()) return null;
+        }
     }
 
     fn onlyGuardExit(c: *const Cfg, header: u32, stamp: []const u32, members: []const u32) bool {
@@ -268,8 +303,8 @@ test "layout keeps leaf loops, using the branch target of a rotated loop" {
     for (loops, shape.depth) |*w, d| w.* = loopWeight(d);
     try std.testing.expectEqualSlices(u64, loops, try blockWeights(a, &cfg, shape.depth, shape.preds, shape.post, &calls));
     try std.testing.expectEqualSlices(LoopAlign, &.{
-        .{ .first = 2, .full_skip = true },
-        .{ .first = 9, .full_skip = true },
+        .{ .first = 2, .skip = .full, .run_end = 7 },
+        .{ .first = 9, .skip = .full, .run_end = 11 },
     }, shape.inner_loops);
 }
 
@@ -321,19 +356,20 @@ test "layout aligns a larger loop's branch-only body, not its fallthrough guard"
         .exit_at = &.{},
     };
     const shape = try cfg.order(a, true);
-    try std.testing.expectEqualSlices(LoopAlign, &.{.{ .first = 6, .full_skip = true }}, shape.inner_loops);
+    try std.testing.expectEqualSlices(LoopAlign, &.{.{ .first = 6, .skip = .full }}, shape.inner_loops);
 
     // An early exit from the body reduces the expected benefit. Keep the
     // body target but bound the skip.
     const repeat_only = cfg.succ;
     cfg.succ = try a.dupe(u32, &.{ 1, 3, 2, 1, 2 });
     cfg.succ_start[4] = 5;
-    try std.testing.expectEqualSlices(LoopAlign, &.{.{ .first = 6, .full_skip = false }}, (try cfg.order(a, true)).inner_loops);
+    try std.testing.expectEqualSlices(LoopAlign, &.{.{ .first = 6, .skip = .short }}, (try cfg.order(a, true)).inner_loops);
     cfg.succ = repeat_only;
     cfg.succ_start[4] = 4;
 
     // If the body is laid out next instead, both the guard and the body
-    // have incoming fallthroughs; neither gets padding.
+    // have incoming fallthroughs; neither gets 16-byte padding. The guard
+    // starts a straight run instead, kept inside a fetch line if it fits.
     cfg.succ[1] = 2;
     cfg.succ[2] = 3;
     cfg.succ_start[3] = 4;
@@ -341,7 +377,7 @@ test "layout aligns a larger loop's branch-only body, not its fallthrough guard"
     cfg.first[3] = 25;
     cfg.end[2] = 25;
     cfg.end[3] = 26;
-    try std.testing.expectEqual(@as(usize, 0), (try cfg.order(a, true)).inner_loops.len);
+    try std.testing.expectEqualSlices(LoopAlign, &.{.{ .first = 1, .skip = .none, .run_end = 25 }}, (try cfg.order(a, true)).inner_loops);
 }
 
 /// A block's weight: 8 per loop level, up to 20 levels (`opt/promote.zig` too).

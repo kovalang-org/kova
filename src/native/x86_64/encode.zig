@@ -65,7 +65,7 @@ pub const Encoder = struct {
     }
 
     /// Pad executable code without changing registers, flags or memory.
-    pub fn nops(e: *Encoder, count: usize) Allocator.Error!void {
+    pub fn nops(out: []u8) void {
         // Generic x86-64: use at most 10 bytes per NOP for decoder throughput.
         const forms = [_][]const u8{
             "\x90",
@@ -79,11 +79,11 @@ pub const Encoder = struct {
             "\x66\x0f\x1f\x84\x00\x00\x00\x00\x00",
             "\x66\x2e\x0f\x1f\x84\x00\x00\x00\x00\x00",
         };
-        var left = count;
-        while (left != 0) {
-            const n = @min(left, forms.len);
-            try e.emit(forms[n - 1]);
-            left -= n;
+        var at: usize = 0;
+        while (at != out.len) {
+            const n = @min(out.len - at, forms.len);
+            @memcpy(out[at..][0..n], forms[n - 1]);
+            at += n;
         }
     }
 

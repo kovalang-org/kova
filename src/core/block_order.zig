@@ -210,7 +210,7 @@ fn order(a: std.mem.Allocator, g: *const G.Graph, starts: []const bool, forward:
         } else true;
         if (innermost) {
             if (paths == null) paths = try .init(a, n);
-            const ctx: Loop = .{ .blocks = blocks, .insts = g.insts.items, .forward = forward, .last = last, .pred_start = pred_start, .stamp = stamp, .header = header };
+            const ctx: Loop = .{ .blocks = blocks, .insts = g.insts.items, .forward = forward, .last = last, .pred_start = pred_start, .succ_start = succ_start, .succ = succ.items, .stamp = stamp, .header = header };
             if (try paths.?.arrange(a, ctx, span, pos, exit)) {
                 for (span, lo..) |b, p| pos[b] = @intCast(p);
                 continue;
@@ -266,6 +266,8 @@ const Loop = struct {
     forward: []const G.Block,
     last: []const u32,
     pred_start: []const u32,
+    succ_start: []const u32,
+    succ: []const u32,
     stamp: []const u32,
     header: u32,
 
@@ -276,12 +278,17 @@ const Loop = struct {
     fn to(l: Loop, b: G.Block) u32 {
         return @backingInt(l.forward[@backingInt(b)]);
     }
+
+    fn successors(l: Loop, b: u32) []const u32 {
+        return l.succ[l.succ_start[b]..l.succ_start[b + 1]];
+    }
 };
 
 /// The likely path through an innermost loop, by the loop's shape alone,
-/// as register assignment weighs its blocks (`liveness.zig`, `blockWeights`):
-/// a branch's side that stays in the loop over one that leaves it, a side
-/// that doesn't call over one that does (Ball and Larus's call heuristic:
+/// much as register assignment weighs its blocks (`liveness.zig`,
+/// `blockWeights`): a branch's side that stays in the loop over one that
+/// leaves it, a side that doesn't call over one that calls on every way
+/// through it, even past a join of its own (Ball and Larus's call heuristic:
 /// the path a loop takes on every trip seldom calls), else the `yes` side,
 /// the arm written first.
 const Paths = struct {
@@ -291,43 +298,78 @@ const Paths = struct {
     placed: []u32,
     side: []u32,
     calls: []bool,
+    /// `sideCalls`'s scratch, by block id, each stamped with its query:
+    /// the side's own blocks, those reached so far and how often (then
+    /// whether each calls on every way), and the own blocks in order.
+    inside: []u32,
+    seen: []u32,
+    count: []u32,
+    query: u32 = 0,
+    region: std.ArrayList(u32) = .empty,
     hot: std.ArrayList(u32) = .empty,
     rest: std.ArrayList(u32) = .empty,
 
     fn init(a: std.mem.Allocator, n: usize) !Paths {
-        const p: Paths = .{ .placed = try a.alloc(u32, n), .side = try a.alloc(u32, n), .calls = try a.alloc(bool, n) };
+        const p: Paths = .{
+            .placed = try a.alloc(u32, n),
+            .side = try a.alloc(u32, n),
+            .calls = try a.alloc(bool, n),
+            .inside = try a.alloc(u32, n),
+            .seen = try a.alloc(u32, n),
+            .count = try a.alloc(u32, n),
+        };
         @memset(p.placed, none);
         @memset(p.side, none);
+        @memset(p.inside, 0);
+        @memset(p.seen, 0);
         return p;
     }
 
-    /// Whether `x`, a side of a two-way branch inside the loop, calls: a call
-    /// in it or in what follows it through blocks of one predecessor, up to
-    /// the next such branch. Looked at only where a branch needs it.
-    fn sideCalls(p: *Paths, l: Loop, x: u32) bool {
+    /// Whether `x`, a side of a two-way branch inside the loop, calls on
+    /// every way through it: through the blocks it alone leads to (each of
+    /// whose predecessors is one of them, from `x` on), every way calls before
+    /// it leaves them, back to the header or to a block the other side reaches
+    /// too. So a call after the arms of an `if` inside the side join counts;
+    /// one after the side rejoins the other doesn't. An exit isn't a way
+    /// through. Looked at only where a branch needs it, once per side; the
+    /// loop is innermost, so its blocks short of the header form no cycle.
+    fn sideCalls(p: *Paths, a: std.mem.Allocator, l: Loop, x: u32) !bool {
         if (p.side[x] == l.header) return p.calls[x];
-        var b = x;
-        const found = while (!hasCall(l, b)) {
-            const next = switch (l.blocks[l.last[b]].term.?) {
-                .jump => |j| l.to(j.to),
-                .branch => |br| next: {
-                    const yes = l.to(br.yes);
-                    const no = l.to(br.no);
-                    if (l.in(yes) == l.in(no)) break :next none;
-                    break :next if (l.in(yes)) yes else no;
-                },
-                else => none,
-            };
-            if (next == none or next == l.header or !l.in(next) or next == x or l.pred_start[next + 1] - l.pred_start[next] != 1) break false;
-            b = next;
-        } else true;
+        p.query += 1;
+        const q = p.query;
+        p.region.clearRetainingCapacity();
+        try p.region.append(a, x);
+        p.inside[x] = q;
+        var i: usize = 0;
+        while (i < p.region.items.len) : (i += 1) for (l.successors(p.region.items[i])) |t| {
+            if (t == l.header or !l.in(t) or p.inside[t] == q) continue;
+            if (p.seen[t] != q) {
+                p.seen[t] = q;
+                p.count[t] = 0;
+            }
+            p.count[t] += 1;
+            if (p.count[t] == l.pred_start[t + 1] - l.pred_start[t]) {
+                p.inside[t] = q;
+                try p.region.append(a, t);
+            }
+        };
+        // Last to first, so each block's successors inside are known.
+        var k = p.region.items.len;
+        while (k != 0) {
+            k -= 1;
+            const b = p.region.items[k];
+            p.count[b] = @intFromBool(hasCall(l, b) or for (l.successors(b)) |t| {
+                if (t == l.header or (l.in(t) and (p.inside[t] != q or p.count[t] == 0))) break false;
+            } else for (l.successors(b)) |t| {
+                if (l.in(t)) break true;
+            } else false);
+        }
         p.side[x] = l.header;
-        p.calls[x] = found;
-        return found;
+        p.calls[x] = p.count[x] != 0;
+        return p.calls[x];
     }
 
-    /// Whether the machine block `b` starts holds a call. Each block is
-    /// looked at once: only `sideCalls` asks, along paths of one predecessor.
+    /// Whether the machine block `b` starts holds a call.
     fn hasCall(l: Loop, b: u32) bool {
         var at = b;
         while (true) {
@@ -341,7 +383,7 @@ const Paths = struct {
     }
 
     /// The successor the path through `b` likely takes next, or `none`.
-    fn likely(p: *Paths, l: Loop, b: u32) u32 {
+    fn likely(p: *Paths, a: std.mem.Allocator, l: Loop, b: u32) !u32 {
         return switch (l.blocks[l.last[b]].term.?) {
             .jump => |j| l.to(j.to),
             .branch => |br| {
@@ -349,7 +391,7 @@ const Paths = struct {
                 const no = l.to(br.no);
                 if (l.in(yes) != l.in(no)) return if (l.in(yes)) yes else no;
                 if (!l.in(yes)) return none;
-                if (yes != no and p.sideCalls(l, yes) and !p.sideCalls(l, no)) return no;
+                if (yes != no and try p.sideCalls(a, l, yes) and !try p.sideCalls(a, l, no)) return no;
                 return yes;
             },
             else => none,
@@ -363,7 +405,7 @@ const Paths = struct {
         while (true) {
             p.placed[b] = l.header;
             try out.append(a, b);
-            const next = p.likely(l, b);
+            const next = try p.likely(a, l, b);
             if (next == none or next == l.header or !l.in(next) or p.placed[next] == l.header) return next;
             b = next;
         }
@@ -545,6 +587,59 @@ test "an innermost loop's likely path falls through to its latch" {
     // The side that calls and the rare latch first, then body, ascii, join,
     // fast, each falling into the next, the header, its exit.
     try std.testing.expectEqualSlices(u32, &.{ 0, id(slow), id(rare), id(body), id(ascii), id(join), id(fast), id(head), id(done) }, l.order);
+}
+
+test "a side whose arms join before a call is off the likely path" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var g = try G.Graph.init(a, .{ .params = &.{ G.word, G.word }, .result = null });
+    // head(i): i < n ? body : done; body: i == k ? arm : step; arm: i < k ?
+    // near : far; near, far -> join(c), which calls; join -> step -> head
+    const head = try g.blockWith(&.{G.word});
+    const done = try g.block();
+    const body = try g.block();
+    const arm = try g.block();
+    const near = try g.block();
+    const far = try g.block();
+    const join = try g.blockWith(&.{G.word});
+    const step = try g.block();
+    const n: G.Value = @fromBackingInt(0);
+    const k: G.Value = @fromBackingInt(1);
+    const zero = try g.emit(G.word, .{ .iconst = 0 });
+    try g.jumpWith(head, &.{zero});
+    g.begin(head);
+    const i = g.param(head, 0);
+    const more = try g.emit(.bool_, .{ .compare = .{ .op = .lt, .operands = .{ i, n } } });
+    g.end(.{ .branch = .{ .cond = more, .yes = body, .no = done } });
+    g.begin(done);
+    g.end(.{ .ret = null });
+    g.begin(body);
+    const line = try g.emit(.bool_, .{ .compare = .{ .op = .eq, .operands = .{ i, k } } });
+    g.end(.{ .branch = .{ .cond = line, .yes = arm, .no = step } });
+    g.begin(arm);
+    const small = try g.emit(.bool_, .{ .compare = .{ .op = .lt, .operands = .{ i, k } } });
+    g.end(.{ .branch = .{ .cond = small, .yes = near, .no = far } });
+    g.begin(near);
+    try g.jumpWith(join, &.{i});
+    g.begin(far);
+    try g.jumpWith(join, &.{k});
+    g.begin(join);
+    _ = try g.emit(G.word, .{ .call = .{ .callee = @fromBackingInt(0), .args = &.{g.param(join, 0)}, .site = null } });
+    try g.jumpWith(step, &.{});
+    g.begin(step);
+    const one = try g.emit(G.word, .{ .iconst = 1 });
+    try g.jumpWith(head, &.{try g.emit(G.word, .{ .arithmetic = .{ .op = .add, .operands = .{ i, one } } })});
+    var starts: [9]bool = @splat(true);
+    const l = try layout(a, &g, &starts);
+    const id = struct {
+        fn of(b: G.Block) u32 {
+            return @backingInt(b);
+        }
+    }.of;
+    // `arm` calls on every way back, though only after its arms join: the
+    // path is body, step, the header; the arm's blocks come first.
+    try std.testing.expectEqualSlices(u32, &.{ 0, id(arm), id(near), id(join), id(far), id(body), id(step), id(head), id(done) }, l.order);
 }
 
 test "a loop tested inside keeps its header first, then its likely path" {
