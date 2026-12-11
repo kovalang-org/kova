@@ -1,3 +1,5 @@
+import std
+import std::random
 import std::testing
 
 struct Pair {
@@ -281,6 +283,248 @@ fn deep_nest(n: u64) u64 {
     return a ^ b ^ c ^ d ^ e ^ f ^ g ^ h
 }
 
+// Outside loops: parameters and locals live across calls only on sides a run
+// seldom takes, so they take caller-saved registers saved around those calls.
+fn rare_sides(a: u64, b: u64, c: u64, d: u64, depth: u64) u64 {
+    if depth != 0 {
+        return rare_sides(a +% 1, b, c, d, depth - 1)
+    }
+    let x: u64 = a *% 3 +% b
+    if x % 5 == 1 {
+        let y: u64 = slow(x & 0xffff, 2)
+        let z: u64 = slow(y & 0xff, 1) +% y
+        return a ^ b ^ c ^ d ^ y ^ z
+    }
+    if x % 7 == 2 {
+        if a % 2 == 0 {
+            return slow(a ^ d, 1) ^ b ^ c
+        }
+        return slow(b ^ c, 1) +% a +% d
+    }
+    return x ^ c ^ d
+}
+
+fn drive_rare_sides(n: u64) u64 {
+    var t: u64 = 0
+    var i: u64 = 0
+    for i < n {
+        t = t *% 31 +% rare_sides(i, i *% 7, i ^ 0x55, i +% 9, i % 2)
+        i += 1
+    }
+    return t
+}
+
+// Outside loops a value whose every crossed call is rare takes a caller-saved register,
+// stored before those calls and reloaded after, instead of a callee-saved one the prologue
+// saves. Each body below keeps such values across rare calls of one kind: a value defined on
+// one path that reaches calls in two blocks, the call's own arguments (eight of them, two on
+// the stack on x86-64), narrow integers, a returned pair, an error passed up, a call in tail
+// position, a dispatch whose arms call, and a task's switch points. The test on `0xdead_beef_dead`
+// makes each body recursive, so it stays a body of its own.
+struct Oops implements std::Error {
+    code: u64,
+}
+
+fn slow_i8(x: i8, d: u64) i8 {
+    if d == 0 {
+        return x -% 3
+    }
+    return slow_i8(x +% 1, d - 1)
+}
+
+fn fallible(x: u64, d: u64) u64!Oops {
+    if d == 0 {
+        if x % 11 == 3 {
+            return Oops{ code: x }
+        }
+        return x *% 7
+    }
+    return try fallible(x +% 1, d - 1)
+}
+
+// Eight arguments: x86-64 passes two on the stack, arm64 all in registers.
+fn eight(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, h: u64, depth: u64) u64 {
+    if depth == 0 {
+        return a ^ (b << 1) ^ (c << 2) ^ (d << 3) ^ (e << 4) ^ (f << 5) ^ (g << 6) ^ (h << 7)
+    }
+    return eight(b, c, d, e, f, g, h, a +% 1, depth - 1)
+}
+
+// A value defined on one path only reaches a join, then crosses rare calls in two blocks.
+fn joined(a: u64, b: u64, c: u64, d: u64, e: u64) u64 {
+    if a == 0xdead_beef_dead {
+        return joined(a +% 1, b, c, d, e)
+    }
+
+    let t: u64
+    if b % 3 == 0 {
+        t = slow(a, 1)
+    } else {
+        t = a ^ e
+    }
+    if c % 5 == 1 {
+        let r: u64 = slow(t, 2)
+        var s: u64 = r ^ d
+        if r % 2 == 0 {
+            s = s +% slow(b ^ t, 1)
+        } else {
+            s = s ^ slow(c +% t, 1)
+        }
+        return s ^ a ^ b ^ c ^ d ^ e ^ t
+    }
+    return t +% b +% c +% d
+}
+
+// The saved values are the call's own arguments, and its result is compared with them.
+fn own_args(a: u64, b: u64, c: u64, d: u64) u64 {
+    if a == 0xdead_beef_dead {
+        return own_args(a +% 1, b, c, d)
+    }
+
+    if a % 9 == 4 {
+        let r: u64 = eight(a, b, c, d, a +% b, b +% c, c +% d, d +% a, 2)
+        if r > a {
+            return r -% a +% b
+        }
+        return r +% c +% d
+    }
+    return a ^ b ^ c ^ d
+}
+
+// Narrow values across a rare call.
+fn narrow(a: i8, b: i32, c: u16, f: bool, x: u64) i64 {
+    if x == 0xdead_beef_dead {
+        return narrow(a, b, c, f, x +% 1)
+    }
+
+    if x % 6 == 5 {
+        let y: i8 = slow_i8(a, 2)
+        let z: u64 = slow(x, 1)
+        var out: i64 = i64(y) + i64(a) + i64(b) + i64(c) + i64(z % 1000)
+        if f {
+            out = out * 3
+        }
+        return out
+    }
+    return i64(a) - i64(b)
+}
+
+// A pair returned by a rare call.
+fn pairs(a: u64, b: u64, c: u64) u64 {
+    if a == 0xdead_beef_dead {
+        return pairs(a +% 1, b, c)
+    }
+
+    if (a ^ b) % 4 == 1 {
+        let p: Pair = slow_pair(a, 2)
+        let q: Pair = slow_pair(p.hi ^ c, 1)
+        return p.lo ^ p.hi ^ q.lo ^ q.hi ^ a ^ b ^ c
+    }
+    return a +% b +% c
+}
+
+// An error passed up from a rare call; the values live on the other path too.
+fn tried(a: u64, b: u64, c: u64) u64!Oops {
+    if a == 0xdead_beef_dead {
+        return try tried(a +% 1, b, c)
+    }
+
+    if a % 4 == 3 {
+        let x: u64 = try fallible(a, 2)
+        let y: u64 = try fallible(x ^ b, 1)
+        return x +% y +% a +% b +% c
+    }
+    return a *% b +% c
+}
+
+fn tried_total(a: u64, b: u64, c: u64) u64 {
+    let r: u64!Oops = tried(a, b, c)
+    if r.error != null {
+        return 77 +% a
+    }
+    return r
+}
+
+// A rare side that ends in a call in tail position.
+fn tail(a: u64, b: u64, c: u64, depth: u64) u64 {
+    if depth > 0 && a % 3 == 0 {
+        let k: u64 = slow(b, 1)
+        return tail(a +% k, b ^ c, c +% 1, depth - 1)
+    }
+    return a ^ b ^ c
+}
+
+// A dispatch whose every arm calls, but one arm calls twice with values live across.
+fn dispatch(op: u64, a: u64, b: u64, c: u64) u64 {
+    if a == 0xdead_beef_dead {
+        return dispatch(op, a +% 1, b, c)
+    }
+
+    let k: u64 = op % 4
+    if k == 0 {
+        return slow(a, 1) +% b
+    }
+    if k == 1 {
+        let m: u64 = slow(b, 1)
+        return slow(m ^ c, 1) +% a +% m
+    }
+    if k == 2 {
+        return a *% b +% c
+    }
+    return slow(c ^ a, 2) ^ b
+}
+
+// Values a task keeps across a switch point on a rare side.
+fn switchy(a: u64, b: u64, c: u64, io: std::Io) u64 {
+    if a == 0xdead_beef_dead {
+        return switchy(a +% 1, b, c, io)
+    }
+
+    if a % 3 == 1 {
+        var buf = [1]u8.filled(0)
+        random::fill(mut buf, io)
+        let x: u64 = slow(b, 1)
+        random::fill(mut buf, io)
+        return x ^ a ^ b ^ c
+    }
+    return a +% b +% c
+}
+
+fn task_sum(seed: u64, out: mut u64, io: std::Io) {
+    var t: u64 = 0
+    var i: u64 = 0
+    for i < 200 {
+        t = t *% 31 +% switchy(i +% seed, i *% 5, seed ^ i, io)
+        i += 1
+    }
+    out.* = t
+}
+
+fn each_kind(which: u64) u64 {
+    var h: u64 = 0
+    var i: u64 = 0
+    for i < 3000 {
+        let r: u64
+        match which {
+            0 => r = joined(i, i *% 7, i ^ 0x33, i +% 5, i *% i)
+            1 => r = own_args(i, i +% 1, i *% 3, i ^ 9)
+            2 => {
+                r = u64(
+                    narrow(i8(i % 120) -% 60, i32(i) - 1500, u16(i *% 13 % 60000), i % 2 == 0, i)
+                    + 1000000
+                )
+            }
+            3 => r = pairs(i, i *% 11, i ^ 0x777)
+            4 => r = tried_total(i, i +% 3, i *% 5)
+            5 => r = tail(i, i +% 1, i +% 2, 3)
+            _ => r = dispatch(i, i +% 1, i *% 3, i ^ 0xfff)
+        }
+        h = h *% 1000003 +% r
+        i += 1
+    }
+    return h
+}
+
 test "a value defined between two rare calls of its block keeps its value" {
     testing::expect(defined_between(100000) == 16774853491097082690)
 }
@@ -311,4 +555,51 @@ test "values keep their values across a rare growth of a list" {
 
 test "values keep their values across the calls of a loop nested eleven deep" {
     testing::expect(deep_nest(2) == 657990)
+}
+
+test "parameters and locals keep their values across calls on a rare side outside loops" {
+    testing::expect(drive_rare_sides(100000) == 15307013333943973386)
+}
+
+test "a value defined on one path keeps its value across rare calls in two blocks" {
+    testing::expect(each_kind(0) == 2353453796772377119)
+}
+
+test "the arguments of a rare call keep their values across it" {
+    testing::expect(each_kind(1) == 4150825480941878303)
+}
+
+test "narrow integers keep their values across a rare call" {
+    testing::expect(each_kind(2) == 14043512192186708908)
+}
+
+test "values keep their values across a rare call that returns a pair" {
+    testing::expect(each_kind(3) == 10681104179251726372)
+}
+
+test "values keep their values across a rare call that may fail" {
+    testing::expect(each_kind(4) == 10298417560174559168)
+}
+
+test "values keep their values on a rare side that ends in a call" {
+    testing::expect(each_kind(5) == 7573664800754304980)
+}
+
+test "values keep their values across the calls of a dispatch" {
+    testing::expect(each_kind(6) == 16261767496461907708)
+}
+
+test "a task's values keep their values across switch points on a rare side" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var r1: u64 = 0
+    var r2: u64 = 0
+    var r3: u64 = 0
+    taskgroup (io) {
+        spawn task_sum(1, mut r1, io)
+        spawn task_sum(2, mut r2, io)
+        task_sum(3, mut r3, io)
+    }
+    testing::expect(r1 == 7052254136683851425)
+    testing::expect(r2 == 4562454871317277613)
+    testing::expect(r3 == 5253165085095616374)
 }

@@ -19,7 +19,6 @@ const tight_loop_rows = 16;
 const max_aligned_loop_rows = 32;
 
 /// Each block's predecessors, by block index: `list[start[k]..start[k + 1]]`.
-/// Empty for a body without loops.
 pub const Preds = struct {
     start: []const u32 = &.{},
     list: []const u32 = &.{},
@@ -144,7 +143,6 @@ pub const Cfg = struct {
             post[np] = @intCast(k);
             np += 1;
         };
-        if (back.items.len == 0) return .{ .post = post, .depth = depth, .inner_loops = &.{} };
         // Predecessors, then each header's loop: what reaches a latch without passing the header.
         const pred_start = try a.alloc(u32, n + 1);
         @memset(pred_start, 0);
@@ -156,6 +154,7 @@ pub const Cfg = struct {
             preds[fill[s]] = @intCast(k);
             fill[s] += 1;
         };
+        if (back.items.len == 0) return .{ .post = post, .depth = depth, .inner_loops = &.{}, .preds = .{ .start = pred_start, .list = preds } };
         std.mem.sort([2]u32, back.items, {}, struct {
             fn less(_: void, x: [2]u32, y: [2]u32) bool {
                 return x[1] < y[1];
@@ -339,6 +338,31 @@ test "the sides of a branch in a loop weigh half, a side that calls an eighth" {
     try std.testing.expectEqualSlices(u64, &.{ out, loop, loop, loop / 2, loop / 2, loop / 2, out }, try blockWeights(a, &cfg, shape.depth, shape.preds, shape.post, &calls));
 }
 
+test "outside loops only a side that calls weighs less" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // 0 branches to 1 or to the join 3; 1 jumps to 2, which jumps to 3.
+    const cfg: Cfg = .{
+        .ids = try a.alloc(G.Block, 4),
+        .index = &.{},
+        .first = try a.dupe(u32, &.{ 0, 1, 2, 3 }),
+        .end = try a.dupe(u32, &.{ 1, 2, 3, 4 }),
+        .succ_start = try a.dupe(u32, &.{ 0, 2, 3, 4, 4 }),
+        .term_start = try a.dupe(u32, &.{ 0, 2, 3, 4 }),
+        .succ = try a.dupe(u32, &.{ 1, 3, 2, 3 }),
+        .exit_at = &.{},
+    };
+    const shape = try cfg.order(a, false);
+    const out = loopWeight(0);
+    // No call: no share, every block runs once.
+    var calls = [_]bool{ false, false, false, false };
+    try std.testing.expectEqualSlices(u64, &.{ out, out, out, out }, try blockWeights(a, &cfg, shape.depth, shape.preds, shape.post, &calls));
+    // 2 calls: its side, and what it alone reaches, weigh an eighth; the join all.
+    calls[2] = true;
+    try std.testing.expectEqualSlices(u64, &.{ out, out / 8, out / 8, out }, try blockWeights(a, &cfg, shape.depth, shape.preds, shape.post, &calls));
+}
+
 test "layout aligns a larger loop's branch-only body, not its fallthrough guard" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -395,10 +419,10 @@ pub fn loopWeight(depth: u16) u64 {
     return @as(u64, 1) << 5 * levels + 6;
 }
 
-/// The block of one predecessor in `b`'s own loop, going up, or `none`.
+/// The block of one predecessor in `b`'s own loop (or outside loops), going up, or `none`.
 fn up(depth: []const u8, preds: Preds, b: usize) u32 {
     const from = preds.of(b);
-    return if (depth[b] != 0 and from.len == 1 and depth[from[0]] == depth[b]) from[0] else none;
+    return if (from.len == 1 and depth[from[0]] == depth[b]) from[0] else none;
 }
 
 /// The other side of the branch in its loop that `b` is a side of, or `none`.
@@ -423,12 +447,13 @@ fn otherSide(c: *const Cfg, depth: []const u8, preds: Preds, b: usize) u32 {
 /// state with work to do, is the rare one. A side calls when, going up from
 /// a call through blocks of one predecessor in its loop, it is the first
 /// side of such a branch. A block weighs no less than a 32nd of its loop:
-/// what it would outside it.
+/// what it would outside it. Outside loops a block weighs a run of the body
+/// unless a calling side's share makes it less: a branch with no side that
+/// calls passes all to each side, as nothing tells which side runs.
 fn blockWeights(a: std.mem.Allocator, c: *const Cfg, depth: []const u8, preds: Preds, post: []const u32, calls: []const bool) ![]u64 {
     const n = depth.len;
     const w = try a.alloc(u64, n);
     for (w, depth) |*x, d| x.* = loopWeight(d);
-    if (preds.start.len == 0) return w;
     const side = try a.alloc(bool, n);
     @memset(side, false);
     for (calls, 0..) |yes, k| if (yes) {
@@ -450,7 +475,7 @@ fn blockWeights(a: std.mem.Allocator, c: *const Cfg, depth: []const u8, preds: P
         i -= 1;
         const k = post[i];
         const full = w[k];
-        if (depth[k] == 0) continue;
+        if (preds.of(k).len == 0) continue;
         var sum: u64 = 0;
         for (preds.of(k)) |p| {
             if (rank[p] >= rank[k]) continue;
@@ -464,7 +489,7 @@ fn blockWeights(a: std.mem.Allocator, c: *const Cfg, depth: []const u8, preds: P
                 continue;
             }
             const o = if (to[0] == k) to[1] else to[0];
-            sum +|= if (to[0] == to[1]) w[p] / 2 else if (depth[o] < depth[k]) w[p] else if (side[k] and !side[o]) w[p] / 8 else if (side[o] and !side[k]) w[p] - w[p] / 8 else w[p] / 2;
+            sum +|= if (to[0] == to[1]) w[p] / 2 else if (depth[o] < depth[k]) w[p] else if (side[k] and !side[o]) w[p] / 8 else if (depth[k] == 0 and !side[k]) w[p] else if (side[o] and !side[k]) w[p] - w[p] / 8 else w[p] / 2;
         }
         w[k] = std.math.clamp(sum, full >> 5, full);
     }
@@ -515,8 +540,12 @@ pub fn writeAt(at: usize) u32 {
 pub const Live = struct {
     cfg: Cfg,
     depth: []u8,
-    /// By block index: what a use there weighs (`blockWeights`).
+    /// By block index: what a use there weighs (`blockWeights`, but a run of
+    /// the body anywhere outside loops).
     block_weight: []u64,
+    /// By block index: how often a call there runs (`blockWeights`): as
+    /// `block_weight`, but outside loops a side that calls weighs less.
+    call_weight: []u64,
     preds: Preds,
     inner_loops: []const LoopAlign,
     /// By value: its defining instruction, or `none` for a block parameter.
@@ -564,10 +593,8 @@ pub fn isCall(volatile_gprs: R.RegSet, i: M.Inst) bool {
     return i.clobbers & volatile_gprs == volatile_gprs;
 }
 
-/// By block index: whether it calls. Empty for a body without loops, where
-/// no weight changes.
-fn callBlocks(a: std.mem.Allocator, m: *const M.Func, c: *const Cfg, preds: Preds) ![]bool {
-    if (preds.start.len == 0) return &.{};
+/// By block index: whether it calls.
+fn callBlocks(a: std.mem.Allocator, m: *const M.Func, c: *const Cfg) ![]bool {
     const volatile_gprs = m.env.class(.gpr) & m.env.call_clobbers;
     const calls = try a.alloc(bool, c.len());
     for (calls, 0..) |*x, k| x.* = for (m.insts.items[c.first[k]..c.end[k]]) |i| {
@@ -638,7 +665,16 @@ pub fn analyze(a: std.mem.Allocator, m: *const M.Func, budget: usize) !?Live {
     // each argument store, but a parameter passed back to itself, which
     // stays in its slot (`allocate.passesItself`). So a value a scanner
     // reads on every trip outranks those its rare side reads.
-    const block_weight = try blockWeights(a, &c, shape.depth, shape.preds, shape.post, try callBlocks(a, m, &c, shape.preds));
+    const call_weight = try blockWeights(a, &c, shape.depth, shape.preds, shape.post, try callBlocks(a, m, &c));
+    // Uses outside loops weigh a run each, whichever side: the call heuristic
+    // ranks calls, but taken for uses it put a dispatch's arms, which all
+    // call, below the chain of tests between them (Lox's `execute` lost its
+    // result's register to a value its arms pass on).
+    var block_weight = call_weight;
+    for (shape.depth, call_weight, 0..) |d, cw, k| if (d == 0 and cw != loopWeight(0)) {
+        if (block_weight.ptr == call_weight.ptr) block_weight = try a.dupe(u64, call_weight);
+        block_weight[k] = loopWeight(0);
+    };
     const w = try a.alloc(u64, count);
     for (w, globals) |*x, v| x.* = if (def_at[@backingInt(v)] == none) 0 else block_weight[def_block[@backingInt(v)]];
     const gen = try a.alloc(u64, n * words);
@@ -739,6 +775,7 @@ pub fn analyze(a: std.mem.Allocator, m: *const M.Func, budget: usize) !?Live {
         .cfg = c,
         .depth = shape.depth,
         .block_weight = block_weight,
+        .call_weight = call_weight,
         .preds = shape.preds,
         .inner_loops = shape.inner_loops,
         .def_at = def_at,

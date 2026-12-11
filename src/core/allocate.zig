@@ -78,6 +78,11 @@ const Scan = struct {
     globals: Mask = 0,
     /// Registers some global of the current block takes: a local's last choice.
     avoid: Mask = 0,
+    /// Whether the current block is a rare side outside loops (`L.Live.call_weight`):
+    /// a local there takes no preserved register the prologue doesn't save already.
+    rare: bool = false,
+    /// The preserved registers globals take (`assign.Assigned.kept`).
+    kept: Mask = 0,
     owners: [64]G.Value = undefined,
     slots: std.ArrayList(G.Value) = .empty,
     edits: std.ArrayList(Edit) = .empty,
@@ -173,7 +178,8 @@ const Scan = struct {
 
     /// A free preserved register of `bank` no global of the block takes.
     fn preserved(s: *const Scan, bank: Mask, exclude: Mask) ?Reg {
-        const kept = s.pool & bank & ~exclude & ~s.active & ~s.call_clobbers & ~s.avoid;
+        var kept = s.pool & bank & ~exclude & ~s.active & ~s.call_clobbers & ~s.avoid;
+        if (s.rare) kept &= s.kept | s.written;
         return if (kept != 0) .of(@intCast(@ctz(kept))) else null;
     }
 
@@ -258,6 +264,7 @@ fn local(m: *const M.Func, pool: Mask, comptime mode: Mode, full: if (mode == .f
         break :c counts;
     } else &.{};
     var s: Scan = .{ .a = a, .pool = pool, .banks = m.env.classes, .call_clobbers = m.env.call_clobbers, .info = info };
+    if (mode == .full) s.kept = full.kept;
     const two_address = m.env.two_address;
     const homes = try a.alloc(Home, m.types.items.len);
     @memset(homes, .none);
@@ -310,6 +317,7 @@ fn local(m: *const M.Func, pool: Mask, comptime mode: Mode, full: if (mode == .f
                 act = full.act_start[k];
                 act_end = full.act_start[k + 1];
                 s.avoid = full.block_regs[k];
+                s.rare = full.live.call_weight[k] < L.loopWeight(0);
             }
         }
         const operands = m.uses(i);

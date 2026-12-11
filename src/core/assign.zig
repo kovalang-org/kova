@@ -36,6 +36,8 @@ pub const Assigned = struct {
     act_start: []u32,
     /// By block index: the registers globals take anywhere in it.
     block_regs: []Mask,
+    /// The preserved registers globals take.
+    kept: Mask,
 };
 
 fn fixedUses(m: *const M.Func, i: M.Inst, except: G.Value) Mask {
@@ -87,6 +89,126 @@ fn isLocal(l: *const L.Live, v: G.Value, block: usize) bool {
 
 const Partial = struct { reg: Reg, start: u32, end: u32, next: u32 };
 
+/// Per block: the least room any instruction leaves, the registers they
+/// write, and the calls.
+const Pressure = struct { slack: [2]i32 = @splat(std.math.maxInt(i32)), touched: Mask = 0, calls: u32 = 0 };
+
+/// What a preserved register costs a body that saves none yet: the
+/// prologue's save and the epilogue's restore, once a call (`Saver.place`).
+const prologue_cost = 2 * L.loopWeight(0);
+
+/// Placing a global in a volatile register saved around the calls it
+/// crosses (`Save`), from the state of assignment.
+const Saver = struct {
+    m: *const M.Func,
+    live: *const L.Live,
+    pool: Mask,
+    volatile_gprs: Mask,
+    by_global: []const u32,
+    by_global_start: []const u32,
+    seg_block: []const u32,
+    pressure: []Pressure,
+    writes: []const Mask,
+    room: [2][]i32,
+    load: [2][]i32,
+    through_count: [2][]i32,
+    through_mask: []Mask,
+    partial_mask: []Mask,
+    partial_head: []u32,
+    partials: *std.ArrayList(Partial),
+    saves: *std.ArrayList(Save),
+    home: []?Reg,
+    hints: []const Hint,
+    hint_start: []const u32,
+    /// The calls, by instruction index (`findCalls`).
+    calls: std.ArrayList(u32) = .empty,
+    found: bool = false,
+    /// The preserved registers globals take: the prologue saves them anyway.
+    kept: Mask = 0,
+
+    fn findCalls(s: *Saver) !void {
+        if (s.found) return;
+        s.found = true;
+        const c = &s.live.cfg;
+        for (0..c.len()) |k| if (s.pressure[k].calls != 0) for (c.first[k]..c.end[k]) |at| {
+            if (L.isCall(s.volatile_gprs, s.m.insts.items[at])) try s.calls.append(s.m.a, @intCast(at));
+        };
+    }
+
+    /// Gives global `g` a volatile register saved around the calls it
+    /// crosses when that costs less than `limit` and one is free: a store
+    /// before the first such call of each block and a load after each, by
+    /// the block's weight. With `rare_only`, only when each such call is
+    /// rare: its block weighs less than its loop, or than a run outside loops.
+    fn place(s: *Saver, g: u32, limit: u64, rare_only: bool) !bool {
+        const m = s.m;
+        const live = s.live;
+        const c = &live.cfg;
+        const insts = m.insts.items;
+        const v = live.globals[g];
+        const segs = s.by_global[s.by_global_start[g]..s.by_global_start[g + 1]];
+        const bi = bankIndex(m, v);
+        // The cost first, from the calls each segment crosses: most globals
+        // here cross none, or too many, and need no walk of their range.
+        var cost: u64 = 0;
+        for (segs) |x| {
+            const k = s.seg_block[x];
+            if (s.pressure[k].calls == 0) continue;
+            const seg = live.segs[x];
+            const crossed = if (isThrough(c, k, seg)) s.pressure[k].calls else crossings(s.calls.items, seg).len;
+            if (crossed == 0) continue;
+            if (rare_only and live.call_weight[k] >= L.loopWeight(live.depth[k])) return false;
+            cost +|= live.call_weight[k] *| (crossed + 1);
+            if (cost >= limit) return false;
+        }
+        if (cost == 0) return false;
+        var candidates = s.pool & m.env.classes[bi] & m.env.call_clobbers;
+        for (segs) |x| {
+            const seg = live.segs[x];
+            const k = s.seg_block[x];
+            if (seg.end == seg.start) return false;
+            candidates &= ~s.through_mask[k];
+            for (seg.start / 4..seg.lastInst() + 1) |at| {
+                const i = insts[at];
+                if (crosses(s.volatile_gprs, i, seg, at)) {
+                    // Not under another operand or the result: the save comes
+                    // first, but the value's own move to its operand may follow.
+                    candidates &= ~(fixedUses(m, i, v) | fixedDef(i));
+                    continue;
+                }
+                if (s.through_count[bi][k] + s.load[bi][at] + @intFromBool(!counted(m, i, v)) > s.room[bi][at]) return false;
+                candidates &= ~forbidden(m, i, v, seg, at, s.writes[at]);
+            }
+            var p = s.partial_head[k];
+            while (p != L.none) : (p = s.partials.items[p].next) {
+                const q = s.partials.items[p];
+                if (q.start <= seg.end and seg.start <= q.end) candidates &= ~bit(q.reg);
+            }
+            if (candidates == 0) return false;
+        }
+        const r = hint(m, s.hints[s.hint_start[g]..s.hint_start[g + 1]], s.home, candidates);
+        s.home[@backingInt(v)] = r;
+        for (segs) |x| {
+            const seg = live.segs[x];
+            const k = s.seg_block[x];
+            s.partial_mask[k] |= bit(r);
+            try s.partials.append(m.a, .{ .reg = r, .start = seg.start, .end = seg.end, .next = s.partial_head[k] });
+            s.partial_head[k] = @intCast(s.partials.items.len - 1);
+            var stored = false;
+            for (seg.start / 4..seg.lastInst() + 1) |at| {
+                if (crosses(s.volatile_gprs, insts[at], seg, at)) {
+                    try s.saves.append(m.a, .{ .at = @intCast(at), .value = v, .reg = r, .store = !stored });
+                    stored = true;
+                    continue;
+                }
+                s.load[bi][at] += @intFromBool(!counted(m, insts[at], v));
+                s.pressure[k].slack[bi] = @min(s.pressure[k].slack[bi], s.room[bi][at] - s.load[bi][at]);
+            }
+        }
+        return true;
+    }
+};
+
 pub fn assign(m: *const M.Func, pool: Mask) !?Assigned {
     const a = m.a;
     const banks = m.env.classes;
@@ -101,7 +223,6 @@ pub fn assign(m: *const M.Func, pool: Mask) !?Assigned {
     // it does not evict, its non-fixed operands and result). Keep each block's
     // minimum room and fixed writes during the same scan for through ranges.
     const volatile_gprs = m.env.class(.gpr) & m.env.call_clobbers;
-    const Pressure = struct { slack: [2]i32 = @splat(std.math.maxInt(i32)), touched: Mask = 0, calls: u32 = 0 };
     const pressure = try a.alloc(Pressure, n);
     const writes = try a.alloc(Mask, insts.len);
     var room: [2][]i32 = undefined;
@@ -198,6 +319,28 @@ pub fn assign(m: *const M.Func, pool: Mask) !?Assigned {
     const home = try a.alloc(?Reg, m.types.items.len);
     @memset(home, null);
     var saves: std.ArrayList(Save) = .empty;
+    var sv: Saver = .{
+        .m = m,
+        .live = &live,
+        .pool = pool,
+        .volatile_gprs = volatile_gprs,
+        .by_global = by_global,
+        .by_global_start = by_global_start,
+        .seg_block = seg_block,
+        .pressure = pressure,
+        .writes = writes,
+        .room = room,
+        .load = load,
+        .through_count = through_count,
+        .through_mask = through_mask,
+        .partial_mask = partial_mask,
+        .partial_head = partial_head,
+        .partials = &partials,
+        .saves = &saves,
+        .home = home,
+        .hints = hints,
+        .hint_start = hint_start,
+    };
     // Globals no register fits over the whole range, for a second pass.
     var unfit: std.ArrayList(u32) = .empty;
     globals: for (order) |g| {
@@ -229,8 +372,23 @@ pub fn assign(m: *const M.Func, pool: Mask) !?Assigned {
             }
             if (candidates == 0) break;
         } else {
+            // Only preserved registers left, none yet saved by the prologue,
+            // and every call it crosses rare: saves around those calls may
+            // cost less than the prologue's save and restore (`Saver.place`),
+            // and a run that takes no such call pays nothing. A call every
+            // run takes costs a save each run either way, and the volatile
+            // register held pushes other values out.
+            if (candidates & m.env.call_clobbers == 0 and candidates & sv.kept == 0) {
+                try sv.findCalls();
+                // A value written in a fixed register (a parameter, a call's
+                // result), all volatile: a preserved one also costs a move there.
+                const at = live.def_at[@backingInt(v)];
+                const moved = at != L.none and insts[at].dst.?.fixed != null;
+                if (try sv.place(g, prologue_cost + if (moved) live.block_weight[live.def_block[@backingInt(v)]] else 0, true)) continue;
+            }
             const r = hint(m, hints[hint_start[g]..hint_start[g + 1]], home, candidates);
             home[@backingInt(v)] = r;
+            sv.kept |= bit(r) & ~m.env.call_clobbers;
             for (segs) |x| {
                 const seg = live.segs[x];
                 const k = seg_block[x];
@@ -255,27 +413,24 @@ pub fn assign(m: *const M.Func, pool: Mask) !?Assigned {
     // No register is free over the whole range of these. A volatile one that
     // only the calls it crosses write still serves, saved around each
     // (`Save`), when that traffic weighs less than the slot's: its definition
-    // and every use. A call on a side of its loop that only some trips take
-    // counts less often than the loop's other blocks, as uses there do
-    // (`Live.block_weight`): such a call is mostly a rare path (an error, a
-    // slow case, growth), and its own cost dwarfs a store and a load beside it. This pass takes only what the
-    // first left: a saved global never displaces one that fits without saves.
-    // Only a body with such a call asks: elsewhere a save costs about what
-    // the slot does (`sort`'s median of three, saving its two parameters
-    // around three calls, ran 1.8% more cycles).
+    // and every use. A call on a side that only some runs take counts less
+    // often than the other blocks (`Live.call_weight`): such a call is mostly
+    // a rare path (an error, a slow case, growth), and its own cost dwarfs a
+    // store and a load beside it. This pass takes only what the first left:
+    // a saved global never displaces one that fits without saves. Only a body
+    // with such a call asks: elsewhere a save costs about what the slot does
+    // (`sort`'s median of three, saving its two parameters around three
+    // calls, ran 1.8% more cycles).
     var rare: []bool = &.{};
-    var calls: std.ArrayList(u32) = .empty;
     if (unfit.items.len != 0) for (0..n) |k| {
-        if (pressure[k].calls == 0 or live.block_weight[k] >= L.loopWeight(live.depth[k])) continue;
+        if (pressure[k].calls == 0 or live.call_weight[k] >= L.loopWeight(live.depth[k])) continue;
         if (rare.len == 0) {
             rare = try a.alloc(bool, n);
             @memset(rare, false);
         }
         rare[k] = true;
     };
-    if (rare.len != 0) for (0..n) |k| if (pressure[k].calls != 0) for (c.first[k]..c.end[k]) |at| {
-        if (L.isCall(volatile_gprs, insts[at])) try calls.append(a, @intCast(at));
-    };
+    if (rare.len != 0) try sv.findCalls();
     // The globals that live across such a call: only they may gain.
     var asks: []bool = &.{};
     if (rare.len != 0) {
@@ -283,69 +438,11 @@ pub fn assign(m: *const M.Func, pool: Mask) !?Assigned {
         @memset(asks, false);
         for (rare, 0..) |yes, k| if (yes) for (live.segs[live.seg_start[k]..live.seg_start[k + 1]]) |seg| {
             if (asks[seg.g] or home[@backingInt(live.globals[seg.g])] != null) continue;
-            if (isThrough(c, k, seg) or crossings(calls.items, seg).len != 0) asks[seg.g] = true;
+            if (isThrough(c, k, seg) or crossings(sv.calls.items, seg).len != 0) asks[seg.g] = true;
         };
     }
-    if (rare.len != 0) saved: for (unfit.items) |g| {
-        if (!asks[g]) continue;
-        const v = live.globals[g];
-        const segs = by_global[by_global_start[g]..by_global_start[g + 1]];
-        const bi = bankIndex(m, v);
-        // The cost first, from the calls each segment crosses: most globals
-        // here cross none, or too many, and need no walk of their range.
-        var cost: u64 = 0;
-        for (segs) |x| {
-            const k = seg_block[x];
-            if (pressure[k].calls == 0) continue;
-            const seg = live.segs[x];
-            const crossed = if (isThrough(c, k, seg)) pressure[k].calls else crossings(calls.items, seg).len;
-            if (crossed == 0) continue;
-            cost +|= live.block_weight[k] *| (crossed + 1);
-            if (cost >= live.weight[g]) continue :saved;
-        }
-        var candidates = pool & banks[bi] & m.env.call_clobbers;
-        for (segs) |x| {
-            const seg = live.segs[x];
-            const k = seg_block[x];
-            if (seg.end == seg.start) continue :saved;
-            candidates &= ~through_mask[k];
-            for (seg.start / 4..seg.lastInst() + 1) |at| {
-                const i = insts[at];
-                if (crosses(volatile_gprs, insts[at], seg, at)) {
-                    // Not under another operand or the result: the save comes
-                    // first, but the value's own move to its operand may follow.
-                    candidates &= ~(fixedUses(m, i, v) | fixedDef(i));
-                    continue;
-                }
-                if (through_count[bi][k] + load[bi][at] + @intFromBool(!counted(m, i, v)) > room[bi][at]) continue :saved;
-                candidates &= ~forbidden(m, i, v, seg, at, writes[at]);
-            }
-            var p = partial_head[k];
-            while (p != L.none) : (p = partials.items[p].next) {
-                const q = partials.items[p];
-                if (q.start <= seg.end and seg.start <= q.end) candidates &= ~bit(q.reg);
-            }
-            if (candidates == 0) continue :saved;
-        }
-        const r = hint(m, hints[hint_start[g]..hint_start[g + 1]], home, candidates);
-        home[@backingInt(v)] = r;
-        for (segs) |x| {
-            const seg = live.segs[x];
-            const k = seg_block[x];
-            partial_mask[k] |= bit(r);
-            try partials.append(a, .{ .reg = r, .start = seg.start, .end = seg.end, .next = partial_head[k] });
-            partial_head[k] = @intCast(partials.items.len - 1);
-            var stored = false;
-            for (seg.start / 4..seg.lastInst() + 1) |at| {
-                if (crosses(volatile_gprs, insts[at], seg, at)) {
-                    try saves.append(a, .{ .at = @intCast(at), .value = v, .reg = r, .store = !stored });
-                    stored = true;
-                    continue;
-                }
-                load[bi][at] += @intFromBool(!counted(m, insts[at], v));
-                pressure[k].slack[bi] = @min(pressure[k].slack[bi], room[bi][at] - load[bi][at]);
-            }
-        }
+    if (rare.len != 0) for (unfit.items) |g| {
+        if (asks[g]) _ = try sv.place(g, live.weight[g], false);
     };
 
     // Activations, block by block.
@@ -372,7 +469,7 @@ pub fn assign(m: *const M.Func, pool: Mask) !?Assigned {
             return x.at > y.at;
         }
     }.later);
-    return .{ .live = live, .home = home, .saves = saves.items, .acts = acts.items, .act_start = act_start, .block_regs = block_regs };
+    return .{ .live = live, .home = home, .saves = saves.items, .acts = acts.items, .act_start = act_start, .block_regs = block_regs, .kept = sv.kept };
 }
 
 /// Hinted registers first, then volatile before preserved.
