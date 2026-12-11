@@ -53,7 +53,9 @@
 //
 // The `_groups` searches find the match as the others do, then read its groups in a second pass
 // over the match alone: by a table, one read a character, where at each character one path
-// through the pattern can go on (`(\d+)-(\d+)`, most patterns written by hand); else by
+// through the pattern can go on (`(\d+)-(\d+)`, most patterns written by hand); where the
+// match must start where the search does (`groups_at`, or a pattern that starts with `^` or
+// `\A`, outside `(?m)`), that table finds the match and its groups in one pass alone; else by
 // backtracking, trying one path at a time and never one step twice, which takes a bit of memory
 // for each byte of the match and each place in the pattern where two paths meet, and so serves
 // a match of up to 262,144 bytes over that count of places (65,536 for the median pattern, with
@@ -521,11 +523,7 @@ pub fn (re: Regex).whole_groups(s: String) ?Groups in s {
 // The leftmost match in `s` with its groups, as `first_match` finds it; null where there is
 // none.
 pub fn (re: Regex).first_groups(s: String) ?Groups in s {
-    let m: ?Span = re.find_at(s, 0, false)
-    if m == null {
-        return null
-    }
-    return re.groups_at_span(s, m.start, m.end)
+    return re.groups_from(s, 0, false)
 }
 
 // The match that starts at byte `at` of `s` with its groups, as `match_at` finds it; null where
@@ -534,18 +532,46 @@ pub fn (re: Regex).groups_at(s: String, at: usize) ?Groups in s {
     if at > s.len() {
         panic("groups_at(${at}) is past the end of a text of ${s.len()} bytes")
     }
-    let m: ?Span = re.find_at(s, at, true)
-    if m == null {
-        return null
-    }
-    return re.groups_at_span(s, m.start, m.end)
+    return re.groups_from(s, at, true)
 }
 
 // Every match in `s` with its groups, left to right, as `all_matches` gives them.
 pub iterator (re: Regex).all_groups(s: String) Groups in s {
+    if (re.prog.start_cond & EMPTY_BEGIN_TEXT) != 0 {
+        // Every match starts at the start of `s`: there is one at most.
+        let g: ?Groups = re.groups_from(s, 0, false)
+        if g != null {
+            yield g
+        }
+        return
+    }
     for m in re.spans(s) {
         yield re.groups_at_span(s, m.start, m.end)
     }
+}
+
+// The leftmost-first match from `from` with its groups, one that starts at `from` where
+// `anchored`. Where every match starts at `from`, because of `anchored` or because the pattern
+// starts with `\A` or `^` outside `(?m)` and `from` is 0, the one-pass table, where the pattern
+// has one, finds the match's end and its groups in one pass; else a search finds the match and
+// `groups_at_span` its groups.
+fn (re: Regex).groups_from(s: String, from: usize, anchored: bool) ?Groups in s {
+    let starts_here: bool = anchored || (re.prog.start_cond & EMPTY_BEGIN_TEXT) != 0
+    if starts_here && s.len() - from < usize(NO_SPAN) {
+        var slots: [64]u32 = [64]u32.filled(NO_SPAN)
+        let end: usize = re.onepass_first(s, from, mut slots)
+        if end == NO_POS {
+            return null
+        }
+        if end != GAVE_UP {
+            return re.prog.groups_of(s, from, end, slots)
+        }
+    }
+    let m: ?Span = re.find_at(s, from, anchored)
+    if m == null {
+        return null
+    }
+    return re.groups_at_span(s, m.start, m.end)
 }
 
 // The match `s[start..<end]`, which a search found, with its groups: by the one-pass table

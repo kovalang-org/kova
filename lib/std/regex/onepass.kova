@@ -3,20 +3,21 @@
 // table of its nodes (the instructions a thread goes on from after a character) by class says,
 // for each character, the next node, the assertions on the way to it and the groups that start
 // or end before it, and a search is one read of the table a character, as a DFA's. It runs
-// anchored at both ends, with the rest of the text around it for `^`, `\b` and `\B`: on a match
-// a DFA has found, and alone for the match of a whole text. RE2 takes one-pass patterns of up to
-// 4 groups, as it packs a node's actions in 32 bits; this table takes every pattern's. The first
-// search that reads groups builds it, whole, for every search after it.
+// anchored at its start, with the rest of the text around it for `^`, `\b` and `\B`: on a match
+// a DFA has found; alone for the match of a whole text; and alone for a match that must start
+// where the search does, whose end it finds as the forward DFA would. RE2 takes one-pass
+// patterns of up to 4 groups, as it packs a node's actions in 32 bits; this table takes every
+// pattern's. The first search that reads groups builds it, whole, for every search after it.
 import std::os
 import std::ptr
 
 // A one-pass table as it is built: `acts[node + c]`, for the node at `node` (a multiple of
 // `stride`) and the class `c`, is the next node in its low 32 bits, 0 where the match can't go
 // on; in bits 32 to 55 the capture slots to set before the character, an index into `lists`; and
-// in its top 8 bits the assertions (`EMPTY_` bits) on the way. Column `stride - 1` is 1 where
-// the match may end after the node, with the slots and assertions of its end above it. Node 0
-// is dead. `next` is the next node alone, with `ACTS` where there are slots or assertions too,
-// so the search's loop reads `acts` only then.
+// in its top 8 bits the assertions (`EMPTY_` bits) on the way; bit 31 is `MATCH_WINS`. Column
+// `stride - 1` is 1 where the match may end after the node, with the slots and assertions of
+// its end above it. Node 0 is dead. `next` is the next node alone, with `ACTS` where there are
+// slots or assertions too, so the search's loop reads `acts` only then.
 struct OnePassTable {
     next: List<u32>,
     acts: List<u64>,
@@ -30,6 +31,11 @@ struct OnePassTable {
 // In `next`: the entry of `acts` has slots or assertions.
 const ACTS: u32 = 0x80000000
 
+// In `acts`: where the match may end after the node, the pattern prefers ending it there to
+// taking this class: the end was reached before the class, following the node's empty steps
+// in order of priority.
+const MATCH_WINS: u64 = 0x80000000
+
 const LIST_END: u8 = 0xFF
 const NO_LIST: u64 = 0xFFFFFFFF
 
@@ -37,48 +43,83 @@ const NO_LIST: u64 = 0xFFFFFFFF
 // into memory of its own that held nothing before (`os::map_zeroed`), then left as it is. A
 // search reads it with no lock: every word of it is nonzero once written, so a 0 is one not
 // seen yet (another processor's write not yet visible), and the search takes the lock, after
-// which it sees all of it, and runs again. Its words, from `next`: a header row (the start node,
-// then the count of entries), the dead node's row, then the nodes', each node's offset a
-// stride more than as built; then `acts`, 8-aligned, entry for entry; then `lists`, each slot
-// one more than as built. An end column with no match holds `END_NONE`.
+// which it sees all of it, and runs again. Its words, from `next`: a header (the start node, the
+// count of entries, `ends_from`, a word unused), the dead node's row, the rows of the nodes after
+// which no match ends, then those after which one may, from `ends_from` on, so a search that
+// finds a match's end tests where one may end by the node's offset alone. An entry to the dead
+// node has `ACTS`, so the search's loop stops there on the test it makes for `ACTS`. Then
+// `acts`, 8-aligned, entry for entry; then `lists`, each slot one more than as built. An end
+// column with no match holds `END_NONE`.
 struct OnePass {
     next: Ptr<u32>,
     acts: Ptr<u64>,
     lists: Ptr<u8>,
     stride: usize,
     start: u32,
+    ends_from: usize,
 }
 
 const END_NONE: u32 = 0x7FFFFFFF
+
+// The words of the header.
+const HEADER: usize = 4
 
 // What `OnePass.run` gives.
 const RUN_NO: u8 = 0
 const RUN_YES: u8 = 1
 // A word not seen yet.
 const RUN_UNSEEN: u8 = 2
+// `OnePass.end_at`: a match ends here, and the pattern prefers it to going on.
+const RUN_WINS: u8 = 3
 
 // The table at `at`, whose rows have `stride` entries; a start of 0 where the header isn't
 // seen yet.
 fn onepass_at(at: Ptr<u32>, stride: usize) OnePass {
     let start: u32 = ptr::item(at, 0)
     let entries: usize = usize(ptr::item(at, 1))
+    let ends_from: usize = usize(ptr::item(at, 2))
     let acts_at: usize = (entries + 1) & ~usize(1)
     let acts: Ptr<u64> = ptr::cast(ptr::add(at, acts_at))
     let lists: Ptr<u8> = ptr::cast(ptr::add(acts, entries))
     let shown: u32
-    if entries == 0 {
+    if entries == 0 || ends_from == 0 {
         shown = 0
     } else {
         shown = start
     }
-    return OnePass{ next: at, acts: acts, lists: lists, stride: stride, start: shown }
+    return OnePass{
+        next: at,
+        acts: acts,
+        lists: lists,
+        stride: stride,
+        start: shown,
+        ends_from: ends_from,
+    }
 }
 
 // Copies the table `t` into memory of its own, as `OnePass` reads it; its bytes into `bytes`;
 // null where the system gives none.
 fn (t: OnePassTable).publish(bytes: mut usize) ?Ptr<u32> {
     let stride: usize = t.stride
-    let entries: usize = t.next.len() + stride
+    let nodes: usize = t.next.len() / stride
+    // Where each node's row lies, by its offset as built over `stride`: the nodes after which
+    // no match ends first.
+    var row_of: List<u32> = List<u32>.filled(nodes, u32(HEADER))
+    var row: usize = HEADER + stride
+    for k in 1..<nodes {
+        if t.next[k * stride + stride - 1] == 0 {
+            row_of[k] = u32(row)
+            row += stride
+        }
+    }
+    let ends_from: usize = row
+    for k in 1..<nodes {
+        if t.next[k * stride + stride - 1] != 0 {
+            row_of[k] = u32(row)
+            row += stride
+        }
+    }
+    let entries: usize = row
     let acts_at: usize = (entries + 1) & ~usize(1)
     bytes.* = acts_at * 4 + entries * 8 + t.lists.len()
     let mapped: Ptr<u8> = os::map_zeroed(bytes)
@@ -107,14 +148,21 @@ fn (t: OnePassTable).publish(bytes: mut usize) ?Ptr<u32> {
                 v = END_NONE
             }
         } else {
-            v = ((t.next[i] & ~ACTS) + u32(stride)) | (t.next[i] & ACTS)
-            a = (act & 0xFFFFFFFF00000000) | ((act & 0x7FFFFFFF) + u64(stride))
+            let to: u32 = row_of[usize(v & ~ACTS) / stride]
+            if to == u32(HEADER) {
+                v = to | ACTS
+            } else {
+                v = to | (v & ACTS)
+            }
+            a = (act & 0xFFFFFFFF80000000) | u64(row_of[usize(act & 0x7FFFFFFF) / stride])
         }
-        ptr::write(ptr::add(next, i + stride), v)
-        ptr::write(ptr::add(acts, i + stride), a)
+        let at_row: usize = usize(row_of[i / stride]) + i % stride
+        ptr::write(ptr::add(next, at_row), v)
+        ptr::write(ptr::add(acts, at_row), a)
     }
+    ptr::write(ptr::add(next, 2), u32(ends_from))
     ptr::write(ptr::add(next, 1), u32(entries))
-    ptr::write(next, t.start + u32(stride))
+    ptr::write(next, row_of[usize(t.start) / stride])
     return next
 }
 
@@ -250,6 +298,8 @@ fn (b: mut OnePassBuilder)->fill(p: Program, k: usize) bool {
     b.stack->push(b.entries[k])
     b.stack_slots->push(0)
     b.stack_conds->push(0)
+    // The steps are followed in order of priority: an `Alt`'s preferred side first.
+    var matched: bool = false
     for b.stack.len() > 0 {
         var pc: u32 = b.stack->pop() ?? 0
         var slots: u64 = b.stack_slots->pop() ?? 0
@@ -300,6 +350,7 @@ fn (b: mut OnePassBuilder)->fill(p: Program, k: usize) bool {
                         return false
                     }
                     b.table[end] = act
+                    matched = true
                     break
                 }
                 _ => {
@@ -311,18 +362,23 @@ fn (b: mut OnePassBuilder)->fill(p: Program, k: usize) bool {
                     if list == NO_LIST {
                         return false
                     }
-                    let act: u64 = u64(next) | (list << 32) | (u64(conds) << 56)
+                    var act: u64 = u64(next) | (list << 32) | (u64(conds) << 56)
+                    if matched {
+                        act |= MATCH_WINS
+                    }
                     let classes: usize = b.stride - 1
                     b.work += classes
                     for c in 0..<classes {
                         if !inst.takes(p.bits, c) {
                             continue
                         }
+                        // A class taken twice alike keeps the first's place against the end.
                         let had: u64 = b.table[row + c]
-                        if had != 0 && had != act {
+                        if had == 0 {
+                            b.table[row + c] = act
+                        } else if (had & ~MATCH_WINS) != (act & ~MATCH_WINS) {
                             return false
                         }
-                        b.table[row + c] = act
                     }
                     break
                 }
@@ -339,6 +395,7 @@ fn (o: OnePass).run(p: Program, s: String, start: usize, end: usize, slots: mut 
     let a: Alphabet = p.alphabet
     let next: Ptr<u32> = o.next
     let ascii: []u32 = a.ascii
+    let dead: u32 = u32(HEADER) | ACTS
     var node: usize = usize(o.start)
     var i: usize = start
     for i < end {
@@ -350,12 +407,13 @@ fn (o: OnePass).run(p: Program, s: String, start: usize, end: usize, slots: mut 
         } else {
             class = a.unit_class(s, i, mut width)
         }
-        // Past a character no thread takes, the dead node's row leads to itself, so the loop
-        // needn't test for it: its end column says there is no match.
         var to: u32 = ptr::item(next, node + class)
         if to -% 1 >= ACTS - 1 {
             if to == 0 {
                 return RUN_UNSEEN
+            }
+            if to == dead {
+                return RUN_NO
             }
             let acted: u8 = o.act(s, start, i, node + class, mut slots)
             if acted != RUN_YES {
@@ -375,6 +433,125 @@ fn (o: OnePass).run(p: Program, s: String, start: usize, end: usize, slots: mut 
         return RUN_NO
     }
     return o.act(s, start, end, at, mut slots)
+}
+
+// The leftmost-first match that starts at `start`, the text around it seen by its assertions:
+// where it ends, and its groups into `slots`, counted from `start`; `NO_POS` where none starts
+// there, `GAVE_UP` where a word of the table isn't seen yet. One thread goes on: where the match
+// may end, it ends there if the pattern prefers that to the next character (`MATCH_WINS`), else
+// the thread goes on and, where it stops, the match is the last that ended on its way.
+fn (o: OnePass).first(p: Program, s: String, start: usize, slots: mut [64]u32) usize {
+    let a: Alphabet = p.alphabet
+    let next: Ptr<u32> = o.next
+    let ascii: []u32 = a.ascii
+    let dead: u32 = u32(HEADER) | ACTS
+    var node: usize = usize(o.start)
+    var i: usize = start
+    var last: usize = NO_POS
+    for i < s.len() {
+        let b: u8 = s[i]
+        var width: usize = 1
+        let class: usize
+        if b < 0x80 {
+            class = usize(ascii[usize(b)])
+        } else {
+            class = a.unit_class(s, i, mut width)
+        }
+        if node >= o.ends_from {
+            let end: u8 = o.end_at(s, i, node, class)
+            if end == RUN_WINS {
+                return o.ended(s, start, i, node, mut slots)
+            }
+            if end == RUN_UNSEEN {
+                return GAVE_UP
+            }
+            if end == RUN_YES {
+                last = i
+            }
+        }
+        var to: u32 = ptr::item(next, node + class)
+        if to -% 1 >= ACTS - 1 {
+            if to == 0 {
+                return GAVE_UP
+            }
+            if to == dead {
+                break
+            }
+            let acted: u8 = o.act(s, start, i, node + class, mut slots)
+            if acted == RUN_UNSEEN {
+                return GAVE_UP
+            }
+            if acted == RUN_NO {
+                break
+            }
+            to &= ~ACTS
+        }
+        node = usize(to)
+        i += width
+    }
+    if i == s.len() && node >= o.ends_from {
+        let end: u8 = o.end_at(s, i, node, 0)
+        if end == RUN_UNSEEN {
+            return GAVE_UP
+        }
+        if end != RUN_NO {
+            return o.ended(s, start, i, node, mut slots)
+        }
+    }
+    // The thread stopped at `i`, where no match ends.
+    if last == NO_POS {
+        return NO_POS
+    }
+    if last == i {
+        return o.ended(s, start, i, node, mut slots)
+    }
+    // It went on past the match, setting slots of its own: the same path, to the match alone.
+    slots.* = [64]u32.filled(NO_SPAN)
+    if o.run(p, s, start, last, mut slots) != RUN_YES {
+        return GAVE_UP
+    }
+    return last
+}
+
+// Whether a match ends at `i`, after the node at `node`, whose next class is `class` where `i`
+// isn't the text's end: `RUN_NO`; `RUN_YES`, but the pattern prefers going on; `RUN_WINS`, and
+// the pattern prefers it; or `RUN_UNSEEN`.
+fn (o: OnePass).end_at(s: String, i: usize, node: usize, class: usize) u8 {
+    let at: usize = node + o.stride - 1
+    let end: u32 = ptr::item(o.next, at)
+    if end == 0 {
+        return RUN_UNSEEN
+    }
+    if end == END_NONE {
+        return RUN_NO
+    }
+    let act: u64 = ptr::item(o.acts, at)
+    if act == 0 {
+        return RUN_UNSEEN
+    }
+    let conds: u8 = u8(act >> 56)
+    if conds != 0 && !holds_at(conds, s, i) {
+        return RUN_NO
+    }
+    if i == s.len() {
+        return RUN_WINS
+    }
+    let taken: u64 = ptr::item(o.acts, node + class)
+    if taken == 0 {
+        return RUN_UNSEEN
+    }
+    if (taken & MATCH_WINS) != 0 {
+        return RUN_WINS
+    }
+    return RUN_YES
+}
+
+// `first`'s end at `i`, after the node at `node`: sets the slots of its end column.
+fn (o: OnePass).ended(s: String, start: usize, i: usize, node: usize, slots: mut [64]u32) usize {
+    if o.act(s, start, i, node + o.stride - 1, mut slots) != RUN_YES {
+        return GAVE_UP
+    }
+    return i
 }
 
 // Checks the assertions of `acts[at]` at `i` and sets its slots.
@@ -451,6 +628,40 @@ fn (re: Regex).onepass_run(s: String, start: usize, end: usize, slots: mut [64]u
     return r
 }
 
+// The leftmost-first match from `start` by the one-pass table, as `OnePass.first` gives it,
+// its groups into `slots`: where it ends, `NO_POS`, or `GAVE_UP` where the pattern has no
+// table. The first search that needs the table makes it.
+fn (re: Regex).onepass_first(s: String, start: usize, slots: mut [64]u32) usize {
+    let stride: usize = usize(re.prog.alphabet.num_classes) + 1
+    if re.built.no_onepass() {
+        return GAVE_UP
+    }
+    let at: ?Ptr<u32> = re.built.onepass()
+    if at != null {
+        let o: OnePass = onepass_at(at, stride)
+        if o.start != 0 {
+            let end: usize = o.first(re.prog, s, start, mut slots)
+            if end != GAVE_UP {
+                return end
+            }
+            slots.* = [64]u32.filled(NO_SPAN)
+        }
+    }
+    lock mut re.builders {
+        re.builders->make_onepass(re.prog, re.dfas.budget)
+    }
+    // Read after the lock: the whole table is seen.
+    let after: ?Ptr<u32> = re.built.onepass()
+    if after == null {
+        return GAVE_UP
+    }
+    let end: usize = onepass_at(after, stride).first(re.prog, s, start, mut slots)
+    if end == GAVE_UP {
+        slots.* = [64]u32.filled(NO_SPAN)
+    }
+    return end
+}
+
 // Whether the pattern has a one-pass table, made where it wasn't tried yet.
 fn (re: Regex).onepass_built() bool {
     if re.built.no_onepass() {
@@ -472,5 +683,5 @@ fn (re: Regex).onepass_nodes() usize {
         return 0
     }
     let stride: usize = usize(re.prog.alphabet.num_classes) + 1
-    return usize(ptr::item(at, 1)) / stride - 2
+    return (usize(ptr::item(at, 1)) - HEADER) / stride - 1
 }
