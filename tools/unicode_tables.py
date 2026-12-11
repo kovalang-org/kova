@@ -40,7 +40,9 @@ For `std::regex`, as Go's `unicode` package defines them:
   list; a one-letter category is the union of its two-letter ones, and `LC` is `Lu`, `Ll`, `Lt`.
 - A script is the code points Scripts.txt gives it.
 - Simple case folding is CaseFolding.txt's statuses C and S: an orbit is the code points that fold
-  to one, and `simple_fold(r)` is the next larger code point of `r`'s orbit, wrapping.
+  to one, and `simple_fold(r)` is the next larger code point of `r`'s orbit, wrapping: the pairs
+  in order, which a range's folding walks, and each code point's step to its next in a table of
+  three levels, as a code point's record above, which a single code point reads.
 - A table's fold is the code points outside it whose orbit meets it; Go keeps one for every
   category but `LC` and for every script, where it isn't empty, and a table without one isn't
   folded.
@@ -262,6 +264,15 @@ def three_levels(values, first=CATEGORIES.index('Cn')):
     return high_shift, low_shift, top, mid, low, top_width, mid_width, list(distinct)
 
 
+def fold_steps(simple_fold):
+    """`simple_fold` as each code point's step to its next, modulo 2^24, up to the largest that
+    folding changes, in a table of three levels (`three_levels`), step 0 numbered 0."""
+    step = [0] * (simple_fold[-1][0] + 1)
+    for c, f in simple_fold:
+        step[c] = (f - c) % (1 << 24)
+    return three_levels(step, first=0)
+
+
 def full_case(ucd, rows):
     """The full mappings `lower`, `upper` and `fold` use: {code point: [code points]}, only
     those that change it."""
@@ -369,6 +380,7 @@ def load(ucd):
         'fold_scripts': {k: to_ranges(f) for k, v in scripts.items() if (f := fold(v))},
         'aliases': aliases,
         'simple_fold': simple_fold,
+        'fold_steps': fold_steps(simple_fold),
         'print': to_ranges(printable),
         'word': to_ranges(word_points(ucd, category)),
         'graphemes': grapheme_table(ucd, category),
@@ -426,6 +438,13 @@ LICENCE = """\
 """
 
 
+def read(blob, index, width):
+    """Kova that reads the item `index` of `blob`, `width` bytes, least significant first."""
+    if width == 1:
+        return f'usize({blob}[{index}])'
+    return f'usize({blob}[2 * {index}]) | (usize({blob}[2 * {index} + 1]) << 8)'
+
+
 def render_unicode(t):
     high, low_shift, top, mid, low, top_width, mid_width, values = t['props']
     per = high - low_shift
@@ -442,11 +461,6 @@ def render_unicode(t):
     }
     for k, name in enumerate(FLAGS):
         out.append(f'// {docs[name]}\nconst {name}: u32 = 0x{1 << (5 + k):X}\n')
-
-    def read(blob, index, width):
-        if width == 1:
-            return f'usize({blob}[{index}])'
-        return f'usize({blob}[2 * {index}]) | (usize({blob}[2 * {index} + 1]) << 8)'
 
     # A record's number in `PROPS_LOW` is written plus `LOW_BIAS`, so each is a printable byte
     # and the literal a third of the text a build reads that `\\xNN` would be.
@@ -667,6 +681,22 @@ def render_regex(t):
     out.append('// Every code point case folding changes, each followed by the next larger one of its\n')
     out.append('// orbit, or the smallest where it is the largest: `simple_fold`\'s answers, ascending.\n')
     out.append(f'const SIMPLE_FOLD: String = {blob(w for pair in fold for w in pair)}\n\n')
+    high, low_shift, top, mid, low, top_width, mid_width, steps = t['fold_steps']
+    per = high - low_shift
+    out.append('// `simple_fold`\'s step from `r`, at most `MAX_FOLD`: what takes it to the next code point of its\n'
+               '// orbit, added modulo 2^24; 0 where folding changes nothing. From a table of three levels: the\n'
+               f'// bits of `r` from {high} up choose a block of `FOLD_MID`, the next {per} a block of `FOLD_LOW`,\n'
+               f'// the last {low_shift} the step\'s number in `FOLD_STEPS`.\n')
+    out.append('fn fold_step(r: u32) u32 {\n')
+    out.append(f'    let top: usize = {read("FOLD_TOP", f"usize(r >> {high})", top_width)}\n')
+    out.append(f'    let at: usize = (top << {per}) | usize((r >> {low_shift}) & 0x{(1 << per) - 1:X})\n')
+    out.append(f'    let mid: usize = {read("FOLD_MID", "at", mid_width)}\n')
+    out.append(f'    return table_word(FOLD_STEPS, usize(FOLD_LOW[(mid << {low_shift}) | usize(r & 0x{(1 << low_shift) - 1:X})]))\n')
+    out.append('}\n\n')
+    out.append(f'const FOLD_TOP: String = {literal(width_bytes(top, top_width))}\n\n')
+    out.append(f'const FOLD_MID: String = {literal(width_bytes(mid, mid_width))}\n\n')
+    out.append(f'const FOLD_LOW: String = {literal(bytes(low))}\n\n')
+    out.append(f'const FOLD_STEPS: String = {blob(steps)}\n\n')
     out.append(f'const RANGES: String = {blob(w for r in ranges for w in r)}\n')
     return ''.join(out)
 
