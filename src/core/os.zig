@@ -7,6 +7,7 @@ const V = @import("values.zig");
 const Name = @import("../native/image.zig").Name;
 const runtime = @import("../native/symbols.zig").runtime;
 
+const u8_lane = V.scalar(.u8).?;
 const u16_lane = V.scalar(.u16).?;
 const u32_lane = V.scalar(.u32).?;
 const i64_lane = V.scalar(.i64).?;
@@ -50,6 +51,7 @@ pub fn lookup(spelling: []const u8) ?G.Runtime {
 // result destinations (env). The C call never sees a by-value Kova aggregate.
 pub fn binding(tag: G.Runtime) ?Binding {
     return switch (tag) {
+        .byte_rank => entry("kova_os_byte_rank", &.{u8_lane}, u8_lane),
         .child_detach => entry("kova_os_child_detach", &.{ .ptr, .ptr }, null),
         .child_drop => entry("kova_os_child_drop", &.{ .ptr, .ptr }, null),
         .child_pid => entry("kova_os_child_pid", &.{ .ptr, .ptr }, u32_lane),

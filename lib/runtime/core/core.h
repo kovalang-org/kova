@@ -377,6 +377,12 @@ KOVA_RT bool kova_os_teddy_build(const struct kova_native_bytes *literals, uint6
     return kova_teddy_build(literals->items, literals->count, (uint8_t *)table, KOVA_TEDDY_WORDS * sizeof *table) != 0;
 }
 
+// `os::byte_rank(b)`: how common `b` is in text, as the substring search ranks it (`find.h`).
+KOVA_RT uint8_t kova_os_byte_rank(uint8_t b, const char *at) {
+    (void)at;
+    return kova_find_rank[b];
+}
+
 // `os::regex_skip(bytes, info, at, skips)`: std::regex's skip from a DFA state whose word is
 // `info` (`os.kova` says what each part means): the first place at or after `at` where the
 // state is left, or where a match can start, else `count`; `at` where there is no skip or the
