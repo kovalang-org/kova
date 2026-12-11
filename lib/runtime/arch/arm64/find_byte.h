@@ -1,10 +1,10 @@
-// The runtime's byte search, under `os::find_byte` and `os::find` of one byte (`core.h`), and
-// the compare of 16 bytes with three under `os::regex_skip` and `os::regex_skip_back`, as
-// x86-64's (`arch/x86_64/find_byte.h`), with NEON, which every arm64 has, 16 bytes at a time:
-// the `memchr` a written static program links is a byte at a time (Zig's `libzigc.a`, which
-// comes before musl's). Also the 16 starts at a time of the substring search
-// (`kova_find_pair`, under `core/find.h`). Self-contained: `core/find_test.c` compiles it
-// alone.
+// The arm64 parts of the runtime's byte search (`kova_find_byte`, `kova_find_any` and
+// `kova_find_last_any` in `core/find.h`), under `os::find_byte` and `os::find` of one byte
+// (`core.h`) and under `os::regex_skip` and `os::regex_skip_back`, as x86-64's
+// (`arch/x86_64/find_byte.h`), with NEON, which every arm64 has, 16 bytes at a time: the
+// `memchr` a written static program links is a byte at a time (Zig's `libzigc.a`, which comes
+// before musl's). Also the 16 starts at a time of the substring search (`kova_find_pair`, under
+// `core/find.h`). Self-contained: `core/find_test.c` compiles it with `core/find.h` alone.
 //
 // Written with the C compiler's vector types, not `<arm_neon.h>`, whose builtins are each
 // Clang's own release's. NEON has no instruction that gathers a compare's lanes into one bit
@@ -53,48 +53,10 @@ static inline __attribute__((unused)) uint64_t kova_find_lanes(kova_u8x16 eq) {
     return lanes;
 }
 
-// The index of the first `b` in the `count` bytes at `items`, or `count` when there is none.
-// `items` may be NULL when `count` is 0.
-static inline __attribute__((unused)) size_t kova_find_byte(const uint8_t *items, size_t count, uint8_t b) {
-    if (count == 0) return 0;
-#ifdef KOVA_FIND_BYTE_LIBC
-    const uint8_t *p = memchr(items, b, count);
-    return p == NULL ? count : (size_t)(p - items);
-#else
-    const size_t skip = (uintptr_t)items & 15;
-    const uint8_t *at = items - skip;
-    // The first block: its bytes before `items` shifted out, those past the end masked.
-    uint64_t mask = kova_find_lanes(kova_find_eq(at, b)) >> (skip * 4);
-    size_t done = 16 - skip;
-    if (count < done) mask &= ((uint64_t)1 << (count * 4)) - 1;
-    if (mask != 0) return (size_t)__builtin_ctzll(mask) >> 2;
-    if (count <= done) return count;
-    at += 16;
-    // Four whole blocks at a time, one test for all 64 bytes.
-    for (; count - done >= 64; done += 64, at += 64) {
-        const kova_u8x16 m0 = kova_find_eq(at, b), m1 = kova_find_eq(at + 16, b);
-        const kova_u8x16 m2 = kova_find_eq(at + 32, b), m3 = kova_find_eq(at + 48, b);
-        if (kova_find_lanes(m0 | m1 | m2 | m3) != 0) {
-            if ((mask = kova_find_lanes(m0)) != 0) return done + ((size_t)__builtin_ctzll(mask) >> 2);
-            if ((mask = kova_find_lanes(m1)) != 0) return done + 16 + ((size_t)__builtin_ctzll(mask) >> 2);
-            if ((mask = kova_find_lanes(m2)) != 0) return done + 32 + ((size_t)__builtin_ctzll(mask) >> 2);
-            return done + 48 + ((size_t)__builtin_ctzll(kova_find_lanes(m3)) >> 2);
-        }
-    }
-    // The rest, a block at a time; the last masked to the bytes in range.
-    for (; done < count; done += 16, at += 16) {
-        mask = kova_find_lanes(kova_find_eq(at, b));
-        if (count - done < 16) mask &= ((uint64_t)1 << ((count - done) * 4)) - 1;
-        if (mask != 0) return done + ((size_t)__builtin_ctzll(mask) >> 2);
-    }
-    return count;
-#endif
-}
-
 #ifndef KOVA_FIND_BYTE_LIBC
-// For the search of any of three bytes (`kova_find_any`, `kova_find_last_any`, under
-// `core/find.h`): the bytes, each in every lane; the compare of an aligned block with them,
-// all ones in a lane that is one of them; and its mask, `KOVA_FIND_LANE_BITS` a byte.
+// For the search of one to three bytes (`kova_find_byte`, `kova_find_any`, `kova_find_last_any`,
+// under `core/find.h`): the bytes, each in every lane; the compare of an aligned block with
+// them, all ones in a lane that is one of them; and its mask, `KOVA_FIND_LANE_BITS` a byte.
 #define KOVA_FIND_LANE_BITS 4
 typedef struct {
     kova_u8x16 b0, b1, b2;

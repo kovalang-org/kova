@@ -1,9 +1,12 @@
 // `kova_find_byte` (`arch/<processor>/find_byte.h`), `kova_find_any`, `kova_find_last_any` and
-// `kova_find` (`find.h`) against byte loops: every alignment and length 0..64 with the byte or
-// part at each place and just outside the range, ranges that end or start at a page with no
-// access beside it, random ranges, and a part whose rare bytes are everywhere. `system_cc.zig`'s
-// test compiles and runs it.
+// `kova_find` (`find.h`) against byte loops: every alignment and length 0..64 (and lengths about
+// each multiple of 32 to 800) with the byte or part at each place and outside the range, ranges
+// that end or start at a page with no access beside it, random ranges, and a part whose rare
+// bytes are everywhere; on x86-64 with SSE2 alone and with AVX2. `system_cc.zig`'s test
+// compiles and runs it.
 #define _GNU_SOURCE
+// The wider blocks from 256 bytes in, not a KB, so the lengths below reach them.
+#define KOVA_FIND_WIDE_FROM 256
 #include "find_byte.h"
 #include "find.h"
 
@@ -73,22 +76,40 @@ static void check_any(const uint8_t *items, size_t count, uint8_t b, const char 
     check_set(items, count, (uint32_t)b << 16 | (uint32_t)b << 8 | 0x7a, what);
 }
 
-// Each alignment of a 64-byte line and each length 0..64; the byte nowhere, at each place, at
-// each place with a second after it, and only just before and after the range.
+// The places of a range of `count` bytes at `items` a search is tried with its byte at: every
+// place of a range to 64 bytes; of a longer one, those within 40 bytes of either end and those
+// within 2 of a 32-byte boundary, where the loops of blocks of 16 and of 32 and the switch from
+// one to the other stop.
+static int edge(const uint8_t *items, size_t count, size_t i) {
+    const size_t line = (uintptr_t)(items + i) & 31;
+    return count <= 64 || i < 40 || i + 40 >= count || line < 2 || line >= 30;
+}
+
+// Each alignment of a 64-byte line and each length 0..64, and of a 32-byte block and the
+// lengths within 1 of a multiple of 32 to 801, past the switch to wider blocks
+// (`kova_find_any_wide_run`); the byte nowhere, at each place (`edge`), at each place with a
+// second after it (to 64 bytes), and at every place outside the range alone.
 static void alignments(void) {
-    static _Alignas(64) uint8_t buf[64 * 4];
+    static _Alignas(64) uint8_t buf[64 * 15];
     for (size_t off = 0; off < 64; off++) {
-        for (size_t count = 0; count <= 64; count++) {
+        for (size_t count = 0; count <= 801; count += count < 64 || count % 32 != 1 ? 1 : 30) {
+            if (count > 64 && off >= 32) break;
             uint8_t *items = buf + 64 + off;
             memset(buf, 'x', sizeof buf);
             check(items, count, 'b', "absent");
-            items[-1] = 'b';
-            items[count] = 'b';
+            memset(buf, 'b', sizeof buf);
+            memset(items, 'x', count);
             check(items, count, 'b', "outside");
+            // A byte read past the end and not masked is found at `count` or after: at `count`,
+            // which a search that finds nothing returns too, only where that byte is one.
+            items[-1] = items[count] = 'x';
+            check(items, count, 'b', "outside, past the next");
+            memset(buf, 'x', sizeof buf);
             for (size_t i = 0; i < count; i++) {
+                if (!edge(items, count, i)) continue;
                 items[i] = 'b';
                 check(items, count, 'b', "one");
-                if (i + 1 < count) {
+                if (i + 1 < count && count <= 64) {
                     items[count - 1] = 'b';
                     check(items, count, 'b', "two");
                     items[count - 1] = 'x';
@@ -115,10 +136,11 @@ static void pages(void) {
     }
     uint8_t *lo = map + page, *hi = map + 2 * page;
     memset(lo, 'x', page);
-    for (size_t count = 0; count <= 200; count++) {
+    for (size_t count = 0; count <= 800; count += count < 200 ? 1 : 7) {
         check(hi - count, count, 'b', "page end, absent");
         check(lo, count, 'b', "page start, absent");
         for (size_t i = 0; i < count; i++) {
+            if (!edge(lo, count, i) && !edge(hi - count, count, i)) continue;
             hi[(ptrdiff_t)i - (ptrdiff_t)count] = 'b';
             check(hi - count, count, 'b', "page end");
             hi[(ptrdiff_t)i - (ptrdiff_t)count] = 'x';
@@ -347,6 +369,21 @@ static void two_way(void) {
     }
 }
 
+#ifdef KOVA_FIND_WIDE
+// The first search of a program, before the processor is asked: `got` from a search that has
+// passed `KOVA_FIND_WIDE_FROM` bytes, and asked, against `want`.
+static void asked(size_t got, size_t want, const char *what, uint32_t set) {
+    if (got != want && failures++ < 20) fprintf(stderr, "first ask, %s: set %06x: got %zu, want %zu\n", what, set, got, want);
+    if (kova_find_cpu_state == 0 && failures++ < 20) fprintf(stderr, "first ask, %s: the processor not asked\n", what);
+}
+#endif
+
+static void byte_all(void) {
+    alignments();
+    pages();
+    random_ranges();
+}
+
 static void part_all(void) {
     part_alignments();
     part_pages();
@@ -356,21 +393,45 @@ static void part_all(void) {
 }
 
 int main(void) {
-    alignments();
-    pages();
-    random_ranges();
 #ifdef __x86_64__
-    // The substring search with each scan: SSE2's, then AVX2's where this processor has it.
+    // The byte and substring searches with each width: SSE2's, then AVX2's where this
+    // processor has it.
     const int avx2 = kova_find_avx2();
     kova_find_cpu_state = KOVA_CPU_KNOWN;
+    byte_all();
     part_all();
     if (avx2) {
         kova_find_cpu_state = KOVA_CPU_KNOWN | KOVA_CPU_AVX2;
+        byte_all();
         part_all();
     } else {
-        printf("find: no AVX2 here, its scan not run\n");
+        printf("find: no AVX2 here, its searches not run\n");
     }
+#ifdef KOVA_FIND_WIDE
+    // A search long enough for the wider blocks before the processor is asked: it asks, then
+    // searches on for the same bytes, a zero byte not among them; forward to a byte near the
+    // end, back to one near the start. The sets: one byte, three, `b` twice then another, and
+    // another then `b` twice.
+    static uint8_t far[4096];
+    const uint32_t sets[] = {0x626262u, 0x7a7962u, 0x7a6262u, 0x62627au};
+    memset(far, 'x', sizeof far);
+    far[2000] = 0;
+    for (int back = 0; back < 2; back++) {
+        far[back ? 3 : sizeof far - 2] = 'b';
+        const uint8_t *items = far + 1;
+        const size_t count = sizeof far - 1;
+        for (size_t k = 0; k < sizeof sets / sizeof *sets; k++) {
+            kova_find_cpu_state = 0;
+            if (back) asked(kova_find_last_any(items, count, sets[k]), last_any_reference(items, count, sets[k]), "last any", sets[k]);
+            else asked(kova_find_any(items, count, sets[k]), any_reference(items, count, sets[k]), "any", sets[k]);
+        }
+        kova_find_cpu_state = 0;
+        if (!back) asked(kova_find_byte(items, count, 'b'), reference(items, count, 'b'), "byte", 'b');
+        far[back ? 3 : sizeof far - 2] = 'x';
+    }
+#endif
 #else
+    byte_all();
     part_all();
 #endif
     two_way();

@@ -15,8 +15,8 @@
 // linear. Not the C library's `memmem`, which differs by target: the one a written static
 // program links (Zig's libc's Boyer-Moore-Horspool) is quadratic. Fewer than 16 starts, a
 // part of one byte (`kova_find_byte`), or a processor with no `kova_find_pair` take a loop
-// or the two-way search. Needs `kova_find_byte`, `kova_find_pair` and `kova_find_scan`
-// (`arch/<processor>/find_byte.h`) before it; `find_test.c` compiles the two alone.
+// or the two-way search. Needs `kova_find_pair` and `kova_find_scan`, and the byte search's
+// blocks (`arch/<processor>/find_byte.h`), before it; `find_test.c` compiles the two alone.
 
 #include <stddef.h>
 #include <stdint.h>
@@ -147,6 +147,8 @@ static inline __attribute__((unused)) size_t kova_find_verify(const uint8_t *ite
 }
 #endif
 
+static inline __attribute__((unused)) size_t kova_find_byte(const uint8_t *items, size_t count, uint8_t b);
+
 // Where the first match of the `n` bytes at `part` starts in the `count` at `items`, or
 // `count` when there is none. An empty part matches at 0; `items` may be NULL when `count` is 0.
 static inline __attribute__((unused)) size_t kova_find(const uint8_t *items, size_t count, const uint8_t *part, size_t n) {
@@ -213,18 +215,21 @@ static inline __attribute__((unused)) size_t kova_find(const uint8_t *items, siz
 #endif
 }
 
-// The search for any of three bytes, the low three of `set` (one of them repeated for two, all
-// three the same for one), under `os::regex_skip` and `os::regex_skip_back`: the stretches a
-// regex's DFA would step through in a state that every character but those bytes leads back
-// to. As `kova_find_byte`, every load is an aligned 16-byte block that holds a byte of the
-// range, its bytes outside the range masked off; a sanitized build, or a processor with no
-// `kova_find_set_eq`, takes a loop.
+// The search for one byte (`kova_find_byte`), and for any of three, the low three of `set` (one
+// of them repeated for two, all three the same for one), under `os::regex_skip` and
+// `os::regex_skip_back`: the stretches a regex's DFA would step through in a state that every
+// character but those bytes leads back to. Every load is an aligned block of 16 bytes (32 in
+// `kova_find_any_wide_run`) that holds a byte of the range, its bytes outside the range masked
+// off (`arch/<processor>/find_byte.h` says why); a sanitized build, or a processor with no
+// `kova_find_set_eq`, takes the C library's `memchr` or a loop.
 static inline __attribute__((unused)) int kova_find_in_set(uint8_t x, uint32_t set) {
     return x == (uint8_t)set || x == (uint8_t)(set >> 8) || x == (uint8_t)(set >> 16);
 }
 
-// `kova_find_any` and `kova_find_last_any` for `n` different bytes, 2 or 3 forward, 1 to 3
-// back: the bytes compared are `w`'s first `n`, `n` a constant where inlined.
+// `kova_find_byte`, `kova_find_any` and `kova_find_last_any` for `n` different bytes, 1 to 3:
+// those of `set`'s low three, its first `n`, `n` a constant where inlined. Each of the three is
+// one of them (a byte repeated, never a filler): the search that asks the processor first
+// searches again by `set` alone (`kova_find_any_ask`).
 #ifdef KOVA_FIND_LANE_BITS
 // A bit for each of the 16 bytes of the aligned block at `at` (`KOVA_FIND_LANE_BITS` a byte),
 // set where it is one of `w`'s first `n`.
@@ -232,8 +237,25 @@ static inline __attribute__((unused, always_inline)) uint64_t kova_find_set16(co
     return kova_find_eqs_mask(kova_find_set_eq(at, w, n));
 }
 
-static inline __attribute__((unused, always_inline)) size_t kova_find_any_n(const uint8_t *items, size_t count, kova_find_set w, int n) {
+#ifdef KOVA_FIND_WIDE
+// The rest of a long range from `from` on (`kova_find_any_n`) or before `end`
+// (`kova_find_last_any_n`) where the processor is not asked yet: asked, then searched again.
+static inline __attribute__((unused)) size_t kova_find_any(const uint8_t *items, size_t count, uint32_t set);
+static inline __attribute__((unused)) size_t kova_find_last_any(const uint8_t *items, size_t count, uint32_t set);
+static __attribute__((noinline, cold, unused)) size_t kova_find_any_ask(const uint8_t *items, size_t count, size_t from, uint32_t set) {
+    (void)kova_find_wide();
+    return from + kova_find_any(items + from, count - from, set);
+}
+static __attribute__((noinline, cold, unused)) size_t kova_find_last_any_ask(const uint8_t *items, size_t count, size_t end, uint32_t set) {
+    (void)kova_find_wide();
+    const size_t j = kova_find_last_any(items, end, set);
+    return j < end ? j : count;
+}
+#endif
+
+static inline __attribute__((unused, always_inline)) size_t kova_find_any_n(const uint8_t *items, size_t count, uint32_t set, int n) {
     enum { L = KOVA_FIND_LANE_BITS };
+    const kova_find_set w = kova_find_set_of((uint8_t)set, (uint8_t)(set >> 8), (uint8_t)(set >> 16));
     const size_t skip = (uintptr_t)items & 15;
     const uint8_t *at = items - skip;
     // The first block: its bytes before `items` shifted out, those past the end masked.
@@ -243,19 +265,38 @@ static inline __attribute__((unused, always_inline)) size_t kova_find_any_n(cons
     if (mask != 0) return (size_t)__builtin_ctzll(mask) / L;
     if (count <= done) return count;
     at += 16;
-    // Four whole blocks at a time, one test for all 64 bytes.
-    for (; count - done >= 64; done += 64, at += 64) {
+    // Four whole blocks at a time, one test for all 64 bytes, to the end or, in a range that
+    // goes on for 128 bytes past its first `KOVA_FIND_WIDE_FROM`, to there (`to`), and then on
+    // with the processor's wider blocks where it has them; one test of the loop's end either
+    // way.
+    size_t to = count;
+#ifdef KOVA_FIND_WIDE
+    if (count >= KOVA_FIND_WIDE_FROM + 128) to = KOVA_FIND_WIDE_FROM;
+again:
+#endif
+    for (; to - done >= 64; done += 64, at += 64) {
         const kova_find_eqs e0 = kova_find_set_eq(at, w, n), e1 = kova_find_set_eq(at + 16, w, n);
         const kova_find_eqs e2 = kova_find_set_eq(at + 32, w, n), e3 = kova_find_set_eq(at + 48, w, n);
         if (kova_find_eqs_mask(kova_find_eqs_or(kova_find_eqs_or(e0, e1), kova_find_eqs_or(e2, e3))) != 0) {
             const uint64_t m0 = kova_find_eqs_mask(e0), m1 = kova_find_eqs_mask(e1);
             const uint64_t m2 = kova_find_eqs_mask(e2), m3 = kova_find_eqs_mask(e3);
+            // A bit a byte: the four masks in one, with no branch on which holds the byte, which
+            // a search for a line's end would mispredict line after line.
+            if (L == 1) return done + (size_t)__builtin_ctzll(m0 | m1 << 16 | m2 << 32 | m3 << 48);
             if (m0 != 0) return done + (size_t)__builtin_ctzll(m0) / L;
             if (m1 != 0) return done + 16 + (size_t)__builtin_ctzll(m1) / L;
             if (m2 != 0) return done + 32 + (size_t)__builtin_ctzll(m2) / L;
             return done + 48 + (size_t)__builtin_ctzll(m3) / L;
         }
     }
+#ifdef KOVA_FIND_WIDE
+    if (to != count) {
+        const int wide = kova_find_wide_known();
+        if (wide != 0) return wide > 0 ? kova_find_any_wide_run(items, count, done, set, n) : kova_find_any_ask(items, count, done, set);
+        to = count;
+        goto again;
+    }
+#endif
     // The rest, a block at a time; the last masked to the bytes in range.
     for (; done < count; done += 16, at += 16) {
         mask = kova_find_set16(at, w, n);
@@ -265,8 +306,9 @@ static inline __attribute__((unused, always_inline)) size_t kova_find_any_n(cons
     return count;
 }
 
-static inline __attribute__((unused, always_inline)) size_t kova_find_last_any_n(const uint8_t *items, size_t count, kova_find_set w, int n) {
+static inline __attribute__((unused, always_inline)) size_t kova_find_last_any_n(const uint8_t *items, size_t count, uint32_t set, int n) {
     enum { L = KOVA_FIND_LANE_BITS };
+    const kova_find_set w = kova_find_set_of((uint8_t)set, (uint8_t)(set >> 8), (uint8_t)(set >> 16));
     // The block of the last byte: its bytes past the end masked, and those before `items`.
     const uint8_t *at = (const uint8_t *)(((uintptr_t)(items + count - 1)) & ~(uintptr_t)15);
     const size_t in = (size_t)(items + count - at);
@@ -277,8 +319,14 @@ static inline __attribute__((unused, always_inline)) size_t kova_find_last_any_n
     if (at <= items) return count;
     // The bytes before `at` still to search, four whole blocks at a time while there are, then
     // a block at a time, the first masked to the bytes in range.
-    size_t left = (size_t)(at - items);
-    for (; left >= 64; left -= 64) {
+    // As forward, in a range that goes on for 128 bytes past its last `KOVA_FIND_WIDE_FROM`,
+    // those first (to `stop`), then on with the processor's wider blocks.
+    size_t left = (size_t)(at - items), stop = 0;
+#ifdef KOVA_FIND_WIDE
+    if (count >= KOVA_FIND_WIDE_FROM + 128) stop = count - KOVA_FIND_WIDE_FROM;
+again:
+#endif
+    for (; left - stop >= 64; left -= 64) {
         at -= 64;
         const kova_find_eqs e0 = kova_find_set_eq(at, w, n), e1 = kova_find_set_eq(at + 16, w, n);
         const kova_find_eqs e2 = kova_find_set_eq(at + 32, w, n), e3 = kova_find_set_eq(at + 48, w, n);
@@ -286,12 +334,21 @@ static inline __attribute__((unused, always_inline)) size_t kova_find_last_any_n
             const uint64_t m0 = kova_find_eqs_mask(e0), m1 = kova_find_eqs_mask(e1);
             const uint64_t m2 = kova_find_eqs_mask(e2), m3 = kova_find_eqs_mask(e3);
             const size_t base = (size_t)(at - items);
+            if (L == 1) return base + (size_t)(63 - __builtin_clzll(m0 | m1 << 16 | m2 << 32 | m3 << 48));
             if (m3 != 0) return base + 48 + (size_t)(63 - __builtin_clzll(m3)) / L;
             if (m2 != 0) return base + 32 + (size_t)(63 - __builtin_clzll(m2)) / L;
             if (m1 != 0) return base + 16 + (size_t)(63 - __builtin_clzll(m1)) / L;
             return base + (size_t)(63 - __builtin_clzll(m0)) / L;
         }
     }
+#ifdef KOVA_FIND_WIDE
+    if (stop != 0) {
+        const int wide = kova_find_wide_known();
+        if (wide != 0) return wide > 0 ? kova_find_last_any_wide_run(items, count, left, set, n) : kova_find_last_any_ask(items, count, left, set);
+        stop = 0;
+        goto again;
+    }
+#endif
     while (left > 0) {
         at -= 16;
         mask = kova_find_set16(at, w, n);
@@ -307,6 +364,18 @@ static inline __attribute__((unused, always_inline)) size_t kova_find_last_any_n
 }
 #endif
 
+// The index of the first `b` in the `count` bytes at `items`, or `count` when there is none.
+// `items` may be NULL when `count` is 0.
+static inline __attribute__((unused)) size_t kova_find_byte(const uint8_t *items, size_t count, uint8_t b) {
+    if (count == 0) return 0;
+#ifdef KOVA_FIND_LANE_BITS
+    return kova_find_any_n(items, count, b * 0x010101u, 1);
+#else
+    const uint8_t *p = memchr(items, b, count);
+    return p == NULL ? count : (size_t)(p - items);
+#endif
+}
+
 // The index of the first of the `count` bytes at `items` in `set`, or `count` when there is
 // none. `items` may be NULL when `count` is 0.
 static inline __attribute__((unused)) size_t kova_find_any(const uint8_t *items, size_t count, uint32_t set) {
@@ -314,9 +383,9 @@ static inline __attribute__((unused)) size_t kova_find_any(const uint8_t *items,
     if (b0 == b1 && b0 == b2) return kova_find_byte(items, count, b0);
     if (count == 0) return 0;
 #ifdef KOVA_FIND_LANE_BITS
-    if (b1 == b2 || b0 == b2) return kova_find_any_n(items, count, kova_find_set_of(b0, b1, b2), 2);
-    if (b0 == b1) return kova_find_any_n(items, count, kova_find_set_of(b0, b2, b2), 2);
-    return kova_find_any_n(items, count, kova_find_set_of(b0, b1, b2), 3);
+    if (b1 == b2 || b0 == b2) return kova_find_any_n(items, count, set, 2);
+    if (b0 == b1) return kova_find_any_n(items, count, (uint32_t)b0 | (uint32_t)b2 << 8 | (uint32_t)b2 << 16, 2);
+    return kova_find_any_n(items, count, set, 3);
 #else
     for (size_t i = 0; i < count; i++)
         if (kova_find_in_set(items[i], set)) return i;
@@ -330,10 +399,10 @@ static inline __attribute__((unused)) size_t kova_find_last_any(const uint8_t *i
     if (count == 0) return 0;
 #ifdef KOVA_FIND_LANE_BITS
     const uint8_t b0 = (uint8_t)set, b1 = (uint8_t)(set >> 8), b2 = (uint8_t)(set >> 16);
-    if (b0 == b1 && b0 == b2) return kova_find_last_any_n(items, count, kova_find_set_of(b0, b0, b0), 1);
-    if (b1 == b2 || b0 == b2) return kova_find_last_any_n(items, count, kova_find_set_of(b0, b1, b2), 2);
-    if (b0 == b1) return kova_find_last_any_n(items, count, kova_find_set_of(b0, b2, b2), 2);
-    return kova_find_last_any_n(items, count, kova_find_set_of(b0, b1, b2), 3);
+    if (b0 == b1 && b0 == b2) return kova_find_last_any_n(items, count, set, 1);
+    if (b1 == b2 || b0 == b2) return kova_find_last_any_n(items, count, set, 2);
+    if (b0 == b1) return kova_find_last_any_n(items, count, (uint32_t)b0 | (uint32_t)b2 << 8 | (uint32_t)b2 << 16, 2);
+    return kova_find_last_any_n(items, count, set, 3);
 #else
     for (size_t i = count; i > 0; i--)
         if (kova_find_in_set(items[i - 1], set)) return i - 1;
