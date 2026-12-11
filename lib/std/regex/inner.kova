@@ -114,16 +114,19 @@ fn worth_searching(literal: String) bool {
 // after one through a later occurrence. That happens only where the pieces before match a text
 // that holds an earlier occurrence: say they match `w` before an occurrence at `j`, and an
 // occurrence starts at `k` inside `w`. Split the pieces as `A B`, where `B` is the last pieces
-// that each match any text up to some length (`[\s\S]{0,100}`, `(?s).*`). Then:
-// - where `k` is inside `B`'s part, `B` also matches its part up to `k`, so the pieces match
-//   up to `k` from the same start, and the search from `k` finds a start as early;
+// that each have no assertion and match every prefix of a text they match (`absorbs`: `.*`,
+// `[^\n]*`, `\w{0,40}`, `[\s\S]{0,100}`). Then:
+// - where `k` is inside `B`'s part, `B` also matches its part up to `k` (a prefix of its part,
+//   and `k`, where a literal's first character starts, is where a character starts), so the
+//   pieces match up to `k` from the same start, and the search from `k` finds a start as early;
 // - where `A` can't take the literal's first character, `k` can't be inside `A`'s part;
 // - where `A` ends with a class that must match (`\s+`), which neither the literal nor any other
 //   piece of `A` can take, an occurrence inside `A`'s part ends before that class's run, and a
 //   start the search from `k` finds would have such a run before `k`, inside a text the rest
 //   of `A` matched: none can.
 // (Rust's regex keeps its inner literal under the last two tests on the whole; the first
-// widens them to the pieces before a bounded `[\s\S]{0,n}`, as rebar's `context` pattern has.)
+// widens them to the pieces before a `.*`, or a bounded `[\s\S]{0,n}` as rebar's `context`
+// pattern has.)
 fn (t: Regexp).no_earlier_match(before: []u32, literal: String) bool {
     var parts: List<u32> = List<u32>.new()
     for at in before {
@@ -186,9 +189,13 @@ fn (t: Regexp).flatten(at: u32, out: mut List<u32>) {
     out->push(at)
 }
 
-// Whether the subtree at `at` matches every text of up to some length, with no assertion:
-// `x*`, `x?`, and the nested `(x(x(x)?)?)?` that `x{0,3}` simplifies to, for an `x` that takes
-// any character.
+// Whether the subtree at `at` has no assertion and matches every prefix of each text it
+// matches (is prefix-closed): `x*`, `x?`, and the nested `(x(x(x)?)?)?` that `x{0,3}`
+// simplifies to, for an `x` of one character of a class (`.*`, `[^\n]*`, `\w{0,40}`), and
+// sequences of these. Each case keeps it: a prefix of `x…x` is `x…x`; of `u v`, it is a prefix
+// of `u`, followed by the empty text the second matches, or `u` and a prefix of `v`; of
+// `(x P)?`, it is empty or `x` and a prefix of what `P` matches; of `P*`, it is some of `P`'s
+// texts and a prefix of one more.
 fn (t: Regexp).absorbs(at_in: u32) bool {
     var at: u32 = at_in
     for {
@@ -196,13 +203,13 @@ fn (t: Regexp).absorbs(at_in: u32) bool {
         match n.op {
             Op.EmptyMatch => return true
             Op.Capture => at = n.subs[0]
-            Op.Star => return t.takes_any(n.subs[0]) || t.absorbs(n.subs[0])
+            Op.Star => return t.one_char(n.subs[0]) || t.absorbs(n.subs[0])
             Op.Quest => {
                 let sub: Node = t.nodes[usize(n.subs[0])]
-                if sub.op == Op.Concat && sub.subs.len() == 2 && t.takes_any(sub.subs[0]) {
+                if sub.op == Op.Concat && sub.subs.len() == 2 && t.one_char(sub.subs[0]) {
                     at = sub.subs[1]
                 } else {
-                    return t.takes_any(n.subs[0]) || t.absorbs(n.subs[0])
+                    return t.one_char(n.subs[0]) || t.absorbs(n.subs[0])
                 }
             }
             Op.Concat => {
@@ -218,29 +225,23 @@ fn (t: Regexp).absorbs(at_in: u32) bool {
     }
 }
 
-// Whether the subtree at `at` is one character of any code point, broken UTF-8 included.
-fn (t: Regexp).takes_any(at: u32) bool {
+// Whether the subtree at `at` is one character of a class: a class, `.`, or a literal of one
+// code point.
+fn (t: Regexp).one_char(at: u32) bool {
     let n: Node = t.nodes[usize(at)]
-    if n.op == Op.AnyChar {
-        return true
-    }
-    return n.op == Op.CharClass && n.runes.len() == 2 && n.runes[0] == 0 && n.runes[1] == MAX_RUNE
-}
-
-// Whether the subtree at `at` is one character of a class, or a run of one or more of them.
-fn (t: Regexp).required_class(at: u32) bool {
-    let one: u32
-    if t.nodes[usize(at)].op == Op.Plus {
-        one = t.nodes[usize(at)].subs[0]
-    } else {
-        one = at
-    }
-    let n: Node = t.nodes[usize(one)]
     match n.op {
         Op.CharClass, Op.AnyChar, Op.AnyCharNotNl => return true
         Op.Literal => return n.runes.len() == 1
         _ => return false
     }
+}
+
+// Whether the subtree at `at` is one character of a class, or a run of one or more of them.
+fn (t: Regexp).required_class(at: u32) bool {
+    if t.nodes[usize(at)].op == Op.Plus {
+        return t.one_char(t.nodes[usize(at)].subs[0])
+    }
+    return t.one_char(at)
 }
 
 // The code points the subtree at `at` can take, as a clean class; U+FFFD among them where it
@@ -300,8 +301,9 @@ const INNER_SLACK: usize = 1024
 // back from it to `from`, then the end of the leftmost-first match from that start by the
 // forward DFA. The first that matches is the match `find_from` finds (`no_earlier_match`).
 // Gives a span whose start is `NO_POS` where there is no match, `INNER_RETRY` where a DFA can't
-// run (full, or no memory) or the scans pass their budget.
-fn (re: Regex).find_inner(s: String, from: usize) Span {
+// run (full, or no memory) or the scans pass their budget. `skips` is the search's
+// (`new_skips`): the scans' skips count toward its guard.
+fn (re: Regex).find_inner(s: String, from: usize, skips: mut [7]usize) Span {
     let literal: String = re.prog.inner
     var pos: usize = from
     var read: usize = 0
@@ -315,14 +317,14 @@ fn (re: Regex).find_inner(s: String, from: usize) Span {
             reach = at + literal.len()
         }
         var stop: usize = at
-        let start: usize = re.inner_start(s, from, at, mut stop)
+        let start: usize = re.inner_start(s, from, at, mut stop, mut skips)
         if start == GAVE_UP {
             return Span{ start: INNER_RETRY, end: 0 }
         }
         read += at - stop
         if start != NO_POS {
             var ended: usize = start
-            let end: usize = re.inner_end(s, start, mut ended)
+            let end: usize = re.inner_end(s, start, mut ended, mut skips)
             if end == GAVE_UP {
                 return Span{ start: INNER_RETRY, end: 0 }
             }
@@ -342,17 +344,26 @@ fn (re: Regex).find_inner(s: String, from: usize) Span {
 }
 
 // These two scans read their DFA a character at a time, out of the hot loops `find_end` and
-// `find_start` run, which a search without an inner literal keeps to itself; and each tells
-// where it stopped reading, which the bound on a search's scans counts. Where the reverse DFA
-// is full, the search is made again without the literal; where the forward DFA is, which
-// serves every search, the scan goes on by NFA simulation, counted as reading to the end.
+// `find_start` run, which a search without an inner literal keeps to itself, but skip as those
+// do in a state with a word (`skip_info`: a `.*` before or after the literal, to the line
+// feed); and each tells where it stopped reading, which the bound on a search's scans counts.
+// Where the reverse DFA is full, the search is made again without the literal; where the
+// forward DFA is, which serves every search, the scan goes on by NFA simulation, counted as
+// reading to the end.
 
 // The start of the leftmost match of the pieces before the inner literal that ends at `end`, an
 // occurrence of it, and starts at `lo` or after, or `NO_POS`; `GAVE_UP` where the DFA is full.
 // `stop` is set to the lowest place read.
-fn (re: Regex).inner_start(s: String, lo: usize, end: usize, stop: mut usize) usize {
+fn (re: Regex).inner_start(
+    s: String,
+    lo: usize,
+    end: usize,
+    stop: mut usize,
+    skips: mut [7]usize,
+) usize {
     let p: Program = re.prog
     let a: Alphabet = p.alphabet
+    let ascii: []u32 = a.ascii
     let at: usize = re.dfas.inner.at
     let entry: u32 = re.start_of(
         DfaKind.Inner,
@@ -371,13 +382,22 @@ fn (re: Regex).inner_start(s: String, lo: usize, end: usize, stop: mut usize) us
         var width: usize = 1
         let class: usize
         if b < 0x80 {
-            class = usize(a.ascii[usize(b)])
+            class = usize(ascii[usize(b)])
         } else {
             class = a.class_before(s, i, mut width)
         }
-        let next: u32 = re.inner_entry(DfaKind.Inner, table, state, class)
+        var next: u32 = ptr::item(table, state + class)
+        // The common case first: a known state with nothing to do but read on.
+        if next -% 1 < INFO_TAG - 1 {
+            state = usize(next)
+            i -= width
+            continue
+        }
         if next == UNKNOWN {
-            return GAVE_UP
+            next = re.fill(DfaKind.Inner, table, state, class)
+            if next == UNKNOWN {
+                return GAVE_UP
+            }
         }
         if next == DEAD {
             stop.* = i - width
@@ -388,6 +408,9 @@ fn (re: Regex).inner_start(s: String, lo: usize, end: usize, stop: mut usize) us
         }
         state = usize(next & ROW_MASK)
         i -= width
+        if (next & INFO_TAG) != 0 && skips[SKIP_OFF] < 2 {
+            i = skip_back(ptr::item(table, state + re.dfas.stride - 1), s, lo, i, mut skips)
+        }
     }
     stop.* = lo
     // Whether a match starts at `lo`, which the character before it decides.
@@ -413,9 +436,10 @@ fn (re: Regex).inner_start(s: String, lo: usize, end: usize, stop: mut usize) us
 // The end of the leftmost-first match that starts at `from`, by the forward DFA anchored there,
 // or `NO_POS`; `GAVE_UP` where the DFA can't start. `stop` is set to the place after the last
 // read.
-fn (re: Regex).inner_end(s: String, from: usize, stop: mut usize) usize {
+fn (re: Regex).inner_end(s: String, from: usize, stop: mut usize, skips: mut [7]usize) usize {
     let p: Program = re.prog
     let a: Alphabet = p.alphabet
+    let ascii: []u32 = a.ascii
     let at: usize = re.dfas.forward.at
     let entry: u32 = re.start_of(DfaKind.First, at, 4 + context_index(p.flags_before(s, from)))
     if entry == UNKNOWN {
@@ -424,6 +448,7 @@ fn (re: Regex).inner_end(s: String, from: usize, stop: mut usize) usize {
     let table: Ptr<u32> = re.table_at(at)
     var state: usize = usize(entry & ROW_MASK)
     var last: usize = NO_POS
+    // Its start is anchored: no entry to it skips (`INFO_TAG`).
     var i: usize = from
     let n: usize = s.len()
     for i < n {
@@ -431,15 +456,23 @@ fn (re: Regex).inner_end(s: String, from: usize, stop: mut usize) usize {
         var width: usize = 1
         let class: usize
         if b < 0x80 {
-            class = usize(a.ascii[usize(b)])
+            class = usize(ascii[usize(b)])
         } else {
             class = a.unit_class(s, i, mut width)
         }
-        let next: u32 = re.inner_entry(DfaKind.First, table, state, class)
+        var next: u32 = ptr::item(table, state + class)
+        if next -% 1 < INFO_TAG - 1 {
+            state = usize(next)
+            i += width
+            continue
+        }
         if next == UNKNOWN {
-            // Full: the rest by NFA simulation from this state, which may read to the end.
-            stop.* = n
-            return re.resume(DfaKind.First, s, i, state, last, 2)
+            next = re.fill(DfaKind.First, table, state, class)
+            if next == UNKNOWN {
+                // Full: the rest by NFA simulation from this state, which may read to the end.
+                stop.* = n
+                return re.resume(DfaKind.First, s, i, state, last, 2)
+            }
         }
         if next == DEAD {
             stop.* = i + width
@@ -450,6 +483,9 @@ fn (re: Regex).inner_end(s: String, from: usize, stop: mut usize) usize {
         }
         state = usize(next & ROW_MASK)
         i += width
+        if (next & INFO_TAG) != 0 && skips[SKIP_OFF] < 2 {
+            i = re.skip_to(ptr::item(table, state + re.dfas.stride - 1), s, i, mut skips)
+        }
     }
     stop.* = n
     let ends: u32 = re.inner_entry(DfaKind.First, table, state, re.dfas.stride - 2)
