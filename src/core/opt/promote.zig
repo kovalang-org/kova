@@ -44,6 +44,8 @@ const Slot = struct {
     last: u32 = none,
     cells: G.Range = .{ .start = 0, .len = 0 },
     blocked: bool = false,
+    /// It has a `widened` access.
+    widened: bool = false,
 };
 const Span = struct {
     offset: u32,
@@ -63,8 +65,15 @@ const Access = struct {
     ty: ?G.Ty = null,
     next: u32 = none,
     /// `input`: a receipt's descriptor word, read from its read-only input
-    /// home instead (`Repoint`).
-    kind: union(enum) { load, store, literal: u64, fill: u8, bulk, argument_copy, input: Word },
+    /// home instead (`Repoint`). `widened`: a store of a narrow value `ty`
+    /// zero-extended over the padding after it (`V.writeWidenedLane`),
+    /// which defines its narrow cell and zeroes the rest; or, where a cell
+    /// spans the whole store, an ordinary store of that cell.
+    kind: union(enum) { load, store, literal: u64, fill: u8, bulk, argument_copy, input: Word, widened: G.Value },
+
+    fn narrow(x: Access) Span {
+        return .{ .offset = x.span.offset, .len = x.ty.?.bytes() };
+    }
 
     fn defines(x: Access, cell: Cell) bool {
         return x.span.covers(cell.span);
@@ -128,6 +137,7 @@ const Planner = struct {
         try p.accesses.append(p.a, .{ .block = block, .slot = id, .span = .{ .offset = @intCast(offset), .len = bytes }, .ty = ty, .kind = kind });
         if (slot.last == none) slot.first = k else p.accesses.items[slot.last].next = k;
         slot.last = k;
+        slot.widened = slot.widened or kind == .widened;
         p.by_inst[i] = k;
     }
 
@@ -155,7 +165,16 @@ const Planner = struct {
                 },
                 .store => |s| {
                     const ty = p.g.ty(s.value);
-                    try p.record(b, i, s.pointer, ty.bytes(), ty, if (p.literal(s.value)) |raw| .{ .literal = raw } else .store, false);
+                    if (p.literal(s.value)) |raw| {
+                        try p.record(b, i, s.pointer, ty.bytes(), ty, .{ .literal = raw }, false);
+                        continue;
+                    }
+                    // A store widened over padding is unsigned and at least 2 bytes.
+                    const w = if (ty == .int and !ty.int.signed and ty.int.bits > 8) V.widened(p.ix, s.value) else null;
+                    if (w) |x| {
+                        const value = x.source orelse x.bits;
+                        try p.record(b, i, s.pointer, ty.bytes(), p.g.ty(value), .{ .widened = value }, false);
+                    } else try p.record(b, i, s.pointer, ty.bytes(), ty, .store, false);
                 },
                 .mem_copy => |c| {
                     try p.record(b, i, c.src, c.bytes, null, .bulk, false);
@@ -172,6 +191,24 @@ const Planner = struct {
         }
     }
 
+    /// The cell an access of `span` and `ty` reads or writes, made if no
+    /// other overlaps it; false where one overlaps it otherwise.
+    fn fitCell(p: *Planner, slot: *Slot, id: usize, span: Span, ty: G.Ty) Error!bool {
+        const cells = p.slotCells(slot);
+        try spend(p.left, cells.len);
+        for (cells) |*c| {
+            if (!span.overlaps(c.span)) continue;
+            if (std.meta.eql(span, c.span)) if (cellType(c.ty, ty, p.g.trace != .none)) |t| {
+                c.ty = t;
+                return true;
+            };
+            return false;
+        }
+        try p.cells.append(p.a, .{ .slot = @intCast(id), .span = span, .ty = ty });
+        slot.cells.len += 1;
+        return true;
+    }
+
     fn slotCells(p: *const Planner, slot: *const Slot) []Cell {
         return p.cells.items[slot.cells.start..][0..slot.cells.len];
     }
@@ -181,36 +218,46 @@ const Planner = struct {
         for (p.slots, 0..) |*slot, id| {
             if (slot.blocked or slot.first == none) continue;
             slot.cells.start = @intCast(p.cells.items.len);
-            // Only loads and nonliteral stores determine the cell layout.
-            // A literal write then defines every cell it fully covers.
-            var k = slot.first;
+            // Only loads and nonliteral stores determine the cell layout,
+            // then widened stores, by their narrow values where no cell
+            // spans the whole store. A literal write then defines every
+            // cell it fully covers.
             var mixed = false;
+            var k = slot.first;
             while (k != none) : (k = p.accesses.items[k].next) {
                 const x = p.accesses.items[k];
                 if (x.kind != .load and x.kind != .store) continue;
-                const ty = x.ty.?;
-                const cells = p.slotCells(slot);
-                try spend(p.left, cells.len);
-                for (cells) |*cell| {
-                    if (!x.span.overlaps(cell.span)) continue;
-                    if (x.span.offset == cell.span.offset and x.span.len == cell.span.len) {
-                        if (cellType(cell.ty, ty, p.g.trace != .none)) |t| {
-                            cell.ty = t;
-                            break;
-                        }
-                    }
+                if (!try p.fitCell(slot, id, x.span, x.ty.?)) {
                     mixed = true;
                     break;
-                } else {
-                    try p.cells.append(p.a, .{ .slot = @intCast(id), .span = x.span, .ty = ty });
-                    slot.cells.len += 1;
                 }
-                if (mixed) break;
+            }
+            k = slot.first;
+            while (slot.widened and !mixed and k != none) : (k = p.accesses.items[k].next) {
+                const x = &p.accesses.items[k];
+                if (x.kind != .widened) continue;
+                const whole = for (p.slotCells(slot)) |cell| {
+                    if (std.meta.eql(cell.span, x.span)) break true;
+                } else false;
+                if (whole) x.* = .{ .block = x.block, .slot = x.slot, .span = x.span, .ty = .{ .int = .{ .bits = @intCast(x.span.len * 8), .signed = false } }, .next = x.next, .kind = .store };
+                if (!try p.fitCell(slot, id, if (whole) x.span else x.narrow(), x.ty.?)) mixed = true;
             }
             k = slot.first;
             while (!mixed and k != none) : (k = p.accesses.items[k].next) {
                 const x = p.accesses.items[k];
                 if (x.kind == .load or x.kind == .store or x.kind == .input) continue;
+                if (x.kind == .widened) {
+                    // The bytes past its narrow value hold zero, which any
+                    // cell they cover can hold.
+                    const cells = p.slotCells(slot);
+                    try spend(p.left, cells.len);
+                    const narrow = x.narrow();
+                    for (cells) |cell| {
+                        if (x.span.overlaps(cell.span) and !std.meta.eql(narrow, cell.span) and
+                            (narrow.overlaps(cell.span) or !x.defines(cell))) mixed = true;
+                    }
+                    continue;
+                }
                 if (x.kind == .argument_copy) {
                     if (k != slot.first or x.span.offset != 0 or x.span.len != p.g.slots.items[id].size or
                         !p.onlyReadsAfter(x)) slot.blocked = true;
@@ -639,6 +686,22 @@ fn rewrite(p: *const Planner, w: *Rebuild.Writer, undo: *UndoList, inst: G.Inst,
                 try define(p.a, undo, cell, v);
             }
             return false;
+        },
+        .widened => |value| {
+            var keep = false;
+            for (p.slotCells(slot)) |*cell| {
+                if (!x.defines(cell.*)) continue;
+                if (cell.kept) {
+                    keep = true;
+                    continue;
+                }
+                const v = if (cell.span.offset == x.span.offset)
+                    try view(&w.g, cell.ty, w.m.value(value))
+                else
+                    try w.g.emit(cell.ty, literalOp(cell.ty, 0));
+                try define(p.a, undo, cell, v);
+            }
+            return keep;
         },
         .literal, .fill => {
             var keep = false;

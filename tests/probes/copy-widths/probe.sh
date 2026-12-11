@@ -7,7 +7,7 @@ here=$(dirname "$(realpath "$0")")
 cd "$3"
 cp "$here/main.kova" app.kova
 "$kova" build --out-dir=. --release --internal-symbols app.kova
-[[ $(./app) == "3635 29073 11698 123 37554" ]]
+[[ $(./app) == "3635 29073 11698 123 37554 130666" ]]
 objdump -d --no-show-raw-insn app > app.asm
 # A frame slot written by a store narrower than a word and read back by a word load that covers
 # it, on a path with no join between them: the load can't take its bytes from the store and

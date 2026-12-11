@@ -652,8 +652,9 @@ fn copyObject(g: *G.Graph, types: Types, dest: G.Value, src: G.Value, shape: Sha
 /// would wait for those stores to reach the cache instead of taking its
 /// bytes from the store buffer, more than 10 cycles, and promotion can't
 /// make one cell of mixed widths. So a release copy splits such a word at
-/// the bounds of its fields and skips the padding, which is no part of the
-/// value (`.clear` zeroes it). A word the fields fill stays whole, as
+/// the bounds of its fields, reads each at its width and writes it widened
+/// over the padding after it, as construction does (`fieldStore`): the
+/// padding is no part of the value. A word the fields fill stays whole, as
 /// snapshots and containers' item copies read it; so do a sum's payload,
 /// an array, a C layout (an `export struct` too: C may compare or write
 /// its bytes, padding included) and development copies.
@@ -676,7 +677,12 @@ fn copyRecord(g: *G.Graph, types: Types, dest: G.Value, src: G.Value, ty: F.Valu
         } else unreachable;
         const lane: G.Ty = .{ .int = .{ .bits = @intCast(width * 8), .signed = false } };
         if (bounds.covered.isSet(at)) {
-            try copyLaneAt(g, dest, src, at, lane);
+            // Written over the padding after it, as construction writes it.
+            var gap = at + width;
+            while (gap < extent.size and !bounds.covered.isSet(gap)) gap += 1;
+            const value = try read(g, lane, try itemAddress(g, src, at));
+            at += try writeWidenedLane(g, dest, at, gap, extent.alignment, value, lane);
+            continue;
         } else if (padding == .clear) try write(g, try itemAddress(g, dest, at), try g.emit(lane, .{ .iconst = 0 }));
         at += width;
     }
@@ -743,7 +749,7 @@ const RecordLanes = struct {
 };
 
 /// A Kova record, whose fields `copyRecord` reads one by one.
-fn fieldWise(decl: @import("../checked.zig").TypeDecl) bool {
+pub fn fieldWise(decl: @import("../checked.zig").TypeDecl) bool {
     if (decl.variants != null or decl.array != null or decl.c_record != null or decl.exported) return false;
     for (decl.fields) |f| if (f.c_at != null) return false;
     return true;
@@ -802,21 +808,81 @@ pub fn writeZeroPaddedLane(g: *G.Graph, base: G.Value, offset: u32, end: u32, al
     try zeroPadding(g, base, offset + stored, end, alignment);
 }
 
-/// Store an unsigned lane widened over the zero bytes after it, up to
-/// `end`; the bytes it stored.
+/// Store a scalar lane widened over the zero bytes after it, up to `end`;
+/// the bytes it stored.
 pub fn writeWidenedLane(g: *G.Graph, base: G.Value, offset: u32, end: u32, alignment: u32, value: G.Value, ty: G.Ty) !u32 {
-    std.debug.assert(ty == .bool_ or (ty == .int and !ty.int.signed));
-    var stored = ty;
+    const stored = widenedLane(ty, offset, end, alignment);
+    try write(g, try itemAddress(g, base, offset), try widen(g, value, ty, stored));
+    return stored.bytes();
+}
+
+/// The lane a scalar of `ty` at `offset` is stored as: the widest unsigned
+/// one the alignment permits over the zero bytes after it, up to `end`.
+pub fn widenedLane(ty: G.Ty, offset: u32, end: u32, alignment: u32) G.Ty {
     for ([_]u32{ 8, 4, 2 }) |width| {
         if (width <= ty.bytes()) break;
-        if (alignment >= width and offset % width == 0 and end - offset >= width) {
-            stored = .{ .int = .{ .bits = @intCast(width * 8), .signed = false } };
-            break;
-        }
+        if (alignment >= width and offset % width == 0 and end - offset >= width)
+            return .{ .int = .{ .bits = @intCast(width * 8), .signed = false } };
     }
-    const lane = if (std.meta.eql(stored, ty)) value else try g.emit(stored, .{ .convert = value });
-    try write(g, try itemAddress(g, base, offset), lane);
-    return stored.bytes();
+    return ty;
+}
+
+/// `value`'s bits zero-extended to `to`, a signed or float lane by way of
+/// the unsigned one of its width (`promote` reads the value back through
+/// both conversions).
+pub fn widen(g: *G.Graph, value: G.Value, ty: G.Ty, to: G.Ty) !G.Value {
+    if (std.meta.eql(ty, to)) return value;
+    const bits: G.Ty = .{ .int = .{ .bits = @intCast(ty.bytes() * 8), .signed = false } };
+    const unsigned = switch (ty) {
+        .int => |i| if (i.signed) try g.emit(bits, .{ .convert = value }) else value,
+        .f32, .f64 => try g.emit(bits, .{ .bitcast = value }),
+        .bool_, .ptr => value,
+    };
+    return g.emit(to, .{ .convert = unsigned });
+}
+
+/// What a store of `value` holds in its low bytes where `value` is a
+/// `widen` result: the unsigned lane `bits` (or a bool), zero-extended, and
+/// the signed or float `source` it holds the bits of, if any. `ops` gives a
+/// value's operation (`op(value) ?*const G.Op`), as a pass sees it.
+pub fn widened(ops: anytype, value: G.Value) ?struct { bits: G.Value, source: ?G.Value } {
+    const g: *const G.Graph = ops.g;
+    const op = ops.op(value) orelse return null;
+    const to = g.ty(value);
+    if (op.* != .convert or to != .int or to.int.signed) return null;
+    const bits = op.convert;
+    switch (g.ty(bits)) {
+        .bool_ => return .{ .bits = bits, .source = null },
+        .int => |i| if (i.signed or i.bits >= to.int.bits) return null,
+        else => return null,
+    }
+    const inner = ops.op(bits) orelse return .{ .bits = bits, .source = null };
+    const source = switch (inner.*) {
+        .convert, .bitcast => |x| x,
+        else => return .{ .bits = bits, .source = null },
+    };
+    const ty = g.ty(source);
+    const same = ty.bytes() == g.ty(bits).bytes() and (ty.isFloat() or (ty == .int and ty.int.signed));
+    return .{ .bits = bits, .source = if (same) source else null };
+}
+
+/// The lane a record's scalar field `index` is stored as, widened over the
+/// padding after it so that its word is one store: a copy that reads the
+/// word whole (a snapshot, a container's item, a word copy of a binding)
+/// can't take its bytes from two stores, or from a store narrower than
+/// itself, and waits for them to reach the cache instead, more than 10
+/// cycles. The padding is the record's own: no value reads it. Null for a
+/// field stored as it is, and for a C layout, whose padding C may read.
+pub fn fieldStore(types: Types, ty: F.ValueTypeId, index: u32) ?G.Ty {
+    const decl = types[ty.source.namedIndex() orelse return null];
+    if (!fieldWise(decl)) return null;
+    const m = member(types, decl.fields, index);
+    if (m.indirect) return null;
+    const lane = entryLane(types, .{ .source = m.source }) orelse return null;
+    const extent = (layout(types, ty) orelse return null).bytes();
+    const end = if (index + 1 < decl.fields.len) member(types, decl.fields, index + 1).offset else extent.size;
+    const stored = widenedLane(lane, m.offset, end, extent.alignment);
+    return if (std.meta.eql(stored, lane)) null else stored;
 }
 
 /// Whole words at most: an alignment past a word divides the size into words too.
@@ -1312,7 +1378,7 @@ pub fn installWithPadding(g: *G.Graph, types: Types, dest: F.ValueTypeId, home: 
                     // Realized enum views here contain only detached plain data,
                     // as does the view of a record that owns nothing.
                     if (decl.variants != null) return copyObject(g, types, home, source, shape, l.bytes(), padding);
-                    if (plainView(types, dest)) return copyBytes(g, home, source, l.bytes());
+                    if (plainView(types, dest)) return copyObject(g, types, home, source, shape, l.bytes(), padding);
                     const members = decl.fields;
                     for (members, 0..) |m, i| {
                         const f = field(types, dest, @intCast(i));

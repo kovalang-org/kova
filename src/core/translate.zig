@@ -1057,6 +1057,10 @@ const Translate = struct {
     const Location = struct {
         cell: G.Value,
         indirect: bool = false,
+        /// The record and index of a field, whose scalar an assignment
+        /// stores widened over the padding after it, as the record's
+        /// construction and copies write it (`V.fieldStore`).
+        field: ?struct { record: F.ValueTypeId, index: u32 } = null,
 
         fn address(loc: Location, g: *G.Graph) Error!G.Value {
             return if (loc.indirect) V.read(g, .ptr, loc.cell) else loc.cell;
@@ -1275,7 +1279,9 @@ const Translate = struct {
     fn fieldLocation(t: *Translate, base: G.Value, ty: F.ValueTypeId, index: u32, arm: ?u32) Error!Location {
         const types = t.p.module.types;
         const member = if (arm) |a| V.variantField(types, ty, a, index) else V.field(types, ty, index);
-        return t.memberLocation(base, member, index, arm);
+        var location = try t.memberLocation(base, member, index, arm);
+        if (arm == null and !t.g.compact_copies) location.field = .{ .record = ty, .index = index };
+        return location;
     }
 
     fn memberLocation(t: *Translate, base: G.Value, member: V.Member, index: u32, arm: ?u32) Error!Location {
@@ -1739,6 +1745,14 @@ const Translate = struct {
             t.g.end(.{ .jump = .{ .to = ready } });
             t.g.begin(ready);
         };
+        widened: {
+            const f = location.field orelse break :widened;
+            const stored = V.fieldStore(types, f.record, f.index) orelse break :widened;
+            const lane = V.entryLane(types, ty) orelse break :widened;
+            try t.write(location.cell, try V.widen(&t.g, try V.laneOf(&t.g, types, ty, v), lane, stored));
+            try t.actions(id, .install);
+            return;
+        }
         try V.install(&t.g, types, ty, try location.address(&t.g), v);
         try t.actions(id, .install);
     }
@@ -2882,7 +2896,10 @@ const Translate = struct {
         // A copy view's members are views: each is written as one, as a
         // copy of the whole view would write it.
         const view_members = split and F.layout(types, fact.type) == .copy_view;
-        const fields_decl = if (split or arm != null) members: {
+        // A release build writes a record's scalar fields widened over the
+        // padding after them (`V.fieldStore`).
+        const widens = arm == null and !t.g.compact_copies and V.fieldWise(types[ty.source.namedIndex().?]);
+        const fields_decl = if (split or arm != null or widens) members: {
             const decl = types[ty.source.namedIndex().?];
             break :members if (arm) |a| decl.variants.?[a].fields else decl.fields;
         } else null;
@@ -2895,13 +2912,14 @@ const Translate = struct {
                 const m = members.next(types, decl[i]);
                 if (split) try V.zeroPadding(&t.g, home.address, cleared, m.offset, bytes.alignment);
                 cleared = members.end;
-                // A copy reads an arm's storage in words, while a record's
-                // copy reads each field. Put a variant's narrow unsigned
-                // member and the gap after it into one store when the
-                // alignment permits it, so a word is one store, not two.
-                if (arm != null and !m.indirect) {
+                // A copy may read a word whole: a variant's arm storage
+                // always, a record's snapshots and item copies. Put a
+                // scalar member and the gap after it into one store when
+                // the alignment permits it, so a word is one store, not
+                // two (`V.fieldStore`); a variant's unsigned members only.
+                if (!m.indirect and (arm != null or widens)) {
                     const field_type: F.ValueTypeId = .{ .source = m.source };
-                    if (V.entryLane(types, field_type)) |lane| if (lane == .bool_ or (lane == .int and !lane.int.signed)) {
+                    if (V.entryLane(types, field_type)) |lane| if (arm == null or lane == .bool_ or (lane == .int and !lane.int.signed)) {
                         const next = if (i + 1 < decl.len) next: {
                             var after = members;
                             break :next after.next(types, decl[i + 1]).offset;

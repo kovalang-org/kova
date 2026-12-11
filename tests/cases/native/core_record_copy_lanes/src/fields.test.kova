@@ -1,0 +1,208 @@
+import std::testing
+
+// Fields stored widened over the padding after them (release builds) next to everything
+// that could live near that padding: an outer record's next field, an optional's tag, an
+// enum's tag, an array's next item; and read back at every width, signed and float.
+
+struct Head {
+    wide: u64,
+    small: u32,
+}
+
+struct Framed {
+    inner: Head,
+    next: u32,
+    flag: u8,
+}
+
+struct Beside {
+    a: u32,
+    maybe: ?u32,
+    b: u16,
+    inner: ?Head,
+    last: i8,
+}
+
+enum Holder {
+    Holds {
+        inner: Head,
+        tag: u8,
+    },
+    Plain {
+        x: u64,
+    },
+}
+
+struct Short {
+    h: u16,
+    b: u8,
+}
+
+struct NarrowSigned {
+    w: u64,
+    s: i8,
+}
+
+struct Duo<A, B> {
+    a: A,
+    b: B,
+}
+
+fn (o: mut Framed)->bump(by: u32) {
+    o.inner.small ^= by
+    o.flag = 0xee
+}
+
+fn (a: Holder).arm_sum() u64 {
+    match a {
+        Holder.Holds => return a.inner.wide + u64(a.inner.small) + u64(a.tag)
+        Holder.Plain => return a.x
+    }
+}
+
+test "nested record tail padding holds no outer field" {
+    var o = Framed{ inner: Head{ wide: 1, small: 2 }, next: 0xabcdef01, flag: 0x7f }
+    o.inner.small = 0xffffffff
+    testing::expect(o.next == 0xabcdef01 && o.flag == 0x7f && o.inner.small == 0xffffffff)
+    o->bump(1)
+    testing::expect(
+        o.next == 0xabcdef01 && o.flag == 0xee && o.inner.small == 0xfffffffe && o.inner.wide == 1,
+    )
+    var list = List<Framed>.new()
+    for k in 0..<5 {
+        list->push(
+            Framed{
+                inner: Head{ wide: u64(k), small: u32(k) * 3 },
+                next: u32(k) + 100,
+                flag: u8(k),
+            },
+        )
+    }
+    list[2].inner.small = 0xdeadbeef
+    list[3].flag = 0xaa
+    var total: u64 = 0
+    for x in list {
+        let copy: Framed = x
+        total += copy.inner.wide + u64(copy.inner.small) + u64(copy.next) + u64(copy.flag)
+    }
+    testing::expect(total == 10 + (0 + 3 + 0xdeadbeef + 9 + 12) + 510 + (0 + 1 + 2 + 0xaa + 4))
+}
+
+test "optional fields and their tags beside widened fields" {
+    var r = Beside{ a: 1, maybe: 5, b: 2, inner: Head{ wide: 9, small: 8 }, last: -1 }
+    r.a = 0xffffffff
+    r.b = 0xffff
+    r.last = -128
+    testing::expect(r.maybe == u32(5) && r.inner != null && r.last == -128)
+    r.maybe = null
+    r.a = 3
+    testing::expect(r.maybe == null && r.a == 3 && r.b == 0xffff)
+    let copy: Beside = r
+    testing::expect(
+        copy.maybe == null && copy.inner != null && copy.inner.small == 8 && copy.last == -128,
+    )
+    var none = Beside{ a: 1, maybe: null, b: 2, inner: null, last: 0 }
+    none.b = 7
+    let n2: Beside = none
+    testing::expect(n2.inner == null && n2.maybe == null && n2.b == 7)
+    var oi: ?Head = null
+    if r.a == 3 {
+        oi = Head{ wide: 4, small: 0xfffffffe }
+    }
+    let oc: ?Head = oi
+    testing::expect(oc != null && oc.small == 0xfffffffe)
+    oi = null
+    testing::expect(oi == null)
+}
+
+test "a record inside an enum arm keeps the tag" {
+    var arms = List<Holder>.new()
+    arms->push(Holder.Holds{ inner: Head{ wide: 1, small: 0xffffffff }, tag: 3 })
+    arms->push(Holder.Plain{ x: 77 })
+    let first: Holder = arms[0]
+    testing::expect(first.arm_sum() == 1 + 0xffffffff + 3)
+    testing::expect(arms[1].arm_sum() == 77)
+}
+
+test "arrays of records keep their neighbours" {
+    var all = [3]Short.filled(Short{ h: 0x1111, b: 0x22 })
+    all[1].b = 0xff
+    all[1].h = 0xffff
+    all[0].b = 0x01
+    testing::expect(
+        all[0].h == 0x1111 && all[0].b == 0x01 && all[2].h == 0x1111 && all[2].b == 0x22,
+    )
+    testing::expect(all[1].h == 0xffff && all[1].b == 0xff)
+    var outs = [2]Framed.filled(Framed{ inner: Head{ wide: 5, small: 6 }, next: 7, flag: 8 })
+    outs[0].inner.small = 0xffffffff
+    outs[0].flag = 0xff
+    testing::expect(outs[1].inner.wide == 5 && outs[1].inner.small == 6 && outs[1].next == 7)
+    testing::expect(outs[0].next == 7 && outs[0].flag == 0xff)
+}
+
+test "signed and generic narrow fields read back" {
+    var s = NarrowSigned{ w: 0xffffffffffffffff, s: -1 }
+    var list = List<NarrowSigned>.new()
+    list->push(s)
+    s.s = -128
+    list->push(s)
+    list[0].s -= 1
+    testing::expect(list[0].s == -2 && list[1].s == -128 && list[1].w == 0xffffffffffffffff)
+    var p = Duo<u64, i16>{ a: 3, b: -5 }
+    p.b *= 1000
+    let pc: Duo<u64, i16> = p
+    testing::expect(pc.b == -5000 && pc.a == 3)
+    var q = Duo<f32, f64>{ a: -0.5, b: 2.0 }
+    q.a -= 1.0
+    testing::expect(q.a == -1.5)
+    var m = Map<u32, NarrowSigned>.new()
+    m->put(1, NarrowSigned{ w: 1, s: -7 })
+    let got: ?NarrowSigned = m.get(1)
+    testing::expect(got != null && got.s == -7)
+}
+
+struct FloatLast {
+    w: u64,
+    f: f32,
+}
+
+fn (m: FloatLast).score() f64 {
+    return f64(m.f) + f64(m.w)
+}
+
+test "a local record's widened fields read back at every width" {
+    var s = NarrowSigned{ w: 0, s: 0 }
+    var m = FloatLast{ w: 1, f: 0.0 }
+    var t = Short{ h: 0, b: 0 }
+    var total: i64 = 0
+    var score: f64 = 0.0
+    for k in 0..<300 {
+        s.s = i8(i64(k % 256) - 128)
+        s.w += 1
+        let c: NarrowSigned = s
+        total += i64(c.s) + i64(s.s)
+        m.f = -f32(k) * 0.5
+        let mc: FloatLast = m
+        score += mc.score() + f64(m.f)
+        t.b = u8(k & 0xff)
+        if k % 3 == 0 {
+            t.h = 0xffff
+        } else {
+            t.h = u16(k)
+        }
+        let tc: Short = t
+        total += i64(tc.h) + i64(tc.b)
+    }
+    var expect_total: i64 = 0
+    var expect_score: f64 = 0.0
+    for k in 0..<300 {
+        expect_total += 2 * (i64(k % 256) - 128) + i64(k & 0xff)
+        if k % 3 == 0 {
+            expect_total += 0xffff
+        } else {
+            expect_total += i64(k)
+        }
+        expect_score += 2.0 * (-f64(k) * 0.5) + 1.0
+    }
+    testing::expect(total == expect_total && score == expect_score && s.w == 300)
+}

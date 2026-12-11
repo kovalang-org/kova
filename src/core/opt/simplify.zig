@@ -12,6 +12,7 @@ const Name = @import("../../native/image.zig").Name;
 const Places = @import("places.zig").Plan;
 const Words = @import("../descriptor_words.zig");
 const Rebuild = @import("rebuild.zig");
+const V = @import("../values.zig");
 const Action = Rebuild.Action;
 const A = std.mem.Allocator;
 
@@ -210,6 +211,16 @@ const Simplify = struct {
         return s.opAt(s.instIndex(v) orelse return null);
     }
 
+    /// `defOp` as `V.widened` asks for it.
+    const DefOps = struct {
+        s: *const Simplify,
+        g: *const G.Graph,
+
+        pub fn op(d: DefOps, v: G.Value) ?*const G.Op {
+            return d.s.defOp(v);
+        }
+    };
+
     /// The operation instruction `i` now has.
     fn opAt(s: *const Simplify, i: usize) *const G.Op {
         return switch (s.acts[i]) {
@@ -291,6 +302,12 @@ const Simplify = struct {
                             const at = s.root(st.pointer);
                             s.clobber(&avail, at, ty.bytes());
                             try s.remember(&avail, .{ .pointer = st.pointer, .ty = ty, .value = st.value, .root = at });
+                            // A narrow value stored over the padding after it
+                            // reads back at its own width.
+                            if (ty == .int and !ty.int.signed and ty.int.bits > 8) if (V.widened(DefOps{ .s = s, .g = s.g }, st.value)) |w| {
+                                try s.remember(&avail, .{ .pointer = st.pointer, .ty = s.g.ty(w.bits), .value = w.bits, .root = at });
+                                if (w.source) |x| try s.remember(&avail, .{ .pointer = st.pointer, .ty = s.g.ty(x), .value = x, .root = at });
+                            };
                         },
                         .mem_copy => |c| s.clobber(&avail, s.root(c.dest), c.bytes),
                         .mem_fill => |f| s.clobber(&avail, s.root(f.dest), f.bytes),
