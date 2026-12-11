@@ -127,11 +127,26 @@ pub const Run = struct {
     }
 };
 
+/// A literal this long or longer is laid out once in the image's pool (`constant.Pool`),
+/// however many bodies read it, inline it, or name the `const` String it is: a table
+/// of data read in eight functions was eight copies. A shorter one stays with its body,
+/// where a copy costs less than an object of its own (a symbol, its name, alignment).
+const pooled_literal = 1024;
+
+/// The address of a literal's bytes, NUL-terminated as a text's are.
+fn literalBytes(g: *G.Graph, bytes: []const u8) Error!G.Op {
+    if (bytes.len < pooled_literal) return .{ .data_addr = bytes };
+    const stored = try g.a.alloc(u8, bytes.len + 1);
+    @memcpy(stored[0..bytes.len], bytes);
+    stored[bytes.len] = 0;
+    return .{ .static_addr = .{ .bytes = stored, .alignment = 1 } };
+}
+
 pub fn stringLiteral(g: *G.Graph, bytes: []const u8) Error!V.Home {
     // Each lane once, the pointer as a pointer: a word of zero under it would
     // keep promotion from making the literal's home values.
     const home = try V.slot(g, V.string_extent);
-    try V.write(g, home, try g.emit(.ptr, .{ .data_addr = bytes }));
+    try V.write(g, home, try g.emit(.ptr, try literalBytes(g, bytes)));
     try V.write(g, try V.itemAddress(g, home, 8), try g.emit(G.word, .{ .iconst = bytes.len }));
     try V.write(g, try V.itemAddress(g, home, V.string_cap_offset), try g.emit(G.word, .{ .iconst = 0 }));
     return .{ .address = home };

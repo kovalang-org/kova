@@ -155,8 +155,11 @@ def load(ucd):
 
 HEAD = f"""\
 // Unicode {VERSION} tables for `std::regex`, generated from the Unicode Character Database.
-// Don't edit: change the generator and rerun it. Each table is a run of `RANGES`, pairs of the
-// first and last code point of a range, ascending and apart.
+// Don't edit: change the generator and rerun it. The tables are strings of words of three
+// bytes, least significant first, read by `table_word`: a string literal costs a build next to
+// nothing, where an array literal of the same words is a value for it to check and lower. Each
+// table is a run of `RANGES`' words, pairs of the first and last code point of a range,
+// ascending and apart.
 //
 // The data is Unicode's, under the Unicode License v3:
 //
@@ -251,27 +254,38 @@ def render(t):
     out.append('        _ => return null\n')
     out.append('    }\n')
     out.append('    return NamedTable{\n')
-    out.append('        table: Table{ start: NAMED[4 * i], end: NAMED[4 * i + 1] },\n')
-    out.append('        fold: Table{ start: NAMED[4 * i + 2], end: NAMED[4 * i + 3] },\n')
+    out.append('        table: Table{ start: table_word(NAMED, 4 * i), end: table_word(NAMED, 4 * i + 1) },\n')
+    out.append('        fold: Table{ start: table_word(NAMED, 4 * i + 2), end: table_word(NAMED, 4 * i + 3) },\n')
     out.append('    }\n')
+    out.append('}\n\n')
+    out.append('// The word `i` of the table `blob`.\n')
+    out.append('fn table_word(blob: []u8, i: usize) u32 {\n')
+    out.append('    let at: usize = 3 *% i\n')
+    out.append('    return u32(blob[at]) | (u32(blob[at +% 1]) << 8) | (u32(blob[at +% 2]) << 16)\n')
     out.append('}\n\n')
     out.append('// The tables `unicode_table_named` gives, four bounds in `RANGES` each: the table\'s start\n')
     out.append('// and end, then its fold\'s.\n')
-    out.append(f'const NAMED: [{len(keys) * 4}]u32 = [\n')
-    for key in keys:
-        (s_, e_), (fs, fe) = named[key]
-        out.append(f'    {s_},\n    {e_},\n    {fs},\n    {fe},\n')
-    out.append(']\n\n')
+    out.append(f'const NAMED: String = {blob(w for key in keys for pair in named[key] for w in pair)}\n\n')
     out.append('// Every code point case folding changes, each followed by the next larger one of its\n')
     out.append('// orbit, or the smallest where it is the largest: `simple_fold`\'s answers, ascending.\n')
-    out.append(f'const SIMPLE_FOLD: [{len(fold) * 2}]u32 = [\n')
-    for c, f in fold:
-        out.append(f'    0x{c:X},\n    0x{f:X},\n')
-    out.append(']\n\n')
-    out.append(f'const RANGES: [{len(ranges) * 2}]u32 = [\n')
-    for lo, hi in ranges:
-        out.append(f'    0x{lo:X},\n    0x{hi:X},\n')
-    out.append(']\n')
+    out.append(f'const SIMPLE_FOLD: String = {blob(w for pair in fold for w in pair)}\n\n')
+    out.append(f'const RANGES: String = {blob(w for r in ranges for w in r)}\n')
+    return ''.join(out)
+
+
+def blob(words):
+    """A string literal of `words`, three bytes each (a code point takes 21 bits), least
+    significant first: printable ASCII as itself but for `"`, `\\` and `$`, zero as `\\0`, any
+    other byte as `\\xNN`, a quarter less text for a build to read than `\\xNN` for every byte."""
+    out = ['"']
+    for b in b''.join(w.to_bytes(3, 'little') for w in words):
+        if b == 0:
+            out.append('\\0')
+        elif 0x20 <= b < 0x7F and b not in b'"\\$':
+            out.append(chr(b))
+        else:
+            out.append(f'\\x{b:02X}')
+    out.append('"')
     return ''.join(out)
 
 
