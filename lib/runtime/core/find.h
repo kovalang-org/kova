@@ -155,13 +155,18 @@ static inline __attribute__((unused)) size_t kova_find(const uint8_t *items, siz
         return count;
     }
 #ifdef KOVA_FIND_PAIR_SHIFT
-    // The rarest byte, then the rarest at another offset.
+    // The rarest byte, then the rarest at another offset. A rarer byte turns up only a few times
+    // in a part, and a caller searches for one part again and again, so each update is marked
+    // unlikely: a branch the processor predicts. As a select (`cmov`, `csel`) each byte would
+    // wait for the loads of the one before, most of the cost of a call whose match is 64 bytes
+    // on. Clang for Apple's processors heeds the hint; for generic arm64 (Linux's runtime) Clang
+    // and GCC still select.
     size_t o1 = 0, o2 = 1;
     for (size_t k = 1; k < n; k++)
-        if (kova_find_rank[part[k]] < kova_find_rank[part[o1]]) o1 = k;
+        if (__builtin_expect(kova_find_rank[part[k]] < kova_find_rank[part[o1]], 0)) o1 = k;
     if (o1 == 1) o2 = 0;
     for (size_t k = 0; k < n; k++)
-        if (k != o1 && kova_find_rank[part[k]] < kova_find_rank[part[o2]]) o2 = k;
+        if (__builtin_expect(k != o1 && kova_find_rank[part[k]] < kova_find_rank[part[o2]], 0)) o2 = k;
     const uint8_t b1 = part[o1], b2 = part[o2];
     // Blocks of 64 starts while all 64 come before the last block of 16, whose first start is
     // `end`: the scan skips those with no candidate, the four blocks of 16 of one that has are
