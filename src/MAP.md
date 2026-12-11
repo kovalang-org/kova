@@ -18,7 +18,7 @@ See [README](README.md) for the pipeline and entry points.
 - [`c_header_test.h`](c_header_test.h)
 - [`c_header_wire.zig`](c_header_wire.zig) — Private binary encoding of the C cache schema.
 - [`c_include_closure.zig`](c_include_closure.zig) — An include cache hit requires the files the preprocessor observed to be unchanged, and the earlier candidates it missed to still be absent.
-- [`c_namespace.zig`](c_namespace.zig) — Private linkage names shared by native code and its C support files.
+- [`c_namespace.zig`](c_namespace.zig) — Private linkage names of the native code a system link takes, apart from the C names a program's C reserves; the runtime keeps its own names (`runtimeClash`).
 - [`c_side.zig`](c_side.zig) — The side file of a package's `c.h` (src/design/build.md, Implementation): `#include` of it, then a `_Static_assert` for each `c::` name the program uses, that the C compiler reads it as the table did: function types, including the size, sign and rank of integers and of ones behind pointer parameters and results; constants; scalar typedefs and enums; and record layout (size, alignment and each field's offset, size and kind).
 - [`c_symbols.zig`](c_symbols.zig) — Internal C symbols.
 - [`c_target.zig`](c_target.zig) — C preprocessor check that the toolchain's widths and byte order match the target.

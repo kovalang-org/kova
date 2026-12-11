@@ -142,6 +142,46 @@ pub fn writes(host: std.Target, os: Os) bool {
     return (mac or Static.supported(host)) and (os == .linux or os == .macos);
 }
 
+/// What a runtime a system link takes is built for: a program, a program under the checking
+/// heap, on from its first allocation (`KOVA_LINK_CHECKED_HEAP`), or a C library, with no
+/// start-up and no traced frames, in either mode (`KOVA_LIBRARY`), on threads.
+pub const Variant = enum {
+    program,
+    checked_heap,
+    library,
+
+    /// Its file's suffix after the mode's name.
+    pub fn suffix(v: Variant) []const u8 {
+        return switch (v) {
+            .program => "",
+            .checked_heap => "-checked",
+            .library => "-library",
+        };
+    }
+};
+
+/// The runtime objects a system link for the host's Linux takes, under the install's `bin`, in
+/// `kova-runtime/<arch>-linux-gnu/`, built by Zig for the oldest glibc the hosted shared
+/// objects support, position-independent, so the host's C compiler compiles no runtime: each
+/// mode, I/O backend and `Variant` (a library's on threads alone), the `kova` architecture's
+/// alone, as another Linux takes the bundle's musl.
+pub const gnu = struct {
+    /// `kova-runtime/x86_64-linux-gnu/kova-runtime-dev.o`, with the checking heap
+    /// `kova-runtime-dev-checked.o`, for a library `kova-runtime-dev-threads-library.o`.
+    pub fn runtime(arch: Arch, mode: Runtime, backend: IoBackend, variant: Variant) []const u8 {
+        std.debug.assert(variant != .library or backend == .threads);
+        return switch (arch) {
+            inline else => |a| switch (mode) {
+                inline else => |m| switch (backend) {
+                    inline else => |io| switch (variant) {
+                        inline else => |v| comptime "kova-runtime/" ++ a.triple() ++ "-linux-gnu/" ++ m.name(io) ++ v.suffix() ++ ".o",
+                    },
+                },
+            },
+        };
+    }
+};
+
 /// The archives a program for macOS links, under the install's `bin`, built for the oldest macOS
 /// Kova supports (`target.macos_min`) beside `libSystem` (no heap, C library or start file of the bundle's): the thread
 /// backend's runtime of each mode and `std`'s C, which Kova's linker links into a pure
@@ -150,23 +190,6 @@ pub fn writes(host: std.Target, os: Os) bool {
 /// library, which a library `kova build` writes there joins.
 pub const darwin = struct {
     const dir = "kova-runtime/aarch64-macos/";
-
-    /// What a runtime archive is built for: a program, a program under the checking heap, or
-    /// a C library, with no start-up and no traced frames, in either mode (`KOVA_LIBRARY`).
-    pub const Variant = enum {
-        program,
-        checked_heap,
-        library,
-
-        /// Its archive's suffix after the mode's name.
-        pub fn suffix(v: Variant) []const u8 {
-            return switch (v) {
-                .program => "",
-                .checked_heap => "-checked",
-                .library => "-library",
-            };
-        }
-    };
 
     /// `kova-runtime/aarch64-macos/libkova-runtime-dev-threads.a`, with the checking heap
     /// `libkova-runtime-dev-threads-checked.a`, for a library `…-library.a`.

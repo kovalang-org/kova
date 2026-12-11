@@ -490,6 +490,12 @@ fn precompileSupport(b: *std.Build, requested: std.Build.ResolvedTarget, modules
             const lib = try stdShared(b, target, name, group, generated);
             b.getInstallStep().dependOn(&b.addInstallBinFile(lib.getEmittedBin(), try precompiled.stdPath(b.allocator, "", name, .linux)).step);
         }
+        const arch: precompiled.Arch = if (host.cpu.arch == .x86_64) .x86_64 else .arm64;
+        for (std.enums.values(precompiled.Runtime)) |mode| for (std.enums.values(precompiled.IoBackend)) |backend| for (std.enums.values(precompiled.Variant)) |variant| {
+            if (variant == .library and backend != .threads) continue;
+            const obj = try gnuRuntime(b, target, mode, backend, variant);
+            b.getInstallStep().dependOn(&b.addInstallBinFile(obj.getEmittedBin(), precompiled.gnu.runtime(arch, mode, backend, variant)).step);
+        };
     }
     if (precompiled.writes(host, .linux)) linuxBundles(b);
 }
@@ -552,6 +558,21 @@ fn linuxBundles(b: *std.Build) void {
             .install_subdir = path,
         }).step);
     };
+}
+
+/// The runtime a system link for the host's Linux takes in `mode`, on `backend`, for `variant`
+/// (`precompiled.gnu`): the TU the shared runtime is, position-independent and hidden, as a
+/// relocatable object the link takes whole, as it took the one the host's C compiler compiled
+/// per build; a library's frames are never traced, in development too.
+fn gnuRuntime(b: *std.Build, target: std.Build.ResolvedTarget, mode: @import("src/precompiled.zig").Runtime, backend: @import("src/precompiled.zig").IoBackend, variant: @import("src/precompiled.zig").Variant) !*std.Build.Step.Compile {
+    const m = supportModule(b, target);
+    try addRuntimeC(b, m, mode, mode == .dev and variant != .library, .checkout(b, "runtime"), backend, false);
+    switch (variant) {
+        .program => {},
+        .checked_heap => m.addCMacro("KOVA_LINK_CHECKED_HEAP", "1"),
+        .library => m.addCMacro("KOVA_LIBRARY", "1"),
+    }
+    return b.addObject(.{ .name = b.fmt("{s}{s}", .{ mode.name(backend), variant.suffix() }), .root_module = m });
 }
 
 /// What the hosted shared objects are built for: the machine's baseline CPU and the oldest
@@ -744,10 +765,10 @@ fn crossSupport(b: *std.Build, modules: []const []const u8) !void {
 /// The thread backend's runtime in `mode` for macOS, with the bundled heap of its own
 /// (`addDarwinHeap`): a program's; with the checking heap over it on from its first
 /// allocation (`KOVA_LINK_CHECKED_HEAP`); or a C library's, with no start-up and no traced
-/// frames (`KOVA_LIBRARY`); each as the system link on Linux compiles it per build.
-fn darwinRuntime(b: *std.Build, mode: @import("src/precompiled.zig").Runtime, linkage: std.builtin.LinkMode, variant: @import("src/precompiled.zig").darwin.Variant) !*std.Build.Step.Compile {
+/// frames (`KOVA_LIBRARY`); each as Linux's system link takes it (`gnuRuntime`).
+fn darwinRuntime(b: *std.Build, mode: @import("src/precompiled.zig").Runtime, linkage: std.builtin.LinkMode, variant: @import("src/precompiled.zig").Variant) !*std.Build.Step.Compile {
     const m = supportModule(b, macosTarget(b));
-    // A library's frames are never traced, in development too, as Linux compiles its runtime.
+    // A library's frames are never traced, in development too, as on Linux (`gnuRuntime`).
     try addRuntimeC(b, m, mode, mode == .dev and variant != .library, .macos(b, "runtime"), .threads, false);
     addDarwinHeap(b, m);
     switch (variant) {
@@ -790,7 +811,7 @@ fn darwinSupport(b: *std.Build, modules: []const []const u8, options: *std.Build
 fn darwinArchives(b: *std.Build, groups: []const StdSupportSources, on_mac: bool) !void {
     const precompiled = @import("src/precompiled.zig");
     const install = b.getInstallStep();
-    for (std.enums.values(precompiled.Runtime)) |mode| for (std.enums.values(precompiled.darwin.Variant)) |variant| {
+    for (std.enums.values(precompiled.Runtime)) |mode| for (std.enums.values(precompiled.Variant)) |variant| {
         if (variant != .program and !on_mac) continue;
         const lib = try darwinRuntime(b, mode, .static, variant);
         install.dependOn(&b.addInstallBinFile(lib.getEmittedBin(), precompiled.darwin.runtime(mode, variant)).step);

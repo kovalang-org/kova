@@ -1,6 +1,6 @@
-//! Private linkage names shared by native code and its C support files.
+//! Private linkage names of the native code a system link takes, apart from the C names a
+//! program's C reserves; the runtime keeps its own names (`runtimeClash`).
 const std = @import("std");
-const Writer = std.Io.Writer;
 const object_symbols = @import("object_symbols.zig");
 
 /// The input to the final C namespace. Checked names are logical names: changing
@@ -120,7 +120,7 @@ pub const Namespace = struct {
 
         pub fn finish(r: Reserved, a: std.mem.Allocator) !Namespace {
             if (r.names.count() == 0) return .{};
-            // `private_` is not a role or a prefix of any prelude or generated name.
+            // `private_` is not a role or a prefix of any runtime or generated name.
             // Use the first framed prefix no foreign identifier or label starts with.
             // Appending the whole old name is injective, even if C or a public
             // export already uses one or more of the would-be escape spellings.
@@ -142,41 +142,6 @@ pub const Namespace = struct {
     pub fn private(ns: Namespace, spelling: []const u8) []const u8 {
         return ns.aliases.get(spelling) orelse spelling;
     }
-
-    /// Keep the same spelling throughout a C support file, including names formed
-    /// by the runtime's token-pasting macros. No user C is #included here. Raw
-    /// linkage names in C strings never undergo macro expansion.
-    pub fn prelude(ns: Namespace, a: std.mem.Allocator, text: []const u8) ![]const u8 {
-        if (ns.aliases.count() == 0) return text;
-        var b: Writer.Allocating = .init(a);
-        const keys = try a.alloc([]const u8, ns.aliases.count());
-        var it = ns.aliases.keyIterator();
-        for (keys) |*k| k.* = it.next().?.*;
-        std.mem.sort([]const u8, keys, {}, struct {
-            fn less(_: void, lhs: []const u8, rhs: []const u8) bool {
-                return std.mem.order(u8, lhs, rhs) == .lt;
-            }
-        }.less);
-        for (keys) |k| try b.writer.print("#define {s} {s}\n", .{ k, ns.private(k) });
-        // Some inline runtime calls are function-like macros in one build mode
-        // and real definitions in another. Rename their macro declarations too.
-        // The fiber switch is the prelude's only name written in raw assembly.
-        var lines = std.mem.splitScalar(u8, text, '\n');
-        while (lines.next()) |line| {
-            if (lines.index == null and line.len == 0) break;
-            if (std.mem.startsWith(u8, line, "#define kova_")) {
-                const rest = line["#define ".len..];
-                const end = std.mem.indexOfAny(u8, rest, "( \t") orelse rest.len;
-                try b.writer.print("#define {s}{s}\n", .{ ns.private(rest[0..end]), rest[end..] });
-            } else if (std.mem.indexOf(u8, line, "kova_fiber_swap_raw") != null and std.mem.indexOfScalar(u8, line, '"') != null and ns.aliases.contains("kova_fiber_swap_raw")) {
-                try b.writer.print("{s}\n", .{try std.mem.replaceOwned(u8, a, line, "kova_fiber_swap_raw", ns.private("kova_fiber_swap_raw"))});
-            } else {
-                try b.writer.writeAll(line);
-                if (lines.index != null) try b.writer.writeByte('\n');
-            }
-        }
-        return b.written();
-    }
 };
 
 test "private escape avoids verbatim names independent of insertion order" {
@@ -194,7 +159,5 @@ test "private escape avoids verbatim names independent of insertion order" {
     const y = try two.finish(a);
     try std.testing.expectEqualStrings("kova_private_1_kova_fn_f", x.private("kova_fn_f"));
     try std.testing.expectEqualStrings("kova_fn_g", x.private("kova_fn_g"));
-    const pre = "#define kova_fn_f() 1\n        \"kova_fiber_swap_raw:\\n\"\n";
-    try std.testing.expectEqualStrings(try x.prelude(a, pre), try y.prelude(a, pre));
-    try std.testing.expect(std.mem.endsWith(u8, try x.prelude(a, pre), "#define kova_private_1_kova_fn_f() 1\n        \"kova_private_1_kova_fiber_swap_raw:\\n\"\n"));
+    try std.testing.expectEqualStrings("kova_private_1_kova_fiber_swap_raw", y.private("kova_fiber_swap_raw"));
 }

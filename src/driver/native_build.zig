@@ -74,12 +74,13 @@ const NativeCc = union(enum) {
 pub const CoreCode = []const @import("../native/image.zig").Fragment;
 
 /// Links `core` with C through the system C driver, for `target`. For the host, the host's C
-/// compiler links beside the host's C library, glibc; none of the objects comes from the musl
-/// bundle. For another Linux, a program alone: Clang builds every object for it and LLD
-/// links them with the bundle's musl into a static executable (`Cross`). For macOS, on a Mac,
-/// a program or its tests: the C driver links a Mach-O object with the install's archives of the
-/// runtime and `std`'s C (`Darwin`), or, under a sanitizer, the two compiled per build as on
-/// Linux, and `libSystem`, through Apple's linker. A library is
+/// compiler links beside the host's C library, glibc, with the install's runtime object
+/// (`gnuRuntime`); none of the objects comes from the musl bundle. For another Linux, a program
+/// alone: Clang builds every object for it, the runtime too, and LLD links them with the
+/// bundle's musl into a static executable (`Cross`). For macOS, on a Mac, a program or its
+/// tests: the C driver links a Mach-O object with the install's archives of the runtime and
+/// `std`'s C (`Darwin`) and `libSystem`, through Apple's linker. Under a sanitizer the runtime
+/// is compiled per build, with it, on either OS. A library is
 /// compiled alone here, its objects given back for `library.zig` to join. The sanitizer
 /// mode keys the C objects, instruments Kova and reaches the link.
 pub fn compileNativeCc(a: Allocator, io: Io, env: *std.process.Environ.Map, out: *Io.Writer, all: C.Module, c: package.CBuild, release: bool, build: *objects.BuildDir, exe: []const u8, target: Target, entry: native_cc.Entry, runtime: NativeRuntime, core: CoreCode) !NativeCc {
@@ -104,8 +105,13 @@ fn compileWith(a: Allocator, io: Io, env: *std.process.Environ.Map, out: *Io.Wri
     const cross = !target.eql(host.target);
     std.debug.assert(!cross or (entry != .library and runtime != .sanitized));
     const macos = target.os == .macos;
-    // A sanitized build compiles the runtime and `std`'s C with the sanitizer, as on Linux,
-    // not from the install's archives.
+    // The install carries no runtime for a library under the checking heap.
+    if (library and runtime == .checked_heap) {
+        try out.print("error[not-supported]: kova builds no C library for {f} under the checking heap: build it without `{s}`\n", .{ target, native_protocol.checked_heap });
+        return .failed;
+    }
+    // A sanitized build compiles the runtime and `std`'s C with the sanitizer, not from the
+    // install's archives.
     const darwin: ?Darwin = if (macos and runtime != .sanitized) (try Darwin.of(a, io, out, target, cross, release, runtime, library)) orelse return .failed else null;
     const std_calls: [std_c.modules.len]bool = if (env.get(native_protocol.every_std_c) != null) @splat(true) else std_c.called(all);
     const std_called = std.mem.indexOfScalar(bool, &std_calls, true) != null;
@@ -153,16 +159,22 @@ fn compileWith(a: Allocator, io: Io, env: *std.process.Environ.Map, out: *Io.Wri
     var cache: objects.Objects = .init(a, io, env, build);
     var ns, const package_objs, const defining = (try packageObjects(a, io, out, side_module, c, compiler, try c_build.sides(a), try c_build.sources(a), &cache)) orelse return .failed;
     var object: Io.Writer.Allocating = .init(code);
-    if (darwin) |d| {
-        const clash = runtimeClash(a, io, out, d.runtime, module, defining, &ns, target, library) catch |err| switch (err) {
-            error.InvalidRuntimeArchive => {
-                try out.print("error: the installed runtime for {f} isn't an archive kova reads (`{s}`): reinstall kova\n", .{ target, d.runtime });
-                return .failed;
-            },
-            else => |e| return e,
-        };
-        if (clash) return .failed;
-    }
+    // The runtime, under its own names: the install's, macOS's archive or a glibc host's
+    // object; else, under a sanitizer, for another Linux or on a host of another C library (a
+    // `kova` built for musl, which carries no glibc object), compiled here from its source.
+    const runtime_obj = if (darwin) |d| d.runtime else if (!cross and runtime != .sanitized and host.libc == .gnu) (try gnuRuntime(a, io, out, target, c_build)) orelse return .failed else compiled: {
+        var runtime_source: Io.Writer.Allocating = .init(a);
+        try native_cc.runtimeSource(&runtime_source.writer, sanitizer_mode);
+        break :compiled (try ccSupportObject(a, io, out, &cache, try c_build.runtime(a), "native-runtime.c", runtime_source.written())) orelse return .failed;
+    };
+    const runtime_symbols = runtimeSymbols(a, io, runtime_obj, darwin != null) catch |err| switch (err) {
+        error.InvalidRuntime => {
+            try out.print("error: the runtime for {f} isn't {s} kova reads (`{s}`): reinstall kova\n", .{ target, if (darwin != null) "an archive" else "an object", runtime_obj });
+            return .failed;
+        },
+        else => |e| return e,
+    };
+    if (try runtimeClash(a, out, runtime_symbols, module, defining, &ns, library)) return .failed;
     native_cc.writeObject(code, prepared, target, &ns, sanitizer_mode, &object.writer) catch |err| switch (err) {
         error.Unsupported => @panic("core: admitted C object could not be written"),
         error.InvalidImage => {
@@ -197,17 +209,9 @@ fn compileWith(a: Allocator, io: Io, env: *std.process.Environ.Map, out: *Io.Wri
     if ((defining.len != 0 or std_called) and try duplicates(a, out, module, checked)) return .failed;
     const obj_path = if (library) exe else try std.fs.path.join(a, &.{ build.path, "kova-code.o" });
     try writeTemp(io, obj_path, object.written());
-    var runtime_source: Io.Writer.Allocating = .init(a);
-    try native_cc.runtimeSource(&runtime_source.writer, sanitizer_mode);
-    const runtime_obj = if (darwin) |d| d.runtime else (try ccSupportObject(a, io, out, &cache, try c_build.runtime(a), "native-runtime.c", try ns.prelude(a, runtime_source.written()))) orelse return .failed;
-    // The C compiler, or its flags, may refuse the epoll backend chosen for the runtime.
-    const refused: ?io_backend.Refusal = if (c_build.io_auto and darwin == null) refused: {
-        const bytes = try Io.Dir.cwd().readFileAlloc(io, runtime_obj, a, .unlimited);
-        break :refused io_backend.Refusal.of(object_symbols.object(a, bytes) catch |err| switch (err) {
-            error.InvalidObject => &.{},
-            else => |e| return e,
-        }, ns);
-    } else null;
+    // The C compiler of a runtime compiled here, or its flags, may refuse the epoll backend
+    // chosen for it; the install's never does.
+    const refused: ?io_backend.Refusal = if (c_build.io_auto) io_backend.Refusal.of(runtime_symbols) else null;
     const support = try std.mem.concat(a, []const u8, &.{ &.{runtime_obj}, std_objs });
     var built: NativeCc = .{ .built = .{
         .objects = .{ .package = package_objs, .std = support },
@@ -272,30 +276,25 @@ fn compileWith(a: Allocator, io: Io, env: *std.process.Environ.Map, out: *Io.Wri
     return built;
 }
 
-/// For macOS, where the program, or the library if `library`, links the installed runtime
-/// archive `runtime` under the archive's own names (by decision, [Run paths] in
-/// `src/design/build.md`): each link symbol of the program the archive defines too, as a
+/// Where the program, or the library if `library`, links the runtime `runtime` (its defined C
+/// names, `runtimeSymbols`) under the runtime's own names (by decision, [Run paths] in
+/// `src/design/build.md`): each link symbol of the program the runtime defines too, as a
 /// `c-name` error on `out` at the program's place for it; whether there is one. Else `ns`
-/// stops renaming the archive's names, which the image calls by them: what `ns` reserved of
+/// stops renaming the runtime's names, which the image calls by them: what `ns` reserved of
 /// them are spellings no object links (a `c.h` macro, typedef or constant, a word of a side
-/// file's text), which can't meet the archive's symbols. Names the image defines itself, as
-/// bridges and test entries, are renamed with their uses, as on Linux.
-fn runtimeClash(a: Allocator, io: Io, out: *Io.Writer, runtime: []const u8, module: C.Module, linked: []const Defining, ns: *@import("../c_namespace.zig").Namespace, target: Target, library: bool) !bool {
-    // Read even when `ns` reserved nothing: it never sees the side objects' symbols, and a
+/// file's text), which can't meet the runtime's symbols. Names the image defines itself, as
+/// bridges and test entries, are renamed with their uses.
+fn runtimeClash(a: Allocator, out: *Io.Writer, runtime: []const object_symbols.Symbol, module: C.Module, linked: []const Defining, ns: *@import("../c_namespace.zig").Namespace, library: bool) !bool {
+    // Checked even when `ns` reserved nothing: it never sees the side objects' symbols, and a
     // Mach-O asm label's `_kova_` in a side file's text isn't a word it reserves.
-    const bytes = try Io.Dir.cwd().readFileAlloc(io, runtime, a, .unlimited);
-    const archive = @import("../native/ar.zig").open(a, bytes) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return error.InvalidRuntimeArchive,
-    };
     var kept: std.StringHashMapUnmanaged(void) = .empty;
-    for (archive.index) |entry| if (std.mem.eql(u8, entry.name.scope, "C")) try kept.put(a, entry.name.spelling, {});
+    for (runtime) |s| try kept.put(a, s.name, {});
     // Each clash once, at the first place found, in this order: the export, the C source
     // that defines it, its declaration in a `c.h`, the C source that only uses it, the `c.h`
     // whose side file links it.
     var found: std.StringHashMapUnmanaged(void) = .empty;
     var diags: diag.List = .{ .arena = a };
-    const why = try diags.print("kova's runtime has too: a {s} for {f} links the runtime as installed, under its own names, so the link can't tell the two apart", .{ if (library) "library" else "program", target });
+    const why = try diags.print("kova's runtime has too, and a {s} links the runtime with its names as they are, so the link can't tell the two apart", .{if (library) "library" else "program"});
     const prefix = "the C names of kova's runtime all start with `kova_`, and one without that prefix never clashes with them";
     for (module.functions) |f| if (f.exported) |x| if (x.header) {
         if (!try clashes(a, &kept, &found, f.name)) continue;
@@ -342,6 +341,32 @@ fn runtimeClash(a: Allocator, io: Io, out: *Io.Writer, runtime: []const u8, modu
     var names = kept.keyIterator();
     while (names.next()) |name| _ = ns.aliases.remove(name.*);
     return false;
+}
+
+/// The `kova_` names the runtime at `path` defines: an archive's by its index (macOS's install),
+/// else an object's (Linux's install, or one compiled here, whose sanitizer's own names, as
+/// `___asan_globals_registered`, each object of the program defines too).
+fn runtimeSymbols(a: Allocator, io: Io, path: []const u8, archive: bool) ![]const object_symbols.Symbol {
+    const bytes = try Io.Dir.cwd().readFileAlloc(io, path, a, .unlimited);
+    var defined: std.ArrayList(object_symbols.Symbol) = .empty;
+    if (archive) {
+        const parsed = @import("../native/ar.zig").open(a, bytes) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.InvalidRuntime,
+        };
+        for (parsed.index) |entry| if (std.mem.eql(u8, entry.name.scope, "C") and own(entry.name.spelling)) try defined.append(a, .{ .name = entry.name.spelling, .kind = .strong });
+        return defined.items;
+    }
+    const symbols = object_symbols.object(a, bytes) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidObject => return error.InvalidRuntime,
+    };
+    for (symbols) |s| if (s.kind != .undefined and own(s.name)) try defined.append(a, s);
+    return defined.items;
+}
+
+fn own(name: []const u8) bool {
+    return std.mem.startsWith(u8, name, "kova_");
 }
 
 /// `std`'s C the program links, `objs`, as one `Defining` for each module whose C it calls
@@ -427,33 +452,45 @@ fn headerClash(a: Allocator, diags: *diag.List, h: C.CHeader, at: @import("../c_
     };
 }
 
+/// The runtime object the host Linux's system link takes, as the install carries it
+/// (`precompiled.gnu`), built for the build's mode, I/O backend and checking heap, or for a
+/// library, by Zig, so the host's C compiler compiles no runtime; null once it reports that
+/// the install lacks it.
+fn gnuRuntime(a: Allocator, io: Io, out: *Io.Writer, target: Target, c_build: cflags.Build) !?[]const u8 {
+    const precompiled = @import("../precompiled.zig");
+    const bin = std.fs.path.dirname(try std.process.executablePathAlloc(io, a)).?;
+    const variant: precompiled.Variant = if (c_build.library) .library else if (c_build.checked_heap) .checked_heap else .program;
+    const backend: precompiled.IoBackend = if (c_build.io_auto) .auto else .threads;
+    const path = try std.fs.path.join(a, &.{ bin, precompiled.gnu.runtime(target.arch, if (c_build.release) .release else .dev, backend, variant) });
+    Io.Dir.cwd().access(io, path, .{}) catch {
+        try out.print("error: the installed runtime for {f} is missing (`{s}`): reinstall kova\n", .{ target, path });
+        return null;
+    };
+    return path;
+}
+
 /// A program or a library for macOS: built on a Mac, whose C driver (`cc`, Apple's Clang)
 /// compiles its C and links through Apple's `ld`, with the runtime and `std`'s C as the
 /// install's archives (`precompiled.darwin`), not compiled per build. Apple's linker signs it
 /// ad hoc, as an arm64 Mac requires to run it. A sanitized build takes neither archive, whose
 /// objects aren't instrumented and whose runtime has a heap of its own no sanitizer sees: it
-/// compiles both per build, as on Linux.
+/// compiles both per build, as Linux's sanitized builds do.
 const Darwin = struct {
     runtime: []const u8,
     std_c: []const u8,
 
     /// Null once it reports why it can't: not on a Mac, or an install without the archives.
     /// Under the checking heap the runtime is the archive built with it on from the first
-    /// allocation, as Linux's system link compiles it, since C constructors may call Kova
-    /// before `main`. A library's is the archive built for one, with no start-up, which
-    /// has no twin under the checking heap.
+    /// allocation, as on Linux (`gnuRuntime`), since C constructors may call Kova before
+    /// `main`. A library's is the archive built for one, with no start-up.
     fn of(a: Allocator, io: Io, out: *Io.Writer, target: Target, cross: bool, release: bool, runtime: NativeRuntime, library: bool) !?Darwin {
         if (cross) {
             try out.print("error[not-supported]: a program with C for {f} links with Apple's linker, on a Mac: build it there; kova here builds programs of pure Kova for {f}\n", .{ target, target });
             return null;
         }
-        if (library and runtime == .checked_heap) {
-            try out.print("error[not-supported]: kova builds no C library for {f} under the checking heap: build it without `{s}`\n", .{ target, native_protocol.checked_heap });
-            return null;
-        }
         const darwin = @import("../precompiled.zig").darwin;
         const bin = std.fs.path.dirname(try std.process.executablePathAlloc(io, a)).?;
-        const variant: darwin.Variant = if (library) .library else if (runtime == .checked_heap) .checked_heap else .program;
+        const variant: @import("../precompiled.zig").Variant = if (library) .library else if (runtime == .checked_heap) .checked_heap else .program;
         const d: Darwin = .{
             .runtime = try std.fs.path.join(a, &.{ bin, darwin.runtime(if (release) .release else .dev, variant) }),
             .std_c = try std.fs.path.join(a, &.{ bin, darwin.std_c }),

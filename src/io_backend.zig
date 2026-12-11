@@ -30,10 +30,10 @@ pub const Refusal = enum {
     /// A sanitizer or stack instrumentation the fiber switch can't run under.
     flags,
 
-    /// The refusal among `symbols`, the runtime object's, under the names `ns` gives them.
-    pub fn of(symbols: []const @import("object_symbols.zig").Symbol, ns: @import("c_namespace.zig").Namespace) ?Refusal {
+    /// The refusal among `symbols`, the runtime object's.
+    pub fn of(symbols: []const @import("object_symbols.zig").Symbol) ?Refusal {
         for (symbols) |s| inline for (comptime std.enums.values(Refusal)) |r| {
-            if (std.mem.eql(u8, s.name, ns.private("kova_io_refused_" ++ @tagName(r)))) return r;
+            if (std.mem.eql(u8, s.name, "kova_io_refused_" ++ @tagName(r))) return r;
         };
         return null;
     }

@@ -157,9 +157,10 @@ pub const Build = struct {
         return std.mem.concat(a, []const u8, &.{ try b.link(a), &support, b.hidden() });
     }
 
-    /// The runtime, compiled per build on Linux: hidden always, so a library exports its
-    /// `c.h`'s functions alone. The heap's mode is set in the runtime's own unit, not by a
-    /// start-up hook of the executable.
+    /// The runtime, where a build compiles it (under a sanitizer, or for another Linux; else the
+    /// install carries it, built by `build.zig` with these flags but the compiler's): hidden
+    /// always, so a library exports its `c.h`'s functions alone. The heap's mode is set in the
+    /// runtime's own unit, not by a start-up hook of the executable.
     pub fn runtime(b: Build, a: std.mem.Allocator) ![]const []const u8 {
         return std.mem.concat(a, []const u8, &.{
             try b.link(a),                                                  &support,
