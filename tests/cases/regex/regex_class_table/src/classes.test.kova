@@ -28,7 +28,143 @@ const PATTERNS: [_]String = [
     r"[\x{400}\x{440}\x{47F}\x{4BF}]",
     // Assertions that set a line feed and the word characters apart.
     r"(?m)^\b\w+é$",
+    // Unicode's word characters the only ones apart from 0x80 up: a table made once.
+    r"\b[0-9A-Za-z_]+\b",
+    r"\w+",
+    r"[\w-]+\W",
 ]
+
+// Patterns whose classes from 0x80 up are Unicode's word characters and the rest, and others.
+const WORD_SPLIT: [_]String = [
+    r"\berror\b",
+    r"\B\d",
+    r"\w+",
+    r"\b\w+\b",
+    r"[\w-]+\W",
+    r"\W",
+    r"[^\w]",
+    r"[^\W]",
+    r"(?i)\w",
+    r"\b.",
+    r"(?-u:\b)\w",
+]
+// Sets past ASCII that hold one code point more or fewer than the word characters, among them
+// those case folding adds to an ASCII letter (`ſ` to `s`, the Kelvin sign to `k`).
+const NOT_WORD_SPLIT: [_]String = [
+    "a",
+    r"(?-u:\b)a",
+    r"\w+\s+\w+",
+    r"\bé",
+    r"\w\pS",
+    r"[\w€]",
+    r"[\w\x{80}]",
+    r"[\w\x{10FFFF}]",
+    r"\b\pL",
+    r"(?i)\bk\b",
+    r"(?i)\bs\b",
+]
+
+test "classes from 0x80 up that are the word characters' and the rest take the table made of them" {
+    for pattern in WORD_SPLIT {
+        let re: regex::Regex = regex::Regex.new(pattern)
+        let split: bool = re.prog.alphabet.word_ranges.len() != 0
+        testing::expect_eq("${pattern}: ${split}", "${pattern}: true")
+    }
+    for pattern in NOT_WORD_SPLIT {
+        let re: regex::Regex = regex::Regex.new(pattern)
+        let split: bool = re.prog.alphabet.word_ranges.len() != 0
+        testing::expect_eq("${pattern}: ${split}", "${pattern}: false")
+    }
+}
+
+// Patterns that take the table, each beside a pattern that matches the same and doesn't: its
+// alternative of U+10FFFF sets that code point apart, which no text below has three of. In most,
+// ASCII's classes are numbered before the two kinds from 0x80 up would be (`\n` in `\b.`).
+const ON_TABLE: [_]String = [
+    r"\b.",
+    r"\B[^a]",
+    r"\w+",
+    r"\W+\b",
+    r"\b[a-z]+\b",
+    r"(\w)(\W)",
+    r"(?m)^\w+$",
+]
+
+test "patterns that take the table match as they do off it, at every end of the word characters' ranges" {
+    // Each first and last code point of the word characters' ranges and the one beside it, ASCII
+    // and broken UTF-8.
+    var pieces: List<String> = List<String>.new()
+    for piece in [_]String([
+        "a",
+        "_",
+        " ",
+        "\n",
+        "\xFF",
+        "\xF0\x90",
+        "\xED\xA0\x80",
+        "\u{10FFFF}",
+    ]) {
+        pieces->push(piece.clone())
+    }
+    let word: List<u32> = regex::u32_words(regex::WORD_RANGES)
+    var i: usize = 0
+    for i < word.len() {
+        for r in [_]u32([word[i] - 1, word[i], word[i + 1], word[i + 1] + 1]) {
+            if r >= 0x80 && r <= 0x10FFFF && (r < 0xD800 || r > 0xDFFF) {
+                var s: String = ""
+                utf8::push(mut s, r)
+                pieces->push(own s)
+            }
+        }
+        i += 2
+    }
+    var texts: List<String> = List<String>.new()
+    for piece in pieces {
+        texts->push("a${piece}b")
+        texts->push(" ${piece} ")
+    }
+    var rng: random::PredictableGenerator = random::PredictableGenerator.new(20261212)
+    for _ in 0..<1000 {
+        var s: String = ""
+        for _ in 0..<(1 + rng->below(usize(8))) {
+            s->append(pieces[rng->below(pieces.len())])
+        }
+        texts->push(own s)
+    }
+    for pattern in ON_TABLE {
+        let re: regex::Regex = regex::Regex.new(pattern)
+        let off: regex::Regex = regex::Regex.new("(?:${pattern})|\\x{10FFFF}{3}")
+        testing::expect(re.prog.alphabet.word_ranges.len() != 0)
+        testing::expect(off.prog.alphabet.word_ranges.len() == 0)
+        for text in texts {
+            let got: String = "${spans(re, text)} ${groups(re, text)} ${re.found_in(text)}"
+            let want: String = "${spans(off, text)} ${groups(off, text)} ${off.found_in(text)}"
+            if got != want {
+                testing::expect_eq(
+                    "${pattern} on ${text:?}: ${got}",
+                    "${pattern} on ${text:?}: ${want}",
+                )
+            }
+        }
+    }
+}
+
+// The first match's groups 1 and 2.
+fn groups(re: regex::Regex, s: String) String {
+    let g: ?regex::Groups = re.first_groups(s)
+    if g == null {
+        return "none"
+    }
+    return "${g.table.g1} ${g.table.g2}"
+}
+
+fn spans(re: regex::Regex, s: String) String {
+    var out: String = ""
+    for m in re.all_matches(s) {
+        out->append("${m.start}-${m.end} ")
+    }
+    return out
+}
 
 test "the table and the inline decoding agree with the search and the decoder" {
     for pattern in PATTERNS {

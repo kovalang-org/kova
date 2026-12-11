@@ -644,6 +644,7 @@ def render_regex(t):
                       '// adds nothing to it.')):
         s, e = spans[(key,)]
         out.append(f'// {doc}\nconst {key.upper()}: Table = Table{{ start: {s}, end: {e} }}\n\n')
+    out.append(render_word_blocks(t['word']))
     keys = sorted(named)
     out.append('// A category or a script by its canonical name, and the code points it adds under case\n')
     out.append('// folding (an empty fold: none, and it isn\'t folded).\n')
@@ -668,6 +669,36 @@ def render_regex(t):
     out.append(f'const SIMPLE_FOLD: String = {blob(w for pair in fold for w in pair)}\n\n')
     out.append(f'const RANGES: String = {blob(w for r in ranges for w in r)}\n')
     return ''.join(out)
+
+
+def render_word_blocks(word):
+    """`WORD` from 0x80 to 0xFFFF as a regex alphabet's table of blocks (`build_alphabet`), its
+    word characters class 1 and the rest class 0."""
+    inside = bytearray(0x10000)
+    for lo, hi in word:
+        for c in range(lo, min(hi, 0xFFFF) + 1):
+            inside[c] = 1
+    first_high = next(c for c in range(0x80, 0x10000) if inside[c])
+    # Blocks 0 and 1 all one class, then each other block of 64 code points once.
+    blocks = [bytes(64), bytes([1] * 64)]
+    block_at = []
+    for k in range(0x10000 // 64):
+        block = bytes(inside[k * 64:k * 64 + 64]) if k >= 2 else bytes(64)
+        if block not in blocks:
+            blocks.append(block)
+        block_at.append(blocks.index(block) * 64)
+    flat = [w for r in word for w in r]
+    return ('// `WORD`\'s words, four bytes each, least significant first, for a set of `\\w` and an alphabet\n'
+            '// that sets the word characters apart to copy whole.\n'
+            f'const WORD_RANGES: String = {literal(width_bytes(flat, 4))}\n\n'
+            '// The classes from 0x80 to 0xFFFF of an alphabet that sets only `WORD`\'s code points apart\n'
+            '// there, a word character in class 1 and the rest in class 0, as `Alphabet`\'s `block_at` and\n'
+            '// `blocks`: words of two bytes, least significant first. Blocks 0 and 1 are all class 0 and all\n'
+            '// class 1.\n'
+            f'const WORD_BLOCK_AT: String = {literal(width_bytes(block_at, 2))}\n'
+            f'const WORD_BLOCKS: String = {literal(b"".join(width_bytes(b, 2) for b in blocks))}\n\n'
+            '// The first word character from 0x80 up.\n'
+            f'const WORD_FIRST_HIGH: u32 = 0x{first_high:X}\n\n')
 
 
 def render(t):

@@ -6,6 +6,7 @@
 // cost nothing as it runs.
 import std::math
 import std::os
+import std::ptr
 import std::utf8
 
 // A class's flags, and those of the text's edges, which assertions read: a word character by
@@ -27,15 +28,21 @@ struct Alphabet {
     // The class of each ASCII code point.
     ascii: List<u32>,
     // Classes of the code points from 0x80 up: `hi_class[k]` from `hi_starts[k]` to the next
-    // start. `hi_starts[0]` is 0x80.
+    // start. `hi_starts[0]` is 0x80. Where `word_ranges` isn't empty, the classes there are
+    // Unicode's word characters' (`WORD`), 1, and the rest's, 0: `hi_class` is `[0, 1]` and
+    // `hi_starts` empty.
     hi_starts: List<u32>,
     hi_class: List<u32>,
+    // Unicode's word characters' ranges, first and last code points, where they are the only
+    // code points apart from 0x80 up; else empty.
+    word_ranges: List<u32>,
     // The same classes from 0x80 to 0xFFFF, read in one step: the class of `r` is
     // `blocks[block_at[r >> 6] + (r & 63)]`. The 64 code points from `r & ~63` are a block; a
     // block all of one class is stored once for its class, and a block of more classes equal to
-    // the last such block stored shares it. A `u16` holds every class there: classes are numbered
-    // as they are first met going up from 0, one unit at a time, so the class of `r` is `r` at
-    // most.
+    // the last such block stored shares it (where `word_ranges` isn't empty, a table made once,
+    // each block stored once). A `u16` holds every class there: classes are numbered as they are
+    // first met going up from 0, one unit at a time, so the class of `r` is `r` at most (where
+    // `word_ranges` isn't empty, 0 or 1).
     block_at: List<u16>,
     blocks: List<u16>,
     // Each class's CLASS_ flags.
@@ -178,6 +185,12 @@ fn is_three_byte_block(block: u32) bool {
 
 // The class of the code point `r` from 0x80 up, by a search of the classes' starts.
 fn (a: Alphabet).searched_class(r: u32) u32 {
+    if a.word_ranges.len() != 0 {
+        if in_char_class(r, a.word_ranges) {
+            return 1
+        }
+        return 0
+    }
     let starts: []u32 = a.hi_starts
     var lo: usize = 0
     var hi: usize = starts.len()
@@ -275,10 +288,15 @@ fn build_alphabet(
             }
         }
     }
+    // Where the code points from 0x80 up are apart only where Unicode's word characters start
+    // and end (`\berror\b`, `\w+`, `\b\w+\b`), their classes are the two kinds of the stand-ins
+    // below, numbered 0 and 1, and their blocks a table made with `WORD`, copied whole: a
+    // pattern pays nothing for the word characters' 1,634 bounds.
+    let word_split: bool = splits_as_word(sets, need_word)
     // Unicode's word characters, a set like the pattern's own where `\b` or `\B` reads them,
     // and one the pattern doesn't already split the code points by (`\b\w+\b`).
     var word: List<u32> = List<u32>.new()
-    if need_word {
+    if need_word && !word_split {
         append_table(mut word, WORD)
         for set in sets {
             if splits_alike(set, word) {
@@ -297,23 +315,25 @@ fn build_alphabet(
     // A long set the pattern has twice (`\w+\s+\w+`) splits the code points as its first copy:
     // its bounds and its mark would only repeat that copy's.
     var again: List<bool> = List<bool>.filled(sets.len(), false)
-    for j, set in sets {
-        if set.len() >= LONG_SET {
-            for i in 0..<j {
-                if sets[i].len() == set.len() && !again[i] && sets[i] == set {
-                    again[j] = true
-                    break
+    if !word_split {
+        for j, set in sets {
+            if set.len() >= LONG_SET {
+                for i in 0..<j {
+                    if sets[i].len() == set.len() && !again[i] && sets[i] == set {
+                        again[j] = true
+                        break
+                    }
                 }
             }
+            if again[j] {
+                each->push(0)
+            } else {
+                each->push(high_bounds(mut bounds, set))
+            }
         }
-        if again[j] {
-            each->push(0)
-        } else {
-            each->push(high_bounds(mut bounds, set))
-        }
+        each->push(high_bounds(mut bounds, word))
+        sort_bounds(mut bounds)
     }
-    each->push(high_bounds(mut bounds, word))
-    sort_bounds(mut bounds)
     var kept: usize = 1
     for k in 1..<bounds.len() {
         if bounds[k] != bounds[kept - 1] {
@@ -334,6 +354,16 @@ fn build_alphabet(
             two_kinds = false
         }
     }
+    // The first code point of the second kind.
+    let second_kind: u32
+    if word_split {
+        two_kinds = true
+        second_kind = WORD_FIRST_HIGH
+    } else if two_kinds {
+        second_kind = bounds[1]
+    } else {
+        second_kind = 0
+    }
     var stand_ins: List<List<u32>> = List<List<u32>>.new()
     var word_in: List<u32> = List<u32>.new()
     let two: [2]u32 = [0x80, 0x81]
@@ -342,9 +372,13 @@ fn build_alphabet(
     let hi: []u32
     if two_kinds {
         for set in sets {
-            stand_ins->push(stand_in(set, bounds[1]))
+            stand_ins->push(stand_in(set, second_kind))
         }
-        word_in = stand_in(word, bounds[1])
+        if !word_split {
+            word_in = stand_in(word, second_kind)
+        } else if need_word {
+            word_in = word_stand_in()
+        }
         marked = stand_ins
         word_marked = word_in
         hi = two
@@ -457,15 +491,30 @@ fn build_alphabet(
         k = end
     }
     let num_classes: u32 = u32(firsts.len())
+    var word_ranges: List<u32> = List<u32>.new()
+    // Each class's number: its place in `firsts`, but where the word characters split the code
+    // points from 0x80 up, whose two kinds take 0 and 1.
+    var number: List<u32> = List<u32>.new()
+    for c in 0..<num_classes {
+        number->push(c)
+    }
     if two_kinds {
-        // The bounds back, each starting the other kind's class, and the second kind's flags
-        // from a code point of its own.
+        // The second kind's flags from a code point of its own.
         let kinds: [2]u32 = [hi_class[0], hi_class[1]]
-        flags[usize(kinds[1])] = class_flags(bounds[1], need_word)
-        hi_starts = bounds.clone()
-        hi_class->clear()
-        for j in 0..<bounds.len() {
-            hi_class->push(kinds[j % 2])
+        flags[usize(kinds[1])] = class_flags(second_kind, need_word)
+        if word_split {
+            number_kinds_first(kinds, mut number, mut ascii, mut flags)
+            hi_starts->clear()
+            hi_class[0] = 0
+            hi_class[1] = 1
+            word_ranges = u32_words(WORD_RANGES)
+        } else {
+            // The bounds back, each starting the other kind's class.
+            hi_starts = bounds.clone()
+            hi_class->clear()
+            for j in 0..<bounds.len() {
+                hi_class->push(kinds[j % 2])
+            }
         }
     }
 
@@ -484,7 +533,7 @@ fn build_alphabet(
         for i < set.len() {
             at = lower_bound_from(firsts_seen, set[i], at)
             for at < firsts_seen.len() && firsts_seen[at] <= set[i + 1] {
-                taken->push(u32(at))
+                taken->push(number[at])
                 at += 1
             }
             i += 2
@@ -501,15 +550,12 @@ fn build_alphabet(
         } else if n == 1 {
             set_insts->push(Inst{ op: InstOp.RuneClass, out: 0, arg: taken[0] })
         } else if n == usize(num_classes) - 1 {
-            // The one class left out: the first that isn't at its own place in `taken`.
-            var one: u32 = u32(n)
-            for j in 0..<n {
-                if taken[j] != u32(j) {
-                    one = u32(j)
-                    break
-                }
+            // The one class left out: what the classes' numbers sum to less those taken.
+            var left: u64 = u64(num_classes) * u64(n) / 2
+            for c in taken {
+                left -= u64(c)
             }
-            set_insts->push(Inst{ op: InstOp.RuneNotClass, out: 0, arg: one })
+            set_insts->push(Inst{ op: InstOp.RuneNotClass, out: 0, arg: u32(left) })
         } else {
             bytes += words * 8
             if bytes > MAX_PROGRAM_BYTES {
@@ -534,18 +580,28 @@ fn build_alphabet(
             insts[pc].arg = made.arg
         }
     }
-    var block_at: List<u16> = List<u16>.filled(BLOCKS, 0)
-    var grown: List<u16> = List<u16>.new()
-    fill_blocks(hi_starts, hi_class, num_classes, mut block_at, mut grown)
-    // The pattern keeps them: no room past them.
-    var blocks: List<u16> = List<u16>.new()
-    blocks->reserve(grown.len())
-    let made: []u16 = grown
-    blocks->append(made)
+    let block_at: List<u16>
+    let blocks: List<u16>
+    if word_split {
+        block_at = u16_words(WORD_BLOCK_AT)
+        blocks = u16_words(WORD_BLOCKS)
+    } else {
+        var at: List<u16> = List<u16>.filled(BLOCKS, 0)
+        var grown: List<u16> = List<u16>.new()
+        fill_blocks(hi_starts, hi_class, num_classes, mut at, mut grown)
+        // The pattern keeps them: no room past them.
+        var kept_blocks: List<u16> = List<u16>.new()
+        kept_blocks->reserve(grown.len())
+        let made: []u16 = grown
+        kept_blocks->append(made)
+        block_at = own at
+        blocks = own kept_blocks
+    }
     return Alphabet{
         ascii: own ascii,
         hi_starts: own hi_starts,
         hi_class: own hi_class,
+        word_ranges: own word_ranges,
         block_at: own block_at,
         blocks: own blocks,
         flags: own flags,
@@ -825,6 +881,134 @@ fn splits_alike(a: []u32, b: []u32) bool {
     append_negated_class(mut negated, b)
     let n: []u32 = negated
     return a == n
+}
+
+// `stand_in` of `WORD`: its ASCII, and the second kind.
+fn word_stand_in() List<u32> {
+    var out: List<u32> = List<u32>.new()
+    let ascii_word: []u32 = ASCII_WORD_RANGES
+    out->append(ascii_word)
+    append_range(mut out, 0x81, MAX_RUNE)
+    return out
+}
+
+// Numbers the classes `kinds` 0 and 1 by two exchanges, in `number` (each class's number,
+// all its own), `ascii` and `flags`: the class numbered 0 takes the first kind's number, then
+// the class numbered 1 the second's.
+fn number_kinds_first(
+    kinds: [2]u32,
+    number: mut List<u32>,
+    ascii: mut List<u32>,
+    flags: mut List<u8>,
+) {
+    number[usize(kinds[0])] = 0
+    number[0] = kinds[0]
+    var one: usize = 0
+    for number[one] != 1 {
+        one += 1
+    }
+    number[one] = number[usize(kinds[1])]
+    number[usize(kinds[1])] = 1
+    for x in 0..<ASCII_UNITS {
+        ascii[x] = number[usize(ascii[x])]
+    }
+    let was: List<u8> = flags.clone()
+    for c in 0..<was.len() {
+        flags[usize(number[c])] = was[c]
+    }
+}
+
+// Whether the code points from 0x80 up are apart only where Unicode's word characters start
+// and end: `\b` or `\B` reads them (`need_word`) or a set holds them alone there or all but them,
+// and no set splits the code points there elsewhere.
+fn splits_as_word(sets: []List<u32>, need_word: bool) bool {
+    // First by each set's first bound there, which tells most other sets apart at once (`\s`'s
+    // is U+0085), then by all of them.
+    var splits: bool = false
+    for set in sets {
+        let first: u32 = first_high_bound(set)
+        if first != NO_BOUND && first != WORD_FIRST_HIGH {
+            return false
+        }
+        splits = splits || first != NO_BOUND
+    }
+    if !splits {
+        return need_word
+    }
+    // A set of `\w`, the commonest, is `WORD` itself.
+    let word: List<u32> = u32_words(WORD_RANGES)
+    var bounds: List<u32> = List<u32>.new()
+    for set in sets {
+        if set == word {
+            continue
+        }
+        bounds->clear()
+        if high_bounds(mut bounds, set) != 0 && !word_bounds(bounds) {
+            return false
+        }
+    }
+    return true
+}
+
+// No bound: a set that doesn't split the code points from 0x80 up.
+const NO_BOUND: u32 = 0xFFFFFFFF
+
+// The first of `high_bounds` of the set `set`, or `NO_BOUND`.
+fn first_high_bound(set: []u32) u32 {
+    var i: usize = 0
+    for i < set.len() {
+        if set[i] > 0x80 {
+            return set[i]
+        }
+        if set[i + 1] >= 0x80 && set[i + 1] < MAX_RUNE {
+            return set[i + 1] + 1
+        }
+        i += 2
+    }
+    return NO_BOUND
+}
+
+// Whether `bounds` are the high units' starts of `WORD` (`high_bounds`).
+fn word_bounds(bounds: []u32) bool {
+    var k: usize = 0
+    var i: usize = usize(WORD.start)
+    for i < usize(WORD.end) {
+        let lo: u32 = table_word(RANGES, i)
+        let hi: u32 = table_word(RANGES, i + 1)
+        if lo > 0x80 {
+            if k == bounds.len() || bounds[k] != lo {
+                return false
+            }
+            k += 1
+        }
+        if hi >= 0x80 && hi < MAX_RUNE {
+            if k == bounds.len() || bounds[k] != hi + 1 {
+                return false
+            }
+            k += 1
+        }
+        i += 2
+    }
+    return k == bounds.len()
+}
+
+// The words of two bytes of `s`, least significant first, as a list: copied whole, as the
+// machines a program runs on store a word so.
+fn u16_words(s: String) List<u16> {
+    let n: usize = s.len() / 2
+    var out: List<u16> = List<u16>.filled(n, 0)
+    let to: Ptr<u8> = ptr::cast(ptr::of(mut out[0]))
+    ptr::copy(to, ptr::of(s[0]), 2 * n)
+    return out
+}
+
+// `u16_words` of words of four bytes.
+fn u32_words(s: String) List<u32> {
+    let n: usize = s.len() / 4
+    var out: List<u32> = List<u32>.filled(n, 0)
+    let to: Ptr<u8> = ptr::cast(ptr::of(mut out[0]))
+    ptr::copy(to, ptr::of(s[0]), 4 * n)
+    return out
 }
 
 // The high units' starts of the set `set`, onto `hi`: each range's start from 0x80 up, and the
