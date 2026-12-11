@@ -133,7 +133,14 @@ const Simplify = struct {
     safe_fits: []?bool,
     /// Set only with `known-joins`. Whether a join may be skipped does not
     /// depend on the incoming edge: one verdict per block.
-    skippable: []?bool,
+    skippable: []?Skip,
+    /// Set only with `known-joins`, filled at the first join whose values
+    /// are used past it: per value, where its uses outside its own block
+    /// lie (`Under`).
+    under: []Under,
+    under_done: bool = false,
+    /// A join's verdict is `blocked` (`resolveBlocked`).
+    any_blocked: bool = false,
     places: Places,
     loads: std.ArrayList(PlaceLoad) = .empty,
     items: std.ArrayList(PlaceItem) = .empty,
@@ -171,7 +178,8 @@ const Simplify = struct {
                 try a.alloc(?bool, g.blocks.items.len)
             else
                 &.{},
-            .skippable = if (parts.@"known-joins") try a.alloc(?bool, g.blocks.items.len) else &.{},
+            .skippable = if (parts.@"known-joins") try a.alloc(?Skip, g.blocks.items.len) else &.{},
+            .under = if (parts.@"known-joins") try a.alloc(Under, g.types.items.len) else &.{},
             .available = try a.alloc([]const Available, g.blocks.items.len),
         };
         for (s.rep, 0..) |*r, i| r.* = @fromBackingInt(@intCast(i));
@@ -979,6 +987,7 @@ const Simplify = struct {
             .jump => |e| s.jumpFrom(b, e.to, e.args),
             else => |term| term,
         };
+        try s.resolveBlocked();
         for (s.ix.rpo) |b| {
             if (!sameTerm(s.g.basic(b).term.?, s.terms[n(b)].?)) s.edits += 1;
         }
@@ -1054,34 +1063,137 @@ const Simplify = struct {
     }
 
     const EdgeTest = struct { cond: G.Value, yes: bool };
+    /// May a known edge skip the join: `tests`, its test can be decided on
+    /// an edge; `yes`/`no`, for that arm. `outside`: its definitions are
+    /// used past it, `yes`/`no` set only once `sided`, at the first edge that
+    /// decides the test. `blocked`: an edge knew an arm it could not skip to.
+    const Skip = struct { tests: bool = false, yes: bool = false, no: bool = false, outside: bool = false, sided: bool = false, blocked: bool = false };
+    /// Where the uses of a value outside its test lie (`Test`): `inside`,
+    /// none there; `yes`/`no`, all under that arm of the test's branch.
+    const Under = struct {
+        inside: bool = true,
+        yes: bool = true,
+        no: bool = true,
+
+        const nowhere: Under = .{ .inside = false, .yes = false, .no = false };
+
+        fn within(x: Under, y: Under) Under {
+            return .{ .inside = x.inside and y.inside, .yes = x.yes and y.yes, .no = x.no and y.no };
+        }
+    };
     const max_test_ops = 12;
+
+    /// The blocks a test runs through from a block: it, then each block
+    /// that only the one before enters, by a jump without arguments (a join
+    /// promotion split from the test of its value), the last one ending in
+    /// anything else.
+    const Test = struct {
+        blocks: [max_steps]G.Block = undefined,
+        len: usize = 0,
+
+        fn of(s: *const Simplify, from: G.Block) Test {
+            var c: Test = .{};
+            var at = from;
+            while (true) {
+                c.blocks[c.len] = at;
+                c.len += 1;
+                const term = s.g.basic(at).term.?;
+                if (term != .jump or term.jump.args.len != 0 or c.len == max_steps) return c;
+                at = term.jump.to;
+                if (at == from or s.ix.preds(at).len != 1) return c;
+            }
+        }
+
+        fn last(c: *const Test) G.Block {
+            return c.blocks[c.len - 1];
+        }
+
+        fn find(c: *const Test, b: G.Block) ?usize {
+            return std.mem.indexOfScalar(G.Block, c.blocks[0..c.len], b);
+        }
+    };
 
     /// Only thread original ordinary edges. Tests never create arguments or
     /// jump to a check successor; the chosen arm was already a branch target.
     fn threadTest(s: *Simplify, from: G.Block, to: G.Block, args: []const G.Value, taken: ?EdgeTest) G.Block {
-        const basic = s.g.basic(to);
-        if (basic.count > max_test_ops or basic.term.? != .branch or s.ix.header[n(to)] or s.ix.preds(to).len < 2) return to;
+        if (s.ix.header[n(to)] or s.ix.preds(to).len < 2) return to;
         return s.threadKnown(from, to, args, taken) orelse to;
     }
 
     noinline fn threadKnown(s: *Simplify, from: G.Block, to: G.Block, args: []const G.Value, taken: ?EdgeTest) ?G.Block {
-        const basic = s.g.basic(to);
-        const br = basic.term.?.branch;
         // Most joins define a value used after them: settle that once per
         // join before evaluating the test on each incoming edge.
         const known = &s.skippable[n(to)];
-        if (known.* == null) known.* = s.skippableJoin(to);
-        if (!known.*.?) return null;
-        const query: Join = .{ .s = s, .from = from, .to = to, .args = args, .taken = taken };
-        const bits = query.bits(br.cond, max_steps) orelse return null;
+        if (known.* == null) known.* = s.skippableJoin(to, false);
+        if (!known.*.?.tests) return null;
+        const chain: Test = .of(s, to);
+        const br = s.g.basic(chain.last()).term.?.branch;
+        const query: Join = .{ .s = s, .from = from, .chain = &chain, .args = args, .taken = taken };
+        const yes = (query.bits(br.cond, max_steps) orelse return null) & 1 != 0;
+        // Where the values used past the join are used costs a walk of the
+        // body: only once an edge decides its test.
+        if (known.*.?.outside and !known.*.?.sided) known.* = s.skippableJoin(to, true);
+        if (!(if (yes) known.*.?.yes else known.*.?.no)) {
+            known.*.?.blocked = true;
+            s.any_blocked = true;
+            return null;
+        }
         s.counts.threaded += 1;
-        return if (bits & 1 != 0) br.yes else br.no;
+        return if (yes) br.yes else br.no;
+    }
+
+    /// A join that edges reached knowing their arm but could not skip, its
+    /// values being used under that arm, tests nothing when every edge
+    /// still reaching it takes the same arm: the optional an inlined lookup
+    /// returns, absent edges threaded past it, present ones left. Edges are
+    /// the decided ones, from every input block: one from a block no longer
+    /// reached only keeps the test.
+    fn resolveBlocked(s: *Simplify) A.Error!void {
+        if (!s.any_blocked) return;
+        const Seen = enum(u8) { blocked, none, yes, no, mixed };
+        const seen = try s.a.alloc(Seen, s.g.blocks.items.len);
+        for (seen, s.skippable) |*at, known| at.* = if (known != null and known.?.blocked) .blocked else .none;
+        for (s.ix.rpo) |b| {
+            const term = s.terms[n(b)].?;
+            var buf: [2]G.Block = undefined;
+            for (Ix.successors(term, &buf)) |to| {
+                const at = &seen[n(to)];
+                if (at.* == .none or at.* == .mixed) continue;
+                const chain: Test = .of(s, to);
+                const query: Join = switch (term) {
+                    .jump => |e| .{ .s = s, .from = b, .chain = &chain, .args = e.args, .taken = null },
+                    .branch => |br| if (br.yes != br.no)
+                        .{ .s = s, .from = b, .chain = &chain, .args = &.{}, .taken = .{ .cond = s.value(br.cond), .yes = to == br.yes } }
+                    else {
+                        at.* = .mixed;
+                        continue;
+                    },
+                    else => {
+                        at.* = .mixed;
+                        continue;
+                    },
+                };
+                const bits = query.bits(s.g.basic(chain.last()).term.?.branch.cond, max_steps) orelse {
+                    at.* = .mixed;
+                    continue;
+                };
+                const arm: Seen = if (bits & 1 != 0) .yes else .no;
+                at.* = if (at.* == .blocked or at.* == arm) arm else .mixed;
+            }
+        }
+        for (seen, 0..) |arm, k| {
+            if (arm != .yes and arm != .no) continue;
+            const last = Test.of(s, @fromBackingInt(@intCast(k))).last();
+            const br = s.g.basic(last).term.?.branch;
+            s.counts.resolved += 1;
+            s.terms[n(last)] = s.jumpFrom(last, if (arm == .yes) br.yes else br.no, &.{});
+        }
     }
 
     const Join = struct {
         s: *const Simplify,
         from: G.Block,
-        to: G.Block,
+        chain: *const Test,
         args: []const G.Value,
         taken: ?EdgeTest,
 
@@ -1093,8 +1205,9 @@ const Simplify = struct {
             if (ty != .bool_ and (ty != .int or ty.bytes() > 4)) return null;
             if (s.literal(r)) |k| return k;
             const d = s.ix.def(r).?;
-            if (d.block != j.to) return j.incoming(r);
-            if (d.order == 0) return j.incoming(s.value(j.args[n(r) - s.g.basic(j.to).params.start]));
+            // Only the join has parameters: the blocks after it are entered without arguments.
+            _ = j.chain.find(d.block) orelse return j.incoming(r);
+            if (d.order == 0) return j.incoming(s.value(j.args[n(r) - s.g.basic(j.chain.blocks[0]).params.start]));
             return switch (s.defOp(r).?.*) {
                 .compare => |c| blk: {
                     const t = s.g.ty(c.operands[0]);
@@ -1158,43 +1271,124 @@ const Simplify = struct {
         }
     };
 
-    /// All skipped instructions must be harmless and all definitions
-    /// (including parameters) must be used only inside the skipped block.
-    fn skippableJoin(s: *const Simplify, to: G.Block) bool {
-        const basic = s.g.basic(to);
-        var local: LocalUses = .{ .s = s, .at = to };
-        _ = G.mapTerm(basic.term.?, &local, null) catch unreachable;
-        var rows = std.mem.reverseIterator(s.g.insts.items[basic.start..][0..basic.count]);
-        var index = basic.count;
-        while (rows.next()) |row| {
-            index -= 1;
-            const r = row.result orelse return false;
-            if (s.pinned[n(r)] or local.ops[index] != s.ix.uses[n(r)]) return false;
-            switch (row.op) {
-                .iconst, .slot_addr, .ptr_add, .convert, .select => {},
-                .compare => |c| if (s.g.ty(c.operands[0]).isFloat()) return false,
-                .load => |l| if (s.closedLane(l.pointer, s.g.ty(r).bytes()) == null) return false,
-                else => return false,
+    /// All skipped instructions must be harmless. An edge may skip the join
+    /// for an arm when the test's definitions (including the join's
+    /// parameters) are used only inside it or under the other arm, entered
+    /// only from the test: every path to such a use still runs the test
+    /// after the skipping edge.
+    fn skippableJoin(s: *Simplify, to: G.Block, comptime sides: bool) Skip {
+        const chain: Test = .of(s, to);
+        const term = s.g.basic(chain.last()).term.?;
+        if (term != .branch) return .{};
+        var local: LocalUses = .{ .s = s, .chain = &chain };
+        var total: u32 = 0;
+        for (chain.blocks[0..chain.len], 0..) |b, k| {
+            local.base[k] = total;
+            total += s.g.basic(b).count;
+        }
+        if (total > max_test_ops) return .{};
+        _ = G.mapTerm(term, &local, null) catch unreachable;
+        var past: Under = .{};
+        var k = chain.len;
+        while (k > 0) {
+            k -= 1;
+            const basic = s.g.basic(chain.blocks[k]);
+            var rows = std.mem.reverseIterator(s.g.insts.items[basic.start..][0..basic.count]);
+            var index = local.base[k] + basic.count;
+            while (rows.next()) |row| {
+                index -= 1;
+                const r = row.result orelse return .{};
+                if (s.pinned[n(r)]) return .{};
+                switch (row.op) {
+                    .iconst, .slot_addr, .ptr_add, .convert, .select => {},
+                    .compare => |c| if (s.g.ty(c.operands[0]).isFloat()) return .{},
+                    .load => |l| if (s.closedLane(l.pointer, s.g.ty(r).bytes()) == null) return .{},
+                    else => return .{},
+                }
+                if (local.ops[index] != s.ix.uses[n(r)]) past = past.within(if (sides) s.usedUnder(r) else .nowhere);
+                _ = G.mapOp(row.op, &local, null) catch unreachable;
             }
-            _ = G.mapOp(row.op, &local, null) catch unreachable;
         }
-        for (basic.params.start..basic.params.start + basic.params.len, 0..) |p, k| {
-            if (s.pinned[p] or local.params[k] != s.ix.uses[p]) return false;
+        const params = s.g.basic(to).params;
+        for (params.start..params.start + params.len, 0..) |p, i| {
+            if (s.pinned[p]) return .{};
+            if (local.params[i] != s.ix.uses[p]) past = past.within(if (sides) s.usedUnder(@fromBackingInt(@intCast(p))) else .nowhere);
         }
-        return true;
+        const br = term.branch;
+        const alone = struct {
+            fn arm(ix: *const Ix.Index, j: G.Block, b: G.Block) bool {
+                return b != j and ix.preds(b).len == 1;
+            }
+        }.arm;
+        return .{
+            .tests = true,
+            .yes = past.inside or (past.no and alone(s.ix, to, br.no)),
+            .no = past.inside or (past.yes and alone(s.ix, to, br.yes)),
+            .outside = !past.inside,
+            .sided = sides,
+        };
     }
 
+    /// Where the uses of `v` outside the test from its block lie. One walk
+    /// over the body, at the first need.
+    fn usedUnder(s: *Simplify, v: G.Value) Under {
+        if (!s.under_done) {
+            s.under_done = true;
+            @memset(s.under, .{});
+            var walk: UnderWalk = .{ .s = s, .at = .entry };
+            for (s.ix.rpo) |b| {
+                walk.at = b;
+                const basic = s.g.basic(b);
+                for (s.g.insts.items[basic.start..][0..basic.count]) |*row| _ = G.mapOp(row.op, &walk, null) catch unreachable;
+                _ = G.mapTerm(basic.term.?, &walk, null) catch unreachable;
+            }
+            // A receipt's use is in no block.
+            for (s.g.item_bounds.items) |item| {
+                s.under[n(item.pointer)] = .nowhere;
+                if (item.backing == .descriptor) s.under[n(item.backing.descriptor.base)] = .nowhere;
+            }
+        }
+        return s.under[n(v)];
+    }
+
+    const UnderWalk = struct {
+        s: *Simplify,
+        at: G.Block,
+
+        pub fn value(w: *UnderWalk, v: G.Value) G.Value {
+            const s = w.s;
+            const d = s.ix.def(v) orelse return v;
+            if (d.block == w.at) return v;
+            const chain: Test = .of(s, d.block);
+            if (chain.find(w.at) != null) return v;
+            const u = &s.under[n(v)];
+            u.inside = false;
+            const term = s.g.basic(chain.last()).term.?;
+            if (term == .branch) {
+                u.yes = u.yes and s.ix.dominates(term.branch.yes, w.at);
+                u.no = u.no and s.ix.dominates(term.branch.no, w.at);
+            }
+            return v;
+        }
+
+        pub fn block(_: *UnderWalk, b: G.Block) G.Block {
+            return b;
+        }
+    };
+
+    /// Uses inside a test, by its instructions' positions across its
+    /// blocks and by the join's parameters.
     const LocalUses = struct {
         s: *const Simplify,
-        at: G.Block,
+        chain: *const Test,
+        base: [max_steps]u32 = undefined,
         ops: [max_test_ops]u32 = @splat(0),
         params: [G.max_params]u32 = @splat(0),
 
         pub fn value(u: *LocalUses, v: G.Value) G.Value {
             const d = u.s.ix.def(v).?;
-            if (d.block == u.at) {
-                if (d.order != 0) u.ops[d.order - 1] += 1 else u.params[n(v) - u.s.g.basic(u.at).params.start] += 1;
-            }
+            const k = u.chain.find(d.block) orelse return v;
+            if (d.order != 0) u.ops[u.base[k] + d.order - 1] += 1 else u.params[n(v) - u.s.g.basic(d.block).params.start] += 1;
             return v;
         }
 
@@ -1243,6 +1437,14 @@ const Simplify = struct {
             s.counts.forwarded += 1;
             target = next.to;
             passed = next.args;
+            // The join an empty block passes values to, as from `b`.
+            if (s.parts.@"known-joins" and passed.len != 0) {
+                const known = s.threadTest(b, target, passed, null);
+                if (known != target) {
+                    target = known;
+                    passed = &.{};
+                }
+            }
         }
         return .{ .jump = .{ .to = target, .args = passed } };
     }
@@ -1767,7 +1969,79 @@ test "a known tag threads its join only when nothing between may change it" {
     try testing.expectEqual(@as(?u64, null), try knownTag(.copy_in));
     try testing.expectEqual(@as(?u64, null), try knownTag(.nonzero_fill));
     try testing.expectEqual(@as(?u64, null), try knownTag(.deep));
-    try testing.expectEqual(@as(?u64, null), try knownTag(.used_after));
+    // The tag read is used only under the present arm, which the absent edge skips.
+    try testing.expectEqual(@as(?u64, 0), try knownTag(.used_after));
+}
+
+const Optional = enum { direct, split, used_after, mixed, shared };
+
+/// An inlined lookup's result: a join of a value and a present flag, then
+/// a branch on the flag, the value used under the present arm. `split`
+/// tests the flag in a block of its own after the join, as promotion leaves
+/// it; `used_after` uses the value after the arms meet again; `mixed`
+/// passes an unknown flag on a third edge; `shared` enters the present arm
+/// from the absent one too. The branches left.
+fn optionalJoin(shape: Optional) !usize {
+    var f: Fixture = .init();
+    defer f.deinit();
+    f.parts.@"known-joins" = true;
+    var g = try f.graph(&.{ .bool_, G.word, .bool_ }, G.word);
+    const x: G.Value = @fromBackingInt(1);
+    const hit = try g.block();
+    const miss = try g.block();
+    const other = try g.block();
+    const pick = try g.block();
+    const join = try g.blockWith(&.{ G.word, .bool_ });
+    const tested = if (shape == .split) try g.block() else join;
+    const some = try g.block();
+    const none = try g.block();
+    const after = try g.blockWith(&.{G.word});
+    g.end(.{ .branch = .{ .cond = @fromBackingInt(0), .yes = hit, .no = pick } });
+    g.begin(pick);
+    g.end(.{ .branch = .{ .cond = @fromBackingInt(2), .yes = miss, .no = other } });
+    g.begin(hit);
+    try g.jumpWith(join, &.{ x, try g.emit(.bool_, .{ .iconst = 1 }) });
+    g.begin(miss);
+    try g.jumpWith(join, &.{ try word(&g, 0), try g.emit(.bool_, .{ .iconst = 0 }) });
+    g.begin(other);
+    try g.jumpWith(join, &.{ try word(&g, 0), if (shape == .mixed) try g.emit(.bool_, .{ .compare = .{ .op = .eq, .operands = .{ x, try word(&g, 5) } } }) else try g.emit(.bool_, .{ .iconst = 0 }) });
+    g.begin(join);
+    const value = g.param(join, 0);
+    const present = g.param(join, 1);
+    if (shape == .split) {
+        g.end(.{ .jump = .{ .to = tested } });
+        g.begin(tested);
+    }
+    const flag = try g.emit(.bool_, .{ .compare = .{ .op = .ne, .operands = .{ present, try g.emit(.bool_, .{ .iconst = 0 }) } } });
+    g.end(.{ .branch = .{ .cond = flag, .yes = some, .no = none } });
+    g.begin(some);
+    const one = try word(&g, 1);
+    try g.jumpWith(after, &.{if (shape == .used_after) one else try g.emit(G.word, .{ .arithmetic = .{ .op = .add, .operands = .{ value, one } } })});
+    g.begin(none);
+    if (shape == .shared) {
+        // Not empty, so not forwarded: the flag's branch keeps two targets.
+        _ = try word(&g, 2);
+        g.end(.{ .jump = .{ .to = some } });
+    } else try g.jumpWith(after, &.{try word(&g, 0)});
+    g.begin(after);
+    const last = g.param(after, 0);
+    g.end(.{ .ret = if (shape == .used_after) try g.emit(G.word, .{ .arithmetic = .{ .op = .add, .operands = .{ value, last } } }) else last });
+    const out = (try f.simplified(&g)) orelse g;
+    var branches: usize = 0;
+    for (out.blocks.items) |b| branches += @intFromBool(b.term != null and b.term.? == .branch);
+    return branches;
+}
+
+test "absent edges skip an optional's join and the present one its test" {
+    // The entry's and `pick`'s branches stay; the flag's goes.
+    try testing.expectEqual(@as(usize, 2), try optionalJoin(.direct));
+    try testing.expectEqual(@as(usize, 2), try optionalJoin(.split));
+    // Skipping the join would leave the value undefined after the arms meet.
+    try testing.expectEqual(@as(usize, 3), try optionalJoin(.used_after));
+    // The absent edges still skip it; the unknown one keeps the test.
+    try testing.expectEqual(@as(usize, 3), try optionalJoin(.mixed));
+    // The value is used where the absent arm also leads: no edge skips the join.
+    try testing.expectEqual(@as(usize, 3), try optionalJoin(.shared));
 }
 
 test "a closed slot's store reaches a load across a call; an open slot's does not" {
