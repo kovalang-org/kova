@@ -119,7 +119,9 @@ def values(samples, metric):
 
 
 def chosen(result, lane, reps):
-    """The last series' samples of a lane, or none if the lane failed or a round is missing."""
+    """The last series' samples of a lane, or none if the lane failed or a round is missing. A row that records its
+    own rounds (`reps`: --full times its long rows fewer) is read by those, else by the run's."""
+    reps = result.get('reps', reps)
     series = len(result.get('spread', [])) - 1
     samples = [s for s in result['samples'] if s['lane'] == lane and s['series'] == series]
     if (lane in result.get('excluded', {}) or {lane, 'harness'} & result['errors'].keys()

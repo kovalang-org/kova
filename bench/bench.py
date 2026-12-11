@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import platform
 import shutil
+import signal
 import statistics
 import subprocess as sp
 import sys
@@ -92,6 +93,7 @@ def runtime_references(name, rows, conf, tools, manifest, cache):
     Host state (contention, memory, frequency) moves every lane of a row by a shared factor, up to 3x between
     sessions, and Kova-heap lanes apart from glibc ones. So Kova via C, the score denominator, always runs
     live, and its cached runs gauge that drift; matched C shares the native lane's heap and is never cached.
+    --full leaves matched C out: no published figure reads it, and core_llvm.py times it against Kova's LLVM lanes.
     """
     refs = dict(keys={}, cached={}, live={}, drift={})
     if conf['pair']:
@@ -103,7 +105,7 @@ def runtime_references(name, rows, conf, tools, manifest, cache):
         # qualified C port is registered, so a missing port directory fails its lane rather than dropping it.
         return ['c-handwritten'] * (name in inputs.HANDWRITTEN) + ['go', 'rust'], refs
     lanes = [lane for lane in inputs.REFERENCES
-             if lane in ('clang', 'matched') or inputs.reference_source(name, lane)]
+             if lane == 'clang' or lane == 'matched' and not conf['full'] or inputs.reference_source(name, lane)]
     for lane in lanes:
         if lane == 'matched':
             continue
@@ -272,7 +274,9 @@ def measure(out, key, conf, prep, series):
     path = here / 'result.json'
     if series == 0:
         here.mkdir(parents=True)
-        result = {'samples': [], 'checks': {}, 'errors': {}, 'excluded': {}, 'series': []}
+        long = conf.get('long_rows') and inputs.long_row(key)
+        result = {'samples': [], 'checks': {}, 'errors': {}, 'excluded': {}, 'series': [],
+                  'reps': long[1] if long else conf['reps']}
     else:
         result = read(path)
     record = dict(series=series, load_start=uptime(), memory_start=memory())
@@ -303,7 +307,7 @@ def measure(out, key, conf, prep, series):
         save(path, result)
     valid = [lane for lane in valid if lane not in result['excluded'] and lane not in result['errors']]
     if not conf['smoke'] and (not conf['pair'] or len(valid) == 2):
-        for round_ in range(conf['reps']):
+        for round_ in range(result['reps']):
             # Keep the original rotation even when a lane fails mid-series.
             for lane in pair(valid, round_) if valid else ():
                 if lane in result['errors'] or lane in result['excluded']:
@@ -478,7 +482,8 @@ def report(data, previous):
     for name, row in prep['build_rows'].items():
         dates.update(entry['date'][:10] for entry in row['cached'].values())
         live.extend((name, 'build', inputs.lane_name(lane), reason) for lane, reason in row['live'].items())
-    rounds = (f"{conf['reps']} rounds" + (f", repeated over {NOISY_FULL:.0%} spread" if conf['full'] else '')
+    rounds = (f"{conf['reps']} rounds" + inputs.rounds_note(results, conf['reps'])
+              + (f", repeated over {NOISY_FULL:.0%} spread" if conf['full'] else '')
               if results and not conf['smoke'] else '')
     builds = f"{conf['build_reps']} build round(s)" if data.get('build_results') and not conf['smoke'] else ''
     return '\n\n'.join([
@@ -560,6 +565,21 @@ def timing_cpu():
 def queued(token):
     """A step's command prefix: through heavy.sh's `token` on a shared host, directly on a plain machine."""
     return [HEAVY, token, '--'] if SHARED_HOST else []
+
+
+def wait_for(argv):
+    """Run argv as a child and return its exit status. A SIGINT, SIGTERM or SIGHUP sent to this process is passed on,
+    as it would reach a command that replaced this process. heavy.sh ends its session on any of them, so a
+    terminal's, which reaches both, does no harm twice."""
+    child = sp.Popen(argv)
+    handlers = {sig: signal.signal(sig, lambda sig, _: child.send_signal(sig))
+                for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
+    try:
+        code = child.wait()
+    finally:
+        for sig, handler in handlers.items():
+            signal.signal(sig, handler)
+    return 128 - code if code < 0 else code
 
 
 def run_step(out, conf, prep, step, args):
@@ -701,8 +721,9 @@ def main():
                    help='rewrite bench/RESULTS.md from bench/results/latest.json.gz without running benchmarks')
     p.add_argument('--render-headline', type=Path, metavar='RECEIPT',
                    help='print HEADLINE.md for a --headline receipt without running benchmarks')
-    p.add_argument('--full', action='store_true', help='every row, every lane timed live, 5 rounds with a repeat '
-                   'over 3%% spread, in one exclusive timing session')
+    p.add_argument('--full', action='store_true', help='every row, every lane but matched C, timed live in one '
+                   'exclusive session: 3 rounds with a repeat over 3%% spread, 2 for Lox full inputs, 1 for loc/200000 '
+                   'and builds (--reps sets all)')
     p.add_argument('--headline', action='store_true', help='the rows and lanes the project README quotes '
                    '(Kova, hand-written C, Rust, Go), runtime only, timed live in one exclusive session, '
                    f'{headline_summary.REPS} rounds; writes HEADLINE.md')
@@ -719,7 +740,7 @@ def main():
     p.add_argument('--only', nargs='+', action='extend', metavar='ROW', help='exact row, or a package\'s rows in '
                    'the mode\'s set; compile-only: ' + ', '.join(build_cost.ONLY))
     p.add_argument('--reps', type=int, help='rounds for runtime (3–9) and builds (1–9); default 3 runtime and 1 '
-                   'build, 5 and 5 with --full or --pair')
+                   'build, 5 and 5 with --pair; with --full, every row\'s and build\'s')
     p.add_argument('--previous', type=Path, metavar='RECEIPT', help='diff against a previous receipt')
     args = p.parse_args()
     if args.render_results:
@@ -774,14 +795,16 @@ def main():
         p.error(str(e))
     out = args.output.resolve()
     out.mkdir(parents=True)
-    long = args.full or args.pair
     conf = dict(kova=str(args.kova), pair=str(args.pair) if args.pair else None, only=keys, compile_only=extra,
                 smoke=args.smoke, full=args.full, quiet=args.quiet or (args.full and not args.smoke),
-                cached=not long, reps=args.reps or (5 if long else 3),
-                build_reps=1 if args.smoke else args.reps or (5 if long else 1), argv=sys.argv,
+                cached=not (args.full or args.pair), reps=args.reps or (5 if args.pair else 3),
+                build_reps=1 if args.smoke else args.reps or (5 if args.pair else 1), argv=sys.argv,
                 build_only=args.build_only, runtime_only=args.runtime_only, burst=args.burst,
                 bench_mode=os.environ.get('KOVA_BENCH_MODE', 'auto'), machine='shared' if SHARED_HOST else 'plain',
                 timing_cpu=TIMING_CPU if SHARED_HOST else timing_cpu())
+    if args.full:
+        # The long rows at their own rounds unless --reps sets every row's.
+        conf['long_rows'] = not args.reps
     if args.hold_tests:
         conf['hold_tests'] = True
     if args.headline:
@@ -810,8 +833,8 @@ def main():
         return run_timing(out, conf, previous)
     quiet_args = ['measure-quiet', *(['--hold-tests'] if args.hold_tests else [])]
     print(f'Timing in one {" ".join(quiet_args)} admission', flush=True)
-    # Replace this process so signals go directly to the timing session.
-    os.execv(HEAVY, [HEAVY, *quiet_args, '--', *SCRIPT, '_timing', out])
+    # A child, so that other work (another machine's run) can go on beside the session.
+    return wait_for([HEAVY, *quiet_args, '--', *SCRIPT, '_timing', out])
 
 
 if __name__ == '__main__':

@@ -100,6 +100,25 @@ def packages():
     yield BENCH / 'text_walks/kova', 'text_walks', [f'text_walks/{mode}' for mode in TEXT_WORK]
 
 
+def long_row(key):
+    """A long row's name in the reports and its rounds in --full unless --reps sets every row's, or None. At five
+    rounds, Lox's full inputs and the 200,000-file tree took 80% of a full run's runtime. Lox's take two, so that
+    the repeat over spread can catch a bad reading."""
+    if key.startswith('lox/') and key.endswith('/full'):
+        return "Lox's full inputs", 2
+    return ('`loc/200000`', 1) if key == 'loc/200000' else None
+
+
+def rounds_note(results, reps):
+    """' (2 for Lox's full inputs, 1 for `loc/200000`)': the rows that record other rounds than the run's."""
+    other = {}
+    for key, result in results.items():
+        if (n := result.get('reps', reps)) != reps:
+            other.setdefault(n, set()).add(long_row(key)[0] if long_row(key) else f'`{key}`')
+    notes = [f'{n} for {" and ".join(sorted(names))}' for n, names in sorted(other.items(), reverse=True)]
+    return f' ({", ".join(notes)})' if notes else ''
+
+
 def select(only, full):
     """Rows by exact name, or a package's rows in the mode's set: the default leaves out Lox full inputs
     and every LOC tree but the 5,000-file one."""

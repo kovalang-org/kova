@@ -295,7 +295,7 @@ class HeadlineRunTest(unittest.TestCase):
         with mock.patch.object(sys, 'argv', argv), redirect_stdout(io.StringIO()), \
                 redirect_stderr(io.StringIO()) as stderr, mock.patch.dict(board.os.environ, env or {}), \
                 mock.patch.object(board.sp, 'run', return_value=mock.Mock(returncode=0)) as run, \
-                mock.patch.object(board.os, 'execv') as timing, \
+                mock.patch.object(board, 'wait_for', return_value=0) as timing, \
                 mock.patch.object(common, 'PROC', Path('/nonexistent')), \
                 mock.patch.object(headline, 'uptime', return_value='up 1 day, load average: 1.00, 1.00, 1.00'):
             board.main()
@@ -310,7 +310,7 @@ class HeadlineRunTest(unittest.TestCase):
                               conf['full'], board.mode(conf)), ([], True, False, 3, True, False, 'headline'))
             run.assert_called_once_with([board.HEAVY, 'test', '--', *board.SCRIPT, '_prepare', out])
             timing.assert_called_once_with(
-                board.HEAVY, [board.HEAVY, 'measure-quiet', '--hold-tests', '--', *board.SCRIPT, '_timing', out])
+                [board.HEAVY, 'measure-quiet', '--hold-tests', '--', *board.SCRIPT, '_timing', out])
         self.assertEqual(board.runtime_references('sort', ['sort-main'], conf, {}, 'm', None),
                          (['c-handwritten', 'rust', 'go'], dict(keys={}, cached={}, live={}, drift={})))
         with TemporaryDirectory() as d:
@@ -345,8 +345,11 @@ class HeadlineRunTest(unittest.TestCase):
         expected = {
             (): dict(common_conf, only=board.inputs.select(None, False), full=False, quiet=False, cached=True, reps=3,
                      build_reps=1),
+            # --full: the long rows at their own rounds, builds at one; --reps sets every row's and build's.
             ('--full',): dict(common_conf, only=board.inputs.select(None, True), full=True, quiet=True, cached=False,
-                              reps=5, build_reps=5),
+                              reps=3, build_reps=1, long_rows=True),
+            ('--full', '--reps', '5'): dict(common_conf, only=board.inputs.select(None, True), full=True, quiet=True,
+                                            cached=False, reps=5, build_reps=5, long_rows=False),
             ('--pair', sys.executable): dict(common_conf, pair=sys.executable, only=board.inputs.select(None, False),
                                              full=False, quiet=False, cached=False, reps=5, build_reps=5),
         }
@@ -373,7 +376,7 @@ class PlainMachineTest(unittest.TestCase):
         with mock.patch.object(sys, 'argv', argv), redirect_stdout(io.StringIO()), \
                 redirect_stderr(io.StringIO()) as stderr, \
                 mock.patch.object(board.sp, 'run', return_value=mock.Mock(returncode=0)) as run, \
-                mock.patch.object(board.os, 'execv') as execv, \
+                mock.patch.object(board, 'wait_for') as session, \
                 mock.patch.object(board.os, 'sched_setaffinity') as pin, \
                 mock.patch.object(board, 'timing_cpu', return_value=3), \
                 mock.patch.object(board, 'run_timing', return_value=0) as timing:
@@ -381,19 +384,19 @@ class PlainMachineTest(unittest.TestCase):
                 code = board.main()
             except SystemExit as e:
                 code = e.code
-        return code, run, execv, pin, timing, stderr.getvalue()
+        return code, run, session, pin, timing, stderr.getvalue()
 
     def test_headline_runs_its_steps_directly_and_times_on_one_cpu(self):
         with TemporaryDirectory() as d:
             out = Path(d) / 'run'
-            code, run, execv, pin, timing, _ = self.run_main(out, '--headline')
+            code, run, session, pin, timing, _ = self.run_main(out, '--headline')
             self.assertEqual(code, 0)
             conf = board.read(out / 'config.json')
             self.assertEqual((conf['machine'], conf['timing_cpu'], conf['quiet'], board.mode(conf)),
                              ('plain', 3, True, 'headline'))
             self.assertFalse(board.counted(conf))
             run.assert_called_once_with([*board.SCRIPT, '_prepare', out])
-            execv.assert_not_called()
+            session.assert_not_called()
             pin.assert_called_once_with(0, {3})
             timing.assert_called_once_with(out, conf, None)
 
@@ -401,11 +404,11 @@ class PlainMachineTest(unittest.TestCase):
         for opts in (['--smoke'], ['--headline', '--smoke'], ['--smoke', '--only', 'sort'], ['--smoke', '--full']):
             with self.subTest(opts=opts), TemporaryDirectory() as d:
                 out = Path(d) / 'run'
-                code, run, execv, pin, _, _ = self.run_main(out, *opts)
+                code, run, session, pin, _, _ = self.run_main(out, *opts)
                 self.assertEqual(code, 0)
                 self.assertEqual([c.args[0] for c in run.call_args_list],
                                  [[*board.SCRIPT, '_prepare', out], [*board.SCRIPT, '_timing', out]])
-                execv.assert_not_called()
+                session.assert_not_called()
                 pin.assert_not_called()
 
     def test_shared_host_modes_are_refused_by_name(self):

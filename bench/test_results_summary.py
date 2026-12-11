@@ -10,6 +10,23 @@ class ResultsSummaryTest(unittest.TestCase):
     def test_published_summary_matches_receipt(self):
         self.assertEqual(render(read_receipt(LATEST)), (BENCH / 'RESULTS.md').read_text())
 
+    def test_full_receipt_with_one_round_long_rows_and_no_matched_c(self):
+        # The published receipt with two long rows reread as --full's rounds, and matched C, which --full leaves out,
+        # removed: the same tables, a header that names the rounds.
+        full, data = read_receipt(LATEST), read_receipt(LATEST)
+        for key, reps in (('lox/fib/full', 2), ('loc/200000', 1)):
+            last = len(full['results'][key]['spread']) - 1
+            for r in (data, full):
+                r['results'][key].update(reps=reps, samples=[s for s in r['results'][key]['samples']
+                                                             if s['series'] == last and s['round'] < reps])
+        for package in data['prepare']['packages'].values():
+            package['lanes'].pop('matched', None)
+        for result in data['results'].values():
+            result['samples'] = [s for s in result['samples'] if s['lane'] != 'matched']
+        expected, text = render(full).split('\n\n'), render(data).split('\n\n')
+        self.assertIn("Medians of 5 runtime (2 for Lox's full inputs, 1 for `loc/200000`) and 5 build rounds.", text[3])
+        self.assertEqual(text, expected)
+
     def test_holdout_shows_handwritten_c_ratio_without_raytrace(self):
         data = read_receipt(LATEST)
         data['config']['reps'] = 1

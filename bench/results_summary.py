@@ -8,7 +8,7 @@ from statistics import median
 import build_cost
 from common import ROOT, chosen, ratio, table, values
 from references import cpu_model
-from scoreboard_inputs import STANDALONE_OUTPUTS
+from scoreboard_inputs import STANDALONE_OUTPUTS, rounds_note
 
 BENCH = ROOT / 'bench'
 LATEST = BENCH / 'results/latest.json.gz'
@@ -98,7 +98,8 @@ def render(data):
         f'**Date:** {data["date"][:10]} · **Commit:** `{prep["git"]}` · **Host:** {cpu_model(tools)} '
         f'({tools["kernel"].split()[0]} {tools["kernel"].split()[1]}, {tools["kernel"].split()[-2]}).',
         '[Full measurement receipt](results/latest.json.gz) · [How to run](README.md)',
-        f'Medians of {conf["reps"]} runtime and {conf["build_reps"]} build rounds. Ratios are '
+        f'Medians of {conf["reps"]} runtime{rounds_note(rows, conf["reps"])} and {conf["build_reps"]} build '
+        f'round{"s" * (conf["build_reps"] != 1)}. Ratios are '
         'Kova divided by the indicated lane; lower is better. A dash means the lane has no program for that row or tier.',
         'Lanes: **Kova** is the compiler at the commit above; its runtime rows run programs built with '
         '`kova build --release`. '

@@ -92,11 +92,11 @@ class ScoreboardTest(unittest.TestCase):
                 argv = ['bench.py', str(out), '--kova', sys.executable, '--full', '--runtime-only', '--only', 'map', *opts]
                 with mock.patch.object(sys, 'argv', argv), redirect_stdout(io.StringIO()), \
                         mock.patch.object(board.sp, 'run', return_value=mock.Mock(returncode=0)) as prepare, \
-                        mock.patch.object(board.os, 'execv') as timing:
+                        mock.patch.object(board, 'wait_for', return_value=0) as timing:
                     board.main()
                 prepare.assert_called_once_with([board.HEAVY, 'test', '--', *board.SCRIPT, '_prepare', out])
                 timing.assert_called_once_with(
-                    board.HEAVY, [board.HEAVY, 'measure-quiet', *opts, '--', *board.SCRIPT, '_timing', out])
+                    [board.HEAVY, 'measure-quiet', *opts, '--', *board.SCRIPT, '_timing', out])
                 conf = board.read(out / 'config.json')
                 self.assertEqual('hold_tests' in conf, bool(opts))
                 self.assertEqual(conf.get('hold_tests', False), bool(opts))
@@ -217,7 +217,7 @@ class ScoreboardTest(unittest.TestCase):
               mock.patch.object(inputs, 'seed_rust') as seed_rust):
             rows = ['sort-main', 'map-main', 'lru-main', 'trees-main', 'sieve-main']
             conf = dict(only=rows, compile_only=[], runtime_only=False, build_only=False, kova='kova', cached=False,
-                        smoke=True, pair=None, timing_cpu=5)
+                        full=False, smoke=True, pair=None, timing_cpu=5)
             prep = board.prepare(Path(d), conf)
             self.assertTrue(prep['frozen']['in_tree'])
             self.assertEqual(set(prep['rows']), set(rows))
@@ -446,6 +446,13 @@ class ScoreboardTest(unittest.TestCase):
         result = dict(samples=[dict(a, series=0), a], spread=[{}, {}], errors={})
         self.assertEqual(board.median_metric(result, 'native', 1, 'cycles:u'), 50)
         self.assertIsNone(board.median_metric(result, 'native', 2, 'cycles:u'))
+        # A row timed for fewer rounds than the run (--full's long rows) records its own.
+        self.assertEqual(board.median_metric(dict(result, reps=1), 'native', 3, 'cycles:u'), 50)
+        self.assertEqual({k: inputs.long_row(k)[1] for k in inputs.select(None, True) if inputs.long_row(k)},
+                         {**{f'lox/{name}/full': 2 for name in inputs.LOX_INPUTS}, 'loc/200000': 1})
+        self.assertEqual(inputs.rounds_note({'lox/fib/full': dict(reps=2), 'loc/200000': dict(reps=1),
+                                             'sort-main': dict(reps=3), 'map-main': {}}, 3),
+                         " (2 for Lox's full inputs, 1 for `loc/200000`)")
         result['errors']['native'] = 'bad oracle'
         self.assertIsNone(board.median_metric(result, 'native', 1, 'cycles:u'))
 
@@ -547,20 +554,31 @@ class ScoreboardTest(unittest.TestCase):
         entry = lambda key: dict(key=key, rows={'sort-main': dict(date='2026-12-01', samples=[])})
         cache = dict(runtime={'sort': {'clang': entry(key('clang')), 'c-handwritten': entry(key('c-handwritten')),
                                        'go': entry(key('go', go='older')), 'matched': entry({})}}, build={})
-        conf = dict(pair=None)
+        conf = dict(pair=None, full=False)
         wanted, refs = board.runtime_references('sort', ['sort-main'], conf, tools, 'm', cache)
         self.assertEqual(wanted, ['clang', 'matched', 'go', 'rust'])
         self.assertEqual(list(refs['cached']), ['c-handwritten'])
         self.assertEqual(refs['live'], {'go': 'key changed: toolchain', 'rust': 'not cached'})
         self.assertEqual(list(refs['drift']), ['sort-main'])
         self.assertNotIn('matched', refs['keys'])
-        # --full and --pair read nothing; a missing Clang entry leaves the drift gauge empty and says so.
+        # --full and --pair read nothing; --full leaves matched C out. A missing Clang entry leaves the drift gauge
+        # empty and says so.
         self.assertEqual(board.runtime_references('sort', ['sort-main'], conf, tools, 'm', None)[0],
                          ['clang', 'c-handwritten', 'matched', 'go', 'rust'])
+        self.assertEqual(board.runtime_references('sort', ['sort-main'], dict(conf, full=True), tools, 'm', None)[0],
+                         ['clang', 'c-handwritten', 'go', 'rust'])
         self.assertEqual(board.runtime_references('sort', ['sort-main'], dict(pair='base'), tools, 'm', cache)[0], [])
         del cache['runtime']['sort']['clang']
         refs = board.runtime_references('sort', ['sort-main'], conf, tools, 'm', cache)[1]
         self.assertEqual((refs['drift'], refs['live']['clang']), ({}, 'not cached; no drift gauge'))
+
+    def test_timing_session_child_gets_the_signals_sent_to_bench(self):
+        # The child stands in for heavy.sh: a SIGTERM to bench reaches it, and its status comes back.
+        before = board.signal.getsignal(board.signal.SIGTERM)
+        child = 'trap "exit 143" TERM; sleep 0.2; kill -TERM $PPID; while :; do sleep 0.01; done'
+        self.assertEqual(board.wait_for(['bash', '-c', child]), 143)
+        self.assertEqual(board.signal.getsignal(board.signal.SIGTERM), before)
+        self.assertEqual(board.wait_for(['bash', '-c', 'kill -KILL $$']), 137)
 
     def test_pair_matches_round_not_start_order(self):
         rounds = [(100, 102), (100, 97), (100, 100), (100, 104), (100, 95)]
