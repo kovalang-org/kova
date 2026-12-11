@@ -62,14 +62,9 @@ fn bankIndex(m: *const M.Func, v: G.Value) usize {
     return @intFromBool(m.types.items[@backingInt(v)].isFloat());
 }
 
-/// A call: it writes every volatile general register (`volatile_gprs`).
-fn isCall(volatile_gprs: Mask, i: M.Inst) bool {
-    return i.clobbers & volatile_gprs == volatile_gprs;
-}
-
 /// Whether segment `s` lives across instruction `at`, a call: live past it, not defined by it.
 fn crosses(volatile_gprs: Mask, i: M.Inst, s: L.Segment, at: usize) bool {
-    return s.end > L.writeAt(at) and s.start < L.writeAt(at) and isCall(volatile_gprs, i);
+    return s.end > L.writeAt(at) and s.start < L.writeAt(at) and L.isCall(volatile_gprs, i);
 }
 
 /// The calls (instruction indices, ascending) segment `s` lives across.
@@ -84,29 +79,6 @@ fn crossings(calls: []const u32, s: L.Segment) []const u32 {
     var end = lo;
     while (end < calls.len and L.writeAt(calls[end]) < s.end) end += 1;
     return calls[lo..end];
-}
-
-/// Whether block `k` of a loop runs on only some of its trips: on the way
-/// up from it through blocks of one predecessor, a branch whose other side
-/// stays in the loop, as the side that calls to decode a character past
-/// ASCII. A branch that leaves the loop (its test, an early return) doesn't
-/// count, and a join ends the way: what follows a join may run every trip.
-fn rareBlock(live: *const L.Live, k: usize) bool {
-    const d = live.depth[k];
-    if (d == 0) return false;
-    var b = k;
-    for (0..64) |_| {
-        const preds = live.preds.of(b);
-        if (preds.len != 1) return false;
-        const p = preds[0];
-        const to = live.cfg.targets(p);
-        if (to.len == 2 and to[0] != to[1]) {
-            const other = if (to[0] == b) to[1] else to[0];
-            if (live.depth[other] >= d) return true;
-        }
-        b = p;
-    }
-    return false;
 }
 
 fn isLocal(l: *const L.Live, v: G.Value, block: usize) bool {
@@ -167,7 +139,7 @@ pub fn assign(m: *const M.Func, pool: Mask) !?Assigned {
             };
             writes[at] = blocked;
             block.touched |= blocked;
-            block.calls += @intFromBool(isCall(volatile_gprs, i.*));
+            block.calls += @intFromBool(L.isCall(volatile_gprs, i.*));
             for (room, banks, across, need, &block.slack) |r, bank, z, x, *slack| {
                 const free: i32 = @popCount(pool & bank & ~blocked);
                 const left = free - @min(z, free) - x;
@@ -284,9 +256,9 @@ pub fn assign(m: *const M.Func, pool: Mask) !?Assigned {
     // only the calls it crosses write still serves, saved around each
     // (`Save`), when that traffic weighs less than the slot's: its definition
     // and every use. A call on a side of its loop that only some trips take
-    // counts one level less often than the loop's other blocks: such a call
-    // is mostly a rare path (an error, a slow case, growth), and its own cost
-    // dwarfs a store and a load beside it. This pass takes only what the
+    // counts less often than the loop's other blocks, as uses there do
+    // (`Live.block_weight`): such a call is mostly a rare path (an error, a
+    // slow case, growth), and its own cost dwarfs a store and a load beside it. This pass takes only what the
     // first left: a saved global never displaces one that fits without saves.
     // Only a body with such a call asks: elsewhere a save costs about what
     // the slot does (`sort`'s median of three, saving its two parameters
@@ -294,7 +266,7 @@ pub fn assign(m: *const M.Func, pool: Mask) !?Assigned {
     var rare: []bool = &.{};
     var calls: std.ArrayList(u32) = .empty;
     if (unfit.items.len != 0) for (0..n) |k| {
-        if (pressure[k].calls == 0 or !rareBlock(&live, k)) continue;
+        if (pressure[k].calls == 0 or live.block_weight[k] >= L.loopWeight(live.depth[k])) continue;
         if (rare.len == 0) {
             rare = try a.alloc(bool, n);
             @memset(rare, false);
@@ -302,7 +274,7 @@ pub fn assign(m: *const M.Func, pool: Mask) !?Assigned {
         rare[k] = true;
     };
     if (rare.len != 0) for (0..n) |k| if (pressure[k].calls != 0) for (c.first[k]..c.end[k]) |at| {
-        if (isCall(volatile_gprs, insts[at])) try calls.append(a, @intCast(at));
+        if (L.isCall(volatile_gprs, insts[at])) try calls.append(a, @intCast(at));
     };
     // The globals that live across such a call: only they may gain.
     var asks: []bool = &.{};
@@ -328,8 +300,7 @@ pub fn assign(m: *const M.Func, pool: Mask) !?Assigned {
             const seg = live.segs[x];
             const crossed = if (isThrough(c, k, seg)) pressure[k].calls else crossings(calls.items, seg).len;
             if (crossed == 0) continue;
-            const d = live.depth[k];
-            cost +|= L.weight(if (rare[k]) d - 1 else d) * (crossed + 1);
+            cost +|= live.block_weight[k] *| (crossed + 1);
             if (cost >= live.weight[g]) continue :saved;
         }
         var candidates = pool & banks[bi] & m.env.call_clobbers;

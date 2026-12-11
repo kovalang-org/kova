@@ -1,9 +1,11 @@
 //! Control flow and liveness of selected instructions. The allocation checker
 //! and the spill report read the successors and loop depths; full allocation
-//! reads the live ranges of the values that cross blocks, one segment per block.
+//! reads the live ranges of the values that cross blocks, one segment per block,
+//! and their weights, from how often each block runs as its shape suggests.
 const std = @import("std");
 const G = @import("graph.zig");
 const M = @import("mir.zig");
+const R = @import("regs.zig");
 
 pub const none = std.math.maxInt(u32);
 
@@ -260,10 +262,46 @@ test "layout keeps leaf loops, using the branch target of a rotated loop" {
     };
     const shape = try cfg.order(a, true);
     try std.testing.expectEqualSlices(u8, &.{ 0, 1, 2, 2, 1, 0, 1, 1, 0 }, shape.depth);
+    // The inner loop's exit 4 runs on every outer trip: though it calls, not a side.
+    const calls = [_]bool{ false, false, false, false, true, false, false, false, false };
+    const loops = try a.alloc(u64, shape.depth.len);
+    for (loops, shape.depth) |*w, d| w.* = loopWeight(d);
+    try std.testing.expectEqualSlices(u64, loops, try blockWeights(a, &cfg, shape.depth, shape.preds, shape.post, &calls));
     try std.testing.expectEqualSlices(LoopAlign, &.{
         .{ .first = 2, .full_skip = true },
         .{ .first = 9, .full_skip = true },
     }, shape.inner_loops);
+}
+
+test "the sides of a branch in a loop weigh half, a side that calls an eighth" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Loop 1..5 with exit 6: 2 branches to 3, back to the header, or to 4,
+    // whose one successor 5 goes back too.
+    const cfg: Cfg = .{
+        .ids = try a.alloc(G.Block, 7),
+        .index = &.{},
+        .first = try a.dupe(u32, &.{ 0, 1, 2, 3, 4, 5, 6 }),
+        .end = try a.dupe(u32, &.{ 1, 2, 3, 4, 5, 6, 7 }),
+        .succ_start = try a.dupe(u32, &.{ 0, 1, 3, 5, 6, 7, 8, 8 }),
+        .term_start = try a.dupe(u32, &.{ 0, 1, 3, 5, 6, 7, 8 }),
+        .succ = try a.dupe(u32, &.{ 1, 2, 6, 3, 4, 1, 5, 1 }),
+        .exit_at = &.{},
+    };
+    const shape = try cfg.order(a, false);
+    try std.testing.expectEqualSlices(u8, &.{ 0, 1, 1, 1, 1, 1, 0 }, shape.depth);
+    const out = loopWeight(0);
+    const loop = loopWeight(1);
+    // 5 calls: its side is the rare one; the loop's test passes all.
+    var calls = [_]bool{ false, false, false, false, false, true, false };
+    try std.testing.expectEqualSlices(u64, &.{ out, loop, loop, loop - loop / 8, loop / 8, loop / 8, out }, try blockWeights(a, &cfg, shape.depth, shape.preds, shape.post, &calls));
+    // Both sides call, or neither: half each.
+    calls[3] = true;
+    try std.testing.expectEqualSlices(u64, &.{ out, loop, loop, loop / 2, loop / 2, loop / 2, out }, try blockWeights(a, &cfg, shape.depth, shape.preds, shape.post, &calls));
+    @memset(&calls, false);
+    calls[2] = true;
+    try std.testing.expectEqualSlices(u64, &.{ out, loop, loop, loop / 2, loop / 2, loop / 2, out }, try blockWeights(a, &cfg, shape.depth, shape.preds, shape.post, &calls));
 }
 
 test "layout aligns a larger loop's branch-only body, not its fallthrough guard" {
@@ -313,6 +351,90 @@ pub fn weight(depth: u16) u64 {
     return @as(u64, 1) << 3 * levels;
 }
 
+/// What a block in a loop weighs: 32 per level, as a loop that repeats until
+/// one test of each trip leaves it runs about 32 trips (`blockWeights`).
+/// Past 11 levels every loop weighs alike.
+pub fn loopWeight(depth: u16) u64 {
+    const levels: u6 = @intCast(@min(depth, 11));
+    return @as(u64, 1) << 5 * levels + 6;
+}
+
+/// The block of one predecessor in `b`'s own loop, going up, or `none`.
+fn up(depth: []const u8, preds: Preds, b: usize) u32 {
+    const from = preds.of(b);
+    return if (depth[b] != 0 and from.len == 1 and depth[from[0]] == depth[b]) from[0] else none;
+}
+
+/// The other side of the branch in its loop that `b` is a side of, or `none`.
+fn otherSide(c: *const Cfg, depth: []const u8, preds: Preds, b: usize) u32 {
+    const from = up(depth, preds, b);
+    if (from == none) return none;
+    const to = c.targets(from);
+    if (to.len != 2 or to[0] == to[1]) return none;
+    const o = if (to[0] == b) to[1] else to[0];
+    return if (depth[o] >= depth[b]) o else none;
+}
+
+/// Each block's weight, by index: how often it runs, estimated from the
+/// shape alone. A loop's header and what follows an inner loop weigh
+/// `loopWeight`; another block weighs what its predecessors in the loop
+/// pass it: all of a jump's weight, and a share of a branch's. A branch
+/// whose other side leaves the loop (its test, an early return) passes it
+/// all; between two sides in the loop, a side that calls (`calls`, by
+/// block index) takes an eighth when the other doesn't, else each takes
+/// half: the path a loop takes on every trip seldom calls, so the side that
+/// calls to decode a character past ASCII, or that a scanner takes on a
+/// state with work to do, is the rare one. A side calls when, going up from
+/// a call through blocks of one predecessor in its loop, it is the first
+/// side of such a branch. A block weighs no less than a 32nd of its loop:
+/// what it would outside it.
+fn blockWeights(a: std.mem.Allocator, c: *const Cfg, depth: []const u8, preds: Preds, post: []const u32, calls: []const bool) ![]u64 {
+    const n = depth.len;
+    const w = try a.alloc(u64, n);
+    for (w, depth) |*x, d| x.* = loopWeight(d);
+    if (preds.start.len == 0) return w;
+    const side = try a.alloc(bool, n);
+    @memset(side, false);
+    for (calls, 0..) |yes, k| if (yes) {
+        var b: u32 = @intCast(k);
+        for (0..n) |_| {
+            if (otherSide(c, depth, preds, b) != none) {
+                side[b] = true;
+                break;
+            }
+            b = up(depth, preds, b);
+            if (b == none) break;
+        }
+    };
+    // In reverse postorder every edge but a loop's back edge goes forward.
+    const rank = try a.alloc(u32, n);
+    for (post, 0..) |k, i| rank[k] = @intCast(n - 1 - i);
+    var i = post.len;
+    while (i != 0) {
+        i -= 1;
+        const k = post[i];
+        const full = w[k];
+        if (depth[k] == 0) continue;
+        var sum: u64 = 0;
+        for (preds.of(k)) |p| {
+            if (rank[p] >= rank[k]) continue;
+            if (depth[p] != depth[k]) {
+                sum = full;
+                break;
+            }
+            const to = c.targets(p);
+            if (to.len != 2) {
+                sum +|= w[p];
+                continue;
+            }
+            const o = if (to[0] == k) to[1] else to[0];
+            sum +|= if (to[0] == to[1]) w[p] / 2 else if (depth[o] < depth[k]) w[p] else if (side[k] and !side[o]) w[p] / 8 else if (side[o] and !side[k]) w[p] - w[p] / 8 else w[p] / 2;
+        }
+        w[k] = std.math.clamp(sum, full >> 5, full);
+    }
+    return w;
+}
+
 /// Loop depth by block id, for the spill report.
 pub fn depths(a: std.mem.Allocator, m: *const M.Func) ![]u8 {
     const c = try Cfg.init(a, m);
@@ -357,6 +479,8 @@ pub fn writeAt(at: usize) u32 {
 pub const Live = struct {
     cfg: Cfg,
     depth: []u8,
+    /// By block index: what a use there weighs (`blockWeights`).
+    block_weight: []u64,
     preds: Preds,
     inner_loops: []const LoopAlign,
     /// By value: its defining instruction, or `none` for a block parameter.
@@ -397,6 +521,23 @@ pub fn reuseEnd(m: *const M.Func, i: M.Inst, j: usize) bool {
     if (j != 0 or !M.reusesFirst(m, i.op) or uses[0].fixed != null) return false;
     for (uses[1..]) |u| if (u.value == uses[0].value) return false;
     return true;
+}
+
+/// A call: it writes every volatile general register (`volatile_gprs`).
+pub fn isCall(volatile_gprs: R.RegSet, i: M.Inst) bool {
+    return i.clobbers & volatile_gprs == volatile_gprs;
+}
+
+/// By block index: whether it calls. Empty for a body without loops, where
+/// no weight changes.
+fn callBlocks(a: std.mem.Allocator, m: *const M.Func, c: *const Cfg, preds: Preds) ![]bool {
+    if (preds.start.len == 0) return &.{};
+    const volatile_gprs = m.env.class(.gpr) & m.env.call_clobbers;
+    const calls = try a.alloc(bool, c.len());
+    for (calls, 0..) |*x, k| x.* = for (m.insts.items[c.first[k]..c.end[k]]) |i| {
+        if (isCall(volatile_gprs, i)) break true;
+    } else false;
+    return calls;
 }
 
 /// Liveness of the values that cross blocks, or null past `budget` words
@@ -456,25 +597,27 @@ pub fn analyze(a: std.mem.Allocator, m: *const M.Func, budget: usize) !?Live {
         globals[fill[k]] = @fromBackingInt(@intCast(v));
         fill[k] += 1;
     };
-    // Weights: the definition, each use and each argument store, 8 per loop level.
+    // Weights: what keeping each in its slot would cost, by block weight: the
+    // store after its definition (a parameter's are the jumps'), each use and
+    // each argument store, but a parameter passed back to itself, which
+    // stays in its slot (`allocate.passesItself`). So a value a scanner
+    // reads on every trip outranks those its rare side reads.
+    const block_weight = try blockWeights(a, &c, shape.depth, shape.preds, shape.post, try callBlocks(a, m, &c, shape.preds));
     const w = try a.alloc(u64, count);
-    for (w, globals) |*x, v| x.* = weight(shape.depth[def_block[@backingInt(v)]]);
+    for (w, globals) |*x, v| x.* = if (def_at[@backingInt(v)] == none) 0 else block_weight[def_block[@backingInt(v)]];
     const gen = try a.alloc(u64, n * words);
     @memset(gen, 0);
     for (0..n) |k| {
-        const bw = weight(shape.depth[k]);
+        const bw = block_weight[k];
         for (m.insts.items[c.first[k]..c.end[k]]) |i| {
-            for (m.uses(i)) |u| {
+            const params: G.Range = if (i.op == .jump) m.params[@backingInt(i.op.jump)] else .{ .start = 0, .len = 0 };
+            for (m.uses(i), 0..) |u, j| {
+                const itself = j < params.len and @backingInt(u.value) == params.start + j;
+                if (j < params.len and !itself and gid[params.start + j] != none) w[gid[params.start + j]] +|= bw;
                 const g = gid[@backingInt(u.value)];
                 if (g == none) continue;
-                w[g] +|= bw;
+                if (!itself) w[g] +|= bw;
                 if (def_block[@backingInt(u.value)] != k) put(gen[k * words ..][0..words], g);
-            }
-            if (i.op == .jump) {
-                const params = m.params[@backingInt(i.op.jump)];
-                for (params.start..params.start + params.len) |p| if (gid[p] != none) {
-                    w[gid[p]] +|= bw;
-                };
             }
         }
     }
@@ -559,6 +702,7 @@ pub fn analyze(a: std.mem.Allocator, m: *const M.Func, budget: usize) !?Live {
     return .{
         .cfg = c,
         .depth = shape.depth,
+        .block_weight = block_weight,
         .preds = shape.preds,
         .inner_loops = shape.inner_loops,
         .def_at = def_at,

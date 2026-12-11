@@ -395,10 +395,16 @@ fn local(m: *const M.Func, pool: Mask, comptime mode: Mode, full: if (mode == .f
         const params: G.Range = if (i.op == .jump) m.params[@backingInt(i.op.jump)] else .{ .start = 0, .len = 0 };
         for (operands, regs, 0..) |u, *reg, j| {
             const v = &info[@backingInt(u.value)];
+            // A spilled parameter passed back to itself is in its slot already:
+            // it needs no register (a jump's emission reads none).
+            if (passesItself(homes, params, u.value, j)) {
+                reg.* = R.PReg.of(0);
+                continue;
+            }
             const v_home = home(v, i.block, mode);
             // Duplicate flexible operands can share their already assigned location.
-            const dup: ?Reg = for (operands[0..j], regs[0..j]) |prev, r| {
-                if (prev.value == u.value and prev.fixed == null) break r;
+            const dup: ?Reg = for (operands[0..j], regs[0..j], 0..) |prev, r, x| {
+                if (prev.value == u.value and prev.fixed == null and !passesItself(homes, params, prev.value, x)) break r;
             } else null;
             const operand_bank = s.bankOf(m, u.value);
             const reuse = if (j == 0 and two_address and M.reusesFirstOp(i.op) and (dst_mask & pinned) == 0 and dst_mask & operand_bank != 0) p.def else null;
@@ -445,7 +451,7 @@ fn local(m: *const M.Func, pool: Mask, comptime mode: Mode, full: if (mode == .f
         p.after.start = @intCast(s.edits.items.len);
         // Every argument is read before any parameter is written: stores into
         // slots, then one parallel move into registers. Emitted before the jump.
-        if (i.op == .jump) try transfer(&s, homes, params, regs);
+        if (i.op == .jump) try transfer(&s, homes, params, operands, regs);
         if (p.def) |r| {
             if (dst_home) |h| try s.add(.{ .move = .{ .to = h, .from = r } });
             if (dst_info.?.spill) |slot| try s.add(.{ .spill = .{ .from = r, .spill = slot } });
@@ -475,13 +481,22 @@ inline fn home(x: *const Info, block: G.Block, comptime mode: Mode) ?Reg {
     return x.reg;
 }
 
+/// Whether a jump's argument `j`, `v`, is its own parameter, which lives in
+/// its slot: each jump to the block writes the slot just before the block
+/// redefines the parameter, so the slot holds it wherever it is live, and
+/// passing it back needs neither a reload nor a store (a loop's value that
+/// a hot path carries unchanged).
+fn passesItself(homes: []const Home, params: G.Range, v: G.Value, j: usize) bool {
+    return j < params.len and @backingInt(v) == params.start + j and homes[params.start + j] == .slot;
+}
+
 /// A jump's arguments, in `regs`, into its target's parameters.
-fn transfer(s: *Scan, homes: []const Home, params: G.Range, regs: []const Reg) !void {
+fn transfer(s: *Scan, homes: []const Home, params: G.Range, args: []const M.Operand, regs: []const Reg) !void {
     var src: [G.max_params]Reg = undefined;
     var dst: [G.max_params]Reg = undefined;
     var count: usize = 0;
     for (regs[0..params.len], 0..) |r, k| switch (homes[params.start + k]) {
-        .slot => |slot| try s.add(.{ .argument = .{ .from = r, .spill = slot } }),
+        .slot => |slot| if (!passesItself(homes, params, args[k].value, k)) try s.add(.{ .argument = .{ .from = r, .spill = slot } }),
         .reg => |h| if (h != r) {
             src[count] = r;
             dst[count] = h;
@@ -599,7 +614,9 @@ pub fn check(m: *const M.Func, p: Plan) error{ OutOfMemory, UnwrittenSpill, Inva
             }
             try checkEdits(m, p, &regs, written, &saved, at, q.before, false, &passed);
             const inputs = p.uses[i.src.start..][0..i.src.len];
-            for (m.uses(i), inputs) |u, r| {
+            const params: G.Range = if (i.op == .jump) m.params[@backingInt(i.op.jump)] else .{ .start = 0, .len = 0 };
+            for (m.uses(i), inputs, 0..) |u, r, j| {
+                if (passesItself(p.homes, params, u.value, j)) continue;
                 if ((u.fixed != null and u.fixed != r) or regs[@backingInt(r)] != u.value) return error.WrongOperand;
             }
             for (&regs, 0..) |*r, j| if (i.clobbers & (@as(Mask, 1) << @intCast(j)) != 0) {
@@ -618,10 +635,10 @@ pub fn check(m: *const M.Func, p: Plan) error{ OutOfMemory, UnwrittenSpill, Inva
             switch (i.op) {
                 .jump => |target| {
                     // Each parameter in its home holds its argument; then it is the parameter.
-                    const params = m.params[@backingInt(target)];
                     const args = m.uses(i);
                     for (0..params.len) |x| switch (p.homes[params.start + x]) {
-                        .slot => if (passed & (@as(u32, 1) << @intCast(x)) == 0) return error.InvalidSpill,
+                        .slot => if (passed & (@as(u32, 1) << @intCast(x)) == 0 and !passesItself(p.homes, params, args[x].value, x))
+                            return error.InvalidSpill,
                         .reg => |r| if (regs[@backingInt(r)] != args[x].value) return error.WrongArgument,
                         .none => {},
                     };
@@ -779,6 +796,47 @@ test "allocation checks that a jump stores each argument into its parameter's sl
         edits[0].argument.from = t.r0;
         // The jump stores no argument.
         points[1].after = empty;
+        try std.testing.expectError(error.InvalidSpill, check(&m, p));
+    }
+}
+
+test "allocation checks that a jump passing a parameter in its slot back to itself needs no store" {
+    for (test_envs) |env| {
+        const t = testRegs(env);
+        // entry: x = 7; jump loop(x). loop(p): jump loop(p), p in slot 0.
+        const x: G.Value = @fromBackingInt(0);
+        const param: G.Value = @fromBackingInt(1);
+        const empty: G.Range = .{ .start = 0, .len = 0 };
+        const loop: G.Block = @fromBackingInt(1);
+        var insts = [_]M.Inst{
+            .{ .block = .entry, .op = .{ .imm = 7 }, .src = empty, .dst = .{ .value = x } },
+            .{ .block = .entry, .op = .{ .jump = loop }, .src = .{ .start = 0, .len = 1 }, .dst = null },
+            .{ .block = loop, .op = .{ .jump = loop }, .src = .{ .start = 1, .len = 1 }, .dst = null },
+        };
+        var operands = [_]M.Operand{ .{ .value = x }, .{ .value = param } };
+        var blocks = [_]?u32{ 0, 2 };
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const m: M.Func = .{
+            .env = env,
+            .a = arena.allocator(),
+            .blocks = &blocks,
+            .params = &.{ empty, .{ .start = 1, .len = 1 } },
+            .types = .fromOwnedSlice(try arena.allocator().dupe(G.Ty, &.{ G.word, G.word })),
+            .slots = &.{},
+            .insts = .fromOwnedSlice(&insts),
+            .operands = .fromOwnedSlice(&operands),
+        };
+        const edits = [_]Edit{.{ .argument = .{ .from = t.r0, .spill = 0 } }};
+        const points = [_]Point{
+            .{ .before = empty, .after = empty, .def = t.r0 },
+            .{ .before = empty, .after = .{ .start = 0, .len = 1 }, .def = null },
+            .{ .before = empty, .after = empty, .def = null },
+        };
+        const p: Plan = .{ .points = &points, .edits = &edits, .uses = &.{ t.r0, t.r0 }, .slots = &.{param}, .written = bit(t.r0), .homes = &.{ .none, .{ .slot = 0 } } };
+        try check(&m, p);
+        // Another value passed there is stored.
+        operands[1].value = x;
         try std.testing.expectError(error.InvalidSpill, check(&m, p));
     }
 }

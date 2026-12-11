@@ -97,6 +97,12 @@ fn pack(m: *const M.Func, p: A.Plan, start: u64, positions: []u64) !Layout {
             for (p.edits[span.start..][0..span.len]) |edit| recordEdit(lives, m, i.block, at, edit);
         }
     }
+    // A parameter's slot holds it across blocks, written by jumps: a jump that
+    // passes it back to itself writes nothing (`allocate.passesItself`).
+    for (p.homes) |h| switch (h) {
+        .slot => |s| lives[slots + s].pinned = true,
+        else => {},
+    };
     const range_layout = for (m.slots, lives[0..slots]) |s, life| {
         if (s.bounded and life.shareable()) break true;
     } else false;
