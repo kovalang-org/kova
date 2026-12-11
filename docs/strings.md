@@ -2,7 +2,7 @@
 id: strings
 title: Strings and Formatting
 section: language
-summary: Growing strings, views and bytes, multiline and raw literals, interpolation and format options, std::Format, searching, std::ascii and std::utf8
+summary: Growing strings, views and bytes, multiline and raw literals, interpolation and format options, std::Format, searching, std::ascii, std::unicode and std::utf8
 aliases: [string, str, text, char, bytes, utf8, unicode, ascii, format, printf, interpolation, f-string, multiline, raw string, heredoc, split, cut, trim, lines, words, join, replace, lower, upper]
 section_aliases:
   strings-and-bytes: ["strings#bytes"]
@@ -16,7 +16,7 @@ section_aliases:
 - [Interpolation](#interpolation): Interpolate with `${...}`; a colon introduces format options.
 - [Custom formatting](#custom-formatting): Implement `std::Format` to append custom text to an output string.
 - [Searching](#searching): Search, trim and split without copying the pieces.
-- [ASCII and UTF-8](#ascii-and-utf-8): Use `std::ascii` for ASCII operations and `std::utf8` to decode code points.
+- [ASCII and UTF-8](#ascii-and-utf-8): Use `std::ascii` for protocol text, `std::unicode` for text a person wrote, and `std::utf8` to decode code points.
 - [Byte encodings](#byte-encodings): Encode or decode bytes with hex or a base encoding.
 
 `String` holds bytes, UTF-8 by convention (nothing checks it). An owned `String` in a writable place can grow in place. There is no `char`: a character literal such as `'+'` is a `u8` and must be ASCII; a decoded code point is a `u32`.
@@ -209,9 +209,11 @@ test "header value" {
 
 ## ASCII and UTF-8
 
-`String` methods work on bytes, which is correct for any UTF-8. Character meaning lives in `std::ascii`; decoding in `std::utf8`, whose functions take any `[]u8`, a `String` included.
+`String` methods work on bytes, which is correct for any UTF-8. Character meaning lives in `std::ascii` for protocol text (a header name, hex, a keyword) and `std::unicode` for text a person wrote; decoding in `std::utf8`, whose functions take any `[]u8`, a `String` included.
 
 - `ascii::lower(s)`, `ascii::upper(s)` build a new string, changing only `A`-`Z`/`a`-`z`. `ascii::eq_ignore_case(a, b)` compares without making a copy; `ascii::is_valid(bytes)` (every byte below `0x80`); `ascii::is_digit(b)`, `is_hex_digit`, `is_letter`, `is_space` take a `u8`.
+- `unicode::lower(s)`, `unicode::upper(s)` and `unicode::fold(s)` build a new string by Unicode's full mappings, with no locale: `upper("straße")` is `"STRASSE"`, a final `Σ` lowers to `ς`. `unicode::eq_ignore_case(a, b)` is `fold(a) == fold(b)` without a copy. Broken UTF-8 is copied unchanged.
+- `unicode::is_letter(cp)`, `is_digit`, `is_space`, `is_upper`, `is_lower`, `is_word` and `unicode::category(cp)` take a `u32` code point; `unicode::VERSION` is the Unicode version of `std`'s tables.
 - `utf8::is_valid(bytes)`, `utf8::index_of_invalid(bytes) ?usize`, `utf8::replace_invalid(bytes) String`.
 - `utf8::count(bytes)`: code points, each broken sequence counting as one. Widths in `${}` count the same way.
 - `for cp in utf8::code_points(bytes)`: each code point as a `u32`, U+FFFD for a broken sequence. In `for i, cp in …`, `i` counts code points from 0, not bytes: in `"é!"` the `!` is at 1, its byte offset 2. A byte offset is a `utf8::get` loop, as below.
@@ -230,6 +232,19 @@ test "byte offset of each character" {
         i += d.encoded_length
     }
     testing::expect_eq(offsets, List<usize>.from([0, 1, 3, 4, 5]))
+}
+```
+
+```kova
+import std::ascii
+import std::testing
+import std::unicode
+
+test "names by Unicode's case, headers by ASCII's" {
+    testing::expect(unicode::eq_ignore_case("Straße", "STRASSE"))
+    testing::expect_eq(unicode::lower("ΟΔΟΣ"), "οδος")
+    testing::expect(ascii::eq_ignore_case("content-type", "Content-Type"))
+    testing::expect(!ascii::eq_ignore_case("straße", "STRASSE"))
 }
 ```
 

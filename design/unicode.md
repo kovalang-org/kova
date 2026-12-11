@@ -34,7 +34,7 @@ fn is_user_header(name: String) bool {
 ## What is in `std::unicode`
 
 - **A function whose answer depends on what a character means is here; one that only moves UTF-8 is in `std::utf8` or a method on `String`** ([Strings](strings.md#utf-8-bytes-and-code-points)). Go splits the same way (`unicode`, `unicode/utf8`). A code point is a `u32`; there is no `char` type.
-- **`unicode::VERSION`** is the Unicode version every table in `std` follows, `"18.0.0"`, `std::regex`'s included: one table set, one version, so `\p{L}` and `unicode::is_letter` never disagree.
+- **`unicode::VERSION`** is the Unicode version every table in `std` follows, `"18.0.0"`, `std::regex`'s included: one script writes every table at one version, so `\p{L}` and `unicode::is_letter` never disagree (each module reads a file of its own, [Tables](#tables)).
 - **Bytes that aren't valid UTF-8 are content.** Each maximal broken part, `std::utf8`'s unit, is a character of its own: one grapheme, one column wide, copied unchanged by the case functions, never a match for a property. Why: a log line or a file name with one bad byte still prints, aligns and compares, and every function counts the same units as `utf8::count` and interpolation.
 
 ### A code point's properties
@@ -45,7 +45,7 @@ fn is_user_header(name: String) bool {
 
 ### Case
 
-- **`lower(s)`, `upper(s)`** apply Unicode's full mappings with no locale: `ß` uppers to `SS`, `İ` lowers to `i̇`, and a capital sigma at a word's end lowers to `ς` (Final_Sigma, the one context rule without a locale). Rust, Python and JavaScript do the same; Go's `strings.ToUpper` maps one code point to one and leaves `ß`.
+- **`lower(s)`, `upper(s)`** apply Unicode's full mappings with no locale: `ß` uppers to `SS`, `İ` lowers to `i̇`, and a capital sigma at a word's end lowers to `ς` (Final_Sigma, the one context rule without a locale). Rust, Python and JavaScript do the same; Go's `strings.ToUpper` maps one code point to one and leaves `ß`. Final_Sigma is read as ICU, Rust and Python read it: case-ignorable characters next to the sigma are skipped first, so one that is also cased, as U+0345, isn't the letter that decides; `ΑΣ` then U+0345 lowers to `ας` and U+0345. Bytes that aren't valid UTF-8 end the word.
 - **`fold(s)`** is full case folding (CaseFolding.txt, C and F): the key for "the same ignoring case", `Straße` and `STRASSE` both `strasse`. **`eq_ignore_case(a, b)`** is `fold(a) == fold(b)` without allocating.
 - **No locale.** Turkish and Azeri dotless i, Lithuanian dot rules and the like are locale data and belong in a package; `std`'s answers are the same on every machine.
 - **`std::ascii` is for protocol text.** An HTTP header name, a hex digit, a DNS label or a keyword compares by ASCII's case: `X-Uſer-Name` (long s) folds to `x-user-name` but is not the header. Text a person wrote compares by `fold`. The habit forms (`to_lowercase`, `toLowerCase`, `lower()`, `casefold`, `EqualFold`, `strings.ToUpper`) don't compile, and the fix names both, with this rule.
@@ -81,9 +81,12 @@ fn capitalise(word: String) String {
 
 - **Generated from the Unicode Character Database** by one script, each source file pinned by its SHA-256, into string literals read by small lookup functions (a block index, then a block of values, or a range search where that is smaller). Why not array literals: a 20,000-entry `[N]u32` literal cost a build 11 MB and 10–20 ms; the same bytes as a string literal cost 0.7 MB and no measurable time.
 - **A program pays for what it reaches**: one that calls no `std::unicode` function, uses no `std::regex` and pads no string builds and links as before.
+- **A code point's category and six properties are one record**, read through three levels (its high bits choose a block, its middle bits a block within it, its low bits the record): 20.7 KB, where a range search over the same 4,243 runs takes 17 KB and twelve steps. `lower`, `upper` and `fold` are each runs of code points that map by one offset, every one or every second, 1.8 to 2.8 KB, and 1.4 KB for the code points that map to several.
+- **`std::regex` keeps its classes in a file of its own**, written by the same script at the same version, so `\p{L}` and `unicode::is_letter` agree on every code point (a case checks them) and a build that imports one module reads only its own tables: one file for both cost a build of `std::unicode` alone three times the instructions of reading its own.
 
 ## Costs accepted
 
+- **A program that calls `std::unicode` carries its tables**: a release hello is 176,920 bytes; with `is_letter` 200,152, with `lower` 213,016 (final sigma reads properties), with every function 232,664. Importing it costs a build 4.8M instructions (7% of a hello's), under 0.01 s.
 - **Padding a string links the width tables**, about 30 KB in a release program (measured on a prototype: 178 to 211 KB), and costs a cluster walk per padded value where a code-point count was a byte loop. Text that is all ASCII takes a short path.
 - **Widths are a convention, not a fact.** A terminal that draws an emoji one column wide, or an ambiguous character two, misaligns with this rule as with every other. Unicode's next version may widen a character.
 - **Full case mapping allocates**: `upper` may lengthen text (`ß`, `ŉ`, `ΐ`), so it can't work in place.

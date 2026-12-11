@@ -45,6 +45,9 @@ import tempfile
 import urllib.request
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import unicode_tables  # noqa: E402
+
 ROOT = Path(__file__).resolve().parent.parent
 GO_RELEASE = 'go1.26.10'
 URL = f'https://raw.githubusercontent.com/golang/go/{GO_RELEASE}/src/regexp/'
@@ -305,15 +308,39 @@ def go_diff(go, scratch):
     return go_parts(records)
 
 
+def ascii_quoted_code_points(q):
+    """The code points past ASCII of Go's `strconv.QuoteToASCII` string `q`, which writes each
+    as `\\uXXXX` or `\\UXXXXXXXX`."""
+    out, i = set(), 1
+    while i < len(q) - 1:
+        if q[i] != '\\':
+            i += 1
+            continue
+        n = {'u': 4, 'U': 8, 'x': 2}.get(q[i + 1], 0)
+        if q[i + 1] in 'uU':
+            out.add(int(q[i + 2:i + 2 + n], 16))
+        i += 2 + n
+    return out
+
+
 def go_parts(records):
     """Go's records in parts, each case's files by their paths, split at patterns so each part
     checks about as many texts; a part's `TEXTS` is how many it checks (a pattern Go refuses has
-    none)."""
+    none). A text is left out where it holds a code point whose category, script or simple case
+    folding Go's Unicode (15.0.0) and std's give otherwise: the two engines are right to differ
+    there."""
+    changed = set(unicode_tables.changed_since('15.0.0'))
     patterns = []
+    dropped = 0
     for line in records.rstrip('\n').split('\n'):
         if line.startswith('p'):
             patterns.append([])
+        elif ascii_quoted_code_points(line.split('\t', 1)[0][2:]) & changed:
+            dropped += 1
+            continue
         patterns[-1].append(line)
+    print(f'{dropped} texts left out: their code points read otherwise in Unicode 15.0.0 and {unicode_tables.VERSION}',
+          file=sys.stderr)
     parts = split(patterns, len, GO_DIFF_PARTS)
     test = (CONFORMANCE.parent / 'regex_conformance_go_1/src/go.test.kova').read_text()
     check = (CONFORMANCE / 'src/check.test.kova').read_text()

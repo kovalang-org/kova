@@ -11,12 +11,6 @@ const strip = helpers.stripParens;
 const habits = @import("../habits.zig");
 const eq = std.mem.eql;
 const path = "std::utf8";
-const ImportRow = @import("types.zig").ImportRow;
-
-pub const import_rows = [_]ImportRow{
-    .{ .names = &.{"std::unicode"}, .fix = .{ .advice = "write `import std::utf8` to check text or read code points; Unicode properties and case are not in `std` yet" } },
-};
-
 const Binding = @import("../tables.zig").FixModule;
 
 fn binding(c: *Checker) habits.Error!Binding {

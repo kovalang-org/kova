@@ -1,0 +1,182 @@
+// `std::unicode`'s case mappings against the Unicode Character Database, read by
+// tools/unicode_testdata.py apart from the generator of std's tables: every code point `lower`,
+// `upper` or `fold` changes, texts with final sigmas and broken UTF-8, pairs of them ignoring
+// case, and Python's `str.lower`, `upper` and `casefold`.
+import std
+import std::hex
+import std::testing
+import std::unicode
+import std::utf8
+
+test "every code point's lower, upper and fold are the Unicode Character Database's" {
+    testing::expect(check_code_points(CODE_POINTS) > 2900)
+}
+
+test "Python's lower, upper and casefold agree where its Unicode does" {
+    testing::expect(check_code_points(PYTHON_CASE) > 2800)
+}
+
+test "texts lower with final sigma, and broken UTF-8 is copied unchanged" {
+    var failures: List<String> = List<String>.new()
+    for line in TEXTS.lines() {
+        let f: List<String> = fields(line)
+        let s: String = bytes_of(f[0])
+        expect_hex(mut failures, "lower", f[0], unicode::lower(s), f[1])
+        expect_hex(mut failures, "upper", f[0], unicode::upper(s), f[2])
+        expect_hex(mut failures, "fold", f[0], unicode::fold(s), f[3])
+    }
+    expect_none(failures)
+}
+
+test "eq_ignore_case is fold(a) == fold(b)" {
+    var failures: List<String> = List<String>.new()
+    for line in PAIRS.lines() {
+        let f: List<String> = fields(line)
+        let a: String = bytes_of(f[0])
+        let b: String = bytes_of(f[1])
+        let want: bool = f[2] == "true"
+        if unicode::eq_ignore_case(a, b) != want || unicode::eq_ignore_case(b, a) != want {
+            failures->push("eq_ignore_case ${f[0]} ${f[1]}: want ${f[2]}")
+        }
+        if (unicode::fold(a) == unicode::fold(b)) != want {
+            failures->push("fold ${f[0]} ${f[1]}: want ${f[2]}")
+        }
+    }
+    expect_none(failures)
+}
+
+test "the documentation's examples" {
+    testing::expect_eq(unicode::lower("ÉCOLE"), "école")
+    testing::expect_eq(unicode::lower("ΟΔΟΣ"), "οδος")
+    testing::expect_eq(unicode::lower("ΟΔΟΣ ΟΔΟΣ."), "οδος οδος.")
+    testing::expect_eq(unicode::lower("Σ"), "σ")
+    testing::expect_eq(unicode::lower("İ"), "i\u{307}")
+    testing::expect_eq(unicode::lower("I"), "i")
+    testing::expect_eq(unicode::upper("straße"), "STRASSE")
+    testing::expect_eq(unicode::upper("ǰ"), "J\u{30C}")
+    testing::expect_eq(unicode::fold("Straße"), "strasse")
+    testing::expect_eq(unicode::fold("STRASSE"), "strasse")
+    testing::expect_eq(unicode::fold("ΟΔΟΣ"), "οδοσ")
+    testing::expect_eq(unicode::fold("οδος"), "οδοσ")
+    testing::expect_eq(unicode::fold("X-Uſer-Name"), "x-user-name")
+    testing::expect_eq(capitalise("ΟΔΟΣ"), "Οδος")
+    testing::expect_eq(capitalise("straße"), "Straße")
+    testing::expect_eq(capitalise("ǆemal"), "Ǆemal")
+    testing::expect_eq(capitalise(""), "")
+}
+
+test "eq_ignore_case on the cases people meet" {
+    testing::expect(unicode::eq_ignore_case("Straße", "STRASSE"))
+    testing::expect(unicode::eq_ignore_case("ΟΔΟΣ", "οδος"))
+    testing::expect(unicode::eq_ignore_case("ẞ", "ss"))
+    testing::expect(unicode::eq_ignore_case("ẞ", "ß"))
+    testing::expect(unicode::eq_ignore_case("ﬁle", "FILE"))
+    testing::expect(unicode::eq_ignore_case("\u{212A}elvin", "kelvin"))
+    testing::expect(unicode::eq_ignore_case("ſ", "S"))
+    testing::expect(!unicode::eq_ignore_case("İ", "i"))
+    testing::expect(unicode::eq_ignore_case("İ", "i\u{307}"))
+    testing::expect(!unicode::eq_ignore_case("Straße", "Strasse!"))
+    testing::expect(unicode::eq_ignore_case("", ""))
+    testing::expect(!unicode::eq_ignore_case("", "a"))
+    // Broken UTF-8 is itself: equal only to the same bytes, never to a character.
+    testing::expect(unicode::eq_ignore_case("a\xFFB", "A\xFFb"))
+    testing::expect(!unicode::eq_ignore_case("\xFF", "\u{FFFD}"))
+    testing::expect(!unicode::eq_ignore_case("\xE2\x82", "\u{FFFD}"))
+    testing::expect(!unicode::eq_ignore_case("\xC3", "\xC3\xA9"))
+}
+
+// The module documentation's way to capitalise a word.
+fn capitalise(word: String) String {
+    let lowered: String = unicode::lower(word)
+    let first: ?utf8::Decoded = utf8::get(word, 0)
+    if first == null {
+        return lowered
+    }
+    let head: String = word[..<first.encoded_length]
+    let rest: String = word[first.encoded_length..]
+    let low_head: String = unicode::lower(head)
+    if lowered.starts_with(low_head) {
+        return "${unicode::upper(head)}${lowered[low_head.len()..]}"
+    }
+    return "${unicode::upper(head)}${unicode::lower(rest)}"
+}
+
+// Checks each line `CP LOWER UPPER FOLD` of `data`; how many lines it read.
+fn check_code_points(data: String) usize {
+    var failures: List<String> = List<String>.new()
+    var count: usize = 0
+    for line in data.lines() {
+        let f: List<String> = fields(line)
+        var s: String = ""
+        utf8::push(mut s, u32.parse_hex(f[0]) ?? 0)
+        expect_text(mut failures, "lower", f[0], unicode::lower(s), text_of(f[1], s))
+        expect_text(mut failures, "upper", f[0], unicode::upper(s), text_of(f[2], s))
+        expect_text(mut failures, "fold", f[0], unicode::fold(s), text_of(f[3], s))
+        if !unicode::eq_ignore_case(s, text_of(f[3], s)) {
+            failures->push("eq_ignore_case U+${f[0]} and its fold")
+        }
+        count += 1
+    }
+    expect_none(failures)
+    return count
+}
+
+// The text of comma-separated hex code points, or `same` for `=`.
+fn text_of(field: String, same: String) String {
+    if field == "=" {
+        return same.clone()
+    }
+    var out: String = ""
+    for h in field.split(",") {
+        utf8::push(mut out, u32.parse_hex(h) ?? 0)
+    }
+    return out
+}
+
+fn expect_text(failures: mut List<String>, what: String, input: String, got: String, want: String) {
+    if got != want {
+        failures->push("${what} U+${input}: ${hex::encode(got)}, want ${hex::encode(want)}")
+    }
+}
+
+fn expect_hex(failures: mut List<String>, what: String, input: String, got: String, want: String) {
+    var got_hex: String = hex::encode(got)
+    if got_hex == "" {
+        got_hex = "-"
+    }
+    if got_hex != want {
+        failures->push("${what} ${input}: ${got_hex}, want ${want}")
+    }
+}
+
+// The bytes of hex `h`, `-` for none.
+fn bytes_of(h: String) String {
+    if h == "-" {
+        return ""
+    }
+    let b: List<u8>!std::DecodeError = hex::decode(h)
+    if b.error != null {
+        panic("bad hex ${h}")
+    }
+    return String.from(own b)
+}
+
+fn fields(line: String) List<String> {
+    var out: List<String> = List<String>.new()
+    for w in line.split(" ") {
+        out->push(w.clone())
+    }
+    return out
+}
+
+fn expect_none(failures: List<String>) {
+    var shown: List<String> = List<String>.new()
+    for f in failures {
+        if shown.len() < 40 {
+            shown->push(f.clone())
+        }
+    }
+    if failures.len() > 0 {
+        panic("${failures.len()} failures:\n${shown.join("\n")}")
+    }
+}

@@ -1,0 +1,478 @@
+// `std::unicode`: what characters mean, where `std::utf8` is how they are encoded. Unicode 18.0.0
+// (`VERSION`), the version of every table in `std`, `std::regex`'s included, with no locale:
+// `lower("I")` is `"i"` on every machine, and Turkish, Azeri and Lithuanian rules are a locale
+// package's.
+//
+// A code point is a `u32` (`for cp in utf8::code_points(s)`). Text is a `String` of UTF-8. Bytes
+// that aren't valid UTF-8 are content: each maximal broken part, `std::utf8`'s unit, is copied
+// unchanged by `lower`, `upper` and `fold`, and never equals a character under `eq_ignore_case`.
+//
+// - Properties of a code point: `is_letter`, `is_digit`, `is_space`, `is_upper`, `is_lower`,
+//   `is_word` and `category`. A code point past U+10FFFF has none, and is `Unassigned`.
+// - Case of text: `lower`, `upper` and `fold` map whole strings by Unicode's full mappings:
+//   `upper("straße")` is `"STRASSE"`, a final `Σ` lowers to `ς`. Compare or key text a person
+//   wrote with `fold` or `eq_ignore_case`, which hold `"Straße"` and `"STRASSE"` equal.
+//   `std::regex`'s `(?i)` folds one code point to one, so `(?i)straße` doesn't match `STRASSE`.
+//
+// Text a protocol defines (an HTTP header's name, hex, a DNS name, a keyword) compares by
+// `std::ascii`, which changes `A` to `Z` alone: `X-Uſer-Name` (with a long s) folds to
+// `x-user-name` here, but isn't that header.
+//
+// There is no case of one code point: a mapping of one code point gets `ß`, a final sigma and
+// `İ` wrong on text. To capitalise a word, lower all of it (so a final sigma sees the letters
+// before it), then upper its first character:
+//
+//     fn capitalise(word: String) String {
+//         let lowered: String = unicode::lower(word)
+//         let first: ?utf8::Decoded = utf8::get(word, 0)
+//         if first == null {
+//             return lowered
+//         }
+//         let head: String = word[..<first.encoded_length]
+//         let rest: String = word[first.encoded_length..]
+//         let low_head: String = unicode::lower(head)
+//         if lowered.starts_with(low_head) {
+//             return "${unicode::upper(head)}${lowered[low_head.len()..]}"
+//         }
+//         return "${unicode::upper(head)}${unicode::lower(rest)}"
+//     }
+import std
+import std::utf8
+
+// The Unicode version of `std`'s tables: this module's and `std::regex`'s.
+pub const VERSION: String = "18.0.0"
+
+// A code point's General_Category, by Unicode's long names. `Unassigned` (Cn) is every code
+// point Unicode hasn't given a character, and anything past U+10FFFF.
+pub enum Category implements std::Equality {
+    // Lu: an uppercase letter, `A`, `Σ`.
+    UppercaseLetter,
+    // Ll: a lowercase letter, `a`, `ß`.
+    LowercaseLetter,
+    // Lt: a titlecase letter, a digraph such as `ǅ`.
+    TitlecaseLetter,
+    // Lm: a modifier letter, `ʰ`, `ー`.
+    ModifierLetter,
+    // Lo: a letter with no case, `山`, `א`.
+    OtherLetter,
+    // Mn: a mark drawn over or under the character before, a combining acute U+0301.
+    NonspacingMark,
+    // Mc: a mark that takes space of its own, Devanagari `ा`.
+    SpacingMark,
+    // Me: a mark drawn around the character before, U+20DD.
+    EnclosingMark,
+    // Nd: a decimal digit of any script, `7`, `٣`.
+    DecimalNumber,
+    // Nl: a number written as a letter, `Ⅻ`.
+    LetterNumber,
+    // No: any other number, `½`, `²`.
+    OtherNumber,
+    // Pc: a connector, `_`.
+    ConnectorPunctuation,
+    // Pd: a dash, `-`, `—`.
+    DashPunctuation,
+    // Ps: an opening bracket, `(`.
+    OpenPunctuation,
+    // Pe: a closing bracket, `)`.
+    ClosePunctuation,
+    // Pi: an opening quotation mark, `«`, `“`.
+    InitialPunctuation,
+    // Pf: a closing quotation mark, `»`, `”`.
+    FinalPunctuation,
+    // Po: any other punctuation, `!`, `.`.
+    OtherPunctuation,
+    // Sm: a mathematical symbol, `+`, `≤`.
+    MathSymbol,
+    // Sc: a currency symbol, `$`, `€`.
+    CurrencySymbol,
+    // Sk: a modifier symbol, `^`, `¨`.
+    ModifierSymbol,
+    // So: any other symbol, `©`, `😀`.
+    OtherSymbol,
+    // Zs: a space, U+0020, U+3000.
+    SpaceSeparator,
+    // Zl: U+2028, the line separator.
+    LineSeparator,
+    // Zp: U+2029, the paragraph separator.
+    ParagraphSeparator,
+    // Cc: a control character, `\n`, U+007F.
+    Control,
+    // Cf: a format character, U+200D (the zero-width joiner).
+    Format,
+    // Cs: a surrogate, half of a UTF-16 pair, which UTF-8 never holds.
+    Surrogate,
+    // Co: a code point left to private agreement, U+E000.
+    PrivateUse,
+    // Cn: no character yet.
+    Unassigned,
+}
+
+// Whether `cp` is a letter, of any of the five letter categories: `is_letter(0x5C71)` (山) and
+// `is_letter(0xE9)` (é) are true, `is_letter(u32('1'))` is false.
+pub fn is_letter(cp: u32) bool {
+    return (props_record(cp) & CATEGORY) <= 4
+}
+
+// Whether `cp` is a decimal digit of any script (`DecimalNumber`): `is_digit(0x664)` (Arabic-Indic
+// four) is true. `T.parse` and `ascii::is_digit` read `0` to `9` alone.
+pub fn is_digit(cp: u32) bool {
+    return (props_record(cp) & CATEGORY) == 8
+}
+
+// Whether `cp` is whitespace (White_Space, the 25 characters `s.trim()` and `s.words()` take):
+// `is_space(0x3000)` (the ideographic space) is true.
+pub fn is_space(cp: u32) bool {
+    return (props_record(cp) & SPACE) != 0
+}
+
+// Whether `cp` is uppercase (the derived Uppercase property, so `Ⓐ` is): `is_upper(u32('A'))` and
+// `is_upper(0x3A3)` (Σ) are true.
+pub fn is_upper(cp: u32) bool {
+    return (props_record(cp) & UPPER) != 0
+}
+
+// Whether `cp` is lowercase (the derived Lowercase property, so `ª` is): `is_lower(0xDF)` (ß) is
+// true.
+pub fn is_lower(cp: u32) bool {
+    return (props_record(cp) & LOWER) != 0
+}
+
+// Whether `cp` is a word character: alphabetic, a mark, a decimal digit, a connector such as `_`,
+// or a joiner (UTS #18's): `is_word(u32('_'))` and `is_word(0x301)` (a combining acute) are true.
+pub fn is_word(cp: u32) bool {
+    return (props_record(cp) & WORD) != 0
+}
+
+// The General_Category of `cp`: `category(u32('a'))` is `Category.LowercaseLetter`,
+// `category(0x20AC)` (€) is `Category.CurrencySymbol`.
+pub fn category(cp: u32) Category {
+    match props_record(cp) & CATEGORY {
+        0 => return Category.UppercaseLetter
+        1 => return Category.LowercaseLetter
+        2 => return Category.TitlecaseLetter
+        3 => return Category.ModifierLetter
+        4 => return Category.OtherLetter
+        5 => return Category.NonspacingMark
+        6 => return Category.SpacingMark
+        7 => return Category.EnclosingMark
+        8 => return Category.DecimalNumber
+        9 => return Category.LetterNumber
+        10 => return Category.OtherNumber
+        11 => return Category.ConnectorPunctuation
+        12 => return Category.DashPunctuation
+        13 => return Category.OpenPunctuation
+        14 => return Category.ClosePunctuation
+        15 => return Category.InitialPunctuation
+        16 => return Category.FinalPunctuation
+        17 => return Category.OtherPunctuation
+        18 => return Category.MathSymbol
+        19 => return Category.CurrencySymbol
+        20 => return Category.ModifierSymbol
+        21 => return Category.OtherSymbol
+        22 => return Category.SpaceSeparator
+        23 => return Category.LineSeparator
+        24 => return Category.ParagraphSeparator
+        25 => return Category.Control
+        26 => return Category.Format
+        27 => return Category.Surrogate
+        28 => return Category.PrivateUse
+        _ => return Category.Unassigned
+    }
+}
+
+// `s` in lowercase, a new string, by Unicode's full mappings: `lower("ÉCOLE")` is `"école"`,
+// `lower("ΟΔΟΣ")` is `"οδος"` (a capital sigma that ends a word lowers to `ς`), `lower("İ")` is
+// `"i̇"` (i and U+0307).
+pub fn lower(s: String) String {
+    var out = ""
+    out->reserve(s.len())
+    var i: usize = 0
+    for i < s.len() {
+        let b: u8 = s[i]
+        if b < 0x80 {
+            if b >= 'A' && b <= 'Z' {
+                out->push(b + 32)
+            } else {
+                out->push(b)
+            }
+            i += 1
+            continue
+        }
+        let u: Unit = unit_at(s, i)
+        if u.broken {
+            out->append(s[i..<(i + u.len)])
+        } else if u.cp == 0x3A3 && final_sigma(s, i, u.len) {
+            out->append("ς")
+        } else {
+            append_mapped(mut out, LOWER_RUNS, u.cp)
+        }
+        i += u.len
+    }
+    return out
+}
+
+// `s` in uppercase, a new string, by Unicode's full mappings: `upper("straße")` is `"STRASSE"`,
+// `upper("ǰ")` is `"J̌"` (J and U+030C).
+pub fn upper(s: String) String {
+    var out = ""
+    out->reserve(s.len())
+    var i: usize = 0
+    for i < s.len() {
+        let b: u8 = s[i]
+        if b < 0x80 {
+            if b >= 'a' && b <= 'z' {
+                out->push(b - 32)
+            } else {
+                out->push(b)
+            }
+            i += 1
+            continue
+        }
+        let u: Unit = unit_at(s, i)
+        if u.broken {
+            out->append(s[i..<(i + u.len)])
+        } else {
+            append_mapped(mut out, UPPER_RUNS, u.cp)
+        }
+        i += u.len
+    }
+    return out
+}
+
+// `s` case-folded, a new string: the key to compare or look text up by, ignoring case (Unicode's
+// full case folding). `fold("Straße")` and `fold("STRASSE")` are both `"strasse"`, `fold("ΟΔΟΣ")`
+// and `fold("οδος")` both `"οδοσ"`. Not for display: show `lower`'s.
+pub fn fold(s: String) String {
+    var out = ""
+    out->reserve(s.len())
+    var i: usize = 0
+    for i < s.len() {
+        let b: u8 = s[i]
+        if b < 0x80 {
+            if b >= 'A' && b <= 'Z' {
+                out->push(b + 32)
+            } else {
+                out->push(b)
+            }
+            i += 1
+            continue
+        }
+        let u: Unit = unit_at(s, i)
+        if u.broken {
+            out->append(s[i..<(i + u.len)])
+        } else {
+            append_mapped(mut out, FOLD_RUNS, u.cp)
+        }
+        i += u.len
+    }
+    return out
+}
+
+// Whether `a` and `b` are equal ignoring case, `fold(a) == fold(b)`, allocating nothing:
+// `eq_ignore_case("Straße", "STRASSE")` is true, `eq_ignore_case("İ", "i")` false (no locale).
+// For an HTTP header's name or another protocol's word, `ascii::eq_ignore_case`.
+pub fn eq_ignore_case(a: String, b: String) bool {
+    var fa = Folder.new()
+    var fb = Folder.new()
+    for {
+        let x: ?u8 = fa->next(a)
+        let y: ?u8 = fb->next(b)
+        if x == null || y == null {
+            return x == null && y == null
+        }
+        if x != y {
+            return false
+        }
+    }
+}
+
+// One unit of text, as `std::utf8` reads it: a code point, or a maximal broken part.
+struct Unit {
+    cp: u32,
+    len: usize,
+    broken: bool,
+}
+
+fn unit_at(s: String, i: usize) Unit {
+    let d: ?utf8::Decoded = utf8::get(s, i)
+    if d == null {
+        return Unit{ cp: 0, len: 1, broken: true }
+    }
+    return Unit{ cp: d.code_point, len: d.encoded_length, broken: is_broken(s, i, d) }
+}
+
+fn unit_before(s: String, i: usize) Unit {
+    let d: ?utf8::Decoded = utf8::get_before(s, i)
+    if d == null {
+        return Unit{ cp: 0, len: 1, broken: true }
+    }
+    return Unit{
+        cp: d.code_point,
+        len: d.encoded_length,
+        broken: is_broken(s, i - d.encoded_length, d),
+    }
+}
+
+// Whether `d`, read at `at`, is a broken unit: U+FFFD not written as itself.
+fn is_broken(s: String, at: usize, d: utf8::Decoded) bool {
+    if d.code_point != utf8::REPLACEMENT_CHARACTER {
+        return false
+    }
+    return !(d.encoded_length == 3 && s[at] == 0xEF && s[at + 1] == 0xBF && s[at + 2] == 0xBD)
+}
+
+// Appends what `cp` maps to by `runs` (`LOWER_RUNS`, `UPPER_RUNS` or `FOLD_RUNS`), or `cp`.
+fn append_mapped(out: mut String, runs: String, cp: u32) {
+    let w: u32 = case_word(runs, cp)
+    if w == 0 {
+        utf8::push(mut out, cp)
+    } else if (w & EXPANSION) != 0 {
+        let at: usize = usize(w & 0xFFFFF)
+        for k in 0..<usize((w >> 20) & 3) {
+            utf8::push(mut out, table_word(CASE_EXPANSIONS, at + k))
+        }
+    } else {
+        utf8::push(mut out, cp + (w & 0x3FFFFF) - DELTA_BIAS)
+    }
+}
+
+// How `runs` maps `cp`: the third word of its run (see `EXPANSION`), or 0 where it maps to itself.
+fn case_word(runs: String, cp: u32) u32 {
+    var lo: usize = 0
+    var hi: usize = runs.len() / 9
+    for lo < hi {
+        let m: usize = lo + (hi - lo) / 2
+        if table_word(runs, 3 * m) <= cp {
+            lo = m + 1
+        } else {
+            hi = m
+        }
+    }
+    if lo == 0 {
+        return 0
+    }
+    let run: usize = 3 * (lo - 1)
+    if cp > table_word(runs, run + 1) {
+        return 0
+    }
+    let w: u32 = table_word(runs, run + 2)
+    if (w & (EXPANSION | EVERY_SECOND)) == EVERY_SECOND && ((cp - table_word(runs, run)) & 1) != 0 {
+        return 0
+    }
+    return w
+}
+
+// Unicode's Final_Sigma, for the capital sigma at `s[at..<at + n]`: before it a cased letter,
+// with case-ignorable characters between, and after it none, case-ignorable ones skipped.
+fn final_sigma(s: String, at: usize, n: usize) bool {
+    var j: usize = at
+    var before = false
+    for j > 0 {
+        let u: Unit = unit_before(s, j)
+        j -= u.len
+        if !u.case_ignorable() {
+            before = u.cased()
+            break
+        }
+    }
+    if !before {
+        return false
+    }
+    var k: usize = at + n
+    for k < s.len() {
+        let u: Unit = unit_at(s, k)
+        if !u.case_ignorable() {
+            return !u.cased()
+        }
+        k += u.len
+    }
+    return true
+}
+
+fn (u: Unit).cased() bool {
+    return !u.broken && (props_record(u.cp) & CASED) != 0
+}
+
+fn (u: Unit).case_ignorable() bool {
+    return !u.broken && (props_record(u.cp) & CASE_IGNORABLE) != 0
+}
+
+// One side of `eq_ignore_case`: the bytes of `fold` of the text, a unit at a time, through a
+// buffer as long as the longest folding of one unit (three code points of four bytes).
+struct Folder {
+    at: usize,
+    buf: [12]u8,
+    pos: usize,
+    len: usize,
+}
+
+fn Folder.new() Folder {
+    return Folder{ at: 0, buf: [12]u8.filled(0), pos: 0, len: 0 }
+}
+
+// The next byte of `fold(s)`, or null at its end.
+fn (f: mut Folder)->next(s: String) ?u8 {
+    if f.pos < f.len {
+        let b: u8 = f.buf[f.pos]
+        f.pos += 1
+        return b
+    }
+    if f.at >= s.len() {
+        return null
+    }
+    let b: u8 = s[f.at]
+    if b < 0x80 {
+        f.at += 1
+        if b >= 'A' && b <= 'Z' {
+            return b + 32
+        }
+        return b
+    }
+    let u: Unit = unit_at(s, f.at)
+    f.len = 0
+    f.pos = 0
+    if u.broken {
+        for k in f.at..<(f.at + u.len) {
+            f.buf[f.len] = s[k]
+            f.len += 1
+        }
+    } else {
+        let w: u32 = case_word(FOLD_RUNS, u.cp)
+        if w == 0 {
+            f->put(u.cp)
+        } else if (w & EXPANSION) != 0 {
+            let at: usize = usize(w & 0xFFFFF)
+            for k in 0..<usize((w >> 20) & 3) {
+                f->put(table_word(CASE_EXPANSIONS, at + k))
+            }
+        } else {
+            f->put(u.cp + (w & 0x3FFFFF) - DELTA_BIAS)
+        }
+    }
+    f.at += u.len
+    f.pos = 1
+    return f.buf[0]
+}
+
+// Appends the UTF-8 of the code point `cp` to the buffer.
+fn (f: mut Folder)->put(cp: u32) {
+    if cp < 0x80 {
+        f.buf[f.len] = u8(cp)
+        f.len += 1
+    } else if cp < 0x800 {
+        f.buf[f.len] = u8(0xC0 | (cp >> 6))
+        f.buf[f.len + 1] = u8(0x80 | (cp & 0x3F))
+        f.len += 2
+    } else if cp < 0x10000 {
+        f.buf[f.len] = u8(0xE0 | (cp >> 12))
+        f.buf[f.len + 1] = u8(0x80 | ((cp >> 6) & 0x3F))
+        f.buf[f.len + 2] = u8(0x80 | (cp & 0x3F))
+        f.len += 3
+    } else {
+        f.buf[f.len] = u8(0xF0 | (cp >> 18))
+        f.buf[f.len + 1] = u8(0x80 | ((cp >> 12) & 0x3F))
+        f.buf[f.len + 2] = u8(0x80 | ((cp >> 6) & 0x3F))
+        f.buf[f.len + 3] = u8(0x80 | (cp & 0x3F))
+        f.len += 4
+    }
+}

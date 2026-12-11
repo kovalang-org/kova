@@ -58,7 +58,7 @@ fn guest() User {
 The text functions were designed as one set, from what the cases, `std`, the dry run and a 3,450-line Go CLI do with text, not one at a time as programs asked. Programs do four things with text: ask about it, take a part of it, walk it in pieces, build it. Each job has one form.
 
 - **A position is a byte offset, and every searched part is a `String`.** A match of valid UTF-8 inside valid UTF-8 starts and ends on a character boundary, so no search needs code points, and slicing at a position a search gave never splits a character. A byte is a one-byte string, `s.index_of(",")`: one function for a byte or a run, and a character literal there doesn't compile.
-- **A function whose answer depends on what a character means is in `std::ascii`, later `std::unicode`; one that moves bytes is a method**, correct for any UTF-8. `ascii::lower(s)` says which alphabet it lowers, where `s.to_lower()` would promise Unicode's. `trim` and `words` are methods though they read whitespace: Unicode's is a fixed set of 25 characters, so they are right for any UTF-8 without Unicode's tables and split no character, where lowering needs those tables and lowering only ASCII would be silently wrong for `Élan`.
+- **A function whose answer depends on what a character means is in `std::ascii` or `std::unicode`; one that moves bytes is a method**, correct for any UTF-8. `ascii::lower(s)` says which alphabet it lowers, where `s.to_lower()` would promise Unicode's. `trim` and `words` are methods though they read whitespace: Unicode's is a fixed set of 25 characters, so they are right for any UTF-8 without Unicode's tables and split no character, where lowering needs those tables and lowering only ASCII would be silently wrong for `Élan`.
 - **A searched part is never empty.** An empty part, separator or `old` panics, naming the function; a literal `""` doesn't compile (`empty-part`). Why: what an empty part means differs by function and by language (Go's `Split(s, "")` splits into characters, `Index(s, "")` is 0), and an empty one is mostly a variable empty by mistake. `join`'s `sep` and `replace_all`'s `new` are not searched and may be empty.
 - **Whitespace is Unicode's White_Space for `trim`, `trim_start`, `trim_end` and `words`**: space, `\t`, `\n`, `\v`, `\f`, `\r`, U+0085, the no-break space U+00A0, U+1680, U+2000 to U+200A, U+2028, U+2029, U+202F, U+205F and U+3000. Bytes that aren't valid UTF-8 are content, and no character is split. `ascii::is_space` is ASCII's six, C's `isspace`. Why: Go's `strings.TrimSpace` and `Fields` (`unicode.IsSpace`) and Rust's `trim` and `split_whitespace` take these 25; Python's `str.strip` adds U+001C to U+001F, and TypeScript's `trim` takes U+FEFF and not U+0085. Only Zig (`std.ascii.whitespace`) and C take ASCII's alone, and Rust names that form apart, `trim_ascii`. An ASCII-only `trim` is silent for a writer from the others: it leaves a no-break space on the text with no error, and a port of a Go program found it only by comparing its output with the original's byte for byte.
 
@@ -105,7 +105,7 @@ Building, a new owned `String` each:
 - **`for cp in utf8::code_points(bytes)`** yields `u32`s. `for i, cp in …` counts them from 0, as over any iterator: `i` is a code point's place, a column in code points, not its byte offset as in Go's `for i, r := range s`. A byte offset is a `utf8::get` loop advancing by `encoded_length`.
 - **`utf8::push(mut out, cp)`** appends one code point to a `String`, U+FFFD for a surrogate or a value past U+10FFFF; **`utf8::replace_invalid(bytes)`** makes an owned UTF-8 copy.
 
-Unicode properties, case, graphemes, display width and normalisation belong to the later `std::unicode`.
+Unicode properties and case are `std::unicode`'s ([Unicode text](unicode.md)), whose design also holds graphemes and display width; normalisation is not yet.
 
 **Another language's form gets a fix that names Kova's**, one way per job: `find`, `indexOf`, `rfind`, `split_once`, `strip_prefix`, `lstrip`, `split_whitespace`, `splitlines`, `to_lowercase`, `EqualFold` and their kin; Go's `strings.HasPrefix(s, p)` becomes the method on `s`. A few habits get a form of their own:
 
@@ -277,7 +277,7 @@ The first bad byte wins over a short end. Each decoder's alphabet and groups: [T
 
 - **A way to change the interpolation marker in `"""`, as Kotlin's and C#'s `$$"""`.** When `\${` piles up in the cases; adding it breaks nothing.
 - **A mark that leaves a field out of the literal form**, for a secret or a large buffer. Few types need it, and adding it breaks nothing.
-- **`std::unicode`**: properties, case, graphemes, display width, normalisation.
+- **`std::unicode`'s graphemes, display width and normalisation** ([Unicode text](unicode.md)).
 
 ## Open questions
 

@@ -85,7 +85,7 @@ LICENSES = [
     ('mlkem-native/LICENSE', 'lib/std/crypto/mlkem/LICENSE', None),
     ('monocypher/LICENCE.md', 'lib/std/password_kdf/monocypher/LICENCE.md', None),
     ('go/LICENSE', 'lib/std/regex/LICENSE-GO', None),
-    ('unicode/LICENSE', 'lib/std/regex/LICENSE-UNICODE', None),
+    ('unicode/LICENSE', 'lib/std/unicode/LICENSE-UNICODE', None),
     # The Linux kernel's own texts (`COPYING` and `LICENSES/`, v6.12) for its user-space API headers in
     # `kova-runtime/include/`, which Zig doesn't carry.
     *((f'linux/{name}', f'tools/release/licenses/linux/{name}', None)

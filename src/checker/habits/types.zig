@@ -16,7 +16,6 @@ const locks = @import("locks.zig");
 const math = @import("math.zig");
 const strings = @import("strings.zig");
 const time = @import("time.zig");
-const utf8 = @import("utf8.zig");
 const ast = @import("../../ast.zig");
 const diag = @import("../../diag.zig");
 const isOneOf = @import("../helpers.zig").isOneOf;
@@ -128,7 +127,7 @@ pub const ImportRow = struct {
     fix: ImportFix,
 };
 
-const import_rows = flags.import_rows ++ http_import_rows ++ utf8.import_rows ++ encodings.import_rows ++ containers.import_rows ++ io.import_rows ++ checksum.import_rows ++ crypto.import_rows ++ math.import_rows ++ concurrency.import_rows;
+const import_rows = flags.import_rows ++ http_import_rows ++ encodings.import_rows ++ containers.import_rows ++ io.import_rows ++ checksum.import_rows ++ crypto.import_rows ++ math.import_rows ++ concurrency.import_rows;
 
 const http_import_rows = [_]ImportRow{
     .{ .names = &.{"std::http::testing"}, .fix = .{ .before_module_fix = httptest_fix } },
