@@ -369,11 +369,12 @@ _Static_assert(offsetof(struct kova_native_mut_bytes, count) == 8 && sizeof(stru
     offsetof(struct kova_native_strings, count) == 8 && sizeof(struct kova_native_strings) == 16,
     "native slice descriptor ABI");
 
-// `os::teddy_build(literals, table)`: the Teddy search for `literals` (each its length, 1 to 4,
-// then its bytes) made in the 80 words at `table`; false where it can't be (`teddy.h`).
+// `os::teddy_build(literals, table)`: the Teddy search for `literals` (each its length, 1 to 8,
+// then its bytes) made in the `KOVA_TEDDY_WORDS` words at `table`; false where it can't be
+// (`teddy.h`).
 KOVA_RT bool kova_os_teddy_build(const struct kova_native_bytes *literals, uint64_t *table, const char *at) {
     (void)at;
-    return kova_teddy_build(literals->items, literals->count, (uint8_t *)table, 80 * sizeof *table) != 0;
+    return kova_teddy_build(literals->items, literals->count, (uint8_t *)table, KOVA_TEDDY_WORDS * sizeof *table) != 0;
 }
 
 // `os::regex_skip(bytes, info, at, skips)`: std::regex's skip from a DFA state whose word is
@@ -381,7 +382,7 @@ KOVA_RT bool kova_os_teddy_build(const struct kova_native_bytes *literals, uint6
 // state is left, or where a match can start, else `count`; `at` where there is no skip or the
 // guard has turned skips off. All of it here, one call with few operands, as the same work
 // written in std took registers the DFA's loops need.
-enum { KOVA_SKIP_MADE = 3, KOVA_SKIP_PASSED = 4, KOVA_SKIP_OFF = 5, KOVA_SKIP_BLOCK = 6, KOVA_PREFILTER_TEXT = 80 };
+enum { KOVA_SKIP_MADE = 3, KOVA_SKIP_PASSED = 4, KOVA_SKIP_OFF = 5, KOVA_SKIP_BLOCK = 6, KOVA_PREFILTER_TEXT = KOVA_TEDDY_WORDS };
 // The word's own bytes skip (`std::regex`'s `skip_info`): its bytes, or the text's end where
 // there are none.
 #define KOVA_SKIP_BYTES 0x4000000u

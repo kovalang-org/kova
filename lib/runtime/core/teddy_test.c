@@ -21,7 +21,7 @@ struct set {
     const char *name;
     size_t n;
     uint8_t len[KOVA_TEDDY_LITERALS];
-    uint8_t lit[KOVA_TEDDY_LITERALS][4];
+    uint8_t lit[KOVA_TEDDY_LITERALS][8];
     // Whether a literal starts with each byte, for the byte loop.
     uint8_t first[256];
     _Alignas(struct kova_teddy) uint8_t table[sizeof(struct kova_teddy)];
@@ -30,7 +30,7 @@ struct set {
 static int build(struct set *s) {
     memset(s->first, 0, sizeof s->first);
     for (size_t l = 0; l < s->n; l++) s->first[s->lit[l][0]] = 1;
-    uint8_t packed[KOVA_TEDDY_LITERALS * 5 + 5];
+    uint8_t packed[KOVA_TEDDY_LITERALS * 9 + 9];
     size_t bytes = 0;
     for (size_t l = 0; l < s->n; l++) {
         packed[bytes++] = s->len[l];
@@ -40,7 +40,7 @@ static int build(struct set *s) {
     return kova_teddy_build(packed, bytes, s->table, sizeof s->table);
 }
 
-// A set of the literals in `text`, separated by `|`, each 1 to 4 bytes.
+// A set of the literals in `text`, separated by `|`, each 1 to 8 bytes.
 static void set_of(struct set *s, const char *name, const char *text) {
     s->name = name;
     s->n = 0;
@@ -72,16 +72,23 @@ static void check(const struct set *s, const uint8_t *items, size_t count, size_
                 (size_t)((uintptr_t)items & 63), count, from, got, want);
 }
 
-// Sets of each fingerprint length (1 to 3 bytes) and size, case variants, bytes past 0x7f, one
-// literal the prefix of another, NUL bytes, and 64 literals, more than one to a bucket.
+// Sets of each fingerprint length (1 to 4 bytes), literal length (1 to 8) and size, case
+// variants (all of a literal's, and some missing), bytes past 0x7f, one literal the prefix of
+// another, NUL bytes, and 64 literals, more than one to a bucket.
 static const char *const texts[][2] = {
     {"one byte", "Q"},
     {"two bytes", "Qe"},
     {"four bytes", "Sher"},
+    {"eight bytes", "Sherlock"},
     {"lengths 1 to 4", "a|bc|def|ghij"},
+    {"lengths 4 to 8", "abcd|bcdef|cdefgh|defghij|efghijkl"},
+    {"lengths 5 to 8, same first 4", "Holme|Holmes|Holmes'|Holmesia"},
     {"case variants", "SHER|SHEr|SHeR|SHer|ShER|ShEr|SheR|Sher|sHER|sHEr|sHeR|sHer|shER|shEr|sheR|sher"},
+    {"case variants, one missing", "SH|Sh|sH|@x|`X"},
+    {"case variants by non-letters 0x20 apart", "a@|A@|a`|[z|{Z"},
     {"names", "Sher|John|Iren|Insp|Prof"},
     {"Cyrillic", "\xd0\xa8\xd0\x95|\xd0\xa8\xd0\xb5|\xd1\x88\xd0\x95|\xd1\x88\xd0\xb5"},
+    {"Cyrillic, 8 bytes", "\xd0\xa8\xd0\xb5\xd1\x80\xd0\xbb|\xd0\x92\xd0\xb0\xd1\x82\xd1\x81|\xd0\x9f\xd1\x80\xd0\xbe|\xd0\x98\xd1\x80\xd0\xb5\xd0\xbd"},
     {"Kelvin", "K|k|\xe2\x84\xaa"},
     {"prefixes", "ab|abc|abcd|b"},
     {"same nibbles", "aq|Aa|qa|1!"},
@@ -105,6 +112,14 @@ static void sets(struct set *out, size_t *count) {
         s->lit[l][0] = (uint8_t)("abcd"[l % 4]);
         s->lit[l][1] = (uint8_t)("efgh"[l / 4 % 4]);
         s->lit[l][2] = (uint8_t)("ijkl"[l / 16]);
+    }
+    // 64 literals of 8 bytes, the case variants of 6 letters then 2 more, all in one bucket.
+    struct set *c = &out[n++];
+    c->name = "64 literals of 8 bytes";
+    c->n = KOVA_TEDDY_LITERALS;
+    for (size_t l = 0; l < KOVA_TEDDY_LITERALS; l++) {
+        c->len[l] = 8;
+        for (size_t k = 0; k < 8; k++) c->lit[l][k] = (uint8_t)("sherlock"[k] ^ (k < 6 && (l >> k & 1) ? 0x20 : 0));
     }
     *count = n;
 }
@@ -199,11 +214,11 @@ static void random_ranges(void) {
         s.n = 1 + (size_t)(seed >> 50) % (round % 4 == 0 ? KOVA_TEDDY_LITERALS : 8);
         for (size_t l = 0; l < s.n; l++) {
             seed = seed * 6364136223846793005u + 1442695040888963407u;
-            s.len[l] = (uint8_t)(1 + (seed >> 20) % 4);
+            s.len[l] = (uint8_t)(1 + (seed >> 20) % (round % 3 == 0 ? 4 : 8));
             if (round % 2 == 0) {
-                memcpy(s.lit[l], buf + (size_t)(seed >> 30) % (size - 4), 4);
+                memcpy(s.lit[l], buf + (size_t)(seed >> 30) % (size - 8), 8);
             } else {
-                for (size_t k = 0; k < 4; k++) s.lit[l][k] = values[(seed >> (33 + 3 * k)) % 8];
+                for (size_t k = 0; k < 8; k++) s.lit[l][k] = values[(seed >> (25 + 3 * k)) % 8];
             }
         }
         if (!build(&s)) {
@@ -226,8 +241,8 @@ static void refused(void) {
     set_of(&s, "refused", "ab");
     s.len[0] = 0;
     if (build(&s)) failures++, fprintf(stderr, "refused: a literal of 0 bytes built\n");
-    s.len[0] = 5;
-    if (build(&s)) failures++, fprintf(stderr, "refused: a literal of 5 bytes built\n");
+    s.len[0] = 9;
+    if (build(&s)) failures++, fprintf(stderr, "refused: a literal of 9 bytes built\n");
     s.n = 0;
     if (build(&s)) failures++, fprintf(stderr, "refused: no literal built\n");
     uint8_t packed[(KOVA_TEDDY_LITERALS + 1) * 2];
@@ -240,8 +255,41 @@ static void refused(void) {
         failures++, fprintf(stderr, "refused: a table out of line built\n");
 }
 
+// Literals compared as one: all the case variants of one, and one literal twice.
+static void merged(void) {
+    static const struct {
+        const char *text;
+        unsigned count;
+    } want[] = {
+        {"SH|Sh|sH|sh|x", 2}, {"SH|Sh|sh", 3}, {"ab|ab|AB", 2}, {"a1|A1|b", 2}, {"\xc5\xbfh|\xc5\xbfH|sh", 2},
+    };
+    static struct set s;
+    for (size_t i = 0; i < sizeof want / sizeof want[0]; i++) {
+        set_of(&s, "merged", want[i].text);
+        if (!build(&s) || ((const struct kova_teddy *)(const void *)s.table)->count != want[i].count)
+            failures++, fprintf(stderr, "merged %zu: want %u literals\n", i, want[i].count);
+    }
+}
+
+// The fingerprint's length: 4 bytes only where 3 test a single character of 2 bytes.
+static void fingerprints(void) {
+    static const struct {
+        const char *text;
+        unsigned m;
+    } want[] = {
+        {"Sherlock|John", 3}, {"ab|abcdefgh", 2}, {"\xe4\xb8\x96\xe7\x95\x8c", 3},
+        {"\xd0\xa8\xd0\xb5|John", 4}, {"\xd0\xa8\xd0", 3}, {"a\xd0\xa8\xd0\xb5", 3},
+    };
+    static struct set s;
+    for (size_t i = 0; i < sizeof want / sizeof want[0]; i++) {
+        set_of(&s, "fingerprint", want[i].text);
+        if (!build(&s) || ((const struct kova_teddy *)(const void *)s.table)->m != want[i].m)
+            failures++, fprintf(stderr, "fingerprint of %zu: want %u bytes\n", i, want[i].m);
+    }
+}
+
 static void all(void) {
-    static struct set list[sizeof texts / sizeof texts[0] + 2];
+    static struct set list[sizeof texts / sizeof texts[0] + 3];
     size_t n;
     sets(list, &n);
     for (size_t i = 0; i < n; i++) {
@@ -255,6 +303,8 @@ static void all(void) {
     }
     random_ranges();
     refused();
+    fingerprints();
+    merged();
 }
 
 int main(void) {
