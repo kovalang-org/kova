@@ -940,6 +940,7 @@ const Simplify = struct {
             const zero = canonical(ty, 0) == bits;
             switch (op) {
                 .add, .sub, .bit_or, .bit_xor, .shl, .shr => if (zero) return .{ .value = a },
+                .rotl, .rotr => if (bits & (ty.int.bits - 1) == 0) return .{ .value = a },
                 .mul, .div => if (canonical(ty, 1) == bits) return .{ .value = a },
                 else => {},
             }
@@ -1683,7 +1684,19 @@ fn intArithmetic(ty: G.Ty, op: G.Arithmetic, l: u64, r: u64) ?Fold {
         .rem => if (y == 0 or (x == ty.int.min() and y == -1 and ty.int.signed)) return null else @rem(x, y),
         .shl => if (y < 0 or y >= width) return null else x << @intCast(y),
         .shr => if (y < 0 or y >= width) return null else x >> @intCast(y),
+        .rotl, .rotr => rotate(ty, op == .rotl, l, r),
     });
+}
+
+/// `l`'s bits rotated by `r`'s modulo `ty`'s width, a power of two, so a negative `r`
+/// rotates the other way.
+fn rotate(ty: G.Ty, left: bool, l: u64, r: u64) i256 {
+    const width: u7 = @intCast(ty.int.bits);
+    const x = l & mask(ty);
+    const k: u7 = @intCast(r % width);
+    if (k == 0) return x;
+    const up: u7 = if (left) k else width - k;
+    return ((x << @intCast(up)) | (x >> @intCast(width - up))) & mask(ty);
 }
 
 fn floatArithmetic(ty: G.Ty, op: G.Arithmetic, l: u64, r: u64) ?Fold {
@@ -1798,6 +1811,14 @@ test "integer folds wrap at the type's width and keep partial operations" {
     try testing.expect(intArithmetic(u8_, .shl, 1, 8) == null);
     try testing.expectEqual(canonical(i8_, -2), intArithmetic(i8_, .shr, canonical(i8_, -3), 1).?.op.iconst);
     try testing.expectEqual(canonical(i8_, -1), intArithmetic(i8_, .rem, canonical(i8_, -7), 3).?.op.iconst);
+    // A rotate's amount is taken modulo the width, so none fails.
+    const u64_: G.Ty = .{ .int = .{ .bits = 64, .signed = false } };
+    try testing.expectEqual(@as(u64, 0x03), intArithmetic(u8_, .rotl, 0x81, 1).?.op.iconst);
+    try testing.expectEqual(@as(u64, 0x03), intArithmetic(u8_, .rotl, 0x81, 9).?.op.iconst);
+    try testing.expectEqual(@as(u64, 0x81), intArithmetic(u8_, .rotr, 0x81, 8).?.op.iconst);
+    try testing.expectEqual(@as(u64, 1) << 63, intArithmetic(u64_, .rotr, 1, 1).?.op.iconst);
+    try testing.expectEqual(@as(u64, 1), intArithmetic(i8_, .rotl, canonical(i8_, -128), 1).?.op.iconst);
+    try testing.expectEqual(canonical(i8_, -128), intArithmetic(i8_, .rotr, 1, canonical(i8_, -7)).?.op.iconst);
     try testing.expect(floatIn(f64, .div, @bitCast(@as(f64, 1)), @bitCast(@as(f64, 0))) == null);
     try testing.expectEqual(@as(u64, @as(u32, @bitCast(@as(f32, 16777216)))), floatIn(f32, .add, @as(u32, @bitCast(@as(f32, 16777216))), @as(u32, @bitCast(@as(f32, 1)))).?.op.fconst);
 }

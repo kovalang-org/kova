@@ -46,6 +46,8 @@ pub const Recipe = union(enum) {
     run: G.Runtime,
     math: struct { op: Math, lane: G.Ty },
     endian: struct { read: bool, big: bool, lane: G.Ty },
+    /// `math::rotate_left(x, n)` or `rotate_right` of an integer lane: one rotate.
+    rotate: struct { left: bool, lane: G.Ty },
 };
 
 pub fn body(a: std.mem.Allocator, types: V.Types, shape: G.Shape, result: F.ValueTypeId, recipe: Recipe, sanitize: G.Sanitizer) !G.Graph {
@@ -57,6 +59,7 @@ pub fn body(a: std.mem.Allocator, types: V.Types, shape: G.Shape, result: F.Valu
     switch (recipe) {
         .vector => |spec| g.end(.{ .ret = try spec.emit(&g, types, result, at) }),
         .math => |spec| g.end(.{ .ret = try scalarMath(&g, spec.op, spec.lane, &.{ first, second, @fromBackingInt(2) }) }),
+        .rotate => |spec| g.end(.{ .ret = try arithmetic(&g, spec.lane, if (spec.left) .rotl else .rotr, first, second) }),
         .run => |rt| {
             const data = try V.read(&g, .ptr, first);
             const count = try V.read(&g, G.word, try V.itemAddress(&g, first, 8));

@@ -251,12 +251,16 @@ pub fn fragment(out: std.mem.Allocator, m: *const M.Func, name: image.Name, bind
                     try e.e.divide(.x, d.signed, .x16, phys(src[0]), phys(src[1]));
                     try e.e.multiplyAdd(.x, true, dst, .x16, phys(src[1]), phys(src[0]));
                 } else try e.e.divide(.x, d.signed, dst, phys(src[0]), phys(src[1])),
-                .shift => |op| {
+                .shift => |op| if (op.rotates()) {
+                    extended_already = try e.rotate(op == .rotate_left, ty.?, dst, phys(src[0]), .{ .register = phys(src[1]) });
+                } else {
                     try e.e.shiftReg(.x, shiftOf(op), dst, phys(src[0]), phys(src[1]));
                     extended_already = rightInKind(op, ty.?);
                 },
                 // A count past 63 wraps, as x86-64's does.
-                .shift_imm => |s| if (w32 and s.op == .left and s.count < 32) {
+                .shift_imm => |s| if (s.op.rotates()) {
+                    extended_already = try e.rotate(s.op == .rotate_left, ty.?, dst, phys(src[0]), .{ .count = s.count });
+                } else if (w32 and s.op == .left and s.count < 32) {
                     try e.e.shiftLeft32(dst, phys(src[0]), @intCast(s.count));
                     extended_already = true;
                 } else {
@@ -584,6 +588,7 @@ fn shiftOf(s: M.Shift) a64.Shift {
         .left => .lsl,
         .right => .lsr,
         .arithmetic_right => .asr,
+        .rotate_left, .rotate_right => unreachable, // `Emit.rotate`
     };
 }
 
@@ -607,6 +612,7 @@ fn rightInKind(op: M.Shift, ty: G.Ty) bool {
         .left => false,
         .right => !ty.int.signed,
         .arithmetic_right => ty.int.signed,
+        .rotate_left, .rotate_right => false,
     };
 }
 
@@ -858,6 +864,36 @@ const Emit = struct {
         if (mem.offset == 0 and (shift == 0 or shift == scale)) return w.e.vectorIndexed(load, size, reg, base, index, shift != 0);
         try w.e.arith(.add, .x, .x16, base, index, .lsl, shift);
         try w.e.vectorMemory(load, size, reg, .x16, mem.offset);
+    }
+
+    /// A rotate of `ty`'s bits by a register's low bits or a count below the width: one
+    /// `ror`, after a `neg` of a register amount for a left one, as `ror` takes its amount
+    /// modulo the width. A u8 or u16 has no rotate of its own: its bits are repeated
+    /// through the 32 bits of `x16` first, whose 32-bit `ror` then rotates them, and the
+    /// result is extended after. Whether the result is extended already: an unsigned
+    /// 32-bit write clears the upper half.
+    fn rotate(w: *Emit, left: bool, ty: G.Ty, dst: Reg, value: Reg, amount: union(enum) { register: Reg, count: u8 }) !bool {
+        const bits = ty.int.bits;
+        const lane: a64.Width = if (bits == 64) .x else .w;
+        var from = value;
+        if (bits < 32) {
+            // A signed value's sign-extended bits would repeat into the pattern.
+            if (ty.int.signed) {
+                try w.e.extend(.x16, value, bits, false);
+                from = .x16;
+            }
+            try w.e.logicShifted(.bit_or, .w, .x16, from, from, .lsl, @intCast(bits), false);
+            if (bits == 8) try w.e.logicShifted(.bit_or, .w, .x16, .x16, .x16, .lsl, 16, false);
+            from = .x16;
+        }
+        switch (amount) {
+            .count => |k| try w.e.rotateImm(lane, dst, from, @intCast(if (left and k != 0) bits - k else k)),
+            .register => |n| if (left) {
+                try w.e.arith(.sub, lane, .x17, .zr, n, .lsl, 0);
+                try w.e.shiftReg(lane, .ror, dst, from, .x17);
+            } else try w.e.shiftReg(lane, .ror, dst, from, n),
+        }
+        return bits == 64 or (bits == 32 and !ty.int.signed);
     }
 
     /// A value given another type of the same bits or lane: between general registers a

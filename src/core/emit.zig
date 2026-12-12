@@ -156,10 +156,17 @@ pub fn fragment(out: std.mem.Allocator, m: *const M.Func, name: image.Name, bind
             },
             .zero => unreachable, // x86-64's `fill_inline` is 0: a fill calls `memset`
             .div => |d| try e.divide(d),
-            .shift => |shift| try e.e.shift(X.shift(shift), .rax),
+            // A rotate is of its type's width: the bits above it would rotate in.
+            .shift => |shift| if (shift.rotates())
+                try e.e.shiftWidth(X.shift(shift), .rax, m.types.items[@backingInt(i.dst.?.value)].int.bits, null)
+            else
+                try e.e.shift(X.shift(shift), .rax),
             .shift_imm => |shift| {
                 try e.e.mov(X.gpr(dst), X.gpr(src[0]));
-                try e.e.shiftImm(X.shift(shift.op), X.gpr(dst), shift.count);
+                if (shift.op.rotates())
+                    try e.e.shiftWidth(X.shift(shift.op), X.gpr(dst), m.types.items[@backingInt(i.dst.?.value)].int.bits, shift.count)
+                else
+                    try e.e.shiftImm(X.shift(shift.op), X.gpr(dst), shift.count);
             },
             .exit_nonzero => |f| {
                 try e.e.alu(.test_, X.gpr(src[0]), X.gpr(src[0]));
@@ -411,7 +418,13 @@ pub fn fragment(out: std.mem.Allocator, m: *const M.Func, name: image.Name, bind
         }
         if (i.dst) |d| if (i.op != .set_site and i.op != .compare and i.op != .load and i.op != .stack_parameter and i.op != .exit_overflow and i.op != .exit_alu and i.op != .byte_swap and !X.isXmm(dst)) {
             const ty = m.types.items[@backingInt(d.value)];
-            try e.e.canonical(X.gpr(dst), ty.bytes() * 8, signed(ty));
+            // An unsigned 32-bit rotate's write clears the upper half already.
+            const rotated32 = ty.bytes() == 4 and !signed(ty) and switch (i.op) {
+                .shift => |shift| shift.rotates(),
+                .shift_imm => |shift| shift.op.rotates(),
+                else => false,
+            };
+            if (!rotated32) try e.e.canonical(X.gpr(dst), ty.bytes() * 8, signed(ty));
         };
         e.e.write_mask = enc.unrestricted;
         if (i.op != .jump) try e.edits(layout.edits, point.after);

@@ -225,7 +225,19 @@ pub const Cond = enum(u4) {
 // Whole bytes, as the encoders' own kinds are: rows read them without masking.
 /// A two-input integer operation an instruction applies.
 pub const Alu = enum(u8) { add, sub, bit_and, bit_or, bit_xor };
-pub const Shift = enum(u8) { left, right, arithmetic_right };
+/// A rotate reads its operand's type, whose width it rotates in: the emitter takes it
+/// from the result's type.
+pub const Shift = enum(u8) {
+    left,
+    right,
+    arithmetic_right,
+    rotate_left,
+    rotate_right,
+
+    pub fn rotates(s: Shift) bool {
+        return s == .rotate_left or s == .rotate_right;
+    }
+};
 pub const FloatWidth = enum(u8) { single, double };
 pub const FloatOp = enum(u8) { add, sub, mul, div };
 pub const Compare = struct { cond: Cond, imm: ?i32 = null };
@@ -521,6 +533,8 @@ fn alu(op: G.Arithmetic, signed: bool) Op {
         .div, .rem => .{ .div = .{ .remainder = op == .rem, .signed = signed } },
         .shl => .{ .shift = .left },
         .shr => .{ .shift = if (signed) .arithmetic_right else .right },
+        .rotl => .{ .shift = .rotate_left },
+        .rotr => .{ .shift = .rotate_right },
     };
 }
 
@@ -1657,7 +1671,14 @@ fn selectInst(m: *Func, g: *const G.Graph, defs: []const ?*const G.Op, i: *const
                     else
                         try m.add(.mul, &registers(op.operands), dst, 0);
                 },
-                .shift => |shift| if (displacement(defs, op.operands[1])) |count|
+                .shift => |shift| if (shift.rotates()) {
+                    // A constant amount is taken modulo the width here, so the
+                    // emitters see a count below it.
+                    if (integerLiteral(g, defs, op.operands[1])) |count|
+                        try m.add(.{ .shift_imm = .{ .op = shift, .count = @intCast(count & (ty.int.bits - 1)) } }, &.{inReg(op.operands[0])}, dst, 0)
+                    else
+                        try m.add(.{ .shift = shift }, &m.pair(.shift, op.operands), m.def(.shift, i.result.?), m.clobbersOf(.shift));
+                } else if (displacement(defs, op.operands[1])) |count|
                     try m.add(.{ .shift_imm = .{ .op = shift, .count = @truncate(@as(u32, @bitCast(count))) } }, &.{inReg(op.operands[0])}, dst, 0)
                 else
                     try m.add(.{ .shift = shift }, &m.pair(.shift, op.operands), m.def(.shift, i.result.?), m.clobbersOf(.shift)),

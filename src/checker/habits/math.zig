@@ -10,7 +10,9 @@
 //!
 //! And every other spelling of a call of `std::math` (design/expressions.md, `std::math`):
 //! `x.sqrt()`, `f64.sqrt(x)`, `f64::sqrt(x)`, C's `fabs(x)` and `isnan(x)`, Go's
-//! `math.Sqrt(x)`, JavaScript's `Math.sqrt(x)`, `a.checked_add(b)`, and a real `math::` call
+//! `math.Sqrt(x)`, JavaScript's `Math.sqrt(x)`, `a.checked_add(b)`, a rotation as Rust's
+//! `x.rotate_left(n)`, C++'s `std::rotl(x, s)` or Go's `bits.RotateLeft64(x, k)`, its amount
+//! converted to `x`'s type so that it rotates as there (`rotation`), and a real `math::` call
 //! given what the function doesn't take, as `math::abs(n)` of an unsigned integer,
 //! `math::sqrt(n)` of an integer, `math::sin(x)` of an `f32` or `math::ceil(a / b)`: each fix
 //! is `callFix`'s, chosen from the arguments' types, so it never names a call that fails again.
@@ -80,6 +82,9 @@ pub const call_rows = [_]habits.Row{
     // `Math.max`.
     .{ .qualifiers = &.{ "", "std", "cmp", "math", "Math" }, .names = &.{ "max", "min", "fmax", "fmin" }, .loose = true, .handler = minMax },
     .{ .module = "std::math", .names = &.{"dot"}, .handler = geometryDot },
+    // A bit rotation: C++'s `std::rotl(x, s)`, Go's `bits.RotateLeft64(x, k)`, Java's
+    // `Long.rotateLeft(x, n)`, C#'s `BitOperations.RotateLeft(x, n)`.
+    .{ .qualifiers = &.{ "std", "bits", "Long", "Integer", "BitOperations" }, .names = &.{ "rotl", "rotr", "rotateleft", "rotateright", "rotateleft8", "rotateleft16", "rotateleft32", "rotateleft64" }, .loose = true, .handler = otherName },
     // Another name or form of a function of `std::math`: C's `fabs(x)`, `isnan(x)` and
     // `sqrtf(x)`, Python's `round(x, 2)` and `float("inf")`, Go's `math.Sqrt(x)`,
     // `math.IsInf(x, 1)` and `math.Inf(1)`, JavaScript's `Math.sqrt(x)` and `Number.isNaN(x)`.
@@ -522,12 +527,25 @@ fn hasCall(x: *const ast.Expr) bool {
 }
 
 /// The functions of `std::math`, for the names other languages call them by.
-const functions = [_][]const u8{ "min", "max", "clamp", "abs", "sqrt", "floor", "ceil", "round", "round_even", "trunc", "copysign", "fma", "is_nan", "is_inf", "is_finite", "checked_add", "checked_sub", "checked_mul", "checked_div", "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "sinh", "cosh", "tanh", "asinh", "acosh", "atanh", "exp", "exp2", "expm1", "log", "log2", "log10", "log1p", "cbrt", "hypot", "pow" };
+const functions = [_][]const u8{ "min", "max", "clamp", "abs", "sqrt", "floor", "ceil", "round", "round_even", "trunc", "copysign", "fma", "is_nan", "is_inf", "is_finite", "checked_add", "checked_sub", "checked_mul", "checked_div", "rotate_left", "rotate_right", "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "sinh", "cosh", "tanh", "asinh", "acosh", "atanh", "exp", "exp2", "expm1", "log", "log2", "log10", "log1p", "cbrt", "hypot", "pow" };
 
 /// Other languages' names for a function of `std::math`, each compared ignoring case and
-/// `_`, and the function: Rust's `x.ln()` and `x.is_infinite()`, C's `fabs(x)` and `fmax`.
+/// `_`, and the function: Rust's `x.ln()` and `x.is_infinite()`, C's `fabs(x)` and `fmax`,
+/// C++'s and Zig's `rotl`, MSVC's `_rotl64`, Go's `bits.RotateLeft64`.
 const other_names = [_]struct { []const u8, []const u8 }{
     .{ "ln", "log" },
+    .{ "rotl", "rotate_left" },
+    .{ "rotr", "rotate_right" },
+    .{ "rotl8", "rotate_left" },
+    .{ "rotl16", "rotate_left" },
+    .{ "rotl64", "rotate_left" },
+    .{ "rotr8", "rotate_right" },
+    .{ "rotr16", "rotate_right" },
+    .{ "rotr64", "rotate_right" },
+    .{ "rotateleft8", "rotate_left" },
+    .{ "rotateleft16", "rotate_left" },
+    .{ "rotateleft32", "rotate_left" },
+    .{ "rotateleft64", "rotate_left" },
     .{ "fabs", "abs" },
     .{ "isinfinite", "is_inf" },
     .{ "powf", "pow" },
@@ -608,6 +626,7 @@ pub fn callFix(c: *Checker, e: *const ast.Expr, name: []const u8, args: []const 
     if (args.len != sig.params.len) return words;
     for (args) |a| if (a.t) |t| if (t == .err) return words;
     for (args) |a| if (a.t) |t| if (!t.isNumber()) return argWords(c, name, sig, args, import);
+    if (try rotation(c, e, name, args)) |f| return f;
     const want = c.type_hint;
     if (std.mem.eql(u8, name, "pow")) {
         if (wholeLiteral(args[1].e) == 2) return square(c, e, args[0]);
@@ -692,6 +711,70 @@ fn argWords(c: *Checker, name: []const u8, sig: anytype, args: []const Arg, impo
         if (!fits) if (want) |w| try wheres.print(c.arena, "{s}`{s}` is {f}", .{ if (wheres.items.len > 0) " and " else ", where ", p.name, diag.an(try c.tn(w)) });
     }
     return .{ .fix = .{ .text = try c.print("write `math::{s}({s})`{s}{s}", .{ name, texts.items, wheres.items, import }) } };
+}
+
+fn isRotation(name: []const u8) bool {
+    return isOneOf(name, &.{ "rotate_left", "rotate_right" });
+}
+
+/// `math::rotate_left(x, n)` or `rotate_right` of `args`, an integer `x` and an amount, which
+/// takes `x`'s type, as a shift's does, and is taken modulo the width: an amount of another
+/// type converts by `T(n)` where that always holds it, else by `T.wrap(n)`, which keeps the
+/// rotation (Go's `int` amount, which may be negative); a negative literal of an unsigned `x`
+/// rotates the other way by its magnitude, as Go's `bits.RotateLeft64(x, -8)` does, and a
+/// literal past `T` is taken modulo the width. A float's bits rotate as its integer of
+/// the same width. Null for another function, or an `x` that isn't a typed number.
+fn rotation(c: *Checker, e: *const ast.Expr, name: []const u8, args: []const Arg) !?Fixed {
+    if (!isRotation(name) or args.len != 2) return null;
+    const t = args[0].t orelse return null;
+    if (t.isFloat()) {
+        const f = try c.tn(t);
+        const bits_type = if (t == .f32) "u32" else "u64";
+        return .{ .fix = .{ .text = try c.print("for its bits, write `{s}.from_bits(math::{s}({s}.to_bits({s}), n))`, where `n` is a `{s}`", .{ f, name, f, c.source(stripParens(args[0].e)), bits_type }) }, .why = "a rotation moves an integer's bits" };
+    }
+    if (!t.isInt()) return null;
+    const n = args[1];
+    var call = name;
+    const amount = if (n.t) |u| text: {
+        if (!u.isInt()) return null;
+        const x = c.source(stripParens(n.e));
+        if (u == t) break :text x;
+        if (u.min() >= t.min() and u.max() <= t.max()) break :text try c.print("{s}({s})", .{ try c.tn(t), x });
+        break :text try c.print("{s}.wrap({s})", .{ try c.tn(t), x });
+    } else text: {
+        const v = literalValue(n.e) orelse return null;
+        if (v >= t.min() and v <= t.max()) break :text c.source(stripParens(n.e));
+        if (v < 0 and -v <= t.max()) {
+            call = if (std.mem.eql(u8, name, "rotate_left")) "rotate_right" else "rotate_left";
+            break :text try c.print("{d}", .{-v});
+        }
+        break :text try c.print("{d}", .{@mod(v, t.bits())});
+    };
+    const text = try c.print("math::{s}({s}, {s})", .{ call, c.source(stripParens(args[0].e)), amount });
+    return .{ .fix = try c.fixOf(.{ .start = e.start, .end = e.end, .text = text, .import = "std::math" }) };
+}
+
+/// Reports `args[k]` of a call `e` of `std::math`'s `name`, a rotation whose `x` is of `t`,
+/// when it is the amount and of another integer type `n`, or, `n` null, a literal `t`
+/// doesn't hold: the fix converts it as `rotation`'s does, so Go's `int` amount becomes
+/// `T.wrap(k)` and keeps its sign's direction, where `T(k)` would panic. Returns whether it
+/// reported.
+pub fn rotationAmount(c: *Checker, e: *const ast.Expr, name: []const u8, args: []const *ast.Expr, k: usize, t: Type, n: ?Type) !bool {
+    if (!isRotation(name) or args.len != 2 or k != 1 or !t.isInt()) return false;
+    const amount = stripParens(args[1]);
+    if (n) |u| {
+        if (!u.isInt() or u == t) return false;
+    } else {
+        const v = literalValue(amount) orelse return false;
+        if (v >= t.min() and v <= t.max()) return false;
+    }
+    const f = try rotation(c, e, name, &.{ .{ .e = args[0], .t = t }, .{ .e = amount, .t = n } }) orelse return false;
+    const message = if (n) |u|
+        try c.print("`math::{s}` takes `x`'s type, {f}, for `n`, but this is {f}", .{ name, diag.an(try c.tn(t)), diag.an(try c.tn(u)) })
+    else
+        try c.doesntFit(amount, t);
+    try c.reportFix(amount.start, if (n == null) "literal-range" else "type-mismatch", message, f.fix);
+    return true;
 }
 
 /// The operator of `std::math`'s checked function `name`, as `+` of `checked_add`; null for
@@ -1021,7 +1104,9 @@ fn otherName(c: *Checker, s: Shape) habits.Error!bool {
     else
         try c.print("{s}: it is `math::{s}`{s}", .{ try s.missing(c), name, if (s.module != null and std.mem.eql(u8, c.file.modules.path(s.module.?), "std::math")) "" else ", of `std::math`" });
     if (std.mem.eql(u8, name, "round") and s.args.len == 2) return roundDigits(c, s.args, lead, s.missingAt(), "unknown-function");
-    const f = try callFix(c, s.e, name, try argsOf(c, s.args));
+    // Zig's `math.rotl(u64, x, r)` names the type first; here `x` gives it.
+    const args = if (isRotation(name) and s.args.len == 3 and Type.fromName(c.source(stripParens(s.args[0]))) != null) s.args[1..] else s.args;
+    const f = try callFix(c, s.e, name, try argsOf(c, args));
     try c.reportFix(s.missingAt(), "unknown-function", try because(c, lead, f.why), f.fix);
     return true;
 }

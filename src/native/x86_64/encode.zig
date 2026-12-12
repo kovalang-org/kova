@@ -10,7 +10,7 @@ pub const Reg = enum(u4) { rax, rcx, rdx, rbx, rsp, rbp, rsi, rdi, r8, r9, r10, 
 pub const Alu = enum(u8) { add = 0x01, bit_or = 0x09, bit_and = 0x21, sub = 0x29, adc = 0x11, bit_xor = 0x31, cmp = 0x39, test_ = 0x85 };
 pub const Cond = enum(u4) { overflow = 0, not_overflow = 1, below = 2, above_equal = 3, equal = 4, not_equal = 5, below_equal = 6, above = 7, parity = 10, not_parity = 11, less = 12, greater_equal = 13, less_equal = 14, greater = 15 };
 
-pub const Shift = enum(u4) { left = 4, right = 5, arithmetic_right = 7 };
+pub const Shift = enum(u4) { rotate_left = 0, rotate_right = 1, left = 4, right = 5, arithmetic_right = 7 };
 
 pub const Xmm = enum(u4) { x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15 };
 pub const FloatWidth = enum(u8) { single = 0xf3, double = 0xf2 };
@@ -404,6 +404,19 @@ pub const Encoder = struct {
         try e.emit(&.{ rex(true, .rax, dst), 0xd3, modrm(3, @fromBackingInt(@backingInt(op)), dst) });
     }
 
+    /// `op` (a rotate) of the low `bits` of `dst`, by `cl` or by `count`; the bits above
+    /// are left to the caller's extension. The 8-bit form of `rsi`, `rdi`, `rsp` and
+    /// `rbp` needs a REX prefix to name `sil`, `dil`, `spl` and `bpl`, not `dh` and the rest.
+    pub fn shiftWidth(e: *Encoder, op: Shift, dst: Reg, bits: u8, count: ?u8) Allocator.Error!void {
+        e.require(gp(&.{dst}));
+        if (bits == 16) try e.emit(&.{0x66});
+        const prefix = rex(bits == 64, .rax, dst);
+        if (prefix != 0x40 or (bits == 8 and @backingInt(dst) >= 4)) try e.emit(&.{prefix});
+        const opcode: u8 = (if (count == null) @as(u8, 0xd2) else 0xc0) + @intFromBool(bits != 8);
+        try e.emit(&.{ opcode, modrm(3, @fromBackingInt(@backingInt(op)), dst) });
+        if (count) |n| try e.emit(&.{n});
+    }
+
     /// BSWAP of the low 32 or all 64 bits; a 32-bit swap clears the upper half.
     pub fn byteSwap(e: *Encoder, dst: Reg, wide: bool) Allocator.Error!void {
         e.require(gp(&.{dst}));
@@ -526,6 +539,20 @@ test "checked integer instruction bytes (objdump -d -Mintel)" {
         0xf1, 0x49, 0xd3, 0xe0, 0x49, 0xd3, 0xe9, 0x48, 0xd3, 0xf8,
         0x49, 0xf7, 0xdc, 0x0f, 0x80, 0x00, 0x00, 0x00, 0x00, 0x0f,
         0x83, 0x00, 0x00, 0x00, 0x00,
+    }, e.code.items);
+}
+
+test "rotate bytes at each width (GNU as --64; objdump -d -Mintel)" {
+    var e: Encoder = .{ .a = std.testing.allocator };
+    defer e.code.deinit(e.a);
+    try e.shiftWidth(.rotate_left, .rax, 64, null); // rol rax, cl
+    try e.shiftWidth(.rotate_right, .r9, 32, null); // ror r9d, cl
+    try e.shiftWidth(.rotate_left, .rsi, 16, 3); // rol si, 3
+    try e.shiftWidth(.rotate_right, .rdi, 8, null); // ror dil, cl
+    try e.shiftWidth(.rotate_left, .r10, 8, 7); // rol r10b, 7
+    try std.testing.expectEqualSlices(u8, &.{
+        0x48, 0xd3, 0xc0, 0x41, 0xd3, 0xc9, 0x66, 0xc1, 0xc6, 0x03,
+        0x40, 0xd2, 0xcf, 0x41, 0xc0, 0xc2, 0x07,
     }, e.code.items);
 }
 

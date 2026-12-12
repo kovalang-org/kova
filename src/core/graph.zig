@@ -166,7 +166,9 @@ pub const Shape = struct {
 };
 pub const Range = struct { start: u32, len: u32 };
 pub const Pair = [2]Value;
-pub const Arithmetic = enum { add, sub, mul, bit_and, bit_or, bit_xor, div, rem, shl, shr };
+/// `rotl` and `rotr` rotate an integer's bits by the second operand's, taken as unsigned,
+/// modulo the width; they never fail.
+pub const Arithmetic = enum { add, sub, mul, bit_and, bit_or, bit_xor, div, rem, shl, shr, rotl, rotr };
 pub const Comparison = enum { eq, ne, lt, le, gt, ge };
 pub const Check = union(enum) {
     fits: struct { op: Arithmetic, operands: Pair },

@@ -791,7 +791,12 @@ fn checkArguments(c: *Checker, state: *const Arguments, want: ?Type, pass: enum 
                 try c.report(arg.start, "type-argument-unknown", try c.print("`{s}` can't work out `{s}` from its arguments: `{s}` takes its type from where it goes, and has none of its own", .{ name, of, x }), fix);
                 continue;
             }
-            if (try literalArg(c, arg, p.type, name, try c.print(" for {s}", .{param}))) {
+            // A rotation's amount: the fix converts it to rotate as in the language it
+            // comes from.
+            const rotation = generic and sig.src.in_std and std.mem.eql(u8, sig.src.module, "std::math");
+            if ((rotation and try math_habits.rotationAmount(c, e, sig.short, args, position - 1 - skip, p.type, null)) or
+                try literalArg(c, arg, p.type, name, try c.print(" for {s}", .{param})))
+            {
                 ok = false;
                 o.* = c.err_expr;
                 continue;
@@ -886,6 +891,7 @@ fn checkArguments(c: *Checker, state: *const Arguments, want: ?Type, pass: enum 
             if (t == p.type) continue;
             ok = false;
             if (args.len == 1 and try habits.encodings.integerHex(c, e, sig.*, arg, t)) continue;
+            if (rotation and try math_habits.rotationAmount(c, e, sig.short, args, position - 1 - skip, p.type, t)) continue;
             // `math::sin(n)` of an integer or of an `f32`: the fix of the whole call, which
             // checks the arguments after this one.
             if (p.type == .f64 and (t.isNumber() or t.isVector()) and !generic and sig.src.in_std and std.mem.eql(u8, sig.src.module, "std::math")) {

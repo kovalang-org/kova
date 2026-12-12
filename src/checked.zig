@@ -1089,10 +1089,12 @@ pub const Function = struct {
         checked_sub,
         checked_mul,
         checked_div,
+        rotate_left,
+        rotate_right,
 
         pub fn arity(k: MathIntrinsic) usize {
             return switch (k) {
-                .copysign, .checked_add, .checked_sub, .checked_mul, .checked_div => 2,
+                .copysign, .checked_add, .checked_sub, .checked_mul, .checked_div, .rotate_left, .rotate_right => 2,
                 .fma => 3,
                 else => 1,
             };

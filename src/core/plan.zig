@@ -1735,6 +1735,12 @@ fn leafRecipe(types: V.Types, f: C.Function) ?Intrinsic.Recipe {
         return .{ .vector = .{ .op = op, .lanes = V.lanes(shape_).?, .name = @tagName(shape_), .lane_name = @tagName(lane) } };
     }
     if (f.runtime == .math) {
+        const left = std.mem.eql(u8, f.name, "rotate_left");
+        if (left or std.mem.eql(u8, f.name, "rotate_right")) {
+            if (f.params != 2) return null;
+            const lane = V.scalar(f.body.locals[0].type) orelse return null;
+            return if (lane == .int) .{ .rotate = .{ .left = left, .lane = lane } } else null;
+        }
         const op = std.meta.stringToEnum(Intrinsic.Math, f.name) orelse return null;
         if (f.params != op.arity()) return null;
         const lane = V.scalar(f.body.locals[0].type) orelse return null;

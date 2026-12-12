@@ -157,6 +157,9 @@ pub const Module = struct {
             for ([_][]const u8{ "sadd", "uadd", "ssub", "usub", "smul", "umul" }) |op| {
                 try m.w.print("declare {{ i{d}, i1 }} @llvm.{s}.with.overflow.i{d}(i{d}, i{d})\n", .{ width, op, width, width, width });
             }
+            for ([_][]const u8{ "fshl", "fshr" }) |op| {
+                try m.w.print("declare i{d} @llvm.{s}.i{d}(i{d}, i{d}, i{d})\n", .{ width, op, width, width, width, width });
+            }
         }
     }
 };
@@ -315,6 +318,7 @@ fn arith(op: G.Arithmetic) []const u8 {
         .rem => "urem",
         .shl => "shl",
         .shr => "lshr",
+        .rotl, .rotr => unreachable, // a funnel shift (`rotate`)
     };
 }
 
@@ -699,6 +703,11 @@ const Body = struct {
                     try w.print("  %t{d} = icmp eq {f} %v{d}, -1\n", .{ neg_one, llvmTy(ty), n(rhs) });
                     try w.print("  %t{d} = select i1 %t{d}, {f} 1, {f} %v{d}\n", .{ safe, neg_one, llvmTy(ty), llvmTy(ty), n(rhs) });
                     try w.print("  %v{d} = srem {f} %v{d}, %t{d}\n", .{ out, llvmTy(ty), n(lhs), safe });
+                } else if (a.op == .rotl or a.op == .rotr) {
+                    // A funnel shift of a value with itself is a rotate; its amount is
+                    // taken modulo the width.
+                    const fsh = if (a.op == .rotl) "fshl" else "fshr";
+                    try w.print("  %v{d} = call {f} @llvm.{s}.{f}({f} %v{d}, {f} %v{d}, {f} %v{d})\n", .{ out, llvmTy(ty), fsh, llvmTy(ty), llvmTy(ty), n(lhs), llvmTy(ty), n(lhs), llvmTy(ty), n(rhs) });
                 } else {
                     const op = if (ty.int.signed and a.op == .div) "sdiv" else if (ty.int.signed and a.op == .shr) "ashr" else arith(a.op);
                     try w.print("  %v{d} = {s} {f} %v{d}, %v{d}\n", .{ out, op, llvmTy(ty), n(lhs), n(rhs) });

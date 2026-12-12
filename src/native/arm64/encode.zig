@@ -85,7 +85,8 @@ pub const Cond = enum(u4) {
 /// 64-bit (`x`) or 32-bit (`w`) registers; a 32-bit write clears the upper half.
 pub const Width = enum(u1) { w, x };
 pub const Logic = enum(u2) { bit_and, bit_or, bit_xor, ands };
-pub const Shift = enum(u2) { lsl, lsr, asr };
+/// `ror` only in `shiftReg`, `shiftImm` and the logical shifted-register forms.
+pub const Shift = enum(u2) { lsl, lsr, asr, ror };
 pub const Arith = enum(u2) { add, adds, sub, subs };
 
 pub const Encoder = struct {
@@ -118,6 +119,7 @@ pub const Encoder = struct {
     /// `add`/`adds`/`sub`/`subs` of a shifted register: `rd = rn op (rm shift amount)`.
     pub fn arith(e: *Encoder, op: Arith, width: Width, rd: Reg, rn: Reg, rm: Reg, shift: Shift, amount: u6) !void {
         e.dest(rd);
+        require(shift != .ror, "an add or subtract of a rotated register");
         require(width == .x or amount < 32, "a 32-bit shift amount past 31");
         try e.word(0x0b000000 | sf(width) | @as(u32, @backingInt(op)) << 29 | @as(u32, @backingInt(shift)) << 22 | rm.n() << 16 | @as(u32, amount) << 10 | rn.n() << 5 | rd.n());
     }
@@ -233,7 +235,7 @@ pub const Encoder = struct {
         try e.word(@as(u32, if (width == .x) 0xdac00c00 else 0x5ac00800) | rn.n() << 5 | rd.n());
     }
 
-    /// `lslv`/`lsrv`/`asrv`: a shift by the low bits of `rm`.
+    /// `lslv`/`lsrv`/`asrv`/`rorv`: a shift or rotate by the low bits of `rm`.
     pub fn shiftReg(e: *Encoder, width: Width, op: Shift, rd: Reg, rn: Reg, rm: Reg) !void {
         e.dest(rd);
         try e.word(0x1ac02000 | sf(width) | rm.n() << 16 | @as(u32, @backingInt(op)) << 10 | rn.n() << 5 | rd.n());
@@ -252,7 +254,16 @@ pub const Encoder = struct {
             .lsl => try e.bitfield(.x, false, rd, rn, @truncate(@as(u7, 64) - count), 63 - count),
             .lsr => try e.bitfield(.x, false, rd, rn, count, 63),
             .asr => try e.bitfield(.x, true, rd, rn, count, 63),
+            .ror => try e.rotateImm(.x, rd, rn, count),
         }
+    }
+
+    /// `ror rd, rn, #count` (`extr rd, rn, rn, #count`), of the width's bits.
+    pub fn rotateImm(e: *Encoder, width: Width, rd: Reg, rn: Reg, count: u6) !void {
+        e.dest(rd);
+        require(width == .x or count < 32, "a 32-bit rotate past 31");
+        const base: u32 = if (width == .x) 0x93c00000 else 0x13800000;
+        try e.word(base | rn.n() << 16 | @as(u32, count) << 10 | rn.n() << 5 | rd.n());
     }
 
     /// `lsl wd, wn, #count`: the low 32 bits of the shift, the upper half cleared.
@@ -649,6 +660,10 @@ pub const table = [_]struct { []const u8, u32 }{
     .{ "sdiv x1, x2, x3", 0x9ac30c41 },
     .{ "udiv w4, w5, w6", 0x1ac608a4 },
     .{ "lsl x1, x2, x3", 0x9ac32041 },
+    .{ "ror x0, x1, x2", 0x9ac22c20 },
+    .{ "ror w3, w4, w5", 0x1ac52c83 },
+    .{ "ror x6, x7, #13", 0x93c734e6 },
+    .{ "ror w8, w9, #31", 0x13897d28 },
     .{ "lsr x4, x5, x6", 0x9ac624a4 },
     .{ "asr x7, x8, x9", 0x9ac92907 },
     .{ "lsl x0, x1, #3", 0xd37df020 },
@@ -776,6 +791,10 @@ fn encodeRow(e: *Encoder, text: []const u8) !void {
     if (eq(u8, text, "sdiv x1, x2, x3")) return e.divide(.x, true, .x1, .x2, .x3);
     if (eq(u8, text, "udiv w4, w5, w6")) return e.divide(.w, false, .x4, .x5, .x6);
     if (eq(u8, text, "lsl x1, x2, x3")) return e.shiftReg(.x, .lsl, .x1, .x2, .x3);
+    if (eq(u8, text, "ror x0, x1, x2")) return e.shiftReg(.x, .ror, .x0, .x1, .x2);
+    if (eq(u8, text, "ror w3, w4, w5")) return e.shiftReg(.w, .ror, .x3, .x4, .x5);
+    if (eq(u8, text, "ror x6, x7, #13")) return e.rotateImm(.x, .x6, .x7, 13);
+    if (eq(u8, text, "ror w8, w9, #31")) return e.rotateImm(.w, .x8, .x9, 31);
     if (eq(u8, text, "lsr x4, x5, x6")) return e.shiftReg(.x, .lsr, .x4, .x5, .x6);
     if (eq(u8, text, "asr x7, x8, x9")) return e.shiftReg(.x, .asr, .x7, .x8, .x9);
     if (eq(u8, text, "lsl x0, x1, #3")) return e.shiftImm(.lsl, .x0, .x1, 3);
