@@ -3,7 +3,7 @@ id: types
 title: Types
 section: language
 summary: Integer and float types, overflow and wrapping, conversions, structs and defaults, enums, type aliases, arrays and slices
-aliases: [numbers, integers, floats, bool, overflow, wrapping, cast, conversion, struct, fields, defaults, enum, union, tagged-union, variant, alias, array, slice]
+aliases: [numbers, integers, floats, bool, overflow, wrapping, cast, conversion, struct, fields, defaults, tuple, enum, union, tagged-union, variant, alias, array, slice]
 section_aliases:
   numbers: ["types#integers"]
 ---
@@ -15,6 +15,7 @@ section_aliases:
 - [Geometry vectors](#geometry-vectors): Work with points, directions and colors using named components.
 - [Conversions](#conversions): Write conversions explicitly; check whether one can fail.
 - [Structs](#structs): Declare records with `struct`, then construct them with named fields.
+- [Tuples](#tuples): None; several results are a struct.
 - [Enums](#enums): Declare cases and their payloads with `enum`.
 - [Type aliases](#type-aliases): Give an existing type another spelling with `type`.
 - [Arrays and slices](#arrays-and-slices): `[N]T` is a fixed array, `[]T` a borrowed slice, `List<T>` a growable owner.
@@ -141,6 +142,28 @@ pub fn Point.origin() Point {
 ```
 
 The memory layout of an ordinary struct is unspecified. Use C-layout types at a C boundary (`kova doc c-abi#c-types-and-handles`), not a guess about the order or padding of ordinary fields.
+
+## Tuples
+
+No tuples and no multiple return values: a function with several results returns a struct, and the caller reads its fields by name. With an error, the struct is the value side: `fn parse(s: String) Pair!ParseError`.
+
+```kova
+import std::testing
+
+struct DivMod {
+    quotient: u32,
+    remainder: u32,
+}
+
+fn div_mod(a: u32, b: u32) DivMod {
+    return DivMod{ quotient: a / b, remainder: a % b }
+}
+
+test "both results" {
+    let r: DivMod = div_mod(7, 2)
+    testing::expect(r.quotient == 3 && r.remainder == 1)
+}
+```
 
 ## Enums
 

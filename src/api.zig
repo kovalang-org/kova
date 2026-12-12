@@ -504,26 +504,47 @@ pub fn moduleDoc(arena: Allocator, files: []const File, mod_path: []const u8) !M
     return .{ .src = primary orelse if (mod_files.items.len > 0) mod_files.items[0] else null };
 }
 
-/// Contiguous `//` comment lines at the top of `src` before imports or a blank line.
-/// A comment block sitting directly above a declaration (no blank line, no `import`)
-/// belongs to that declaration, not the module.
+/// The last `//` block above the first `import` or declaration of `src`, as Go takes the block
+/// next to `package`: blocks above it, as a licence header, are not documentation. A block
+/// directly above a declaration (no blank line, no `import`) belongs to that declaration, and
+/// a licence header is never the overview, even alone.
 pub fn leadingModuleDoc(arena: Allocator, src: *const diag.Source) ![]const []const u8 {
-    if (src.line_starts.len == 0) return &.{};
-    var count: u32 = 0;
-    while (count < src.line_starts.len) : (count += 1) {
-        const line = std.mem.trimStart(u8, src.lineText(count + 1), " \t");
-        if (!std.mem.startsWith(u8, line, "//")) break;
+    var overview: ?[2]u32 = null;
+    var block: ?u32 = null;
+    var n: u32 = 1;
+    while (n <= src.line_starts.len) : (n += 1) {
+        const line = std.mem.trimStart(u8, src.lineText(n), " \t");
+        if (std.mem.startsWith(u8, line, "//")) {
+            if (block == null) block = n;
+            continue;
+        }
+        const is_import = std.mem.startsWith(u8, line, "import ") or std.mem.startsWith(u8, line, "import\t");
+        if (block) |first| {
+            if ((line.len == 0 or is_import) and !isLicence(src, first)) overview = .{ first, n };
+        }
+        block = null;
+        if (line.len != 0) break;
+    } else if (block) |first| {
+        if (!isLicence(src, first)) overview = .{ first, n };
     }
-    if (count == 0) return &.{};
-    if (count < src.line_starts.len) {
-        const after = std.mem.trimStart(u8, src.lineText(count + 1), " \t");
-        const is_module_lead = after.len == 0 or
-            std.mem.startsWith(u8, after, "import ") or
-            std.mem.startsWith(u8, after, "import\t");
-        if (!is_module_lead) return &.{};
+    const range = overview orelse return &.{};
+    return commentLines(arena, src, range[0], range[1]);
+}
+
+/// Whether the comment block starting on line `first` is a licence header, by the words such
+/// headers start with: `Copyright`, `SPDX-License-Identifier` or `Licensed`.
+fn isLicence(src: *const diag.Source, first: u32) bool {
+    const text = std.mem.trimStart(u8, std.mem.trimStart(u8, src.lineText(first), " \t")[2..], " \t");
+    for ([_][]const u8{ "copyright", "spdx-license-identifier", "licensed " }) |word| {
+        if (std.ascii.startsWithIgnoreCase(text, word)) return true;
     }
-    const comments = try arena.alloc([]const u8, count);
-    for (comments, 1..) |*comment, n| {
+    return false;
+}
+
+/// The text of comment lines `first..end`, after `//` and one space.
+fn commentLines(arena: Allocator, src: *const diag.Source, first: u32, end: u32) ![]const []const u8 {
+    const comments = try arena.alloc([]const u8, end - first);
+    for (comments, first..) |*comment, n| {
         const text = std.mem.trimStart(u8, src.lineText(@intCast(n)), " \t")[2..];
         comment.* = if (std.mem.startsWith(u8, text, " ")) text[1..] else text;
     }
@@ -537,12 +558,7 @@ fn leadingComments(arena: Allocator, src: *const diag.Source, at: u32) ![]const 
     if (std.mem.trim(u8, src.text[src.line_starts[line - 1]..at], " \t").len != 0) return &.{};
     var first = line;
     while (first > 1 and std.mem.startsWith(u8, std.mem.trimStart(u8, src.lineText(first - 1), " \t"), "//")) first -= 1;
-    const comments = try arena.alloc([]const u8, line - first);
-    for (comments, first..) |*comment, n| {
-        const text = std.mem.trimStart(u8, src.lineText(@intCast(n)), " \t")[2..];
-        comment.* = if (std.mem.startsWith(u8, text, " ")) text[1..] else text;
-    }
-    return comments;
+    return commentLines(arena, src, first, line);
 }
 
 test "structured entries retain only adjacent leading comments and the name's location" {
@@ -688,8 +704,10 @@ pub const DocIssue = struct {
 
 /// Verifies documentation coverage and backticked qualified symbol links in checked modules:
 /// - Every non-`std_only` module has a non-empty module overview comment.
-/// - Every extracted public entry (types, functions, iterators, constants, fields, variants,
-///   interface requirements, builtins) has a non-empty doc comment.
+/// - Every extracted public entry (types, functions, iterators, constants, interface
+///   requirements, builtins) has a non-empty doc comment, but for fields and variants, whose
+///   type's doc explains them, and methods implementing a requirement of an interface their
+///   type names after `implements`, whose doc is the requirement's.
 /// - Every backticked qualified symbol (`mod::sym`, `Type.member`, `Type->member`,
 ///   `[]T.member`, `[N]T.member`, `u32.wrap`, etc.) resolves to an existing public symbol.
 ///   Unqualified prose backticks (`n`, `xs[i]`, `x == 0`, lowercase receivers like `io.within(d)`)
@@ -712,7 +730,7 @@ pub fn checkDocs(arena: Allocator, modules: []const DocModule) ![]const DocIssue
         }
         for (mod.entries) |e| {
             const file = docFile(mod.files, e.file);
-            if (!hasNonEmptyComment(e.comments)) {
+            if (!hasNonEmptyComment(e.comments) and needsDoc(modules, mod, e)) {
                 try issues.append(arena, .{
                     .kind = .missing_doc,
                     .module = mod.path,
@@ -725,6 +743,48 @@ pub fn checkDocs(arena: Allocator, modules: []const DocModule) ![]const DocIssue
         }
     }
     return issues.items;
+}
+
+fn needsDoc(modules: []const DocModule, mod: DocModule, e: Entry) bool {
+    return switch (e.kind) {
+        .field, .variant => false,
+        .function, .iterator => !implementsRequirement(modules, mod, e),
+        else => true,
+    };
+}
+
+/// Whether method `e` of `mod` has the name of a requirement of an interface after its type's
+/// `implements`.
+fn implementsRequirement(modules: []const DocModule, mod: DocModule, e: Entry) bool {
+    const owner = ast.attachmentBase(e.owner orelse return false);
+    for (mod.files) |f| {
+        if (targets.isTest(f.src.name)) continue;
+        if (f.src.module.len > 0 and !std.mem.eql(u8, f.src.module, mod.path)) continue;
+        for (f.tree.decls) |d| {
+            const name, const interfaces = switch (d) {
+                .@"struct" => |s| .{ s.name, s.implements },
+                .@"enum" => |en| .{ en.name, en.implements },
+                .builtin => |b| .{ b.name, b.implements },
+                else => continue,
+            };
+            if (!std.mem.eql(u8, ast.attachmentBase(name.text), owner)) continue;
+            for (interfaces) |interface| {
+                const sep = std.mem.lastIndexOf(u8, interface.text, "::");
+                const path: SymbolPath = .{ .name = if (sep) |i| interface.text[i + 2 ..] else interface.text, .member = e.name };
+                const module = if (sep) |i| qualifiedModule(modules, f.tree.imports, interface.text[0..i]) orelse continue else mod.path;
+                if (hasRequirement(modules, module, path) or (sep == null and hasRequirement(modules, "std", path))) return true;
+            }
+        }
+    }
+    return false;
+}
+
+fn hasRequirement(modules: []const DocModule, module: []const u8, path: SymbolPath) bool {
+    for (modules) |m| {
+        if (!std.mem.eql(u8, m.path, module)) continue;
+        for (path.lookup(m.entries)) |r| if (r.kind == .requirement) return true;
+    }
+    return false;
 }
 
 // The overview and entries are extracted from these same parsed files.
@@ -766,15 +826,20 @@ fn hasDocSymbol(modules: []const DocModule, module: []const u8, path: SymbolPath
 
 fn resolvesDocLink(modules: []const DocModule, current: []const u8, imports: []const ast.Import, path: SymbolPath) bool {
     if (path.module) |qualifier| {
-        for (imports) |imp| {
-            if (std.mem.eql(u8, imp.binds(), qualifier)) return hasDocSymbol(modules, imp.path, path);
-        }
-        const module = docModule(modules, qualifier) orelse return false;
+        const module = qualifiedModule(modules, imports, qualifier) orelse return false;
         return hasDocSymbol(modules, module, path);
     }
     // Relative members look in this module and then in the implicit std root.
     return hasDocSymbol(modules, current, path) or
         (!std.mem.eql(u8, current, "std") and hasDocSymbol(modules, "std", path));
+}
+
+/// The module a qualifier names: the import bound to it, else a module's full path.
+fn qualifiedModule(modules: []const DocModule, imports: []const ast.Import, qualifier: []const u8) ?[]const u8 {
+    for (imports) |imp| {
+        if (std.mem.eql(u8, imp.binds(), qualifier)) return imp.path;
+    }
+    return docModule(modules, qualifier);
 }
 
 fn checkCommentLinks(
@@ -929,7 +994,7 @@ fn isNumericTypeConst(lhs: []const u8, rhs: []const u8) bool {
     return false;
 }
 
-test "checkDocs catches missing module docs, missing entry docs, and broken qualified links" {
+test "checkDocs catches missing module docs, missing entry docs but fields', and broken qualified links" {
     const parser = @import("parser.zig");
     var state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer state.deinit();
@@ -1017,7 +1082,7 @@ test "checkDocs catches missing module docs, missing entry docs, and broken qual
     const issues = try checkDocs(a, &mods);
 
     var missing_mod: usize = 0;
-    var missing_field = false;
+    var field_warned = false;
     var missing_fn = false;
     var broken_links: std.ArrayList([]const u8) = .empty;
     for (issues) |iss| {
@@ -1027,14 +1092,14 @@ test "checkDocs catches missing module docs, missing entry docs, and broken qual
                 missing_mod += 1;
             },
             .missing_doc => {
-                if (std.mem.eql(u8, iss.symbol, "FileReader.undocumented_field")) missing_field = true;
+                if (std.mem.eql(u8, iss.symbol, "FileReader.undocumented_field")) field_warned = true;
                 if (std.mem.eql(u8, iss.symbol, "missing_doc")) missing_fn = true;
             },
             .broken_link => try broken_links.append(a, iss.link),
         }
     }
     try std.testing.expectEqual(@as(usize, 1), missing_mod);
-    try std.testing.expect(missing_field);
+    try std.testing.expect(!field_warned);
     try std.testing.expect(missing_fn);
     try std.testing.expectEqualDeep(
         @as([]const []const u8, &.{
@@ -1060,4 +1125,13 @@ test "leadingModuleDoc distinguishes module overviews from declaration comments"
 
     const decl_doc = try diag.Source.init(a, "c.kova", "// Doc for f, not module.\npub fn f() {}\n");
     try std.testing.expectEqual(@as(usize, 0), (try leadingModuleDoc(a, &decl_doc)).len);
+
+    const licence = try diag.Source.init(a, "d.kova", "// Copyright.\n//\n// Licence.\n\n// Overview.\n\n// Doc for f.\npub fn f() {}\n");
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{"Overview."}), try leadingModuleDoc(a, &licence));
+
+    const only = try diag.Source.init(a, "e.kova", "// Licence.\n\n// Overview.");
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{"Overview."}), try leadingModuleDoc(a, &only));
+
+    const header = try diag.Source.init(a, "f.kova", "// Copyright 2026 A.\n\nimport std\n");
+    try std.testing.expectEqual(@as(usize, 0), (try leadingModuleDoc(a, &header)).len);
 }

@@ -72,7 +72,9 @@ Git dependencies are fetched when missing from the machine cache (`kova doc modu
 
 ## Documentation lint
 
-Run `kova doc --lint` in your package. It warns about missing module overviews, missing doc comments on public declarations, and unresolved backticked qualified links in those comments. It checks the root module and any modules listed in `public`. Add a `//` comment directly above a declaration or its marks; for a module overview, start the module's primary file with a `//` comment block followed by a blank line.
+Run `kova doc --lint` in your package. It warns about missing module overviews, missing doc comments on public declarations, and unresolved backticked qualified links in those comments. It checks the root module and any modules listed in `public`. Add a `//` comment directly above a declaration or its marks; for a module overview, put a `//` comment block followed by a blank line before the module's primary file's first `import` or declaration (a licence header may come first, set off by a blank line; a block starting `Copyright`, `SPDX-License-Identifier` or `Licensed` is never the overview).
+
+Every public type, function, constant and interface requirement needs a doc comment, with two exceptions: struct fields and enum variants, which the type's own doc explains, and a method that implements a requirement of an interface its type names after `implements`, which the requirement's doc covers. `kova doc` shows a type's fields, variants and requirements in declaration order, each with its doc under it.
 
 Links can name symbols from your package, `std`, and cached direct dependencies. Use a module's full path or the name bound by an import in the same file. Lint never fetches or rewrites files. If a dependency is missing from the cache, run `kova check` from the package to fetch it, then retry lint. Lint exits 1 on warnings or if it cannot finish, and 0 when clean. Ordinary builds don't check documentation.
 

@@ -160,7 +160,7 @@ fn runLint(arena: Allocator, io: Io, env: *const std.process.Environ.Map, err_ou
     var diags: diag.List = .{ .arena = arena };
     for (issues) |issue| {
         switch (issue.kind) {
-            .missing_module_doc => try diags.warn(issue.src, issue.offset, "missing-module-doc", try diags.print("`{s}` has no module overview", .{issue.module}), try diags.print("start this file with a comment beginning // `{s}`, then a blank line", .{issue.module})),
+            .missing_module_doc => try diags.warn(issue.src, issue.offset, "missing-module-doc", try diags.print("`{s}` has no module overview", .{issue.module}), try diags.print("add a comment beginning // `{s}` above the first `import` or declaration, then a blank line", .{issue.module})),
             .missing_doc => try diags.warn(issue.src, issue.offset, "missing-doc", try diags.print("`{s}::{s}` has no doc comment", .{ issue.module, issue.symbol }), "add a `//` comment directly above the declaration or its marks"),
             .broken_link => try diags.warn(issue.src, issue.offset, "broken-doc-link", try diags.print("`{s}` does not resolve to a public symbol or module", .{issue.link}), "name a public symbol or module, or remove the backticks if this is not a link"),
         }
@@ -834,8 +834,8 @@ fn finishLookup(arena: Allocator, out: *Io.Writer, err_out: *Io.Writer, ws: Work
         .topic => |t| try renderTopic(out, t),
         .topic_section => |ts| try renderTopicSection(out, ts.section),
         .module => |mod| try renderModule(out, mod),
-        .entry => |e| try renderEntry(out, e.mod, e.entry),
-        .builtin_owner => |b| try renderBuiltinOwner(out, b.mod, b.owner),
+        .entry => |e| try renderEntry(arena, out, e.mod, e.entry),
+        .builtin_owner => |b| try renderBuiltinOwner(arena, out, b.mod, b.owner),
     }
     return 0;
 }
@@ -1327,10 +1327,10 @@ fn renderModule(out: *Io.Writer, mod: *const ModuleDoc) !void {
     }
 }
 
-fn renderEntry(out: *Io.Writer, mod: *const ModuleDoc, entry: *const api.Entry) !void {
+fn renderEntry(arena: Allocator, out: *Io.Writer, mod: *const ModuleDoc, entry: *const api.Entry) !void {
     try renderSymbol(out, mod, entry);
     if (entry.kind.isType()) {
-        try renderTypeMembers(out, mod, entry.name);
+        try renderTypeMembers(arena, out, mod, entry.name);
     }
 }
 
@@ -1357,36 +1357,46 @@ fn renderSymbol(out: *Io.Writer, mod: *const ModuleDoc, entry: *const api.Entry)
     }
 }
 
-fn renderBuiltinOwner(out: *Io.Writer, mod: *const ModuleDoc, owner: []const u8) !void {
+fn renderBuiltinOwner(arena: Allocator, out: *Io.Writer, mod: *const ModuleDoc, owner: []const u8) !void {
     try out.print("std: pub builtin {s}\n", .{owner});
-    try renderTypeMembers(out, mod, owner);
+    try renderTypeMembers(arena, out, mod, owner);
 }
 
-fn renderTypeMembers(out: *Io.Writer, mod: *const ModuleDoc, type_name: []const u8) !void {
-    const sections = [_]struct { title: []const u8, kinds: []const api.Kind }{
-        .{ .title = "Fields", .kinds = &.{.field} },
-        .{ .title = "Variants", .kinds = &.{.variant} },
-        .{ .title = "Requirements", .kinds = &.{.requirement} },
-        .{ .title = "Methods", .kinds = &.{ .function, .iterator } },
+fn renderTypeMembers(arena: Allocator, out: *Io.Writer, mod: *const ModuleDoc, type_name: []const u8) !void {
+    // The body's members keep the order and docs that explain the type, as written; methods
+    // stay sorted for lookup, their docs one `kova doc Type.method` away.
+    const sections = [_]struct { title: []const u8, kinds: []const api.Kind, body: bool }{
+        .{ .title = "Fields", .kinds = &.{.field}, .body = true },
+        .{ .title = "Variants", .kinds = &.{.variant}, .body = true },
+        .{ .title = "Requirements", .kinds = &.{.requirement}, .body = true },
+        .{ .title = "Methods", .kinds = &.{ .function, .iterator }, .body = false },
     };
     for (sections) |sec| {
-        var started = false;
+        var members: std.ArrayList(api.Entry) = .empty;
         for (mod.entries) |e| {
             const o = e.owner orelse continue;
             if (!std.mem.eql(u8, ast.attachmentBase(o), type_name)) continue;
-            const kind_match = for (sec.kinds) |k| {
-                if (e.kind == k) break true;
-            } else false;
-            if (!kind_match) continue;
-            if (!started) {
-                try out.print("\n{s}:\n", .{sec.title});
-                started = true;
-            }
+            if (std.mem.indexOfScalar(api.Kind, sec.kinds, e.kind) == null) continue;
+            try members.append(arena, e);
+        }
+        if (members.items.len == 0) continue;
+        if (sec.body) std.mem.sort(api.Entry, members.items, {}, declaredBefore);
+        try out.print("\n{s}:\n", .{sec.title});
+        for (members.items) |e| {
             if (e.c_call_mark) |mark| try out.print("  #c({t})\n", .{mark});
             try out.print("  {s}\n", .{e.declaration});
             if (e.writable) |w| try out.print("  {s}\n", .{w});
+            if (!sec.body) continue;
+            for (e.comments) |line| {
+                if (line.len == 0) try out.writeByte('\n') else try out.print("    {s}\n", .{line});
+            }
         }
     }
+}
+
+fn declaredBefore(_: void, a: api.Entry, b: api.Entry) bool {
+    const order = std.mem.order(u8, a.file, b.file);
+    return if (order != .eq) order == .lt else a.name_start < b.name_start;
 }
 
 // ── "Did You Mean" Suggestions ───────────────────────────────────────────────────────────────

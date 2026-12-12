@@ -16,6 +16,7 @@ section_aliases:
 - [Error traces](#error-traces): Development traces show where an escaping error travelled.
 - [Optionals](#optionals): Test `?T` against `null` before using the value.
 - [Panics](#panics): `panic` aborts; it is not a recoverable error.
+- [Stack size](#stack-size): 8 MiB for a task; `main` and tests get the shell's limit.
 
 An expected failure is a value, `T!E`. Absence is `?T`. A bug is a `panic`. No exceptions, no unwinding, no catch-all error type, no `?.` and no `.unwrap()`: a test narrows the value instead.
 
@@ -180,3 +181,12 @@ A narrowing learned inside `hold` or `lock` ends at the closing brace. Test outs
 - A panic prints the reason and source location to stderr and aborts. It can't be caught, runs no cleanup, and isn't compiled out by `--release`.
 - A development build also prints a stack trace.
 - A test expects one with `test "name" panics "message prefix" { ... }`: `kova doc tests#panic-tests`.
+
+## Stack size
+
+A call deeper than its stack is a stack overflow, a panic.
+
+- `main` and each test run on the process's stack, as large as the shell's limit (`ulimit -s`, usually 8 MiB).
+- A spawned task always gets 8 MiB.
+- The size is the same in dev and release, but a development build's frames are larger, so it overflows after fewer calls.
+- Recursion as deep as its input needs a depth limit, or a loop over a `List` used as an explicit stack.

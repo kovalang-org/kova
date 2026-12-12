@@ -32,14 +32,15 @@ kova doc --json [std]           structured JSON export of topics, sections, and 
 - **A package with errors doesn't stop a lookup.** The writer reaches for `kova doc` most while fixing errors, so a lookup, search or `--json` answers from the topics, `std` and the files of the package and its dependencies without errors. One line on stderr per package names the files and directories left out, or says that a `kova.toml` with errors left the whole package out, with `kova check` as where to read the errors. Only `--lint` and `--list`, which document the package itself, stop at its errors.
 - **A dependency shows only its root module and the modules its manifest makes `public`** ([Modules](modules.md)). The current package shows all its modules, internal ones marked, since an agent editing it needs them.
 - **Offline always.** `kova doc` never fetches; a dependency not yet cached is named, with `kova check` as the fix.
-- **A package's overview is the leading comment of its root module**, not a README: dependency hashes leave `README.md` out, so the overview is always hashed, cached and offline.
+- **A package's overview is its root module's doc comment** ([Docs in source](#docs-in-source-std-and-packages)), not a README: dependency hashes leave `README.md` out, so the overview is always hashed, cached and offline.
 
 ## Docs in source (`std` and packages)
 
-- **A doc comment is the run of `//` lines directly above a `pub` declaration** (or above its marks). No `///` token. The leading `//` block of a module's primary file documents the module.
+- **A doc comment is the run of `//` lines directly above a `pub` declaration** (or above its marks). No `///` token. The last `//` block before the first `import` or declaration of a module's primary file documents the module, as Go takes the block next to `package`: a licence header above it, set off by a blank line, is not documentation, so a port of Apache-2.0 code keeps its header first in each file. A block starting `Copyright`, `SPDX-License-Identifier` or `Licensed` is a licence header, never the overview, even alone: a file with only a header has no overview, and the lint says so.
+- **A type's page shows its fields, variants and requirements in declaration order, each with its doc**, as rustdoc and `go doc` do: a struct's field order is part of its explanation, and literals follow it. Methods stay sorted, for lookup.
 - **Types print as a reader writes them:** `Slice<T>` shows as `[]T`, and lookup accepts both `[]T.sort` and `[]T->sort`.
 - **What the compiler provides has stub declarations in `std`** (`u32.wrap`, `String.from`, `io.within`, …), so one pipeline documents every callable API. Syntax forms (`T(x)`, `u64.MAX`, `for` ranges) are documented in topics.
-- **Cross-references and coverage are checked.** In `std` every `pub` declaration outside internal modules has a doc comment, and every backticked qualified symbol in one must resolve. For a user package the check is optional.
+- **Cross-references and coverage are checked.** In `std` every `pub` declaration outside internal modules has a doc comment, and every backticked qualified symbol in one must resolve. For a user package the check is optional (`kova doc --lint`). Fields, variants, and methods implementing a requirement of an interface their type names after `implements` need none: the type's doc or the requirement's covers them (rustdoc carries a trait's docs to its implementations; Go's lint skips fields). The lint can't tell a useful member doc from one that restates the name, so requiring one forces the second.
 
 ## Topics and recipes (`docs/`)
 

@@ -130,7 +130,7 @@ pub fn next_id(last: ?u32) u32 {
 ## Comments
 
 - `//` to the end of the line; no `/* */`.
-- Doc comments are `//` lines directly above a `pub` declaration. The leading `//` block of a module's primary file (`<module>.kova`, `lib.kova` or `main.kova`), before any `import`, documents the module.
+- Doc comments are `//` lines directly above a `pub` declaration. In a module's primary file (`<module>.kova`, `lib.kova` or `main.kova`), the last `//` block before the first `import` or declaration, set off from a declaration by a blank line, documents the module; blocks above it, as a licence header followed by a blank line, are not documentation. A block starting `Copyright`, `SPDX-License-Identifier` or `Licensed` is a licence header, never the overview.
 
 ## Formatting
 
