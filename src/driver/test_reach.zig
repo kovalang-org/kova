@@ -133,8 +133,9 @@ pub const Shipper = struct {
         return .{ .graph = graph, .reached = reached, .order = try a.alloc(u32, n), .shipped = try a.alloc(image.Fragment, n) };
     }
 
-    /// The fragments `entry` reaches, its own included, in the selection's order, with
-    /// `entry` renumbered into them. Closed: each name they import that the selection defines
+    /// The entry first, then its reach in breadth-first fixup order. Sorting by selection
+    /// index would change a test's image and pass key when another test first requests a
+    /// shared recipe earlier. Closed: each name they import that the selection defines
     /// is defined among them, as `Graph` finds it by the loader's rule, so a helper that loads
     /// more than the part, other tests' parts too, binds the part's code to the part alone.
     pub fn imageOf(s: *Shipper, entry: image.Ref) Part {
@@ -149,14 +150,11 @@ pub const Shipper = struct {
             n += 1;
         };
         const order = s.order[0..n];
-        std.mem.sortUnstable(u32, order, {}, std.sort.asc(u32));
-        var at: usize = undefined;
-        for (order, s.shipped[0..n], 0..) |fragment, *shipped, i| {
+        for (order, s.shipped[0..n]) |fragment, *shipped| {
             s.reached[fragment] = false;
             shipped.* = s.graph.fragments[fragment];
-            if (fragment == entry.fragment) at = i;
         }
-        return .{ .image = .{ .fragments = s.shipped[0..n], .entry = .{ .fragment = at, .symbol = entry.symbol } }, .selection = order };
+        return .{ .image = .{ .fragments = s.shipped[0..n], .entry = .{ .fragment = 0, .symbol = entry.symbol } }, .selection = order };
     }
 };
 
@@ -208,6 +206,11 @@ test "a test is sent what its entry reaches through code and data, in order, and
     try std.testing.expectEqualSlices(u32, &.{ 1, 4 }, second.selection);
 
     try std.testing.expectEqual(null, std.mem.indexOfScalar(bool, graph.std_c, true));
+
+    // A different discovery order in the selection gives the very same shipment.
+    const reordered = (try Graph.init(arena, &.{ fragments[3], fragments[0], fragments[2] })).?;
+    var other = try Shipper.init(arena, reordered);
+    try std.testing.expectEqualSlices(u32, &.{ 1, 2, 0 }, other.imageOf(.{ .fragment = 1, .symbol = 0 }).selection);
 
     // A function of `std`'s C is a leaf, as the runtime's are.
     const math: image.Fragment = .{ .sections = sections, .symbols = &.{ F.define("x"), .{ .linkage = .{ .imported = .{ .scope = "std-c:math", .spelling = "sin" } } } }, .fixups = &.{at} };

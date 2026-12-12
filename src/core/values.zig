@@ -2024,21 +2024,9 @@ pub const KeyBody = struct {
         return g;
     }
 
-    /// The equality or hash runner for recursive recipes; `recipes[i].body` is recipe i's.
-    pub fn runner(a: std.mem.Allocator, kind: Walk.Kind, types: Types, checked_count: usize, book: *const Walk.Book, recipes: anytype, sanitize: G.Sanitizer, trace: bool) E!G.Graph {
-        const Visitor = struct {
-            types: Types,
-            checked_count: usize,
-            recipes: @TypeOf(recipes),
-            trace: bool,
-
-            pub fn visit(w: @This(), v: *Walk.Visit, id: u32) E!void {
-                const body = w.recipes[id].body.?;
-                const right = if (body.operation == .equal) v.runner.b else null;
-                try body.emitInto(v.runner.g, w.types, w.checked_count, v.runner.a, right, v, w.trace);
-            }
-        };
-        return Walk.runnerGraph(a, kind, if (kind == .hash) hash_shape else equal_shape, book, sanitize, trace and kind == .equal, Visitor{ .types = types, .checked_count = checked_count, .recipes = recipes, .trace = trace });
+    pub fn visit(body: KeyBody, v: *Walk.Visit, types: Types, checked_count: usize, trace: bool) E!void {
+        const right = if (body.operation == .equal) v.second else null;
+        try body.emitInto(v.g, types, checked_count, v.first, right, v, trace);
     }
 
     /// The generated recipes this one applies, in any order.
@@ -2132,18 +2120,18 @@ pub const KeyBody = struct {
                     // The frame keeps the cursor: one item per visit, then the
                     // rest. A hash keeps its hash so far beside it and mixes in
                     // the item the last visit hashed.
-                    const i = v.runner.item;
+                    const i = v.cursor;
                     if (acc) |cell| {
                         const mixing = try g.block();
                         const ready = try g.block();
                         g.end(.{ .branch = .{ .cond = try equalLanes(g, i, try g.emit(G.word, .{ .iconst = 0 })), .yes = ready, .no = mixing } });
                         g.begin(mixing);
-                        try write(g, cell, try invokeKey(g, G.word, body.hash_mix, &.{ v.runner.b, try v.hashed() }));
+                        try write(g, cell, try invokeKey(g, G.word, body.hash_mix, &.{ v.second, try v.hashed() }));
                         g.end(.{ .jump = .{ .to = ready } });
                         g.begin(ready);
                     }
                     const more = try g.block();
-                    const done = if (acc != null) try g.block() else v.runner.head;
+                    const done = if (acc != null) try g.block() else v.head;
                     g.end(.{ .branch = .{ .cond = try g.emit(.bool_, .{ .compare = .{ .op = .lt, .operands = .{ i, count } } }), .yes = more, .no = done } });
                     g.begin(more);
                     const offset = try g.emit(G.word, .{ .arithmetic = .{ .op = .mul, .operands = .{ i, try g.emit(G.word, .{ .iconst = run.stride }) } } });
@@ -2214,11 +2202,8 @@ fn returnBool(g: *G.Graph, block: G.Block, value: bool, walk: ?*Walk.Visit) E!vo
 /// pass to the next frame or a mismatch out of the whole walk.
 fn exit(g: *G.Graph, walk: ?*Walk.Visit, result: G.Value) E!void {
     const v = walk orelse return g.end(.{ .ret = result });
-    if (v.runner.result != null) return v.give(result);
-    const fail = try g.block();
-    g.end(.{ .branch = .{ .cond = result, .yes = v.runner.head, .no = fail } });
-    g.begin(fail);
-    try v.leave(try g.emit(.bool_, .{ .iconst = 0 }));
+    if (v.result != null) return v.give(result);
+    g.end(.{ .ret = result });
 }
 
 fn generatedChild(a: std.mem.Allocator, out: *std.ArrayList(u32), op: KeyOp) E!void {

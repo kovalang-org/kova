@@ -117,7 +117,7 @@ Rule: an operation is an **inline sequence** when its machine code is a fixed fu
 
 Select scalar/vector lanes, memory, control and calls from the [core vocabulary](core.md#operations). Call lowering and resource/ownership recipes are above this boundary. The selector sees no iterator protocol, ownership carrier or source type with view flags. An inline block copy (x86-64 `xmm`, arm64 `q` registers) loads the vector prefix and exact scalar tail before writing either. The writes cover disjoint byte ranges: a following load does not have to span overlapping tail stores.
 
-Recursive and layout-dependent helpers are generated core bodies ([`core/walk.zig`](../core/walk.zig), [`core/drop.zig`](../core/drop.zig)). A recipe that can reach itself is walked by one generated runner per operation with an explicit work stack, so a value's depth never grows the native stack; a resume point is a frame on that stack, not a saved machine PC inside a body. Non-recursive children use direct helper calls, and grafts once the optimiser has them.
+Recursive and layout-dependent helpers are generated core bodies ([`core/walk.zig`](../core/walk.zig), [`core/drop.zig`](../core/drop.zig)). A recipe that can reach itself is walked by one generated runner per operation with an explicit work stack, so a value's depth never grows the native stack. Each frame holds the code address of a step named by operation and type, with any resume point local to that step. The runner calls it indirectly: neither the runner nor the code requesting a walk changes when an unrelated type first needs a recipe. Non-recursive children use direct helper calls, and grafts once the optimiser has them.
 
 ## Allocator
 

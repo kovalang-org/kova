@@ -3,6 +3,7 @@
 //! run of items) is walked by one runner per operation with an explicit work
 //! stack, so a value's depth never grows the native stack. Other recipes keep
 //! their own entries and call the runner's entry for a recursive child.
+//! The runner knows no types: each frame names its visit by code address.
 const std = @import("std");
 const G = @import("graph.zig");
 const V = @import("values.zig");
@@ -35,6 +36,7 @@ pub const Book = struct {
         planned: bool = false,
         state: enum { open, visiting, valid, invalid } = .open,
         recursive: bool = false,
+        ordinal: u32 = undefined,
         order: u32 = 0,
         low: u32 = 0,
     };
@@ -59,6 +61,11 @@ pub const Book = struct {
 
     pub fn recursive(b: *const Book, id: u32) bool {
         return b.nodes.items[id].recursive;
+    }
+
+    pub fn entry(b: *const Book, base: usize, id: u32) G.Entry {
+        std.debug.assert(b.recursive(id));
+        return @fromBackingInt(@intCast(base + b.nodes.items[id].ordinal));
     }
 
     pub fn anyRecursive(b: *const Book, kind: Kind) bool {
@@ -115,6 +122,9 @@ const inline_frames = 16;
 const buffer = 0;
 const count = 8;
 const capacity = 16;
+// The runner and its visits share the last hash, or the development trace's
+// suspended frame count. A hash walk never counts frames.
+const state = 24;
 
 /// Grow a work stack. Pass null for its first heap allocation, not the address
 /// of the inline frames (which the caller copies into the new buffer).
@@ -125,128 +135,102 @@ pub fn resizeStack(g: *G.Graph, heap: G.Value, n: G.Value, stride: u32, at: G.Va
     } });
 }
 
-pub const Runner = struct {
-    g: *G.Graph,
-    stack: G.Value,
-    local: G.Value,
-    head: G.Block,
-    done: G.Block,
-    /// The inherited call site, for allocation faults.
-    site: G.Value,
-    /// In a hash walk, where a finished visit leaves its hash.
-    result: ?G.Value = null,
-    recipe: G.Value = undefined,
-    a: G.Value = undefined,
-    b: G.Value = undefined,
-    item: G.Value = undefined,
-    /// In development, the hidden std calls the suspended runs stand for,
-    /// and the counted frame that links them around a call out of the walk.
-    std_depth: ?G.Value = null,
-    std_link: ?G.Value = null,
+pub fn visitShape(kind: Kind) G.Shape {
+    return .{ .params = if (kind == .hash) &.{ .ptr, .ptr, G.word, G.word } else &.{ .ptr, .ptr, .ptr, G.word }, .result = if (kind == .equal) .bool_ else null };
+}
 
-    /// Seeds the stack with the requested recipe and leaves the graph in the
-    /// block that dispatches on each popped frame.
-    pub fn begin(g: *G.Graph, kind: Kind, recipe: G.Value, a: G.Value, b: G.Value, site: G.Value, trace: bool) Error!Runner {
-        var r: Runner = .{
-            .g = g,
-            .stack = try V.slot(g, .{ .size = 24, .alignment = 8 }),
-            .local = try V.slot(g, .{ .size = inline_frames * frame_bytes, .alignment = 8 }),
-            .head = try g.block(),
-            .done = try g.block(),
-            .site = site,
-            .result = if (kind == .hash) try V.slot(g, .{ .size = 8, .alignment = 8 }) else null,
-        };
-        if (trace) {
-            r.std_depth = try V.slot(g, .{ .size = 8, .alignment = 8 });
-            r.std_link = try V.slot(g, .{ .size = @sizeOf(TraceRun), .alignment = @alignOf(TraceRun) });
-            try V.write(g, r.std_depth.?, try word(g, 0));
-        }
-        try V.write(g, r.stack, r.local);
-        try V.write(g, try V.itemAddress(g, r.stack, count), try word(g, 0));
-        try V.write(g, try V.itemAddress(g, r.stack, capacity), try word(g, inline_frames));
-        try r.push(recipe, a, b, try word(g, 0));
-        g.end(.{ .jump = .{ .to = r.head } });
-        g.begin(r.head);
-        const n = try load(g, G.word, r.stack, count);
-        const pop = try g.block();
-        g.end(.{ .branch = .{ .cond = try cmp(g, .eq, n, try word(g, 0)), .yes = r.done, .no = pop } });
-        g.begin(pop);
-        const cap = try load(g, G.word, r.stack, capacity);
-        const grow = try g.block();
-        const ready = try g.block();
-        g.end(.{ .branch = .{ .cond = try cmp(g, .eq, n, cap), .yes = grow, .no = ready } });
-        g.begin(grow);
-        // The first buffer is the frame's own storage, not a realloc operand.
-        const current = try load(g, .ptr, r.stack, buffer);
-        const next = try arith(g, .mul, cap, try word(g, 2));
-        try V.write(g, try V.itemAddress(g, r.stack, capacity), next);
-        const first = try g.block();
-        const resize = try g.block();
-        g.end(.{ .branch = .{ .cond = try cmp(g, .eq, current, r.local), .yes = first, .no = resize } });
-        g.begin(first);
-        const memory = try resizeStack(g, try g.emit(.ptr, .pnull), next, frame_bytes, site);
-        try g.effect(.{ .runtime_call = .{ .callee = .memmove, .args = try g.a.dupe(G.Value, &.{ memory, current, try word(g, inline_frames * frame_bytes) }) } });
-        try V.write(g, r.stack, memory);
-        g.end(.{ .jump = .{ .to = ready } });
-        g.begin(resize);
-        try V.write(g, r.stack, try resizeStack(g, current, next, frame_bytes, site));
-        g.end(.{ .jump = .{ .to = ready } });
-        g.begin(ready);
-        const tail = try arith(g, .sub, n, try word(g, 1));
-        try V.write(g, try V.itemAddress(g, r.stack, count), tail);
-        const frame = try frameAt(g, try load(g, .ptr, r.stack, buffer), tail);
-        r.recipe = try V.read(g, G.word, frame);
-        r.a = try load(g, .ptr, frame, 8);
-        r.b = try load(g, if (kind == .hash) G.word else .ptr, frame, 16);
-        r.item = try load(g, G.word, frame, 24);
-        return r;
+/// One runner per operation. A visit returns to this loop, even to resume
+/// itself. Only an equality mismatch stops it before the stack is empty.
+pub fn runnerGraph(a: A, kind: Kind, entry: G.Shape, sanitize: G.Sanitizer) Error!G.Graph {
+    var graph = try G.Graph.init(a, try runnerShape(a, entry));
+    const g = &graph;
+    g.sanitize = sanitize;
+    const second: G.Value = if (kind == .hash) try word(g, 0) else @fromBackingInt(2);
+    const site: G.Value = @fromBackingInt(@as(u32, @intCast(g.shape.params.len)));
+    const stack = try V.slot(g, .{ .size = 32, .alignment = 8 });
+    const local = try V.slot(g, .{ .size = inline_frames * frame_bytes, .alignment = 8 });
+    const head = try g.block();
+    const done = try g.block();
+    try V.write(g, try V.itemAddress(g, stack, state), try word(g, 0));
+    try V.write(g, stack, local);
+    try V.write(g, try V.itemAddress(g, stack, count), try word(g, 0));
+    try V.write(g, try V.itemAddress(g, stack, capacity), try word(g, inline_frames));
+    try push(g, stack, @fromBackingInt(0), @fromBackingInt(1), second, try word(g, 0));
+    g.end(.{ .jump = .{ .to = head } });
+    g.begin(head);
+    const n = try load(g, G.word, stack, count);
+    const pop = try g.block();
+    g.end(.{ .branch = .{ .cond = try cmp(g, .eq, n, try word(g, 0)), .yes = done, .no = pop } });
+    g.begin(pop);
+    const cap = try load(g, G.word, stack, capacity);
+    const grow = try g.block();
+    const ready = try g.block();
+    g.end(.{ .branch = .{ .cond = try cmp(g, .eq, n, cap), .yes = grow, .no = ready } });
+    g.begin(grow);
+    // The first buffer is the frame's own storage, not a realloc operand.
+    const current = try load(g, .ptr, stack, buffer);
+    const next = try arith(g, .mul, cap, try word(g, 2));
+    try V.write(g, try V.itemAddress(g, stack, capacity), next);
+    const first = try g.block();
+    const resize = try g.block();
+    g.end(.{ .branch = .{ .cond = try cmp(g, .eq, current, local), .yes = first, .no = resize } });
+    g.begin(first);
+    const memory = try resizeStack(g, try g.emit(.ptr, .pnull), next, frame_bytes, site);
+    try g.effect(.{ .runtime_call = .{ .callee = .memmove, .args = try g.a.dupe(G.Value, &.{ memory, current, try word(g, inline_frames * frame_bytes) }) } });
+    try V.write(g, stack, memory);
+    g.end(.{ .jump = .{ .to = ready } });
+    g.begin(resize);
+    try V.write(g, stack, try resizeStack(g, current, next, frame_bytes, site));
+    g.end(.{ .jump = .{ .to = ready } });
+    g.begin(ready);
+    const tail = try arith(g, .sub, n, try word(g, 1));
+    try V.write(g, try V.itemAddress(g, stack, count), tail);
+    const frame = try frameAt(g, try load(g, .ptr, stack, buffer), tail);
+    const shape = visitShape(kind);
+    const call: G.Op = .{ .call_indirect = .{
+        .code = try V.read(g, .ptr, frame),
+        .shape = shape,
+        .site = null,
+        .args = try a.dupe(G.Value, &.{ stack, try load(g, .ptr, frame, 8), try load(g, shape.params[2], frame, 16), try load(g, G.word, frame, 24) }),
+    } };
+    if (kind == .equal) {
+        const equal = try g.emit(.bool_, call);
+        const mismatch = try g.block();
+        g.end(.{ .branch = .{ .cond = equal, .yes = head, .no = mismatch } });
+        g.begin(mismatch);
+        try release(g, stack, local);
+        g.end(.{ .ret = equal });
+    } else {
+        try g.effect(call);
+        g.end(.{ .jump = .{ .to = head } });
     }
+    g.begin(done);
+    try release(g, stack, local);
+    const result = if (kind == .hash) try load(g, G.word, stack, state) else if (entry.result) |ty| try g.emit(ty, .{ .iconst = 1 }) else null;
+    g.end(.{ .ret = result });
+    return graph;
+}
 
-    fn push(r: Runner, recipe: G.Value, a: G.Value, b: G.Value, item: G.Value) Error!void {
-        const g = r.g;
-        const n = try load(g, G.word, r.stack, count);
-        const frame = try frameAt(g, try load(g, .ptr, r.stack, buffer), n);
-        try V.write(g, frame, recipe);
-        try V.write(g, try V.itemAddress(g, frame, 8), a);
-        try V.write(g, try V.itemAddress(g, frame, 16), b);
-        try V.write(g, try V.itemAddress(g, frame, 24), item);
-        try V.write(g, try V.itemAddress(g, r.stack, count), try arith(g, .add, n, try word(g, 1)));
-    }
+fn release(g: *G.Graph, stack: G.Value, local: G.Value) Error!void {
+    const frames = try load(g, .ptr, stack, buffer);
+    const heap = try g.block();
+    const after = try g.block();
+    g.end(.{ .branch = .{ .cond = try cmp(g, .eq, frames, local), .yes = after, .no = heap } });
+    g.begin(heap);
+    try V.free(g, frames);
+    g.end(.{ .jump = .{ .to = after } });
+    g.begin(after);
+}
 
-    /// Ends the current dispatch test: `visit` is where `recipe`'s visit
-    /// enters, `other` tests the next recipe. Neither block is begun.
-    pub fn arm(r: Runner, recipe: u32) Error!struct { visit: G.Block, other: G.Block } {
-        const g = r.g;
-        const visit = try g.block();
-        const other = try g.block();
-        g.end(.{ .branch = .{ .cond = try cmp(g, .eq, r.recipe, try word(g, recipe)), .yes = visit, .no = other } });
-        return .{ .visit = visit, .other = other };
-    }
-
-    /// No recipe matched: the stack holds only planned recipes.
-    pub fn close(r: Runner) void {
-        r.g.end(.{ .panic = .{ .site = .{ .file = "walk", .line = 0, .col = 0 }, .reason = .{ .message = "invalid walk recipe" } } });
-    }
-
-    /// Frees a grown stack. The graph continues after it.
-    pub fn release(r: Runner) Error!void {
-        const g = r.g;
-        const frames = try load(g, .ptr, r.stack, buffer);
-        const heap = try g.block();
-        const after = try g.block();
-        g.end(.{ .branch = .{ .cond = try cmp(g, .eq, frames, r.local), .yes = after, .no = heap } });
-        g.begin(heap);
-        try V.free(g, frames);
-        g.end(.{ .jump = .{ .to = after } });
-        g.begin(after);
-    }
-
-    /// The empty stack: release it; the caller returns.
-    pub fn finish(r: Runner) Error!void {
-        r.g.begin(r.done);
-        try r.release();
-    }
-};
+fn push(g: *G.Graph, stack: G.Value, recipe: G.Value, a: G.Value, b: G.Value, item: G.Value) Error!void {
+    const n = try load(g, G.word, stack, count);
+    const frame = try frameAt(g, try load(g, .ptr, stack, buffer), n);
+    try V.write(g, frame, recipe);
+    try V.write(g, try V.itemAddress(g, frame, 8), a);
+    try V.write(g, try V.itemAddress(g, frame, 16), b);
+    try V.write(g, try V.itemAddress(g, frame, 24), item);
+    try V.write(g, try V.itemAddress(g, stack, count), try arith(g, .add, n, try word(g, 1)));
+}
 
 /// A hash so far and the hash of the child just walked.
 pub const Folded = struct { acc: G.Value, child: G.Value };
@@ -255,7 +239,17 @@ pub const Folded = struct { acc: G.Value, child: G.Value };
 /// frame to resume this recipe goes under the child's, so the child and all
 /// it reaches finish first and members keep their order.
 pub const Visit = struct {
-    runner: *const Runner,
+    g: *G.Graph,
+    base: usize,
+    stack: G.Value = @fromBackingInt(0),
+    first: G.Value = @fromBackingInt(1),
+    second: G.Value = @fromBackingInt(2),
+    cursor: G.Value = @fromBackingInt(3),
+    site: G.Value = @fromBackingInt(4),
+    result: ?G.Value,
+    std_depth: ?G.Value,
+    head: G.Block,
+    dispatch: G.Block,
     book: *const Book,
     self: u32,
     resumes: std.ArrayList(G.Block) = .empty,
@@ -264,10 +258,17 @@ pub const Visit = struct {
     run_frames: u32 = 0,
 
     /// Begins the visit's first block; the caller emits the recipe's body.
-    pub fn begin(runner: *const Runner, book: *const Book, self: u32) Error!Visit {
-        const v: Visit = .{ .runner = runner, .book = book, .self = self, .start = try runner.g.block() };
-        runner.g.begin(v.start);
+    pub fn begin(g: *G.Graph, base: usize, book: *const Book, self: u32, trace: bool) Error!Visit {
+        const kind = book.nodes.items[self].operation;
+        const cell = try V.itemAddress(g, @fromBackingInt(0), state);
+        const v: Visit = .{ .g = g, .base = base, .book = book, .self = self, .result = if (kind == .hash) cell else null, .std_depth = if (trace and (kind == .equal or kind == .clone)) cell else null, .start = try g.block(), .dispatch = try g.block(), .head = try g.block() };
+        g.end(.{ .jump = .{ .to = v.dispatch } });
+        g.begin(v.start);
         return v;
+    }
+
+    fn code(v: *const Visit, id: u32) Error!G.Value {
+        return v.g.emit(.ptr, .{ .entry_addr = v.book.entry(v.base, id) });
     }
 
     /// A child the runner walks rather than calls.
@@ -277,23 +278,23 @@ pub const Visit = struct {
 
     /// Walk `child` at the given addresses, then resume here.
     pub fn descend(v: *Visit, child: u32, a: G.Value, b: G.Value) Error!void {
-        try v.suspendFor(v.runner.b, child, a, b);
+        try v.suspendFor(v.second, child, a, b);
     }
 
     /// Hash `child` at `at`, keeping `acc`, this recipe's hash so far, in its
     /// frame; then resume here with both.
     pub fn fold(v: *Visit, child: u32, at: G.Value, acc: G.Value) Error!Folded {
-        try v.suspendFor(acc, child, at, try word(v.runner.g, 0));
-        return .{ .acc = v.runner.b, .child = try v.hashed() };
+        try v.suspendFor(acc, child, at, try word(v.g, 0));
+        return .{ .acc = v.second, .child = try v.hashed() };
     }
 
     fn suspendFor(v: *Visit, keep: G.Value, child: u32, a: G.Value, b: G.Value) Error!void {
-        const g = v.runner.g;
+        const g = v.g;
         const after = try g.block();
         try v.resumes.append(g.a, after);
-        try v.runner.push(try word(g, v.self), v.runner.a, keep, try word(g, v.resumes.items.len));
-        try v.runner.push(try word(g, child), a, b, try word(g, 0));
-        g.end(.{ .jump = .{ .to = v.runner.head } });
+        try push(g, v.stack, try v.code(v.self), v.first, keep, try word(g, v.resumes.items.len));
+        try push(g, v.stack, try v.code(child), a, b, try word(g, 0));
+        g.end(.{ .jump = .{ .to = v.head } });
         g.begin(after);
     }
 
@@ -301,64 +302,60 @@ pub const Visit = struct {
     /// calls `[]T == []T`): they count while its frame waits under an item's.
     /// A visit at a nonzero item resumes the run, whose frames no longer wait.
     pub fn run(v: *Visit, frames: u32) Error!void {
-        const depth = v.runner.std_depth orelse return;
+        const depth = v.std_depth orelse return;
         if (frames == 0) return;
         v.run_frames = frames;
-        const g = v.runner.g;
-        const resumed = try g.emit(G.word, .{ .convert = try cmp(g, .ne, v.runner.item, try word(g, 0)) });
+        const g = v.g;
+        const resumed = try g.emit(G.word, .{ .convert = try cmp(g, .ne, v.cursor, try word(g, 0)) });
         try V.write(g, depth, try arith(g, .sub, try V.read(g, G.word, depth), try arith(g, .mul, resumed, try word(g, frames))));
     }
 
     /// A run keeps its next index in the frame instead of a resume point:
     /// walk `child`, then visit this run again at `next`.
     pub fn item(v: *Visit, child: u32, a: G.Value, b: G.Value, next: G.Value) Error!void {
-        try v.itemKeeping(v.runner.b, child, a, b, next);
+        try v.itemKeeping(v.second, child, a, b, next);
     }
 
     /// A hashed run also keeps its hash so far; on the next visit it is the
     /// frame's second word and the item's hash is `hashed`.
     pub fn itemFold(v: *Visit, child: u32, at: G.Value, acc: G.Value, next: G.Value) Error!void {
-        try v.itemKeeping(acc, child, at, try word(v.runner.g, 0), next);
+        try v.itemKeeping(acc, child, at, try word(v.g, 0), next);
     }
 
     fn itemKeeping(v: *Visit, keep: G.Value, child: u32, a: G.Value, b: G.Value, next: G.Value) Error!void {
-        const g = v.runner.g;
+        const g = v.g;
         if (v.run_frames != 0) {
-            const depth = v.runner.std_depth.?;
+            const depth = v.std_depth.?;
             try V.write(g, depth, try arith(g, .add, try V.read(g, G.word, depth), try word(g, v.run_frames)));
         }
-        try v.runner.push(try word(g, v.self), v.runner.a, keep, next);
-        try v.runner.push(try word(g, child), a, b, try word(g, 0));
-        g.end(.{ .jump = .{ .to = v.runner.head } });
+        try push(g, v.stack, try v.code(v.self), v.first, keep, next);
+        try push(g, v.stack, try v.code(child), a, b, try word(g, 0));
+        g.end(.{ .jump = .{ .to = v.head } });
     }
 
     /// The hash the last finished visit gave.
     pub fn hashed(v: *const Visit) Error!G.Value {
-        return V.read(v.runner.g, G.word, v.runner.result.?);
+        return V.read(v.g, G.word, v.result.?);
     }
 
     /// Ends a hash visit with its hash; the walk goes on.
     pub fn give(v: *Visit, hash: G.Value) Error!void {
-        const g = v.runner.g;
-        try V.write(g, v.runner.result.?, hash);
-        g.end(.{ .jump = .{ .to = v.runner.head } });
-    }
-
-    /// Leaves the whole walk early with `result`.
-    pub fn leave(v: *Visit, result: ?G.Value) Error!void {
-        try v.runner.release();
-        v.runner.g.end(.{ .ret = result });
+        const g = v.g;
+        try V.write(g, v.result.?, hash);
+        g.end(.{ .jump = .{ .to = v.head } });
     }
 
     /// Ends the visit's last open block, then dispatches its entry block to
     /// the start or to the point after each child.
-    pub fn end(v: *Visit, entry: G.Block) Error!void {
-        const g = v.runner.g;
-        if (g.current != null) g.end(.{ .jump = .{ .to = v.runner.head } });
-        g.begin(entry);
+    pub fn end(v: *Visit) Error!void {
+        const g = v.g;
+        if (g.current != null) g.end(.{ .jump = .{ .to = v.head } });
+        g.begin(v.head);
+        g.end(.{ .ret = if (g.shape.result) |ty| try g.emit(ty, .{ .iconst = 1 }) else null });
+        g.begin(v.dispatch);
         for (v.resumes.items, 1..) |after, point| {
             const no = try g.block();
-            g.end(.{ .branch = .{ .cond = try cmp(g, .eq, v.runner.item, try word(g, point)), .yes = after, .no = no } });
+            g.end(.{ .branch = .{ .cond = try cmp(g, .eq, v.cursor, try word(g, point)), .yes = after, .no = no } });
             g.begin(no);
         }
         g.end(.{ .jump = .{ .to = v.start } });
@@ -370,12 +367,11 @@ pub const Visit = struct {
 /// (zero outside development), and in a walk those its suspended runs stand
 /// for. `unlinkStd` ends it after the call.
 pub fn linkStd(g: *G.Graph, walk: ?*const Visit, own: u32) Error!?G.Value {
-    const r: ?*const Runner = if (walk) |v| v.runner else null;
-    const link = if (r) |runner| runner.std_link else null;
-    if (link == null and own == 0) return null;
-    const at = link orelse try V.slot(g, .{ .size = @sizeOf(TraceRun), .alignment = @alignOf(TraceRun) });
+    const depth = if (walk) |v| v.std_depth else null;
+    if (depth == null and own == 0) return null;
+    const at = try V.slot(g, .{ .size = @sizeOf(TraceRun), .alignment = @alignOf(TraceRun) });
     var frames = try word(g, own);
-    if (link != null) frames = try arith(g, .add, try V.read(g, G.word, r.?.std_depth.?), frames);
+    if (depth) |d| frames = try arith(g, .add, try V.read(g, G.word, d), frames);
     try g.effect(.{ .runtime_call = .{ .callee = .trace_enter_run, .args = try g.a.dupe(G.Value, &.{ at, frames }) } });
     return at;
 }
@@ -385,41 +381,12 @@ pub fn unlinkStd(g: *G.Graph, link: ?G.Value) Error!void {
     try g.effect(.{ .runtime_call = .{ .callee = .trace_leave, .args = try g.a.dupe(G.Value, &.{at}) } });
 }
 
-/// The runner of one operation. `entry` is its recipes' entry shape: two
-/// addresses (output and input, or two operands) and an optional result that
-/// an emptied stack sets to true, or for hash one address and the hash the
-/// last visit gave. `visitor.visit(*Visit, id)` emits a recipe's body for
-/// each recursive recipe of `kind`. `trace` counts the hidden std frames of
-/// suspended runs, for equality and clone in development.
-pub fn runnerGraph(a: A, kind: Kind, entry: G.Shape, book: *const Book, sanitize: G.Sanitizer, trace: bool, visitor: anytype) Error!G.Graph {
-    const params = entry.params.len;
-    std.debug.assert(params == @as(usize, if (kind == .hash) 1 else 2));
-    var g = try G.Graph.init(a, try runnerShape(a, entry));
-    g.sanitize = sanitize;
-    const second: G.Value = if (params == 2) @fromBackingInt(2) else try word(&g, 0);
-    const r = try Runner.begin(&g, kind, @fromBackingInt(0), @fromBackingInt(1), second, @fromBackingInt(@as(u32, @intCast(params + 1))), trace);
-    for (book.nodes.items, 0..) |n, i| {
-        const id: u32 = @intCast(i);
-        if (!n.recursive or n.operation != kind) continue;
-        const arm = try r.arm(id);
-        var v = try Visit.begin(&r, book, id);
-        try visitor.visit(&v, id);
-        try v.end(arm.visit);
-        g.begin(arm.other);
-    }
-    r.close();
-    try r.finish();
-    const result = if (r.result) |cell| try V.read(&g, G.word, cell) else if (entry.result) |ty| try g.emit(ty, .{ .iconst = 1 }) else null;
-    g.end(.{ .ret = result });
-    return g;
-}
-
 /// A recursive recipe's own entry: run the walk from it.
-pub fn stub(a: A, shape: G.Shape, runner: G.Entry, recipe: u32, sanitize: G.Sanitizer) Error!G.Graph {
+pub fn stub(a: A, shape: G.Shape, runner: G.Entry, recipe: G.Entry, sanitize: G.Sanitizer) Error!G.Graph {
     var g = try G.Graph.init(a, shape);
     g.sanitize = sanitize;
     const args = try a.alloc(G.Value, shape.params.len + 1);
-    args[0] = try word(&g, recipe);
+    args[0] = try g.emit(.ptr, .{ .entry_addr = recipe });
     for (args[1..], 0..) |*arg, i| arg.* = @fromBackingInt(@as(u32, @intCast(i)));
     const result = if (shape.result) |ty|
         try g.emit(ty, .{ .call = .{ .callee = runner, .args = args, .site = null } })
@@ -434,7 +401,7 @@ pub fn stub(a: A, shape: G.Shape, runner: G.Entry, recipe: u32, sanitize: G.Sani
 /// The runner's own shape: the recipe, then the entry's parameters.
 pub fn runnerShape(a: A, entry: G.Shape) Error!G.Shape {
     const params = try a.alloc(G.Ty, entry.params.len + 1);
-    params[0] = G.word;
+    params[0] = .ptr;
     @memcpy(params[1..], entry.params);
     return .{ .params = params, .result = entry.result };
 }

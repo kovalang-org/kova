@@ -87,6 +87,10 @@ pub fn bodies(a: A, p: *const plan.Plan, sink: anytype) !void {
     if (p.cleanupCount() != 0) {
         names[jobs.len..][0..2].* = .{ Drop.runner_name, Drop.push_name };
         shapes[jobs.len..][0..2].* = .{ Drop.runner_shape, Drop.push_shape };
+        for (p.cleanup.steps.items, jobs.len + 2..) |step, i| {
+            names[i] = step.name;
+            shapes[i] = Drop.step_shape;
+        }
     }
     for (names[p.keyBase()..p.cloneBase()], shapes[p.keyBase()..p.cloneBase()], p.key_recipes.items) |*n, *s, recipe| {
         n.* = recipe.name;
@@ -105,6 +109,10 @@ pub fn bodies(a: A, p: *const plan.Plan, sink: anytype) !void {
         names[at] = Walk.name(kind);
         shapes[at] = try Walk.runnerShape(a, walkShape(kind));
     };
+    for (p.visits.items, p.visitBase()..) |visit, i| {
+        names[i] = visit.name;
+        shapes[i] = Walk.visitShape(visit.operation);
+    }
     for (imports, import_shapes, p.imports.items) |*n, *s, imp| {
         n.* = imp.name;
         s.* = imp.shape;
@@ -250,18 +258,23 @@ pub fn bodies(a: A, p: *const plan.Plan, sink: anytype) !void {
     };
     if (p.cleanupCount() != 0) {
         scratch.reset(body_scratch_limit);
-        const dispatcher = try Drop.runnerGraph(tmp, &p.cleanup, p.module.types, &p.index, p.cleanupEntry(1), p.sanitizer, p.trace);
+        const dispatcher = try Drop.runnerGraph(tmp, p.sanitizer);
         try ctx.body(sink, &dispatcher, Drop.runner_name, .private);
         scratch.reset(body_scratch_limit);
         const push = try Drop.pushGraph(tmp, p.sanitizer);
         try ctx.body(sink, &push, Drop.push_name, .private);
+        for (p.cleanup.steps.items, 0..) |step, i| {
+            scratch.reset(body_scratch_limit);
+            const g = try Drop.stepGraph(tmp, &p.cleanup, i, p.module.types, &p.index, p.cleanupEntry(0), p.sanitizer, p.trace);
+            try ctx.body(sink, &g, step.name, .private);
+        }
     }
     // A recursive recipe's entry starts its operation's walk.
     for (p.key_recipes.items, 0..) |recipe, i| {
         scratch.reset(body_scratch_limit);
         const body = recipe.body.?;
         var g = if (p.key_book.recursive(@intCast(i)))
-            try Walk.stub(tmp, body.shape(), p.walkEntry(body.operation.walk()), @intCast(i), p.sanitizer)
+            try Walk.stub(tmp, body.shape(), p.walkEntry(body.operation.walk()), p.key_book.entry(p.visitBase(), @intCast(i)), p.sanitizer)
         else
             try body.emit(tmp, p.module.types, p.keyBase(), p.trace);
         g.sanitize = p.sanitizer;
@@ -270,7 +283,7 @@ pub fn bodies(a: A, p: *const plan.Plan, sink: anytype) !void {
     for (p.clone_recipes.items, 0..) |recipe, i| {
         scratch.reset(body_scratch_limit);
         var g = if (p.clone_book.recursive(@intCast(i)))
-            try Walk.stub(tmp, Clone.shape, p.walkEntry(.clone), @intCast(i), p.sanitizer)
+            try Walk.stub(tmp, Clone.shape, p.walkEntry(.clone), p.clone_book.entry(p.visitBase(), @intCast(i)), p.sanitizer)
         else
             try recipe.body.?.emit(tmp, p.module.types, p.cloneBase(), p.trace);
         g.sanitize = p.sanitizer;
@@ -279,20 +292,32 @@ pub fn bodies(a: A, p: *const plan.Plan, sink: anytype) !void {
     for (p.display_entries.items, 0..) |entry, i| {
         scratch.reset(body_scratch_limit);
         const g = if (p.display_book.recursive(@intCast(i)))
-            try Walk.stub(tmp, Display.shape, p.walkEntry(.display), @intCast(i), p.sanitizer)
+            try Walk.stub(tmp, Display.shape, p.walkEntry(.display), p.display_book.entry(p.visitBase(), @intCast(i)), p.sanitizer)
         else
             try p.display().emit(tmp, entry.key, entry.step.?, p.sanitizer);
         try ctx.body(sink, &g, entry.name, .private);
     }
     for (std.enums.values(Walk.Kind)) |kind| if (p.walks(kind)) {
         scratch.reset(body_scratch_limit);
-        const g = switch (kind) {
-            .display => try p.display().runner(tmp, &p.display_book, p.display_entries.items, p.sanitizer),
-            .equal, .hash => try V.KeyBody.runner(tmp, kind, p.module.types, p.keyBase(), &p.key_book, p.key_recipes.items, p.sanitizer, p.trace),
-            .clone => try Clone.Body.runner(tmp, p.module.types, p.cloneBase(), &p.clone_book, p.clone_recipes.items, p.sanitizer, p.trace),
-        };
+        const g = try Walk.runnerGraph(tmp, kind, walkShape(kind), p.sanitizer);
         try ctx.body(sink, &g, Walk.name(kind), .private);
     };
+    for (p.visits.items) |visit| {
+        scratch.reset(body_scratch_limit);
+        var g = try G.Graph.init(tmp, Walk.visitShape(visit.operation));
+        g.sanitize = p.sanitizer;
+        var v = try Walk.Visit.begin(&g, p.visitBase(), p.walkBook(visit.operation), visit.id, p.trace);
+        switch (visit.operation) {
+            .display => {
+                const entry = p.display_entries.items[visit.id];
+                try p.display().emitVisit(&v, entry.key, entry.step.?);
+            },
+            .equal, .hash => try p.key_recipes.items[visit.id].body.?.visit(&v, p.module.types, p.keyBase(), p.trace),
+            .clone => try p.clone_recipes.items[visit.id].body.?.visit(&v, p.module.types, p.cloneBase(), p.trace),
+        }
+        try v.end();
+        try ctx.body(sink, &g, visit.name, .private);
+    }
     for (p.witness_tables.items) |witness| {
         scratch.reset(body_scratch_limit);
         const slots = try tmp.alloc(?image.Name, witness.methods.len + witness.bases.len + witness.display.len);

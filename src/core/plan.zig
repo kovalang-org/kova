@@ -255,6 +255,7 @@ pub const Plan = struct {
     key_recipes: std.ArrayList(KeyRecipe) = .empty,
     key_index: std.AutoHashMapUnmanaged(Key, ?V.KeyOp) = .empty,
     key_book: ValueWalk.Book = .{},
+    visits: std.ArrayList(struct { name: image.Name, operation: ValueWalk.Kind, id: u32 }) = .empty,
     cleanup: Drop.Book = .{},
     partial: std.AutoHashMapUnmanaged(Parts.Key, *const Parts.Tree) = .empty,
     witness_tables: std.ArrayList(W.Table) = .empty,
@@ -345,17 +346,22 @@ pub const Plan = struct {
     }
 
     pub fn cleanupCount(p: *const Plan) usize {
-        return if (p.cleanup.jobs.items.len == 0) 0 else 2;
+        return if (p.cleanup.jobs.items.len == 0) 0 else 2 + p.cleanup.steps.items.len;
+    }
+
+    pub fn dropName(p: *Plan, role: []const u8, ty: ?F.ValueTypeId) Error!image.Name {
+        const t = ty orelse return p.internalName("core cleanup", "{s}", .{role});
+        return p.internalName("core cleanup", "{s}.{s}.{f}", .{ role, @tagName(t.mode), p.typeSpelling(t.source) });
     }
 
     pub fn drop(p: *const Plan, g: *G.Graph, ty: F.ValueTypeId, address: G.Value) Error!void {
         const plain_tables = p.release and !p.trace and p.sanitizer == .none and p.optimise.passes.contains(.@"inline");
-        try p.cleanup.emit(g, p.module.types, p.cleanupEntry(0), ty, &.{}, address, null, plain_tables);
+        try p.cleanup.emit(g, p.module.types, p.cleanupEntry(0), ty, address, null, plain_tables);
     }
 
     pub fn dropSuffix(p: *const Plan, g: *G.Graph, ty: F.ValueTypeId, address: G.Value, start: G.Value) Error!void {
         std.debug.assert(ty.mode == .item_run);
-        try p.cleanup.emit(g, p.module.types, p.cleanupEntry(0), ty, &.{}, address, start, false);
+        try p.cleanup.emit(g, p.module.types, p.cleanupEntry(0), ty, address, start, false);
     }
 
     pub fn cleanupEntry(p: *const Plan, ordinal: u32) G.Entry {
@@ -393,11 +399,25 @@ pub const Plan = struct {
 
     /// One runner per operation with a recursive recipe, after the display entries.
     pub fn walks(p: *const Plan, kind: ValueWalk.Kind) bool {
+        return p.walkBook(kind).anyRecursive(kind);
+    }
+
+    pub fn walkBook(p: *const Plan, kind: ValueWalk.Kind) *const ValueWalk.Book {
         return switch (kind) {
-            .display => p.display_book.anyRecursive(.display),
-            .equal, .hash => p.key_book.anyRecursive(kind),
-            .clone => p.clone_book.anyRecursive(.clone),
+            .display => &p.display_book,
+            .equal, .hash => &p.key_book,
+            .clone => &p.clone_book,
         };
+    }
+
+    /// Only recursive recipes need a second entry, their visit on a shared stack.
+    fn addVisits(p: *Plan, book: *ValueWalk.Book, recipes: anytype) Error!void {
+        for (book.nodes.items, recipes, 0..) |*node, recipe, i| {
+            if (!node.recursive) continue;
+            node.ordinal = @intCast(p.visits.items.len);
+            const name = try p.internalName("core visit", "{s}.{s}", .{ @tagName(node.operation), recipe.name.spelling });
+            try p.visits.append(p.a, .{ .name = name, .operation = node.operation, .id = @intCast(i) });
+        }
     }
 
     pub fn walkEntry(p: *const Plan, kind: ValueWalk.Kind) G.Entry {
@@ -409,8 +429,12 @@ pub const Plan = struct {
         return @fromBackingInt(@as(u32, @intCast(n)));
     }
 
+    pub fn visitBase(p: *const Plan) usize {
+        return p.displayBase() + p.display_entries.items.len + p.walkCount() - p.visits.items.len;
+    }
+
     pub fn walkCount(p: *const Plan) usize {
-        var n: usize = 0;
+        var n: usize = p.visits.items.len;
         for (std.enums.values(ValueWalk.Kind)) |k| n += @intFromBool(p.walks(k));
         return n;
     }
@@ -1122,7 +1146,7 @@ pub const Plan = struct {
     }
 
     pub fn requireDrop(p: *Plan, ty: F.ValueTypeId) Error!bool {
-        const admitted = try p.cleanup.require(p.a, p.module.types, ty, &.{}, p);
+        const admitted = try p.cleanup.require(p.a, p.module.types, ty, p);
         if (!admitted) try p.discoverDrop(ty);
         return admitted;
     }
@@ -1688,6 +1712,9 @@ fn discover(p: *Plan) !void {
         p.entries.items[i].covered = before == p.gaps.items.len;
         p.covered += @intFromBool(p.entries.items[i].covered);
     }
+    try p.addVisits(&p.key_book, p.key_recipes.items);
+    try p.addVisits(&p.clone_book, p.clone_recipes.items);
+    try p.addVisits(&p.display_book, p.display_entries.items);
 }
 
 const lane_recipes = std.StaticStringMap(Intrinsic.Vector.Op).initComptime(.{

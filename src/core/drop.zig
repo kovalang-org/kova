@@ -1,4 +1,6 @@
-//! Typed cleanup recipes. Children are recipe IDs, not recursive code emission.
+//! Typed cleanup recipes. Keys index the plan only. A work frame holds the
+//! address of a named step, so neither caller nor runner depends on other
+//! types in the image. Partial drops select intact subtrees in parts.zig.
 const std = @import("std");
 const G = @import("graph.zig");
 const D = @import("descriptor.zig");
@@ -8,14 +10,13 @@ const Walk = @import("walk.zig");
 const image = @import("../native/image.zig");
 const A = std.mem.Allocator;
 const Error = A.Error;
-const Part = @import("../checked.zig").Part;
-const Key = enum(u32) { release, leave_std = std.math.maxInt(u32), _ };
+const Key = u32;
 const TraceRun = @import("runtime.zig").TraceRun;
 
 pub const runner_name: image.Name = .{ .scope = "core cleanup", .spelling = "run" };
 pub const push_name: image.Name = .{ .scope = "core cleanup", .spelling = "push" };
-pub const runner_shape: G.Shape = .{ .params = &.{ G.word, .ptr, G.word }, .result = null };
-pub const push_shape: G.Shape = .{ .params = &.{ .ptr, G.word, .ptr, G.word }, .result = null };
+pub const runner_shape: G.Shape = .{ .params = &.{ .ptr, .ptr, G.word }, .result = null };
+pub const push_shape: G.Shape = .{ .params = &.{ .ptr, .ptr, .ptr, G.word }, .result = null };
 
 const Field = struct { member: V.Member, child: ?Key };
 const Run = struct {
@@ -41,17 +42,44 @@ const Recipe = union(enum) {
     map: struct { fields: []const Field, run: Run },
 };
 
-/// A live-part set is represented by its complement, a set of omitted field
-/// paths. A missing box is omitted with its contents; an omitted descendant
-/// still leaves the box owned. Whole drops have the empty omission set.
-const Job = struct { ty: F.ValueTypeId, omitted: []const []const Part, recipe: Recipe = .gap, cleanup: ?u32 = null, visited: u32 = 0 };
+const Job = struct {
+    ty: F.ValueTypeId,
+    recipe: Recipe = .gap,
+    cleanup: ?u32 = null,
+    visited: u32 = 0,
+    step: Step,
+    boxed: ?Step = null,
+};
+
+// The first two steps are shared. The others have the type's identity,
+// with a separate body for a detachable box's contents.
+const Step = enum(u32) {
+    release,
+    leave_std,
+    _,
+
+    fn entry(step: Step, runner: G.Entry) G.Entry {
+        return @fromBackingInt(@backingInt(runner) + 2 + @backingInt(step));
+    }
+};
+const Body = union(enum) { release, leave_std, drop: Key, boxed: Key };
+const Definition = struct { name: image.Name, body: Body };
+pub const step_shape: G.Shape = .{ .params = &.{ .ptr, .ptr, G.word }, .result = .ptr };
+
 pub const Book = struct {
     full: std.AutoHashMapUnmanaged(F.ValueTypeId, Key) = .empty,
     jobs: std.ArrayList(Job) = .empty,
+    steps: std.ArrayList(Definition) = .empty,
     search: u32 = 0,
 
-    pub fn require(b: *Book, a: A, types: V.Types, ty: F.ValueTypeId, omitted: []const []const Part, planner: anytype) Error!bool {
-        const entry = try b.intern(a, types, ty, omitted, planner) orelse return true;
+    fn add(b: *Book, a: A, name: image.Name, body: Body) Error!Step {
+        const step: Step = @fromBackingInt(@intCast(b.steps.items.len));
+        try b.steps.append(a, .{ .name = name, .body = body });
+        return step;
+    }
+
+    pub fn require(b: *Book, a: A, types: V.Types, ty: F.ValueTypeId, planner: anytype) Error!bool {
+        const entry = try b.intern(a, types, ty, planner) orelse return true;
         // Validate the reachable recipes as a graph. A back edge is fine,
         // but must not cache a positive answer before the whole walk succeeds.
         b.search += 1;
@@ -59,7 +87,7 @@ pub const Book = struct {
     }
 
     fn valid(b: *Book, key: Key) bool {
-        const j = &b.jobs.items[@backingInt(key) - 1];
+        const j = &b.jobs.items[key];
         if (j.visited == b.search) return true;
         j.visited = b.search;
         return switch (j.recipe) {
@@ -86,62 +114,52 @@ pub const Book = struct {
         return if (child) |k| b.valid(k) else true;
     }
 
-    fn lookup(b: *const Book, ty: F.ValueTypeId, omitted: []const []const Part) ?Key {
-        if (omitted.len == 0) return b.full.get(ty);
-        for (b.jobs.items, 1..) |j, index| {
-            if (std.meta.eql(j.ty, ty) and sameParts(j.omitted, omitted)) return @fromBackingInt(@intCast(index));
-        }
-        return null;
-    }
-
-    fn sameParts(lhs: []const []const Part, rhs: []const []const Part) bool {
-        if (lhs.len != rhs.len) return false;
-        for (lhs) |path| {
-            for (rhs) |other| {
-                if (Part.eqlPath(path, other)) break;
-            } else return false;
-        }
-        return true;
-    }
-
-    fn intern(b: *Book, a: A, types: V.Types, ty: F.ValueTypeId, omitted: []const []const Part, planner: anytype) Error!?Key {
+    fn intern(b: *Book, a: A, types: V.Types, ty: F.ValueTypeId, planner: anytype) Error!?Key {
         if (!ty.needsDrop(types)) return null;
-        if (b.lookup(ty, omitted)) |k| return k;
-        const key: Key = @fromBackingInt(@intCast(b.jobs.items.len + 1));
-        // Reserve the key before visiting its children (List<Tree> -> Tree ->
-        // List<Tree>, or a directly recursive box). No back-edge expansion.
-        if (omitted.len == 0) try b.full.put(a, ty, key);
-        try b.jobs.append(a, .{ .ty = ty, .omitted = omitted });
-        const recipe = try b.makeRecipe(a, types, ty, omitted, key, planner);
-        b.jobs.items[@backingInt(key) - 1].recipe = recipe;
+        if (b.full.get(ty)) |k| return k;
+        if (b.steps.items.len == 0) {
+            _ = try b.add(a, try planner.dropName("release", null), .release);
+            _ = try b.add(a, try planner.dropName("leave_std", null), .leave_std);
+        }
+        // Reserve before visiting children: a box or List<Tree> can lead back here.
+        const key: Key = @intCast(b.jobs.items.len);
+        try b.full.put(a, ty, key);
+        const step = try b.add(a, try planner.dropName("drop", ty), .{ .drop = key });
+        try b.jobs.append(a, .{ .ty = ty, .step = step });
+        const recipe = try b.makeRecipe(a, types, ty, key, planner);
+        const job = &b.jobs.items[key];
+        job.recipe = recipe;
+        if (b.detaches(key)) {
+            job.boxed = try b.add(a, try planner.dropName("boxed", ty), .{ .boxed = key });
+        }
         return key;
     }
 
-    fn makeRecipe(b: *Book, a: A, types: V.Types, ty: F.ValueTypeId, omitted: []const []const Part, key: Key, planner: anytype) Error!Recipe {
+    fn makeRecipe(b: *Book, a: A, types: V.Types, ty: F.ValueTypeId, key: Key, planner: anytype) Error!Recipe {
         if (V.layout(types, ty) == null) return .gap;
         switch (F.layout(types, ty)) {
             .string => return .string,
-            .optional => |p| return .{ .optional = try b.intern(a, types, p.payload, omitted, planner) },
-            .result => |r| return .{ .result = .{ try b.intern(a, types, r.ok, omitted, planner), try b.intern(a, types, r.err, &.{}, planner) } },
+            .optional => |p| return .{ .optional = try b.intern(a, types, p.payload, planner) },
+            .result => |r| return .{ .result = .{ try b.intern(a, types, r.ok, planner), try b.intern(a, types, r.err, planner) } },
             .object, .item_run => {},
             else => return .gap,
         }
-        if (omitted.len == 0 and (ty.mode == .item_run or V.layout(types, ty).? == .array)) {
+        if (ty.mode == .item_run or V.layout(types, ty).? == .array) {
             const l = D.layout(types, ty) orelse return .gap;
             // An inline array of length zero has no child cleanup to reach.
             // A nonempty array of zero-byte items can still own cleanups.
             if (l.backing == .inline_array and l.backing.inline_array == 0) return .empty;
             if (l.stride == null) return .gap;
-            const child = try b.intern(a, types, l.item, &.{}, planner) orelse return .gap;
+            const child = try b.intern(a, types, l.item, planner) orelse return .gap;
             return .{ .contiguous = .{ .layout = l, .child = child } };
         }
         // A run's release needs the item stride even when items own nothing.
         if (V.list(types, ty)) |list| {
             if (V.layout(types, list.item) == null) return .gap;
-            return .{ .list = .{ .list = list, .child = try b.intern(a, types, list.item, &.{}, planner) } };
+            return .{ .list = .{ .list = list, .child = try b.intern(a, types, list.item, planner) } };
         }
         const decl = types[ty.source.namedIndex().?];
-        if (decl.array != null or (decl.drops and omitted.len != 0)) return .gap;
+        if (decl.array != null) return .gap;
         if (decl.drop_storage == .table_entries) {
             const list_index = V.namedField(types, ty, "list").?;
             const storage = V.field(types, ty, list_index);
@@ -152,11 +170,11 @@ pub const Book = struct {
             const list = V.list(types, .{ .source = storage.source }).?;
             if (V.layout(types, list.item) == null) return .gap;
             return .{ .map = .{
-                .fields = try b.makeFields(a, types, ty, null, decl.fields.len, omitted, list_index, planner) orelse return .gap,
+                .fields = try b.makeFields(a, types, ty, null, decl.fields.len, list_index, planner) orelse return .gap,
                 .run = .{
                     .list_offset = storage.offset,
                     .list = list,
-                    .child = try b.intern(a, types, list.item, &.{}, planner),
+                    .child = try b.intern(a, types, list.item, planner),
                     .live = .{ .table = .{
                         .dead_offset = table.offset + dead.offset,
                         .dead = V.list(types, .{ .source = dead.source }).?,
@@ -180,7 +198,7 @@ pub const Book = struct {
             return .{ .list = .{
                 .list_offset = storage.offset,
                 .list = list,
-                .child = try b.intern(a, types, .{ .source = value.source }, &.{}, planner),
+                .child = try b.intern(a, types, .{ .source = value.source }, planner),
                 .live = .{ .handle_slots = .{ .used = used.offset, .generation = entry_handle.offset + generation.offset, .value = value.offset } },
             } };
         }
@@ -193,48 +211,43 @@ pub const Book = struct {
         if (decl.drops) {
             const cleanup = decl.drop orelse return .gap;
             try planner.request(cleanup);
-            b.jobs.items[@backingInt(key) - 1].cleanup = cleanup;
+            b.jobs.items[key].cleanup = cleanup;
         }
         if (decl.variants) |variants| {
             const arms = try a.alloc([]const Field, variants.len);
-            for (variants, arms, 0..) |arm, *fields, i| fields.* = try b.makeFields(a, types, ty, @intCast(i), arm.fields.len, omitted, null, planner) orelse return .gap;
+            for (variants, arms, 0..) |arm, *fields, i| fields.* = try b.makeFields(a, types, ty, @intCast(i), arm.fields.len, null, planner) orelse return .gap;
             return .{ .variants = arms };
         }
-        return .{ .record = try b.makeFields(a, types, ty, null, decl.fields.len, omitted, null, planner) orelse return .gap };
+        return .{ .record = try b.makeFields(a, types, ty, null, decl.fields.len, null, planner) orelse return .gap };
     }
 
-    fn makeFields(b: *Book, a: A, types: V.Types, ty: F.ValueTypeId, arm: ?u32, len: usize, omitted: []const []const Part, skip: ?u32, planner: anytype) Error!?[]const Field {
+    fn makeFields(b: *Book, a: A, types: V.Types, ty: F.ValueTypeId, arm: ?u32, len: usize, skip: ?u32, planner: anytype) Error!?[]const Field {
         var out: std.ArrayList(Field) = .empty;
-        next_field: for (0..len) |i| {
+        for (0..len) |i| {
             const index: u32 = @intCast(i);
             if (skip == index) continue;
             const member = if (arm) |v| V.variantField(types, ty, v, index) else V.field(types, ty, index);
-            var sub: std.ArrayList([]const Part) = .empty;
-            for (omitted) |path| if (path[0].eql(.{ .variant = arm, .field = index })) {
-                if (path.len == 1) continue :next_field;
-                try sub.append(a, path[1..]);
-            };
             const child_ty: F.ValueTypeId = .{ .source = member.source };
             if (member.indirect and V.layout(types, child_ty) == null) return null;
-            const child = try b.intern(a, types, child_ty, sub.items, planner);
+            const child = try b.intern(a, types, child_ty, planner);
             if (child != null or member.indirect) try out.append(a, .{ .member = member, .child = child });
         }
         return out.items;
     }
 
-    pub fn emit(b: *const Book, g: *G.Graph, types: V.Types, runner: G.Entry, ty: F.ValueTypeId, omitted: []const []const Part, address: G.Value, start: ?G.Value, plain_tables: bool) Error!void {
+    pub fn emit(b: *const Book, g: *G.Graph, types: V.Types, runner: G.Entry, ty: F.ValueTypeId, address: G.Value, start: ?G.Value, plain_tables: bool) Error!void {
         if (!ty.needsDrop(types)) return;
-        const key = b.lookup(ty, omitted) orelse @panic("core: unplanned cleanup key");
+        const key = b.full.get(ty) orelse @panic("core: unplanned cleanup key");
         // Keep standalone tables shared: expanding four releases at every
         // scope exit grows large callers. Expand them inside a small owner
         // recipe, where otherwise even a fixed drop enters the runner.
-        if (start == null and b.jobs.items[@backingInt(key) - 1].recipe != .map) {
+        if (start == null and b.jobs.items[key].recipe != .map) {
             var frees: u32 = 0;
             // A cleanup that frees nothing (an empty array's) is the runner's,
             // which the action audit sees as the drop.
             if (b.direct(key, 0, &frees, plain_tables) and frees != 0) return b.emitDirect(g, types, key, address);
         }
-        try call(g, runner, &.{ try integer(g, @backingInt(key)), address, start orelse try integer(g, 0) });
+        try call(g, runner, &.{ try g.emit(.ptr, .{ .entry_addr = b.jobs.items[key].step.entry(runner) }), address, start orelse try integer(g, 0) });
     }
 
     /// Whether `key`'s cleanup is dropped where it is needed, not by the
@@ -243,7 +256,7 @@ pub const Book = struct {
     /// recursive type (the depth bound stops a cycle).
     fn direct(b: *const Book, key: Key, depth: u32, frees: *u32, plain_tables: bool) bool {
         if (depth > direct_depth) return false;
-        const j = b.jobs.items[@backingInt(key) - 1];
+        const j = b.jobs.items[key];
         if (j.cleanup != null) return false;
         switch (j.recipe) {
             .empty => return true,
@@ -273,9 +286,9 @@ pub const Book = struct {
 
     /// A record or enum whose every cleanup field is a box: its work reads
     /// the boxes' addresses and needs no more of its own storage, so a box
-    /// that holds it is released by that work (`released`), not after it.
+    /// that holds it is released by that work (`boxed`), not after it.
     fn detaches(b: *const Book, key: Key) bool {
-        const j = b.jobs.items[@backingInt(key) - 1];
+        const j = b.jobs.items[key];
         if (j.cleanup != null) return false;
         switch (j.recipe) {
             .record => |fields| for (fields) |f| {
@@ -287,11 +300,6 @@ pub const Book = struct {
             else => return false,
         }
         return true;
-    }
-
-    /// The work of `key` that also releases the box holding it.
-    fn released(b: *const Book, key: Key) Key {
-        return @fromBackingInt(@as(u32, @intCast(2 * b.jobs.items.len)) + @backingInt(key));
     }
 
     fn directChild(b: *const Book, child: ?Key, depth: u32, frees: *u32, plain_tables: bool) bool {
@@ -314,13 +322,13 @@ pub const Book = struct {
     /// The runner's recipe for `key`, in its order: fields in source order,
     /// each box freed after its contents.
     fn emitDirect(b: *const Book, g: *G.Graph, types: V.Types, key: Key, addr: G.Value) Error!void {
-        const j = b.jobs.items[@backingInt(key) - 1];
+        const j = b.jobs.items[key];
         switch (j.recipe) {
             .empty => {},
             .string => try string(g, addr),
             .list => |run| try directRun(g, types, run, addr),
             .map => |m| {
-                // The runner schedules the entry run last, so it runs first.
+                // The runner finishes the entry run before the table fields.
                 try directRun(g, types, m.run, addr);
                 try b.emitFields(g, types, m.fields, addr);
             },
@@ -435,6 +443,11 @@ const inline_frames = 16;
 const buffer = 0;
 const count = 8;
 const capacity = 16;
+const depth_offset = 24;
+// A step returns its last child's code address and leaves the operands
+// here. Null asks the runner to pop. Only earlier work needs stack space.
+const next_addr = 32;
+const next_item = 40;
 
 fn offset(g: *G.Graph, base: G.Value, n: G.Value, stride: u32) Error!G.Value {
     return g.emit(.ptr, .{ .ptr_add = .{ base, try arith(g, .mul, n, try integer(g, stride)) } });
@@ -446,7 +459,7 @@ fn load(g: *G.Graph, ty: G.Ty, base: G.Value, at: u32) Error!G.Value {
 
 pub fn pushGraph(a: A, sanitize: G.Sanitizer) Error!G.Graph {
     const stack: G.Value = @fromBackingInt(0);
-    const key: G.Value = @fromBackingInt(1);
+    const code: G.Value = @fromBackingInt(1);
     const addr: G.Value = @fromBackingInt(2);
     const item: G.Value = @fromBackingInt(3);
     const at: G.Value = @fromBackingInt(4);
@@ -477,7 +490,7 @@ pub fn pushGraph(a: A, sanitize: G.Sanitizer) Error!G.Graph {
     g.end(.{ .jump = .{ .to = ready } });
     g.begin(ready);
     const frame = try offset(&g, try load(&g, .ptr, stack, buffer), n, frame_bytes);
-    try V.write(&g, frame, key);
+    try V.write(&g, frame, code);
     try V.write(&g, try V.itemAddress(&g, frame, 8), addr);
     try V.write(&g, try V.itemAddress(&g, frame, 16), item);
     try V.write(&g, try V.itemAddress(&g, stack, count), try arith(&g, .add, n, try integer(&g, 1)));
@@ -485,26 +498,27 @@ pub fn pushGraph(a: A, sanitize: G.Sanitizer) Error!G.Graph {
     return g;
 }
 
-const Work = struct { key: Key, addr: G.Value, item: G.Value };
+const Work = struct { step: Step, addr: G.Value, item: G.Value };
 
 const Runner = struct {
     g: *G.Graph,
     book: *const Book,
-    push: G.Entry,
+    types: V.Types,
+    runner: G.Entry,
     stack: G.Value,
     addr: G.Value,
     item: G.Value,
     zero: G.Value,
-    head: G.Block,
-    /// Takes the next work in its parameters: the last work an arm
-    /// schedules runs at once, without a trip through the stack.
-    dispatch: G.Block,
+    done: ?G.Block = null,
+    self: Step,
+    repeat: G.Block,
     std_depth: ?G.Value,
     pending: ?Work = null,
+    pushed_self: bool = false,
 
-    fn deferWork(r: *Runner, key: Key, addr: G.Value, item: G.Value) Error!void {
+    fn deferWork(r: *Runner, step: Step, addr: G.Value, item: G.Value) Error!void {
         try r.flush();
-        r.pending = .{ .key = key, .addr = addr, .item = item };
+        r.pending = .{ .step = step, .addr = addr, .item = item };
     }
 
     /// Push the pending work, before an edge that leaves the arm for the stack.
@@ -512,7 +526,8 @@ const Runner = struct {
         const w = r.pending orelse return;
         r.pending = null;
         const g = r.g;
-        const key = try integer(g, @backingInt(w.key));
+        if (w.step == r.self) r.pushed_self = true;
+        const code = try g.emit(.ptr, .{ .entry_addr = w.step.entry(r.runner) });
         const n = try load(g, G.word, r.stack, count);
         const room = try g.block();
         const full = try g.block();
@@ -520,22 +535,30 @@ const Runner = struct {
         g.end(.{ .branch = .{ .cond = try cmp(g, .eq, n, try load(g, G.word, r.stack, capacity)), .yes = full, .no = room } });
         g.begin(room);
         const frame = try offset(g, try load(g, .ptr, r.stack, buffer), n, frame_bytes);
-        try V.write(g, frame, key);
+        try V.write(g, frame, code);
         try V.write(g, try V.itemAddress(g, frame, 8), w.addr);
         try V.write(g, try V.itemAddress(g, frame, 16), w.item);
         try V.write(g, try V.itemAddress(g, r.stack, count), try arith(g, .add, n, try integer(g, 1)));
         g.end(.{ .jump = .{ .to = join } });
         g.begin(full);
-        try call(g, r.push, &.{ r.stack, key, w.addr, w.item });
+        try call(g, @fromBackingInt(@backingInt(r.runner) + 1), &.{ r.stack, code, w.addr, w.item });
         g.end(.{ .jump = .{ .to = join } });
         g.begin(join);
     }
 
-    /// End an arm: run its last scheduled work next, or pop the stack.
+    fn exit(r: *Runner) Error!G.Block {
+        if (r.done == null) r.done = try r.g.block();
+        return r.done.?;
+    }
+
     fn finish(r: *Runner) Error!void {
-        const w = r.pending orelse return r.g.end(.{ .jump = .{ .to = r.head } });
+        const g = r.g;
+        const w = r.pending orelse return g.end(.{ .jump = .{ .to = try r.exit() } });
         r.pending = null;
-        try r.g.jumpWith(r.dispatch, &.{ try integer(r.g, @backingInt(w.key)), w.addr, w.item });
+        if (w.step == r.self) return g.jumpWith(r.repeat, &.{ w.addr, w.item });
+        try V.write(g, try V.itemAddress(g, r.stack, next_addr), w.addr);
+        try V.write(g, try V.itemAddress(g, r.stack, next_item), w.item);
+        g.end(.{ .ret = try g.emit(.ptr, .{ .entry_addr = w.step.entry(r.runner) }) });
     }
 
     fn fields(r: *Runner, fs: []const Field) Error!void {
@@ -543,15 +566,24 @@ const Runner = struct {
         // order, and release each box only after its entire cleanup: a box
         // whose contents point only to other boxes is released by its
         // contents' own work, once it has read them (`Book.detaches`).
-        var reversed = std.mem.reverseIterator(fs);
+        // A bounded prefix of plain leaves can run now, before any child
+        // suspends. Never move a release across a box or a written cleanup.
+        var frees: u32 = 0;
+        var prefix: usize = 0;
+        for (fs) |f| {
+            if (f.member.indirect or !r.book.directChild(f.child, 0, &frees, false)) break;
+            prefix += 1;
+        }
+        try r.book.emitFields(r.g, r.types, fs[0..prefix], r.addr);
+        var reversed = std.mem.reverseIterator(fs[prefix..]);
         while (reversed.next()) |f| {
             const addr = try f.member.address(r.g, r.addr);
-            if (f.member.indirect) if (f.child) |child| if (r.book.detaches(child)) {
-                try r.deferWork(r.book.released(child), addr, r.zero);
+            if (f.member.indirect) if (f.child) |child| if (r.book.jobs.items[child].boxed) |boxed| {
+                try r.deferWork(boxed, addr, r.zero);
                 continue;
             };
             if (f.member.indirect) try r.deferWork(.release, addr, r.zero);
-            if (f.child) |child| try r.deferWork(child, addr, r.zero);
+            if (f.child) |child| try r.deferWork(r.book.jobs.items[child].step, addr, r.zero);
         }
     }
 
@@ -580,16 +612,16 @@ const Runner = struct {
 
     /// Schedule a single item and the tail. Array and item-run backing
     /// belong to the caller, so this doesn't release the backing storage.
-    fn contiguous(r: *Runner, run: D.Run, child: Key, key: Key) Error!void {
+    fn contiguous(r: *Runner, run: D.Run, child: Key) Error!void {
         const g = r.g;
         const pass = try g.block();
-        g.end(.{ .branch = .{ .cond = try cmp(g, .lt, r.item, run.count), .yes = pass, .no = r.head } });
+        g.end(.{ .branch = .{ .cond = try cmp(g, .lt, r.item, run.count), .yes = pass, .no = try r.exit() } });
         g.begin(pass);
-        try r.deferWork(key, r.addr, try arith(g, .add, r.item, try integer(g, 1)));
-        try r.deferWork(child, try run.item(g, r.item), r.zero);
+        try r.deferWork(r.self, r.addr, try arith(g, .add, r.item, try integer(g, 1)));
+        try r.deferWork(r.book.jobs.items[child].step, try run.item(g, r.item), r.zero);
     }
 
-    fn runItems(r: *Runner, types: V.Types, run: Run, key: Key) Error!void {
+    fn runItems(r: *Runner, types: V.Types, run: Run) Error!void {
         const g = r.g;
         const list = try V.itemAddress(g, r.addr, run.list_offset);
         const items = try load(g, .ptr, list, run.list.items.offset);
@@ -601,11 +633,10 @@ const Runner = struct {
             g.end(.{ .branch = .{ .cond = try cmp(g, .lt, r.item, len), .yes = pass, .no = done } });
             g.begin(pass);
             const next = try arith(g, .add, r.item, try integer(g, 1));
-            try r.deferWork(key, r.addr, next);
             const item = try offset(g, items, r.item, stride);
             var value = item;
-            // A dead item goes back to the stack, where the rest must be.
-            if (run.live != .all) try r.flush();
+            // Dead entries need no child or suspension.
+            const skip = if (run.live != .all) try g.block() else null;
             if (run.live == .table) {
                 const table = run.live.table;
                 const bits = try V.itemAddress(g, r.addr, table.dead_offset);
@@ -619,7 +650,7 @@ const Runner = struct {
                 const flags = try V.read(g, G.word, try offset(g, words, word, 8));
                 const bit = try arith(g, .bit_and, r.item, try integer(g, 63));
                 const mask = try shift(g, .shl, try integer(g, 1), bit);
-                g.end(.{ .branch = .{ .cond = try cmp(g, .eq, try arith(g, .bit_and, flags, mask), r.zero), .yes = live, .no = r.head } });
+                g.end(.{ .branch = .{ .cond = try cmp(g, .eq, try arith(g, .bit_and, flags, mask), r.zero), .yes = live, .no = skip.? } });
                 g.begin(live);
             }
             if (run.live == .handle_slots) {
@@ -629,26 +660,39 @@ const Runner = struct {
                 const one = try g.emit(generation_ty, .{ .iconst = 1 });
                 const odd = try g.emit(generation_ty, .{ .arithmetic = .{ .op = .bit_and, .operands = .{ generation, one } } });
                 const live = try g.block();
-                g.end(.{ .branch = .{ .cond = try cmp(g, .eq, odd, one), .yes = live, .no = r.head } });
+                g.end(.{ .branch = .{ .cond = try cmp(g, .eq, odd, one), .yes = live, .no = skip.? } });
                 g.begin(live);
                 value = try V.itemAddress(g, item, slot.value);
             }
-            if (r.std_depth) |depth| {
-                // List.cleanup calls List.clear. A table's cleanup calls
-                // drop_entries, which also calls List.clear when hole-free.
-                // HandleMap.cleanup calls HandleMap.clear.
-                const two = try integer(g, 2);
-                const frames = if (run.live == .table) extra: {
-                    const table = run.live.table;
-                    const holes = try load(g, G.word, r.addr, table.holes_offset);
-                    const dense = try cmp(g, .eq, holes, r.zero);
-                    break :extra try arith(g, .add, two, try g.emit(G.word, .{ .convert = dense }));
-                } else two;
-                try r.deferWork(.leave_std, r.addr, frames);
-                try adjustDepth(g, depth, .add, frames);
+            // The same leaf expansion as at a call site, once in the loop
+            // body. It cannot call a hook, so no std frame waits for it.
+            var frees: u32 = 0;
+            if (r.book.direct(child, 0, &frees, false)) {
+                try r.book.emitDirect(g, types, child, value);
+                try g.jumpWith(r.repeat, &.{ r.addr, next });
+            } else {
+                try r.deferWork(r.self, r.addr, next);
+                if (r.std_depth) |depth| {
+                    // List.cleanup calls List.clear. A table's cleanup calls
+                    // drop_entries, which also calls List.clear when hole-free.
+                    // HandleMap.cleanup calls HandleMap.clear.
+                    const two = try integer(g, 2);
+                    const frames = if (run.live == .table) extra: {
+                        const table = run.live.table;
+                        const holes = try load(g, G.word, r.addr, table.holes_offset);
+                        const dense = try cmp(g, .eq, holes, r.zero);
+                        break :extra try arith(g, .add, two, try g.emit(G.word, .{ .convert = dense }));
+                    } else two;
+                    try r.deferWork(.leave_std, r.addr, frames);
+                    try adjustDepth(g, depth, .add, frames);
+                }
+                try r.deferWork(r.book.jobs.items[child].step, value, r.zero);
+                try r.finish();
             }
-            try r.deferWork(child, value, r.zero);
-            try r.finish();
+            if (skip) |dead| {
+                g.begin(dead);
+                try g.jumpWith(r.repeat, &.{ r.addr, next });
+            }
             g.begin(done);
         }
         try releaseRun(g, list, run.list, items, stride);
@@ -663,125 +707,52 @@ fn traceCall(g: *G.Graph, callee: G.Runtime, args: []const G.Value) Error!void {
     try g.effect(.{ .runtime_call = .{ .callee = callee, .args = try g.a.dupe(G.Value, args) } });
 }
 
-pub fn runnerGraph(a: A, b: *const Book, types: V.Types, entries: *const std.AutoHashMapUnmanaged(u32, G.Entry), push: G.Entry, sanitize: G.Sanitizer, trace: bool) Error!G.Graph {
+/// Pop the next step and its operands. A step draining its own siblings
+/// leaves a different step untouched for the dispatcher.
+fn pop(g: *G.Graph, stack: G.Value, stop: G.Block, expected: ?G.Entry) Error![3]G.Value {
+    const n = try load(g, G.word, stack, count);
+    const peek = try g.block();
+    g.end(.{ .branch = .{ .cond = try cmp(g, .eq, n, try integer(g, 0)), .yes = stop, .no = peek } });
+    g.begin(peek);
+    const tail = try arith(g, .sub, n, try integer(g, 1));
+    const frame = try offset(g, try load(g, .ptr, stack, buffer), tail, frame_bytes);
+    const code = try V.read(g, .ptr, frame);
+    if (expected) |entry| {
+        const take = try g.block();
+        const self = try g.emit(.ptr, .{ .entry_addr = entry });
+        g.end(.{ .branch = .{ .cond = try cmp(g, .eq, code, self), .yes = take, .no = stop } });
+        g.begin(take);
+    }
+    try V.write(g, try V.itemAddress(g, stack, count), tail);
+    return .{ code, try load(g, .ptr, frame, 8), try load(g, G.word, frame, 16) };
+}
+
+pub fn runnerGraph(a: A, sanitize: G.Sanitizer) Error!G.Graph {
     var g = try G.Graph.init(a, runner_shape);
     g.sanitize = sanitize;
-    const stack = try V.slot(&g, .{ .size = 24, .alignment = 8 });
+    const stack = try V.slot(&g, .{ .size = 48, .alignment = 8 });
     const local_frames = try V.slot(&g, .{ .size = inline_frames * frame_bytes, .alignment = 8 });
     const zero = try integer(&g, 0);
-    const depth = if (trace) try V.slot(&g, .{ .size = 8, .alignment = 8 }) else null;
-    const trace_run = if (trace) try V.slot(&g, .{ .size = @sizeOf(TraceRun), .alignment = @alignOf(TraceRun) }) else null;
-    if (depth) |d| try V.write(&g, d, zero);
+    try V.write(&g, try V.itemAddress(&g, stack, depth_offset), zero);
     try V.write(&g, stack, local_frames);
     try V.write(&g, try V.itemAddress(&g, stack, count), zero);
     try V.write(&g, try V.itemAddress(&g, stack, capacity), try integer(&g, inline_frames));
     const head = try g.block();
-    const pop = try g.block();
     const done = try g.block();
-    const dispatch = try g.blockWith(&.{ G.word, .ptr, G.word });
+    const dispatch = try g.blockWith(runner_shape.params);
     try g.jumpWith(dispatch, &.{ @fromBackingInt(0), @fromBackingInt(1), @fromBackingInt(2) });
     g.begin(head);
-    const n = try load(&g, G.word, stack, count);
-    const frames = try load(&g, .ptr, stack, buffer);
-    g.end(.{ .branch = .{ .cond = try cmp(&g, .eq, n, zero), .yes = done, .no = pop } });
-    g.begin(pop);
-    const tail = try arith(&g, .sub, n, try integer(&g, 1));
-    try V.write(&g, try V.itemAddress(&g, stack, count), tail);
-    const frame = try offset(&g, frames, tail, frame_bytes);
-    try g.jumpWith(dispatch, &.{ try V.read(&g, G.word, frame), try load(&g, .ptr, frame, 8), try load(&g, G.word, frame, 16) });
+    const work = try pop(&g, stack, done, null);
+    try g.jumpWith(dispatch, &work);
 
-    // Every work key and its arm, in key order: the dispatch is a binary
-    // search, not a comparison per recipe.
-    const jobs = b.jobs.items.len;
-    var arms: std.ArrayList(Arm) = .empty;
-    try arms.append(a, .{ .key = .release, .block = try g.block() });
-    for (1..jobs + 1) |index| try arms.append(a, .{ .key = @fromBackingInt(@intCast(index)), .block = try g.block() });
-    for (b.jobs.items, 1..) |j, index| if (j.recipe == .map)
-        try arms.append(a, .{ .key = @fromBackingInt(@intCast(jobs + index)), .block = try g.block() });
-    for (1..jobs + 1) |index| if (b.detaches(@fromBackingInt(@intCast(index))))
-        try arms.append(a, .{ .key = b.released(@fromBackingInt(@intCast(index))), .block = try g.block() });
-    if (depth != null) try arms.append(a, .{ .key = .leave_std, .block = try g.block() });
     g.begin(dispatch);
-    const which = g.param(dispatch, 0);
-    try search(&g, which, arms.items);
-
-    var r: Runner = .{ .g = &g, .book = b, .push = push, .stack = stack, .addr = g.param(dispatch, 1), .item = g.param(dispatch, 2), .zero = zero, .head = head, .dispatch = dispatch, .std_depth = depth };
-    var at: usize = 0;
-    g.begin(arms.items[at].block);
-    at += 1;
-    try V.free(&g, r.addr);
-    try r.finish();
-    for (b.jobs.items, 1..) |j, index| {
-        g.begin(arms.items[at].block);
-        at += 1;
-        const ty = j.ty;
-        if (j.cleanup) |f| {
-            if (trace_run) |run| try traceCall(&g, .trace_enter_run, &.{ run, try V.read(&g, G.word, depth.?) });
-            try call(&g, entries.get(f).?, &.{r.addr});
-            if (trace_run) |run| try traceCall(&g, .trace_leave, &.{run});
-        }
-        switch (j.recipe) {
-            .gap => unreachable,
-            .empty => {},
-            .string => {
-                const yes = try g.block();
-                g.end(.{ .branch = .{ .cond = try hasStringAllocation(&g, r.addr, zero), .yes = yes, .no = head } });
-                g.begin(yes);
-                try V.free(&g, try V.read(&g, .ptr, r.addr));
-            },
-            .list => |run| try r.runItems(types, run, @fromBackingInt(@intCast(index))),
-            .contiguous => |run| try r.contiguous(try run.layout.project(&g, r.addr), run.child, @fromBackingInt(@intCast(index))),
-            .map => |m| {
-                try r.fields(m.fields);
-                try r.deferWork(@fromBackingInt(@intCast(jobs + index)), r.addr, zero);
-            },
-            .record => |fields| try r.fields(fields),
-            .variants => |cases| try r.variants(types, ty, cases, false),
-            .result => |cases| {
-                const tag = try V.read(&g, .bool_, try V.sumTag(&g, types, ty, r.addr));
-                for (cases, 0..) |child, case| if (child) |c| {
-                    const other = try r.arm(tag, .bool_, case);
-                    try r.deferWork(c, r.addr, zero);
-                    try r.finish();
-                    g.begin(other);
-                };
-            },
-            .optional => |child| if (child) |c| {
-                const present = try V.present(&g, types, .{ .type = ty, .repr = .{ .object = .{ .address = r.addr } } });
-                const yes = try g.block();
-                g.end(.{ .branch = .{ .cond = present, .yes = yes, .no = head } });
-                g.begin(yes);
-                try r.deferWork(c, r.addr, zero);
-            },
-        }
-        try r.finish();
-    }
-    for (b.jobs.items, 1..) |j, index| if (j.recipe == .map) {
-        g.begin(arms.items[at].block);
-        at += 1;
-        try r.runItems(types, j.recipe.map.run, @fromBackingInt(@intCast(jobs + index)));
-        try r.finish();
-    };
-    // A box's contents that release the box once they have read it.
-    for (b.jobs.items, 1..) |j, index| if (b.detaches(@fromBackingInt(@intCast(index)))) {
-        g.begin(arms.items[at].block);
-        at += 1;
-        switch (j.recipe) {
-            .record => |fields| try r.fields(fields),
-            .variants => |cases| try r.variants(types, j.ty, cases, true),
-            else => unreachable,
-        }
-        try V.free(&g, r.addr);
-        try r.finish();
-    };
-    if (depth) |d| {
-        g.begin(arms.items[at].block);
-        at += 1;
-        try adjustDepth(&g, d, .sub, r.item);
-        try r.finish();
-    }
-    std.debug.assert(at == arms.items.len);
+    const next = try g.emit(.ptr, .{ .call_indirect = .{ .code = g.param(dispatch, 0), .shape = step_shape, .args = try a.dupe(G.Value, &.{ stack, g.param(dispatch, 1), g.param(dispatch, 2) }), .site = null } });
+    const child = try g.block();
+    g.end(.{ .branch = .{ .cond = try cmp(&g, .eq, next, try g.emit(.ptr, .pnull)), .yes = head, .no = child } });
+    g.begin(child);
+    try g.jumpWith(dispatch, &.{ next, try load(&g, .ptr, stack, next_addr), try load(&g, G.word, stack, next_item) });
     g.begin(done);
+    const frames = try load(&g, .ptr, stack, buffer);
     const release = try g.block();
     const leave = try g.block();
     g.end(.{ .branch = .{ .cond = try cmp(&g, .eq, frames, local_frames), .yes = leave, .no = release } });
@@ -793,17 +764,87 @@ pub fn runnerGraph(a: A, b: *const Book, types: V.Types, entries: *const std.Aut
     return g;
 }
 
-const Arm = struct { key: Key, block: G.Block };
-
-/// Branch on `which` to the arm of its key, by halves of the sorted keys.
-fn search(g: *G.Graph, which: G.Value, arms: []const Arm) Error!void {
-    if (arms.len == 1) return g.end(.{ .jump = .{ .to = arms[0].block } });
-    const mid = arms.len / 2;
-    const low = try g.block();
-    const high = try g.block();
-    g.end(.{ .branch = .{ .cond = try cmp(g, .lt, which, try integer(g, @backingInt(arms[mid].key))), .yes = low, .no = high } });
-    g.begin(low);
-    try search(g, which, arms[0..mid]);
-    g.begin(high);
-    try search(g, which, arms[mid..]);
+pub fn stepGraph(a: A, b: *const Book, index: usize, types: V.Types, entries: *const std.AutoHashMapUnmanaged(u32, G.Entry), runner: G.Entry, sanitize: G.Sanitizer, trace: bool) Error!G.Graph {
+    var g = try G.Graph.init(a, step_shape);
+    g.sanitize = sanitize;
+    const stack: G.Value = @fromBackingInt(0);
+    const zero = try integer(&g, 0);
+    const depth = if (trace) try V.itemAddress(&g, stack, depth_offset) else null;
+    const repeat = try g.blockWith(&.{ .ptr, G.word });
+    try g.jumpWith(repeat, &.{ @fromBackingInt(1), @fromBackingInt(2) });
+    g.begin(repeat);
+    var r: Runner = .{ .g = &g, .book = b, .types = types, .runner = runner, .stack = stack, .addr = g.param(repeat, 0), .item = g.param(repeat, 1), .zero = zero, .self = @fromBackingInt(@intCast(index)), .repeat = repeat, .std_depth = depth };
+    switch (b.steps.items[index].body) {
+        .release => try V.free(&g, r.addr),
+        .leave_std => if (depth) |d| try adjustDepth(&g, d, .sub, r.item),
+        .boxed => |key| {
+            const j = b.jobs.items[key];
+            switch (j.recipe) {
+                .record => |fields| try r.fields(fields),
+                .variants => |cases| try r.variants(types, j.ty, cases, true),
+                else => unreachable,
+            }
+            try V.free(&g, r.addr);
+        },
+        .drop => |key| {
+            const j = b.jobs.items[key];
+            const ty = j.ty;
+            if (j.cleanup) |f| {
+                const trace_run = if (trace) try V.slot(&g, .{ .size = @sizeOf(TraceRun), .alignment = @alignOf(TraceRun) }) else null;
+                if (trace_run) |run| try traceCall(&g, .trace_enter_run, &.{ run, try V.read(&g, G.word, depth.?) });
+                try call(&g, entries.get(f).?, &.{r.addr});
+                if (trace_run) |run| try traceCall(&g, .trace_leave, &.{run});
+            }
+            switch (j.recipe) {
+                .gap => unreachable,
+                .empty => {},
+                .string => {
+                    const yes = try g.block();
+                    g.end(.{ .branch = .{ .cond = try hasStringAllocation(&g, r.addr, zero), .yes = yes, .no = try r.exit() } });
+                    g.begin(yes);
+                    try V.free(&g, try V.read(&g, .ptr, r.addr));
+                },
+                .list => |run| try r.runItems(types, run),
+                .contiguous => |run| try r.contiguous(try run.layout.project(&g, r.addr), run.child),
+                .map => |m| {
+                    // The suspended run resumes here. Only its final visit
+                    // releases the backing and proceeds to the table fields.
+                    try r.runItems(types, m.run);
+                    try r.fields(m.fields);
+                },
+                .record => |fields| try r.fields(fields),
+                .variants => |cases| try r.variants(types, ty, cases, false),
+                .result => |cases| {
+                    const tag = try V.read(&g, .bool_, try V.sumTag(&g, types, ty, r.addr));
+                    for (cases, 0..) |child, case| if (child) |c| {
+                        const other = try r.arm(tag, .bool_, case);
+                        try r.deferWork(b.jobs.items[c].step, r.addr, zero);
+                        try r.finish();
+                        g.begin(other);
+                    };
+                },
+                .optional => |child| if (child) |c| {
+                    const present = try V.present(&g, types, .{ .type = ty, .repr = .{ .object = .{ .address = r.addr } } });
+                    const yes = try g.block();
+                    g.end(.{ .branch = .{ .cond = present, .yes = yes, .no = try r.exit() } });
+                    g.begin(yes);
+                    try r.deferWork(b.jobs.items[c].step, r.addr, zero);
+                },
+            }
+        },
+    }
+    try r.finish();
+    if (r.done) |done| {
+        g.begin(done);
+        // A branching tree would otherwise return and re-enter this step
+        // through an indirect call for every saved sibling.
+        if (r.pushed_self and b.steps.items[index].body == .boxed) {
+            const leave = try g.block();
+            const sibling = try pop(&g, stack, leave, r.self.entry(runner));
+            try g.jumpWith(repeat, sibling[1..]);
+            g.begin(leave);
+        }
+        g.end(.{ .ret = try g.emit(.ptr, .pnull) });
+    }
+    return g;
 }

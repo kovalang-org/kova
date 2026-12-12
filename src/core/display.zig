@@ -158,18 +158,8 @@ pub const Emitter = struct {
         return graph;
     }
 
-    /// The runner for recursive recipes; `entries` holds each recipe's key and step.
-    pub fn runner(e: Emitter, a: std.mem.Allocator, book: *const Walk.Book, entries: anytype, sanitize: G.Sanitizer) Error!G.Graph {
-        const Visitor = struct {
-            e: Emitter,
-            entries: @TypeOf(entries),
-
-            pub fn visit(w: @This(), v: *Walk.Visit, id: u32) Error!void {
-                const entry = w.entries[id];
-                try w.e.body(v.runner.g, v.runner.a, v.runner.b, entry.key, entry.step.?, v);
-            }
-        };
-        return Walk.runnerGraph(a, .display, shape, book, sanitize, false, Visitor{ .e = e, .entries = entries });
+    pub fn emitVisit(e: Emitter, v: *Walk.Visit, key: Key, step: Step) Error!void {
+        try e.body(v.g, v.first, v.second, key, step, v);
     }
 
     /// Appends `input`'s text to `out`; the graph continues after it.
@@ -299,7 +289,7 @@ pub const Emitter = struct {
 /// One item per visit; the frame keeps the cursor, so nested runs each
 /// resume at their own next item. The live count is read on each visit.
 fn walkItems(g: *G.Graph, v: *Walk.Visit, out: G.Value, run: D.Run, item: u32) Error!void {
-    const i = v.runner.item;
+    const i = v.cursor;
     const zero = try g.emit(G.word, .{ .iconst = 0 });
     const first = try g.emit(.bool_, .{ .compare = .{ .op = .eq, .operands = .{ i, zero } } });
     const open = try g.block();

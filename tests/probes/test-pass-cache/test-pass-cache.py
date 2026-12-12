@@ -171,11 +171,36 @@ verdicts(run(), **warm)
 answer.write_text(answer.read_text().replace('42', '6 * 7'))
 verdicts(run(), **(warm | {'plain': 'pass'}))
 verdicts(run(), **warm)
-# An added test, even one whose file sorts first, leaves the others' passes alone.
-added = put('app/src/added.test.kova', 'test "added" {}\n')
-verdicts(run(), **(warm | {'added': 'pass'}))
-verdicts(run(), **(warm | {'added': 'cached'}))
+# A test sorted first introduces new cleanup and recursive walk recipes.
+# Neither the existing map nor a walk of a different type changes.
+walk = '''import std
+import std::testing
+
+enum Tree implements std::Equality, std::Hash {
+    Leaf,
+    Node {
+        left: indirect Tree,
+        right: indirect Tree,
+    },
+}
+
+test "walk" {
+    let x = Tree.Node{ left: Tree.Leaf, right: Tree.Leaf }
+    let y = x.clone()
+    testing::expect(x == y && x.hash() == y.hash())
+    testing::expect("${x}" == "Tree.Node{ left: Tree.Leaf, right: Tree.Leaf }")
+}
+'''
+original = put('app/src/walk.test.kova', walk)
+verdicts(run(), **(warm | {'walk': 'pass'}))
+added = put('app/src/added.test.kova', walk.replace('Tree', 'Other').replace('"walk"', '"added"').replace(
+    '    let x', '''    var m = Map<u32, List<u16>>.new()
+    m->put(1, List<u16>.new())
+    let x'''))
+verdicts(run(), **(warm | {'walk': 'cached', 'added': 'pass'}))
+verdicts(run(), **(warm | {'walk': 'cached', 'added': 'cached'}))
 added.unlink()
+original.unlink()
 verdicts(run(), **warm)
 # A copy of the package elsewhere is sent the same bytes.
 shutil.copytree(work / 'app', work / 'copy')

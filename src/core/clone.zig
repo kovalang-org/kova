@@ -84,20 +84,8 @@ pub const Body = struct {
         return out.items;
     }
 
-    /// The clone runner for recursive recipes; `recipes[i].body` is recipe i's.
-    pub fn runner(a: std.mem.Allocator, types: V.Types, base: usize, book: *const Walk.Book, recipes: anytype, sanitize: G.Sanitizer, trace: bool) E!G.Graph {
-        const Visitor = struct {
-            types: V.Types,
-            base: usize,
-            recipes: @TypeOf(recipes),
-            trace: bool,
-
-            pub fn visit(w: @This(), v: *Walk.Visit, id: u32) E!void {
-                const r = v.runner;
-                try w.recipes[id].body.?.emitInto(.{ .g = r.g, .types = w.types, .base = w.base, .out = r.a, .source = r.b, .site = r.site, .walk = v, .trace = w.trace });
-            }
-        };
-        return Walk.runnerGraph(a, .clone, shape, book, sanitize, trace, Visitor{ .types = types, .base = base, .recipes = recipes, .trace = trace });
+    pub fn visit(body: Body, v: *Walk.Visit, types: V.Types, base: usize, trace: bool) E!void {
+        try body.emitInto(.{ .g = v.g, .types = types, .base = base, .out = v.first, .source = v.second, .site = v.site, .walk = v, .trace = trace });
     }
 
     /// In a walk, a recursive member ends the visit: its box (if any) is
@@ -157,9 +145,9 @@ pub const Body = struct {
             .array => |run| {
                 if (r.walk) |v| if (run.op == .generated and v.walks(@intCast(run.op.generated))) {
                     // The frame keeps the cursor: one item per visit, then the rest.
-                    const i = v.runner.item;
+                    const i = v.cursor;
                     const more = try g.block();
-                    g.end(.{ .branch = .{ .cond = try g.emit(.bool_, .{ .compare = .{ .op = .lt, .operands = .{ i, try g.emit(G.word, .{ .iconst = run.count }) } } }), .yes = more, .no = v.runner.head } });
+                    g.end(.{ .branch = .{ .cond = try g.emit(.bool_, .{ .compare = .{ .op = .lt, .operands = .{ i, try g.emit(G.word, .{ .iconst = run.count }) } } }), .yes = more, .no = v.head } });
                     g.begin(more);
                     const offset = try g.emit(G.word, .{ .arithmetic = .{ .op = .mul, .operands = .{ i, try g.emit(G.word, .{ .iconst = run.stride }) } } });
                     const next = try g.emit(G.word, .{ .arithmetic = .{ .op = .add, .operands = .{ i, try g.emit(G.word, .{ .iconst = 1 }) } } });
@@ -176,7 +164,7 @@ pub const Body = struct {
                 if (r.walk) |v| if (run.op == .generated and v.walks(@intCast(run.op.generated))) {
                     try v.run(run.std_frames);
                     // The header on the first visit; then one item per visit.
-                    const i = v.runner.item;
+                    const i = v.cursor;
                     const first = try g.block();
                     const items = try g.block();
                     g.end(.{ .branch = .{ .cond = try g.emit(.bool_, .{ .compare = .{ .op = .eq, .operands = .{ i, try g.emit(G.word, .{ .iconst = 0 }) } } }), .yes = first, .no = items } });
@@ -186,7 +174,7 @@ pub const Body = struct {
                     g.begin(items);
                     const count = try V.read(g, G.word, try V.itemAddress(g, r.out, h.count));
                     const more = try g.block();
-                    g.end(.{ .branch = .{ .cond = try g.emit(.bool_, .{ .compare = .{ .op = .lt, .operands = .{ i, count } } }), .yes = more, .no = v.runner.head } });
+                    g.end(.{ .branch = .{ .cond = try g.emit(.bool_, .{ .compare = .{ .op = .lt, .operands = .{ i, count } } }), .yes = more, .no = v.head } });
                     g.begin(more);
                     const to = try V.read(g, .ptr, try V.itemAddress(g, r.out, h.items));
                     const offset = try g.emit(G.word, .{ .arithmetic = .{ .op = .mul, .operands = .{ i, try g.emit(G.word, .{ .iconst = run.stride }) } } });
@@ -262,7 +250,7 @@ const Copy = struct {
     /// Ends the open block: the recipe returns, or the walk goes on.
     fn finish(r: Copy) void {
         if (r.g.current == null) return;
-        r.g.end(if (r.walk) |v| .{ .jump = .{ .to = v.runner.head } } else .{ .ret = null });
+        r.g.end(if (r.walk) |v| .{ .jump = .{ .to = v.head } } else .{ .ret = null });
     }
 
     fn fields(r: Copy, members: []const Member) E!void {
