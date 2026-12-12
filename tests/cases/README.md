@@ -38,7 +38,7 @@ The `macos-arm64` lane, in `main` and `full` (on a hosted macOS runner; by hand 
 
 ## `internals.txt`: standard library tests
 
-A case with a file `internals.txt` tests `std`'s own code, which has no `pub` until a program needs it: the file's line names a module of `std`, as `std::tls`. The case's `kova test` passes `--internals=std::tls`, under which its test files see what that module declares without `pub`, as its own files do, and a panic in that module names its own line. The case's other files don't see those names.
+A case with a file `internals.txt` tests `std`'s own code, which has no `pub` until a program needs it: the file's line names a module of `std`, as `std::tls`, or `std` itself, whose code holds `List`, `Map` and `Set`. The case's `kova test` passes `--internals=std::tls`, under which its test files see what that module declares without `pub`, as its own files do, and a panic in that module names its own line. The case's other files don't see those names.
 
 ## Case isolation
 

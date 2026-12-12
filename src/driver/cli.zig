@@ -339,7 +339,7 @@ pub fn parse(arena: Allocator, cmd: Command, words: []const [:0]const u8, err_ou
             .fixes => opts.fixes = true,
             .std_dir => opts.std_dir = val.?,
             .internals => {
-                if (!std.mem.startsWith(u8, val.?, "std::") or StdUnits.stdModule(val.?) == null)
+                if (!(std.mem.eql(u8, val.?, "std") or std.mem.startsWith(u8, val.?, "std::")) or StdUnits.stdModule(val.?) == null)
                     return bad(err_out, "`{s}` names no module of `std`: write `--internals=std::tls`, a module whose code the tests see as its own files do and whose panics name its own lines", .{word});
                 try opts.internals.append(arena, val.?);
             },

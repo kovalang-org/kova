@@ -212,7 +212,8 @@ fn (t: mut Tree)->bump(by: i64) {
 ## Struct field defaults
 
 - **A struct field may declare a constant default**: `head_time: std::Duration = 10s,`. The default sits on the field it describes, where a reader of the `struct` sees it.
-- **A default is any constant value of the field's type** ([`const`](modules.md)), a struct or variant literal with constant fields or a present optional included. It can't call a function, allocate or do I/O. With `idle: ?std::Duration = 30s,` the timeout is on by default and a caller writes `idle: null` to turn it off, with no sentinel like Go's `ReadTimeout: 0`.
+- **A default is any constant value of the field's type** ([`const`](modules.md)), a struct or variant literal with constant fields or a present optional included. It can't call a function, allocate or do I/O (an empty container's `.new()` does none of these, below). With `idle: ?std::Duration = 30s,` the timeout is on by default and a caller writes `idle: null` to turn it off, with no sentinel like Go's `ReadTimeout: 0`.
+- **An empty `List`, `Map` or `Set` is a constant, so it is a default**: `entries: List<Entry> = List<Entry>.new(),`. It allocates nothing, and each literal that takes it with `..` gets an empty container of its own. A message type built in dozens of places, most of them with no entries, then reads as Go's `pb.Message{From: 1}` does: `Message{ from: 1, .. }`, not a `.new()` per field at every literal. `[]` there is an array literal and `List<Entry>.from([])` a call: each is an error whose fix writes `List<Entry>.new()`.
 - **A literal that omits defaulted fields ends with `..`**: `http::Limits{ .. }`, `http::Limits{ grace: 30s, .. }`. Nothing is filled in unseen: `..` marks in a diff that fields take their defaults, and a literal without it stays exhaustive when a defaulted field is added. A field with no default is required even with `..`, and `..` with nothing to fill doesn't compile.
 - **A private field's default serves only its module**: it never lets outside code build the struct with `T{ .. }`.
 - **Options structs declare defaults instead of constructors.** `std`'s, such as `http::Limits`, have no `.standard()` or `.zero()`: `Limits{ grace: 30s, .. }` is the one way.
@@ -225,6 +226,15 @@ struct Limits {
 }
 
 http::serve(mut listener, routes, app, http::Limits{ grace: 30s, .. }, shutdown, http::report_faults_to_stderr, io)
+
+struct Message {
+    from: u64,
+    entries: List<Entry> = List<Entry>.new(),
+    peers: Set<u64> = Set<u64>.new(),
+}
+
+var m = Message{ from: 1, .. }
+m.entries->push(entry)
 ```
 
 ## Shorthand

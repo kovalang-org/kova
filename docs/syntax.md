@@ -60,7 +60,7 @@ Reserved words, which can't name a field or a local (`reserved-word`): `fn` `let
 - A `let` may be declared with its type and no value, then assigned once on every path that reaches a read (`unassigned` otherwise). The assignment gives it its value as `let x: T = v` does: a place without `own` is a read-only view of it.
 - `_` discards in a pattern or parameter. It binds no value, so using it as an expression is `unknown-name`, not a typed hole.
 - `let _ = f()` is `discard`: call `f()` on its own line. A `T!E` result can't be dropped (`dropped-error`).
-- A `const` value is literals, operators, number conversions and other constants, no calls (`constant-value`). Its type is a number, `bool`, `String`, `std::Duration`, a plain-data struct or enum, or an array of those (`constant-type`). A struct or variant literal gives constant values for its fields, as in `const ORIGIN: Point = Point{ x: 0, y: 0 }` or `const DEFAULT_OP: Op = Op.Add`.
+- A `const` value is literals, operators, number conversions and other constants, no calls (`constant-value`), but an empty `List`, `Map` or `Set`, `List<u32>.new()`, which allocates nothing. Its type is a number, `bool`, `String`, `std::Duration`, a plain-data struct or enum, an array of those, or an empty `List`, `Map` or `Set` (`constant-type`). A struct or variant literal gives constant values for its fields, as in `const ORIGIN: Point = Point{ x: 0, y: 0 }` or `const DEFAULT_OP: Op = Op.Add`.
 - Unused locals and `var`s that never change are warnings in a dev build and errors with `--release`.
 
 An item of a constant array is available for the life of the program, including through a `let` view of that item.

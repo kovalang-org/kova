@@ -23,6 +23,8 @@ const Checker = @import("../checker.zig").Checker;
 const checkConstant = @import("declarations.zig").checkConstant;
 const notConstType = @import("declarations.zig").notConstType;
 const aggregateConstType = @import("declarations.zig").aggregateConstType;
+const isContainer = @import("declarations.zig").isContainer;
+const constFunctionFix = @import("declarations.zig").constFunctionFix;
 const Path = @import("flow.zig").Path;
 const string_made = @import("habits/types.zig").string_made;
 const streamName = @import("habits/io.zig").streamName;
@@ -298,6 +300,20 @@ pub fn constant(c: *Checker, d: ast.Const, t: Type) !*C.Expr {
         try c.report(d.value.start, "constant-value", try c.print("a constant's value is a literal, or operators and number conversions applied to literals and other constants, and `{s}` converts an array: a constant's type is the one written on its name", .{try c.text(d.value)}), try c.print("write the literal alone: `const {s}: {s} = {s}`", .{ d.name.text, if (d.type_name) |w| w.text else x.kind.call.callee.text, try c.text(x.kind.call.args[0]) }));
         return c.err_expr;
     }
+    // A container is a constant only empty: anything else in it was made by running code.
+    // Another constant is empty too; `[]` and `List<T>.from([])` are, and their errors write
+    // `.new()`.
+    const passes = switch (x.kind) {
+        .name => true,
+        .path_call => |pc| pc.value,
+        .array_lit => |items| items.len == 0,
+        else => isNew(x) or emptyFrom(x) != null,
+    };
+    if (isContainer(c.table.list, t) and !passes) {
+        const written = if (d.type_name) |w| w.text else try c.tn(t);
+        try c.report(d.value.start, "constant-value", try c.print("a constant `List`, `Map` or `Set` is an empty one, `{s}.new()`, which allocates nothing, and `{s}` is not", .{ written, try c.text(d.value) }), try constFunctionFix(c.diags, d, written));
+        return c.err_expr;
+    }
     if (!try constForm(c, d.value, t, .decl)) return c.err_expr;
     const before = c.diags.items.items.len;
     const v = try expr(c, d.value, t);
@@ -312,7 +328,7 @@ pub fn constant(c: *Checker, d: ast.Const, t: Type) !*C.Expr {
         return c.err_expr;
     }
     var check: ConstParts = .{ .checker = c, .outer_at = d.value.start };
-    try (ConstParts.Walk{ .hooks = &check }).of(v.*);
+    try check.expression(.{ .hooks = &check }, v);
     if (!check.valid) return c.err_expr;
     const errors = c.diags.items.items.len;
     if (try fold(c, v, .{})) |folded| return folded;
@@ -351,6 +367,7 @@ const ConstParts = struct {
                     return;
                 }
             },
+            .call => if (emptyContainer(c, v)) return,
             else => {},
         }
         try w.of(v.*);
@@ -483,9 +500,18 @@ fn constForm(c: *Checker, e: *const ast.Expr, want: Type, context: enum { decl, 
             for (lit.fields) |f| ok = try constForm(c, f.value, .err, context) and ok;
             return ok;
         },
+        // An empty container: what else it calls has its error when the value is checked.
+        .method_call => if (isNew(e) and (isContainer(c.table.list, want) or containerCall(e, "new") != null)) return true,
         else => {},
     }
     const x = try c.text(e);
+    // `List<T>.from([])`, the empty list another way.
+    if (emptyFrom(e)) |written| {
+        const empty = try c.print("{s}.new()", .{written});
+        const of = if (context == .field) "a field's default" else "a constant's value";
+        try c.reportEdit(e.start, "constant-value", try c.print("{s} calls no function, and `{s}` calls one: an empty list is `{s}`, which allocates nothing and is a constant", .{ of, x, empty }), .of(e, empty));
+        return false;
+    }
     const what = switch (e.kind) {
         .path_call => |pc| if (pc.value) try c.print("names no constant of `{s}`", .{pc.module.text}) else "calls a function, and nothing runs at compile time",
         .call, .method_call => if (isCall(e)) "calls a function, and nothing runs at compile time" else "is not one",
@@ -580,6 +606,10 @@ fn fold(c: *Checker, v: *const C.Expr, types: FoldTypes) error{OutOfMemory}!?*C.
     const t = try types.ty(c, v.type);
     if (t == .err) return null;
     switch (v.kind) {
+        .call => |call| if (emptyContainer(c, v)) {
+            if (try emptyValue(c, t, call.location() orelse c.loc(0))) |empty| return empty;
+        },
+        .ptr_null => return c.new(t, v.kind),
         .struct_lit => |record| if (!c.isStdType(t, "std::Duration")) {
             if (try heapField(c, c.table.types()[t.namedIndex().?].record(), record.loc, "struct", "remove the default and give the field in the literal")) return null;
             var folded = record;
@@ -611,6 +641,62 @@ fn fold(c: *Checker, v: *const C.Expr, types: FoldTypes) error{OutOfMemory}!?*C.
             break :blk try c.new(t, v.kind);
         },
     };
+}
+
+/// Whether `v` is `List<T>.new()`, `Map<K, V>.new()` or `Set<T>.new()`: an empty container,
+/// which allocates nothing and so is a constant, worked out by `emptyValue`.
+fn emptyContainer(c: *Checker, v: *const C.Expr) bool {
+    const call = v.kind.call;
+    if (call.through != null or call.args.len != 0) return false;
+    const sig = c.table.sigs[call.func];
+    return sig.src.in_std and std.mem.endsWith(u8, sig.name, ".new") and isContainer(c.table.list, v.type);
+}
+
+/// The value `std`'s `.new()` makes of `t`, an empty container: it allocates nothing, so
+/// each of its pointers points nowhere, each of its numbers is 0, and each container in
+/// it is empty. Each use of the literal is a new value, which owns nothing yet. Null where
+/// `t` holds anything else. `std`'s `.new()` of each (and of the table a map and a set
+/// hold) writes exactly this value, and must keep to it: nothing here reads its body. The
+/// case `expressions/empty_container_std_new` compares the two, field by field.
+fn emptyValue(c: *Checker, t: Type, at: C.Loc) !?*C.Expr {
+    if (c.table.list.pointee(t) != null) return try c.new(t, .ptr_null);
+    if (t.isInt()) return try c.new(t, .{ .int = 0 });
+    const i = t.namedIndex() orelse return null;
+    const info = c.table.types()[i];
+    if (!info.src.in_std or info.variants != null or info.param) return null;
+    const fields = try c.arena.alloc(*C.Expr, info.fields.len);
+    for (info.fields, fields) |f, *x| x.* = try emptyValue(c, f.type, at) orelse return null;
+    return try c.new(t, .{ .struct_lit = .{ .fields = fields, .loc = at } });
+}
+
+/// Whether `e` is `T.new()`, written on a name.
+fn isNew(e: *const ast.Expr) bool {
+    const inner = stripParens(e);
+    if (inner.kind != .method_call) return false;
+    const m = inner.kind.method_call;
+    return !m.arrow and m.args.len == 0 and stripParens(m.object).kind == .name and std.mem.eql(u8, m.name.text, "new");
+}
+
+/// The type written in `e` when it is `List<T>.from([])`, an empty list made by a call.
+fn emptyFrom(e: *const ast.Expr) ?[]const u8 {
+    const written = containerCall(stripParens(e), "from") orelse return null;
+    const args = stripParens(e).kind.method_call.args;
+    if (args.len != 1) return null;
+    const arg = stripParens(args[0]);
+    return if (arg.kind == .array_lit and arg.kind.array_lit.len == 0) written else null;
+}
+
+/// The container type `e` names when it is a call of `name` on one written as a type, as
+/// `List<Entry>.new()`: the type as written.
+fn containerCall(e: *const ast.Expr, name: []const u8) ?[]const u8 {
+    if (e.kind != .method_call) return null;
+    const m = e.kind.method_call;
+    const object = stripParens(m.object);
+    if (m.arrow or object.kind != .name or !std.mem.eql(u8, m.name.text, name)) return null;
+    const written = object.kind.name;
+    const base = if (std.mem.startsWith(u8, written, "std::")) written["std::".len..] else written;
+    for ([_][]const u8{ "List<", "Map<", "Set<" }) |prefix| if (std.mem.startsWith(u8, base, prefix)) return written;
+    return null;
 }
 
 /// Reports the first `indirect` field of `r`, a struct or variant built at `at`: a

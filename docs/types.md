@@ -104,7 +104,7 @@ Conversions are called on the target type. A number has no methods: write `f64.t
 ## Structs
 
 - A literal gives every field (`missing-field`), in declaration order (`field-order`), as `name: value`. No shorthand `P{ x }` and no `..other` update (`struct-update`).
-- A field default is a constant (`constant-value`): a number, `bool`, string, duration, array, `null` for an optional, or a struct or enum variant literal with constant fields, as in `start: Point = Point{ x: 0, y: 0 },`. A literal that leaves defaulted fields out ends with `..` (`missing-defaults`); `..` with nothing to fill is `redundant-defaults`.
+- A field default is a constant (`constant-value`): a number, `bool`, string, duration, array, `null` for an optional, a struct or enum variant literal with constant fields, as in `start: Point = Point{ x: 0, y: 0 },`, or an empty `List`, `Map` or `Set`, as in `entries: List<Entry> = List<Entry>.new(),`. An empty container allocates nothing, and each literal that takes the default gets one of its own. `[]` (`type-mismatch`) or `List<Entry>.from([])` (`constant-value`) there is fixed to `.new()`. A literal that leaves defaulted fields out ends with `..` (`missing-defaults`); `..` with nothing to fill is `redundant-defaults`.
 - A field without `pub` is visible only in its module; a literal compiles only where every field is visible (`private-field`), so other modules call a function such as `T.new(...)`.
 - `let p` is deeply immutable: `p.x = 1` needs `var p`.
 - Functions are declared the way they are called: `fn T.new(...) T` (`T.new(...)`), `fn (p: T).f()` (`p.f()`), `fn (p: mut T)->f()` (`p->f()`), `fn (p: own T).f()` (`(own p).f()`). Write the type's name, not `Self` (`self-type`). Which functions must be declared on a type (`attach`): `kova doc modules#modules`.
@@ -127,6 +127,24 @@ test "versions compare" {
     let new = Version{ major: 2, .. }
     testing::expect(Version{ major: 1, minor: 9 } < new)
     testing::expect(new == Version{ major: 2, minor: 0 })
+}
+```
+
+A message most literals build with no entries leaves its list out:
+
+```kova
+import std::testing
+
+struct Message {
+    from: u64,
+    entries: List<String> = List<String>.new(),
+}
+
+test "each message starts with an empty list of its own" {
+    var a = Message{ from: 1, .. }
+    let b = Message{ from: 2, .. }
+    a.entries->push("hello")
+    testing::expect(a.entries.len() == 1 && b.entries.len() == 0)
 }
 ```
 

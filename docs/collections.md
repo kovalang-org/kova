@@ -19,7 +19,7 @@ aliases: [array, slice, list, vec, vector, stack, queue, deque, sort, sorting, s
 
 `List<T>`, `Map<K, V>` and `Set<T>` are built in; `std::HandleMap<T>`, `std::MinHeap<T>` and `std::MaxHeap<T>` need `import std`. A `List<T>` or `[N]T` is borrowed as a `[]T` wherever one is expected, so slice methods work on all three (`kova doc types#arrays-and-slices`).
 
-Every container has `T.new()` (allocates nothing), `->reserve(n)` (room for `n` more), `->clear()` (drops the items, keeps the room) and `.len()`. No capacity constructor, no `is_empty`: write `xs.len() == 0`.
+Every container has `T.new()` (allocates nothing), `->reserve(n)` (room for `n` more), `->clear()` (drops the items, keeps the room) and `.len()`. No capacity constructor, no `is_empty`: write `xs.len() == 0`. An empty `List`, `Map` or `Set` is a constant: a struct field's default, `entries: List<Entry> = List<Entry>.new(),`, or a `const`'s value; each use is a new empty container (`kova doc types#structs`). An empty `[]` where one is wanted is `type-mismatch`, fixed to `.new()`.
 
 ## Sorting
 

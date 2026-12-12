@@ -2485,15 +2485,26 @@ fn clockInConst(diags: *diag.List, types: *const Types, src: *const diag.Source,
 /// Made once and passed down, never per use: the value may be costly to make, as a
 /// table or a pattern. The type is the one written on the constant, an alias kept; `t`
 /// where none is.
-fn constFunctionFix(diags: *diag.List, d: ast.Const, t: []const u8) ![]const u8 {
+pub fn constFunctionFix(diags: *diag.List, d: ast.Const, t: []const u8) ![]const u8 {
     const name = try ast.toSnakeCase(diags.arena, d.name.text);
     const written = if (d.type_name) |w| w.text else t;
     return diags.print("make it once, as `let {s}: {s} = …` in `main` or in a constructor, and pass `{s}` to what needs it", .{ name, written, name });
 }
 
+/// Whether `t` is a `List`, a `Map` or a `Set`: a constant's type when its value is the
+/// empty one, `.new()`, which allocates nothing.
+pub fn isContainer(types: *const Types, t: Type) bool {
+    const i = t.namedIndex() orelse return false;
+    const info = types.list.items[i];
+    if (info.param or !info.src.in_std) return false;
+    const name = types.list.items[info.decl(i)].name;
+    return std.mem.eql(u8, name, "List") or std.mem.eql(u8, name, "Map") or std.mem.eql(u8, name, "Set");
+}
+
 /// Reports `t` at `at` unless it can hold a constant. The fields of the
 /// represented struct or variant have to hold constants in their own right.
 pub fn notConstType(diags: *diag.List, types: *const Types, src: *const diag.Source, at: u32, d: ?ast.Const, t: Type) !bool {
+    if (isContainer(types, t)) return false;
     var item = t;
     while (types.arrayOf(item)) |a| item = a.item;
     if (item == .err or item.isNumber() or item == .bool or item == .string) return false;
@@ -2517,7 +2528,7 @@ pub fn notConstType(diags: *diag.List, types: *const Types, src: *const diag.Sou
     } else if (clock == .timestamp) {
         try report(diags, src, at, "constant-type", try diags.print("a constant can't hold `{s}`: a timestamp has no literal", .{written}), "make it in a function with `std::Timestamp.from_unix_seconds(n)` for its Unix seconds `n`, or read the clock with `time::now(io)`");
     } else {
-        try report(diags, src, at, "constant-type", try diags.print("a constant holds a number, a `bool`, a `String`, a `std::Duration`, a plain-data struct or enum, or an array of those, and `{s}` is not one", .{written}), if (d) |decl| try constFunctionFix(diags, decl, written) else "write the value it comes to; or make it once, in `main` or in a constructor, and pass it to what needs it");
+        try report(diags, src, at, "constant-type", try diags.print("a constant holds a number, a `bool`, a `String`, a `std::Duration`, a plain-data struct or enum, an array of those, or an empty `List`, `Map` or `Set`, and `{s}` is not one", .{written}), if (d) |decl| try constFunctionFix(diags, decl, written) else "write the value it comes to; or make it once, in `main` or in a constructor, and pass it to what needs it");
     }
     return true;
 }

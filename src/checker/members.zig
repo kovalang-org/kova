@@ -1666,7 +1666,13 @@ fn arrayLitOf(c: *Checker, e: *const ast.Expr, want: ?Type, parts: Parts) !*C.Ex
             try c.reportEdit(e.start, "type-mismatch", try c.print("expected {f}, found an array literal, `{s}`", .{ diag.an(try c.tn(x)), try c.text(e) }), .{ .start = e.start, .end = e.end, .text = try c.print("{s}.load({s})", .{ @tagName(x), c.source(e) }), .lead = "a vector of these lanes is loaded from the array: write " });
             return c.err_expr;
         }
-        const fix = if (c.table.list.listOf(x) != null)
+        const ts = c.table.list;
+        const container: ?[]const u8 = if (ts.listOf(x) != null) "list" else if (ts.mapOf(x) != null) "map" else if (ts.setOf(x) != null) "set" else null;
+        if (items.len == 0) if (container) |kind| {
+            try c.reportEdit(e.start, "type-mismatch", try c.print("expected {f}, found an array literal, `[]`", .{diag.an(try c.tn(x))}), .{ .start = e.start, .end = e.end, .text = try c.print("{s}.new()", .{try c.tn(x)}), .lead = try c.print("an empty {s} is made by `.new()`, which allocates nothing: write ", .{kind}) });
+            return c.err_expr;
+        };
+        const fix = if (ts.listOf(x) != null)
             try c.print("a list of items is made by `from`: `{s}.from({s})`", .{ try c.tn(x), try takenItems(c, items, types) })
         else
             try c.print("write {f}, as in `{s}`", .{ diag.an(try c.tn(x)), try c.valueExample(x) });
