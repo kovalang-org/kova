@@ -20,6 +20,7 @@ aliases: [test, testing, unit-test, assert, expect, mock, fake, stub, simulation
 
 - Tests live in `*.test.kova` files beside the code. A `test` block in any other file is `test-placement`.
 - A test file belongs to its module and sees private declarations. Ordinary files can't refer to anything declared in a test file.
+- A test file's imports are its module's. If `app::store` imports `app`, a test file of `app` that imports `app::store` closes an `import-cycle`: put that test in a test file of `app::store` instead.
 - Test names are unique within a module (`duplicate-test`).
 - Each test that executes runs in its own process, several at once, up to the CPUs `kova` may use (on Linux, `taskset` lowers it). Results are printed in file and source order whichever test ends first. A standalone `example.test.kova` runs with `kova test example.test.kova`.
 - Tests that take `std::Io` run at the same time as each other. Give each test its own temporary directory (`fs::mkdtemp(io)`) and its own port (`net::Listener.open("127.0.0.1:0", io)`, then `listener.port()`), never a fixed path or port: two tests that share one fail only on some runs.

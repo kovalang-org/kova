@@ -525,7 +525,9 @@ pub fn foreignModule(arena: Allocator, src: *const diag.Source, modules: *const 
 /// in it: the build is a graph of modules with no cycle.
 pub fn checkImportCycles(arena: Allocator, units: []const Unit, files: []const FileScope, modules: *const Modules, diags: *diag.List) !void {
     const n = modules.paths.len;
-    // Each module's imports of the package's modules, with where the first is written.
+    // Each module's imports of the package's modules, with where the first is written: in
+    // a file other than a test file if there is one, so an edge in a test file is one only
+    // test files make.
     const Edge = struct { to: u32, src: *const diag.Source, at: u32 };
     const edges = try arena.alloc(std.ArrayList(Edge), n);
     for (edges) |*e| e.* = .empty;
@@ -533,10 +535,12 @@ pub fn checkImportCycles(arena: Allocator, units: []const Unit, files: []const F
         const from = modules.ofFile(unit.src) orelse continue;
         if (unit.src.in_std) continue;
         for (file.imports, 0..) |at, m| if (at) |offset| if (m >= modules.user) {
-            const seen = for (edges[from].items) |e| {
-                if (e.to == m) break true;
-            } else false;
-            if (!seen) try edges[from].append(arena, .{ .to = @intCast(m), .src = unit.src, .at = offset });
+            const edge: Edge = .{ .to = @intCast(m), .src = unit.src, .at = offset };
+            for (edges[from].items) |*e| {
+                if (e.to != m) continue;
+                if (isTestFile(e.src) and !isTestFile(unit.src)) e.* = edge;
+                break;
+            } else try edges[from].append(arena, edge);
         };
     }
     // A depth-first walk: a module met again while it is on the path closes a circle.
@@ -574,17 +578,33 @@ pub fn checkImportCycles(arena: Allocator, units: []const Unit, files: []const F
                         if (ofDep(x.src) == ofDep(next.src)) continue;
                         if (ofDep(x.src)) theirs = x else own = x;
                     }
-                    // A circle that leaves the package comes back: both are set, or neither.
-                    const fix = if (own) |o| fix: {
-                        const t = theirs.?;
-                        const pkg = t.src.package.?;
-                        break :fix try d.print("`{s}` {s} imports `{s}`, and a dependency's imports are its author's: move the code here that uses `{s}` into a module of this package that no module of the circle imports, or {s}", .{ pkg.name, pkg.version, ms.path(t.to), ms.path(o.to), try pkg.anotherVersion(d.arena) });
-                    } else if (ofDep(e.src))
-                        try d.print("a dependency's imports are its author's: {s}", .{try e.src.package.?.anotherVersion(d.arena)})
-                    else
-                        "move what they share into one of them, or into a module of its own that each imports";
-                    const at = own orelse e;
-                    try report(d, at.src, at.at, "import-cycle", try d.print("modules can't import each other in a circle, and {s}", .{names.items}), fix);
+                    // An import only test files make is reported there: a test file's
+                    // imports are its module's, and the test moves into the module it
+                    // imports, in the directory of the next edge's file.
+                    const in_test: ?usize = if (own != null or ofDep(e.src)) null else for (circle, 0..) |x, i| {
+                        if (isTestFile(x.src)) break i;
+                    } else null;
+                    if (in_test) |i| {
+                        const x = circle[i];
+                        const from = ms.path(circle[(i + circle.len - 1) % circle.len].to);
+                        const into = ms.path(x.to);
+                        const dir = std.fs.path.dirname(circle[(i + 1) % circle.len].src.name) orelse ".";
+                        const message = try d.print("modules can't import each other in a circle, and {s}: `{s}` imports `{s}` only in test files, and a test file's imports are its module's", .{ names.items, from, into });
+                        const fix = try d.print("move the tests here that use `{s}` into a test file of `{s}`, in `{s}/`, and drop this import", .{ into, into, dir });
+                        try report(d, x.src, x.at, "import-cycle", message, fix);
+                    } else {
+                        // A circle that leaves the package comes back: both are set, or neither.
+                        const fix = if (own) |o| fix: {
+                            const t = theirs.?;
+                            const pkg = t.src.package.?;
+                            break :fix try d.print("`{s}` {s} imports `{s}`, and a dependency's imports are its author's: move the code here that uses `{s}` into a module of this package that no module of the circle imports, or {s}", .{ pkg.name, pkg.version, ms.path(t.to), ms.path(o.to), try pkg.anotherVersion(d.arena) });
+                        } else if (ofDep(e.src))
+                            try d.print("a dependency's imports are its author's: {s}", .{try e.src.package.?.anotherVersion(d.arena)})
+                        else
+                            "move what they share into one of them, or into a module of its own that each imports";
+                        const at = own orelse e;
+                        try report(d, at.src, at.at, "import-cycle", try d.print("modules can't import each other in a circle, and {s}", .{names.items}), fix);
+                    }
                 },
             };
             st[m] = .done;
