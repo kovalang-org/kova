@@ -22,6 +22,21 @@ pub const Source = struct {
     close: u32,
     test_io: ?C.Type,
     header: @import("../checker.zig").Checker.Header,
+    pending: ?*ast.Fn.Pending,
+
+    /// A check miss and a later fragment miss need the same statements, including
+    /// C literal substitutions and the locations a diagnostic's edits would use.
+    pub fn read(s: *Source, a: A, diags: *diag.List) !void {
+        const p = s.pending orelse return;
+        if (p.read == null) {
+            const block = try @import("../parser.zig").pendingBody(a, s.file.src, p, s.start, s.close, diags);
+            try @import("c_names.zig").literalsIn(a, s.file, block.stmts);
+        }
+        const body = p.read.?.stmts;
+        s.stmts = body;
+        if (s.header.test_decl) |*t| t.body = body;
+        if (body.len > 0) s.header.first = @import("match.zig").stmtStart(body[0]);
+    }
 };
 
 pub const Summary = struct {
@@ -55,7 +70,15 @@ pub const Workspace = struct {
             local.list.shrinkRetainingCapacity(work.prefix);
             w.types.list = local.list;
         }
-        const s = summary.source;
+        var s = summary.source;
+        // Here `a` lasts one fragment. Memoize the parse only in this copy,
+        // never in the declaration another image may materialize again.
+        var pending: ast.Fn.Pending = undefined;
+        if (s.pending) |p| {
+            pending = p.*;
+            s.pending = &pending;
+            try s.read(a, &errors);
+        }
         const sig = if (s.root.test_) null else table.sigAt(s.root.ordinal);
         const result = try @import("declarations.zig").checkBody(a, tmp, &w.rows, &errors, &warnings, s.file, &view, s.root, sig, s.params, s.test_io, s.stmts, s.end, s.start, s.close, s.header.test_decl, s.header);
         if (errors.items.items.len != 0 or warnings.items.items.len != 0) @panic("cached check did not reproduce");

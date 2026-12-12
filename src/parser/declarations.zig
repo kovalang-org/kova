@@ -679,6 +679,7 @@ pub fn parseTest(p: *Parser) Error!ast.Decl {
         .name_start = name.start,
         .params = params,
         .panics = panics,
+        .pending = try skippedBody(p, body, .test_block),
         .body = body.stmts,
         .body_incomplete = body.incomplete,
         .end = body.end,
@@ -895,14 +896,17 @@ pub fn finishFn(p: *Parser, kw: Token, head: ast.Fn) Error!ast.Decl {
     f.body = body.stmts;
     f.body_incomplete = body.incomplete;
     f.end = body.end;
-    // A body the tokens skip (`parser.parseStdSkipping`) is read when a check needs it.
-    if (p.next_skip < p.skips.len and p.skips[p.next_skip][1] == body.end) {
-        const pending = try p.arena.create(ast.Fn.Pending);
-        pending.* = .{ .open = p.skips[p.next_skip][0], .imports = p.imports.items };
-        f.pending = pending;
-        p.next_skip += 1;
-    }
+    f.pending = try skippedBody(p, body, if (f.iterator) .iterator else if (f.place != null) .place else .function);
     return .{ .func = f };
+}
+
+fn skippedBody(p: *Parser, body: ast.Block, kind: @FieldType(ast.Fn.Pending, "kind")) !?*ast.Fn.Pending {
+    if (p.next_skip == p.skips.len or p.skips[p.next_skip][1] != body.end) return null;
+    std.debug.assert(p.skips[p.next_skip][0] == body.start);
+    p.next_skip += 1;
+    const pending = try p.arena.create(ast.Fn.Pending);
+    pending.* = .{ .open = body.start, .imports = p.imports.items, .kind = kind };
+    return pending;
 }
 
 /// `interface Name extends A, B { … }`: the signature of each function, one to a line,

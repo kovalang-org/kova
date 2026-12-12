@@ -469,7 +469,7 @@ pub fn run(arena: Allocator, io: Io, env: *std.process.Environ.Map, out: *Io.Wri
     defer {
         if (env.contains("KOVA_INTERNAL_CACHE_STATS")) {
             const stats = db.stats();
-            std.debug.print("{s} cache: linked={} gets={d} hits={d} written={d}\n", .{ if (cmd == .check) "check" else "fragment", @import("cache_options").body_store, stats.gets, stats.hits, stats.written });
+            std.debug.print("{s} cache: linked={} gets={d} hits={d} written={d}\n", .{ if (cmd == .check) "check" else "fragment", @import("cache_options").body_store, stats.gets - db.spans.gets, stats.hits - db.spans.hits, stats.written - db.spans.written });
         }
         if (prior) |state| state.store_handle = null;
         hashes.active = prior;

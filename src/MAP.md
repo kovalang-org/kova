@@ -264,6 +264,7 @@ See [README](README.md) for the pipeline and entry points.
 - [`package_io.zig`](driver/package_io.zig) — Read package sources and replace source files and build products whole.
 - [`programs.zig`](driver/programs.zig) — Run one program or stage and publish the whole target's build outputs.
 - [`run_tests.zig`](driver/run_tests.zig) — Run native tests and report verdicts, including expected panics.
+- [`spans.zig`](driver/spans.zig) — A package file's declaration-only parse.
 - [`std_units.zig`](driver/std_units.zig) — Embed std sources and load the modules reached by a build.
 - [`target.zig`](driver/target.zig) — Resolve a command's path before reading any sources.
 - [`test_cache.zig`](driver/test_cache.zig) — A pass cache, not a build cache.

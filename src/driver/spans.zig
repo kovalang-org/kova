@@ -1,0 +1,117 @@
+//! A package file's declaration-only parse. Cache spans and the observations of a
+//! successful parse, never a tree. The current source still supplies every byte and
+//! line number to the body keys. Only the content key can authorize skipping a body.
+const std = @import("std");
+const A = std.mem.Allocator;
+const Io = std.Io;
+const index = @import("../std_index.zig");
+const lexer = @import("../lexer.zig");
+const diag = @import("../diag.zig");
+const ast = @import("../ast.zig");
+const store = @import("../body_store.zig");
+const Key = store.Key;
+const KeyBuilder = @import("../store.zig").KeyBuilder;
+const compiler = @import("cache_options").compiler;
+
+const File = struct {
+    key: Key,
+    stamp: ?Key,
+    entry: ?index.Entry = null,
+};
+
+pub const Cache = struct {
+    db: *store.Store,
+    files: std.AutoHashMapUnmanaged(*const diag.Source, File) = .empty,
+    buffer: []u8,
+    scratch: std.heap.ArenaAllocator = .init(@import("../arena_backing.zig").allocator),
+    stat_hits: usize = 0,
+    content_hits: usize = 0,
+
+    pub fn init(a: A) !?Cache {
+        const state = @import("../result_hashes.zig").active orelse return null;
+        const db = state.store_handle orelse return null;
+        return .{ .db = db, .buffer = try a.alloc(u8, store.max_value) };
+    }
+
+    pub fn deinit(c: *Cache) void {
+        c.scratch.deinit();
+    }
+
+    fn stampKey(io: Io, dir: Io.Dir, path: []const u8) ?Key {
+        const stat = dir.statFile(io, path, .{}) catch return null;
+        var k = KeyBuilder.init(compiler, "span hint", "1");
+        k.add(std.mem.asBytes(&stat.inode));
+        k.add(std.mem.asBytes(&stat.size));
+        // Io timestamps are i96; do not hash their padding.
+        k.add(std.mem.asBytes(&@as(i128, stat.mtime.nanoseconds)));
+        k.add(std.mem.asBytes(&@as(i128, stat.ctime.nanoseconds)));
+        return k.finish();
+    }
+
+    // A stat hit lets kstash write straight into the exact allocation the
+    // decoded names will borrow. An absent, racing or stale hint just costs a
+    // copy. Never decode bytes fetched by stat alone, even on a coarse clock.
+    const Hint = extern struct { key: Key, len: u32 };
+
+    fn get(c: *Cache, key: Key, out: []u8, fresh: []const u8) !?[]const u8 {
+        const Verify = struct {
+            bytes: []const u8,
+            pub fn recompute(v: @This(), _: usize) ![]const u8 {
+                return v.bytes;
+            }
+        };
+        var lens: [1]u32 = undefined;
+        const n = try c.db.getMany(&.{key}, out, &lens, Verify{ .bytes = fresh });
+        if (n == 0 or lens[0] == store.miss) return null;
+        return out[0..lens[0]];
+    }
+
+    pub fn lex(c: *Cache, a: A, io: Io, dir: Io.Dir, path: []const u8, src: *const diag.Source) !lexer.Lexed {
+        var k = KeyBuilder.init(compiler, "package spans", "1");
+        k.add(src.text);
+        const f = try c.files.getOrPut(a, src);
+        const file = f.value_ptr;
+        file.* = .{ .key = k.finish(), .stamp = stampKey(io, dir, path) };
+        if (c.db.verify) return lexer.tokenize(a, src.text);
+        var hint: Hint = undefined;
+        const hinted = if (file.stamp) |stamp| (try c.get(stamp, std.mem.asBytes(&hint), "")) != null and
+            std.mem.eql(u8, &hint.key, &file.key) else false;
+        const out = if (hinted) try a.alloc(u8, hint.len) else c.buffer;
+        const bytes = try c.get(file.key, out, "") orelse return lexer.tokenize(a, src.text);
+        if (hinted) {
+            c.stat_hits += 1;
+        } else {
+            c.content_hits += 1;
+            if (file.stamp) |stamp| {
+                hint = .{ .key = file.key, .len = @intCast(bytes.len) };
+                c.db.putMany(&.{stamp}, std.mem.asBytes(&hint), &.{@sizeOf(Hint)});
+            }
+        }
+        file.entry = (try index.decode(a, if (hinted) bytes else try a.dupe(u8, bytes), 0)).?;
+        return lexer.tokenizeSkipping(a, src.text, file.entry.?.skips);
+    }
+
+    pub fn lookup(c: *Cache, src: *const diag.Source) ?index.Entry {
+        return (c.files.getPtr(src) orelse return null).entry;
+    }
+
+    /// Only whole parses with no diagnostics, parser repairs or declared habits.
+    /// Verification deliberately took the full lexer and parser path above.
+    pub fn record(c: *Cache, src: *const diag.Source, tokens: []const lexer.Token, tree: ast.File) !void {
+        const file = c.files.getPtr(src) orelse return;
+        if (file.entry != null or !index.plain(tree)) return;
+        defer _ = c.scratch.reset(.retain_capacity);
+        const tmp = c.scratch.allocator();
+        const entry = try index.indexFile(tmp, tree, tokens, null);
+        if (entry.skips.len == 0) return;
+        const bytes = try index.encode(tmp, &.{entry});
+        if (bytes.len > store.max_value) return;
+        if (c.db.verify and try c.get(file.key, c.buffer, bytes) != null) return;
+        const len: u32 = @intCast(bytes.len);
+        if (file.stamp) |stamp| {
+            const hint: Hint = .{ .key = file.key, .len = len };
+            const both = try std.mem.concat(tmp, u8, &.{ bytes, std.mem.asBytes(&hint) });
+            c.db.putMany(&.{ file.key, stamp }, both, &.{ len, @sizeOf(Hint) });
+        } else c.db.putMany(&.{file.key}, bytes, &.{len});
+    }
+};

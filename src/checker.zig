@@ -737,12 +737,11 @@ pub fn check(arena: Allocator, input: []const Unit, std_modules: []const []const
                     next_fn += 1;
                     const unchecked = (purpose == .errors or lazy) and unit.src.in_std;
                     if (unchecked and (lazy or sig.type_params.len > 0)) later.bodies[self.?] = .{ .file = file, .decl = f };
-                    const body: ast.Block = if (unchecked) .{ .stmts = &.{}, .start = f.start, .end = f.end } else try bodyOf(arena, file, f, &body_diags);
                     // With statements missing, even the flow after a nested block is unknown.
-                    result = if (unchecked or body.incomplete)
+                    result = if (unchecked or f.body_incomplete)
                         .{ .body = .{ .locals = try paramLocals(arena, sig.*), .stmts = &.{} }, .calls = &.{}, .types = &.{}, .names = &.{}, .consts = &.{} }
                     else
-                        try checkBody(arena, &body_scratch, &later.type_workspace, &later.facts_rows, &body_diags, &warnings, file, table, .{ .ordinal = @intCast(self.?) }, sig, f.params, null, body.stmts, f.end, f.start, f.end, null, headerOfFn(unit.src.text, f));
+                        try checkBody(arena, &body_scratch, &later.type_workspace, &later.facts_rows, &body_diags, &warnings, file, table, .{ .ordinal = @intCast(self.?) }, sig, f.params, null, f.body, f.end, f.start, f.end, f.pending, headerOfFn(unit.src.text, f));
                     // Start-up writes the error `main` returns to standard error.
                     if (sig.is_main) if (sig.ret) |r| if (r.isUnion()) {
                         result.body.formats = try std.mem.concat(arena, Type, &.{ result.body.formats, &.{r.unionError()} });
@@ -785,7 +784,7 @@ pub fn check(arena: Allocator, input: []const Unit, std_modules: []const []const
                     result = if (t.body_incomplete)
                         .{ .body = .{ .locals = &.{}, .stmts = &.{} }, .calls = &.{}, .types = &.{}, .names = &.{}, .consts = &.{} }
                     else
-                        try checkBody(arena, &body_scratch, &later.type_workspace, &later.facts_rows, &body_diags, &warnings, file, table, .{ .ordinal = @intCast(tests.items.len), .test_ = true }, null, t.params, io, t.body, t.start, t.start, t.end, t, headerOfTest(t));
+                        try checkBody(arena, &body_scratch, &later.type_workspace, &later.facts_rows, &body_diags, &warnings, file, table, .{ .ordinal = @intCast(tests.items.len), .test_ = true }, null, t.params, io, t.body, t.start, t.start, t.end, t.pending, headerOfTest(t));
                     try tests.append(arena, .{
                         .identity = if (options.emit) try body_identity.testBody(arena, unit.src, t.name) else null,
                         .name = t.name,
@@ -1158,7 +1157,7 @@ fn runtimeBody(src: *const diag.Source, sig: Signature) ?C.Function.Runtime {
 fn bodyOf(arena: Allocator, file: *const FileScope, f: ast.Fn, diags: *diag.List) !ast.Block {
     const pending = f.pending orelse return .{ .stmts = f.body, .incomplete = f.body_incomplete, .start = f.start, .end = f.end };
     if (pending.read) |b| return b;
-    const b = try parser.pendingBody(arena, file.src, f, diags);
+    const b = try parser.pendingBody(arena, file.src, pending, f.start, f.end, diags);
     try c_names.literalsIn(arena, file, b.stmts);
     return b;
 }

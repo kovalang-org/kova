@@ -76,7 +76,11 @@ pub fn parseStdTokens(arena: Allocator, src: *const diag.Source, tokens: []const
 /// it (`pendingBody`). What the file holds besides its tree is the whole file's, from `entry`.
 pub fn parseStdSkipping(arena: Allocator, src: *const diag.Source, entry: @import("std_index.zig").Entry, diags: *diag.List) !ast.File {
     const tokens = (try lexer.tokenizeSkipping(arena, src.text, entry.skips)).tokens;
-    var p: Parser = .{ .arena = arena, .src = src, .tokens = tokens, .diags = diags, .std_source = true, .skips = entry.skips };
+    return parseSkipping(arena, src, tokens, entry, diags, true);
+}
+
+pub fn parseSkipping(arena: Allocator, src: *const diag.Source, tokens: []const Token, entry: @import("std_index.zig").Entry, diags: *diag.List, std_source: bool) !ast.File {
+    var p: Parser = .{ .arena = arena, .src = src, .tokens = tokens, .diags = diags, .std_source = std_source, .skips = entry.skips };
     var file = try p.parseFile();
     std.debug.assert(p.next_skip == entry.skips.len);
     file.qualified = entry.qualified;
@@ -87,22 +91,22 @@ pub fn parseStdSkipping(arena: Allocator, src: *const diag.Source, entry: @impor
     return file;
 }
 
-/// The body of `f`, of `src`, left unread (`ast.Fn.pending`): read the first time, as the
-/// whole file's parse reads it.
-pub fn pendingBody(arena: Allocator, src: *const diag.Source, f: ast.Fn, diags: *diag.List) error{OutOfMemory}!ast.Block {
-    const pending = f.pending.?;
+/// Read a deferred body once. Only a successful whole parse with no declared habits
+/// can supply a skip, so the imports and block kind suffice to restore its context.
+pub fn pendingBody(arena: Allocator, src: *const diag.Source, pending: *ast.Fn.Pending, start: u32, end: u32, diags: *diag.List) error{OutOfMemory}!ast.Block {
     if (pending.read) |b| return b;
-    const tokens = (try lexer.tokenizeSpan(arena, src.text, .{ pending.open, f.end })).tokens;
-    var p: Parser = .{ .arena = arena, .src = src, .tokens = tokens, .diags = diags, .std_source = true, .fn_start = f.start };
+    const tokens = (try lexer.tokenizeSpan(arena, src.text, .{ pending.open, end })).tokens;
+    const testing = pending.kind == .test_block;
+    var p: Parser = .{ .arena = arena, .src = src, .tokens = tokens, .diags = diags, .std_source = src.in_std, .fn_start = if (testing) null else start };
     p.imports.items = @constCast(pending.imports);
-    const kw: Token = .{ .tag = .kw_fn, .start = f.start, .end = f.start };
-    const read = if (f.iterator)
-        p.parseFnBlock(kw, "iterator", "`{` after the iterator's signature", false)
-    else
-        p.parseFnBlock(kw, "function", "`{` after the function's signature", f.place != null);
-    // The whole file's parse read it with no error (`std_index.zig`).
+    const kw: Token = .{ .tag = if (testing) .kw_test else .kw_fn, .start = start, .end = start };
+    const read = switch (pending.kind) {
+        .test_block => p.parseBlock(kw, "test", "`{` after the test's name"),
+        .iterator => p.parseFnBlock(kw, "iterator", "`{` after the iterator's signature", false),
+        .function, .place => p.parseFnBlock(kw, "function", "`{` after the function's signature", pending.kind == .place),
+    };
     pending.read = read catch |err| switch (err) {
-        error.Syntax => .{ .stmts = &.{}, .incomplete = true, .start = pending.open, .end = f.end },
+        error.Syntax => .{ .stmts = &.{}, .incomplete = true, .start = pending.open, .end = end },
         error.OutOfMemory => return error.OutOfMemory,
     };
     return pending.read.?;

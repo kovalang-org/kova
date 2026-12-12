@@ -5,6 +5,7 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const diag = @import("../diag.zig");
 const parser = @import("../parser.zig");
+const Spans = @import("spans.zig").Cache;
 const lexer = @import("../lexer.zig");
 const checker = @import("../checker.zig");
 const package = @import("../package.zig");
@@ -69,12 +70,16 @@ pub const ReadUnits = struct {
 /// Every file is lexed first: a type declared with the name of a habit, as `Option`, is
 /// read as that type in each file, so its declaration's error is the only one.
 pub fn readUnits(arena: Allocator, io: Io, dir: Io.Dir, files: []const package.File, replaced: []const Replaced, rewrite: ?*const RewriteProbe, internals: []const []const u8, of_std: bool) !ReadUnits {
+    return readIndexedUnits(arena, io, dir, files, replaced, rewrite, internals, of_std, null);
+}
+
+pub fn readIndexedUnits(arena: Allocator, io: Io, dir: Io.Dir, files: []const package.File, replaced: []const Replaced, rewrite: ?*const RewriteProbe, internals: []const []const u8, of_std: bool, spans: ?*Spans) !ReadUnits {
     const units = try arena.alloc(checker.Unit, files.len);
     const lexed = try arena.alloc(lexer.Lexed, files.len);
     var declared: parser.Habits = .empty;
     for (files, units, lexed) |f, *unit, *l| {
         unit.* = try readUnit(arena, io, dir, f, replaced, rewrite, internals, of_std);
-        l.* = try lexer.tokenize(arena, unit.src.text);
+        l.* = if (spans) |s| try s.lex(arena, io, dir, f.read, unit.src) else try lexer.tokenize(arena, unit.src.text);
         if (!of_std) declared.setUnion(parser.declaredHabits(unit.src.text, l.tokens));
     }
     return .{ .units = units, .lexed = lexed, .declared = declared };
@@ -102,6 +107,7 @@ pub const SelectedRoots = struct {
     sources: ?package.LayoutScope = null,
     package_entry: PackageEntry = .none,
     with_tests: bool,
+    spans: ?*Spans = null,
 };
 
 /// Read only selected modules and their transitive imports, keeping the original file order.
@@ -155,7 +161,9 @@ pub fn readSelectedUnits(arena: Allocator, io: Io, dir: Io.Dir, files: []const p
             if (!module.with_tests and targets.isTest(f.path)) continue;
             const u = try readUnit(arena, io, dir, f, replaced, rewrite, internals, false);
             @constCast(u.src).partial_module = selection != null or (module.has_tests and !module.with_tests);
-            const l = try lexer.tokenize(arena, u.src.text);
+            // A projected test file has a different set of names and import uses.
+            const whole = selection == null or !targets.isTest(f.path) or (selection.?.name == null and selection.?.scope.includes(f.path));
+            const l = if (whole and roots.spans != null) try roots.spans.?.lex(arena, io, dir, f.read, u.src) else try lexer.tokenize(arena, u.src.text);
             const habits = parser.declaredHabits(u.src.text, l.tokens);
             const a = scratch.allocator();
             const imports = imports: {

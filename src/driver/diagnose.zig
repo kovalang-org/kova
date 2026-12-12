@@ -35,7 +35,8 @@ const Selection = test_selection.Selection;
 const SelectedRoots = @import("package_io.zig").SelectedRoots;
 const PackageEntry = @import("package_io.zig").PackageEntry;
 const readSelectedUnits = @import("package_io.zig").readSelectedUnits;
-const readUnits = @import("package_io.zig").readUnits;
+const readIndexedUnits = @import("package_io.zig").readIndexedUnits;
+const Spans = @import("spans.zig").Cache;
 const replacedEdit = @import("package_io.zig").replacedEdit;
 const replacedText = @import("package_io.zig").replacedText;
 const writeRewrite = @import("package_io.zig").writeRewrite;
@@ -339,11 +340,16 @@ pub fn diagnoseWith(arena: Allocator, io: Io, env: *const std.process.Environ.Ma
 
     var diags: diag.List = .{ .arena = arena };
     const build: package.BuildDeps = .{ .env = env, .pins = &found.dep_pins, .found = &found.dependencies };
+    var span_cache = if (!release and replaced.len == 0 and rewrite == null) try Spans.init(arena) else null;
+    defer if (span_cache) |*s| s.deinit();
+    const spans = if (span_cache) |*s| s else null;
+    const initial_stats = if (spans) |s| s.db.stats() else undefined;
     var layout: package.Layout = .{};
     const deferred_layout = if (found.layout_scope != null) &layout else null;
     const read = if (deferred_layout != null or found.programs.focused() or found.selection != null) selected: {
         const roots: SelectedRoots = .{
             .tests = found.selection,
+            .spans = spans,
             .sources = if (found.programs.focused()) null else found.layout_scope,
             .package_entry = found.package_entry,
             .with_tests = found.program_tests,
@@ -371,7 +377,7 @@ pub fn diagnoseWith(arena: Allocator, io: Io, env: *const std.process.Environ.Ma
             package.standaloneFiles(arena, io, dir, stem)
         else
             package.selectedFiles(arena, io, dir, path, build, &diags, found.programs));
-        break :all try readUnits(arena, io, dir, files, replaced, rewrite, internals, false);
+        break :all try readIndexedUnits(arena, io, dir, files, replaced, rewrite, internals, false, spans);
     };
     if (found.layout_scope) |scope| try layout.report(scope, &diags);
     var units = read.units;
@@ -401,11 +407,26 @@ pub fn diagnoseWith(arena: Allocator, io: Io, env: *const std.process.Environ.Ma
     var formatted: Formatted = .open(arena, io, env, formatting, if (found.standalone != null) .standalone else .{ .package = found.name orelse "" });
     defer formatted.close();
     var typed: checker.Typed = .{ .arena = arena };
-    for (units, read.lexed) |*unit, lexed| {
+    for (units, read.lexed) |*unit, input| {
         const src = unit.src;
         const name = src.name;
         // A module that declares a habit isn't formatted, and a dependency's files are its author's.
         const may_format = formatting != .off and declared.count() == 0 and !isDep(src);
+        // The formatter needs the whole tree. A declared habit changes how every
+        // file is parsed, so it too requires the original tokens.
+        var lexed = input;
+        if (spans) |s| if (s.lookup(src)) |entry| {
+            const digest = if (may_format) Formatted.digest(src) else null;
+            if (declared.count() == 0 and (digest == null or formatted.has(digest.?))) {
+                unit.file = try parser.parseSkipping(arena, src, input.tokens, entry, &diags, false);
+                if (digest) |d| {
+                    try formatted.found.append(arena, d);
+                    unit.typed = &typed;
+                }
+                continue;
+            }
+            lexed = try lexer.tokenize(arena, src.text);
+        };
         const before = diags.items.items.len;
         const projected = if (found.selection) |s| try s.project(arena, src, lexed.tokens) else null;
         if (projected) |tokens| {
@@ -426,7 +447,12 @@ pub fn diagnoseWith(arena: Allocator, io: Io, env: *const std.process.Environ.Ma
             if (diags.items.items.len != before_parse) try unparsed.append(arena, name);
         } else {
             unit.file = try parser.parseIn(arena, src, lexed.tokens, &diags, declared);
-            if (diags.items.items.len != before) try unparsed.append(arena, name) else if (may_format) {
+            if (diags.items.items.len != before) {
+                try unparsed.append(arena, name);
+            } else if (spans) |s| {
+                if (declared.count() == 0) try s.record(src, lexed.tokens, unit.file);
+            }
+            if (diags.items.items.len == before and may_format) {
                 try formatUnit(arena, io, out, dir, path, name, &diags, unit, formatting, lexed, &fmt_arena, &formatted, rewrite);
                 // The types its `let`s and `var`s don't show, of a file the build may write, or
                 // that a fix's edit wrote.
@@ -438,6 +464,13 @@ pub fn diagnoseWith(arena: Allocator, io: Io, env: *const std.process.Environ.Ma
             const fix = if (isDep(src)) try diags.print("`{s}` is a dependency, whose code is its author's: depend on a version of `{s}` without `debug_print`", .{ src.package.?.name, src.package.?.name }) else "remove the `debug_print` line";
             try diags.add(src, at, "debug-print-release", "`debug_print` is for development builds: a release build rejects it, rather than erase it and behave differently from the build that was tested", fix);
         };
+    }
+    if (spans) |s| {
+        if (env.contains("KOVA_INTERNAL_SPAN_STATS")) std.debug.print("span hits: stat={d} content={d}\n", .{ s.stat_hits, s.content_hits });
+        const now = s.db.stats();
+        s.db.spans.gets += now.gets - initial_stats.gets;
+        s.db.spans.hits += now.hits - initial_stats.hits;
+        s.db.spans.written += now.written - initial_stats.written;
     }
     if (format_only) return null;
     try checkProgramMains(arena, units, unparsed.items, &diags);

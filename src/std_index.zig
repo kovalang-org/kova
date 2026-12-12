@@ -8,9 +8,9 @@
 //! (`doc_index_gen.zig`), so it can't be of another; a text other than the one carried, as
 //! `--std=<dir>` reads, is parsed whole.
 //!
-//! A file whose parse has an error, or anything a body reports to the file (a `debug_print`,
-//! a fix the checker writes anew), has none: it is parsed whole, as is a body of an
-//! `export fn`.
+//! Package files reuse the same index (`driver/spans.zig`), including test blocks.
+//! A file whose parse has an error or needs a body to supply a repair is parsed whole.
+//! In embedded `std` the bodies of `export fn` are always read too.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -63,35 +63,50 @@ pub fn make(arena: Allocator, texts: *const std_units.StdTexts) ![std_units.std_
     };
     var out: [n]?Entry = @splat(null);
     for (files, tokens, &out) |file, toks, *entry| if (file) |tree| {
-        var skips: std.ArrayList([2]u32) = .empty;
-        for (tree.decls) |d| if (d == .func) {
-            const f = d.func;
-            if (f.bodyless or f.exported != null or f.local != null or f.body.len == 0) continue;
-            try skips.append(arena, .{ openOf(toks, f.end), f.end });
-        };
-        var collect: Collect = .{ .arena = arena, .waiting = &waiting };
-        for (tree.decls, 0..) |d, k| {
-            collect.decl = @intCast(k);
-            try ast.walk(d, &collect);
-        }
-        entry.* = .{ .skips = skips.items, .qualified = tree.qualified, .identifiers = tree.identifiers, .uses_c = tree.uses_c, .names_lanes = tree.names_lanes, .uses = collect.out.items };
+        entry.* = try indexFile(arena, tree, toks, &waiting);
     };
     return out;
 }
 
-/// Whether a body of `file` reports nothing to the whole file but `qualified` and `uses_c`.
-fn plain(file: ast.File) bool {
+/// A package may be built against a different std, so keep all the uses its reach
+/// could ask about. Embedded std knows the exact set of names at index time.
+pub fn indexFile(arena: Allocator, tree: ast.File, tokens: []const lexer.Token, waiting: ?*const std.StringHashMapUnmanaged(void)) !Entry {
+    var skips: std.ArrayList([2]u32) = .empty;
+    var collect: Collect = .{ .arena = arena, .waiting = waiting };
+    var close: usize = 0;
+    decls: for (tree.decls, 0..) |d, k| {
+        collect.decl = @intCast(k);
+        try ast.walk(d, &collect);
+        const end = switch (d) {
+            .func => |f| if (f.bodyless or f.local != null or f.body.len == 0 or (waiting != null and f.exported != null)) continue else f.end,
+            .@"test" => |t| if (waiting == null and t.body.len != 0) t.end else continue,
+            else => continue,
+        };
+        while (tokens[close].start < end) close += 1;
+        std.debug.assert(tokens[close].start == end);
+        const open = openOf(tokens[0 .. close + 1]);
+        // Before check lookup, c_names.literals registers constants for the C
+        // compiler's assertions. A summary hit won't visit them again. Include
+        // paths in patterns and interpolations, not just ordinary expressions.
+        if (waiting == null and tree.uses_c) for (tree.qualified) |q| {
+            if (q.at > open and q.at < end and std.mem.eql(u8, q.module, "c")) continue :decls;
+        };
+        try skips.append(arena, .{ open, end });
+    }
+    return .{ .skips = skips.items, .qualified = tree.qualified, .identifiers = tree.identifiers, .uses_c = tree.uses_c, .names_lanes = tree.names_lanes, .uses = collect.out.items };
+}
+
+/// Whether the index can represent everything bodies report to the whole file.
+pub fn plain(file: ast.File) bool {
     if (file.debug_prints.len + file.constant_shaped_types.len + file.cast_targets.len + file.range_draws.len + file.anon_errors.len + file.drain_ranges.len + file.powers.len + file.counters.len + file.if_lets.len > 0) return false;
     for (file.qualified) |q| if (q.repair != .none) return false;
     for (file.decls) |d| if (d == .func and d.func.local != null) return false;
     return true;
 }
 
-/// The offset of the `{` the `}` at `close` closes.
-fn openOf(tokens: []const lexer.Token, close: u32) u32 {
-    var k = for (tokens, 0..) |t, k| {
-        if (t.start == close) break k;
-    } else unreachable;
+/// The offset of the `{` the final `}` closes.
+fn openOf(tokens: []const lexer.Token) u32 {
+    var k = tokens.len - 1;
     var depth: u32 = 0;
     while (true) : (k -= 1) switch (tokens[k].tag) {
         .r_brace => depth += 1,
@@ -105,12 +120,12 @@ fn openOf(tokens: []const lexer.Token, close: u32) u32 {
 
 const Collect = struct {
     arena: Allocator,
-    waiting: *const std.StringHashMapUnmanaged(void),
+    waiting: ?*const std.StringHashMapUnmanaged(void),
     decl: u32 = 0,
     out: std.ArrayList(ast.NameUse) = .empty,
 
     pub fn expr(c: *Collect, e: *const ast.Expr) error{OutOfMemory}!void {
-        if (ast.NameUse.of(e, c.decl)) |x| if (c.waiting.contains(x.name)) try c.out.append(c.arena, x);
+        if (ast.NameUse.of(e, c.decl)) |x| if (c.waiting == null or c.waiting.?.contains(x.name)) try c.out.append(c.arena, x);
         try e.children(c);
     }
 };
@@ -118,7 +133,7 @@ const Collect = struct {
 // The encoding `zig build` writes and `kova` reads: the count of files, then each file's
 // offset in the data, `none` for one with no index; each file its flags, its skips, its
 // names before `::`, identifiers and uses, each list its count first. Little-endian; a text is its
-// length, a `u16`, then its bytes.
+// length, a `u32`, then its bytes.
 const none = std.math.maxInt(u32);
 
 pub fn encode(arena: Allocator, entries: []const ?Entry) ![]const u8 {
@@ -156,7 +171,7 @@ fn int(arena: Allocator, out: *std.ArrayList(u8), comptime T: type, x: T) !void 
 }
 
 fn putText(arena: Allocator, out: *std.ArrayList(u8), s: []const u8) !void {
-    try int(arena, out, u16, @intCast(s.len));
+    try int(arena, out, u32, @intCast(s.len));
     try out.appendSlice(arena, s);
 }
 
@@ -196,7 +211,7 @@ const Reader = struct {
     }
 
     fn text(r: *Reader) []const u8 {
-        const len = r.int(u16);
+        const len = r.int(u32);
         defer r.at += len;
         return r.data[r.at..][0..len];
     }
@@ -227,6 +242,49 @@ test "the index kova carries is the one the lexer and parser make of its std" {
     try std.testing.expect(skipped > 1000);
 }
 
+test "package spans preserve tests, identifiers inside interpolation and the whole file's reach" {
+    var state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer state.deinit();
+    const a = state.allocator();
+    const previous = parser.collect_identifiers;
+    parser.collect_identifiers = true;
+    defer parser.collect_identifiers = previous;
+    const src: diag.Source = try .init(a, "example.test.kova",
+        \\import std::testing
+        \\fn show(n: u32) String {
+        \\    return "${value(n)} }"
+        \\}
+        \\test "braces" {
+        \\    // }
+        \\    testing::expect(show(1) == "1 }")
+        \\}
+        \\
+    );
+    var diags: diag.List = .{ .arena = a };
+    const tokens = (try lexer.tokenize(a, src.text)).tokens;
+    const whole = try parser.parseIn(a, &src, tokens, &diags, .empty);
+    const made = try indexFile(a, whole, tokens, null);
+    try std.testing.expectEqual(2, made.skips.len);
+    try std.testing.expect(made.uses.len > 0);
+    try std.testing.expect(made.identifiers.len > 0);
+    const entry = (try decode(a, try encode(a, &.{made}), 0)).?;
+    try std.testing.expectEqualDeep(made, entry);
+    const heads = try lexer.tokenizeSkipping(a, src.text, entry.skips);
+    var lazy = try parser.parseSkipping(a, &src, heads.tokens, entry, &diags, false);
+    for (lazy.decls) |*d| switch (d.*) {
+        inline .func, .@"test" => |*f| {
+            try std.testing.expectEqual(0, f.body.len);
+            const body = try parser.pendingBody(a, &src, f.pending.?, f.start, f.end, &diags);
+            f.body = body.stmts;
+            f.pending = null;
+        },
+        else => unreachable,
+    };
+    lazy.name_uses = null;
+    try std.testing.expectEqual(0, diags.items.items.len);
+    try std.testing.expectEqualDeep(whole, lazy);
+}
+
 test "a file of std read without its bodies, each read later, is the file read whole" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
@@ -237,12 +295,13 @@ test "a file of std read without its bodies, each read later, is the file read w
         var diags: diag.List = .{ .arena = arena };
         const src = try arena.create(diag.Source);
         src.* = try .init(arena, f.name, f.text);
+        src.in_std = true;
         const whole = try parser.parseStd(arena, src, &diags);
         var lazy = try parser.parseStdSkipping(arena, src, entry, &diags);
         try std.testing.expectEqual(0, diags.items.items.len);
         var read: usize = 0;
         for (lazy.decls) |*d| if (d.* == .func) if (d.func.pending) |p| {
-            const b = try parser.pendingBody(arena, src, d.func, &diags);
+            const b = try parser.pendingBody(arena, src, p, d.func.start, d.func.end, &diags);
             try std.testing.expectEqual(p.open, b.start);
             d.func.body = b.stmts;
             d.func.body_incomplete = b.incomplete;

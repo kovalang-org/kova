@@ -2603,7 +2603,7 @@ pub fn checkAndPublishBody(
     start: u32,
     /// The body's `}`.
     close: u32,
-    test_decl: ?ast.Test,
+    pending: ?*ast.Fn.Pending,
     /// Where a fix changes the body's header (see `Checker.header`).
     header: Checker.Header,
 ) !BodyResult {
@@ -2617,8 +2617,9 @@ pub fn checkAndPublishBody(
         if (hashes.active) |state| state.cache else null
     else
         null;
-    const source: @import("body_replay.zig").Source = .{ .root = root, .file = file, .start = start, .end = end, .close = close, .params = params, .stmts = stmts, .test_io = test_io, .header = header };
+    var source: @import("body_replay.zig").Source = .{ .pending = pending, .root = root, .file = file, .start = start, .end = end, .close = close, .params = params, .stmts = stmts, .test_io = test_io, .header = header };
     if (cache) |db| if (try db.lookup(source)) |hit| return hit;
+    try source.read(arena, diags);
     const typed = if (file.typed) |t| t.entries.items.len else 0;
     var job: @import("type_job.zig").Job = .{ .scratch = scratch };
     var type_diags: diag.List = .{ .arena = arena };
@@ -2632,7 +2633,7 @@ pub fn checkAndPublishBody(
         defer if (observation) |watcher| watcher.end();
         const errors_before = diags.items.items.len;
         const warnings_before = warnings.items.items.len;
-        const fresh = try checkBody(arena, scratch, facts_rows, if (diags == live) &type_diags else diags, warnings, file, &view, root, sig, params, test_io, stmts, end, start, close, test_decl, header);
+        const fresh = try checkBody(arena, scratch, facts_rows, if (diags == live) &type_diags else diags, warnings, file, &view, root, sig, params, test_io, source.stmts, end, start, close, source.header.test_decl, source.header);
         try job.publish(&local, table);
         try live.items.appendSlice(live.arena, type_diags.items.items);
         if (observation) |watcher| {

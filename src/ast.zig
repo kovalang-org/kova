@@ -48,7 +48,7 @@ pub const File = struct {
     /// The name of each top-level declaration that failed to parse, which the checker never
     /// sees: a use of the name has the declaration's error, and none of its own.
     erred: []const Name = &.{},
-    /// For a file of `std`'s read with its bodies left unread (`Fn.pending`), the calls and
+    /// For a file read with its bodies left unread (`Fn.pending`), the calls and
     /// function values its declarations write of the names the reach of `std` asks after
     /// (`std_reach.zig`, `written`); null where the tree is whole, which it walks instead.
     name_uses: ?[]const NameUse = null,
@@ -521,7 +521,7 @@ pub const Fn = struct {
     place: ?Place = null,
     body: []Stmt,
     body_incomplete: bool = false,
-    /// A body of `std`'s left unread, `body` empty until a check needs it
+    /// A body left unread, `body` empty until a check needs it
     /// (`parser.pendingBody`): shared by every copy of the declaration, as a twin's.
     pending: ?*Pending = null,
     /// The closing `}`, or the end of a bodyless header kept to diagnose it.
@@ -571,6 +571,7 @@ pub const Fn = struct {
     pub const Pending = struct {
         /// The offset of the `{`; the `}` is at `end`.
         open: u32,
+        kind: enum { function, place, iterator, test_block },
         imports: []const Import,
         read: ?Block = null,
     };
@@ -715,6 +716,7 @@ pub const Test = struct {
     panics: ?struct { text: []const u8, written: []const u8 } = null,
     body: []Stmt,
     body_incomplete: bool = false,
+    pending: ?*Fn.Pending = null,
     /// Offset of the closing `}`.
     end: u32,
 };

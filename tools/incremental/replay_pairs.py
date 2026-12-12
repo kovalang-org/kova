@@ -251,6 +251,23 @@ def cache_probe(kova):
             hit = re.fullmatch(r'check cache: linked=true gets=2 hits=(\d+) written=(\d+)\n', p.stderr)
             if not hit or tuple(map(int, hit.groups())) != expected:
                 raise RuntimeError(f'{mode}: {p.stderr}')
+        # A new checkout can read the same spans before it has local stat hints.
+        # Changing bytes while preserving size and mtime must not hide a parse error.
+        fresh = Path(tmp) / 'fresh'
+        fresh.mkdir()
+        copy = fresh / src.name
+        src.write_text(answer(1))
+        shutil.copy2(src, copy)
+        env.pop('KOVA_INTERNAL_CACHE_STATS')
+        env.update(KOVA_INTERNAL_SPAN_STATS='1', KOVA_CACHE_VERIFY='0')
+        for mode, stat, content in [('copy', 0, 1), ('same', 1, 0), ('edit', 0, 0)]:
+            if mode == 'edit':
+                stamp = copy.stat()
+                copy.write_text(answer(')'))
+                os.utime(copy, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+            p = subprocess.run([kova, 'check', copy.name], cwd=fresh, env=env, capture_output=True, text=True, timeout=60)
+            if p.returncode != int(mode == 'edit') or p.stderr != f'span hits: stat={stat} content={content}\n':
+                raise RuntimeError(f'spans {mode}: {p}')
     print('check cache: linked')
 
 
@@ -269,6 +286,16 @@ def generated_entry_probe(kova, root, env):
         fresh = fragments('0')
         if not fresh or fresh != fragments('1'):
             raise RuntimeError(f'{pkg.name}: cached test fragments differ after adding an entry')
+
+    # The C compiler must check constants even if the only body using one hits.
+    constants = root / 'constants'
+    write(constants, {'kova.toml': holes.TOML.format('constants'),
+                      'c.h': '#ifdef __ARO_EMULATE__\n#define WIDTH 1\n#else\n#define WIDTH 2\n#endif\n',
+                      'src/main.kova': 'import c\n\nfn width() u8 {\n    return c::WIDTH\n}\n\nfn main() u8 {\n    return width()\n}\n'})
+    for mode in ('cold', 'warm'):
+        p = subprocess.run([kova, 'build', '.'], cwd=constants, env=env, capture_output=True, text=True, timeout=60)
+        if p.returncode != 1 or 'error[c-disagree]' not in p.stderr:
+            raise RuntimeError(f'{mode} C constant check: {p}')
 
     # A second test using real I/O introduces a blocking wrapper and runner.
     blocking = root / 'blocking'

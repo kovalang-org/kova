@@ -36,6 +36,8 @@ pub const Stats = struct {
 pub const Store = struct {
     handle: if (linked) ?*c.Kstash else ?*anyopaque = null,
     verify: bool = false,
+    /// File lookups are separate from the per-body hit counts.
+    spans: Stats = .{},
 
     /// `fresh` is the command's --no-cache. Explicit opt-out wins over verification.
     pub fn forBuild(arena: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, fresh: bool) Store {
