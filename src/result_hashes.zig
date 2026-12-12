@@ -12,7 +12,7 @@ const diag = @import("diag.zig");
 const ast = @import("ast.zig");
 const fp = @import("checker/fingerprints.zig");
 const tables = @import("checker/tables.zig");
-const store = @import("store.zig");
+const store = @import("body_store.zig");
 const image = @import("native/image.zig");
 const plan = @import("core/plan.zig");
 const C = @import("checked.zig");
@@ -38,11 +38,11 @@ pub const State = struct {
     /// An ordinary check only needs keys and containment for the summaries
     /// it can publish. Explicit audits, dumps and verification cover all bodies.
     summaries_only: bool = false,
-    store_handle: ?*@import("body_store.zig").Store = null,
+    store_handle: ?*store.Store = null,
     cache: ?*@import("checker/check_cache.zig").Cache = null,
     functions: image.NameMap(u32) = .empty,
     recipes: image.NameMap(fp.Body) = .empty,
-    operators: image.NameMap(std.ArrayList(u32)) = .empty,
+    image_key: ?store.Key = null,
     files: std.StringHashMapUnmanaged([]const Span) = .empty,
     by_label: std.StringHashMapUnmanaged(store.Key) = .empty,
     /// Formatting precedes checking. Keep its input distinct from the clean
@@ -58,7 +58,7 @@ pub const State = struct {
         s.files.clearRetainingCapacity();
         s.unformatted.clearRetainingCapacity();
         s.rewrites.clearRetainingCapacity();
-        s.operators.clearRetainingCapacity();
+        s.image_key = null;
     }
 
     pub fn begin(s: *State, arena: Allocator, table: *const tables.Table, units: []const @import("checker.zig").Unit, files: []const tables.FileScope, target: @import("target.zig").Target) !void {
@@ -99,11 +99,6 @@ pub const State = struct {
                 } else slot.value_ptr.* = body.key;
             }
         }
-    }
-    pub fn operator(s: *State, name: image.Name, callee: u32) !void {
-        const slot = try s.operators.getOrPut(s.a, name);
-        if (!slot.found_existing) slot.value_ptr.* = .empty;
-        try slot.value_ptr.append(s.a, callee);
     }
     pub fn write(s: *State, io: Io, path: []const u8) !void {
         if (s.contain) try s.lines.append(s.a, try std.fmt.allocPrint(s.a, "contain\t{d}\t{d}", .{ s.reads, s.outside }));
@@ -202,13 +197,15 @@ pub const Scope = struct {
         const k = &s.keys.?;
         const body = w.id.get(k);
         const key = k.diagnosticKey(body.key);
-        body.publishable = false;
+        w.reject();
         w.diagnosed_body = true;
         if (s.dumping) try s.lines.append(s.a, try std.fmt.allocPrint(s.a, "diagnostic\t{x}\t{x}\t{d}", .{ &body.key, &key, w.diagnostic_only }));
     }
 
     pub fn reject(w: *Scope) void {
         w.id.get(&w.s.keys.?).publishable = false;
+        // A late containment failure may veto an inlining candidate.
+        w.s.image_key = null;
     }
 
     pub fn end(w: *Scope) void {
@@ -223,7 +220,7 @@ pub const Scope = struct {
         const body = w.id.get(&s.keys.?);
         if ((s.store_handle == null or s.dumping or s.store_handle.?.verify) and s.outside < 100) std.debug.print("outside {s} {s} {t}: {t} {?d} ({d} reads)\n", .{ w.phase, body.label orelse "generated", w.id, w.first_kind, w.first_index, w.missed });
         s.outside += w.missed;
-        body.publishable = false;
+        w.reject();
         if (body.label) |l| _ = s.by_label.remove(l);
     }
 
@@ -464,7 +461,7 @@ pub fn prepareRecipes(p: *const plan.Plan) !void {
     const keys = &s.keys.?;
     const names = &s.functions;
     names.clearRetainingCapacity();
-    s.operators.clearRetainingCapacity();
+    s.image_key = null;
     for (p.entries.items) |e| try names.put(s.a, e.name, e.function);
     for (p.exports.items) |e| try names.put(s.a, e.name, e.function);
     for (p.callbacks.items) |cb| switch (cb.target) {
@@ -530,23 +527,39 @@ fn imageForm(p: *const plan.Plan) []const u8 {
     return if (p.library) "library" else if (p.system_link) "pic" else if (p.hosted()) "hosted" else "written";
 }
 
-/// The probe and the differential dump must agree on every input, including
-/// whether C entries have wrappers and whether the dev passes run at all.
+fn eligible(keys: *const fp.Keys, body: *const fp.Body) bool {
+    if (!body.publishable) return false;
+    if (body.instance_of) |i| return keys.body(i).publishable;
+    return true;
+}
+
+/// Any reachable operator may inline, including one declined before an edit.
+/// Key the whole candidate list once so even an image with operators can probe
+/// before materializing a checked body or translating it to discover its calls.
+fn imageKey(s: *State, p: *const plan.Plan) ?store.Key {
+    if (s.image_key) |key| return key;
+    const keys = &s.keys.?;
+    var k = store.KeyBuilder.init(keys.base, "fragment image", "1");
+    k.add(imageForm(p));
+    k.add(&.{ @intFromBool(p.handoff_entries != 0), @intFromBool(p.checked_heap) });
+    for (p.operators.items) |entry| {
+        const op = keys.body(p.entries.items[@backingInt(entry)].function);
+        if (!eligible(keys, op)) return null;
+        k.add(&op.key);
+    }
+    s.image_key = k.finish();
+    return s.image_key;
+}
+
+/// The probe and the differential dump must agree on every input.
 pub fn fragmentKey(s: *State, p: *const plan.Plan, own: image.Name) ?store.Key {
     const keys = &s.keys.?;
     const body = if (s.functions.get(own)) |i| keys.body(i) else s.recipes.getPtr(own) orelse return null;
-    if (!body.publishable) return null;
-    if (body.instance_of) |i| if (!keys.body(i).publishable) return null;
-    var k = store.KeyBuilder.init(body.key, "fragment", "1");
-    k.add(imageForm(p));
-    k.add(&.{ @intFromBool(p.handoff_entries != 0), @intFromBool(p.operators.items.len != 0), @intFromBool(p.checked_heap) });
+    if (!eligible(keys, body)) return null;
+    var k = store.KeyBuilder.init(imageKey(s, p) orelse return null, "fragment", "1");
+    k.add(&body.key);
     k.add(own.scope);
     k.add(own.spelling);
-    if (s.operators.get(own)) |ops| for (ops.items) |i| {
-        const op = keys.body(i);
-        if (!op.publishable) return null;
-        k.add(&op.key);
-    };
     return k.finish();
 }
 

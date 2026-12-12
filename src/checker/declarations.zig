@@ -2611,12 +2611,19 @@ pub fn checkAndPublishBody(
     defer body_scratch.reset(1024 * 1024);
     const scratch = body_scratch.allocator();
     const hashes = @import("../result_hashes.zig");
-    // Templates need the actual checked tree for substitution. Deferred and
-    // generated bodies can also use private specialization hooks.
-    const cache = if (!file.src.in_std and diags != table.list.diags and (sig == null or (sig.?.type_params.len == 0 and sig.?.pair == null and (!table.export_facts or (sig.?.operator == null and sig.?.c_call_mark == null)))))
-        if (hashes.active) |state| state.cache else null
-    else
-        null;
+    const cache = if (hashes.active) |state| eligible: {
+        const db = state.cache orelse break :eligible null;
+        // Only images key deferred library bodies. Generated source has a
+        // temporary file scope; templates need the tree for substitution.
+        if (file.src.in_std) {
+            if (!db.emit or sig == null) break :eligible null;
+        } else if (diags == table.list.diags) break :eligible null;
+        if (sig) |s| {
+            if (s.written or s.type_params.len != 0 or s.pair != null) break :eligible null;
+            if (table.export_facts and (s.operator != null or s.c_call_mark != null)) break :eligible null;
+        }
+        break :eligible db;
+    } else null;
     var source: @import("body_replay.zig").Source = .{ .pending = pending, .root = root, .file = file, .start = start, .end = end, .close = close, .params = params, .stmts = stmts, .test_io = test_io, .header = header };
     if (cache) |db| if (try db.lookup(source)) |hit| return hit;
     try source.read(arena, diags);
@@ -2629,10 +2636,10 @@ pub fn checkAndPublishBody(
     const live = table.list.diags;
     // A deferred body used one stream for both kinds of error; keep that order.
     const observation = try hashes.watch(if (root.test_) .{ .test_body = root.ordinal } else .{ .function = root.ordinal }, "check");
+    const errors_before = diags.items.items.len;
+    const warnings_before = warnings.items.items.len;
     const result = checked: {
         defer if (observation) |watcher| watcher.end();
-        const errors_before = diags.items.items.len;
-        const warnings_before = warnings.items.items.len;
         const fresh = try checkBody(arena, scratch, facts_rows, if (diags == live) &type_diags else diags, warnings, file, &view, root, sig, params, test_io, source.stmts, end, start, close, source.header.test_decl, source.header);
         try job.publish(&local, table);
         try live.items.appendSlice(live.arena, type_diags.items.items);
@@ -2643,7 +2650,8 @@ pub fn checkAndPublishBody(
         break :checked fresh;
     };
     if (cache) |db| {
-        const clean = diags.items.items.len == 0 and warnings.items.items.len == 0 and type_diags.items.items.len == 0 and
+        // Deferred bodies share a diagnostic stream with earlier bodies.
+        const clean = diags.items.items.len == errors_before and warnings.items.items.len == warnings_before and type_diags.items.items.len == 0 and
             (file.typed == null or file.typed.?.entries.items.len == typed) and job.headers.count() == 0 and local.defaults.uses.count() == 0;
         // A cold build still needs this checked tree for discovery and emission.
         // Only an actual hit should replace it with a summary.

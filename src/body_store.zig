@@ -5,7 +5,8 @@ const quota = @import("cache_quota.zig");
 const linked = @import("cache_options").body_store;
 const c = if (linked) @import("kstash_c") else struct {};
 
-pub const Key = [32]u8;
+pub const Key = @import("store.zig").Key;
+pub const KeyBuilder = @import("store.zig").BodyKeyBuilder;
 pub const miss: u32 = std.math.maxInt(u32);
 pub const max_value = (1 << 20) - 1;
 const min_budget = 1 << 20;

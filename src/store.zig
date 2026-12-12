@@ -10,31 +10,43 @@ const Blake3 = std.crypto.hash.Blake3;
 
 pub const Key = [32]u8;
 
-pub const KeyBuilder = struct {
-    hash: Blake3 = .init(.{}),
+pub const KeyBuilder = Builder(Blake3);
+// Body keys combine short records and copy shared prefixes. A single
+// streaming block avoids initializing a tree hash's chunk and stack per key.
+pub const BodyKeyBuilder = Builder(std.crypto.hash.sha2.Sha256);
 
-    pub fn init(build: Key, domain: []const u8, schema: []const u8) KeyBuilder {
-        var b: KeyBuilder = .{};
-        b.add("kova store/v1");
-        b.add(&build);
-        b.add(domain);
-        b.add(schema);
-        return b;
-    }
+fn Builder(comptime Hash: type) type {
+    return struct {
+        const Self = @This();
+        hash: Hash = .init(.{}),
 
-    pub fn add(b: *KeyBuilder, bytes: []const u8) void {
-        var n: [8]u8 = undefined;
-        std.mem.writeInt(u64, &n, bytes.len, .little);
-        b.hash.update(&n);
-        b.hash.update(bytes);
-    }
+        pub fn init(build: Key, domain: []const u8, schema: []const u8) Self {
+            var b: Self = .{};
+            b.add("kova store/v1");
+            b.add(&build);
+            b.add(domain);
+            b.add(schema);
+            return b;
+        }
 
-    pub fn finish(b: *const KeyBuilder) Key {
-        var key: Key = undefined;
-        b.hash.final(&key);
-        return key;
-    }
-};
+        pub fn add(b: *Self, bytes: []const u8) void {
+            var n: [8]u8 = undefined;
+            std.mem.writeInt(u64, &n, bytes.len, .little);
+            b.hash.update(&n);
+            b.hash.update(bytes);
+        }
+
+        pub fn finish(b: *const Self) Key {
+            if (Hash != Blake3) {
+                var copy = b.hash;
+                return copy.finalResult();
+            }
+            var key: Key = undefined;
+            b.hash.final(&key);
+            return key;
+        }
+    };
+}
 
 const tag = "KOVABLOB\x01";
 const overhead = tag.len + 32;
@@ -276,21 +288,23 @@ const testing = std.testing;
 
 test "key fields, builds and domains do not alias" {
     const inputs = struct {
-        fn key(build: Key, domain: []const u8, schema: []const u8, x: []const u8, y: []const u8) Key {
-            var b = KeyBuilder.init(build, domain, schema);
+        fn key(comptime B: type, build: Key, domain: []const u8, schema: []const u8, x: []const u8, y: []const u8) Key {
+            var b = B.init(build, domain, schema);
             b.add(x);
             b.add(y);
             return b.finish();
         }
     };
-    const a = inputs.key(@splat(0), "function", "1", "ab", "c");
-    const different = [_]Key{
-        inputs.key(@splat(0), "function", "1", "a", "bc"),
-        inputs.key(@splat(1), "function", "1", "ab", "c"),
-        inputs.key(@splat(0), "manifest", "1", "ab", "c"),
-        inputs.key(@splat(0), "function", "2", "ab", "c"),
-    };
-    for (different) |k| try testing.expect(!std.mem.eql(u8, &a, &k));
+    inline for (.{ KeyBuilder, BodyKeyBuilder }) |B| {
+        const a = inputs.key(B, @splat(0), "function", "1", "ab", "c");
+        const different = [_]Key{
+            inputs.key(B, @splat(0), "function", "1", "a", "bc"),
+            inputs.key(B, @splat(1), "function", "1", "ab", "c"),
+            inputs.key(B, @splat(0), "manifest", "1", "ab", "c"),
+            inputs.key(B, @splat(0), "function", "2", "ab", "c"),
+        };
+        for (different) |k| try testing.expect(!std.mem.eql(u8, &a, &k));
+    }
 }
 
 fn expectEntry(s: Store, key: Key, expected: []const u8) !void {

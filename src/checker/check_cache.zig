@@ -62,7 +62,7 @@ pub const Cache = struct {
     fn keyOf(c: *Cache, root: Root) store.Key {
         const key = c.body(root).key;
         if (!c.emit) return key;
-        var k = @import("../store.zig").KeyBuilder.init(key, "image summary", "1");
+        var k = store.KeyBuilder.init(key, "image summary", "1");
         return k.finish();
     }
 
@@ -76,7 +76,7 @@ pub const Cache = struct {
         var lens: [1]u32 = undefined;
         const key = c.keyOf(root);
         _ = c.store.getMany(&.{key}, c.buffer, &lens, Verify{ .fresh = fresh }) catch {
-            std.debug.panic("check summary mismatch for {x}", .{&key});
+            std.debug.panic("check summary mismatch for {x} ({s}, {d} fresh bytes vs {d})", .{ &key, if (root.test_) "test" else c.keys.graph.table.sigAt(root.ordinal).name, fresh.len, lens[0] });
         };
         return if (lens[0] == store.miss) null else c.buffer[0..lens[0]];
     }
@@ -241,6 +241,13 @@ const Encoder = struct {
     }
 
     fn encode(e: *Encoder, file: *const tables.FileScope, start: u32, r: BodyResult, values: []const u32) Error!void {
+        // Decline complex image plans before encoding any references.
+        if (e.c.emit) {
+            // Planning recognizes compiler-supplied library placeholders by
+            // their single panic statement, not just their signatures.
+            if (file.src.in_std and r.body.stmts.len == 1 and r.body.stmts[0] == .panic) return error.Uncacheable;
+            if (!try bodies.simple(r.body)) return error.Uncacheable;
+        }
         if (@import("c_reach.zig").hasCall(r.body)) return error.Uncacheable;
         try e.refs(.sig, r.calls);
         try e.refs(.decl, r.types);
@@ -269,7 +276,6 @@ const Encoder = struct {
     }
 
     fn plan(e: *Encoder, b: C.Body) Error!void {
-        if (!try bodies.simple(b)) return error.Uncacheable;
         const facts = b.facts.?;
         const sig = facts.template.signature;
         if (sig.result_role != .returned) return error.Uncacheable;
@@ -318,6 +324,7 @@ const Encoder = struct {
         return t;
     }
     pub fn call(e: *Encoder, site: C.Call) Allocator.Error!u32 {
+        if (site.type_args.len == 1 and @import("generics.zig").privateCheck(e.c.keys.graph.table.sigAt(site.func)) != null) e.failed = true;
         try e.event(.call);
         try e.accept(e.ref(.sig, site.func));
         try e.accept(e.types(site.type_args));

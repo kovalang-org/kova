@@ -51,6 +51,13 @@ const selfOwner = @import("written_types.zig").selfOwner;
 const spelledIn = @import("written_types.zig").spelledIn;
 const testOnlyType = @import("written_types.zig").testOnlyType;
 
+/// Specialization may erase these calls entirely, including their operands.
+pub fn privateCheck(sig: *const Signature) ?enum { heap, reader } {
+    if (instances.HeapCheck.of(sig.src.in_std, sig.src.name, sig.short) != null) return .heap;
+    if (sig.src.in_std and std.mem.eql(u8, sig.src.name, "std/streams.kova") and std.mem.eql(u8, sig.short, "check_read_time")) return .reader;
+    return null;
+}
+
 /// Signature index and inferred or written type arguments, before specialization.
 pub const GenericUse = struct { callee: u32, args: []const Type, callback: bool = false };
 
@@ -496,18 +503,16 @@ pub fn instantiate(arena: Allocator, table: *const Table, functions: *std.ArrayL
         pub fn omitCall(m: *@This(), c: C.Call) error{OutOfMemory}!bool {
             // Don't elide evaluation of nonlocal expressions, even for a no-op check.
             if (c.through != null or c.type_args.len != 1) return false;
-            const sig = m.table.sigAt(c.func).*;
-            if (instances.HeapCheck.of(sig.src.in_std, sig.src.name, sig.short) != null) {
-                if (c.args.len != 1 or c.args[0].kind != .local) return false;
-                return !(try m.ty(c.type_args[0])).isFloat();
+            switch (privateCheck(m.table.sigAt(c.func)) orelse return false) {
+                .heap => {
+                    if (c.args.len != 1 or c.args[0].kind != .local) return false;
+                    return !(try m.ty(c.type_args[0])).isFloat();
+                },
+                .reader => {
+                    for (c.args) |arg| if (arg.kind != .local) return false;
+                    return !m.buffersHttpBody(try m.ty(c.type_args[0]));
+                },
             }
-            if (sig.src.in_std and std.mem.eql(u8, sig.src.name, "std/streams.kova") and
-                std.mem.eql(u8, sig.short, "check_read_time"))
-            {
-                for (c.args) |arg| if (arg.kind != .local) return false;
-                return !m.buffersHttpBody(try m.ty(c.type_args[0]));
-            }
-            return false;
         }
 
         pub fn call(m: *@This(), c: C.Call) error{OutOfMemory}!u32 {

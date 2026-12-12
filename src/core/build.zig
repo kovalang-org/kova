@@ -223,13 +223,13 @@ pub fn bodies(a: A, p: *const plan.Plan, sink: anytype) !void {
         if (!try reuse(sink, job.name)) try sink.body(&g, job.name, .private, bindings, p);
     }
     for (p.exports.items) |ex| {
-        if (try ctx.reuseEarly(sink, ex.name)) continue;
+        if (try reuse(sink, ex.name)) continue;
         scratch.reset(body_scratch_limit);
         const g = try adapter(tmp, p, ex.function, ex.entry.?.shape, ex.entry.?.recipe);
         try ctx.body(sink, &g, ex.name, .exported);
     }
     for (p.callbacks.items) |cb| {
-        if (try ctx.reuseEarly(sink, cb.name)) continue;
+        if (try reuse(sink, cb.name)) continue;
         scratch.reset(body_scratch_limit);
         const g = switch (cb.target) {
             .kova => |kova| try adapter(tmp, p, kova.function, cb.proto, kova.recipe.?),
@@ -238,7 +238,7 @@ pub fn bodies(a: A, p: *const plan.Plan, sink: anytype) !void {
         try ctx.body(sink, &g, cb.name, .private);
     }
     for (p.closures.items, 0..) |closure, i| {
-        if (try ctx.reuseEarly(sink, closure.name)) continue;
+        if (try reuse(sink, closure.name)) continue;
         const id: G.Closure = @fromBackingInt(@intCast(i));
         if (ordered) |d| {
             _ = try d.build(.{ .closure = id });
@@ -250,7 +250,7 @@ pub fn bodies(a: A, p: *const plan.Plan, sink: anytype) !void {
         }
     }
     for (p.passes.items, 0..) |pass, i| {
-        if (try ctx.reuseEarly(sink, pass.name)) continue;
+        if (try reuse(sink, pass.name)) continue;
         if (ordered) |d| {
             _ = try d.build(.{ .outline = @fromBackingInt(@intCast(i)) });
         } else {
@@ -262,7 +262,7 @@ pub fn bodies(a: A, p: *const plan.Plan, sink: anytype) !void {
     }
     for (p.tasks.items) |record| for (std.enums.values(Task.Callback)) |role| {
         if (!record.hasCallback(role, p.module.typeDecls())) continue;
-        if (try ctx.reuseEarly(sink, record.names[@backingInt(role)])) continue;
+        if (try reuse(sink, record.names[@backingInt(role)])) continue;
         scratch.reset(body_scratch_limit);
         const observation = try @import("../result_hashes.zig").watch(.{ .function = record.parent }, "task");
         defer if (observation) |watcher| watcher.end();
@@ -277,7 +277,7 @@ pub fn bodies(a: A, p: *const plan.Plan, sink: anytype) !void {
         const push = try Drop.pushGraph(tmp, p.sanitizer);
         try ctx.body(sink, &push, Drop.push_name, .private);
         for (p.cleanup.steps.items, 0..) |step, i| {
-            if (try ctx.reuseEarly(sink, step.name)) continue;
+            if (try reuse(sink, step.name)) continue;
             scratch.reset(body_scratch_limit);
             const observation = try @import("../result_hashes.zig").watchRecipe(step.name);
             defer if (observation) |watcher| watcher.end();
@@ -287,7 +287,7 @@ pub fn bodies(a: A, p: *const plan.Plan, sink: anytype) !void {
     }
     // A recursive recipe's entry starts its operation's walk.
     for (p.key_recipes.items, 0..) |recipe, i| {
-        if (try ctx.reuseEarly(sink, recipe.name)) continue;
+        if (try reuse(sink, recipe.name)) continue;
         scratch.reset(body_scratch_limit);
         const observation = try @import("../result_hashes.zig").watchRecipe(recipe.name);
         defer if (observation) |watcher| watcher.end();
@@ -300,7 +300,7 @@ pub fn bodies(a: A, p: *const plan.Plan, sink: anytype) !void {
         try ctx.body(sink, &g, recipe.name, .private);
     }
     for (p.clone_recipes.items, 0..) |recipe, i| {
-        if (try ctx.reuseEarly(sink, recipe.name)) continue;
+        if (try reuse(sink, recipe.name)) continue;
         scratch.reset(body_scratch_limit);
         const observation = try @import("../result_hashes.zig").watchRecipe(recipe.name);
         defer if (observation) |watcher| watcher.end();
@@ -312,7 +312,7 @@ pub fn bodies(a: A, p: *const plan.Plan, sink: anytype) !void {
         try ctx.body(sink, &g, recipe.name, .private);
     }
     for (p.display_entries.items, 0..) |entry, i| {
-        if (try ctx.reuseEarly(sink, entry.name)) continue;
+        if (try reuse(sink, entry.name)) continue;
         scratch.reset(body_scratch_limit);
         const observation = try @import("../result_hashes.zig").watchRecipe(entry.name);
         defer if (observation) |watcher| watcher.end();
@@ -328,7 +328,7 @@ pub fn bodies(a: A, p: *const plan.Plan, sink: anytype) !void {
         try ctx.body(sink, &g, Walk.name(kind), .private);
     };
     for (p.visits.items) |visit| {
-        if (try ctx.reuseEarly(sink, visit.name)) continue;
+        if (try reuse(sink, visit.name)) continue;
         scratch.reset(body_scratch_limit);
         const observation = try @import("../result_hashes.zig").watchRecipe(visit.name);
         defer if (observation) |watcher| watcher.end();
@@ -356,7 +356,7 @@ pub fn bodies(a: A, p: *const plan.Plan, sink: anytype) !void {
         for (slots[witness.methods.len + witness.bases.len ..], witness.display) |*n, entry| n.* = if (entry) |i| names[p.displayBase() + i] else null;
         if (!try reuse(sink, witness.name)) try sink.witness(p, witness.name, slots);
         for (witness.methods) |method| if (method) |m| {
-            if (try ctx.reuseEarly(sink, m.name)) continue;
+            if (try reuse(sink, m.name)) continue;
             scratch.reset(body_scratch_limit);
             const g = try @import("witness.zig").method(tmp, p.module.typeDecls(), m, p.sanitizer);
             try ctx.body(sink, &g, m.name, .private);
@@ -366,7 +366,7 @@ pub fn bodies(a: A, p: *const plan.Plan, sink: anytype) !void {
     defer workspace.deinit();
     for (jobs, 0..) |job, i| {
         if (p.operators.items.len != 0 and p.module.functionAt(job.function).declared_operator) continue;
-        if (try ctx.reuseEarly(sink, job.name)) continue;
+        if (try reuse(sink, job.name)) continue;
         if (ordered) |d| {
             _ = try d.build(.{ .entry = @fromBackingInt(@intCast(i)) });
         } else {
@@ -377,11 +377,13 @@ pub fn bodies(a: A, p: *const plan.Plan, sink: anytype) !void {
                 const observation = try hashes.watch(.{ .function = job.function }, "materialize");
                 defer if (observation) |watcher| watcher.end();
                 const source = try workspace.materialize(tmp, &hashes.active.?.cache.?.table, summary.*);
-                if (try plan.validate(p, job, source)) |gap| {
+                var view = p.*;
+                view.a = tmp;
+                if (try plan.validate(&view, job, source)) |gap| {
                     sink.deferred_gap = gap;
                     return error.DeferredGap;
                 }
-                break :deferred try translate.declaration(tmp, &rows, p, job, source);
+                break :deferred try translate.declaration(tmp, &rows, &view, job, source);
             } else try translate.body(tmp, &rows, p, job);
             defer rows.recycle(&g);
             try ctx.body(sink, &g, job.name, .private);
@@ -530,29 +532,12 @@ const Compile = struct {
         return g;
     }
 
-    // With declared operators the probe waits for the graph: its calls name
-    // all inlining candidates, including ones the optimiser will decline.
-    fn reuseEarly(c: Compile, sink: anytype, name: image.Name) !bool {
-        return c.p.operators.items.len == 0 and try reuse(sink, name);
-    }
-
     fn body(c: Compile, sink: anytype, g: *const G.Graph, name: image.Name, visibility: Bindings.Visibility) !void {
         // Every build verifies the frozen body
         // and, when a pass edited it, the optimised one; only the action
         // audit, allocation check and trace-line rule stay Debug/-Dverify-lowered.
         const checker: Checker = .{ .c = c, .name = name };
         const ix = try checker.verify(g, null);
-        if (@import("../result_hashes.zig").active) |dump| if (c.p.operators.items.len != 0) {
-            // Include declined candidates too: a callee edit may make one inlineable.
-            for (g.insts.items) |inst| if (inst.op == .call) {
-                const i = @backingInt(inst.op.call.callee);
-                if (i < c.p.entries.items.len) {
-                    const callee = c.p.entries.items[i].function;
-                    if (c.p.module.functionAt(callee).declared_operator) try dump.operator(name, callee);
-                }
-            };
-        };
-        if (c.p.operators.items.len != 0 and try reuse(sink, name)) return;
         const out = if (c.optimiser) |o| out: {
             if (c.operators.count() != 0 and g.trace != .none)
                 break :out (try o.run(c.work, ix, checker, c.operators)).g;

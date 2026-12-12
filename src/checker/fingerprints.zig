@@ -14,7 +14,7 @@
 //! name it can see (see `buildIndex`).
 
 const std = @import("std");
-const store = @import("../store.zig");
+const store = @import("../body_store.zig");
 const compiler = @import("cache_options").compiler;
 const Allocator = std.mem.Allocator;
 const ast = @import("../ast.zig");

@@ -321,6 +321,81 @@ def header(code):
     }
 
 
+def replay_edits():
+    """Unchanged callers, with a different comparison, display or library instance."""
+    scalar = """fn sample(n: u8) u8 {
+    return n
+}
+"""
+    exact = """import std
+
+struct Item implements std::Equality {
+    n: u8,
+}
+
+fn sample(n: u8) Item {
+    return Item{ n: n }
+}
+"""
+    derived = exact.replace('n: n }', 'n: n / 10 }')
+    declared = exact + """
+fn (a: Item) == (b: Item) bool {
+    return a.n / 10 == b.n / 10
+}
+"""
+    custom = exact.replace('std::Equality', 'std::Format') + """
+fn (a: Item).format(out: mut String) {
+    out->append("item ${a.n}")
+}
+"""
+    compare = """fn main() u8 {
+    if sample(3) == sample(4) {
+        return 7
+    }
+    return 9
+}
+"""
+    display = """fn main() u8 {
+    match "${sample(3)}" {
+        "item 3" => return 7
+        _ => return 9
+    }
+}
+"""
+    library = """import std
+import std::base64
+
+fn decode(text: String) List<u8>!std::DecodeError {
+    return try base64::decode(text)
+}
+
+fn first(xs: []u8) u8 {
+    return xs[0]
+}
+
+fn main() u8 {
+    let n: u8 = u8.wrap(sample(3))
+    let items: [2]u8 = [n, n + 1]
+    let decoded: List<u8>!std::DecodeError = decode("YWI=")
+    if decoded.error == null && usize(first([items[0], n])) == decoded.len() {
+        return 7
+    }
+    return 9
+}
+"""
+    def pair(caller, before, after):
+        def tree(data):
+            return {'pkg/kova.toml': TOML.format('shop'), 'pkg/src/main.kova': caller, 'pkg/src/data.kova': data}
+        return tree(before), tree(after), ['build']
+
+    return {
+        'derived-equality': pair(compare, scalar, derived),
+        'declared-equality': pair(compare, exact, declared),
+        'custom-display': pair(display, scalar, custom),
+        'library-instance': pair(library, scalar, scalar.replace('u8', 'u32').replace('return n', 'return n - 1')),
+    }
+
+
 def holes():
     """name: (base files, changed files, forms)."""
     h1 = lambda a, b: {
@@ -381,6 +456,7 @@ def holes():
         "H2": (h2("shop::old::util", "shop::fresh::util"), h2("shop::fresh::util", "shop::old::util"), ["build"]),
         "H3": (one(H3.format("type")), one(H3.format("kind")), ["build"]),
         "H4": (one(H4.format(0)), one(H4.format(1)), ["build"]),
+        **replay_edits(),
         "H5a": (one(PICK.format("")), one(PICK.format("    // one\n\n    // two\n")), ["build"]),
         "H6": (one(H6.format("missing(1)")), one(H6.format("1")), ["build"]),
         "inferred-import": (inferred(""), inferred(" as other"), ["build"]),

@@ -1735,14 +1735,19 @@ fn discover(p: *Plan) !void {
     try p.addVisits(&p.display_book, p.display_entries.items);
 }
 
-/// A fragment miss still owes the normal coverage checks. All its requests
-/// were made at discovery, so validation cannot extend the frozen image.
-pub fn validate(p: *const Plan, entry: Entry, body: C.Body) !?Gap {
-    var view = p.*;
+/// A fragment miss still owes the normal coverage checks. Rebuild text
+/// sites and built-in equality lookups in the translation's private view;
+/// neither needs an image entry. All other requests were made at discovery.
+pub fn validate(view: *Plan, entry: Entry, body: C.Body) !?Gap {
+    const entries = view.entries.items.len;
+    const cleanups = view.cleanupCount();
+    const recipes = view.key_recipes.items.len;
     view.gaps = .empty;
-    var check: Scan = .{ .plan = &view, .validation_only = true, .function = entry.function, .name = p.module.functionAt(entry.function).name, .cursor = .init(body.facts.?), .anons = &.{}, .result = entry.result };
+    view.text_sites = .empty;
+    view.key_index = .empty;
+    var check: Scan = .{ .plan = view, .validation_only = true, .function = entry.function, .name = view.module.functionAt(entry.function).name, .cursor = .init(body.facts.?), .anons = &.{}, .result = entry.result };
     try check.body(body);
-    std.debug.assert(view.entries.items.len == p.entries.items.len and view.cleanupCount() == p.cleanupCount());
+    std.debug.assert(view.entries.items.len == entries and view.cleanupCount() == cleanups and view.key_recipes.items.len == recipes);
     return if (view.gaps.items.len == 0) null else view.gaps.items[0];
 }
 

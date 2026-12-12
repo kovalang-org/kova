@@ -10,7 +10,6 @@ const diag = @import("../diag.zig");
 const tables = @import("tables.zig");
 const job = @import("type_job.zig");
 const Types = @import("types.zig").Types;
-const Scratch = @import("../scratch_arena.zig");
 
 pub const Source = struct {
     file: *const tables.FileScope,
@@ -50,21 +49,19 @@ pub const Summary = struct {
 pub const Workspace = struct {
     types: job.Workspace = .{},
     rows: @import("facts.zig").Rows = .{},
-    scratch: Scratch = .{},
 
     pub fn deinit(w: *Workspace) void {
         w.types.deinit();
         w.rows.deinit();
-        w.scratch.deinit();
     }
 
     pub fn materialize(w: *Workspace, a: A, table: *const tables.Table, summary: Summary) !C.Body {
-        defer w.scratch.reset(1024 * 1024);
-        const tmp = w.scratch.allocator();
-        var work: job.Job = .{ .scratch = tmp };
+        // Keep the whole job alive through emission: for example, expect
+        // embeds the diagnostic writer's operand labels as string literals.
+        var work: job.Job = .{ .scratch = a };
         var local: Types = undefined;
-        var errors: diag.List = .{ .arena = tmp };
-        var warnings: diag.List = .{ .arena = tmp };
+        var errors: diag.List = .{ .arena = a };
+        var warnings: diag.List = .{ .arena = a };
         const view = try work.begin(table, &local, &w.types, &errors);
         defer {
             local.list.shrinkRetainingCapacity(work.prefix);
@@ -80,7 +77,7 @@ pub const Workspace = struct {
             try s.read(a, &errors);
         }
         const sig = if (s.root.test_) null else table.sigAt(s.root.ordinal);
-        const result = try @import("declarations.zig").checkBody(a, tmp, &w.rows, &errors, &warnings, s.file, &view, s.root, sig, s.params, s.test_io, s.stmts, s.end, s.start, s.close, s.header.test_decl, s.header);
+        const result = try @import("declarations.zig").checkBody(a, a, &w.rows, &errors, &warnings, s.file, &view, s.root, sig, s.params, s.test_io, s.stmts, s.end, s.start, s.close, s.header.test_decl, s.header);
         if (errors.items.items.len != 0 or warnings.items.items.len != 0) @panic("cached check did not reproduce");
         var targets: Targets = .{ .calls = summary.calls };
         const copier: @import("../instances.zig").Copier(*Targets) = .{ .arena = a, .ctx = &targets };
@@ -115,9 +112,9 @@ const Targets = struct {
 
 /// The compact plan describes whole-value cleanup followed by direct calls.
 /// Anything with additional discovery effects (outlines, witnesses, C,
-/// comparisons, constant pools, etc.) keeps the ordinary checked body.
+/// user-defined comparisons, constant pools, etc.) keeps the checked body.
 pub fn simple(b: C.Body) !bool {
-    if (b.anons.len != 0 or b.calls_c or b.formats.len != 0) return false;
+    if (b.anons.len != 0 or b.calls_c) return false;
     const facts = b.facts orelse return false;
     if (facts.template.tracked_parts.len != 0 or facts.template.replacements.len != 0) return false;
     for (facts.template.boundaries) |boundary| if (boundary.adjustment == .adapt_callback) return false;
@@ -137,20 +134,38 @@ const Simple = struct {
             .assign => |x| if (x.func != null or x.bind != null or x.path.len != 0) {
                 v.ok = false;
             },
-            .local, .call, .eval, .block, .@"if", .loop, .@"break", .@"continue", .ret, .range, .each, .panic => {},
+            .local, .call, .eval, .block, .@"if", .loop, .@"break", .@"continue", .ret, .range, .each, .panic, .match => {},
             else => v.ok = false,
         }
         try w.parts(st);
     }
+
+    // Only built-in comparisons and interpolation pieces: no operator,
+    // generated equality, display entry or custom formatter to discover.
+    fn builtin(t: C.Type) bool {
+        return t.isNumber() or t == .bool or t == .string;
+    }
+
     pub fn expression(v: *Simple, w: Walk, x: *const C.Expr) A.Error!void {
         if (!v.ok) return;
         const stack = @import("../host/fresh_stack.zig");
         if (stack.low()) return stack.call(expression, .{ v, w, x });
         switch (x.kind) {
             .binary => |b| switch (b.op) {
-                .eq, .ne, .lt, .le, .gt, .ge => v.ok = false,
+                .eq, .ne, .lt, .le, .gt, .ge => v.ok = builtin(b.lhs.type),
                 else => {},
             },
+            .interp => |text| for (text.pieces) |piece| {
+                if (piece == .value and !builtin(piece.value.expr.type)) {
+                    v.ok = false;
+                    break;
+                }
+            },
+            // Tests need a display recipe for the propagated error. Folded
+            // arrays reserve constant storage during discovery.
+            .@"try" => |t| v.ok = t.ret != null,
+            .array_lit => v.ok = !x.constant_array,
+            .borrowed_items, .own_items, .borrowed_slice, .string, .str_bytes, .str_slice, .bytes_str => {},
             .int, .float, .bool, .local, .moved, .neg, .not, .bit_not, .select, .convert, .call, .field, .struct_lit, .variant, .@"if", .null, .wrap, .payload, .error_of, .ok, .fail, .default, .ref, .place_bound, .str_len, .list_index, .list_slice, .as_slice, .array_slice, .wrap_convert, .bits_convert => {},
             else => v.ok = false,
         }

@@ -90,6 +90,8 @@ def witness(case, before, after):
         shared('N4:pick')
     symbol = {
         'H1': 'N4:main', 'H2': 'N4:main', 'H3': 'Payment9:serialize', 'H4': 'Money6:joined',
+        'derived-equality': 'N4:main', 'declared-equality': 'N4:main',
+        'custom-display': 'N4:main', 'library-instance': 'N4:main',
         'H5a': 'N4:pick', 'H7': 'List4:push', 'H7-array': 'List4:push',
         'N1-cleanup-ids': 'N4:main', 'recursive-visit': 'N4:main',
         'optional-default': 'N4:main', 'generic-default': 'N4:main', 'witness-display': 'core witness|',
@@ -361,8 +363,21 @@ def fragment_probe(kova):
     with tempfile.TemporaryDirectory() as tmp:
         env = dict(os.environ, XDG_CACHE_HOME=tmp, KOVA_CACHE='1', KOVA_INTERNAL_CACHE_STATS='1')
         src = Path(tmp) / 'test.kova'
-        for mode, value, hits in [('prime', 1, 0), ('verify', 2, 2), ('reuse', 2, 4)]:
-            src.write_text(f'fn answer() u8 {{\n    return {value}\n}}\n\nfn main() u8 {{\n    return answer()\n}}\n')
+        # Two package summaries and five fragments, including cleanup for the
+        # interpolation. Reach checks six library hash helpers; four replay.
+        for mode, value, hits in [('prime', 1, 0), ('verify', 2, 9), ('reuse', 2, 11)]:
+            src.write_text(f'''fn answer() u8 {{
+    return {value}
+}}
+
+fn main() u8 {{
+    let n: u8 = answer()
+    if n > 0 && "${{n}}" != "0" {{
+        return n
+    }}
+    return 0
+}}
+''')
             env['KOVA_CACHE_VERIFY'] = '1' if mode == 'verify' else '0'
             p = subprocess.run([kova, 'run', src.name], cwd=tmp, env=env, capture_output=True, text=True, timeout=60)
             if p.returncode != value or p.stdout:
@@ -370,12 +385,32 @@ def fragment_probe(kova):
             if mode == 'prime' and 'fragment cache: linked=false' in p.stderr:
                 print('skip fragment cache: compiler built without the body store')
                 return
-            if p.stderr != f'fragment cache: linked=true gets=4 hits={hits} written={4 - hits}\n':
+            if p.stderr != f'fragment cache: linked=true gets=13 hits={hits} written={11 - hits}\n':
                 raise RuntimeError(f'{mode}: {p.stderr}')
         # The summary is shared, but a hosted fragment cannot supply a written image.
         p = subprocess.run([kova, 'build', src.name], cwd=tmp, env=env, capture_output=True, text=True, timeout=60)
-        if p.returncode or p.stderr != 'fragment cache: linked=true gets=4 hits=2 written=2\n':
+        if p.returncode or p.stderr != 'fragment cache: linked=true gets=13 hits=6 written=5\n':
             raise RuntimeError(f'new form: {p}')
+        # Compare code emitted from rematerialized bodies with a full check.
+        p = subprocess.run([kova, 'build', src.name], cwd=tmp, env=dict(env, KOVA_CACHE_VERIFY='1'),
+                           capture_output=True, text=True, timeout=60)
+        if p.returncode or p.stderr != 'fragment cache: linked=true gets=13 hits=11 written=0\n':
+            raise RuntimeError(f'verify new form: {p}')
+        # Exercise ordinary replay too: verification alone never takes a summary
+        # hit. Change a declaration in another file, then force code misses by
+        # switching image forms and verify the newly emitted fragments.
+        for case, (before, after, _) in holes.replay_edits().items():
+            root = Path(tmp) / case
+            for tree, status in [(before, 9), (after, 7)]:
+                write(root, tree)
+                p = subprocess.run([kova, 'run', '.'], cwd=root / 'pkg', env=env, capture_output=True, text=True, timeout=60)
+                if p.returncode != status or p.stdout:
+                    raise RuntimeError(f'{case}, expected {status}: {p}')
+            for verify in ('0', '1'):
+                p = subprocess.run([kova, 'build', '.'], cwd=root / 'pkg', env=dict(env, KOVA_CACHE_VERIFY=verify),
+                                   capture_output=True, text=True, timeout=60)
+                if p.returncode:
+                    raise RuntimeError(f'{case}, verify={verify}: {p}')
         if sys.platform == 'linux':
             generated_entry_probe(kova, Path(tmp), env)
         # Coverage and specialization reports describe complete checked trees.
