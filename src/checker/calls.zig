@@ -1021,7 +1021,9 @@ fn checkArguments(c: *Checker, state: *const Arguments, want: ?Type, pass: enum 
             return null;
         };
         if (c.viewType(r) or sig.place != .none or views.copyOrigin(ws) != null)
-            try c.views.within.put(c.arena, e, ws);
+            try c.views.within.put(c.arena, e, ws)
+        else if (c.primitive(r))
+            try c.views.turn_within.put(c.arena, e, .{ .lies = ws, .type = r });
     };
     // `?mut V` of an optional `V`, `?mut ?u32`: not supported, including when written directly.
     if (sig.place == .maybe) if (ret) |r| if (r.depth() > 1) {
@@ -1061,7 +1063,10 @@ fn argumentFlow(c: *Checker, state: *const Arguments, borrowed: []const Borrowin
         const in_place = std.mem.indexOfScalar(*const ast.Expr, c.pointers.in_place.items, stripParens(g.expr)) != null;
         if (g.hold == .write or (g.hold == .read and (g.view or (!c.primitive(v.type) and !in_place)))) {
             if (try c.laterUse(e, g, mark, .call)) return false;
-        }
+        } else if (g.hold == .read and c.table.export_facts and v != c.err_expr and
+            (g.copied_at_turn or try c.laterChanges(e, g, mark)))
+            // The call goes only because the value is copied at its turn.
+            v.intent.copied_at_turn = true;
     }
     const object = if (receiver != null and e.kind == .method_call) e.kind.method_call.object else null;
     for (borrowed) |l| if (try c.borrowedNarrowed(e, object, args, l, .call)) return false;

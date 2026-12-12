@@ -59,6 +59,10 @@ pub const CheckerState = struct {
     /// What the view each call marked `in` and slice gives lies in, by the
     /// expression, once it is checked (see `viewOf`).
     within: std.AutoArrayHashMapUnmanaged(*const ast.Expr, []const Within) = .empty,
+    /// What the primitive each call marked `in` gives lies in, and its type, by the call, as
+    /// `m.at(k)`: no view, as it is copied where it is bound, but read where it lies until
+    /// its turn comes in a call or operator (see `turnPaths`), or borrowed as a slice.
+    turn_within: std.AutoArrayHashMapUnmanaged(*const ast.Expr, struct { lies: []const Within, type: Type }) = .empty,
     /// Each literal whose parts the call borrows (see `Checker.borrowedLiteral`), by the
     /// literal, without parentheses.
     borrowed: std.AutoArrayHashMapUnmanaged(*const ast.Expr, BorrowedLiteral) = .empty,
@@ -75,6 +79,7 @@ pub const CheckerState = struct {
         .read_address = .unchanged, // `addressOf` restores it
         .append_use = .unchanged, // `methodCall` restores it
         .within = .grown,
+        .turn_within = .grown,
         .borrowed = .grown,
         .named = .grown,
         .held_read = .saved,
@@ -319,6 +324,9 @@ pub const Given = struct {
     /// For the parameter `in` names: read where it lies, through the call, not copied
     /// when its turn comes, even a primitive (see `C.Local.read_only`).
     view: bool = false,
+    /// Set by `givenTwice` where another argument meets it and only its copy at its
+    /// turn, as a primitive's, lets the call go.
+    copied_at_turn: bool = false,
     /// What `forText` says where the parameter has no name of the program's, as a C
     /// function's: "for its first value".
     label: ?[]const u8 = null,
@@ -370,7 +378,36 @@ pub fn givenOf(c: *Checker, e: *const ast.Expr, sig: Signature, on_value: bool, 
 /// path with no local: a call's result that is an owner ended the borrows that made it
 /// when it returned, as in `f(mut a, g(a))`.
 pub fn heldPaths(c: *Checker, g: Given) ![]const Path {
-    if (g.type) |t| if (viewIn(c, g.expr, t)) |ws| {
+    const t = g.type orelse return pathsHeld(c, g, null);
+    if (viewIn(c, g.expr, t)) |ws| return pathsHeld(c, g, ws);
+    // A primitive a call marked `in` gives, borrowed as a slice, as `m.at(k) == b`.
+    const turn = if (c.viewType(t)) c.views.turn_within.get(stripParens(g.expr)) else null;
+    return pathsHeld(c, g, if (turn) |x| x.lies else null);
+}
+
+/// The places `g`, a primitive only read, lies in until it is copied at its turn: its
+/// `heldPaths` as a view's, so the value a call hands out in a place, as `at(mut xs)`,
+/// lies in `xs`.
+fn turnPaths(c: *Checker, g: Given) ![]const Path {
+    return pathsHeld(c, g, turnWithin(c, g.expr));
+}
+
+/// What `e`, a primitive, lies in where it is read through a view or a call marked `in`:
+/// `at(mut xs)`, `m.at(k)`, or an item or a field of one, as `xs[1..][0]`. Null for a
+/// value read at a path of its own, or none.
+fn turnWithin(c: *Checker, e: *const ast.Expr) ?[]const Within {
+    const inner = stripParens(e);
+    if (viewOf(c, inner)) |ws| return ws;
+    if (c.views.turn_within.get(inner)) |x| return x.lies;
+    const root = rootOf(inner);
+    if (root == inner) return null;
+    if (viewOf(c, root)) |ws| return ws;
+    return if (c.views.turn_within.get(root)) |x| x.lies else null;
+}
+
+/// `heldPaths` of `g`, whose value lies in `view` where it is one.
+fn pathsHeld(c: *Checker, g: Given, view: ?[]const Within) ![]const Path {
+    if (view) |ws| {
         var out: std.ArrayList(Path) = .empty;
         for (ws) |w| if (w == .place) {
             var p = w.place;
@@ -378,7 +415,7 @@ pub fn heldPaths(c: *Checker, g: Given) ![]const Path {
             try out.append(c.arena, p);
         };
         if (out.items.len > 0) return out.items;
-    };
+    }
     // A part of a place borrowed with `mut` or `->`, as `mut xs[1..]`, holds the place.
     var place = stripParens(g.expr);
     while (place.kind == .slice) place = stripParens(place.kind.slice.object);
@@ -2034,7 +2071,7 @@ pub fn viewReturn(c: *Checker, r: ast.Return, e: *const ast.Expr, ret: Type, k: 
 /// fields of one value don't. A primitive that is only read is copied before the
 /// call, and meets nothing, unless `in` names its parameter; so is plain data given
 /// with `own`, a parameter `in` can't name. Returns whether it reported one.
-pub fn givenTwice(c: *Checker, e: *const ast.Expr, sig: Signature, given: []const Given) !bool {
+pub fn givenTwice(c: *Checker, e: *const ast.Expr, sig: Signature, given: []Given) !bool {
     for ([_]Hold{ .own, .write }) |first| for (given, 0..) |a, ka| {
         if (a.hold != first) continue;
         const paths_a = try heldPaths(c, a);
@@ -2043,8 +2080,20 @@ pub fn givenTwice(c: *Checker, e: *const ast.Expr, sig: Signature, given: []cons
             const paths_b = try heldPaths(c, b);
             const path_b = for (paths_b) |p| {
                 if (placesMeet(c, path_a, p)) break p;
-            } else continue;
-            if (b.hold == .read and !b.view) if (pathType(c, path_b)) |t| if (c.primitive(t)) continue;
+            } else {
+                // A primitive a call hands out in a place, as `at(mut xs)`, is read
+                // there at its turn, and copied.
+                if (b.hold == .read and !b.view) if (b.type) |t| if (c.primitive(t) and turnWithin(c, b.expr) != null) {
+                    for (try turnPaths(c, b)) |p| if (placesMeet(c, path_a, p)) {
+                        given[kb].copied_at_turn = true;
+                    };
+                };
+                continue;
+            };
+            if (b.hold == .read and !b.view) if (pathType(c, path_b)) |t| if (c.primitive(t)) {
+                given[kb].copied_at_turn = true;
+                continue;
+            };
             // A raw pointer `ptr::call` gives C where it lies is copied at its turn, as C
             // receives it: `ptr::call(r.on_full, mut r, r.ctx)` (design/c-abi.md, Calling C).
             if (b.hold == .read and !b.view and std.mem.indexOfScalar(*const ast.Expr, c.pointers.in_place.items, stripParens(b.expr)) != null) continue;
@@ -2273,7 +2322,18 @@ pub const Reader = union(enum) {
 /// `borrowed_log` before the operands were evaluated. Returns whether it reported one.
 pub fn laterUse(c: *Checker, e: *const ast.Expr, g: Given, mark: usize, by: Reader) !bool {
     if (c.flow.dead) return false;
-    for (try heldPaths(c, g)) |p| if (try laterUseOf(c, e, g, p, mark, by)) return true;
+    for (try heldPaths(c, g)) |p| if (try laterUseOf(c, e, g, p, mark, by, true)) return true;
+    return false;
+}
+
+/// Whether `laterUse` would find a later operand that moves or changes what `g`, an
+/// operand only read, reads, without reporting it: where `g` is a primitive, copied at
+/// its turn, the call or operator reads that copy, and a read-only formal that would
+/// read where it lies takes the copy (`C.Expr.Intent.copied_at_turn`).
+pub fn laterChanges(c: *Checker, e: *const ast.Expr, g: Given, mark: usize) !bool {
+    std.debug.assert(g.hold == .read);
+    if (c.flow.dead) return false;
+    for (try turnPaths(c, g)) |p| if (try laterUseOf(c, e, g, p, mark, .call, false)) return true;
     return false;
 }
 
@@ -2340,7 +2400,7 @@ fn separateFields(c: *Checker, found: Path, borrowed: Path) !bool {
 }
 
 /// `laterUse` for `p`, one place `g` holds.
-fn laterUseOf(c: *Checker, e: *const ast.Expr, g: Given, p: Path, mark: usize, by: Reader) !bool {
+fn laterUseOf(c: *Checker, e: *const ast.Expr, g: Given, p: Path, mark: usize, by: Reader, report: bool) !bool {
     const i = p.local orelse return false;
     const l = c.locals.items[i];
     // Where a place borrowed with `mut` is found, for `separateFields`: a place a call
@@ -2349,7 +2409,7 @@ fn laterUseOf(c: *Checker, e: *const ast.Expr, g: Given, p: Path, mark: usize, b
     const found_path = if (g.hold == .write) @import("places.zig").callPlace(c, g.expr) orelse
         (if (p.via == null) p else Path{ .local = null, .text = p.text }) else p;
     // A view is named as itself, and as a view of the place it lies in.
-    const whole = if (p.via) |v| try c.print("`{s}`, a view of `{s}`", .{ v, p.text }) else try c.print("`{s}`", .{p.text});
+    const whole = if (!report) "" else if (p.via) |v| try c.print("`{s}`, a view of `{s}`", .{ v, p.text }) else try c.print("`{s}`", .{p.text});
     // A literal whose parts the call borrows holds `p` from the part that lies in it on,
     // as the call holds a name from its argument on: a later part of the literal that
     // changes it or takes it is a later argument, as in `f([s, take(s)])`.
@@ -2443,10 +2503,12 @@ fn laterUseOf(c: *Checker, e: *const ast.Expr, g: Given, p: Path, mark: usize, b
             if (!later.within(x.at, held_from, e)) continue;
             if (!placesMeet(c, p, x.path)) continue;
             if (try separateFields(c, p, x.written)) continue;
+            if (!report) return true;
             const changed = try c.print("`{s}`", .{x.written.text});
             const it = if (std.mem.eql(u8, whole, changed)) "it" else whole;
             // Of a literal whose parts the call borrows, the fix copies the part that lies in `p`.
-            const copied_type = if (borrowed_part) |lp| lp.type else if (p.via != null) g.type else pathType(c, p);
+            // A primitive a call marked `in` gives is copied as itself, not as the slice it is borrowed as.
+            const copied_type = if (borrowed_part) |lp| lp.type else if (c.views.turn_within.get(stripParens(g.expr))) |tw| tw.type else if (p.via != null) g.type else pathType(c, p);
             // Plain data is copied without a word, so its copy is bound on a line before.
             const plain = if (copied_type) |t| !c.moves(t) else false;
             const outer = if (borrowed_part) |lp| lp.expr else parenAround(e, g.expr);
@@ -2482,6 +2544,7 @@ fn laterUseOf(c: *Checker, e: *const ast.Expr, g: Given, p: Path, mark: usize, b
         }
         return false;
     };
+    if (!report) return true;
     const m = found.move;
     const reported = c.diags.items.items.len;
     defer c.causedBy(reported, m);

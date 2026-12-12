@@ -1801,6 +1801,7 @@ pub const Checker = struct {
     pub const inFix = @import("checker/views.zig").inFix;
     pub const inBorrowedPlace = @import("checker/views.zig").inBorrowedPlace;
     pub const laterUse = @import("checker/views.zig").laterUse;
+    pub const laterChanges = @import("checker/views.zig").laterChanges;
     pub const borrowArg = @import("checker/views.zig").borrowArg;
     pub const borrowFirst = @import("checker/views.zig").borrowFirst;
     pub const mutArgFix = @import("checker/views.zig").mutArgFix;

@@ -150,6 +150,11 @@ pub const Boundary = struct {
     /// operand (which need not have a statically known backing place).
     select: ?enum { home, operand } = null,
     write_back: bool = false,
+    /// A primitive read through a place that another argument changes or frees, or an
+    /// earlier `mut` one changes in the call: the checker let the call go because a
+    /// primitive is copied at its turn, so a formal that would read it where it lies
+    /// reads a copy made then.
+    copied_at_turn: bool = false,
     /// Authorizes a call-scoped home when the operand has no place. An `in`
     /// result may borrow the original backing carried by a copied descriptor,
     /// never bytes in the argument home itself.

@@ -1722,7 +1722,7 @@ pub const Expr = struct {
         index: u32,
     };
 
-    pub const Intent = packed struct(u8) {
+    pub const Intent = packed struct(u16) {
         /// Backing and item transfer for an owning slice formal.
         items: enum(u2) { snapshot, array, list, forward } = .snapshot,
         /// Delivery at the checked return or yield edge.
@@ -1734,6 +1734,12 @@ pub const Expr = struct {
         take: bool = false,
         /// The backing field read confined to a checked run take's address.
         run_base: bool = false,
+        /// A primitive operand that another operand of its call or comparison changes or
+        /// frees, or an earlier `mut` one changes in the call: it was let go because a
+        /// primitive is copied at its turn, so a read-only formal that would read it where
+        /// it lies reads that copy.
+        copied_at_turn: bool = false,
+        _: u7 = 0,
     };
 
     /// A literal part of a folded constant. A record carries the active arm

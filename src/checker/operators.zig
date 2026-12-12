@@ -2833,7 +2833,12 @@ pub fn binary(c: *Checker, e: *const ast.Expr, op: ast.BinOp, op_start: u32, l: 
     // As a call's argument: a primitive is copied as it is evaluated, before the right
     // side runs; anything else, plain data too, is read where it is, which the right
     // side may have changed or freed.
-    if (!c.primitive(lt) and try c.laterUse(e, .read(l, lt), mark, .{ .op = op })) return c.err_expr;
+    if (!c.primitive(lt)) {
+        if (try c.laterUse(e, .read(l, lt), mark, .{ .op = op })) return c.err_expr;
+    } else if (op.isComparison() and c.table.export_facts and lhs.? != c.err_expr and try c.laterChanges(e, .read(l, lt), mark))
+        // `testing::expect(a == b)` gives a comparison's sides to a generic helper
+        // (`expect.zig`), whose formal reads the copy.
+        lhs.?.intent.copied_at_turn = true;
     if (ast.Operator.comparison(op)) |form| {
         // Runs use the same element-wise plan as equality in fields and keys. This
         // also keeps the byte comparison for strings and runs of bytes.

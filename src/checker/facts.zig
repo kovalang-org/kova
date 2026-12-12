@@ -1114,6 +1114,7 @@ const Builder = struct {
                     .input = input,
                     .destination = .{ .mode = mode },
                     .write_back = arg.intent.write_back,
+                    .copied_at_turn = arg.intent.copied_at_turn,
                     .borrow_group = if (task) |spawn| @fromBackingInt(spawn.group) else null,
                     .materialize_argument = can_materialize and needs_copy,
                     .borrow_result = if (result_borrows_input) result_id else null,

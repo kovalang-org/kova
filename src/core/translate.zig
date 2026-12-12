@@ -2606,7 +2606,7 @@ const Translate = struct {
     fn callArgument(t: *Translate, id: F.OccId, ordinal: u32, arg: *const C.Expr, dest: F.ValueTypeId, lanes: []G.Value, direct: bool) Error!usize {
         const table = t.cursor.body;
         const row = t.cursor.boundary(id, ordinal);
-        const copied = V.copiedArgumentType(t.p.module.types, table, row, dest);
+        const copied = V.copiedArgumentType(t.p.module.types, row, dest);
         const requested = if (copied != null) null else V.borrowedArgumentType(t.p.module.types, table, row, dest);
         const input = try t.exprTo(arg, requested);
         if (dest.mode == .callback) {

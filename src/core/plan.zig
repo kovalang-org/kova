@@ -3343,7 +3343,7 @@ const Scan = struct {
             }
             return;
         }
-        if (V.copiedArgumentType(types, s.cursor.body, row, dest)) |stored| {
+        if (V.copiedArgumentType(types, row, dest)) |stored| {
             if (!V.installs(types, stored, fact.type) or (formal != .address and !V.installs(types, dest, stored)))
                 try s.gap(id, "argument copy layout");
             return;
