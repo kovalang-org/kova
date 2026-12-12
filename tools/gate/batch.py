@@ -605,7 +605,7 @@ STAGES = (
     ('Lanes, longest first', ('matrix', 'ownership-fuzz', 'value-fuzz', 'facts-matrix', 'release-compile',
                               'core', 'native-probes', 'facts-probes', 'release-units', 'facts', 'cases',
                               'cases-diagnostics', 'sanitized-runtime', 'written-static', 'checking-heap',
-                              'core-acceptance', 'core-lox', 'test-slow', 'incremental', 'hand-probes', 'tls-suites', 'native-accept',
+                              'core-acceptance', 'core-lox', 'test-slow', 'incremental', 'check-cache', 'hand-probes', 'tls-suites', 'native-accept',
                               'linux-arm64', 'linux-arm64-16k', 'macos-arm64', 'bench', 'difftest', 'check-docs', 'facts-value',
                               'runtime-conformance')),
 )
@@ -803,6 +803,7 @@ def plan(cfg, support):
                            + ('' if here == 'macos-arm64' else '; an unreachable Mac fails it'))
     for lane, why in (
             ('incremental', 'body keys against result hashes over pairs of trees'),
+            ('check-cache', 'development checks of every case: cold, verify every hit, reuse'),
             ('release-compile', 'ordinary release compilations, chunks of 24'),
             ('core-acceptance', 'executed shape probes in both tiers'),
             ('core-lox', 'frozen Lox inputs on core and LLVM'),
@@ -940,7 +941,7 @@ def prerequisites(lane, *, full):
     if lane == 'kova-check':
         needed.add('debug-units')
     if (needed & {'case-containment', 'threaded-fixture', 'case-classes'} or lane in (
-            'difftest', 'native-probes', 'native-accept', 'bench', 'tls-suites', 'incremental', 'hand-probes', 'ownership-fuzz',
+            'difftest', 'native-probes', 'native-accept', 'bench', 'tls-suites', 'incremental', 'check-cache', 'hand-probes', 'ownership-fuzz',
             'value-fuzz', 'matrix', 'core', 'core-acceptance', 'core-lox', 'facts-matrix', 'facts-value')):
         needed.add('release-build')
     return needed
@@ -1126,7 +1127,7 @@ def batch(g):
             raise ValueError('Zig format check failed')
 
     scope, diag, changed = set(), set(), set()
-    if runs.intersection((*CASE_LANES, 'kova-check', 'case-classes')):
+    if runs.intersection((*CASE_LANES, 'kova-check', 'check-cache', 'case-classes')):
         scope = case_names(git('ls-files', '-z', '--', 'tests/cases/'))
         if not scope:
             raise ValueError('no cases in the checkout')
@@ -1165,6 +1166,7 @@ def batch(g):
                                install=('kova', 'cases'), clean_prefix=True, units=True),
         'python-tests': partial(python_tests, g),
         'kova-check': partial(kova_check, g, debug, scope),
+        'check-cache': partial(kova_check, g, prefix, scope, 'check-cache'),
         # The builds share the install folder, emptied before they start.
         'release-build': partial(zig, 'release-build', 'install', 'cases-runner', install=('kova', 'cases')),
         'threaded-fixture': partial(zig, 'threaded-fixture', 'kova-threads', install=('kova-threads',)),
@@ -1344,11 +1346,21 @@ def dispatch(g, jobs, needs, stops):
         raise errors[0]
 
 
-def kova_check(g, debug, scope):
-    """`kova check` of every selected case, on the Debug kova: no code generation, nothing run."""
-    lane = 'kova-check'
+def kova_check(g, prefix, scope, lane='kova-check'):
+    """Check each case against its snapshot, or compare warm development checks with cold."""
     g.start(lane)
-    runner, kova = debug / 'bin/cases', debug / 'bin/kova'
+    runner, kova = prefix / 'bin/cases', prefix / 'bin/kova'
+    env = {}
+    if lane == 'check-cache':
+        probe = g.run(lane, 'store', [sys.executable, ROOT / 'tools/incremental/replay_pairs.py',
+                                      'cache-probe', '--kova', kova])
+        if not probe.errors() and 'skip check cache: compiler built without the body store' in probe.summary:
+            g.skip(lane, 'compiler built without the body store')
+            return True
+        if probe.errors() or 'check cache: linked' not in probe.summary:
+            g.finish(lane, probe.errors() or ['missing body store confirmation'])
+            return False
+        env = {'KOVA_INTERNAL_CHECK_CACHE': '1', 'KOVA_INTERNAL_CONTAIN': '1'}
     step = g.run(lane, 'containment', [runner, '--check-cgroups'])
     failures = step.errors() or ([] if 'cases: cgroup v2 containment ready' in step.summary
                                  else ['missing cgroup v2 containment confirmation'])
@@ -1356,7 +1368,7 @@ def kova_check(g, debug, scope):
         receipt = g.artifacts / lane / 'cases.jsonl'
         step = g.run(lane, 'run', [runner, kova, g.root / 'tests/cases', f'--jobs={CASE_JOBS}',
                                    f'--report={receipt}', '--mode=check'],
-                     kind='cases', suite_cap=True, evidence=(receipt,))
+                     kind='cases', suite_cap=True, evidence=(receipt,), env=env)
         rows = {}
         try:
             rows = case_rows(receipt, scope)

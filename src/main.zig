@@ -449,7 +449,27 @@ pub fn run(arena: Allocator, io: Io, env: *std.process.Environ.Map, out: *Io.Wri
     const release = opts.release;
     const runtime: NativeRuntime = if (opts.checked_heap) .checked_heap else if (opts.sanitize != .none) .{ .sanitized = opts.sanitize } else .plain;
     const input = opts.path orelse ".";
-    const dump = @import("result_hashes.zig").active;
+    const hashes = @import("result_hashes.zig");
+    const prior = hashes.active;
+    var local: hashes.State = .{ .a = arena, .contain = true };
+    var db = @import("body_store.zig").Store.forBuild(arena, io, env, cmd != .check or release or opts.fresh or opts.codes != null or opts.internals.items.len != 0 or runtime == .sanitized);
+    defer db.close();
+    if (db.handle != null) {
+        const state = prior orelse &local;
+        hashes.active = state;
+        state.store_handle = &db;
+        state.contain = true;
+        @import("parser.zig").collect_identifiers = true;
+    }
+    defer {
+        if (env.contains("KOVA_INTERNAL_CACHE_STATS")) {
+            const stats = db.stats();
+            std.debug.print("check cache: linked={} gets={d} hits={d} written={d}\n", .{ @import("cache_options").body_store, stats.gets, stats.hits, stats.written });
+        }
+        if (prior) |state| state.store_handle = null;
+        hashes.active = prior;
+    }
+    const dump = hashes.active;
     const override = opts.std_dir orelse if (dump != null and dump.?.dumping) env.get("KOVA_INTERNAL_STD") else null;
     const std_texts = if (override) |d| try readStd(arena, io, d) else &carried_texts;
     if (dump) |s| if (override != null) {

@@ -20,6 +20,7 @@ const diag = @import("../diag.zig");
 const C = @import("../checked.zig");
 const checked_walk = @import("../checked_walk.zig");
 const instances = @import("../instances.zig");
+const RootKey = @import("../facts.zig").BodyKey.Root;
 const Type = C.Type;
 const Unit = @import("../checker.zig").Unit;
 const Unchecked = @import("../checker.zig").Unchecked;
@@ -436,7 +437,7 @@ pub fn instantiate(arena: Allocator, table: *const Table, functions: *std.ArrayL
             const errors = m.table.list.diags.items.items.len;
             const source = if (m.sources) |sources| sources[i] else C.functionRow(m.functions.items, i).body;
             // The checker can still mark the non-generic hash helpers reached after this pass.
-            const body = try m.walkBody(source, m.emit, &.empty);
+            const body = try m.declaredBody(.{ .ordinal = @intCast(i) }, source);
             m.recording = true;
             if (body == .copied) C.functionRow(m.functions.items, i).body = body.copied;
             try m.needs(C.functionRow(m.functions.items, i).*, body.formats());
@@ -976,6 +977,13 @@ pub fn instantiate(arena: Allocator, table: *const Table, functions: *std.ArrayL
             }
         };
 
+        fn declaredBody(m: *@This(), root: RootKey, b: C.Body) !Walked {
+            if (@import("../result_hashes.zig").active) |state| if (state.cache) |cache| {
+                if (try cache.replay(root, m)) return .{ .validated = b.formats };
+            };
+            return m.walkBody(b, m.emit, &.empty);
+        }
+
         fn walkBody(m: *@This(), b: C.Body, materialize: bool, defaults: *const instances.DefaultBindings) !Walked {
             if (materialize) {
                 const instance = if (m.instance) |x| x.index else @import("../facts.zig").BodyKey.template;
@@ -1019,7 +1027,7 @@ pub fn instantiate(arena: Allocator, table: *const Table, functions: *std.ArrayL
         defer if (observation) |watcher| watcher.end();
         m.marks.active = t.c_call_mark != null;
         const errors = table.list.diags.items.items.len;
-        const body = try m.walkBody(t.body, emit, &.empty);
+        const body = try m.declaredBody(.{ .ordinal = @intCast(i), .test_ = true }, t.body);
         if (body == .copied) t.body = body.copied;
         try m.recordErrors(errors, unchecked.test_erred[i]);
         if (validate_marks) test_edges[i] = try m.marks.take();

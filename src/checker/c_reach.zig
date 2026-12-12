@@ -160,7 +160,7 @@ fn addHeld(arena: Allocator, seen: *std.AutoArrayHashMapUnmanaged(Node, void), t
     } else if (b.namedIndex()) |i| try seen.put(arena, .{ .held = i }, {});
 }
 
-fn hasCall(body: C.Body) bool {
+pub fn hasCall(body: C.Body) bool {
     if (body.foreign_call != null) return true;
     for (body.anons) |a| if (hasCall(a.body)) return true;
     return false;

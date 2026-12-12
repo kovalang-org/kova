@@ -2610,6 +2610,15 @@ pub fn checkAndPublishBody(
     // Reuse backing for ordinary bodies without retaining an outlier's working set.
     defer body_scratch.reset(1024 * 1024);
     const scratch = body_scratch.allocator();
+    const hashes = @import("../result_hashes.zig");
+    // Templates need the actual checked tree for substitution. Deferred and
+    // generated bodies can also use private specialization hooks.
+    const cache = if (!file.src.in_std and diags != table.list.diags and (sig == null or (sig.?.type_params.len == 0 and sig.?.pair == null)))
+        if (hashes.active) |state| state.cache else null
+    else
+        null;
+    if (cache) |db| if (try db.lookup(root, file, start)) |hit| return hit;
+    const typed = if (file.typed) |t| t.entries.items.len else 0;
     var job: @import("type_job.zig").Job = .{ .scratch = scratch };
     var type_diags: diag.List = .{ .arena = arena };
     var local: Types = undefined;
@@ -2617,15 +2626,23 @@ pub fn checkAndPublishBody(
     defer workspace.list = local.list;
     const live = table.list.diags;
     // A deferred body used one stream for both kinds of error; keep that order.
-    const observation = try @import("../result_hashes.zig").watch(if (root.test_) .{ .test_body = root.ordinal } else .{ .function = root.ordinal }, "check");
-    defer if (observation) |watcher| watcher.end();
-    const errors_before = diags.items.items.len;
-    const warnings_before = warnings.items.items.len;
-    const result = try checkBody(arena, scratch, facts_rows, if (diags == live) &type_diags else diags, warnings, file, &view, root, sig, params, test_io, stmts, end, start, close, test_decl, header);
-    try job.publish(&local, table);
-    try live.items.appendSlice(live.arena, type_diags.items.items);
-    if (observation) |watcher| {
-        if (diags.items.items.len > errors_before or warnings.items.items.len > warnings_before or type_diags.items.items.len != 0) try watcher.diagnosed();
+    const observation = try hashes.watch(if (root.test_) .{ .test_body = root.ordinal } else .{ .function = root.ordinal }, "check");
+    const result = checked: {
+        defer if (observation) |watcher| watcher.end();
+        const errors_before = diags.items.items.len;
+        const warnings_before = warnings.items.items.len;
+        const fresh = try checkBody(arena, scratch, facts_rows, if (diags == live) &type_diags else diags, warnings, file, &view, root, sig, params, test_io, stmts, end, start, close, test_decl, header);
+        try job.publish(&local, table);
+        try live.items.appendSlice(live.arena, type_diags.items.items);
+        if (observation) |watcher| {
+            if (diags.items.items.len > errors_before or warnings.items.items.len > warnings_before or type_diags.items.items.len != 0) try watcher.diagnosed();
+        }
+        break :checked fresh;
+    };
+    if (cache) |db| {
+        const clean = diags.items.items.len == 0 and warnings.items.items.len == 0 and type_diags.items.items.len == 0 and
+            (file.typed == null or file.typed.?.entries.items.len == typed) and job.headers.count() == 0 and local.defaults.uses.count() == 0;
+        try db.record(root, file, start, close, result, job.function_values.items, clean, scratch);
     }
     return result;
 }

@@ -334,6 +334,27 @@ def holes():
 }
 """,
     }
+    # A public return type the caller can name only after the manifest edit.
+    app = TOML.format('shop') + '\n[deps]\napi = { path = "../api" }\n'
+    util = 'util = { path = "../util" }\n'
+    caller = {
+        'pkg/kova.toml': app,
+        'pkg/src/main.kova': 'import api\n\nfn main() u8 {\n    let t = api::make()\n    return u8.wrap(t.a)\n}\n',
+    }
+    private = {
+        **caller,
+        'api/kova.toml': TOML.format('api'),
+        'api/src/api.kova': H2_B.format('api::util').replace('fn make', 'pub fn make'),
+        'api/src/util/util.kova': H2_OLD,
+    }
+    transitive = {
+        **caller,
+        'api/kova.toml': TOML.format('api') + '\n[deps]\n' + util,
+        'api/src/api.kova': H2_B.format('util').replace('fn make', 'pub fn make'),
+        'util/kova.toml': TOML.format('util'),
+        'util/src/util.kova': H2_OLD,
+    }
+
     one = lambda text, name="shop": {"pkg/kova.toml": TOML.format(name), "pkg/src/main.kova": text}
     array = H7_MAIN.replace('List<kinds::P>', 'List<[2]kinds::P>').replace('xs->push(p)', 'xs->push([p, p])')
     h7 = lambda extra, extra_make, main=H7_MAIN: {
@@ -349,6 +370,8 @@ def holes():
         "H5a": (one(PICK.format("")), one(PICK.format("    // one\n\n    // two\n")), ["build"]),
         "H6": (one(H6.format("missing(1)")), one(H6.format("1")), ["build"]),
         "inferred-import": (inferred(""), inferred(" as other"), ["build"]),
+        "public-import": (private, {**private, 'api/kova.toml': TOML.format('api') + 'public = ["util"]\n'}, ["check"]),
+        "direct-import": (transitive, {**transitive, 'pkg/kova.toml': app + util}, ["check"]),
         "early-error": (one(H6.format("1") + "\nfn bad() Bad {\n    return 1\n}\n"), one(H6.format("1")), ["build"]),
         "format": (one(WITNESS.replace("side: 2", "side:2")), one(WITNESS), ["build"]),
         "optional-default": (one(OPTIONAL_DEFAULT), one(OPTIONAL_DEFAULT.replace("= 1,", "= 2,")), ["build"]),

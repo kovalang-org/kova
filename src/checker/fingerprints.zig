@@ -317,6 +317,9 @@ const Walker = struct {
             if (v.package) |p| {
                 try w.walk([]const u8, p.name);
                 try w.walk([]const u8, p.version);
+                // A typed local may need to import a return type's module
+                // even when no token of the caller names it.
+                try w.walk(bool, p.exports(v.module));
             } else w.int(0);
             return;
         }
@@ -993,6 +996,10 @@ pub fn build(arena: Allocator, table: *const Table, units: []const Unit, files: 
         if (src.package) |p| {
             prefix.add(p.name);
             prefix.add(p.version);
+            // Only direct dependencies can supply a typed local's import.
+            prefix.add(&.{@intFromBool(p.dep)});
+            prefix.add(std.mem.asBytes(&p.deps.len));
+            for (p.deps) |dep| prefix.add(dep);
         }
         prefix.add(src.module);
         prefix.add(src.name);

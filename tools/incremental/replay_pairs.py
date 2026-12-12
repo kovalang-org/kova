@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from itertools import combinations
 from pathlib import Path
 import random
+import re
 import shutil
 import subprocess
 import tarfile
@@ -44,7 +45,7 @@ def witness(case, before, after):
             if not any(r.name.endswith(':size') and r.edits for r in dump.rows.values()):
                 raise RuntimeError('diagnostic retry lost the pending insertion in size')
         return
-    if case in ('format', 'inferred-import'):
+    if case in ('format', 'inferred-import', 'public-import', 'direct-import'):
         edited, clean = (before, after) if case == 'format' else (after, before)
         if not any(r.name.endswith(':main') and r.edits for r in edited.rows.values()):
             raise RuntimeError(f'{case}: missing edit in main')
@@ -203,9 +204,31 @@ def commits(args):
         yield revision, results.compare(*pair)
 
 
+def cache_probe(kova):
+    """Require actual hits before a verify sweep can count as coverage."""
+    with tempfile.TemporaryDirectory() as tmp:
+        env = dict(os.environ, XDG_CACHE_HOME=tmp, KOVA_CACHE='1', KOVA_INTERNAL_CACHE_STATS='1',
+                   KOVA_INTERNAL_CONTAIN='1')
+        src = Path(tmp) / 'test.kova'
+        for mode, value in [('prime', 1), ('verify', 2), ('reuse', 2)]:
+            # A callee's body isn't part of the caller's key.
+            src.write_text(f'fn answer() u32 {{\n    return {value}\n}}\n\npub fn read() u32 {{\n    return answer()\n}}\n')
+            env['KOVA_CACHE_VERIFY'] = '1' if mode == 'verify' else '0'
+            p = subprocess.run([kova, 'check', src.name], cwd=tmp, env=env, capture_output=True, text=True, timeout=60)
+            if p.returncode or p.stdout:
+                raise RuntimeError(f'{mode}: {p}')
+            if mode == 'prime' and 'check cache: linked=false' in p.stderr:
+                print('skip check cache: compiler built without the body store')
+                return
+            hit = re.fullmatch(r'check cache: linked=true gets=2 hits=(\d+) written=(\d+)\n', p.stderr)
+            if not hit or tuple(map(int, hit.groups())) != {'prime': (0, 2), 'verify': (1, 1), 'reuse': (2, 0)}[mode]:
+                raise RuntimeError(f'{mode}: {p.stderr}')
+    print('check cache: linked')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('mode', choices=('fixed', 'mutations', 'commits', 'suite'))
+    parser.add_argument('mode', choices=('fixed', 'mutations', 'commits', 'suite', 'cache-probe'))
     parser.add_argument('--kova', type=Path, required=True)
     parser.add_argument('--pkg', type=Path, default=Path('bench/lox/kova'))
     parser.add_argument('--std', type=Path, help='mutate this std instead of the package')
@@ -214,9 +237,11 @@ def main():
     parser.add_argument('--n', type=int, default=100)
     parser.add_argument('--seed', type=int, default=2)
     parser.add_argument('--workers', type=int, default=1)
-    parser.add_argument('--form', choices=('test', 'build', 'run'), default='build')
+    parser.add_argument('--form', choices=('test', 'build', 'run', 'check'), default='build')
     args = parser.parse_args()
     args.kova = args.kova.resolve()
+    if args.mode == 'cache-probe':
+        return cache_probe(args.kova)
     total = stale = hits = 0
 
     def check(pairs):

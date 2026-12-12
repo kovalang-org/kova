@@ -35,6 +35,8 @@ pub const State = struct {
     outside: u64 = 0,
     std_key: ?store.Key = null,
     keys: ?fp.Keys = null,
+    store_handle: ?*@import("body_store.zig").Store = null,
+    cache: ?*@import("checker/check_cache.zig").Cache = null,
     recipes: image.NameMap(fp.Body) = .empty,
     operators: image.NameMap(std.ArrayList(store.Key)) = .empty,
     files: std.StringHashMapUnmanaged([]const Span) = .empty,
@@ -199,7 +201,7 @@ pub const Scope = struct {
         if (w.missed == 0) return;
         const s = w.s;
         const body = w.id.get(&s.keys.?);
-        if (s.outside < 100) std.debug.print("outside {s} {s} {t}: {t} {?d} ({d} reads)\n", .{ w.phase, body.label orelse "generated", w.id, w.first_kind, w.first_index, w.missed });
+        if ((s.store_handle == null or s.dumping or s.store_handle.?.verify) and s.outside < 100) std.debug.print("outside {s} {s} {t}: {t} {?d} ({d} reads)\n", .{ w.phase, body.label orelse "generated", w.id, w.first_kind, w.first_index, w.missed });
         s.outside += w.missed;
         body.publishable = false;
         if (body.label) |l| _ = s.by_label.remove(l);

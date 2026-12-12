@@ -630,7 +630,18 @@ pub fn check(arena: Allocator, input: []const Unit, std_modules: []const []const
     for (const_used, table.consts.all()) |*u, ct| u.* = ct.used;
     if (purpose == .fast and hasError(diags.items.items[start..])) return null;
 
-    if (@import("result_hashes.zig").active) |dump| try dump.begin(arena, table, units, files, options.target);
+    const audit = @import("result_hashes.zig").active;
+    var cache: @import("checker/check_cache.zig").Cache = undefined;
+    if (audit) |dump| {
+        try dump.begin(arena, table, units, files, options.target);
+        if (purpose == .fast and !options.emit and !hasError(diags.items.items)) if (dump.store_handle) |db| {
+            cache = try .init(arena, db, &dump.keys.?);
+            dump.cache = &cache;
+        };
+    }
+    defer if (audit) |dump| {
+        dump.cache = null;
+    };
 
     // Pass 2: the bodies.
     // `std`'s bodies wait until they are reached (`Unchecked`).
@@ -1048,6 +1059,7 @@ pub fn check(arena: Allocator, input: []const Unit, std_modules: []const []const
     try @import("checker/type_sizes.zig").report(arena, diags, table.types(), table.decls, types);
     if (purpose == .errors) return null;
     if (purpose == .fast and hasError(diags.items.items[start..])) return null;
+    if (audit) |dump| if (dump.cache) |summaries| try summaries.publish(diags.items.items);
     if (!options.emit) return null;
     for (table.allTypes(), types, 0..) |s, *out, i| {
         if (!s.open) out.identity = try body_identity.concreteType(arena, table.types(), .ofNamed(@intCast(i)));

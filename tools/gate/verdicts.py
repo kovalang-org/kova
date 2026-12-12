@@ -7,7 +7,7 @@ import re
 
 # The lines of a command's log that REPORT.md and test.py's receipts show verbatim.
 SUMMARY = re.compile(
-    r'^\s*(?:Build Summary:|native-probes:|incremental:|'
+    r'^\s*(?:Build Summary:|native-probes:|incremental:|check cache:|'
     r'(?:checked-heap |sanitized-runtime |written-static |release-compile |check )?cases:|'
     r'written-static actions:|[\w-]+ (?:outcomes|runs): \d+ passed|[a-z]+-[a-z0-9_]+ cases: \d+|target (?:cases|host|ratchet|probes|units|tls-suites|times):|'
     r'facts census:|CLI smoke:|difftest:|\{"summary":|wycheproof:|x509_diff:|limbo:|openssl:|bogo:|'

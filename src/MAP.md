@@ -82,6 +82,7 @@ See [README](README.md) for the pipeline and entry points.
 - [`c_reach.zig`](checker/c_reach.zig) — Track which checked bodies reach C so a declaration marked `#c` can be rejected if it never does.
 - [`c_structs.zig`](checker/c_structs.zig) — C structs and unions (design/c-abi.md, C structs, unions and function pointers): a struct or union of a package's `c.h`, named `c::struct_timespec`, `c::union_sigval` or by its typedef, `c::div_t`, is a type of the module, made the first time it is named (see `recordType`), whose fields are C's, any word after the `.`, a reserved word included.
 - [`calls.zig`](checker/calls.zig) — Calls: calls and their arguments, method calls, module paths, `std::ptr` and `std::mem`.
+- [`check_cache.zig`](checker/check_cache.zig) — Development checks only.
 - [`concurrency.zig`](checker/concurrency.zig) — Concurrency: `lock`, `taskgroup`, `spawn`, what tasks borrow, channels.
 - [`declarations.zig`](checker/declarations.zig) — Pass 1 and the body driver: imports, `Resolver`, `collect`, signatures, `main`'s and tests' parameters, `checkBody`.
 - [`declared_operators.zig`](checker/declared_operators.zig) — Declarations and exact-match resolution for operators on named values.
