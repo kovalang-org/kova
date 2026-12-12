@@ -225,7 +225,7 @@ test "counts words" (sim: testing::World) {
     var words = try fs::FileWriter.open("words.txt", fs::IfExists.Truncate, io)
     try words->write("b a b\n", io)  // read-only io; the simulated disk grows
     try run(["wordfreq", "words.txt", "5"], io)
-    testing::expect_equal(sim.stdout(), "…")  // an owned copy
+    testing::expect(sim.stdout() == "…")  // an owned copy
 }
 ```
 

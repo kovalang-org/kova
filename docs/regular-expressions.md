@@ -72,15 +72,12 @@ test "whole and part" {
     let number: regex::Regex = regex::Regex.new(r"\d+")
     testing::expect(!number.matches_whole("v12"))
     testing::expect(number.found_in("v12"))
-    testing::expect_equal(
-        number.first_match("v12, 7"),
-        regex::Match{ text: "12", start: 1, end: 3 },
-    )
+    testing::expect(number.first_match("v12, 7") == regex::Match{ text: "12", start: 1, end: 3 })
     var found: List<String> = List<String>.new()
     for m in number.all_matches("1 22 333") {
         found->push(m.text.clone())
     }
-    testing::expect_equal(found.join(","), "1,22,333")
+    testing::expect(found.join(",") == "1,22,333")
 }
 ```
 
@@ -104,15 +101,15 @@ test "groups by name" {
     if hit == null {
         panic("not a version")
     }
-    testing::expect_equal(hit.group("major"), "1")
-    testing::expect_equal(hit.group("minor"), "20")
+    testing::expect(hit.group("major") == "1")
+    testing::expect(hit.group("minor") == "20")
     let patch: ?String = hit.optional("patch")
     testing::expect(patch == null)
     var majors: List<String> = List<String>.new()
     for m in version.all_groups("1.2 and v3.4.5") {
         majors->push(m.group("major").clone())
     }
-    testing::expect_equal(majors.join(","), "1,3")
+    testing::expect(majors.join(",") == "1,3")
 }
 ```
 
@@ -132,8 +129,8 @@ test "replacements from groups, and a count" {
     let iso: String = date.replace_all_with(text, fn(m: regex::Groups, out: mut String) {
         out->append("${m.group("y")}-${m.group("m")}-${m.group("d")}")
     })
-    testing::expect_equal(iso, "from 2026-02-01 to 2026-04-03")
-    testing::expect_equal(date.replace_all(text, "<date>"), "from <date> to <date>")
+    testing::expect(iso == "from 2026-02-01 to 2026-04-03")
+    testing::expect(date.replace_all(text, "<date>") == "from <date> to <date>")
 
     var out: String = ""
     var kept: usize = 0
@@ -145,8 +142,8 @@ test "replacements from groups, and a count" {
         replaced += 1
     }
     out->append(text[kept..])
-    testing::expect_equal(out, iso)
-    testing::expect_equal(replaced, 2)
+    testing::expect(out == iso)
+    testing::expect(replaced == 2)
 }
 ```
 
@@ -179,7 +176,7 @@ test "a tokenizer" {
         }
         at = m.end
     }
-    testing::expect_equal(kinds.join(" "), "op name num op num op op name")
+    testing::expect(kinds.join(" ") == "op name num op num op op name")
 }
 ```
 

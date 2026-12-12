@@ -55,6 +55,7 @@ SPELLING = (
     (re.compile(r'\bString\.view(?=\()'), 'String.over'),
     (re.compile(r'\.bytes\(\)(?=\.get\(|\[(?:(?!\.\.)[^\[\]\n])+\])'), ''),
     (re.compile(r'\bexpect_eq\b'), 'expect_equal'),
+    (re.compile(r'\bexpect_equal\((.+), ([^,\n]+)\)$', re.M), r'expect(\1 == \2)'),
     (re.compile(r'\beq_ignore_case\b'), 'equal_ignore_case'),
     (re.compile(r'\bunicode::fold\b'), 'unicode::case_fold'),
 )

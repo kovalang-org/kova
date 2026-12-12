@@ -94,4 +94,4 @@ sed -i 's/+% 0/+% 1/' measures/src/measures.kova
 status=0
 "$kova" test client > edited.txt || status=$?
 [[ $status == 1 ]]
-grep -F 'got 43, want 42' edited.txt
+grep -F 'sum.n: 43' edited.txt

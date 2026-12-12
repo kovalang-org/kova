@@ -4,10 +4,26 @@
 const std = @import("std");
 const ast = @import("../ast.zig");
 const C = @import("../checked.zig");
+const diag = @import("../diag.zig");
 const Checker = @import("../checker.zig").Checker;
 const formatter = @import("../format.zig");
 const stripParens = @import("helpers.zig").stripParens;
 const isNull = @import("operators.zig").isNull;
+
+pub const CheckerState = struct {
+    /// `r.error` of `testing::expect(r.error == e)` while it is checked: a result that only
+    /// this reads is dropped only where it holds an error, as the check fails on a value
+    /// where `e` can't be null.
+    error_tested: ?*const ast.Expr = null,
+    /// The call `error_tested` reads, whose drop its read let pass, written and checked:
+    /// `check` refuses it after all where the other side may be null.
+    passed: ?struct { object: *const ast.Expr, value: *C.Expr } = null,
+
+    pub const walk_state = .{
+        .error_tested = .unchanged, // `check` restores it
+        .passed = .unchanged, // `check` restores it
+    };
+};
 
 /// The comparison `args`, given to function `i`, is when `i` is `std::testing::expect` and its
 /// one argument is `a op b` with `op` one of `==`, `!=`, `<`, `<=`, `>` and `>=`, neither side
@@ -31,13 +47,29 @@ pub fn comparison(c: *const Checker, i: u32, args: []const *ast.Expr) ?*const as
 /// plain `expect`. Null after an error.
 pub fn check(c: *Checker, expect: u32, e: *const ast.Expr, x: *const ast.Expr) !?C.Call {
     c.call.want = null;
+    const b = x.kind.binary;
+    const saved = c.expect;
+    defer c.expect = saved;
+    // The side that reads an error, `r.error` of `r.error == e`.
+    const tested: ?usize = if (b.op != .eq) null else if (errorRead(b.lhs) != null) 0 else if (errorRead(b.rhs) != null) 1 else null;
+    c.expect = .{ .error_tested = if (tested) |i| errorRead(if (i == 0) b.lhs else b.rhs) else null };
     const cond = try c.expr(x, .bool);
     if (cond.type == .err) return null;
+    // Where the other side may be null, as `r.error == none` of a `?E`, the check passes on a
+    // value too, and drops it.
+    if (c.expect.passed) |p| if (!otherSideAnError(cond, tested.?)) {
+        if (try c.readUsedUp(p.object, p.value.type, "error") or try c.dropsMarked(p.object, p.value.kind.call, "error")) return null;
+    };
+    // A vector's comparison gives a mask, one `bool` per lane.
+    if (cond.type != .bool) {
+        const what = diag.an(try c.tn(cond.type));
+        try c.report(x.start, "type-mismatch", try c.print("`testing::expect` takes a `bool`, but this is {f}", .{what}), if (cond.type.isMask()) try c.print("test its lanes: `({s}).all()` holds where every lane does", .{try formatter.oneLine(c.arena, try c.text(x))}) else "pass a `bool`");
+        return null;
+    }
     const loc = try c.loc(e.start).save(c.arena);
     const plain: C.Call = .{ .func = expect, .args = try c.arena.dupe(*C.Expr, &.{cond}), .loc = loc };
     const sides = operands(cond) orelse return plain;
     if (sides[0].type != sides[1].type) return plain;
-    const b = x.kind.binary;
     const ordered = b.op != .eq and b.op != .ne;
     const helper = c.stdFn("std::testing", if (ordered) "expect_order" else "expect_equality") orelse return plain;
     const how = if (ordered)
@@ -51,13 +83,41 @@ pub fn check(c: *Checker, expect: u32, e: *const ast.Expr, x: *const ast.Expr) !
         try c.new(.bool, .{ .bool = b.op == .eq });
     // The texts go as one string, a NUL between each two: in a development build each
     // argument costs every call, which nearly always passes.
-    const texts = try labels(c, b.lhs, b.rhs);
+    const texts = try labels(c, .{ b.lhs, b.rhs }, sides);
     const joined = try c.print("{s}\x00{s}\x00{s}", .{ try formatter.oneLine(c.arena, try c.text(x)), texts[0], texts[1] });
     const args = try c.arena.dupe(*C.Expr, &.{ sides[0], sides[1], how, try c.new(.string, .{ .string = joined }) });
     const type_args = try c.arena.dupe(C.Type, &.{sides[0].type});
     try c.calls.append(c.arena, helper);
     try c.genericUse(helper, type_args, false);
     return .{ .func = helper, .args = args, .type_args = type_args, .loc = loc };
+}
+
+/// The callee of `e`, a call of function `func`, as written, where `check` made it a call of
+/// a helper of `std::testing`: `testing::expect`, which a diagnostic names; else null.
+pub fn writtenCallee(c: *const Checker, func: u32, e: *const ast.Expr) ?[]const u8 {
+    const sig = c.table.sigs[func];
+    if (!sig.src.in_std or !std.mem.eql(u8, sig.src.module, "std::testing")) return null;
+    if (!std.mem.eql(u8, sig.short, "expect_equality") and !std.mem.eql(u8, sig.short, "expect_order")) return null;
+    const x = stripParens(e);
+    const name: ast.Name = switch (x.kind) {
+        .path_call => |pc| pc.name,
+        .call => |call| call.callee,
+        else => return null,
+    };
+    return c.src.text[x.start .. name.start + name.text.len];
+}
+
+/// Whether the side of `cond`, a checked `r.error == e`, that isn't side `tested` holds an
+/// error on every path: a value of `E` made a `?E` to be compared, never a `?E` of its own.
+fn otherSideAnError(cond: *C.Expr, tested: usize) bool {
+    const sides = operands(cond) orelse return false;
+    return sides[1 - tested].kind == .wrap;
+}
+
+/// `e` when it reads the `error` of something, as `r.error`; else null.
+fn errorRead(e: *const ast.Expr) ?*const ast.Expr {
+    const x = stripParens(e);
+    return if (x.kind == .field and std.mem.eql(u8, x.kind.field.name.text, "error")) x else null;
 }
 
 /// The two sides of `cond`, a checked comparison, as worked out for it: a built-in one's, or
@@ -71,13 +131,14 @@ fn operands(cond: *C.Expr) ?[2]*C.Expr {
     };
 }
 
-/// The text before each side's value in the report: `a: ` and `b: `, each padded to the
-/// value's column, on one line; empty for a literal, whose value the condition shows.
-fn labels(c: *Checker, l: *const ast.Expr, r: *const ast.Expr) ![2][]const u8 {
+/// The text before each side's value in the report, `written` as written and `sides` as
+/// worked out: `a: ` and `b: `, each padded to the value's column, on one line; empty for a
+/// literal or a variant with no fields, as `E.Missing`, whose value the condition shows.
+fn labels(c: *Checker, written: [2]*const ast.Expr, sides: [2]*C.Expr) ![2][]const u8 {
     var texts: [2][]const u8 = undefined;
     var width: usize = 0;
-    for ([_]*const ast.Expr{ l, r }, &texts) |side, *t| {
-        t.* = if (literal(side)) "" else try formatter.oneLine(c.arena, try c.text(side));
+    for (written, sides, &texts) |side, value, *t| {
+        t.* = if (literal(side) or bareVariant(value)) "" else try formatter.oneLine(c.arena, try c.text(side));
         width = @max(width, count(t.*));
     }
     for (&texts) |*t| {
@@ -91,6 +152,12 @@ fn labels(c: *Checker, l: *const ast.Expr, r: *const ast.Expr) ![2][]const u8 {
 
 fn count(text: []const u8) usize {
     return std.unicode.utf8CountCodepoints(text) catch text.len;
+}
+
+/// Whether `v` is a variant with no fields, or an optional holding one.
+fn bareVariant(v: *const C.Expr) bool {
+    const x = if (v.kind == .wrap) v.kind.wrap else v;
+    return x.kind == .variant and x.kind.variant.fields.len == 0;
 }
 
 /// Whether `e` is a literal, or an array literal of literals, which its value writes as it is

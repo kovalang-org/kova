@@ -1318,6 +1318,7 @@ pub const Checker = struct {
     math: @import("checker/habits/math.zig").CheckerState = .{},
     containers: @import("checker/habits/containers.zig").CheckerState = .{},
     call: @import("checker/calls.zig").CheckerState = .{},
+    expect: @import("checker/expect.zig").CheckerState = .{},
     iter: @import("checker/iterators.zig").CheckerState = .{},
     twins: @import("checker/twins.zig").CheckerState = .{},
 
@@ -1471,7 +1472,6 @@ pub const Checker = struct {
     pub const lanesUnary = @import("checker/vectors.zig").unary;
 
     // checker/floats.zig
-    pub const nanExpected = @import("checker/floats.zig").nanExpected;
     pub const nanTest = @import("checker/floats.zig").nanTest;
 
     // checker/flow.zig

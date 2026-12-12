@@ -225,6 +225,7 @@ pub fn applied(c: *Checker, params: []const Type, bound: []const ?Type, t: Type)
 /// local's that holds a function value.
 pub fn calleeName(c: *Checker, e: *const ast.Expr, call: C.Call) ![]const u8 {
     if (call.through != null) return stripParens(e).kind.call.callee.text;
+    if (expect.writtenCallee(c, call.func, e)) |written| return written;
     return c.named(c.table.sigs[call.func]);
 }
 
@@ -640,7 +641,7 @@ fn checkArguments(c: *Checker, state: *const Arguments, want: ?Type, pass: enum 
             }
         };
         // A float literal nothing else gives a type is an `f64`, and gives its type parameter
-        // one where no other argument has, as in `testing::expect_equal(middle(1.0, 2.0), 1.5)`.
+        // one where no other argument has, as in `middle(1.0, 2.0)` of `fn middle<T: std::Float>(a: T, b: T) T`.
         if (literals and generic) for (args, params, deferred) |arg, p, later| {
             if (pass == .resume_literals and !later) continue;
             if (pending_result) |r| if (c.table.list.mentions(p.type, r)) continue;
@@ -988,7 +989,6 @@ fn checkArguments(c: *Checker, state: *const Arguments, want: ?Type, pass: enum 
     try c.untimedWait(e, sig.*, args);
     // A signal `std::Stop.on` can't hold, written in its list or given to `sim.signal`.
     if (sig.src.in_std) try c.refusedSignals(sig.name, args, out[skip..]);
-    if (try c.nanExpected(e, sig.*, args, out[skip..])) return null;
     if (pass != .resume_literals and !try argumentFlow(c, state, borrowed.items, anons.items)) return null;
     const type_args = try c.arena.alloc(Type, bound.len);
     for (bound, type_args) |b, *t| t.* = b orelse return null;

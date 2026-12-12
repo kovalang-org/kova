@@ -105,8 +105,8 @@ class BaselinePairTest(unittest.TestCase):
 
     def test_spelled_out_std_names(self):
         # Split so that the replace that renamed them leaves the old names here.
-        old = 'testing::expect_' 'eq(a, b) ascii::eq_' 'ignore_case(a, b) unicode::' 'fold(s) xs.fold(s)'
-        new = 'testing::expect_equal(a, b) ascii::equal_ignore_case(a, b) unicode::case_fold(s) xs.fold(s)'
+        old = 'testing::expect_' 'eq(f(a), b)\nascii::eq_' 'ignore_case(a, b) unicode::' 'fold(s) xs.fold(s)'
+        new = 'testing::expect(f(a) == b)\nascii::equal_ignore_case(a, b) unicode::case_fold(s) xs.fold(s)'
         self.assertEqual(bp.respell(old), bp.respell(new))
 
     def test_sort_callback_spelling_does_not_match_natural_sort(self):

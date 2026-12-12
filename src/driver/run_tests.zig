@@ -627,12 +627,12 @@ const slow_tests = struct {
                 \\
                 \\fn plain() {
                 \\    let bytes = List<u8>.filled(32, 0xa5)
-                \\    testing::expect_equal(bytes.len(), 32)
+                \\    testing::expect(bytes.len() == 32)
                 \\}
                 \\
                 \\fn seal() {
                 \\    let key = crypto::AeadKey.new(crypto::AeadAlgorithm.ChaCha20Poly1305, [32]u8.filled(0xa5))
-                \\    testing::expect_equal(key.seal([12]u8.filled(0), "", "x").len(), 17)
+                \\    testing::expect(key.seal([12]u8.filled(0), "", "x").len() == 17)
                 \\}
                 \\
                 \\#c(never_blocks)
@@ -640,10 +640,7 @@ const slow_tests = struct {
                 \\    let key = crypto::AeadKey.new(crypto::AeadAlgorithm.Aes256Gcm, [32]u8.filled(0x3c))
                 \\    let keystream: List<u8> = key.seal([12]u8.filled(0), "", [32]u8.filled(0))
                 \\    c::probe_keystream(keystream)
-                \\    testing::expect_err(
-                \\        key.open([12]u8.filled(0), "", [48]u8.filled(0)),
-                \\        crypto::CryptoError.BadTag,
-                \\    )
+                \\    testing::expect(key.open([12]u8.filled(0), "", [48]u8.filled(0)).error == crypto::CryptoError.BadTag)
                 \\}
                 \\
                 \\#c(never_blocks)

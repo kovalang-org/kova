@@ -19,7 +19,7 @@ test "sleeps {i}" (io: std::Io) {{
     if time::sleep(300s, io).error != null {{
         testing::expect(false)
     }}
-    testing::expect_equal(minutes(), 5)
+    testing::expect(minutes() == 5)
 }}
 ''' for i in range(4)))
 # A test that kills its own server, first in the report's order, while the others sleep.
@@ -34,7 +34,7 @@ import std::testing
 test "a kills its server" (io: std::Io) {
     let killer = process::Command.new("sh", ["-c", "kill -9 $(ps -o ppid= -p $PPID)"])
     let out: process::Output = try killer.run(process::Stdin.Empty, io)
-    testing::expect_equal("${out.exit}", "exit code 0")
+    testing::expect("${out.exit}" == "exit code 0")
     if time::sleep(300s, io).error != null {
         testing::expect(false)
     }

@@ -67,8 +67,8 @@ import std::time
 test "a deadline stops only the narrowed io" (sim: testing::World) {
     let io: std::Io = sim.io()
     let io_short: std::Io = io.within(50ms)
-    testing::expect_err(time::sleep(1s, io_short), std::IoError.TimedOut)
-    testing::expect_err(time::sleep(1ms, io_short), std::IoError.TimedOut)  // stays stopped
+    testing::expect(time::sleep(1s, io_short).error == std::IoError.TimedOut)
+    testing::expect(time::sleep(1ms, io_short).error == std::IoError.TimedOut)  // stays stopped
     try time::sleep(1ms, io)
 }
 ```
@@ -98,7 +98,7 @@ fn write_rows(rows: []String, io: std::Io) !std::IoError {
 
 test "rows" (sim: testing::World) {
     try write_rows(["a", "b"], sim.io())
-    testing::expect_equal(sim.stdout(), "a\nb\n")
+    testing::expect(sim.stdout() == "a\nb\n")
 }
 ```
 
@@ -130,15 +130,15 @@ test "clocks" (sim: testing::World) {
     let io: std::Io = sim.io()
     let start: std::Instant = time::monotonic(io)
     try time::sleep(90min, io)  // instant on the fake clock
-    testing::expect_equal((time::monotonic(io) - start) / 1h, 1)
+    testing::expect((time::monotonic(io) - start) / 1h == 1)
     let local: ?std::Timestamp = std::Timestamp.parse("2026-03-01T12:30:00+02:00")
-    testing::expect_equal(local, std::Timestamp.parse("2026-03-01T10:30:00Z"))
+    testing::expect(local == std::Timestamp.parse("2026-03-01T10:30:00Z"))
 }
 ```
 
 ## IoError
 
-`std::IoError` is the one error enum of every I/O call in `std` (`fs`, `stdout`, `time`, `process`, `tty`, `net`, `tls`, `http`), so `try` chains them unwrapped. Compare with `==`, test with `testing::expect_err`, print with `${e}`. It holds no path and no errno: wrap it in your own error to say which file failed (`kova doc errors#propagation`). Channels fail with `std::ChannelError`, flags with `flags::FlagError`.
+`std::IoError` is the one error enum of every I/O call in `std` (`fs`, `stdout`, `time`, `process`, `tty`, `net`, `tls`, `http`), so `try` chains them unwrapped. Compare with `==`, test with `testing::expect(r.error == std::IoError.NotFound)`, print with `${e}`. It holds no path and no errno: wrap it in your own error to say which file failed (`kova doc errors#propagation`). Channels fail with `std::ChannelError`, flags with `flags::FlagError`.
 
 The text from `${e}` is listed below. Use the enum variant, not its message, in program logic. `${e:?}` prints the literal form instead.
 

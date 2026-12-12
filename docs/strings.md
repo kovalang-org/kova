@@ -79,12 +79,12 @@ test "multiline text and JSON escapes" {
         beta
 
         """
-    testing::expect_equal(lines, "alpha\nbeta\n")
+    testing::expect(lines == "alpha\nbeta\n")
 
     let json: String = """
         {"line":"first\\nsecond", "label":"\${literal}"}
         """
-    testing::expect_equal(json, "{\"line\":\"first\\nsecond\", \"label\":\"\${literal}\"}")
+    testing::expect(json == "{\"line\":\"first\\nsecond\", \"label\":\"\${literal}\"}")
 }
 ```
 
@@ -100,13 +100,13 @@ test "multiline text and JSON escapes" {
 import std::testing
 
 test "raw text keeps its backslashes" {
-    testing::expect_equal(r"\d+\.\d+", "\\d+\\.\\d+")
-    testing::expect_equal(r#""(\w+)""#, "\"(\\w+)\"")
+    testing::expect(r"\d+\.\d+" == "\\d+\\.\\d+")
+    testing::expect(r#""(\w+)""# == "\"(\\w+)\"")
     let pattern: String = r"""
         (?x) \A
         (?P<key> \w+ ) = (?P<value> \d+ )
         """
-    testing::expect_equal(pattern, "(?x) \\A\n(?P<key> \\w+ ) = (?P<value> \\d+ )")
+    testing::expect(pattern == "(?x) \\A\n(?P<key> \\w+ ) = (?P<value> \\d+ )")
 }
 ```
 
@@ -143,7 +143,7 @@ An earlier interpolation hole cannot borrow a value that a later hole changes (`
 
 Every type formats as its literal form. For your own text, name `std::Format` and write `fn (x: Self).format(out: mut String)`, which appends bytes and takes no `io`.
 
-- It changes `${x}`, `x.format(mut out)` and `xs.join(sep)`. The literal form stays the compiler's: `${x:?}`, values inside a `List` or struct, and failed `testing::expect_equal` output.
+- It changes `${x}`, `x.format(mut out)` and `xs.join(sep)`. The literal form stays the compiler's: `${x:?}`, values inside a `List` or struct, and the sides a failed `testing::expect(a == b)` shows.
 - A `x: std::Format` parameter takes any type. `<T: std::Format>` is `format-constraint`: every `T` formats.
 - Append a `String` with `out->append(s)`; `s.format(mut out)` is `string-format`.
 
@@ -161,8 +161,8 @@ pub fn (c: Celsius).format(out: mut String) {
 
 test "own text, compiler's literal" {
     let t = Celsius{ degrees: 21.46 }
-    testing::expect_equal("${t}", "21.5°C")
-    testing::expect_equal("${t:?}", "Celsius{ degrees: 21.46 }")
+    testing::expect("${t}" == "21.5°C")
+    testing::expect("${t:?}" == "Celsius{ degrees: 21.46 }")
 }
 ```
 
@@ -202,8 +202,8 @@ pub fn header_value(line: String, name: String) ?String {
 }
 
 test "header value" {
-    testing::expect_equal(header_value("Host: example.com", "Host"), "example.com")
-    testing::expect_equal(header_value("no colon", "Host"), null)
+    testing::expect(header_value("Host: example.com", "Host") == "example.com")
+    testing::expect(header_value("no colon", "Host") == null)
 }
 ```
 
@@ -232,7 +232,7 @@ test "byte offset of each character" {
         offsets->push(i)
         i += d.encoded_length
     }
-    testing::expect_equal(offsets, List<usize>.from([0, 1, 3, 4, 5]))
+    testing::expect(offsets == List<usize>.from([0, 1, 3, 4, 5]))
 }
 ```
 
@@ -243,7 +243,7 @@ import std::unicode
 
 test "names by Unicode's case, headers by ASCII's" {
     testing::expect(unicode::equal_ignore_case("Straße", "STRASSE"))
-    testing::expect_equal(unicode::lower("ΟΔΟΣ"), "οδος")
+    testing::expect(unicode::lower("ΟΔΟΣ") == "οδος")
     testing::expect(ascii::equal_ignore_case("content-type", "Content-Type"))
     testing::expect(!ascii::equal_ignore_case("straße", "STRASSE"))
 }
@@ -264,9 +264,9 @@ fn cell(text: String, columns: usize) String {
 }
 
 test "cells line up by columns" {
-    testing::expect_equal("${cell("山田太郎", 6)}|", "山田… |")
-    testing::expect_equal("${cell("Zoë", 6)}|", "Zoë   |")
-    testing::expect_equal(unicode::width("👩‍💻"), 2)
+    testing::expect("${cell("山田太郎", 6)}|" == "山田… |")
+    testing::expect("${cell("Zoë", 6)}|" == "Zoë   |")
+    testing::expect(unicode::width("👩‍💻") == 2)
 }
 ```
 

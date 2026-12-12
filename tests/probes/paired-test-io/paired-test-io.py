@@ -186,7 +186,7 @@ fn self_file(io: std::Io) String!std::IoError {
 
 test "written route" (io: std::Io) {
     let exe = try self_file(io)
-    testing::expect_equal(path::basename(exe), "tests")
+    testing::expect(path::basename(exe) == "tests")
     let script = """
         if [ -n "$KOVA_PROBE_COPY_ELF" ]; then
             [ "$(stat -c %a "$(dirname "$(dirname "$0")")")" = 700 ] || exit 3
@@ -197,7 +197,7 @@ test "written route" (io: std::Io) {
         """
     let cmd = process::Command.new("sh", ["-c", script, exe.clone()])
     let result = try cmd.run(process::Stdin.Empty, io)
-    testing::expect_equal(result.exit, process::Exit.Exited{ code: 0 })
+    testing::expect(result.exit == process::Exit.Exited{ code: 0 })
 }
 
 fn executable(x: u32) u32 {
@@ -233,10 +233,11 @@ test "generated equality" {
     format_package(mixed)
     for mode in ((), ('--release',)):
         pair(mixed, 4, 4, mode, no_cc=True)
-        # Entry + two ordinary callees; the equality test also reaches
-        # exactly one generated comparison helper for both operators, and
-        # std's `testing::expect` as a body of its own.
-        for name, fragments in (('selected', 4), ('generated equality', 5)):
+        # Entry + its callee, and std's `testing::expect` of a comparison:
+        # its helper for the operand type and the report it writes on a
+        # failure, with that report's formatting; the equality test also
+        # reaches exactly one generated comparison helper for both operators.
+        for name, fragments in (('selected', 13), ('generated equality', 16)):
             out = pair(mixed, 1, 1, mode, (f'--internal-test={name}',), no_cc=True, selected=fragments)
             assert b'written route' not in out, out
 
@@ -410,7 +411,7 @@ import std::testing
 
 #c(never_blocks)
 test "test stdio is dev null and two pipes" {
-    testing::expect_equal(c::probe_streams(), 0)
+    testing::expect(c::probe_streams() == 0)
     panic("show captured streams")
 }
 

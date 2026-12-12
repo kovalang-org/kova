@@ -70,7 +70,7 @@ fn count_input(io: std::Io) usize!std::IoError {
 
 test "count newlines" (sim: testing::World) {
     sim.set_stdin("first\nsecond\npartial")
-    testing::expect_equal(try count_input(sim.io()), 2)
+    testing::expect(try count_input(sim.io()) == 2)
 }
 ```
 
@@ -164,7 +164,7 @@ test "count hits" (sim: testing::World) {
         }
     }
     lock hits {
-        testing::expect_equal(hits, 8)
+        testing::expect(hits == 8)
     }
 }
 ```
@@ -214,7 +214,7 @@ test "tell shutdown signals apart" (sim: testing::World) {
     let shutdown = std::Stop.new()
     let io_run: std::Io = io.until(interrupt).until(terminate).until(shutdown)
     sim.signal(std::Signal.Terminate)
-    testing::expect_err(time::sleep(1s, io_run), std::IoError.Cancelled)
+    testing::expect(time::sleep(1s, io_run).error == std::IoError.Cancelled)
     testing::expect(!interrupt.requested())
     testing::expect(terminate.requested())
     testing::expect(!shutdown.requested())

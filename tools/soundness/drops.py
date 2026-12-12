@@ -269,7 +269,7 @@ fn fail_at(want: usize, at: usize) !Fail {
                 expected = "read_k(0, a)"
                 if not first_only:
                     expected += " + read_k(0, fresh_k(2)) + read_k(0, fresh_k(3))"
-                assertion = f"testing::expect_equal({result}, {expected})"
+                assertion = f"testing::expect({result} == {expected})"
             imports = "import std::testing" if "import std\n" in k.decls else "import std\nimport std::testing"
             src = f"""{imports}
 

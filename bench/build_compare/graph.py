@@ -81,7 +81,7 @@ fn step_@i@(seed: u64) u64 {
 """
 KOVA_TEST = """
 test "evaluate repeats@n@" {
-    testing::expect_equal(evaluate(@arg@), evaluate(@arg@))
+    testing::expect(evaluate(@arg@) == evaluate(@arg@))
 }
 """
 
@@ -226,7 +226,7 @@ RUST_TEST = """
     }
 """
 # The wide test, in main's package or crate when a unit has more than one test: it calls every unit in turn.
-KOVA_WIDE = 'import std::testing\n@imports@\nfn chain(seed: u64) u64 {\n    var score: u64 = seed\n@calls@    return score\n}\n\ntest "every unit" {\n    testing::expect_equal(chain(7), chain(7))\n}\n'
+KOVA_WIDE = 'import std::testing\n@imports@\nfn chain(seed: u64) u64 {\n    var score: u64 = seed\n@calls@    return score\n}\n\ntest "every unit" {\n    testing::expect(chain(7) == chain(7))\n}\n'
 GO_WIDE = 'package main\n\nimport (\n    "testing"\n\n@imports@)\n\nfunc chain(seed uint64) uint64 {\n    score := seed\n@calls@    return score\n}\n\nfunc TestEveryUnit(t *testing.T) {\n    if chain(7) != chain(7) {\n        t.Fatal("the units are not deterministic")\n    }\n}\n'
 RUST_WIDE = '\n#[cfg(test)]\nmod tests {\n    fn chain(seed: u64) -> u64 {\n        let mut score = seed;\n@calls@        score\n    }\n\n    #[test]\n    fn every_unit() {\n        assert_eq!(chain(7), chain(7));\n    }\n}\n'
 

@@ -110,7 +110,7 @@ test "loop shapes" {
     for let top = xs->pop() {
         popped->push(top)
     }
-    testing::expect_equal(popped, List<u32>.from([30, 20, 10]))
+    testing::expect(popped == List<u32>.from([30, 20, 10]))
 }
 ```
 
@@ -145,7 +145,7 @@ test "oldest first" {
     for s in r.oldest_first() {
         seen->append(s)
     }
-    testing::expect_equal(seen, "abc")
+    testing::expect(seen == "abc")
 }
 ```
 

@@ -89,12 +89,12 @@ def writes(r, params):
     arg_type = "own String" if r.args == "own" and r.form != "statement" else "String"
     stmt, ty, out, verify = {
         "statement": ("spawn leaf(i, ARG, seen)", "void", "let seen = std::Mutex<usize>.new(0)",
-                      f"lock seen {{\n    testing::expect_equal(seen, {r.count})\n}}"),
+                      f"lock seen {{\n    testing::expect(seen == {r.count})\n}}"),
         "assign": ("results[i] = spawn leaf(i, ARG)", "usize",
                    f"var results = [{r.count}]usize.filled(0)",
-                   "for i, value in results {\n    testing::expect_equal(value, i + 1)\n}"),
+                   "for i, value in results {\n    testing::expect(value == i + 1)\n}"),
         "sum": ("total += spawn leaf(i, ARG)", "usize", "var total: usize = 0",
-                f"testing::expect_equal(total, {r.count * (r.count + 1) // 2})"),
+                f"testing::expect(total == {r.count * (r.count + 1) // 2})"),
         "push": ("results->push(spawn leaf(i, ARG))", "String", "var results = List<String>.new()", ""),
         "try": ("results->push(try spawn leaf(i, ARG))", "String!std::IoError",
                 "var results = List<String>.new()", ""),
@@ -115,9 +115,9 @@ def writes(r, params):
     if r.form in ("push", "try", "union"):
         expected = '"payload ${i}"' if r.args == "own" else '"result ${i}: borrowed"'
         if r.form == "union":
-            verify = "testing::expect_err(failed, std::IoError.Other)\n"
-        verify += (f"testing::expect_equal(results.len(), {r.count})\nfor i, value in results {{\n"
-                   f"    testing::expect_equal(value, {expected})\n}}")
+            verify = "testing::expect(failed.error == std::IoError.Other)\n"
+        verify += (f"testing::expect(results.len() == {r.count})\nfor i, value in results {{\n"
+                   f"    testing::expect(value == {expected})\n}}")
     spawn = stmt.replace("ARG", arg)
     setup = ""
     if r.form == "statement" and r.args == "own":
@@ -129,7 +129,7 @@ def writes(r, params):
     call_args = "mut results, " + ("cpu" if r.scheduler == "cpu" else "io")
     cap_params = "cpu: std::Cpu" if r.scheduler == "cpu" else "io: std::Io"
     label = 'let label = "borrowed".clone()\n' if r.args == "borrow" else ""
-    assertion = f'testing::expect_equal(payload, "payload ${{i}}")' if r.args == "own" else 'testing::expect_equal(payload, "borrowed")'
+    assertion = f'testing::expect(payload == "payload ${{i}}")' if r.args == "own" else 'testing::expect(payload == "borrowed")'
     args_tail = ", seen: std::Mutex<usize>" if r.form == "statement" else ""
     ret = f" {ty}" if ty != "void" else ""
     leaf = f"""
@@ -146,7 +146,7 @@ fn leaf(i: usize, payload: {arg_type}{args_tail}){ret} {{
         lines += "\nreturn"
     group = header(r) + " {\n" + indent(lines, "    ") + "\n}"
     if external:
-        check = (f"testing::expect_err(collect({call_args}), std::IoError.Other)" if cancelled
+        check = (f"testing::expect(collect({call_args}).error == std::IoError.Other)" if cancelled
                  else f"collect({call_args})")
         out = (f'{out}\nresults->push("prior value")\n{check}\n'
                'testing::expect(results == ["prior value"])')
@@ -168,7 +168,7 @@ def waits(r, params):
         setup += "\nlet cpu = io.cpu()"
     return f"""
 fn exercise({params}) !std::IoError {{
-    testing::expect_err(run_wait(io), std::IoError.{reason})
+    testing::expect(run_wait(io).error == std::IoError.{reason})
     try time::sleep(0ms, io)
 }}
 
@@ -181,7 +181,7 @@ fn run_wait(io: std::Io) !std::IoError {{
 
 fn wait(io: std::Io) !std::IoError {{
     let first = time::sleep(30s, io)
-    testing::expect_err(first, std::IoError.{reason})
+    testing::expect(first.error == std::IoError.{reason})
     try time::sleep(30s, io)
 }}
 """
@@ -233,15 +233,15 @@ let sent: !std::ChannelError
 testing::expect(ch.sender.send("buffered", CAP).error == null)
 GROUP {
     sent = spawn send_one(own ch.sender, own starting.sender, WORKER)
-    testing::expect_equal(starting.receiver.receive(CAP), 1)
+    testing::expect(starting.receiver.receive(CAP) == 1)
     (own ch.receiver).close()
 }
-testing::expect_err(sent, std::ChannelError.Closed)"""
+testing::expect(sent.error == std::ChannelError.Closed)"""
     else:
         body = f"""GROUP {{
     try spawn produce(own ch.sender, CAP)
     for i in 0..<{n} {{
-        testing::expect_equal(ch.receiver.receive(CAP), "item ${{i}}")
+        testing::expect(ch.receiver.receive(CAP) == "item ${{i}}")
     }}
     testing::expect(ch.receiver.receive(CAP) == null)
 }}"""
@@ -285,7 +285,7 @@ def mixed_source(sim):
     taskgroup (io, limit: 1) {
         result = spawn to_cpu(io)
     }
-    testing::expect_equal(result, 1)
+    testing::expect(result == 1)
     try stdout::print("matrix ok\\n", io)"""
     params = "io: std::Io"
     inner = """
@@ -315,7 +315,7 @@ fn value() usize {
         main_body = """let sim = testing::World.new(7)
     let io_sim: std::Io = sim.io()
     let cpu = io_sim.cpu()
-    testing::expect_equal(simulate(cpu), 1000)
+    testing::expect(simulate(cpu) == 1000)
     try stdout::print("matrix ok\\n", io)"""
         inner = """
 fn simulate(cpu: std::Cpu) usize {
@@ -351,15 +351,15 @@ REJECT = {
     "reading-destination": ("borrowed-by-task", """var out: usize = 0
     taskgroup (io) {
         out = spawn value()
-        testing::expect_equal(out, 0)
+        testing::expect(out == 0)
     }
-    testing::expect_equal(out, 1)""", "fn value() usize { return 1 }"),
+    testing::expect(out == 1)""", "fn value() usize { return 1 }"),
     "changing-borrow": ("borrowed-by-task", """var s = "outer"
     taskgroup (io) {
         spawn read(s)
         s = "changed"
     }
-    testing::expect_equal(s, "changed")""", 'fn read(s: String) { testing::expect_equal(s, "outer") }'),
+    testing::expect(s == "changed")""", 'fn read(s: String) { testing::expect(s == "outer") }'),
 }
 
 

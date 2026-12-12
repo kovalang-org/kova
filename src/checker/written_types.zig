@@ -554,7 +554,7 @@ pub fn resolveWritten(diags: *diag.List, src: *const diag.Source, ts: *Types, wr
         return .err;
     };
     // Field results are reported after the field graph is available (see `ResultField`).
-    if (!b.isUnion() or at != .param or src.in_std) return t;
+    if (!b.isUnion() or at != .param) return t;
     const name = try typeNameIn(diags.arena, types, t, src);
     const value = try typeNameIn(diags.arena, types, b.unionValue(), src);
     try report(diags, src, written.start, "result-place", try diags.print("a parameter can't be {f}: a value or an error is only the return type of a function or the type of a local", .{diag.an(name)}), if (b.unionValue() == .void) "test the result before the call, and pass nothing" else try diags.print("take {f}, and test the result before the call, as in `if r.error != null {{ … }}`", .{diag.an(value)}));

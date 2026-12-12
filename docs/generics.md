@@ -52,7 +52,7 @@ pub fn title(n: Named) String {
 }
 
 test "title" {
-    testing::expect_equal(title(Button{ label: "ok" }), "[ok]")
+    testing::expect(title(Button{ label: "ok" }) == "[ok]")
 }
 ```
 
@@ -170,6 +170,6 @@ test "count above" {
     let n: usize = count_where(xs, fn(x: u32) bool {
         return x > min
     })
-    testing::expect_equal(n, 2)
+    testing::expect(n == 2)
 }
 ```

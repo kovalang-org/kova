@@ -213,7 +213,7 @@ fn failTest(c: *Checker, s: Shape) habits.Error!bool {
     const goes_on = go and std.ascii.startsWithIgnoreCase(s.name, "error");
     const format = std.ascii.endsWithIgnoreCase(s.name, "f");
     const panics = if (c.header) |h| if (h.test_decl) |t| t.panics else null else null;
-    const message = try c.print("{s}: a test fails by `panic(\"…\")`, which ends it there and names its line{s}; a failed `testing::expect_equal` ends it the same way and shows both values", .{ try s.missing(c), if (goes_on) ", as Go's `t.Fatal` does: nothing fails a test and goes on" else "" });
+    const message = try c.print("{s}: a test fails by `panic(\"…\")`, which ends it there and names its line{s}; a failed `testing::expect(got == want)` ends it the same way and shows both values", .{ try s.missing(c), if (goes_on) ", as Go's `t.Fatal` does: nothing fails a test and goes on" else "" });
     if (panics) |p| {
         try c.report(s.missingAt(), "unknown-function", message, try c.print("this test passes on a panic whose message starts with {s}, so write `panic(\"…\")` with what went wrong, in words that don't start that way", .{p.written}));
         return true;
@@ -229,7 +229,7 @@ fn failTest(c: *Checker, s: Shape) habits.Error!bool {
         null;
     if (literal) |l| {
         try c.reportEdit(s.missingAt(), "unknown-function", message, s.edit(try c.print("panic({s})", .{l})));
-    } else try c.report(s.missingAt(), "unknown-function", message, "write `panic(\"…\")` with what went wrong, as in `panic(\"the parse failed\")`; to compare a value with the one wanted, `testing::expect_equal(got, want)`, and to check an error, `testing::expect_err(result, want)`");
+    } else try c.report(s.missingAt(), "unknown-function", message, "write `panic(\"…\")` with what went wrong, as in `panic(\"the parse failed\")`; to compare a value with the one wanted, `testing::expect(got == want)`, and to check an error, `testing::expect(result.error == want)`");
     return true;
 }
 
@@ -244,7 +244,6 @@ const expects_equal = [_][]const u8{ "expecteq", "expectequal", "asserteq", "ass
 /// caught in a test file alone, where it can only mean that, but Rust's `assert_eq!(a, b)`,
 /// which no function is named and which elsewhere stops the program when the two differ.
 fn expectEqual(c: *Checker, s: Shape) habits.Error!bool {
-    if (std.mem.eql(u8, s.name, "expect_equal")) return false;
     if (s.module == null and !c.file.is_test_file) {
         if (!std.mem.endsWith(u8, s.name, "!")) return false;
         const a = try c.argsAlone(s.args);

@@ -124,8 +124,8 @@ fn read_config(path: String, io: std::Io) ?String {
 }
 
 test "report a missing config and return null" (sim: testing::World) {
-    testing::expect_equal(read_config("config.txt", sim.io()), null)
-    testing::expect_equal(sim.stderr(), "config.txt: no such file or directory\n")
+    testing::expect(read_config("config.txt", sim.io()) == null)
+    testing::expect(sim.stderr() == "config.txt: no such file or directory\n")
 }
 ```
 
@@ -158,7 +158,7 @@ pub fn (s: Shelf).describe() String {
 }
 
 test "describe" {
-    testing::expect_equal(Shelf{ label: "tools", count: null }.describe(), "tools: 0")
+    testing::expect(Shelf{ label: "tools", count: null }.describe() == "tools: 0")
 }
 ```
 

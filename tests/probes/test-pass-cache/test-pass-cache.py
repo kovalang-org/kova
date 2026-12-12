@@ -63,7 +63,7 @@ fn invoke(action: fn()) {
 }
 
 test "plain" {
-    testing::expect_equal(number::answer(), 42)
+    testing::expect(number::answer() == 42)
 }
 
 fn cutoff_ends_receive(rx: std::Receiver<u64>, cpu: std::Cpu) bool {
@@ -85,10 +85,10 @@ test "world" (sim: testing::World) {
         cancelled = spawn cutoff_ends_receive(ch.receiver, cpu_cutoff)
     }
     testing::expect(cancelled)
-    testing::expect_equal(time::monotonic(io) - start, 2s)
+    testing::expect(time::monotonic(io) - start == 2s)
     if try fs::stat("/work/testdata/input", io) != null {
         var f = try fs::FileReader.open("/work/testdata/input", io)
-        testing::expect_equal(try f->read_all(16, io), "good")
+        testing::expect(try f->read_all(16, io) == "good")
     }
 }
 
@@ -116,7 +116,7 @@ test "map" {
     var m = Map<String, u32>.new()
     m->put("a", 1)
     m->put("b", 2)
-    testing::expect_equal(m.get("b"), 2)
+    testing::expect(m.get("b") == 2)
 }
 
 test "panic" panics "expected" {
@@ -191,7 +191,7 @@ put('stdc/src/stdc.test.kova', '''import std::math
 import std::testing
 
 test "sine" {
-    testing::expect_equal(math::sin(0.0), 0.0)
+    testing::expect(math::sin(0.0) == 0.0)
 }
 
 test "beside" {}
@@ -218,7 +218,7 @@ fn answer() u32 {
 put('consumer/src/use.test.kova', '''import std::testing
 
 test "local dependency" {
-    testing::expect_equal(answer(), 42)
+    testing::expect(answer() == 42)
 }
 ''')
 select = ('src/use.test.kova',)
@@ -433,7 +433,7 @@ fn outer(n: u32) u32 {
 }
 
 test "chain" {
-    testing::expect_equal(outer(3), 3)
+    testing::expect(outer(3) == 3)
 }
 
 fn apply(f: fn(u32) u32, n: u32) u32 {
@@ -445,7 +445,7 @@ fn same(n: u32) u32 {
 }
 
 test "function value" {
-    testing::expect_equal(apply(report, 4), 4)
+    testing::expect(apply(report, 4) == 4)
 }
 
 interface Step {
@@ -465,7 +465,7 @@ fn step(s: Step, n: u32) u32 {
 }
 
 test "interface" {
-    testing::expect_equal(step(Quiet{ k: 1 }, 5), 6)
+    testing::expect(step(Quiet{ k: 1 }, 5) == 6)
 }
 
 test "task" (sim: testing::World) {
@@ -474,11 +474,11 @@ test "task" (sim: testing::World) {
     taskgroup (io) {
         total = spawn report(6)
     }
-    testing::expect_equal(total, 6)
+    testing::expect(total == 6)
 }
 
 test "beside" {
-    testing::expect_equal(apply(same, 7), 7)
+    testing::expect(apply(same, 7) == 7)
 }
 ''')
 reached = dict.fromkeys(('chain', 'function value', 'interface', 'task'), 'pass')
@@ -548,13 +548,13 @@ put('names/src/lib.test.kova', '''import std
 import std::testing
 
 test "closure" {
-    testing::expect_equal(twice(3, 1), 7)
+    testing::expect(twice(3, 1) == 7)
 }
 
 test "keyed" {
     var m = Map<Point, u64>.new()
     m->put(Point{ x: 1, y: 2 }, 3)
-    testing::expect_equal(m.get(Point{ x: 1, y: 2 }) ?? 0, 3)
+    testing::expect((m.get(Point{ x: 1, y: 2 }) ?? 0) == 3)
 }
 
 test "cloned" {
@@ -562,15 +562,15 @@ test "cloned" {
     tags->push("a".clone())
     let n = Named{ name: "n".clone(), tags: own tags }
     let c: Named = n.clone()
-    testing::expect_equal(c.tags.len(), 1)
+    testing::expect(c.tags.len() == 1)
 }
 
 test "display" {
-    testing::expect_equal("${Point{ x: 1, y: 2 }}", "Point{ x: 1, y: 2 }")
+    testing::expect("${Point{ x: 1, y: 2 }}" == "Point{ x: 1, y: 2 }")
 }
 
 test "interface" {
-    testing::expect_equal(total(Square{ side: 3 }), 9)
+    testing::expect(total(Square{ side: 3 }) == 9)
 }
 
 test "task" (sim: testing::World) {
@@ -582,7 +582,7 @@ test "task" (sim: testing::World) {
         }
         return parts[0]
     }, io)
-    testing::expect_equal(n, 25)
+    testing::expect(n == 25)
 }
 ''')
 named = dict.fromkeys(('closure', 'keyed', 'cloned', 'display', 'interface', 'task'), 'cached')

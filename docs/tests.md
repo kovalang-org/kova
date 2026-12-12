@@ -90,7 +90,7 @@ test "git runs from PATH" (sim: testing::World) {
     sim.set_program("/usr/bin/git", fake_git)
     let cmd = process::Command.new("git", ["--version"])
     let out: process::Output = try cmd.run(process::Stdin.Empty, sim.io())
-    testing::expect_equal(out.stdout, "git version 2.47.0\n")
+    testing::expect(out.stdout == "git version 2.47.0\n")
 }
 ```
 
@@ -111,7 +111,7 @@ test "read a file written in the test" (sim: testing::World) {
     let path: String = "/tmp/input.txt"
     try write_input(path, io)
     var file = try fs::FileReader.open(path, io)
-    testing::expect_equal(try file->read_all(64, io), "ready\n")
+    testing::expect(try file->read_all(64, io) == "ready\n")
 }
 ```
 
@@ -130,8 +130,7 @@ A failed check panics; the report names the line of the call.
 |---|---|---|
 | `testing::expect(c)` | `c` is true | `expect failed` only, unless `c` is a comparison |
 | `testing::expect(a == b)`, or `!=`, `<`, `<=`, `>`, `>=` | the comparison holds | the condition, then each side's text and value as a literal |
-| `testing::expect_equal(got, want)` | `got == want` (`std::Equality`) | both values as literals |
-| `testing::expect_err(result, want)` | `result` holds the error `want` (`E: std::Error & std::Equality`) | a value, or the other error |
+| `testing::expect(r.error == want)` | `r` holds the error `want` | `null` for a value, or the other error |
 | `testing::expect_near(got, want, tol)` | `got == want` or `abs(got - want) <= tol` (`f64`); a NaN fails | both values and the difference |
 | `testing::expect_wire(value, json)` | `value` writes exactly `json` and reads back equal | the failed stage |
 
@@ -142,7 +141,7 @@ A failed check panics; the report names the line of the call.
     entries.len(): 1
     want:          3
   ```
-- Both arguments of `expect_equal` share one type `T`, inferred from them. Two untyped literals give `type-argument-unknown`: write `testing::expect_equal(u32(1 + 1), 2)`.
+- Check an error with `expect(r.error == want)`: `r.error` is `null` where `r` holds a value, so the check fails then too. With `want` an error, not a `?E` that may be null, it may read the error of a call that gives a value a line can't drop, as an `fs::Lock` or an `fs::Draft`: where the check passes, there is no value.
 - To check fields of a `?Record`, bind it once and use `if r == null { panic("expected a record") }`. The compiler knows the surviving value is a record; `testing::expect(r != null)` does not narrow it.
 - `expect_near` panics on a negative or NaN tolerance. `expect_wire`: `kova doc json-and-serde#wire-tests`.
 
@@ -167,8 +166,8 @@ fn parse_port(text: String) u16!ParseError {
 }
 
 test "parse_port" {
-    testing::expect_equal(try parse_port("8080"), 8080)
-    testing::expect_err(parse_port("http"), ParseError.BadNumber)
+    testing::expect(try parse_port("8080") == 8080)
+    testing::expect(parse_port("http").error == ParseError.BadNumber)
 }
 
 struct Address {
@@ -188,7 +187,7 @@ test "check a field of an optional record" {
     if r == null {
         panic("expected an address")
     }
-    testing::expect_equal(r.port, 8080)
+    testing::expect(r.port == 8080)
 }
 ```
 
