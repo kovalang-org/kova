@@ -868,8 +868,8 @@ pub fn withinOf(c: *Checker, e: *const ast.Expr) ![]const Within {
     if (viewOf(c, inner)) |ws| return ws;
     switch (inner.kind) {
         .string, .null, .int, .float, .bool, .char => return &.{.static},
-        // A constant is a literal.
-        else => if (c.constOf(inner) != null) return &.{.static},
+        // A constant is a literal, and so is `[]`, which has no items to lie anywhere.
+        else => if (c.constOf(inner) != null or (inner.kind == .array_lit and inner.kind.array_lit.len == 0)) return &.{.static},
     }
     const p = try c.pathOf(inner);
     // An item or a field of a view lies in the view's backing, not in the view:

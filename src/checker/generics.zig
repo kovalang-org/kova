@@ -1359,8 +1359,11 @@ pub fn attachTo(arena: Allocator, diags: *diag.List, resolver: *Resolver, type_b
     plain.owner = null;
     plain.value = null;
     plain.params = f.params;
-    // `fn (v: ?T).f()`: the plain function declares `T`.
-    if (optionalItem(o.text)) |item| plain.type_params = try std.mem.concat(arena, ast.TypeParam, &.{ &.{.{ .name = .{ .text = item.name, .start = 0 } }}, f.type_params });
+    // `fn (v: ?T).f()`: the plain function declares `T`, unless `T` is a type, as in
+    // `fn (m: ?Meta).index()`, whose plain function takes the `?Meta` it names.
+    if (optionalItem(o.text)) |item| if (typeIndex(type_by_name, resolver.fileOf(src), item.name) == null) {
+        plain.type_params = try std.mem.concat(arena, ast.TypeParam, &.{ &.{.{ .name = .{ .text = item.name, .start = 0 } }}, f.type_params });
+    };
     if (Type.fromName(o.text) != null or isBuiltinName(base) or isPointerName(base) or std.mem.indexOf(u8, o.text, "::") != null or o.text[0] == '?') {
         try report(diags, src, o.start, "extension", try diags.print("a function can be attached only to a struct declared in its module, and `{s}` is not one: there are no extension methods", .{o.text}), try diags.print("declare a plain function: `{f}`", .{plain}));
     } else if (f.on_value) {

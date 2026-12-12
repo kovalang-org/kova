@@ -1730,7 +1730,13 @@ fn arrayLitOf(c: *Checker, e: *const ast.Expr, want: ?Type, parts: Parts) !*C.Ex
         return c.err_expr;
     };
     const t = try c.table.list.array(items.len, item.?);
-    if (parts == .owned) return c.new(t, .{ .array_lit = values });
+    if (parts == .owned) {
+        const v = try c.new(t, .{ .array_lit = values });
+        // `[]` is a constant, as `""` is: a view of it lies in static storage, never in
+        // the frame, so a function returns one as it returns a literal (`withinOf`).
+        v.constant_array = items.len == 0;
+        return v;
+    }
     try borrowedWithin(c, e, items, values, true);
     return c.new(t, .{ .borrowed_items = values });
 }
@@ -2029,7 +2035,9 @@ fn fieldOrderFix(c: *Checker, e: *const ast.Expr, lit: ast.StructLit, r: Record,
     } else null;
     const literal = try literalWithDefaults(c, lit, r, values);
     const order = try exprs.Order.of(c, written, taken);
-    const clash = order.clash() orelse return exprs.orderedFix(c, e, literal, written, taken, "a literal evaluates its values in the order written");
+    const texts = try c.arena.alloc(?[]const u8, r.fields.len);
+    for (texts, taken) |*x, t| x.* = if (t) |i| c.source(written[i]) else null;
+    const clash = order.clash() orelse return keepComments(c, e, lit, r, taken, texts, try exprs.orderedFix(c, e, literal, written, taken, "a literal evaluates its values in the order written"));
     const labels = try c.arena.alloc([]const u8, lit.fields.len);
     for (labels, lit.fields) |*l, x| l.* = c.src.text[x.name.start..x.value.end];
     const why = try order.clashWords(c, clash, labels);
@@ -2053,8 +2061,9 @@ fn fieldOrderFix(c: *Checker, e: *const ast.Expr, lit: ast.StructLit, r: Record,
         try binds.append(c.arena, bind);
         try lets.print(c.arena, "{s}`{s}`", .{ if (n == 0) "" else if (n + 1 == first.len) " and " else ", ", bind });
     }
-    const texts = try c.arena.alloc(?[]const u8, r.fields.len);
-    for (texts, taken, names) |*x, t, n| x.* = n orelse if (t) |i| c.source(written[i]) else null;
+    for (texts, names) |*x, n| if (n) |name| {
+        x.* = name;
+    };
     const new = try writeFieldsRest(c, try literalName(c, lit), r.fields, texts);
     if (order.namedBeside(c, first, e)) return .{ .text = try c.print("declare the fields of `{s}` in the order written here: {s}, and the rest of the statement reads what they change, so a `let` on the line before would change what it reads", .{ try c.named(r), why }) };
     if (plain) if (math_habits.lineBefore(c, e)) |at| {
@@ -2064,9 +2073,76 @@ fn fieldOrderFix(c: *Checker, e: *const ast.Expr, lit: ast.StructLit, r: Record,
         edit.typed = true;
         edit.also = try c.arena.dupe(diag.Piece, &.{.{ .start = at.start, .end = at.start, .text = lines.items }});
         edit.note = try c.print(", with {s} on the lines before, so the values run in the order written: {s}", .{ lets.items, why });
-        return c.fixOf(edit);
+        return keepComments(c, e, lit, r, taken, texts, try c.fixOf(edit));
     };
     return .{ .text = try c.print("bind the values written first to locals, in the order written, {s}, then write `{s}`; or declare the fields of `{s}` in the order written here: {s}", .{ lets.items, new, try c.named(r), why }), .typed = true };
+}
+
+/// `fix`, whose edit writes `lit` again in the order of `r`'s declaration with the values
+/// `texts` gives, by field (`taken`: the field of `lit` each comes from), with the edit
+/// keeping the comments written in `lit` outside its values, where there are any: one
+/// field a line, each below the comments written above it and before the one that ended
+/// its line, and the comments after the last field before the `..` or the `}`. Its words
+/// show the literal on one line, and say so.
+fn keepComments(c: *Checker, e: *const ast.Expr, lit: ast.StructLit, r: Record, taken: []const ?usize, texts: []const ?[]const u8, fix: Checker.Fix) !Checker.Fix {
+    if (fix.edit.len == 0 or lit.fields.len == 0) return fix;
+    const src = c.src.text;
+    const n = lit.fields.len;
+    // Gap `j` is what comes before field `j`, from the end of the one before or the
+    // `{`, and gap `n` what comes after the last, to the `}`: commas, `..` and comments.
+    const gaps = try c.arena.alloc([]const u8, n + 1);
+    var commented = false;
+    for (gaps, 0..) |*g, j| {
+        const start = if (j == 0) lit.open + 1 else lit.fields[j - 1].value.end;
+        const end = if (j == n) e.end - 1 else lit.fields[j].name.start;
+        g.* = src[start..end];
+        commented = commented or std.mem.indexOf(u8, g.*, "//") != null;
+    }
+    if (!commented) return fix;
+    const line_start = if (std.mem.lastIndexOfScalar(u8, src[0..e.start], '\n')) |k| k + 1 else 0;
+    var indent_end = line_start;
+    while (indent_end < e.start and (src[indent_end] == ' ' or src[indent_end] == '\t')) indent_end += 1;
+    const indent = src[line_start..indent_end];
+    var out: std.ArrayList(u8) = .empty;
+    try out.print(c.arena, "{s}{{\n", .{try literalName(c, lit)});
+    var rest = false;
+    for (r.fields, taken, texts) |field, t, text| {
+        const value = text orelse {
+            rest = true;
+            continue;
+        };
+        const j = t.?;
+        // A comment after the `{` on its line goes with the field written first.
+        try commentLines(c, &out, gaps[j], j == 0, indent);
+        try out.print(c.arena, "{s}    {s}: {s},", .{ indent, field.name, value });
+        if (lineComment(gaps[j + 1])) |trail| try out.print(c.arena, "  {s}", .{trail});
+        try out.append(c.arena, '\n');
+    }
+    try commentLines(c, &out, gaps[n], false, indent);
+    if (rest) try out.print(c.arena, "{s}    ..\n", .{indent});
+    try out.print(c.arena, "{s}}}", .{indent});
+    const edit = try c.arena.dupe(diag.Piece, fix.edit);
+    for (edit) |*p| if (p.start == e.start and p.end == e.end) {
+        p.text = out.items;
+    };
+    return .{ .text = try c.print("{s}, one field a line, each comment with its field", .{fix.text}), .edit = edit, .typed = fix.typed, .kept = fix.kept };
+}
+
+/// The comment that ends the first line of `gap`, a gap between a literal's fields.
+fn lineComment(gap: []const u8) ?[]const u8 {
+    const line = gap[0 .. std.mem.indexOfScalar(u8, gap, '\n') orelse return null];
+    const at = std.mem.indexOf(u8, line, "//") orelse return null;
+    return std.mem.trimEnd(u8, line[at..], " \t\r");
+}
+
+/// The comments on the lines of `gap` after its first, or on all of them with `all`, each
+/// on a line of its own, a field's indent past `indent`.
+fn commentLines(c: *Checker, out: *std.ArrayList(u8), gap: []const u8, all: bool, indent: []const u8) !void {
+    const first = if (all) 0 else (std.mem.indexOfScalar(u8, gap, '\n') orelse return) + 1;
+    var lines = std.mem.splitScalar(u8, gap[first..], '\n');
+    while (lines.next()) |line| if (std.mem.indexOf(u8, line, "//")) |at| {
+        try out.print(c.arena, "{s}    {s}\n", .{ indent, std.mem.trimEnd(u8, line[at..], " \t\r") });
+    };
 }
 
 /// The type of `lit` as written, with its variant: `Shape.Rect`.
