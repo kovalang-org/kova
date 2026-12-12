@@ -58,16 +58,16 @@ test "routing" (sim: testing::World) {
     routes->add(http::Method.Get, "/items/{id}", get_item)
     let missing = http::ClientRequest.new(http::Method.Get, "http://app/missing")
     let empty: httptest::Recorded = try httptest::call(routes, 0, missing, sim.io())
-    testing::expect_eq(empty.status, 404)
-    testing::expect_eq(empty.body, "")
+    testing::expect_equal(empty.status, 404)
+    testing::expect_equal(empty.body, "")
 
     routes->add(http::Method.Get, "/{rest...}", not_found)
     let fallback: httptest::Recorded = try httptest::call(routes, 0, missing, sim.io())
-    testing::expect_eq(fallback.status, 404)
-    testing::expect_eq(fallback.body, "no such item")
+    testing::expect_equal(fallback.status, 404)
+    testing::expect_equal(fallback.body, "no such item")
     let request = http::ClientRequest.new(http::Method.Get, "http://app/items/a%2Fb?format=json")
     let got: httptest::Recorded = try httptest::call(routes, 0, request, sim.io())
-    testing::expect_eq(got.body, "item a/b as json")
+    testing::expect_equal(got.body, "item a/b as json")
 }
 ```
 
@@ -235,8 +235,8 @@ test "client reads from a simulated origin" (sim: testing::World) {
         var response: http::ClientResponse = try client.send(request, io_request)
         let body: String = try response.body->read_all(64, io_request)
         stop.request()
-        testing::expect_eq(response.status, 200)
-        testing::expect_eq(body, "ready\n")
+        testing::expect_equal(response.status, 200)
+        testing::expect_equal(body, "ready\n")
     }
 }
 ```

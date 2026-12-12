@@ -1,6 +1,6 @@
 //! The float rules (design/expressions.md, Literals, operators and expressions). The NaN test has one spelling,
 //! `math::is_nan(x)`: a float compared with itself by `==`, `!=`, `<=` or `>=`, `==` or `!=`
-//! with a NaN constant (`T.NAN` too), and `testing::expect_eq` given one don't compile, of
+//! with a NaN constant (`T.NAN` too), and `testing::expect_equal` given one don't compile, of
 //! a type parameter under `std::Float` as of `f32` and `f64` (`nanTest`,
 //! `nanExpected`). A value that isn't finite has one spelling, its name: an operation on
 //! constants whose result isn't finite doesn't compile, nor does a conversion of constants
@@ -448,22 +448,22 @@ fn sameIndex(a: *const ast.Expr, b: *const ast.Expr) bool {
     };
 }
 
-/// Reports `testing::expect_eq(a, b)`, `e`, a call of `sig` given `args`, checked as
+/// Reports `testing::expect_equal(a, b)`, `e`, a call of `sig` given `args`, checked as
 /// `out`, where a side is a NaN constant (`isNan`): a NaN equals nothing, so it fails every
 /// time it runs. The edit tests the other side with `math::is_nan`. Returns whether it
 /// reported.
 pub fn nanExpected(c: *Checker, e: *const ast.Expr, sig: Signature, args: []const *ast.Expr, out: []const *C.Expr) !bool {
-    if (!sig.src.in_std or !std.mem.eql(u8, sig.src.module, "std::testing") or !std.mem.eql(u8, sig.short, "expect_eq") or args.len != 2 or out.len != 2) return false;
+    if (!sig.src.in_std or !std.mem.eql(u8, sig.src.module, "std::testing") or !std.mem.eql(u8, sig.short, "expect_equal") or args.len != 2 or out.len != 2) return false;
     if (!isFloat(c, out[0].type)) return false;
     const other = if (isNan(c, args[1], out[1])) args[0] else if (isNan(c, args[0], out[0])) args[1] else return false;
-    // The callee as written, `testing::expect_eq`, and `testing::expect` beside it.
+    // The callee as written, `testing::expect_equal`, and `testing::expect` beside it.
     const name: ast.Name = switch (e.kind) {
         .path_call => |pc| pc.name,
         .call => |call| call.callee,
         else => return false,
     };
     const callee = c.src.text[e.start .. name.start + name.text.len];
-    const expect = callee[0 .. callee.len - "_eq".len];
+    const expect = callee[0 .. callee.len - "_equal".len];
     const message = try c.print("`{s}` fails every time it runs, since a NaN equals nothing, itself included: the NaN test has one spelling", .{c.source(e)});
     try c.reportEdit(e.start, "nan-test", message, .{ .start = e.start, .end = e.end, .text = try c.print("{s}({s})", .{ expect, try testText(c, other, false) }), .import = "std::math" });
     return true;

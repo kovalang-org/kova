@@ -7,7 +7,7 @@ constants:
   Uppercase, Lowercase (DerivedCoreProperties.txt) and a word character (Alphabetic, a mark, Nd,
   Pc or Join_Control), as runs of code points alike; and the categories Python's `unicodedata`
   gives a sample of code points.
-- tests/cases/unicode/unicode_case/src/data.kova: `lower`, `upper` and `fold` of every code point
+- tests/cases/unicode/unicode_case/src/data.kova: `lower`, `upper` and `case_fold` of every code point
   they change (UnicodeData.txt's simple mappings under SpecialCasing.txt's unconditional ones;
   CaseFolding.txt's statuses C and F); of seeded random texts with final sigmas, case-ignorable
   characters and broken UTF-8; whether pairs of them are equal ignoring case; and what Python's
@@ -17,7 +17,7 @@ The Unicode files are read here by a reader of this script's own, not the genera
 (tools/unicode_tables.py), whose download and SHA-256 pins it shares. Python's answers (its
 `unicodedata` is Unicode 16.0.0 in Python 3.14) are kept only for code points whose category and
 case mappings 16.0.0 and the tables' version give alike; on the texts that are valid UTF-8 of
-such code points, this script's `lower`, `upper` and `fold` must give Python's, final sigma
+such code points, this script's `lower`, `upper` and `case_fold` must give Python's, final sigma
 included, or it writes nothing.
 
     python3 tools/unicode_testdata.py           # writes the files
@@ -499,10 +499,10 @@ def files():
         f'// {VERSION} give alike.\n'
         + raw('PYTHON_CATEGORIES', python_categories(same)),
         CASES / 'unicode_case/src/data.kova': head
-        + '// A code point that `lower`, `upper` or `fold` changes, and what each gives: code points, or\n'
+        + '// A code point that `lower`, `upper` or `case_fold` changes, and what each gives: code points, or\n'
         '// `=` for itself.\n'
         + raw('CODE_POINTS', case_lines(case)) + '\n'
-        + '// Texts, in hex (`-` empty), and their `lower`, `upper` and `fold`.\n'
+        + '// Texts, in hex (`-` empty), and their `lower`, `upper` and `case_fold`.\n'
         + raw('TEXTS', rows) + '\n'
         + '// Two texts, in hex, and whether they are equal ignoring case.\n'
         + raw('PAIRS', pairs) + '\n'

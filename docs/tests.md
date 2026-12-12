@@ -12,7 +12,7 @@ aliases: [test, testing, unit-test, assert, expect, mock, fake, stub, simulation
 - [Cached passes](#cached-passes): `cached` is a reused pass; force a fresh run with `--no-cache`.
 - [Simulated worlds](#simulated-worlds): Take `testing::World` to run against simulated I/O, including files you create.
 - [Seeds](#seeds): A test's seed comes from its name and fixes its hashes; use the printed seed to replay a simulated failure.
-- [Assertions](#assertions): Use `expect_eq` for values; test an optional for null before reading its fields.
+- [Assertions](#assertions): Use `expect_equal` for values; test an optional for null before reading its fields.
 - [Panic tests](#panic-tests): Use `panics "prefix"` for a test that must abort with that message.
 - [Debug printing](#debug-printing): `debug_print` writes to real stderr even with simulated I/O.
 
@@ -89,7 +89,7 @@ test "git runs from PATH" (sim: testing::World) {
     sim.set_program("/usr/bin/git", fake_git)
     let cmd = process::Command.new("git", ["--version"])
     let out: process::Output = try cmd.run(process::Stdin.Empty, sim.io())
-    testing::expect_eq(out.stdout, "git version 2.47.0\n")
+    testing::expect_equal(out.stdout, "git version 2.47.0\n")
 }
 ```
 
@@ -110,7 +110,7 @@ test "read a file written in the test" (sim: testing::World) {
     let path: String = "/tmp/input.txt"
     try write_input(path, io)
     var file = try fs::FileReader.open(path, io)
-    testing::expect_eq(try file->read_all(64, io), "ready\n")
+    testing::expect_equal(try file->read_all(64, io), "ready\n")
 }
 ```
 
@@ -128,13 +128,13 @@ A failed check panics; the report names the line of the call.
 | Call | Passes when | On failure shows |
 |---|---|---|
 | `testing::expect(c)` | `c` is true | `expect failed` only |
-| `testing::expect_eq(got, want)` | `got == want` (`std::Equality`) | both values as literals |
+| `testing::expect_equal(got, want)` | `got == want` (`std::Equality`) | both values as literals |
 | `testing::expect_err(result, want)` | `result` holds the error `want` (`E: std::Error & std::Equality`) | a value, or the other error |
 | `testing::expect_near(got, want, tol)` | `got == want` or `abs(got - want) <= tol` (`f64`); a NaN fails | both values and the difference |
 | `testing::expect_wire(value, json)` | `value` writes exactly `json` and reads back equal | the failed stage |
 
-- Prefer `expect_eq` over `expect(a == b)`: only `expect_eq` shows the values.
-- Both arguments of `expect_eq` share one type `T`, inferred from them. Two untyped literals give `type-argument-unknown`: write `testing::expect_eq(u32(1 + 1), 2)`.
+- Prefer `expect_equal` over `expect(a == b)`: only `expect_equal` shows the values.
+- Both arguments of `expect_equal` share one type `T`, inferred from them. Two untyped literals give `type-argument-unknown`: write `testing::expect_equal(u32(1 + 1), 2)`.
 - To check fields of a `?Record`, bind it once and use `if r == null { panic("expected a record") }`. The compiler knows the surviving value is a record; `testing::expect(r != null)` does not narrow it.
 - `expect_near` panics on a negative or NaN tolerance. `expect_wire`: `kova doc json-and-serde#wire-tests`.
 
@@ -159,7 +159,7 @@ fn parse_port(text: String) u16!ParseError {
 }
 
 test "parse_port" {
-    testing::expect_eq(try parse_port("8080"), 8080)
+    testing::expect_equal(try parse_port("8080"), 8080)
     testing::expect_err(parse_port("http"), ParseError.BadNumber)
 }
 
@@ -180,7 +180,7 @@ test "check a field of an optional record" {
     if r == null {
         panic("expected an address")
     }
-    testing::expect_eq(r.port, 8080)
+    testing::expect_equal(r.port, 8080)
 }
 ```
 

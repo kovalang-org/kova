@@ -79,7 +79,7 @@ fn check_byte(port: u16, stop: std::Stop, io: std::Io) !std::IoError {
     var buf: [1]u8 = [0]
     let got: ?[]u8 = try conn->read(mut buf, io)
     testing::expect(got != null)
-    testing::expect_eq(buf[0], 42)
+    testing::expect_equal(buf[0], 42)
     stop.request()
 }
 
@@ -121,6 +121,6 @@ test "checksum two pieces" {
     var h = checksum::Crc32c.new()
     h->update("1234")
     h->update("56789")
-    testing::expect_eq(h.digest(), checksum::crc32c("123456789"))
+    testing::expect_equal(h.digest(), checksum::crc32c("123456789"))
 }
 ```

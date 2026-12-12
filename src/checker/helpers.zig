@@ -557,9 +557,9 @@ test "Nearest" {
     var none: Nearest = .{ .name = "int" };
     for ([_][]const u8{ "i8", "u32", "Point" }) |k| none.add(k, k);
     try std.testing.expectEqual(null, try none.fix(arena));
-    var one: Nearest = .{ .name = "expect_equal" };
-    inline for (.{ "expect", "expect_eq", "set_env" }) |k| one.add(k, "testing::" ++ k);
-    try std.testing.expectEqualStrings("did you mean `testing::expect_eq`?", (try one.fix(arena)).?);
+    var one: Nearest = .{ .name = "expect_equl" };
+    inline for (.{ "expect", "expect_equal", "set_env" }) |k| one.add(k, "testing::" ++ k);
+    try std.testing.expectEqualStrings("did you mean `testing::expect_equal`?", (try one.fix(arena)).?);
     var short: Nearest = .{ .name = "SimClock" };
     for ([_][]const u8{ "SimulatedClock", "Simulated", "SimClockX", "Io" }) |k| short.add(k, k);
     try std.testing.expectEqualStrings("did you mean `SimClockX` or `SimulatedClock`?", (try short.fix(arena)).?);

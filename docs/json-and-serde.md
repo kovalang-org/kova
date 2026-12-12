@@ -42,9 +42,12 @@ struct Order implements serde::Serialize, serde::Deserialize, std::Equality {
 
 test "orders read and write" {
     let order: Order = try json::deserialize<Order>("{\"id\":7,\"customerName\":\"Ada\"}")
-    testing::expect_eq(try json::serialize(order), "{\"id\":7,\"customerName\":\"Ada\",\"qty\":1}")
+    testing::expect_equal(
+        try json::serialize(order),
+        "{\"id\":7,\"customerName\":\"Ada\",\"qty\":1}",
+    )
     let bad: Order!serde::DocumentError = json::deserialize<Order>("{\"id\":\"7\"}")
-    testing::expect_eq("${bad.error}", "id: expected an integer (byte 6)")
+    testing::expect_equal("${bad.error}", "id: expected an integer (byte 6)")
 }
 ```
 
@@ -132,8 +135,8 @@ fn order_id(text: own String) ?String!serde::DocumentError {
 }
 
 test "order_id keeps the number's text" {
-    testing::expect_eq(try order_id("{\"id\":12345678901234567890}"), "12345678901234567890")
-    testing::expect_eq(try order_id("{\"id\":\"x\"}"), null)
+    testing::expect_equal(try order_id("{\"id\":12345678901234567890}"), "12345678901234567890")
+    testing::expect_equal(try order_id("{\"id\":\"x\"}"), null)
 }
 ```
 
@@ -151,4 +154,4 @@ JSON and MessagePack readers accept at most 64 nested containers; the 65th is `D
 
 ## Wire tests
 
-`testing::expect_wire(value, text)` checks that `value` writes exactly `text` (compact, byte for byte) and that `text` reads back equal to `value`. The type needs `serde::Serialize`, `serde::Deserialize` and `std::Equality`. A failure names the failed stage and, for different text, shows both with a caret where they part. For a type that is only written, use `testing::expect_eq(try json::serialize(reply), text)`.
+`testing::expect_wire(value, text)` checks that `value` writes exactly `text` (compact, byte for byte) and that `text` reads back equal to `value`. The type needs `serde::Serialize`, `serde::Deserialize` and `std::Equality`. A failure names the failed stage and, for different text, shows both with a caret where they part. For a type that is only written, use `testing::expect_equal(try json::serialize(reply), text)`.

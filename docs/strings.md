@@ -79,12 +79,12 @@ test "multiline text and JSON escapes" {
         beta
 
         """
-    testing::expect_eq(lines, "alpha\nbeta\n")
+    testing::expect_equal(lines, "alpha\nbeta\n")
 
     let json: String = """
         {"line":"first\\nsecond", "label":"\${literal}"}
         """
-    testing::expect_eq(json, "{\"line\":\"first\\nsecond\", \"label\":\"\${literal}\"}")
+    testing::expect_equal(json, "{\"line\":\"first\\nsecond\", \"label\":\"\${literal}\"}")
 }
 ```
 
@@ -100,13 +100,13 @@ test "multiline text and JSON escapes" {
 import std::testing
 
 test "raw text keeps its backslashes" {
-    testing::expect_eq(r"\d+\.\d+", "\\d+\\.\\d+")
-    testing::expect_eq(r#""(\w+)""#, "\"(\\w+)\"")
+    testing::expect_equal(r"\d+\.\d+", "\\d+\\.\\d+")
+    testing::expect_equal(r#""(\w+)""#, "\"(\\w+)\"")
     let pattern: String = r"""
         (?x) \A
         (?P<key> \w+ ) = (?P<value> \d+ )
         """
-    testing::expect_eq(pattern, "(?x) \\A\n(?P<key> \\w+ ) = (?P<value> \\d+ )")
+    testing::expect_equal(pattern, "(?x) \\A\n(?P<key> \\w+ ) = (?P<value> \\d+ )")
 }
 ```
 
@@ -143,7 +143,7 @@ An earlier interpolation hole cannot borrow a value that a later hole changes (`
 
 Every type formats as its literal form. For your own text, name `std::Format` and write `fn (x: Self).format(out: mut String)`, which appends bytes and takes no `io`.
 
-- It changes `${x}`, `x.format(mut out)` and `xs.join(sep)`. The literal form stays the compiler's: `${x:?}`, values inside a `List` or struct, and failed `testing::expect_eq` output.
+- It changes `${x}`, `x.format(mut out)` and `xs.join(sep)`. The literal form stays the compiler's: `${x:?}`, values inside a `List` or struct, and failed `testing::expect_equal` output.
 - A `x: std::Format` parameter takes any type. `<T: std::Format>` is `format-constraint`: every `T` formats.
 - Append a `String` with `out->append(s)`; `s.format(mut out)` is `string-format`.
 
@@ -161,8 +161,8 @@ pub fn (c: Celsius).format(out: mut String) {
 
 test "own text, compiler's literal" {
     let t = Celsius{ degrees: 21.46 }
-    testing::expect_eq("${t}", "21.5°C")
-    testing::expect_eq("${t:?}", "Celsius{ degrees: 21.46 }")
+    testing::expect_equal("${t}", "21.5°C")
+    testing::expect_equal("${t:?}", "Celsius{ degrees: 21.46 }")
 }
 ```
 
@@ -202,8 +202,8 @@ pub fn header_value(line: String, name: String) ?String {
 }
 
 test "header value" {
-    testing::expect_eq(header_value("Host: example.com", "Host"), "example.com")
-    testing::expect_eq(header_value("no colon", "Host"), null)
+    testing::expect_equal(header_value("Host: example.com", "Host"), "example.com")
+    testing::expect_equal(header_value("no colon", "Host"), null)
 }
 ```
 
@@ -211,8 +211,8 @@ test "header value" {
 
 `String` methods work on bytes, which is correct for any UTF-8. Character meaning lives in `std::ascii` for protocol text (a header name, hex, a keyword) and `std::unicode` for text a person wrote; decoding in `std::utf8`, whose functions take any `[]u8`, a `String` included.
 
-- `ascii::lower(s)`, `ascii::upper(s)` build a new string, changing only `A`-`Z`/`a`-`z`. `ascii::eq_ignore_case(a, b)` compares without making a copy; `ascii::is_valid(bytes)` (every byte below `0x80`); `ascii::is_digit(b)`, `is_hex_digit`, `is_letter`, `is_space` take a `u8`.
-- `unicode::lower(s)`, `unicode::upper(s)` and `unicode::fold(s)` build a new string by Unicode's full mappings, with no locale: `upper("straße")` is `"STRASSE"`, a final `Σ` lowers to `ς`. `unicode::eq_ignore_case(a, b)` is `fold(a) == fold(b)` without a copy. Broken UTF-8 is copied unchanged.
+- `ascii::lower(s)`, `ascii::upper(s)` build a new string, changing only `A`-`Z`/`a`-`z`. `ascii::equal_ignore_case(a, b)` compares without making a copy; `ascii::is_valid(bytes)` (every byte below `0x80`); `ascii::is_digit(b)`, `is_hex_digit`, `is_letter`, `is_space` take a `u8`.
+- `unicode::lower(s)`, `unicode::upper(s)` and `unicode::case_fold(s)` build a new string by Unicode's full mappings, with no locale: `upper("straße")` is `"STRASSE"`, a final `Σ` lowers to `ς`. `unicode::equal_ignore_case(a, b)` is `case_fold(a) == case_fold(b)` without a copy. Broken UTF-8 is copied unchanged.
 - `unicode::is_letter(cp)`, `is_digit`, `is_space`, `is_upper`, `is_lower`, `is_word` and `unicode::category(cp)` take a `u32` code point; `unicode::VERSION` is the Unicode version of `std`'s tables.
 - `utf8::is_valid(bytes)`, `utf8::index_of_invalid(bytes) ?usize`, `utf8::replace_invalid(bytes) String`.
 - `for g in unicode::graphemes(s)`: each user-perceived character (extended grapheme cluster) as a view of `s`, an accent with its letter, a flag or `👩‍💻` as one. `unicode::width(s)` is the columns `s` takes in a terminal, as `${}` widths count them; `unicode::truncate(s, columns)` the longest start of `s` of whole characters that fits, as `${s:.n}`.
@@ -232,7 +232,7 @@ test "byte offset of each character" {
         offsets->push(i)
         i += d.encoded_length
     }
-    testing::expect_eq(offsets, List<usize>.from([0, 1, 3, 4, 5]))
+    testing::expect_equal(offsets, List<usize>.from([0, 1, 3, 4, 5]))
 }
 ```
 
@@ -242,10 +242,10 @@ import std::testing
 import std::unicode
 
 test "names by Unicode's case, headers by ASCII's" {
-    testing::expect(unicode::eq_ignore_case("Straße", "STRASSE"))
-    testing::expect_eq(unicode::lower("ΟΔΟΣ"), "οδος")
-    testing::expect(ascii::eq_ignore_case("content-type", "Content-Type"))
-    testing::expect(!ascii::eq_ignore_case("straße", "STRASSE"))
+    testing::expect(unicode::equal_ignore_case("Straße", "STRASSE"))
+    testing::expect_equal(unicode::lower("ΟΔΟΣ"), "οδος")
+    testing::expect(ascii::equal_ignore_case("content-type", "Content-Type"))
+    testing::expect(!ascii::equal_ignore_case("straße", "STRASSE"))
 }
 ```
 
@@ -264,9 +264,9 @@ fn cell(text: String, columns: usize) String {
 }
 
 test "cells line up by columns" {
-    testing::expect_eq("${cell("山田太郎", 6)}|", "山田… |")
-    testing::expect_eq("${cell("Zoë", 6)}|", "Zoë   |")
-    testing::expect_eq(unicode::width("👩‍💻"), 2)
+    testing::expect_equal("${cell("山田太郎", 6)}|", "山田… |")
+    testing::expect_equal("${cell("Zoë", 6)}|", "Zoë   |")
+    testing::expect_equal(unicode::width("👩‍💻"), 2)
 }
 ```
 

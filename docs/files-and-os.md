@@ -242,9 +242,9 @@ fn main(io: std::Io) !std::IoError {
         err = try spawn collect(own err_pipe.reader, io_child)
     }
     let exit: process::Exit = try child->wait(io_child)
-    testing::expect_eq(exit, process::Exit.Exited{ code: 0 })
-    testing::expect_eq(out, "out")
-    testing::expect_eq(err, "err")
+    testing::expect_equal(exit, process::Exit.Exited{ code: 0 })
+    testing::expect_equal(out, "out")
+    testing::expect_equal(err, "err")
 }
 ```
 

@@ -26,7 +26,7 @@ For `std::unicode`:
   block of the low level, its low bits the record's number; the levels' sizes are the smallest of
   every split this script tries.
 - `lower` and `upper` are UnicodeData.txt's simple mappings, replaced by SpecialCasing.txt's
-  unconditional ones; `fold` is CaseFolding.txt's statuses C and F. Each is a list of runs: code
+  unconditional ones; `case_fold` is CaseFolding.txt's statuses C and F. Each is a list of runs: code
   points in a run map by one offset, every one of them or every second.
 
 For grapheme clusters and widths (the runtime's): Grapheme_Cluster_Break
@@ -274,7 +274,7 @@ def fold_steps(simple_fold):
 
 
 def full_case(ucd, rows):
-    """The full mappings `lower`, `upper` and `fold` use: {code point: [code points]}, only
+    """The full mappings `lower`, `upper` and `case_fold` use: {code point: [code points]}, only
     those that change it."""
     lower = {c: [int(f[13], 16)] for c, f in rows.items() if f[13]}
     upper = {c: [int(f[12], 16)] for c, f in rows.items() if f[12]}
@@ -492,7 +492,7 @@ def render_unicode(t):
     docs = {
         'LOWER': "`lower`'s: UnicodeData.txt's simple lowercase, SpecialCasing.txt's unconditional ones over them.",
         'UPPER': "`upper`'s: UnicodeData.txt's simple uppercase, SpecialCasing.txt's unconditional ones over them.",
-        'FOLD': "`fold`'s: CaseFolding.txt's statuses C and F.",
+        'FOLD': "`case_fold`'s: CaseFolding.txt's statuses C and F.",
     }
     for name in ('LOWER', 'UPPER', 'FOLD'):
         out.append(f'// {docs[name]}\nconst {name}_RUNS: String = {blob(w for run in t["case"][name] for w in run)}\n\n')

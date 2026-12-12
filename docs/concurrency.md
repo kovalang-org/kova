@@ -70,7 +70,7 @@ fn count_input(io: std::Io) usize!std::IoError {
 
 test "count newlines" (sim: testing::World) {
     sim.set_stdin("first\nsecond\npartial")
-    testing::expect_eq(try count_input(sim.io()), 2)
+    testing::expect_equal(try count_input(sim.io()), 2)
 }
 ```
 
@@ -164,7 +164,7 @@ test "count hits" (sim: testing::World) {
         }
     }
     lock hits {
-        testing::expect_eq(hits, 8)
+        testing::expect_equal(hits, 8)
     }
 }
 ```

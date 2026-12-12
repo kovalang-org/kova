@@ -50,8 +50,8 @@ fn fnv1a(bytes: []u8) u64 {
 }
 
 test "wrapping and checked arithmetic" {
-    testing::expect_eq(fnv1a("a"), 0xaf63dc4c8601ec8c)
-    testing::expect_eq(math::checked_mul(u64.MAX, 2), null)
+    testing::expect_equal(fnv1a("a"), 0xaf63dc4c8601ec8c)
+    testing::expect_equal(math::checked_mul(u64.MAX, 2), null)
 }
 ```
 
@@ -179,7 +179,7 @@ test "slices" {
     var block: [4]u32 = [1, 2, 3, 4]
     zero(mut block[..<2])
     block[2..] = [10, 20]
-    testing::expect_eq(block, [_]u32([0, 0, 10, 20]))
+    testing::expect_equal(block, [_]u32([0, 0, 10, 20]))
 }
 ```
 

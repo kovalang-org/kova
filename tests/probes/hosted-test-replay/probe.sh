@@ -18,7 +18,7 @@ run_failed() {
 }
 
 run_failed --release --seed=17 "--name=stdout doesn't match"
-grep -F 'panic: expect_eq failed:' original
+grep -F 'panic: expect_equal failed:' original
 grep -Fx '      seed: 17' original
 replay=$(python3 -B "$output" original replay)
 [[ $replay == *' test --release --name='* && $replay == *' --seed=17 '* && $replay == *"/src/replay.test.kova'" ]]

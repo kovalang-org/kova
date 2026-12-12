@@ -66,7 +66,7 @@ test "an unknown id is 404" (sim: testing::World) {
     let io: std::Io = sim.io()
     let request = http::ClientRequest.new(http::Method.Get, "http://shop.test/items/7")
     let got = try httptest::call(routes(), App.new(std::Stop.new()), request, io)
-    testing::expect_eq(got.status, 404)
+    testing::expect_equal(got.status, 404)
 }
 ```
 

@@ -10,7 +10,7 @@ const Error = @import("../parser.zig").Error;
 const Parser = @import("../parser.zig").Parser;
 const Spread = @import("../parser.zig").Parser.Spread;
 const isRange = @import("loops.zig").isRange;
-const isPrintMacro = @import("recovery.zig").isPrintMacro;
+const isCallMacro = @import("recovery.zig").isCallMacro;
 const assignOp = @import("statements.zig").assignOp;
 const castType = @import("types.zig").castType;
 const dottedTypeEnd = @import("types.zig").dottedTypeEnd;
@@ -74,9 +74,9 @@ pub fn parsePostfix(p: *Parser, object: *Expr) Error!*Expr {
                     e = try p.newExpr(e.start, items.end, .bad);
                     continue;
                 }
-                // Rust's `println!(…)` and `format!(…)`: read as a call of `println!`,
-                // which the checker reports with the call that prints or the text it makes.
-                if (e.kind == .name and p.peek().tag == .l_paren and isPrintMacro(e.kind.name)) {
+                // Rust's `println!(…)`, `format!(…)` and `assert_eq!(…)`: read as a call of
+                // the name with its `!`, which the checker reports with Kova's call.
+                if (e.kind == .name and p.peek().tag == .l_paren and isCallMacro(e.kind.name)) {
                     const args = try p.parseArgs(e.start);
                     e = try p.newExpr(e.start, p.tokens[p.pos - 1].end, .{ .call = .{ .callee = .{ .text = p.src.text[e.start..t.end], .start = e.start }, .args = args } });
                     continue;

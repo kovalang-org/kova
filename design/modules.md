@@ -30,6 +30,8 @@ Part of the [design brief](README.md). Related: [Memory](memory.md) (`mut` and `
   | `path::extension` | spelled out | Go `Ext`, Node `extname`, Python `splitext`; Rust, Zig `extension`: no short form has three |
   | `receive` | spelled out | only Rust's channel says `recv`; C's, Python's and Zig's `recv` is a socket's, another concept |
   | `std::Equality`, `std::Order` | spelled out | only Rust says `Eq`, `Ord` |
+  | `testing::expect_equal`, `ascii::equal_ignore_case`, `unicode::equal_ignore_case` | spelled out | only Rust says `eq` (`assert_eq!`, `eq_ignore_ascii_case`); Zig `expectEqual`, Python `assertEqual`, Node `assert.equal`, Go `EqualFold` |
+  | `unicode::case_fold` | term of art | Unicode's "case folding" (`toCasefold`, CaseFolding.txt); a bare `fold` would read as a reduce |
   | `std::ReadWriteMutex` | Kova's word | `Mutex` is Kova's; `RwMutex` is Go's alone, and `RwLock` another word |
   | `net::Connection.open`, `List.push` | Kova's word | `open` gets every resource; `connect` and `append` get the fix |
   | `fs::readdir`, `mkdir`, `readlink` | canonical, joined | C, Node `readdir`; C, Go, Python, Node `mkdir`, `readlink`. `mkdir` makes parents and takes a directory that exists: total, rule 4 |

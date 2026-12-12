@@ -105,7 +105,7 @@ def sources(size, seed):
         name = f"m{len(files):03d}"
         test = (f"import scale::{name}\nimport std::testing\n\n"
                 + 'test "deterministic evaluation NAME" {\n'
-                + f"    testing::expect_eq({name}::evaluate(17), u64(EXPECTED))\n}}\n")
+                + f"    testing::expect_equal({name}::evaluate(17), u64(EXPECTED))\n}}\n")
         base = HEADER.count("\n") + 5 + test.count("\n") + 2  # root import + call
         per_stage = STAGE.count("\n") + 1  # plus call in evaluate
         stages = min(32, (size - total - base) // per_stage)

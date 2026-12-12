@@ -39,8 +39,8 @@ test "saturate, then count or sum lanes" {
     let lanes: u8x16 = u8x16.load_padded([250, 7], 0)
     let raised: u8x16 = simd::saturating_add(lanes, u8x16.filled(10))
     let hits: mask8x16 = raised > u8x16.filled(100)
-    testing::expect_eq(hits.count(), 1)
-    testing::expect_eq(hits.first(), 0)
-    testing::expect_eq(raised.sum(), 412)
+    testing::expect_equal(hits.count(), 1)
+    testing::expect_equal(hits.first(), 0)
+    testing::expect_equal(raised.sum(), 412)
 }
 ```

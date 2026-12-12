@@ -3,7 +3,7 @@
 
 Each seed writes a program whose expected values the generator computes itself, by running a model
 of the program in Python, and asserts them: each unit builds a digest text of everything it
-computed and the test compares it with `testing::expect_eq` (a `main`, when the program has one,
+computed and the test compares it with `testing::expect_equal` (a `main`, when the program has one,
 returns 1 on a mismatch). The axes are where native lowering declined valid programs before:
 
 - loop source: a range, a `List` (with and without its index), a user `iterator`, `String`'s
@@ -1070,13 +1070,13 @@ def render(prog):
                        + "\n".join(ind(u.body(name) + ["return d"])) + "\n}\n")
             call_ = fn_call(f"unit{name}", params, args)
             tests.append(f'test "unit {name}"{" (io: std::Io)" if io else ""} {{\n'
-                         + "\n".join(ind(setup + [f"testing::expect_eq({call_}, {lit(want)})"])) + "\n}\n")
+                         + "\n".join(ind(setup + [f"testing::expect_equal({call_}, {lit(want)})"])) + "\n}\n")
             if prog.main:
                 main_lines += setup + [f"if {call_} != {lit(want)} {{", "    return 1", "}"]
         else:
             tests.append(f'test "unit {name}"{" (io: std::Io)" if io else ""} {{\n'
                          + "\n".join(ind(setup + u.body(name)
-                                         + [f"testing::expect_eq(d, {lit(want)})"])) + "\n}\n")
+                                         + [f"testing::expect_equal(d, {lit(want)})"])) + "\n}\n")
     if prog.main:
         io = prog.spawns()
         fns.append(f"fn main({'io: std::Io' if io else ''}) u8 {{\n" + "\n".join(ind(main_lines + ["return 0"])) + "\n}\n")
@@ -1128,7 +1128,7 @@ def signature(rc, out, verb):
     if sig == "check-error":
         return "slip: " + ",".join(sorted(diagnostic_codes(out)))
     panic = PANIC.search(out)
-    if (panic and panic[1].startswith(("expect_eq failed", "expectation failed"))) or (verb == "run" and rc == 1 and sig == "exit1"):
+    if (panic and panic[1].startswith(("expect_equal failed", "expectation failed"))) or (verb == "run" and rc == 1 and sig == "exit1"):
         return "wrong-value"
     if sig == "panic":
         return "panic: " + re.sub(r"\d+", "N", panic[1] if panic else "?")

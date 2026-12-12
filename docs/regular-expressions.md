@@ -18,7 +18,7 @@ section_aliases:
 - [A tokenizer](#a-tokenizer): A loop of `match_at` or `groups_at`, each starting where the last match ended.
 - [Costs](#costs): Making a pattern costs far more than a search; a few patterns are searched much more slowly.
 
-`std::regex` reads RE2's syntax, as Go's `regexp` does, and a search takes time linear in its text for every pattern: there are no backreferences and no lookaround. Matching is leftmost-first, as in Go, Rust, Python and Perl. Offsets are bytes. `kova doc std::regex` lists the syntax, with `\s` as Unicode's White_Space and verbose mode, `(?x)`. `\w` and `\b` read Unicode's word characters, letters, marks and digits of every script, as Rust's and Perl's do: Go's are ASCII's, which `(?-u)` gives, for protocol text. `\d` is ASCII's `0`–`9`, the digits `T.parse` reads: Python's `\d` is a digit of any script, which is `\p{Nd}` here. `(?i)` folds one character to one, so `(?i)straße` doesn't match `STRASSE`; `unicode::eq_ignore_case` compares the two equal.
+`std::regex` reads RE2's syntax, as Go's `regexp` does, and a search takes time linear in its text for every pattern: there are no backreferences and no lookaround. Matching is leftmost-first, as in Go, Rust, Python and Perl. Offsets are bytes. `kova doc std::regex` lists the syntax, with `\s` as Unicode's White_Space and verbose mode, `(?x)`. `\w` and `\b` read Unicode's word characters, letters, marks and digits of every script, as Rust's and Perl's do: Go's are ASCII's, which `(?-u)` gives, for protocol text. `\d` is ASCII's `0`–`9`, the digits `T.parse` reads: Python's `\d` is a digit of any script, which is `\p{Nd}` here. `(?i)` folds one character to one, so `(?i)straße` doesn't match `STRASSE`; `unicode::equal_ignore_case` compares the two equal.
 
 ## Making a pattern
 
@@ -72,12 +72,15 @@ test "whole and part" {
     let number: regex::Regex = regex::Regex.new(r"\d+")
     testing::expect(!number.matches_whole("v12"))
     testing::expect(number.found_in("v12"))
-    testing::expect_eq(number.first_match("v12, 7"), regex::Match{ text: "12", start: 1, end: 3 })
+    testing::expect_equal(
+        number.first_match("v12, 7"),
+        regex::Match{ text: "12", start: 1, end: 3 },
+    )
     var found: List<String> = List<String>.new()
     for m in number.all_matches("1 22 333") {
         found->push(m.text.clone())
     }
-    testing::expect_eq(found.join(","), "1,22,333")
+    testing::expect_equal(found.join(","), "1,22,333")
 }
 ```
 
@@ -101,15 +104,15 @@ test "groups by name" {
     if hit == null {
         panic("not a version")
     }
-    testing::expect_eq(hit.group("major"), "1")
-    testing::expect_eq(hit.group("minor"), "20")
+    testing::expect_equal(hit.group("major"), "1")
+    testing::expect_equal(hit.group("minor"), "20")
     let patch: ?String = hit.optional("patch")
     testing::expect(patch == null)
     var majors: List<String> = List<String>.new()
     for m in version.all_groups("1.2 and v3.4.5") {
         majors->push(m.group("major").clone())
     }
-    testing::expect_eq(majors.join(","), "1,3")
+    testing::expect_equal(majors.join(","), "1,3")
 }
 ```
 
@@ -129,8 +132,8 @@ test "replacements from groups, and a count" {
     let iso: String = date.replace_all_with(text, fn(m: regex::Groups, out: mut String) {
         out->append("${m.group("y")}-${m.group("m")}-${m.group("d")}")
     })
-    testing::expect_eq(iso, "from 2026-02-01 to 2026-04-03")
-    testing::expect_eq(date.replace_all(text, "<date>"), "from <date> to <date>")
+    testing::expect_equal(iso, "from 2026-02-01 to 2026-04-03")
+    testing::expect_equal(date.replace_all(text, "<date>"), "from <date> to <date>")
 
     var out: String = ""
     var kept: usize = 0
@@ -142,8 +145,8 @@ test "replacements from groups, and a count" {
         replaced += 1
     }
     out->append(text[kept..])
-    testing::expect_eq(out, iso)
-    testing::expect_eq(replaced, 2)
+    testing::expect_equal(out, iso)
+    testing::expect_equal(replaced, 2)
 }
 ```
 
@@ -176,7 +179,7 @@ test "a tokenizer" {
         }
         at = m.end
     }
-    testing::expect_eq(kinds.join(" "), "op name num op num op op name")
+    testing::expect_equal(kinds.join(" "), "op name num op num op op name")
 }
 ```
 

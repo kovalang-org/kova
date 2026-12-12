@@ -98,7 +98,7 @@ fn write_rows(rows: []String, io: std::Io) !std::IoError {
 
 test "rows" (sim: testing::World) {
     try write_rows(["a", "b"], sim.io())
-    testing::expect_eq(sim.stdout(), "a\nb\n")
+    testing::expect_equal(sim.stdout(), "a\nb\n")
 }
 ```
 
@@ -130,9 +130,9 @@ test "clocks" (sim: testing::World) {
     let io: std::Io = sim.io()
     let start: std::Instant = time::monotonic(io)
     try time::sleep(90min, io)  // instant on the fake clock
-    testing::expect_eq((time::monotonic(io) - start) / 1h, 1)
+    testing::expect_equal((time::monotonic(io) - start) / 1h, 1)
     let local: ?std::Timestamp = std::Timestamp.parse("2026-03-01T12:30:00+02:00")
-    testing::expect_eq(local, std::Timestamp.parse("2026-03-01T10:30:00Z"))
+    testing::expect_equal(local, std::Timestamp.parse("2026-03-01T10:30:00Z"))
 }
 ```
 

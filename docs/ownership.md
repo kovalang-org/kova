@@ -61,7 +61,7 @@ test "modes" {
     var counts = List<u32>.new()
     counts->push(0)
     bump(mut counts[0])
-    testing::expect_eq(counts[0], 1)
+    testing::expect_equal(counts[0], 1)
 }
 ```
 
@@ -126,13 +126,13 @@ fn (n: mut Names)->at(i: usize) mut String in n {
 
 test "read a name and change it through either writable view" {
     var names = Names{ items: List<String>.from(["Jo", "Bo"]) }
-    testing::expect_eq(names.first(), "Jo")
+    testing::expect_equal(names.first(), "Jo")
     let first: mut String = mut names->first()
     first->append(" Lee")
     let second: mut String = mut names->at(1)
     second->append(" Kim")
-    testing::expect_eq(names.first(), "Jo Lee")
-    testing::expect_eq(names.items[1], "Bo Kim")
+    testing::expect_equal(names.first(), "Jo Lee")
+    testing::expect_equal(names.items[1], "Bo Kim")
 }
 ```
 
@@ -167,9 +167,9 @@ fn total_size(xs: []String) usize {
 
 test "read from literals without taking their parts" {
     let text: String = "one two".clone()
-    testing::expect_eq(Message{ text: text }.size(), 7)
-    testing::expect_eq(total_size([text, text]), 14)
-    testing::expect_eq(text, "one two")
+    testing::expect_equal(Message{ text: text }.size(), 7)
+    testing::expect_equal(total_size([text, text]), 14)
+    testing::expect_equal(text, "one two")
 }
 ```
 
@@ -210,7 +210,7 @@ test "graph" {
     let a: std::Handle<Node> = nodes->add(Node{ name: "a", edges: List<std::Handle<Node>>.new() })
     let b: std::Handle<Node> = nodes->add(Node{ name: "b", edges: List<std::Handle<Node>>.new() })
     nodes->at(a).edges->push(b)
-    testing::expect_eq(nodes.at(nodes.at(a).edges[0]).name, "b")
+    testing::expect_equal(nodes.at(nodes.at(a).edges[0]).name, "b")
 }
 ```
 

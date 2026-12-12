@@ -54,6 +54,9 @@ SPELLING = (
     (re.compile(r'\bString\.from_bytes(?=\()'), 'String.from'),
     (re.compile(r'\bString\.view(?=\()'), 'String.over'),
     (re.compile(r'\.bytes\(\)(?=\.get\(|\[(?:(?!\.\.)[^\[\]\n])+\])'), ''),
+    (re.compile(r'\bexpect_eq\b'), 'expect_equal'),
+    (re.compile(r'\beq_ignore_case\b'), 'equal_ignore_case'),
+    (re.compile(r'\bunicode::fold\b'), 'unicode::case_fold'),
 )
 # Equivalent source rewrites that are not a token substitution. The runtime rows compare output.
 REWRITTEN_FILES = {

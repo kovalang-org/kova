@@ -663,7 +663,7 @@ test "an edit that changes two files writes both or neither" {
     const main = "struct Acc {\n    total: i64,\n}\n\nfn add(a: mut Acc, n: i64) i64 {\n    a.total += n\n    return a.total\n}\n";
     var calls: std.ArrayList(u8) = .empty;
     try calls.appendSlice(arena, "import std::testing\n\ntest \"adds\" {\n    var a = Acc{ total: 0 }\n");
-    for (1..121) |k| try calls.print(arena, "    testing::expect_eq(add(mut a, 1), {d})\n", .{k});
+    for (1..121) |k| try calls.print(arena, "    testing::expect_equal(add(mut a, 1), {d})\n", .{k});
     try calls.appendSlice(arena, "}\n");
     try tmp.dir.createDirPath(io, "pkg/src");
     try tmp.dir.writeFile(io, .{ .sub_path = "pkg/kova.toml", .data = "name = \"pkg\"\nversion = \"0.1.0\"\n" });

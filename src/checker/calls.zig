@@ -638,7 +638,7 @@ fn checkArguments(c: *Checker, state: *const Arguments, want: ?Type, pass: enum 
             }
         };
         // A float literal nothing else gives a type is an `f64`, and gives its type parameter
-        // one where no other argument has, as in `testing::expect_eq(middle(1.0, 2.0), 1.5)`.
+        // one where no other argument has, as in `testing::expect_equal(middle(1.0, 2.0), 1.5)`.
         if (literals and generic) for (args, params, deferred) |arg, p, later| {
             if (pass == .resume_literals and !later) continue;
             if (pending_result) |r| if (c.table.list.mentions(p.type, r)) continue;

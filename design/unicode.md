@@ -23,11 +23,11 @@ fn row(name: String, city: String, name_w: usize) String {
 }
 
 fn same_person(a: String, b: String) bool {
-    return unicode::eq_ignore_case(a, b)      // Straße and STRASSE, ΟΔΟΣ and οδος
+    return unicode::equal_ignore_case(a, b)      // Straße and STRASSE, ΟΔΟΣ and οδος
 }
 
 fn is_user_header(name: String) bool {
-    return ascii::eq_ignore_case(name, "X-User-Name")   // protocol text: ASCII's case only
+    return ascii::equal_ignore_case(name, "X-User-Name")   // protocol text: ASCII's case only
 }
 ```
 
@@ -46,9 +46,9 @@ fn is_user_header(name: String) bool {
 ### Case
 
 - **`lower(s)`, `upper(s)`** apply Unicode's full mappings with no locale: `ß` uppers to `SS`, `İ` lowers to `i̇`, and a capital sigma at a word's end lowers to `ς` (Final_Sigma, the one context rule without a locale). Rust, Python and JavaScript do the same; Go's `strings.ToUpper` maps one code point to one and leaves `ß`. Final_Sigma is read as ICU, Rust and Python read it: case-ignorable characters next to the sigma are skipped first, so one that is also cased, as U+0345, isn't the letter that decides; `ΑΣ` then U+0345 lowers to `ας` and U+0345. Bytes that aren't valid UTF-8 end the word.
-- **`fold(s)`** is full case folding (CaseFolding.txt, C and F): the key for "the same ignoring case", `Straße` and `STRASSE` both `strasse`. **`eq_ignore_case(a, b)`** is `fold(a) == fold(b)` without allocating.
+- **`case_fold(s)`** is full case folding (CaseFolding.txt, C and F): the key for "the same ignoring case", `Straße` and `STRASSE` both `strasse`. **`equal_ignore_case(a, b)`** is `case_fold(a) == case_fold(b)` without allocating.
 - **No locale.** Turkish and Azeri dotless i, Lithuanian dot rules and the like are locale data and belong in a package; `std`'s answers are the same on every machine.
-- **`std::ascii` is for protocol text.** An HTTP header name, a hex digit, a DNS label or a keyword compares by ASCII's case: `X-Uſer-Name` (long s) folds to `x-user-name` but is not the header. Text a person wrote compares by `fold`. The habit forms (`to_lowercase`, `toLowerCase`, `lower()`, `casefold`, `EqualFold`, `strings.ToUpper`) don't compile, and the fix names both, with this rule.
+- **`std::ascii` is for protocol text.** An HTTP header name, a hex digit, a DNS label or a keyword compares by ASCII's case: `X-Uſer-Name` (long s) folds to `x-user-name` but is not the header. Text a person wrote compares by `case_fold`. The habit forms (`to_lowercase`, `toLowerCase`, `lower()`, `casefold`, `EqualFold`, `strings.ToUpper`) don't compile, and the fix names both, with this rule.
 - **No per-code-point mapping and no title case.** In the dry run, writers given `upper_of(cp)` and `lower_of(cp)` beside the string functions didn't use them, and all four writers who had to capitalise words wrote it from the string functions, as below; a per-code-point mapping gets `ß`, final sigma and `İ` wrong wherever it is used on text.
 
 To capitalise a word, lower all of it (so a final sigma sees the letters before it), then upper its first character:
@@ -81,7 +81,7 @@ fn capitalise(word: String) String {
 
 - **Generated from the Unicode Character Database** by one script, each source file pinned by its SHA-256, into string literals read by small lookup functions (a block index, then a block of values, or a range search where that is smaller). Why not array literals: a 20,000-entry `[N]u32` literal cost a build 11 MB and 10–20 ms; the same bytes as a string literal cost 0.7 MB and no measurable time.
 - **A program pays for what it reaches**: one that calls no `std::unicode` function, uses no `std::regex` and pads no string builds and links as before.
-- **A code point's category and six properties are one record**, read through three levels (its high bits choose a block, its middle bits a block within it, its low bits the record): 20.7 KB, where a range search over the same 4,243 runs takes 17 KB and twelve steps. `lower`, `upper` and `fold` are each runs of code points that map by one offset, every one or every second, 1.8 to 2.8 KB, and 1.4 KB for the code points that map to several.
+- **A code point's category and six properties are one record**, read through three levels (its high bits choose a block, its middle bits a block within it, its low bits the record): 20.7 KB, where a range search over the same 4,243 runs takes 17 KB and twelve steps. `lower`, `upper` and `case_fold` are each runs of code points that map by one offset, every one or every second, 1.8 to 2.8 KB, and 1.4 KB for the code points that map to several.
 - **Grapheme clusters and widths are the runtime's**: the same script writes each code point's break class, conjunct class, Extended_Pictographic and columns into a C header the runtime reads through three levels (14.2 KB), and `graphemes`, `width` and `truncate` call the runtime's code, so interpolation and `std::unicode` count columns with one implementation and can't disagree. Why not Kova tables beside a C copy for interpolation: two segmenters to keep in step, and a program that pads and calls `width` would carry both; the runtime's C is optimised in a development build too. A million `width` calls over mixed text take 2.0G instructions this way, 14.0G with the dry run's segmenter written in Kova.
 - **`std::regex` keeps its classes in a file of its own**, written by the same script at the same version, so `\p{L}` and `unicode::is_letter` agree on every code point (a case checks them) and a build that imports one module reads only its own tables: one file for both cost a build of `std::unicode` alone three times the instructions of reading its own.
 
@@ -91,7 +91,7 @@ fn capitalise(word: String) String {
 - **Padding a string links the width tables**, 15.7 KB in a release program (178,776 to 194,456 bytes; one that calls only `unicode::width` is 193,880), and costs a cluster walk per padded value where a code-point count was a byte loop. A number's width links none: `${n:>6}` costs 64 bytes of code. Printable ASCII takes a short path, eight bytes at a time: a loop that pads ASCII names and numbers, four widths a row, runs 3.6% more instructions and 2% more cycles than counting code points; the same loop over CJK and emoji 1.8 times the instructions.
 - **Widths are a convention, not a fact.** A terminal that draws an emoji one column wide, or an ambiguous character two, misaligns with this rule as with every other. Unicode's next version may widen a character.
 - **Full case mapping allocates**: `upper` may lengthen text (`ß`, `ŉ`, `ΐ`), so it can't work in place.
-- **`(?i)` in a regex folds simply**, one code point to one, as RE2, Go and Rust do, so `(?i)straße` doesn't match `STRASSE`; `fold` and `eq_ignore_case` do. The difference is written in both places.
+- **`(?i)` in a regex folds simply**, one code point to one, as RE2, Go and Rust do, so `(?i)straße` doesn't match `STRASSE`; `case_fold` and `equal_ignore_case` do. The difference is written in both places.
 
 ## Alternatives considered
 
@@ -100,7 +100,7 @@ fn capitalise(word: String) String {
 | Properties in `std::utf8`, one module | An encoding answers how bytes make code points; what a code point means changes each Unicode version. Go and Rust's crates keep them apart |
 | Widths in interpolation by code point, as Rust, Go and Python | Lines up only ASCII; the column count is what padding is for |
 | `upper_of(cp)`, `lower_of(cp)`, as Go's `unicode.ToUpper(r)` | Unused in the dry run where offered; right only for simple mappings, wrong for `ß`, final sigma and `İ` on text |
-| Simple folding for `eq_ignore_case`, as Go's `EqualFold` | `Straße` ≠ `STRASSE`; full folding costs only a short buffer per side |
+| Simple folding for `equal_ignore_case`, as Go's `EqualFold` | `Straße` ≠ `STRASSE`; full folding costs only a short buffer per side |
 | Short category names (`Lu`) | Read correctly only with the table at hand |
 | Locale-aware case (Turkish `i`) | Same input, different output by machine; locale data is a package's |
 | Tables as `[N]u32` array literals | 11 MB and 10–20 ms per build each 20,000 entries |

@@ -186,7 +186,7 @@ fn self_file(io: std::Io) String!std::IoError {
 
 test "written route" (io: std::Io) {
     let exe = try self_file(io)
-    testing::expect_eq(path::basename(exe), "tests")
+    testing::expect_equal(path::basename(exe), "tests")
     let script = """
         if [ -n "$KOVA_PROBE_COPY_ELF" ]; then
             [ "$(stat -c %a "$(dirname "$(dirname "$0")")")" = 700 ] || exit 3
@@ -197,7 +197,7 @@ test "written route" (io: std::Io) {
         """
     let cmd = process::Command.new("sh", ["-c", script, exe.clone()])
     let result = try cmd.run(process::Stdin.Empty, io)
-    testing::expect_eq(result.exit, process::Exit.Exited{ code: 0 })
+    testing::expect_equal(result.exit, process::Exit.Exited{ code: 0 })
 }
 
 fn executable(x: u32) u32 {
@@ -410,7 +410,7 @@ import std::testing
 
 #c(never_blocks)
 test "test stdio is dev null and two pipes" {
-    testing::expect_eq(c::probe_streams(), 0)
+    testing::expect_equal(c::probe_streams(), 0)
     panic("show captured streams")
 }
 

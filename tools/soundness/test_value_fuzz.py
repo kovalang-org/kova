@@ -79,7 +79,7 @@ class ValueFuzzTest(unittest.TestCase):
             prog = vf.program(seed)
             files = vf.render(prog)
             self.assertEqual(set(files), {"main.kova", "p.test.kova"})
-            self.assertIn("testing::expect_eq(", files["p.test.kova"])
+            self.assertIn("testing::expect_equal(", files["p.test.kova"])
             for text in files.values():
                 self.assertEqual(bool(re.search(r"\bstd::(?!testing)", text)), text.startswith("import std\n"), seed)
             for smaller in vf.smaller(prog):
@@ -88,7 +88,7 @@ class ValueFuzzTest(unittest.TestCase):
     def test_signatures(self):
         self.assertEqual(vf.signature(125, 'm.kova:1:2: native test blocked in f: a reason\tp.test.kova "t"\n', "test"),
                          "decline: a reason")
-        self.assertEqual(vf.signature(1, 'FAIL  p.test.kova "u"\n      panic: expect_eq failed: got "1", want "2" '
+        self.assertEqual(vf.signature(1, 'FAIL  p.test.kova "u"\n      panic: expect_equal failed: got "1", want "2" '
                                          'at p.test.kova:3:5\n', "test"), "wrong-value")
         self.assertEqual(vf.signature(1, "", "run"), "wrong-value")
         self.assertEqual(vf.signature(0, "1 test: 1 passed, 0 failed\n", "test"), "pass")

@@ -340,8 +340,9 @@ pub fn method(c: *Checker, e: *const ast.Expr, name: []const u8, name_at: u32, x
         try c.reportEdit(name_at, "unknown-function", try c.print("{s}: a list's items with a separator between are `xs.join(sep)`, called on the items", .{missing}), .of(e, try c.print("{s}.join({s})", .{ xs.texts[0], x })));
         return true;
     }
-    // Rust's `s.to_lowercase()`, Python's `s.lower()`, Java's `s.equalsIgnoreCase(t)`.
-    if (asciiName(name)) |ours| if (!std.mem.startsWith(u8, ours, "is_")) {
+    // Rust's `s.to_lowercase()`, Python's `s.lower()`, Java's `s.equalsIgnoreCase(t)`; but
+    // `s.fold(init, f)` is a reduce.
+    if (asciiName(name)) |ours| if (!std.mem.startsWith(u8, ours, "is_") and !(habits.eqlLoose(name, "fold") and args.len > 0)) {
         const a = try c.argsAlone(args);
         const texts = try std.mem.concat(c.arena, []const u8, &.{ &.{x}, a.texts });
         if (caseName(name, ours)) |case| {
@@ -484,25 +485,25 @@ fn goCount(c: *Checker, s: habits.Shape) habits.Error!bool {
 /// `habits.eqlLoose`), and ours: C's `isdigit` and `tolower`, Rust's `is_ascii_digit` and
 /// `to_lowercase`, Go's `ToLower` and `EqualFold`, Java's `equalsIgnoreCase`.
 const ascii_names = [_]struct { []const u8, []const u8 }{
-    .{ "isdigit", "is_digit" },            .{ "isasciidigit", "is_digit" },           .{ "isnumeric", "is_digit" },
-    .{ "isnumber", "is_digit" },           .{ "isalpha", "is_letter" },               .{ "isalphabetic", "is_letter" },
-    .{ "isasciialphabetic", "is_letter" }, .{ "isletter", "is_letter" },              .{ "isspace", "is_space" },
-    .{ "iswhitespace", "is_space" },       .{ "isasciiwhitespace", "is_space" },      .{ "tolower", "lower" },
-    .{ "tolowercase", "lower" },           .{ "toasciilowercase", "lower" },          .{ "lowercase", "lower" },
-    .{ "downcase", "lower" },              .{ "lower", "lower" },                     .{ "toupper", "upper" },
-    .{ "touppercase", "upper" },           .{ "toasciiuppercase", "upper" },          .{ "uppercase", "upper" },
-    .{ "upcase", "upper" },                .{ "upper", "upper" },                     .{ "eqignoreasciicase", "eq_ignore_case" },
-    .{ "equalfold", "eq_ignore_case" },    .{ "equalsignorecase", "eq_ignore_case" }, .{ "equalignorecase", "eq_ignore_case" },
-    .{ "eqignorecase", "eq_ignore_case" }, .{ "isasciihexdigit", "is_hex_digit" },    .{ "isxdigit", "is_hex_digit" },
-    .{ "ishex", "is_hex_digit" },          .{ "isascii", "is_valid" },                .{ "valid", "is_valid" },
-    .{ "casefold", "fold" },               .{ "foldcase", "fold" },
+    .{ "isdigit", "is_digit" },               .{ "isasciidigit", "is_digit" },              .{ "isnumeric", "is_digit" },
+    .{ "isnumber", "is_digit" },              .{ "isalpha", "is_letter" },                  .{ "isalphabetic", "is_letter" },
+    .{ "isasciialphabetic", "is_letter" },    .{ "isletter", "is_letter" },                 .{ "isspace", "is_space" },
+    .{ "iswhitespace", "is_space" },          .{ "isasciiwhitespace", "is_space" },         .{ "tolower", "lower" },
+    .{ "tolowercase", "lower" },              .{ "toasciilowercase", "lower" },             .{ "lowercase", "lower" },
+    .{ "downcase", "lower" },                 .{ "lower", "lower" },                        .{ "toupper", "upper" },
+    .{ "touppercase", "upper" },              .{ "toasciiuppercase", "upper" },             .{ "uppercase", "upper" },
+    .{ "upcase", "upper" },                   .{ "upper", "upper" },                        .{ "eqignoreasciicase", "equal_ignore_case" },
+    .{ "equalfold", "equal_ignore_case" },    .{ "equalsignorecase", "equal_ignore_case" }, .{ "equalignorecase", "equal_ignore_case" },
+    .{ "eqignorecase", "equal_ignore_case" }, .{ "isasciihexdigit", "is_hex_digit" },       .{ "isxdigit", "is_hex_digit" },
+    .{ "ishex", "is_hex_digit" },             .{ "isascii", "is_valid" },                   .{ "valid", "is_valid" },
+    .{ "casefold", "case_fold" },             .{ "foldcase", "case_fold" },                 .{ "fold", "case_fold" },
 };
 
 /// The function of `std::unicode` for a case habit, `name` another language's for `ours`
 /// (`ascii_names`), or null where the name says ASCII, as Rust's `to_ascii_lowercase`: a name
 /// that doesn't means Unicode's case in Rust, Python, JavaScript, Java and Go.
 fn caseName(name: []const u8, ours: []const u8) ?[]const u8 {
-    if (!isOneOf(ours, &.{ "lower", "upper", "eq_ignore_case", "fold" })) return null;
+    if (!isOneOf(ours, &.{ "lower", "upper", "equal_ignore_case", "case_fold" })) return null;
     if (habits.eqlLoose(name, "toasciilowercase") or habits.eqlLoose(name, "toasciiuppercase") or habits.eqlLoose(name, "eqignoreasciicase")) return null;
     return ours;
 }
@@ -515,14 +516,14 @@ fn caseFix(c: *Checker, e: *const ast.Expr, at: u32, missing: []const u8, ours: 
         .{ "text a person wrote is made lower case by `unicode::lower`", "ascii::lower", "s" }
     else if (std.mem.eql(u8, ours, "upper"))
         .{ "text a person wrote is made upper case by `unicode::upper`", "ascii::upper", "s" }
-    else if (std.mem.eql(u8, ours, "fold"))
-        .{ "text a person wrote is folded for matching without case by `unicode::fold`", "ascii::lower", "s" }
+    else if (std.mem.eql(u8, ours, "case_fold"))
+        .{ "text a person wrote is folded for matching without case by `unicode::case_fold`", "ascii::lower", "s" }
     else
-        .{ "whether two texts a person wrote are equal ignoring case is `unicode::eq_ignore_case`", "ascii::eq_ignore_case", "a, b" };
+        .{ "whether two texts a person wrote are equal ignoring case is `unicode::equal_ignore_case`", "ascii::equal_ignore_case", "a, b" };
     const message = try c.print("{s}: {s}; protocol text (a header name, hex, a DNS name) uses `{s}`, which knows the case of ASCII's letters alone", .{ missing, does, ascii });
     const path = "std::unicode";
     const bind = try c.file.fixModule(c.arena, c.file.modules.find(path).?);
-    const wants: usize = if (std.mem.eql(u8, ours, "eq_ignore_case")) 2 else 1;
+    const wants: usize = if (std.mem.eql(u8, ours, "equal_ignore_case")) 2 else 1;
     if (texts.len != wants) {
         try c.report(at, "unknown-function", message, try c.print("write `{s}::{s}({s})`, or `{s}({s})` for protocol text{s}", .{ bind.name, ours, params, ascii, params, try bind.hint(c.arena) }));
         return;
@@ -542,7 +543,7 @@ fn asciiWhat(ours: []const u8) []const u8 {
     const whats = [_]struct { []const u8, []const u8 }{
         .{ "lower", "a string with `A` to `Z` made lower case is `ascii::lower`" },
         .{ "upper", "a string with `a` to `z` made upper case is `ascii::upper`" },
-        .{ "eq_ignore_case", "whether two strings are equal with `A` to `Z` read as `a` to `z` is `ascii::eq_ignore_case`" },
+        .{ "equal_ignore_case", "whether two strings are equal with `A` to `Z` read as `a` to `z` is `ascii::equal_ignore_case`" },
         .{ "is_digit", "whether a byte is `0` to `9` is `ascii::is_digit`" },
         .{ "is_letter", "whether a byte is `a` to `z` or `A` to `Z` is `ascii::is_letter`" },
         .{ "is_space", "whether a byte is whitespace, as C's `isspace` reads it, is `ascii::is_space`" },
@@ -558,8 +559,8 @@ fn asciiWhat(ours: []const u8) []const u8 {
 fn asciiFix(c: *Checker, e: *const ast.Expr, at: u32, message: []const u8, ours: []const u8, texts: []const []const u8) habits.Error!void {
     const path = "std::ascii";
     const m = c.file.modules.find(path).?;
-    const params: []const u8 = if (std.mem.eql(u8, ours, "is_valid")) "bytes" else if (std.mem.startsWith(u8, ours, "is_")) "b" else if (std.mem.eql(u8, ours, "eq_ignore_case")) "a, b" else "s";
-    const wants: usize = if (std.mem.eql(u8, ours, "eq_ignore_case")) 2 else 1;
+    const params: []const u8 = if (std.mem.eql(u8, ours, "is_valid")) "bytes" else if (std.mem.startsWith(u8, ours, "is_")) "b" else if (std.mem.eql(u8, ours, "equal_ignore_case")) "a, b" else "s";
+    const wants: usize = if (std.mem.eql(u8, ours, "equal_ignore_case")) 2 else 1;
     const bind = try c.file.fixModule(c.arena, m);
     if (texts.len != wants) {
         try c.report(at, "unknown-function", message, try c.print("write `{s}::{s}({s})`{s}", .{ bind.name, ours, params, try bind.hint(c.arena) }));
@@ -574,6 +575,8 @@ fn asciiFix(c: *Checker, e: *const ast.Expr, at: u32, message: []const u8, ours:
 fn asciiCall(c: *Checker, s: habits.Shape) habits.Error!bool {
     const ours = asciiName(s.name) orelse return false;
     if (std.mem.eql(u8, s.name, ours)) return false;
+    // A bare `fold` is a reduce in other languages: only `unicode::fold(s)` folds case.
+    if (std.mem.eql(u8, ours, "case_fold") and habits.eqlLoose(s.name, "fold") and (s.module == null or !std.mem.eql(u8, c.file.modules.path(s.module.?), "std::unicode"))) return false;
     // `ascii::to_lower(s)` asks for ASCII's case; `strings.ToLower(s)` and `toLowerCase(s)` for
     // Unicode's.
     const in_ascii = s.module != null and std.mem.eql(u8, c.file.modules.path(s.module.?), "std::ascii");

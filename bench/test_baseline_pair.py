@@ -103,6 +103,12 @@ class BaselinePairTest(unittest.TestCase):
             (new / 'extra.kova').write_text('')
             self.assertEqual(bp.spelling_diff(base, new), ['extra.kova', 'src/main.kova'])
 
+    def test_spelled_out_std_names(self):
+        # Split so that the replace that renamed them leaves the old names here.
+        old = 'testing::expect_' 'eq(a, b) ascii::eq_' 'ignore_case(a, b) unicode::' 'fold(s) xs.fold(s)'
+        new = 'testing::expect_equal(a, b) ascii::equal_ignore_case(a, b) unicode::case_fold(s) xs.fold(s)'
+        self.assertEqual(bp.respell(old), bp.respell(new))
+
     def test_sort_callback_spelling_does_not_match_natural_sort(self):
         self.assertEqual(bp.respell('xs->sort(less)'), bp.respell('xs->sort_by(less)'))
         self.assertEqual(bp.respell('xs->sort()'), 'xs->sort()')
