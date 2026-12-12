@@ -481,6 +481,7 @@ fn (db: mut Db)->transfer(amount: u64, io: std::Io) !DbError {
 - **Hard links, setting a file's access time or a link's own time, a shared lock, a `rename` that refuses to replace, and `openat`-style opens relative to a directory**, when a backup tool, an archiver or a sandbox needs them.
 - **A disk glob**, like Go's `filepath.Glob`, if a program needs to find paths by pattern. `path::matches` only compares text.
 - **One open for both directions as a stream**, for a serial port. A terminal and random access already have types of their own.
+- **A mapped file.** A library maps with C's `mmap` and copies out with `ptr::copy` ([Memory](memory.md#raw-pointers)), and how it maps is its own design: how far past the end it reserves, when it unmaps, read-only or written through. Would bring it: a program that needs a reader to survive the file being cut short under its mapping, which only the runtime could turn into an error.
 - **Failure injection on a simulated world**, `testing::fail_next(…)`, if tests show a need that a fake peer and a test's own `std::Writer` can't meet. A storage engine that tests power loss doesn't meet that trigger: it puts the disk behind an interface of its own and drops what wasn't synced there, as SQLite's test VFS does.
 - **Converting calendar fields back to a timestamp in a zone.** A daylight-saving gap or overlap has no single default answer.
 - **A constant `std::Timestamp`**, which needs a literal for one, **calendar arithmetic such as adding a month, and a date with no time.** Rust's `std` has none of these.
