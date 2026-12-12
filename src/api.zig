@@ -969,16 +969,14 @@ fn arrayOwner(lhs: []const u8) ?[]const u8 {
     return if (isIdent(item) and (std.ascii.isUpper(item[0]) or builtinType(item) != null)) owner else null;
 }
 
+/// The standard interfaces and numeric constraints the compiler defines, which `kova doc`
+/// finds in the guides (a section alias of each).
+pub const compiler_std_interfaces = [_][]const u8{ "Equality", "Order", "Hash", "Cleanup", "Number", "Integer", "Float", "Signed" };
+
 fn isCompilerStdSymbol(name: []const u8) bool {
-    const names = [_][]const u8{
-        // Compiler-defined standard interfaces.
-        "Equality", "Order",       "Hash",         "Cleanup",
-        // Compiler-defined numeric constraints.
-        "Number",   "Integer",     "Float",        "Signed",
-        // `std`-only SIMD vector constraints named in `std::simd` docs.
-        "Vector",   "FloatVector", "SignedVector", "IntegerVector",
-    };
-    for (names) |n| if (std.mem.eql(u8, name, n)) return true;
+    // `std`-only SIMD vector constraints named in `std::simd` docs.
+    const vectors = [_][]const u8{ "Vector", "FloatVector", "SignedVector", "IntegerVector" };
+    for (compiler_std_interfaces ++ vectors) |n| if (std.mem.eql(u8, name, n)) return true;
     return false;
 }
 

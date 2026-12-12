@@ -156,6 +156,87 @@ const Job = struct {
 const Ran = struct {
     outcome: Runner.Error!Outcome = undefined,
     done: Io.Event = .unset,
+    /// When it started, which its worker writes before it names the test its `current`.
+    started: Io.Timestamp = .zero,
+    /// How many times the report has said it is still running (`LongTests`).
+    notices: u6 = 0,
+};
+
+/// How long a test runs before the report says so on standard error, as Cargo's notice
+/// does, and again at each doubling: one long test holds back every later result, which the
+/// report lists in order, so without it a hung test shows nothing. It ends no test.
+/// `KOVA_INTERNAL_TEST_NOTICE_SECONDS` sets it, for a test of the notice; `0` notes none.
+const notice_seconds = 60;
+
+/// The notices of tests that run long, written by the report's thread while it waits.
+const LongTests = struct {
+    after: Io.Duration,
+
+    /// Past the last, about 34 years at a second, a test is noted no more.
+    const max_notices = 30;
+
+    fn of(env: *const std.process.Environ.Map) ?LongTests {
+        const text = env.get("KOVA_INTERNAL_TEST_NOTICE_SECONDS") orelse "";
+        const seconds = std.fmt.parseInt(u32, text, 10) catch notice_seconds;
+        return if (seconds == 0) null else .{ .after = .fromSeconds(seconds) };
+    }
+
+    /// When test `ran` is next noted: at `after`, then at each doubling.
+    fn due(l: LongTests, ran: *const Ran) Io.Timestamp {
+        return ran.started.addDuration(.{ .nanoseconds = l.after.nanoseconds << ran.notices });
+    }
+
+    /// When the report next looks at the tests running: the earliest notice due, and at the
+    /// latest `after` from now, so a test that starts meanwhile, which wakes no one, is noted
+    /// in time too.
+    fn next(l: LongTests, r: *const Runner) Io.Timestamp {
+        var soonest = Io.Clock.awake.now(r.io).addDuration(l.after);
+        for (r.workers) |*w| if (running(r, w)) |i| {
+            if (r.ran[i].notices == max_notices) continue;
+            const at = l.due(&r.ran[i]);
+            if (at.nanoseconds < soonest.nanoseconds) soonest = at;
+        };
+        return soonest;
+    }
+
+    /// Notes each running test whose notice is due, once for the longest time it has passed.
+    fn note(l: LongTests, r: *const Runner, tests: []const C.Test, report: *Io.Writer) !void {
+        const now = Io.Clock.awake.now(r.io);
+        var wrote = false;
+        for (r.workers) |*w| if (running(r, w)) |i| {
+            const ran = &r.ran[i];
+            if (ran.notices == max_notices or l.due(ran).nanoseconds > now.nanoseconds) continue;
+            while (ran.notices < max_notices and l.due(ran).nanoseconds <= now.nanoseconds) ran.notices += 1;
+            const over = l.after.nanoseconds << (ran.notices - 1);
+            const t = tests[i];
+            try report.print("test {s}: \"{s}\" has been running for over {d} second{s}\n", .{ t.file, t.name, @divTrunc(over, std.time.ns_per_s), if (over == std.time.ns_per_s) "" else "s" });
+            wrote = true;
+        };
+        if (wrote) try report.flush();
+    }
+
+    /// The test worker `w` runs now, by index, if it hasn't ended.
+    fn running(r: *const Runner, w: *const Runner.Worker) ?usize {
+        const i = w.current.load(.acquire);
+        if (i == Runner.Worker.idle or r.ran[i].done.isSet()) return null;
+        return i;
+    }
+
+    /// Waits for test `ended`, noting on `report` each test that runs long meanwhile.
+    fn wait(l: ?LongTests, r: *const Runner, ended: *Ran, tests: []const C.Test, report: *Io.Writer) !void {
+        while (true) {
+            const timeout: Io.Timeout = if (l) |long| .{ .deadline = long.next(r).withClock(.awake) } else .none;
+            ended.done.waitTimeout(r.io, timeout) catch |err| switch (err) {
+                error.Timeout => {
+                    // A notice that can't be written costs the run nothing.
+                    l.?.note(r, tests, report) catch {};
+                    continue;
+                },
+                error.Canceled => |e| return e,
+            };
+            return;
+        }
+    }
 };
 
 /// Whether a run's in-memory tests are forked from one helper that loaded and bound their
@@ -214,10 +295,14 @@ const Runner = struct {
     const Worker = struct {
         /// Its server's, where the run's tests are forked (`servers`).
         index: usize,
+        /// The test it runs, by index, or `idle`; its `Ran.started` is written before.
+        current: std.atomic.Value(usize) = .init(idle),
         /// What its tests' results are made in, read by the report until the run ends.
         arena: std.heap.ArenaAllocator,
         /// What an in-memory test is sent, where the selection's references can be trusted.
         shipper: ?test_reach.Shipper,
+
+        const idle = std.math.maxInt(usize);
     };
 
     const Error = @typeInfo(@typeInfo(@TypeOf(one)).@"fn".return_type.?).error_union.error_set;
@@ -225,11 +310,14 @@ const Runner = struct {
     fn work(r: *Runner, w: *Worker) void {
         while (!r.stop.load(.monotonic)) {
             const k = r.next.fetchAdd(1, .monotonic);
-            if (k >= r.order.len) return;
+            if (k >= r.order.len) break;
             const i = r.order[k];
+            r.ran[i].started = Io.Clock.awake.now(r.io);
+            w.current.store(i, .release);
             r.ran[i].outcome = r.one(w, i);
             r.ran[i].done.set(r.io);
         }
+        w.current.store(Worker.idle, .release);
     }
 
     fn one(r: *Runner, w: *Worker, i: usize) !Outcome {
@@ -332,6 +420,7 @@ pub const SelectionSummary = struct { total: usize, path: []const u8 };
 
 /// `package_name`: the name of the package the tests are of, null for a standalone file.
 pub fn runWithCore(arena: Allocator, io: Io, env: *std.process.Environ.Map, out: *Io.Writer, module: C.Module, dir: []const u8, package_name: ?[]const u8, c: package.CBuild, release: bool, runtime: NativeRuntime, seed: ?u64, fresh: bool, report: *Io.Writer, test_fragments: bool, timeout: ?u32, invocation: test_replay.Invocation, selection: ?SelectionSummary, core: CoreTests, receipt: ?[]RootResult) !u8 {
+    const long_tests = LongTests.of(env);
     const tmp = try tempDir(arena, io, env);
     defer tmp.deinit(io, out);
     const tmp_path = if (std.fs.path.isAbsolute(tmp.path)) tmp.path else try Io.Dir.cwd().realPathFileAlloc(io, tmp.path, arena);
@@ -448,7 +537,11 @@ pub fn runWithCore(arena: Allocator, io: Io, env: *std.process.Environ.Map, out:
         }
         // A replay keeps a simulated test's seed, and any test's under `--seed=N`.
         const replay_seed = if (t.io == .simulated or seed != null) job.seed else null;
-        ended.done.waitUncancelable(io);
+        if (!ended.done.isSet()) {
+            // The results so far show while the run waits for this one.
+            try out.flush();
+            try LongTests.wait(long_tests, &runner, ended, module.tests, report);
+        }
         const native = try ended.outcome;
         const result = switch (native) {
             .ran => |r| result: {

@@ -103,6 +103,8 @@ kova doc --src <symbol>           a symbol's source
 kova doc --list [std]             one line per public symbol (--json instead: JSON)
 ```
 
+Quote a name with `->`, `<`, `>` or `[]` for the shell: `kova doc 'fs::RandomAccessFile->write_at'`, `kova doc '[]T.sort'`. Unquoted, the shell reads `>` as a redirect: it writes the output to a file named after the rest of the word and shows nothing.
+
 ## Topics
 
 - `syntax`: layout and newlines, naming, `let`/`var`/`const`, literals, operators and parentheses, formatting

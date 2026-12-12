@@ -8,6 +8,7 @@ section_aliases:
   equality: ["std::Equality", "Equality"]
   order: ["std::Order", "Order"]
   hash: ["std::Hash", "Hash"]
+  constraints: ["std::Number", "Number", "std::Integer", "Integer", "std::Signed", "Signed", "std::Float", "Float"]
 ---
 
 # Interfaces and Generics

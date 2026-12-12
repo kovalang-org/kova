@@ -4,6 +4,8 @@ title: Ownership and Views
 section: language
 summary: Copy vs move, the let, var, mut and own modes, views and in, indirect, HandleMap, Cleanup and hold
 aliases: [memory, borrow, borrowing, borrow checker, lifetime, reference, pointer, move, copy, drop, destructor, raii, gc, clone, view, own, mut, var, in, also_mut, indirect, box, recursive, graph, arena, handle, cleanup, hold, guard]
+section_aliases:
+  cleanup: ["std::Cleanup", "Cleanup"]
 ---
 
 # Ownership and Views

@@ -15,6 +15,7 @@ aliases: [test, testing, unit-test, assert, expect, mock, fake, stub, simulation
 - [Assertions](#assertions): Compare values with `expect(got == want)`, which shows both on a failure; test an optional for null before reading its fields.
 - [Panic tests](#panic-tests): Use `panics "prefix"` for a test that must abort with that message.
 - [Debug printing](#debug-printing): `debug_print` writes to real stderr even with simulated I/O.
+- [Test output](#test-output): A passing test shows its `debug_print` lines; a failing one shows all it wrote; a long one is named on stderr.
 
 ## Test files
 
@@ -220,3 +221,13 @@ pub fn next_id(last: u32) u32 {
     return last + 1
 }
 ```
+
+## Test output
+
+`kova test` reports on its standard output, one test after another in file and source order, each result as soon as it and those before it are known. What a test wrote shows under its line:
+
+- A passing test shows only its `debug_print` lines. What it writes to standard output or standard error through `io` is dropped.
+- A failing test shows all it wrote: its standard output, then its standard error with its `debug_print` lines in the order written, a panic's message among them, then its `replay:` command. A `panics` test that didn't panic as wanted says so first.
+- A program in a simulated world writes to the world, not the report: read it with `sim.stdout()` and `sim.stderr()`. Its `debug_print` lines still show.
+
+A test still running after 60 seconds is named on `kova`'s standard error, apart from the report: `test src/cache/lru.test.kova: "evicts the oldest" has been running for over 60 seconds`, then again at 120, 240 and each doubling. The line ends nothing and changes no result. Stop a hung run with Ctrl-C, then rerun that test alone with `--name` to look at it.

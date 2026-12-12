@@ -44,6 +44,9 @@ pub const doc_usage =
     \\
     \\Disambiguation prefixes: `topic:<id>[#<section>]`, `std::<module>`, `pkg:<module>`
     \\
+    \\Quote a name with `->`, `<`, `>` or `[]`: kova doc 'List->push'. Unquoted, the shell
+    \\reads `>` as a redirect and writes a file.
+    \\
     \\Looks up the nearest package from the working directory.
     \\
 ;
@@ -1188,22 +1191,46 @@ fn reportUncachedDep(err_out: *Io.Writer, level: []const u8, missing: deps.Missi
 
 fn disambiguatedCommand(arena: Allocator, ws: Workspace, m: Match, show_src: bool) ![]const u8 {
     const src_flag = if (show_src) "--src " else "";
-    return switch (m) {
-        .topic => |t| try std.fmt.allocPrint(arena, "kova doc topic:{s}", .{t.id}),
-        .topic_section => |ts| try std.fmt.allocPrint(arena, "kova doc topic:{s}#{s}", .{ ts.topic.id, ts.section.slug }),
-        .module => |mod| blk: {
-            const target = try canonicalModuleTarget(arena, ws, mod);
-            break :blk try std.fmt.allocPrint(arena, "kova doc {s}{s}", .{ src_flag, target });
-        },
-        .entry => |e| blk: {
-            if (e.mod.std_only) {
-                break :blk try std.fmt.allocPrint(arena, "kova doc {s}std::{s}", .{ src_flag, e.entry.qualified_name });
-            }
-            const mod_target = try canonicalModuleTarget(arena, ws, e.mod);
-            break :blk try std.fmt.allocPrint(arena, "kova doc {s}{s}::{s}", .{ src_flag, mod_target, e.entry.qualified_name });
-        },
-        .builtin_owner => |b| try std.fmt.allocPrint(arena, "kova doc {s}std::{s}", .{ src_flag, b.owner }),
+    const target = switch (m) {
+        .topic => |t| try std.fmt.allocPrint(arena, "topic:{s}", .{t.id}),
+        .topic_section => |ts| try std.fmt.allocPrint(arena, "topic:{s}#{s}", .{ ts.topic.id, ts.section.slug }),
+        .module => |mod| try canonicalModuleTarget(arena, ws, mod),
+        .entry => |e| if (e.mod.std_only)
+            try std.fmt.allocPrint(arena, "std::{s}", .{e.entry.qualified_name})
+        else
+            try std.fmt.allocPrint(arena, "{s}::{s}", .{ try canonicalModuleTarget(arena, ws, e.mod), e.entry.qualified_name }),
+        .builtin_owner => |b| try std.fmt.allocPrint(arena, "std::{s}", .{b.owner}),
     };
+    return std.fmt.allocPrint(arena, "kova doc {s}{f}", .{ src_flag, ShellWord{ .text = target } });
+}
+
+/// A word of a command `kova doc` prints, quoted for the shell where it needs it: `->` and
+/// `>` unquoted redirect output to a file, `<` reads one, and `[]T` is a glob.
+const ShellWord = struct {
+    text: []const u8,
+
+    pub fn format(w: ShellWord, out: *Io.Writer) Io.Writer.Error!void {
+        const bare = w.text.len != 0 and w.text[0] != '#' and for (w.text) |b| {
+            if (!std.ascii.isAlphanumeric(b) and std.mem.indexOfScalar(u8, "-._/:#", b) == null) break false;
+        } else true;
+        if (bare) return out.writeAll(w.text);
+        try out.print("{f}", .{@import("test_replay.zig").Arg{ .text = w.text, .quote = true }});
+    }
+};
+
+test ShellWord {
+    const cases = [_][2][]const u8{
+        .{ "std::List.push", "std::List.push" },
+        .{ "topic:ownership#views", "topic:ownership#views" },
+        .{ "std::fs::RandomAccessFile->write_at", "'std::fs::RandomAccessFile->write_at'" },
+        .{ "std::[]T.sort", "'std::[]T.sort'" },
+        .{ "exit code", "'exit code'" },
+        .{ "it's", "'it'\\''s'" },
+    };
+    for (cases) |c| {
+        var buf: [64]u8 = undefined;
+        try std.testing.expectEqualStrings(c[1], try std.fmt.bufPrint(&buf, "{f}", .{ShellWord{ .text = c[0] }}));
+    }
 }
 
 fn canonicalModuleTarget(arena: Allocator, ws: Workspace, mod: *const ModuleDoc) ![]const u8 {
@@ -1417,13 +1444,7 @@ fn reportMiss(arena: Allocator, err_out: *Io.Writer, ws: Workspace, raw: []const
         try err_out.writeAll("\ndid you mean:\n");
         for (suggestions) |s| try err_out.print("  {s}\n", .{s.label});
     }
-    if (raw.len > 0) {
-        if (std.mem.indexOfScalar(u8, raw, ' ') != null) {
-            try err_out.print("\ntry: kova doc --search \"{s}\"\n", .{raw});
-        } else {
-            try err_out.print("\ntry: kova doc --search {s}\n", .{raw});
-        }
-    }
+    if (raw.len > 0) try err_out.print("\ntry: kova doc --search {f}\n", .{ShellWord{ .text = raw }});
     for (ws.missing_deps) |missing| if (missing.direct) try reportUncachedDep(err_out, "note", missing);
 }
 
@@ -1749,6 +1770,26 @@ test "search joins positional words, handles invalid modes, and ranks real offli
             const conflict = try runDocTest(a, &env, null, args);
             try std.testing.expectEqual(@as(u8, 2), conflict.code);
             try std.testing.expect(std.mem.indexOfScalar(u8, conflict.err, '\n') == conflict.err.len - 1);
+        }
+    }
+}
+
+test "each interface and constraint the compiler defines has a page, under std:: and bare" {
+    var state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer state.deinit();
+    const a = state.allocator();
+    var env: std.process.Environ.Map = .init(a);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try a.dupeSentinel(u8, try tmp.dir.realPathFileAlloc(std.testing.io, ".", a), 0);
+    for (api.compiler_std_interfaces) |name| {
+        for ([_][]const u8{ "std::", "" }) |prefix| {
+            const target = try std.fmt.allocPrintSentinel(a, "{s}{s}", .{ prefix, name }, 0);
+            const found = try runDocTest(a, &env, dir, &.{target});
+            std.testing.expectEqual(@as(u8, 0), found.code) catch |err| {
+                std.debug.print("kova doc {s}:\n{s}\n", .{ target, found.err });
+                return err;
+            };
         }
     }
 }
