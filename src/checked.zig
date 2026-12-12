@@ -404,9 +404,11 @@ pub const Module = struct {
 pub const Reads = struct {
     pub const Kind = enum { info, sig, constant, function, decl };
     pub var current: ?*Reads = null;
+    pub const cross_check = @import("builtin").mode == .debug;
 
     // Vertices in fingerprint order: types, signatures, constants.
     set: std.DynamicBitSetUnmanaged,
+    eager: if (cross_check) std.DynamicBitSetUnmanaged else void = undefined,
     n_types: usize,
     n_sigs: usize,
     count: u64 = 0,
@@ -420,18 +422,30 @@ pub const Reads = struct {
     pub inline fn note(comptime kind: Kind, i: ?usize) void {
         if (current) |r| {
             @branchHint(.unlikely);
-            r.count += 1;
-            if (i) |index| {
-                const hit = switch (kind) {
-                    .info, .decl => index < r.n_types and r.set.isSet(index),
-                    .sig => r.set.isSet(r.n_types + index),
-                    .function => index < r.n_sigs and r.set.isSet(r.n_types + index),
-                    .constant => r.set.isSet(r.n_types + r.n_sigs + index),
-                };
-                if (hit) return;
-            }
-            r.fallback(r, kind, i orelse scan);
+            r.record(kind, i orelse scan);
         }
+    }
+
+    noinline fn record(r: *Reads, comptime kind: Kind, index: usize) void {
+        r.count += 1;
+        if (index != scan and r.covers(kind, index)) {
+            if (cross_check) std.debug.assert(r.coveredBy(r.eager, kind, index));
+            return;
+        }
+        r.fallback(r, kind, index);
+    }
+
+    pub fn covers(r: *const Reads, kind: Kind, index: usize) bool {
+        return r.coveredBy(r.set, kind, index);
+    }
+
+    fn coveredBy(r: *const Reads, set: std.DynamicBitSetUnmanaged, kind: Kind, index: usize) bool {
+        return switch (kind) {
+            .info, .decl => index < r.n_types and set.isSet(index),
+            .sig => set.isSet(r.n_types + index),
+            .function => index < r.n_sigs and set.isSet(r.n_types + index),
+            .constant => set.isSet(r.n_types + r.n_sigs + index),
+        };
     }
 };
 

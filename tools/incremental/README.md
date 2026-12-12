@@ -10,6 +10,8 @@ Another 600 mutations change the standard library through `KOVA_INTERNAL_STD`. I
 
 The differential and the ordinary case lanes set `KOVA_INTERNAL_CONTAIN=1`. It checks declaration reads against the transitive closure of the fingerprints in the current body key. Compiler-built types and generic instances are checked through their declarations and argument types. A read outside the set excludes the body from publication and fails the invocation. The dump includes the total and outside read counts; the differential requires the counters, not just matching results. Diagnostics are a separate result: suggesting nearby spellings and fixes can search every declaration. A `diagnostic` row records the probe, a key including the complete ordered declaration table and sources, and how many reads needed that wider context. A check without diagnostics must fit the narrow key, including on retries. The differential still compares the original probe, so a cached clean result that would hide an error is a failure. Without either environment variable the compiler computes no keys.
 
+With a Debug compiler, `KOVA_INTERNAL_CONTAIN=1` also checks every answer against an eager walk of the full dependency graph for that scope, without reusing any constructed-type checks. The compiler stops on the first disagreement.
+
 For a smaller reproduction with an installed compiler:
 
 ```sh

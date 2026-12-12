@@ -768,20 +768,35 @@ pub const Body = struct {
     instance_of: ?u32 = null,
     arguments: []const u32 = &.{},
     closure: ?std.DynamicBitSetUnmanaged = null,
+    expanded: bool = false,
 
+    /// Direct references and compiler inputs often cover every read. Walk the
+    /// graph only if they don't, updating the set shared by all phases in place.
     pub fn readSet(body: *Body, k: *Keys) !std.DynamicBitSetUnmanaged {
         if (body.closure) |set| return set;
-        const g = k.graph;
-        var set = try std.DynamicBitSetUnmanaged.initEmpty(g.arena, g.fp.len);
-        try k.pending.appendSlice(g.arena, body.roots);
-        while (k.pending.pop()) |v| {
-            if (set.isSet(v)) continue;
-            set.set(v);
-            try k.pending.appendSlice(g.arena, g.edges[v]);
-        }
-        set.setUnion(k.common);
+        var set = try k.common.clone(k.graph.arena);
+        for (body.roots) |v| set.set(v);
         body.closure = set;
         return set;
+    }
+
+    pub fn expand(body: *Body, k: *Keys) void {
+        var set = body.closure.?;
+        // A common vertex reached from a root can itself name non-common
+        // dependencies. Only the roots seed the walk, not the common set.
+        set.unsetAll();
+        var pending: std.ArrayList(u32) = .initBuffer(k.pending);
+        var edges = body.roots;
+        while (true) {
+            for (edges) |v| {
+                if (set.isSet(v)) continue;
+                set.set(v);
+                pending.appendAssumeCapacity(v);
+            }
+            edges = k.graph.edges[pending.pop() orelse break];
+        }
+        set.setUnion(k.common);
+        body.expanded = true;
     }
 };
 
@@ -792,7 +807,8 @@ pub const Keys = struct {
     tests: []Body,
     types: []const Body = &.{},
     common: std.DynamicBitSetUnmanaged = undefined,
-    pending: std.ArrayList(u32) = .empty,
+    pending: []u32 = undefined,
+    validated: std.ArrayList(?*const C.Reads) = .empty,
     diagnostic_context: ?store.Key = null,
 
     /// Nearest-name and repair searches can inspect any declaration. A
@@ -818,6 +834,8 @@ pub const Keys = struct {
     pub fn initCommon(k: *Keys) !void {
         const g = k.graph;
         k.common = try std.DynamicBitSetUnmanaged.initEmpty(g.arena, g.fp.len);
+        // Mark before pushing: even a cyclic walk queues each vertex at most once.
+        k.pending = try g.arena.alloc(u32, g.fp.len);
         for (g.table.allTypes(), 0..) |t, i| {
             if (t.decl(@intCast(i)) != i) continue;
             if (t.src.in_std or t.identity_header != null or t.pointer or t.func != null or t.array != null or (t.param and t.line == 0)) k.common.set(i);

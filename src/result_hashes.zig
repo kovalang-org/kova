@@ -142,12 +142,31 @@ pub fn watch(id: Subject, phase: []const u8) !?*Scope {
             .fallback = Scope.fallback,
         },
     };
+    if (C.Reads.cross_check) scope.hook.eager = try eagerSet(k, id.get(k).roots);
     C.Reads.current = &scope.hook;
     return scope;
 }
 
+/// Debug containment uses a separate walk, marking on pop, for every scope.
+fn eagerSet(k: *const fp.Keys, roots: []const u32) !std.DynamicBitSetUnmanaged {
+    const g = k.graph;
+    var set = try std.DynamicBitSetUnmanaged.initEmpty(g.arena, g.fp.len);
+    const scratch = @import("arena_backing.zig").allocator;
+    var pending: std.ArrayList(u32) = .empty;
+    defer pending.deinit(scratch);
+    try pending.appendSlice(scratch, roots);
+    while (pending.pop()) |v| {
+        if (set.isSet(v)) continue;
+        set.set(v);
+        try pending.appendSlice(scratch, g.edges[v]);
+    }
+    set.setUnion(k.common);
+    return set;
+}
+
 pub const Scope = struct {
     hook: C.Reads,
+    reference: bool = false,
     previous: ?*C.Reads,
     s: *State,
     id: Subject,
@@ -191,7 +210,15 @@ pub const Scope = struct {
         // The audit itself inspects the type construction through the same accessors.
         C.Reads.current = null;
         defer C.Reads.current = hook;
-        if (index != C.Reads.scan and w.constructed(kind, index)) return;
+        const accepted = index != C.Reads.scan and w.accepts(kind, index);
+        if (C.Reads.cross_check) {
+            var eager = w.*;
+            eager.reference = true;
+            eager.hook.set = hook.eager;
+            const expected = index != C.Reads.scan and (eager.hook.covers(kind, index) or eager.constructed(kind, index));
+            if (accepted != expected) std.debug.panic("{s}: {t} {d} accepted: lazy {}, eager {}", .{ w.phase, kind, index, accepted, expected });
+        }
+        if (accepted) return;
         if (w.missed + w.diagnostic_only == 0) {
             w.first_kind = kind;
             w.first_index = if (index == C.Reads.scan) null else index;
@@ -202,6 +229,15 @@ pub const Scope = struct {
             .info, .sig, .constant => w.diagnostic_only += 1,
             .function, .decl => w.missed += 1,
         }
+    }
+
+    fn accepts(w: *const Scope, kind: C.Reads.Kind, index: usize) bool {
+        if (w.constructed(kind, index)) return true;
+        const k = &w.s.keys.?;
+        const body = w.id.get(k);
+        if (body.expanded) return false;
+        body.expand(k);
+        return w.hook.covers(kind, index) or w.constructed(kind, index);
     }
 
     fn constructed(w: *const Scope, kind: C.Reads.Kind, i: usize) bool {
@@ -227,11 +263,31 @@ pub const Scope = struct {
     }
 
     fn info(w: *const Scope, i: usize) bool {
-        const g = w.s.keys.?.graph;
+        const k = &w.s.keys.?;
+        const g = k.graph;
         if (i < g.n_types and w.hook.set.isSet(i)) return true;
+        // Only memoize successful checks of published rows. A private index
+        // can be reused; a different scope (even a nested one) has its own
+        // arena-allocated hook and must prove the construction for itself.
+        const memo = !C.Reads.cross_check or !w.reference;
+        if (memo and i < k.validated.items.len and k.validated.items[i] == &w.hook) return true;
         const infos = g.table.types();
-        if (i >= infos.len) return true; // private additions of this type job
-        const t = tables.infoAt(infos, i).*;
+        if (i >= infos.len) return true;
+        if (!w.validConstruction(tables.infoAt(infos, i), i)) return false;
+        if (memo) w.remember(i, infos.len);
+        return true;
+    }
+
+    fn remember(w: *const Scope, i: usize, len: usize) void {
+        const k = &w.s.keys.?;
+        if (i >= k.validated.items.len) {
+            k.validated.appendNTimes(k.graph.arena, null, len - k.validated.items.len) catch return;
+        }
+        k.validated.items[i] = &w.hook;
+    }
+
+    fn validConstruction(w: *const Scope, t: *const @import("checker/types.zig").TypeInfo, i: usize) bool {
+        const g = w.s.keys.?.graph;
         if (t.c_record) |record| if (record.export_fn) |callback| return w.argument(callback.func);
         const d = t.decl(@intCast(i));
         if (d == i) return i >= g.n_types and (t.pointer or t.array != null or t.func != null or (t.param and t.line == 0) or t.identity_header != null);
