@@ -728,7 +728,7 @@ fn callOurs(c: *Checker, e: *const ast.Expr, fv: *C.Expr, ef: *const C.ExportFn,
 fn callC(c: *Checker, e: *const ast.Expr, fv: *C.Expr, ft: *const FnType, x: []const u8, alone: bool, rest: []const *ast.Expr) !*C.Expr {
     const h = c.file.c orelse {
         try c_callbacks.argsAlone(c, rest);
-        try c.report(e.start, "missing-import", try c.print("`ptr::call` of `{s}`, C's function pointer, is a call of C's, whose types `c.h` gives, and `c` is not imported in this file", .{x}), "add `import c` at the top of the file");
+        try c.file.missingImport(c.diags, c.src, e.start, try c.print("`ptr::call` of `{s}`, C's function pointer, is a call of C's, whose types `c.h` gives, and `c` is not imported in this file", .{x}), null);
         return c.err_expr;
     };
     if (rest.len != ft.params.len) {

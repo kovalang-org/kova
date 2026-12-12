@@ -1914,7 +1914,7 @@ pub fn interfaceNamed(r: *Resolver, file: *const FileScope, p: ast.Path, what: [
     }
     const known: ?Constraint = if (std.mem.eql(u8, p.text, "std::Error")) .std_error else if (StdIface.of(p.text)) |s| .{ .std = s } else null;
     if (known) |k| {
-        if (!file.imported(Modules.root)) try report(diags, src, p.start, "missing-import", missing_std_message, "add `import std` at the top of the file");
+        if (!file.imported(Modules.root)) try file.missingImport(diags, src, p.start, missing_std_message, Modules.root);
         return k;
     }
     // `implements List`, or `std::List`: a built-in container, not a module's own `List`.
@@ -2191,7 +2191,7 @@ pub fn checkImplements(arena: Allocator, r: *Resolver, file: *const FileScope, k
             try namedTwice(diags, src, name, p, "implements");
         } else {
             drops = true;
-            if (!file.imported(Modules.root)) try report(diags, src, p.start, "missing-import", missing_std_message, "add `import std` at the top of the file");
+            if (!file.imported(Modules.root)) try file.missingImport(diags, src, p.start, missing_std_message, Modules.root);
         },
         .old_drop => {
             // Read as `std::Cleanup`, so the type's `cleanup` gives no more errors.

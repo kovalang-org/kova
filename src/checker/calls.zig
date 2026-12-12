@@ -3019,7 +3019,7 @@ pub fn pathModule(c: *Checker, e: *const ast.Expr) !?u32 {
         // A function of `std::ptr` a package doesn't have gets that error alone.
         const unknown_ptr = m == Modules.ptr and !c.src.in_std and !isPtrForm(name);
         if (!c.file.imported(m) and !unknown_ptr) {
-            try c.report(call.module.start, "missing-import", try c.print("`{s}` is not imported in this file", .{module}), try c.print("add `import {s}` at the top of the file", .{modules.path(m)}));
+            try c.file.missingImport(c.diags, c.src, call.module.start, try c.print("`{s}` is not imported in this file", .{module}), m);
         }
         return m;
     };

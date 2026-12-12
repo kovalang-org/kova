@@ -847,9 +847,9 @@ pub fn check(arena: Allocator, input: []const Unit, std_modules: []const []const
         if (file.imports[Modules.root] != null and !names.isSet(Modules.root)) try unusedStdFix(diags, file, unit.file);
         for (file.imports, 0..) |imported, m_| if (imported) |at| if (!names.isSet(m_)) {
             const m: u32 = @intCast(m_);
-            try import_warnings.warn(unit.src, at, "unused-import", try diags.print("this file imports `{s}`, but never uses `{s}`", .{ modules.path(m), file.binds[m].? }), "remove this line");
+            try file.unusedImport(&import_warnings, at, try diags.print("this file imports `{s}`, but never uses `{s}`", .{ modules.path(m), file.binds[m].? }));
         };
-        if (file.c_import) |at| if (!unit.file.uses_c) try import_warnings.warn(unit.src, at, "unused-import", "this file imports `c`, but never uses `c`", "remove this line");
+        if (file.c_import) |at| if (!unit.file.uses_c) try file.unusedImport(&import_warnings, at, "this file imports `c`, but never uses `c`");
     }
     try declarations.fixCallbackTypeParameters(table, diags);
     // A twin's errors that its `.` function's body hasn't.
@@ -2747,7 +2747,7 @@ pub const Checker = struct {
         if (c.file.erred(name)) {
             const k = std.mem.lastIndexOf(u8, name, "::") orelse return;
             const m = c.file.lookup(name[0..k]).?;
-            if (!c.file.imported(m)) try c.report(offset, "missing-import", try c.print("`{s}` is not imported in this file", .{name[0..k]}), try c.print("add `import {s}` at the top of the file", .{c.file.modules.path(m)}));
+            if (!c.file.imported(m)) try c.file.missingImport(c.diags, c.src, offset, try c.print("`{s}` is not imported in this file", .{name[0..k]}), m);
             return;
         }
         var locked: ?@TypeOf(c.locks.items[0]) = null;

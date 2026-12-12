@@ -156,6 +156,14 @@ pub const Modules = struct {
         return out.items;
     }
 
+    /// Whether another module a file may import has module `i`'s last name.
+    pub fn sharesLast(m: Modules, i: u32) bool {
+        for (m.paths, 0..) |p, j| {
+            if (j != i and m.importable(@intCast(j)) and std.mem.eql(u8, lastName(p), m.last(i))) return true;
+        }
+        return false;
+    }
+
     /// Whether a file outside `std` may import module `i`: not `std::os` or `std::der`, nor a dependency's
     /// module that it doesn't make public, which is its own.
     fn importable(m: Modules, i: u32) bool {
@@ -553,7 +561,6 @@ pub const FileScope = struct {
     /// `pieces` of this file leaves unused: it removes every use of the module, `math::`
     /// or a mistaken `math.`, and writes none. Null where none is left so. `std`'s own is `unusedStdFix`'s.
     pub fn leftUnused(f: FileScope, arena: Allocator, pieces: []const diag.Piece) !?struct { piece: diag.Piece, line: []const u8, bind: []const u8 } {
-        const file = f.src.text;
         for (f.imports, 0..) |where, m| {
             const at = where orelse continue;
             if (m == Modules.root) continue;
@@ -570,20 +577,55 @@ pub const FileScope = struct {
             var written: std.ArrayList(u32) = .empty;
             for (pieces) |p| if (p.file == null) try usesOf(arena, p.text, bind, &written);
             if (written.items.len > 0) continue;
-            // The line goes. Drop its blank separator only if nothing above it is left
-            // and no piece starts there: importPiece inserts new imports at that boundary.
-            const start = if (std.mem.lastIndexOfScalar(u8, file[0..at], '\n')) |k| k + 1 else 0;
-            var end = if (std.mem.indexOfScalarPos(u8, file, at, '\n')) |k| k + 1 else file.len;
-            const alone = start == 0 or (start >= 2 and file[start - 2] == '\n');
-            if (alone and end < file.len and file[end] == '\n') {
-                for (pieces) |p| {
-                    if (p.file == null and p.start == end) break;
-                } else end += 1;
-            }
-            const line = std.mem.trimEnd(u8, file[start..end], "\n");
-            return .{ .piece = .{ .start = @intCast(start), .end = @intCast(end), .text = "" }, .line = line, .bind = bind };
+            const r = f.removeImport(at, pieces);
+            return .{ .piece = r.piece, .line = r.line, .bind = bind };
         }
         return null;
+    }
+
+    /// The piece that removes the import at `at`, its whole line, and the line as written.
+    /// Its blank separator goes too only if nothing above it is left and no piece of
+    /// `pieces` (the rest of an edit) starts there: importPiece inserts new imports at that
+    /// boundary. The last line of a block below another takes the newline above it instead
+    /// of its own, so that the removal of the line above overlaps it and lands in a later
+    /// pass of `--apply`, where this line stands alone: two removals in one pass would
+    /// leave the block's blank separator with nothing above it.
+    pub fn removeImport(f: FileScope, at: u32, pieces: []const diag.Piece) struct { piece: diag.Piece, line: []const u8 } {
+        const file = f.src.text;
+        var start = if (std.mem.lastIndexOfScalar(u8, file[0..at], '\n')) |k| k + 1 else 0;
+        var end = if (std.mem.indexOfScalarPos(u8, file, at, '\n')) |k| k + 1 else file.len;
+        const line = std.mem.trimEnd(u8, file[start..end], "\n");
+        const alone = start == 0 or (start >= 2 and file[start - 2] == '\n');
+        if (end < file.len and file[end] == '\n') {
+            if (!alone) {
+                start -= 1;
+                end -= 1;
+            } else for (pieces) |p| {
+                if (p.file == null and p.start == end) break;
+            } else end += 1;
+        }
+        return .{ .piece = .{ .start = @intCast(start), .end = @intCast(end), .text = "" }, .line = line };
+    }
+
+    /// Warns `unused-import` of the import at `at`, with the edit that removes its line.
+    pub fn unusedImport(f: FileScope, diags: *diag.List, at: u32, message: []const u8) !void {
+        const piece = f.removeImport(at, &.{}).piece;
+        try diags.addEdit(f.src, at, "unused-import", message, "remove this line", try diags.arena.dupe(diag.Piece, &.{piece}));
+        diags.items.items[diags.items.items.len - 1].warning = true;
+    }
+
+    /// Reports `missing-import` at `offset` of `src`, a use of module `m` (of `c`, the
+    /// package's `c.h`, for null) this file doesn't import. The fix adds the import where
+    /// `importPiece` puts one: an edit, unless another module the file may import has `m`'s
+    /// last name, as `std::testing` and a package's own `testing`, where the writer picks,
+    /// or `m` is the file's own module, which it can't import.
+    pub fn missingImport(f: FileScope, diags: *diag.List, src: *const diag.Source, offset: u32, message: []const u8, m: ?u32) !void {
+        const path = if (m) |i| f.modules.path(i) else "c";
+        const fix = try diags.print("add `import {s}` at the top of the file", .{path});
+        const words = if (m) |i| f.modules.sharesLast(i) or f.modules.ofFile(src) == i else false;
+        if (words or src != f.src) return diags.add(src, offset, "missing-import", message, fix);
+        const piece = try f.importPiece(diags.arena, try diags.print("import {s}", .{path}));
+        try diags.addEdit(src, offset, "missing-import", message, fix, try diags.arena.dupe(diag.Piece, &.{piece}));
     }
 
     /// Where the file uses module `m`, bound to `bind`, in order (see `uses`).

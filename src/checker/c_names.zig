@@ -130,7 +130,7 @@ fn bound(c: *Checker, e: *const ast.Expr) !?*c_header.Header {
     for (call.args) |a| try c.argAlone(a);
     // A rejected `import c` has had its error.
     if (c.file.rejectedImport("c") != null) return null;
-    try c.report(call.module.start, "missing-import", "`c` is not imported in this file", "add `import c` at the top of the file");
+    try c.file.missingImport(c.diags, c.src, call.module.start, "`c` is not imported in this file", null);
     return null;
 }
 
@@ -666,7 +666,7 @@ pub const Exposed = struct {
 pub fn written(diags: *diag.List, src: *const diag.Source, file: *const FileScope, types: *Types, name: ast.Name, exposed: ?Exposed) !Type {
     const h = file.c orelse {
         if (file.rejectedImport("c") != null) return .err;
-        try report(diags, src, name.start, "missing-import", "`c` is not imported in this file", "add `import c` at the top of the file");
+        try file.missingImport(diags, src, name.start, "`c` is not imported in this file", null);
         return .err;
     };
     const t = &h.table.?;

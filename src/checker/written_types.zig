@@ -248,7 +248,7 @@ pub fn moduleType(diags: *diag.List, file: *const FileScope, name: ast.Name, rep
             if (report_missing) try report(diags, src, name.start, "not-built", try diags.print("`{s}` is a type of `{s}`, which only `std` imports so far: it holds {s}", .{ name.text, only.path, only.holds }), only.instead);
             return .err;
         }
-        if (!imported and report_missing and dotted_import == null) try report(diags, src, name.start, "missing-import", try diags.print("`{s}` is not imported in this file", .{head}), try diags.print("add `import {s}` at the top of the file", .{file.modules.path(m)}));
+        if (!imported and report_missing and dotted_import == null) try file.missingImport(diags, src, name.start, try diags.print("`{s}` is not imported in this file", .{head}), m);
         if (exists) return null;
         // A type whose declaration failed to parse: that error is the use's.
         if (file.modules.erredIn(m, name.text[k + 2 ..])) return .err;
@@ -353,7 +353,7 @@ pub fn moduleType(diags: *diag.List, file: *const FileScope, name: ast.Name, rep
         try report(diags, src, name.start, "unknown-type", try diags.print("`{s}` has no type `{s}`", .{ file.modules.path(m), last }), try near.fix(diags.arena));
         return .err;
     }
-    if (!file.imported(Modules.root) and report_missing) try report(diags, src, name.start, "missing-import", missing_std_message, "add `import std` at the top of the file");
+    if (!file.imported(Modules.root) and report_missing) try file.missingImport(diags, src, name.start, missing_std_message, Modules.root);
     if (!src.in_std and std.mem.eql(u8, name.text, "std::NarrowedIo")) {
         try reportName(diags, src, name, "unknown-type", "a narrowed capability has the same type as its source", "std::Io");
         return .err;

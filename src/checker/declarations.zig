@@ -832,7 +832,7 @@ pub const Resolver = struct {
                     continue;
                 }
                 if (numeric.Numeric.of(c.text)) |n| {
-                    if (!file.imported(Modules.root)) try report(r.diags, src, c.start, "missing-import", missing_std_message, "add `import std` at the top of the file");
+                    if (!file.imported(Modules.root)) try file.missingImport(r.diags, src, c.start, missing_std_message, Modules.root);
                     numericOn(&r.types.list.items[i], n);
                     continue;
                 }
