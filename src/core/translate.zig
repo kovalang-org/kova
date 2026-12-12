@@ -1844,8 +1844,12 @@ const Translate = struct {
             };
             break :value value;
         } else null;
+        // Every return puts its value in the result before its drops: one read where it lies,
+        // as a primitive a call marked `in` gives of a local (`first(xs)`, `m.at(k)`), would
+        // otherwise read the place the drops free.
+        const lane = if (ret) |v| try t.deliverReturn(v) else null;
         try t.actions(id, .returned);
-        try t.endReturn(ret);
+        try t.finishReturn(dest, lane);
     }
 
     /// Unlike a continuation's shared result slot, the private ABI's hidden
@@ -1914,19 +1918,30 @@ const Translate = struct {
 
     fn endReturn(t: *Translate, v: ?V.Value) !void {
         const dest = t.closure_result orelse t.entry().result;
-        if (v) |value| if (value.repr == .backing) t.g.expose(value.repr.backing);
+        const lane = if (v) |value| try t.deliverReturn(value) else null;
+        try t.finishReturn(dest, lane);
+    }
+
+    /// Installs the returned value in the result home, or reads the lane
+    /// returned by value (null where the result goes in the home).
+    fn deliverReturn(t: *Translate, v: V.Value) !?G.Value {
+        const dest = t.closure_result orelse t.entry().result;
+        if (v.repr == .backing) t.g.expose(v.repr.backing);
         if (t.output) |home| {
-            try V.install(&t.g, t.p.module.types, dest, home, v.?);
-            if (t.reader_buffer) |buf| try t.checkReaderResult(dest, home, buf);
+            try V.install(&t.g, t.p.module.types, dest, home, v);
+            return null;
         }
+        if (t.in_pass != null or t.producer != null) return null;
+        return V.transfer(&t.g, t.p.module.types, dest, v);
+    }
+
+    fn finishReturn(t: *Translate, dest: F.ValueTypeId, lane: ?G.Value) !void {
+        if (t.output) |home| if (t.reader_buffer) |buf| try t.checkReaderResult(dest, home, buf);
         if (t.in_pass != null) {
             try t.endStatus(2);
         } else if (t.producer != null) {
             try t.endStatus(0);
-        } else {
-            const lane = if (t.output == null and v != null) try V.transfer(&t.g, t.p.module.types, dest, v.?) else null;
-            t.g.end(.{ .ret = lane });
-        }
+        } else t.g.end(.{ .ret = lane });
     }
 
     fn checkReaderResult(t: *Translate, dest: F.ValueTypeId, home: G.Value, buf: D.Run) !void {
