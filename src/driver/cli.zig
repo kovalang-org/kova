@@ -178,7 +178,7 @@ const flags = [_]FlagSpec{
     .{ .name = "--release", .flag = .release, .on = build_commands },
     .{ .name = "--sanitize", .flag = .sanitize, .on = codegen_commands, .value = .optional },
     .{ .name = "--apply", .flag = .apply, .on = &.{.check}, .value = .yes },
-    .{ .name = "--no-cache", .flag = .fresh, .on = &.{.@"test"} },
+    .{ .name = "--no-cache", .flag = .fresh, .on = if (@import("cache_options").body_store) build_commands else &.{.@"test"} },
     .{ .name = "--seed", .flag = .seed, .on = &.{.@"test"}, .value = .yes },
     .{ .name = "--name", .flag = .name, .on = &.{ .@"test", .init }, .value = .yes },
     .{ .name = "--out-dir", .flag = .out_dir, .on = &.{.build}, .value = .yes },

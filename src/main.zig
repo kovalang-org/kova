@@ -85,6 +85,7 @@ test {
     if (@import("builtin").os.tag == .macos) _ = @import("host/target.zig").sdk_tests;
     _ = @import("objects.zig");
     _ = @import("store.zig");
+    _ = @import("body_store.zig");
     _ = @import("std_c.zig");
     _ = @import("apply.zig");
     _ = @import("io_failure.zig");

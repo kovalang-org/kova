@@ -24,6 +24,7 @@ The machine-wide job pool and loading one body per job are goals (planned); the 
 - **Builds follow demand.** A pure in-memory test compiles only the functions it reaches; tests that need a system link share one executable, so they pay for one link, not one per test.
 - **`kova test --release` runs every selected test fresh in the release tier**, so tests exercise release code generation even when a development run passed. [Test-pass caching](tooling.md#tests) is separate.
 - **A compiler process per build; processes coordinate through the cache directory** (`$XDG_CACHE_HOME/kova/`, its size set by `KOVA_CACHE_MIB`). No service to start, crash, or fall out of step with a worktree's compiler version.
+- **One store for per-body results across worktrees and compiler versions.** The compiler identity belongs in each key, not the directory name: old builds compete for the same space rather than each keeping a full cache. The [store](../src/design/build.md#machine-caches) is optional and off by default; no build reuses bodies yet.
 - **One machine-wide pool of job tokens, sized to the core count** (planned). Ten builds at once share the cores without oversubscribing them.
 - **A build keeps signatures in memory and loads one function body per job** (planned). Peak memory tracks the job count and the largest function, not the program's size.
 - **Pure Kova needs no C toolchain.** `kova run` and `kova test` load the program in memory; `kova build` writes a static executable with Kova's own linker, using precompiled runtime and `std` support shipped with the compiler. Program C and sanitizer builds link through the [system C compiler](c-abi.md#building-and-linking).
@@ -82,13 +83,14 @@ min_cpu  = "v3"       # default: the baseline
 | Bundling a C compiler into `kova`, as Zig bundles Clang | Over 100 MB and a pinned Clang version; `CC="zig cc"` gives the same to whoever wants it |
 | Hoisting a loop's checks by panicking before the first pass of a loop sure to fail | Failures are deterministic: what a loop wrote before its failing pass is there, whatever the optimiser does. Checked numeric loops cost 1.6–2.1×; testing the bound before the loop, `if n > a.len() { panic(…) }`, lets the optimiser drop the checks inside |
 | A compiler service (daemon) per machine | Lifecycle and crash handling, unreachable from a sandboxed agent, and version skew between worktrees |
+| SQLite for per-body results | In a 5,000-body workload with 12 concurrent builds, kstash spent about 3 ms per edit on storage against 7–8 ms for SQLite with a write-ahead log. The store needs neither transactions across keys nor durable writes: a lost entry costs a recompile |
 | The compiler written in Go | Garbage collection roughly doubles memory per build; no sum types, so a missed `switch` case is silent |
 | The compiler written in Rust | Slow builds and heavy disk use while many agents work on the compiler |
 
 ### Not yet
 
 - Other targets: each needs a port of the native backend.
-- A per-function build cache, shared by every worktree on the machine, so an edited body rebuilds that function alone: until real packages' development builds pass about 1 s of CPU. On real programs a development build takes 0.05–0.17 s of CPU (1.2 s at 100k generated lines). Checking, instantiating and lowering bodies, all a cache of checked bodies could skip, are 44–56% of it; instruction selection, encoding and the link are 21–30%, and every hit still pays the link. A sound cache must record every fact the checker reads, including names it failed to find, and one missed read is a silently stale build.
+- Reusing a function's result after an edit to another body. On real programs a development build takes 0.05–0.17 s of CPU (1.2 s at 100k generated lines). Checking, instantiating and lowering bodies, all a cache of checked bodies could skip, are 44–56% of it; instruction selection, encoding and the link are 21–30%, and every hit still pays the link. A sound cache must record every fact the checker reads, including names it failed to find, and one missed read is a silently stale build.
 - One shared copy of generic code in development builds: a second compile strategy; bodies stay parametric so it remains possible.
 - Patching the binary in place instead of relinking: when link time is measured and matters.
 - One binary that detects CPU features at startup and picks a fast path: needs per-function feature markers.

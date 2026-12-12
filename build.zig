@@ -22,6 +22,18 @@ pub fn build(b: *std.Build) !void {
     build_options.addOption(bool, "force_threaded_io", false);
     kova.root_module.addOptions("build_options", build_options);
     const cache_options = b.addOptions();
+    const kstash = b.option(std.Build.LazyPath, "kstash", "Path to libkstash.a, with kstash.h beside it (optional body cache)");
+    cache_options.addOption(bool, "body_store", kstash != null);
+    if (kstash) |archive| {
+        const header = b.addTranslateC(.{
+            .root_source_file = archive.dirname().path(b, "kstash.h"),
+            .target = target,
+            .optimize = optimize,
+        });
+        const binding = header.createModule();
+        binding.addObjectFile(archive);
+        kova.root_module.addImport("kstash_c", binding);
+    }
     cache_options.addOption([32]u8, "compiler", try compilerIdentity(b, target, optimize, verify_lowered));
     kova.root_module.addOptions("cache_options", cache_options);
     const std_files = b.addOptions();

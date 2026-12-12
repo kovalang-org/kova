@@ -49,7 +49,7 @@ pub const Store = struct {
     io: Io,
     // 256 independent writer locks/quotas: at most 256 Ki published entries.
     // The quotas count logical bytes (including envelopes), not filesystem overhead.
-    shard_bytes: u64 = 8 * 1024 * 1024,
+    shard_bytes: u64 = quota.default_share / 256,
     shard_entries: usize = max_entries_per_shard,
 
     pub fn open(io: Io, env: *const std.process.Environ.Map) ?Store {

@@ -7,10 +7,15 @@ pub const day = 24 * 60 * 60 * std.time.ns_per_s;
 pub const week = 7 * day;
 const mib = 1024 * 1024;
 
-pub fn bytes(env: *const std.process.Environ.Map, cache: enum { objects, std_objects, store, deps }) u64 {
-    const total = if (env.get("KOVA_CACHE_MIB")) |text| std.fmt.parseInt(u32, text, 10) catch 5120 else 5120;
-    const shares: u64 = if (cache == .store) 2 else 1;
-    return @as(u64, total) * mib * shares / 5;
+const Cache = enum { objects, std_objects, store, deps, bodies };
+const default_mib = 5120;
+const shares = @typeInfo(Cache).@"enum".field_names.len;
+pub const default_share = default_mib * mib / shares;
+
+pub fn bytes(env: *const std.process.Environ.Map, _: Cache) u64 {
+    const text = env.get("KOVA_CACHE_MIB") orelse return default_share;
+    const total = std.fmt.parseInt(u32, text, 10) catch return default_share;
+    return @as(u64, total) * mib / shares;
 }
 
 pub fn used(stat: Io.File.Stat) Io.Timestamp {
@@ -56,10 +61,11 @@ test bytes {
     var env: std.process.Environ.Map = .init(std.testing.allocator);
     defer env.deinit();
     try std.testing.expectEqual(1024 * mib, bytes(&env, .deps));
-    try std.testing.expectEqual(2048 * mib, bytes(&env, .store));
+    try std.testing.expectEqual(1024 * mib, bytes(&env, .store));
+    try std.testing.expectEqual(1024 * mib, bytes(&env, .bodies));
     try env.put("KOVA_CACHE_MIB", "5");
     try std.testing.expectEqual(mib, bytes(&env, .std_objects));
-    try std.testing.expectEqual(2 * mib, bytes(&env, .store));
+    try std.testing.expectEqual(mib, bytes(&env, .store));
     try env.put("KOVA_CACHE_MIB", "-5");
     try std.testing.expectEqual(1024 * mib, bytes(&env, .objects));
 }

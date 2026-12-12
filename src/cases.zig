@@ -9,9 +9,9 @@
 //! its own temporary directory, `TMPDIR`, deadline and output; `--jobs=N` of them at once,
 //! the CPU count by default (`-Djobs=N`). Each case's report is printed whole, in the order
 //! of the cases' names, so the output is the same with any `N`; `--jobs=1` runs the cases
-//! one at a time, in that order. The cases share the `obj/` and `std-c/` caches across runs
-//! (see `sharedCCache` in `cases/pool.zig`), whose `std` C the run compiles before its cases
-//! start (`warmSharedC`), so no case's time counts it. Other cache entries are private to the case,
+//! one at a time, in that order. The cases share `obj/`, `std-c/` and the optional `bodies/`
+//! across runs (see `sharedCCache` in `cases/pool.zig`). The run compiles `std` C before its
+//! cases start (`warmSharedC`), so no case's time counts it. Other cache entries are private to the case,
 //! as are all entries when a case sets its own cache variables.
 //!
 //! `--times=FILE` creates an ordinary-lane JSONL receipt, one row per case in name order.

@@ -44,7 +44,9 @@ pub const c_cache_base = "/var/tmp" ++ std.fs.path.sep_str ++ "kova-cases-cache"
 
 const generation_s = 2 * std.time.s_per_day;
 
-/// The directory whose `obj/` and `std-c/`, made here, every case of the run shares
+const shared_dirs = std.enums.values(enum { obj, @"std-c", bodies });
+
+/// The directory whose C objects and body cache every case of the run shares
 /// (`shareCCache`), as later runs do: `<base>/<generation>`, one each 2 days of `now_s`. Each
 /// run deletes the generations before the last. `base` and the generation must be this
 /// user's own, `0700`, not links; else `fallback`, which only this run's cases share.
@@ -53,7 +55,12 @@ const generation_s = 2 * std.time.s_per_day;
 /// sanitized or musl case (`math_musl`, a Debug `kova`: 26.7 s CPU cold, 3.9 s warm).
 pub fn sharedCCache(arena: Allocator, io: Io, base: []const u8, fallback: []const u8, now_s: i64) ![]const u8 {
     const root = (generation(arena, io, base, now_s) catch null) orelse fallback;
-    for ([_][]const u8{ "obj", "std-c" }) |sub| try Io.Dir.cwd().createDirPath(io, try std.fs.path.join(arena, &.{ root, sub }));
+    for (shared_dirs) |sub| {
+        const path = try std.fs.path.join(arena, &.{ root, @tagName(sub) });
+        Io.Dir.cwd().createDirPath(io, path) catch |err| {
+            if (sub != .bodies) return err;
+        };
+    }
     return root;
 }
 
@@ -83,13 +90,17 @@ fn ownDir(arena: Allocator, io: Io, path: []const u8) !bool {
     return process.privateDir(arena, path);
 }
 
-/// Links the case's caches `obj/` and `std-c/`, under `cache` (its `XDG_CACHE_HOME`), to
+/// Links the case's shared caches, under `cache` (its `XDG_CACHE_HOME`), to
 /// those of `shared`; the rest, `deps/` and `store-v1/`, stays the case's own.
 fn shareCCache(arena: Allocator, io: Io, cache: []const u8, shared: []const u8) !void {
     const kova = try std.fs.path.join(arena, &.{ cache, "kova" });
     try Io.Dir.cwd().createDirPath(io, kova);
-    for ([_][]const u8{ "obj", "std-c" }) |sub| {
-        try Io.Dir.cwd().symLink(io, try std.fs.path.join(arena, &.{ shared, sub }), try std.fs.path.join(arena, &.{ kova, sub }), .{ .is_directory = true });
+    for (shared_dirs) |sub| {
+        const target = try std.fs.path.join(arena, &.{ shared, @tagName(sub) });
+        const link = try std.fs.path.join(arena, &.{ kova, @tagName(sub) });
+        Io.Dir.cwd().symLink(io, target, link, .{ .is_directory = true }) catch |err| {
+            if (sub != .bodies) return err;
+        };
     }
 }
 
@@ -655,12 +666,17 @@ test sharedCCache {
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "base/98", .{}));
     try tmp.dir.access(io, "base/99/obj", .{});
 
-    // A case links `obj/` and `std-c/` and keeps the rest; deleting it leaves the shared.
+    // Deleting the case leaves all shared entries in place.
     try tmp.dir.createDirPath(io, "case/cache");
     try shareCCache(arena, io, try std.fs.path.join(arena, &.{ root, "case/cache" }), shared);
-    try tmp.dir.writeFile(io, .{ .sub_path = "case/cache/kova/std-c/a", .data = "" });
+    inline for (shared_dirs) |sub| try tmp.dir.writeFile(io, .{ .sub_path = "case/cache/kova/" ++ @tagName(sub) ++ "/a", .data = "" });
     try tmp.dir.deleteTree(io, "case");
-    try tmp.dir.access(io, "base/100/std-c/a", .{});
+    inline for (shared_dirs) |sub| try tmp.dir.access(io, "base/100/" ++ @tagName(sub) ++ "/a", .{});
+
+    // An unusable body store must not prevent a run, even without a linked cache.
+    try tmp.dir.deleteTree(io, "base/100/bodies");
+    try tmp.dir.writeFile(io, .{ .sub_path = "base/100/bodies", .data = "" });
+    try std.testing.expectEqualStrings(shared, try sharedCCache(arena, io, base, fallback, now));
 
     // A base that isn't the user's alone gives the run's own.
     try tmp.dir.symLink(io, "base", "link", .{ .is_directory = true });
