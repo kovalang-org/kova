@@ -3,7 +3,7 @@ id: files-and-os
 title: Files, Paths, Flags, Env, and Processes
 section: recipes
 summary: std::fs, std::path, std::flags, std::env, std::process and std::tty, each with a recipe
-aliases: [file, files, fs, read, write, filesystem, stream, lines, readline, stdin, buffered, draft, atomic, lock, flock, walk, dir, mkdir, symlink, tempdir, path, join, flags, cli, args, argv, getopt, env, environment, getenv, process, subprocess, exec, command, pipe, shell, tty, terminal, password, raw mode, permissions, umask]
+aliases: [file, files, fs, read, write, filesystem, stream, lines, readline, stdin, buffered, draft, atomic, fsync, durable, crash, lock, flock, walk, dir, mkdir, symlink, tempdir, path, join, flags, cli, args, argv, getopt, env, environment, getenv, process, subprocess, exec, command, pipe, shell, tty, terminal, password, raw mode, permissions, umask]
 section_aliases:
   reading-files: ["files-and-os#files"]
 ---
@@ -12,7 +12,7 @@ section_aliases:
 
 - [Reading files](#reading-files): Open a `FileReader`; bound a whole-file read with a byte limit.
 - [Reading lines](#reading-lines): Use a `BufferedReader` for line-by-line input; clone a line to keep it.
-- [Writing files](#writing-files): Open a `FileWriter` or use a `Draft` to replace a file.
+- [Writing files](#writing-files): Open a `FileWriter` or use a `Draft` to replace a file; `fs::sync_dir` makes new names survive a crash.
 - [Directories](#directories): Stat, list or walk directories; use `try` to stop a walk on error.
 - [Paths](#paths): `std::path` manipulates `/`-separated names without touching disk.
 - [Flags](#flags): Parse command arguments with `flags::Parser`.
@@ -71,6 +71,26 @@ pub fn save(path: String, text: String, io: std::Io) !std::IoError {
         try draft->write(text, io)
         try (own draft).finish(io)
     }
+}
+```
+
+- What a crash keeps: a file's bytes once `w.sync(io)` returns; a change to a directory's names, a name made, renamed or removed, once `fs::sync_dir(dir, io)` returns, both directories for a move between them; until then a crash may undo it. `fs::rename` replaces `to` at once, so after a crash `to` names the old file or the new one, never nothing, and the new one whole if it was synced before the rename. `Draft.finish` does all of it for one file; a store that changes several names syncs each file, then the directory once. On a simulated world `sync_dir` only checks the path: a file is `NotDir`, nothing there `NotFound`.
+
+```kova
+import std
+import std::fs
+
+// Puts `bytes` in `dir` as the segment `name` and removes the segments `old`. Once it returns,
+// a crash keeps the new segment and none of the old; before, the new one is whole or missing.
+pub fn compact(dir: String, name: String, bytes: []u8, old: []String, io: std::Io) !std::IoError {
+    var to = try fs::FileWriter.open("${dir}/${name}.tmp", fs::IfExists.Truncate, io)
+    try to->write(bytes, io)
+    try to.sync(io)
+    try fs::rename("${dir}/${name}.tmp", "${dir}/${name}", io)
+    for o in old {
+        try fs::remove("${dir}/${o}", io)
+    }
+    try fs::sync_dir(dir, io)
 }
 ```
 

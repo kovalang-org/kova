@@ -687,6 +687,37 @@ KOVA_RT uint8_t kova_os_sync(int32_t fd, const char *at) {
     return r == 0 ? 0 : kova_os_failure(errno);
 }
 
+// `os::sync_dir(path)`: returns once the names made, renamed or removed in the directory at
+// `path`, through links, have reached the disk, and gives 0, or the failure: 5 where nothing
+// is there, 9 where a file is. The directory is opened to read, synced as a file is
+// (`kova_os_sync`), and closed.
+struct kova_sync_dir_job {
+    const char *path, *at;
+    uint8_t failure;
+};
+
+static void kova_sync_dir_run(void *data) {
+    struct kova_sync_dir_job *job = data;
+    int fd;
+    do fd = kova_disk_openat(AT_FDCWD, job->path, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
+    while (fd < 0 && errno == EINTR);
+    if (fd < 0) {
+        job->failure = kova_os_failure(errno);
+        return;
+    }
+    job->failure = kova_os_sync(fd, job->at);
+    kova_disk_close(fd);
+}
+
+KOVA_RT uint8_t kova_native_os_sync_dir(const kova_string *path, const char *at) {
+    char *p = kova_c_path(*path, at);
+    if (p == NULL) return 4;
+    struct kova_sync_dir_job job = {.path = p, .at = at};
+    (void)kova_disk_job(kova_sync_dir_run, &job, NULL, at);
+    free(p);
+    return job.failure;
+}
+
 
 // `fs::Draft` on the real disk: a file written beside the one it replaces and renamed
 // over it at `finish`. Where the system has `O_TMPFILE` (Linux), the draft starts as an

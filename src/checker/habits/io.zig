@@ -248,7 +248,7 @@ fn standardStreamCall(c: *Checker, s: Shape) habits.Error!bool {
 /// it holds.
 fn fsCall(c: *Checker, s: Shape) habits.Error!bool {
     _ = try c.argsAlone(s.args);
-    try c.report(s.missingAt(), "unknown-function", try s.missing(c), "a file is opened with `fs::FileReader.open(path, io)` to read or `fs::FileWriter.open(path, if_exists, io)` to write, or `fs::Draft.open(path, io)` to replace it whole, or `fs::RandomAccessFile.open(path, if_missing, io)` for offsets, and its own functions read or write it; the functions on names are `fs::stat`, `lstat`, `readdir`, `readlink`, `realpath`, `same_file`, `cwd`, `mkdir`, `mkdtemp`, `remove`, `remove_tree`, `rename`, `symlink`, `chmod` and `set_mtime`, each taking `io`");
+    try c.report(s.missingAt(), "unknown-function", try s.missing(c), "a file is opened with `fs::FileReader.open(path, io)` to read or `fs::FileWriter.open(path, if_exists, io)` to write, or `fs::Draft.open(path, io)` to replace it whole, or `fs::RandomAccessFile.open(path, if_missing, io)` for offsets, and its own functions read or write it; the functions on names are `fs::stat`, `lstat`, `readdir`, `readlink`, `realpath`, `same_file`, `cwd`, `mkdir`, `mkdtemp`, `remove`, `remove_tree`, `rename`, `sync_dir`, `symlink`, `chmod` and `set_mtime`, each taking `io`");
     return true;
 }
 
@@ -640,6 +640,7 @@ pub const RawIo = struct {
         .{ .name = "same_file", .module = "std::fs", .call = "`fs::same_file({first}, {second}, {x})`", .value = "fs::same_file", .type = "fn(String, String, std::Io) bool!std::IoError" },
         .{ .name = "chmod", .module = "std::fs", .call = "`fs::chmod({first}, {second}, {x})`", .value = "fs::chmod", .type = "fn(String, u32, std::Io) !std::IoError" },
         .{ .name = "set_mtime", .module = "std::fs", .call = "`fs::set_mtime({first}, mtime, {x})`", .value = "fs::set_mtime", .type = "fn(String, std::Timestamp, std::Io) !std::IoError" },
+        .{ .name = "sync_dir", .module = "std::fs", .call = "`fs::sync_dir({first}, {x})`", .value = "fs::sync_dir", .type = "fn(String, std::Io) !std::IoError" },
         .{ .name = "mkdtemp", .module = "std::fs", .call = "`fs::mkdtemp({x})`", .value = "fs::mkdtemp", .type = "fn(std::Io) String!std::IoError" },
         .{ .name = "draft_open", .module = "std::fs", .call = "`fs::Draft.open({first}, {x})`", .value = "fs::Draft.open", .type = "fn(String, std::Io) fs::Draft!std::IoError" },
         .{ .name = "draft_finish", .module = "std::fs", .call = "`draft.finish({x})`, on an `fs::Draft`", .value = "fs::Draft.finish", .type = "fn(own fs::Draft, std::Io) !std::IoError" },
@@ -1353,8 +1354,8 @@ fn longestHabit(c: *Checker, call: habits.Args) habits.Error!bool {
 
 /// Reports `object.name(…)` on type `s`, which has no function `name`, when it closes a
 /// `std::BufferedWriter`, which `finish` ends, or reaches for its stream, which `finish`
-/// gives back, or flushes an `fs::FileWriter`, which holds nothing back. Returns whether it
-/// did.
+/// gives back, or flushes an `fs::FileWriter`, which holds nothing back, or syncs an
+/// `fs::FileReader`, as a directory opened to sync. Returns whether it did.
 fn streamMethodHabit(c: *Checker, m: habits.Method) habits.Error!bool {
     if (m.on_type) return false;
     const at = m.name.start;
@@ -1386,6 +1387,10 @@ fn streamMethodHabit(c: *Checker, m: habits.Method) habits.Error!bool {
             try c.report(at, "unknown-function", message, try c.print("write `try (own {s}).finish(io)`", .{x}));
     } else if (std.mem.eql(u8, of, "std::BufferedReader") and FileHabit.of(name) == .close) {
         try c.report(at, "close", try c.print("there is no `std::BufferedReader.{s}`: a buffered reader closes its stream when it goes out of scope, as memory is freed", .{name}), try c.print("remove the call, and let `{s}` go out of scope", .{x}));
+    } else if (std.mem.eql(u8, of, "fs::FileReader") and isOneOf(name, &.{ "sync", "Sync", "sync_all", "sync_data", "fsync" })) {
+        // Go's `os.Open(dir)` then `Sync()`, Rust's `File::open(dir)?.sync_all()`: a
+        // directory's names made durable.
+        try c.report(at, "unknown-function", try c.print("`fs::FileReader` has no function `{s}`: a file opened to read has nothing written to sync, and a directory is no file to open, `fs::FileReader.open` of one fails with `IsDir`", .{name}), "to make the names made, renamed or removed in a directory reach the disk, write `try fs::sync_dir(path, io)` with the directory's path; a file's bytes are synced by the `fs::FileWriter` or `fs::RandomAccessFile` that wrote them, `try to.sync(io)`");
     } else if (std.mem.eql(u8, of, "fs::FileWriter") and std.ascii.eqlIgnoreCase(name, "flush")) {
         try c.report(at, "unknown-function", try c.print("`fs::FileWriter` has no function `{s}`: it holds nothing back, as each `write` is one write to the OS", .{name}), try c.print("remove the call; to write in fewer, larger writes, give the file to a buffered writer, `var out = std::BufferedWriter<fs::FileWriter>.new({s})`, which has `out->flush(io)`; to learn that the data reached the disk, call `try {s}.sync(io)`", .{ x, x }));
     } else return false;

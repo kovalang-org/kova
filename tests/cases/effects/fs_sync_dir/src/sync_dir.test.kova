@@ -1,0 +1,142 @@
+// `fs::sync_dir`, each a program over a directory `dir` that is there and empty, given an
+// `io`, run on a simulated disk and on the real one, in a directory `fs::mkdtemp` makes, where
+// each must agree.
+import c
+import std
+import std::fs
+import std::testing
+
+fn create(p: String, text: String, io: std::Io) !std::IoError {
+    var to = try fs::FileWriter.open(p, fs::IfExists.Fail, io)
+    try to->write(text, io)
+}
+
+fn read(p: String, io: std::Io) String!std::IoError {
+    var from = try fs::FileReader.open(p, io)
+    return try from->read_all(1024 * 1024, io)
+}
+
+// A store's new file, made to survive a crash: written under a name of its own, synced,
+// renamed into place, and its directory synced; then moved to another directory, which syncs
+// both.
+fn recipe_edges(dir: String, io: std::Io) !std::IoError {
+    var to = try fs::FileWriter.open("${dir}/segment.tmp", fs::IfExists.Fail, io)
+    try to->write("records", io)
+    try to.sync(io)
+    try fs::rename("${dir}/segment.tmp", "${dir}/segment", io)
+    try fs::sync_dir(dir, io)
+    let written: String = try read("${dir}/segment", io)
+    testing::expect(written == "records")
+    try fs::mkdir("${dir}/old", io)
+    try fs::rename("${dir}/segment", "${dir}/old/segment", io)
+    try fs::sync_dir(dir, io)
+    try fs::sync_dir("${dir}/old", io)
+    testing::expect(try fs::stat("${dir}/segment", io) == null)
+}
+
+// What `sync_dir` gives for each kind of name, a line each: a directory, through a link too,
+// and with a `/` after it, is synced; a file, or a name under one, is `NotDir`; nothing there,
+// a link to nothing included, is `NotFound`.
+fn kinds_edges(dir: String, io: std::Io) !std::IoError {
+    try create("${dir}/file", "abc", io)
+    try fs::mkdir("${dir}/dir", io)
+    try fs::symlink("dir", "${dir}/to_dir", io)
+    try fs::symlink("file", "${dir}/to_file", io)
+    try fs::symlink("nowhere", "${dir}/dangling", io)
+    let names: [11]String = [
+        ".",
+        "dir",
+        "dir/",
+        "to_dir",
+        "file",
+        "file/",
+        "to_file",
+        "file/x",
+        "missing",
+        "missing/x",
+        "dangling",
+    ]
+    var out = ""
+    for name in names {
+        let synced: !std::IoError = fs::sync_dir("${dir}/${name}", io)
+        if synced.error == null {
+            out->append("${name}: synced\n")
+        } else if synced.error == std::IoError.NotDir {
+            out->append("${name}: NotDir\n")
+        } else if synced.error == std::IoError.NotFound {
+            out->append("${name}: NotFound\n")
+        } else {
+            out->append("${name}: another error\n")
+        }
+    }
+    testing::expect(out == """
+        .: synced
+        dir: synced
+        dir/: synced
+        to_dir: synced
+        file: NotDir
+        file/: NotDir
+        to_file: NotDir
+        file/x: NotDir
+        missing: NotFound
+        missing/x: NotFound
+        dangling: NotFound
+
+        """)
+}
+
+// The directory is opened to read, so one that can't be read is `PermissionDenied`.
+fn refused_edges(dir: String, io: std::Io) !std::IoError {
+    try fs::mkdir("${dir}/locked", io)
+    try fs::chmod("${dir}/locked", 0o300, io)
+    testing::expect(fs::sync_dir("${dir}/locked", io).error == std::IoError.PermissionDenied)
+    try fs::chmod("${dir}/locked", 0o755, io)
+}
+
+// A directory of its own on the simulated disk.
+fn fresh_simulated(name: String, io: std::Io) String!std::IoError {
+    let dir = "/work/${name}"
+    try fs::mkdir(dir, io)
+    return dir
+}
+
+test "a new file, renamed into place, then its directory synced" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let dir: String = try fresh_simulated("recipe", io)
+    try recipe_edges(dir, io)
+}
+
+test "a new file, renamed into place, then its directory synced, on the real disk" (io: std::Io) {
+    let dir: String = try fs::mkdtemp(io)
+    try recipe_edges(dir, io)
+    try fs::remove_tree(dir, io)
+}
+
+test "what sync_dir gives for each kind of name" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let dir: String = try fresh_simulated("kinds", io)
+    try kinds_edges(dir, io)
+}
+
+test "what sync_dir gives for each kind of name, on the real disk" (io: std::Io) {
+    let dir: String = try fs::mkdtemp(io)
+    try kinds_edges(dir, io)
+    try fs::remove_tree(dir, io)
+}
+
+test "a directory that can't be read" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let dir: String = try fresh_simulated("refused", io)
+    try refused_edges(dir, io)
+}
+
+#c(never_blocks)
+test "a directory that can't be read, on the real disk" (io: std::Io) {
+    // The superuser is refused nothing.
+    if c::geteuid() == 0 {
+        return
+    }
+    let dir: String = try fs::mkdtemp(io)
+    try refused_edges(dir, io)
+    try fs::remove_tree(dir, io)
+}

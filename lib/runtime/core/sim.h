@@ -1124,6 +1124,20 @@ KOVA_RT uint8_t kova_native_os_sim_set_mtime(void *world, const kova_string *pat
     return 0;
 }
 
+// `os::sim_sync_dir(world, path)`: as `os::sync_dir`, on the world's disk, where a change is
+// whole once made, so only the path is checked, through links, as the OS opens it: 9 where
+// a file is, and 6 where the directory can't be read.
+KOVA_RT uint8_t kova_native_os_sim_sync_dir(void *world, const kova_string *path, const char *at) {
+    struct kova_world *w = kova_sim_here(world, at);
+    struct kova_sim_path p;
+    size_t node, k;
+    const uint8_t failure = kova_sim_resolve(w, *path, true, &p, &node, &k, at);
+    kova_bytes_free(p.real);
+    if (failure != 0) return failure;
+    if (w->nodes[node].kind != 2) return 9;
+    return kova_sim_may(w, node, 0400) ? 0 : 6;
+}
+
 // `os::sim_mkdtemp(world, mut text)`: as `os::mkdtemp`, on the world's disk: a new directory,
 // `0o700`, `/tmp/tmp.` and six letters and digits from the world's seeded generator, a name
 // not taken, that path into `*out`, through a link at `/tmp` too, as the real disk's, and 0,

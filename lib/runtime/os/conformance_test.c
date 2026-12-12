@@ -439,6 +439,10 @@ static void test_files(void) {
     CHECK(fd >= 3);
     kova_os_close(NULL, fd, here);
     CHECK(kova_native_os_remove(&sub, here) == 16);
+    // A directory's names are synced; a file is no directory (9), and nothing there is 5.
+    CHECK(kova_native_os_sync_dir(&sub, here) == 0);
+    CHECK(kova_native_os_sync_dir(&file, here) == 9);
+    CHECK(kova_native_os_sync_dir(REF(in_dir(c, sizeof c, "missing")), here) == 5);
     // A last name followed by a slash names a directory, and a link with the name is never
     // followed: it is made already where anything has the name (7); a link there to an empty
     // directory isn't removed or renamed, nor is the directory (9), and a file isn't renamed to
