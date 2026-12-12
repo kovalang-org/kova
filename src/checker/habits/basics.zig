@@ -13,6 +13,7 @@ const Shape = habits.Shape;
 const freedBy = @import("../calls.zig").freedBy;
 const isOneOf = @import("../helpers.zig").isOneOf;
 const needsContext = @import("../helpers.zig").needsContext;
+const pastOwn = @import("../helpers.zig").pastOwn;
 const stripParens = @import("../helpers.zig").stripParens;
 const TypeRow = @import("types.zig").TypeRow;
 const formats = @import("formats.zig");
@@ -233,35 +234,48 @@ fn failTest(c: *Checker, s: Shape) habits.Error!bool {
 }
 
 /// The names, loose (see `habits.Row`), that compare a value with the one wanted, as
-/// `testing::expect_equal` does.
+/// `testing::expect(a == b)` does.
 const expects_equal = [_][]const u8{ "expecteq", "expectequal", "asserteq", "asserteq!", "assertequal", "assertequals" };
 
 /// A call that compares a value with the one wanted under another name, as Rust's
-/// `assert_eq(a, b)` or `testing::expect_eq(a, b)`: the edit calls `testing::expect_equal`
-/// with the arguments as written, in their order, since a swap would move their effects;
-/// the message says which comes first, as Zig and JUnit put the wanted value first. A call
-/// other than of `std::testing` is caught in a test file alone, where it can only mean that,
-/// but Rust's `assert_eq!(a, b)`, which no function is named and which elsewhere stops the
-/// program when the two differ.
+/// `assert_eq(a, b)` or `testing::expect_eq(a, b)`: the edit calls `testing::expect(a == b)`
+/// with the arguments as written, in their order, since a swap would move their effects, each
+/// in parentheses where `==` would bind it otherwise. A call other than of `std::testing` is
+/// caught in a test file alone, where it can only mean that, but Rust's `assert_eq!(a, b)`,
+/// which no function is named and which elsewhere stops the program when the two differ.
 fn expectEqual(c: *Checker, s: Shape) habits.Error!bool {
     if (std.mem.eql(u8, s.name, "expect_equal")) return false;
     if (s.module == null and !c.file.is_test_file) {
         if (!std.mem.endsWith(u8, s.name, "!")) return false;
         const a = try c.argsAlone(s.args);
         if (a.texts.len != 2) return false;
-        try c.report(s.missingAt(), "unknown-function", try s.missing(c), try c.print("to stop the program when two values differ, write `if {s} != {s} {{ panic(\"…\") }}`, with what went wrong; in a test, write `testing::expect_equal({s}, {s})`", .{ a.texts[0], a.texts[1], a.texts[0], a.texts[1] }));
+        const l = try compared(c, s.args[0], a.texts[0]);
+        const r = try compared(c, s.args[1], a.texts[1]);
+        try c.report(s.missingAt(), "unknown-function", try s.missing(c), try c.print("to stop the program when two values differ, write `if {s} != {s} {{ panic(\"…\") }}`, with what went wrong; in a test, write `testing::expect({s} == {s})`", .{ l, r, l, r }));
         return true;
     }
     const m = c.file.modules.find("std::testing") orelse return false;
     const a = try c.argsAlone(s.args);
     const bind = try c.file.fixModule(c.arena, m);
-    const message = try c.print("{s}: a value is compared with the one wanted by `testing::expect_equal(got, want)`, the value got first, and a failure shows both", .{try s.missing(c)});
+    const message = try c.print("{s}: a value is compared with the one wanted by `testing::expect(got == want)`, and a failure shows both", .{try s.missing(c)});
     if (a.texts.len != 2) {
-        try c.report(s.missingAt(), "unknown-function", message, try c.print("write `{s}::expect_equal(got, want)`{s}", .{ bind.name, try bind.hint(c.arena) }));
+        try c.report(s.missingAt(), "unknown-function", message, try c.print("write `{s}::expect(got == want)`{s}", .{ bind.name, try bind.hint(c.arena) }));
         return true;
     }
-    try c.reportEdit(s.missingAt(), "unknown-function", message, .{ .start = s.e.start, .end = s.e.end, .text = try c.print("{s}::expect_equal({s}, {s})", .{ bind.name, a.texts[0], a.texts[1] }), .import = "std::testing" });
+    try c.reportEdit(s.missingAt(), "unknown-function", message, .{ .start = s.e.start, .end = s.e.end, .text = try c.print("{s}::expect({s} == {s})", .{ bind.name, try compared(c, s.args[0], a.texts[0]), try compared(c, s.args[1], a.texts[1]) }), .import = "std::testing" });
     return true;
+}
+
+/// `text`, argument `arg`'s, as a side of `==`: in parentheses where it is an operator that
+/// binds no tighter, as `a || b`, `a ?? b` or another comparison, or a bitwise one, which
+/// takes them beside any other.
+fn compared(c: *Checker, arg: *const ast.Expr, text: []const u8) habits.Error![]const u8 {
+    const x = pastOwn(arg);
+    if (x.kind != .binary) return text;
+    return switch (x.kind.binary.op.syntax().group) {
+        .additive, .multiplicative => text,
+        else => try c.print("({s})", .{text}),
+    };
 }
 
 /// The fix for a call of `abort`, or `assert` with `args`, which other languages stop the

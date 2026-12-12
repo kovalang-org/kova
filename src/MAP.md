@@ -84,6 +84,7 @@ See [README](README.md) for the pipeline and entry points.
 - [`declarations.zig`](checker/declarations.zig) — Pass 1 and the body driver: imports, `Resolver`, `collect`, signatures, `main`'s and tests' parameters, `checkBody`.
 - [`declared_operators.zig`](checker/declared_operators.zig) — Declarations and exact-match resolution for operators on named values.
 - [`embedded.zig`](checker/embedded.zig) — A fix for passing a whole-document error up through a serde reader.
+- [`expect.zig`](checker/expect.zig) — `testing::expect` of a comparison, `expect(a == b)`: a failure shows each side's value (design/tooling.md, Tests).
 - [`exports.zig`](checker/exports.zig) — Check C exports: function signatures, struct fields, constants and their C names.
 - [`exprs.zig`](checker/exprs.zig) — Expressions: `expr` and `exprAny`, visibility, constants and folding, uses of optionals and results.
 - [`fact_index.zig`](checker/fact_index.zig) — Owning-edge order for checked occurrences.

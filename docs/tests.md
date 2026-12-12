@@ -12,7 +12,7 @@ aliases: [test, testing, unit-test, assert, expect, mock, fake, stub, simulation
 - [Cached passes](#cached-passes): `cached` is a reused pass; force a fresh run with `--no-cache`.
 - [Simulated worlds](#simulated-worlds): Take `testing::World` to run against simulated I/O, including files you create.
 - [Seeds](#seeds): A test's seed comes from its name and fixes its hashes; use the printed seed to replay a simulated failure.
-- [Assertions](#assertions): Use `expect_equal` for values; test an optional for null before reading its fields.
+- [Assertions](#assertions): Compare values with `expect(got == want)`, which shows both on a failure; test an optional for null before reading its fields.
 - [Panic tests](#panic-tests): Use `panics "prefix"` for a test that must abort with that message.
 - [Debug printing](#debug-printing): `debug_print` writes to real stderr even with simulated I/O.
 
@@ -128,13 +128,20 @@ A failed check panics; the report names the line of the call.
 
 | Call | Passes when | On failure shows |
 |---|---|---|
-| `testing::expect(c)` | `c` is true | `expect failed` only |
+| `testing::expect(c)` | `c` is true | `expect failed` only, unless `c` is a comparison |
+| `testing::expect(a == b)`, or `!=`, `<`, `<=`, `>`, `>=` | the comparison holds | the condition, then each side's text and value as a literal |
 | `testing::expect_equal(got, want)` | `got == want` (`std::Equality`) | both values as literals |
 | `testing::expect_err(result, want)` | `result` holds the error `want` (`E: std::Error & std::Equality`) | a value, or the other error |
 | `testing::expect_near(got, want, tol)` | `got == want` or `abs(got - want) <= tol` (`f64`); a NaN fails | both values and the difference |
 | `testing::expect_wire(value, json)` | `value` writes exactly `json` and reads back equal | the failed stage |
 
-- Prefer `expect_equal` over `expect(a == b)`: only `expect_equal` shows the values.
+- Compare values with `expect(got == want)`: it takes whatever the operator takes, as a slice beside a `List` or an optional beside a value, and evaluates each side once. A literal side shows only in the condition:
+
+  ```
+  expect failed: entries.len() == want
+    entries.len(): 1
+    want:          3
+  ```
 - Both arguments of `expect_equal` share one type `T`, inferred from them. Two untyped literals give `type-argument-unknown`: write `testing::expect_equal(u32(1 + 1), 2)`.
 - To check fields of a `?Record`, bind it once and use `if r == null { panic("expected a record") }`. The compiler knows the surviving value is a record; `testing::expect(r != null)` does not narrow it.
 - `expect_near` panics on a negative or NaN tolerance. `expect_wire`: `kova doc json-and-serde#wire-tests`.

@@ -8,6 +8,7 @@ const C = @import("../checked.zig");
 const Type = C.Type;
 const Checker = @import("../checker.zig").Checker;
 const views = @import("views.zig");
+const expect = @import("expect.zig");
 const twins = @import("twins.zig");
 const c_structs = @import("c_structs.zig");
 const canImport = @import("declarations.zig").canImport;
@@ -313,6 +314,7 @@ fn startCall(c: *Checker, i: u32, e: *const ast.Expr, name_start: u32, receiver:
         try c.privateFn(name_start, i);
         return null;
     }
+    if (receiver == null and !scan) if (expect.comparison(c, i, args)) |x| return expect.check(c, i, e, x);
     if (!try iteratorInLoop(c, e, name_start, c.table.sigs[i], args)) return null;
     if (!try written_args.seed(c, e, &c.table.sigs[i], receiver != null, bound)) return null;
     return startArgs(c, &c.table.sigs[i], .{ .func = i }, e, receiver, receiver_borrowed, args, bound, scan);
