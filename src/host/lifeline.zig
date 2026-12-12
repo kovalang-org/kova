@@ -16,10 +16,12 @@
 //! macOS has no parent-death signal. The parent starts a guard once, a `kova` of its own
 //! (`guard_flag`, `guardMain`), which waits on a kqueue for the parent's exit
 //! (`EVFILT_PROC`, `NOTE_EXIT`) and for the children that hold a lifeline: each writes its
-//! pid and its start time to the guard's pipe before user code.
-//! When the parent ends the guard kills each such child still running and exits. A run's
-//! forked helper and its servers keep the pipe open (`holdOpen`), so each process of the
-//! chain registers with `kova`'s guard, which kills them all when `kova` ends. Its process
+//! pid, its start time and the pid of the process it dies with to the guard's pipe before
+//! user code. When the parent ends the guard kills each such child still running and exits.
+//! A run's forked helper and its servers keep the pipe open (`holdOpen`), so each process of
+//! the chain registers with `kova`'s guard, which kills them all when `kova` ends, and each
+//! one when the process that forked it ends, as Linux's parent-death signal would: a server
+//! with its helper, a test with its server. The guard's process
 //! group is its own, so a terminal's Ctrl-C to the parent's group leaves it running until
 //! the parent ends. Why a guard process: a thread watching the parent would be a thread in
 //! the test before user code, and would end at exec; a pipe whose end of file the child
@@ -89,7 +91,7 @@ pub fn holdOpen(l: Lifeline) !void {
     }
     const c = std.c;
     const self = c.getpid();
-    const record: Record = .{ .pid = self, .started = startedAt(self) orelse return error.ParentGuard };
+    const record: Record = .{ .pid = self, .parent = l.parent, .started = startedAt(self) orelse return error.ParentGuard };
     // One write of less than `PIPE_BUF` bytes: whole, never mixed with another child's.
     while (c.write(l.guard, std.mem.asBytes(&record), @sizeOf(Record)) != @sizeOf(Record)) {
         if (c.errno(-1) != .INTR) return error.ParentGuard;
@@ -98,8 +100,8 @@ pub fn holdOpen(l: Lifeline) !void {
     if (c.getppid() != l.parent) return error.ParentExited;
 }
 
-/// What a child writes to its parent's guard.
-const Record = extern struct { started: u64, pid: i32, unused: u32 = 0 };
+/// What a child writes to its parent's guard: itself, and the process it dies with.
+const Record = extern struct { started: u64, pid: i32, parent: i32 };
 
 /// The command-line flag that makes `kova` and the case runner a guard: `<argv0> <flag>
 /// <parent> <pipe>`. Their `main`s dispatch it before anything else.
@@ -161,7 +163,7 @@ pub fn guardMain(args: []const [:0]const u8) noreturn {
     std.process.exit(0);
 }
 
-const Held = struct { pid: process.Pid, started: u64 };
+const Held = struct { pid: process.Pid, started: u64, parent: process.Pid };
 
 fn runGuard(parent: process.Pid, pipe: posix.fd_t) !void {
     const c = std.c;
@@ -169,8 +171,8 @@ fn runGuard(parent: process.Pid, pipe: posix.fd_t) !void {
     if (kq < 0) return error.Kqueue;
     var held: std.ArrayList(Held) = .empty;
     // A parent gone before its exit could be awaited ends what has come.
-    process.awaitExit(kq, parent) catch return end(pipe, kq, &held);
-    if (c.getppid() != parent) return end(pipe, kq, &held);
+    process.awaitExit(kq, parent) catch return end(pipe, kq, &held, parent);
+    if (c.getppid() != parent) return end(pipe, kq, &held, parent);
     if (c.fcntl(pipe, c.F.SETFL, @as(c_int, @bitCast(c.O{ .NONBLOCK = true }))) != 0) return error.Fcntl;
     try change(kq, .{ .ident = @intCast(pipe), .filter = c.EVFILT.READ, .flags = c.EV.ADD, .fflags = 0, .data = 0, .udata = 0 });
     while (true) {
@@ -183,21 +185,33 @@ fn runGuard(parent: process.Pid, pipe: posix.fd_t) !void {
         for (events[0..@intCast(n)]) |e| {
             if (e.filter == c.EVFILT.READ) {
                 // End of file: no writer is left, the parent included.
-                if (!try take(pipe, kq, &held)) return end(pipe, kq, &held);
+                if (!try take(pipe, kq, &held, parent)) return end(pipe, kq, &held, parent);
             } else if (e.ident == @as(usize, @intCast(parent))) {
-                return end(pipe, kq, &held);
-            } else for (held.items, 0..) |h, i| {
-                if (h.pid == @as(process.Pid, @intCast(e.ident))) {
-                    _ = held.swapRemove(i);
-                    break;
+                return end(pipe, kq, &held, parent);
+            } else {
+                const gone: process.Pid = @intCast(e.ident);
+                for (held.items, 0..) |h, i| {
+                    if (h.pid == gone) {
+                        _ = held.swapRemove(i);
+                        break;
+                    }
+                }
+                // Its children die with it; each one's own exit then ends its children.
+                for (held.items) |h| {
+                    if (h.parent == gone) kill(h);
                 }
             }
         }
     }
 }
 
-/// Reads the records in the pipe and awaits each child's exit; false at end of file.
-fn take(pipe: posix.fd_t, kq: posix.fd_t, held: *std.ArrayList(Held)) !bool {
+/// Reads the records in the pipe and awaits each child's exit; false at end of file. A child
+/// that dies with a process other than `parent` (a server with its helper, a test with its
+/// server) dies with it as a child of `parent` dies with `parent`. That process wrote its own
+/// record before it forked the child, and a process's exit can't be missed: one attached to
+/// before it begins to exit reports its exit, one after is gone (`ESRCH`). So a child whose
+/// process isn't held when its record is read has outlived it, and is killed at once.
+fn take(pipe: posix.fd_t, kq: posix.fd_t, held: *std.ArrayList(Held), parent: process.Pid) !bool {
     const c = std.c;
     var records: [64]Record = undefined;
     while (true) {
@@ -217,18 +231,25 @@ fn take(pipe: posix.fd_t, kq: posix.fd_t, held: *std.ArrayList(Held)) !bool {
                 change(kq, .{ .ident = @intCast(r.pid), .filter = c.EVFILT.PROC, .flags = c.EV.DELETE, .fflags = 0, .data = 0, .udata = 0 }) catch {};
                 continue;
             }
-            try held.append(std.heap.page_allocator, .{ .pid = r.pid, .started = r.started });
+            const h: Held = .{ .pid = r.pid, .started = r.started, .parent = r.parent };
+            try held.append(std.heap.page_allocator, h);
+            if (h.parent != parent) for (held.items) |p| {
+                if (p.pid == h.parent) break;
+            } else kill(h);
         }
     }
 }
 
 /// The parent has ended: kills every child that holds a lifeline and is still running.
-fn end(pipe: posix.fd_t, kq: posix.fd_t, held: *std.ArrayList(Held)) void {
+fn end(pipe: posix.fd_t, kq: posix.fd_t, held: *std.ArrayList(Held), parent: process.Pid) void {
     // A child that wrote before the parent ended is in the pipe still.
-    _ = take(pipe, kq, held) catch {};
-    for (held.items) |h| {
-        if (startedAt(h.pid) == h.started) _ = std.c.kill(h.pid, std.c.SIG.KILL);
-    }
+    _ = take(pipe, kq, held, parent) catch {};
+    for (held.items) |h| kill(h);
+}
+
+/// Kills child `h` if it still runs: its pid may be another process's once it has ended.
+fn kill(h: Held) void {
+    if (startedAt(h.pid) == h.started) _ = std.c.kill(h.pid, std.c.SIG.KILL);
 }
 
 fn change(kq: posix.fd_t, event: std.c.Kevent) !void {

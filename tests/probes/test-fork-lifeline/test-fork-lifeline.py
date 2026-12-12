@@ -1,4 +1,4 @@
-"""On Linux, a run's in-memory tests are forked from one helper, a server per worker: kova, helper, server and
+"""A run's in-memory tests are forked from one helper, a server per worker: kova, helper, server and
 test each die with the one that started them, and kova never waits for one that died. Each check starts `kova
 test` in a session of its own, waits until its tests run, ends a process of the chain, and asserts that the run
 ends at once and leaves no process of its session behind."""
@@ -10,9 +10,6 @@ import sys
 import time
 
 kova, work = Path(sys.argv[1]).resolve(), Path(sys.argv[2])
-if sys.platform != 'linux':
-    print('test fork lifeline: Linux only (macOS starts a helper per test)')
-    sys.exit(0)
 pkg = work / 'sleepers'
 (pkg / 'src').mkdir(parents=True)
 (pkg / 'kova.toml').write_text('name = "sleepers"\nversion = "0.1.0"\n')
@@ -55,10 +52,26 @@ env = dict(os.environ, XDG_CACHE_HOME=str(work / 'cache'), TMPDIR=str(work))
 def tree(session):
     """{pid: (parent, args)} of the processes of `session` still running: a process that died and that the
     subreaper that adopted it hasn't waited for yet (`<defunct>`) isn't."""
-    out = subprocess.run(['ps', '-o', 'pid=,ppid=,stat=,args=', '--sid', str(session)], capture_output=True,
-                         text=True).stdout
-    rows = [line.split(None, 3) for line in out.splitlines() if line.strip()]
+    if sys.platform == 'linux':
+        out = subprocess.run(['ps', '-o', 'pid=,ppid=,stat=,args=', '--sid', str(session)], capture_output=True,
+                             text=True).stdout
+        rows = [line.split(None, 3) for line in out.splitlines() if line.strip()]
+    else:
+        # macOS's `ps` names no session: the session's processes are its leader's group, which none of them
+        # leaves (the lifeline's guard, in a group of its own, isn't one of them).
+        out = subprocess.run(['ps', '-A', '-o', 'pid=,ppid=,pgid=,stat=,args='], capture_output=True, text=True).stdout
+        rows = [r[:2] + r[3:] for r in (line.split(None, 4) for line in out.splitlines() if line.strip())
+                if int(r[2]) == session]
     return {int(r[0]): (int(r[1]), r[3] if len(r) > 3 else '') for r in rows if not r[2].startswith('Z')}
+
+
+def guards(kova_pid):
+    """macOS: the lifeline guard `kova_pid` started (`kova:parent-guard --internal-parent-guard PID FD`), if it
+    still runs; it is in a group of its own, so `tree` doesn't see it. Linux has none."""
+    if sys.platform == 'linux':
+        return []
+    out = subprocess.run(['ps', '-A', '-o', 'pid=,args='], capture_output=True, text=True).stdout
+    return [line for line in out.splitlines() if f' --internal-parent-guard {kova_pid} ' in line]
 
 
 def started(*args, at=pkg):
@@ -80,7 +93,7 @@ def started(*args, at=pkg):
 def ended(p, status, within=10):
     out, err = p.communicate(timeout=within)
     for _ in range(50):
-        left = tree(p.pid)
+        left = tree(p.pid) or guards(p.pid)
         if not left:
             break
         time.sleep(0.1)

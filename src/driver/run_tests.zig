@@ -169,7 +169,7 @@ const Ran = struct {
 ///   system-linked file, never code loaded in memory;
 /// - a selection whose references can't be trusted (`test_reach.Graph`), whose tests are each
 ///   sent all of it, and which no loader takes;
-/// - a host where `hosted.forks_tests` is false (macOS, for now).
+/// - a host where `hosted.forks_tests` is false.
 fn forksTests(core: CoreTests, runtime: NativeRuntime, timeout: ?u32, graph: ?test_reach.Graph) bool {
     return hosted.forks_tests and core.code == .hosted and runtime == .plain and timeout == null and graph != null;
 }

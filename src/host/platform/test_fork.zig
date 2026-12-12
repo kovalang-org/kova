@@ -28,10 +28,8 @@ const Runtime = @import("runtime.zig");
 const macos = builtin.os.tag == .macos;
 const platform = if (macos) @import("darwin.zig") else @import("linux.zig");
 
-/// Whether this host forks a run's tests from one loaded helper. Not yet on macOS, where
-/// what a forked child may run from a `MAP_JIT` region has not been checked on a Mac: there
-/// each test is a helper of its own.
-pub const enabled = builtin.os.tag == .linux;
+/// Whether this host forks a run's tests from one loaded helper.
+pub const enabled = builtin.os.tag == .linux or builtin.os.tag == .macos;
 
 /// A server's first answer to a test: the test's pid, or 0 when none was forked and `Ended`
 /// follows at once.
