@@ -342,13 +342,13 @@ fn namesBack(c: *Checker, text: []const u8, at: u32, options: written_types.Reso
     const warnings = c.warnings.items.items.len;
     const types_diags = c.table.list.diags.items.items.len;
     const types = c.types.items.len;
-    const names = c.names;
+    const names = c.names.items.len;
     defer {
         c.diags.items.shrinkRetainingCapacity(diags);
         c.warnings.items.shrinkRetainingCapacity(warnings);
         c.table.list.diags.items.shrinkRetainingCapacity(types_diags);
         c.types.shrinkRetainingCapacity(types);
-        c.names = names;
+        c.names.shrinkRetainingCapacity(names);
     }
     return try written_types.resolveLocalType(c, .{ .text = text, .start = at }, options) == want;
 }

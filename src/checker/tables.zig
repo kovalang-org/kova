@@ -359,10 +359,7 @@ pub fn seesOwn(src: *const diag.Source, of: *const diag.Source) bool {
 }
 
 /// A set of modules, by index in `Modules`.
-pub const ModuleSet = std.bit_set.IntegerBitSet(max_modules);
-
-/// The most modules a build can have, `std`'s included.
-pub const max_modules = 256;
+pub const ModuleSet = std.DynamicBitSetUnmanaged;
 
 /// The binding a fix writes before `::`, and the import it needs if not already present.
 pub const FixModule = struct {
@@ -1326,8 +1323,7 @@ test cModule {
 /// The modules the declarations of `file` name, before `::` in a type of a field, a
 /// parameter or a return value, a constraint or an interface named, or a constant's value:
 /// `std` in `std::HandleMap`, and `text` in `text::Word`, each found through the file's imports.
-pub fn declModules(file: *const FileScope, tree: ast.File) ModuleSet {
-    var set: ModuleSet = .empty;
+pub fn declModules(file: *const FileScope, tree: ast.File, set: *ModuleSet) void {
     const Of = struct {
         pub fn text(f: *const FileScope, out: *ModuleSet, t: []const u8) void {
             var from: usize = 0;
@@ -1362,33 +1358,60 @@ pub fn declModules(file: *const FileScope, tree: ast.File) ModuleSet {
     };
     for (tree.decls) |decl| switch (decl) {
         .@"struct" => |st| {
-            Of.fields(file, &set, st.fields);
-            Of.params(file, &set, st.params);
-            for (st.implements) |p| Of.text(file, &set, p.text);
+            Of.fields(file, set, st.fields);
+            Of.params(file, set, st.params);
+            for (st.implements) |p| Of.text(file, set, p.text);
         },
         .@"enum" => |en| {
-            for (en.variants) |v| Of.fields(file, &set, v.fields);
-            Of.params(file, &set, en.params);
-            for (en.implements) |p| Of.text(file, &set, p.text);
+            for (en.variants) |v| Of.fields(file, set, v.fields);
+            Of.params(file, set, en.params);
+            for (en.implements) |p| Of.text(file, set, p.text);
         },
         .interface => |it| {
-            for (it.fns) |f| Of.head(file, &set, f);
-            for (it.extends) |p| Of.text(file, &set, p.text);
+            for (it.fns) |f| Of.head(file, set, f);
+            for (it.extends) |p| Of.text(file, set, p.text);
         },
-        .func => |f| Of.head(file, &set, f),
-        .alias => |a| Of.text(file, &set, a.target.text),
+        .func => |f| Of.head(file, set, f),
+        .alias => |a| Of.text(file, set, a.target.text),
         .builtin => |b| {
-            for (b.implements) |p| Of.text(file, &set, p.text);
-            for (b.conditions) |c| for (c.param.constraints) |q| Of.text(file, &set, q.text);
+            for (b.implements) |p| Of.text(file, set, p.text);
+            for (b.conditions) |c| for (c.param.constraints) |q| Of.text(file, set, q.text);
         },
         .@"const" => |d| {
-            if (d.type_name) |t| Of.text(file, &set, t.text);
+            if (d.type_name) |t| Of.text(file, set, t.text);
             // Another module's constant in the value, as `scan::max_digits`.
-            Of.text(file, &set, file.src.text[d.value.start..d.value.end]);
+            Of.text(file, set, file.src.text[d.value.start..d.value.end]);
         },
-        .@"test" => |t| for (t.params) |p| Of.text(file, &set, p.type_name.text),
+        .@"test" => |t| for (t.params) |p| Of.text(file, set, p.type_name.text),
     };
-    return set;
+}
+
+test "imports past the first 256 modules count in declarations and bodies of just their file" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Unreached library modules still have indices, without needing source files.
+    var library: [256][]const u8 = undefined;
+    for (&library, 0..) |*path, i| path.* = try std.fmt.allocPrint(a, "std::m{d}", .{i});
+    const pkg: Package = .{ .name = "pkg", .dep = false, .public = &.{}, .deps = &.{} };
+    var sources = [_]diag.Source{
+        try .init(a, "data.kova", "pub struct Item { pub n: u32 }\n"),
+        try .init(a, "calc.kova", "pub fn twice(n: u32) u32 { return n +% n }\n"),
+        try .init(a, "used.kova", "import pkg::data\nimport pkg::calc\npub fn value(x: data::Item) u32 { return calc::twice(x.n) }\n"),
+        try .init(a, "unused.kova", "import pkg::calc\n"),
+    };
+    var units: [sources.len]Unit = undefined;
+    var diags: diag.List = .{ .arena = a };
+    for (&sources, &units, [_][]const u8{ "pkg::data", "pkg::calc", "pkg", "pkg" }) |*src, *unit, module| {
+        src.module = module;
+        src.package = &pkg;
+        src.root = std.mem.eql(u8, module, pkg.name);
+        unit.* = .{ .src = src, .file = try @import("../parser.zig").parseStd(a, src, &diags) };
+    }
+    _ = try @import("../checker.zig").check(a, &units, &library, &diags, .{ .purpose = .fast }, "");
+    try std.testing.expectEqual(1, diags.items.items.len);
+    try std.testing.expectEqualStrings("unused-import", diags.items.items[0].name);
+    try std.testing.expectEqualStrings("unused.kova", diags.items.items[0].file);
 }
 
 pub fn checkedFields(arena: Allocator, fields: []const TypeInfo.Field) ![]C.TypeDecl.Field {

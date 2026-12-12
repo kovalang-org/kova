@@ -53,7 +53,6 @@ const Constant = @import("tables.zig").Constant;
 const Consts = @import("tables.zig").Consts;
 const FileScope = @import("tables.zig").FileScope;
 const Iface = @import("tables.zig").Iface;
-const ModuleSet = @import("tables.zig").ModuleSet;
 const Modules = @import("tables.zig").Modules;
 const Scoped = @import("tables.zig").Scoped;
 const Signature = @import("tables.zig").Signature;
@@ -2410,8 +2409,8 @@ pub const BodyResult = struct {
     generic_uses: []const @import("generics.zig").GenericUse = &.{},
     /// The structs and enums the body refers to, by index in the table, once or more each.
     types: []const u32,
-    /// The modules the body names.
-    names: ModuleSet,
+    /// The modules the body names, by index in `Modules`, once or more each.
+    names: []const u32,
     /// The constants the body uses, by index in `Consts.list`, once or more each.
     consts: []const u32,
     /// The capabilities the body reads and its function or test doesn't take.
@@ -2700,7 +2699,7 @@ pub fn checkBody(
         try @import("facts.zig").seal(&c, &body, @intCast(if (sig != null or test_io != null) params.len else 0));
         if (c.table.facts_census) |count| count.body(body, false) catch @panic("invalid checked body facts");
     }
-    return .{ .body = body, .calls = c.calls.items, .generic_uses = c.generic_uses.items, .types = c.types.items, .names = c.names, .consts = c.consts.items, .lacks = c.capabilities.lacks, .least_authority = if (sig != null and c.fixedBy() == null and !c.src.in_std) c.leastAuthority(stmts, params) else null };
+    return .{ .body = body, .calls = c.calls.items, .generic_uses = c.generic_uses.items, .types = c.types.items, .names = c.names.items, .consts = c.consts.items, .lacks = c.capabilities.lacks, .least_authority = if (sig != null and c.fixedBy() == null and !c.src.in_std) c.leastAuthority(stmts, params) else null };
 }
 
 /// What `mut` on `f`'s result hands out (design/memory.md, Names for places): a place in

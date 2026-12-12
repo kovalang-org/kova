@@ -543,7 +543,6 @@ pub fn snapshotIn(c: *Checker, br: ?*const Branches, scratch: std.mem.Allocator)
             .narrowed = if (br) |b| b.narrowed.items.len else 0,
             .dead = c.flow.dead,
             .unreachable_code = c.unreachable_code,
-            .names = c.names,
             .outline_count = c.outline_count,
             .lacks = c.capabilities.lacks,
         },
@@ -575,7 +574,6 @@ pub fn rollback(c: *Checker, before: Snapshot, br: ?*Branches) !void {
     }
     c.flow.dead = s.dead;
     c.unreachable_code = s.unreachable_code;
-    c.names = s.names;
     c.outline_count = s.outline_count;
     c.capabilities.lacks = s.lacks;
 }

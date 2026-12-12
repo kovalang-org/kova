@@ -3012,7 +3012,7 @@ pub fn pathModule(c: *Checker, e: *const ast.Expr) !?u32 {
             for (call.args) |a| try c.argAlone(a);
             return null;
         }
-        c.names.set(m);
+        try c.names.append(c.arena, m);
         const i = moduleFn(c, m, name) orelse return m;
         _ = try argsAlone(c, call.args);
         const written = if (call.value) try c.named(c.table.sigs[i]) else try c.fixedCall(e, c.table.sigs[i]);
@@ -3031,7 +3031,7 @@ pub fn pathModule(c: *Checker, e: *const ast.Expr) !?u32 {
     }
     if (c.file.lookup(module)) |m| if (m != Modules.root) {
         if (try stdOnlyCall(c, e, m)) return null;
-        c.names.set(m);
+        try c.names.append(c.arena, m);
         // A function of `std::ptr` a package doesn't have gets that error alone.
         const unknown_ptr = m == Modules.ptr and !c.src.in_std and !isPtrForm(name);
         if (!c.file.imported(m) and !unknown_ptr) {
@@ -3086,7 +3086,7 @@ fn stdUnknown(c: *Checker, e: *const ast.Expr) !void {
         try c.report(call.module.start, "unknown-module", "`std` is not an imported module", try stdFunctionFix(c, call.name.text));
         return;
     }
-    c.names.set(Modules.root);
+    try c.names.append(c.arena, Modules.root);
     try c.report(call.name.start, "unknown-function", try c.print("`std` has no function `{s}`", .{call.name.text}), try stdFunctionFix(c, call.name.text));
 }
 

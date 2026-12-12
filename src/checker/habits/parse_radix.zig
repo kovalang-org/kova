@@ -171,7 +171,7 @@ pub fn hexDecode(c: *Checker, e: *const ast.Expr, want: ?Type, tried: bool) !boo
     const m = c.file.lookup(pc.module.text) orelse return false;
     if (!std.mem.eql(u8, c.file.modules.path(m), "std::hex")) return false;
     // This call names the import even where its integer context makes it an error.
-    c.names.set(m);
+    try c.names.append(c.arena, m);
     const arg = pc.args[0];
     const ty = try c.argAloneType(arg);
     const ok = strip(arg).kind != .borrow_mut and strip(arg).kind != .give and (ty == .string or c.table.list.itemsOf(ty) == .u8);

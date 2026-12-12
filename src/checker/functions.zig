@@ -765,7 +765,7 @@ fn anonFunction(c: *Checker, call: *const ast.Expr, arg: *const ast.Expr, t: Typ
     try c.types.appendSlice(c.arena, inner.types.items);
     try c.consts.appendSlice(c.arena, inner.consts.items);
     try c.formats.appendSlice(c.arena, inner.formats.items);
-    c.names.setUnion(inner.names);
+    try c.names.appendSlice(c.arena, inner.names.items);
     // It reads no capability: the call it is passed to shows none (design/effects.md, Effects).
     // One that a body around this one declares has its error there.
     for (inner.locals.items[0..outer], c.locals.items[0..outer]) |x, l| {

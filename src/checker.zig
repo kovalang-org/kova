@@ -106,7 +106,6 @@ const checkedFunc = @import("checker/tables.zig").checkedFunc;
 const declModules = @import("checker/tables.zig").declModules;
 pub const hasError = @import("checker/tables.zig").hasError;
 const lastName = @import("checker/tables.zig").lastName;
-const max_modules = @import("checker/tables.zig").max_modules;
 const qualifiedBy = @import("checker/tables.zig").qualifiedBy;
 const TypeInfo = @import("checker/types.zig").TypeInfo;
 const namedIn = @import("checker/types.zig").namedIn;
@@ -500,10 +499,6 @@ pub fn writtenMethods(
     const modules = try arena.create(Modules);
     modules.* = try .of(arena, std_modules, input);
     const files = try arena.alloc(FileScope, input.len);
-    if (modules.paths.len > max_modules) {
-        try report(diags, input[0].src, 0, "not-built", try diags.print("a build of more than {d} modules is not built yet, and this one has {d}, `std`'s included", .{ max_modules, modules.paths.len }), "join some of the modules");
-        return &.{};
-    }
     for (input, files) |unit, *file| file.* = try checkImports(arena, input, unit, modules, diags);
     for (input, files) |unit, *file| try c_names.literals(arena, file, unit.file);
     try checkImportCycles(arena, input, files, modules, diags);
@@ -609,10 +604,6 @@ pub fn check(arena: Allocator, input: []const Unit, std_modules: []const []const
     const modules = try arena.create(Modules);
     modules.* = try .of(arena, std_modules, input);
     const files = try arena.alloc(FileScope, input.len);
-    if (modules.paths.len > max_modules) {
-        try report(diags, input[0].src, 0, "not-built", try diags.print("a build of more than {d} modules is not built yet, and this one has {d}, `std`'s included", .{ max_modules, modules.paths.len }), "join some of the modules");
-        return null;
-    }
     for (input, files) |unit, *file| file.* = try checkImports(arena, input, unit, modules, diags);
     for (input, files) |unit, *file| try c_names.literals(arena, file, unit.file);
     try checkImportCycles(arena, input, files, modules, diags);
@@ -699,13 +690,19 @@ pub fn check(arena: Allocator, input: []const Unit, std_modules: []const []const
     var import_warnings: diag.List = .{ .arena = arena };
     var twin_diags: std.ArrayList(diag.Diagnostic) = .empty;
     var error_lines: ErrorLines = .{};
+    // Only the file's import checks need a set. Reuse it across files; bodies list
+    // their module references just like their type and constant references.
+    var names = try ModuleSet.initEmpty(arena, modules.paths.len);
     for (units, files) |unit, *file| {
         // A missing import is reported once per file and module, at its first use. The
         // message names the module.
         var reported_missing: std.ArrayList([]const u8) = .empty;
         if (std.mem.indexOfScalar(*const diag.Source, collected.missing_std, unit.src) != null) try reported_missing.append(arena, missing_std_message);
+        // Only this file's imports are queried below. Clear those bits before use
+        // rather than walking the whole build's set for every file.
+        for (unit.file.imports) |imp| if (modules.find(imp.path)) |m| names.unset(m);
         // What a declaration names, as `std::HandleMap` or `text::Word`, uses its module.
-        var names = declModules(file, unit.file);
+        declModules(file, unit.file, &names);
         for (unit.file.decls) |decl| {
             var body_diags: diag.List = .{ .arena = arena };
             var warnings: diag.List = .{ .arena = arena };
@@ -723,7 +720,7 @@ pub fn check(arena: Allocator, input: []const Unit, std_modules: []const []const
                     const body: ast.Block = if (unchecked) .{ .stmts = &.{}, .start = f.start, .end = f.end } else try bodyOf(arena, file, f, &body_diags);
                     // With statements missing, even the flow after a nested block is unknown.
                     result = if (unchecked or body.incomplete)
-                        .{ .body = .{ .locals = try paramLocals(arena, sig.*), .stmts = &.{} }, .calls = &.{}, .types = &.{}, .names = .empty, .consts = &.{} }
+                        .{ .body = .{ .locals = try paramLocals(arena, sig.*), .stmts = &.{} }, .calls = &.{}, .types = &.{}, .names = &.{}, .consts = &.{} }
                     else
                         try checkBody(arena, &body_scratch, &later.type_workspace, &later.facts_rows, &body_diags, &warnings, file, table, .{ .ordinal = @intCast(self.?) }, sig, f.params, null, body.stmts, f.end, f.start, f.end, null, headerOfFn(unit.src.text, f));
                     // Start-up writes the error `main` returns to standard error.
@@ -766,7 +763,7 @@ pub fn check(arena: Allocator, input: []const Unit, std_modules: []const []const
                     const io = table.test_io[tests.items.len];
                     const mark = ast.CCallMark.of(t.marks);
                     result = if (t.body_incomplete)
-                        .{ .body = .{ .locals = &.{}, .stmts = &.{} }, .calls = &.{}, .types = &.{}, .names = .empty, .consts = &.{} }
+                        .{ .body = .{ .locals = &.{}, .stmts = &.{} }, .calls = &.{}, .types = &.{}, .names = &.{}, .consts = &.{} }
                     else
                         try checkBody(arena, &body_scratch, &later.type_workspace, &later.facts_rows, &body_diags, &warnings, file, table, .{ .ordinal = @intCast(tests.items.len), .test_ = true }, null, t.params, io, t.body, t.start, t.start, t.end, t, headerOfTest(t));
                     try tests.append(arena, .{
@@ -809,7 +806,7 @@ pub fn check(arena: Allocator, input: []const Unit, std_modules: []const []const
             } else try roots.appendSlice(arena, result.calls);
             for (result.types) |i| type_used[i] = true;
             for (result.consts) |k| const_used[k] = true;
-            names.setUnion(result.names);
+            for (result.names) |m| names.set(m);
             const errors_start = diags.items.items.len;
             for (body_diags.items.items) |d| {
                 if (std.mem.eql(u8, d.name, "missing-import")) {
@@ -1263,7 +1260,7 @@ pub const Checker = struct {
     /// The types the body formats (see `C.Body.formats`).
     formats: std.ArrayList(Type) = .empty,
     /// The modules the body names.
-    names: ModuleSet = .empty,
+    names: std.ArrayList(u32) = .empty,
     /// The constants the body uses (see `BodyResult.consts`).
     consts: std.ArrayList(u32) = .empty,
     /// The first C function the body calls, as `sqlite3_open_v2`: an `io` the body never
@@ -3149,7 +3146,6 @@ pub const Checker = struct {
         narrowed: usize,
         dead: bool,
         unreachable_code: bool,
-        names: ModuleSet,
         outline_count: u32,
         lacks: std.EnumSet(Capability),
     };
@@ -3187,7 +3183,7 @@ pub const Checker = struct {
         .generic_uses = .grown,
         .types = .grown,
         .formats = .grown,
-        .names = .saved,
+        .names = .grown,
         .consts = .grown,
         .c_call = .saved,
         .foreign_call = .saved,

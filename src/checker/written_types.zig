@@ -1533,7 +1533,7 @@ pub fn resolveLocalType(c: *Checker, written: ast.Name, options: ResolveOptions)
                 return .err;
             }
             if (std.mem.startsWith(u8, name.text, "c::")) return cWritten(n.c.diags, n.c.src, n.c.file, n.c.table.list, name, null);
-            if (std.mem.indexOf(u8, name.text, "::")) |k| if (n.c.file.lookup(name.text[0..k])) |m| if (n.c.file.stdBuiltin(name.text) == null) n.c.names.set(m);
+            if (std.mem.indexOf(u8, name.text, "::")) |k| if (n.c.file.lookup(name.text[0..k])) |m| if (n.c.file.stdBuiltin(name.text) == null) try n.c.names.append(n.c.arena, m);
             if (try moduleType(n.c.diags, n.c.file, name, true, &n.c.table.type_by_name, n.c.table.types())) |t| return t;
             if (n.c.table.findType(n.c.file, name.text)) |i| {
                 if (try useType(n.c, i, name) == .err) return .err;
