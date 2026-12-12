@@ -11,7 +11,7 @@ In one line: ownership-based value semantics. Every value has one owner; a name 
 - **Drops run in Rust's order.** A scope's locals go last declared first. A value's own `cleanup` runs before its fields are dropped. Fields go in the order declared, and items first to last. A program sees this order only through a `cleanup` of its own, for example a connection that must close before the pool it came from.
 - **A type that frees something of its own implements `std::Cleanup`, whose one function is `fn (x: mut Self)->cleanup()`** ([Effects](effects.md#cleanup)). It runs when the value is dropped. `Cleanup` names the purpose, while Rust's `Drop` names a mechanism, and a reader new to it asks "drop what?". Rust's spellings (`std::Drop`, `x->drop()`, `drop(x)`) are errors that name the new one, so a writer trained on Rust learns it from the error and the reader gets the clearer name ([Principles](README.md#principles)).
 - **A drop hands `cleanup` the value where it lies, never a copy.** So a `cleanup` that wipes a key, or uses an address a C library registered, sees the value's own memory.
-- **A value kept only for its drop is held by a block: `hold try fs::Lock.open(path, io) { … }`.** The value has no name and is dropped on every way out of the block. Only a value whose type exists for its drop can be held: a `std::Cleanup` type with nothing readable and no function but `cleanup`, such as `fs::Lock`, or a value that holds one. Such a value is never dropped where it is made: one alone on its line, or bound to a local nobody uses, is an error whose fix is `hold try … { … }`. Holding a `T!E` gets the fix `try`, so a forgotten `try` holds nothing. An error tested by hand is bound, tested, then held on the next line with `hold own board { … }`. A `spawn` inside a `hold` into a `taskgroup` outside it is an error, because the value lets go first. Why: holding something for a stretch of code is a scope, not a name. The braces show where it starts and where it lets go, as with `lock m { }` and `taskgroup (io) { }`. Rust's traps, `let _ = lock()` letting go at once and a guard whose end is implicit, are each an error here.
+- **A value kept only for its drop is held by a block: `hold try fs::Lock.open(path, io) { … }`.** The value has no name and is dropped on every way out of the block. Only a value whose type exists for its drop can be held: a `std::Cleanup` type with nothing readable and no function but `cleanup`, such as `fs::Lock`, or a value that holds one. Such a value is never dropped where it is made: one alone on its line, or bound to a local nobody uses, is an error whose fix is `hold try … { … }`. Holding a `T!E` gets the fix `try`, so a forgotten `try` holds nothing. An error tested by hand is bound, tested, then held on the next line with `hold own board { … }`, after the `if` or `match`, never inside its success branch (`hold-late`, whose fix moves it): one place where a held local starts, found in one look, and no extra indent. A `spawn` inside a `hold` into a `taskgroup` outside it is an error, because the value lets go first. Why: holding something for a stretch of code is a scope, not a name. The braces show where it starts and where it lets go, as with `lock m { }` and `taskgroup (io) { }`. Rust's traps, `let _ = lock()` letting go at once and a guard whose end is implicit, are each an error here.
 
 ## Copies and moves
 
@@ -216,6 +216,7 @@ A later goal: kernels and firmware ([Goals](README.md#goals)). Nothing here is b
 
 | Idea | Why not |
 |---|---|
+| A tested local held as the first line of its `else` or `null` arm, as Rust's `match` on `try_lock` | Two places a held local may start, one a level deeper; the fix moves it after the test in one edit |
 | Manual `free` with leak checks in tests, as in Zig | Checks only the paths tests run, and release builds drop the checks |
 | A borrow checker with lifetimes, as in Rust | Lifetimes are needed only for stored and returned borrows, and those are removed |
 | Rejecting `s->push(s->pop() ?? 9)`, as Rust rejects `v.push(v.pop().unwrap())` | A call borrows its arguments once all are evaluated, so the inner borrow ends before the outer one starts |
@@ -317,27 +318,6 @@ let again: ?mut V = mut found   // B: also allowed, before any test
 Why A: a write through either name needs the test anyway; A puts it once, where the name is made.
 Confidence: medium; a program that passes a maybe place through several names untested would change it.
 Easiest to reverse: A (allowing B later breaks no program).
-
-### Question 359: holding a tested local as the first line of its success branch (built as A, provisional)
-
-A local that may hold an error is tested, then held with `hold own` on the line after the test. A writer from Go or Rust puts the `hold` inside the branch where the test found no error instead:
-
-```kova
-let held: fs::Lock!std::IoError = fs::Lock.open(p, io.within(0s))
-if held.error != null {
-    return false
-} else {
-    hold own held { … }        // A: hold-late, moved after the `if`. B: compiles
-}
-```
-
-- **A: refuse, with a fix that moves it after the test** (recommended) — the `hold` is on the line after the `if` or `match`, outside it.
-  + One place for a held local, so a reader finds where the lock starts in one look; the success branch adds no indent.  − A writer used to `if let` or `match` arms moves the code once.
-- **B: accept it as the first line of the `else` or the `null` arm** — the branch is where the value holds no error.
-  + Matches the shape of Rust's `match` and Go's `if err != nil { } else { }`.  − Two places a held local may start, one of them a level deeper.
-Why A: one form keeps where a lock starts plain to read, and the fix is one move. Evidence: `tests/cases/effects/err_fs_lock_try` (`in_branch.kova`).
-Confidence: medium; writers who keep reaching for the branch after reading the error would change it.
-Easiest to reverse: A.
 
 ### Deferred until a program needs it
 
