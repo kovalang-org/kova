@@ -218,6 +218,7 @@ See [README](README.md) for the pipeline and entry points.
 
 ## core/opt
 
+- [`combine_loads.zig`](core/opt/combine_loads.zig) — Read a word assembled from its bytes, `u64(b[0]) | (u64(b[1]) << 8) | …`, as one load once nothing between the byte reads can write or fail, and a big-endian one as that load's byte swap.
 - [`forward_snapshots.zig`](core/opt/forward_snapshots.zig) — Forward a plain-data snapshot to a direct call without changing its ABI.
 - [`hoist_invariants.zig`](core/opt/hoist_invariants.zig) — Hoist fixed scalar reads and their IEEE arithmetic out of a natural loop.
 - [`inline.zig`](core/opt/inline.zig) — Splice a batch selected against the frozen caller.

@@ -43,11 +43,11 @@ pub const Facts = struct {
     tests: [max_tests]Test = undefined,
     len: usize = 0,
 
-    const Test = struct { value: G.Value, bound: G.Value, strict: bool, side: G.Block };
+    pub const Test = struct { value: G.Value, bound: G.Value, strict: bool, side: G.Block };
 
     // Normalize `value < bound` / `value <= bound`. A single predecessor
     // is necessary: block dominance alone does not prove which edge ran.
-    fn taken(ix: *const Ix.Index, child: G.Block) ?Test {
+    pub fn taken(ix: *const Ix.Index, child: G.Block) ?Test {
         if (n(child) >= ix.g.blocks.items.len) return null;
         const preds = ix.preds(child);
         if (preds.len != 1) return null;
@@ -124,6 +124,38 @@ pub const Facts = struct {
             f.ix.dominates(term.check.success, f.ix.def(square).?.block);
     }
 
+    /// Whether `x < n` (`strict`) or `x <= n` holds where the facts hold:
+    /// from the operands' own definitions (a constant offset from the same
+    /// base, or intervals), or from one test of a constant offset from that
+    /// base against the same bound, `i + 7 < n` from `i + 8 <= n`. `words`
+    /// says which descriptor words are equal and gives the value a word holds.
+    pub fn below(f: *const Facts, x: G.Value, bound: G.Value, strict: bool, words: anytype) bool {
+        const lx = words.lane(x);
+        const ln = words.lane(bound);
+        const ox = offsetOf(f.ix, lx) orelse return false;
+        const need: u128 = @as(u128, ox.k) + @intFromBool(strict);
+        if (offsetOf(f.ix, ln)) |on| {
+            if (on.exact and sameBase(ox, on, words) and need <= on.k) return true;
+        }
+        if (f.range(lx)) |rx| if (f.range(ln)) |rn| {
+            if (@as(u128, rx.hi) + @intFromBool(strict) <= rn.lo) return true;
+        };
+        for (f.tests[0..f.len]) |edge| {
+            if (!words.same(edge.bound, bound)) continue;
+            const ov = offsetOf(f.ix, edge.value) orelse continue;
+            if (ov.exact and sameBase(ox, ov, words) and need <= @as(u128, ov.k) + @intFromBool(edge.strict)) return true;
+        }
+        return false;
+    }
+
+    /// A slice's bounds hold: its written end within the count (before it
+    /// when `inclusive`), its written start at most the end it names.
+    pub fn slice(f: *const Facts, s: G.Slice, words: anytype) bool {
+        if (s.end) |end| if (!f.below(end, s.count, s.inclusive, words)) return false;
+        if (s.start) |start| if (!f.below(start, s.stop, false, words)) return false;
+        return true;
+    }
+
     pub fn fits(f: *const Facts, op: G.Arithmetic, xs: G.Pair) bool {
         return f.calculate(op, xs, max_expression) != null;
     }
@@ -148,6 +180,10 @@ pub const Facts = struct {
             return .{ .lo = bits, .hi = bits };
         }
         if (f.ix.op(v)) |o| if (o.* == .arithmetic) {
+            if (difference(f.ix, o.arithmetic)) |k| {
+                const bits = k & r.hi;
+                return .{ .lo = bits, .hi = bits };
+            }
             if (f.calculate(o.arithmetic.op, o.arithmetic.operands, depth)) |exact| r = exact;
         };
         for (f.tests[0..f.len]) |edge| {
@@ -157,7 +193,10 @@ pub const Facts = struct {
             const cap = upper - @intFromBool(edge.strict);
             if (edge.value == v) {
                 r.hi = @min(r.hi, cap);
-            } else {
+            } else if (offsetOf(f.ix, edge.value)) |o| {
+                // `v + k < n`, an exact sum, bounds `v` by k less: a test of
+                // the next byte's index bounds the counter it is built from.
+                if (o.exact and o.base == v and o.k != 0 and o.k <= cap) r.hi = @min(r.hi, cap - o.k);
                 // The sieve-like guard `p * p < limit` bounds `p` only if
                 // that square is exact. Its own checked multiply establishes
                 // this on the continuing path; a wrapping square does not.
@@ -166,6 +205,92 @@ pub const Facts = struct {
             }
         }
         return if (r.lo <= r.hi) r else Range.full(ty);
+    }
+};
+
+/// The search for one premise of a bounds check: none at all, or the
+/// first test on the dominator path that `claim.holds` with alone. Discovery
+/// only; the witness is the side found, which the verifier replays.
+pub fn search(ix: *const Ix.Index, b: G.Block, claim: anytype) ?Premise {
+    var facts: Facts = .{ .ix = ix };
+    if (claim.holds(&facts)) return .{ .side = null };
+    var child = b;
+    for (0..max_search) |_| {
+        if (child == .entry) break;
+        const parent = ix.idom[n(child)];
+        defer child = parent;
+        const test_ = Facts.taken(ix, child) orelse continue;
+        if (!claim.bears(test_)) continue;
+        facts.tests[0] = test_;
+        facts.len = 1;
+        if (claim.holds(&facts)) return .{ .side = child };
+    }
+    return null;
+}
+
+/// Whether a test can bear on `x`: it tests `x` itself, or an exact sum
+/// of `x`'s base (none for a literal) and a constant. A cheap screen before
+/// a claim's full proof, which the search runs on few tests.
+pub fn bears(ix: *const Ix.Index, t: Facts.Test, x: G.Value) bool {
+    if (t.value == x) return true;
+    const ov = offsetOf(ix, t.value) orelse return false;
+    const ox = offsetOf(ix, x) orelse return false;
+    return ov.exact and std.meta.eql(ov.base, ox.base);
+}
+
+/// A bounds check's premise: the operands' definitions, and at most one
+/// taken edge.
+pub const Premise = struct { side: ?G.Block };
+/// A loop test far above a run of byte reads still bounds them: one block
+/// or more per byte, 32 bytes a block of a hash.
+const max_search = 160;
+
+/// `v` as `base + k`: a constant (no base), the value itself, or an
+/// addition of a constant. `exact` when that sum is the value itself, not
+/// its remainder modulo the width: not a wrapping addition. A checked
+/// addition is exact, as its value exists only once its check passed.
+pub const Offset = struct { base: ?G.Value, k: u64, exact: bool };
+
+pub fn offsetOf(ix: *const Ix.Index, v: G.Value) ?Offset {
+    const full = Range.full(ix.g.ty(v)) orelse return null;
+    if (ix.constant(v)) |c| return .{ .base = null, .k = c & full.hi, .exact = true };
+    if (ix.op(v)) |o| if (o.* == .arithmetic and o.arithmetic.op == .add) {
+        const x = o.arithmetic;
+        for (0..2) |side| if (ix.constant(x.operands[1 - side])) |c| {
+            return .{ .base = x.operands[side], .k = c & full.hi, .exact = x.checked_at != null };
+        };
+    };
+    return .{ .base = v, .k = 0, .exact = true };
+}
+
+fn sameBase(x: Offset, y: Offset, words: anytype) bool {
+    const a = x.base orelse return y.base == null;
+    const b = y.base orelse return false;
+    return words.same(a, b);
+}
+
+/// `(q + k) - (q + j)` is `k - j` modulo the width whether or not any of
+/// the operations wraps; a checked subtraction has a value only where it is.
+fn difference(ix: *const Ix.Index, x: @FieldType(G.Op, "arithmetic")) ?u64 {
+    if (x.op != .sub) return null;
+    const p = offsetOf(ix, x.operands[0]) orelse return null;
+    const q = offsetOf(ix, x.operands[1]) orelse return null;
+    if (p.base == null or q.base == null or p.base.? != q.base.?) return null;
+    return p.k -% q.k;
+}
+
+/// Words compared by identity and constants alone: no descriptor memory.
+pub const Values = struct {
+    ix: *const Ix.Index,
+
+    pub fn same(w: Values, x: G.Value, y: G.Value) bool {
+        if (x == y) return true;
+        const c = w.ix.constant(x) orelse return false;
+        return w.ix.constant(y) == c and std.meta.eql(w.ix.g.ty(x), w.ix.g.ty(y));
+    }
+
+    pub fn lane(_: Values, v: G.Value) G.Value {
+        return v;
     }
 };
 

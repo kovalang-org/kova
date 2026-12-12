@@ -313,7 +313,9 @@ pub const Memory = @import("descriptor_words.zig").Memory;
 /// producer of the proof. These receipts are consumed before IDs are remapped.
 pub const CheckWitness = union(enum) {
     unsigned_interval: Bounds.Edges,
-    taken_index: G.Block,
+    /// An index or slice check: its operands' definitions and at most one
+    /// taken edge, with descriptor words compared by the observations.
+    taken_bounds: ?G.Block,
 };
 
 /// The only success-edge rewrite of a reachable fatal check. Consume the
@@ -339,15 +341,24 @@ fn checkedSuccess(ix: *const Index, b: G.Block, witness: ?CheckWitness, memory: 
             const facts = replay(ix, b, &edges) orelse return error.InvalidCheckWitness;
             if (!facts.fits(c.pred.fits.op, c.pred.fits.operands)) return error.InvalidCheckWitness;
         },
-        .taken_index => |side| {
-            if (c.pred != .index) return error.InvalidCheckWitness;
-            const observations = memory orelse return error.InvalidCheckWitness;
-            if (observations.ix != ix) return error.InvalidCheckWitness;
-            const facts = Bounds.Facts.replay(ix, b, &.{side}) orelse return error.InvalidCheckWitness;
-            if (facts.indexEdge(c.pred.index, observations.*) == null) return error.InvalidCheckWitness;
+        .taken_bounds => |side| {
+            const facts = Bounds.Facts.replay(ix, b, if (side) |s| &.{s} else &.{}) orelse return error.InvalidCheckWitness;
+            const holds = if (memory) |observations|
+                observations.ix == ix and bounded(&facts, c.pred, observations.*)
+            else
+                bounded(&facts, c.pred, Bounds.Values{ .ix = ix });
+            if (!holds) return error.InvalidCheckWitness;
         },
     }
     return c.success;
+}
+
+fn bounded(facts: *const Bounds.Facts, pred: G.Check, equal: anytype) bool {
+    return switch (pred) {
+        .index => |pair| facts.indexEdge(pair, equal) != null or facts.below(pair[0], pair[1], true, equal),
+        .slice => |s| facts.slice(s, equal),
+        else => false,
+    };
 }
 
 fn replay(ix: *const Index, b: G.Block, edges: *const Bounds.Edges) ?Bounds.Facts {
@@ -1140,7 +1151,7 @@ test "fatal check verifier rejects a descriptor clobbered between the compared a
         var ix = try indexed(.{ .scope = "test", .spelling = "descriptor" }, &g, &.{}, &.{}, 0, 0, 0, 0);
         try ix.analyse(g.a);
         const observations = try Memory.inspect(g.a, &ix);
-        const witness: CheckWitness = .{ .taken_index = yes };
+        const witness: CheckWitness = .{ .taken_bounds = yes };
         const proposed: G.Term = .{ .jump = .{ .to = g.basic(at).term.?.check.success } };
         if (clobber) {
             try std.testing.expectError(error.InvalidCheckWitness, validateCheckEdit(&ix, at, proposed, witness, &observations));
@@ -1194,7 +1205,7 @@ test "fatal check verifier rejects index witnesses from a sibling path, a weak o
         try ix.analyse(g.a);
         const observations = try Memory.inspect(g.a, &ix);
         const proposed: G.Term = .{ .jump = .{ .to = g.basic(at).term.?.check.success } };
-        const result = validateCheckEdit(&ix, at, proposed, .{ .taken_index = yes }, &observations);
+        const result = validateCheckEdit(&ix, at, proposed, .{ .taken_bounds = yes }, &observations);
         if (case == .checked_square) try result else try std.testing.expectError(error.InvalidCheckWitness, result);
     }
 }
@@ -1229,7 +1240,86 @@ test "fatal check verifier rejects a descriptor word written through an unknown 
         try ix.analyse(g.a);
         const observations = try Memory.inspect(g.a, &ix);
         const proposed: G.Term = .{ .jump = .{ .to = g.basic(at).term.?.check.success } };
-        const result = validateCheckEdit(&ix, at, proposed, .{ .taken_index = yes }, &observations);
+        const result = validateCheckEdit(&ix, at, proposed, .{ .taken_bounds = yes }, &observations);
         if (clobber) try std.testing.expectError(error.InvalidCheckWitness, result) else try result;
+    }
+}
+
+test "fatal check verifier proves a constant offset below a tested sum and rejects one at or past it" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    // `i + 8 <= n`, then `xs[i + k]`; a slice `xs[i + s..<i + e]`; the step
+    // `i + k` the test caps; an index below the sum `i + 8` itself.
+    const Case = enum { index_inside, index_at_end, wrapping_sum, other_side, constant_inside, constant_past, slice_inside, slice_past, slice_reversed, step_inside, step_past, below_sum, below_wrapping_sum };
+    for (std.enums.values(Case)) |case| {
+        var g = try G.Graph.init(arena.allocator(), .{ .params = &.{ G.word, G.word }, .result = G.word });
+        const i: G.Value = @fromBackingInt(0);
+        const count: G.Value = @fromBackingInt(1);
+        const eight = try g.emit(G.word, .{ .iconst = 8 });
+        const sum = if (case == .wrapping_sum or case == .below_wrapping_sum)
+            try g.emit(G.word, .{ .arithmetic = .{ .op = .add, .operands = .{ i, eight } } })
+        else blk: {
+            const at = try g.guard(.{ .fits = .{ .op = .add, .operands = .{ i, eight } } }, proof_site);
+            break :blk try g.emit(G.word, .{ .arithmetic = .{ .op = .add, .operands = .{ i, eight }, .checked_at = at } });
+        };
+        const tested = try g.emit(.bool_, .{ .compare = .{ .op = .le, .operands = .{ sum, count } } });
+        const yes = try g.block();
+        const no = try g.block();
+        g.end(.{ .branch = .{ .cond = tested, .yes = yes, .no = no } });
+        g.begin(no);
+        g.end(.{ .ret = i });
+        g.begin(yes);
+        // A wrapping sum, or a checked one as a source `i + k` is.
+        const offset = struct {
+            fn of(h: *G.Graph, base: G.Value, k: u64) !G.Value {
+                return h.emit(G.word, .{ .arithmetic = .{ .op = .add, .operands = .{ base, try h.emit(G.word, .{ .iconst = k }) } } });
+            }
+            fn checked(h: *G.Graph, base: G.Value, k: u64) !G.Value {
+                const operands: G.Pair = .{ base, try h.emit(G.word, .{ .iconst = k }) };
+                const fits = try h.guard(.{ .fits = .{ .op = .add, .operands = operands } }, proof_site);
+                return h.emit(G.word, .{ .arithmetic = .{ .op = .add, .operands = operands, .checked_at = fits } });
+            }
+        };
+        const pred: G.Check = switch (case) {
+            .index_inside, .wrapping_sum, .other_side => .{ .index = .{ try offset.of(&g, i, 7), count } },
+            .index_at_end => .{ .index = .{ try offset.of(&g, i, 8), count } },
+            // A sub-slice of 8 bytes: its count is `(i + 8) - i`.
+            .constant_inside, .constant_past => .{ .index = .{
+                try g.emit(G.word, .{ .iconst = if (case == .constant_inside) 7 else 8 }),
+                try g.emit(G.word, .{ .arithmetic = .{ .op = .sub, .operands = .{ sum, i } } }),
+            } },
+            .slice_inside, .slice_past, .slice_reversed => slice: {
+                const start = try offset.checked(&g, i, if (case == .slice_reversed) 6 else 2);
+                const end = try offset.checked(&g, i, if (case == .slice_past) 9 else 5);
+                break :slice .{ .slice = .{ .count = count, .start = start, .end = end, .stop = end, .inclusive = false } };
+            },
+            // `i + 8 <= n` caps `i` at 8 below the largest word.
+            .step_inside, .step_past => .{ .fits = .{ .op = .add, .operands = .{ i, try g.emit(G.word, .{ .iconst = if (case == .step_inside) 8 else 9 }) } } },
+            // `i + 7 < i + 8` only where `i + 8` doesn't wrap.
+            .below_sum, .below_wrapping_sum => .{ .index = .{ try offset.of(&g, i, 7), sum } },
+        };
+        const at = try g.guard(pred, proof_site);
+        g.end(.{ .ret = i });
+        var ix = try indexed(.{ .scope = "test", .spelling = "offset" }, &g, &.{}, &.{}, 0, 0, 0, 0);
+        try ix.analyse(g.a);
+        const observations = try Memory.inspect(g.a, &ix);
+        const proposed: G.Term = .{ .jump = .{ .to = g.basic(at).term.?.check.success } };
+        const side: ?G.Block = switch (case) {
+            .other_side => no,
+            .constant_inside, .constant_past, .below_sum, .below_wrapping_sum => null,
+            else => yes,
+        };
+        const witness: CheckWitness = if (pred == .fits) .{ .unsigned_interval = one: {
+            var edges: Bounds.Edges = .{ .len = 1 };
+            edges.blocks[0] = yes;
+            break :one edges;
+        } } else .{ .taken_bounds = side };
+        const result = validateCheckEdit(&ix, at, proposed, witness, &observations);
+        switch (case) {
+            .index_inside, .constant_inside, .slice_inside, .step_inside, .below_sum => try result,
+            else => try std.testing.expectError(error.InvalidCheckWitness, result),
+        }
+        // No premise at all proves only what the operands prove alone.
+        if (case == .index_inside) try std.testing.expectError(error.InvalidCheckWitness, validateCheckEdit(&ix, at, proposed, .{ .taken_bounds = null }, &observations));
     }
 }

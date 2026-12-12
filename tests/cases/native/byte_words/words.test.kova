@@ -1,0 +1,191 @@
+// Words built from their bytes: release reads each as one load once the
+// bytes' checks are proved. Each test gives the value byte reads give.
+import std::testing
+
+fn le64(b: []u8) u64 {
+    return (
+        u64(b[0])
+        | (u64(b[1]) << 8)
+        | (u64(b[2]) << 16)
+        | (u64(b[3]) << 24)
+        | (u64(b[4]) << 32)
+        | (u64(b[5]) << 40)
+        | (u64(b[6]) << 48)
+        | (u64(b[7]) << 56)
+    )
+}
+
+fn le32(b: []u8) u32 {
+    return u32(b[0]) | (u32(b[1]) << 8) | (u32(b[2]) << 16) | (u32(b[3]) << 24)
+}
+
+fn le16(b: []u8) u16 {
+    return u16(b[0]) | (u16(b[1]) << 8)
+}
+
+fn be64(b: []u8) u64 {
+    return (
+        (u64(b[0]) << 56)
+        | (u64(b[1]) << 48)
+        | (u64(b[2]) << 40)
+        | (u64(b[3]) << 32)
+        | (u64(b[4]) << 24)
+        | (u64(b[5]) << 16)
+        | (u64(b[6]) << 8)
+        | u64(b[7])
+    )
+}
+
+fn be32(b: []u8) u32 {
+    return (u32(b[3]) | (u32(b[2]) << 8)) | ((u32(b[1]) << 16) | (u32(b[0]) << 24))
+}
+
+// Big-endian words in a loop, a byte swap of one load each.
+fn sum_big(data: []u8) u64 {
+    var total: u64 = 0
+    var i: usize = 0
+    for i + 12 <= data.len() {
+        total = total +% be64(data[i..<(i + 8)]) +% u64(be32(data[(i + 8)..<(i + 12)]))
+        i += 12
+    }
+    return total
+}
+
+// The bytes in another order, a gap, a byte twice: none is one load.
+fn mixed(b: []u8) u32 {
+    return u32(b[1]) | (u32(b[0]) << 8) | (u32(b[2]) << 16) | (u32(b[3]) << 24)
+}
+
+fn gap(b: []u8) u32 {
+    return u32(b[0]) | (u32(b[1]) << 8) | (u32(b[3]) << 16) | (u32(b[4]) << 24)
+}
+
+fn twice(b: []u8) u32 {
+    return u32(b[0]) | (u32(b[1]) << 8) | (u32(b[1]) << 16) | (u32(b[3]) << 24)
+}
+
+fn bytes(count: usize) List<u8> {
+    var out: List<u8> = List<u8>.new()
+    for k in 0..<count {
+        out->push(u8((k * 7 + 1) % 256))
+    }
+    return out
+}
+
+// Rotations written with shifts: release reads the first two as one rotate.
+fn rotl13(x: u64) u64 {
+    return (x << 13) | (x >> 51)
+}
+
+fn rotr7(x: u32) u32 {
+    return (x >> 7) | (x << 25)
+}
+
+fn short_of_width(x: u64) u64 {
+    return (x << 13) | (x >> 50)
+}
+
+fn two_values(x: u64, y: u64) u64 {
+    return (x << 13) | (y >> 51)
+}
+
+// Each record's 8-byte words, by the helper on sub-slices.
+fn sum_helper(data: []u8, record: usize) u64 {
+    var total: u64 = 0
+    var r: usize = 0
+    for r + record <= data.len() {
+        let rec: []u8 = data[r..<(r + record)]
+        var i: usize = 0
+        for i + 16 <= rec.len() {
+            let blk: []u8 = rec[i..<(i + 16)]
+            total = total +% le64(blk[0..<8]) +% le64(blk[8..<16])
+            i += 16
+        }
+        r += record
+    }
+    return total
+}
+
+// The same words built in place from `i + k`.
+fn sum_inline(data: []u8) u64 {
+    var total: u64 = 0
+    var i: usize = 0
+    for i + 8 <= data.len() {
+        total = (
+            total
+            +% (
+                u64(data[i])
+                | (u64(data[i + 1]) << 8)
+                | (u64(data[i + 2]) << 16)
+                | (u64(data[i + 3]) << 24)
+                | (u64(data[i + 4]) << 32)
+                | (u64(data[i + 5]) << 40)
+                | (u64(data[i + 6]) << 48)
+                | (u64(data[i + 7]) << 56)
+            )
+        )
+        i += 8
+    }
+    return total
+}
+
+// Narrower words in a loop: four bytes at a time, then two.
+fn sum_narrow(data: []u8) u64 {
+    var total: u64 = 0
+    var i: usize = 0
+    for i + 4 <= data.len() {
+        total = total +% u64(le32(data[i..<(i + 4)])) +% u64(le16(data[(i + 1)..<(i + 3)]))
+        i += 4
+    }
+    return total
+}
+
+// A word whose bytes a write in between changes reads the written byte.
+fn rewritten(data: mut List<u8>) u32 {
+    var total: u32 = 0
+    for i in 0..<(data.len() / 4) {
+        let at: usize = i * 4
+        let low: u32 = u32(data[at]) | (u32(data[at + 1]) << 8)
+        data[at + 2] = 0xEE
+        total = total +% (low | (u32(data[at + 2]) << 16) | (u32(data[at + 3]) << 24))
+    }
+    return total
+}
+
+test "a word read whole gives the bytes' value" {
+    let b: List<u8> = bytes(8)
+    testing::expect(le64(b) == 0x322B_241D_160F_0801)
+    testing::expect(le32(b) == 0x160F_0801)
+    testing::expect(le16(b[1..<3]) == 0x0F08)
+    testing::expect(mixed(b) == 0x160F_0108)
+    testing::expect(gap(b) == 0x1D16_0801)
+    testing::expect(twice(b) == 0x1608_0801)
+}
+
+test "a loop's words from sub-slices and from offsets agree" {
+    let data: List<u8> = bytes(256)
+    testing::expect(sum_helper(data, 64) == 0xCFF0_1030_506F_8FA0)
+    testing::expect(sum_inline(data) == 0xCFF0_1030_506F_8FA0)
+}
+
+test "big-endian words" {
+    let b: List<u8> = bytes(8)
+    testing::expect(be64(b) == 0x0108_0F16_1D24_2B32)
+    testing::expect(be32(b) == 0x0108_0F16)
+    testing::expect(sum_big(bytes(120)) == 0xD217_5DA8_ED7A_0688)
+}
+
+test "a rotation by hand" {
+    let x: u64 = 0x8123_4567_89AB_CDEF
+    testing::expect(rotl13(x) == 0x68AC_F135_79BD_F024)
+    testing::expect(rotr7(0x89AB_CDEF) == 0xDF13_579B)
+    testing::expect(short_of_width(x) == 0x68AC_F135_79BD_E048)
+    testing::expect(two_values(x, x) == rotl13(x))
+    testing::expect(two_values(x, 0) == 0x68AC_F135_79BD_E000)
+}
+
+test "narrow words and a write between the bytes" {
+    testing::expect(sum_narrow(bytes(64)) == 0x7_871D_BDD0)
+    var copy: List<u8> = bytes(8)
+    testing::expect(rewritten(mut copy) == 0x49DC_2C1E)
+}

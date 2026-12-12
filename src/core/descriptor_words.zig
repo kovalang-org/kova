@@ -77,6 +77,15 @@ pub const Memory = struct {
         };
     }
 
+    /// The value a word holds, followed through its exact reaching store:
+    /// a count stored as a literal reads as that literal.
+    pub fn lane(p: Memory, v: G.Value) G.Value {
+        return switch (p.origin(v)) {
+            .lane => |w| w,
+            .input => v,
+        };
+    }
+
     pub fn origin(p: Memory, v: G.Value) Origin {
         var value = v;
         for (0..8) |_| {

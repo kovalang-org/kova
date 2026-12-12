@@ -1317,7 +1317,17 @@ fn selectMemory(m: *Func, g: *const G.Graph, defs: []const ?*const G.Op, ty: G.T
         // Use an indexed address, optionally with the outer field offset.
         // Leave sanitized accesses on the pointer passed to the access hook.
         if (defs[@backingInt(base)]) |def| if (def.* == .ptr_add and displacement(defs, def.ptr_add[1]) == null) fold: {
-            const idx = addressIndex(defs, def.ptr_add[1]);
+            var idx = addressIndex(defs, def.ptr_add[1]);
+            // `p + (i + 8)`: the literal is a displacement, the same address.
+            if (idx.shift == 0) fold_sum: {
+                const sum = defs[@backingInt(idx.value)] orelse break :fold_sum;
+                if (sum.* != .arithmetic or sum.arithmetic.op != .add) break :fold_sum;
+                const k = displacement(defs, sum.arithmetic.operands[1]) orelse break :fold_sum;
+                const off = std.math.add(i32, addr.offset, k) catch break :fold_sum;
+                if (!m.rules.address.fitsIndex(0, off, ty) or !m.rules.address.fitsDisp(off, ty)) break :fold_sum;
+                idx.value = sum.arithmetic.operands[0];
+                addr.offset = off;
+            }
             if (!m.rules.address.fitsIndex(idx.shift, addr.offset, ty)) break :fold;
             index = idx.value;
             addr.index_shift = idx.shift;
@@ -1440,7 +1450,24 @@ fn opposite(cond: Cond) Cond {
     return @fromBackingInt(@backingInt(cond) ^ 1);
 }
 
-fn selectIntCompare(m: *Func, defs: []const ?*const G.Op, ty: G.Ty, cmp: IntComparison, dst: ?Operand) !void {
+/// A literal first operand goes second, where an instruction takes it as
+/// an immediate: `8 <= n` compares `n >= 8`.
+fn literalSecond(m: *const Func, defs: []const ?*const G.Op, ty: G.Ty, cmp: IntComparison) IntComparison {
+    const x, const y = cmp.operands;
+    if (immediate(m.rules.compare, canonicalImmediate(defs, x, ty)) == null or
+        immediate(m.rules.compare, canonicalImmediate(defs, y, ty)) != null) return cmp;
+    const op: G.Comparison = switch (cmp.op) {
+        .lt => .gt,
+        .le => .ge,
+        .gt => .lt,
+        .ge => .le,
+        .eq, .ne => cmp.op,
+    };
+    return .{ .op = op, .operands = .{ y, x } };
+}
+
+fn selectIntCompare(m: *Func, defs: []const ?*const G.Op, ty: G.Ty, written: IntComparison, dst: ?Operand) !void {
+    const cmp = literalSecond(m, defs, ty, written);
     const imm = immediate(m.rules.compare, canonicalImmediate(defs, cmp.operands[1], ty));
     const operands = registers(cmp.operands);
     try m.add(.{ .compare = .{ .cond = intCond(ty, cmp.op), .imm = imm } }, operands[0..@as(usize, if (imm == null) 2 else 1)], dst, 0);
@@ -1453,9 +1480,10 @@ fn selectIntCompare(m: *Func, defs: []const ?*const G.Op, ty: G.Ty, cmp: IntComp
 /// covers, or 0.
 fn selectUnwrapped(m: *Func, g: *const G.Graph, defs: []const ?*const G.Op, insts: []const G.Inst, deferred: *std.ArrayList(Deferred), use_counts: *?[]const u8) !usize {
     const first = &insts[0];
-    const cmp = first.op.compare;
-    const ty = g.ty(cmp.operands[0]);
+    const ty = g.ty(first.op.compare.operands[0]);
     if (ty.isFloat()) return 0;
+    // The flags are those of the compare as selected, its literal second.
+    const cmp = literalSecond(m, defs, ty, first.op.compare);
     const end = for (insts[1..@min(insts.len, 4)], 1..) |*i, n| switch (i.op) {
         .iconst => {},
         .compare => |other| {
@@ -1492,9 +1520,10 @@ fn negated(op: G.Comparison) G.Comparison {
 /// arithmetic instruction, call, check or memory access.
 noinline fn selectWithFlags(m: *Func, g: *const G.Graph, defs: []const ?*const G.Op, insts: []const G.Inst, deferred: *std.ArrayList(Deferred), use_counts: *?[]const u8) !usize {
     const first = &insts[0];
-    const cmp = first.op.compare;
-    const ty = g.ty(cmp.operands[0]);
+    const ty = g.ty(first.op.compare.operands[0]);
     if (ty.isFloat()) return 0;
+    // The flags are those of the compare as selected, its literal second.
+    const cmp = literalSecond(m, defs, ty, first.op.compare);
 
     var test_value = first.result.?;
     var cond = intCond(ty, cmp.op);

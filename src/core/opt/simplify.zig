@@ -132,6 +132,8 @@ const Simplify = struct {
     check_refs: []const u32 = &.{},
     /// Set only in bodies with a loop. One cached exactness verdict per guard.
     safe_fits: []?bool,
+    /// Per fits check proved by one test far above it, that test's side.
+    far_fits: []G.Block,
     /// Set only with `known-joins`. Whether a join may be skipped does not
     /// depend on the incoming edge: one verdict per block.
     skippable: []?Skip,
@@ -179,6 +181,10 @@ const Simplify = struct {
                 try a.alloc(?bool, g.blocks.items.len)
             else
                 &.{},
+            .far_fits = if (parts.bounds and loop)
+                try a.alloc(G.Block, g.blocks.items.len)
+            else
+                &.{},
             .skippable = if (parts.@"known-joins") try a.alloc(?Skip, g.blocks.items.len) else &.{},
             .under = if (parts.@"known-joins") try a.alloc(Under, g.types.items.len) else &.{},
             .available = try a.alloc([]const Available, g.blocks.items.len),
@@ -188,6 +194,7 @@ const Simplify = struct {
         @memset(s.terms, null);
         @memset(s.available, &.{});
         @memset(s.safe_fits, null);
+        @memset(s.far_fits, @fromBackingInt(Ix.unset));
         @memset(s.skippable, null);
         return s;
     }
@@ -795,10 +802,38 @@ const Simplify = struct {
         if (known.*) |holds| return holds;
         const pred = s.g.basic(at).term.?.check.pred.fits;
         const ty = s.g.ty(pred.operands[0]);
-        const holds = !ty.int.signed and pred.op != .div and Bounds.Facts.at(s.ix, at).fits(pred.op, pred.operands);
+        if (ty.int.signed or pred.op == .div) {
+            known.* = false;
+            return false;
+        }
+        const holds = Bounds.Facts.at(s.ix, at).fits(pred.op, pred.operands) or s.farFits(at, pred.op, pred.operands);
         known.* = holds;
         return holds;
     }
+
+    /// A loop's `i + 32 <= n` far above bounds `i += 32` below a long body:
+    /// a sum of a constant, tested as a sum of a larger one.
+    noinline fn farFits(s: *Simplify, at: G.Block, op: G.Arithmetic, operands: G.Pair) bool {
+        if (op != .add or s.ix.constant(operands[1]) == null or s.ix.constant(operands[0]) != null) return false;
+        const claim: FitsClaim = .{ .ix = s.ix, .op = op, .operands = operands };
+        const found = Bounds.search(s.ix, at, claim) orelse return false;
+        s.far_fits[n(at)] = found.side orelse return false; // the near walk saw every proof with no premise
+        return true;
+    }
+
+    const FitsClaim = struct {
+        ix: *const Ix.Index,
+        op: G.Arithmetic,
+        operands: G.Pair,
+
+        pub fn holds(c: FitsClaim, facts: *const Bounds.Facts) bool {
+            return facts.fits(c.op, c.operands);
+        }
+
+        pub fn bears(c: FitsClaim, t: Bounds.Facts.Test) bool {
+            return Bounds.bears(c.ix, t, c.operands[0]);
+        }
+    };
 
     /// Enter a pinned value as a candidate for later identical operations.
     fn enter(s: *Simplify, b: G.Block, result: G.Value, op: G.Op) A.Error!void {
@@ -883,6 +918,7 @@ const Simplify = struct {
                     return floatArithmetic(ty, x.op, l.?, r.?);
                 }
                 if (l != null and r != null) return intArithmetic(ty, x.op, l.?, r.?);
+                if (x.op == .bit_or) if (s.rotation(x.operands, ty)) |rotl| return .{ .op = .{ .arithmetic = rotl } };
                 return identity(ty, x.op, x.operands, l, r);
             },
             .compare => |c| {
@@ -931,6 +967,24 @@ const Simplify = struct {
             },
             else => return null,
         }
+    }
+
+    /// `(x << k) | (x >> (w - k))` of an unsigned `x` is a rotation left by
+    /// `k`: each shift's literal amount already passed its check.
+    noinline fn rotation(s: *const Simplify, operands: G.Pair, ty: G.Ty) ?@FieldType(G.Op, "arithmetic") {
+        if (ty != .int or ty.int.signed) return null;
+        for (0..2) |k| {
+            const left = s.defOp(s.rep[n(operands[k])]) orelse continue;
+            const right = s.defOp(s.rep[n(operands[1 - k])]) orelse continue;
+            if (left.* != .arithmetic or left.arithmetic.op != .shl or right.* != .arithmetic or right.arithmetic.op != .shr) continue;
+            const x = left.arithmetic.operands[0];
+            if (s.rep[n(x)] != s.rep[n(right.arithmetic.operands[0])]) continue;
+            const a = s.literal(left.arithmetic.operands[1]) orelse continue;
+            const b = s.literal(right.arithmetic.operands[1]) orelse continue;
+            if (a == 0 or b == 0 or a + b != ty.int.bits) continue;
+            return .{ .op = .rotl, .operands = .{ x, left.arithmetic.operands[1] } };
+        }
+        return null;
     }
 
     fn identity(ty: G.Ty, op: G.Arithmetic, operands: G.Pair, l: ?u64, r: ?u64) ?Fold {
@@ -1067,17 +1121,51 @@ const Simplify = struct {
     /// The only path from a fatal check to a different terminator. Verify the
     /// actual replacement before forwarding can consume it.
     noinline fn discharge(s: *Simplify, b: G.Block, old: G.Term) A.Error!G.Term {
-        const taken = s.places.edge(b);
+        const taken = s.places.edge(b) orelse if (old.check.pred == .slice) s.sliceEdge(b, old.check.pred.slice) else null;
         if (taken == null and (old.check.pred != .fits or !s.safeFits(b))) return old;
         if (try s.stillReferenced(b)) return old;
         const proof: Verify.CheckWitness = if (taken) |edge|
-            .{ .taken_index = edge }
+            .{ .taken_bounds = edge.side }
+        else if (s.far_fits.len != 0 and n(s.far_fits[n(b)]) != Ix.unset)
+            .{ .unsigned_interval = one: {
+                var edges: Bounds.Edges = .{ .len = 1 };
+                edges.blocks[0] = s.far_fits[n(b)];
+                break :one edges;
+            } }
         else
             .{ .unsigned_interval = Bounds.Facts.at(s.ix, b).edges() };
         const next: G.Term = .{ .jump = .{ .to = old.check.success } };
         Verify.checkEdit(s.name, s.ix, b, next, proof, s.places.memory);
         s.counts.resolved += 1;
         return next;
+    }
+
+    /// A slice whose bounds its operands or one test prove, in a body
+    /// whose index checks can go too.
+    noinline fn sliceEdge(s: *const Simplify, b: G.Block, slice: G.Slice) ?Places.CheckEdge {
+        if (s.safe_fits.len == 0 or !s.parts.places) return null;
+        const found = if (s.places.memory) |memory|
+            Bounds.search(s.ix, b, SliceClaim(Verify.Memory){ .slice = slice, .words = memory.* })
+        else
+            Bounds.search(s.ix, b, SliceClaim(Bounds.Values){ .slice = slice, .words = .{ .ix = s.ix } });
+        return .{ .side = (found orelse return null).side };
+    }
+
+    fn SliceClaim(WordsOf: type) type {
+        return struct {
+            slice: G.Slice,
+            words: WordsOf,
+
+            pub fn holds(c: @This(), facts: *const Bounds.Facts) bool {
+                return facts.slice(c.slice, c.words);
+            }
+
+            pub fn bears(c: @This(), t: Bounds.Facts.Test) bool {
+                const ix = c.words.ix;
+                const end = c.slice.end orelse return false;
+                return Bounds.bears(ix, t, c.words.lane(end));
+            }
+        };
     }
 
     const EdgeTest = struct { cond: G.Value, yes: bool };

@@ -8,7 +8,7 @@ const A = @import("std").mem.Allocator;
 pub const Plan = struct {
     memory: ?*const Verify.Memory = null,
     dropped: []bool = &.{}, // guard blocks
-    edges: []G.Block = &.{}, // only initialized for dropped guards
+    edges: []?G.Block = &.{}, // only initialized for dropped guards
     addresses: []?Address = &.{},
 
     pub const Address = struct { base: Verify.Memory.Origin, index: G.Value, stride: u32, receipt: *const G.ItemBounds };
@@ -22,16 +22,19 @@ pub const Plan = struct {
             const facts = Bounds.Facts.at(ix, item.guard);
             if (p.memory == null) {
                 const screen: Verify.Memory.Screen = .{ .ix = ix };
-                _ = facts.indexEdge(pair, screen) orelse continue;
+                if (facts.indexEdge(pair, screen) == null and !offsetCandidate(ix, pair, &facts)) continue;
                 const memory = try a.create(Verify.Memory);
                 memory.* = try Verify.Memory.inspect(a, ix);
                 p.memory = memory;
             }
             const memory = p.memory.?;
-            const side = facts.indexEdge(pair, memory.*) orelse continue;
+            const side = facts.indexEdge(pair, memory.*) orelse below: {
+                const claim: Below = .{ .pair = pair, .memory = memory };
+                break :below (Bounds.search(ix, item.guard, claim) orelse continue).side;
+            };
             if (p.dropped.len == 0) {
                 p.dropped = try a.alloc(bool, g.blocks.items.len);
-                p.edges = try a.alloc(G.Block, g.blocks.items.len);
+                p.edges = try a.alloc(?G.Block, g.blocks.items.len);
                 p.addresses = try a.alloc(?Address, g.types.items.len);
                 @memset(p.dropped, false);
                 @memset(p.addresses, null);
@@ -44,8 +47,38 @@ pub const Plan = struct {
         return if (p.dropped.len == 0) .{} else p;
     }
 
-    pub fn edge(p: Plan, b: G.Block) ?G.Block {
-        return if (p.dropped.len != 0 and p.dropped[n(b)]) p.edges[n(b)] else null;
+    pub fn edge(p: Plan, b: G.Block) ?CheckEdge {
+        return if (p.dropped.len != 0 and p.dropped[n(b)]) .{ .side = p.edges[n(b)] } else null;
+    }
+
+    pub const CheckEdge = struct { side: ?G.Block };
+};
+
+/// An index a constant offset may bound, worth reading descriptor memory
+/// for: a literal into a count held in a frame slot (a spliced callee's or
+/// a sub-slice's home, whose stored count may be a literal), or an index a
+/// near test of a sum of its base bounds (`i + 7` under `i + 6 < n`).
+fn offsetCandidate(ix: *const Ix.Index, pair: G.Pair, facts: *const Bounds.Facts) bool {
+    const o = Bounds.offsetOf(ix, pair[0]) orelse return false;
+    if (o.base == null) if (ix.op(pair[1])) |count| {
+        if (count.* == .load and ix.slot_root[n(count.load.pointer)] != Ix.unset) return true;
+    };
+    for (facts.tests[0..facts.len]) |t| {
+        if (t.value != pair[0] and Bounds.bears(ix, t, pair[0])) return true;
+    }
+    return false;
+}
+
+const Below = struct {
+    pair: G.Pair,
+    memory: *const Verify.Memory,
+
+    pub fn holds(c: Below, facts: *const Bounds.Facts) bool {
+        return facts.below(c.pair[0], c.pair[1], true, c.memory.*);
+    }
+
+    pub fn bears(c: Below, t: Bounds.Facts.Test) bool {
+        return Bounds.bears(c.memory.ix, t, c.memory.lane(c.pair[0]));
     }
 };
 
