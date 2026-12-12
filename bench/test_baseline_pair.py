@@ -129,6 +129,37 @@ class BaselinePairTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             bp.selection(['nope'])
 
+    def test_byte_hash_pairs_both_modes_without_frozen_inputs(self):
+        rows = ['byte_hash/order', 'byte_hash/shifts']
+        self.assertEqual(bp.selection(['byte_hash']), (rows, ['byte_hash']))
+        self.assertTrue(set(rows) <= set(bp.selection(None)[0]))
+        conf = dict(config(), rows=rows, builds=['byte_hash'])
+        with patch.object(bp, 'predates', return_value=True):
+            skipped, runtime, builds = bp.unpaired(conf)
+        self.assertEqual((list(skipped), runtime, builds), (['byte_hash'], [], []))
+        with (patch.object(bp.inputs, 'open_frozen') as frozen,
+              patch.object(bp.inputs, 'build_launcher', return_value={'exe': 'launcher'})):
+            actions, _ = bp.paired_runs.plan_actions(None, rows)
+        frozen.assert_not_called()
+        for key in rows:
+            self.assertEqual(actions[key], dict(action=bp.inputs.action(None, None, key), seed={}))
+
+    def test_release_cpu_weights_hash_once_and_excludes_build_scale(self):
+        with TemporaryDirectory() as folder, redirect_stdout(io.StringIO()):
+            out = Path(folder)
+            (out / 'groups').mkdir()
+            rows = {'byte_hash/order': 100, 'byte_hash/shifts': 625, 'sort-main': 100, 'build_scale/10k': 900}
+            bp.save(out / 'config.json', config(counter_runs=0))
+            bp.save(out / 'plan.json', dict(builds={}, errors={}, runtime={k: dict(exes=bp.TIERS) for k in rows}))
+            for key, cpu in rows.items():
+                for tier in bp.TIERS:
+                    base = dict(cpu_us=100, rss_kib=1)
+                    new = dict(base, cpu_us=cpu if tier == 'release' else 200)
+                    bp.save(bp.group_path(out, f'run/{tier}/{key}'),
+                            dict(samples=[[base, new]] * 3, load_start=LOAD, load_end=LOAD))
+            self.assertEqual(bp.report(out), 0)
+            self.assertIn('Release runtime CPU: **+58.11%**', (out / 'REPORT.md').read_text())
+
     def test_standalone_rows_use_compatible_source_and_explicit_oracles(self):
         names = ['raytrace', 'nbody', 'spectralnorm', 'mandelbrot']
         source_paths = {f'bench/{name}/kova' for name in names}

@@ -2,7 +2,7 @@
 
 **Date:** 2026-12-10 · **Benchmark checkout:** `96a8da7d9cbd0b6410e645180f19b3b1d40884be` · **Compiler:** `e9a8ee780` (ReleaseFast) · **Host:** AMD Ryzen 5 8600G w/ Radeon 760M Graphics (Linux 7.2.13-100.fc43.x86_64), shared host.
 
-CPU time (user plus system, not wall time) and peak memory of the same programs in Kova and in hand-written C, Rust and Go, on the 9 workloads written in all four languages: `sort-main`, `map-main`, `lru-main`, `trees-main`, `sieve-main`, `raytrace-main`, `nbody-main`, `spectralnorm-main`, `mandelbrot-main`. These are all the workloads with a hand-written C port; the set follows from which ports exist, not from any result, and every table uses it. The full results (`bench/RESULTS.md`) also compare Kova with Rust and Go on workloads that have no C port.
+CPU time (user plus system, not wall time) and peak memory of the same programs in Kova and in hand-written C, Rust and Go, on all 9 single-input workloads with a hand-written C port: `sort-main`, `map-main`, `lru-main`, `trees-main`, `sieve-main`, `raytrace-main`, `nbody-main`, `spectralnorm-main`, `mandelbrot-main`. Every table uses this set, chosen by which ports exist, not by any result. The full results (`bench/RESULTS.md`) also compare Kova with Rust and Go on workloads that have no C port.
 
 Every program was built and timed in this session, on one CPU. Each workload ran one untimed output check per program, then 3 rounds back to back; a round runs the four programs once, in an order that rotates from round to round, and checks each output.
 

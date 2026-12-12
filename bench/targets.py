@@ -67,7 +67,7 @@ SSH = ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=15']
 # Lox's full inputs and the larger LOC trees, as x86-64's default run does.
 FULL_ROWS = [k for k in inputs.select(None, True) if k != 'set-main' and not k.startswith('text_walks/')]
 ROWS = [k for k in inputs.select(None, False) if k in FULL_ROWS]
-BUILDS = [*inputs.CHECKSUM_MAINS, 'lox', 'loc', 'text_walks', *build_cost.SIZES, 'llm_server', 'http_tls']
+BUILDS = [name for _, name, _ in inputs.packages()] + list(build_cost.ONLY)
 RUNTIME_LANES = ('dev', 'release', 'c', 'go', 'rust')
 REFERENCES = {'c': 'C', 'go': 'Go', 'rust': 'Rust'}
 # Where a user-level Go or Rust install lives when a non-login shell's PATH lacks it.

@@ -45,7 +45,10 @@ BASE_PACKAGE_REVS = {
 # A package the base revision lacks builds the candidate's source in both lanes (`present`). A package whose program
 # needs more than an older compiler offers names the first revision that builds it; with an older base its rows are
 # left unpaired, with the reason, rather than failed.
-NEEDS = {'regex_logs': ('d733de9471684fa57315e1d33ed5d6dfacc5ca07', 'std::regex with groups by name')}
+NEEDS = {
+    'regex_logs': ('d733de9471684fa57315e1d33ed5d6dfacc5ca07', 'std::regex with groups by name'),
+    'byte_hash': ('f1f1e9f739564a78c92a8fa8ad0eb93b80d244a8', '`!E` returns and branch-initialized `let`'),
+}
 # Compare spellings without rewriting the sources each compiler actually builds.
 SPELLING = (
     (re.compile(r'->sort(?=\(\s*[^\s)])'), '->sort_by'),
@@ -481,7 +484,10 @@ def report(out, counter_failure=None):
     counters = read_counters(out, results, runs, counter_failure or 'counter phase produced no reading') if runs else {}
     units = {stat: (unit, unit_name) for stat, _, _, unit, unit_name in STATS}
     table_rows, summary, receipt_rows, by_stat = [], [], [], {}
+    cpu_pairs = {}
     for stat, metric, tier, cache, name, samples in lines(results):
+        if stat == 'runtime CPU' and tier == 'release':
+            cpu_pairs[name] = samples
         pairs = [(b[metric], n[metric]) for b, n in samples]
         unit, unit_name = units[stat]
         deltas = [n / b - 1 for b, n in pairs]
@@ -518,6 +524,7 @@ def report(out, counter_failure=None):
         f'end, {min(loads, default=0):.1f}–{max(loads, default=0):.1f} across chunks.',
         *memory_report(list(results.items()), conf.get('bench_mode', 'auto')),
         '## Summary',
+        *([] if failures else inputs.release_cpu_summary(cpu_pairs)),
         table('Stat,Tier,Cache,Rows,Over,Close,Median Δ across rows,Bar',
               [(s['stat'], s['tier'], s['cache'], s['rows'], s['over'], s['close'], f'{s["median_delta"]:+.1%}', s['bar'])
                for s in summary]),

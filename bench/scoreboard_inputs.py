@@ -7,10 +7,11 @@ import os
 from pathlib import Path
 import re
 import shutil
+from statistics import geometric_mean, median
 import subprocess as sp
 
 from build_job import logged_failure
-from common import ROOT, capture
+from common import ROOT, capture, values
 from loc.generate import generate
 from lox.oracle import lox_signature
 from regex_logs.generate import generate as generate_log
@@ -36,7 +37,7 @@ C_LANES = ('clang', 'matched')
 NEEDS_ARCHIVE = ('the Kova via C and matched C lanes need the frozen C reference, a private capture '
                  '(bench/README.md, "Frozen C reference")')
 FROZEN_MAINS = ('sort', 'map', 'lru', 'trees', 'json', 'sieve', 'set')
-# Standalone mains check the same output in every lane and have no frozen graph. A `log` input is generated where
+# Standalone rows check the same output in every lane and have no frozen graph. A `log` input is generated where
 # it is read (generated_log) and checked against its digest.
 STANDALONE_OUTPUTS = {
     'raytrace-main': dict(expected='200 112 5089453943324736248\n', work=200 * 112 * 4),
@@ -49,11 +50,14 @@ STANDALONE_OUTPUTS = {
                             work=500_000, env={'REGEX_LOGS_WORKERS': '1'},
                             log=dict(lines=500_000,
                                      sha256='6c4eb2f5a7fde58f2205a29ced2d5e8de304807c6dfdffba2bcbf99f841bd42c')),
+    **{f'byte_hash/{mode}': dict(kind='timed-checksum', argv=[mode], checksum=12146181511007890542,
+                                work=50 * 5000 * 1024) for mode in ('order', 'shifts')},
 }
+STANDALONE_PACKAGES = {}
+for key in STANDALONE_OUTPUTS:
+    STANDALONE_PACKAGES.setdefault(key.split('/')[0].removesuffix('-main'), []).append(key)
 # Workloads with a live handwritten C runtime target: aim, maximum (Kova CPU / C CPU).
 C_CPU_TARGETS = {'raytrace-main': (1.5, 2.0)}
-STANDALONE_MAINS = tuple(row.removesuffix('-main') for row in STANDALONE_OUTPUTS)
-CHECKSUM_MAINS = (*FROZEN_MAINS, *STANDALONE_MAINS)
 LOX_INPUTS = ('binary_trees', 'equality', 'fib', 'instantiation', 'invocation', 'method_call',
               'properties', 'string_equality', 'trees', 'zoo', 'zoo_batch')
 LOX_ROWS = tuple(f'lox/{name}/{size}' for name in LOX_INPUTS for size in ('smoke', 'full'))
@@ -75,10 +79,11 @@ HANDWRITTEN = {
     'nbody': '34d90512ef5c10b04892bc2c7b78ebae73165fa0d43650242eec2d75d3377122',
     'spectralnorm': '40d8ed83a631a7e5d90df07a6867bc27fcb1f77165fca2ffbd8f8acad8b948c9',
     'mandelbrot': '6973054d2dd44fdac4eab04dc341e7e19f00210429eb8a85edfd26998a09ce49',
+    'byte_hash': '18a967acc97dd7af174004daec606b5267f7b2e927323b09c20090bf344935bf',
 }
 STANDALONE_CFLAGS = ('--no-default-config', '-march=x86-64', '-O2', '-ffp-contract=off', '-lm')
 # Use the baseline ISA even if the local toolchain is configured for a newer CPU.
-PORT_ENV = dict.fromkeys(STANDALONE_MAINS, {
+PORT_ENV = dict.fromkeys(STANDALONE_PACKAGES, {
     'go': {'GOAMD64': 'v1'},
     'rust': {'RUSTFLAGS': '-Ctarget-cpu=x86-64', 'RUSTC_WRAPPER': '', 'RUSTC_WORKSPACE_WRAPPER': ''},
 })
@@ -93,11 +98,36 @@ class NotComparable(ValueError):
 
 def packages():
     """Yield (source directory, executable name, action names), once per build."""
-    for name in CHECKSUM_MAINS:
+    for name in FROZEN_MAINS:
         yield BENCH / name / 'kova', name, [f'{name}-main']
+    for name, keys in STANDALONE_PACKAGES.items():
+        yield BENCH / name / 'kova', name, keys
     yield BENCH / 'lox/kova', 'lox', LOX_ROWS
     yield BENCH / 'loc/kova', 'loc', [f'loc/{case}' for case in LOC]
     yield BENCH / 'text_walks/kova', 'text_walks', [f'text_walks/{mode}' for mode in TEXT_WORK]
+
+
+def release_cpu_summary(pairs):
+    """Paired release CPU, one vote per scoreboard program, not per input or generated build-scale row."""
+    programs = []
+    for _, _, keys in packages():
+        ratios = []
+        for key in keys:
+            if key not in pairs:
+                continue
+            if not pairs[key]:
+                return []  # Don't report a partial comparison after a failed lane.
+            base, new = (values(samples, 'cpu_us') for samples in zip(*pairs[key]))
+            if min(base + new) <= 0:
+                return []
+            ratios.append(median(n / b for b, n in zip(base, new)))
+        if ratios:
+            programs.append(geometric_mean(ratios))
+    if not programs:
+        return []
+    return [f'Release runtime CPU: **{geometric_mean(programs) - 1:+.2%}** '
+            f'(scoreboard programs: {len(programs)}). Geometric mean of the median paired new/base ratios '
+            'within each program, then across programs.']
 
 
 def long_row(key):
@@ -126,9 +156,7 @@ def rounds_note(results, reps):
 def select(only, full):
     """Rows by exact name, or a package's rows in the mode's set: the default leaves out Lox full inputs
     and every LOC tree but the 5,000-file one."""
-    mains = [f'{name}-main' for name in CHECKSUM_MAINS]
-    all_rows = [*mains, *LOX_ROWS,
-                *(f'loc/{key}' for key in LOC), *(f'text_walks/{key}' for key in TEXT_WORK)]
+    all_rows = [key for _, _, keys in packages() for key in keys]
     mode_rows = all_rows if full else [k for k in all_rows if not k.endswith('/full') and
                                        (not k.startswith('loc/') or k == 'loc/5000')]
     if not only:
@@ -197,7 +225,7 @@ def frozen_archive(required=True):
 
 
 def oracle_rows():
-    """The rows the in-tree copy defines: all but the standalone mains, which read nothing frozen."""
+    """The rows the in-tree copy defines: all but the standalone rows, which read nothing frozen."""
     return [k for k in select(None, True) if k not in STANDALONE_OUTPUTS]
 
 
@@ -543,7 +571,7 @@ def port(package, src, lane):
 
 
 def handwritten_flags(name):
-    return STANDALONE_CFLAGS if name in STANDALONE_MAINS else REL_CFLAGS
+    return STANDALONE_CFLAGS if name in STANDALONE_PACKAGES else REL_CFLAGS
 
 
 def handwritten(package, src, host_inputs):
@@ -697,7 +725,7 @@ def generated_log(out, lines, sha256):
 
 def action(out, m, key):
     if key in STANDALONE_OUTPUTS:
-        a = dict(kind='checksum', graph=key, argv=[], **STANDALONE_OUTPUTS[key])
+        a = dict(kind='checksum', graph=key, argv=[]) | STANDALONE_OUTPUTS[key]
         if log := a.pop('log', None):
             a['argv'] = [str(generated_log(out, **log))]
             a['input_sha256'] = log['sha256']
@@ -743,9 +771,9 @@ def oracle(a, lane, output):
             return CHECKSUM_WORK[a['graph'].removesuffix('-main')]
         if lane == 'c-handwritten':
             raise NotComparable(f'C port checksum {text[:80]!r} differs from scoreboard {want!r}')
-    elif a['kind'] == 'text':
+    elif a['kind'] in ('text', 'timed-checksum'):
         if re.fullmatch(fr"{a['checksum']} [0-9]+\n", text):
-            return TEXT_WORK[a['argv'][0]]
+            return TEXT_WORK[a['argv'][0]] if a['kind'] == 'text' else a['work']
     elif a['kind'] == 'loc':
         if text == a['expected']:
             total = next(row.split('\t') for row in text.splitlines() if row.startswith('Total\t'))

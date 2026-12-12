@@ -384,7 +384,7 @@ def diff(previous, data, key, lanes):
         if 'input_sha256' in a:
             del a['argv']  # Same digest, different extraction directory.
         # The capture, by the archive's digest: the archive's manifest and its in-tree copy define the same rows.
-        capture = (prep['frozen'] or {}).get('archive') if a.get('kind') != 'checksum' else None
+        capture = None if key in inputs.STANDALONE_OUTPUTS else (prep['frozen'] or {}).get('archive')
         return receipt['mode'], a, capture, prep['tools']['cpu'], prep['tools'].get('cpu_policy')
 
     if comparable(previous) != comparable(data):
@@ -401,6 +401,7 @@ def report(data, previous):
     conf, prep, results = (data[k] for k in ('config', 'prepare', 'results'))
     headline, instrument, failures, static, aux, pairs, differences, excluded = [], [], [], [], [], [], [], []
     noisy, live, dates, drift = [], [], set(), []
+    cpu_pairs = {}
     limit = NOISY_FULL if conf['full'] else NOISY
     previous = previous or {}
     build_tables, build_notes = build_cost.report(data, previous)
@@ -418,6 +419,8 @@ def report(data, previous):
         cached = {lane: rows[key] for lane, rows in pkg['cached'].items()}
         series = {**{lane: chosen(r, lane, conf['reps']) for lane in pkg['lanes']},
                   **{lane: entry['samples'] for lane, entry in cached.items()}}
+        if conf.get('pair'):
+            cpu_pairs[key] = list(zip(series.get('base', []), series.get('native', [])))
         def relative(lane, metric):
             return ratio(median_of(series.get('native'), metric), median_of(series[lane], metric)) if lane != 'native' else '—'
         head_rows = []
@@ -492,6 +495,7 @@ def report(data, previous):
         f"Checkout `{prep['git']}` · mode `{data['mode']}` · {len(results)} runtime actions"
         + ''.join(f' · {x}' for x in (rounds, builds) if x) + f" · timing {data.get('timing_s', '—')} s."
         + (' Test jobs held during timing.' if conf.get('hold_tests') else ''),
+        *(inputs.release_cpu_summary(cpu_pairs) if cpu_pairs and cpu_pairs.keys() == prep['rows'].keys() else []),
         *([f"Lanes marked cached are read from `bench/results/latest.json.gz` (measured {', '.join(sorted(dates))}); "
            'ratios set this run\'s native medians against them.'] if dates else []),
         *([] if conf['smoke'] else memory_report(list(chunks(data)), conf.get('bench_mode', 'auto'))),

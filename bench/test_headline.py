@@ -76,7 +76,7 @@ def receipt():
 
 
 class HeadlineTest(unittest.TestCase):
-    def test_rows_are_the_workloads_with_a_handwritten_c_port(self):
+    def test_rows_are_the_single_input_workloads_with_a_handwritten_c_port(self):
         self.assertEqual(headline.ROWS, ('sort-main', 'map-main', 'lru-main', 'trees-main', 'sieve-main',
                                          'raytrace-main', 'nbody-main', 'spectralnorm-main', 'mandelbrot-main'))
 
@@ -94,8 +94,8 @@ class HeadlineTest(unittest.TestCase):
 
     def test_figures_rows_and_host(self):
         text = headline.render(receipt())
-        self.assertIn('on the 2 workloads written in all four languages: `nbody-main`, `sort-main`. These are all the '
-                      'workloads with a hand-written C port; the set follows from which ports exist', text)
+        self.assertIn('on all 2 single-input workloads with a hand-written C port: `nbody-main`, `sort-main`. '
+                      'Every table uses this set, chosen by which ports exist, not by any result.', text)
         self.assertIn('CPU time (user plus system, not wall time)', text)
         # Each cell: the median and its ratio to Kova's, Kova 1×; the lowest value of a row bold, ties included; the
         # median row the median of each lane's ratios, the lowest bold.
@@ -353,8 +353,8 @@ class HeadlineRunTest(unittest.TestCase):
             ('--pair', sys.executable): dict(common_conf, pair=sys.executable, only=board.inputs.select(None, False),
                                              full=False, quiet=False, cached=False, reps=5, build_reps=5),
         }
-        self.assertEqual(len(expected[('--full',)]['only']), 41)
-        self.assertEqual(len(expected[()]['only']), 27)
+        self.assertEqual(len(expected[('--full',)]['only']), 43)
+        self.assertEqual(len(expected[()]['only']), 29)
         for opts, want in expected.items():
             with self.subTest(opts=opts), TemporaryDirectory() as d, \
                     mock.patch.object(board, 'run_timing', return_value=0):

@@ -146,7 +146,7 @@ Full single-task, release-build, step-by-step numbers, fairness notes, and repro
 
 Kova compiles straight to native code with its own backend and linker.
 
-Across all 9 workloads with a hand-written C port (`sort`, `map`, `lru`, `trees`, `sieve`, `raytrace`, `nbody`, `spectralnorm`, `mandelbrot`), release builds (`kova build --release`) are within ~4% of hand-written C (`clang -O2`) on the median workload:
+Across all 9 single-input workloads with a hand-written C port (`sort`, `map`, `lru`, `trees`, `sieve`, `raytrace`, `nbody`, `spectralnorm`, `mandelbrot`), release builds (`kova build --release`) are within ~4% of hand-written C (`clang -O2`) on the median workload:
 
 | Median of 9 workloads | Kova | C | Rust | Go |
 | --- | --- | --- | --- | --- |

@@ -145,10 +145,11 @@ class ScoreboardTest(unittest.TestCase):
 
     def test_inventory(self):
         rows = inputs.select(None, True)
-        self.assertEqual(len(rows), 41)
+        self.assertEqual(len(rows), 43)
         quick = inputs.select(None, False)
-        self.assertEqual(len(quick), 27)
-        standalone = {'raytrace-main', 'nbody-main', 'spectralnorm-main', 'mandelbrot-main', 'regex_logs-main'}
+        self.assertEqual(len(quick), 29)
+        standalone = {'raytrace-main', 'nbody-main', 'spectralnorm-main', 'mandelbrot-main', 'regex_logs-main',
+                      'byte_hash/order', 'byte_hash/shifts'}
         self.assertTrue(standalone <= set(quick))
         self.assertTrue(standalone.isdisjoint(core_llvm.ROWS))
         self.assertEqual([k for k in quick if k.startswith('loc/')], ['loc/5000'])
@@ -203,7 +204,7 @@ class ScoreboardTest(unittest.TestCase):
                 prep = board.prepare(Path(d) / ('pair' if pair else 'live'), dict(conf, pair=pair))
                 self.assertIsNone(prep['frozen'])
                 self.assertEqual(set(prep['rows']), set(inputs.STANDALONE_OUTPUTS))
-                for name in inputs.STANDALONE_MAINS:
+                for name in inputs.STANDALONE_PACKAGES:
                     lanes = prep['packages'][name]['lanes']
                     ports = ['c-handwritten', 'go', 'rust'] if name in inputs.HANDWRITTEN else ['go', 'rust']
                     self.assertEqual(list(lanes), ['native', 'base'] if pair else ['native', *ports])
@@ -285,6 +286,20 @@ class ScoreboardTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'failed checksum oracle'):
                     inputs.oracle(row, 'c-handwritten', output[:-1])
 
+    def test_byte_hash_modes_share_a_package_and_check_only_the_checksum(self):
+        keys = ['byte_hash/order', 'byte_hash/shifts']
+        self.assertEqual([rows for _, name, rows in inputs.packages() if name == 'byte_hash'], [keys])
+        self.assertEqual(inputs.select(['byte_hash'], False), keys)
+        for key in keys:
+            row = inputs.action(None, None, key)
+            self.assertEqual(row['argv'], [key.split('/')[1]])
+            for nanos in (0, 345678):
+                output = f'12146181511007890542 {nanos}\n'.encode()
+                self.assertEqual(inputs.oracle(row, 'native', output), 256_000_000)
+            for bad in (b'12146181511007890543 0\n', b'12146181511007890542 0\nextra\n'):
+                with self.assertRaises(ValueError):
+                    inputs.oracle(row, 'c-handwritten', bad)
+
     def test_text_oracles_reject_one_fewer_step(self):
         for name, output in (
             ('nbody-main', b'-0.169075164\n-0.169083161\n'),
@@ -333,7 +348,7 @@ class ScoreboardTest(unittest.TestCase):
     def test_standalone_ports_build_for_the_x86_64_baseline(self):
         with (TemporaryDirectory() as d, mock.patch.object(inputs, 'logged') as logged,
               mock.patch.object(inputs, 'binary'), mock.patch.object(inputs, 'verify_host')):
-            for name in inputs.STANDALONE_MAINS:
+            for name in inputs.STANDALONE_PACKAGES:
                 package = Path(d) / name
                 package.mkdir()
                 src = inputs.BENCH / name
@@ -516,6 +531,35 @@ class ScoreboardTest(unittest.TestCase):
         new['mode'] = 'quiet'
         self.assertEqual(board.diff(old, new, 'r', ['native']),
                          [('r', '—', 'different mode, fixture or CPU configuration', '—', '—')])
+
+    def test_standalone_receipt_comparison_ignores_other_packages_frozen_inputs(self):
+        key = 'byte_hash/shifts'
+        sample = dict(series=0, round=0, lane='native', cpu_us=100)
+        old = dict(mode='shared', config={'reps': 1},
+                   prepare=dict(rows={key: inputs.action(None, None, key)}, frozen=None, tools={'cpu': 'same'}),
+                   results={key: dict(samples=[sample], spread=[{}], errors={})})
+        mixed = deepcopy(old)
+        mixed['prepare']['frozen'] = {'archive': 'used by another package'}
+        self.assertEqual(board.diff(old, mixed, key, ['native'])[0][2], '+0.00%')
+
+    def test_paired_cpu_weights_programs_once(self):
+        # Hash: sqrt(1 * 6.25) = 2.5. With sort unchanged: sqrt(2.5), not the cube root of 6.25.
+        prep = dict(git='abc', rows={}, packages={}, build_rows={})
+        results = {}
+        for key, cpu in [('byte_hash/order', 100), ('byte_hash/shifts', 625), ('sort-main', 100)]:
+            name = key.split('/')[0].removesuffix('-main')
+            prep['rows'][key] = dict(package=name, kind='timed-checksum' if name == 'byte_hash' else 'quiet')
+            prep['packages'][name] = dict(errors={}, excluded={}, lanes={'native': {}, 'base': {}},
+                                          cached={}, live={}, drift={})
+            base = dict(series=0, round=0, lane='base', cpu_us=100, max_rss_kib=1, wall_ns=1, work=1,
+                        **dict.fromkeys(board.EVENTS, 1))
+            results[key] = dict(samples=[base, dict(base, lane='native', cpu_us=cpu)], spread=[{}],
+                                checks={}, errors={}, excluded={})
+        data = dict(config=dict(reps=1, build_reps=1, full=False, smoke=False, pair='base'),
+                    prepare=prep, results=results, mode='pair')
+        self.assertIn('Release runtime CPU: **+58.11%**', board.report(data, None))
+        results['byte_hash/shifts']['errors']['native'] = 'bad oracle'
+        self.assertNotIn('Release runtime CPU:', board.report(data, None))
 
     def test_resource_fields_and_headline_ratios(self):
         with TemporaryDirectory() as d:

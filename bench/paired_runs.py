@@ -47,7 +47,8 @@ def packages(out, rows, bench=inputs.BENCH, write=None):
 
 def plan_actions(out, rows):
     """Runtime action, oracle and pinned hash seed per row; the seed launcher, if any row needs one."""
-    external = [key for key in rows if key not in SCALE and not key.endswith('-main')]
+    frozen = set(inputs.oracle_rows())
+    external = [key for key in rows if key in frozen and not key.endswith('-main')]
     # Hash-table rows must see the same hash seed, not merely the same keys.
     hashed = {'map-main', 'lru-main', 'set-main'} & set(rows)
     fixtures = [*external, *sorted(hashed)]
@@ -57,7 +58,7 @@ def plan_actions(out, rows):
     for row in rows:
         if row in SCALE:
             action = {'kind': 'scale', 'argv': []}
-        elif row.endswith('-main') and row not in inputs.STANDALONE_OUTPUTS:
+        elif row in frozen and row.endswith('-main'):
             # The frozen Kova mains assert the checksum inside the program.
             action = {'kind': 'quiet', 'argv': [], 'graph': row}
         else:
@@ -80,13 +81,14 @@ def runtime_command(item, launcher, exe, log, **evidence):
 
 
 def check_output(item, label, exe, log, stdout, score):
+    """Return the scale score to match on later runs, or the work verified by the scoreboard oracle."""
     action = item['action']
     if action['kind'] == 'scale':
         if not re.fullmatch(rb'\d+\n', stdout) or score not in (None, stdout):
             raise ValueError(f'{exe}: scale score {stdout!r} differs from {score!r}')
         score = stdout
     else:
-        inputs.oracle(action, label, stdout)
+        score = inputs.oracle(action, label, stdout)
     inputs.verify_seed(item['seed'], log)
     return score
 
@@ -112,5 +114,7 @@ def run_pairs(name, item, launcher, pairs, labels):
             if user + sys_cpu <= 0 or rss <= 0:
                 raise ValueError(f'invalid resource usage in {evidence}')
             times[i] = {'cpu_us': user + sys_cpu, 'rss_kib': rss}
+            if action.get('benchmark') == 'zoo_batch':
+                times[i].update(variable_work=True, work=score)
         samples.append(times)
     return samples

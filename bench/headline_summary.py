@@ -10,8 +10,8 @@ from common import chosen, memory, stalls, uptime
 from references import cpu_model
 import scoreboard_inputs as inputs
 
-# Every workload with a qualified hand-written C port: the figures compare Kova with C on exactly these.
-ROWS = tuple(f'{name}-main' for name in inputs.CHECKSUM_MAINS if name in inputs.HANDWRITTEN)
+# One row per workload: the single-input programs with a qualified hand-written C port.
+ROWS = tuple(keys[0] for _, name, keys in inputs.packages() if len(keys) == 1 and name in inputs.HANDWRITTEN)
 LANES = ('native', 'c-handwritten', 'rust', 'go')
 NAMES = {'native': 'Kova', 'c-handwritten': 'C', 'rust': 'Rust', 'go': 'Go'}
 REPS = 3  # median of three rejects one outlier; the full run's per-row spread is mostly 1-4%
@@ -383,9 +383,9 @@ def render(data):
              f'**Date:** {data["date"][:10]} · **Benchmark checkout:** `{prep["git"]}` · **Compiler:** {compiler} · '
              f'**Host:** {cpu_model(tools)} ({kernel[0]} {kernel[1]}), {machine}.',
              f'CPU time (user plus system, not wall time) and peak memory of the same programs in Kova and in '
-             f'hand-written C, Rust and Go, on the {len(every)} workloads written in all four languages: '
-             f'{rows_text(every, None)}. These are all the workloads with a hand-written C port; the set follows from '
-             'which ports exist, not from any result, and every table uses it. The full results (`bench/RESULTS.md`) '
+             f'hand-written C, Rust and Go, on all {len(every)} single-input workloads with a hand-written C port: '
+             f'{rows_text(every, None)}. Every table uses this set, chosen by which ports exist, not by any result. '
+             'The full results (`bench/RESULTS.md`) '
              'also compare Kova with Rust and Go on workloads that have no C port.',
              'Every program was built '
              + ('and its output checked once in this session, without timing.' if smoke else

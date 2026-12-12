@@ -48,7 +48,9 @@ class TargetsTest(unittest.TestCase):
         self.assertTrue({'lox/fib/full', 'loc/200000', 'loc/zig-lib', 'regex_logs-main'} <= set(targets.FULL_ROWS))
         self.assertFalse({'set-main', 'text_walks/words', 'lox/fib/full', 'loc/200000'} & set(targets.ROWS))
         self.assertFalse([k for k in targets.FULL_ROWS if k == 'set-main' or k.startswith('text_walks/')])
-        self.assertEqual(len(targets.FULL_ROWS), 37)
+        self.assertTrue({'byte_hash/order', 'byte_hash/shifts'} <= set(targets.ROWS))
+        self.assertEqual(targets.BUILDS.count('byte_hash'), 1)
+        self.assertEqual(len(targets.FULL_ROWS), 39)
 
     def test_row_warms_each_lane_then_rotates_and_repeats_over_spread(self):
         calls, cpu = [], iter([100, 100, 100, 100, 110, 100, 100, 100, 100, 100, 100, 100])
