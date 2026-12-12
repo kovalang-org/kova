@@ -2385,6 +2385,43 @@ const Translate = struct {
         try t.bulkRun(.memmove, target.repr.lane, source.repr.lane, bytes);
     }
 
+    /// `ptr::copy(dst, src)`: the slice's bytes copied to or from the pointer, overlap
+    /// allowed. An empty slice copies nothing, from any pointer; a null pointer with a
+    /// nonempty one panics.
+    fn copyItems(t: *Translate, x: @FieldType(C.Expr.Kind, "ptr_copy_items")) Error!void {
+        var run: ?D.Run = null;
+        var pointer: G.Value = undefined;
+        for (x.args) |a| switch (a) {
+            .items => |e| run = try t.runOf(try t.expr(e)),
+            .pointer => |e| pointer = try V.cPointerLane(&t.g, try t.expr(e)),
+            else => unreachable,
+        };
+        if (t.g.current == null) return;
+        const items = run.?;
+        const out = x.args[0] == .items;
+        const size = try t.g.emit(G.word, .{ .iconst = items.layout.stride.? });
+        const bytes = try t.g.emit(G.word, .{ .arithmetic = .{ .op = .mul, .operands = .{ items.count, size } } });
+        const zero = try t.g.emit(G.word, .{ .iconst = 0 });
+        const empty = try t.g.emit(.bool_, .{ .compare = .{ .op = .eq, .operands = .{ bytes, zero } } });
+        const work = try t.g.block();
+        const done = try t.g.block();
+        t.g.end(.{ .branch = .{ .cond = empty, .yes = done, .no = work } });
+        t.g.begin(work);
+        const nil = try t.g.emit(.ptr, .pnull);
+        const missing = try t.g.emit(.bool_, .{ .compare = .{ .op = .eq, .operands = .{ pointer, nil } } });
+        const fail = try t.g.block();
+        const copy = try t.g.block();
+        t.g.end(.{ .branch = .{ .cond = missing, .yes = fail, .no = copy } });
+        t.g.begin(fail);
+        t.g.end(.{ .panic = .{ .site = site(x.loc), .reason = .{ .message = if (out) "ptr::copy cannot fill a nonempty slice from null" else "ptr::copy cannot copy a nonempty slice to null" } } });
+        t.g.begin(copy);
+        try t.accessLine(&x.loc);
+        const args = try t.g.a.dupe(G.Value, if (out) &.{ items.items, pointer, bytes } else &.{ pointer, items.items, bytes });
+        try t.g.effect(.{ .runtime_call = .{ .callee = .memmove, .args = args } });
+        t.g.end(.{ .jump = .{ .to = done } });
+        t.g.begin(done);
+    }
+
     fn tryFillBytes(t: *Translate, x: @FieldType(C.Expr.Kind, "ptr_try_fill_bytes")) Error!G.Value {
         const dest = try t.operandLane(x.ptr);
         const count = try t.operandLane(x.count);
@@ -3172,6 +3209,10 @@ const Translate = struct {
                 const home = try V.reserve(&t.g, layout.?);
                 try t.g.effect(.{ .runtime_call = .{ .callee = .read_c_string, .args = try t.g.a.dupe(G.Value, &.{ home, pointer }) } });
                 break :blk .{ .object = .{ .address = home } };
+            },
+            .ptr_copy_items => |op| blk: {
+                try t.copyItems(op);
+                break :blk .unit;
             },
             .ptr_read_bytes => |op| blk: {
                 const pointer = try V.cPointerLane(&t.g, try t.expr(op.ptr));

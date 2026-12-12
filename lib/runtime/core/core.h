@@ -273,7 +273,7 @@ KOVA_RT_COLD kova_index_fail(size_t i, size_t len, const char *at) {
     kova_panic(reason, at);
 }
 
-// `ptr::copy(to, from, count)`, `std`'s own: `n` bytes, `count` items, from `from` to `to`,
+// `ptr::move_items(to, from, count)`, `std`'s own: `n` bytes, `count` items, from `from` to `to`,
 // which may overlap. None skips the call: C's `memmove` takes no null pointer, an empty
 // list's, even for no bytes.
 KOVA_FN void kova_copy(void *to, const void *from, size_t n) {

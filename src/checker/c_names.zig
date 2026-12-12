@@ -342,6 +342,7 @@ fn callOf(c: *Checker, e: *const ast.Expr, h: *c_header.Header, name: []const u8
     const each = try c.arena.alloc(Param, args.len);
     for (each, 0..) |*p, k| p.* = if (k < params.len) params[k] else .extra;
     const checked = try c.cArgs(e, try c.print("c::{s}", .{name}), each, args) orelse return null;
+    if (try @import("ptr_copy.zig").memcpy(c, e, name, checked)) return null;
     try c.table.list.useCName(h, name, true);
     c.foreignCall(e.start, name);
     return try c.new(ret, .{ .c_call = .{ .name = try externName(c.arena, h, name), .args = checked } });

@@ -1803,7 +1803,7 @@ pub fn errorViewBase(facts: *const F.Body, operand: F.OccId) ?union(enum) { loca
 }
 
 const ExprTag = std.meta.Tag(C.Expr.Kind);
-const exprs = std.EnumSet(ExprTag).initMany(&.{ .int, .float, .neg, .bits_convert, .bool, .local, .not, .binary, .call, .array_lit, .borrowed_items, .dyn, .upcast, .list_index, .c_function, .c_call, .c_pointer_call, .c_zero, .string, .struct_lit, .field, .null, .wrap, .payload, .ref, .place_bound, .ptr_null, .ptr_read_string, .ptr_read_bytes, .as_void, .ptr_resize, .ptr_add, .ptr_drops, .ptr_try_fill_bytes, .clone, .moved, .taken, .taken_from, .convert, .interp, .anon, .func, .as_slice, .borrowed_slice, .ptr_of, .ptr_at, .ptr_read, .array_filled, .bit_not, .wrap_convert, .hash, .default, .variant, .error_of, .ok, .fail, .select, .@"try", .str_bytes, .own_items, .format, .list_str, .str_len, .str_slice, .list_slice, .array_slice, .bytes_str, .parse, .checked_convert });
+const exprs = std.EnumSet(ExprTag).initMany(&.{ .int, .float, .neg, .bits_convert, .bool, .local, .not, .binary, .call, .array_lit, .borrowed_items, .dyn, .upcast, .list_index, .c_function, .c_call, .c_pointer_call, .c_zero, .string, .struct_lit, .field, .null, .wrap, .payload, .ref, .place_bound, .ptr_null, .ptr_read_string, .ptr_read_bytes, .ptr_copy_items, .as_void, .ptr_resize, .ptr_add, .ptr_drops, .ptr_try_fill_bytes, .clone, .moved, .taken, .taken_from, .convert, .interp, .anon, .func, .as_slice, .borrowed_slice, .ptr_of, .ptr_at, .ptr_read, .array_filled, .bit_not, .wrap_convert, .hash, .default, .variant, .error_of, .ok, .fail, .select, .@"try", .str_bytes, .own_items, .format, .list_str, .str_len, .str_slice, .list_slice, .array_slice, .bytes_str, .parse, .checked_convert });
 /// Checked vector types select a lane-wise recipe, never a scalar key comparison.
 pub fn vectorOperator(op: C.BinOp, ty: C.Type) ?Intrinsic.Operator {
     if (!ty.isLanes()) return null;
@@ -2235,7 +2235,7 @@ const Scan = struct {
         const payload: *const C.Expr.Kind = &x.kind;
         const tag: ExprTag = payload.*;
         switch (tag) {
-            .ptr_of, .ptr_add, .ptr_at, .ptr_read, .ptr_read_string, .ptr_read_bytes, .ptr_try_fill_bytes => s.noteRawPointer(),
+            .ptr_of, .ptr_add, .ptr_at, .ptr_read, .ptr_read_string, .ptr_read_bytes, .ptr_copy_items, .ptr_try_fill_bytes => s.noteRawPointer(),
             else => {},
         }
         const fact = if (tag == .c_function) null else s.cursor.body.value(id);
@@ -2321,6 +2321,17 @@ const Scan = struct {
             .c_call => {
                 const foreign_call = payload.c_call;
                 try s.foreignCall(id, w, try s.imported(id, x.location(), foreign_call.name, try callTypes(s.plan.a, s.cursor.body, id, foreign_call.args)), foreign_call.args);
+                return;
+            },
+            // The slice and the pointer as a C call takes them; the copy is `memmove`.
+            .ptr_copy_items => {
+                const copy = payload.ptr_copy_items;
+                for (copy.args, 0..) |arg, i| if (arg == .items) {
+                    const row = s.cursor.body.boundaryAt(id, @intCast(i)) orelse break;
+                    const run = D.layout(s.plan.module.types, s.cursor.body.value(row.input).?.type);
+                    if (run == null or run.?.stride == null) try s.gap(id, "ptr::copy item layout");
+                };
+                try s.foreignCall(id, w, null, copy.args);
                 return;
             },
             .c_pointer_call => {

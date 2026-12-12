@@ -1344,7 +1344,7 @@ pub const Stmt = union(enum) {
     ptr_write: struct { ptr: *Expr, value: *Expr },
     /// `ptr::free(ptr)`: the allocation `ptr` points to is freed, and nothing in it dropped.
     ptr_free: *Expr,
-    /// `ptr::copy(to, from, count)`: the `count` items `from` points to are copied over the
+    /// `ptr::move_items(to, from, count)`: the `count` items `from` points to are copied over the
     /// `count` that `to` points to, bit for bit, as C's `memmove`, so the two may overlap;
     /// nothing is dropped or cloned.
     ptr_copy: struct { to: *Expr, from: *Expr, count: *Expr },
@@ -2010,6 +2010,13 @@ pub const Expr = struct {
         ptr_read_string: *Expr,
         /// A `List<u8>` copied from `count` bytes at `ptr`.
         ptr_read_bytes: struct { ptr: *Expr, count: *Expr, loc: Loc },
+        /// `ptr::copy(dst, src)`, of type `void`: the items of a slice copied to or from the
+        /// place a raw pointer points to, bit for bit, as C's `memmove`, so the two may
+        /// overlap. `args` are the two as written, destination first: one `.items`, the
+        /// slice (borrowed with `mut` where it is the destination), and one `.pointer`, a
+        /// `Ptr<T>` or `?Ptr<T>` (`AnyPtr` for a byte slice). The count is the slice's; a null
+        /// pointer with a nonempty slice panics at `loc`.
+        ptr_copy_items: struct { args: []const CArg, loc: Loc },
         /// `ptr::resize(ptr, count)`: the allocation `ptr` points to, or none for a null one,
         /// moved to one with room for `count` items; out of memory panics at `loc`.
         ptr_resize: struct { ptr: *Expr, count: *Expr, loc: Loc },

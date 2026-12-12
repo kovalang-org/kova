@@ -475,7 +475,7 @@ fn borrowPlace(c: *Checker, e: *const ast.Expr, callee: []const u8, what: []cons
 
 /// The type of the place `e` names, a local or a field of one, as declared (of an enum, a
 /// field of the variant its arm narrows it to); null for another expression.
-fn pathType(c: *Checker, e: *const ast.Expr) !?Type {
+pub fn pathType(c: *Checker, e: *const ast.Expr) !?Type {
     const p = try c.pathOf(stripParens(e));
     var t = c.locals.items[p.local orelse return null].type;
     for (p.fields, 0..) |name, j| {

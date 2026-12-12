@@ -4,8 +4,9 @@
 //! a local returned); a handle's pointer given where what it points to may change, a change
 //! of the handle (`changes`); an `AnyPtr` where another pointer is wanted
 //! (`voidBack`); and the forms other languages write to follow a pointer, `*p`, `p.*`,
-//! `p.add(i)`, `p[i]`, `p + i`. The functions only `std`'s own source calls, its lowest
-//! layer, are `calls.zig`'s `ptrCall`; a package that calls one is told so here.
+//! `p.add(i)`, `p[i]`, `p + i`. `ptr::copy` is `ptr_copy.zig`'s. The functions only `std`'s
+//! own source calls, its lowest layer, are `calls.zig`'s `ptrCall`; a package that calls one
+//! is told so here.
 
 const std = @import("std");
 const ast = @import("../ast.zig");
@@ -18,6 +19,7 @@ const stripParens = @import("helpers.zig").stripParens;
 const Modules = @import("tables.zig").Modules;
 const How = @import("views.zig").How;
 const handlePointer = @import("helpers.zig").handlePointer;
+const ptr_copy = @import("ptr_copy.zig");
 const holdsPointer = @import("helpers.zig").holdsPointer;
 
 /// What `Checker` holds about raw pointers: `c.pointers`.
@@ -374,15 +376,16 @@ fn cast(c: *Checker, e: *const ast.Expr, arg: *const ast.Expr, want: ?Type) !*C.
 }
 
 /// The functions of `std::ptr` a package calls, for a fix.
-pub const package_forms = "a package's are `ptr::read(p)`, `ptr::write(p, x)`, `ptr::add(p, i)`, `ptr::of(place)` or `ptr::of(mut place)`, `ptr::read_string(p)`, `ptr::read_bytes(p, n)`, `ptr::cast(p)`, and `ptr::call(f, …)` of a C function pointer";
+pub const package_forms = "a package's are `ptr::read(p)`, `ptr::write(p, x)`, `ptr::copy(mut buf, p)` and `ptr::copy(p, items)`, `ptr::add(p, i)`, `ptr::of(place)` or `ptr::of(mut place)`, `ptr::read_string(p)`, `ptr::read_bytes(p, n)`, `ptr::cast(p)`, and `ptr::call(f, …)` of a C function pointer";
 
-const Name = enum { read, write, add, of, read_string, read_bytes, cast };
+const Name = enum { read, write, copy, add, of, read_string, read_bytes, cast };
 
 const Form = struct { name: Name, form: []const u8, count: usize };
 
 const forms = [_]Form{
     .{ .name = .read, .form = "ptr::read(p)", .count = 1 },
     .{ .name = .write, .form = "ptr::write(p, x)", .count = 2 },
+    .{ .name = .copy, .form = "ptr::copy(mut buf, p)", .count = 2 },
     .{ .name = .add, .form = "ptr::add(p, i)", .count = 2 },
     .{ .name = .of, .form = "ptr::of(place)", .count = 1 },
     .{ .name = .cast, .form = "let typed: ?Ptr<u8> = ptr::cast(p)", .count = 1 },
@@ -399,7 +402,7 @@ const std_only = [_]struct { name: []const u8, form: []const u8 = "", note: []co
     .{ .name = "resize" },
     .{ .name = "sub" },
     .{ .name = "free", .fix = "memory C allocated is freed by C, as `c::free(p)`" },
-    .{ .name = "copy" },
+    .{ .name = "move_items", .fix = "a package copies plain data between a slice and the memory a raw pointer points to with `ptr::copy(mut buf, p)` or `ptr::copy(p, items)`, the slice giving the count; between two of C's buffers, with C's `memmove`" },
     .{ .name = "drops" },
     .{ .name = "try_fill_bytes", .fix = "make a filled list with `List<T>.filled(n, value)`, or write to existing memory one item at a time with `ptr::write`" },
     .{ .name = "move_out", .form = "ptr::read({0s})", .note = ", which copies plain data; a value that owns is taken with a parameter mode, `x: own T`" },
@@ -444,6 +447,7 @@ fn formOf(c: *Checker, e: *const ast.Expr) !?Form {
         try c.report(written.name.start, "unknown-function", try c.print("`std::ptr` has no function `{s}`", .{name}), package_forms);
         return null;
     };
+    if (form.name == .read and written.args.len == 2 and try ptr_copy.readInto(c, e)) return null;
     if (written.args.len != form.count) {
         for (written.args) |a| try c.argAlone(a);
         try c.report(e.start, "argument-count", try c.print("`ptr::{s}` takes {d} value{s}, but is given {d}", .{ name, form.count, if (form.count == 1) "" else "s", written.args.len }), try c.print("write `{s}`", .{form.form}));
@@ -496,9 +500,9 @@ pub fn call(c: *Checker, e: *const ast.Expr, want: ?Type) !*C.Expr {
             return c.new(Type.string.optional(), .{ .ptr_read_string = p });
         },
         .of => return addressOf(c, e, args[0], want),
-        .write => {
+        .write, .copy => {
             for (args) |a| try c.argAlone(a);
-            try c.report(e.start, "operand-type", "`ptr::write` gives no value", "call it on a line of its own");
+            try c.report(e.start, "operand-type", try c.print("`ptr::{s}` gives no value", .{@tagName(form.name)}), "call it on a line of its own");
             return c.err_expr;
         },
     }
@@ -538,6 +542,11 @@ pub fn stmt(c: *Checker, e: *const ast.Expr) !?C.Stmt {
         if (v.location() == null) v.origin = try c.loc(e.start).save(c.arena);
         return .{ .eval = v };
     }
+    if (std.mem.eql(u8, e.kind.path_call.name.text, "copy")) {
+        const v = try ptr_copy.copy(c, e) orelse return null;
+        v.origin = try c.loc(e.start).save(c.arena);
+        return .{ .eval = v };
+    }
     if (!std.mem.eql(u8, e.kind.path_call.name.text, "write")) {
         const v = try call(c, e, null);
         if (v.type != .err) try c.unusedValue(e);
@@ -557,6 +566,7 @@ pub fn stmt(c: *Checker, e: *const ast.Expr) !?C.Stmt {
     const v = try c.expr(args[1], to);
     if (v.type == .err) return null;
     if (v.type != to) {
+        if (try ptr_copy.writeRun(c, e, v, to)) return null;
         try c.report(args[1].start, "type-mismatch", try c.print("`{s}` points to {f}, and `{s}` is {f}", .{ c.source(args[0]), diag.an(try c.tn(to)), c.source(args[1]), diag.an(try c.tn(v.type)) }), "write a value of the type the pointer points to");
         return null;
     }
@@ -608,7 +618,7 @@ fn sized(c: *Checker, e: *const ast.Expr, arg: *const ast.Expr, to: Type, name: 
 /// Whether what `arg` points to, `to`, is plain data with a size, which `ptr::read` and
 /// `ptr::write` copy, at `e`. Reports it if not: a type that owns would have two owners. In
 /// `std`'s own source the fix is the function that moves it, `ptr::move_out` or `move_in`.
-fn copies(c: *Checker, e: *const ast.Expr, arg: *const ast.Expr, to: Type, name: []const u8) !bool {
+pub fn copies(c: *Checker, e: *const ast.Expr, arg: *const ast.Expr, to: Type, name: []const u8) !bool {
     if (!try sized(c, e, arg, to, name)) return false;
     if (c.isPlain(to)) return true;
     const t = try c.tn(to);
@@ -618,6 +628,12 @@ fn copies(c: *Checker, e: *const ast.Expr, arg: *const ast.Expr, to: Type, name:
     else
         try c.print("{f} owns what it holds", .{diag.an(t)});
     const read = std.mem.eql(u8, name, "read");
+    if (std.mem.eql(u8, name, "copy")) {
+        const message = try c.print("`ptr::copy` copies items bit for bit, and {s}: a second owner would free it twice", .{what});
+        const fix = if (c.src.in_std) "move items that own between two raw pointers with `ptr::move_items(to, from, count)`" else "copy only plain data through a pointer; build a list of values that own in the program, each with `.clone()`";
+        try c.report(e.start, "pointer-owner", message, fix);
+        return false;
+    }
     const verb = if (read) "copies what it points to" else "copies a value there";
     if (c.src.in_std) {
         const written = e.kind.path_call;

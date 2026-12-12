@@ -2717,7 +2717,7 @@ pub fn ptrCall(c: *Checker, e: *const ast.Expr, want: ?Type) !*C.Expr {
         .{ .name = "resize", .form = "ptr::resize(p, count)" },
         .{ .name = "sub", .form = "ptr::sub(p, i)" },
         .{ .name = "free", .form = "ptr::free(p)" },
-        .{ .name = "copy", .form = "ptr::copy(to, from, count)" },
+        .{ .name = "move_items", .form = "ptr::move_items(to, from, count)" },
         .{ .name = "drops", .form = "ptr::drops(p)" },
         .{ .name = "try_fill_bytes", .form = "ptr::try_fill_bytes(p, count, value)" },
     };
@@ -2725,10 +2725,10 @@ pub fn ptrCall(c: *Checker, e: *const ast.Expr, want: ?Type) !*C.Expr {
         if (std.mem.eql(u8, f.name, name)) break f;
     } else {
         for (args) |a| try c.argAlone(a);
-        try c.report(call.name.start, "unknown-function", try c.print("`std::ptr` has no function `{s}`", .{name}), "the functions of `std::ptr` are `read`, `write`, `add`, `of`, `read_string`, `read_bytes`, `cast` and `call`, and `std`'s own `nowhere`, `item`, `move_out`, `move_in`, `resize`, `sub`, `free`, `copy`, `drops` and `try_fill_bytes`");
+        try c.report(call.name.start, "unknown-function", try c.print("`std::ptr` has no function `{s}`", .{name}), "the functions of `std::ptr` are `read`, `write`, `copy`, `add`, `of`, `read_string`, `read_bytes`, `cast` and `call`, and `std`'s own `nowhere`, `item`, `move_out`, `move_in`, `move_items`, `resize`, `sub`, `free`, `drops` and `try_fill_bytes`");
         return c.err_expr;
     };
-    const count: usize = if (std.mem.eql(u8, name, "nowhere")) 0 else if (isOneOf(name, &.{ "move_out", "take_run_item", "free", "drops" })) 1 else if (isOneOf(name, &.{ "copy", "try_fill_bytes" })) 3 else 2;
+    const count: usize = if (std.mem.eql(u8, name, "nowhere")) 0 else if (isOneOf(name, &.{ "move_out", "take_run_item", "free", "drops" })) 1 else if (isOneOf(name, &.{ "move_items", "try_fill_bytes" })) 3 else 2;
     if (args.len != count) {
         for (args) |a| try c.argAlone(a);
         try c.report(e.start, "argument-count", try c.print("`ptr::{s}` takes {d} value{s}, but is given {d}", .{ name, count, if (count == 1) "" else "s", args.len }), try c.print("write `{s}`", .{form.form}));
@@ -2873,7 +2873,7 @@ fn ptrStmt(c: *Checker, e: *const ast.Expr) !?C.Stmt {
     const name = call.name.text;
     if (!c.src.in_std or isPtrForm(name)) return c.packagePtrStmt(e);
     const is_move = std.mem.eql(u8, name, "move_in");
-    if (std.mem.eql(u8, name, "copy")) return ptrCopy(c, e);
+    if (std.mem.eql(u8, name, "move_items")) return moveItems(c, e);
     if (std.mem.eql(u8, name, "adopt_run")) return adoptRun(c, e);
     if (!is_move and !std.mem.eql(u8, name, "free")) {
         const v = try ptrCall(c, e, null);
@@ -2908,27 +2908,27 @@ fn ptrStmt(c: *Checker, e: *const ast.Expr) !?C.Stmt {
     return .{ .ptr_write = .{ .ptr = p, .value = v } };
 }
 
-/// Checks `ptr::copy(to, from, count)`, `e`, on a line of its own: two raw pointers to
+/// Checks `ptr::move_items(to, from, count)`, `e`, on a line of its own: two raw pointers to
 /// the same type, and a `usize`.
-fn ptrCopy(c: *Checker, e: *const ast.Expr) !?C.Stmt {
+fn moveItems(c: *Checker, e: *const ast.Expr) !?C.Stmt {
     const args = e.kind.path_call.args;
     if (args.len != 3) {
         for (args) |a| try c.argAlone(a);
-        try c.report(e.start, "argument-count", try c.print("`ptr::copy` takes 3 values, but is given {d}", .{args.len}), "write `ptr::copy(to, from, count)`");
+        try c.report(e.start, "argument-count", try c.print("`ptr::move_items` takes 3 values, but is given {d}", .{args.len}), "write `ptr::move_items(to, from, count)`");
         return null;
     }
-    const to = try pointerArg(c, args[0], "copy");
-    const from = try pointerArg(c, args[1], "copy");
+    const to = try pointerArg(c, args[0], "move_items");
+    const from = try pointerArg(c, args[1], "move_items");
     const n = try c.expr(args[2], .usize);
     const p = to orelse return null;
     const q = from orelse return null;
     if (n.type == .err) return null;
     if (q.type != p.type) {
-        try c.report(args[1].start, "type-mismatch", try c.print("`{s}` points to {f}, and `{s}` to {f}", .{ c.source(args[0]), diag.an(try c.tn(c.table.list.pointee(p.type).?)), c.source(args[1]), diag.an(try c.tn(c.table.list.pointee(q.type).?)) }), "copy between pointers to the same type");
+        try c.report(args[1].start, "type-mismatch", try c.print("`{s}` points to {f}, and `{s}` to {f}", .{ c.source(args[0]), diag.an(try c.tn(c.table.list.pointee(p.type).?)), c.source(args[1]), diag.an(try c.tn(c.table.list.pointee(q.type).?)) }), "move between pointers to the same type");
         return null;
     }
     if (n.type != .usize) {
-        try c.report(args[2].start, "type-mismatch", try c.print("`ptr::copy` takes a `usize` count after the pointers, and `{s}` is {f}", .{ c.source(args[2]), diag.an(try c.tn(n.type)) }), "write `ptr::copy(to, from, count)`");
+        try c.report(args[2].start, "type-mismatch", try c.print("`ptr::move_items` takes a `usize` count after the pointers, and `{s}` is {f}", .{ c.source(args[2]), diag.an(try c.tn(n.type)) }), "write `ptr::move_items(to, from, count)`");
         return null;
     }
     return .{ .ptr_copy = .{ .to = p, .from = q, .count = n } };

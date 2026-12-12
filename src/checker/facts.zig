@@ -592,6 +592,7 @@ const Builder = struct {
                 try b.ifOperands(w, ptr.kind.@"if");
             },
             .c_call => |x| try b.foreignArgs(w, id, x.args, null),
+            .ptr_copy_items => |x| try b.foreignArgs(w, id, x.args, null),
             .c_pointer_call => |x| {
                 try w.of(x.through);
                 try b.foreignArgs(w, id, x.args, if (x.target == .export_fn) x.target.export_fn else null);

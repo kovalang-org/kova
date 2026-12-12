@@ -1,7 +1,7 @@
-//! Raw-pointer habits: other languages' ways to follow a pointer, or to take an address, and
-//! the six functions of `std::ptr` a package calls in their place (design/memory.md, Raw
-//! pointers): Rust's `p.add(i)` and `p.read()`, `ptr::addr_of(x)`, a view of the memory, and
-//! `String.from_c(p)`.
+//! Raw-pointer habits: other languages' ways to follow a pointer, take an address or copy a
+//! run, and the functions of `std::ptr` a package calls in their place (design/memory.md,
+//! Raw pointers): Rust's `p.add(i)` and `p.read()`, `ptr::addr_of(x)`, a view of the memory,
+//! `String.from_c(p)`, and Rust's `ptr::copy_nonoverlapping` and its kin (`ptr_copy.zig`).
 
 const std = @import("std");
 const ast = @import("../../ast.zig");
@@ -21,6 +21,9 @@ pub const call_rows = [_]habits.Row{
     .{ .module = "std::ptr", .names = &.{ "address_of", "addr_of", "addr_of_mut", "address", "from_ref", "from_mut", "ref" }, .handler = addressOf },
     // A view of the memory a pointer points to, as Rust's `slice::from_raw_parts(p, n)`.
     .{ .module = "std::ptr", .names = &.{ "view", "slice", "from_raw_parts", "as_slice", "deref", "get" }, .handler = view },
+    // Rust's copies, `ptr::copy_nonoverlapping(src, dst, n)` and the pointer methods
+    // `p.copy_to(dst, n)` and `p.copy_from(src, n)` written as functions, and C's `memcpy`.
+    .{ .module = "std::ptr", .names = &.{ "copy_nonoverlapping", "copy_to", "copy_to_nonoverlapping", "copy_from", "copy_from_nonoverlapping", "memcpy", "memmove" }, .handler = copyNamed },
 };
 
 pub const value_rows = [_]habits.ValueRow{.{ .handler = pointerMethod }};
@@ -43,6 +46,15 @@ fn view(c: *Checker, s: Shape) habits.Error!bool {
     if (c.src.in_std) return false;
     for (s.args) |a| try c.argAlone(a);
     try c.report(s.name_at, "unknown-function", try c.print("`std::ptr` has no function `{s}`: what a pointer points to is copied out where it is read, so nothing of C's is held after the line", .{s.name}), "copy a counted byte buffer with `ptr::read_bytes(p, n)`, an item with `ptr::read(ptr::add(p, i))`, or a C string with `ptr::read_string(p)`");
+    return true;
+}
+
+/// Rust's `ptr::copy_nonoverlapping(src, dst, n)`, `ptr::copy_to(p, dst)`, `ptr::copy_from(p,
+/// src)` and C's `ptr::memcpy(dst, src, n)`: `ptr::copy` of the slice, in its order, the
+/// destination first; the argument each name writes is the one Rust's or C's writes.
+fn copyNamed(c: *Checker, s: Shape) habits.Error!bool {
+    const dst_at: usize = if (isOneOf(s.name, &.{ "copy_from", "copy_from_nonoverlapping", "memcpy", "memmove" })) 0 else 1;
+    try @import("../ptr_copy.zig").counted(c, s.e, dst_at);
     return true;
 }
 

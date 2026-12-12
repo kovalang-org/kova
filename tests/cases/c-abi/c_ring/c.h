@@ -1,9 +1,8 @@
-// The C `Kept` reaches, `memcpy`, and the type of the callback it holds, as a C library
-// declares one; `malloc` and `free`, which the tests reach.
+// The type of the callback `Kept` holds, as a C library declares one; `malloc` and
+// `free`, which the tests reach.
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
-#include <string.h>
 
 typedef void (*ring_on_full_fn)(void *ctx, const uint8_t *data, size_t len);
 typedef size_t (*text_count_fn)(const char *text, size_t len);

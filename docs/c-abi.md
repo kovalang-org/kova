@@ -111,6 +111,7 @@ A raw pointer is `Ptr<T>`, and C's `void*` is `AnyPtr`; both are built in, and n
 | `ptr::add(p, i) Ptr<T>` | advance `i` items, unchecked |
 | `ptr::read_string(p) ?String` | copy a NUL-terminated string; null for a null `p` |
 | `ptr::read_bytes(p, n) List<u8>` | copy `n` bytes from a `Ptr<u8>` or an `AnyPtr`; a null pointer gives an empty list for `n == 0`, panics otherwise |
+| `ptr::copy(mut buf, p)`, `ptr::copy(p, items)` | copy a run of items between a slice and C's memory, the destination first, into a buffer you already hold; the slice gives the count |
 | `ptr::cast(p)` | retype a pointer, only as the value of a typed `let`/`var`: `let q: ?Ptr<u8> = ptr::cast(vp)` |
 | `ptr::of(x)`, `ptr::of(mut x)` | address of `x` for C to keep past the call |
 | `ptr::call(f, args...)` | call a C function pointer or `export fn` value |
@@ -121,6 +122,31 @@ A raw pointer is `Ptr<T>`, and C's `void*` is `AnyPtr`; both are built in, and n
 - A read view of a record made only of numbers, `bool`s, `String`s and such records is a snapshot held as a copy, so `ptr::of` of a part of it would be the copy's address and is `borrow-copy`: take the address through a writable view, as `ptr::of(mut name.id)` in `for name in mut names`, or copy the part into a local first (`.clone()` for a part that owns).
 
 `ptr::read(p).field` reads only that field, not the whole C record.
+
+To read part of a mapped file or a C buffer, fill a buffer the program holds; cut it to copy fewer items. The copy allocates nothing and runs at `memcpy`'s speed:
+
+```kova
+import std::ptr
+
+// Fills `buf` from a mapped region, `base` as `mmap` returned it, from byte `off` on.
+pub fn read_at(base: Ptr<u8>, off: usize, buf: mut []u8) {
+    ptr::copy(mut buf, ptr::add(base, off))
+}
+
+// The first `n` bytes there into `buf`, which holds at least `n`.
+pub fn read_some(base: Ptr<u8>, off: usize, buf: mut []u8, n: usize) {
+    ptr::copy(mut buf[0..<n], ptr::add(base, off))
+}
+
+// And back, from a slice of the program's to C's memory.
+pub fn write_at(base: Ptr<u8>, off: usize, bytes: []u8) {
+    ptr::copy(ptr::add(base, off), bytes)
+}
+```
+
+- `ptr::copy` takes a `Ptr<T>` or `?Ptr<T>` of the slice's items, which are plain data. A `[]u8` also takes an `AnyPtr`. The two may overlap. A null pointer copies nothing for an empty slice and panics for any other.
+- The slice written carries `mut`, so swapped arguments don't compile (`copy-order`), and neither does a count (`ptr::copy(dst, src, n)`). Two slices copy with `dst[..] = src`.
+- `c::memcpy` or `c::memmove` given a slice, a list, an array or a string is `c-memcpy`: nothing checks its count against the buffer. Its fix is `ptr::copy`. Between two raw pointers, `c::memcpy` is allowed.
 
 ## C call marks
 

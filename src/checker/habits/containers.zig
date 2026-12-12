@@ -135,47 +135,40 @@ pub const call_rows = [_]habits.Row{
     .{ .qualifiers = &.{"sort"}, .names = &.{"Search"}, .handler = binarySearchCall },
     // Go's `copy(dst, src)`, C's `memcpy(dst, src, n)` and `memmove`.
     .{ .qualifiers = &.{""}, .names = &.{ "copy", "memcpy", "memmove" }, .handler = copyCall },
-    // `ptr::copy(to, from, count)` in a package: `std`'s own.
-    .{ .module = "std::ptr", .names = &.{"copy"}, .handler = copyCall },
 };
 
 pub const value_rows = [_]habits.ValueRow{.{ .handler = copyFrom }};
 
 /// What a copy of items over a run is, for the message of another language's.
-const copy_form = "the items of a list, an array or a slice are copied over a run of another's with `=`, for plain data";
+pub const copy_form = "the items of a list, an array or a slice are copied over a run of another's with `=`, for plain data";
 
-/// `copy(dst, src)`, `memcpy(dst, src, n)`, or `ptr::copy(to, from, count)` in a package:
-/// a copy over a run is `=`. Given two lists, arrays or slices of one type of item on a line
-/// of their own, the fix copies over the run of `dst` as long as `src`, as Go's `copy` does
-/// where `src` fits.
+/// `copy(dst, src)`, `memcpy(dst, src, n)` or `memmove`: a copy over a run is `=`. Given two
+/// lists, arrays or slices of one type of item on a line of their own, the fix copies over
+/// the run of `dst` as long as `src`, as Go's `copy` does where `src` fits.
 fn copyCall(c: *Checker, s: habits.Shape) habits.Error!bool {
     const a = try c.argsAlone(s.args);
-    const own = s.module != null;
-    const message = if (own)
-        try c.print("`ptr::copy` is `std`'s own, of its lowest layer: {s}", .{copy_form})
-    else
-        try c.print("{s}: {s}", .{ try s.missing(c), copy_form });
-    const at = if (own) s.name_at else s.missingAt();
+    const message = try c.print("{s}: {s}", .{ try s.missing(c), copy_form });
+    const at = s.missingAt();
     const alone = if (c.statement.alone) |l| l.e == s.e and !l.ret else false;
     if (s.args.len == 2) if (c.table.list.itemsOf(a.types[0])) |item| if (c.table.list.itemsOf(a.types[1]) == item) {
         const dst = stripParens(if (s.args[0].kind == .borrow_mut) s.args[0].kind.borrow_mut else s.args[0]);
-        if (!c.isPlain(item)) {
-            try c.report(at, "unknown-function", message, try cloneLoop(c, dst, a.texts[1], item));
-            return true;
-        }
-        if (alone) {
-            // A literal's length is its number.
-            const len = if (c.table.list.arrayOf(a.types[1])) |ar| try c.print("{d}", .{ar.len}) else try c.print("{s}.len()", .{a.texts[1]});
-            try c.reportEdit(at, "unknown-function", message, s.edit(try copyOver(c, dst, a.texts[1], len)));
+        if (!c.isPlain(item) or alone) {
+            try reportCopy(c, s.e, at, message, dst, a.texts[1], a.types[1], item);
             return true;
         }
     };
-    const fix = if (own and a.types.len > 0 and c.table.list.pointee(a.types[0]) != null)
-        "between raw pointers, copy each item: `ptr::write(ptr::add(to, i), ptr::read(ptr::add(from, i)))`"
-    else
-        comptime "name the run that changes on the left of `=`, as long as the value on the right, as `buf[at..<" ++ binaryRangeBound("at + src.len()") ++ "] = src`";
-    try c.report(at, "unknown-function", message, fix);
+    try c.report(at, "unknown-function", message, comptime "name the run that changes on the left of `=`, as long as the value on the right, as `buf[at..<" ++ binaryRangeBound("at + src.len()") ++ "] = src`");
     return true;
+}
+
+/// Reports `message` at `at`, of `call`, on a line of its own, a copy of `src`, of type
+/// `src_type`, over `dst`, items of type `item`: the copy with `=` as an edit, or a loop
+/// that clones where `item` owns.
+pub fn reportCopy(c: *Checker, call: *const ast.Expr, at: u32, message: []const u8, dst: *const ast.Expr, src: []const u8, src_type: Type, item: Type) !void {
+    if (!c.isPlain(item)) return c.report(at, "unknown-function", message, try cloneLoop(c, dst, src, item));
+    // A literal's length is its number.
+    const len = if (c.table.list.arrayOf(src_type)) |ar| try c.print("{d}", .{ar.len}) else try c.print("{s}.len()", .{src});
+    try c.reportEdit(at, "unknown-function", message, Checker.Edit.of(call, try copyOver(c, dst, src, len)));
 }
 
 /// `src`, `len` items long, copied over the start of `dst` as `=` writes it: over the run of
