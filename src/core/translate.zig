@@ -222,6 +222,7 @@ pub fn outline(a: std.mem.Allocator, rows: *G.Graph.Rows, p: *const plan.Plan, p
             t.g.sourceCell(t.cells[i]);
         }
     }
+    t.g.drop_site = Translate.site(pass.item_loc);
     try t.beginStorage(pass.facts.scope, .install);
     if (pass.facts.index) |index| {
         const counter = try env.field(&t);
@@ -261,7 +262,7 @@ pub fn outline(a: std.mem.Allocator, rows: *G.Graph.Rows, p: *const plan.Plan, p
     }
     t.cursor.next = @backingInt(pass.facts.scope) + 1;
     try t.stmts(pass.stmts);
-    if (pass.end) |end| t.g.drop_site = Translate.site(end);
+    if (pass.end) |end| t.g.drop_site = Translate.site(end.*);
     try t.scopeExit(pass.facts.scope, pass.facts.site);
     if (t.g.current != null) try t.endStatus(0);
     return t.finishBody();

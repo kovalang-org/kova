@@ -1042,10 +1042,9 @@ fn iterate(c: *Checker, f: ast.For, x: ast.For.Each, first: *C.Expr, br: *Branch
     const first_local: u32 = @intCast(c.locals.items.len);
     // The receiver and the arguments, as written, by parameter.
     // `c.name(args)`, `name(args)`, `module::name(args)` or `T.name(args)`.
-    const name: ast.Name, const object: ?*const ast.Expr, const args = switch (header.kind) {
-        .method_call => |m| .{ m.name, if (sig.on_value and !sig.misdeclared) m.object else null, m.args },
-        .call => |m| .{ m.callee, null, m.args },
-        .path_call => |m| .{ m.name, null, m.args },
+    const object: ?*const ast.Expr, const args = switch (header.kind) {
+        .method_call => |m| .{ if (sig.on_value and !sig.misdeclared) m.object else null, m.args },
+        inline .call, .path_call => |m| .{ null, m.args },
         else => unreachable,
     };
     const written = try c.arena.alloc(*const ast.Expr, args.len + @intFromBool(object != null));
@@ -1111,7 +1110,7 @@ fn iterate(c: *Checker, f: ast.For, x: ast.For.Each, first: *C.Expr, br: *Branch
     const captures = try @import("iterator_captures.zig").collect(c, pass.before[0..first_local], pass.body);
     var checked_call = call;
     if (c.table.export_facts) checked_call.facts_result = first.type;
-    return .{ .iterate = .{ .occurrence = occurrence, .call = checked_call, .item = item, .index = index, .first = first_local, .captures = captures, .body = pass.body, .loc = c.loc(name.start) } };
+    return .{ .iterate = .{ .occurrence = occurrence, .call = checked_call, .item = item, .index = index, .first = first_local, .captures = captures, .body = pass.body, .item_loc = c.loc(x.item.start) } };
 }
 
 /// What the items of `items`, the list a loop is over, at the path `p`, lie in: what

@@ -1416,7 +1416,8 @@ pub const Stmt = union(enum) {
             .each => |*e| if (e.loc) |*at| at else e.list.location(),
             .ptr_write => |p| p.ptr.location(),
             .ptr_copy => |p| p.to.location(),
-            inline .assign, .copy_run, .adopt_run, .iterate, .panic, .group, .spawn, .lock => |*p| &p.loc,
+            .iterate => |i| i.call.loc,
+            inline .assign, .copy_run, .adopt_run, .panic, .group, .spawn, .lock => |*p| &p.loc,
             .@"break", .@"continue" => |*at| at,
             .block => null,
         };
@@ -1657,7 +1658,8 @@ pub const Iterate = struct {
     first: u32,
     captures: []const Capture,
     body: []Stmt,
-    loc: Loc,
+    /// The item name or `_`, where the pass drops a discarded item, not the iterator call.
+    item_loc: Loc,
     /// The body's `}`, where a pass drops what it declared: the line a cleanup's frame names.
     /// Out of line: `Iterate` is one of the largest kinds of `Stmt`.
     body_end: ?*const Loc = null,

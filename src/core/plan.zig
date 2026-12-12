@@ -99,8 +99,9 @@ pub const Pass = struct {
     facts: F.IteratorPass,
     shape: G.Shape,
     stmts: []const C.Stmt,
-    /// The loop body's `}`, where a pass drops what it declared.
-    end: ?C.Loc = null,
+    /// The item binding in the loop header and the body's closing brace.
+    item_loc: C.Loc,
+    end: ?*const C.Loc,
 };
 pub const PassSite = struct { function: u32, lexical: ?G.Closure, site: F.OccId };
 pub fn passKey(function: u32, site: F.OccId) u64 {
@@ -3339,7 +3340,8 @@ const Scan = struct {
                 .facts = row,
                 .shape = .{ .params = spec, .result = G.status },
                 .stmts = iter.body,
-                .end = if (iter.body_end) |end| end.* else null,
+                .item_loc = iter.item_loc,
+                .end = iter.body_end,
             });
         }
         try s.block(w, iter.body);
